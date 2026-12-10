@@ -202,3 +202,6 @@ Temporary Items
 ### Rust and Tauri
 /target/
 /apps/desktop/src-tauri/gen/schemas/
+
+### Test servers
+dev/.test-servers.env

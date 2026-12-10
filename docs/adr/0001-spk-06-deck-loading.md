@@ -27,7 +27,7 @@ Storage:
 
 Each profile also runs loads and seeks during a library scan (2 tag readers plus 4 threads decoding whole files, at nice 10), once unthrottled and once with the scan yielding (background reads wait while a deck loads or seeks, and run one at a time). Then 3 decks play in real time on a 48 kHz, 256-frame engine clock with loads and seeks during a scan, counting xruns.
 
-The full report is `spikes/spk-06-deck-load/results/ssd-and-simulated.md`.
+The full report is `spikes/spk-06-deck-load/results/ssd-and-simulated.md`. It is the SSD section of `run2.md` plus the HDD section of `run3-hdd.md`, and both raw runs are in the same folder. The HDD section of `run2.md` was measured before cached reads stopped waiting in the simulated disk queue, so it reads worse (cold TTFA 54 ms, seek 115 ms, 802 ms for a load during an unthrottled scan, 66 ms yielding, 0 xruns). The conclusions are the same, and the tables here use `run3-hdd.md`. The real HDD is still unmeasured: both HDD sections are simulated.
 
 ## Results
 

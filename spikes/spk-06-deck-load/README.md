@@ -1,6 +1,6 @@
 # SPK-06 deck-load bench
 
-Measures how fast a deck gets from "load this file" to playable audio, and what seeks, a library scan and memory look like. The result and the decision are in [ADR 0001](../../docs/adr/0001-spk-06-deck-loading.md).
+Measures how fast a deck gets from "load this file" to playable audio, and what seeks, a library scan and memory look like. The result and the decision are in [ADR 0001](../../docs/adr/0001-spk-06-deck-loading.md). The raw reports are in `results/`: `ssd-and-simulated.md` is the one the ADR uses, built from `run2.md` (SSD) and `run3-hdd.md` (simulated HDD).
 
 The deck under test is option (a) from the issue: open the file, probe it, decode the first 100 ms, call it ready, then keep a 10 s ring filled from a read-ahead thread. Decoding is Symphonia 0.6 plus libopus through `symphonia-adapter-libopus`. Full preload (option (c)) is measured next to it for memory and load time. Warm loads (the file already in the OS cache) show what warm-next (option (b)) could gain at most.
 

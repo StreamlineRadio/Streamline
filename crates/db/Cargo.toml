@@ -7,3 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[dependencies]
+# refinery 0.10 supports rusqlite up to 0.43, and both must resolve to the same rusqlite.
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
+refinery = { version = "0.10", features = ["rusqlite"] }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

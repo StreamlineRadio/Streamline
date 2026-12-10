@@ -23,6 +23,27 @@ impl Node for Gain {
     }
 }
 
+/// A sine on both channels. Frame `n` of its output is `sine_sample(frequency, n)`.
+pub struct Sine {
+    pub frequency: f64,
+    pub frame: u64,
+}
+
+impl Node for Sine {
+    fn process(&mut self, _input: &Block, output: &mut Block) {
+        for index in 0..BLOCK_FRAMES {
+            let sample = sine_sample(self.frequency, self.frame);
+            output[0][index] = sample;
+            output[1][index] = sample;
+            self.frame += 1;
+        }
+    }
+}
+
+pub fn sine_sample(frequency: f64, frame: u64) -> f32 {
+    (std::f64::consts::TAU * frequency * frame as f64 / f64::from(crate::SAMPLE_RATE)).sin() as f32
+}
+
 pub fn filled(value: f32) -> Block {
     [[value; BLOCK_FRAMES]; CHANNELS]
 }

@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 specta = "=2.0.0-rc.29"
 specta-typescript = "=0.0.16"
 streamline-core = { path = "../../../crates/core" }
+streamline-dev-inspect = { path = "../../../crates/dev-inspect" }
 tauri = { version = "2", features = [] }
 tauri-specta = { version = "=2.0.0-rc.30", features = ["typescript"] }
 tracing = "0.1"

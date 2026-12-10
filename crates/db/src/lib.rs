@@ -2,10 +2,16 @@
 
 use std::path::Path;
 
+pub mod encoder_configs;
+pub mod layouts;
+pub mod library_folders;
 mod migrate;
+pub mod module_instances;
 #[cfg(test)]
 mod schema_tests;
-mod songs;
+pub mod secrets;
+pub mod settings;
+pub mod songs;
 
 pub use migrate::{backup, migrate};
 pub use rusqlite::Connection;
@@ -31,6 +37,13 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
     conn.pragma_update(None, "foreign_keys", true)?;
     migrate(&mut conn)?;
     Ok(conn)
+}
+
+#[cfg(test)]
+fn test_db() -> (tempfile::TempDir, Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open(&dir.path().join("streamline.db")).unwrap();
+    (dir, conn)
 }
 
 #[cfg(test)]

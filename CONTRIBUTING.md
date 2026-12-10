@@ -71,6 +71,8 @@ pnpm audit
 
 Code on the real-time audio path never locks, allocates, does I/O, logs or waits. Reviews check for this.
 
+The lint rules live in `[workspace.lints]` in the root `Cargo.toml`, and every crate opts in with `[lints] workspace = true`. `unsafe` code is denied. Where it can't be avoided, put `#[allow(unsafe_code)]` on that item and a `// SAFETY:` comment on each `unsafe` block.
+
 ### Test servers
 
 The streaming tests use local test servers in Docker: Icecast, and a Shoutcast DNAS 2 server from Inc 3.

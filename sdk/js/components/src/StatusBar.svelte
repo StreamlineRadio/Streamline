@@ -61,7 +61,12 @@
 		<span class={encoderColor}>{encoderCountText}</span>
 	</div>
 	<div class="flex flex-1 justify-center">
-		<span>Streamline <span class="text-primary-600">&bull; </span>{versionLabel}</span>
+		<span>
+			Streamline
+			{#if version}
+				<span class="text-primary-600">&bull; </span>{versionLabel}
+			{/if}
+		</span>
 	</div>
 	<div class="flex flex-1 items-center justify-end gap-4">
 		{#if cpuText}

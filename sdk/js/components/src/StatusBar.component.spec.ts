@@ -17,6 +17,11 @@ describe('StatusBar', () => {
 		expect(getByText(/v1\.2\.3/)).toBeTruthy();
 	});
 
+	it('leaves out the version and its separator while the version is empty', () => {
+		const { container } = render(StatusBar, { version: '' });
+		expect(container.textContent).not.toMatch(/\bv\b|\u2022/);
+	});
+
 	it('shows 0 encoders active without encoders', () => {
 		const { getByText } = render(StatusBar, { version: '1.2.3' });
 		expect(getByText('0 encoders active')).toBeTruthy();

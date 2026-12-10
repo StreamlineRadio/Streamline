@@ -3,7 +3,11 @@
 	import { commands } from './lib/bindings';
 
 	let version = $state('');
-	commands.appVersion().then((value) => (version = value));
+	// Without Tauri (plain vite) there is no IPC: the status bar then shows no version.
+	commands
+		.appVersion()
+		.then((value) => (version = value))
+		.catch(() => {});
 </script>
 
 <div class="flex h-screen w-screen flex-col overflow-hidden bg-primary-950 text-primary-100">

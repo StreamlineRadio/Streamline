@@ -2,4 +2,5 @@
 
 pub mod dialogs;
 pub mod lifecycle;
+pub mod logging;
 pub mod paths;

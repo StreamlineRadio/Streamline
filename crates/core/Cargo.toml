@@ -10,8 +10,11 @@ publish.workspace = true
 
 [dependencies]
 dirs = "7"
+num_cpus = "1"
+rayon = "1"
 secrecy = "0.10"
-tokio = { version = "1", features = ["sync"] }
+thread-priority = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

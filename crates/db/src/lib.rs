@@ -3,9 +3,13 @@
 use std::path::Path;
 
 mod migrate;
+#[cfg(test)]
+mod schema_tests;
+mod songs;
 
 pub use migrate::{backup, migrate};
 pub use rusqlite::Connection;
+pub use songs::song_id;
 
 /// Errors from the database layer.
 #[derive(Debug, thiserror::Error)]

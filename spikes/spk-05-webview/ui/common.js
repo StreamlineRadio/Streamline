@@ -52,14 +52,95 @@ export const installKeyLogging = () => {
 	window.addEventListener('keyup', onKey, true);
 };
 
-export const installDragSources = (elements) => {
+const songPayload = (element) => ({ songId: element.dataset.songId, from: document.title });
+
+const pointerDropAt = (x, y, song, from) => {
+	const zone = document.elementFromPoint(x, y)?.closest('.drop-zone');
+	if (zone) zone.textContent = `dropped: ${JSON.stringify(song)}`;
+	logEvent({ type: 'pointer-drop', zone: zone?.id ?? null, song, from });
+};
+
+// In-app drag without HTML5 drag and drop: nothing goes through the OS drag session, so
+// Tauri's native drop handler never sees it. A drop outside this window goes to Rust, which
+// finds the window under the cursor.
+const installPointerDrag = (element) => {
+	element.draggable = false;
+	// Without these, moving the pointer drags the text selection as a native HTML5 drag.
+	element.addEventListener('dragstart', (event) => event.preventDefault());
+	element.addEventListener('pointerdown', (downEvent) => {
+		if (downEvent.button !== 0) return;
+		downEvent.preventDefault();
+		element.setPointerCapture(downEvent.pointerId);
+		let dragging = false;
+		const onMove = (moveEvent) => {
+			const distance = Math.hypot(
+				moveEvent.clientX - downEvent.clientX,
+				moveEvent.clientY - downEvent.clientY
+			);
+			if (!dragging && distance > 4) {
+				dragging = true;
+				logEvent({ type: 'pointer-dragstart', songId: element.dataset.songId });
+			}
+		};
+		const onEnd = (endEvent) => {
+			element.removeEventListener('pointermove', onMove);
+			element.removeEventListener('pointerup', onEnd);
+			element.removeEventListener('pointercancel', onEnd);
+			if (endEvent.type === 'pointercancel') {
+				logEvent({ type: 'pointercancel', songId: element.dataset.songId });
+				return;
+			}
+			if (!dragging) return;
+			const song = songPayload(element);
+			const inside =
+				endEvent.clientX >= 0 &&
+				endEvent.clientY >= 0 &&
+				endEvent.clientX < window.innerWidth &&
+				endEvent.clientY < window.innerHeight;
+			if (inside) pointerDropAt(endEvent.clientX, endEvent.clientY, song, currentWindow.label);
+			else invoke('pointer_drop_outside', { song });
+		};
+		element.addEventListener('pointermove', onMove);
+		element.addEventListener('pointerup', onEnd);
+		element.addEventListener('pointercancel', onEnd);
+	});
+};
+
+export const installPointerDropTarget = () =>
+	currentWindow.listen('pointer-drop', ({ payload }) => {
+		pointerDropAt(payload.x, payload.y, payload.song, payload.from);
+	});
+
+// Tauri's drag-drop event: file-manager drops with paths, only while the native handler is on.
+export const installNativeDropLogging = () => {
+	let overLogged = false;
+	return window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
+		if (payload.type === 'over') {
+			if (overLogged) return;
+			overLogged = true;
+		} else {
+			overLogged = false;
+		}
+		let zone;
+		if (payload.position) {
+			const ratio = window.devicePixelRatio;
+			zone = document
+				.elementFromPoint(payload.position.x / ratio, payload.position.y / ratio)
+				?.closest('.drop-zone')?.id;
+		}
+		logEvent({ type: `native-${payload.type}`, paths: payload.paths, zone: zone ?? null });
+	});
+};
+
+export const installDragSources = (elements, mode) => {
 	for (const element of elements) {
+		if (mode === 'pointer') {
+			installPointerDrag(element);
+			continue;
+		}
 		element.addEventListener('dragstart', (event) => {
 			const songId = element.dataset.songId;
-			event.dataTransfer.setData(
-				'application/x-streamline-song',
-				JSON.stringify({ songId, from: document.title })
-			);
+			event.dataTransfer.setData('application/x-streamline-song', JSON.stringify(songPayload(element)));
 			event.dataTransfer.setData('text/plain', `streamline-song:${songId}`);
 			event.dataTransfer.effectAllowed = 'copyMove';
 			logEvent({ type: 'dragstart', songId });
@@ -92,10 +173,38 @@ export const installDropZone = (zone) => {
 		const types = [...event.dataTransfer.types];
 		const song = event.dataTransfer.getData('application/x-streamline-song');
 		const text = event.dataTransfer.getData('text/plain');
-		const files = [...event.dataTransfer.files].map((file) => file.name);
-		zone.textContent = `dropped: ${song || text || files.join(', ') || '(nothing)'}`;
+		const files = [...event.dataTransfer.files].map((file) => ({
+			name: file.name,
+			size: file.size,
+			type: file.type
+		}));
+		zone.textContent = `dropped: ${song || text || files.map((file) => file.name).join(', ') || '(nothing)'}`;
 		logEvent({ type: 'drop', zone: zone.id, types, song, text, files });
+		sendDroppedFilesToWebView2(event.dataTransfer, zone.id);
 	});
+};
+
+// WebView2 only: File objects carry no path in the page, but the host gets one per file
+// through postMessageWithAdditionalObjects (ICoreWebView2File). Folders are tried both as
+// File and as FileSystemHandle.
+const sendDroppedFilesToWebView2 = (dataTransfer, zoneId) => {
+	const webview2 = window.chrome?.webview;
+	if (!webview2?.postMessageWithAdditionalObjects || dataTransfer.files.length === 0) return;
+	webview2.postMessageWithAdditionalObjects(`spk05-drop-files:${zoneId}`, dataTransfer.files);
+	const handlePromises = [...dataTransfer.items]
+		.filter((item) => item.kind === 'file' && item.getAsFileSystemHandle)
+		.map((item) => item.getAsFileSystemHandle());
+	Promise.all(handlePromises)
+		.then((handles) => {
+			webview2.postMessageWithAdditionalObjects(`spk05-drop-handles:${zoneId}`, handles);
+		})
+		.catch((err) => logEvent({ type: 'drop-handles-error', message: String(err) }));
+};
+
+// Without this, a file dropped outside a drop zone makes the webview navigate to it.
+export const preventDropNavigation = () => {
+	document.addEventListener('dragover', (event) => event.preventDefault());
+	document.addEventListener('drop', (event) => event.preventDefault());
 };
 
 const rectOf = (selector) => {

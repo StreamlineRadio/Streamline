@@ -4,7 +4,10 @@ import {
 	installDragSources,
 	installDropZone,
 	installKeyLogging,
-	logEvent
+	installNativeDropLogging,
+	installPointerDropTarget,
+	logEvent,
+	preventDropNavigation
 } from './common.js';
 
 const { invoke } = window.__TAURI__.core;
@@ -140,10 +143,13 @@ const runBench = async (config) => {
 	await invoke('bench_finish', { env: environment });
 };
 
-const runInteractive = async () => {
+const runInteractive = async (config) => {
 	installKeyLogging();
-	installDragSources(document.querySelectorAll('.song'));
+	preventDropNavigation();
+	installDragSources(document.querySelectorAll('.song'), config.dragMode);
 	installDropZone(document.querySelector('#queue-main'));
+	await installPointerDropTarget();
+	await installNativeDropLogging();
 	document.querySelector('#play-button').addEventListener('click', () => {
 		logEvent({ type: 'click', target: 'button#play-button' });
 	});
@@ -159,4 +165,4 @@ const runInteractive = async () => {
 
 const config = await invoke('bench_config');
 if (config.bench) await runBench(config);
-else await runInteractive();
+else await runInteractive(config);

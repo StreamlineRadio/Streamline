@@ -97,16 +97,21 @@ fn apply(conn: &mut Connection, batch: Vec<Command>) {
 }
 
 /// Runs every write in its own savepoint inside one transaction, then commits once.
-fn commit(conn: &mut Connection, writes: Vec<Write>) -> rusqlite::Result<Vec<Result<(), Error>>> {
+fn commit(conn: &mut Connection, writes: Vec<Write>) -> Result<Vec<Result<(), Error>>, Error> {
     let mut transaction = conn.transaction()?;
     let mut results = Vec::with_capacity(writes.len());
     for write in writes {
         let savepoint = transaction.savepoint()?;
-        let result = write(&savepoint);
-        if result.is_ok() {
-            savepoint.commit()?;
+        match write(&savepoint) {
+            Ok(()) => {
+                savepoint.commit()?;
+                results.push(Ok(()));
+            }
+            // SQLite rolled back the whole transaction itself (disk full, I/O error,
+            // interrupt). Going on would commit each later write on its own.
+            Err(err) if savepoint.is_autocommit() => return Err(err),
+            Err(err) => results.push(Err(err)),
         }
-        results.push(result);
     }
     transaction.commit()?;
     Ok(results)
@@ -240,6 +245,29 @@ mod tests {
         assert!(matches!(wait(first), Err(Error::Batch(_))));
         assert!(matches!(wait(breaks_the_commit), Err(Error::Batch(_))));
         assert_eq!(settings::get(&reader, "first").unwrap(), None);
+        wait(writer.write(set("next", "kept")).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_write_that_ends_the_transaction_fails_the_whole_batch() {
+        let (_dir, writer, reader) = writer_db();
+        let release = stall(&writer);
+
+        let first = writer.write(set("first", "undone")).unwrap();
+        let rolls_back = writer
+            .write(|conn| {
+                conn.execute_batch("ROLLBACK; INSERT INTO no_such_table VALUES (1);")?;
+                Ok(())
+            })
+            .unwrap();
+        let after = writer.write(set("after", "undone")).unwrap();
+        drop(release);
+
+        assert!(matches!(wait(first), Err(Error::Batch(_))));
+        assert!(matches!(wait(rolls_back), Err(Error::Batch(_))));
+        assert!(matches!(wait(after), Err(Error::Batch(_))));
+        assert_eq!(settings::get(&reader, "first").unwrap(), None);
+        assert_eq!(settings::get(&reader, "after").unwrap(), None);
         wait(writer.write(set("next", "kept")).unwrap()).unwrap();
     }
 

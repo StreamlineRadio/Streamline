@@ -4,7 +4,7 @@ Thanks for your interest in contributing. Read this guide before you open a PR.
 
 Streamline is being rewritten from Electron to Tauri: a Rust audio engine with a Svelte 5 UI. The rewrite ships in increments, and each increment is a GitHub milestone (Inc 1 to Inc 4, then Release 1.0). New work goes into the Tauri app.
 
-The setup, project structure and checks below are for the Tauri workspace. It lands in Inc 1, together with its CI. Until then, `main` has the Electron prototype in `packages/`. Anything that starts later is marked with its increment.
+The setup, project structure and checks below are for the Tauri workspace. It lands in Inc 1, together with its CI. Anything that starts later is marked with its increment.
 
 ---
 

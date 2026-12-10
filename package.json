@@ -3,15 +3,6 @@
   "version": "0.0.1",
   "private": true,
   "scripts": {
-    "rebuild:native": "pnpm --filter streamline exec electron-rebuild -f -w better-sqlite3",
-    "dev": "pnpm run rebuild:native && pnpm --filter streamline dev",
-    "package": "pnpm --filter streamline make",
-    "package:deb": "pnpm --filter streamline make --targets @electron-forge/maker-deb",
-    "package:rpm": "pnpm --filter streamline make --targets @electron-forge/maker-rpm",
-    "package:appimage": "pnpm --filter streamline make --targets @reforged/maker-appimage",
-    "package:win": "pnpm --filter streamline make --targets @electron-forge/maker-squirrel",
-    "package:mac": "pnpm --filter streamline make --targets @electron-forge/maker-dmg",
-    "package:linux": "pnpm --filter streamline make --targets @electron-forge/maker-deb,@electron-forge/maker-rpm,@reforged/maker-appimage",
     "check": "pnpm -r --parallel --if-present check",
     "lint": "pnpm -r --parallel --if-present lint",
     "lint:fix": "pnpm -r --parallel --if-present lint:fix",
@@ -20,8 +11,6 @@
   },
   "packageManager": "pnpm@11.9.0",
   "devDependencies": {
-    "@vitest/coverage-v8": "^2.0.0",
-    "husky": "^9.1.7",
-    "lint-staged": "^16.4.0"
+    "husky": "^9.1.7"
   }
 }

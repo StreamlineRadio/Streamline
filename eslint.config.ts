@@ -4,6 +4,7 @@ import svelte from 'eslint-plugin-svelte';
 import { defineConfig } from 'eslint/config';
 import globals from 'globals';
 import ts from 'typescript-eslint';
+import { noHardcodedText } from './scripts/eslint/no-hardcoded-text.ts';
 
 export default defineConfig([
 	{
@@ -27,6 +28,11 @@ export default defineConfig([
 		rules: {
 			'no-undef': 'off'
 		}
+	},
+	{
+		files: ['apps/desktop/ui/src/**/*.svelte', 'sdk/js/components/src/**/*.svelte'],
+		plugins: { streamline: { rules: { 'no-hardcoded-text': noHardcodedText } } },
+		rules: { 'streamline/no-hardcoded-text': 'error' }
 	},
 	{
 		files: ['**/*.svelte', '**/*.svelte.ts'],

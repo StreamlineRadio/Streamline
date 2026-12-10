@@ -3,6 +3,8 @@
   "version": "0.0.1",
   "private": true,
   "scripts": {
+    "dev": "tauri dev",
+    "tauri": "tauri",
     "check": "pnpm -r --parallel --if-present check",
     "lint": "pnpm -r --parallel --if-present lint",
     "lint:fix": "pnpm -r --parallel --if-present lint:fix",
@@ -11,6 +13,7 @@
   },
   "packageManager": "pnpm@11.9.0",
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
     "husky": "^9.1.7"
   }
 }

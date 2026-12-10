@@ -1,0 +1,9 @@
+[package]
+name = "streamline-dev-inspect"
+description = "Dev-inspect bridge for agents and tests. Debug builds only."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true

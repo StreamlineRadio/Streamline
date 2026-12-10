@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { render, fireEvent } from '@testing-library/svelte';
 import { tick } from 'svelte';
 
@@ -57,6 +57,27 @@ describe('ComboField', () => {
 		await tick();
 		const dropdownButtons = container.querySelectorAll('div.absolute button');
 		expect(dropdownButtons.length).toBe(0);
+	});
+
+	it('keeps Escape from reaching window listeners while the dropdown is open', async () => {
+		const windowKeydown = vi.fn();
+		window.addEventListener('keydown', windowKeydown);
+		const { container } = render(ComboField, { label: 'L', value: 128, options: [64, 128, 256] });
+		const input = container.querySelector('input')!;
+		await fireEvent.focus(input);
+		await tick();
+		await fireEvent.keyDown(input, { key: 'Escape' });
+		window.removeEventListener('keydown', windowKeydown);
+		expect(windowKeydown).not.toHaveBeenCalled();
+	});
+
+	it('lets Escape reach window listeners when the dropdown is closed', async () => {
+		const windowKeydown = vi.fn();
+		window.addEventListener('keydown', windowKeydown);
+		const { container } = render(ComboField, { label: 'L', value: 128, options: [64, 128, 256] });
+		await fireEvent.keyDown(container.querySelector('input')!, { key: 'Escape' });
+		window.removeEventListener('keydown', windowKeydown);
+		expect(windowKeydown).toHaveBeenCalledOnce();
 	});
 
 	it('snaps back to formatted value on blur with invalid input', async () => {

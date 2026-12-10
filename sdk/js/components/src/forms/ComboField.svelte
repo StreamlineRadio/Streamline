@@ -88,7 +88,9 @@
 	}
 
 	function handleKeydown(event: KeyboardEvent) {
-		if (event.key === 'Escape') isOpen = false;
+		if (event.key !== 'Escape' || !isOpen) return;
+		isOpen = false;
+		event.stopPropagation();
 	}
 </script>
 

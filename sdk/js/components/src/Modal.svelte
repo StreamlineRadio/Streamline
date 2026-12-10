@@ -39,7 +39,6 @@
 		// Only the top-most modal responds to ESC so stacked dialogs don't all close.
 		/* v8 ignore next -- @preserve: stacked modal guard; only top-most responds to ESC */
 		if (modalStack[modalStack.length - 1] !== onClose) return;
-		event.stopPropagation();
 		onClose();
 	}
 </script>

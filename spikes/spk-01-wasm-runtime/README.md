@@ -11,6 +11,9 @@ Throwaway spike for #127. It compares wasmtime with WIT components against Extis
 | `guest-extism/` | The same guest with the Extism PDK (`wasm32-unknown-unknown`) |
 | `host-wit/` | wasmtime 51 host: compile, load, instantiate, call overhead, epoch and fuel interruption, memory limit, Cranelift or Pulley |
 | `host-extism/` | Extism 1.42 host with the same measurements, using Extism's timeout, cancel handle, fuel and memory limit |
+| `wit-modules/` | A versioned `streamline:deck@1.0.0` package (`commands` and `client`), a waiting `dialogs` import, and the `deck-module` and `queue-module` worlds |
+| `guest-modules/` | The deck and queue components (`wasm32-wasip2`, wit-bindgen) |
+| `host-modules/` | wasmtime 51 host for the module API: JSON RPC through a mailbox per instance, queue-to-deck calls forwarded by the host, a host import that waits, and the per-call CPU budget |
 | `baseline/` | An empty binary, to see what each runtime adds to the binary size |
 | `measure.sh` | Builds everything and writes the results to `results/` |
 | `macos-hardened-runtime.sh` | macOS only: ad-hoc signs both hosts with the hardened runtime and each JIT entitlement, then runs them |

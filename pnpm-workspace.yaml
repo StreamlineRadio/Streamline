@@ -1,11 +1,3 @@
-packages:
-  - 'packages/*'
-nodeLinker: hoisted
+packages: []
 allowBuilds:
-  better-sqlite3: true
-  electron: true
-  electron-winstaller: true
   esbuild: true
-  ffmpeg-static: true
-  fs-xattr: true
-  macos-alias: true

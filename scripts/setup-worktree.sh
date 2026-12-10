@@ -1,6 +1,7 @@
 #!/bin/sh
 # Prepares a fresh checkout or git worktree for building and testing.
-# Only downloads packages: it installs nothing system-wide and changes no git config.
+# Downloads packages and installs nothing system-wide. The only git config it touches is
+# core.hooksPath, which husky sets to the relative .husky/_ so each worktree uses its own hooks.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -28,7 +29,8 @@ fi
 
 [ "$missing" -eq 0 ] || exit 1
 
-pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm exec husky
 cargo fetch --locked
 
 echo "Ready. Run 'pnpm dev' to start the app."

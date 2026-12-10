@@ -45,28 +45,28 @@ The macOS and Windows rows are from the cpal source and docs, not measured. Host
 
 `BufferSize::Fixed(256)` unless noted. "Latency" is `playback - callback` from `OutputCallbackInfo`, p50 (p99).
 
-| Host and device | Callback frames | `stream.buffer_size()` | Latency ms | Notes |
-|---|---|---|---|---|
-| ALSA `hw:` onboard codec | 256 | 256 | 5.98 (5.98) | |
-| ALSA `hw:` onboard codec, Fixed(64) | 64 | 64 | 1.98 (2.00) | 12 xruns in 10 s at normal priority |
-| ALSA `hw:` onboard codec, Fixed(1024) | 1024 | 1024 | 21.98 (21.98) | |
-| ALSA `hw:` onboard codec, Default | 8192 | 8192 | 171.3 (171.3) | |
-| ALSA `hw:` onboard codec at 44.1 kHz | 256 | 256 | 6.51 (6.53) | 3 xruns |
-| ALSA `plughw:` onboard codec, f32 | 256 | 256 | 5.98 (5.98) | plug converts f32 to i32 |
-| ALSA `hw:` USB DAC | 256 | 256 | 15.96 (16.00) | |
-| ALSA `hw:` USB DAC, Default | 241 | 241 | 15.00 (15.06) | |
-| ALSA `hw:` USB mic headphone out | 256 | 256 | 16.85 (17.33) | callbacks land on 1 ms USB frames: interval p50 5.00 ms |
-| ALSA `default` (PipeWire plugin) | 170 | 170 | 13.5 (17.5) | bursty, see below |
-| ALSA `default`, Default | 512 | 512 | 33.4 (46.6) | |
-| ALSA `pulse` | 170 | 170 | 10.6 (18.7) | bursty |
-| PulseAudio | 256, first two 512 | 256 | 21.4 (22.6) | |
-| PulseAudio, Default | 1024, first one 96000 | 960 | 1995 (1998) | a 2 s buffer |
-| PipeWire, default sink | 256 | 256 | 10.67 (10.67) | first callback 37 ms after `play()` |
-| PipeWire, Fixed(64) | 64 | 64 | 6.67 (6.67) | |
-| PipeWire, Fixed(1024) | 512 | 1024 | 16.00 (16.00) | another client held the quantum at 512 |
-| PipeWire, Default | 512 | 1024 | 16.00 (16.00) | |
-| PipeWire, idle onboard digital sink | 256 | 256 | 5.33 (5.33) | first callback 232 ms after `play()` (sink resume) |
-| PipeWire at 44.1 kHz | 235 or 236 | 256 | 10.67 (10.67) | PipeWire resamples, so the size varies |
+| Host and device                       | Callback frames       | `stream.buffer_size()` | Latency ms    | Notes                                                   |
+| ------------------------------------- | --------------------- | ---------------------- | ------------- | ------------------------------------------------------- |
+| ALSA `hw:` onboard codec              | 256                   | 256                    | 5.98 (5.98)   |                                                         |
+| ALSA `hw:` onboard codec, Fixed(64)   | 64                    | 64                     | 1.98 (2.00)   | 12 xruns in 10 s at normal priority                     |
+| ALSA `hw:` onboard codec, Fixed(1024) | 1024                  | 1024                   | 21.98 (21.98) |                                                         |
+| ALSA `hw:` onboard codec, Default     | 8192                  | 8192                   | 171.3 (171.3) |                                                         |
+| ALSA `hw:` onboard codec at 44.1 kHz  | 256                   | 256                    | 6.51 (6.53)   | 3 xruns                                                 |
+| ALSA `plughw:` onboard codec, f32     | 256                   | 256                    | 5.98 (5.98)   | plug converts f32 to i32                                |
+| ALSA `hw:` USB DAC                    | 256                   | 256                    | 15.96 (16.00) |                                                         |
+| ALSA `hw:` USB DAC, Default           | 241                   | 241                    | 15.00 (15.06) |                                                         |
+| ALSA `hw:` USB mic headphone out      | 256                   | 256                    | 16.85 (17.33) | callbacks land on 1 ms USB frames: interval p50 5.00 ms |
+| ALSA `default` (PipeWire plugin)      | 170                   | 170                    | 13.5 (17.5)   | bursty, see below                                       |
+| ALSA `default`, Default               | 512                   | 512                    | 33.4 (46.6)   |                                                         |
+| ALSA `pulse`                          | 170                   | 170                    | 10.6 (18.7)   | bursty                                                  |
+| PulseAudio                            | 256, first two 512    | 256                    | 21.4 (22.6)   |                                                         |
+| PulseAudio, Default                   | 1024, first one 96000 | 960                    | 1995 (1998)   | a 2 s buffer                                            |
+| PipeWire, default sink                | 256                   | 256                    | 10.67 (10.67) | first callback 37 ms after `play()`                     |
+| PipeWire, Fixed(64)                   | 64                    | 64                     | 6.67 (6.67)   |                                                         |
+| PipeWire, Fixed(1024)                 | 512                   | 1024                   | 16.00 (16.00) | another client held the quantum at 512                  |
+| PipeWire, Default                     | 512                   | 1024                   | 16.00 (16.00) |                                                         |
+| PipeWire, idle onboard digital sink   | 256                   | 256                    | 5.33 (5.33)   | first callback 232 ms after `play()` (sink resume)      |
+| PipeWire at 44.1 kHz                  | 235 or 236            | 256                    | 10.67 (10.67) | PipeWire resamples, so the size varies                  |
 
 What this means:
 
@@ -79,13 +79,13 @@ What this means:
 
 ### Output latency timestamps
 
-| Host | `callback` clock | `playback - callback` is | Measured here |
-|---|---|---|---|
-| ALSA `hw:` | `htstamp` of the last period interrupt (or the audio link timestamp if the hardware has one), counted from stream creation | `snd_pcm_delay`: frames queued plus the driver's hardware delay | flat: 6.0 ms onboard, 16 to 17 ms USB |
-| ALSA via PipeWire or Pulse plugin | `htstamp` if the plugin gives one, else `Instant::now()` | the plugin's delay | jittery: 13.5 ms p50, 0 to 18.7 ms |
-| PulseAudio | `Instant::now()` | `sink_usec` plus queued bytes, polled and interpolated | 21.4 ms p50, 21 to 25 ms |
-| PipeWire | `pw_stream_get_time_n().now`, `CLOCK_MONOTONIC` | `pw_time.delay`, the graph's own estimate | flat within a run: 10.67 ms at quantum 256 on a USB headset, 5.33 ms on the onboard sink, 0 on a null sink |
-| JACK (source) | `jack_get_time()` | port playback latency range, max over ports | not measured |
+| Host                              | `callback` clock                                                                                                           | `playback - callback` is                                        | Measured here                                                                                              |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| ALSA `hw:`                        | `htstamp` of the last period interrupt (or the audio link timestamp if the hardware has one), counted from stream creation | `snd_pcm_delay`: frames queued plus the driver's hardware delay | flat: 6.0 ms onboard, 16 to 17 ms USB                                                                      |
+| ALSA via PipeWire or Pulse plugin | `htstamp` if the plugin gives one, else `Instant::now()`                                                                   | the plugin's delay                                              | jittery: 13.5 ms p50, 0 to 18.7 ms                                                                         |
+| PulseAudio                        | `Instant::now()`                                                                                                           | `sink_usec` plus queued bytes, polled and interpolated          | 21.4 ms p50, 21 to 25 ms                                                                                   |
+| PipeWire                          | `pw_stream_get_time_n().now`, `CLOCK_MONOTONIC`                                                                            | `pw_time.delay`, the graph's own estimate                       | flat within a run: 10.67 ms at quantum 256 on a USB headset, 5.33 ms on the onboard sink, 0 on a null sink |
+| JACK (source)                     | `jack_get_time()`                                                                                                          | port playback latency range, max over ports                     | not measured                                                                                               |
 
 cpal clamps `playback` so it never goes backwards. `StreamInstant` origins differ per host, so instants from two streams can't be compared.
 
@@ -95,20 +95,20 @@ I also fitted frames delivered against the `callback` clock to see if it gives t
 
 Fixed(256), latency is `callback - capture`, p50 (p99).
 
-| Host and device | Request | Result | Latency ms | Level |
-|---|---|---|---|---|
-| ALSA `hw:` USB mic | 1 ch i32 | 256 frames | 5.81 (6.31) | |
-| ALSA `hw:` USB mic | 2 ch | `UnsupportedConfig` | | |
-| ALSA `hw:` USB mic, Fixed(64) | 1 ch | 64 frames | 1.77 (2.27) | 8 xruns in 5 s |
-| ALSA `plughw:` USB mic | 2 ch f32 | 256 frames | 0.48 (0.98) | mono copied to both |
-| ALSA `hw:` onboard line in | 2 ch i32 | 256 frames | 0 | `callback` and `capture` are 0 on every callback |
-| ALSA `hw:` onboard line in | 1 ch | `UnsupportedConfig` | | |
-| ALSA `hw:` webcam mic | 1 ch i16 | 256 frames | 5.67 (6.00) | |
-| ALSA `default` | 1 or 2 ch | 170 frames | 7.3 to 8.0 (11.3 to 12.4) | 2 ch: mono copied to both |
-| PulseAudio, mono source | 1 ch | 256 frames | 13.2 (18.6) | |
-| PulseAudio, mono source, Default | 2 ch | 8192 frames | 2005 (2011) | mono copied to both, first callback after 2 s |
-| PipeWire, mono source | 1 ch | 256 frames | 8.00 (8.00) | |
-| PipeWire, mono source | 2 ch | 256 frames | 8.00 (8.00) | signal on channel 1 only, channel 2 silent |
+| Host and device                  | Request   | Result              | Latency ms                | Level                                            |
+| -------------------------------- | --------- | ------------------- | ------------------------- | ------------------------------------------------ |
+| ALSA `hw:` USB mic               | 1 ch i32  | 256 frames          | 5.81 (6.31)               |                                                  |
+| ALSA `hw:` USB mic               | 2 ch      | `UnsupportedConfig` |                           |                                                  |
+| ALSA `hw:` USB mic, Fixed(64)    | 1 ch      | 64 frames           | 1.77 (2.27)               | 8 xruns in 5 s                                   |
+| ALSA `plughw:` USB mic           | 2 ch f32  | 256 frames          | 0.48 (0.98)               | mono copied to both                              |
+| ALSA `hw:` onboard line in       | 2 ch i32  | 256 frames          | 0                         | `callback` and `capture` are 0 on every callback |
+| ALSA `hw:` onboard line in       | 1 ch      | `UnsupportedConfig` |                           |                                                  |
+| ALSA `hw:` webcam mic            | 1 ch i16  | 256 frames          | 5.67 (6.00)               |                                                  |
+| ALSA `default`                   | 1 or 2 ch | 170 frames          | 7.3 to 8.0 (11.3 to 12.4) | 2 ch: mono copied to both                        |
+| PulseAudio, mono source          | 1 ch      | 256 frames          | 13.2 (18.6)               |                                                  |
+| PulseAudio, mono source, Default | 2 ch      | 8192 frames         | 2005 (2011)               | mono copied to both, first callback after 2 s    |
+| PipeWire, mono source            | 1 ch      | 256 frames          | 8.00 (8.00)               |                                                  |
+| PipeWire, mono source            | 2 ch      | 256 frames          | 8.00 (8.00)               | signal on channel 1 only, channel 2 silent       |
 
 Channel layouts:
 
@@ -122,25 +122,25 @@ Channel layouts:
 
 I can't unplug hardware from here, so loss is a PipeWire null sink that I unload 2 to 4 s into a stream (`pactl unload-module`), with `pactl list sink-inputs` before and after.
 
-| Host | What happened |
-|---|---|
-| PulseAudio, output | The server moved the stream to the default sink. Callbacks went on, no error. |
-| PulseAudio, input from the sink's monitor | Callbacks went on, no error. |
-| ALSA `pulse` PCM (`PULSE_SINK` set) | Same: moved to the default sink, no error. |
-| PipeWire, output or input bound to the node | The stream was left unlinked (`sink 4294967295`) and callbacks stopped. No error at all until I dropped the stream, which reported `DeviceNotAvailable`. |
-| ALSA `hw:` | Not tested. From source: `POLLHUP`/`POLLNVAL` or state `Disconnected` reports `DeviceNotAvailable` once and the stream thread exits. With `timeout: None` the poll waits forever, so a device that just stops answering is never noticed. |
-| PipeWire `sink_default`, `output_default`, `input_default` | From source: `DeviceChanged` when the default changes, `DeviceNotAvailable` when there is no default left. |
+| Host                                                       | What happened                                                                                                                                                                                                                             |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| PulseAudio, output                                         | The server moved the stream to the default sink. Callbacks went on, no error.                                                                                                                                                             |
+| PulseAudio, input from the sink's monitor                  | Callbacks went on, no error.                                                                                                                                                                                                              |
+| ALSA `pulse` PCM (`PULSE_SINK` set)                        | Same: moved to the default sink, no error.                                                                                                                                                                                                |
+| PipeWire, output or input bound to the node                | The stream was left unlinked (`sink 4294967295`) and callbacks stopped. No error at all until I dropped the stream, which reported `DeviceNotAvailable`.                                                                                  |
+| ALSA `hw:`                                                 | Not tested. From source: `POLLHUP`/`POLLNVAL` or state `Disconnected` reports `DeviceNotAvailable` once and the stream thread exits. With `timeout: None` the poll waits forever, so a device that just stops answering is never noticed. |
+| PipeWire `sink_default`, `output_default`, `input_default` | From source: `DeviceChanged` when the default changes, `DeviceNotAvailable` when there is no default left.                                                                                                                                |
 
 The PipeWire host also reported `DeviceNotAvailable` every time I dropped a healthy stream bound to a specific node (9 out of 9 runs), at the moment of the drop. Streams on `output_default` or `input_default` never did (0 out of 7).
 
 Hotplug: cpal has no add or remove event, so I polled `devices()` every 250 ms while a sink appeared and disappeared.
 
-| Host | Saw the change | Cost per poll |
-|---|---|---|
-| PulseAudio, same `Host` | yes, within one poll | 10 to 14 ms |
-| PipeWire, same `Host` | no, the list is a snapshot | 0 ms |
-| PipeWire, new `Host` per poll | yes, within one poll | 11 ms |
-| ALSA | doesn't see server nodes at all; a USB card plug was not tested | 32 to 41 ms |
+| Host                          | Saw the change                                                  | Cost per poll |
+| ----------------------------- | --------------------------------------------------------------- | ------------- |
+| PulseAudio, same `Host`       | yes, within one poll                                            | 10 to 14 ms   |
+| PipeWire, same `Host`         | no, the list is a snapshot                                      | 0 ms          |
+| PipeWire, new `Host` per poll | yes, within one poll                                            | 11 ms         |
+| ALSA                          | doesn't see server nodes at all; a USB card plug was not tested | 32 to 41 ms   |
 
 ## Findings on macOS and Windows (from source, not measured)
 

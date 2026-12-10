@@ -36,18 +36,18 @@ pnpm dev
 
 From Inc 1, the repo looks like this:
 
-| Path | What's in it |
-|---|---|
-| `apps/desktop/` | The Tauri app (`src-tauri/`) and the Svelte shell (`ui/`) |
-| `crates/` | The Rust crates: `core`, `db`, `audio`, `media`, `library`, `encode`, `stream`, `plugin-api`, `plugin-host`, `plugin-index` and `dev-inspect` (debug builds only) |
-| `modules/` | The built-in modules, one package per module. From Inc 2 they use the same plugin API as third-party plugins |
-| `sdk/` | The plugin SDKs for Rust and JS, the `streamline-plugin` CLI, CI templates and examples |
-| `dev/`, `scripts/` | The Docker Compose file for the test servers, and the script that runs them |
-| `fixtures/` | Test audio and a test plugin index |
-| `docs/adr/` | Architecture decision records |
-| `spikes/` | Throwaway experiments that answer open questions. The results go into ADRs |
-| `tools/` | Build and dev tools, like the FFmpeg sidecar build |
-| `benches/` | Benchmarks |
+| Path               | What's in it                                                                                                                                                      |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/desktop/`    | The Tauri app (`src-tauri/`) and the Svelte shell (`ui/`)                                                                                                         |
+| `crates/`          | The Rust crates: `core`, `db`, `audio`, `media`, `library`, `encode`, `stream`, `plugin-api`, `plugin-host`, `plugin-index` and `dev-inspect` (debug builds only) |
+| `modules/`         | The built-in modules, one package per module. From Inc 2 they use the same plugin API as third-party plugins                                                      |
+| `sdk/`             | The plugin SDKs for Rust and JS, the `streamline-plugin` CLI, CI templates and examples                                                                           |
+| `dev/`, `scripts/` | The Docker Compose file for the test servers, and the script that runs them                                                                                       |
+| `fixtures/`        | Test audio and a test plugin index                                                                                                                                |
+| `docs/adr/`        | Architecture decision records                                                                                                                                     |
+| `spikes/`          | Throwaway experiments that answer open questions. The results go into ADRs                                                                                        |
+| `tools/`           | Build and dev tools, like the FFmpeg sidecar build                                                                                                                |
+| `benches/`         | Benchmarks                                                                                                                                                        |
 
 ---
 

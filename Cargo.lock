@@ -3197,6 +3197,15 @@ version = "0.0.1"
 [[package]]
 name = "streamline-library"
 version = "0.0.1"
+dependencies = [
+ "rusqlite",
+ "serde_json",
+ "streamline-core",
+ "streamline-db",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "streamline-media"

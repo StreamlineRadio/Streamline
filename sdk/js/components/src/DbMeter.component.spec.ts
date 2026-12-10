@@ -3,27 +3,27 @@ import { render } from '@testing-library/svelte';
 import { tick } from 'svelte';
 
 describe('DbMeter', () => {
-	let rafCallback: ((now: number) => void) | null = null;
-	const rafMock = vi.fn((cb: (now: number) => void) => {
-		rafCallback = cb;
+	let animationFrameCallback: ((now: number) => void) | null = null;
+	const requestAnimationFrameMock = vi.fn((callback: (now: number) => void) => {
+		animationFrameCallback = callback;
 		return 1;
 	});
-	const cafMock = vi.fn();
+	const cancelAnimationFrameMock = vi.fn();
 
 	function makeAnalyser(samples: Float32Array) {
 		return {
 			fftSize: samples.length,
-			getFloatTimeDomainData: vi.fn((buf: Float32Array) => buf.set(samples))
+			getFloatTimeDomainData: vi.fn((buffer: Float32Array) => buffer.set(samples))
 		} as unknown as AnalyserNode;
 	}
 
 	beforeEach(() => {
-		rafCallback = null;
-		vi.stubGlobal('requestAnimationFrame', rafMock);
-		vi.stubGlobal('cancelAnimationFrame', cafMock);
+		animationFrameCallback = null;
+		vi.stubGlobal('requestAnimationFrame', requestAnimationFrameMock);
+		vi.stubGlobal('cancelAnimationFrame', cancelAnimationFrameMock);
 		vi.clearAllMocks();
-		rafMock.mockImplementation((cb: (now: number) => void) => {
-			rafCallback = cb;
+		requestAnimationFrameMock.mockImplementation((callback: (now: number) => void) => {
+			animationFrameCallback = callback;
 			return 1;
 		});
 	});
@@ -39,17 +39,17 @@ describe('DbMeter', () => {
 	it('calls requestAnimationFrame on init', async () => {
 		const analyser = makeAnalyser(new Float32Array([0.5, 0.5]));
 		render((await import('./DbMeter.svelte')).default, { analyser });
-		expect(rafMock).toHaveBeenCalledOnce();
+		expect(requestAnimationFrameMock).toHaveBeenCalledOnce();
 	});
 
 	it('tick computes dbfs from RMS and schedules next frame', async () => {
 		const samples = new Float32Array([0.5, 0.5, 0.5, 0.5]);
 		const analyser = makeAnalyser(samples);
 		render((await import('./DbMeter.svelte')).default, { analyser });
-		expect(rafCallback).toBeTruthy();
-		rafCallback!(performance.now());
+		expect(animationFrameCallback).toBeTruthy();
+		animationFrameCallback!(performance.now());
 		await tick();
-		expect(rafMock).toHaveBeenCalledTimes(2);
+		expect(requestAnimationFrameMock).toHaveBeenCalledTimes(2);
 	});
 
 	it('peak holds and decays after hold time', async () => {
@@ -57,18 +57,18 @@ describe('DbMeter', () => {
 		const analyser = makeAnalyser(samples);
 		render((await import('./DbMeter.svelte')).default, { analyser });
 		const now = performance.now();
-		rafCallback!(now);
+		animationFrameCallback!(now);
 		await tick();
-		analyser.getFloatTimeDomainData = vi.fn((buf: Float32Array) => buf.fill(0));
-		rafCallback!(now + 3000);
+		analyser.getFloatTimeDomainData = vi.fn((buffer: Float32Array) => buffer.fill(0));
+		animationFrameCallback!(now + 3000);
 		await tick();
-		expect(rafMock.mock.calls.length).toBeGreaterThan(2);
+		expect(requestAnimationFrameMock.mock.calls.length).toBeGreaterThan(2);
 	});
 
 	it('marks the peak indicator as clipping at full scale', async () => {
 		const analyser = makeAnalyser(new Float32Array([1, 1, 1, 1]));
 		const { container } = render((await import('./DbMeter.svelte')).default, { analyser });
-		rafCallback!(performance.now());
+		animationFrameCallback!(performance.now());
 		await tick();
 		expect(container.querySelector('.peak-clipping')).toBeTruthy();
 	});
@@ -78,18 +78,18 @@ describe('DbMeter', () => {
 		const analyser = makeAnalyser(samples);
 		render((await import('./DbMeter.svelte')).default, { analyser });
 		const now = performance.now();
-		rafCallback!(now);
+		animationFrameCallback!(now);
 		await tick();
-		analyser.getFloatTimeDomainData = vi.fn((buf: Float32Array) => buf.fill(0));
-		rafCallback!(now + 100);
+		analyser.getFloatTimeDomainData = vi.fn((buffer: Float32Array) => buffer.fill(0));
+		animationFrameCallback!(now + 100);
 		await tick();
-		expect(rafMock.mock.calls.length).toBeGreaterThan(2);
+		expect(requestAnimationFrameMock.mock.calls.length).toBeGreaterThan(2);
 	});
 
 	it('cancelAnimationFrame called on destroy', async () => {
 		const analyser = makeAnalyser(new Float32Array([0]));
 		const { unmount } = render((await import('./DbMeter.svelte')).default, { analyser });
 		unmount();
-		expect(cafMock).toHaveBeenCalled();
+		expect(cancelAnimationFrameMock).toHaveBeenCalled();
 	});
 });

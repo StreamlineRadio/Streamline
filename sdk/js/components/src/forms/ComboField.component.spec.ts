@@ -91,14 +91,14 @@ describe('ComboField', () => {
 
 	it('toggles dropdown on chevron button click', async () => {
 		const { container } = render(ComboField, { label: 'L', value: 128, options: [64, 128] });
-		const toggleBtn = container.querySelector(
+		const toggleButton = container.querySelector(
 			'button[aria-label="Toggle options"]'
 		) as HTMLButtonElement;
-		await fireEvent.click(toggleBtn);
+		await fireEvent.click(toggleButton);
 		await tick();
-		const dropdownBtns = container.querySelectorAll('div.absolute button');
-		expect(dropdownBtns.length).toBeGreaterThan(0);
-		await fireEvent.click(toggleBtn);
+		const dropdownButtons = container.querySelectorAll('div.absolute button');
+		expect(dropdownButtons.length).toBeGreaterThan(0);
+		await fireEvent.click(toggleButton);
 		await tick();
 		expect(container.querySelectorAll('div.absolute button').length).toBe(0);
 	});

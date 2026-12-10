@@ -2,6 +2,8 @@
 
 mod ipc;
 mod lifecycle;
+#[cfg(test)]
+mod security_tests;
 
 use streamline_core::lifecycle::Lifecycle;
 use streamline_core::logging;

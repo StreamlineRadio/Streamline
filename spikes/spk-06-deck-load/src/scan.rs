@@ -16,15 +16,17 @@ use crate::media::{Storage, extension_of};
 
 const TAG_HEAD_BYTES: usize = 64 * 1024;
 const TAG_TAIL_BYTES: usize = 32 * 1024;
-const TAG_READERS: usize = 2;
+pub const TAG_READERS: usize = 2;
 /// Scan file ids live above this, apart from the deck files' ids.
 const SCAN_ID_BASE: u64 = 1 << 63;
 
-/// With `Yield`, background reads wait while any deck loads or seeks, and run one at a time.
+/// With `Yield`, background reads don't start while any deck loads or seeks. `OneAtATime` also
+/// runs one background read at a time, always: the rule the bench started with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanPolicy {
     Unthrottled,
     Yield,
+    OneAtATime,
 }
 
 #[derive(Default)]
@@ -50,11 +52,15 @@ impl IoGate {
         ForegroundGuard { gate: self }
     }
 
+    fn wait_for_decks(&self) {
+        while self.foreground.load(Ordering::SeqCst) > 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn background_turn(&self) -> MutexGuard<'_, ()> {
         loop {
-            while self.foreground.load(Ordering::SeqCst) > 0 {
-                thread::sleep(Duration::from_millis(1));
-            }
+            self.wait_for_decks();
             let turn = self.background.lock().unwrap();
             if self.foreground.load(Ordering::SeqCst) == 0 {
                 return turn;
@@ -66,11 +72,17 @@ impl IoGate {
 struct GatedSource {
     inner: Box<dyn MediaSource>,
     gate: Arc<IoGate>,
+    one_at_a_time: bool,
 }
 
 impl Read for GatedSource {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let _turn = self.gate.background_turn();
+        let _turn = if self.one_at_a_time {
+            Some(self.gate.background_turn())
+        } else {
+            self.gate.wait_for_decks();
+            None
+        };
         self.inner.read(buffer)
     }
 }
@@ -113,6 +125,7 @@ pub struct ScanContext {
     pub codecs: Arc<CodecRegistry>,
     pub gate: Arc<IoGate>,
     pub policy: ScanPolicy,
+    pub tag_readers: usize,
 }
 
 impl ScanContext {
@@ -120,9 +133,10 @@ impl ScanContext {
         let inner = self.storage.open_background(path, file_id)?;
         Ok(match self.policy {
             ScanPolicy::Unthrottled => inner,
-            ScanPolicy::Yield => Box::new(GatedSource {
+            ScanPolicy::Yield | ScanPolicy::OneAtATime => Box::new(GatedSource {
                 inner,
                 gate: Arc::clone(&self.gate),
+                one_at_a_time: self.policy == ScanPolicy::OneAtATime,
             }),
         })
     }
@@ -138,8 +152,8 @@ impl ScanLoad {
         let context = Arc::new(context);
         let mut threads = Vec::new();
 
-        for worker in 0..TAG_READERS + analysis_threads() {
-            let is_tag_reader = worker < TAG_READERS;
+        for worker in 0..context.tag_readers + analysis_threads() {
+            let is_tag_reader = worker < context.tag_readers;
             let stop = Arc::clone(&stop);
             let counter = Arc::clone(if is_tag_reader { &tagged } else { &analyzed });
             let next_id = Arc::clone(&next_id);
@@ -228,6 +242,17 @@ fn lower_priority() {}
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn yielding_reads_overlap_while_no_deck_is_active() {
+        let gate = Arc::new(IoGate::default());
+        let _first_read = gate.background_turn();
+        let second_read = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || gate.wait_for_decks())
+        };
+        second_read.join().unwrap();
+    }
 
     #[test]
     fn background_waits_while_a_deck_is_in_the_foreground() {

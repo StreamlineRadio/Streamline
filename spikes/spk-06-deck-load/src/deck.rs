@@ -24,16 +24,6 @@ pub fn codec_registry() -> CodecRegistry {
     registry
 }
 
-/// Symphonia's accurate MP3 seek parses every frame header from the start of the file, so MP3
-/// seeks coarse (a byte offset from the average bitrate). Every other format has an index or can
-/// bisect, so it seeks accurately.
-pub fn seek_mode_for(extension: Option<&str>) -> SeekMode {
-    match extension {
-        Some(extension) if extension.eq_ignore_ascii_case("mp3") => SeekMode::Coarse,
-        _ => SeekMode::Accurate,
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoadTimings {
     pub probe_ms: f64,

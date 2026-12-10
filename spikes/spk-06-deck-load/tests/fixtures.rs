@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use deck_load_bench::deck::{self, codec_registry, seek_mode_for};
+use deck_load_bench::deck::{self, codec_registry};
 use deck_load_bench::media::{Storage, extension_of};
 use deck_load_bench::stats::frames_for_ms;
 use symphonia::core::formats::SeekMode;
@@ -119,13 +119,6 @@ fn coarse_seek_lands_near_the_requested_position() {
             seeked.position_secs
         );
     }
-}
-
-#[test]
-fn seek_policy_is_coarse_only_for_mp3() {
-    assert_eq!(seek_mode_for(Some("mp3")), SeekMode::Coarse);
-    assert_eq!(seek_mode_for(Some("flac")), SeekMode::Accurate);
-    assert_eq!(seek_mode_for(None), SeekMode::Accurate);
 }
 
 #[test]

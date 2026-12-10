@@ -2,10 +2,11 @@
 # Generates the audio fixture set from synthesized signals: a slow chord plus pink noise.
 # Nothing recorded goes in, so the files carry no third-party rights.
 #
-#   generate.sh [--duration SECONDS] [--art-kb KB] [OUT_DIR]
+#   generate.sh [--duration SECONDS] [--art-kb KB] [--mp3-only] [OUT_DIR]
 #
 # Defaults build the small committed set in this directory (3 s, 32 KB cover).
 # The SPK-06 bench uses song-length files: generate.sh --duration 240 --art-kb 1024 <dir>
+# and one-hour MP3s: generate.sh --duration 3600 --mp3-only <dir>
 #
 # Needs ffmpeg with libmp3lame, libvorbis and libopus. Set FFMPEG to pick a binary.
 
@@ -13,6 +14,7 @@ set -euo pipefail
 
 duration=3
 art_kb=32
+mp3_only=false
 out_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 while (($#)); do
@@ -25,8 +27,12 @@ while (($#)); do
 		art_kb="$2"
 		shift 2
 		;;
+	--mp3-only)
+		mp3_only=true
+		shift
+		;;
 	-h | --help)
-		sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+		sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 		exit 0
 		;;
 	*)
@@ -58,14 +64,6 @@ ffmpeg_quiet \
 	-filter_complex "[1:a]aformat=channel_layouts=mono,pan=stereo|c0=c0|c1=c0,volume='if(lt(mod(t,40),20),0,1)':eval=frame[noise];[0:a][noise]amix=inputs=2:normalize=0[mix]" \
 	-map '[mix]' -c:a pcm_s16le "$source_wav"
 
-# White noise bytes as RGB pixels: PNG can't compress them, so the cover is about art_kb on disk.
-side="$(awk -v kb="$art_kb" 'BEGIN { printf "%d", sqrt(kb * 1024 / 3) }')"
-cover_png="$work_dir/cover.png"
-"$ffmpeg_bin" -hide_banner -loglevel error \
-	-f lavfi -i "anoisesrc=color=white:amplitude=1:seed=3:r=48000,atrim=end_sample=$((side * side * 3))" \
-	-f u8 -ac 1 - |
-	ffmpeg_quiet -f rawvideo -pix_fmt rgb24 -s "${side}x${side}" -i - -frames:v 1 "$cover_png"
-
 encode() {
 	local name="$1"
 	shift
@@ -76,6 +74,18 @@ encode() {
 encode mp3-cbr.mp3 -c:a libmp3lame -b:a 192k
 encode mp3-vbr-xing.mp3 -c:a libmp3lame -q:a 2
 encode mp3-vbr-notoc.mp3 -c:a libmp3lame -q:a 2 -write_xing 0
+if $mp3_only; then
+	exit 0
+fi
+
+# White noise bytes as RGB pixels: PNG can't compress them, so the cover is about art_kb on disk.
+side="$(awk -v kb="$art_kb" 'BEGIN { printf "%d", sqrt(kb * 1024 / 3) }')"
+cover_png="$work_dir/cover.png"
+"$ffmpeg_bin" -hide_banner -loglevel error \
+	-f lavfi -i "anoisesrc=color=white:amplitude=1:seed=3:r=48000,atrim=end_sample=$((side * side * 3))" \
+	-f u8 -ac 1 - |
+	ffmpeg_quiet -f rawvideo -pix_fmt rgb24 -s "${side}x${side}" -i - -frames:v 1 "$cover_png"
+
 ffmpeg_quiet -i "$source_wav" -i "$cover_png" -map 0:a -map 1:v -map_metadata -1 \
 	-fflags +bitexact -flags:a +bitexact -c:a libmp3lame -b:a 192k -c:v copy -id3v2_version 3 \
 	-metadata:s:v comment='Cover (front)' "$out_dir/mp3-cbr-art.mp3"

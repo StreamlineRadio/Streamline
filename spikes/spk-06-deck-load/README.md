@@ -1,6 +1,6 @@
 # SPK-06 deck-load bench
 
-Measures how fast a deck gets from "load this file" to playable audio, and what seeks, a library scan and memory look like. The result and the decision are in [ADR 0001](../../docs/adr/0001-spk-06-deck-loading.md). The raw reports are in `results/`: `ssd-and-simulated.md` is the one the ADR uses, built from `run2.md` (SSD) and `run3-hdd.md` (simulated HDD).
+Measures how fast a deck gets from "load this file" to playable audio, and what seeks, a library scan and memory look like. The result and the decision are in [ADR 0001](../../docs/adr/0001-spk-06-deck-loading.md). The reports are in `results/`: `ssd-and-simulated.md` is the main run (SSD and simulated HDD), `long-mp3.md` measures one-hour MP3s, and `scan-cost.md` measures what the yield rule costs a scan.
 
 The deck under test is option (a) from the issue: open the file, probe it, decode the first 100 ms, call it ready, then keep a 10 s ring filled from a read-ahead thread. Decoding is Symphonia 0.6 plus libopus through `symphonia-adapter-libopus`. Full preload (option (c)) is measured next to it for memory and load time. Warm loads (the file already in the OS cache) show what warm-next (option (b)) could gain at most.
 
@@ -24,6 +24,19 @@ Linux only for the cold-cache numbers: the bench drops each file from the page c
 
 3. Send `results-hdd.md`, or paste the "Against the targets" line.
 
+To see how MP3 seeks scale with file length, generate one-hour MP3s and run the bench on them without playback:
+
+```sh
+fixtures/audio/generate.sh --duration 3600 --mp3-only /mnt/hdd/streamline-spk06-long
+cargo run --release -- bench --dir /mnt/hdd/streamline-spk06-long --profiles disk --label hdd --reps 10 --no-play --out results-long.md
+```
+
+To measure what the yield rule costs a scan when no deck is active, on the song-length set:
+
+```sh
+cargo run --release -- scan-cost --dir /mnt/hdd/streamline-spk06 --profiles disk --label hdd --out results-scan.md
+```
+
 You can also point `--dir` at a folder of your own music. The bench only reads the files. The coarse MP3 seek error is only meaningful on the generated set.
 
 A NAS keeps recently read files in its own RAM, and the bench can't evict that. For a cold run on a share, generate a fresh set right before the run on a NAS that has been idle, or reboot the NAS first.
@@ -33,7 +46,7 @@ A NAS keeps recently read files in its own RAM, and the bench can't evict that. 
 `deck-load-bench bench --dir <DIR>` runs these steps for every audio file in `DIR`:
 
 - Memory: heap peak (counted by a global allocator) for a streaming deck that loads, fills its 10 s ring, seeks and refills. Then the size and time of a full decode into memory.
-- Per profile: 30 cold loads and 30 warm loads per file, 27 cold seeks per file in coarse and in accurate mode, loads and seeks while a library scan runs (unthrottled, and with the scan yielding to the deck), and real-time playback with 3 decks during a scan, counting xruns.
+- Per profile: 30 cold loads and 30 warm loads per file, 27 cold seeks per file in coarse and in accurate mode, loads and accurate seeks while a library scan runs, and real-time playback with 3 decks during a scan, counting xruns. The scan runs three ways: unthrottled, yielding (background reads don't start while a deck loads or seeks), and yielding one at a time (the same, plus one background read at a time, always).
 
 Profiles:
 

@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::formats::SeekMode;
 
-use crate::deck::{self, DeckSource, seek_mode_for};
+use crate::deck::{self, DeckSource};
 use crate::media::{Storage, extension_of, file_id};
 use crate::scan::IoGate;
 
@@ -114,7 +115,6 @@ fn run_round(
                     ready_ms: config.ready_ms,
                     events: deck_events,
                     source: None,
-                    extension: None,
                     pending: Vec::new(),
                     pending_at: 0,
                 };
@@ -234,7 +234,6 @@ struct DeckThread<'a> {
     ready_ms: f64,
     events: Sender<Event>,
     source: Option<DeckSource>,
-    extension: Option<String>,
     pending: Vec<f32>,
     pending_at: usize,
 }
@@ -311,7 +310,6 @@ impl DeckThread<'_> {
         match loaded {
             Ok(loaded) => {
                 self.source = Some(loaded.source);
-                self.extension = extension_of(path).map(str::to_owned);
                 self.start_playing(&loaded.ready);
                 self.report(Event::Loaded(elapsed_ms(started)));
             }
@@ -333,10 +331,14 @@ impl DeckThread<'_> {
             self.report(Event::Unfinished);
             return;
         }
-        let mode = seek_mode_for(self.extension.as_deref());
         let mut ready = Vec::new();
         let source = self.source.as_mut().unwrap();
-        match source.seek_until_ready(duration * fraction, mode, self.ready_ms, &mut ready) {
+        match source.seek_until_ready(
+            duration * fraction,
+            SeekMode::Accurate,
+            self.ready_ms,
+            &mut ready,
+        ) {
             Ok(_) => {
                 self.start_playing(&ready);
                 self.report(Event::Seeked(elapsed_ms(started)));

@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use deck_load_bench::alloc::{CountingAllocator, peak_since_reset, reset_peak};
-use deck_load_bench::deck::{self, codec_registry, seek_mode_for};
+use deck_load_bench::deck::{self, codec_registry};
 use deck_load_bench::media::{Storage, extension_of, file_id};
 use deck_load_bench::play::{ENGINE_RATE, PlayConfig, PlayReport, RING_SECONDS, run_rounds};
-use deck_load_bench::scan::{IoGate, ScanContext, ScanLoad, ScanPolicy, ScanStats};
+use deck_load_bench::scan::{IoGate, ScanContext, ScanLoad, ScanPolicy, ScanStats, TAG_READERS};
 use deck_load_bench::simdisk::{DiskProfile, SimDisk};
 use deck_load_bench::stats::{Summary, exact_offset, summarize};
 use deck_load_bench::{BenchResult, scan};
@@ -21,6 +21,7 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 const USAGE: &str = "\
 usage: deck-load-bench bench --dir <DIR> [options]
+       deck-load-bench scan-cost --dir <DIR> [--profiles <LIST>] [--secs <S>] [--out <FILE>]
 
   --dir <DIR>          audio files to load (not recursive; the bench only reads them)
   --profiles <LIST>    disk,hdd,nas,wifi (default). disk = the disk DIR is on, cold cache.
@@ -31,6 +32,9 @@ usage: deck-load-bench bench --dir <DIR> [options]
   --play-secs <S>      length of each real-time playback round (default: 12)
   --no-play            skip the real-time playback rounds
   --out <FILE>         also write the report to FILE
+
+scan-cost measures how fast a library scan runs with no deck active, unthrottled and with the
+scan yielding to decks, for 2 and 16 tag readers (--secs per run, default 10, 3 rounds).
 ";
 
 const AUDIO_EXTENSIONS: [&str; 9] = [
@@ -40,7 +44,14 @@ const SEEK_POSITIONS: [f64; 9] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
 const SEEK_REPS: usize = 3;
 const MP3_FRAME: i64 = 1152;
 
+#[derive(PartialEq)]
+enum Command {
+    Bench,
+    ScanCost,
+}
+
 struct Options {
+    command: Command,
     dir: PathBuf,
     profiles: Vec<String>,
     label: String,
@@ -48,15 +59,19 @@ struct Options {
     ready_ms: f64,
     play_secs: f64,
     play: bool,
+    scan_secs: f64,
     out: Option<PathBuf>,
 }
 
 fn parse_options() -> Result<Options, String> {
     let mut arguments = std::env::args().skip(1);
-    if arguments.next().as_deref() != Some("bench") {
-        return Err(USAGE.to_owned());
-    }
+    let command = match arguments.next().as_deref() {
+        Some("bench") => Command::Bench,
+        Some("scan-cost") => Command::ScanCost,
+        _ => return Err(USAGE.to_owned()),
+    };
     let mut options = Options {
+        command,
         dir: PathBuf::new(),
         profiles: ["disk", "hdd", "nas", "wifi"].map(str::to_owned).to_vec(),
         label: "disk".to_owned(),
@@ -64,6 +79,7 @@ fn parse_options() -> Result<Options, String> {
         ready_ms: 100.0,
         play_secs: 12.0,
         play: true,
+        scan_secs: 10.0,
         out: None,
     };
     while let Some(flag) = arguments.next() {
@@ -86,6 +102,7 @@ fn parse_options() -> Result<Options, String> {
                 options.play_secs = value()?.parse().map_err(|_| "--play-secs: not a number")?;
             }
             "--no-play" => options.play = false,
+            "--secs" => options.scan_secs = value()?.parse().map_err(|_| "--secs: not a number")?,
             "--out" => options.out = Some(PathBuf::from(value()?)),
             _ => return Err(format!("unknown option {flag}\n\n{USAGE}")),
         }
@@ -109,7 +126,11 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(err) = run(&options) {
+    let outcome = match options.command {
+        Command::Bench => run(&options),
+        Command::ScanCost => run_scan_cost(&options),
+    };
+    if let Err(err) = outcome {
         eprintln!("deck-load-bench: {err}");
         std::process::exit(1);
     }
@@ -216,6 +237,111 @@ fn run(options: &Options) -> BenchResult<()> {
     Ok(())
 }
 
+const SCAN_POLICIES: [ScanPolicy; 3] = [
+    ScanPolicy::Unthrottled,
+    ScanPolicy::Yield,
+    ScanPolicy::OneAtATime,
+];
+const SCAN_COST_READERS: [usize; 2] = [2, 16];
+const SCAN_COST_ROUNDS: usize = 3;
+
+/// What the yield rule costs the scan when no deck is active: the same scan, with and without it.
+fn run_scan_cost(options: &Options) -> BenchResult<()> {
+    let files = audio_files(&options.dir)?;
+    let codecs = Arc::new(codec_registry());
+    let mut report = String::new();
+    writeln!(report, "# SPK-06 scan cost of the yield rule\n")?;
+    writeln!(
+        report,
+        "{} files in `{}`. No deck loads or seeks during these runs. {} s per run, {} rounds, \
+         runs alternate between the policies. {} CPU threads, {} analysis threads. Load average \
+         at the start: {}.\n",
+        files.len(),
+        options.dir.display(),
+        options.scan_secs,
+        SCAN_COST_ROUNDS,
+        std::thread::available_parallelism().map_or(1, |count| count.get()),
+        scan::analysis_threads(),
+        load_average(),
+    )?;
+    for profile_name in &options.profiles {
+        let storage = Arc::new(match DiskProfile::by_name(profile_name) {
+            Some(profile) => {
+                warm_page_cache(&files)?;
+                Storage::Sim(Arc::new(SimDisk::new(profile)))
+            }
+            None => Storage::Disk,
+        });
+        eprintln!("profile {profile_name}");
+        let gate = Arc::new(IoGate::default());
+        let label = match storage.as_ref() {
+            Storage::Disk => options.label.as_str(),
+            Storage::Sim(disk) => disk.profile.name,
+        };
+        writeln!(report, "## Profile: {label}\n")?;
+        writeln!(
+            report,
+            "Per second, median (lowest to highest) over the rounds.\n"
+        )?;
+        writeln!(
+            report,
+            "| tag readers | scan | tag reads/s | full decodes/s |"
+        )?;
+        writeln!(report, "|---:|---|---:|---:|")?;
+        for tag_readers in SCAN_COST_READERS {
+            let mut rates: [(Vec<f64>, Vec<f64>); SCAN_POLICIES.len()] = Default::default();
+            for _ in 0..SCAN_COST_ROUNDS {
+                for (policy_index, policy) in SCAN_POLICIES.into_iter().enumerate() {
+                    let scan = ScanLoad::start(
+                        files.clone(),
+                        ScanContext {
+                            storage: Arc::clone(&storage),
+                            codecs: Arc::clone(&codecs),
+                            gate: Arc::clone(&gate),
+                            policy,
+                            tag_readers,
+                        },
+                    );
+                    let started = Instant::now();
+                    std::thread::sleep(std::time::Duration::from_secs_f64(options.scan_secs));
+                    let seconds = started.elapsed().as_secs_f64();
+                    let stats = scan.stop();
+                    rates[policy_index]
+                        .0
+                        .push(stats.files_tagged as f64 / seconds);
+                    rates[policy_index]
+                        .1
+                        .push(stats.files_analyzed as f64 / seconds);
+                }
+            }
+            for (policy, (tagged, analyzed)) in
+                ["unthrottled", "yielding", "yielding, one at a time"]
+                    .iter()
+                    .zip(&rates)
+            {
+                writeln!(
+                    report,
+                    "| {tag_readers} | {policy} | {} | {} |",
+                    spread(tagged),
+                    spread(analyzed)
+                )?;
+            }
+        }
+        writeln!(report)?;
+    }
+    print!("{report}");
+    if let Some(out) = &options.out {
+        fs::write(out, &report)?;
+    }
+    Ok(())
+}
+
+fn spread(values: &[f64]) -> String {
+    let summary = summarize(values).expect("at least one round");
+    let lowest = values.iter().copied().fold(f64::INFINITY, f64::min);
+    format!("{:.1} ({lowest:.1} to {:.1})", summary.p50, summary.max)
+}
+
 /// Writes the report so far, so a crash late in a long run keeps the finished sections.
 fn save_partial(options: &Options, report: &str) -> BenchResult<()> {
     if let Some(out) = &options.out {
@@ -307,10 +433,12 @@ fn streaming_peak(path: &Path, codecs: &CodecRegistry, ready_ms: f64) -> BenchRe
     };
     fill(&mut producer, &mut loaded.source, &loaded.ready)?;
     if let Some(duration) = loaded.source.duration_secs {
-        let mode = seek_mode_for(extension_of(path));
-        loaded
-            .source
-            .seek_until_ready(duration * 0.5, mode, ready_ms, &mut loaded.ready)?;
+        loaded.source.seek_until_ready(
+            duration * 0.5,
+            SeekMode::Accurate,
+            ready_ms,
+            &mut loaded.ready,
+        )?;
         let queued = consumer.slots();
         consumer.read_chunk(queued)?.commit_all();
         fill(&mut producer, &mut loaded.source, &loaded.ready)?;
@@ -340,8 +468,8 @@ struct FileResults {
     coarse_error_secs: Vec<f64>,
     coarse_bad_frames: usize,
     coarse_unmatched: usize,
-    ttfa_scan: [Vec<f64>; 2],
-    seek_scan: [Vec<f64>; 2],
+    ttfa_scan: [Vec<f64>; SCAN_POLICIES.len()],
+    seek_scan: [Vec<f64>; SCAN_POLICIES.len()],
 }
 
 fn profile_section(
@@ -388,9 +516,7 @@ fn profile_section(
 
     eprintln!("  cold seeks");
     for (path, file_results) in files.iter().zip(&mut results) {
-        let reference = if matches!(storage.as_ref(), Storage::Disk)
-            && seek_mode_for(extension_of(path)) == SeekMode::Coarse
-        {
+        let reference = if matches!(storage.as_ref(), Storage::Disk) && is_mp3(path) {
             deck::preload(Storage::Disk.open(path, 0)?, extension_of(path), codecs).ok()
         } else {
             None
@@ -433,11 +559,8 @@ fn profile_section(
         }
     }
 
-    let mut scan_stats = [ScanStats::default(); 2];
-    for (policy_index, policy) in [ScanPolicy::Unthrottled, ScanPolicy::Yield]
-        .into_iter()
-        .enumerate()
-    {
+    let mut scan_stats = [ScanStats::default(); SCAN_POLICIES.len()];
+    for (policy_index, policy) in SCAN_POLICIES.into_iter().enumerate() {
         eprintln!("  loads and seeks during a scan ({policy:?})");
         let scan = ScanLoad::start(
             files.to_vec(),
@@ -446,6 +569,7 @@ fn profile_section(
                 codecs: Arc::clone(codecs),
                 gate: Arc::clone(&gate),
                 policy,
+                tag_readers: TAG_READERS,
             },
         );
         for _ in 0..options.reps.div_ceil(2) {
@@ -457,14 +581,13 @@ fn profile_section(
             }
         }
         for (path, file_results) in files.iter().zip(&mut results) {
-            let mode = seek_mode_for(extension_of(path));
             for fraction in [0.25, 0.5, 0.75, 0.25, 0.5, 0.75] {
                 match timed_seek(
                     storage,
                     codecs,
                     path,
                     fraction,
-                    mode,
+                    SeekMode::Accurate,
                     options.ready_ms,
                     Some(&gate),
                 ) {
@@ -478,7 +601,7 @@ fn profile_section(
 
     let mut play_reports = Vec::new();
     if options.play {
-        for policy in [ScanPolicy::Unthrottled, ScanPolicy::Yield] {
+        for policy in SCAN_POLICIES {
             eprintln!("  real-time playback during a scan ({policy:?})");
             let scan = ScanLoad::start(
                 files.to_vec(),
@@ -487,6 +610,7 @@ fn profile_section(
                     codecs: Arc::clone(codecs),
                     gate: Arc::clone(&gate),
                     policy,
+                    tag_readers: TAG_READERS,
                 },
             );
             let config = PlayConfig {
@@ -636,6 +760,15 @@ fn cell(values: &[f64]) -> String {
     summarize(values).map_or_else(|| "–".to_owned(), |summary| format!("{:.1}", summary.p95))
 }
 
+fn cells(per_policy: &[Vec<f64>]) -> String {
+    let cells: Vec<String> = per_policy.iter().map(|values| cell(values)).collect();
+    cells.join(" / ")
+}
+
+fn is_mp3(path: &Path) -> bool {
+    extension_of(path).is_some_and(|extension| extension.eq_ignore_ascii_case("mp3"))
+}
+
 fn cell_full(values: &[f64]) -> String {
     summarize(values).map_or_else(
         || "–".to_owned(),
@@ -655,14 +788,15 @@ fn write_profile(
     target_ms: f64,
     files: &[PathBuf],
     results: &[FileResults],
-    scan_stats: &[ScanStats; 2],
+    scan_stats: &[ScanStats; SCAN_POLICIES.len()],
     play_reports: &[(ScanPolicy, PlayReport, ScanStats)],
 ) -> BenchResult<()> {
     writeln!(report, "## Profile: {label}\n")?;
     writeln!(
         report,
         "Times in ms. TTFA = time to first audio (load until ready). p50 / p95 / max for cold \
-         loads, p95 elsewhere. Seeks are cold. Scan columns: unthrottled / yielding scan.\n"
+         loads, p95 elsewhere. Seeks are cold. Scan columns: unthrottled / yielding / yielding \
+         one at a time. Seeks in a scan are accurate.\n"
     )?;
     writeln!(
         report,
@@ -675,16 +809,14 @@ fn write_profile(
             .map_or_else(|| "–".to_owned(), |summary| format!("{:.1}", summary.p50));
         writeln!(
             report,
-            "| {} | {} | {probe} | {} | {} | {} | {} / {} | {} / {} |",
+            "| {} | {} | {probe} | {} | {} | {} | {} | {} |",
             name_of(path),
             cell_full(&file_results.ttfa_cold),
             cell(&file_results.ttfa_warm),
             cell(&file_results.seek_coarse),
             cell(&file_results.seek_accurate),
-            cell(&file_results.ttfa_scan[0]),
-            cell(&file_results.ttfa_scan[1]),
-            cell(&file_results.seek_scan[0]),
-            cell(&file_results.seek_scan[1]),
+            cells(&file_results.ttfa_scan),
+            cells(&file_results.seek_scan),
         )?;
     }
     writeln!(report)?;
@@ -722,12 +854,14 @@ fn write_profile(
 
     writeln!(
         report,
-        "Scan throughput while measuring: unthrottled {} tag reads and {} full decodes, \
-         yielding {} and {}.\n",
+        "Scan throughput while measuring, tag reads and full decodes: unthrottled {} and {}, \
+         yielding {} and {}, yielding one at a time {} and {}.\n",
         scan_stats[0].files_tagged,
         scan_stats[0].files_analyzed,
         scan_stats[1].files_tagged,
-        scan_stats[1].files_analyzed
+        scan_stats[1].files_analyzed,
+        scan_stats[2].files_tagged,
+        scan_stats[2].files_analyzed
     )?;
 
     if !play_reports.is_empty() {
@@ -763,13 +897,23 @@ fn write_profile(
             .iter()
             .map(|file_results| file_results.ttfa_cold.clone()),
     );
-    let seek_policy = worst_p95(files.iter().zip(results).map(|(path, file_results)| {
-        if seek_mode_for(extension_of(path)) == SeekMode::Coarse {
-            file_results.seek_coarse.clone()
-        } else {
-            file_results.seek_accurate.clone()
-        }
-    }));
+    let seek_cue = worst_p95(
+        results
+            .iter()
+            .map(|file_results| file_results.seek_accurate.clone()),
+    );
+    let seek_scrub = worst_p95(
+        files
+            .iter()
+            .zip(results)
+            .filter(|(path, _)| is_mp3(path))
+            .map(|(_, file_results)| file_results.seek_coarse.clone()),
+    );
+    let scan_serial = worst_p95(
+        results
+            .iter()
+            .map(|file_results| file_results.ttfa_scan[2].clone()),
+    );
     let scan_yield = worst_p95(
         results
             .iter()
@@ -785,13 +929,17 @@ fn write_profile(
     writeln!(
         report,
         "Against the targets: worst cold TTFA p95 {cold:.1} ms (target {target_ms} ms, {}); \
-         worst seek p95 with the per-format mode {seek_policy:.1} ms (target 100 ms, {}); \
+         worst accurate seek p95 (cue points) {seek_cue:.1} ms (target 100 ms, {}); \
+         worst coarse MP3 seek p95 (scrubbing) {seek_scrub:.1} ms ({}); \
          worst TTFA p95 during a scan {scan_unthrottled:.1} ms unthrottled ({}), \
-         {scan_yield:.1} ms yielding ({}); xruns {xruns} ({}).\n",
+         {scan_yield:.1} ms yielding ({}), {scan_serial:.1} ms yielding one at a time ({}); \
+         xruns {xruns} ({}).\n",
         verdict(cold <= target_ms),
-        verdict(seek_policy <= 100.0),
+        verdict(seek_cue <= 100.0),
+        verdict(seek_scrub <= 100.0),
         verdict(scan_unthrottled <= target_ms),
         verdict(scan_yield <= target_ms),
+        verdict(scan_serial <= target_ms),
         verdict(xruns == 0),
     )?;
     Ok(())

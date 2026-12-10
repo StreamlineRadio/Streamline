@@ -12,7 +12,7 @@ The setup, project structure and checks below are for the Tauri workspace. It la
 
 You need:
 
-- Rust stable, installed with [rustup](https://rustup.rs/)
+- [rustup](https://rustup.rs/). `rust-toolchain.toml` pins the Rust version (1.100.0, with rustfmt and clippy), and rustup installs it the first time you run `cargo` in the repo
 - The Tauri v2 system dependencies for your OS, see [Tauri's prerequisites](https://tauri.app/start/prerequisites/). On Linux you also need the ALSA headers: `libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora
 - The Node version in `.nvmrc`. With [nvm](https://github.com/nvm-sh/nvm), run `nvm use` in the repo root
 - pnpm 11 or later: `npm install -g pnpm`. The repo pins `pnpm@11.9.0` in `packageManager`
@@ -26,7 +26,7 @@ scripts/setup-worktree.sh
 pnpm dev
 ```
 
-`scripts/setup-worktree.sh` checks for cargo and pnpm (and on Linux for the WebKitGTK and ALSA headers), installs the pnpm packages and fetches the Rust crates. Run it in every fresh clone or git worktree. The pnpm install sets up the pre-commit hook with husky, but only when `core.hooksPath` isn't set yet: all worktrees share that setting, so a new worktree never repoints it.
+`scripts/setup-worktree.sh` checks for cargo and pnpm (and on Linux for the WebKitGTK and ALSA headers), installs the pnpm packages and fetches the Rust crates. Run it in every fresh clone or git worktree. It also runs husky, which sets `core.hooksPath` to the relative `.husky/_`, so every worktree runs the pre-commit hook from its own checkout.
 
 `pnpm dev` starts the Tauri app with the Svelte UI.
 
@@ -36,18 +36,18 @@ pnpm dev
 
 From Inc 1, the repo looks like this:
 
-| Path | What's in it |
-|---|---|
-| `apps/desktop/` | The Tauri app (`src-tauri/`) and the Svelte shell (`ui/`) |
-| `crates/` | The Rust crates: `core`, `db`, `audio`, `media`, `library`, `encode`, `stream`, `plugin-api`, `plugin-host`, `plugin-index` and `dev-inspect` (debug builds only) |
-| `modules/` | The built-in modules, one package per module. From Inc 2 they use the same plugin API as third-party plugins |
-| `sdk/` | The plugin SDKs for Rust and JS, the `streamline-plugin` CLI, CI templates and examples |
-| `dev/`, `scripts/` | The Docker Compose file for the test servers, and the script that runs them |
-| `fixtures/` | Test audio and a test plugin index |
-| `docs/adr/` | Architecture decision records |
-| `spikes/` | Throwaway experiments that answer open questions. The results go into ADRs |
-| `tools/` | Build and dev tools, like the FFmpeg sidecar build |
-| `benches/` | Benchmarks |
+| Path               | What's in it                                                                                                                                                      |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/desktop/`    | The Tauri app (`src-tauri/`) and the Svelte shell (`ui/`)                                                                                                         |
+| `crates/`          | The Rust crates: `core`, `db`, `audio`, `media`, `library`, `encode`, `stream`, `plugin-api`, `plugin-host`, `plugin-index` and `dev-inspect` (debug builds only) |
+| `modules/`         | The built-in modules, one package per module. From Inc 2 they use the same plugin API as third-party plugins                                                      |
+| `sdk/`             | The plugin SDKs for Rust and JS, the `streamline-plugin` CLI, CI templates and examples                                                                           |
+| `dev/`, `scripts/` | The Docker Compose file for the test servers, and the script that runs them                                                                                       |
+| `fixtures/`        | Test audio and a test plugin index                                                                                                                                |
+| `docs/adr/`        | Architecture decision records                                                                                                                                     |
+| `spikes/`          | Throwaway experiments that answer open questions. The results go into ADRs                                                                                        |
+| `tools/`           | Build and dev tools, like the FFmpeg sidecar build                                                                                                                |
+| `benches/`         | Benchmarks                                                                                                                                                        |
 
 ---
 
@@ -71,6 +71,10 @@ pnpm audit
 
 Code on the real-time audio path never locks, allocates, does I/O, logs or waits. Reviews check for this.
 
+The lint rules live in `[workspace.lints]` in the root `Cargo.toml`, and every crate opts in with `[lints] workspace = true`. `unsafe` code is denied. Where it can't be avoided, put `#[allow(unsafe_code)]` on that item and a `// SAFETY:` comment on each `unsafe` block.
+
+The UI talks to Rust through typed bindings in `apps/desktop/ui/src/lib/bindings.ts`, generated by tauri-specta from `apps/desktop/src-tauri/src/ipc.rs`. After you add or change a Tauri command, run `pnpm bindings` and commit the result. `pnpm bindings:check` fails when the committed bindings are stale.
+
 ### Test servers
 
 The streaming tests use local test servers in Docker: Icecast, and a Shoutcast DNAS 2 server from Inc 3.
@@ -80,7 +84,17 @@ pnpm test-servers:up      # start them and print the URLs
 pnpm test-servers:down    # stop and remove them
 ```
 
-The script also has `status` and `env` subcommands. Every checkout gets its own Compose project on free ports, so it doesn't clash with servers you already run. The passwords are dummies. Tests that need the servers are skipped on your machine when the servers are down. In CI they fail instead.
+The script also has `status` and `env` subcommands (`pnpm test-servers status`). Every checkout gets its own Compose project on free ports, so it doesn't clash with servers you already run. The passwords are dummies. Tests that need the servers are skipped on your machine when the servers are down. In CI they fail instead.
+
+In a Rust test, get the server from the `streamline-test-servers` dev crate and return early when it's `None`:
+
+```rust
+let Some(icecast) = streamline_test_servers::icecast() else {
+    return;
+};
+```
+
+`STREAMLINE_TEST_SERVERS=required` turns the skip into a failure. CI sets it on Linux.
 
 ---
 

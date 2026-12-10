@@ -26,6 +26,10 @@ pub enum Error {
     Sqlite(#[from] rusqlite::Error),
     #[error("migration failed: {0}")]
     Migration(#[from] refinery::Error),
+    #[error("migrations left {0} rows that break a foreign key")]
+    ForeignKeyViolations(usize),
+    #[error("cannot back up the database before migrating: its path is not valid UTF-8")]
+    BackupPathNotUtf8,
     #[error("the DB writer queue is full")]
     WriterFull,
     #[error("the DB writer has stopped")]

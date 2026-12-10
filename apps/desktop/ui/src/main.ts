@@ -2,6 +2,11 @@ import { mount } from 'svelte';
 import App from './App.svelte';
 import './app.css';
 
+if (import.meta.env.MODE === 'browser') {
+	const { installBrowserMode } = await import('./browser-mode/install');
+	installBrowserMode();
+}
+
 const target = document.getElementById('app');
 if (!target) throw new Error('#app element missing from index.html');
 

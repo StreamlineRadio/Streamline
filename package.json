@@ -4,6 +4,7 @@
 	"private": true,
 	"scripts": {
 		"dev": "tauri dev",
+		"dev:browser": "pnpm --filter @streamline/desktop dev:browser",
 		"tauri": "tauri",
 		"bindings": "cargo test -p streamline export_bindings",
 		"bindings:check": "pnpm bindings && git diff --exit-code -- apps/desktop/ui/src/lib/bindings.ts",

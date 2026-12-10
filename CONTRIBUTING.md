@@ -30,6 +30,8 @@ pnpm dev
 
 `pnpm dev` starts the Tauri app with the Svelte UI.
 
+`pnpm dev:browser` runs only the UI, in a normal browser. Every Tauri command is mocked and the store plays a script, both in `apps/desktop/ui/src/browser-mode/`. When you add a command, add its mock in `install.ts`: a test fails until you do.
+
 ---
 
 ## Project structure

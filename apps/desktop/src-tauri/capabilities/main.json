@@ -3,5 +3,5 @@
 	"identifier": "main",
 	"description": "Main window: only the app commands the shell calls.",
 	"windows": ["main"],
-	"permissions": ["allow-app-version", "allow-store-subscribe"]
+	"permissions": ["allow-app-version", "allow-store-subscribe", "allow-toast-close"]
 }

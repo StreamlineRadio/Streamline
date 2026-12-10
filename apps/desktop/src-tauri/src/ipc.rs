@@ -1,4 +1,7 @@
-use tauri::Runtime;
+use std::sync::Arc;
+
+use streamline_core::toasts::{OpenToast, ToastId, Toasts};
+use tauri::{Runtime, State};
 use tauri_specta::{Builder, collect_commands};
 
 #[tauri::command]
@@ -6,12 +9,26 @@ fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
+/// The toast's countdown ended, or the user dismissed it or clicked its action.
+#[tauri::command]
+async fn toast_close(
+    toasts: State<'_, Arc<Toasts>>,
+    toast_id: ToastId,
+    action_clicked: bool,
+) -> Result<(), String> {
+    toasts.close(toast_id, action_clicked);
+    Ok(())
+}
+
 /// Every Tauri command and event the UI can use. The TypeScript bindings are generated from it.
 pub fn builder<R: Runtime>() -> Builder<R> {
-    Builder::<R>::new().commands(collect_commands![
-        app_version,
-        crate::state::store_subscribe::<R>
-    ])
+    Builder::<R>::new()
+        .commands(collect_commands![
+            app_version,
+            crate::state::store_subscribe::<R>,
+            toast_close
+        ])
+        .typ::<OpenToast>()
 }
 
 #[cfg(test)]
@@ -62,5 +79,42 @@ mod tests {
             response.deserialize::<String>().expect("string response"),
             env!("CARGO_PKG_VERSION")
         );
+    }
+
+    #[test]
+    fn the_webview_closes_a_toast_and_clicks_its_action() {
+        use std::sync::Arc;
+        use streamline_core::store::Store;
+        use streamline_core::toasts::{Toast, Toasts};
+
+        let toasts = Arc::new(Toasts::new(Arc::new(Store::new(1))));
+        let (toast_id, clicked) = toasts.raise_with_action(Toast::info("Update ready"), "Restart");
+        let app = mock_builder()
+            .manage(Arc::clone(&toasts))
+            .invoke_handler(super::builder::<MockRuntime>().invoke_handler())
+            .build(mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview builds");
+
+        get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: "toast_close".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost".parse().expect("valid url"),
+                body: tauri::ipc::InvokeBody::Json(
+                    serde_json::json!({"toastId": toast_id, "actionClicked": true}),
+                ),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("command succeeds");
+
+        assert_eq!(clicked.blocking_recv(), Ok(()));
+        assert!(!toasts.close(toast_id, false));
     }
 }

@@ -13,6 +13,8 @@ export const commands = {
 	 * live values over `on_live`. Call it again after a gap or a new epoch to resync.
 	 */
 	storeSubscribe: (onMessage: Channel<StoreMessage>, onLive: Channel<LiveValue[]>, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_subscribe", { onMessage, onLive }, options),
+	/** The toast's countdown ended, or the user dismissed it or clicked its action. */
+	toastClose: (toastId: number, actionClicked: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("toast_close", { toastId, actionClicked }, options),
 };
 
 /** Built-in Tauri events */
@@ -59,6 +61,29 @@ export type LiveValue = {
 	value: unknown,
 };
 
+/**  A toast as the webview gets it, in the `open` list of the toasts interface. */
+export type OpenToast = OpenToast_Serialize | OpenToast_Deserialize;
+
+/**  A toast as the webview gets it, in the `open` list of the toasts interface. */
+export type OpenToast_Deserialize = {
+	id: number,
+	kind: ToastKind,
+	message: string,
+	countdownMs?: number | null,
+	/**  The label of the action button, if the toast has one. */
+	action?: string | null,
+};
+
+/**  A toast as the webview gets it, in the `open` list of the toasts interface. */
+export type OpenToast_Serialize = {
+	id: number,
+	kind: ToastKind,
+	message: string,
+	countdownMs: number | null,
+	/**  The label of the action button, if the toast has one. */
+	action: string | null,
+};
+
 export type StoreEntry = {
 	instance: string,
 	interface: string,
@@ -66,6 +91,8 @@ export type StoreEntry = {
 };
 
 export type StoreMessage = { kind: "snapshot"; epoch: number; seq: number; entries: StoreEntry[] } | { kind: "patch"; epoch: number; seq: number; instance: string; interface: string; changes: { [key in string]: unknown } } | { kind: "removed"; epoch: number; seq: number; instance: string; interface: string } | { kind: "event"; epoch: number; seq: number; instance: string; interface: string; event: string; payload: unknown };
+
+export type ToastKind = "success" | "info" | "warning" | "error";
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

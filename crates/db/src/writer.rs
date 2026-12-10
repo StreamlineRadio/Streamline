@@ -2,6 +2,7 @@
 //! queue and commits whatever is queued as one batch.
 
 use std::iter;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 
@@ -11,7 +12,8 @@ use tokio::sync::oneshot;
 use crate::Error;
 
 /// How many writes can wait for the writer. When the queue is full, a new write is refused
-/// right away instead of blocking the caller.
+/// right away and counted, instead of blocking the caller. Queued writes are never dropped,
+/// because callers wait on them.
 const QUEUE_CAPACITY: usize = 1024;
 
 type Write = Box<dyn FnOnce(&Connection) -> Result<(), Error> + Send>;
@@ -24,6 +26,7 @@ struct Command {
 /// The handle to the writer thread.
 pub struct Writer {
     queue: SyncSender<Command>,
+    refused_writes: AtomicU64,
     thread: JoinHandle<()>,
 }
 
@@ -35,7 +38,11 @@ impl Writer {
             .name("db-writer".to_string())
             .spawn(move || run(conn, commands))
             .expect("failed to spawn the DB writer thread");
-        Writer { queue, thread }
+        Writer {
+            queue,
+            refused_writes: AtomicU64::new(0),
+            thread,
+        }
     }
 
     /// Queues a write and returns at once, even while the writer is stalled. The write runs
@@ -54,15 +61,23 @@ impl Writer {
             done,
         };
         self.queue.try_send(command).map_err(|err| match err {
-            TrySendError::Full(_) => Error::WriterFull,
+            TrySendError::Full(_) => {
+                self.refused_writes.fetch_add(1, Ordering::Relaxed);
+                Error::WriterFull
+            }
             TrySendError::Disconnected(_) => Error::WriterStopped,
         })?;
         Ok(receiver)
     }
 
+    /// How many writes were refused with [`Error::WriterFull`] since the writer started.
+    pub fn refused_writes(&self) -> u64 {
+        self.refused_writes.load(Ordering::Relaxed)
+    }
+
     /// Commits the writes still in the queue, then stops the thread.
     pub fn shutdown(self) {
-        let Writer { queue, thread } = self;
+        let Writer { queue, thread, .. } = self;
         drop(queue);
         // A panic in a write was already reported on the writer thread.
         let _ = thread.join();
@@ -279,9 +294,11 @@ mod tests {
         let queued: Vec<_> = (0..QUEUE_CAPACITY)
             .map(|_| writer.write(set("audio.clock", "timer")).unwrap())
             .collect();
+        assert_eq!(writer.refused_writes(), 0);
         let refused = writer.write(set("refused", "never"));
 
         assert!(matches!(refused, Err(Error::WriterFull)));
+        assert_eq!(writer.refused_writes(), 1);
         drop(release);
         for receiver in queued {
             wait(receiver).unwrap();

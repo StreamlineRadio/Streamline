@@ -36,31 +36,31 @@ In each cell the first number is wasmtime with WIT, the second is Extism.
 
 ### Size
 
-| | Linux x64 | Windows x64 | macOS x64 |
-|---|---|---|---|
-| Host binary, stripped, default features | 18.4 MB / 23.1 MB | 18.7 MB / 22.3 MB | 16.8 MB / 21.4 MB |
-| Host binary, wasmtime trimmed to `runtime`, `cranelift`, `component-model`, `pulley`, `std`, `wat`, `parallel-compilation` | 15.0 MB | 15.4 MB | 13.8 MB |
-| Empty Rust binary, for reference | 0.3 MB | 0.1 MB | 0.3 MB |
+|                                                                                                                            | Linux x64         | Windows x64       | macOS x64         |
+| -------------------------------------------------------------------------------------------------------------------------- | ----------------- | ----------------- | ----------------- |
+| Host binary, stripped, default features                                                                                    | 18.4 MB / 23.1 MB | 18.7 MB / 22.3 MB | 16.8 MB / 21.4 MB |
+| Host binary, wasmtime trimmed to `runtime`, `cranelift`, `component-model`, `pulley`, `std`, `wat`, `parallel-compilation` | 15.0 MB           | 15.4 MB           | 13.8 MB           |
+| Empty Rust binary, for reference                                                                                           | 0.3 MB            | 0.1 MB            | 0.3 MB            |
 
 The guest is 14.5 KiB as a component and 77.7 KiB as an Extism plugin (release, `opt-level = "s"`, stripped). The Extism guest is bigger because the PDK pulls in serde and its memory helpers, and every Extism plugin instance also loads Extism's kernel module next to it. A precompiled component (`Component::serialize`) is 54 KiB.
 
 ### Load and call overhead (Cranelift)
 
-| | Linux x64 | Windows x64 | macOS x64 |
-|---|---|---|---|
-| Compile from `.wasm` | 8.0 ms / 36.8 ms | 18.3 ms / 70.2 ms | 58.1 ms / 131.2 ms |
-| Load a precompiled component | 0.15 ms / n/a | 0.20 ms / n/a | 0.32 ms / n/a |
-| Instantiate (Extism: instantiate plus first call) | 18 µs / 78 µs | 39 µs / 241 µs | 64 µs / 420 µs |
-| Empty call | 281 ns / 3,471 ns | 628 ns / 3,405 ns | 1,369 ns / 8,496 ns |
-| Empty call with `concurrency_support(false)`, no epoch checks | 46 ns | 81 ns | 136 ns |
-| Empty call into a core module, for reference | 14 ns | 21 ns | 75 ns |
-| One host call from inside the guest | 58 ns / 1,214 ns | 93 ns / 1,593 ns | 177 ns / 3,063 ns |
-| Echo 64 B | 365 ns / 4,035 ns | 821 ns / 4,119 ns | 1,996 ns / 10,874 ns |
-| Echo 1 KiB | 390 ns / 4,990 ns | 877 ns / 5,396 ns | 2,178 ns / 14,795 ns |
-| Echo 64 KiB | 3.3 µs / 64.3 µs | 4.3 µs / 124.1 µs | 10.2 µs / 259.4 µs |
-| `fib(30)`, no interruption checks | 2.6 ms | 3.4 ms | 7.6 ms |
-| `fib(30)`, epoch checks | 3.0 ms / 3.0 ms | 4.5 ms / 4.5 ms | 10.5 ms / 9.9 ms |
-| `fib(30)`, fuel | 3.9 ms / 5.5 ms | 4.7 ms / 6.0 ms | 11.5 ms / 16.2 ms |
+|                                                               | Linux x64         | Windows x64       | macOS x64            |
+| ------------------------------------------------------------- | ----------------- | ----------------- | -------------------- |
+| Compile from `.wasm`                                          | 8.0 ms / 36.8 ms  | 18.3 ms / 70.2 ms | 58.1 ms / 131.2 ms   |
+| Load a precompiled component                                  | 0.15 ms / n/a     | 0.20 ms / n/a     | 0.32 ms / n/a        |
+| Instantiate (Extism: instantiate plus first call)             | 18 µs / 78 µs     | 39 µs / 241 µs    | 64 µs / 420 µs       |
+| Empty call                                                    | 281 ns / 3,471 ns | 628 ns / 3,405 ns | 1,369 ns / 8,496 ns  |
+| Empty call with `concurrency_support(false)`, no epoch checks | 46 ns             | 81 ns             | 136 ns               |
+| Empty call into a core module, for reference                  | 14 ns             | 21 ns             | 75 ns                |
+| One host call from inside the guest                           | 58 ns / 1,214 ns  | 93 ns / 1,593 ns  | 177 ns / 3,063 ns    |
+| Echo 64 B                                                     | 365 ns / 4,035 ns | 821 ns / 4,119 ns | 1,996 ns / 10,874 ns |
+| Echo 1 KiB                                                    | 390 ns / 4,990 ns | 877 ns / 5,396 ns | 2,178 ns / 14,795 ns |
+| Echo 64 KiB                                                   | 3.3 µs / 64.3 µs  | 4.3 µs / 124.1 µs | 10.2 µs / 259.4 µs   |
+| `fib(30)`, no interruption checks                             | 2.6 ms            | 3.4 ms            | 7.6 ms               |
+| `fib(30)`, epoch checks                                       | 3.0 ms / 3.0 ms   | 4.5 ms / 4.5 ms   | 10.5 ms / 9.9 ms     |
+| `fib(30)`, fuel                                               | 3.9 ms / 5.5 ms   | 4.7 ms / 6.0 ms   | 11.5 ms / 16.2 ms    |
 
 An Extism call costs 5 to 12 times a default component call, and 40 to 75 times one with `concurrency_support(false)`. A host call from the guest costs about 20 times as much. Each Extism call resets the kernel, copies the input into kernel memory, looks up the kernel's functions in the linker by name, sends a start and a stop message to Extism's global timer thread over a channel, and copies the output back. A host call allocates a block in guest memory for every return value. Code inside the guest runs at the same speed in both, since it's the same compiler.
 
@@ -68,12 +68,12 @@ Most of a component call's cost is the bookkeeping for component-model async. Wi
 
 ### Interrupting a guest
 
-| | Linux x64 | Windows x64 | macOS x64 |
-|---|---|---|---|
+|                                                                                              | Linux x64         | Windows x64       | macOS x64         |
+| -------------------------------------------------------------------------------------------- | ----------------- | ----------------- | ----------------- |
 | Endless loop with a 10 ms budget (10 ticks of a 1 ms sleep loop, or Extism's `with_timeout`) | 10.6 ms / 10.1 ms | 15.1 ms / 19.1 ms | 28.0 ms / 43.1 ms |
-| From the watchdog firing to the call returning, median of 20 | 4.5 µs / 154 µs | 20 µs / 86 µs | 32 µs / 263 µs |
-| Same, worst of 20 | 13 µs / 274 µs | 74 µs / 140 µs | 253 µs / 4,066 µs |
-| Endless loop with 10M fuel | 1.8 ms / 4.1 ms | 6.4 ms / 9.5 ms | 13.2 ms / 27.2 ms |
+| From the watchdog firing to the call returning, median of 20                                 | 4.5 µs / 154 µs   | 20 µs / 86 µs     | 32 µs / 263 µs    |
+| Same, worst of 20                                                                            | 13 µs / 274 µs    | 74 µs / 140 µs    | 253 µs / 4,066 µs |
+| Endless loop with 10M fuel                                                                   | 1.8 ms / 4.1 ms   | 6.4 ms / 9.5 ms   | 13.2 ms / 27.2 ms |
 
 How each one works:
 
@@ -94,12 +94,12 @@ Both cap linear memory per instance (16 MiB in the spike) and the instance survi
 
 Pulley runs wasmtime's own bytecode instead of machine code, so it needs no executable memory.
 
-| | Linux x64 | Windows x64 | macOS x64 |
-|---|---|---|---|
-| Empty call | 392 ns | 787 ns | 2,003 ns |
-| One host call from inside the guest | 122 ns | 238 ns | 786 ns |
-| `fib(30)`, no checks | 33.2 ms (13 times Cranelift) | 49.1 ms (14 times) | 342 ms (45 times) |
-| `fib(30)`, epoch checks | 57.5 ms (19 times) | 82.6 ms (18 times) | 536 ms (51 times) |
+|                                     | Linux x64                    | Windows x64        | macOS x64         |
+| ----------------------------------- | ---------------------------- | ------------------ | ----------------- |
+| Empty call                          | 392 ns                       | 787 ns             | 2,003 ns          |
+| One host call from inside the guest | 122 ns                       | 238 ns             | 786 ns            |
+| `fib(30)`, no checks                | 33.2 ms (13 times Cranelift) | 49.1 ms (14 times) | 342 ms (45 times) |
+| `fib(30)`, epoch checks             | 57.5 ms (19 times)           | 82.6 ms (18 times) | 536 ms (51 times) |
 
 Fine for logic that mostly passes messages around. Too slow for DSP.
 
@@ -161,13 +161,13 @@ How the host routes a call:
 
 Cost for `deck.load`, a two-field record in and a string out:
 
-| Path | Per call |
-|---|---|
-| Typed call through `bindgen!` | 520 to 690 ns |
-| `Func::call_async` with `Val`s | 610 to 655 ns |
-| JSON to `Val`s, the call, back to JSON | 930 to 1,045 ns |
-| Webview RPC with JSON, through the instance's mailbox | 1.8 µs |
-| Queue calls deck through the host, through both mailboxes | 4.0 to 4.6 µs |
+| Path                                                      | Per call        |
+| --------------------------------------------------------- | --------------- |
+| Typed call through `bindgen!`                             | 520 to 690 ns   |
+| `Func::call_async` with `Val`s                            | 610 to 655 ns   |
+| JSON to `Val`s, the call, back to JSON                    | 930 to 1,045 ns |
+| Webview RPC with JSON, through the instance's mailbox     | 1.8 µs          |
+| Queue calls deck through the host, through both mailboxes | 4.0 to 4.6 µs   |
 
 The dynamic call costs about the same as the typed one, and JSON adds about 400 ns. The tokio channel hops cost more than the calls. At the rates module logic runs at, none of this matters.
 
@@ -195,10 +195,10 @@ With a 10 ms budget and a single-threaded tokio runtime as the module thread:
 
 The fiber costs about 150 ns per call. Concurrency support costs more, on both paths (`deck.load`):
 
-| | `concurrency_support(false)` | `concurrency_support(true)`, the default |
-|---|---|---|
-| `Func::call`, no fiber | 460 to 490 ns | 840 to 855 ns |
-| `Func::call_async`, on a fiber | 610 to 655 ns | 1,770 to 1,840 ns |
+|                                | `concurrency_support(false)` | `concurrency_support(true)`, the default |
+| ------------------------------ | ---------------------------- | ---------------------------------------- |
+| `Func::call`, no fiber         | 460 to 490 ns                | 840 to 855 ns                            |
+| `Func::call_async`, on a fiber | 610 to 655 ns                | 1,770 to 1,840 ns                        |
 
 Component-model async would only be needed for several calls into one instance at the same time, or for guests that export `async` functions. Turning it on later doesn't break synchronous guests.
 

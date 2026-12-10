@@ -10,3 +10,13 @@ rust-version = "1.100"
 license = "AGPL-3.0-only"
 repository = "https://github.com/StreamlineRadio/Streamline"
 publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"

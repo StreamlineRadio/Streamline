@@ -1,7 +1,7 @@
 <!--
 Before merge:
-- UI PRs get a click-through in the app and a UI test by the maintainer.
-- Other PRs get a code review and green CI.
+- Every PR gets a code review and green CI.
+- UI PRs also get a click-through in the app and a UI test by the maintainer.
 -->
 
 Closes #

@@ -2,7 +2,6 @@ use tauri::Runtime;
 use tauri_specta::{Builder, collect_commands};
 
 #[tauri::command]
-#[specta::specta]
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }

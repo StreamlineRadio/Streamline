@@ -1,5 +1,24 @@
+use std::error::Error;
+
 use streamline_core::lifecycle::Lifecycle;
-use tauri::{AppHandle, Manager, RunEvent, Runtime};
+use streamline_core::paths::AppPaths;
+use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WebviewWindowBuilder};
+
+/// Opens the main window with its webview storage under the app paths, so a dev data dir
+/// override isolates WebKit too.
+pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
+    let window_config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .ok_or("tauri.conf.json has no main window")?;
+    WebviewWindowBuilder::from_config(app, window_config)?
+        .data_directory(app.state::<AppPaths>().webview())
+        .build()?;
+    Ok(())
+}
 
 /// Runs on the main thread, so it only flips the phase. Shutdown waits for the event loop to
 /// end: by then no window is left to freeze.

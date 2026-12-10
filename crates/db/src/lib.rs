@@ -12,10 +12,12 @@ mod schema_tests;
 pub mod secrets;
 pub mod settings;
 pub mod songs;
+mod writer;
 
 pub use migrate::{backup, migrate};
 pub use rusqlite::Connection;
 pub use songs::song_id;
+pub use writer::Writer;
 
 /// Errors from the database layer.
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +26,12 @@ pub enum Error {
     Sqlite(#[from] rusqlite::Error),
     #[error("migration failed: {0}")]
     Migration(#[from] refinery::Error),
+    #[error("the DB writer queue is full")]
+    WriterFull,
+    #[error("the DB writer has stopped")]
+    WriterStopped,
+    #[error("the write batch failed: {0}")]
+    Batch(String),
 }
 
 /// Opens (or creates) the database file with WAL and foreign keys on, and migrates it.

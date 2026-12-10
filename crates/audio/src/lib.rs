@@ -6,6 +6,7 @@
 pub mod clock;
 pub mod engine;
 pub mod graph;
+mod priority;
 #[cfg(test)]
 mod rt_safety_tests;
 #[cfg(test)]

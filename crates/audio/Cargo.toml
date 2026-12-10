@@ -10,7 +10,9 @@ publish.workspace = true
 
 [dependencies]
 assert_no_alloc = "1.1"
+audio_thread_priority = "0.38"
 rtrb = "0.4"
+tracing = "0.1"
 
 [dev-dependencies]
 # Tests count allocations on real-time paths instead of aborting.

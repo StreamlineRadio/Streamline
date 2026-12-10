@@ -89,6 +89,10 @@ impl Clock for FreeRunning {
 fn a_stalled_control_side_never_stalls_rendering() {
     let (producer, _consumer) = RingBuffer::<Block>::new(4);
     let mut engine = Engine::start(constant_graph(0.5), FreeRunning, producer).unwrap();
+    // The thread asks for RT priority before its first block, which can take a while.
+    while engine.stats().blocks == 0 {
+        thread::sleep(Duration::from_millis(1));
+    }
 
     // The control side fills the queue, then stops: nothing collects the swapped-out graphs.
     while engine.send_graph(constant_graph(0.25)).is_ok() {}

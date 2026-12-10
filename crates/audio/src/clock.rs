@@ -53,6 +53,11 @@ impl Default for TimerClock {
 
 impl Clock for TimerClock {
     fn wait(&mut self) -> u32 {
+        // The first block is due at the first wait, not at construction: a new render thread
+        // spends a while asking for RT priority first.
+        if self.blocks == 0 {
+            self.start = Instant::now();
+        }
         let deadline =
             self.start + Duration::from_nanos(frames_to_nanos(self.blocks * BLOCK_FRAMES as u64));
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -268,9 +273,11 @@ mod tests {
 
     #[test]
     fn the_timer_is_never_early_and_jitters_less_than_half_a_millisecond() {
+        // The render thread runs the timer at RT priority, so this test does too when it can.
+        let _priority = crate::priority::promote_to_realtime("jitter-test");
         let mut clock = TimerClock::new();
+        let mut blocks = u64::from(clock.wait());
         let start = Instant::now();
-        let mut blocks = 0u64;
         let mut offsets = Vec::new();
 
         while blocks < 200 {
@@ -282,8 +289,8 @@ mod tests {
             offsets.push(offset);
         }
 
-        // Tests run at normal priority on a shared machine, so only the bulk of the wakes is
-        // checked here. RT priority (AUD-18) is what keeps the tail in.
+        // RT priority can be refused on a shared test machine, so only the bulk of the wakes
+        // is checked here.
         offsets.sort_unstable();
         let p90 = offsets[offsets.len() * 9 / 10];
         assert!(p90 <= 500_000, "p90 wake was {p90} ns late");
@@ -306,8 +313,12 @@ mod tests {
             frame: 0,
         });
         let (producer, consumer) = RingBuffer::new(1024);
-        let engine = Engine::start(builder.compile(output_node).unwrap(), clock, producer);
-        (engine.unwrap(), consumer)
+        let engine = Engine::start(builder.compile(output_node).unwrap(), clock, producer).unwrap();
+        // The render thread asks for RT priority before its first block, which can take a while.
+        while engine.stats().blocks == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        (engine, consumer)
     }
 
     /// Checks the blocks that aren't silence continue the sine with no frame missing.
@@ -343,9 +354,10 @@ mod tests {
     fn without_a_device_the_timer_paces_the_engine() {
         let state = ClockState::new();
         let (engine, mut output) = sine_engine(EngineClock::new(state.clone()));
+        let first_blocks = engine.stats().blocks;
 
         thread::sleep(Duration::from_millis(200));
-        let blocks = engine.stats().blocks;
+        let blocks = engine.stats().blocks - first_blocks;
         drop(engine);
 
         assert_eq!(state.source(), ClockSource::Timer);

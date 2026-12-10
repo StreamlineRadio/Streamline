@@ -1,1 +1,62 @@
 //! SQLite persistence: migrations, schema and the single writer.
+
+use std::path::Path;
+
+mod migrate;
+
+pub use migrate::{backup, migrate};
+pub use rusqlite::Connection;
+
+/// Errors from the database layer.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("migration failed: {0}")]
+    Migration(#[from] refinery::Error),
+}
+
+/// Opens (or creates) the database file with WAL and foreign keys on, and migrates it.
+pub fn open(path: &Path) -> Result<Connection, Error> {
+    let mut conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_enables_wal_and_foreign_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(&dir.path().join("streamline.db")).unwrap();
+
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let foreign_keys: bool = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+        assert!(foreign_keys);
+    }
+
+    #[test]
+    fn open_twice_keeps_the_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streamline.db");
+        open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE kept (value TEXT); INSERT INTO kept VALUES ('a');")
+            .unwrap();
+
+        let conn = open(&path).unwrap();
+        let value: String = conn
+            .query_row("SELECT value FROM kept", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "a");
+    }
+}

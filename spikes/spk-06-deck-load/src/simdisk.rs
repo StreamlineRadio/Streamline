@@ -84,6 +84,9 @@ impl SimDisk {
 
     /// Waits for its turn in the queue, then sleeps for the service time of the read.
     pub fn read(&self, file_id: u64, offset: u64, length: u64, file_length: u64) {
+        if self.is_cached(file_id, offset, length, file_length) {
+            return;
+        }
         let ticket = self.next_ticket.fetch_add(1, Ordering::SeqCst);
         let mut serving = self.serving.lock().unwrap();
         while *serving != ticket {
@@ -132,6 +135,18 @@ impl SimDisk {
             state.head = Some((file_id, chunk - 1));
         }
         cost_ms
+    }
+
+    /// A read served from the page cache doesn't wait for the disk queue.
+    fn is_cached(&self, file_id: u64, offset: u64, length: u64, file_length: u64) -> bool {
+        let end = (offset + length).min(file_length);
+        if end <= offset {
+            return true;
+        }
+        let chunk_bytes = self.profile.chunk_bytes;
+        let state = self.state.lock().unwrap();
+        (offset / chunk_bytes..=(end - 1) / chunk_bytes)
+            .all(|chunk| state.cached.contains(&(file_id, chunk)))
     }
 
     /// Drops the file from the simulated cache, so its next read is cold.
@@ -217,6 +232,25 @@ mod tests {
         disk.charge(1, 0, 10, 1_000_000);
         disk.forget(1);
         assert!(close(disk.charge(1, 0, 10, 1_000_000), 12.0));
+    }
+
+    #[test]
+    fn a_cached_read_does_not_wait_behind_a_slow_one() {
+        let slow = DiskProfile {
+            seek_ms: 300.0,
+            ..PROFILE
+        };
+        let disk = std::sync::Arc::new(SimDisk::new(slow));
+        disk.charge(1, 0, 10, 1_000_000);
+        let busy = {
+            let disk = std::sync::Arc::clone(&disk);
+            thread::spawn(move || disk.read(2, 0, 10, 1_000_000))
+        };
+        thread::sleep(Duration::from_millis(20));
+        let started = std::time::Instant::now();
+        disk.read(1, 0, 10, 1_000_000);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        busy.join().unwrap();
     }
 
     #[test]

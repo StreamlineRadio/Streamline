@@ -36,7 +36,7 @@ Worst file at p95, in ms:
 | storage | TTFA cold | TTFA warm | seek (per-format mode) | TTFA in scan, unthrottled / yielding | playback load / seek in scan, unthrottled / yielding | xruns |
 |---|---:|---:|---:|---:|---:|---:|
 | SSD | 5.2 | 1.7 | 26.3 | 9.7 / 17.3 | 126 / 37, 14 / 24 | 0 |
-| HDD (sim) | 54.2 | 2.9 | 115.0 (FLAC) | 802 / 66 | 755 / 1163, 60 / 98 | 0 |
+| HDD (sim) | 49.9 | 1.4 | 114.9 (FLAC) | 354 / 65 | 350 / 680, 59 / 97 | 0 |
 | NAS (sim) | TODO | TODO | TODO | TODO | TODO | TODO |
 | wifi (sim) | TODO | TODO | TODO | TODO | TODO | TODO |
 
@@ -46,8 +46,8 @@ Memory per deck: streaming peaks at 3.9 to 5.5 MB (the 10 s ring is 3.8 MB of it
 
 Other findings:
 
-- Cold loads cost about one disk read. On the simulated HDD that is one 15 ms seek plus transfer, so 32 to 54 ms. `moov` at the end of an M4A adds a second seek (48 ms), and so does Vorbis (54 ms). A 1 MB cover in an MP3 adds its transfer time (44 ms).
-- An unthrottled scan is what breaks the targets, not the format. On the simulated HDD it pushes TTFA to 200 to 800 ms and seeks past a second. With the scan yielding, every load stays under 66 ms.
+- Cold loads cost about one disk read. On the simulated HDD that is one 15 ms seek plus transfer, so 32 to 50 ms. `moov` at the end of an M4A adds a second seek (48 ms), and so does Vorbis (50 ms). A 1 MB cover in an MP3 adds its transfer time (44 ms).
+- An unthrottled scan is what breaks the targets, not the format. On the simulated HDD it pushes TTFA to 230 to 354 ms and seeks to 800 ms. With the scan yielding, every load stays under 65 ms.
 - Seeks on the simulated HDD: Symphonia bisects FLAC without a SEEKTABLE (115 ms), Opus (85 ms) and Vorbis (69 ms). ffmpeg doesn't write a FLAC SEEKTABLE; the `flac` tool does, so most real FLAC files seek in one read.
 - MP3 accurate seeks parse every frame header from the start of the file (or from the current position when seeking forward). That is 6 to 11 ms on the SSD and 43 to 71 ms on the simulated HDD.
 - MP3 coarse seeks guess a byte offset from the average bitrate and ignore the Xing TOC. On CBR that lands one frame off (26 ms). On VBR the reported position is off by up to 6 s with a TOC and 42 s without one (where the duration itself is a guess). The first 2 to 5 frames after a coarse seek also decode wrong, because they reference bit-reservoir data before the seek point.
@@ -71,6 +71,16 @@ MED-03 (warm next) and QUE-05 (warm-next trigger): close them. A cold load alrea
 - `isReady` can arrive late on a slow disk; the deck shows `isBuffering` (edge case in 3.11).
 - MP3 seeks read the file from the start on a backward seek. On a slow share that could pass 100 ms for long MP3s. If the real share run shows that, MED-02 can keep a frame index from the read-ahead.
 - The scanner and the analysis pass get slower while decks load. In the bench, loads were back to back, so the yielding scan did a fraction of the work; in real use loads are seconds apart.
+
+## Known limits of the bench
+
+A review of the bench found these. None of them changes the decision, but they move some numbers:
+
+- Playback load and seek times start when the deck thread picks up the command, not when it was sent, and read-ahead doesn't check for commands while it fills the ring. Playback latencies can read low.
+- The simulated disk charges a whole chunk before the first byte comes back. Linux returns the first pages sooner, so simulated cold loads read up to about 5 ms high on hdd and nas and about 26 ms high on wifi.
+- After an accurate seek, the deck counts decoded frames from the seek point. Symphonia's Vorbis decoder drops the first packet after a reset, so Vorbis seeks land up to 23 ms late.
+- `mp3-vbr-notoc` gets a guessed duration that is too long, so accurate seeks to 70 to 90% of it fail and its seek column only holds the nearer seeks.
+- A decode error during read-ahead counts as the end of the file.
 
 ## Still open
 

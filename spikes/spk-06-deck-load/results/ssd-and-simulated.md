@@ -51,31 +51,40 @@ Real-time playback, 3 decks, loads and seeks during a scan. Cut off: loads or se
 
 Against the targets: worst cold TTFA p95 5.2 ms (target 50 ms, pass); worst seek p95 with the per-format mode 26.3 ms (target 100 ms, pass); worst TTFA p95 during a scan 9.7 ms unthrottled (pass), 17.3 ms yielding (pass); xruns 0 (pass).
 
+The hdd section below is from a second run, after a fix to the disk simulation (cached reads no longer wait in the disk queue).
+
 ## Profile: hdd
 
 Times in ms. TTFA = time to first audio (load until ready). p50 / p95 / max for cold loads, p95 elsewhere. Seeks are cold. Scan columns: unthrottled / yielding scan.
 
 | file | TTFA cold | probe p50 | TTFA warm | seek coarse | seek accurate | TTFA in scan | seek in scan |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| aac-faststart.m4a | 32.2 / 33.5 / 34.8 | 31.9 | 0.5 | 16.6 | 16.5 | 433.8 / 48.5 | 179.7 / 32.9 |
-| aac-moov-end.m4a | 48.6 / 50.1 / 51.2 | 48.3 | 0.5 | 17.9 | 17.9 | 685.9 / 48.7 | 164.2 / 32.9 |
-| flac.flac | 32.8 / 33.3 / 33.5 | 32.7 | 0.2 | 114.9 | 115.0 | 279.5 / 32.9 | 1278.2 / 116.2 |
-| mp3-cbr-art.mp3 | 43.8 / 44.9 / 48.1 | 43.6 | 0.6 | 17.9 | 70.9 | 268.6 / 44.0 | 197.4 / 34.3 |
-| mp3-cbr.mp3 | 32.9 / 34.9 / 35.1 | 32.7 | 0.2 | 17.9 | 70.8 | 242.8 / 33.1 | 197.2 / 34.5 |
-| mp3-vbr-notoc.mp3 | 31.9 / 35.0 / 36.2 | 31.7 | 0.1 | 17.9 | 45.8 | 228.4 / 31.9 | 180.2 / 32.8 |
-| mp3-vbr-xing.mp3 | 31.9 / 33.6 / 34.1 | 31.7 | 0.2 | 17.8 | 43.2 | 196.4 / 31.9 | 164.6 / 33.1 |
-| opus.opus | 33.0 / 33.2 / 35.0 | 32.7 | 0.7 | 85.1 | 85.2 | 802.1 / 33.2 | 1443.6 / 85.1 |
-| vorbis.ogg | 50.0 / 54.2 / 55.5 | 48.6 | 2.9 | 68.6 | 68.7 | 721.0 / 66.0 | 1145.9 / 68.1 |
-| wav.wav | 32.8 / 36.2 / 39.5 | 32.8 | 0.1 | 17.8 | 17.8 | 310.8 / 33.9 | 245.9 / 32.8 |
+| aac-faststart.m4a | 32.1 / 32.2 / 32.3 | 31.8 | 0.4 | 16.5 | 16.5 | 229.1 / 48.4 | 114.9 / 32.8 |
+| aac-moov-end.m4a | 48.4 / 48.5 / 48.6 | 48.2 | 0.4 | 17.8 | 17.9 | 352.3 / 64.7 | 114.9 / 32.5 |
+| flac.flac | 32.8 / 32.8 / 32.8 | 32.7 | 0.1 | 114.8 | 114.9 | 229.5 / 32.8 | 803.7 / 116.4 |
+| mp3-cbr-art.mp3 | 43.7 / 43.9 / 43.9 | 43.5 | 0.4 | 17.9 | 70.6 | 354.1 / 60.1 | 229.8 / 34.2 |
+| mp3-cbr.mp3 | 32.9 / 32.9 / 32.9 | 32.7 | 0.2 | 17.8 | 70.8 | 229.6 / 49.1 | 229.8 / 34.3 |
+| mp3-vbr-notoc.mp3 | 31.8 / 31.8 / 31.8 | 31.7 | 0.1 | 17.8 | 46.0 | 237.3 / 31.8 | 115.1 / 33.0 |
+| mp3-vbr-xing.mp3 | 31.8 / 31.8 / 31.9 | 31.7 | 0.1 | 17.8 | 43.1 | 228.8 / 31.9 | 114.9 / 33.0 |
+| opus.opus | 33.0 / 33.1 / 33.1 | 32.6 | 0.5 | 85.1 | 85.1 | 229.9 / 33.1 | 687.9 / 84.9 |
+| vorbis.ogg | 49.7 / 49.9 / 51.2 | 48.5 | 1.4 | 68.6 | 68.7 | 344.9 / 50.0 | 573.4 / 67.9 |
+| wav.wav | 32.8 / 32.8 / 32.9 | 32.8 | 0.1 | 17.8 | 17.8 | 228.6 / 32.8 | 114.8 / 33.0 |
 
-Scan throughput while measuring: unthrottled 1968 tag reads and 29 full decodes, yielding 88 and 4.
+Scan throughput while measuring: unthrottled 612 tag reads and 37 full decodes, yielding 52 and 4.
 
 Real-time playback, 3 decks, loads and seeks during a scan. Cut off: loads or seeks still running when the round ended.
 
 | scan | xruns | late engine blocks | blocks | load p95 ms | seek p95 ms | cut off | scan files |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Unthrottled | 0 | 0 | 9001 | 754.6 | 1162.5 | 0 | 977 |
-| Yield | 0 | 0 | 9001 | 59.7 | 97.9 | 0 | 1168 |
+| Unthrottled | 0 | 0 | 9000 | 349.8 | 680.4 | 0 | 492 |
+| Yield | 0 | 0 | 9000 | 59.4 | 96.7 | 0 | 1193 |
 
-Against the targets: worst cold TTFA p95 54.2 ms (target 150 ms, pass); worst seek p95 with the per-format mode 115.0 ms (target 100 ms, FAIL); worst TTFA p95 during a scan 802.1 ms unthrottled (FAIL), 66.0 ms yielding (pass); xruns 0 (pass).
+Against the targets: worst cold TTFA p95 49.9 ms (target 150 ms, pass); worst seek p95 with the per-format mode 114.9 ms (target 100 ms, FAIL); worst TTFA p95 during a scan 354.1 ms unthrottled (FAIL), 64.7 ms yielding (pass); xruns 0 (pass).
 
+Load average at the end: 2.34 2.90 5.08.
+
+## Failures
+
+- hdd: seek mp3-vbr-notoc.mp3 Accurate: seek error: requested seek timestamp is out-of-range for stream
+- hdd: seek mp3-vbr-notoc.mp3 Accurate: seek error: requested seek timestamp is out-of-range for stream
+- hdd: seek mp3-vbr-notoc.mp3 Accurate: seek error: requested seek timestamp is out-of-range for stream

@@ -19,12 +19,14 @@ You need:
 - cargo-deny: `cargo install --locked cargo-deny`
 - Docker with Compose, for the streaming tests
 
-Install the dependencies and start the app (from Inc 1):
+Install the dependencies and start the app:
 
 ```bash
-pnpm install
+scripts/setup-worktree.sh
 pnpm dev
 ```
+
+`scripts/setup-worktree.sh` checks for cargo and pnpm (and on Linux for the WebKitGTK and ALSA headers), installs the pnpm packages and fetches the Rust crates. Run it in every fresh clone or git worktree. The pnpm install sets up the pre-commit hook with husky, but only when `core.hooksPath` isn't set yet: all worktrees share that setting, so a new worktree never repoints it.
 
 `pnpm dev` starts the Tauri app with the Svelte UI.
 

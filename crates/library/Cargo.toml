@@ -1,0 +1,8 @@
+[package]
+name = "streamline-library"
+description = "Music library: folders, scanning and search."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true

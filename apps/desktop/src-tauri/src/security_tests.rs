@@ -11,6 +11,8 @@ use tauri::{App, Context, WebviewWindowBuilder};
 
 fn app() -> App<MockRuntime> {
     mock_builder()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
         .build(tauri::generate_context!(test = true))
         .expect("mock app builds")
@@ -49,8 +51,31 @@ fn main_window_calls_the_shell_commands() {
 }
 
 #[test]
+fn main_window_calls_the_system_commands() {
+    assert!(invoke_from("main", "os_info").is_ok());
+}
+
+#[test]
 fn popout_window_cannot_call_shell_commands() {
     assert!(invoke_from("module-deck-1", "app_version").is_err());
+}
+
+#[test]
+fn popout_window_cannot_call_system_commands() {
+    for command in [
+        "open_url",
+        "reveal_path",
+        "open_logs_folder",
+        "os_info",
+        "pick_files",
+        "pick_folders",
+    ] {
+        let denied = invoke_from("module-deck-1", command).expect_err(command);
+        assert!(
+            denied.to_string().contains("not allowed"),
+            "{command}: {denied}"
+        );
+    }
 }
 
 #[test]
@@ -68,6 +93,21 @@ fn main_window_cannot_open_windows_or_reach_core_plugins() {
     assert!(invoke_from("main", "plugin:webview|create_webview_window").is_err());
     assert!(invoke_from("main", "plugin:path|resolve_directory").is_err());
     assert!(invoke_from("main", "plugin:event|listen").is_err());
+}
+
+#[test]
+fn main_window_only_reaches_the_opener_and_dialog_plugins_through_app_commands() {
+    for command in [
+        "plugin:opener|open_url",
+        "plugin:opener|reveal_item_in_dir",
+        "plugin:dialog|open",
+    ] {
+        let denied = invoke_from("main", command).expect_err(command);
+        assert!(
+            denied.to_string().contains("not allowed"),
+            "{command}: {denied}"
+        );
+    }
 }
 
 fn config() -> Config {

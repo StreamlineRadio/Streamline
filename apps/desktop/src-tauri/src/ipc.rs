@@ -10,7 +10,13 @@ fn app_version() -> String {
 pub fn builder<R: Runtime>() -> Builder<R> {
     Builder::<R>::new().commands(collect_commands![
         app_version,
-        crate::state::store_subscribe::<R>
+        crate::state::store_subscribe::<R>,
+        crate::system::open_url::<R>,
+        crate::system::reveal_path::<R>,
+        crate::system::open_logs_folder::<R>,
+        crate::system::os_info,
+        crate::system::pick_files::<R>,
+        crate::system::pick_folders::<R>
     ])
 }
 

@@ -8,7 +8,10 @@ fn app_version() -> String {
 
 /// Every Tauri command and event the UI can use. The TypeScript bindings are generated from it.
 pub fn builder<R: Runtime>() -> Builder<R> {
-    Builder::<R>::new().commands(collect_commands![app_version])
+    Builder::<R>::new().commands(collect_commands![
+        app_version,
+        crate::state::store_subscribe::<R>
+    ])
 }
 
 #[cfg(test)]

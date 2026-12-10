@@ -1,0 +1,12 @@
+[package]
+name = "streamline-stream"
+description = "Streaming clients and file output."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

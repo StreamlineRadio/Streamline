@@ -1,67 +1,99 @@
 # Contributing to Streamline
 
-Thanks for your interest in contributing! Streamline is a pnpm monorepo — read through this guide before opening a PR.
+Thanks for your interest in contributing. Read this guide before you open a PR.
+
+Streamline is being rewritten from Electron to Tauri: a Rust audio engine with a Svelte 5 UI. The rewrite ships in increments, and each increment is a GitHub milestone (Inc 1 to Inc 4, then Release 1.0). New work goes into the Tauri app.
+
+The setup, project structure and checks below are for the Tauri workspace. It lands in Inc 1, together with its CI. Until then, `main` has the Electron prototype in `packages/`. Anything that starts later is marked with its increment.
 
 ---
 
-## Getting Started
+## Getting started
 
-**Prerequisites:**
+You need:
 
-- Node 24 — use [nvm](https://github.com/nvm-sh/nvm) with the `.nvmrc` in the repo root (`nvm use`)
-- pnpm 11 or later — `npm install -g pnpm` (the repo pins `pnpm@11.9.0` via `packageManager`)
+- Rust stable, installed with [rustup](https://rustup.rs/)
+- The Tauri v2 system dependencies for your OS, see [Tauri's prerequisites](https://tauri.app/start/prerequisites/). On Linux you also need the ALSA headers: `libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora
+- The Node version in `.nvmrc`. With [nvm](https://github.com/nvm-sh/nvm), run `nvm use` in the repo root
+- pnpm 11 or later: `npm install -g pnpm`. The repo pins `pnpm@11.9.0` in `packageManager`
+- cargo-deny: `cargo install --locked cargo-deny`
+- Docker with Compose, for the streaming tests
 
-**Install dependencies:**
+Install the dependencies and start the app (from Inc 1):
 
 ```bash
 pnpm install
-```
-
-**Start the development environment:**
-
-```bash
 pnpm dev
 ```
 
-This starts Electron Forge, which spins up the Vite dev server for the renderer and launches Electron — all in one command.
+`pnpm dev` starts the Tauri app with the Svelte UI.
 
 ---
 
-## Project Structure
+## Project structure
 
-| Package | Purpose |
+From Inc 1, the repo looks like this:
+
+| Path | What's in it |
 |---|---|
-| `packages/streamline` | Electron main process + plain Svelte renderer (Vite) |
-| `packages/shared` | Shared TypeScript types and IPC channel definitions |
-| `packages/modules` | Built-in modules (deck, queue, mic, encoders, etc.) |
-| `packages/audio-worklet` | AudioWorklet processors (compiled separately, run in their own context) |
+| `apps/desktop/` | The Tauri app (`src-tauri/`) and the Svelte shell (`ui/`) |
+| `crates/` | The Rust crates: `core`, `db`, `audio`, `media`, `library`, `encode`, `stream`, `plugin-api`, `plugin-host`, `plugin-index` and `dev-inspect` (debug builds only) |
+| `modules/` | The built-in modules, one package per module. From Inc 2 they use the same plugin API as third-party plugins |
+| `sdk/` | The plugin SDKs for Rust and JS, the `streamline-plugin` CLI, CI templates and examples |
+| `dev/`, `scripts/` | The Docker Compose file for the test servers, and the script that runs them |
+| `fixtures/` | Test audio and a test plugin index |
+| `docs/adr/` | Architecture decision records |
+| `spikes/` | Throwaway experiments that answer open questions. The results go into ADRs |
+| `tools/` | Build and dev tools, like the FFmpeg sidecar build |
+| `benches/` | Benchmarks |
 
 ---
 
-## Code Style
+## Checks
 
-Prettier and ESLint are configured per-package. Before submitting:
+From Inc 1, CI runs these on every PR, and all of them have to pass. Run them yourself before you push:
 
 ```bash
-pnpm lint    # ESLint across all packages
-pnpm check   # type checking across all packages (svelte-check, tsc)
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+
+pnpm lint    # Prettier + ESLint
+pnpm check   # svelte-check + tsc
+pnpm test    # Vitest
+pnpm audit
 ```
 
-Formatting is enforced by the linter. Don't spend time on manual formatting debates — just run `pnpm lint:fix` and commit.
+`cargo fmt --all` and `pnpm lint:fix` fix the formatting for you. Don't spend time on formatting by hand.
+
+Code on the real-time audio path never locks, allocates, does I/O, logs or waits. Reviews check for this.
+
+### Test servers
+
+The streaming tests use local test servers in Docker: Icecast, and a Shoutcast DNAS 2 server from Inc 3.
+
+```bash
+pnpm test-servers:up      # start them and print the URLs
+pnpm test-servers:down    # stop and remove them
+```
+
+The script also has `status` and `env` subcommands. Every checkout gets its own Compose project on free ports, so it doesn't clash with servers you already run. The passwords are dummies. Tests that need the servers are skipped on your machine when the servers are down. In CI they fail instead.
 
 ---
 
-## Submitting Changes
+## Submitting changes
 
-`main` is protected — you can't push to it directly. **All changes go through a pull request**, and every PR is **squash-merged**: your branch collapses into a single commit on `main`.
+`main` is protected, so you can't push to it. All changes go through a pull request. Every PR is squash-merged, so your branch ends up as one commit on `main`.
 
-- Branch off `main` and open a PR — no issue required first
-- Your PR description should explain **what** changed and **why**
-- If applicable, add tests and update documentation
+- Branch off `main` and open a PR. You don't need an issue first. If there is one, put `Closes #123` in the description
+- Say what changed and why in the description. For UI changes, add the steps to test them
+- Add tests where it makes sense, and update the docs
+- A PR merges once CI is green and it passed code review. UI changes also get tested by hand in the app before they merge
 
 ### PR titles must follow Conventional Commits
 
-Because every PR is squashed into one commit, **the PR title becomes that commit's message** and is what drives the changelog. So the title — not your individual commits — must follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
+Every PR is squashed into one commit, and the PR title becomes that commit's message. The changelog is built from it. So the PR title has to follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/), not your individual commits:
 
 ```text
 feat: add crossfade support
@@ -71,7 +103,18 @@ chore!: drop support for Node 22
 
 Allowed types: `feat`, `fix`, `chore`, `docs`, `style`, `refactor`, `test`, `build`, `ci`, `perf`, `revert`. A CI check enforces this on the PR title.
 
-Your **commit messages on the branch don't need to follow this format** — they're discarded when the PR is squashed, so commit however helps you work. (They still need a DCO sign-off — see below.)
+The commit messages on your branch don't need this format. They're dropped when the PR is squashed, so commit in whatever way helps you work. They do still need a DCO sign-off, see below.
+
+---
+
+## Writing plugins
+
+From Inc 2, every module in Streamline is a plugin, built-ins included. They all use the same plugin API. A third-party plugin can do what a built-in module does, limited to the capabilities it declares.
+
+- A plugin is a `.slplugin` package. It holds a `manifest.toml` that declares its capabilities, the module logic compiled to WASM, a web UI bundle if the module has a window, and from Inc 4 an optional `signature.minisig`.
+- The SDKs and the `streamline-plugin` CLI arrive in Inc 2, with the built-in modules in `modules/` as working examples.
+- Inc 4 adds a template repo, plugin signing, index repos to publish plugins in, and the SDK docs on the wiki.
+- [Licensing](#licensing) explains what this means for plugin authors.
 
 ---
 
@@ -79,18 +122,18 @@ Your **commit messages on the branch don't need to follow this format** — they
 
 Streamline is dual-licensed:
 
-- **AGPLv3** (default) — free for everyone. Use it, modify it, share it. If you build something on top of Streamline and distribute it, your changes must also be open source under AGPLv3.
-- **Commercial license** — for cases where someone is making money using Streamline but can't or doesn't want to comply with AGPLv3 (e.g. closed-source integrations, OEM bundling, internal modifications at a commercial radio station).
+- **AGPLv3** (default): free for everyone. Use it, modify it, share it. If you build something on top of Streamline and distribute it, your changes must also be open source under AGPLv3.
+- **Commercial license**: for when someone makes money with Streamline but can't or doesn't want to comply with AGPLv3. For example closed-source integrations, OEM bundling, or internal modifications at a commercial radio station.
 
-The spirit of this model: Streamline isn't about extracting money from hobbyists or open-source projects — AGPLv3 covers those for free. The commercial license exists specifically for situations where someone profits from this project. In that case, it's fair to see something in return for the work that went into it.
+The idea behind this: Streamline isn't about getting money out of hobbyists or open-source projects. AGPLv3 covers those for free. The commercial license is meant for situations where someone profits from this project. Then it's fair to get something back for the work that went into it.
 
-**Plugin authors:** plugins that only use the public module API are not considered derivatives and don't need a commercial license. Plugins that fork or bundle Streamline internals are derivatives and must comply with AGPLv3 or obtain a commercial license.
+For plugin authors: plugins that only use the public plugin API aren't considered derivatives and don't need a commercial license. Plugins that fork or bundle Streamline internals are derivatives. They have to comply with AGPLv3 or get a commercial license.
 
 ---
 
 ## Developer Certificate of Origin (DCO)
 
-Because Streamline uses a dual-license model, every contribution needs a DCO sign-off. This grants the project the right to include your contribution under both the AGPLv3 and commercial license terms.
+Streamline is dual-licensed, so every contribution needs a DCO sign-off. The sign-off gives the project the right to include your contribution under both the AGPLv3 and the commercial license terms.
 
 Add a `Signed-off-by` line to every commit:
 
@@ -106,17 +149,17 @@ Signed-off-by: Your Name <your@email.com>
 
 By adding `Signed-off-by` to a commit, you make two commitments:
 
-1. You certify the contribution is your own work or that you have the right to submit it (per [DCO 1.1](https://developercertificate.org/)).
-2. You grant the project owner the right to use your contribution under the commercial license terms in addition to AGPLv3. This is required because Streamline is dual-licensed.
+1. You certify the contribution is your own work, or that you have the right to submit it (per [DCO 1.1](https://developercertificate.org/)).
+2. You grant the project owner the right to use your contribution under the commercial license terms, in addition to AGPLv3. This is required because Streamline is dual-licensed.
 
-**PRs with unsigned commits will not be merged.**
+**PRs with unsigned commits won't be merged.**
 
 ---
 
-## AI Contributions
+## AI contributions
 
-Using AI tools to help write code is fine. A few rules:
+You can use AI tools to help write code. The rules:
 
-- **Disclose AI use in your PR description.** Describe what you wrote yourself and what the AI generated or significantly assisted with.
-- **No fully automated submissions.** PRs must involve a human who has reviewed, understood, and tested the code. A PR that is entirely AI-generated with no meaningful human involvement will be closed.
-- **You are responsible for everything you submit**, regardless of how it was produced. If the AI wrote something incorrect, insecure, or misaligned with the project — that's on you to catch before opening the PR.
+- Say in your PR description that you used AI. Describe what you wrote yourself and what the AI generated or helped a lot with.
+- No fully automated submissions. A human has to review, understand and test the code in every PR. A PR that's entirely AI-generated, with no real human involvement, gets closed.
+- You're responsible for everything you submit, no matter how it was made. If the AI wrote something wrong, insecure or out of line with the project, it's on you to catch that before you open the PR.

@@ -28,7 +28,7 @@ Devices, by class:
 - USB wireless headset, the default sink and source, held by PipeWire;
 - PipeWire null sinks, for the 8-channel layout test and for device loss.
 
-macOS and Windows rows are from the cpal source and docs, not measured. Hosted CI runners have no real audio hardware, so I didn't ask for runs there.
+The macOS and Windows rows are from the cpal source and docs, not measured. Hosted CI runners have no real audio hardware. #128 accepts source reading for these two platforms for now; the follow-up below measures them.
 
 ## Findings on Linux
 
@@ -144,6 +144,8 @@ Hotplug: cpal has no add or remove event, so I polled `devices()` every 250 ms w
 
 ## Findings on macOS and Windows (from source, not measured)
 
+Everything in this section is from reading cpal's source and docs. None of it was run on a Mac or a Windows machine.
+
 CoreAudio:
 
 - `callback` is the render callback's `mHostTime`. `playback = callback + (buffer frame size + kAudioDevicePropertyLatency + kAudioDevicePropertySafetyOffset)`, read once at build. The two latency properties are read through `AudioUnitGetProperty` on the AUHAL unit with failures turned into 0, so if AUHAL doesn't answer them, `playback - callback` is just the buffer. This needs a check on a Mac.
@@ -179,9 +181,9 @@ On Linux, build with the `pipewire` and `pulseaudio` features and keep cpal's de
 
 ### Buffer size
 
-Always request `BufferSize::Fixed(256)` (decision 34). On `UnsupportedConfig`, retry with the nearest size inside the device's `SupportedBufferSize::Range`. Use `Default` only as a last resort and log it: it gave 171 ms to 2 s here.
+Always request `BufferSize::Fixed(256)` (decision 34). On `UnsupportedConfig`, retry with the nearest size inside the device's `SupportedBufferSize::Range`. Use `Default` only as a last resort and log it: it gave 171 ms to 2 s here. The clock watchdog scales with the callback length, so it still works on a `Default` stream.
 
-Never assume the callback size equals the request or `stream.buffer_size()`. We saw 170, 235, 236, 241 and 512, and WASAPI varies by design. The render thread keeps writing 256-frame blocks into the SPSC ring, and the device callback copies out whatever it is asked for. Size the ring for the largest callback a host can produce (PipeWire's max quantum is 2048 here), not for 256.
+Never assume the callback size equals the request or `stream.buffer_size()`. We saw 170, 235, 236, 241 and 512, and WASAPI varies by design (from source). The render thread keeps writing 256-frame blocks into the SPSC ring, and the device callback copies out whatever it is asked for. Size the ring for the largest callback a host can produce (PipeWire's max quantum is 2048 here), not for 256.
 
 ### Formats
 
@@ -194,13 +196,13 @@ On each output callback, read the device latency as `playback - callback`. The p
 - Smooth the latency (median over the last 0.5 s). The ALSA plugin and PulseAudio paths jitter by 5 to 19 ms.
 - Ignore the first 100 ms: ALSA reports 0 while it prefills.
 - Treat 0 as unknown and keep the last good value (a null sink reports 0).
-- On macOS, check during AUD-07 that the value is more than the buffer. If it isn't, read the device latency properties ourselves.
+- On macOS (from source, not measured), check during AUD-07 that the value is more than the buffer. If it isn't, read the device latency properties ourselves.
 
 ### Clock and device loss (AUD-24)
 
 The error callback is not a reliable loss signal. PipeWire stalls without a word, PulseAudio moves the stream to another device, ALSA reports once and stops, and WASAPI default-device streams keep calling back after `StreamInvalidated`. So:
 
-- the engine runs a watchdog on the clock device: no callback for 100 ms, after a 500 ms start grace (a suspended sink took 232 ms to start), counts as lost, and the clock switches to the timer at the next block;
+- the engine runs a watchdog on the clock device. Once the first callback has arrived, no callback for `max(100 ms, 3 × the last callback's length)` counts as lost, and the clock switches to the timer at the next block. The length is the callback's own frame count over the sample rate, not `stream.buffer_size()`, which was wrong on PulseAudio and PipeWire. The threshold scales because `Default` gives 171 ms callbacks on raw ALSA, and a flat 100 ms would fire on every one. Before the first callback the grace is 500 ms (a suspended sink took 232 ms to start), or 3 s if the stream fell back to `Default` (a PulseAudio default buffer took 2 s to deliver its first callback);
 - pass `Some(timeout)` to `build_*_stream`; on ALSA it is the poll timeout, and `None` blocks forever;
 - `Xrun` counts an underrun; `BackendError` is only counted (the ALSA plugins send dozens at start); `DeviceNotAvailable` and `StreamInvalidated` mean drop the stream and fall back; `DeviceChanged` shouldn't happen because we never open default-following devices;
 - errors from a stream we are dropping are ignored (PipeWire sends `DeviceNotAvailable` on every drop of a node-bound stream);
@@ -222,5 +224,5 @@ Default the mic buffer to 256. 64 worked on a raw USB mic (1.8 ms) but gave 8 xr
 
 - All latency numbers here are what cpal reports. I didn't do a loopback measurement, so they show what the playhead would use, not what a listener hears.
 - AUD-07: check the CoreAudio latency path on a Mac.
-- macOS and Windows numbers: the probe builds there without features, so a run on a real machine fills those rows.
+- Measure on real Windows and macOS hardware when the app first plays audio there (the first AUD-01 run on each). The probe builds on both without features. Replace the "from source" findings with measured rows, and check the two rules that depend on them: the CoreAudio latency being more than the buffer (AUD-07) and WASAPI's variable callback size.
 - cpal issues worth reporting upstream (not filed): ALSA capture on the onboard HDA codec reports 0 for `callback` and `capture` on every callback; the PipeWire host gives no error when its node disappears and reports `DeviceNotAvailable` on every drop of a node-bound stream; the PulseAudio host has no way to stop the server moving a stream or to use an `AUX` channel map.

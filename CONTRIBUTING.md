@@ -84,7 +84,17 @@ pnpm test-servers:up      # start them and print the URLs
 pnpm test-servers:down    # stop and remove them
 ```
 
-The script also has `status` and `env` subcommands. Every checkout gets its own Compose project on free ports, so it doesn't clash with servers you already run. The passwords are dummies. Tests that need the servers are skipped on your machine when the servers are down. In CI they fail instead.
+The script also has `status` and `env` subcommands (`pnpm test-servers status`). Every checkout gets its own Compose project on free ports, so it doesn't clash with servers you already run. The passwords are dummies. Tests that need the servers are skipped on your machine when the servers are down. In CI they fail instead.
+
+In a Rust test, get the server from the `streamline-test-servers` dev crate and return early when it's `None`:
+
+```rust
+let Some(icecast) = streamline_test_servers::icecast() else {
+    return;
+};
+```
+
+`STREAMLINE_TEST_SERVERS=required` turns the skip into a failure. CI sets it on Linux.
 
 ---
 

@@ -1,7 +1,0 @@
-node_modules
-.vite
-out
-*.tsbuildinfo
-.DS_Store
-*.log
-*.orig

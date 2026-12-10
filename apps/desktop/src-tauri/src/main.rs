@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ipc;
 mod lifecycle;
 
 use streamline_core::lifecycle::Lifecycle;
@@ -16,6 +17,7 @@ fn main() {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Streamline starting");
 
     let exit_code = tauri::Builder::default()
+        .invoke_handler(ipc::builder().invoke_handler())
         .manage(Lifecycle::new())
         .manage(paths)
         .setup(lifecycle::start)

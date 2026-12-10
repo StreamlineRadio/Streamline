@@ -5,11 +5,13 @@
   "scripts": {
     "dev": "tauri dev",
     "tauri": "tauri",
+    "bindings": "cargo test -p streamline export_bindings",
+    "bindings:check": "pnpm bindings && git diff --exit-code -- apps/desktop/ui/src/lib/bindings.ts",
     "check": "pnpm -r --parallel --if-present check",
     "lint": "pnpm -r --parallel --if-present lint",
     "lint:fix": "pnpm -r --parallel --if-present lint:fix",
     "test": "pnpm -r --parallel --if-present test",
-    "prepare": "git config core.hooksPath || husky"
+    "prepare": "husky"
   },
   "packageManager": "pnpm@11.9.0",
   "devDependencies": {

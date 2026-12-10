@@ -3,6 +3,7 @@ name = "streamline-core"
 description = "Host core: state store, worker pools, shutdown, health and secrets."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -17,3 +18,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

@@ -12,7 +12,13 @@ publish.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+specta = "=2.0.0-rc.29"
+specta-typescript = "=0.0.16"
 tauri = { version = "2", features = [] }
+tauri-specta = { version = "=2.0.0-rc.30", features = ["typescript"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 
 [lints]
 workspace = true

@@ -1,0 +1,7 @@
+{
+	"$schema": "../gen/schemas/desktop-schema.json",
+	"identifier": "module-popout",
+	"description": "Pop-out module windows (SHL-13): the module-host command set only.",
+	"windows": ["module-*"],
+	"permissions": ["allow-store-subscribe"]
+}

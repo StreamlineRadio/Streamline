@@ -4,10 +4,12 @@
 
 mod byte_ring;
 mod encoder;
+mod mp3;
 mod pcm_ring;
 
 pub use encoder::{
     ByteReader, Codec, CodecError, Dropouts, Encoder, EncoderState, EncoderStatus, INPUT_CHANNELS,
     INPUT_SAMPLE_RATE, STATUS_INTERVAL,
 };
+pub use mp3::{BitrateMode, Mp3Codec};
 pub use pcm_ring::PcmWriter;

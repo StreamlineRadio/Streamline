@@ -1,0 +1,15 @@
+[package]
+name = "spk-02-cpal-io"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+cpal = "0.18.2"
+
+[features]
+pulseaudio = ["cpal/pulseaudio"]
+pipewire = ["cpal/pipewire"]
+jack = ["cpal/jack"]

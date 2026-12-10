@@ -12,7 +12,7 @@ The setup, project structure and checks below are for the Tauri workspace. It la
 
 You need:
 
-- Rust stable, installed with [rustup](https://rustup.rs/)
+- [rustup](https://rustup.rs/). `rust-toolchain.toml` pins the Rust version (1.100.0, with rustfmt and clippy), and rustup installs it the first time you run `cargo` in the repo
 - The Tauri v2 system dependencies for your OS, see [Tauri's prerequisites](https://tauri.app/start/prerequisites/). On Linux you also need the ALSA headers: `libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora
 - The Node version in `.nvmrc`. With [nvm](https://github.com/nvm-sh/nvm), run `nvm use` in the repo root
 - pnpm 11 or later: `npm install -g pnpm`. The repo pins `pnpm@11.9.0` in `packageManager`
@@ -26,7 +26,7 @@ scripts/setup-worktree.sh
 pnpm dev
 ```
 
-`scripts/setup-worktree.sh` checks for cargo and pnpm (and on Linux for the WebKitGTK and ALSA headers), installs the pnpm packages and fetches the Rust crates. Run it in every fresh clone or git worktree. The pnpm install sets up the pre-commit hook with husky, but only when `core.hooksPath` isn't set yet: all worktrees share that setting, so a new worktree never repoints it.
+`scripts/setup-worktree.sh` checks for cargo and pnpm (and on Linux for the WebKitGTK and ALSA headers), installs the pnpm packages and fetches the Rust crates. Run it in every fresh clone or git worktree. It also runs husky, which sets `core.hooksPath` to the relative `.husky/_`, so every worktree runs the pre-commit hook from its own checkout.
 
 `pnpm dev` starts the Tauri app with the Svelte UI.
 

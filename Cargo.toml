@@ -6,6 +6,7 @@ exclude = ["spikes"]
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
+rust-version = "1.100"
 license = "AGPL-3.0-only"
 repository = "https://github.com/StreamlineRadio/Streamline"
 publish = false

@@ -9,7 +9,7 @@
     "lint": "pnpm -r --parallel --if-present lint",
     "lint:fix": "pnpm -r --parallel --if-present lint:fix",
     "test": "pnpm -r --parallel --if-present test",
-    "prepare": "git config core.hooksPath || husky"
+    "prepare": "husky"
   },
   "packageManager": "pnpm@11.9.0",
   "devDependencies": {

@@ -14,10 +14,11 @@
 		}
 	},
 	"scripts": {
-		"check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+		"compile": "paraglide-js compile --project ./project.inlang --outdir ./src/paraglide --strategy localStorage preferredLanguage baseLocale",
+		"check": "pnpm compile && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
 		"lint": "prettier --check . && eslint .",
 		"lint:fix": "prettier --write . && eslint --fix .",
-		"test": "vitest run"
+		"test": "pnpm compile && vitest run"
 	},
 	"lint-staged": {
 		"*.{ts,js,svelte}": [
@@ -35,6 +36,8 @@
 		"@fortawesome/svelte-fontawesome": "^0.2.4"
 	},
 	"devDependencies": {
+		"@inlang/paraglide-js": "3.5.0",
+		"@inlang/plugin-message-format": "^4.6.4",
 		"@sveltejs/vite-plugin-svelte": "^7.3.3",
 		"@testing-library/dom": "^10.4.2",
 		"@testing-library/jest-dom": "^8.0.0",

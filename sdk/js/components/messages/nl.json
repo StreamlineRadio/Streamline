@@ -1,0 +1,23 @@
+{
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"app_name": "Streamline",
+	"status_bar_encoders_active": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} encoder actief",
+				"countPlural=*": "{count} encoders actief"
+			}
+		}
+	],
+	"status_bar_cpu_usage": "CPU: {percent}%",
+	"on_air_indicator_on_air": "ON AIR",
+	"on_air_indicator_off_air": "OFF AIR",
+	"toast_dismiss": "Sluiten",
+	"modal_close": "Sluiten",
+	"combo_field_toggle_options": "Opties tonen",
+	"folder_field_browse": "Bladeren",
+	"folder_field_none_selected": "(niets gekozen)",
+	"filename_field_placeholder": "opname"
+}

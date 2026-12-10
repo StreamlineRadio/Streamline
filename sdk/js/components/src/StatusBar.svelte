@@ -7,6 +7,8 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import OnAirIndicator from './OnAirIndicator.svelte';
+	import { getLocale } from './paraglide/runtime.js';
+	import { m } from './paraglide/messages.js';
 
 	interface Props {
 		version: string;
@@ -41,15 +43,15 @@
 				: 'text-green-500'
 	);
 
-	const encoderCountText = $derived(
-		`${activeEncoders} encoder${activeEncoders !== 1 ? 's' : ''} active`
-	);
+	const encoderCountText = $derived(m.status_bar_encoders_active({ count: activeEncoders }));
 
 	const versionLabel = $derived(`v${version}`);
-	const cpuText = $derived(cpuUsage === undefined ? null : `CPU: ${Math.round(cpuUsage)}%`);
+	const cpuText = $derived(
+		cpuUsage === undefined ? null : m.status_bar_cpu_usage({ percent: Math.round(cpuUsage) })
+	);
 
 	function formatTime(date: Date): string {
-		return date.toLocaleTimeString('en-US', { hour12: false });
+		return date.toLocaleTimeString(getLocale(), { hour12: false });
 	}
 </script>
 
@@ -62,7 +64,7 @@
 	</div>
 	<div class="flex flex-1 justify-center">
 		<span>
-			Streamline
+			{m.app_name()}
 			{#if version}
 				<span class="text-primary-600">&bull; </span>{versionLabel}
 			{/if}

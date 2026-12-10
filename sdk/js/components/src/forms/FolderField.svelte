@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import { faFolderOpen } from '@fortawesome/free-solid-svg-icons';
+	import { m } from '../paraglide/messages.js';
 
 	interface Props {
 		label: string;
@@ -8,7 +9,12 @@
 		placeholder?: string;
 		pickFolder: () => Promise<string | null>;
 	}
-	let { label, value = $bindable(), placeholder = '(none selected)', pickFolder }: Props = $props();
+	let {
+		label,
+		value = $bindable(),
+		placeholder = m.folder_field_none_selected(),
+		pickFolder
+	}: Props = $props();
 
 	async function browse() {
 		const picked = await pickFolder();
@@ -30,7 +36,7 @@
 			{value || placeholder}
 		</span>
 		<span class="shrink-0 text-[0.55rem] font-bold tracking-[0.18em] text-secondary-400 uppercase">
-			Browse
+			{m.folder_field_browse()}
 		</span>
 	</button>
 </div>

@@ -3,6 +3,7 @@
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import { faChevronDown } from '@fortawesome/free-solid-svg-icons';
 	import FormField from './FormField.svelte';
+	import { m } from '../paraglide/messages.js';
 
 	interface Props {
 		label: string;
@@ -126,7 +127,7 @@
 		<button
 			type="button"
 			tabindex="-1"
-			aria-label="Toggle options"
+			aria-label={m.combo_field_toggle_options()}
 			onmousedown={(event) => event.preventDefault()}
 			onclick={toggleDropdown}
 			class="absolute inset-y-0 right-0 flex w-7 items-center justify-center border-l border-primary-700/40 text-primary-500 transition-colors hover:text-primary-200"

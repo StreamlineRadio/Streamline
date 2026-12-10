@@ -5,12 +5,13 @@
 	"license": "AGPL-3.0-only",
 	"type": "module",
 	"scripts": {
-		"dev": "vite",
-		"build": "vite build",
-		"check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+		"compile": "paraglide-js compile --project ./project.inlang --outdir ./src/paraglide --strategy localStorage preferredLanguage baseLocale",
+		"dev": "pnpm --workspace-root compile && vite",
+		"build": "pnpm --workspace-root compile && vite build",
+		"check": "pnpm --workspace-root compile && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
 		"lint": "prettier --check . && eslint .",
 		"lint:fix": "prettier --write . && eslint --fix .",
-		"test": "vitest run"
+		"test": "pnpm --workspace-root compile && vitest run"
 	},
 	"lint-staged": {
 		"*.{ts,js,svelte}": [
@@ -20,6 +21,8 @@
 		"*.{json,css,html,md,yaml,yml}": "prettier --write"
 	},
 	"devDependencies": {
+		"@inlang/paraglide-js": "3.5.0",
+		"@inlang/plugin-message-format": "^4.6.4",
 		"@sveltejs/vite-plugin-svelte": "^7.3.3",
 		"@tailwindcss/forms": "^0.5.11",
 		"@tailwindcss/vite": "^4.3.5",

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { m } from './paraglide/messages.js';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import {
 		faCircleCheck,
@@ -81,7 +82,7 @@
 	<span class="flex-1 leading-5">{message}</span>
 	<button
 		onclick={onClose}
-		aria-label="Dismiss"
+		aria-label={m.toast_dismiss()}
 		class="relative flex h-6 w-6 shrink-0 items-center justify-center {style.close}"
 	>
 		{#key cycle}

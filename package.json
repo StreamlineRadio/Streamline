@@ -10,10 +10,11 @@
 		"test-servers": "node scripts/test-servers.ts",
 		"test-servers:up": "node scripts/test-servers.ts up",
 		"test-servers:down": "node scripts/test-servers.ts down",
-		"check": "pnpm -r --parallel --if-present check",
+		"compile": "pnpm -r --if-present compile",
+		"check": "pnpm -r --if-present check",
 		"lint": "prettier --check . && eslint *.ts && pnpm -r --parallel --if-present lint",
 		"lint:fix": "prettier --write . && eslint --fix *.ts && pnpm -r --parallel --if-present lint:fix",
-		"test": "pnpm -r --parallel --if-present test",
+		"test": "pnpm -r --if-present test",
 		"prepare": "husky"
 	},
 	"packageManager": "pnpm@11.9.0",

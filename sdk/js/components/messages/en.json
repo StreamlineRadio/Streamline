@@ -1,0 +1,23 @@
+{
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"app_name": "Streamline",
+	"status_bar_encoders_active": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} encoder active",
+				"countPlural=*": "{count} encoders active"
+			}
+		}
+	],
+	"status_bar_cpu_usage": "CPU: {percent}%",
+	"on_air_indicator_on_air": "ON AIR",
+	"on_air_indicator_off_air": "OFF AIR",
+	"toast_dismiss": "Dismiss",
+	"modal_close": "Close",
+	"combo_field_toggle_options": "Toggle options",
+	"folder_field_browse": "Browse",
+	"folder_field_none_selected": "(none selected)",
+	"filename_field_placeholder": "recording"
+}

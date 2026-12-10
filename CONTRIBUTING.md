@@ -14,6 +14,7 @@ You need:
 
 - Rust stable, installed with [rustup](https://rustup.rs/)
 - The Tauri v2 system dependencies for your OS, see [Tauri's prerequisites](https://tauri.app/start/prerequisites/). On Linux you also need the ALSA headers: `libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora
+- On Windows: the Microsoft C++ Build Tools with the "Desktop development with C++" workload, and Rust's default MSVC toolchain (`x86_64-pc-windows-msvc`). The WebView2 runtime ships with Windows 10 (1803 and later) and Windows 11. On machines without it, Tauri's Windows installer downloads the WebView2 bootstrapper and runs it
 - The Node version in `.nvmrc`. With [nvm](https://github.com/nvm-sh/nvm), run `nvm use` in the repo root
 - pnpm 11 or later: `npm install -g pnpm`. The repo pins `pnpm@11.9.0` in `packageManager`
 - cargo-deny: `cargo install --locked cargo-deny`

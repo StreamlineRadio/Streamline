@@ -173,13 +173,14 @@ export const installDropZone = (zone) => {
 		const types = [...event.dataTransfer.types];
 		const song = event.dataTransfer.getData('application/x-streamline-song');
 		const text = event.dataTransfer.getData('text/plain');
+		const uriList = event.dataTransfer.getData('text/uri-list');
 		const files = [...event.dataTransfer.files].map((file) => ({
 			name: file.name,
 			size: file.size,
 			type: file.type
 		}));
 		zone.textContent = `dropped: ${song || text || files.map((file) => file.name).join(', ') || '(nothing)'}`;
-		logEvent({ type: 'drop', zone: zone.id, types, song, text, files });
+		logEvent({ type: 'drop', zone: zone.id, types, song, text, uriList, files });
 		sendDroppedFilesToWebView2(event.dataTransfer, zone.id);
 	});
 };

@@ -1,0 +1,140 @@
+# ADR 0004: Webview audit (SPK-05)
+
+- Status: accepted
+- Date: 2026-12-11
+- Issue: #129
+- Spike: `spikes/spk-05-webview/` (raw results in `results/`, tables via `scripts/summarize.sh`)
+
+## Context
+
+Tauri draws the UI in the OS webview: WebKitGTK on Linux, WebView2 on Windows, WKWebView on macOS. Plan section 3.9 lists the open questions. This spike measures four of them:
+
+- meter rendering at 30 Hz with several meters;
+- the memory cost of one extra webview window, to size pop-outs (SHL-13);
+- dragging songs between windows, and dropping files from the file manager (UIH-05);
+- key capture for hotkeys, including Space and F-keys while a text field has focus (HK-04).
+
+## How it was measured
+
+- Tauri 2.13.0 (wry 0.58), release build, plain HTML/JS UI.
+- Linux: WebKitGTK 2.54.3 on a 16-thread desktop with a discrete GPU on its proprietary driver. Every run was in a headless nested KWin 6.3 (virtual 1600x1000 output, 60 Hz, private session bus), never on the user's display. Both GDK backends (X11 through Xwayland, and native Wayland), with the DMABUF renderer on and off, and once with compositing off. WebGL reported hardware rendering in all runs.
+- Windows (WebView2, Edge 158) and macOS (WKWebView): the bench on GitHub-hosted runners, through a throwaway probe workflow. These are shared VMs, so their numbers compare renderers on one platform, not platforms with each other. Memory there is RSS, which counts shared pages in every process, so it reads higher than the Linux PSS.
+- Meters: a Rust thread sends 30 Hz frames over a `tauri::ipc::Channel`. Each meter is stereo peak plus RMS (4 x f32). The page draws the newest frame on `requestAnimationFrame`. Three renderers: DOM (transforms on divs plus a dB readout), one canvas per meter, and one canvas for the whole bank. JSON and raw-byte payloads. 10 s per phase.
+- CPU is the sum over the app process and its webview child processes, in percent of one core.
+- Keys and drags use real input. On X11 that is XTEST through xdotool. On native Wayland it is KWin's fake-input protocol (`spk05-wl-input`), with the nested KWin started with `KWIN_WAYLAND_NO_PERMISSION_CHECKS=1`. On Windows it is `SendInput` plus a real OLE drag of a shell data object, the same object Explorer drags (`spk05-input`). The Linux file-manager drops come from a small GTK window that offers the path as `text/uri-list`, as Dolphin and Nautilus do.
+- Other build jobs ran on the Linux machine at the same time. Frame timing can be a little noisy; per-process CPU time is not affected much.
+- macOS drag and drop was not driven: the spike has no macOS input driver, and the macOS decision below doesn't depend on a measurement.
+
+## Results
+
+### Meters at 30 Hz
+
+Total CPU for 64 meters, app plus webview, in % of one core:
+
+| Platform                 | DOM  | canvas per meter | one canvas | one canvas, raw bytes |
+| ------------------------ | ---- | ---------------- | ---------- | --------------------- |
+| Linux X11, DMABUF on     | 40.7 | 20.0             | 19.9       | 21.1                  |
+| Linux Wayland, DMABUF on | 47.0 | 28.1             | 29.8       | 29.6                  |
+| Windows (runner)         | 6.4  | 5.2              | 6.1        | 16.4                  |
+| macOS (runner)           | 11.2 | 38.2             | 7.9        | 16.7                  |
+
+- Linux: of the total, the app process (Channel delivery) is 4 to 5 % on X11 and about 10 % on Wayland. In every phase: 0 missed frames, draw time p95 at most 2 ms, animation-frame interval p95 16 to 17 ms, no frame over 50 ms, delivery latency p99 under 2 ms. Turning DMABUF off barely changes CPU (64 DOM 43.2 %). Compositing off is no cheaper (64 DOM 40.3 %).
+- macOS: a canvas per meter is the worst case, and it already shows with 8 canvases: 2 frames over 50 ms and delivery latency p99 of 66.7 ms, against 0 and 2.7 ms for the same 8 meters on one canvas. At 64 meters it had 8 frames over 50 ms and latency p99 of 52 ms; with raw bytes 47 frames over 50 ms. One canvas for the bank stayed at 0 long frames.
+- Windows: every renderer is cheap, but raw bytes cost more than JSON there (16 to 18 % against 5 to 6 %, latency p99 4 to 6 ms against under 2 ms). macOS shows the same.
+- Five windows at once (main with 32 DOM meters plus four pop-outs with 8 each, every window with its own Channel): Linux 79 % (X11) and 87 % (Wayland), Windows 20 %, macOS 50 % with latency p99 36 ms. 0 missed frames everywhere.
+
+Raw bytes save nothing on Linux and cost more on Windows and macOS. JSON parsing is not the cost, painting is.
+
+**Main thread.** A sync Tauri command runs on the main thread, and the main thread also delivers Channel messages. A sync command that sleeps 250 ms every 2 s pushed delivery latency p99 from under 2 ms to 240 ms (Linux X11), 220 ms (Wayland), 230 ms (Windows) and 317 ms (macOS). The first version of the spike sampled process stats in a sync command and showed the same 300 ms stalls in every window.
+
+### Memory per window
+
+| Variant                          | 1 window | + each extra window | 5 windows | after closing 4 |
+| -------------------------------- | -------- | ------------------- | --------- | --------------- |
+| Linux X11, DMABUF on (PSS)       | 358 MiB  | ~84 MiB             | 693 MiB   | 381 MiB         |
+| Linux Wayland, DMABUF on (PSS)   | 342 MiB  | ~83 MiB             | 672 MiB   | 336 MiB         |
+| Linux X11, DMABUF off (PSS)      | 210 MiB  | ~50 MiB             | 410 MiB   | 218 MiB         |
+| Linux Wayland, DMABUF off (PSS)  | 244 MiB  | ~43 MiB             | 416 MiB   | 252 MiB         |
+| Linux X11, compositing off (PSS) | 401 MiB  | ~124 MiB            | 897 MiB   | 427 MiB         |
+| Windows, WebView2 (RSS)          | 329 MiB  | ~84 MiB             | 666 MiB   | 334 MiB         |
+| macOS, WKWebView (RSS)           | 261 MiB  | ~84 MiB             | 595 MiB   | 335 MiB         |
+
+"1 window" is after the meter phases. Linux: every window gets its own `WebKitWebProcess`; the network process is shared; the app process stays at 80 to 100 MiB. Windows: windows share the browser, GPU and utility processes, each adds a renderer of 60 to 90 MiB. macOS: each window adds a WebContent process; from the third window a second network process showed up. Closing a window gives its memory back on Linux and Windows; on macOS the WebContent memory dropped from 407 to 146 MiB, not to the 102 MiB from before.
+
+A pop-out takes 260 to 340 ms from `open` to its first drawn meter frame on Linux, 190 to 230 ms on Windows and 470 to 980 ms on macOS.
+
+### Drag and drop (UIH-05)
+
+Two kinds of drag: a song row dragged inside a window or into a pop-out, and a file or folder dropped from the file manager. Songs were dragged two ways: HTML5 drag and drop with a custom type (`application/x-streamline-song` plus `text/plain`), and plain pointer events, where a release outside the window goes to Rust, which looks up the window under the cursor. Each was run with Tauri's native drag-drop handler off (`disable_drag_drop_handler()`) and on.
+
+Linux rows hold for X11 and native Wayland unless they say otherwise:
+
+| Drag                            | Linux, handler off                         | Linux, handler on     | Windows, handler off             | Windows, handler on   |
+| ------------------------------- | ------------------------------------------ | --------------------- | -------------------------------- | --------------------- |
+| HTML5 song drag, same window    | works                                      | works                 | works                            | blocked               |
+| HTML5 song drag, into a pop-out | works                                      | works                 | works                            | blocked               |
+| Pointer drag, same window       | works                                      | works                 | works                            | works                 |
+| Pointer drag, into a pop-out    | X11 works, Wayland drops in the wrong spot | same as off           | works                            | works                 |
+| File-manager drop               | no path                                    | path in Tauri's event | path through the WebView2 bridge | path in Tauri's event |
+
+- A working HTML5 song drop carries `application/x-streamline-song` and `text/plain`, and `dragend` reports `copy`. "Blocked" on Windows means the drag starts, no window sees `dragenter` or `drop`, and `dragend` reports `none`.
+- File drops on Linux with the handler off reach the page as a `drop` with the type `text/uri-list`, but with no `File` objects and an empty URI list, so there is no path. With the handler on, Tauri sends `enter`, `over` and `drop` events with the full path (folders too) and a position that maps to the right drop zone, and the page's own `drop` doesn't fire. On Wayland the other window sometimes got a stray `enter` for the same drag; the `drop` still went to the window under the pointer.
+- Pointer drags on Wayland: `cursor_position()` returns (0, 0) without an error, and Wayland doesn't tell a client where its windows are. The lookup picks a window by chance and the drop lands in the wrong spot.
+- File drops on Windows with the handler off reach the page as a `drop` with the type `Files` and `File` objects that have a name and a MIME type but no path. The page passes them to `chrome.webview.postMessageWithAdditionalObjects`, and the app gets the full path of each from `ICoreWebView2File`, for a folder too. With the handler on, Tauri's events carry the paths, as on Linux.
+- macOS, from the Tauri tracker and docs, not measured: Tauri 2.13's native handler blocks the webview's own HTML5 drag and drop, and tauri-apps/tauri#16373, an open PR, would remove that block. With the handler on, file drops carry paths, as on Linux.
+
+### Key capture (HK-04)
+
+Measured on Linux, X11 and native Wayland alike, in the main window and a pop-out:
+
+- Space, F1 to F12, Ctrl+R, Ctrl+F and Ctrl+P all reach a capture-phase `keydown` listener, with the body or a text field focused. GTK takes none of them (there is no menu bar), and none has a default action: no reload, find bar or print dialog.
+- In a text field, Space types a space, and F-keys arrive with the field as target. `preventDefault()` on F-keys in a text field does no harm.
+- Space on a focused button clicks it. `preventDefault()` on that `keydown` stops the click.
+- Tauri's global `event.listen()` also receives events emitted to another window's label. Per-window events need the window-scoped `getCurrentWebviewWindow().listen()`.
+
+From the docs, not measured:
+
+- WebView2 has browser accelerator keys (F5 and Ctrl+R reload, Ctrl+F find, Ctrl+P print, F7 caret browsing, F12 devtools). `WebviewWindowBuilder::browser_accelerator_keys(false)` turns them off.
+- macOS: Cmd shortcuts go through the app menu first. Copy and paste in text fields need an Edit menu, which Tauri's default macOS menu has.
+
+### Other platform notes
+
+- **WebKitGTK:** Tauri 2 needs webkit2gtk 4.1 (libsoup 3). The DMABUF blank-window and "Error 71" bugs on some proprietary GPU drivers (tauri-apps/tauri#9394) did not show in the nested compositor, which does not composite on the GPU, so that is not proof they are gone. Turning DMABUF off cost no CPU here and saved 35 to 40 MiB per window.
+- **WebView2:** custom protocols are served as `http://<scheme>.localhost/` (so `streamline-media://` becomes `http://streamline-media.localhost/`), versus `<scheme>://localhost/` elsewhere. Build media URLs with one helper, like `convertFileSrc`. The runtime ships with Windows 10 (April 2018 or later) and 11. The installer default downloads the bootstrapper if the runtime is missing; `embedBootstrapper` adds about 1.8 MB.
+- **WKWebView:** there is no WebDriver for WKWebView, so `tauri-driver` can't drive macOS; `@wdio/tauri-service` embeds a WebDriver server in the app instead. The webview needs neither a mic nor a JIT entitlement: the mic is opened by cpal in the app process (that needs `NSMicrophoneUsageDescription` and the audio-input entitlement), and the JIT entitlement is a WASM question (SPK-01).
+
+### For PKG-06 (Linux dependencies)
+
+- Runtime: `libwebkit2gtk-4.1-0` and `libgtk-3-0` (Debian/Ubuntu), `webkit2gtk4.1` (Fedora), `webkit2gtk-4.1` (Arch). Distros with only 4.0 are out.
+- The UI plays no media, so no GStreamer plugin packages are needed beyond what the webkit package pulls in.
+- No sandbox helper showed up: the process tree was the app, one network process and one web process per window.
+
+## Decision
+
+1. **Meters:** the host owns one meter canvas per window, and modules draw their meters into it. The host draws from the newest Channel frame, on `requestAnimationFrame`, and only when a new frame arrived. One canvas per window is what the bench measured as the cheapest renderer or close to it on every platform. Separate canvases stall on macOS from 8 on (latency p99 66.7 ms against 2.7 ms on one canvas), so one canvas per module would hit the same problem in a window with several modules. Keep 30 Hz and JSON payloads: raw bytes save nothing on Linux and cost more on Windows and macOS.
+2. **Main thread:** a command that can block (I/O, locks, heavy work) is `async` (or `#[tauri::command(async)]`), because the main thread delivers Channel messages to every window, on all three platforms. Trivial commands may stay sync. No blanket lint.
+3. **Pop-outs (SHL-13):** about 85 MiB per pop-out, and about 45 MiB on Linux with DMABUF off (the default, see 6), is a floor: it comes from a static page with 8 meters, not the Svelte shell with a module bundle and a store subscription. SHL-13 measures again with the real module host before it sets a budget or a cap.
+4. **Song drag and file drops (UIH-05):** songs move between windows with HTML5 drag and drop and the custom type `application/x-streamline-song`. File-manager drops need the file path, and each platform gets it its own way:
+   - Linux: keep Tauri's native drag-drop handler on. Song drags still work, and file drops arrive as Tauri drag-drop events with paths and a position.
+   - Windows: turn the native handler off, because it blocks HTML5 drag and drop in WebView2. File paths come through the WebView2 drop bridge: the page's `drop` handler passes `dataTransfer.files` to `chrome.webview.postMessageWithAdditionalObjects`, and the app reads each path from `ICoreWebView2File`. That worked on the runner for files and folders. The bridge stays until Tauri ships the same thing (tauri-apps/tauri#15861).
+   - macOS: keep the native handler on for file drops. Tauri 2.13's handler blocks the webview's own drag and drop on macOS; tauri-apps/tauri#16373, an open PR, would remove that block. Song drags between windows on macOS wait for that fix, with no workaround in the meantime.
+   - No pointer-event drags: they need the global cursor position and window positions, which native Wayland doesn't give.
+5. **Hotkeys (HK-01, HK-04):** one capture-phase `keydown` listener per window. F-keys are always captured; Space is captured unless a text field has focus, with `preventDefault()` so a focused button doesn't also fire. On Windows, call `browser_accelerator_keys(false)` on every window.
+6. **Linux graphics:** start WebKitGTK with the DMABUF renderer off (`WEBKIT_DISABLE_DMABUF_RENDERER=1`, set before GTK starts) and offer a setting to turn it back on. Off saved 35 to 40 MiB per window, cost no CPU here, and keeps clear of the blank-window and "Error 71" bugs on affected drivers.
+7. **Events:** per-window events use the window-scoped `listen()`.
+
+## Consequences
+
+- SDK-02 and the module UI host: the host gives each window one meter canvas, and modules register their meters on it through the host API instead of drawing their own.
+- CORE and plugin host code register commands that can block as `async`.
+- The window builder sets the drag-drop handler per platform: on for Linux and macOS, off plus the WebView2 bridge on Windows. The UI should see one "files dropped" shape (paths plus position) in every window, whichever way it arrived. Tauri's own IPC handler also receives the bridge's `postMessageWithAdditionalObjects` message, fails to parse it and logs a console error on every drop; UIH-05 needs a way around that. The bridge goes away when tauri-apps/tauri#15861 lands; macOS song drags come when tauri-apps/tauri#16373 is released.
+- Native Wayland gives no window positions: `inner_position()` and `cursor_position()` read (0, 0). Saving and restoring pop-out placement, and the missing-monitor clamp, need a Wayland answer in SHL-13 (#318), which depends on CORE-12b (#176).
+- The DMABUF setting is Linux-only and needs a restart, since the variable has to be set before WebKitGTK starts. The app reads it before it builds the Tauri app.
+- PKG-06 can take the dependency list above.
+- AGT and CI: macOS end-to-end tests need the embedded WebDriver route. Native Wayland input tests can use KWin's fake input the way `spk05-wl-input` does.
+
+## Open questions
+
+- The DMABUF blank-window bug needs a check on a real session with the affected driver.
+- macOS drag and drop is not measured. Check song drags and file drops on a real Mac once tauri-apps/tauri#16373 is in a release.
+- The Windows and macOS numbers come from shared runner VMs. A run on real hardware would firm up the meter and memory numbers.

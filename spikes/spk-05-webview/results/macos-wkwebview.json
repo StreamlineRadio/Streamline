@@ -1,0 +1,1492 @@
+{
+	"dragMode": "html5",
+	"envVars": {
+		"GDK_BACKEND": null,
+		"WEBKIT_DISABLE_COMPOSITING_MODE": null,
+		"WEBKIT_DISABLE_DMABUF_RENDERER": null
+	},
+	"label": "macos-wkwebview",
+	"nativeDragDrop": false,
+	"os": "macos",
+	"phaseSeconds": 10,
+	"results": [
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 1032,
+					"name": "spk05-webview",
+					"pid": 4228,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 98287616,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 179,
+					"name": "com.apple.WebKit.Networking",
+					"pid": 4232,
+					"pss_bytes": null,
+					"role": "network",
+					"rss_bytes": 26624000,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 2161,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 4233,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 55492608,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 268,
+					"name": "com.apple.WebKit.GPU",
+					"pid": 4249,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 28786688,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 98287616,
+					"gpu": 28786688,
+					"network": 26624000,
+					"web": 55492608
+				},
+				"total": 209190912
+			},
+			"tag": "1 window, idle",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 1
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 0.179535909387127,
+					"gpu": 0.009974217188173722,
+					"network": 0.009974217188173722,
+					"web": 0.2294069953279956
+				},
+				"total": 0.42889133909147004
+			},
+			"js": {},
+			"kind": "phase",
+			"name": "idle, 1 window",
+			"wallMs": 10025.849459
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 3.6117216635654654,
+					"gpu": 0.37808656533192203,
+					"network": 0.0,
+					"web": 7.303040498779757
+				},
+				"total": 11.292848727677145
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 598,
+					"max": 56,
+					"mean": 16.789,
+					"p50": 17,
+					"p95": 19,
+					"p99": 27
+				},
+				"arrivalIntervalMs": {
+					"count": 231,
+					"max": 150,
+					"mean": 43.299,
+					"p50": 37,
+					"p95": 105,
+					"p99": 108
+				},
+				"count": 8,
+				"deliveryLatencyMs": {
+					"count": 232,
+					"max": 18.632,
+					"mean": 0.167,
+					"p50": 0.005,
+					"p95": 0.635,
+					"p99": 7.357
+				},
+				"drawTimeMs": {
+					"count": 146,
+					"max": 2,
+					"mean": 0.233,
+					"p50": 0,
+					"p95": 1,
+					"p99": 1
+				},
+				"drawnFrames": 146,
+				"longAnimationFramesOver50ms": 1,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 232,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "8 meters, dom, json",
+			"wallMs": 10050.608375
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 3.3175169202297945,
+					"gpu": 3.6938322723752637,
+					"network": 0.0,
+					"web": 8.566125779100812
+				},
+				"total": 15.57747497170587
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 600,
+					"max": 161,
+					"mean": 17.102,
+					"p50": 17,
+					"p95": 18,
+					"p99": 29
+				},
+				"arrivalIntervalMs": {
+					"count": 230,
+					"max": 118,
+					"mean": 44.026,
+					"p50": 35,
+					"p95": 106,
+					"p99": 110
+				},
+				"count": 8,
+				"deliveryLatencyMs": {
+					"count": 231,
+					"max": 130.387,
+					"mean": 1.89,
+					"p50": -0.019,
+					"p95": 1.146,
+					"p99": 66.686
+				},
+				"drawTimeMs": {
+					"count": 131,
+					"max": 4,
+					"mean": 0.275,
+					"p50": 0,
+					"p95": 1,
+					"p99": 2
+				},
+				"drawnFrames": 131,
+				"longAnimationFramesOver50ms": 2,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 231,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "8 meters, canvas, json",
+			"wallMs": 10097.913833
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 2.9731396660418374,
+					"gpu": 0.9677669382753632,
+					"network": 0.019953957490213673,
+					"web": 4.978512393808312
+				},
+				"total": 8.939372955615726
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 599,
+					"max": 38,
+					"mean": 16.743,
+					"p50": 17,
+					"p95": 19,
+					"p99": 25
+				},
+				"arrivalIntervalMs": {
+					"count": 207,
+					"max": 181,
+					"mean": 48.179,
+					"p50": 42,
+					"p95": 109,
+					"p99": 173
+				},
+				"count": 8,
+				"deliveryLatencyMs": {
+					"count": 208,
+					"max": 3.25,
+					"mean": 0.029,
+					"p50": -0.037,
+					"p95": 0.721,
+					"p99": 2.749
+				},
+				"drawTimeMs": {
+					"count": 118,
+					"max": 1,
+					"mean": 0.229,
+					"p50": 0,
+					"p95": 1,
+					"p99": 1
+				},
+				"drawnFrames": 118,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 208,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "8 meters, canvas-single, json",
+			"wallMs": 10023.074375
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 2.737310603828443,
+					"gpu": 0.27972517119414747,
+					"network": 0.0,
+					"web": 5.3047880680032975
+				},
+				"total": 8.32182384302589
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 600,
+					"max": 33,
+					"mean": 16.718,
+					"p50": 17,
+					"p95": 19,
+					"p99": 24
+				},
+				"arrivalIntervalMs": {
+					"count": 142,
+					"max": 186,
+					"mean": 70.077,
+					"p50": 40,
+					"p95": 180,
+					"p99": 183
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 143,
+					"max": 6.97,
+					"mean": 0.071,
+					"p50": -0.06,
+					"p95": 0.593,
+					"p99": 4.142
+				},
+				"drawTimeMs": {
+					"count": 75,
+					"max": 1,
+					"mean": 0.28,
+					"p50": 0,
+					"p95": 1,
+					"p99": 1
+				},
+				"drawnFrames": 75,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 143,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "32 meters, dom, json",
+			"wallMs": 10009.824958
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 3.015122731067815,
+					"gpu": 7.9806218822323025,
+					"network": 0.0,
+					"web": 13.941211043650195
+				},
+				"total": 24.936955656950314
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 589,
+					"max": 63,
+					"mean": 17.109,
+					"p50": 17,
+					"p95": 22,
+					"p99": 43
+				},
+				"arrivalIntervalMs": {
+					"count": 146,
+					"max": 199,
+					"mean": 68.13,
+					"p50": 43,
+					"p95": 178,
+					"p99": 182
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 147,
+					"max": 43.547,
+					"mean": 1.119,
+					"p50": -0.027,
+					"p95": 5.621,
+					"p99": 30.631
+				},
+				"drawTimeMs": {
+					"count": 81,
+					"max": 2,
+					"mean": 0.37,
+					"p50": 0,
+					"p95": 1,
+					"p99": 2
+				},
+				"drawnFrames": 81,
+				"longAnimationFramesOver50ms": 3,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 147,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "32 meters, canvas, json",
+			"wallMs": 10049.342167
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 2.50522352004333,
+					"gpu": 0.9581731391400785,
+					"network": 0.019961940398751633,
+					"web": 4.531360470516621
+				},
+				"total": 8.014719070098781
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 596,
+					"max": 39,
+					"mean": 16.826,
+					"p50": 17,
+					"p95": 20,
+					"p99": 26
+				},
+				"arrivalIntervalMs": {
+					"count": 140,
+					"max": 189,
+					"mean": 71.164,
+					"p50": 44,
+					"p95": 180,
+					"p99": 185
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 141,
+					"max": 6.458,
+					"mean": 0.084,
+					"p50": -0.018,
+					"p95": 0.714,
+					"p99": 2.11
+				},
+				"drawTimeMs": {
+					"count": 75,
+					"max": 3,
+					"mean": 0.493,
+					"p50": 0,
+					"p95": 1,
+					"p99": 3
+				},
+				"drawnFrames": 75,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 141,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "32 meters, canvas-single, json",
+			"wallMs": 10019.066083
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 3.3359007894004424,
+					"gpu": 0.3495704420030403,
+					"network": 0.0,
+					"web": 7.55072154726567
+				},
+				"total": 11.236192778669153
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 600,
+					"max": 38,
+					"mean": 16.758,
+					"p50": 17,
+					"p95": 19,
+					"p99": 23
+				},
+				"arrivalIntervalMs": {
+					"count": 146,
+					"max": 184,
+					"mean": 68.021,
+					"p50": 43,
+					"p95": 176,
+					"p99": 183
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 147,
+					"max": 11.318,
+					"mean": 0.165,
+					"p50": -0.073,
+					"p95": 1.009,
+					"p99": 4.264
+				},
+				"drawTimeMs": {
+					"count": 82,
+					"max": 2,
+					"mean": 0.5,
+					"p50": 0,
+					"p95": 1,
+					"p99": 2
+				},
+				"drawnFrames": 82,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 147,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "64 meters, dom, json",
+			"wallMs": 10012.288166999999
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 3.5692656305441557,
+					"gpu": 16.126319924074153,
+					"network": 0.0,
+					"web": 18.462747286686625
+				},
+				"total": 38.15833284130493
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 540,
+					"max": 99,
+					"mean": 18.709,
+					"p50": 17,
+					"p95": 38,
+					"p99": 56
+				},
+				"arrivalIntervalMs": {
+					"count": 148,
+					"max": 190,
+					"mean": 67.311,
+					"p50": 41,
+					"p95": 176,
+					"p99": 183
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 149,
+					"max": 54.045,
+					"mean": 1.981,
+					"p50": 0.188,
+					"p95": 14.967,
+					"p99": 51.491
+				},
+				"drawTimeMs": {
+					"count": 84,
+					"max": 2,
+					"mean": 0.714,
+					"p50": 1,
+					"p95": 2,
+					"p99": 2
+				},
+				"drawnFrames": 84,
+				"longAnimationFramesOver50ms": 8,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 149,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas, json",
+			"wallMs": 10058.091416
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 2.463758765151347,
+					"gpu": 1.1869930892834426,
+					"network": 0.0,
+					"web": 4.259210496840589
+				},
+				"total": 7.909962351275379
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 602,
+					"max": 46,
+					"mean": 16.719,
+					"p50": 17,
+					"p95": 20,
+					"p99": 24
+				},
+				"arrivalIntervalMs": {
+					"count": 146,
+					"max": 185,
+					"mean": 68.815,
+					"p50": 42,
+					"p95": 176,
+					"p99": 182
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 147,
+					"max": 18.741,
+					"mean": 0.204,
+					"p50": 0.118,
+					"p95": 0.674,
+					"p99": 1.895
+				},
+				"drawTimeMs": {
+					"count": 79,
+					"max": 6,
+					"mean": 0.544,
+					"p50": 0,
+					"p95": 1,
+					"p99": 6
+				},
+				"drawnFrames": 79,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 147,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas-single, json",
+			"wallMs": 10025.332167
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 6.448491354460175,
+					"gpu": 0.45776327516229626,
+					"network": 0.0,
+					"web": 12.877079957826334
+				},
+				"total": 19.783334587448806
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 602,
+					"max": 31,
+					"mean": 16.691,
+					"p50": 17,
+					"p95": 20,
+					"p99": 23
+				},
+				"arrivalIntervalMs": {
+					"count": 141,
+					"max": 186,
+					"mean": 70.34,
+					"p50": 47,
+					"p95": 175,
+					"p99": 184
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 142,
+					"max": 22.983,
+					"mean": 2.484,
+					"p50": 1.957,
+					"p95": 4.415,
+					"p99": 22.432
+				},
+				"drawTimeMs": {
+					"count": 76,
+					"max": 3,
+					"mean": 0.75,
+					"p50": 1,
+					"p95": 2,
+					"p99": 3
+				},
+				"drawnFrames": 76,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": true,
+				"receivedFrames": 142,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "64 meters, dom, raw",
+			"wallMs": 10048.862041999999
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 6.070818023416917,
+					"gpu": 23.292926575981383,
+					"network": 0.03961382070745134,
+					"web": 26.640294425761024
+				},
+				"total": 56.043652845866774
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 437,
+					"max": 117,
+					"mean": 23.195,
+					"p50": 17,
+					"p95": 70,
+					"p99": 107
+				},
+				"arrivalIntervalMs": {
+					"count": 150,
+					"max": 192,
+					"mean": 67.313,
+					"p50": 57,
+					"p95": 179,
+					"p99": 186
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 151,
+					"max": 91.291,
+					"mean": 7.369,
+					"p50": 3.039,
+					"p95": 32.773,
+					"p99": 60.765
+				},
+				"drawTimeMs": {
+					"count": 81,
+					"max": 7,
+					"mean": 1.346,
+					"p50": 1,
+					"p95": 3,
+					"p99": 7
+				},
+				"drawnFrames": 81,
+				"longAnimationFramesOver50ms": 47,
+				"missedFrames": 0,
+				"raw": true,
+				"receivedFrames": 151,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas, raw",
+			"wallMs": 10097.486
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 5.065006946313044,
+					"gpu": 2.38294618143468,
+					"network": 0.0,
+					"web": 9.20275868395067
+				},
+				"total": 16.650711811698393
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 601,
+					"max": 49,
+					"mean": 16.749,
+					"p50": 17,
+					"p95": 19,
+					"p99": 22
+				},
+				"arrivalIntervalMs": {
+					"count": 138,
+					"max": 183,
+					"mean": 71.993,
+					"p50": 34,
+					"p95": 180,
+					"p99": 182
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 139,
+					"max": 34.15,
+					"mean": 3.133,
+					"p50": 2.432,
+					"p95": 7.184,
+					"p99": 10.393
+				},
+				"drawTimeMs": {
+					"count": 72,
+					"max": 4,
+					"mean": 1.222,
+					"p50": 1,
+					"p95": 3,
+					"p99": 4
+				},
+				"drawnFrames": 72,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": true,
+				"receivedFrames": 139,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas-single, raw",
+			"wallMs": 10029.601250000002
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 4.865079957007173,
+					"gpu": 0.472337859903609,
+					"network": 0.0,
+					"web": 10.01356262995651
+				},
+				"total": 15.350980446867291
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 533,
+					"max": 381,
+					"mean": 19.111,
+					"p50": 17,
+					"p95": 21,
+					"p99": 27
+				},
+				"arrivalIntervalMs": {
+					"count": 160,
+					"max": 476,
+					"mean": 66.069,
+					"p50": 1,
+					"p95": 182,
+					"p99": 448
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 161,
+					"max": 324.327,
+					"mean": 28.423,
+					"p50": 0.597,
+					"p95": 221.315,
+					"p99": 317.416
+				},
+				"drawTimeMs": {
+					"count": 78,
+					"max": 5,
+					"mean": 0.756,
+					"p50": 1,
+					"p95": 2,
+					"p99": 5
+				},
+				"drawnFrames": 78,
+				"longAnimationFramesOver50ms": 4,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 161,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "32 meters, dom, json, sync command blocks the main thread 250 ms every 2 s",
+			"wallMs": 10585.643084000001
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 6563,
+					"name": "spk05-webview",
+					"pid": 4228,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 101416960,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 188,
+					"name": "com.apple.WebKit.Networking",
+					"pid": 4232,
+					"pss_bytes": null,
+					"role": "network",
+					"rss_bytes": 26542080,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 16201,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 4233,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 107495424,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 6335,
+					"name": "com.apple.WebKit.GPU",
+					"pid": 4249,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 39174144,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 101416960,
+					"gpu": 39174144,
+					"network": 26542080,
+					"web": 107495424
+				},
+				"total": 274628608
+			},
+			"tag": "1 window, after meter runs",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 1
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 7000,
+					"name": "spk05-webview",
+					"pid": 4228,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 104120320,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 203,
+					"name": "com.apple.WebKit.Networking",
+					"pid": 4232,
+					"pss_bytes": null,
+					"role": "network",
+					"rss_bytes": 26918912,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 16244,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 4233,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 107544576,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 6344,
+					"name": "com.apple.WebKit.GPU",
+					"pid": 4249,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 39174144,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 672,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7531,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 55394304,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 104120320,
+					"gpu": 39174144,
+					"network": 26918912,
+					"web": 162938880
+				},
+				"total": 333152256
+			},
+			"tag": "2 windows",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 2
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 7432,
+					"name": "spk05-webview",
+					"pid": 4228,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 104857600,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 211,
+					"name": "com.apple.WebKit.Networking",
+					"pid": 4232,
+					"pss_bytes": null,
+					"role": "network",
+					"rss_bytes": 26886144,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 16267,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 4233,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 106971136,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 6347,
+					"name": "com.apple.WebKit.GPU",
+					"pid": 4249,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 39026688,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 908,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7531,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 55508992,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 514,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7757,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 54886400,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 81,
+					"name": "com.apple.WebKit.Networking",
+					"pid": 7770,
+					"pss_bytes": null,
+					"role": "network",
+					"rss_bytes": 24674304,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 366,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7771,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 49233920,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 321,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7772,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 48578560,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 104857600,
+					"gpu": 39026688,
+					"network": 51560448,
+					"web": 315179008
+				},
+				"total": 510623744
+			},
+			"tag": "3 windows",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 3
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 7967,
+					"name": "spk05-webview",
+					"pid": 4228,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 105709568,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 221,
+					"name": "com.apple.WebKit.Networking",
+					"pid": 4232,
+					"pss_bytes": null,
+					"role": "network",
+					"rss_bytes": 26951680,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 16284,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 4233,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 104988672,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 6352,
+					"name": "com.apple.WebKit.GPU",
+					"pid": 4249,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 39026688,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 1163,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7531,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 56000512,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 792,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7757,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 55558144,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 85,
+					"name": "com.apple.WebKit.Networking",
+					"pid": 7770,
+					"pss_bytes": null,
+					"role": "network",
+					"rss_bytes": 24608768,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 373,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7771,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 49201152,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 330,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7772,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 48513024,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 804,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7777,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 58114048,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 105709568,
+					"gpu": 39026688,
+					"network": 51560448,
+					"web": 372375552
+				},
+				"total": 568672256
+			},
+			"tag": "4 windows",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 4
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 8573,
+					"name": "spk05-webview",
+					"pid": 4228,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 106643456,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 227,
+					"name": "com.apple.WebKit.Networking",
+					"pid": 4232,
+					"pss_bytes": null,
+					"role": "network",
+					"rss_bytes": 26951680,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 16302,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 4233,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 103923712,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 6354,
+					"name": "com.apple.WebKit.GPU",
+					"pid": 4249,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 39010304,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 1409,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7531,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 56344576,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 1033,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7757,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 55869440,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 86,
+					"name": "com.apple.WebKit.Networking",
+					"pid": 7770,
+					"pss_bytes": null,
+					"role": "network",
+					"rss_bytes": 24510464,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 373,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7771,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 49201152,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 330,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7772,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 48513024,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 1062,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7777,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 58638336,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 545,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 8042,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 54968320,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 106643456,
+					"gpu": 39010304,
+					"network": 51462144,
+					"web": 427458560
+				},
+				"total": 624574464
+			},
+			"tag": "5 windows",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 5
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 12.783789529616618,
+					"gpu": 0.47827115933094133,
+					"network": 0.03985592994424511,
+					"web": 36.1792204068885
+				},
+				"total": 49.4811370257803
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 599,
+					"max": 48,
+					"mean": 16.803,
+					"p50": 17,
+					"p95": 21,
+					"p99": 29
+				},
+				"arrivalIntervalMs": {
+					"count": 126,
+					"max": 208,
+					"mean": 79.429,
+					"p50": 45,
+					"p95": 183,
+					"p99": 188
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 127,
+					"max": 35.725,
+					"mean": 1.858,
+					"p50": 0.929,
+					"p95": 3.554,
+					"p99": 35.665
+				},
+				"drawTimeMs": {
+					"count": 65,
+					"max": 6,
+					"mean": 0.892,
+					"p50": 1,
+					"p95": 2,
+					"p99": 6
+				},
+				"drawnFrames": 65,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 127,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "5 windows: main 32 meters + 4 pop-outs x 8 meters, dom, json",
+			"wallMs": 10036.147708999999
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 10081,
+					"name": "spk05-webview",
+					"pid": 4228,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 107069440,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 247,
+					"name": "com.apple.WebKit.Networking",
+					"pid": 4232,
+					"pss_bytes": null,
+					"role": "network",
+					"rss_bytes": 27426816,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 17472,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 4233,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 105611264,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 6405,
+					"name": "com.apple.WebKit.GPU",
+					"pid": 4249,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 39010304,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 90,
+					"name": "com.apple.WebKit.Networking",
+					"pid": 7770,
+					"pss_bytes": null,
+					"role": "network",
+					"rss_bytes": 24444928,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 330,
+					"name": "com.apple.WebKit.WebContent",
+					"pid": 7772,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 48496640,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 107069440,
+					"gpu": 39010304,
+					"network": 51871744,
+					"web": 154107904
+				},
+				"total": 352059392
+			},
+			"tag": "1 window, after closing pop-outs",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"gpu": 0,
+					"network": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 1
+		}
+	],
+	"webviewEnv": {
+		"devicePixelRatio": 1,
+		"idleAnimationFrameMs": {
+			"count": 121,
+			"max": 21,
+			"mean": 16.653,
+			"p50": 17,
+			"p95": 19,
+			"p99": 20
+		},
+		"popoutOpenToFirstDrawMs": [984, 488, 773, 467],
+		"userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+		"webGl": "hardware"
+	}
+}

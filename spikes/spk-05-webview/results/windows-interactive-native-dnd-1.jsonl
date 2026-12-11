@@ -1,0 +1,20 @@
+{"event":{"page":"main","type":"loaded"},"t":1797014210723.5579,"window":"main"}
+{"event":{"page":"popout","type":"loaded"},"t":1797014210887.6052,"window":"module-1"}
+{"t":0,"window":"script","event":{"type":"step","step":"drag same window"}}
+{"event":{"songId":"1","type":"dragstart"},"t":1797014214196.0046,"window":"main"}
+{"event":{"dropEffect":"none","type":"dragend"},"t":1797014215454.096,"window":"main"}
+{"t":0,"window":"script","event":{"type":"step","step":"drag main to pop-out"}}
+{"event":{"songId":"2","type":"dragstart"},"t":1797014217258.9885,"window":"main"}
+{"event":{"dropEffect":"none","type":"dragend"},"t":1797014218517.6323,"window":"main"}
+{"t":0,"window":"script","event":{"type":"step","step":"file-manager drop: file onto main queue"}}
+{"event":{"paths":["C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.EQ2WGVFVbw\\song.flac"],"type":"native-enter","zone":null},"t":1797014221478.65,"window":"module-1"}
+{"event":{"type":"native-over","zone":null},"t":1797014221479.1182,"window":"module-1"}
+{"event":{"type":"native-leave","zone":null},"t":1797014221527.7168,"window":"module-1"}
+{"event":{"paths":["C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.EQ2WGVFVbw\\song.flac"],"type":"native-enter","zone":null},"t":1797014221578.4744,"window":"main"}
+{"event":{"type":"native-over","zone":null},"t":1797014221579.008,"window":"main"}
+{"event":{"paths":["C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.EQ2WGVFVbw\\song.flac"],"type":"native-drop","zone":"queue-main"},"t":1797014222381.8457,"window":"main"}
+{"t":0,"window":"script","event":{"type":"step","step":"file-manager drop: folder onto pop-out queue"}}
+{"event":{"paths":["C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.EQ2WGVFVbw\\album"],"type":"native-enter","zone":null},"t":1797014225401.0303,"window":"module-1"}
+{"event":{"type":"native-over","zone":null},"t":1797014225401.5134,"window":"module-1"}
+{"event":{"paths":["C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.EQ2WGVFVbw\\album"],"type":"native-drop","zone":"queue-popout"},"t":1797014226303.1797,"window":"module-1"}
+{"t":0,"window":"script","event":{"type":"step","step":"done"}}

@@ -1,0 +1,1293 @@
+{
+	"envVars": {
+		"GDK_BACKEND": "x11",
+		"WEBKIT_DISABLE_COMPOSITING_MODE": null,
+		"WEBKIT_DISABLE_DMABUF_RENDERER": null
+	},
+	"label": "x11-dmabuf",
+	"nativeDragDrop": false,
+	"os": "linux",
+	"phaseSeconds": 10,
+	"results": [
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 430,
+					"name": "spk05-webview",
+					"pid": 380587,
+					"pss_bytes": 91506688,
+					"role": "app",
+					"rss_bytes": 205967360,
+					"uss_bytes": 72552448
+				},
+				{
+					"cpu_ms": 40,
+					"name": "WebKitNetworkPr",
+					"pid": 380668,
+					"pss_bytes": 31966208,
+					"role": "network",
+					"rss_bytes": 67710976,
+					"uss_bytes": 24043520
+				},
+				{
+					"cpu_ms": 260,
+					"name": "WebKitWebProces",
+					"pid": 380694,
+					"pss_bytes": 143029248,
+					"role": "web",
+					"rss_bytes": 256499712,
+					"uss_bytes": 123404288
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 91506688,
+					"network": 31966208,
+					"web": 143029248
+				},
+				"total": 266502144
+			},
+			"rss": {
+				"byRole": {
+					"app": 205967360,
+					"network": 67710976,
+					"web": 256499712
+				},
+				"total": 530178048
+			},
+			"tag": "1 window, idle",
+			"uss": {
+				"byRole": {
+					"app": 72552448,
+					"network": 24043520,
+					"web": 123404288
+				},
+				"total": 220000256
+			},
+			"windows": 1
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 0.5960134713360765,
+					"network": 0.0,
+					"web": 0.09933557855601276
+				},
+				"total": 0.6953490498920892
+			},
+			"js": {},
+			"kind": "phase",
+			"name": "idle, 1 window",
+			"wallMs": 10066.886553
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 3.7731268727875515,
+					"network": 0.0,
+					"web": 11.220087805920876
+				},
+				"total": 14.993214678708428
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 628,
+					"max": 17,
+					"mean": 16.027,
+					"p50": 16,
+					"p95": 16,
+					"p99": 17
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 38,
+					"mean": 33.328,
+					"p50": 33,
+					"p95": 34,
+					"p99": 34
+				},
+				"count": 8,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": 4.047,
+					"mean": -0.866,
+					"p50": -0.935,
+					"p95": -0.36,
+					"p99": -0.268
+				},
+				"drawTimeMs": {
+					"count": 303,
+					"max": 1,
+					"mean": 0.195,
+					"p50": 0,
+					"p95": 1,
+					"p99": 1
+				},
+				"drawnFrames": 303,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 303,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "8 meters, dom, json",
+			"wallMs": 10071.222432
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 3.6706541890203477,
+					"network": 0.0,
+					"web": 9.027825167590583
+				},
+				"total": 12.698479356610932
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 628,
+					"max": 18,
+					"mean": 16.032,
+					"p50": 16,
+					"p95": 16,
+					"p99": 17
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 45,
+					"mean": 33.331,
+					"p50": 33,
+					"p95": 34,
+					"p99": 34
+				},
+				"count": 8,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": -0.007,
+					"mean": -0.859,
+					"p50": -0.911,
+					"p95": -0.288,
+					"p99": -0.245
+				},
+				"drawTimeMs": {
+					"count": 303,
+					"max": 3,
+					"mean": 0.31,
+					"p50": 0,
+					"p95": 1,
+					"p99": 1
+				},
+				"drawnFrames": 303,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 303,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "8 meters, canvas, json",
+			"wallMs": 10079.947087
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 4.364105206311405,
+					"network": 0.0,
+					"web": 9.52168408649761
+				},
+				"total": 13.885789292809015
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 628,
+					"max": 22,
+					"mean": 16.051,
+					"p50": 16,
+					"p95": 17,
+					"p99": 18
+				},
+				"arrivalIntervalMs": {
+					"count": 303,
+					"max": 36,
+					"mean": 33.333,
+					"p50": 33,
+					"p95": 34,
+					"p99": 35
+				},
+				"count": 8,
+				"deliveryLatencyMs": {
+					"count": 304,
+					"max": 2.375,
+					"mean": -0.744,
+					"p50": -0.619,
+					"p95": -0.278,
+					"p99": 0.716
+				},
+				"drawTimeMs": {
+					"count": 303,
+					"max": 1,
+					"mean": 0.205,
+					"p50": 0,
+					"p95": 1,
+					"p99": 1
+				},
+				"drawnFrames": 303,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 304,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "8 meters, canvas-single, json",
+			"wallMs": 10082.250065
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 4.267637166475022,
+					"network": 0.0,
+					"web": 21.33818583237511
+				},
+				"total": 25.605822998850133
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 627,
+					"max": 26,
+					"mean": 16.057,
+					"p50": 16,
+					"p95": 17,
+					"p99": 17
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 38,
+					"mean": 33.325,
+					"p50": 33,
+					"p95": 34,
+					"p99": 34
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": 3.563,
+					"mean": -0.675,
+					"p50": -0.697,
+					"p95": -0.361,
+					"p99": -0.028
+				},
+				"drawTimeMs": {
+					"count": 303,
+					"max": 1,
+					"mean": 0.472,
+					"p50": 0,
+					"p95": 1,
+					"p99": 1
+				},
+				"drawnFrames": 303,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 303,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "32 meters, dom, json",
+			"wallMs": 10075.833142000001
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 4.065372742910482,
+					"network": 0.0,
+					"web": 12.493584526993187
+				},
+				"total": 16.55895726990367
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 628,
+					"max": 20,
+					"mean": 16.03,
+					"p50": 16,
+					"p95": 16,
+					"p99": 17
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 34,
+					"mean": 33.331,
+					"p50": 33,
+					"p95": 34,
+					"p99": 34
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": 0.435,
+					"mean": -0.817,
+					"p50": -0.909,
+					"p95": -0.247,
+					"p99": -0.242
+				},
+				"drawTimeMs": {
+					"count": 303,
+					"max": 5,
+					"mean": 0.789,
+					"p50": 1,
+					"p95": 1,
+					"p99": 1
+				},
+				"drawnFrames": 303,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 303,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "32 meters, canvas, json",
+			"wallMs": 10085.176094
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 3.672541917172571,
+					"network": 0.0,
+					"web": 9.925788965331272
+				},
+				"total": 13.598330882503843
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 629,
+					"max": 17,
+					"mean": 16.024,
+					"p50": 16,
+					"p95": 16,
+					"p99": 17
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 35,
+					"mean": 33.334,
+					"p50": 33,
+					"p95": 34,
+					"p99": 34
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": -0.062,
+					"mean": -0.733,
+					"p50": -0.729,
+					"p95": -0.393,
+					"p99": -0.392
+				},
+				"drawTimeMs": {
+					"count": 303,
+					"max": 1,
+					"mean": 0.323,
+					"p50": 0,
+					"p95": 1,
+					"p99": 1
+				},
+				"drawnFrames": 303,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 303,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "32 meters, canvas-single, json",
+			"wallMs": 10074.765879999999
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 4.960276782603206,
+					"network": 0.0,
+					"web": 35.71399283474308
+				},
+				"total": 40.67426961734628
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 630,
+					"max": 24,
+					"mean": 16.032,
+					"p50": 16,
+					"p95": 16,
+					"p99": 17
+				},
+				"arrivalIntervalMs": {
+					"count": 303,
+					"max": 45,
+					"mean": 33.304,
+					"p50": 33,
+					"p95": 34,
+					"p99": 34
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 304,
+					"max": 10.313,
+					"mean": -0.507,
+					"p50": -0.602,
+					"p95": -0.265,
+					"p99": 1.398
+				},
+				"drawTimeMs": {
+					"count": 304,
+					"max": 2,
+					"mean": 0.918,
+					"p50": 1,
+					"p95": 1,
+					"p99": 2
+				},
+				"drawnFrames": 304,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 304,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "64 meters, dom, json",
+			"wallMs": 10080.082663000001
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 4.065255127882181,
+					"network": 0.0,
+					"web": 15.963562819244661
+				},
+				"total": 20.028817947126843
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 628,
+					"max": 18,
+					"mean": 16.032,
+					"p50": 16,
+					"p95": 16,
+					"p99": 17
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 35,
+					"mean": 33.325,
+					"p50": 33,
+					"p95": 34,
+					"p99": 34
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": 1.582,
+					"mean": -0.687,
+					"p50": -0.761,
+					"p95": -0.099,
+					"p99": -0.091
+				},
+				"drawTimeMs": {
+					"count": 303,
+					"max": 6,
+					"mean": 1.429,
+					"p50": 1,
+					"p95": 2,
+					"p99": 2
+				},
+				"drawnFrames": 303,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 303,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas, json",
+			"wallMs": 10085.467875999999
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 4.85717627309953,
+					"network": 0.0,
+					"web": 15.06715905124752
+				},
+				"total": 19.924335324347048
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 624,
+					"max": 21,
+					"mean": 16.136,
+					"p50": 16,
+					"p95": 17,
+					"p99": 18
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 39,
+					"mean": 33.331,
+					"p50": 33,
+					"p95": 34,
+					"p99": 35
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": 4.971,
+					"mean": -0.625,
+					"p50": -0.685,
+					"p95": -0.348,
+					"p99": 0.946
+				},
+				"drawTimeMs": {
+					"count": 303,
+					"max": 2,
+					"mean": 0.693,
+					"p50": 1,
+					"p95": 1,
+					"p99": 2
+				},
+				"drawnFrames": 303,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 303,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas-single, json",
+			"wallMs": 10088.16589
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 4.6607458237523405,
+					"network": 0.0,
+					"web": 32.030231937702254
+				},
+				"total": 36.6909777614546
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 629,
+					"max": 17,
+					"mean": 16.016,
+					"p50": 16,
+					"p95": 16,
+					"p99": 17
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 37,
+					"mean": 33.298,
+					"p50": 33,
+					"p95": 34,
+					"p99": 34
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": 9.905,
+					"mean": -0.244,
+					"p50": -0.436,
+					"p95": 0.229,
+					"p99": 1.281
+				},
+				"drawTimeMs": {
+					"count": 303,
+					"max": 3,
+					"mean": 0.845,
+					"p50": 1,
+					"p95": 1,
+					"p99": 2
+				},
+				"drawnFrames": 303,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": true,
+				"receivedFrames": 303,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "64 meters, dom, raw",
+			"wallMs": 10084.22295
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 4.663887381024881,
+					"network": 0.0,
+					"web": 16.8693798888134
+				},
+				"total": 21.53326726983828
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 629,
+					"max": 17,
+					"mean": 16.022,
+					"p50": 16,
+					"p95": 16,
+					"p99": 17
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 36,
+					"mean": 33.325,
+					"p50": 33,
+					"p95": 34,
+					"p99": 34
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": 2.819,
+					"mean": -0.246,
+					"p50": -0.182,
+					"p95": 0.155,
+					"p99": 0.816
+				},
+				"drawTimeMs": {
+					"count": 303,
+					"max": 4,
+					"mean": 1.399,
+					"p50": 1,
+					"p95": 2,
+					"p99": 3
+				},
+				"drawnFrames": 303,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": true,
+				"receivedFrames": 303,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas, raw",
+			"wallMs": 10077.430298
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 5.15774823859384,
+					"network": 0.0,
+					"web": 15.96918204641554
+				},
+				"total": 21.12693028500938
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 624,
+					"max": 18,
+					"mean": 16.128,
+					"p50": 16,
+					"p95": 17,
+					"p99": 18
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 37,
+					"mean": 33.334,
+					"p50": 33,
+					"p95": 34,
+					"p99": 34
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": 1.868,
+					"mean": -0.268,
+					"p50": -0.152,
+					"p95": 0.188,
+					"p99": 0.844
+				},
+				"drawTimeMs": {
+					"count": 303,
+					"max": 2,
+					"mean": 0.66,
+					"p50": 1,
+					"p95": 1,
+					"p99": 1
+				},
+				"drawnFrames": 303,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": true,
+				"receivedFrames": 303,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas-single, raw",
+			"wallMs": 10081.919007
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 3.9682456077746058,
+					"network": 0.0,
+					"web": 19.543609618289935
+				},
+				"total": 23.51185522606454
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 629,
+					"max": 21,
+					"mean": 16.049,
+					"p50": 16,
+					"p95": 17,
+					"p99": 17
+				},
+				"arrivalIntervalMs": {
+					"count": 303,
+					"max": 281,
+					"mean": 33.366,
+					"p50": 33,
+					"p95": 34,
+					"p99": 273
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 304,
+					"max": 246.458,
+					"mean": 15.866,
+					"p50": -0.606,
+					"p95": 146.463,
+					"p99": 239.462
+				},
+				"drawTimeMs": {
+					"count": 268,
+					"max": 2,
+					"mean": 0.631,
+					"p50": 1,
+					"p95": 1,
+					"p99": 1
+				},
+				"drawnFrames": 268,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 304,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "32 meters, dom, json, sync command blocks the main thread 250 ms every 2 s",
+			"wallMs": 10080.021237
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 7420,
+					"name": "spk05-webview",
+					"pid": 380587,
+					"pss_bytes": 101477376,
+					"role": "app",
+					"rss_bytes": 223870976,
+					"uss_bytes": 80154624
+				},
+				{
+					"cpu_ms": 40,
+					"name": "WebKitNetworkPr",
+					"pid": 380668,
+					"pss_bytes": 31967232,
+					"role": "network",
+					"rss_bytes": 67776512,
+					"uss_bytes": 24043520
+				},
+				{
+					"cpu_ms": 23300,
+					"name": "WebKitWebProces",
+					"pid": 380694,
+					"pss_bytes": 242839552,
+					"role": "web",
+					"rss_bytes": 359378944,
+					"uss_bytes": 220909568
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 101477376,
+					"network": 31967232,
+					"web": 242839552
+				},
+				"total": 376284160
+			},
+			"rss": {
+				"byRole": {
+					"app": 223870976,
+					"network": 67776512,
+					"web": 359378944
+				},
+				"total": 651026432
+			},
+			"tag": "1 window, after meter runs",
+			"uss": {
+				"byRole": {
+					"app": 80154624,
+					"network": 24043520,
+					"web": 220909568
+				},
+				"total": 325107712
+			},
+			"windows": 1
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 7670,
+					"name": "spk05-webview",
+					"pid": 380587,
+					"pss_bytes": 101854208,
+					"role": "app",
+					"rss_bytes": 229588992,
+					"uss_bytes": 82137088
+				},
+				{
+					"cpu_ms": 40,
+					"name": "WebKitNetworkPr",
+					"pid": 380668,
+					"pss_bytes": 30177280,
+					"role": "network",
+					"rss_bytes": 67784704,
+					"uss_bytes": 24051712
+				},
+				{
+					"cpu_ms": 23320,
+					"name": "WebKitWebProces",
+					"pid": 380694,
+					"pss_bytes": 221346816,
+					"role": "web",
+					"rss_bytes": 358617088,
+					"uss_bytes": 187731968
+				},
+				{
+					"cpu_ms": 620,
+					"name": "WebKitWebProces",
+					"pid": 390967,
+					"pss_bytes": 111073280,
+					"role": "web",
+					"rss_bytes": 245526528,
+					"uss_bytes": 80273408
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 101854208,
+					"network": 30177280,
+					"web": 332420096
+				},
+				"total": 464451584
+			},
+			"rss": {
+				"byRole": {
+					"app": 229588992,
+					"network": 67784704,
+					"web": 604143616
+				},
+				"total": 901517312
+			},
+			"tag": "2 windows",
+			"uss": {
+				"byRole": {
+					"app": 82137088,
+					"network": 24051712,
+					"web": 268005376
+				},
+				"total": 374194176
+			},
+			"windows": 2
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 8000,
+					"name": "spk05-webview",
+					"pid": 380587,
+					"pss_bytes": 100994048,
+					"role": "app",
+					"rss_bytes": 231350272,
+					"uss_bytes": 82685952
+				},
+				{
+					"cpu_ms": 40,
+					"name": "WebKitNetworkPr",
+					"pid": 380668,
+					"pss_bytes": 29130752,
+					"role": "network",
+					"rss_bytes": 67813376,
+					"uss_bytes": 24080384
+				},
+				{
+					"cpu_ms": 23330,
+					"name": "WebKitWebProces",
+					"pid": 380694,
+					"pss_bytes": 213351424,
+					"role": "web",
+					"rss_bytes": 358584320,
+					"uss_bytes": 187699200
+				},
+				{
+					"cpu_ms": 1000,
+					"name": "WebKitWebProces",
+					"pid": 390967,
+					"pss_bytes": 104960000,
+					"role": "web",
+					"rss_bytes": 247377920,
+					"uss_bytes": 82112512
+				},
+				{
+					"cpu_ms": 620,
+					"name": "WebKitWebProces",
+					"pid": 391145,
+					"pss_bytes": 102940672,
+					"role": "web",
+					"rss_bytes": 245321728,
+					"uss_bytes": 80089088
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 100994048,
+					"network": 29130752,
+					"web": 421252096
+				},
+				"total": 551376896
+			},
+			"rss": {
+				"byRole": {
+					"app": 231350272,
+					"network": 67813376,
+					"web": 851283968
+				},
+				"total": 1150447616
+			},
+			"tag": "3 windows",
+			"uss": {
+				"byRole": {
+					"app": 82685952,
+					"network": 24080384,
+					"web": 349900800
+				},
+				"total": 456667136
+			},
+			"windows": 3
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 8440,
+					"name": "spk05-webview",
+					"pid": 380587,
+					"pss_bytes": 100619264,
+					"role": "app",
+					"rss_bytes": 232890368,
+					"uss_bytes": 83025920
+				},
+				{
+					"cpu_ms": 40,
+					"name": "WebKitNetworkPr",
+					"pid": 380668,
+					"pss_bytes": 28435456,
+					"role": "network",
+					"rss_bytes": 67842048,
+					"uss_bytes": 24109056
+				},
+				{
+					"cpu_ms": 23350,
+					"name": "WebKitWebProces",
+					"pid": 380694,
+					"pss_bytes": 208985088,
+					"role": "web",
+					"rss_bytes": 358588416,
+					"uss_bytes": 187703296
+				},
+				{
+					"cpu_ms": 1390,
+					"name": "WebKitWebProces",
+					"pid": 390967,
+					"pss_bytes": 101947392,
+					"role": "web",
+					"rss_bytes": 248733696,
+					"uss_bytes": 83472384
+				},
+				{
+					"cpu_ms": 1020,
+					"name": "WebKitWebProces",
+					"pid": 391145,
+					"pss_bytes": 100780032,
+					"role": "web",
+					"rss_bytes": 247525376,
+					"uss_bytes": 82300928
+				},
+				{
+					"cpu_ms": 620,
+					"name": "WebKitWebProces",
+					"pid": 391307,
+					"pss_bytes": 94769152,
+					"role": "web",
+					"rss_bytes": 241627136,
+					"uss_bytes": 76263424
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 100619264,
+					"network": 28435456,
+					"web": 506481664
+				},
+				"total": 635536384
+			},
+			"rss": {
+				"byRole": {
+					"app": 232890368,
+					"network": 67842048,
+					"web": 1096474624
+				},
+				"total": 1397207040
+			},
+			"tag": "4 windows",
+			"uss": {
+				"byRole": {
+					"app": 83025920,
+					"network": 24109056,
+					"web": 429740032
+				},
+				"total": 536875008
+			},
+			"windows": 4
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 9000,
+					"name": "spk05-webview",
+					"pid": 380587,
+					"pss_bytes": 103113728,
+					"role": "app",
+					"rss_bytes": 237379584,
+					"uss_bytes": 85471232
+				},
+				{
+					"cpu_ms": 40,
+					"name": "WebKitNetworkPr",
+					"pid": 380668,
+					"pss_bytes": 27945984,
+					"role": "network",
+					"rss_bytes": 67870720,
+					"uss_bytes": 24137728
+				},
+				{
+					"cpu_ms": 23360,
+					"name": "WebKitWebProces",
+					"pid": 380694,
+					"pss_bytes": 205974528,
+					"role": "web",
+					"rss_bytes": 358383616,
+					"uss_bytes": 187498496
+				},
+				{
+					"cpu_ms": 1810,
+					"name": "WebKitWebProces",
+					"pid": 390967,
+					"pss_bytes": 100115456,
+					"role": "web",
+					"rss_bytes": 249712640,
+					"uss_bytes": 84447232
+				},
+				{
+					"cpu_ms": 1430,
+					"name": "WebKitWebProces",
+					"pid": 391145,
+					"pss_bytes": 99005440,
+					"role": "web",
+					"rss_bytes": 248557568,
+					"uss_bytes": 83333120
+				},
+				{
+					"cpu_ms": 1020,
+					"name": "WebKitWebProces",
+					"pid": 391307,
+					"pss_bytes": 95345664,
+					"role": "web",
+					"rss_bytes": 244924416,
+					"uss_bytes": 79646720
+				},
+				{
+					"cpu_ms": 670,
+					"name": "WebKitWebProces",
+					"pid": 391463,
+					"pss_bytes": 95873024,
+					"role": "web",
+					"rss_bytes": 245555200,
+					"uss_bytes": 80191488
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 103113728,
+					"network": 27945984,
+					"web": 596314112
+				},
+				"total": 727373824
+			},
+			"rss": {
+				"byRole": {
+					"app": 237379584,
+					"network": 67870720,
+					"web": 1347133440
+				},
+				"total": 1652383744
+			},
+			"tag": "5 windows",
+			"uss": {
+				"byRole": {
+					"app": 85471232,
+					"network": 24137728,
+					"web": 515117056
+				},
+				"total": 624726016
+			},
+			"windows": 5
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 15.144624410398539,
+					"network": 0.0,
+					"web": 63.94396973279383
+				},
+				"total": 79.08859414319237
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 629,
+					"max": 25,
+					"mean": 16.052,
+					"p50": 16,
+					"p95": 17,
+					"p99": 18
+				},
+				"arrivalIntervalMs": {
+					"count": 303,
+					"max": 40,
+					"mean": 33.327,
+					"p50": 33,
+					"p95": 34,
+					"p99": 35
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 304,
+					"max": 6.983,
+					"mean": -0.756,
+					"p50": -0.679,
+					"p95": -0.338,
+					"p99": 0.656
+				},
+				"drawTimeMs": {
+					"count": 304,
+					"max": 3,
+					"mean": 0.641,
+					"p50": 1,
+					"p95": 1,
+					"p99": 2
+				},
+				"drawnFrames": 304,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 304,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "5 windows: main 32 meters + 4 pop-outs x 8 meters, dom, json",
+			"wallMs": 10102.594548000001
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 10820,
+					"name": "spk05-webview",
+					"pid": 380587,
+					"pss_bytes": 105994240,
+					"role": "app",
+					"rss_bytes": 230178816,
+					"uss_bytes": 82927616
+				},
+				{
+					"cpu_ms": 40,
+					"name": "WebKitNetworkPr",
+					"pid": 380668,
+					"pss_bytes": 31678464,
+					"role": "network",
+					"rss_bytes": 67596288,
+					"uss_bytes": 23670784
+				},
+				{
+					"cpu_ms": 25600,
+					"name": "WebKitWebProces",
+					"pid": 380694,
+					"pss_bytes": 262291456,
+					"role": "web",
+					"rss_bytes": 378908672,
+					"uss_bytes": 240308224
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 105994240,
+					"network": 31678464,
+					"web": 262291456
+				},
+				"total": 399964160
+			},
+			"rss": {
+				"byRole": {
+					"app": 230178816,
+					"network": 67596288,
+					"web": 378908672
+				},
+				"total": 676683776
+			},
+			"tag": "1 window, after closing pop-outs",
+			"uss": {
+				"byRole": {
+					"app": 82927616,
+					"network": 23670784,
+					"web": 240308224
+				},
+				"total": 346906624
+			},
+			"windows": 1
+		}
+	],
+	"webviewEnv": {
+		"devicePixelRatio": 1,
+		"idleAnimationFrameMs": {
+			"count": 125,
+			"max": 17,
+			"mean": 15.992,
+			"p50": 16,
+			"p95": 16,
+			"p99": 17
+		},
+		"popoutOpenToFirstDrawMs": [275, 306, 269, 281],
+		"userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15",
+		"webGl": "hardware"
+	}
+}

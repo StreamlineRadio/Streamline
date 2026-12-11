@@ -1,0 +1,125 @@
+:root {
+	color-scheme: dark;
+	font-family: system-ui, sans-serif;
+	font-size: 12px;
+	background: #111827;
+	color: #e5e7eb;
+}
+
+body {
+	margin: 0;
+}
+
+.fixed {
+	position: absolute;
+}
+
+#songs {
+	top: 10px;
+	left: 10px;
+	width: 220px;
+}
+
+.song {
+	height: 28px;
+	margin-bottom: 2px;
+	padding: 0 8px;
+	line-height: 28px;
+	background: #1f2937;
+	cursor: grab;
+	user-select: none;
+}
+
+.drop-zone {
+	height: 96px;
+	border: 2px dashed #4b5563;
+	padding: 4px;
+}
+
+#queue-main {
+	top: 10px;
+	left: 260px;
+	width: 220px;
+}
+
+#queue-popout {
+	top: 10px;
+	left: 10px;
+	width: 380px;
+}
+
+#text-field,
+#popout-text {
+	top: 130px;
+	left: 10px;
+	width: 220px;
+}
+
+#play-button {
+	top: 130px;
+	left: 260px;
+}
+
+#status {
+	top: 10px;
+	left: 520px;
+}
+
+#meters {
+	top: 170px;
+	left: 10px;
+	right: 10px;
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+	gap: 2px 12px;
+}
+
+.meter {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	height: 20px;
+}
+
+.meter-label {
+	width: 28px;
+	color: #9ca3af;
+}
+
+.bars {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.bar {
+	position: relative;
+	width: 200px;
+	height: 8px;
+	overflow: hidden;
+	background: #1f2937;
+}
+
+.fill {
+	position: absolute;
+	inset: 0;
+	background: #22c55e;
+	transform-origin: left center;
+	will-change: transform;
+}
+
+.peak {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 2px;
+	height: 8px;
+	background: #f59e0b;
+	will-change: transform;
+}
+
+.readout {
+	width: 40px;
+	font-family: monospace;
+	text-align: right;
+}

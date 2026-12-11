@@ -3039,6 +3039,7 @@ version = "0.0.1"
 dependencies = [
  "specta",
  "specta-typescript",
+ "streamline-core",
  "tauri",
  "tauri-build",
  "tauri-specta",
@@ -3051,6 +3052,9 @@ version = "0.0.1"
 [[package]]
 name = "streamline-core"
 version = "0.0.1"
+dependencies = [
+ "tokio",
+]
 
 [[package]]
 name = "streamline-db"

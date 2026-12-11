@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -7,11 +8,12 @@ use streamline_encode::{
     STATUS_INTERVAL,
 };
 
-/// Writes one byte per input frame, optionally slowly or with an error.
+/// Writes one byte per input frame, optionally slowly, with an error or with a panic.
 struct FakeCodec {
     bitrate_kbps: u32,
     delay: Duration,
     fail: bool,
+    panic: bool,
 }
 
 impl FakeCodec {
@@ -20,6 +22,7 @@ impl FakeCodec {
             bitrate_kbps,
             delay: Duration::ZERO,
             fail: false,
+            panic: false,
         }
     }
 }
@@ -33,6 +36,7 @@ impl Codec for FakeCodec {
         if self.fail {
             return Err(CodecError("broken codec".into()));
         }
+        assert!(!self.panic, "codec bug");
         thread::sleep(self.delay);
         out.resize(out.len() + pcm.len() / 2, 0);
         Ok(())
@@ -157,10 +161,38 @@ fn a_codec_error_fails_the_encoder() {
 }
 
 #[test]
+fn a_codec_panic_fails_the_encoder() {
+    let codec = FakeCodec {
+        panic: true,
+        ..FakeCodec::new(128)
+    };
+    let (encoder, mut writer, _reader, statuses) = start(codec);
+    push_seconds(&mut writer, 0.1);
+
+    let (_, status) = statuses
+        .iter()
+        .find(|(_, status)| status.state == EncoderState::Failed)
+        .expect("the status stays Running after a codec panic");
+    assert_eq!(
+        status.last_error,
+        Some(CodecError("panicked: codec bug".into()))
+    );
+    drop(encoder);
+}
+
+#[test]
 fn listeners_reported_by_the_sink_show_in_the_status() {
     let (encoder, _writer, reader, statuses) = start(FakeCodec::new(128));
     reader.set_listeners(7);
     drop(encoder);
 
     assert_eq!(last_status(&statuses).listeners, Some(7));
+}
+
+#[test]
+fn a_bitrate_of_zero_is_rejected() {
+    let error = Encoder::start(Box::new(FakeCodec::new(0)), |_| {})
+        .err()
+        .expect("bitrate 0 starts an encoder");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }

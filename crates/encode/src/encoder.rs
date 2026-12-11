@@ -1,6 +1,8 @@
 //! One encoder: a PCM ring in, an encoder thread, and a byte ring out.
 
+use std::any::Any;
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
@@ -81,11 +83,17 @@ pub struct Encoder {
 impl Encoder {
     /// Starts an encoder thread. The tap feeds the [`PcmWriter`] and the sink drains the
     /// [`ByteReader`]. `on_status` runs on the encoder thread, every [`STATUS_INTERVAL`] and once
-    /// at the end.
+    /// at the end. A codec with a bitrate of 0 is rejected with [`io::ErrorKind::InvalidInput`].
     pub fn start(
         codec: Box<dyn Codec>,
         on_status: impl FnMut(EncoderStatus) + Send + 'static,
     ) -> io::Result<(Encoder, PcmWriter, ByteReader)> {
+        if codec.bitrate_kbps() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the codec bitrate must be above 0",
+            ));
+        }
         let (writer, input) =
             pcm_ring(PCM_RING_SECONDS * INPUT_SAMPLE_RATE as usize * INPUT_CHANNELS);
         let byte_capacity = codec.bitrate_kbps() as usize * 125 * BYTE_RING_SECONDS;
@@ -144,6 +152,14 @@ struct Output {
     listeners: AtomicU32,
 }
 
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown cause")
+}
+
 struct Worker {
     codec: Box<dyn Codec>,
     input: PcmReader,
@@ -154,28 +170,44 @@ struct Worker {
 
 impl Worker {
     fn run(mut self, stop: &AtomicBool, mut on_status: impl FnMut(EncoderStatus)) {
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            self.encode_until_stopped(stop, &mut on_status)
+        }))
+        .unwrap_or_else(|payload| {
+            Err(CodecError(format!(
+                "panicked: {}",
+                panic_message(&*payload)
+            )))
+        });
+        on_status(match outcome {
+            Ok(()) => self.status(EncoderState::Stopped, None),
+            Err(err) => self.status(EncoderState::Failed, Some(err)),
+        });
+    }
+
+    fn encode_until_stopped(
+        &mut self,
+        stop: &AtomicBool,
+        on_status: &mut impl FnMut(EncoderStatus),
+    ) -> Result<(), CodecError> {
         let mut pcm = vec![0.0; CHUNK_FRAMES * INPUT_CHANNELS];
         on_status(self.status(EncoderState::Running, None));
         let mut last_status = Instant::now();
-        let result = loop {
+        loop {
             if stop.load(Ordering::Acquire) {
-                break self.drain_and_finish(&mut pcm);
+                return self.drain_and_finish(&mut pcm);
             }
             let count = self.input.pop(&mut pcm);
             if count == 0 {
                 thread::sleep(IDLE_POLL);
-            } else if let Err(err) = self.encode(&pcm[..count]) {
-                break Err(err);
+            } else {
+                self.encode(&pcm[..count])?;
             }
             if last_status.elapsed() >= STATUS_INTERVAL {
                 on_status(self.status(EncoderState::Running, None));
                 last_status = Instant::now();
             }
-        };
-        on_status(match result {
-            Ok(()) => self.status(EncoderState::Stopped, None),
-            Err(err) => self.status(EncoderState::Failed, Some(err)),
-        });
+        }
     }
 
     fn encode(&mut self, pcm: &[f32]) -> Result<(), CodecError> {

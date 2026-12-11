@@ -1,11 +1,18 @@
 import { svelte } from '@sveltejs/vite-plugin-svelte';
-import { defineConfig } from 'vite';
+import tailwindcss from '@tailwindcss/vite';
+import { svelteTesting } from '@testing-library/svelte/vite';
+import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
-	plugins: [svelte()],
+	plugins: [tailwindcss(), svelte(), svelteTesting()],
 	clearScreen: false,
 	server: {
 		port: 1420,
 		strictPort: true
+	},
+	test: {
+		environment: 'jsdom',
+		include: ['src/**/*.spec.ts'],
+		setupFiles: ['./vitest.setup.ts']
 	}
 });

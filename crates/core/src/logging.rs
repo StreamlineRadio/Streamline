@@ -40,12 +40,17 @@ pub fn init(log_dir: &Path) -> Result<LogGuard, Box<dyn Error>> {
     Ok(guard)
 }
 
-/// From now on, this secret's value is masked in every log line.
+/// From now on, this secret's value is masked in every log line, also where a `Debug` field
+/// escapes it.
 pub fn register_secret(secret: &SecretString) {
-    SECRETS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(secret.clone());
+    let value = secret.expose_secret();
+    let debug_form = format!("{value:?}");
+    let escaped = &debug_form[1..debug_form.len() - 1];
+    let mut secrets = SECRETS.lock().unwrap_or_else(PoisonError::into_inner);
+    secrets.push(secret.clone());
+    if escaped != value {
+        secrets.push(SecretString::from(escaped));
+    }
 }
 
 /// Debug builds panic when this thread logs anything.
@@ -204,6 +209,16 @@ mod tests {
     }
 
     #[test]
+    fn masks_registered_secrets_in_their_debug_escaped_form() {
+        let value = r#"it's "quoted" \ done"#;
+        register_secret(&SecretString::from(value));
+        assert_eq!(
+            redact(&format!("reply={value:?} raw={value}")),
+            r#"reply="[REDACTED]" raw=[REDACTED]"#
+        );
+    }
+
+    #[test]
     fn an_empty_secret_masks_nothing() {
         register_secret(&SecretString::from(""));
         assert_eq!(redact("nothing to hide"), "nothing to hide");
@@ -215,6 +230,8 @@ mod tests {
         let (subscriber, guard) = build(log_dir.path(), false).unwrap();
         let password = SecretString::from("hackme-in-the-log");
         register_secret(&password);
+        let escaped_password = SecretString::from(r#"hackme"with\escapes"#);
+        register_secret(&escaped_password);
 
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(?password, "encoder config");
@@ -225,6 +242,14 @@ mod tests {
             tracing::error!(
                 "stream failed: server rejected {}",
                 password.expose_secret()
+            );
+            tracing::warn!(reply = escaped_password.expose_secret(), "server reply");
+            tracing::info!(
+                url = format!(
+                    "icecast://source:{}@localhost:8000/live",
+                    escaped_password.expose_secret()
+                ),
+                "stream reconnecting"
             );
         });
         drop(guard);
@@ -240,6 +265,8 @@ mod tests {
         assert!(contents.contains("encoder config"));
         assert!(contents.contains("stream connecting"));
         assert!(contents.contains("stream failed"));
+        assert!(contents.contains("server reply"));
+        assert!(contents.contains("stream reconnecting"));
         assert!(!contents.contains("hackme"), "{contents}");
     }
 

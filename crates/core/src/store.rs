@@ -431,21 +431,21 @@ impl Subscription {
 /// Applying a message needs a fresh snapshot first: subscribe again.
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
-struct ResyncNeeded;
+pub(crate) struct ResyncNeeded;
 
 /// A subscriber's copy of the store, following the subscriber rules: a snapshot replaces
 /// everything, and any other message must carry the same epoch and the next seq. The webview
 /// keeps its own copy in TypeScript; this one pins down the rules in tests.
 #[cfg(test)]
 #[derive(Debug, Default)]
-struct StoreMirror {
+pub(crate) struct StoreMirror {
     position: Option<(u32, u32)>,
     entries: BTreeMap<EntryKey, Map<String, Value>>,
 }
 
 #[cfg(test)]
 impl StoreMirror {
-    fn apply(&mut self, message: &StoreMessage) -> Result<(), ResyncNeeded> {
+    pub(crate) fn apply(&mut self, message: &StoreMessage) -> Result<(), ResyncNeeded> {
         if let StoreMessage::Snapshot {
             epoch,
             seq,
@@ -503,7 +503,7 @@ impl StoreMirror {
         }
     }
 
-    fn state(&self, instance: &str, interface: &str) -> Option<&Map<String, Value>> {
+    pub(crate) fn state(&self, instance: &str, interface: &str) -> Option<&Map<String, Value>> {
         self.entries
             .get(&(instance.to_owned(), interface.to_owned()))
     }

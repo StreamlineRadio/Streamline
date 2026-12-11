@@ -4,6 +4,7 @@ const APP_COMMANDS: &[&str] = &[
     "app_version",
     "store_ack",
     "store_subscribe",
+    "toast_close",
     "open_url",
     "reveal_path",
     "open_logs_folder",

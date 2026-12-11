@@ -7,6 +7,7 @@
 		"allow-app-version",
 		"allow-store-ack",
 		"allow-store-subscribe",
+		"allow-toast-close",
 		"allow-open-url",
 		"allow-reveal-path",
 		"allow-open-logs-folder",

@@ -79,6 +79,12 @@ fn popout_window_cannot_call_system_commands() {
 }
 
 #[test]
+fn only_the_main_window_closes_toasts() {
+    let denied = invoke_from("module-deck-1", "toast_close").expect_err("pop-out closed a toast");
+    assert!(denied.to_string().contains("not allowed"), "{denied}");
+}
+
+#[test]
 fn unknown_window_gets_no_commands() {
     assert!(invoke_from("injected", "app_version").is_err());
 }

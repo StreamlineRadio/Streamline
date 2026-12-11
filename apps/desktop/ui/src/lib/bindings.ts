@@ -26,6 +26,8 @@ export const commands = {
 	pickFiles: (filters: FileFilter[], multiple: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("pick_files", { filters, multiple }, options),
 	/** Lets the user pick one folder, or several with `multiple`. Empty when they cancel. */
 	pickFolders: (multiple: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("pick_folders", { multiple }, options),
+	/** The toast's countdown ended, or the user dismissed it or clicked its action. */
+	toastClose: (toastId: number, actionClicked: boolean, options?: InvokeOptions) => __TAURI_INVOKE<void>("toast_close", { toastId, actionClicked }, options),
 };
 
 /** Built-in Tauri events */
@@ -78,6 +80,35 @@ export type LiveValue = {
 	value: unknown,
 };
 
+/**  A toast as the webview gets it, in the `open` list of the toasts interface. */
+export type OpenToast = OpenToast_Serialize | OpenToast_Deserialize;
+
+/**  A toast as the webview gets it, in the `open` list of the toasts interface. */
+export type OpenToast_Deserialize = {
+	id: number,
+	kind: ToastKind,
+	/**  A Paraglide message key. */
+	messageKey: string,
+	/**  The values the message takes. */
+	params: { [key in string]: unknown },
+	countdownMs?: number | null,
+	/**  The Paraglide message key of the action button's label, if the toast has one. */
+	actionKey?: string | null,
+};
+
+/**  A toast as the webview gets it, in the `open` list of the toasts interface. */
+export type OpenToast_Serialize = {
+	id: number,
+	kind: ToastKind,
+	/**  A Paraglide message key. */
+	messageKey: string,
+	/**  The values the message takes. */
+	params: { [key in string]: unknown },
+	countdownMs: number | null,
+	/**  The Paraglide message key of the action button's label, if the toast has one. */
+	actionKey: string | null,
+};
+
 export type OsInfo = {
 	name: string,
 	version: string,
@@ -94,6 +125,8 @@ export type StoreMessage = { kind: "snapshot"; epoch: number; seq: number; entri
 
 /**  The channel a batch was sent on. */
 export type StoreStream = "messages" | "live";
+
+export type ToastKind = "success" | "info" | "warning" | "error";
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

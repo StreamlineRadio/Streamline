@@ -16,6 +16,7 @@ use streamline_core::logging;
 use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::store::Store;
+use streamline_core::toasts::Toasts;
 
 fn main() {
     let context = tauri::generate_context!();
@@ -35,13 +36,17 @@ fn main() {
         move || background_pool.shutdown()
     });
 
+    let store = Arc::new(Store::new(store_epoch()));
+    let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+
     let exit_code = tauri::Builder::default()
         .plugin(plugins::opener())
         .plugin(plugins::dialog())
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
         .manage(background_pool)
-        .manage(Arc::new(Store::new(store_epoch())))
+        .manage(store)
+        .manage(toasts)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(state::on_window_event)

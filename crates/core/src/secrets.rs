@@ -679,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn the_obfuscated_copy_is_zeroized_when_dropped() {
+    fn the_obfuscated_copy_is_zeroizing_and_round_trips() {
         let blob: Zeroizing<Vec<u8>> = obfuscate(b"hackme");
 
         assert_ne!(blob.as_slice(), b"hackme");

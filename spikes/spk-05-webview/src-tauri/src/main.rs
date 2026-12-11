@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,7 @@ struct SpikeConfig {
     event_log: Option<PathBuf>,
     control_file: Option<PathBuf>,
     native_drag_drop: bool,
+    drag_mode: String,
     phase_seconds: u64,
     run_label: String,
 }
@@ -32,6 +33,7 @@ impl SpikeConfig {
             event_log: env_path("SPK05_EVENT_LOG"),
             control_file: env_path("SPK05_CONTROL"),
             native_drag_drop: std::env::var("SPK05_NATIVE_DND").as_deref() == Ok("1"),
+            drag_mode: std::env::var("SPK05_DRAG").unwrap_or_else(|_| "html5".into()),
             phase_seconds: std::env::var("SPK05_PHASE_SECONDS")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -208,8 +210,8 @@ fn sum_by_role<F: Fn(&ProcessSample) -> u64>(
     json!({ "total": total, "byRole": by_role })
 }
 
-fn append_event_log(config: &SpikeConfig, line: &Value) {
-    let Some(path) = &config.event_log else {
+fn append_event_log(event_log: Option<&Path>, line: &Value) {
+    let Some(path) = event_log else {
         return;
     };
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
@@ -224,6 +226,7 @@ fn bench_config(config: State<'_, SpikeConfig>) -> Value {
         "phaseSeconds": config.phase_seconds,
         "label": config.run_label,
         "nativeDragDrop": config.native_drag_drop,
+        "dragMode": config.drag_mode,
     })
 }
 
@@ -367,7 +370,9 @@ async fn open_popout(
     if !config.native_drag_drop {
         builder = builder.disable_drag_drop_handler();
     }
-    builder.build().map(|_| ()).map_err(|err| err.to_string())
+    let window = builder.build().map_err(|err| err.to_string())?;
+    install_webview2_file_path_bridge(&window, config.event_log.clone());
+    Ok(())
 }
 
 /// Sync on purpose: shows what a slow sync command does to Channel delivery.
@@ -391,8 +396,121 @@ fn popout_ready(app: AppHandle, window: tauri::WebviewWindow) {
 #[tauri::command]
 fn log_event(config: State<'_, SpikeConfig>, window: tauri::WebviewWindow, event: Value) {
     let line = json!({ "t": now_epoch_ms(), "window": window.label(), "event": event });
-    append_event_log(&config, &line);
+    append_event_log(config.event_log.as_deref(), &line);
 }
+
+/// A pointer drag released outside its window: find the window under the cursor and hand it
+/// the drop in its own CSS pixels. Needs a global cursor position, which Wayland doesn't give.
+#[tauri::command]
+async fn pointer_drop_outside(
+    app: AppHandle,
+    config: State<'_, SpikeConfig>,
+    window: tauri::WebviewWindow,
+    song: Value,
+) -> Result<(), String> {
+    let cursor = app.cursor_position().map_err(|err| err.to_string());
+    let target = cursor.as_ref().ok().and_then(|cursor| {
+        app.webview_windows().into_values().find_map(|candidate| {
+            let origin = candidate.inner_position().ok()?;
+            let size = candidate.inner_size().ok()?;
+            let scale = candidate.scale_factor().ok()?;
+            let x = cursor.x - origin.x as f64;
+            let y = cursor.y - origin.y as f64;
+            let inside = x >= 0.0 && y >= 0.0 && x < size.width as f64 && y < size.height as f64;
+            (inside && candidate.label() != window.label())
+                .then(|| (candidate.label().to_string(), x / scale, y / scale))
+        })
+    });
+    let line = json!({
+        "t": now_epoch_ms(),
+        "window": window.label(),
+        "event": {
+            "type": "pointer-drop-outside",
+            "cursor": cursor.as_ref().map(|cursor| [cursor.x, cursor.y]).ok(),
+            "cursorError": cursor.as_ref().err(),
+            "target": target.as_ref().map(|(label, _, _)| label),
+        },
+    });
+    append_event_log(config.event_log.as_deref(), &line);
+    if let Some((label, x, y)) = target {
+        let payload = json!({ "x": x, "y": y, "song": song, "from": window.label() });
+        app.emit_to(label.as_str(), "pointer-drop", payload)
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+/// WebView2 only. The page posts dropped `File`s (and `FileSystemHandle`s) with
+/// `chrome.webview.postMessageWithAdditionalObjects`; WebView2 hands the host their paths.
+/// Tauri's own IPC handler sees the same message, fails to parse it and logs a console error.
+#[cfg(windows)]
+fn install_webview2_file_path_bridge(window: &tauri::WebviewWindow, event_log: Option<PathBuf>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2File, ICoreWebView2FileSystemHandle,
+        ICoreWebView2WebMessageReceivedEventArgs2, COREWEBVIEW2_FILE_SYSTEM_HANDLE_KIND,
+        COREWEBVIEW2_FILE_SYSTEM_HANDLE_KIND_DIRECTORY,
+    };
+    use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
+    use windows_core::{Interface, PWSTR};
+
+    let label = window.label().to_string();
+    let _ = window.with_webview(move |platform| unsafe {
+        let Ok(core_webview) = platform.controller().CoreWebView2() else {
+            return;
+        };
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut message = PWSTR::null();
+            if args.TryGetWebMessageAsString(&mut message).is_err() {
+                return Ok(());
+            }
+            let message = take_pwstr(message);
+            if !message.starts_with("spk05-drop-") {
+                return Ok(());
+            }
+            let objects = args
+                .cast::<ICoreWebView2WebMessageReceivedEventArgs2>()?
+                .AdditionalObjects()?;
+            let mut count = 0;
+            objects.Count(&mut count)?;
+            let mut items = Vec::new();
+            for index in 0..count {
+                let object = objects.GetValueAtIndex(index)?;
+                let mut path = PWSTR::null();
+                if let Ok(file) = object.cast::<ICoreWebView2File>() {
+                    file.Path(&mut path)?;
+                    items.push(json!({ "kind": "File", "path": take_pwstr(path) }));
+                } else if let Ok(handle) = object.cast::<ICoreWebView2FileSystemHandle>() {
+                    let mut kind = COREWEBVIEW2_FILE_SYSTEM_HANDLE_KIND::default();
+                    handle.Kind(&mut kind)?;
+                    handle.Path(&mut path)?;
+                    let kind = if kind == COREWEBVIEW2_FILE_SYSTEM_HANDLE_KIND_DIRECTORY {
+                        "FileSystemDirectoryHandle"
+                    } else {
+                        "FileSystemFileHandle"
+                    };
+                    items.push(json!({ "kind": kind, "path": take_pwstr(path) }));
+                } else {
+                    items.push(json!({ "kind": "unknown" }));
+                }
+            }
+            let line = json!({
+                "t": now_epoch_ms(),
+                "window": label,
+                "event": { "type": "webview2-paths", "message": message, "items": items },
+            });
+            append_event_log(event_log.as_deref(), &line);
+            Ok(())
+        }));
+        let mut token = 0;
+        let _ = core_webview.add_WebMessageReceived(&handler, &mut token);
+    });
+}
+
+#[cfg(not(windows))]
+fn install_webview2_file_path_bridge(_window: &tauri::WebviewWindow, _event_log: Option<PathBuf>) {}
 
 #[tauri::command]
 fn bench_finish(
@@ -406,6 +524,7 @@ fn bench_finish(
             "label": config.run_label,
             "os": std::env::consts::OS,
             "nativeDragDrop": config.native_drag_drop,
+            "dragMode": config.drag_mode,
             "phaseSeconds": config.phase_seconds,
             "webviewEnv": env,
             "envVars": {
@@ -456,6 +575,7 @@ fn main() {
     let config = SpikeConfig::from_env();
     let native_drag_drop = config.native_drag_drop;
     let control_file = config.control_file.clone();
+    let event_log = config.event_log.clone();
     tauri::Builder::default()
         .manage(config)
         .manage(SpikeState::default())
@@ -471,6 +591,7 @@ fn main() {
             close_popout,
             popout_ready,
             log_event,
+            pointer_drop_outside,
             bench_finish,
         ])
         .setup(move |app| {
@@ -482,7 +603,8 @@ fn main() {
             if !native_drag_drop {
                 builder = builder.disable_drag_drop_handler();
             }
-            builder.build()?;
+            let window = builder.build()?;
+            install_webview2_file_path_bridge(&window, event_log);
             if let Some(path) = control_file {
                 watch_control_file(app.handle().clone(), path);
             }

@@ -40,6 +40,16 @@ jobs:
           [ -f "$binary.exe" ] && binary="$binary.exe"
           "$binary" 2> "$GITHUB_WORKSPACE/spk05-${{ matrix.label }}-stderr.txt"
           ls -la "$GITHUB_WORKSPACE"/spk05-*
+      - name: Drag probes
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        timeout-minutes: 10
+        run: |
+          powershell -c 'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::PrimaryScreen.Bounds'
+          for native in 0 1; do
+            for drag in html5 pointer; do
+              SPK05_NATIVE_DND=$native SPK05_DRAG=$drag ../scripts/windows-drag-tests.sh
+            done
+          done
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -47,4 +57,5 @@ jobs:
           path: |
             spk05-*.json
             spk05-*-stderr.txt
+            spikes/spk-05-webview/results/windows-*.jsonl
           if-no-files-found: warn

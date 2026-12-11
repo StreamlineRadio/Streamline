@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Key capture and drag-and-drop checks with real (XTEST) input through xdotool.
 # Run it through in-kwin.sh; it uses the X11 backend because xdotool cannot drive Wayland.
-# SPK05_NATIVE_DND=1 keeps Tauri's native drag-drop handler on. Writes the page event log
-# to ../results/linux-x11-interactive-<variant>.jsonl.
+# SPK05_NATIVE_DND=1 keeps Tauri's native drag-drop handler on, SPK05_DRAG=pointer drags songs
+# with pointer events instead of HTML5 drag and drop. File-manager drops come from
+# file-drag-source.py. Writes the page event log to
+# ../results/linux-x11-interactive-<variant>.jsonl.
 set -uo pipefail
 
 spike_dir="$(cd "$(dirname "$0")/.." && pwd)"
 binary="$spike_dir/src-tauri/target/release/spk05-webview"
 variant="native-dnd-${SPK05_NATIVE_DND:-0}"
+[ "${SPK05_DRAG:-html5}" = pointer ] && variant="$variant-pointer"
 event_log="$spike_dir/results/linux-x11-interactive-$variant.jsonl"
 control="$(mktemp)"
 : >"$event_log"
@@ -99,8 +102,25 @@ note "drag same window"
 drag $((main_x + 120)) $((main_y + 24)) $((main_x + 370)) $((main_y + 60))
 note "drag main to pop-out"
 drag $((main_x + 120)) $((main_y + 54)) $((popout_x + 200)) $((popout_y + 60))
+
+drop_dir="$(mktemp -d /tmp/spk05-drop.XXXXXX)"
+mkdir "$drop_dir/album"
+: >"$drop_dir/song.flac"
+GDK_BACKEND=x11 "$spike_dir/scripts/file-drag-source.py" "$drop_dir/song.flac" "$drop_dir/album" >/dev/null 2>&1 &
+source_pid=$!
+for _ in $(seq 1 50); do
+	source_window=$(xdotool search --name '^SPK-05 file source$' | head -1) && break
+	sleep 0.1
+done
+sleep 0.5
+eval "$(xdotool getwindowgeometry --shell "$source_window")"
+source_x=$X source_y=$Y
+note "file-manager drop: file onto main queue"
+drag $((source_x + 120)) $((source_y + 20)) $((main_x + 370)) $((main_y + 60))
+note "file-manager drop: folder onto pop-out queue"
+drag $((source_x + 120)) $((source_y + 60)) $((popout_x + 200)) $((popout_y + 60))
 note "done"
 
-kill "$app_pid"
+kill "$source_pid" "$app_pid"
 wait "$app_pid" 2>/dev/null
-rm -f "$control"
+rm -rf "$control" "$drop_dir"

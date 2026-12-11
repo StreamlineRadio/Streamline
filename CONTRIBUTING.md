@@ -14,6 +14,7 @@ You need:
 
 - [rustup](https://rustup.rs/). `rust-toolchain.toml` pins the Rust version (1.100.0, with rustfmt and clippy), and rustup installs it the first time you run `cargo` in the repo
 - The Tauri v2 system dependencies for your OS, see [Tauri's prerequisites](https://tauri.app/start/prerequisites/). On Linux you also need the ALSA headers: `libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora
+- On Windows: the Microsoft C++ Build Tools with the "Desktop development with C++" workload, and Rust's default MSVC toolchain (`x86_64-pc-windows-msvc`). The WebView2 runtime ships with Windows 10 (1803 and later) and Windows 11. On machines without it, Tauri's Windows installer downloads the WebView2 bootstrapper and runs it
 - The Node version in `.nvmrc`. With [nvm](https://github.com/nvm-sh/nvm), run `nvm use` in the repo root
 - pnpm 11 or later: `npm install -g pnpm`. The repo pins `pnpm@11.9.0` in `packageManager`
 - cargo-deny: `cargo install --locked cargo-deny`
@@ -36,18 +37,18 @@ pnpm dev
 
 From Inc 1, the repo looks like this:
 
-| Path | What's in it |
-|---|---|
-| `apps/desktop/` | The Tauri app (`src-tauri/`) and the Svelte shell (`ui/`) |
-| `crates/` | The Rust crates: `core`, `db`, `audio`, `media`, `library`, `encode`, `stream`, `plugin-api`, `plugin-host`, `plugin-index` and `dev-inspect` (debug builds only) |
-| `modules/` | The built-in modules, one package per module. From Inc 2 they use the same plugin API as third-party plugins |
-| `sdk/` | The plugin SDKs for Rust and JS, the `streamline-plugin` CLI, CI templates and examples |
-| `dev/`, `scripts/` | The Docker Compose file for the test servers, and the script that runs them |
-| `fixtures/` | Test audio and a test plugin index |
-| `docs/adr/` | Architecture decision records |
-| `spikes/` | Throwaway experiments that answer open questions. The results go into ADRs |
-| `tools/` | Build and dev tools, like the FFmpeg sidecar build |
-| `benches/` | Benchmarks |
+| Path               | What's in it                                                                                                                                                      |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/desktop/`    | The Tauri app (`src-tauri/`) and the Svelte shell (`ui/`)                                                                                                         |
+| `crates/`          | The Rust crates: `core`, `db`, `audio`, `media`, `library`, `encode`, `stream`, `plugin-api`, `plugin-host`, `plugin-index` and `dev-inspect` (debug builds only) |
+| `modules/`         | The built-in modules, one package per module. From Inc 2 they use the same plugin API as third-party plugins                                                      |
+| `sdk/`             | The plugin SDKs for Rust and JS, the `streamline-plugin` CLI, CI templates and examples                                                                           |
+| `dev/`, `scripts/` | The Docker Compose file for the test servers, and the script that runs them                                                                                       |
+| `fixtures/`        | Test audio and a test plugin index                                                                                                                                |
+| `docs/adr/`        | Architecture decision records                                                                                                                                     |
+| `spikes/`          | Throwaway experiments that answer open questions. The results go into ADRs                                                                                        |
+| `tools/`           | Build and dev tools, like the FFmpeg sidecar build                                                                                                                |
+| `benches/`         | Benchmarks                                                                                                                                                        |
 
 ---
 
@@ -84,7 +85,17 @@ pnpm test-servers:up      # start them and print the URLs
 pnpm test-servers:down    # stop and remove them
 ```
 
-The script also has `status` and `env` subcommands. Every checkout gets its own Compose project on free ports, so it doesn't clash with servers you already run. The passwords are dummies. Tests that need the servers are skipped on your machine when the servers are down. In CI they fail instead.
+The script also has `status` and `env` subcommands (`pnpm test-servers status`). Every checkout gets its own Compose project on free ports, so it doesn't clash with servers you already run. The passwords are dummies. Tests that need the servers are skipped on your machine when the servers are down. In CI they fail instead.
+
+In a Rust test, get the server from the `streamline-test-servers` dev crate and return early when it's `None`:
+
+```rust
+let Some(icecast) = streamline_test_servers::icecast() else {
+    return;
+};
+```
+
+`STREAMLINE_TEST_SERVERS=required` turns the skip into a failure. CI sets it on Linux.
 
 ---
 

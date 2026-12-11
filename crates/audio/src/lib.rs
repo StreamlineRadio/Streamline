@@ -1,6 +1,7 @@
 //! Audio engine: clock, devices, routing graph and native nodes.
 
 pub mod block_ring;
+pub mod clock;
 pub mod engine;
 pub mod graph;
 #[cfg(test)]

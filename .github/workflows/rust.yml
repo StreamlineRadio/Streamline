@@ -54,6 +54,9 @@ jobs:
 
       - run: cargo test --workspace --locked
 
+      # Timing tests that measure the scheduler too. They run alone, so other tests can't load the runner.
+      - run: cargo test -p streamline-audio --locked -- --ignored --test-threads=1
+
       - run: pnpm run --if-present bindings:check
 
   # The runner image has the MSVC build tools and the WebView2 runtime. STREAMLINE_TEST_SERVERS stays unset: the test

@@ -199,7 +199,7 @@ impl GraphReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_nodes::{Constant, Gain, constant_graph, filled};
+    use crate::test_nodes::{Constant, Gain, constant_graph, drop_flag_graph, filled};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -281,24 +281,10 @@ mod tests {
         assert_eq!(builder.compile(node).err(), Some(GraphError::Cycle));
     }
 
-    struct DropFlag(Arc<AtomicBool>);
-
-    impl Node for DropFlag {
-        fn process(&mut self, _input: &Block, _output: &mut Block) {}
-    }
-
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
     #[test]
     fn a_sent_graph_is_swapped_in_and_the_old_one_dropped_by_the_sender() {
         let old_dropped = Arc::new(AtomicBool::new(false));
-        let mut builder = GraphBuilder::new();
-        let output_node = builder.add(DropFlag(old_dropped.clone()));
-        let mut current = Box::new(builder.compile(output_node).unwrap());
+        let mut current = Box::new(drop_flag_graph(old_dropped.clone()));
         let (mut sender, mut receiver) = swap_channel();
 
         receiver.swap_in(&mut current);

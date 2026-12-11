@@ -87,6 +87,12 @@ impl Engine {
         self.graphs.send(graph)
     }
 
+    /// Drops the graphs the render thread has swapped out. Call it now and then from a thread
+    /// that may free memory: the render thread never does.
+    pub fn collect(&mut self) {
+        self.graphs.collect();
+    }
+
     pub fn stats(&self) -> StatsSnapshot {
         StatsSnapshot {
             blocks: self.stats.blocks.load(Ordering::Relaxed),
@@ -147,7 +153,7 @@ impl RenderThread {
 mod tests {
     use super::*;
     use crate::block_ring::{BlockReader, block_ring};
-    use crate::test_nodes::{constant_graph, filled};
+    use crate::test_nodes::{constant_graph, drop_flag_graph, filled};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::Duration;
 
@@ -214,6 +220,21 @@ mod tests {
         wait_for_blocks(&engine, 1);
 
         assert_eq!(output.pop(), Some(filled(0.25)));
+    }
+
+    #[test]
+    fn a_swapped_out_graph_is_dropped_by_collect() {
+        let old_dropped = Arc::new(AtomicBool::new(false));
+        let (mut engine, ticks, _output) = start(drop_flag_graph(old_dropped.clone()), 8);
+
+        assert!(engine.send_graph(constant_graph(0.5)).is_ok());
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 1);
+        assert!(!old_dropped.load(Ordering::SeqCst));
+
+        engine.collect();
+
+        assert!(old_dropped.load(Ordering::SeqCst));
     }
 
     #[test]

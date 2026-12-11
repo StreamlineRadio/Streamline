@@ -136,9 +136,10 @@ fn assert_the_tone_survives(decoded: &Decoded, format: PcmFormat, seconds: f64) 
     assert!((frequency - 1_000.0).abs() < 10.0, "{frequency} Hz");
     let rms_level = rms_level(&steady);
     let expected_rms_level = TONE_AMPLITUDE / 2.0_f32.sqrt();
+    // LAME comes out a few percent under the input level, most at 8 kbps.
     assert!(
-        (rms_level - expected_rms_level).abs() < 0.02,
-        "RMS {rms_level}"
+        (rms_level - expected_rms_level).abs() < 0.03,
+        "RMS {rms_level} for {format:?}"
     );
 }
 

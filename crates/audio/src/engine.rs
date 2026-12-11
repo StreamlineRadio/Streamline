@@ -7,8 +7,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use assert_no_alloc::assert_no_alloc;
-use rtrb::Producer;
 
+use crate::block_ring::BlockWriter;
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
 use crate::priority::promote_to_realtime;
 use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
@@ -38,7 +38,7 @@ pub struct StatsSnapshot {
     pub blocks: u64,
     /// Blocks that came due before the render thread got to them. Each went out as silence.
     pub late_blocks: u64,
-    /// Blocks the output ring had no room for.
+    /// Oldest blocks the output ring dropped because the consumer fell behind.
     pub dropped_blocks: u64,
     /// Total time spent rendering.
     pub render_nanos: u64,
@@ -68,7 +68,7 @@ pub struct Engine {
 
 impl Engine {
     /// Starts the render thread. Each rendered block of the graph's output goes into `output`.
-    pub fn start(graph: Graph, clock: impl Clock, output: Producer<Block>) -> io::Result<Self> {
+    pub fn start(graph: Graph, clock: impl Clock, output: BlockWriter) -> io::Result<Self> {
         let (graphs, receiver) = swap_channel();
         let stats = Arc::new(EngineStats::default());
         let running = Arc::new(AtomicBool::new(true));
@@ -104,6 +104,12 @@ impl Engine {
         self.graphs.send(graph)
     }
 
+    /// Drops the graphs the render thread has swapped out. Call it now and then from a thread
+    /// that may free memory: the render thread never does.
+    pub fn collect(&mut self) {
+        self.graphs.collect();
+    }
+
     pub fn stats(&self) -> StatsSnapshot {
         StatsSnapshot {
             blocks: self.stats.blocks.load(Ordering::Relaxed),
@@ -127,7 +133,7 @@ impl Drop for Engine {
 struct RenderThread {
     graph: Box<Graph>,
     graphs: GraphReceiver,
-    output: Producer<Block>,
+    output: BlockWriter,
     stats: Arc<EngineStats>,
 }
 
@@ -154,7 +160,7 @@ impl RenderThread {
     }
 
     fn deliver(&mut self, block: Block) {
-        if self.output.push(block).is_err() {
+        if self.output.push(&block) {
             self.stats.dropped_blocks.fetch_add(1, Ordering::Relaxed);
         }
         self.stats.blocks.fetch_add(1, Ordering::Relaxed);
@@ -164,9 +170,9 @@ impl RenderThread {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_nodes::{constant_graph, filled};
+    use crate::block_ring::{BlockReader, block_ring};
+    use crate::test_nodes::{constant_graph, drop_flag_graph, filled};
     use assert_no_alloc::permit_alloc;
-    use rtrb::{Consumer, RingBuffer};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::Duration;
 
@@ -182,11 +188,11 @@ mod tests {
         }
     }
 
-    fn start(graph: Graph, ring_capacity: usize) -> (Engine, Sender<u32>, Consumer<Block>) {
+    fn start(graph: Graph, ring_capacity: usize) -> (Engine, Sender<u32>, BlockReader) {
         let (ticks, receiver) = mpsc::channel();
-        let (producer, consumer) = RingBuffer::new(ring_capacity);
-        let engine = Engine::start(graph, TestClock(receiver), producer).unwrap();
-        (engine, ticks, consumer)
+        let (writer, reader) = block_ring(ring_capacity);
+        let engine = Engine::start(graph, TestClock(receiver), writer).unwrap();
+        (engine, ticks, reader)
     }
 
     fn wait_for_blocks(engine: &Engine, blocks: u64) {
@@ -207,9 +213,9 @@ mod tests {
         wait_for_blocks(&engine, 3);
 
         for _ in 0..3 {
-            assert_eq!(output.pop().unwrap(), filled(0.5));
+            assert_eq!(output.pop(), Some(filled(0.5)));
         }
-        assert!(output.pop().is_err());
+        assert_eq!(output.pop(), None);
         assert_eq!(engine.stats().late_blocks, 0);
     }
 
@@ -220,9 +226,9 @@ mod tests {
         ticks.send(3).unwrap();
         wait_for_blocks(&engine, 3);
 
-        assert_eq!(output.pop().unwrap(), SILENCE);
-        assert_eq!(output.pop().unwrap(), SILENCE);
-        assert_eq!(output.pop().unwrap(), filled(0.5));
+        assert_eq!(output.pop(), Some(SILENCE));
+        assert_eq!(output.pop(), Some(SILENCE));
+        assert_eq!(output.pop(), Some(filled(0.5)));
         assert_eq!(engine.stats().late_blocks, 2);
     }
 
@@ -234,7 +240,22 @@ mod tests {
         ticks.send(1).unwrap();
         wait_for_blocks(&engine, 1);
 
-        assert_eq!(output.pop().unwrap(), filled(0.25));
+        assert_eq!(output.pop(), Some(filled(0.25)));
+    }
+
+    #[test]
+    fn a_swapped_out_graph_is_dropped_by_collect() {
+        let old_dropped = Arc::new(AtomicBool::new(false));
+        let (mut engine, ticks, _output) = start(drop_flag_graph(old_dropped.clone()), 8);
+
+        assert!(engine.send_graph(constant_graph(0.5)).is_ok());
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 1);
+        assert!(!old_dropped.load(Ordering::SeqCst));
+
+        engine.collect();
+
+        assert!(old_dropped.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -247,6 +268,21 @@ mod tests {
         wait_for_blocks(&engine, 3);
 
         assert_eq!(engine.stats().dropped_blocks, 2);
+    }
+
+    #[test]
+    fn a_full_output_keeps_the_newest_block_and_counts_the_dropped_one() {
+        let (mut engine, ticks, mut output) = start(constant_graph(0.5), 1);
+
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 1);
+        assert!(engine.send_graph(constant_graph(0.25)).is_ok());
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 2);
+
+        assert_eq!(output.pop(), Some(filled(0.25)));
+        assert_eq!(output.pop(), None);
+        assert_eq!(engine.stats().dropped_blocks, 1);
     }
 
     #[test]

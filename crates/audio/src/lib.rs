@@ -3,16 +3,17 @@
 //! Real-time code runs inside `assert_no_alloc`. That only checks anything when the binary
 //! installs `assert_no_alloc::AllocDisabler` as its global allocator in debug builds.
 
+pub mod block_ring;
 pub mod clock;
 pub mod engine;
 pub mod graph;
 mod priority;
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod rt_safety_tests;
 #[cfg(test)]
 mod test_nodes;
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 #[global_allocator]
 static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 

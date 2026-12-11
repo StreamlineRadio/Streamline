@@ -1,0 +1,198 @@
+use std::io;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use streamline_encode::{
+    Codec, CodecError, Encoder, EncoderState, EncoderStatus, INPUT_SAMPLE_RATE, PcmWriter,
+    STATUS_INTERVAL,
+};
+
+/// Writes one byte per input frame, optionally slowly, with an error or with a panic.
+struct FakeCodec {
+    bitrate_kbps: u32,
+    delay: Duration,
+    fail: bool,
+    panic: bool,
+}
+
+impl FakeCodec {
+    fn new(bitrate_kbps: u32) -> Self {
+        Self {
+            bitrate_kbps,
+            delay: Duration::ZERO,
+            fail: false,
+            panic: false,
+        }
+    }
+}
+
+impl Codec for FakeCodec {
+    fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps
+    }
+
+    fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
+        if self.fail {
+            return Err(CodecError("broken codec".into()));
+        }
+        assert!(!self.panic, "codec bug");
+        thread::sleep(self.delay);
+        out.resize(out.len() + pcm.len() / 2, 0);
+        Ok(())
+    }
+
+    fn finish(&mut self, _out: &mut Vec<u8>) -> Result<(), CodecError> {
+        Ok(())
+    }
+}
+
+type Statuses = mpsc::Receiver<(Instant, EncoderStatus)>;
+
+fn start(codec: FakeCodec) -> (Encoder, PcmWriter, streamline_encode::ByteReader, Statuses) {
+    let (sender, receiver) = mpsc::channel();
+    let (encoder, writer, reader) = Encoder::start(Box::new(codec), move |status| {
+        sender.send((Instant::now(), status)).unwrap();
+    })
+    .unwrap();
+    (encoder, writer, reader, receiver)
+}
+
+fn push_seconds(writer: &mut PcmWriter, seconds: f64) {
+    let frames = (seconds * f64::from(INPUT_SAMPLE_RATE)) as usize;
+    let block = vec![0.25_f32; 480 * 2];
+    for _ in 0..frames / 480 {
+        writer.push(&block);
+    }
+}
+
+fn last_status(statuses: &Statuses) -> EncoderStatus {
+    statuses.try_iter().last().unwrap().1
+}
+
+#[test]
+fn seconds_encoded_counts_input_frames() {
+    let (encoder, mut writer, _reader, statuses) = start(FakeCodec::new(128));
+    push_seconds(&mut writer, 1.5);
+    drop(encoder);
+
+    let status = last_status(&statuses);
+    assert_eq!(status.state, EncoderState::Stopped);
+    assert_eq!(status.seconds_encoded, 1.5);
+    assert_eq!(status.bytes, 72_000);
+    assert_eq!(status.bitrate_kbps, 128);
+    assert_eq!(status.dropouts.pcm, 0);
+    assert_eq!(status.dropouts.net, 0);
+}
+
+#[test]
+fn a_slow_sink_drops_the_oldest_bytes_and_counts_dropouts_net() {
+    // 8 kbps gives a 30 s byte ring of 30,000 bytes, and the fake codec writes 48,000 bytes a second.
+    let (encoder, mut writer, mut reader, statuses) = start(FakeCodec::new(8));
+    push_seconds(&mut writer, 2.0);
+    drop(encoder);
+
+    let status = last_status(&statuses);
+    let mut kept = 0;
+    while let Some(chunk) = reader.pop() {
+        kept += chunk.len() as u64;
+    }
+    assert!(status.dropouts.net > 0);
+    assert!(kept <= 30_000);
+    assert_eq!(kept + status.dropouts.net, status.bytes);
+    assert_eq!(status.buffered_seconds, kept as f64 / 1_000.0);
+}
+
+#[test]
+fn a_slow_codec_drops_the_oldest_pcm_and_counts_dropouts_pcm() {
+    let codec = FakeCodec {
+        delay: Duration::from_millis(20),
+        ..FakeCodec::new(128)
+    };
+    let (encoder, mut writer, _reader, statuses) = start(codec);
+    push_seconds(&mut writer, 5.0);
+    drop(encoder);
+
+    let status = last_status(&statuses);
+    let encoded_frames = (status.seconds_encoded * f64::from(INPUT_SAMPLE_RATE)).round();
+    assert!(status.dropouts.pcm > 0);
+    assert_eq!(encoded_frames as u64 + status.dropouts.pcm, 5 * 48_000);
+}
+
+#[test]
+fn status_is_sent_at_2_hz() {
+    let (encoder, _writer, _reader, statuses) = start(FakeCodec::new(128));
+    thread::sleep(Duration::from_millis(1_250));
+    drop(encoder);
+
+    let running: Vec<Instant> = statuses
+        .try_iter()
+        .filter(|(_, status)| status.state == EncoderState::Running)
+        .map(|(sent_at, _)| sent_at)
+        .collect();
+    assert!(
+        (2..=3).contains(&running.len()),
+        "{} updates",
+        running.len()
+    );
+    for pair in running.windows(2) {
+        assert!(pair[1] - pair[0] >= STATUS_INTERVAL);
+    }
+}
+
+#[test]
+fn a_codec_error_fails_the_encoder() {
+    let codec = FakeCodec {
+        fail: true,
+        ..FakeCodec::new(128)
+    };
+    let (encoder, mut writer, _reader, statuses) = start(codec);
+    push_seconds(&mut writer, 0.1);
+
+    let (_, status) = statuses
+        .iter()
+        .find(|(_, status)| status.state == EncoderState::Failed)
+        .unwrap();
+    assert_eq!(status.last_error, Some(CodecError("broken codec".into())));
+
+    // The input never blocks, even with the encoder thread gone.
+    push_seconds(&mut writer, 3.0);
+    drop(encoder);
+}
+
+#[test]
+fn a_codec_panic_fails_the_encoder() {
+    let codec = FakeCodec {
+        panic: true,
+        ..FakeCodec::new(128)
+    };
+    let (encoder, mut writer, _reader, statuses) = start(codec);
+    push_seconds(&mut writer, 0.1);
+
+    let (_, status) = statuses
+        .iter()
+        .find(|(_, status)| status.state == EncoderState::Failed)
+        .expect("the status stays Running after a codec panic");
+    assert_eq!(
+        status.last_error,
+        Some(CodecError("panicked: codec bug".into()))
+    );
+    drop(encoder);
+}
+
+#[test]
+fn listeners_reported_by_the_sink_show_in_the_status() {
+    let (encoder, _writer, reader, statuses) = start(FakeCodec::new(128));
+    reader.set_listeners(7);
+    drop(encoder);
+
+    assert_eq!(last_status(&statuses).listeners, Some(7));
+}
+
+#[test]
+fn a_bitrate_of_zero_is_rejected() {
+    let error = Encoder::start(Box::new(FakeCodec::new(0)), |_| {})
+        .err()
+        .expect("bitrate 0 starts an encoder");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}

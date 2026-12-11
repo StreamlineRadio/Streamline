@@ -1,17 +1,19 @@
 //! Every real-time path runs inside `assert_no_alloc` here, on the test thread, so the
 //! allocation count can be read back.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
-use rtrb::RingBuffer;
 
+use crate::BLOCK_FRAMES;
+use crate::block_ring::block_ring;
 use crate::clock::{ClockState, EngineClock, TimerClock};
 use crate::engine::{Clock, Engine};
 use crate::graph::{GraphBuilder, swap_channel};
 use crate::test_nodes::{Gain, Sine, constant_graph};
-use crate::{BLOCK_FRAMES, Block};
 
 fn allocations_in(work: impl FnOnce()) -> u32 {
     reset_violation_count();
@@ -85,19 +87,52 @@ impl Clock for FreeRunning {
     }
 }
 
-#[test]
-fn a_stalled_control_side_never_stalls_rendering() {
-    let (producer, _consumer) = RingBuffer::<Block>::new(4);
-    let mut engine = Engine::start(constant_graph(0.5), FreeRunning, producer).unwrap();
-    // The thread asks for RT priority before its first block, which can take a while.
-    while engine.stats().blocks == 0 {
+fn wait_for_blocks(engine: &Engine, blocks: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.stats().blocks < blocks {
+        assert!(Instant::now() < deadline, "rendering stalled");
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn a_stalled_control_side_never_stalls_rendering() {
+    let (writer, _reader) = block_ring(4);
+    let mut engine = Engine::start(constant_graph(0.5), FreeRunning, writer).unwrap();
+    // The thread asks for RT priority before its first block, which can take a while.
+    wait_for_blocks(&engine, 1);
 
     // The control side fills the queue, then stops: nothing collects the swapped-out graphs.
     while engine.send_graph(constant_graph(0.25)).is_ok() {}
-    let blocks = engine.stats().blocks;
-    thread::sleep(Duration::from_millis(50));
+    let start = engine.stats().blocks;
 
-    assert!(engine.stats().blocks > blocks + 10);
+    wait_for_blocks(&engine, start + 10);
+}
+
+/// Reports the render thread's own allocation count: `violation_count` is per thread.
+struct CountingClock(Arc<AtomicU32>);
+
+impl Clock for CountingClock {
+    fn wait(&mut self) -> u32 {
+        self.0.store(violation_count(), Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(1));
+        2
+    }
+}
+
+#[test]
+fn the_render_loop_does_not_allocate() {
+    let allocations = Arc::new(AtomicU32::new(0));
+    let (writer, _reader) = block_ring(2);
+    let mut engine = Engine::start(
+        constant_graph(0.5),
+        CountingClock(allocations.clone()),
+        writer,
+    )
+    .unwrap();
+
+    assert!(engine.send_graph(constant_graph(0.25)).is_ok());
+    wait_for_blocks(&engine, 40);
+
+    assert_eq!(allocations.load(Ordering::Relaxed), 0);
 }

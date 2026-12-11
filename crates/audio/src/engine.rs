@@ -4,7 +4,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use assert_no_alloc::assert_no_alloc;
 
@@ -14,6 +14,10 @@ use crate::priority::promote_to_realtime;
 use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
 
 const RENDER_THREAD: &str = "streamline-render";
+/// The render thread sleeps this long every block, even when it is late. On Linux, rtkit only
+/// grants real-time priority under an RLIMIT_RTTIME of one block, and the kernel sends SIGXCPU
+/// to a real-time thread that runs that long without blocking.
+const PER_BLOCK_SLEEP: Duration = Duration::from_micros(20);
 
 /// Paces the render thread.
 pub trait Clock: Send + 'static {
@@ -140,6 +144,7 @@ struct RenderThread {
 impl RenderThread {
     fn run(&mut self, clock: &mut impl Clock, running: &AtomicBool) {
         while running.load(Ordering::Relaxed) {
+            thread::sleep(PER_BLOCK_SLEEP);
             let due = clock.wait();
             for _ in 1..due {
                 self.stats.late_blocks.fetch_add(1, Ordering::Relaxed);
@@ -174,7 +179,6 @@ mod tests {
     use crate::test_nodes::{constant_graph, drop_flag_graph, filled};
     use assert_no_alloc::permit_alloc;
     use std::sync::mpsc::{self, Receiver, Sender};
-    use std::time::Duration;
 
     struct TestClock(Receiver<u32>);
 

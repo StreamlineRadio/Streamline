@@ -40,6 +40,7 @@ fn main() {
         .manage(Arc::new(Store::new(store_epoch())))
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
+        .on_window_event(state::on_window_event)
         .setup(lifecycle::start)
         .build(context)
         .expect("error while building Streamline")

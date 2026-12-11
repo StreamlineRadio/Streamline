@@ -13,7 +13,7 @@ use specta::Type;
 use streamline_core::store::{LiveValue, QUEUE_CAPACITY, Store, StoreMessage};
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::Channel;
-use tauri::{Manager, Runtime, Webview};
+use tauri::{Manager, Runtime, Webview, Window, WindowEvent};
 use tokio::sync::Notify;
 
 /// One subscription per webview. A reload, or a resync, subscribes again and replaces it.
@@ -83,6 +83,16 @@ impl StoreSubscriptions {
     }
 }
 
+/// A closed window can't resync, so its tasks stop with it.
+pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    if matches!(event, WindowEvent::Destroyed) {
+        window
+            .state::<StoreSubscriptions>()
+            .lock()
+            .remove(window.label());
+    }
+}
+
 fn subscribe(
     store: &Store,
     subscriptions: &StoreSubscriptions,
@@ -129,6 +139,7 @@ mod tests {
     use std::time::Duration;
     use streamline_core::store::{FieldType, InterfaceSchema};
     use tauri::ipc::InvokeResponseBody;
+    use tauri::test::{mock_builder, mock_context, noop_assets};
 
     const DECK: &str = "streamline:deck@1";
     const WAIT: Duration = Duration::from_secs(5);
@@ -251,6 +262,37 @@ mod tests {
                 "kind": "snapshot", "epoch": 3, "seq": QUEUE_CAPACITY + 1,
                 "entries": [{"instance": "deck-a", "interface": DECK, "state": {"isPlaying": true}}]
             }])
+        );
+    }
+
+    #[test]
+    fn a_destroyed_window_loses_its_subscription() {
+        let store = Arc::new(deck_store());
+        let app = mock_builder()
+            .manage(Arc::clone(&store))
+            .manage(StoreSubscriptions::default())
+            .on_window_event(on_window_event)
+            .build(mock_context(noop_assets()))
+            .expect("mock app builds");
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock window builds");
+        let (on_message, messages) = collecting_channel::<Vec<StoreMessage>>();
+        let (on_live, _) = collecting_channel::<Vec<LiveValue>>();
+        subscribe(
+            &store,
+            &app.state::<StoreSubscriptions>(),
+            "main",
+            on_message,
+            on_live,
+        );
+        messages.recv_timeout(WAIT).unwrap();
+
+        on_window_event(&window.as_ref().window(), &WindowEvent::Destroyed);
+
+        assert_eq!(
+            messages.recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
         );
     }
 

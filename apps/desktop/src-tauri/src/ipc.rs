@@ -120,7 +120,7 @@ mod tests {
                 cmd: "toast_close".into(),
                 callback: tauri::ipc::CallbackFn(0),
                 error: tauri::ipc::CallbackFn(1),
-                url: "tauri://localhost".parse().expect("valid url"),
+                url: WEBVIEW_ORIGIN.parse().expect("valid url"),
                 body: tauri::ipc::InvokeBody::Json(
                     serde_json::json!({"toastId": toast_id, "actionClicked": true}),
                 ),

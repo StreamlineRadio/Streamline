@@ -1,0 +1,21 @@
+{"event":{"page":"main","type":"loaded"},"t":1797014229321.7175,"window":"main"}
+{"event":{"page":"popout","type":"loaded"},"t":1797014229532.3694,"window":"module-1"}
+{"t":0,"window":"script","event":{"type":"step","step":"drag same window"}}
+{"event":{"songId":"1","type":"pointer-dragstart"},"t":1797014232827.6677,"window":"main"}
+{"event":{"from":"main","song":{"from":"SPK-05 main","songId":"1"},"type":"pointer-drop","zone":"queue-main"},"t":1797014234131.3901,"window":"main"}
+{"t":0,"window":"script","event":{"type":"step","step":"drag main to pop-out"}}
+{"event":{"songId":"2","type":"pointer-dragstart"},"t":1797014235891.2405,"window":"main"}
+{"event":{"cursor":[768.0,91.0],"cursorError":null,"target":"module-1","type":"pointer-drop-outside"},"t":1797014237194.5518,"window":"main"}
+{"event":{"from":"main","song":{"from":"SPK-05 main","songId":"2"},"type":"pointer-drop","zone":"queue-popout"},"t":1797014237196.1257,"window":"module-1"}
+{"t":0,"window":"script","event":{"type":"step","step":"file-manager drop: file onto main queue"}}
+{"event":{"paths":["C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.C97LR5UO2B\\song.flac"],"type":"native-enter","zone":null},"t":1797014240161.235,"window":"module-1"}
+{"event":{"type":"native-over","zone":null},"t":1797014240161.7,"window":"module-1"}
+{"event":{"type":"native-leave","zone":null},"t":1797014240210.0217,"window":"module-1"}
+{"event":{"paths":["C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.C97LR5UO2B\\song.flac"],"type":"native-enter","zone":null},"t":1797014240260.846,"window":"main"}
+{"event":{"type":"native-over","zone":null},"t":1797014240261.3066,"window":"main"}
+{"event":{"paths":["C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.C97LR5UO2B\\song.flac"],"type":"native-drop","zone":"queue-main"},"t":1797014241063.9717,"window":"main"}
+{"t":0,"window":"script","event":{"type":"step","step":"file-manager drop: folder onto pop-out queue"}}
+{"event":{"paths":["C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.C97LR5UO2B\\album"],"type":"native-enter","zone":null},"t":1797014244107.113,"window":"module-1"}
+{"event":{"type":"native-over","zone":null},"t":1797014244107.6802,"window":"module-1"}
+{"event":{"paths":["C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.C97LR5UO2B\\album"],"type":"native-drop","zone":"queue-popout"},"t":1797014245009.608,"window":"module-1"}
+{"t":0,"window":"script","event":{"type":"step","step":"done"}}

@@ -1,0 +1,22 @@
+{"event":{"page":"main","type":"loaded"},"t":1797014173448.0781,"window":"main"}
+{"event":{"page":"popout","type":"loaded"},"t":1797014173585.4983,"window":"module-1"}
+{"t":0,"window":"script","event":{"type":"step","step":"drag same window"}}
+{"event":{"songId":"1","type":"dragstart"},"t":1797014176862.4905,"window":"main"}
+{"event":{"type":"dragenter","types":["text/plain","application/x-streamline-song"],"zone":"queue-main"},"t":1797014177411.745,"window":"main"}
+{"event":{"files":[],"song":"{\"songId\":\"1\",\"from\":\"SPK-05 main\"}","text":"streamline-song:1","type":"drop","types":["text/plain","application/x-streamline-song"],"uriList":"","zone":"queue-main"},"t":1797014178166.498,"window":"main"}
+{"event":{"dropEffect":"copy","type":"dragend"},"t":1797014178179.0632,"window":"main"}
+{"t":0,"window":"script","event":{"type":"step","step":"drag main to pop-out"}}
+{"event":{"songId":"2","type":"dragstart"},"t":1797014179964.1597,"window":"main"}
+{"event":{"type":"dragenter","types":["text/plain","application/x-streamline-song"],"zone":"queue-main"},"t":1797014180114.2644,"window":"main"}
+{"event":{"type":"dragenter","types":["text/plain","application/x-streamline-song"],"zone":"queue-popout"},"t":1797014180618.634,"window":"module-1"}
+{"event":{"files":[],"song":"{\"songId\":\"2\",\"from\":\"SPK-05 main\"}","text":"streamline-song:2","type":"drop","types":["text/plain","application/x-streamline-song"],"uriList":"","zone":"queue-popout"},"t":1797014181222.8376,"window":"module-1"}
+{"event":{"dropEffect":"copy","type":"dragend"},"t":1797014181223.4062,"window":"main"}
+{"t":0,"window":"script","event":{"type":"step","step":"file-manager drop: file onto main queue"}}
+{"event":{"type":"dragenter","types":["Files"],"zone":"queue-main"},"t":1797014184445.5027,"window":"main"}
+{"event":{"items":[{"kind":"File","path":"C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.qjmznJJEWC\\song.flac"}],"message":"spk05-drop-files:queue-main","type":"webview2-paths"},"t":1797014185094.037,"window":"main"}
+{"event":{"files":[{"name":"song.flac","size":0,"type":"audio/flac"}],"song":"","text":"","type":"drop","types":["Files"],"uriList":"","zone":"queue-main"},"t":1797014185095.7952,"window":"main"}
+{"t":0,"window":"script","event":{"type":"step","step":"file-manager drop: folder onto pop-out queue"}}
+{"event":{"type":"dragenter","types":["Files"],"zone":"queue-popout"},"t":1797014188379.931,"window":"module-1"}
+{"event":{"items":[{"kind":"File","path":"C:\\Users\\runneradmin\\AppData\\Local\\Temp\\tmp.qjmznJJEWC\\album"}],"message":"spk05-drop-files:queue-popout","type":"webview2-paths"},"t":1797014189028.6653,"window":"module-1"}
+{"event":{"files":[{"name":"album","size":0,"type":""}],"song":"","text":"","type":"drop","types":["Files"],"uriList":"","zone":"queue-popout"},"t":1797014189029.0728,"window":"module-1"}
+{"t":0,"window":"script","event":{"type":"step","step":"done"}}

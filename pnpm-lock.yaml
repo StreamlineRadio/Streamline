@@ -117,6 +117,15 @@ importers:
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11
+      eslint:
+        specifier: ^10.16.0
+        version: 10.16.0(jiti@2.7.0)
+      svelte:
+        specifier: ^5.60.2
+        version: 5.60.2(@typescript-eslint/types@8.75.0)
+      svelte-eslint-parser:
+        specifier: ^1.13.0
+        version: 1.13.0(svelte@5.60.2(@typescript-eslint/types@8.75.0))
       typescript:
         specifier: ^6.0.3
         version: 6.0.3

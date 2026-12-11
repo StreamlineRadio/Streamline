@@ -11,6 +11,8 @@ use tauri::{App, Context, WebviewWindowBuilder};
 
 fn app() -> App<MockRuntime> {
     mock_builder()
+        .plugin(crate::plugins::opener())
+        .plugin(crate::plugins::dialog())
         .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
         .build(tauri::generate_context!(test = true))
         .expect("mock app builds")
@@ -49,8 +51,31 @@ fn main_window_calls_the_shell_commands() {
 }
 
 #[test]
+fn main_window_calls_the_system_commands() {
+    assert!(invoke_from("main", "os_info").is_ok());
+}
+
+#[test]
 fn popout_window_cannot_call_shell_commands() {
     assert!(invoke_from("module-deck-1", "app_version").is_err());
+}
+
+#[test]
+fn popout_window_cannot_call_system_commands() {
+    for command in [
+        "open_url",
+        "reveal_path",
+        "open_logs_folder",
+        "os_info",
+        "pick_files",
+        "pick_folders",
+    ] {
+        let denied = invoke_from("module-deck-1", command).expect_err(command);
+        assert!(
+            denied.to_string().contains("not allowed"),
+            "{command}: {denied}"
+        );
+    }
 }
 
 #[test]
@@ -68,6 +93,26 @@ fn main_window_cannot_open_windows_or_reach_core_plugins() {
     assert!(invoke_from("main", "plugin:webview|create_webview_window").is_err());
     assert!(invoke_from("main", "plugin:path|resolve_directory").is_err());
     assert!(invoke_from("main", "plugin:event|listen").is_err());
+}
+
+#[test]
+fn no_window_reaches_the_opener_and_dialog_plugins_except_through_app_commands() {
+    for window in ["main", "module-deck-1"] {
+        for command in [
+            "plugin:opener|open_url",
+            "plugin:opener|open_path",
+            "plugin:opener|reveal_item_in_dir",
+            "plugin:dialog|open",
+            "plugin:dialog|save",
+            "plugin:dialog|message",
+        ] {
+            let denied = invoke_from(window, command).expect_err(command);
+            assert!(
+                denied.to_string().contains("not allowed"),
+                "{window} {command}: {denied}"
+            );
+        }
+    }
 }
 
 fn config() -> Config {

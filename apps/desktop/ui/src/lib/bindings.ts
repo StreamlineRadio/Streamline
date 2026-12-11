@@ -16,6 +16,16 @@ export const commands = {
 	 * before it sends the next. Call it again after a gap or a new epoch to resync.
 	 */
 	storeSubscribe: (onMessage: Channel<StoreMessage[]>, onLive: Channel<LiveValue[]>, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_subscribe", { onMessage, onLive }, options),
+	/** Opens an http or https link in the default browser. */
+	openUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_url", { url }, options),
+	/** Shows a file or folder in the system file manager. */
+	revealPath: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("reveal_path", { path }, options),
+	openLogsFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_logs_folder", undefined, options),
+	osInfo: (options?: InvokeOptions) => __TAURI_INVOKE<OsInfo>("os_info", undefined, options),
+	/** Lets the user pick one file, or several with `multiple`. Empty when they cancel. */
+	pickFiles: (filters: FileFilter[], multiple: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("pick_files", { filters, multiple }, options),
+	/** Lets the user pick one folder, or several with `multiple`. Empty when they cancel. */
+	pickFolders: (multiple: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("pick_folders", { multiple }, options),
 };
 
 /** Built-in Tauri events */
@@ -55,11 +65,23 @@ export const tauriEvents = {
 };
 
 /* Types */
+export type FileFilter = {
+	name: string,
+	/**  Without the dot: `mp3`, not `.mp3`. */
+	extensions: string[],
+};
+
 export type LiveValue = {
 	instance: string,
 	interface: string,
 	field: string,
 	value: unknown,
+};
+
+export type OsInfo = {
+	name: string,
+	version: string,
+	arch: string,
 };
 
 export type StoreEntry = {

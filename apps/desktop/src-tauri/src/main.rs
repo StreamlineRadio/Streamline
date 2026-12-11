@@ -2,9 +2,11 @@
 
 mod ipc;
 mod lifecycle;
+mod plugins;
 #[cfg(test)]
 mod security_tests;
 mod state;
+mod system;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +36,8 @@ fn main() {
     });
 
     let exit_code = tauri::Builder::default()
+        .plugin(plugins::opener())
+        .plugin(plugins::dialog())
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
         .manage(background_pool)

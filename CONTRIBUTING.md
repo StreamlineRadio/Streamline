@@ -103,11 +103,13 @@ let Some(icecast) = streamline_test_servers::icecast() else {
 
 Debug builds include the bridge plugin of the [Tauri MCP server](https://github.com/hypothesi/mcp-server-tauri). With the server registered, an agent can take screenshots of the running app, find elements by selector, click, type, read the DOM and run JS in the main window. Release builds don't include the plugin.
 
-Register the server once. For Claude Code:
+Register the server for this repo once. For Claude Code, from the repo root:
 
 ```bash
-claude mcp add tauri -- npx -y @hypothesi/tauri-mcp-server@0.13
+claude mcp add --scope project tauri -- npx -y @hypothesi/tauri-mcp-server@0.13
 ```
+
+That writes `.mcp.json` in the repo root. Git ignores the file, so it stays on your machine.
 
 Then start the app with `pnpm dev` and ask the agent to connect (the `driver_session` tool, action `start`). The plugin listens on 127.0.0.1, from port 9223 up, and has no authentication. Don't forward the port.
 

@@ -3601,6 +3601,7 @@ dependencies = [
  "rtrb",
  "serde_json",
  "streamline-core",
+ "thiserror 2.0.21",
  "thread-priority",
  "tokio",
  "tracing",

@@ -1,0 +1,131 @@
+//! Which clock the engine renders on: a device when there is one, or the null backend, which is
+//! the timer clock and never looks at a device.
+
+use std::ffi::OsString;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use crate::clock::{ClockState, EngineClock, TimerClock};
+use crate::engine::Clock;
+
+/// Set to `null` or `device` to pick the backend. Tests and CI set it to `null`.
+pub const BACKEND_ENV: &str = "STREAMLINE_AUDIO_BACKEND";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Backend {
+    /// Follows the clock device while there is one, and the timer otherwise.
+    #[default]
+    Device,
+    /// Always the timer: no device is followed, even when one is attached.
+    Null,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown audio backend {0:?}, expected \"device\" or \"null\"")]
+pub struct UnknownBackend(String);
+
+impl FromStr for Backend {
+    type Err = UnknownBackend;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        if name.eq_ignore_ascii_case("device") {
+            Ok(Self::Device)
+        } else if name.eq_ignore_ascii_case("null") {
+            Ok(Self::Null)
+        } else {
+            Err(UnknownBackend(name.into()))
+        }
+    }
+}
+
+impl Backend {
+    /// The backend `BACKEND_ENV` names, or `Device` when it is unset or empty. A name that is
+    /// not a backend is an error: a typo must not put a CI run on real devices.
+    pub fn from_env() -> Result<Self, UnknownBackend> {
+        Self::pick(std::env::var_os(BACKEND_ENV))
+    }
+
+    fn pick(name: Option<OsString>) -> Result<Self, UnknownBackend> {
+        match name.filter(|name| !name.is_empty()) {
+            Some(name) => name.to_string_lossy().parse(),
+            None => Ok(Self::default()),
+        }
+    }
+
+    /// The clock for the render thread. `state` is what the device layer attaches to; the null
+    /// backend leaves it alone.
+    pub fn clock(self, state: Arc<ClockState>) -> BackendClock {
+        match self {
+            Self::Device => BackendClock::Device(EngineClock::new(state)),
+            Self::Null => BackendClock::Null(TimerClock::new()),
+        }
+    }
+}
+
+pub enum BackendClock {
+    Device(EngineClock),
+    Null(TimerClock),
+}
+
+impl Clock for BackendClock {
+    fn wait(&mut self) -> u32 {
+        match self {
+            Self::Device(clock) => clock.wait(),
+            Self::Null(clock) => clock.wait(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pick(name: &str) -> Result<Backend, UnknownBackend> {
+        Backend::pick(Some(name.into()))
+    }
+
+    #[test]
+    fn without_the_variable_the_backend_is_the_device() {
+        assert_eq!(Backend::pick(None).unwrap(), Backend::Device);
+    }
+
+    #[test]
+    fn an_empty_variable_counts_as_unset() {
+        assert_eq!(pick("").unwrap(), Backend::Device);
+    }
+
+    #[test]
+    fn null_selects_the_null_backend_whatever_its_case() {
+        assert_eq!(pick("null").unwrap(), Backend::Null);
+        assert_eq!(pick("Null").unwrap(), Backend::Null);
+    }
+
+    #[test]
+    fn device_selects_the_device_backend() {
+        assert_eq!(pick("device").unwrap(), Backend::Device);
+    }
+
+    #[test]
+    fn an_unknown_name_is_an_error_that_names_it() {
+        let err = pick("nul").unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "unknown audio backend \"nul\", expected \"device\" or \"null\""
+        );
+    }
+
+    #[test]
+    fn the_null_backend_gets_a_timer_clock_and_the_device_backend_an_engine_clock() {
+        let state = ClockState::new();
+
+        assert!(matches!(
+            Backend::Null.clock(state.clone()),
+            BackendClock::Null(_)
+        ));
+        assert!(matches!(
+            Backend::Device.clock(state),
+            BackendClock::Device(_)
+        ));
+    }
+}

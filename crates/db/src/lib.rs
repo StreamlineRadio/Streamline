@@ -2,14 +2,22 @@
 
 use std::path::Path;
 
+pub mod encoder_configs;
+pub mod layouts;
+pub mod library_folders;
 mod migrate;
+pub mod module_instances;
 #[cfg(test)]
 mod schema_tests;
-mod songs;
+pub mod secrets;
+pub mod settings;
+pub mod songs;
+mod writer;
 
 pub use migrate::{backup, migrate};
 pub use rusqlite::Connection;
 pub use songs::song_id;
+pub use writer::Writer;
 
 /// Errors from the database layer.
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +30,12 @@ pub enum Error {
     ForeignKeyViolations(usize),
     #[error("cannot back up the database before migrating: its path is not valid UTF-8")]
     BackupPathNotUtf8,
+    #[error("the DB writer queue is full")]
+    WriterFull,
+    #[error("the DB writer has stopped")]
+    WriterStopped,
+    #[error("the write batch failed: {0}")]
+    Batch(String),
 }
 
 /// Opens (or creates) the database file with WAL and foreign keys on, and migrates it.
@@ -31,6 +45,13 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
     conn.pragma_update(None, "foreign_keys", true)?;
     migrate(&mut conn)?;
     Ok(conn)
+}
+
+#[cfg(test)]
+fn test_db() -> (tempfile::TempDir, Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open(&dir.path().join("streamline.db")).unwrap();
+    (dir, conn)
 }
 
 #[cfg(test)]

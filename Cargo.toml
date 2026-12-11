@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/desktop/src-tauri", "crates/*"]
+members = ["apps/desktop/src-tauri", "crates/*", "dev/test-servers"]
 exclude = ["spikes"]
 
 [workspace.package]

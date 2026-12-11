@@ -29,8 +29,8 @@ fn main() {
     });
 
     let exit_code = tauri::Builder::default()
-        .invoke_handler(ipc::builder().invoke_handler())
         .manage(lifecycle)
+        .invoke_handler(ipc::builder().invoke_handler())
         .manage(background_pool)
         .manage(paths)
         .setup(lifecycle::start)

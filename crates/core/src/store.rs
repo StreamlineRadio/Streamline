@@ -229,7 +229,7 @@ impl Store {
             }
         }
         if created || !sequenced.is_empty() {
-            inner.seq += 1;
+            inner.seq = inner.seq.wrapping_add(1);
             let message = StoreMessage::Patch {
                 epoch: self.epoch,
                 seq: inner.seq,
@@ -261,7 +261,7 @@ impl Store {
                 event: event.to_owned(),
             });
         }
-        inner.seq += 1;
+        inner.seq = inner.seq.wrapping_add(1);
         let message = StoreMessage::Event {
             epoch: self.epoch,
             seq: inner.seq,
@@ -288,7 +288,7 @@ impl Store {
                     live_instance != instance || live_interface != interface
                 });
         }
-        inner.seq += 1;
+        inner.seq = inner.seq.wrapping_add(1);
         let message = StoreMessage::Removed {
             epoch: self.epoch,
             seq: inner.seq,
@@ -785,6 +785,28 @@ mod tests {
         mirror.apply_live(&stale_live_values);
 
         assert_eq!(mirror.state("deck-a", DECK), None);
+    }
+
+    #[test]
+    fn seq_wraps_around_and_the_mirror_follows() {
+        let store = deck_store();
+        store.lock().seq = u32::MAX;
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+
+        store
+            .publish("deck-a", DECK, changes(json!({"volume": 1})))
+            .unwrap();
+
+        let mut mirror = StoreMirror::default();
+        let messages = drain(&subscription);
+        assert_eq!(messages[1].position(), (7, 0));
+        for message in &messages {
+            mirror.apply(message).unwrap();
+        }
+        assert_eq!(
+            mirror.state("deck-a", DECK),
+            Some(&changes(json!({"volume": 1})))
+        );
     }
 
     #[test]

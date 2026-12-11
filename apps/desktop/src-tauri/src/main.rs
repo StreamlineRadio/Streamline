@@ -2,13 +2,23 @@
 
 mod ipc;
 mod lifecycle;
+mod plugins;
 #[cfg(test)]
 mod security_tests;
+mod state;
+mod system;
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::logging;
 use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
+use streamline_core::store::Store;
+use streamline_core::toasts::Toasts;
+#[cfg(debug_assertions)]
+use tauri::Manager;
 
 fn main() {
     let context = tauri::generate_context!();
@@ -28,16 +38,43 @@ fn main() {
         move || background_pool.shutdown()
     });
 
-    let exit_code = tauri::Builder::default()
+    let store = Arc::new(Store::new(store_epoch()));
+    let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+
+    let builder = tauri::Builder::default()
+        .plugin(plugins::opener())
+        .plugin(plugins::dialog());
+    #[cfg(debug_assertions)]
+    let builder = builder.plugin(plugins::mcp_bridge());
+    let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
         .manage(background_pool)
+        .manage(store)
+        .manage(toasts)
+        .manage(state::StoreSubscriptions::default())
         .manage(paths)
-        .setup(lifecycle::start)
+        .on_window_event(state::on_window_event)
+        .setup(|app| {
+            #[cfg(debug_assertions)]
+            app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
+            lifecycle::start(app)?;
+            #[cfg(debug_assertions)]
+            streamline_dev_inspect::start(app.handle().clone(), app.state::<AppPaths>().root())?;
+            Ok(())
+        })
         .build(context)
         .expect("error while building Streamline")
         .run_return(lifecycle::on_run_event);
 
     drop(log_guard);
     std::process::exit(exit_code);
+}
+
+/// Differs from run to run, so a subscriber can tell a restarted store apart.
+fn store_epoch() -> u32 {
+    let since_unix_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    since_unix_epoch.as_secs() as u32
 }

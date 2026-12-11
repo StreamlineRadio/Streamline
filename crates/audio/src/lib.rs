@@ -6,9 +6,12 @@
 pub mod block_ring;
 pub mod clock;
 pub mod engine;
+pub mod fan_out;
 pub mod graph;
+pub mod levels;
 pub mod limiter;
 pub mod master;
+pub mod meters;
 pub mod parameter;
 mod priority;
 #[cfg(all(test, debug_assertions))]

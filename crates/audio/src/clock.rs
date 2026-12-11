@@ -264,6 +264,7 @@ mod tests {
     use crate::block_ring::{BlockReader, block_ring};
     use crate::engine::Engine;
     use crate::graph::GraphBuilder;
+    use crate::levels::level_ring;
     use crate::test_nodes::{Sine, sine_sample};
     use crate::{BLOCK_FRAMES, SAMPLE_RATE, SILENCE};
     use std::thread;
@@ -326,7 +327,14 @@ mod tests {
             frame: 0,
         });
         let (writer, reader) = block_ring(1024);
-        let engine = Engine::start(builder.compile(output_node).unwrap(), clock, writer).unwrap();
+        let (fan_out, _fan_out_reader) = level_ring(1);
+        let engine = Engine::start(
+            builder.compile(output_node).unwrap(),
+            clock,
+            writer,
+            fan_out,
+        )
+        .unwrap();
         // The render thread asks for RT priority before its first block, which can take a while.
         let deadline = Instant::now() + Duration::from_secs(5);
         while engine.stats().blocks == 0 {

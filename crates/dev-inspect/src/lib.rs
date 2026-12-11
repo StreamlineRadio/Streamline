@@ -21,6 +21,8 @@ use serde_json::{Map, Value, json};
 use streamline_core::store::{Store, StoreEntry, StoreMessage};
 use tauri::{AppHandle, Manager, Runtime};
 
+pub mod fixtures;
+
 /// Holds `{"port", "token"}` for clients, in the app data folder.
 pub const DISCOVERY_FILE: &str = "dev-inspect.json";
 

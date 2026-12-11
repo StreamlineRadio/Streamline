@@ -2,9 +2,11 @@
 
 mod ipc;
 mod lifecycle;
+mod plugins;
 #[cfg(test)]
 mod security_tests;
 mod state;
+mod system;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +16,7 @@ use streamline_core::logging;
 use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::store::Store;
+use streamline_core::toasts::Toasts;
 #[cfg(debug_assertions)]
 use tauri::Manager;
 
@@ -35,13 +38,20 @@ fn main() {
         move || background_pool.shutdown()
     });
 
+    let store = Arc::new(Store::new(store_epoch()));
+    let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+
     let exit_code = tauri::Builder::default()
-        .invoke_handler(ipc::builder().invoke_handler())
+        .plugin(plugins::opener())
+        .plugin(plugins::dialog())
         .manage(lifecycle)
+        .invoke_handler(ipc::builder().invoke_handler())
         .manage(background_pool)
-        .manage(Arc::new(Store::new(store_epoch())))
+        .manage(store)
+        .manage(toasts)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
+        .on_window_event(state::on_window_event)
         .setup(|app| {
             lifecycle::start(app)?;
             #[cfg(debug_assertions)]

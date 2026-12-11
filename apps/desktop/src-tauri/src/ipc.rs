@@ -1,4 +1,7 @@
-use tauri::Runtime;
+use std::sync::Arc;
+
+use streamline_core::toasts::{OpenToast, ToastId, Toasts};
+use tauri::{Manager, Runtime, Webview};
 use tauri_specta::{Builder, collect_commands};
 
 #[tauri::command]
@@ -6,16 +9,43 @@ fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
+/// The toast's countdown ended, or the user dismissed it or clicked its action.
+#[tauri::command]
+async fn toast_close<R: Runtime>(webview: Webview<R>, toast_id: ToastId, action_clicked: bool) {
+    webview
+        .state::<Arc<Toasts>>()
+        .close(toast_id, action_clicked);
+}
+
 /// Every Tauri command and event the UI can use. The TypeScript bindings are generated from it.
 pub fn builder<R: Runtime>() -> Builder<R> {
-    Builder::<R>::new().commands(collect_commands![
-        app_version,
-        crate::state::store_subscribe::<R>
-    ])
+    Builder::<R>::new()
+        .commands(collect_commands![
+            app_version,
+            crate::state::store_ack::<R>,
+            crate::state::store_subscribe::<R>,
+            crate::system::open_url::<R>,
+            crate::system::reveal_path::<R>,
+            crate::system::open_logs_folder,
+            crate::system::os_info,
+            crate::system::pick_files::<R>,
+            crate::system::pick_folders::<R>,
+            toast_close::<R>
+        ])
+        .typ::<OpenToast>()
 }
+
+/// The origin the real webview reports. On Windows the webview serves the app over http.
+#[cfg(test)]
+pub(crate) const WEBVIEW_ORIGIN: &str = if cfg!(windows) {
+    "http://tauri.localhost"
+} else {
+    "tauri://localhost"
+};
 
 #[cfg(test)]
 mod tests {
+    use super::WEBVIEW_ORIGIN;
     use specta_typescript::Typescript;
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
 
@@ -50,7 +80,7 @@ mod tests {
                 cmd: "app_version".into(),
                 callback: tauri::ipc::CallbackFn(0),
                 error: tauri::ipc::CallbackFn(1),
-                url: "tauri://localhost".parse().expect("valid url"),
+                url: WEBVIEW_ORIGIN.parse().expect("valid url"),
                 body: tauri::ipc::InvokeBody::default(),
                 headers: Default::default(),
                 invoke_key: INVOKE_KEY.to_string(),
@@ -62,5 +92,42 @@ mod tests {
             response.deserialize::<String>().expect("string response"),
             env!("CARGO_PKG_VERSION")
         );
+    }
+
+    #[test]
+    fn the_webview_closes_a_toast_and_clicks_its_action() {
+        use std::sync::Arc;
+        use streamline_core::store::Store;
+        use streamline_core::toasts::{Toast, ToastOutcome, Toasts};
+
+        let toasts = Arc::new(Toasts::new(Arc::new(Store::new(1))));
+        let (toast_id, outcome) = toasts.raise_with_action(Toast::info("update_ready"), "restart");
+        let app = mock_builder()
+            .manage(Arc::clone(&toasts))
+            .invoke_handler(super::builder::<MockRuntime>().invoke_handler())
+            .build(mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview builds");
+
+        get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: "toast_close".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: WEBVIEW_ORIGIN.parse().expect("valid url"),
+                body: tauri::ipc::InvokeBody::Json(
+                    serde_json::json!({"toastId": toast_id, "actionClicked": true}),
+                ),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("command succeeds");
+
+        assert_eq!(outcome.blocking_recv(), Ok(ToastOutcome::Clicked));
+        assert!(!toasts.close(toast_id, false));
     }
 }

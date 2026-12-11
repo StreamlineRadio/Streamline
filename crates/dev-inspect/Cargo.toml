@@ -17,6 +17,7 @@ tauri = "2"
 tracing = "0.1"
 
 [dev-dependencies]
+symphonia = { version = "0.6.1", default-features = false, features = ["flac", "mp3"] }
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"
 

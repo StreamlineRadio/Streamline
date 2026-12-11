@@ -8,11 +8,26 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	appVersion: (options?: InvokeOptions) => __TAURI_INVOKE<string>("app_version", undefined, options),
+	/** Tells the store the webview applied the last batch it got on `stream`. */
+	storeAck: (stream: StoreStream, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_ack", { stream }, options),
 	/**
 	 * Sends a snapshot and then every patch, removal and event over `on_message`, and the latest
-	 * live values over `on_live`. Call it again after a gap or a new epoch to resync.
+	 * live values over `on_live`. Each channel sends a batch and waits for `store_ack` on its stream
+	 * before it sends the next. Call it again after a gap or a new epoch to resync.
 	 */
-	storeSubscribe: (onMessage: Channel<StoreMessage>, onLive: Channel<LiveValue[]>, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_subscribe", { onMessage, onLive }, options),
+	storeSubscribe: (onMessage: Channel<StoreMessage[]>, onLive: Channel<LiveValue[]>, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_subscribe", { onMessage, onLive }, options),
+	/** Opens an http or https link in the default browser. */
+	openUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_url", { url }, options),
+	/** Shows a file or folder in the system file manager. */
+	revealPath: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("reveal_path", { path }, options),
+	openLogsFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_logs_folder", undefined, options),
+	osInfo: (options?: InvokeOptions) => __TAURI_INVOKE<OsInfo>("os_info", undefined, options),
+	/** Lets the user pick one file, or several with `multiple`. Empty when they cancel. */
+	pickFiles: (filters: FileFilter[], multiple: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("pick_files", { filters, multiple }, options),
+	/** Lets the user pick one folder, or several with `multiple`. Empty when they cancel. */
+	pickFolders: (multiple: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("pick_folders", { multiple }, options),
+	/** The toast's countdown ended, or the user dismissed it or clicked its action. */
+	toastClose: (toastId: number, actionClicked: boolean, options?: InvokeOptions) => __TAURI_INVOKE<void>("toast_close", { toastId, actionClicked }, options),
 };
 
 /** Built-in Tauri events */
@@ -52,11 +67,52 @@ export const tauriEvents = {
 };
 
 /* Types */
+export type FileFilter = {
+	name: string,
+	/**  Without the dot: `mp3`, not `.mp3`. */
+	extensions: string[],
+};
+
 export type LiveValue = {
 	instance: string,
 	interface: string,
 	field: string,
 	value: unknown,
+};
+
+/**  A toast as the webview gets it, in the `open` list of the toasts interface. */
+export type OpenToast = OpenToast_Serialize | OpenToast_Deserialize;
+
+/**  A toast as the webview gets it, in the `open` list of the toasts interface. */
+export type OpenToast_Deserialize = {
+	id: number,
+	kind: ToastKind,
+	/**  A Paraglide message key. */
+	messageKey: string,
+	/**  The values the message takes. */
+	params: { [key in string]: unknown },
+	countdownMs?: number | null,
+	/**  The Paraglide message key of the action button's label, if the toast has one. */
+	actionKey?: string | null,
+};
+
+/**  A toast as the webview gets it, in the `open` list of the toasts interface. */
+export type OpenToast_Serialize = {
+	id: number,
+	kind: ToastKind,
+	/**  A Paraglide message key. */
+	messageKey: string,
+	/**  The values the message takes. */
+	params: { [key in string]: unknown },
+	countdownMs: number | null,
+	/**  The Paraglide message key of the action button's label, if the toast has one. */
+	actionKey: string | null,
+};
+
+export type OsInfo = {
+	name: string,
+	version: string,
+	arch: string,
 };
 
 export type StoreEntry = {
@@ -66,6 +122,11 @@ export type StoreEntry = {
 };
 
 export type StoreMessage = { kind: "snapshot"; epoch: number; seq: number; entries: StoreEntry[] } | { kind: "patch"; epoch: number; seq: number; instance: string; interface: string; changes: { [key in string]: unknown } } | { kind: "removed"; epoch: number; seq: number; instance: string; interface: string } | { kind: "event"; epoch: number; seq: number; instance: string; interface: string; event: string; payload: unknown };
+
+/**  The channel a batch was sent on. */
+export type StoreStream = "messages" | "live";
+
+export type ToastKind = "success" | "info" | "warning" | "error";
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

@@ -1,0 +1,263 @@
+//! One encoder: a PCM ring in, an encoder thread, and a byte ring out.
+
+use std::any::Any;
+use std::io;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::byte_ring::ByteRing;
+use crate::pcm_ring::{PcmReader, PcmWriter, pcm_ring};
+
+/// The sample rate of the audio an encoder takes in: the engine's internal rate.
+pub const INPUT_SAMPLE_RATE: u32 = 48_000;
+/// Encoders take in interleaved stereo.
+pub const INPUT_CHANNELS: usize = 2;
+/// How often an encoder sends its status.
+pub const STATUS_INTERVAL: Duration = Duration::from_millis(500);
+
+const PCM_RING_SECONDS: usize = 2;
+const BYTE_RING_SECONDS: usize = 30;
+const CHUNK_FRAMES: usize = 4_096;
+const IDLE_POLL: Duration = Duration::from_millis(5);
+const LISTENERS_UNKNOWN: u32 = u32::MAX;
+
+/// Turns 48 kHz interleaved stereo into encoded bytes. Runs on the encoder thread.
+pub trait Codec: Send {
+    /// The configured bitrate. Sizes the byte ring and shows in the status.
+    fn bitrate_kbps(&self) -> u32;
+
+    /// Encodes `pcm` and appends the output to `out`.
+    fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError>;
+
+    /// Flushes what the codec still holds when the encoder stops.
+    fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), CodecError>;
+}
+
+/// A codec failure. It stops the encoder.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("codec error: {0}")]
+pub struct CodecError(pub String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderState {
+    Running,
+    Stopped,
+    Failed,
+}
+
+/// Audio the encoder lost because a ring was full.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dropouts {
+    /// Input frames dropped from the PCM ring: the encoder thread fell behind.
+    pub pcm: u64,
+    /// Encoded bytes dropped from the byte ring: the sink fell behind.
+    pub net: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncoderStatus {
+    pub state: EncoderState,
+    /// Encoded bytes, including any that were dropped later.
+    pub bytes: u64,
+    /// Input frames encoded, divided by the input sample rate.
+    pub seconds_encoded: f64,
+    pub bitrate_kbps: u32,
+    /// As last reported by the sink.
+    pub listeners: Option<u32>,
+    pub dropouts: Dropouts,
+    /// Audio waiting in both rings.
+    pub buffered_seconds: f64,
+    pub last_error: Option<CodecError>,
+}
+
+/// A running encoder. Dropping it stops the thread: the encoder encodes what is already in the
+/// PCM ring, flushes the codec and sends a last status.
+pub struct Encoder {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Encoder {
+    /// Starts an encoder thread. The tap feeds the [`PcmWriter`] and the sink drains the
+    /// [`ByteReader`]. `on_status` runs on the encoder thread, every [`STATUS_INTERVAL`] and once
+    /// at the end. A codec with a bitrate of 0 is rejected with [`io::ErrorKind::InvalidInput`].
+    pub fn start(
+        codec: Box<dyn Codec>,
+        on_status: impl FnMut(EncoderStatus) + Send + 'static,
+    ) -> io::Result<(Encoder, PcmWriter, ByteReader)> {
+        if codec.bitrate_kbps() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the codec bitrate must be above 0",
+            ));
+        }
+        let (writer, input) =
+            pcm_ring(PCM_RING_SECONDS * INPUT_SAMPLE_RATE as usize * INPUT_CHANNELS);
+        let byte_capacity = codec.bitrate_kbps() as usize * 125 * BYTE_RING_SECONDS;
+        let output = Arc::new(Output {
+            bytes: ByteRing::new(byte_capacity),
+            listeners: AtomicU32::new(LISTENERS_UNKNOWN),
+        });
+        let worker = Worker {
+            codec,
+            input,
+            output: Arc::clone(&output),
+            frames: 0,
+            bytes: 0,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("encoder".into())
+            .spawn(move || worker.run(&thread_stop, on_status))?;
+        let encoder = Encoder {
+            stop,
+            thread: Some(thread),
+        };
+        Ok((encoder, writer, ByteReader { output }))
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The output of an encoder, for the stream task or file writer.
+pub struct ByteReader {
+    output: Arc<Output>,
+}
+
+impl ByteReader {
+    /// The oldest chunk of encoded bytes, if any.
+    pub fn pop(&mut self) -> Option<Vec<u8>> {
+        self.output.bytes.pop()
+    }
+
+    /// Reports the listener count the server gave, for the status.
+    pub fn set_listeners(&self, listeners: u32) {
+        self.output.listeners.store(listeners, Ordering::Relaxed);
+    }
+}
+
+struct Output {
+    bytes: ByteRing,
+    listeners: AtomicU32,
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown cause")
+}
+
+struct Worker {
+    codec: Box<dyn Codec>,
+    input: PcmReader,
+    output: Arc<Output>,
+    frames: u64,
+    bytes: u64,
+}
+
+impl Worker {
+    fn run(mut self, stop: &AtomicBool, mut on_status: impl FnMut(EncoderStatus)) {
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            self.encode_until_stopped(stop, &mut on_status)
+        }))
+        .unwrap_or_else(|payload| {
+            Err(CodecError(format!(
+                "panicked: {}",
+                panic_message(&*payload)
+            )))
+        });
+        on_status(match outcome {
+            Ok(()) => self.status(EncoderState::Stopped, None),
+            Err(err) => self.status(EncoderState::Failed, Some(err)),
+        });
+    }
+
+    fn encode_until_stopped(
+        &mut self,
+        stop: &AtomicBool,
+        on_status: &mut impl FnMut(EncoderStatus),
+    ) -> Result<(), CodecError> {
+        let mut pcm = vec![0.0; CHUNK_FRAMES * INPUT_CHANNELS];
+        on_status(self.status(EncoderState::Running, None));
+        let mut last_status = Instant::now();
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return self.drain_and_finish(&mut pcm);
+            }
+            let count = self.input.pop(&mut pcm);
+            if count == 0 {
+                thread::sleep(IDLE_POLL);
+            } else {
+                self.encode(&pcm[..count])?;
+            }
+            if last_status.elapsed() >= STATUS_INTERVAL {
+                on_status(self.status(EncoderState::Running, None));
+                last_status = Instant::now();
+            }
+        }
+    }
+
+    fn encode(&mut self, pcm: &[f32]) -> Result<(), CodecError> {
+        let mut chunk = Vec::new();
+        self.codec.encode(pcm, &mut chunk)?;
+        self.frames += (pcm.len() / INPUT_CHANNELS) as u64;
+        self.push(chunk);
+        Ok(())
+    }
+
+    /// Encodes the samples that were in the ring when the stop came, then flushes the codec.
+    fn drain_and_finish(&mut self, pcm: &mut [f32]) -> Result<(), CodecError> {
+        let mut backlog = self.input.len();
+        while backlog > 0 {
+            let wanted = backlog.min(pcm.len());
+            let count = self.input.pop(&mut pcm[..wanted]);
+            self.encode(&pcm[..count])?;
+            backlog -= count;
+        }
+        let mut chunk = Vec::new();
+        self.codec.finish(&mut chunk)?;
+        self.push(chunk);
+        Ok(())
+    }
+
+    fn push(&mut self, chunk: Vec<u8>) {
+        if !chunk.is_empty() {
+            self.bytes += chunk.len() as u64;
+            self.output.bytes.push(chunk);
+        }
+    }
+
+    fn status(&self, state: EncoderState, last_error: Option<CodecError>) -> EncoderStatus {
+        let sample_rate = f64::from(INPUT_SAMPLE_RATE);
+        let bitrate_kbps = self.codec.bitrate_kbps();
+        let pcm_seconds = (self.input.len() / INPUT_CHANNELS) as f64 / sample_rate;
+        let byte_seconds = self.output.bytes.len() as f64 / f64::from(bitrate_kbps * 125);
+        let listeners = self.output.listeners.load(Ordering::Relaxed);
+        EncoderStatus {
+            state,
+            bytes: self.bytes,
+            seconds_encoded: self.frames as f64 / sample_rate,
+            bitrate_kbps,
+            listeners: (listeners != LISTENERS_UNKNOWN).then_some(listeners),
+            dropouts: Dropouts {
+                pcm: self.input.dropped() / INPUT_CHANNELS as u64,
+                net: self.output.bytes.dropped(),
+            },
+            buffered_seconds: pcm_seconds + byte_seconds,
+            last_error,
+        }
+    }
+}

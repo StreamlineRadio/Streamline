@@ -39,7 +39,8 @@ pub fn fixtures_dir() -> PathBuf {
 }
 
 /// Copies the named fixtures into `library_dir`, the music folder of a test run, keeping their
-/// subfolders. Returns the paths of the copies. Names are paths under `fixtures/audio`.
+/// subfolders. Returns the paths of the copies. Names are paths under `fixtures/audio`. A call that
+/// fails leaves the copies made before the failing name in place.
 pub fn load_into(library_dir: &Path, names: &[&str]) -> io::Result<Vec<PathBuf>> {
     names
         .iter()
@@ -71,7 +72,6 @@ mod tests {
     use std::io::ErrorKind;
 
     use symphonia::core::codecs::audio::AudioDecoderOptions;
-    use symphonia::core::errors::Error as DecodeError;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::{FormatOptions, TrackType};
     use symphonia::core::io::MediaSourceStream;
@@ -79,7 +79,7 @@ mod tests {
 
     use super::*;
 
-    const SILENCE_THRESHOLD: f32 = 0.003_162_3;
+    const MINUS_50_DBFS: f32 = 0.003_162_3;
 
     struct Decoded {
         samples: Vec<f32>,
@@ -118,16 +118,11 @@ mod tests {
             if packet.track_id != track_id {
                 continue;
             }
-            match decoder.decode(&packet) {
-                Ok(buffer) => {
-                    decoded.sample_rate = buffer.spec().rate();
-                    decoded.channels = buffer.spec().channels().count();
-                    buffer.copy_to_vec_interleaved(&mut packet_samples);
-                    decoded.samples.extend_from_slice(&packet_samples);
-                }
-                Err(DecodeError::DecodeError(_)) => continue,
-                Err(err) => panic!("{}: {err}", path.display()),
-            }
+            let buffer = decoder.decode(&packet).unwrap();
+            decoded.sample_rate = buffer.spec().rate();
+            decoded.channels = buffer.spec().channels().count();
+            buffer.copy_to_vec_interleaved(&mut packet_samples);
+            decoded.samples.extend_from_slice(&packet_samples);
         }
         decoded
     }
@@ -144,7 +139,7 @@ mod tests {
             let loud_frame = |index: &usize| {
                 decoded.samples[index * decoded.channels..(index + 1) * decoded.channels]
                     .iter()
-                    .any(|sample| sample.abs() > SILENCE_THRESHOLD)
+                    .any(|sample| sample.abs() > MINUS_50_DBFS)
             };
             let first_loud = (0..frames).find(loud_frame);
             let last_loud = (0..frames).rev().find(loud_frame);

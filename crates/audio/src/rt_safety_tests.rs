@@ -99,6 +99,8 @@ fn wait_for_blocks(engine: &Engine, blocks: u64) {
 fn a_stalled_control_side_never_stalls_rendering() {
     let (writer, _reader) = block_ring(4);
     let mut engine = Engine::start(constant_graph(0.5), FreeRunning, writer).unwrap();
+    // The thread asks for RT priority before its first block, which can take a while.
+    wait_for_blocks(&engine, 1);
 
     // The control side fills the queue, then stops: nothing collects the swapped-out graphs.
     while engine.send_graph(constant_graph(0.25)).is_ok() {}

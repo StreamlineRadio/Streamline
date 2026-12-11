@@ -1,0 +1,631 @@
+//! Checks an encoder config before an encoder starts. Every problem comes back with the field it
+//! belongs to, so the UI can show them next to the inputs.
+
+use std::ops::RangeInclusive;
+
+use streamline_db::encoder_configs::EncoderConfig;
+
+/// The config field a [`ConfigError`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigField {
+    Kind,
+    Format,
+    Bitrate,
+    SampleRate,
+    Channels,
+    Host,
+    Port,
+    Mount,
+    PathTemplate,
+    RotateEveryMinutes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    #[error("unknown target type \"{0}\"")]
+    UnknownKind(String),
+    #[error("unknown format \"{0}\"")]
+    UnknownFormat(String),
+    #[error("FLAC can only be written to a file")]
+    FlacNeedsFile,
+    #[error("{0} kbps is not a bitrate this format supports at this sample rate")]
+    UnsupportedBitrate(u32),
+    #[error("{0} Hz is not a supported sample rate")]
+    UnsupportedSampleRate(u32),
+    #[error("{0} channels is not supported, use 1 or 2")]
+    UnsupportedChannels(u16),
+    #[error("the host is missing, or has spaces or a slash")]
+    InvalidHost,
+    #[error("the port must be between 1 and 65535")]
+    InvalidPort,
+    #[error("the mount must start with / and have a name")]
+    InvalidMount,
+    #[error("the path template is missing")]
+    MissingPathTemplate,
+    #[error("a file rotates every 1 minute at the earliest")]
+    InvalidRotation,
+}
+
+impl ConfigError {
+    pub fn field(&self) -> ConfigField {
+        match self {
+            Self::UnknownKind(_) => ConfigField::Kind,
+            Self::UnknownFormat(_) | Self::FlacNeedsFile => ConfigField::Format,
+            Self::UnsupportedBitrate(_) => ConfigField::Bitrate,
+            Self::UnsupportedSampleRate(_) => ConfigField::SampleRate,
+            Self::UnsupportedChannels(_) => ConfigField::Channels,
+            Self::InvalidHost => ConfigField::Host,
+            Self::InvalidPort => ConfigField::Port,
+            Self::InvalidMount => ConfigField::Mount,
+            Self::MissingPathTemplate => ConfigField::PathTemplate,
+            Self::InvalidRotation => ConfigField::RotateEveryMinutes,
+        }
+    }
+}
+
+const SAMPLE_RATES: [u32; 4] = [22_050, 32_000, 44_100, 48_000];
+
+/// What the LAME builder takes at 32, 44.1 and 48 kHz (MPEG-1).
+const MP3_KBPS_MPEG_1: [u32; 13] = [32, 40, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+/// What the LAME builder takes at 22.05 kHz (MPEG-2).
+const MP3_KBPS_MPEG_2: [u32; 12] = [8, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128, 160];
+/// The other lossy formats take any bitrate in this range.
+const LOSSY_KBPS: RangeInclusive<u32> = 8..=512;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Icecast,
+    Shoutcast,
+    File,
+}
+
+impl Kind {
+    fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "icecast" => Some(Self::Icecast),
+            "shoutcast" => Some(Self::Shoutcast),
+            "file" => Some(Self::File),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Mp3,
+    Aac,
+    OggVorbis,
+    Opus,
+    Flac,
+}
+
+impl Format {
+    fn parse(format: &str) -> Option<Self> {
+        match format {
+            "mp3" => Some(Self::Mp3),
+            "aac" => Some(Self::Aac),
+            "ogg-vorbis" => Some(Self::OggVorbis),
+            "opus" => Some(Self::Opus),
+            "flac" => Some(Self::Flac),
+            _ => None,
+        }
+    }
+
+    fn takes_bitrate(self, kbps: u32, sample_rate: u32) -> bool {
+        match self {
+            Self::Mp3 if sample_rate <= 24_000 => MP3_KBPS_MPEG_2.contains(&kbps),
+            Self::Mp3 => MP3_KBPS_MPEG_1.contains(&kbps),
+            Self::Aac | Self::OggVorbis | Self::Opus => LOSSY_KBPS.contains(&kbps),
+            Self::Flac => true,
+        }
+    }
+}
+
+/// Every problem in the config, or `Ok` when an encoder can start from it.
+pub fn validate_config(encoder_config: &EncoderConfig) -> Result<(), Vec<ConfigError>> {
+    let mut errors = Vec::new();
+
+    let kind = Kind::parse(&encoder_config.kind);
+    if kind.is_none() {
+        errors.push(ConfigError::UnknownKind(encoder_config.kind.clone()));
+    }
+    let format = Format::parse(&encoder_config.format);
+    match format {
+        None => errors.push(ConfigError::UnknownFormat(encoder_config.format.clone())),
+        Some(Format::Flac) if matches!(kind, Some(Kind::Icecast | Kind::Shoutcast)) => {
+            errors.push(ConfigError::FlacNeedsFile);
+        }
+        Some(_) => {}
+    }
+
+    if !SAMPLE_RATES.contains(&encoder_config.sample_rate) {
+        errors.push(ConfigError::UnsupportedSampleRate(
+            encoder_config.sample_rate,
+        ));
+    }
+    if !matches!(encoder_config.channels, 1 | 2) {
+        errors.push(ConfigError::UnsupportedChannels(encoder_config.channels));
+    }
+    if let Some(format) = format
+        && !format.takes_bitrate(encoder_config.bitrate_kbps, encoder_config.sample_rate)
+    {
+        errors.push(ConfigError::UnsupportedBitrate(encoder_config.bitrate_kbps));
+    }
+
+    match kind {
+        Some(Kind::Icecast) => {
+            check_network(encoder_config, &mut errors);
+            check_mount(encoder_config, &mut errors);
+        }
+        Some(Kind::Shoutcast) => check_network(encoder_config, &mut errors),
+        Some(Kind::File) => check_file(encoder_config, &mut errors),
+        None => {}
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn check_network(encoder_config: &EncoderConfig, errors: &mut Vec<ConfigError>) {
+    let host_is_plain = encoder_config.host.as_deref().is_some_and(|host| {
+        !host.is_empty() && !host.contains(|char: char| char.is_whitespace() || char == '/')
+    });
+    if !host_is_plain {
+        errors.push(ConfigError::InvalidHost);
+    }
+    if encoder_config.port.is_none_or(|port| port == 0) {
+        errors.push(ConfigError::InvalidPort);
+    }
+}
+
+fn check_mount(encoder_config: &EncoderConfig, errors: &mut Vec<ConfigError>) {
+    let mount_is_valid = encoder_config.mount.as_deref().is_some_and(|mount| {
+        mount.len() > 1 && mount.starts_with('/') && !mount.contains(char::is_whitespace)
+    });
+    if !mount_is_valid {
+        errors.push(ConfigError::InvalidMount);
+    }
+}
+
+fn check_file(encoder_config: &EncoderConfig, errors: &mut Vec<ConfigError>) {
+    if encoder_config
+        .path_template
+        .as_deref()
+        .is_none_or(|template| template.trim().is_empty())
+    {
+        errors.push(ConfigError::MissingPathTemplate);
+    }
+    if encoder_config.rotate_every_minutes == Some(0) {
+        errors.push(ConfigError::InvalidRotation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BitrateMode, Mp3Codec};
+
+    /// The Icecast config the Electron manager tests start encoders with.
+    fn icecast() -> EncoderConfig {
+        EncoderConfig {
+            id: "enc-1".to_string(),
+            name: "Test".to_string(),
+            kind: "icecast".to_string(),
+            format: "mp3".to_string(),
+            bitrate_kbps: 128,
+            sample_rate: 44_100,
+            channels: 2,
+            host: Some("localhost".to_string()),
+            port: Some(8000),
+            mount: Some("/stream".to_string()),
+            username: None,
+            password_ref: Some("ref-1".to_string()),
+            public_listing: false,
+            stream_name: None,
+            description: None,
+            genre: None,
+            url: None,
+            path_template: None,
+            rotate_every_minutes: None,
+            auto_start: false,
+            last_started_at: None,
+        }
+    }
+
+    /// The file config the Electron manager tests start encoders with.
+    fn file() -> EncoderConfig {
+        EncoderConfig {
+            id: "enc-file".to_string(),
+            name: "File".to_string(),
+            kind: "file".to_string(),
+            host: None,
+            port: None,
+            mount: None,
+            password_ref: None,
+            path_template: Some("/tmp/recording.mp3".to_string()),
+            ..icecast()
+        }
+    }
+
+    fn shoutcast() -> EncoderConfig {
+        EncoderConfig {
+            kind: "shoutcast".to_string(),
+            mount: None,
+            ..icecast()
+        }
+    }
+
+    fn errors(encoder_config: &EncoderConfig) -> Vec<ConfigError> {
+        validate_config(encoder_config).err().unwrap_or_default()
+    }
+
+    #[test]
+    fn the_configs_the_electron_manager_starts_are_valid() {
+        assert_eq!(validate_config(&icecast()), Ok(()));
+        assert_eq!(validate_config(&shoutcast()), Ok(()));
+        assert_eq!(validate_config(&file()), Ok(()));
+    }
+
+    #[test]
+    fn an_unknown_target_type_is_refused() {
+        let encoder_config = EncoderConfig {
+            kind: "rtmp".to_string(),
+            ..icecast()
+        };
+
+        assert_eq!(
+            errors(&encoder_config),
+            [ConfigError::UnknownKind("rtmp".to_string())]
+        );
+    }
+
+    #[test]
+    fn every_format_in_the_spec_is_known() {
+        for format in ["mp3", "aac", "ogg-vorbis", "opus"] {
+            let encoder_config = EncoderConfig {
+                format: format.to_string(),
+                ..icecast()
+            };
+            assert_eq!(validate_config(&encoder_config), Ok(()), "{format}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_format_is_refused_without_judging_its_bitrate() {
+        let encoder_config = EncoderConfig {
+            format: "wma".to_string(),
+            bitrate_kbps: 0,
+            ..icecast()
+        };
+
+        assert_eq!(
+            errors(&encoder_config),
+            [ConfigError::UnknownFormat("wma".to_string())]
+        );
+    }
+
+    #[test]
+    fn flac_goes_to_files_only() {
+        let flac_file = EncoderConfig {
+            format: "flac".to_string(),
+            ..file()
+        };
+        assert_eq!(validate_config(&flac_file), Ok(()));
+
+        for network in [icecast(), shoutcast()] {
+            let encoder_config = EncoderConfig {
+                format: "flac".to_string(),
+                ..network
+            };
+            assert_eq!(errors(&encoder_config), [ConfigError::FlacNeedsFile]);
+        }
+    }
+
+    #[test]
+    fn flac_has_no_bitrate_to_check() {
+        let encoder_config = EncoderConfig {
+            format: "flac".to_string(),
+            bitrate_kbps: 0,
+            ..file()
+        };
+
+        assert_eq!(validate_config(&encoder_config), Ok(()));
+    }
+
+    #[test]
+    fn the_four_broadcast_sample_rates_are_accepted() {
+        for sample_rate in [22_050, 32_000, 44_100, 48_000] {
+            let encoder_config = EncoderConfig {
+                sample_rate,
+                bitrate_kbps: 64,
+                ..icecast()
+            };
+            assert_eq!(validate_config(&encoder_config), Ok(()), "{sample_rate}");
+        }
+    }
+
+    #[test]
+    fn other_sample_rates_are_refused_instead_of_snapped() {
+        for sample_rate in [0, 20_000, 45_000, 47_000, 96_000] {
+            let encoder_config = EncoderConfig {
+                sample_rate,
+                bitrate_kbps: 64,
+                ..icecast()
+            };
+            assert_eq!(
+                errors(&encoder_config),
+                [ConfigError::UnsupportedSampleRate(sample_rate)],
+                "{sample_rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn mono_and_stereo_are_accepted() {
+        for channels in [1, 2] {
+            let encoder_config = EncoderConfig {
+                channels,
+                ..icecast()
+            };
+            assert_eq!(validate_config(&encoder_config), Ok(()), "{channels}");
+        }
+    }
+
+    #[test]
+    fn other_channel_counts_are_refused() {
+        for channels in [0, 3, 6] {
+            let encoder_config = EncoderConfig {
+                channels,
+                ..icecast()
+            };
+            assert_eq!(
+                errors(&encoder_config),
+                [ConfigError::UnsupportedChannels(channels)],
+                "{channels}"
+            );
+        }
+    }
+
+    #[test]
+    fn mp3_takes_the_bitrates_the_codec_takes() {
+        for bitrate_kbps in 0..=400 {
+            let encoder_config = EncoderConfig {
+                sample_rate: 48_000,
+                bitrate_kbps,
+                ..icecast()
+            };
+            assert_eq!(
+                validate_config(&encoder_config).is_ok(),
+                Mp3Codec::new(bitrate_kbps, BitrateMode::Constant).is_ok(),
+                "{bitrate_kbps} kbps"
+            );
+        }
+    }
+
+    #[test]
+    fn mp3_at_32_and_44_1_khz_uses_the_mpeg_1_bitrates() {
+        for sample_rate in [32_000, 44_100] {
+            for (bitrate_kbps, valid) in [(32, true), (320, true), (8, false), (33, false)] {
+                let encoder_config = EncoderConfig {
+                    sample_rate,
+                    bitrate_kbps,
+                    ..icecast()
+                };
+                assert_eq!(
+                    validate_config(&encoder_config).is_ok(),
+                    valid,
+                    "{bitrate_kbps} kbps at {sample_rate} Hz"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mp3_at_22_05_khz_uses_the_mpeg_2_bitrates() {
+        for (bitrate_kbps, valid) in [(8, true), (160, true), (192, false), (320, false)] {
+            let encoder_config = EncoderConfig {
+                sample_rate: 22_050,
+                bitrate_kbps,
+                ..icecast()
+            };
+            assert_eq!(
+                validate_config(&encoder_config).is_ok(),
+                valid,
+                "{bitrate_kbps} kbps"
+            );
+        }
+    }
+
+    #[test]
+    fn the_other_lossy_formats_take_8_to_512_kbps() {
+        for format in ["aac", "ogg-vorbis", "opus"] {
+            for (bitrate_kbps, valid) in
+                [(0, false), (7, false), (8, true), (512, true), (513, false)]
+            {
+                let encoder_config = EncoderConfig {
+                    format: format.to_string(),
+                    bitrate_kbps,
+                    ..icecast()
+                };
+                assert_eq!(
+                    errors(&encoder_config),
+                    if valid {
+                        vec![]
+                    } else {
+                        vec![ConfigError::UnsupportedBitrate(bitrate_kbps)]
+                    },
+                    "{format} at {bitrate_kbps} kbps"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_network_target_needs_a_plain_host() {
+        for host in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("a b"),
+            Some("http://example.com"),
+        ] {
+            let encoder_config = EncoderConfig {
+                host: host.map(str::to_string),
+                ..icecast()
+            };
+            assert_eq!(
+                errors(&encoder_config),
+                [ConfigError::InvalidHost],
+                "{host:?}"
+            );
+        }
+        for host in ["localhost", "stream.example.com", "192.0.2.1", "::1"] {
+            let encoder_config = EncoderConfig {
+                host: Some(host.to_string()),
+                ..icecast()
+            };
+            assert_eq!(validate_config(&encoder_config), Ok(()), "{host}");
+        }
+    }
+
+    #[test]
+    fn a_network_target_needs_a_port() {
+        for (port, valid) in [
+            (None, false),
+            (Some(0), false),
+            (Some(1), true),
+            (Some(65_535), true),
+        ] {
+            let encoder_config = EncoderConfig {
+                port,
+                ..shoutcast()
+            };
+            assert_eq!(
+                errors(&encoder_config),
+                if valid {
+                    vec![]
+                } else {
+                    vec![ConfigError::InvalidPort]
+                },
+                "{port:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_icecast_mount_starts_with_a_slash_and_has_a_name() {
+        for mount in [None, Some(""), Some("/"), Some("stream"), Some("/a b")] {
+            let encoder_config = EncoderConfig {
+                mount: mount.map(str::to_string),
+                ..icecast()
+            };
+            assert_eq!(
+                errors(&encoder_config),
+                [ConfigError::InvalidMount],
+                "{mount:?}"
+            );
+        }
+        for mount in ["/stream", "/live.mp3"] {
+            let encoder_config = EncoderConfig {
+                mount: Some(mount.to_string()),
+                ..icecast()
+            };
+            assert_eq!(validate_config(&encoder_config), Ok(()), "{mount}");
+        }
+    }
+
+    #[test]
+    fn shoutcast_has_no_mount_to_check() {
+        let encoder_config = EncoderConfig {
+            mount: Some("not a mount".to_string()),
+            ..shoutcast()
+        };
+
+        assert_eq!(validate_config(&encoder_config), Ok(()));
+    }
+
+    #[test]
+    fn a_file_target_needs_a_path_template() {
+        for path_template in [None, Some(""), Some("  ")] {
+            let encoder_config = EncoderConfig {
+                path_template: path_template.map(str::to_string),
+                ..file()
+            };
+            assert_eq!(
+                errors(&encoder_config),
+                [ConfigError::MissingPathTemplate],
+                "{path_template:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_rotates_every_minute_at_the_earliest() {
+        for (rotate_every_minutes, valid) in [(Some(0), false), (Some(1), true), (None, true)] {
+            let encoder_config = EncoderConfig {
+                rotate_every_minutes,
+                ..file()
+            };
+            assert_eq!(
+                errors(&encoder_config),
+                if valid {
+                    vec![]
+                } else {
+                    vec![ConfigError::InvalidRotation]
+                },
+                "{rotate_every_minutes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_problem_is_reported_with_its_field() {
+        let encoder_config = EncoderConfig {
+            bitrate_kbps: 33,
+            sample_rate: 45_000,
+            channels: 5,
+            host: None,
+            port: Some(0),
+            mount: Some("stream".to_string()),
+            ..icecast()
+        };
+
+        let fields: Vec<ConfigField> = errors(&encoder_config)
+            .iter()
+            .map(ConfigError::field)
+            .collect();
+
+        assert_eq!(
+            fields,
+            [
+                ConfigField::SampleRate,
+                ConfigField::Channels,
+                ConfigField::Bitrate,
+                ConfigField::Host,
+                ConfigField::Port,
+                ConfigField::Mount,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_config_ignores_the_network_fields_and_the_other_way_round() {
+        let file_with_junk = EncoderConfig {
+            host: Some("a b".to_string()),
+            port: Some(0),
+            mount: Some("x".to_string()),
+            ..file()
+        };
+        let icecast_with_junk = EncoderConfig {
+            path_template: Some(" ".to_string()),
+            rotate_every_minutes: Some(0),
+            ..icecast()
+        };
+
+        assert_eq!(validate_config(&file_with_junk), Ok(()));
+        assert_eq!(validate_config(&icecast_with_junk), Ok(()));
+    }
+}

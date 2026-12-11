@@ -5,9 +5,10 @@ mod lifecycle;
 #[cfg(test)]
 mod security_tests;
 
-use streamline_core::lifecycle::Lifecycle;
+use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::logging;
 use streamline_core::paths::AppPaths;
+use streamline_core::pool::{self, BackgroundPool};
 
 fn main() {
     let context = tauri::generate_context!();
@@ -18,9 +19,19 @@ fn main() {
         .ok();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Streamline starting");
 
+    let runtime = pool::tokio_runtime().expect("tokio runtime starts");
+    tauri::async_runtime::set(runtime.handle().clone());
+    let background_pool = BackgroundPool::new();
+    let lifecycle = Lifecycle::new();
+    lifecycle.on_shutdown(ShutdownStage::Jobs, {
+        let background_pool = background_pool.clone();
+        move || background_pool.shutdown()
+    });
+
     let exit_code = tauri::Builder::default()
-        .manage(Lifecycle::new())
+        .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
+        .manage(background_pool)
         .manage(paths)
         .setup(lifecycle::start)
         .build(context)

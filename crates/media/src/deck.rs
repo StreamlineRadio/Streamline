@@ -12,9 +12,10 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use streamline_core::priority::raise_above_normal;
 use symphonia::core::io::MediaSource;
 
-use crate::ReadGate;
 use crate::engine_format::ToEngineFormat;
+use crate::read_gate::DeckBusy;
 use crate::source::{Source, load_error};
+use crate::{ENGINE_SAMPLE_RATE, ReadGate};
 
 /// Audio a load decodes before the deck is ready: 100 ms (SPK-06).
 pub const READY_FRAMES: usize = 4_800;
@@ -29,6 +30,9 @@ const IDLE_WAIT: Duration = Duration::from_millis(10);
 const SYNC_WAIT: Duration = Duration::from_millis(1);
 /// The decode thread tops up the ring once this much of it is free.
 const REFILL_FRAMES: usize = 4_096;
+/// A switch to new audio while the deck plays fades the old audio out and the new audio in over
+/// 5 ms, so a seek doesn't click. It fits in one 256-frame engine block.
+const FADE_FRAMES: usize = 240;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
@@ -49,22 +53,41 @@ pub enum DeckEvent {
         path: PathBuf,
         reason: LoadError,
     },
+    /// The audio at the new position is ready.
+    Seeked {
+        /// Where playback goes on: the asked position for an exact seek, near it for a coarse one.
+        position: Duration,
+    },
+}
+
+/// How precisely a seek lands (ADR 0001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeekMode {
+    /// Lands on the exact frame: for cue points and any position the user keeps.
+    Exact,
+    /// Lands near the position and is fast even in long MP3s: for scrubbing. On an MP3 it can land
+    /// seconds off, the position it reports is a guess from the bitrate, and the first frames after
+    /// it can decode wrong.
+    Coarse,
 }
 
 type Opener = Box<dyn Fn(&Path) -> io::Result<Box<dyn MediaSource>> + Send>;
 
 enum Command {
     Load(PathBuf),
+    Seek(Duration, SeekMode),
     Stop,
 }
 
 #[derive(Default)]
 struct Shared {
-    /// Bumped by the decode thread when the ring holds audio of an old load.
+    /// Bumped by the decode thread when the ring holds audio of an old load or position.
     flush_requested: AtomicU64,
     /// The last flush the engine side has done.
     flush_done: AtomicU64,
-    /// The loaded song can play. False while a load runs.
+    /// Where the audio after the requested flush starts in the song, in engine frames.
+    flush_position: AtomicU64,
+    /// The loaded song can play at the asked position. False while a load or seek runs.
     ready: AtomicBool,
     /// Nothing more is coming: the decode thread has pushed the last audio of the song, or no
     /// song is loaded.
@@ -86,11 +109,13 @@ pub struct DeckOutput {
     shared: Arc<Shared>,
     flushes_seen: u64,
     position: u64,
+    /// Frames of new audio still to fade in after a switch while playing.
+    fade_in_left: usize,
 }
 
 impl Deck {
-    /// Starts the deck's decode thread. A load holds `read_gate` busy while it opens the file and
-    /// decodes the first 100 ms, so background reads wait.
+    /// Starts the deck's decode thread. A load or seek holds `read_gate` busy until it has decoded
+    /// its first 100 ms, so background reads wait.
     pub fn new(read_gate: Arc<ReadGate>) -> io::Result<(Deck, DeckOutput)> {
         Deck::with_opener(read_gate, Box::new(|path| Ok(Box::new(File::open(path)?))))
     }
@@ -113,7 +138,7 @@ impl Deck {
             playing: None,
             pending: Vec::new(),
             pending_at: 0,
-            next_command: None,
+            queued: Queued::default(),
         };
         let thread = thread::Builder::new()
             .name(DECODE_THREAD.into())
@@ -129,6 +154,7 @@ impl Deck {
             shared,
             flushes_seen: 0,
             position: 0,
+            fade_in_left: 0,
         };
         Ok((deck, output))
     }
@@ -139,10 +165,19 @@ impl Deck {
         let _ = self.commands.send(Command::Load(path.into()));
     }
 
+    /// Moves playback to `position`, and sends `DeckEvent::Seeked` once the audio there is ready.
+    /// The deck plays on from where it was until then. A seek right after a load applies to the
+    /// new song, and a newer seek replaces one that hasn't started. A seek past the end ends the
+    /// song, and so does a read error. Does nothing when no song is loaded.
+    pub fn seek(&self, position: Duration, mode: SeekMode) {
+        let _ = self.commands.send(Command::Seek(position, mode));
+    }
+
     pub fn events(&self) -> &Receiver<DeckEvent> {
         &self.events
     }
 
+    /// The song can play from the asked position: false while a load or seek runs.
     pub fn is_ready(&self) -> bool {
         self.shared.ready.load(Ordering::Acquire)
     }
@@ -163,39 +198,39 @@ impl Drop for Deck {
 }
 
 impl DeckOutput {
-    /// Drops audio of a previous load. Call it every engine block, also while the deck is
-    /// paused: a load only becomes ready once the old audio is gone.
+    /// Drops the audio of a previous load or position. Call it every engine block while the deck
+    /// is paused: a load or seek only becomes ready once the old audio is gone. `read` does it
+    /// while the deck plays, with a fade.
     pub fn sync(&mut self) {
-        let requested = self.shared.flush_requested.load(Ordering::Acquire);
-        if requested == self.flushes_seen {
-            return;
+        if let Some(flush) = self.flush_requested() {
+            self.flush(flush);
         }
-        let stale = self.ring.slots();
-        if let Ok(chunk) = self.ring.read_chunk(stale) {
-            chunk.commit_all();
-        }
-        self.flushes_seen = requested;
-        self.position = 0;
-        self.shared.flush_done.store(requested, Ordering::Release);
     }
 
     /// Fills `out` with interleaved 48 kHz stereo. Returns the frames written; fewer than asked
     /// means the file ended or the decode thread fell behind.
     pub fn read(&mut self, out: &mut [f32]) -> usize {
-        self.sync();
         let wanted = out.len() / 2;
-        let (read, _) = self.ring.pop_partial_slice(&mut out[..2 * wanted]);
+        let mut faded = 0;
+        if let Some(flush) = self.flush_requested() {
+            faded = self.fade_out(&mut out[..2 * wanted]);
+            self.flush(flush);
+            self.fade_in_left = FADE_FRAMES;
+        }
+        let (read, _) = self.ring.pop_partial_slice(&mut out[2 * faded..2 * wanted]);
         let frames = read.len() / 2;
+        self.fade_in(&mut out[2 * faded..2 * (faded + frames)]);
         self.position += frames as u64;
-        // While a load runs the ring is about to switch songs, so a short read isn't buffering.
-        let starved = frames < wanted
+        // While a load or seek runs the ring is about to switch, so a short read isn't buffering.
+        let starved = faded + frames < wanted
             && self.shared.ready.load(Ordering::Acquire)
             && !self.shared.at_end.load(Ordering::Acquire);
         self.shared.starved.store(starved, Ordering::Relaxed);
-        frames
+        faded + frames
     }
 
-    /// Frames read since the load.
+    /// Where playback is in the song, in frames: where the last load or seek started, plus the
+    /// frames read since.
     pub fn position(&self) -> u64 {
         self.position
     }
@@ -204,9 +239,59 @@ impl DeckOutput {
     pub fn is_finished(&self) -> bool {
         self.shared.at_end.load(Ordering::Acquire) && self.ring.is_empty()
     }
+
+    fn flush_requested(&self) -> Option<u64> {
+        let requested = self.shared.flush_requested.load(Ordering::Acquire);
+        (requested != self.flushes_seen).then_some(requested)
+    }
+
+    fn flush(&mut self, requested: u64) {
+        let stale = self.ring.slots();
+        if let Ok(chunk) = self.ring.read_chunk(stale) {
+            chunk.commit_all();
+        }
+        self.flushes_seen = requested;
+        self.position = self.shared.flush_position.load(Ordering::Relaxed);
+        self.fade_in_left = 0;
+        self.shared.flush_done.store(requested, Ordering::Release);
+    }
+
+    /// Plays the next frames of the old audio into `out`, fading to silence. Returns the frames
+    /// written.
+    fn fade_out(&mut self, out: &mut [f32]) -> usize {
+        let length = FADE_FRAMES.min(out.len() / 2);
+        let (read, _) = self.ring.pop_partial_slice(&mut out[..2 * length]);
+        let frames = read.len() / 2;
+        for (index, frame) in out[..2 * frames]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let gain = 1.0 - (index + 1) as f32 / frames as f32;
+            frame[0] *= gain;
+            frame[1] *= gain;
+        }
+        frames
+    }
+
+    fn fade_in(&mut self, samples: &mut [f32]) {
+        for frame in samples
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .take(self.fade_in_left)
+        {
+            let gain = (FADE_FRAMES - self.fade_in_left + 1) as f32 / FADE_FRAMES as f32;
+            frame[0] *= gain;
+            frame[1] *= gain;
+            self.fade_in_left -= 1;
+        }
+    }
 }
 
 struct Playing {
+    path: PathBuf,
     source: Source,
     converter: ToEngineFormat,
     decoded_all: bool,
@@ -234,6 +319,36 @@ impl Playing {
         self.decoded_all = true;
         false
     }
+
+    /// Moves to `position` and decodes the first 100 ms there. Returns that audio and where it
+    /// starts.
+    fn seek(
+        &mut self,
+        position: Duration,
+        mode: SeekMode,
+        opener: &Opener,
+    ) -> (Vec<f32>, Duration) {
+        // Symphonia's MP4 reader can't seek once it has read to the end of the file, so a seek
+        // after the end opens the file again.
+        if self.decoded_all {
+            match open(opener, &self.path) {
+                Ok(source) => self.source = source,
+                Err(_) => return (Vec::new(), position),
+            }
+        }
+        self.converter = ToEngineFormat::new(self.source.sample_rate);
+        // Past the end, or after a read error, nothing plays from the position on.
+        self.decoded_all = self.source.seek(position, mode).is_err();
+        let mut first = Vec::new();
+        while first.len() < 2 * READY_FRAMES && self.decode_into(&mut first) {}
+        let landed = match mode {
+            SeekMode::Exact => position,
+            // Where the decoder starts, which can be a packet past where the file reader landed:
+            // the Vorbis decoder drops the first packet after a seek.
+            SeekMode::Coarse => self.source.landed.unwrap_or(position),
+        };
+        (first, landed)
+    }
 }
 
 struct DecodeThread {
@@ -247,39 +362,60 @@ struct DecodeThread {
     /// Engine-format audio that did not fit in the ring yet.
     pending: Vec<f32>,
     pending_at: usize,
-    /// A command that arrived while a load was running.
-    next_command: Option<Command>,
+    /// Commands that arrived while a load or seek ran.
+    queued: Queued,
+}
+
+/// The commands still to run: the latest load, and the latest seek after it.
+#[derive(Default)]
+struct Queued {
+    load: Option<PathBuf>,
+    seek: Option<(Duration, SeekMode)>,
+    stop: bool,
+}
+
+impl Queued {
+    fn add(&mut self, command: Command) {
+        match command {
+            Command::Load(path) => {
+                self.load = Some(path);
+                // A seek sent before the load was for the old song.
+                self.seek = None;
+            }
+            Command::Seek(position, mode) => self.seek = Some((position, mode)),
+            Command::Stop => self.stop = true,
+        }
+    }
 }
 
 impl DecodeThread {
     fn run(mut self) {
         raise_above_normal(DECODE_THREAD);
         loop {
-            let command = match self.next_command.take() {
-                Some(command) => command,
-                None if self.shared.at_end.load(Ordering::Relaxed) => match self.commands.recv() {
-                    Ok(command) => command,
-                    Err(_) => return,
-                },
-                None => {
-                    let wait = if self.wants_data() {
-                        Duration::ZERO
-                    } else {
-                        IDLE_WAIT
-                    };
-                    match self.commands.recv_timeout(wait) {
-                        Ok(command) => command,
-                        Err(RecvTimeoutError::Timeout) => {
-                            self.read_ahead();
-                            continue;
-                        }
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
-                }
+            if self.queued.stop {
+                return;
+            }
+            if let Some(path) = self.queued.load.take() {
+                self.load(path);
+                continue;
+            }
+            if let Some((position, mode)) = self.queued.seek.take() {
+                self.seek(position, mode);
+                continue;
+            }
+            let command = if self.shared.at_end.load(Ordering::Relaxed) {
+                self.commands
+                    .recv()
+                    .map_err(|_| RecvTimeoutError::Disconnected)
+            } else if self.wants_data() {
+                self.commands.recv_timeout(Duration::ZERO)
+            } else {
+                self.commands.recv_timeout(IDLE_WAIT)
             };
             match command {
-                Command::Load(path) => self.load(path),
-                Command::Stop => return,
+                Ok(command) => self.queued.add(command),
+                Err(RecvTimeoutError::Timeout) => self.read_ahead(),
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }
@@ -298,6 +434,8 @@ impl DecodeThread {
             }
             Err(reason) => {
                 self.shared.ready.store(was_ready, Ordering::Release);
+                // A seek sent after the load was for the song that failed.
+                self.queued.seek = None;
                 let _ = self.events.send(DeckEvent::LoadFailed { path, reason });
                 return;
             }
@@ -305,36 +443,17 @@ impl DecodeThread {
 
         let duration = next.source.duration;
         self.playing = Some(next);
-        self.pending = first;
-        self.pending_at = 0;
-        self.shared.at_end.store(false, Ordering::Release);
-        let flush = self.shared.flush_requested.fetch_add(1, Ordering::AcqRel) + 1;
-        // The wait reads nothing from disk, and it lasts until the engine syncs.
-        drop(deck_busy);
-        // Without an engine output nothing drops the old audio.
-        while self.shared.flush_done.load(Ordering::Acquire) != flush && !self.ring.is_abandoned() {
-            match self.commands.recv_timeout(SYNC_WAIT) {
-                // The old song is on its way out, so a new load runs after this one: if it fails,
-                // the deck still has a song.
-                Ok(Command::Load(path)) => self.next_command = Some(Command::Load(path)),
-                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => {
-                    self.next_command = Some(Command::Stop);
-                    return;
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
+        if self.switch_to(first, Duration::ZERO, deck_busy) {
+            let _ = self.events.send(DeckEvent::Loaded { path, duration });
         }
-        self.push_pending();
-        self.shared.ready.store(true, Ordering::Release);
-        let _ = self.events.send(DeckEvent::Loaded { path, duration });
     }
 
     /// Opens the file and decodes its first 100 ms, while the old song plays on. `None` when a
-    /// command cancelled the load.
+    /// newer load or a stop cancelled the load.
     fn start(&mut self, path: &Path) -> Result<Option<(Playing, Vec<f32>)>, LoadError> {
-        let media = (self.opener)(path).map_err(|err| LoadError::Io(err.kind()))?;
-        let source = Source::open(media, extension_of(path))?;
+        let source = open(&self.opener, path)?;
         let mut playing = Playing {
+            path: path.to_path_buf(),
             converter: ToEngineFormat::new(source.sample_rate),
             source,
             decoded_all: false,
@@ -342,7 +461,11 @@ impl DecodeThread {
         };
         let mut first = Vec::new();
         while first.len() < 2 * READY_FRAMES && playing.decode_into(&mut first) {
-            if self.command_arrived() {
+            while let Ok(command) = self.commands.try_recv() {
+                self.queued.add(command);
+            }
+            // A seek waits for the load: it is for the new song.
+            if self.queued.load.is_some() || self.queued.stop {
                 return Ok(None);
             }
         }
@@ -352,12 +475,53 @@ impl DecodeThread {
         Ok(Some((playing, first)))
     }
 
-    fn command_arrived(&mut self) -> bool {
-        match self.commands.try_recv() {
-            Ok(command) => self.next_command = Some(command),
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => self.next_command = Some(Command::Stop),
+    fn seek(&mut self, position: Duration, mode: SeekMode) {
+        let Some(playing) = &mut self.playing else {
+            return;
+        };
+        let read_gate = Arc::clone(&self.read_gate);
+        let deck_busy = read_gate.deck_busy();
+        self.shared.ready.store(false, Ordering::Release);
+        let opener = &self.opener;
+        let seeked = panic::catch_unwind(AssertUnwindSafe(|| playing.seek(position, mode, opener)));
+        let (first, landed) = seeked.unwrap_or_else(|_| {
+            // A panic in a decoder ends the song, like a read error does.
+            self.playing = None;
+            (Vec::new(), position)
+        });
+        if self.switch_to(first, landed, deck_busy) {
+            let _ = self.events.send(DeckEvent::Seeked { position: landed });
         }
+    }
+
+    /// Queues `first`, audio from `start` into the song, once the engine has dropped the old
+    /// audio. The old audio plays until then. False when the deck stops first.
+    fn switch_to(&mut self, first: Vec<f32>, start: Duration, deck_busy: DeckBusy<'_>) -> bool {
+        self.pending = first;
+        self.pending_at = 0;
+        self.shared.at_end.store(false, Ordering::Release);
+        let start_frame = (start.as_secs_f64() * f64::from(ENGINE_SAMPLE_RATE)).round() as u64;
+        self.shared
+            .flush_position
+            .store(start_frame, Ordering::Relaxed);
+        let flush = self.shared.flush_requested.fetch_add(1, Ordering::AcqRel) + 1;
+        // The wait reads nothing from disk, and it lasts until the engine syncs.
+        drop(deck_busy);
+        // Without an engine output nothing drops the old audio.
+        while self.shared.flush_done.load(Ordering::Acquire) != flush && !self.ring.is_abandoned() {
+            // The old audio is on its way out, so commands run after the switch: if a new load
+            // fails, the deck still has a song.
+            match self.commands.recv_timeout(SYNC_WAIT) {
+                Ok(command) => self.queued.add(command),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => self.queued.stop = true,
+            }
+            if self.queued.stop {
+                return false;
+            }
+        }
+        self.push_pending();
+        self.shared.ready.store(true, Ordering::Release);
         true
     }
 
@@ -399,15 +563,17 @@ impl DecodeThread {
         let decoded_all = self
             .playing
             .as_ref()
-            .is_some_and(|playing| playing.decoded_all);
+            .is_none_or(|playing| playing.decoded_all);
         if decoded_all && self.pending_at == self.pending.len() {
             self.shared.at_end.store(true, Ordering::Release);
         }
     }
 }
 
-fn extension_of(path: &Path) -> Option<&str> {
-    path.extension().and_then(|extension| extension.to_str())
+fn open(opener: &Opener, path: &Path) -> Result<Source, LoadError> {
+    let media = opener(path).map_err(|err| LoadError::Io(err.kind()))?;
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    Source::open(media, extension)
 }
 
 #[cfg(test)]
@@ -528,6 +694,74 @@ mod tests {
         })
     }
 
+    /// A file whose reads wait while `stalled` is set, like a disk busy with other work.
+    struct StalledFile {
+        file: File,
+        stalled: Arc<AtomicBool>,
+    }
+
+    impl Read for StalledFile {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            while self.stalled.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            self.file.read(buffer)
+        }
+    }
+
+    impl Seek for StalledFile {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    impl MediaSource for StalledFile {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            self.file.metadata().ok().map(|metadata| metadata.len())
+        }
+    }
+
+    /// Loads `song` through a `StalledFile` and waits until the read-ahead has all of it, so only a
+    /// seek reads the file after that.
+    fn load_stallable(
+        read_gate: Arc<ReadGate>,
+        song: &Path,
+        stalled: &Arc<AtomicBool>,
+    ) -> (Deck, DeckOutput) {
+        let stalled = Arc::clone(stalled);
+        let (deck, mut output) = Deck::with_opener(
+            read_gate,
+            Box::new(move |path| {
+                let file = File::open(path)?;
+                let stalled = Arc::clone(&stalled);
+                Ok(Box::new(StalledFile { file, stalled }))
+            }),
+        )
+        .unwrap();
+        deck.load(song);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+        wait_until(
+            || deck.shared.at_end.load(Ordering::Acquire),
+            "the read-ahead did not finish",
+        );
+        (deck, output)
+    }
+
+    fn wait_until(condition: impl Fn() -> bool, failure: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "{failure}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn fixture_copy(directory: &Path, fixture: &str, name: &str) -> PathBuf {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/audio")
@@ -625,6 +859,60 @@ mod tests {
             1,
             "a background read ran before the first 100 ms were decoded"
         );
+    }
+
+    #[test]
+    fn background_reads_wait_while_a_deck_seeks() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let read_gate = Arc::new(ReadGate::new());
+        let stalled = Arc::new(AtomicBool::new(false));
+        let (deck, mut output) = load_stallable(Arc::clone(&read_gate), &song, &stalled);
+
+        stalled.store(true, Ordering::Relaxed);
+        let position = Duration::from_secs(1);
+        deck.seek(position, SeekMode::Exact);
+        wait_until(|| !deck.is_ready(), "the seek did not start");
+        let shared = Arc::clone(&deck.shared);
+        let scan = thread::spawn(move || {
+            read_gate.read(|| shared.flush_requested.load(Ordering::Acquire))
+        });
+        stalled.store(false, Ordering::Relaxed);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { position }
+        );
+        assert_eq!(
+            scan.join().unwrap(),
+            2,
+            "a background read ran before the seek decoded its first 100 ms"
+        );
+    }
+
+    #[test]
+    fn a_seeking_deck_plays_on_until_the_new_position_is_ready() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let stalled = Arc::new(AtomicBool::new(false));
+        let (deck, mut output) = load_stallable(Arc::new(ReadGate::new()), &song, &stalled);
+
+        stalled.store(true, Ordering::Relaxed);
+        let position = Duration::from_secs(1);
+        deck.seek(position, SeekMode::Exact);
+        wait_until(|| !deck.is_ready(), "the seek did not start");
+        let mut block = [0.0; 2 * 256];
+        for _ in 0..20 {
+            assert_eq!(output.read(&mut block), 256);
+        }
+        assert_eq!(output.position(), 20 * 256);
+        assert!(deck.events().try_recv().is_err());
+
+        stalled.store(false, Ordering::Relaxed);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { position }
+        );
+        assert_eq!(output.position(), 48_000);
     }
 
     #[test]

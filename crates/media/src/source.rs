@@ -2,14 +2,16 @@ use std::time::Duration;
 
 use symphonia::core::codecs::audio::well_known::CODEC_ID_MP3;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
-use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
+use symphonia::core::formats::{
+    FormatOptions, FormatReader, SeekMode as SymphoniaSeekMode, SeekTo, TrackType,
+};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::Duration as Frames;
+use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
 
-use crate::LoadError;
+use crate::{LoadError, SeekMode};
 
 /// Packets in a row that may fail to decode before the rest of the file counts as corrupt.
 const MAX_DECODE_ERRORS: usize = 100;
@@ -19,12 +21,17 @@ pub(crate) struct Source {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
+    time_base: TimeBase,
     pub sample_rate: u32,
     pub duration: Option<Duration>,
     /// An MP3 without a LAME or Xing tag only has a length guessed from its bitrate. Symphonia
     /// cuts the audio off at that guess, which drops the end of a VBR file, so its end trim is
     /// ignored and it has no `duration`.
     guessed_length: bool,
+    /// After an exact seek: the position in seconds. Decoded audio before it is dropped.
+    skip_to: Option<f64>,
+    /// Where the audio since the last seek starts, once a packet after it is decoded.
+    pub landed: Option<Duration>,
     decoded: Vec<f32>,
 }
 
@@ -70,15 +77,40 @@ impl Source {
             .filter(|_| !guessed_length)
             .map(|frames| Duration::from_secs_f64(frames as f64 / f64::from(sample_rate)));
         let track_id = track.id;
+        let time_base = track
+            .time_base
+            .or(TimeBase::try_from_recip(sample_rate))
+            .ok_or(LoadError::NoAudio)?;
         Ok(Source {
             format,
             decoder,
             track_id,
+            time_base,
             sample_rate,
             duration,
             guessed_length,
+            skip_to: None,
+            landed: None,
             decoded: Vec::new(),
         })
+    }
+
+    /// Moves to `position`. After an exact seek the next packet starts on it, after a coarse one
+    /// near it.
+    pub fn seek(&mut self, position: Duration, mode: SeekMode) -> Result<(), SymphoniaError> {
+        self.landed = None;
+        let time = Time::try_from_secs_f64(position.as_secs_f64())
+            .ok_or(SymphoniaError::SeekError(SeekErrorKind::OutOfRange))?;
+        let symphonia_mode = match mode {
+            SeekMode::Exact => SymphoniaSeekMode::Accurate,
+            SeekMode::Coarse => SymphoniaSeekMode::Coarse,
+        };
+        let track_id = Some(self.track_id);
+        self.format
+            .seek(symphonia_mode, SeekTo::Time { time, track_id })?;
+        self.decoder.reset();
+        self.skip_to = (mode == SeekMode::Exact).then_some(position.as_secs_f64());
+        Ok(())
     }
 
     /// Decodes the next packet of the track, skipping packets that fail to decode. `None` at the
@@ -98,9 +130,19 @@ impl Source {
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
                     let channels = decoded.spec().channels().count();
+                    let frames = decoded.frames();
                     decoded.copy_to_vec_interleaved(&mut self.decoded);
+                    let start = self.seconds_at(packet.pts.saturating_add(packet.trim_start));
+                    let skip = self.frames_to_skip(start, frames);
+                    if skip == frames {
+                        continue;
+                    }
+                    if self.landed.is_none() {
+                        let landed = start + skip as f64 / f64::from(self.sample_rate);
+                        self.landed = Some(Duration::from_secs_f64(landed.max(0.0)));
+                    }
                     return Ok(Some(Packet {
-                        samples: &self.decoded,
+                        samples: &self.decoded[skip * channels..],
                         channels,
                     }));
                 }
@@ -110,6 +152,24 @@ impl Source {
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    /// How many of the `frames` decoded frames starting at `start` seconds lie before the
+    /// position of an exact seek.
+    fn frames_to_skip(&mut self, start: f64, frames: usize) -> usize {
+        let Some(skip_to) = self.skip_to else {
+            return 0;
+        };
+        let before = (skip_to - start) * f64::from(self.sample_rate);
+        let skip = before.round().clamp(0.0, frames as f64) as usize;
+        if skip < frames {
+            self.skip_to = None;
+        }
+        skip
+    }
+
+    fn seconds_at(&self, timestamp: Timestamp) -> f64 {
+        self.time_base.calc_time_saturating(timestamp).as_secs_f64()
     }
 }
 

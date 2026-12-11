@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc, reset_violation_count, violation_count};
-use streamline_media::{Deck, DeckEvent, DeckOutput, ReadGate};
+use streamline_media::{Deck, DeckEvent, DeckOutput, ReadGate, SeekMode};
 
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
@@ -40,7 +40,7 @@ fn the_guard_catches_an_allocation() {
 }
 
 #[test]
-fn reading_never_allocates_across_a_new_load_and_the_end_of_a_song() {
+fn reading_never_allocates_across_a_new_load_a_seek_and_the_end_of_a_song() {
     let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
     let mut block = [0.0; 2 * 256];
     reset_violation_count();
@@ -51,6 +51,9 @@ fn reading_never_allocates_across_a_new_load_and_the_end_of_a_song() {
     deck.load(fixture("wav.wav"));
     let second = play_until_event(&deck, &mut output, &mut block);
     assert!(matches!(second, DeckEvent::Loaded { .. }), "{second:?}");
+    deck.seek(Duration::from_secs(1), SeekMode::Exact);
+    let third = play_until_event(&deck, &mut output, &mut block);
+    assert!(matches!(third, DeckEvent::Seeked { .. }), "{third:?}");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !assert_no_alloc(|| {
         output.sync();

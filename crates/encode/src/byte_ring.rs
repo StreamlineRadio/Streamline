@@ -1,0 +1,93 @@
+//! The bounded ring of encoded bytes between an encoder thread and its sink.
+
+use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Holds whole chunks of codec output, so a drop never cuts a codec frame in half. Both sides are
+/// normal threads, so a short lock is fine here.
+pub(crate) struct ByteRing {
+    capacity: usize,
+    chunks: Mutex<Chunks>,
+}
+
+#[derive(Default)]
+struct Chunks {
+    queue: VecDeque<Vec<u8>>,
+    len: usize,
+    dropped: u64,
+}
+
+impl ByteRing {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            chunks: Mutex::default(),
+        }
+    }
+
+    /// Appends a chunk. While the ring holds more than its capacity, the oldest chunks are dropped
+    /// and their bytes counted.
+    pub(crate) fn push(&self, chunk: Vec<u8>) {
+        let mut chunks = self.lock();
+        chunks.len += chunk.len();
+        chunks.queue.push_back(chunk);
+        while chunks.len > self.capacity
+            && let Some(oldest) = chunks.queue.pop_front()
+        {
+            chunks.len -= oldest.len();
+            chunks.dropped += oldest.len() as u64;
+        }
+    }
+
+    pub(crate) fn pop(&self) -> Option<Vec<u8>> {
+        let mut chunks = self.lock();
+        let chunk = chunks.queue.pop_front()?;
+        chunks.len -= chunk.len();
+        Some(chunk)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.lock().len
+    }
+
+    /// Bytes dropped because the ring was full.
+    pub(crate) fn dropped(&self) -> u64 {
+        self.lock().dropped
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Chunks> {
+        self.chunks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pops_chunks_in_push_order() {
+        let ring = ByteRing::new(10);
+        ring.push(vec![1, 2]);
+        ring.push(vec![3, 4, 5]);
+
+        assert_eq!(ring.len(), 5);
+        assert_eq!(ring.pop(), Some(vec![1, 2]));
+        assert_eq!(ring.pop(), Some(vec![3, 4, 5]));
+        assert_eq!(ring.pop(), None);
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.dropped(), 0);
+    }
+
+    #[test]
+    fn overflow_drops_the_oldest_whole_chunks_and_counts_their_bytes() {
+        let ring = ByteRing::new(5);
+        ring.push(vec![1, 2]);
+        ring.push(vec![3, 4]);
+        ring.push(vec![5, 6]);
+
+        assert_eq!(ring.dropped(), 2);
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring.pop(), Some(vec![3, 4]));
+        assert_eq!(ring.pop(), Some(vec![5, 6]));
+    }
+}

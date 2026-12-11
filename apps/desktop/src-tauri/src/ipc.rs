@@ -11,8 +11,17 @@ pub fn builder<R: Runtime>() -> Builder<R> {
     Builder::<R>::new().commands(collect_commands![app_version])
 }
 
+/// The origin the real webview reports. On Windows the webview serves the app over http.
+#[cfg(test)]
+pub(crate) const WEBVIEW_ORIGIN: &str = if cfg!(windows) {
+    "http://tauri.localhost"
+} else {
+    "tauri://localhost"
+};
+
 #[cfg(test)]
 mod tests {
+    use super::WEBVIEW_ORIGIN;
     use specta_typescript::Typescript;
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
 
@@ -47,7 +56,7 @@ mod tests {
                 cmd: "app_version".into(),
                 callback: tauri::ipc::CallbackFn(0),
                 error: tauri::ipc::CallbackFn(1),
-                url: "tauri://localhost".parse().expect("valid url"),
+                url: WEBVIEW_ORIGIN.parse().expect("valid url"),
                 body: tauri::ipc::InvokeBody::default(),
                 headers: Default::default(),
                 invoke_key: INVOKE_KEY.to_string(),

@@ -208,3 +208,6 @@ Temporary Items
 
 ### Test servers
 dev/.test-servers.env
+
+### Local MCP servers
+/.mcp.json

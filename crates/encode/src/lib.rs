@@ -3,10 +3,12 @@
 //! dropped and counted.
 
 mod byte_ring;
+mod config;
 mod encoder;
 mod mp3;
 mod pcm_ring;
 
+pub use config::{ConfigError, ConfigField, validate_config};
 pub use encoder::{
     ByteReader, Codec, CodecError, Dropouts, Encoder, EncoderState, EncoderStatus, INPUT_CHANNELS,
     INPUT_SAMPLE_RATE, STATUS_INTERVAL,

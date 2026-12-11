@@ -140,7 +140,10 @@ export const installDragSources = (elements, mode) => {
 		}
 		element.addEventListener('dragstart', (event) => {
 			const songId = element.dataset.songId;
-			event.dataTransfer.setData('application/x-streamline-song', JSON.stringify(songPayload(element)));
+			event.dataTransfer.setData(
+				'application/x-streamline-song',
+				JSON.stringify(songPayload(element))
+			);
 			event.dataTransfer.setData('text/plain', `streamline-song:${songId}`);
 			event.dataTransfer.effectAllowed = 'copyMove';
 			logEvent({ type: 'dragstart', songId });
@@ -226,7 +229,11 @@ export const installControl = (handlers = {}) =>
 		if (action === 'focus') {
 			const element = document.querySelector(payload.selector);
 			element?.focus();
-			logEvent({ type: 'focused', selector: payload.selector, active: describeTarget(document.activeElement) });
+			logEvent({
+				type: 'focused',
+				selector: payload.selector,
+				active: describeTarget(document.activeElement)
+			});
 		} else if (action === 'blur') {
 			document.activeElement?.blur();
 			logEvent({ type: 'blurred', active: describeTarget(document.activeElement) });

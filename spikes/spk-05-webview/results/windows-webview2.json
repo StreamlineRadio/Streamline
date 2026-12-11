@@ -1,0 +1,1654 @@
+{
+	"dragMode": "html5",
+	"envVars": {
+		"GDK_BACKEND": null,
+		"WEBKIT_DISABLE_COMPOSITING_MODE": null,
+		"WEBKIT_DISABLE_DMABUF_RENDERER": null
+	},
+	"label": "windows-webview2",
+	"nativeDragDrop": false,
+	"os": "windows",
+	"phaseSeconds": 10,
+	"results": [
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 203,
+					"name": "msedgewebview2.exe",
+					"pid": 1744,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 45981696,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 281,
+					"name": "msedgewebview2.exe",
+					"pid": 1844,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 61693952,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 140,
+					"name": "spk05-webview.exe",
+					"pid": 6272,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 30978048,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 750,
+					"name": "msedgewebview2.exe",
+					"pid": 6552,
+					"pss_bytes": null,
+					"role": "browser",
+					"rss_bytes": 108228608,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 78,
+					"name": "msedgewebview2.exe",
+					"pid": 7176,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 20049920,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 234,
+					"name": "msedgewebview2.exe",
+					"pid": 8268,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 40472576,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 31,
+					"name": "msedgewebview2.exe",
+					"pid": 9084,
+					"pss_bytes": null,
+					"role": "crashpad",
+					"rss_bytes": 9732096,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 30978048,
+					"browser": 108228608,
+					"crashpad": 9732096,
+					"gpu": 45981696,
+					"utility": 60522496,
+					"web": 61693952
+				},
+				"total": 317136896
+			},
+			"tag": "1 window, idle",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 1
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 0.1596911126745758,
+					"browser": 0.14971041813241484,
+					"crashpad": 0.0,
+					"gpu": 0.0,
+					"utility": 0.3094015308069906,
+					"web": 0.0
+				},
+				"total": 0.6188030616139812
+			},
+			"js": {},
+			"kind": "phase",
+			"name": "idle, 1 window",
+			"wallMs": 10019.3428
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 3.2825928620327516,
+					"browser": 2.6440337642513043,
+					"crashpad": 0.0,
+					"gpu": 0.14966228854252664,
+					"utility": 0.0,
+					"web": 0.46894183743325013
+				},
+				"total": 6.545230752259832
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 642,
+					"max": 15.8,
+					"mean": 15.621,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 300,
+					"max": 34.1,
+					"mean": 33.33,
+					"p50": 33.3,
+					"p95": 33.8,
+					"p99": 34
+				},
+				"count": 8,
+				"deliveryLatencyMs": {
+					"count": 301,
+					"max": 2.009,
+					"mean": 0.808,
+					"p50": 0.804,
+					"p95": 0.948,
+					"p99": 1.072
+				},
+				"drawTimeMs": {
+					"count": 301,
+					"max": 0.4,
+					"mean": 0.111,
+					"p50": 0.1,
+					"p95": 0.2,
+					"p99": 0.2
+				},
+				"drawnFrames": 301,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 301,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "8 meters, dom, json",
+			"wallMs": 10022.564900000001
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 0.31953993279555964,
+					"browser": 2.3466213814673913,
+					"crashpad": 0.14978434349791858,
+					"gpu": 0.0,
+					"utility": 0.0,
+					"web": 3.425068654652405
+				},
+				"total": 6.241014312413275
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 643,
+					"max": 15.8,
+					"mean": 15.623,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 301,
+					"max": 34.1,
+					"mean": 33.321,
+					"p50": 33.3,
+					"p95": 33.8,
+					"p99": 33.9
+				},
+				"count": 8,
+				"deliveryLatencyMs": {
+					"count": 302,
+					"max": 4.725,
+					"mean": 0.797,
+					"p50": 0.777,
+					"p95": 0.937,
+					"p99": 1.073
+				},
+				"drawTimeMs": {
+					"count": 301,
+					"max": 2.1,
+					"mean": 0.169,
+					"p50": 0.2,
+					"p95": 0.3,
+					"p99": 0.3
+				},
+				"drawnFrames": 301,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 302,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "8 meters, canvas, json",
+			"wallMs": 10014.397799999999
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 2.6461822734486278,
+					"browser": 1.2481991855889754,
+					"crashpad": 0.0,
+					"gpu": 0.0,
+					"utility": 0.0,
+					"web": 0.0
+				},
+				"total": 3.894381459037603
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 642,
+					"max": 15.8,
+					"mean": 15.625,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 300,
+					"max": 34.1,
+					"mean": 33.332,
+					"p50": 33.4,
+					"p95": 33.8,
+					"p99": 34
+				},
+				"count": 8,
+				"deliveryLatencyMs": {
+					"count": 301,
+					"max": 1.671,
+					"mean": 0.813,
+					"p50": 0.807,
+					"p95": 0.933,
+					"p99": 1.064
+				},
+				"drawTimeMs": {
+					"count": 301,
+					"max": 0.5,
+					"mean": 0.102,
+					"p50": 0.1,
+					"p95": 0.2,
+					"p99": 0.2
+				},
+				"drawnFrames": 301,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 301,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "8 meters, canvas-single, json",
+			"wallMs": 10014.4273
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 1.5675737407155954,
+					"browser": 1.08831552699363,
+					"crashpad": 0.0,
+					"gpu": 0.1597527379073218,
+					"utility": 0.0,
+					"web": 1.4078210028082736
+				},
+				"total": 4.223463008424821
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 641,
+					"max": 15.7,
+					"mean": 15.625,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 300,
+					"max": 34,
+					"mean": 33.326,
+					"p50": 33.3,
+					"p95": 33.7,
+					"p99": 33.9
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 301,
+					"max": 3.07,
+					"mean": 0.879,
+					"p50": 0.873,
+					"p95": 0.982,
+					"p99": 1.077
+				},
+				"drawTimeMs": {
+					"count": 301,
+					"max": 0.4,
+					"mean": 0.23,
+					"p50": 0.2,
+					"p95": 0.3,
+					"p99": 0.3
+				},
+				"drawnFrames": 301,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 301,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "32 meters, dom, json",
+			"wallMs": 10015.477799999999
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 2.656148266276108,
+					"browser": 2.186828835768675,
+					"crashpad": 0.0,
+					"gpu": 0.0,
+					"utility": 0.14978279697045718,
+					"web": 0.4693194305074326
+				},
+				"total": 5.462079329522673
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 643,
+					"max": 15.8,
+					"mean": 15.624,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 301,
+					"max": 34,
+					"mean": 33.312,
+					"p50": 33.3,
+					"p95": 33.8,
+					"p99": 33.9
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 302,
+					"max": 7.741,
+					"mean": 0.977,
+					"p50": 0.933,
+					"p95": 1.18,
+					"p99": 1.327
+				},
+				"drawTimeMs": {
+					"count": 302,
+					"max": 2,
+					"mean": 0.352,
+					"p50": 0.3,
+					"p95": 0.5,
+					"p99": 0.5
+				},
+				"drawnFrames": 302,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 302,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "32 meters, canvas, json",
+			"wallMs": 10014.5012
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 0.46926339256006444,
+					"browser": 3.115110180398726,
+					"crashpad": 0.0,
+					"gpu": 0.0,
+					"utility": 0.0,
+					"web": 2.1865677227798748
+				},
+				"total": 5.770941295738664
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 641,
+					"max": 15.8,
+					"mean": 15.625,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 300,
+					"max": 34.2,
+					"mean": 33.333,
+					"p50": 33.4,
+					"p95": 33.7,
+					"p99": 33.9
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 301,
+					"max": 1.858,
+					"mean": 0.985,
+					"p50": 0.987,
+					"p95": 1.087,
+					"p99": 1.201
+				},
+				"drawTimeMs": {
+					"count": 301,
+					"max": 0.4,
+					"mean": 0.213,
+					"p50": 0.2,
+					"p95": 0.3,
+					"p99": 0.3
+				},
+				"drawnFrames": 301,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 301,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "32 meters, canvas-single, json",
+			"wallMs": 10015.697100000001
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 2.3467401901366847,
+					"browser": 1.4080441140820108,
+					"crashpad": 0.0,
+					"gpu": 0.46934803802733693,
+					"utility": 0.0,
+					"web": 2.1869621346380166
+				},
+				"total": 6.411094476884049
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 642,
+					"max": 15.7,
+					"mean": 15.623,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 301,
+					"max": 34.1,
+					"mean": 33.31,
+					"p50": 33.3,
+					"p95": 33.8,
+					"p99": 33.9
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 302,
+					"max": 8.608,
+					"mean": 1.15,
+					"p50": 1.118,
+					"p95": 1.283,
+					"p99": 1.441
+				},
+				"drawTimeMs": {
+					"count": 301,
+					"max": 0.8,
+					"mean": 0.416,
+					"p50": 0.4,
+					"p95": 0.5,
+					"p99": 0.7
+				},
+				"drawnFrames": 301,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 302,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "64 meters, dom, json",
+			"wallMs": 10013.890800000001
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 1.7177071358068392,
+					"browser": 2.4966673485564526,
+					"crashpad": 0.0,
+					"gpu": 0.0,
+					"utility": 0.15978671030761296,
+					"web": 0.7789602127496132
+				},
+				"total": 5.153121407420517
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 644,
+					"max": 30.254,
+					"mean": 15.648,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 34.3,
+					"mean": 33.283,
+					"p50": 33.4,
+					"p95": 33.9,
+					"p99": 34
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": 16.761,
+					"mean": 1.308,
+					"p50": 1.23,
+					"p95": 1.548,
+					"p99": 1.697
+				},
+				"drawTimeMs": {
+					"count": 302,
+					"max": 2.6,
+					"mean": 0.572,
+					"p50": 0.6,
+					"p95": 0.7,
+					"p99": 0.8
+				},
+				"drawnFrames": 302,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 303,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas, json",
+			"wallMs": 10013.3484
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 1.2481894138819052,
+					"browser": 2.4963788277638104,
+					"crashpad": 0.0,
+					"gpu": 0.0,
+					"utility": 0.0,
+					"web": 2.3465960980979816
+				},
+				"total": 6.091164339743697
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 641,
+					"max": 15.8,
+					"mean": 15.625,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 300,
+					"max": 34.1,
+					"mean": 33.333,
+					"p50": 33.4,
+					"p95": 33.7,
+					"p99": 34
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 301,
+					"max": 2.352,
+					"mean": 1.262,
+					"p50": 1.255,
+					"p95": 1.501,
+					"p99": 1.771
+				},
+				"drawTimeMs": {
+					"count": 301,
+					"max": 0.7,
+					"mean": 0.39,
+					"p50": 0.4,
+					"p95": 0.5,
+					"p99": 0.6
+				},
+				"drawnFrames": 301,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 301,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas-single, json",
+			"wallMs": 10014.505700000002
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 2.655659271807046,
+					"browser": 5.461073765708474,
+					"crashpad": 0.0,
+					"gpu": 1.0882212805525113,
+					"utility": 0.3094941256617234,
+					"web": 6.239800920599262
+				},
+				"total": 15.754249364329018
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 644,
+					"max": 15.8,
+					"mean": 15.625,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 301,
+					"max": 34.5,
+					"mean": 33.288,
+					"p50": 33.4,
+					"p95": 33.9,
+					"p99": 34.1
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 302,
+					"max": 17.604,
+					"mean": 3.754,
+					"p50": 3.664,
+					"p95": 4.083,
+					"p99": 4.595
+				},
+				"drawTimeMs": {
+					"count": 302,
+					"max": 1.1,
+					"mean": 0.43,
+					"p50": 0.4,
+					"p95": 0.5,
+					"p99": 0.7
+				},
+				"drawnFrames": 302,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": true,
+				"receivedFrames": 302,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "64 meters, dom, raw",
+			"wallMs": 10016.3452
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 2.815434772516365,
+					"browser": 9.364814952554433,
+					"crashpad": 0.0,
+					"gpu": 0.0,
+					"utility": 2.336211832513579,
+					"web": 3.90367019877269
+				},
+				"total": 18.42013175635707
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 645,
+					"max": 31.2,
+					"mean": 15.649,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 302,
+					"max": 34.9,
+					"mean": 33.148,
+					"p50": 33.4,
+					"p95": 34.1,
+					"p99": 34.4
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 303,
+					"max": 60.998,
+					"mean": 4.245,
+					"p50": 3.807,
+					"p95": 4.836,
+					"p99": 5.586
+				},
+				"drawTimeMs": {
+					"count": 302,
+					"max": 3.2,
+					"mean": 0.577,
+					"p50": 0.6,
+					"p95": 0.7,
+					"p99": 0.7
+				},
+				"drawnFrames": 302,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": true,
+				"receivedFrames": 303,
+				"renderer": "canvas"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas, raw",
+			"wallMs": 10016.215
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 4.6729676043225785,
+					"browser": 6.699917227565065,
+					"crashpad": 0.0,
+					"gpu": 0.15975957621615655,
+					"utility": 0.9385875102699196,
+					"web": 3.8941396702688156
+				},
+				"total": 16.365371588642535
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 641,
+					"max": 15.8,
+					"mean": 15.623,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 300,
+					"max": 38.2,
+					"mean": 33.332,
+					"p50": 33.3,
+					"p95": 33.9,
+					"p99": 34.4
+				},
+				"count": 64,
+				"deliveryLatencyMs": {
+					"count": 301,
+					"max": 8.573,
+					"mean": 3.779,
+					"p50": 3.744,
+					"p95": 4.125,
+					"p99": 4.354
+				},
+				"drawTimeMs": {
+					"count": 301,
+					"max": 0.7,
+					"mean": 0.359,
+					"p50": 0.4,
+					"p95": 0.4,
+					"p99": 0.5
+				},
+				"drawnFrames": 301,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": true,
+				"receivedFrames": 301,
+				"renderer": "canvas-single"
+			},
+			"kind": "phase",
+			"name": "64 meters, canvas-single, raw",
+			"wallMs": 10015.0491
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 1.2442794624995421,
+					"browser": 1.562815004899425,
+					"crashpad": 0.0,
+					"gpu": 0.3085813066998865,
+					"utility": 0.0,
+					"web": 1.71212854039937
+				},
+				"total": 4.827804314498223
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 644,
+					"max": 15.8,
+					"mean": 15.625,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 301,
+					"max": 282.5,
+					"mean": 33.383,
+					"p50": 33.3,
+					"p95": 33.8,
+					"p99": 262.2
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 302,
+					"max": 250.502,
+					"mean": 17.163,
+					"p50": 1.255,
+					"p95": 151.157,
+					"p99": 229.802
+				},
+				"drawTimeMs": {
+					"count": 268,
+					"max": 0.4,
+					"mean": 0.243,
+					"p50": 0.2,
+					"p95": 0.3,
+					"p99": 0.4
+				},
+				"drawnFrames": 268,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 302,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "32 meters, dom, json, sync command blocks the main thread 250 ms every 2 s",
+			"wallMs": 10045.9747
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 468,
+					"name": "msedgewebview2.exe",
+					"pid": 1744,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 46252032,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 3531,
+					"name": "msedgewebview2.exe",
+					"pid": 1844,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 128245760,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 3093,
+					"name": "spk05-webview.exe",
+					"pid": 6272,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 23355392,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 5078,
+					"name": "msedgewebview2.exe",
+					"pid": 6552,
+					"pss_bytes": null,
+					"role": "browser",
+					"rss_bytes": 86155264,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 78,
+					"name": "msedgewebview2.exe",
+					"pid": 7176,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 17104896,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 687,
+					"name": "msedgewebview2.exe",
+					"pid": 8268,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 30982144,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 46,
+					"name": "msedgewebview2.exe",
+					"pid": 9084,
+					"pss_bytes": null,
+					"role": "crashpad",
+					"rss_bytes": 13287424,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 23355392,
+					"browser": 86155264,
+					"crashpad": 13287424,
+					"gpu": 46252032,
+					"utility": 48087040,
+					"web": 128245760
+				},
+				"total": 345382912
+			},
+			"tag": "1 window, after meter runs",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 1
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 484,
+					"name": "msedgewebview2.exe",
+					"pid": 1744,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 47251456,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 3546,
+					"name": "msedgewebview2.exe",
+					"pid": 1844,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 123908096,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 3218,
+					"name": "spk05-webview.exe",
+					"pid": 6272,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 27246592,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 5343,
+					"name": "msedgewebview2.exe",
+					"pid": 6552,
+					"pss_bytes": null,
+					"role": "browser",
+					"rss_bytes": 98545664,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 78,
+					"name": "msedgewebview2.exe",
+					"pid": 7176,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 17235968,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 718,
+					"name": "msedgewebview2.exe",
+					"pid": 8268,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 31653888,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 156,
+					"name": "msedgewebview2.exe",
+					"pid": 8544,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 72499200,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 46,
+					"name": "msedgewebview2.exe",
+					"pid": 9084,
+					"pss_bytes": null,
+					"role": "crashpad",
+					"rss_bytes": 13287424,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 27246592,
+					"browser": 98545664,
+					"crashpad": 13287424,
+					"gpu": 47251456,
+					"utility": 48889856,
+					"web": 196407296
+				},
+				"total": 431628288
+			},
+			"tag": "2 windows",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 2
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 500,
+					"name": "msedgewebview2.exe",
+					"pid": 1744,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 49758208,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 3625,
+					"name": "msedgewebview2.exe",
+					"pid": 1844,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 108388352,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 3421,
+					"name": "spk05-webview.exe",
+					"pid": 6272,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 28053504,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 5656,
+					"name": "msedgewebview2.exe",
+					"pid": 6552,
+					"pss_bytes": null,
+					"role": "browser",
+					"rss_bytes": 100855808,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 78,
+					"name": "msedgewebview2.exe",
+					"pid": 7176,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 17178624,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 718,
+					"name": "msedgewebview2.exe",
+					"pid": 8268,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 31653888,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 109,
+					"name": "msedgewebview2.exe",
+					"pid": 8424,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 72527872,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 187,
+					"name": "msedgewebview2.exe",
+					"pid": 8544,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 81207296,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 46,
+					"name": "msedgewebview2.exe",
+					"pid": 9084,
+					"pss_bytes": null,
+					"role": "crashpad",
+					"rss_bytes": 13291520,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 28053504,
+					"browser": 100855808,
+					"crashpad": 13291520,
+					"gpu": 49758208,
+					"utility": 48832512,
+					"web": 262123520
+				},
+				"total": 502915072
+			},
+			"tag": "3 windows",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 3
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 187,
+					"name": "msedgewebview2.exe",
+					"pid": 684,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 72486912,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 500,
+					"name": "msedgewebview2.exe",
+					"pid": 1744,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 52289536,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 3640,
+					"name": "msedgewebview2.exe",
+					"pid": 1844,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 108396544,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 3687,
+					"name": "spk05-webview.exe",
+					"pid": 6272,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 29057024,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 5890,
+					"name": "msedgewebview2.exe",
+					"pid": 6552,
+					"pss_bytes": null,
+					"role": "browser",
+					"rss_bytes": 102793216,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 78,
+					"name": "msedgewebview2.exe",
+					"pid": 7176,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 17154048,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 734,
+					"name": "msedgewebview2.exe",
+					"pid": 8268,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 31567872,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 125,
+					"name": "msedgewebview2.exe",
+					"pid": 8424,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 81379328,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 218,
+					"name": "msedgewebview2.exe",
+					"pid": 8544,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 89055232,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 46,
+					"name": "msedgewebview2.exe",
+					"pid": 9084,
+					"pss_bytes": null,
+					"role": "crashpad",
+					"rss_bytes": 13295616,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 29057024,
+					"browser": 102793216,
+					"crashpad": 13295616,
+					"gpu": 52289536,
+					"utility": 48721920,
+					"web": 351318016
+				},
+				"total": 597475328
+			},
+			"tag": "4 windows",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 4
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 281,
+					"name": "msedgewebview2.exe",
+					"pid": 684,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 81108992,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 531,
+					"name": "msedgewebview2.exe",
+					"pid": 1744,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 54153216,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 3656,
+					"name": "msedgewebview2.exe",
+					"pid": 1844,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 108400640,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 4000,
+					"name": "spk05-webview.exe",
+					"pid": 6272,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 29671424,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 140,
+					"name": "msedgewebview2.exe",
+					"pid": 6276,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 72515584,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 6375,
+					"name": "msedgewebview2.exe",
+					"pid": 6552,
+					"pss_bytes": null,
+					"role": "browser",
+					"rss_bytes": 104345600,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 78,
+					"name": "msedgewebview2.exe",
+					"pid": 7176,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 17133568,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 750,
+					"name": "msedgewebview2.exe",
+					"pid": 8268,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 31625216,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 125,
+					"name": "msedgewebview2.exe",
+					"pid": 8424,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 89182208,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 250,
+					"name": "msedgewebview2.exe",
+					"pid": 8544,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 97243136,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 46,
+					"name": "msedgewebview2.exe",
+					"pid": 9084,
+					"pss_bytes": null,
+					"role": "crashpad",
+					"rss_bytes": 13295616,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 29671424,
+					"browser": 104345600,
+					"crashpad": 13295616,
+					"gpu": 54153216,
+					"utility": 48758784,
+					"web": 448450560
+				},
+				"total": 698675200
+			},
+			"tag": "5 windows",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 5
+		},
+		{
+			"cpuPercent": {
+				"byRole": {
+					"app": 6.8686082758024165,
+					"browser": 7.487581696005541,
+					"crashpad": 0.0,
+					"gpu": 0.6189734202031247,
+					"utility": 0.0,
+					"web": 5.450959474692034
+				},
+				"total": 20.426122866703118
+			},
+			"js": {
+				"animationFrameIntervalMs": {
+					"count": 642,
+					"max": 15.8,
+					"mean": 15.611,
+					"p50": 15.6,
+					"p95": 15.7,
+					"p99": 15.7
+				},
+				"arrivalIntervalMs": {
+					"count": 300,
+					"max": 36.3,
+					"mean": 33.331,
+					"p50": 33.4,
+					"p95": 34.1,
+					"p99": 34.3
+				},
+				"count": 32,
+				"deliveryLatencyMs": {
+					"count": 301,
+					"max": 2.464,
+					"mean": 1.377,
+					"p50": 1.319,
+					"p95": 1.821,
+					"p99": 2.094
+				},
+				"drawTimeMs": {
+					"count": 301,
+					"max": 0.8,
+					"mean": 0.372,
+					"p50": 0.4,
+					"p95": 0.5,
+					"p99": 0.6
+				},
+				"drawnFrames": 301,
+				"longAnimationFramesOver50ms": 0,
+				"missedFrames": 0,
+				"raw": false,
+				"receivedFrames": 301,
+				"renderer": "dom"
+			},
+			"kind": "phase",
+			"name": "5 windows: main 32 meters + 4 pop-outs x 8 meters, dom, json",
+			"wallMs": 10016.5852
+		},
+		{
+			"kind": "memory",
+			"processes": [
+				{
+					"cpu_ms": 609,
+					"name": "msedgewebview2.exe",
+					"pid": 1744,
+					"pss_bytes": null,
+					"role": "gpu",
+					"rss_bytes": 46694400,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 3859,
+					"name": "msedgewebview2.exe",
+					"pid": 1844,
+					"pss_bytes": null,
+					"role": "web",
+					"rss_bytes": 115990528,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 4812,
+					"name": "spk05-webview.exe",
+					"pid": 6272,
+					"pss_bytes": null,
+					"role": "app",
+					"rss_bytes": 26013696,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 7296,
+					"name": "msedgewebview2.exe",
+					"pid": 6552,
+					"pss_bytes": null,
+					"role": "browser",
+					"rss_bytes": 100573184,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 78,
+					"name": "msedgewebview2.exe",
+					"pid": 7176,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 17018880,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 765,
+					"name": "msedgewebview2.exe",
+					"pid": 8268,
+					"pss_bytes": null,
+					"role": "utility",
+					"rss_bytes": 30797824,
+					"uss_bytes": null
+				},
+				{
+					"cpu_ms": 46,
+					"name": "msedgewebview2.exe",
+					"pid": 9084,
+					"pss_bytes": null,
+					"role": "crashpad",
+					"rss_bytes": 13287424,
+					"uss_bytes": null
+				}
+			],
+			"pss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"rss": {
+				"byRole": {
+					"app": 26013696,
+					"browser": 100573184,
+					"crashpad": 13287424,
+					"gpu": 46694400,
+					"utility": 47816704,
+					"web": 115990528
+				},
+				"total": 350375936
+			},
+			"tag": "1 window, after closing pop-outs",
+			"uss": {
+				"byRole": {
+					"app": 0,
+					"browser": 0,
+					"crashpad": 0,
+					"gpu": 0,
+					"utility": 0,
+					"web": 0
+				},
+				"total": 0
+			},
+			"windows": 1
+		}
+	],
+	"webviewEnv": {
+		"devicePixelRatio": 1,
+		"idleAnimationFrameMs": {
+			"count": 129,
+			"max": 15.7,
+			"mean": 15.625,
+			"p50": 15.6,
+			"p95": 15.7,
+			"p99": 15.7
+		},
+		"popoutOpenToFirstDrawMs": [231, 190, 205, 203],
+		"userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+		"webGl": "hardware"
+	}
+}

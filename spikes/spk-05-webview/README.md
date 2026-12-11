@@ -35,8 +35,14 @@ On Linux, run it in a headless nested KWin so nothing touches the desktop:
 scripts/in-kwin.sh scripts/bench-matrix.sh        # X11 and Wayland, DMABUF on and off
 scripts/in-kwin.sh scripts/interactive-tests.sh   # keys and drag and drop through xdotool
 SPK05_NATIVE_DND=1 scripts/in-kwin.sh scripts/interactive-tests.sh
+SPK05_DRAG=pointer scripts/in-kwin.sh scripts/interactive-tests.sh
+KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 scripts/in-kwin.sh scripts/wayland-tests.sh
 ```
 
-On Windows and macOS, run the release binary with `SPK05_BENCH_OUT=<file>` set.
+`wayland-tests.sh` runs the same checks on native Wayland, with input from `spk05-wl-input`
+(KWin's fake-input protocol, which KWin only offers when permission checks are off).
+
+On Windows and macOS, run the release binary with `SPK05_BENCH_OUT=<file>` set. On Windows,
+`scripts/windows-drag-tests.sh` (Git Bash) runs the drag checks with input from `spk05-input`.
 
 Raw results are in `results/`.

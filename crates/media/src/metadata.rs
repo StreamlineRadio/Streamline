@@ -22,7 +22,8 @@ pub struct Metadata {
 
 /// Reads tags and audio properties. Never fails: a missing, unreadable or untagged file gets
 /// its file name as the title and `None` for what could not be read. Holds no shared state, so
-/// the scanner can call it from any thread.
+/// the scanner can call it from any thread. Title, artist and album come from the primary tag
+/// first, then from the file's other tags, field by field.
 pub fn read_metadata(path: &Path) -> Metadata {
     let file_name = path
         .file_stem()
@@ -35,18 +36,19 @@ pub fn read_metadata(path: &Path) -> Metadata {
             ..Metadata::default()
         };
     };
-    let tag = file.primary_tag().or_else(|| file.first_tag());
+    let tags: Vec<&Tag> = file.primary_tag().into_iter().chain(file.tags()).collect();
     let properties = file.properties();
     let duration = properties.duration();
     Metadata {
-        title: tag_text(tag, Tag::title).unwrap_or(file_name),
-        artist: tag_text(tag, Tag::artist),
-        album: tag_text(tag, Tag::album),
+        title: tag_text(&tags, Tag::title).unwrap_or(file_name),
+        artist: tag_text(&tags, Tag::artist),
+        album: tag_text(&tags, Tag::album),
         duration_sec: (!duration.is_zero()).then_some(duration.as_secs_f64()),
         sample_rate: properties.sample_rate().filter(|rate| *rate > 0),
         channels: properties.channels().filter(|channels| *channels > 0),
         bitrate_kbps: properties
             .audio_bitrate()
+            .filter(|bitrate| *bitrate > 0)
             .or(properties.overall_bitrate())
             .filter(|bitrate| *bitrate > 0),
         codec,
@@ -91,10 +93,12 @@ fn read_file(path: &Path) -> Option<(TaggedFile, Option<&'static str>)> {
 }
 
 fn tag_text<'a>(
-    tag: Option<&'a Tag>,
+    tags: &[&'a Tag],
     field: impl Fn(&'a Tag) -> Option<std::borrow::Cow<'a, str>>,
 ) -> Option<String> {
-    let text = field(tag?)?;
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    tags.iter().find_map(|tag| {
+        let text = field(tag)?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    })
 }

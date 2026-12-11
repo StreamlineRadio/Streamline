@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use lofty::config::WriteOptions;
 use lofty::file::TaggedFileExt;
-use lofty::tag::{Accessor, Tag, TagExt};
+use lofty::tag::{Accessor, ItemKey, Tag, TagExt, TagType};
 use streamline_media::read_metadata;
 
 /// Fixture, codec, sample rate.
@@ -35,6 +35,18 @@ fn tagged_copy(directory: &Path, name: &str, title: &str) -> PathBuf {
     tag.set_album("Test Album".to_owned());
     tag.save_to_path(&copy, WriteOptions::default()).unwrap();
     copy
+}
+
+fn save_tag(path: &Path, tag_type: TagType, replay_gain_only: bool) {
+    let mut tag = Tag::new(tag_type);
+    if replay_gain_only {
+        tag.insert_text(ItemKey::ReplayGainTrackGain, "-6.00 dB".to_owned());
+    } else {
+        tag.set_title("Old Title".to_owned());
+        tag.set_artist("Old Artist".to_owned());
+        tag.set_album("Old Album".to_owned());
+    }
+    tag.save_to_path(path, WriteOptions::default()).unwrap();
 }
 
 #[test]
@@ -106,4 +118,63 @@ fn a_missing_file_falls_back_to_the_file_name() {
     let metadata = read_metadata(&fixture("missing.flac"));
     assert_eq!(metadata.title, "missing");
     assert_eq!(metadata.sample_rate, None);
+}
+
+#[test]
+fn fields_missing_from_the_primary_tag_come_from_the_other_tags() {
+    let directory = tempfile::tempdir().unwrap();
+    for (name, fallback_type) in [
+        ("mp3-cbr.mp3", TagType::Id3v1),
+        ("wav.wav", TagType::RiffInfo),
+    ] {
+        let copy = directory.path().join(name);
+        std::fs::copy(fixture(name), &copy).unwrap();
+        save_tag(&copy, fallback_type, false);
+        save_tag(&copy, TagType::Id3v2, true);
+
+        let tag_types: Vec<_> = lofty::read_from_path(&copy)
+            .unwrap()
+            .tags()
+            .iter()
+            .map(Tag::tag_type)
+            .collect();
+        assert!(tag_types.contains(&TagType::Id3v2), "{name}: {tag_types:?}");
+        assert!(tag_types.contains(&fallback_type), "{name}: {tag_types:?}");
+
+        let metadata = read_metadata(&copy);
+        assert_eq!(metadata.title, "Old Title", "{name}");
+        assert_eq!(metadata.artist.as_deref(), Some("Old Artist"), "{name}");
+        assert_eq!(metadata.album.as_deref(), Some("Old Album"), "{name}");
+    }
+}
+
+#[test]
+fn the_primary_tag_wins_over_the_other_tags() {
+    let directory = tempfile::tempdir().unwrap();
+    let copy = tagged_copy(directory.path(), "mp3-cbr.mp3", "New Title");
+    save_tag(&copy, TagType::Id3v1, false);
+
+    let metadata = read_metadata(&copy);
+    assert_eq!(metadata.title, "New Title");
+    assert_eq!(metadata.artist.as_deref(), Some("Test Artist"));
+    assert_eq!(metadata.album.as_deref(), Some("Test Album"));
+}
+
+#[test]
+fn a_zero_nominal_vorbis_bitrate_falls_back_to_the_overall_bitrate() {
+    let directory = tempfile::tempdir().unwrap();
+    let copy = directory.path().join("vorbis.ogg");
+    let mut bytes = std::fs::read(fixture("vorbis.ogg")).unwrap();
+    // Identification header: "\x01vorbis", version, channels, sample rate, max, nominal, min.
+    let header = bytes
+        .windows(7)
+        .position(|window| window == b"\x01vorbis")
+        .unwrap();
+    let nominal = header + 20..header + 24;
+    assert_ne!(bytes[nominal.clone()], [0; 4]);
+    bytes[nominal].fill(0);
+    std::fs::write(&copy, bytes).unwrap();
+
+    let bitrate = read_metadata(&copy).bitrate_kbps.unwrap();
+    assert!((32..=1_500).contains(&bitrate), "{bitrate} kbps");
 }

@@ -112,11 +112,11 @@ fn frequency(samples: &[f32], sample_rate: u32) -> f64 {
     crossings as f64 / 2.0 * f64::from(sample_rate) / samples.len() as f64
 }
 
-fn rms(samples: &[f32]) -> f32 {
+fn rms_level(samples: &[f32]) -> f32 {
     (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
-fn kbps(mp3: &[u8], seconds: usize) -> f64 {
+fn bitrate_kbps(mp3: &[u8], seconds: usize) -> f64 {
     mp3.len() as f64 * 8.0 / seconds as f64 / 1_000.0
 }
 
@@ -130,9 +130,12 @@ fn assert_the_tone_survives(decoded: &Decoded) {
     let middle = decoded.middle_second();
     let frequency = frequency(&middle, decoded.sample_rate);
     assert!((frequency - 1_000.0).abs() < 10.0, "{frequency} Hz");
-    let rms = rms(&middle);
-    let expected_rms = TONE_AMPLITUDE / 2.0_f32.sqrt();
-    assert!((rms - expected_rms).abs() < 0.02, "RMS {rms}");
+    let rms_level = rms_level(&middle);
+    let expected_rms_level = TONE_AMPLITUDE / 2.0_f32.sqrt();
+    assert!(
+        (rms_level - expected_rms_level).abs() < 0.02,
+        "RMS {rms_level}"
+    );
 }
 
 #[test]
@@ -141,7 +144,7 @@ fn cbr_decodes_to_the_tone_at_the_configured_bitrate() {
     assert_eq!(codec.bitrate_kbps(), 128);
     let mp3 = encode(codec, &tone(SECONDS));
 
-    let bitrate = kbps(&mp3, SECONDS);
+    let bitrate = bitrate_kbps(&mp3, SECONDS);
     assert!((bitrate - 128.0).abs() < 3.0, "{bitrate} kbps");
     let decoded = decode(mp3);
     assert_the_tone_survives(&decoded);
@@ -168,7 +171,7 @@ fn vbr_decodes_to_the_tone_with_frames_of_varying_size() {
 fn vbr_averages_the_configured_bitrate() {
     for target in [64, 192] {
         let codec = Mp3Codec::new(target, BitrateMode::Variable).unwrap();
-        let bitrate = kbps(&encode(codec, &noise(SECONDS)), SECONDS);
+        let bitrate = bitrate_kbps(&encode(codec, &noise(SECONDS)), SECONDS);
         let target = f64::from(target);
         assert!(
             (bitrate - target).abs() < target * 0.1,
@@ -189,4 +192,29 @@ fn rejects_bitrates_below_what_48_khz_allows() {
         assert!(Mp3Codec::new(bitrate, BitrateMode::Variable).is_err());
     }
     assert!(Mp3Codec::new(32, BitrateMode::Constant).is_ok());
+}
+
+#[test]
+fn chunks_keep_no_spare_capacity() {
+    let mut codec = Mp3Codec::new(128, BitrateMode::Constant).unwrap();
+    let mut chunks = Vec::new();
+    for block in tone(SECONDS).chunks(480 * 2) {
+        let mut chunk = Vec::new();
+        codec.encode(block, &mut chunk).unwrap();
+        chunks.push(chunk);
+    }
+    let mut last = Vec::new();
+    codec.finish(&mut last).unwrap();
+    chunks.push(last);
+
+    let filled: Vec<_> = chunks.iter().filter(|chunk| !chunk.is_empty()).collect();
+    assert!(filled.len() > 100, "{} chunks", filled.len());
+    for chunk in filled {
+        assert!(
+            chunk.capacity() <= chunk.len() * 2,
+            "{} bytes in {} of capacity",
+            chunk.len(),
+            chunk.capacity()
+        );
+    }
 }

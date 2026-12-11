@@ -24,6 +24,8 @@ pub enum BitrateMode {
 pub struct Mp3Codec {
     lame: mp3lame_encoder::Encoder,
     bitrate_kbps: u32,
+    /// LAME needs worst-case room to write into. Chunks get a copy, so they keep no spare capacity.
+    scratch: Vec<u8>,
 }
 
 impl Mp3Codec {
@@ -34,7 +36,11 @@ impl Mp3Codec {
             ))
         })?;
         let lame = build(bitrate, mode).map_err(lame_error)?;
-        Ok(Self { lame, bitrate_kbps })
+        Ok(Self {
+            lame,
+            bitrate_kbps,
+            scratch: Vec::new(),
+        })
     }
 }
 
@@ -44,18 +50,23 @@ impl Codec for Mp3Codec {
     }
 
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
-        out.reserve(max_required_buffer_size(pcm.len() / INPUT_CHANNELS));
+        self.scratch.clear();
+        self.scratch
+            .reserve(max_required_buffer_size(pcm.len() / INPUT_CHANNELS));
         self.lame
-            .encode_to_vec(InterleavedPcm(pcm), out)
+            .encode_to_vec(InterleavedPcm(pcm), &mut self.scratch)
             .map_err(lame_error)?;
+        out.extend_from_slice(&self.scratch);
         Ok(())
     }
 
     fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), CodecError> {
-        out.reserve(FLUSH_BUFFER_SIZE);
+        self.scratch.clear();
+        self.scratch.reserve(FLUSH_BUFFER_SIZE);
         self.lame
-            .flush_to_vec::<FlushGap>(out)
+            .flush_to_vec::<FlushGap>(&mut self.scratch)
             .map_err(lame_error)?;
+        out.extend_from_slice(&self.scratch);
         Ok(())
     }
 }

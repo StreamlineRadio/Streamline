@@ -3,9 +3,9 @@ mod common;
 use std::thread;
 use std::time::Duration;
 
-use common::{FORMATS, fixture, next_event};
+use common::{FORMATS, fixture, new_deck, next_event};
 use peak_alloc::PeakAlloc;
-use streamline_media::{Deck, DeckEvent};
+use streamline_media::DeckEvent;
 
 #[global_allocator]
 static ALLOCATOR: PeakAlloc = PeakAlloc;
@@ -16,7 +16,7 @@ fn a_deck_stays_within_8_mb() {
     for name in FORMATS {
         let before = ALLOCATOR.current_usage();
         ALLOCATOR.reset_peak_usage();
-        let (deck, mut output) = Deck::new();
+        let (deck, mut output) = new_deck();
         deck.load(fixture(name));
         assert!(matches!(
             next_event(&deck, &mut output),

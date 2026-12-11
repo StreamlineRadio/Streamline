@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,16 +9,19 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rtrb::{Consumer, Producer, RingBuffer};
+use streamline_core::priority::raise_above_normal;
 use symphonia::core::io::MediaSource;
 
+use crate::ReadGate;
 use crate::engine_format::ToEngineFormat;
 use crate::source::Source;
 
 /// Audio a load decodes before the deck is ready: 100 ms (SPK-06).
 pub const READY_FRAMES: usize = 4_800;
 /// Read-ahead the decode thread keeps: 10 s (SPK-06).
-pub const RING_FRAMES: usize = 480_000;
+const RING_FRAMES: usize = 480_000;
 
+const DECODE_THREAD: &str = "deck-decode";
 /// How long the decode thread sleeps while the ring is full. The ring holds 10 s, so this only
 /// bounds how fast a new command is picked up.
 const IDLE_WAIT: Duration = Duration::from_millis(10);
@@ -38,6 +42,7 @@ pub enum LoadError {
 pub enum DeckEvent {
     Loaded {
         path: PathBuf,
+        /// `None` when the file doesn't say, such as an MP3 without a LAME or Xing tag.
         duration: Option<Duration>,
     },
     LoadFailed {
@@ -59,8 +64,10 @@ struct Shared {
     flush_requested: AtomicU64,
     /// The last flush the engine side has done.
     flush_done: AtomicU64,
+    /// The loaded song can play. False while a load runs.
     ready: AtomicBool,
-    /// The decode thread has pushed the last audio of the file.
+    /// Nothing more is coming: the decode thread has pushed the last audio of the song, or no
+    /// song is loaded.
     at_end: AtomicBool,
     starved: AtomicBool,
 }
@@ -82,20 +89,26 @@ pub struct DeckOutput {
 }
 
 impl Deck {
-    pub fn new() -> (Deck, DeckOutput) {
-        Deck::with_opener(Box::new(|path| Ok(Box::new(File::open(path)?))))
+    /// Starts the deck's decode thread. A load holds `read_gate` busy, so background reads wait
+    /// until the deck is ready.
+    pub fn new(read_gate: Arc<ReadGate>) -> io::Result<(Deck, DeckOutput)> {
+        Deck::with_opener(read_gate, Box::new(|path| Ok(Box::new(File::open(path)?))))
     }
 
-    fn with_opener(opener: Opener) -> (Deck, DeckOutput) {
+    fn with_opener(read_gate: Arc<ReadGate>, opener: Opener) -> io::Result<(Deck, DeckOutput)> {
         let (producer, consumer) = RingBuffer::new(2 * RING_FRAMES);
         let (command_sender, commands) = mpsc::channel();
         let (event_sender, events) = mpsc::channel();
-        let shared = Arc::new(Shared::default());
-        let decode = DecodeThread {
+        let shared = Arc::new(Shared {
+            at_end: AtomicBool::new(true),
+            ..Shared::default()
+        });
+        let decode_thread = DecodeThread {
             commands,
             events: event_sender,
             shared: Arc::clone(&shared),
             ring: producer,
+            read_gate,
             opener,
             playing: None,
             pending: Vec::new(),
@@ -103,9 +116,8 @@ impl Deck {
             next_command: None,
         };
         let thread = thread::Builder::new()
-            .name("deck-decode".into())
-            .spawn(move || decode.run())
-            .expect("spawning the deck decode thread");
+            .name(DECODE_THREAD.into())
+            .spawn(move || decode_thread.run())?;
         let deck = Deck {
             commands: command_sender,
             events,
@@ -118,10 +130,11 @@ impl Deck {
             flushes_seen: 0,
             position: 0,
         };
-        (deck, output)
+        Ok((deck, output))
     }
 
-    /// Starts loading a file. A load that is still running is cancelled.
+    /// Starts loading a file. A load that is still running is cancelled. The deck plays the song
+    /// it has until the new one is ready, and keeps it when the load fails.
     pub fn load(&self, path: impl Into<PathBuf>) {
         let _ = self.commands.send(Command::Load(path.into()));
     }
@@ -136,7 +149,7 @@ impl Deck {
 
     /// The engine asked for audio the decode thread had not read yet.
     pub fn is_buffering(&self) -> bool {
-        self.shared.starved.load(Ordering::Relaxed)
+        self.shared.starved.load(Ordering::Relaxed) && !self.shared.at_end.load(Ordering::Acquire)
     }
 }
 
@@ -174,7 +187,10 @@ impl DeckOutput {
         let (read, _) = self.ring.pop_partial_slice(&mut out[..2 * wanted]);
         let frames = read.len() / 2;
         self.position += frames as u64;
-        let starved = frames < wanted && !self.shared.at_end.load(Ordering::Acquire);
+        // While a load runs the ring is about to switch songs, so a short read isn't buffering.
+        let starved = frames < wanted
+            && self.shared.ready.load(Ordering::Acquire)
+            && !self.shared.at_end.load(Ordering::Acquire);
         self.shared.starved.store(starved, Ordering::Relaxed);
         frames
     }
@@ -184,7 +200,7 @@ impl DeckOutput {
         self.position
     }
 
-    /// Everything up to the end of the file has been read.
+    /// Everything up to the end of the song has been read, or no song is loaded.
     pub fn is_finished(&self) -> bool {
         self.shared.at_end.load(Ordering::Acquire) && self.ring.is_empty()
     }
@@ -196,11 +212,34 @@ struct Playing {
     decoded_all: bool,
 }
 
+impl Playing {
+    /// Decodes the next packet into `out`. Returns false once the song is done.
+    fn decode_into(&mut self, out: &mut Vec<f32>) -> bool {
+        if self.decoded_all {
+            return false;
+        }
+        match self.source.next_packet() {
+            Ok(Some(packet)) => {
+                self.converter.push(packet.samples, packet.channels, out);
+                true
+            }
+            // The end of the file, or a read error such as the file going away mid-play: either
+            // way playback runs out what was decoded and stops.
+            Ok(None) | Err(_) => {
+                self.converter.finish(out);
+                self.decoded_all = true;
+                false
+            }
+        }
+    }
+}
+
 struct DecodeThread {
     commands: Receiver<Command>,
     events: Sender<DeckEvent>,
     shared: Arc<Shared>,
     ring: Producer<f32>,
+    read_gate: Arc<ReadGate>,
     opener: Opener,
     playing: Option<Playing>,
     /// Engine-format audio that did not fit in the ring yet.
@@ -212,9 +251,14 @@ struct DecodeThread {
 
 impl DecodeThread {
     fn run(mut self) {
+        raise_above_normal(DECODE_THREAD);
         loop {
             let command = match self.next_command.take() {
                 Some(command) => command,
+                None if self.shared.at_end.load(Ordering::Relaxed) => match self.commands.recv() {
+                    Ok(command) => command,
+                    Err(_) => return,
+                },
                 None => {
                     let wait = if self.wants_data() {
                         Duration::ZERO
@@ -239,42 +283,36 @@ impl DecodeThread {
     }
 
     fn load(&mut self, path: PathBuf) {
-        self.playing = None;
-        self.pending.clear();
-        self.pending_at = 0;
-        self.shared.ready.store(false, Ordering::Release);
-        self.shared.at_end.store(false, Ordering::Release);
-        let flush = self.shared.flush_requested.fetch_add(1, Ordering::AcqRel) + 1;
-
-        let source = (self.opener)(&path)
-            .map_err(|err| LoadError::Io(err.kind()))
-            .and_then(|media| Source::open(media, extension_of(&path)));
-        let source = match source {
-            Ok(source) => source,
+        let read_gate = Arc::clone(&self.read_gate);
+        let _deck_busy = read_gate.deck_busy();
+        let was_ready = self.shared.ready.swap(false, Ordering::AcqRel);
+        let started = panic::catch_unwind(AssertUnwindSafe(|| self.start(&path)))
+            .unwrap_or(Err(LoadError::Corrupt));
+        let (next, first) = match started {
+            Ok(Some(started)) => started,
+            Ok(None) => {
+                self.shared.ready.store(was_ready, Ordering::Release);
+                return;
+            }
             Err(reason) => {
+                self.shared.ready.store(was_ready, Ordering::Release);
                 let _ = self.events.send(DeckEvent::LoadFailed { path, reason });
                 return;
             }
         };
-        let duration = source.duration;
-        let converter = ToEngineFormat::new(source.sample_rate);
-        self.playing = Some(Playing {
-            source,
-            converter,
-            decoded_all: false,
-        });
 
-        while self.pending.len() < 2 * READY_FRAMES && self.decode_more() {
-            if self.command_arrived() {
-                self.playing = None;
-                return;
-            }
-        }
-        while self.shared.flush_done.load(Ordering::Acquire) != flush {
+        let duration = next.source.duration;
+        self.playing = Some(next);
+        self.pending = first;
+        self.pending_at = 0;
+        self.shared.at_end.store(false, Ordering::Release);
+        let flush = self.shared.flush_requested.fetch_add(1, Ordering::AcqRel) + 1;
+        // Without an engine output nothing drops the old audio.
+        while self.shared.flush_done.load(Ordering::Acquire) != flush && !self.ring.is_abandoned() {
             match self.commands.recv_timeout(SYNC_WAIT) {
                 Ok(command) => {
                     self.next_command = Some(command);
-                    self.playing = None;
+                    self.unload();
                     return;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -287,6 +325,35 @@ impl DecodeThread {
         self.push_pending();
         self.shared.ready.store(true, Ordering::Release);
         let _ = self.events.send(DeckEvent::Loaded { path, duration });
+    }
+
+    /// Opens the file and decodes its first 100 ms, while the old song plays on. `None` when a
+    /// command cancelled the load.
+    fn start(&mut self, path: &Path) -> Result<Option<(Playing, Vec<f32>)>, LoadError> {
+        let media = (self.opener)(path).map_err(|err| LoadError::Io(err.kind()))?;
+        let source = Source::open(media, extension_of(path))?;
+        let mut playing = Playing {
+            converter: ToEngineFormat::new(source.sample_rate),
+            source,
+            decoded_all: false,
+        };
+        let mut first = Vec::new();
+        while first.len() < 2 * READY_FRAMES && playing.decode_into(&mut first) {
+            if self.command_arrived() {
+                return Ok(None);
+            }
+        }
+        if first.is_empty() {
+            return Err(LoadError::Corrupt);
+        }
+        Ok(Some((playing, first)))
+    }
+
+    fn unload(&mut self) {
+        self.playing = None;
+        self.pending.clear();
+        self.pending_at = 0;
+        self.shared.at_end.store(true, Ordering::Release);
     }
 
     fn command_arrived(&mut self) -> bool {
@@ -312,34 +379,18 @@ impl DecodeThread {
         if self.pending_at == self.pending.len() {
             self.pending.clear();
             self.pending_at = 0;
-            self.decode_more();
+            let Some(playing) = &mut self.playing else {
+                return;
+            };
+            // A panic in a decoder ends the song, like a read error does.
+            let decoded =
+                panic::catch_unwind(AssertUnwindSafe(|| playing.decode_into(&mut self.pending)));
+            if decoded.is_err() {
+                self.unload();
+                return;
+            }
         }
         self.push_pending();
-    }
-
-    /// Decodes the next packet into `pending`. Returns false once the file is done.
-    fn decode_more(&mut self) -> bool {
-        let Some(playing) = &mut self.playing else {
-            return false;
-        };
-        if playing.decoded_all {
-            return false;
-        }
-        match playing.source.next_packet() {
-            Ok(Some(packet)) => {
-                playing
-                    .converter
-                    .push(packet.samples, packet.channels, &mut self.pending);
-                true
-            }
-            // The end of the file, or a read error such as the file going away mid-play: either
-            // way playback runs out what was decoded and stops.
-            Ok(None) | Err(_) => {
-                playing.converter.finish(&mut self.pending);
-                playing.decoded_all = true;
-                false
-            }
-        }
     }
 
     fn push_pending(&mut self) {
@@ -398,9 +449,15 @@ mod tests {
         }
     }
 
+    fn deck_with_opener(
+        opener: impl Fn(&Path) -> io::Result<Box<dyn MediaSource>> + Send + 'static,
+    ) -> (Deck, DeckOutput) {
+        Deck::with_opener(Arc::new(ReadGate::new()), Box::new(opener)).unwrap()
+    }
+
     /// Opens files whose name starts with "slow" through a `SlowFile`.
     fn deck_with_slow_files(delay: Duration) -> (Deck, DeckOutput) {
-        Deck::with_opener(Box::new(move |path| {
+        deck_with_opener(move |path| {
             let file = File::open(path)?;
             let slow = path
                 .file_name()
@@ -410,7 +467,59 @@ mod tests {
             } else {
                 Ok(Box::new(file))
             }
-        }))
+        })
+    }
+
+    /// A file whose reads panic once `panic_after` bytes are read, like a decoder bug would.
+    struct PanickingFile {
+        file: File,
+        panic_after: u64,
+        read: u64,
+    }
+
+    impl Read for PanickingFile {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            assert!(self.read < self.panic_after, "a bug in the decoder");
+            let length = buffer.len().min(4_096);
+            let read = self.file.read(&mut buffer[..length])?;
+            self.read += read as u64;
+            Ok(read)
+        }
+    }
+
+    impl Seek for PanickingFile {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    impl MediaSource for PanickingFile {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            self.file.metadata().ok().map(|metadata| metadata.len())
+        }
+    }
+
+    /// Opens files whose name starts with "panic" through a `PanickingFile`.
+    fn deck_with_panicking_files(panic_after: u64) -> (Deck, DeckOutput) {
+        deck_with_opener(move |path| {
+            let file = File::open(path)?;
+            let panics = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("panic"));
+            if panics {
+                Ok(Box::new(PanickingFile {
+                    file,
+                    panic_after,
+                    read: 0,
+                }))
+            } else {
+                Ok(Box::new(file))
+            }
+        })
     }
 
     fn fixture_copy(directory: &Path, fixture: &str, name: &str) -> PathBuf {
@@ -476,5 +585,120 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(!deck.is_buffering());
+    }
+
+    #[test]
+    fn background_reads_wait_while_a_deck_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "flac.flac", "song.flac");
+        let read_gate = Arc::new(ReadGate::new());
+        let (opening, opened) = mpsc::channel();
+        let (deck, mut output) = Deck::with_opener(
+            Arc::clone(&read_gate),
+            Box::new(move |path| {
+                opening.send(()).unwrap();
+                let file = File::open(path)?;
+                let delay = Duration::from_millis(5);
+                Ok(Box::new(SlowFile { file, delay }))
+            }),
+        )
+        .unwrap();
+
+        deck.load(&song);
+        opened.recv_timeout(Duration::from_secs(5)).unwrap();
+        let shared = Arc::clone(&deck.shared);
+        let scan = thread::spawn(move || read_gate.read(|| shared.ready.load(Ordering::Acquire)));
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+        assert!(
+            scan.join().unwrap(),
+            "a background read ran during the load"
+        );
+    }
+
+    #[test]
+    fn a_playing_deck_keeps_its_song_until_the_next_one_is_ready() {
+        let directory = tempfile::tempdir().unwrap();
+        let playing = fixture_copy(directory.path(), "wav.wav", "playing.wav");
+        let next = fixture_copy(directory.path(), "flac.flac", "slow.flac");
+        let (deck, mut output) = deck_with_slow_files(Duration::from_millis(10));
+        deck.load(&playing);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !deck.shared.at_end.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the read-ahead did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        deck.load(&next);
+        let mut block = [0.0; 2 * 256];
+        let mut missing = 0;
+        loop {
+            let loaded = deck.events().try_recv();
+            missing += 256 - output.read(&mut block);
+            if loaded.is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the next song did not load");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(missing <= 2 * 256, "{missing} frames of silence");
+    }
+
+    #[test]
+    fn a_panic_while_loading_fails_the_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let broken = fixture_copy(directory.path(), "flac.flac", "panic.flac");
+        let fine = fixture_copy(directory.path(), "wav.wav", "fine.wav");
+        let (deck, mut output) = deck_with_panicking_files(0);
+
+        deck.load(&broken);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::LoadFailed {
+                path: broken,
+                reason: LoadError::Corrupt,
+            }
+        );
+        deck.load(&fine);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+    }
+
+    #[test]
+    fn a_panic_while_playing_ends_the_song() {
+        let directory = tempfile::tempdir().unwrap();
+        let broken = fixture_copy(directory.path(), "wav.wav", "panic.wav");
+        let fine = fixture_copy(directory.path(), "wav.wav", "fine.wav");
+        let (deck, mut output) = deck_with_panicking_files(200_000);
+
+        deck.load(&broken);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut block = [0.0; 2 * 4_096];
+        while !output.is_finished() {
+            assert!(Instant::now() < deadline, "the song did not end");
+            if output.read(&mut block) == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let seconds = output.position() as f64 / f64::from(crate::ENGINE_SAMPLE_RATE);
+        assert!((0.5..2.0).contains(&seconds), "played {seconds} s");
+
+        deck.load(&fine);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
     }
 }

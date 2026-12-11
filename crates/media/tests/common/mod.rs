@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use streamline_media::{Deck, DeckEvent, DeckOutput};
+use streamline_media::{Deck, DeckEvent, DeckOutput, ReadGate};
 
 /// Every fixture symphonia decodes. Opus is MED-01b.
 pub const FORMATS: [&str; 9] = [
@@ -20,6 +21,10 @@ pub fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/audio")
         .join(name)
+}
+
+pub fn new_deck() -> (Deck, DeckOutput) {
+    Deck::new(Arc::new(ReadGate::new())).unwrap()
 }
 
 /// Waits for the next deck event while syncing the output, the way the engine does every block.

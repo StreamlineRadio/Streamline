@@ -11,6 +11,9 @@ use symphonia::core::units::Duration as Frames;
 
 use crate::LoadError;
 
+/// Packets in a row that may fail to decode before the rest of the file counts as corrupt.
+const MAX_DECODE_ERRORS: usize = 100;
+
 /// A probed file with a decoder for its first audio track.
 pub(crate) struct Source {
     format: Box<dyn FormatReader>,
@@ -20,7 +23,7 @@ pub(crate) struct Source {
     pub duration: Option<Duration>,
     /// An MP3 without a LAME or Xing tag only has a length guessed from its bitrate. Symphonia
     /// cuts the audio off at that guess, which drops the end of a VBR file, so its end trim is
-    /// ignored.
+    /// ignored and it has no `duration`.
     guessed_length: bool,
     decoded: Vec<f32>,
 }
@@ -49,22 +52,23 @@ impl Source {
         let track = format
             .default_track(TrackType::Audio)
             .ok_or(LoadError::NoAudio)?;
-        let params = track
+        let codec_params = track
             .codec_params
             .as_ref()
-            .and_then(|params| params.audio())
+            .and_then(|codec_params| codec_params.audio())
             .ok_or(LoadError::NoAudio)?;
-        let sample_rate = params
+        let sample_rate = codec_params
             .sample_rate
             .filter(|rate| *rate > 0)
             .ok_or(LoadError::NoAudio)?;
         let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(params, &AudioDecoderOptions::default())
+            .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
             .map_err(load_error)?;
+        let guessed_length = codec_params.codec == CODEC_ID_MP3 && track.padding.is_none();
         let duration = track
             .num_frames
+            .filter(|_| !guessed_length)
             .map(|frames| Duration::from_secs_f64(frames as f64 / f64::from(sample_rate)));
-        let guessed_length = params.codec == CODEC_ID_MP3 && track.padding.is_none();
         let track_id = track.id;
         Ok(Source {
             format,
@@ -80,6 +84,7 @@ impl Source {
     /// Decodes the next packet of the track, skipping packets that fail to decode. `None` at the
     /// end of the file.
     pub fn next_packet(&mut self) -> Result<Option<Packet<'_>>, SymphoniaError> {
+        let mut decode_errors = 0;
         loop {
             let Some(mut packet) = self.format.next_packet()? else {
                 return Ok(None);
@@ -99,7 +104,9 @@ impl Source {
                         channels,
                     }));
                 }
-                Err(SymphoniaError::DecodeError(_)) => continue,
+                Err(SymphoniaError::DecodeError(_)) if decode_errors < MAX_DECODE_ERRORS => {
+                    decode_errors += 1;
+                }
                 Err(err) => return Err(err),
             }
         }

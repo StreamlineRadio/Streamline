@@ -3,11 +3,16 @@ mod common;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{FORMATS, fixture, next_event};
-use streamline_media::{Deck, DeckEvent, DeckOutput, ENGINE_SAMPLE_RATE, LoadError, READY_FRAMES};
+use common::{FORMATS, fixture, new_deck, next_event};
+use streamline_media::{
+    Deck, DeckEvent, DeckOutput, ENGINE_SAMPLE_RATE, LoadError, READY_FRAMES, ReadGate,
+    read_metadata,
+};
 
 fn write_wav(path: &Path, sample_rate: u32, frames: u32, value: f32) {
     let data_bytes = frames * 4;
@@ -60,7 +65,7 @@ fn assert_loaded(event: DeckEvent, expected: &Path) {
 #[test]
 fn every_format_loads_and_plays_to_the_end() {
     for name in FORMATS {
-        let (deck, mut output) = Deck::new();
+        let (deck, mut output) = new_deck();
         deck.load(fixture(name));
         assert_loaded(next_event(&deck, &mut output), &fixture(name));
         assert!(deck.is_ready(), "{name}");
@@ -78,7 +83,7 @@ fn every_format_loads_and_plays_to_the_end() {
 
 #[test]
 fn a_loaded_deck_has_the_first_100_ms_buffered() {
-    let (deck, mut output) = Deck::new();
+    let (deck, mut output) = new_deck();
     deck.load(fixture("flac.flac"));
     let event = next_event(&deck, &mut output);
     let DeckEvent::Loaded { duration, .. } = event else {
@@ -99,7 +104,7 @@ fn a_new_load_replaces_the_audio_of_the_old_one() {
     write_wav(&high, ENGINE_SAMPLE_RATE, 20 * ENGINE_SAMPLE_RATE, 0.25);
     write_wav(&low, ENGINE_SAMPLE_RATE, 20 * ENGINE_SAMPLE_RATE, -0.25);
 
-    let (deck, mut output) = Deck::new();
+    let (deck, mut output) = new_deck();
     deck.load(&high);
     assert_loaded(next_event(&deck, &mut output), &high);
     let mut block = vec![0.0; 2 * 24_000];
@@ -127,7 +132,7 @@ fn a_new_load_replaces_the_audio_of_the_old_one() {
 
 #[test]
 fn a_missing_file_fails_to_load_and_the_deck_stays_usable() {
-    let (deck, mut output) = Deck::new();
+    let (deck, mut output) = new_deck();
     let missing = fixture("missing.mp3");
     deck.load(&missing);
     assert_eq!(
@@ -149,7 +154,7 @@ fn playback_stops_cleanly_when_the_file_is_cut_short() {
     let song = directory.path().join("song.wav");
     write_wav(&song, 44_100, 30 * 44_100, 0.25);
 
-    let (deck, mut output) = Deck::new();
+    let (deck, mut output) = new_deck();
     deck.load(&song);
     assert_loaded(next_event(&deck, &mut output), &song);
     let mut block = vec![0.0; 2 * ENGINE_SAMPLE_RATE as usize];
@@ -170,7 +175,96 @@ fn playback_stops_cleanly_when_the_file_is_cut_short() {
 }
 
 #[test]
-fn time_to_first_audio_meets_the_spk_06_target() {
+fn a_failed_load_keeps_the_song_that_was_loaded() {
+    let directory = tempfile::tempdir().unwrap();
+    let song = directory.path().join("song.wav");
+    write_wav(&song, ENGINE_SAMPLE_RATE, 20 * ENGINE_SAMPLE_RATE, 0.25);
+    let (deck, mut output) = new_deck();
+    deck.load(&song);
+    assert_loaded(next_event(&deck, &mut output), &song);
+    let mut block = vec![0.0; 2 * 4_800];
+    assert_eq!(output.read(&mut block), 4_800);
+
+    deck.load(directory.path().join("missing.mp3"));
+    assert!(matches!(
+        next_event(&deck, &mut output),
+        DeckEvent::LoadFailed { .. }
+    ));
+    assert!(deck.is_ready());
+    assert_eq!(output.position(), 4_800);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while output.position() < u64::from(ENGINE_SAMPLE_RATE) {
+        let frames = output.read(&mut block);
+        assert!(
+            block[..2 * frames]
+                .iter()
+                .all(|value| (value - 0.25).abs() < 0.01)
+        );
+        if frames == 0 {
+            assert!(Instant::now() < deadline, "the song stopped playing");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn an_idle_deck_is_finished_and_not_buffering() {
+    let (deck, mut output) = new_deck();
+    let mut block = vec![0.0; 2 * 256];
+    assert_eq!(output.read(&mut block), 0);
+    assert!(output.is_finished());
+    assert!(!deck.is_buffering());
+
+    deck.load(fixture("missing.mp3"));
+    assert!(matches!(
+        next_event(&deck, &mut output),
+        DeckEvent::LoadFailed { .. }
+    ));
+    assert_eq!(output.read(&mut block), 0);
+    assert!(output.is_finished());
+    assert!(!deck.is_buffering());
+}
+
+#[test]
+fn a_load_completes_without_an_engine_output() {
+    let (deck, output) = new_deck();
+    drop(output);
+    deck.load(fixture("flac.flac"));
+    let event = deck.events().recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_loaded(event, &fixture("flac.flac"));
+}
+
+#[test]
+fn a_file_without_audio_fails_to_load() {
+    let directory = tempfile::tempdir().unwrap();
+    let empty = directory.path().join("empty.wav");
+    write_wav(&empty, ENGINE_SAMPLE_RATE, 0, 0.0);
+    let (deck, mut output) = new_deck();
+    deck.load(&empty);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::LoadFailed {
+            path: empty,
+            reason: LoadError::Corrupt,
+        }
+    );
+}
+
+#[test]
+fn a_guessed_mp3_duration_is_not_reported() {
+    let (deck, mut output) = new_deck();
+    for (name, has_duration) in [("mp3-vbr-notoc.mp3", false), ("mp3-vbr-xing.mp3", true)] {
+        deck.load(fixture(name));
+        let event = next_event(&deck, &mut output);
+        let DeckEvent::Loaded { duration, .. } = event else {
+            panic!("expected {name} to load, got {event:?}");
+        };
+        assert_eq!(duration.is_some(), has_duration, "{name}: {duration:?}");
+    }
+}
+
+/// Loads every format 5 times and checks the p95 time to first audio against the SPK-06 target.
+fn assert_time_to_first_audio(read_gate: &Arc<ReadGate>) {
     let budget = if cfg!(debug_assertions) {
         Duration::from_millis(250)
     } else {
@@ -178,7 +272,7 @@ fn time_to_first_audio_meets_the_spk_06_target() {
     };
     let mut times = Vec::new();
     for name in FORMATS {
-        let (deck, mut output) = Deck::new();
+        let (deck, mut output) = Deck::new(Arc::clone(read_gate)).unwrap();
         for _ in 0..5 {
             let started = Instant::now();
             deck.load(fixture(name));
@@ -189,4 +283,30 @@ fn time_to_first_audio_meets_the_spk_06_target() {
     times.sort();
     let p95 = times[times.len() * 95 / 100];
     assert!(p95 <= budget, "p95 {p95:?}, budget {budget:?}");
+}
+
+#[test]
+fn time_to_first_audio_meets_the_spk_06_target() {
+    assert_time_to_first_audio(&Arc::new(ReadGate::new()));
+}
+
+#[test]
+fn time_to_first_audio_meets_the_spk_06_target_during_a_scan() {
+    let read_gate = Arc::new(ReadGate::new());
+    let scanning = Arc::new(AtomicBool::new(true));
+    let scan = thread::spawn({
+        let read_gate = Arc::clone(&read_gate);
+        let scanning = Arc::clone(&scanning);
+        move || {
+            while scanning.load(Ordering::Relaxed) {
+                for name in FORMATS {
+                    read_gate.read(|| read_metadata(&fixture(name)));
+                }
+            }
+        }
+    });
+
+    assert_time_to_first_audio(&read_gate);
+    scanning.store(false, Ordering::Relaxed);
+    scan.join().unwrap();
 }

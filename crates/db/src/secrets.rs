@@ -40,7 +40,7 @@ pub fn delete(conn: &Connection, secret_ref: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Removes every stored secret.
+/// Removes the rows of every stored secret.
 pub fn clear(conn: &Connection) -> Result<(), Error> {
     conn.execute("DELETE FROM secrets", [])?;
     Ok(())

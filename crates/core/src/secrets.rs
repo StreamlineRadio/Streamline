@@ -212,7 +212,7 @@ impl Secrets {
     }
 
     /// Saves the user's answer to "there's no keychain". Only `LocalFile` lets a password into
-    /// the database, and "Don't save" deletes every copy already there.
+    /// the database, and "Don't save" removes the rows already there.
     pub fn choose_fallback(&self, fallback: SecretFallback) -> Result<(), SecretError> {
         self.write(move |conn| match fallback {
             SecretFallback::AskAtStart => {

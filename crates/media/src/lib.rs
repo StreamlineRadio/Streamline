@@ -6,7 +6,7 @@ mod metadata;
 mod read_gate;
 mod source;
 
-pub use deck::{Deck, DeckEvent, DeckOutput, LoadError, READY_FRAMES};
+pub use deck::{Deck, DeckEvent, DeckOutput, LoadError, READY_FRAMES, SeekMode};
 pub use metadata::{Metadata, read_metadata};
 pub use read_gate::ReadGate;
 

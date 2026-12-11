@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use common::{FORMATS, fixture, new_deck, next_event};
 use streamline_media::{
-    Deck, DeckEvent, DeckOutput, ENGINE_SAMPLE_RATE, LoadError, READY_FRAMES, ReadGate,
+    Deck, DeckEvent, DeckOutput, ENGINE_SAMPLE_RATE, LoadError, READY_FRAMES, ReadGate, SeekMode,
     read_metadata,
 };
 
-fn write_wav(path: &Path, sample_rate: u32, frames: u32, value: f32) {
+fn write_wav(path: &Path, sample_rate: u32, frames: u32, sample: impl Fn(u32) -> f32) {
     let data_bytes = frames * 4;
     let mut file = BufWriter::new(File::create(path).unwrap());
     file.write_all(b"RIFF").unwrap();
@@ -29,9 +29,10 @@ fn write_wav(path: &Path, sample_rate: u32, frames: u32, value: f32) {
     file.write_all(&16_u16.to_le_bytes()).unwrap();
     file.write_all(b"data").unwrap();
     file.write_all(&data_bytes.to_le_bytes()).unwrap();
-    let sample = ((value * f32::from(i16::MAX)) as i16).to_le_bytes();
-    for _ in 0..frames * 2 {
-        file.write_all(&sample).unwrap();
+    for frame in 0..frames {
+        let value = ((sample(frame) * 32_768.0) as i16).to_le_bytes();
+        file.write_all(&value).unwrap();
+        file.write_all(&value).unwrap();
     }
     file.flush().unwrap();
 }
@@ -101,8 +102,8 @@ fn a_new_load_replaces_the_audio_of_the_old_one() {
     let directory = tempfile::tempdir().unwrap();
     let high = directory.path().join("high.wav");
     let low = directory.path().join("low.wav");
-    write_wav(&high, ENGINE_SAMPLE_RATE, 20 * ENGINE_SAMPLE_RATE, 0.25);
-    write_wav(&low, ENGINE_SAMPLE_RATE, 20 * ENGINE_SAMPLE_RATE, -0.25);
+    write_wav(&high, ENGINE_SAMPLE_RATE, 20 * ENGINE_SAMPLE_RATE, |_| 0.25);
+    write_wav(&low, ENGINE_SAMPLE_RATE, 20 * ENGINE_SAMPLE_RATE, |_| -0.25);
 
     let (deck, mut output) = new_deck();
     deck.load(&high);
@@ -152,7 +153,7 @@ fn a_missing_file_fails_to_load_and_the_deck_stays_usable() {
 fn playback_stops_cleanly_when_the_file_is_cut_short() {
     let directory = tempfile::tempdir().unwrap();
     let song = directory.path().join("song.wav");
-    write_wav(&song, 44_100, 30 * 44_100, 0.25);
+    write_wav(&song, 44_100, 30 * 44_100, |_| 0.25);
 
     let (deck, mut output) = new_deck();
     deck.load(&song);
@@ -178,7 +179,7 @@ fn playback_stops_cleanly_when_the_file_is_cut_short() {
 fn a_failed_load_keeps_the_song_that_was_loaded() {
     let directory = tempfile::tempdir().unwrap();
     let song = directory.path().join("song.wav");
-    write_wav(&song, ENGINE_SAMPLE_RATE, 20 * ENGINE_SAMPLE_RATE, 0.25);
+    write_wav(&song, ENGINE_SAMPLE_RATE, 20 * ENGINE_SAMPLE_RATE, |_| 0.25);
     let (deck, mut output) = new_deck();
     deck.load(&song);
     assert_loaded(next_event(&deck, &mut output), &song);
@@ -238,7 +239,7 @@ fn a_load_completes_without_an_engine_output() {
 fn a_file_without_audio_fails_to_load() {
     let directory = tempfile::tempdir().unwrap();
     let empty = directory.path().join("empty.wav");
-    write_wav(&empty, ENGINE_SAMPLE_RATE, 0, 0.0);
+    write_wav(&empty, ENGINE_SAMPLE_RATE, 0, |_| 0.0);
     let (deck, mut output) = new_deck();
     deck.load(&empty);
     assert_eq!(
@@ -292,6 +293,11 @@ fn time_to_first_audio_meets_the_spk_06_target() {
 
 #[test]
 fn time_to_first_audio_meets_the_spk_06_target_during_a_scan() {
+    during_a_scan(assert_time_to_first_audio);
+}
+
+/// Runs `check` while a library scan reads tags through the read gate it gets.
+fn during_a_scan(check: impl FnOnce(&Arc<ReadGate>)) {
     let read_gate = Arc::new(ReadGate::new());
     let scanning = Arc::new(AtomicBool::new(true));
     let scan = thread::spawn({
@@ -306,7 +312,409 @@ fn time_to_first_audio_meets_the_spk_06_target_during_a_scan() {
         }
     });
 
-    assert_time_to_first_audio(&read_gate);
+    check(&read_gate);
     scanning.store(false, Ordering::Relaxed);
     scan.join().unwrap();
+}
+
+/// A 48 kHz WAV whose samples count its frames, modulo 16 384.
+fn write_counting_wav(path: &Path, seconds: u32) {
+    write_wav(
+        path,
+        ENGINE_SAMPLE_RATE,
+        seconds * ENGINE_SAMPLE_RATE,
+        |frame| (frame % 16_384) as f32 / 32_768.0,
+    );
+}
+
+/// The frame a sample of a counting WAV stands for, modulo 16 384.
+fn counted(sample: f32) -> u64 {
+    (sample * 32_768.0).round() as u64
+}
+
+fn engine_frames(seconds: f64) -> u64 {
+    (seconds * f64::from(ENGINE_SAMPLE_RATE)).round() as u64
+}
+
+/// Reads `frames` frames, or what is left of the song.
+fn read_frames(output: &mut DeckOutput, frames: usize) -> Vec<f32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut samples = Vec::new();
+    let mut block = vec![0.0; 2 * 1_024];
+    while samples.len() < 2 * frames && !output.is_finished() {
+        let read = output.read(&mut block);
+        samples.extend_from_slice(&block[..2 * read]);
+        if read == 0 {
+            assert!(Instant::now() < deadline, "the deck ran dry");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    samples.truncate(2 * frames);
+    samples
+}
+
+/// How many frames `audio` sits from frame `at` of `reference`: the shift within `range` at which
+/// the two match best.
+fn offset_from(reference: &[f32], at: usize, audio: &[f32], range: usize) -> i64 {
+    let length = audio.len();
+    let difference = |start: usize| -> f32 {
+        reference[2 * start..2 * start + length]
+            .iter()
+            .zip(audio)
+            .map(|(expected, actual)| (expected - actual).powi(2))
+            .sum()
+    };
+    let last = (at + range).min((reference.len() - length) / 2);
+    let best = (at - range..=last)
+        .map(|start| (start, difference(start)))
+        .min_by(|first, second| first.1.total_cmp(&second.1))
+        .unwrap()
+        .0;
+    best as i64 - at as i64
+}
+
+#[test]
+fn an_exact_seek_plays_on_from_the_asked_frame() {
+    let directory = tempfile::tempdir().unwrap();
+    let song = directory.path().join("counting.wav");
+    write_counting_wav(&song, 20);
+    let (deck, mut output) = new_deck();
+    deck.load(&song);
+    assert_loaded(next_event(&deck, &mut output), &song);
+
+    // Past the read-ahead, back, forward and back to the start.
+    for seconds in [12.5, 3.25, 19.0, 0.0] {
+        let position = Duration::from_secs_f64(seconds);
+        deck.seek(position, SeekMode::Exact);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { position }
+        );
+        let frame = engine_frames(seconds);
+        let mut block = [0.0; 2 * 256];
+        assert_eq!(output.read(&mut block), 256);
+        for (index, pair) in block.as_chunks::<2>().0.iter().enumerate() {
+            let expected = (frame + index as u64) % 16_384;
+            assert_eq!(counted(pair[0]), expected, "{seconds} s, frame {index}");
+        }
+        assert_eq!(output.position(), frame + 256);
+    }
+}
+
+#[test]
+fn exact_seeks_land_on_the_position_in_every_format() {
+    for name in FORMATS {
+        let (deck, mut output) = new_deck();
+        deck.load(fixture(name));
+        assert_loaded(next_event(&deck, &mut output), &fixture(name));
+        let reference = read_to_end(&mut output);
+
+        for seconds in [1.0, 2.2, 0.5] {
+            let position = Duration::from_secs_f64(seconds);
+            deck.seek(position, SeekMode::Exact);
+            assert_eq!(
+                next_event(&deck, &mut output),
+                DeckEvent::Seeked { position },
+                "{name}"
+            );
+            let frame = engine_frames(seconds);
+            assert_eq!(output.position(), frame, "{name}");
+            // Compared after the first 100 ms, where a lossy decoder can still settle after a seek.
+            let audio = read_frames(&mut output, 7_200);
+            let offset = offset_from(&reference, frame as usize + 4_800, &audio[2 * 4_800..], 600);
+            assert!(
+                offset.abs() <= 2,
+                "{name} at {seconds} s: {offset} frames off"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_coarse_seek_lands_near_the_position_and_reports_where() {
+    for name in FORMATS {
+        let (deck, mut output) = new_deck();
+        deck.load(fixture(name));
+        assert_loaded(next_event(&deck, &mut output), &fixture(name));
+        let reference = read_to_end(&mut output);
+
+        for seconds in [1.0, 2.2, 0.5] {
+            deck.seek(Duration::from_secs_f64(seconds), SeekMode::Coarse);
+            let event = next_event(&deck, &mut output);
+            let DeckEvent::Seeked { position } = event else {
+                panic!("{name}: expected a seek, got {event:?}");
+            };
+            let landed = position.as_secs_f64();
+            assert!(
+                (landed - seconds).abs() < 0.5,
+                "{name}: {landed} s for {seconds} s"
+            );
+            let frame = engine_frames(landed);
+            assert_eq!(output.position(), frame, "{name}");
+            // An MP3 coarse seek guesses where it landed from the bitrate (ADR 0001).
+            if !name.starts_with("mp3") {
+                let audio = read_frames(&mut output, 7_200);
+                let offset =
+                    offset_from(&reference, frame as usize + 4_800, &audio[2 * 4_800..], 600);
+                assert!(
+                    offset.abs() <= 2,
+                    "{name} at {landed} s: {offset} frames off"
+                );
+            }
+        }
+    }
+}
+
+/// Plays a 20 s WAV that holds 0.25 block by block, like the engine, and sends each seek at its
+/// block. Stops 20 blocks after the last seek has landed. Returns the left channel as played, with
+/// silence where the deck had nothing.
+fn play_with_seeks(seeks: &[(usize, f64)]) -> Vec<f32> {
+    let directory = tempfile::tempdir().unwrap();
+    let song = directory.path().join("song.wav");
+    write_wav(&song, ENGINE_SAMPLE_RATE, 20 * ENGINE_SAMPLE_RATE, |_| 0.25);
+    let (deck, mut output) = new_deck();
+    deck.load(&song);
+    assert_loaded(next_event(&deck, &mut output), &song);
+
+    let last = Duration::from_secs_f64(seeks.last().unwrap().1);
+    let mut played = Vec::new();
+    let mut block = [0.0; 2 * 256];
+    let mut landed_at = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for count in 0.. {
+        for (at, seconds) in seeks {
+            if *at == count {
+                deck.seek(Duration::from_secs_f64(*seconds), SeekMode::Exact);
+            }
+        }
+        let frames = output.read(&mut block);
+        block[2 * frames..].fill(0.0);
+        played.extend(block.iter().step_by(2));
+        if let Ok(DeckEvent::Seeked { position }) = deck.events().try_recv()
+            && position == last
+        {
+            landed_at = Some(count);
+        }
+        if landed_at.is_some_and(|at| count >= at + 20) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the seeks did not finish");
+        thread::sleep(Duration::from_millis(2));
+    }
+    played
+}
+
+fn largest_step(played: &[f32]) -> f32 {
+    played
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn seeking_while_playing_fades_instead_of_clicking() {
+    let played = play_with_seeks(&[(20, 5.0)]);
+    let step = largest_step(&played);
+    assert!(step < 0.01, "a step of {step}");
+    let silent = played.iter().filter(|value| **value == 0.0).count();
+    assert!(silent <= 2_400, "{silent} frames of silence");
+}
+
+#[test]
+fn scrubbing_while_playing_fades_every_switch() {
+    // Two seeks at once switch twice in a row, before the first switch has faded in.
+    let played = play_with_seeks(&[(20, 5.0), (20, 8.0), (21, 6.0), (22, 9.0), (23, 7.0)]);
+    let step = largest_step(&played);
+    assert!(step < 0.01, "a step of {step}");
+}
+
+#[test]
+fn a_seek_sent_right_after_a_load_applies_to_the_new_song() {
+    let directory = tempfile::tempdir().unwrap();
+    let song = directory.path().join("counting.wav");
+    write_counting_wav(&song, 20);
+    let (deck, mut output) = new_deck();
+
+    deck.load(&song);
+    deck.seek(Duration::from_secs(4), SeekMode::Exact);
+    assert_loaded(next_event(&deck, &mut output), &song);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked {
+            position: Duration::from_secs(4)
+        }
+    );
+    let mut block = [0.0; 2 * 256];
+    assert_eq!(output.read(&mut block), 256);
+    assert_eq!(counted(block[0]), engine_frames(4.0) % 16_384);
+}
+
+#[test]
+fn a_seek_past_the_end_ends_the_song() {
+    let (deck, mut output) = new_deck();
+    deck.load(fixture("wav.wav"));
+    assert_loaded(next_event(&deck, &mut output), &fixture("wav.wav"));
+
+    let past_the_end = Duration::from_secs(10);
+    deck.seek(past_the_end, SeekMode::Exact);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked {
+            position: past_the_end
+        }
+    );
+    assert!(output.is_finished());
+    let mut block = [0.0; 2 * 256];
+    assert_eq!(output.read(&mut block), 0);
+
+    let position = Duration::from_secs(1);
+    deck.seek(position, SeekMode::Exact);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked { position }
+    );
+    assert_eq!(output.read(&mut block), 256);
+}
+
+#[test]
+fn a_seek_without_a_song_does_nothing() {
+    let (deck, mut output) = new_deck();
+    deck.seek(Duration::from_secs(1), SeekMode::Exact);
+    deck.load(fixture("wav.wav"));
+    assert_loaded(next_event(&deck, &mut output), &fixture("wav.wav"));
+    thread::sleep(Duration::from_millis(50));
+    output.sync();
+    assert!(deck.events().try_recv().is_err());
+    assert_eq!(output.position(), 0);
+}
+
+/// An MP3 without a Xing or LAME tag whose first frames are bigger than the rest: 3 s of the
+/// 192 kbps CBR fixture without its Info frame, then the 3 s VBR fixture. Symphonia guesses its
+/// length from the first frames, about 4 s.
+fn write_mp3_with_a_short_length_guess(path: &Path) {
+    let cbr = std::fs::read(fixture("mp3-cbr.mp3")).unwrap();
+    let vbr = std::fs::read(fixture("mp3-vbr-notoc.mp3")).unwrap();
+    // Both files start with a 20-byte ID3v2 tag, and the CBR file's first frame (626 bytes) is its
+    // Info tag.
+    let mut mp3 = cbr[20 + 626..].to_vec();
+    mp3.extend_from_slice(&vbr[20..]);
+    std::fs::write(path, mp3).unwrap();
+}
+
+#[test]
+fn an_mp3_seeks_past_a_length_guess_that_is_too_short() {
+    let directory = tempfile::tempdir().unwrap();
+    let song = directory.path().join("short-guess.mp3");
+    write_mp3_with_a_short_length_guess(&song);
+    let (deck, mut output) = new_deck();
+    deck.load(&song);
+    assert_loaded(next_event(&deck, &mut output), &song);
+    let reference = read_to_end(&mut output);
+    let seconds = reference.len() as f64 / 2.0 / f64::from(ENGINE_SAMPLE_RATE);
+    assert!(seconds > 5.9, "{seconds} s");
+
+    let position = Duration::from_secs(5);
+    deck.seek(position, SeekMode::Exact);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked { position }
+    );
+    let audio = read_frames(&mut output, 7_200);
+    assert_eq!(audio.len(), 2 * 7_200, "the song ended at the guess");
+    let frame = engine_frames(5.0) as usize;
+    let offset = offset_from(&reference, frame + 4_800, &audio[2 * 4_800..], 600);
+    assert!(offset.abs() <= 2, "{offset} frames off");
+}
+
+/// Seeks every format 5 times each way and checks the p95 time until the deck plays at the new
+/// position against the SPK-06 target.
+fn assert_seek_time(read_gate: &Arc<ReadGate>) {
+    let budget = if cfg!(debug_assertions) {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(100)
+    };
+    for mode in [SeekMode::Exact, SeekMode::Coarse] {
+        let mut times = Vec::new();
+        for name in FORMATS {
+            let (deck, mut output) = Deck::new(Arc::clone(read_gate)).unwrap();
+            deck.load(fixture(name));
+            assert_loaded(next_event(&deck, &mut output), &fixture(name));
+            for seconds in [2.5, 0.5, 1.5, 0.2, 2.8] {
+                let started = Instant::now();
+                deck.seek(Duration::from_secs_f64(seconds), mode);
+                let event = next_event(&deck, &mut output);
+                assert!(
+                    matches!(event, DeckEvent::Seeked { .. }),
+                    "{name}: {event:?}"
+                );
+                times.push(started.elapsed());
+            }
+        }
+        times.sort();
+        let p95 = times[times.len() * 95 / 100];
+        assert!(p95 <= budget, "{mode:?}: p95 {p95:?}, budget {budget:?}");
+    }
+}
+
+#[test]
+fn seek_time_meets_the_spk_06_target() {
+    assert_seek_time(&Arc::new(ReadGate::new()));
+}
+
+#[test]
+fn seek_time_meets_the_spk_06_target_during_a_scan() {
+    during_a_scan(assert_seek_time);
+}
+
+/// Exact seek times in one-hour MP3s, where Symphonia parses every frame header from the start of
+/// the file (backward) or from the read-ahead (forward). ADR 0001 measured 78 to 145 ms cold on an
+/// SSD. Make the files with `fixtures/audio/generate.sh --duration 3600 --mp3-only <dir>` and run:
+///
+/// `STREAMLINE_LONG_MP3_DIR=<dir> cargo test -p streamline-media --release --test deck -- --ignored --nocapture long_mp3`
+///
+/// Cold seeks drop the file from the page cache first, with GNU dd.
+#[test]
+#[ignore = "needs one-hour MP3s, see the comment"]
+fn exact_seeks_in_long_mp3s() {
+    let directory = std::env::var("STREAMLINE_LONG_MP3_DIR").expect("STREAMLINE_LONG_MP3_DIR");
+    let seconds = [600, 1_800, 3_000, 2_400, 1_200, 300, 3_300, 60, 2_700, 900];
+    for name in ["mp3-cbr.mp3", "mp3-vbr-xing.mp3", "mp3-vbr-notoc.mp3"] {
+        let path = Path::new(&directory).join(name);
+        for cold in [false, true] {
+            if !cold {
+                std::fs::read(&path).unwrap();
+            }
+            let (deck, mut output) = new_deck();
+            deck.load(&path);
+            assert_loaded(next_event(&deck, &mut output), &path);
+            let mut forward = Vec::new();
+            let mut backward = Vec::new();
+            let mut at = 0;
+            for second in seconds {
+                if cold {
+                    let status = std::process::Command::new("dd")
+                        .arg(format!("if={}", path.display()))
+                        .args(["iflag=nocache", "count=0", "status=none"])
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                }
+                let started = Instant::now();
+                deck.seek(Duration::from_secs(second), SeekMode::Exact);
+                let event = next_event(&deck, &mut output);
+                assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
+                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                if second > at {
+                    &mut forward
+                } else {
+                    &mut backward
+                }
+                .push(elapsed);
+                at = second;
+            }
+            let cache = if cold { "cold" } else { "warm" };
+            println!("{name} {cache}: forward {forward:.1?} ms, backward {backward:.1?} ms");
+        }
+    }
 }

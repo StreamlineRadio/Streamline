@@ -60,8 +60,8 @@ jobs:
       # Timing tests that measure the scheduler too. They run alone, so other tests can't load the runner.
       - run: cargo test -p streamline-audio --locked -- --ignored --test-threads=1
 
-      # The SPK-06 time-to-first-audio target is for release builds. Debug builds only check a looser budget.
-      - run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio --test-threads=1
+      # The SPK-06 time-to-first-audio and seek targets are for release builds. Debug builds only check a looser budget.
+      - run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio seek_time --test-threads=1
 
       - run: pnpm run --if-present bindings:check
 

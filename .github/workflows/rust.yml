@@ -1,0 +1,85 @@
+name: Rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Rust (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Streaming tests fail instead of skipping when the test servers are down.
+      STREAMLINE_TEST_SERVERS: required
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installs the toolchain from rust-toolchain.toml, or stable when there is none.
+      - run: rustup toolchain install --profile minimal --component rustfmt,clippy
+
+      - run: cargo fmt --all --check
+
+      - name: Install Tauri and ALSA system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev libasound2-dev
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - run: pnpm run --if-present test-servers:up
+
+      - run: cargo test --workspace --locked
+
+      # Builds the app in release mode and checks that no dev-inspect or MCP bridge code is in the binary.
+      - run: cargo test -p streamline --test release_has_no_debug_bridges --locked -- --ignored
+
+      # Timing tests that measure the scheduler too. They run alone, so other tests can't load the runner.
+      - run: cargo test -p streamline-audio --locked -- --ignored --test-threads=1
+
+      # The SPK-06 time-to-first-audio target is for release builds. Debug builds only check a looser budget.
+      - run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio --test-threads=1
+
+      - run: pnpm run --if-present bindings:check
+
+  # The runner image has the MSVC build tools and the WebView2 runtime. STREAMLINE_TEST_SERVERS stays unset: the test
+  # servers are Linux containers, so the streaming tests skip here.
+  windows:
+    name: Rust (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: rustup toolchain install --profile minimal
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - run: cargo build --workspace --locked
+
+      - run: cargo test --workspace --locked

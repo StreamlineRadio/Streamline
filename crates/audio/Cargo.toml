@@ -1,0 +1,26 @@
+[package]
+name = "streamline-audio"
+description = "Audio engine: clock, devices, routing graph and native nodes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+assert_no_alloc = "1.1"
+audio_thread_priority = "0.38"
+rtrb = "0.4"
+serde_json = "1"
+streamline-core = { path = "../core" }
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+# Tests count allocations on real-time paths instead of aborting.
+assert_no_alloc = { version = "1.1", features = ["warn_debug"] }
+tokio = { version = "1", features = ["rt", "time"] }
+
+[lints]
+workspace = true

@@ -198,3 +198,16 @@ Network Trash Folder
 Temporary Items
 .apdisk
 
+### JetBrains
+.idea/
+
+
+### Rust and Tauri
+/target/
+/apps/desktop/src-tauri/gen/schemas/
+
+### Test servers
+dev/.test-servers.env
+
+### Local MCP servers
+/.mcp.json

@@ -1,27 +1,43 @@
 {
-  "name": "streamline",
-  "version": "0.0.1",
-  "private": true,
-  "scripts": {
-    "rebuild:native": "pnpm --filter streamline exec electron-rebuild -f -w better-sqlite3",
-    "dev": "pnpm run rebuild:native && pnpm --filter streamline dev",
-    "package": "pnpm --filter streamline make",
-    "package:deb": "pnpm --filter streamline make --targets @electron-forge/maker-deb",
-    "package:rpm": "pnpm --filter streamline make --targets @electron-forge/maker-rpm",
-    "package:appimage": "pnpm --filter streamline make --targets @reforged/maker-appimage",
-    "package:win": "pnpm --filter streamline make --targets @electron-forge/maker-squirrel",
-    "package:mac": "pnpm --filter streamline make --targets @electron-forge/maker-dmg",
-    "package:linux": "pnpm --filter streamline make --targets @electron-forge/maker-deb,@electron-forge/maker-rpm,@reforged/maker-appimage",
-    "check": "pnpm -r --parallel --if-present check",
-    "lint": "pnpm -r --parallel --if-present lint",
-    "lint:fix": "pnpm -r --parallel --if-present lint:fix",
-    "test": "pnpm -r --parallel --if-present test",
-    "prepare": "husky"
-  },
-  "packageManager": "pnpm@11.9.0",
-  "devDependencies": {
-    "@vitest/coverage-v8": "^2.0.0",
-    "husky": "^9.1.7",
-    "lint-staged": "^16.4.0"
-  }
+	"name": "streamline",
+	"version": "0.0.1",
+	"private": true,
+	"scripts": {
+		"dev": "tauri dev",
+		"tauri": "tauri",
+		"bindings": "cargo test -p streamline export_bindings",
+		"bindings:check": "pnpm bindings && git diff --exit-code -- apps/desktop/ui/src/lib/bindings.ts",
+		"test-servers": "node scripts/test-servers.ts",
+		"test-servers:up": "node scripts/test-servers.ts up",
+		"test-servers:down": "node scripts/test-servers.ts down",
+		"check": "pnpm -r --parallel --if-present check",
+		"lint": "prettier --check . && eslint *.ts && pnpm -r --parallel --if-present lint",
+		"lint:fix": "prettier --write . && eslint --fix *.ts && pnpm -r --parallel --if-present lint:fix",
+		"test": "pnpm -r --parallel --if-present test",
+		"prepare": "husky"
+	},
+	"packageManager": "pnpm@11.9.0",
+	"lint-staged": {
+		"*.{ts,js}": [
+			"prettier --write",
+			"eslint --fix --quiet"
+		],
+		"*.{json,css,html,md,yaml,yml}": "prettier --write"
+	},
+	"devDependencies": {
+		"@eslint/js": "^10.0.1",
+		"@tauri-apps/cli": "^2.13.0",
+		"eslint": "^10.16.0",
+		"eslint-config-prettier": "^10.2.0",
+		"eslint-plugin-svelte": "^3.24.1",
+		"globals": "^17.15.0",
+		"husky": "^9.1.7",
+		"lint-staged": "^17.7.0",
+		"prettier": "^3.10.2",
+		"prettier-plugin-svelte": "^4.2.0",
+		"prettier-plugin-tailwindcss": "^0.8.1",
+		"svelte": "^5.60.2",
+		"typescript": "^6.0.3",
+		"typescript-eslint": "^8.75.0"
+	}
 }

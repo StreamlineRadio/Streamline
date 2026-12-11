@@ -4,7 +4,7 @@ Thanks for your interest in contributing. Read this guide before you open a PR.
 
 Streamline is being rewritten from Electron to Tauri: a Rust audio engine with a Svelte 5 UI. The rewrite ships in increments, and each increment is a GitHub milestone (Inc 1 to Inc 4, then Release 1.0). New work goes into the Tauri app.
 
-The setup, project structure and checks below are for the Tauri workspace. It lands in Inc 1, together with its CI. Until then, `main` has the Electron prototype in `packages/`. Anything that starts later is marked with its increment.
+The setup, project structure and checks below are for the Tauri workspace. It lands in Inc 1, together with its CI. Anything that starts later is marked with its increment.
 
 ---
 
@@ -12,19 +12,22 @@ The setup, project structure and checks below are for the Tauri workspace. It la
 
 You need:
 
-- Rust stable, installed with [rustup](https://rustup.rs/)
+- [rustup](https://rustup.rs/). `rust-toolchain.toml` pins the Rust version (1.100.0, with rustfmt and clippy), and rustup installs it the first time you run `cargo` in the repo
 - The Tauri v2 system dependencies for your OS, see [Tauri's prerequisites](https://tauri.app/start/prerequisites/). On Linux you also need the ALSA headers: `libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora
+- On Windows: the Microsoft C++ Build Tools with the "Desktop development with C++" workload, and Rust's default MSVC toolchain (`x86_64-pc-windows-msvc`). The WebView2 runtime ships with Windows 10 (1803 and later) and Windows 11. On machines without it, Tauri's Windows installer downloads the WebView2 bootstrapper and runs it
 - The Node version in `.nvmrc`. With [nvm](https://github.com/nvm-sh/nvm), run `nvm use` in the repo root
 - pnpm 11 or later: `npm install -g pnpm`. The repo pins `pnpm@11.9.0` in `packageManager`
 - cargo-deny: `cargo install --locked cargo-deny`
 - Docker with Compose, for the streaming tests
 
-Install the dependencies and start the app (from Inc 1):
+Install the dependencies and start the app:
 
 ```bash
-pnpm install
+scripts/setup-worktree.sh
 pnpm dev
 ```
+
+`scripts/setup-worktree.sh` checks for cargo and pnpm (and on Linux for the WebKitGTK and ALSA headers), installs the pnpm packages and fetches the Rust crates. Run it in every fresh clone or git worktree. It also runs husky, which sets `core.hooksPath` to the relative `.husky/_`, so every worktree runs the pre-commit hook from its own checkout.
 
 `pnpm dev` starts the Tauri app with the Svelte UI.
 
@@ -34,18 +37,18 @@ pnpm dev
 
 From Inc 1, the repo looks like this:
 
-| Path | What's in it |
-|---|---|
-| `apps/desktop/` | The Tauri app (`src-tauri/`) and the Svelte shell (`ui/`) |
-| `crates/` | The Rust crates: `core`, `db`, `audio`, `media`, `library`, `encode`, `stream`, `plugin-api`, `plugin-host`, `plugin-index` and `dev-inspect` (debug builds only) |
-| `modules/` | The built-in modules, one package per module. From Inc 2 they use the same plugin API as third-party plugins |
-| `sdk/` | The plugin SDKs for Rust and JS, the `streamline-plugin` CLI, CI templates and examples |
-| `dev/`, `scripts/` | The Docker Compose file for the test servers, and the script that runs them |
-| `fixtures/` | Test audio and a test plugin index |
-| `docs/adr/` | Architecture decision records |
-| `spikes/` | Throwaway experiments that answer open questions. The results go into ADRs |
-| `tools/` | Build and dev tools, like the FFmpeg sidecar build |
-| `benches/` | Benchmarks |
+| Path               | What's in it                                                                                                                                                      |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/desktop/`    | The Tauri app (`src-tauri/`) and the Svelte shell (`ui/`)                                                                                                         |
+| `crates/`          | The Rust crates: `core`, `db`, `audio`, `media`, `library`, `encode`, `stream`, `plugin-api`, `plugin-host`, `plugin-index` and `dev-inspect` (debug builds only) |
+| `modules/`         | The built-in modules, one package per module. From Inc 2 they use the same plugin API as third-party plugins                                                      |
+| `sdk/`             | The plugin SDKs for Rust and JS, the `streamline-plugin` CLI, CI templates and examples                                                                           |
+| `dev/`, `scripts/` | The Docker Compose file for the test servers, and the script that runs them                                                                                       |
+| `fixtures/`        | Test audio and a test plugin index                                                                                                                                |
+| `docs/adr/`        | Architecture decision records                                                                                                                                     |
+| `spikes/`          | Throwaway experiments that answer open questions. The results go into ADRs                                                                                        |
+| `tools/`           | Build and dev tools, like the FFmpeg sidecar build                                                                                                                |
+| `benches/`         | Benchmarks                                                                                                                                                        |
 
 ---
 
@@ -69,6 +72,10 @@ pnpm audit
 
 Code on the real-time audio path never locks, allocates, does I/O, logs or waits. Reviews check for this.
 
+The lint rules live in `[workspace.lints]` in the root `Cargo.toml`, and every crate opts in with `[lints] workspace = true`. `unsafe` code is denied. Where it can't be avoided, put `#[allow(unsafe_code)]` on that item and a `// SAFETY:` comment on each `unsafe` block.
+
+The UI talks to Rust through typed bindings in `apps/desktop/ui/src/lib/bindings.ts`, generated by tauri-specta from `apps/desktop/src-tauri/src/ipc.rs`. After you add or change a Tauri command, run `pnpm bindings` and commit the result. `pnpm bindings:check` fails when the committed bindings are stale.
+
 ### Test servers
 
 The streaming tests use local test servers in Docker: Icecast, and a Shoutcast DNAS 2 server from Inc 3.
@@ -78,7 +85,35 @@ pnpm test-servers:up      # start them and print the URLs
 pnpm test-servers:down    # stop and remove them
 ```
 
-The script also has `status` and `env` subcommands. Every checkout gets its own Compose project on free ports, so it doesn't clash with servers you already run. The passwords are dummies. Tests that need the servers are skipped on your machine when the servers are down. In CI they fail instead.
+The script also has `status` and `env` subcommands (`pnpm test-servers status`). Every checkout gets its own Compose project on free ports, so it doesn't clash with servers you already run. The passwords are dummies. Tests that need the servers are skipped on your machine when the servers are down. In CI they fail instead.
+
+In a Rust test, get the server from the `streamline-test-servers` dev crate and return early when it's `None`:
+
+```rust
+let Some(icecast) = streamline_test_servers::icecast() else {
+    return;
+};
+```
+
+`STREAMLINE_TEST_SERVERS=required` turns the skip into a failure. CI sets it on Linux.
+
+---
+
+## Driving the app from an agent
+
+Debug builds include the bridge plugin of the [Tauri MCP server](https://github.com/hypothesi/mcp-server-tauri). With the server registered, an agent can take screenshots of the running app, find elements by selector, click, type, read the DOM and run JS in the main window. Release builds don't include the plugin.
+
+Register the server for this repo once. For Claude Code, from the repo root:
+
+```bash
+claude mcp add --scope project tauri -- npx -y @hypothesi/tauri-mcp-server@0.13.3
+```
+
+That writes `.mcp.json` in the repo root. Git ignores the file, so it stays on your machine. Keep the exact version in the entry: `npx -y` runs whatever a range resolves to, with your user rights. Bump it together with `tauri-plugin-mcp-bridge` in `apps/desktop/src-tauri/Cargo.toml`.
+
+Then start the app with `pnpm dev` and ask the agent to connect (the `driver_session` tool, action `start`). The plugin listens on 127.0.0.1, from port 9223 up. It has no authentication: any process or user on the machine can connect and run JS in the main window. Web pages can't, because the plugin refuses browser origins. Don't forward the port, and don't run debug builds with a real stream password on a shared machine.
+
+The plugin only drives the webview. For what is specific to Streamline (the store dump, fixtures and fault injection), use the dev-inspect bridge in `crates/dev-inspect`.
 
 ---
 

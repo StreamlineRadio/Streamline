@@ -71,7 +71,7 @@ impl Parameter {
 mod tests {
     use super::*;
     use crate::graph::GraphBuilder;
-    use crate::test_nodes::{Constant, RampedGain};
+    use crate::test_nodes::{RampedGain, Sine, sine_sample};
     use std::thread;
 
     fn frames(parameter: &mut Parameter, count: usize) -> Vec<f32> {
@@ -83,36 +83,98 @@ mod tests {
         values
     }
 
-    fn peak_difference_dbfs(samples: &[f32]) -> f64 {
-        let peak = samples
-            .windows(2)
-            .map(|pair| (pair[1] - pair[0]).abs())
-            .fold(0.0, f32::max);
-        20.0 * f64::from(peak).log10()
+    const SINE_FREQUENCY: f64 = 997.0;
+    const TEST_BLOCKS: usize = 10;
+
+    fn sine(frame: usize) -> f64 {
+        f64::from(sine_sample(SINE_FREQUENCY, frame as u64))
     }
 
-    /// Left channel of a constant 0.5 (-6 dBFS) signal through a `RampedGain`, one block at a
-    /// time. Constant input keeps the signal's own movement out of the difference signal, so
-    /// the difference between samples is the discontinuity the gain change causes.
-    fn render_through_gain(initial: f32, changes: &[(usize, f32)], blocks: usize) -> Vec<f32> {
+    fn sine_through(gains: &[f64]) -> Vec<f64> {
+        gains
+            .iter()
+            .enumerate()
+            .map(|(frame, gain)| sine(frame) * gain)
+            .collect()
+    }
+
+    /// Left channel of a full-scale sine through a `RampedGain`. Each change is made just
+    /// before its block renders.
+    fn render_through_gain(initial: f32, changes: &[(usize, f32)]) -> Vec<f64> {
         let (handle, parameter) = parameter(initial);
         let mut builder = GraphBuilder::new();
-        let source = builder.add(Constant(0.5));
+        let source = builder.add(Sine {
+            frequency: SINE_FREQUENCY,
+            frame: 0,
+        });
         let output_node = builder.add(RampedGain(parameter));
         builder.connect(source, output_node);
         let mut graph = builder.compile(output_node).unwrap();
 
         let mut samples = Vec::new();
-        for block in 0..blocks {
+        for block in 0..TEST_BLOCKS {
             for &(at_block, value) in changes {
                 if at_block == block {
                     handle.set(value);
                 }
             }
             graph.render();
-            samples.extend_from_slice(&graph.output()[0]);
+            samples.extend(graph.output()[0].iter().map(|&sample| f64::from(sample)));
         }
         samples
+    }
+
+    /// The gain a change should follow, modelled apart from `Parameter`: a change made before a
+    /// block starts a linear ramp over `RAMP_FRAMES` at that block's first frame, from
+    /// `ramp_start(gain now, previous target)`.
+    fn gains_with_ramp_start(
+        initial: f32,
+        changes: &[(usize, f32)],
+        ramp_start: impl Fn(f64, f64) -> f64,
+    ) -> Vec<f64> {
+        let mut gains = Vec::new();
+        let mut gain = f64::from(initial);
+        let mut previous_target = gain;
+        let (mut first_frame, mut start, mut target) = (0, gain, gain);
+        for frame in 0..TEST_BLOCKS * BLOCK_FRAMES {
+            if frame % BLOCK_FRAMES == 0 {
+                if let Some(&(_, value)) = changes
+                    .iter()
+                    .find(|(block, _)| *block == frame / BLOCK_FRAMES)
+                {
+                    (first_frame, start, target) =
+                        (frame, ramp_start(gain, previous_target), f64::from(value));
+                    previous_target = target;
+                }
+            }
+            let progress = ((frame - first_frame + 1) as f64 / RAMP_FRAMES as f64).min(1.0);
+            gain = start + (target - start) * progress;
+            gains.push(gain);
+        }
+        gains
+    }
+
+    fn ideal_gains(initial: f32, changes: &[(usize, f32)]) -> Vec<f64> {
+        gains_with_ramp_start(initial, changes, |gain, _| gain)
+    }
+
+    /// Peak of the output minus the sine times the ideal gain. A discontinuity shows up here
+    /// as the output leaving the ideal trajectory.
+    fn residual_dbfs(output: &[f64], ideal: &[f64]) -> f64 {
+        let peak = output
+            .iter()
+            .zip(sine_through(ideal))
+            .map(|(output_sample, ideal_sample)| (output_sample - ideal_sample).abs())
+            .fold(0.0, f64::max);
+        20.0 * peak.log10()
+    }
+
+    fn assert_follows_the_ideal_ramp(initial: f32, changes: &[(usize, f32)]) {
+        let output = render_through_gain(initial, changes);
+
+        let residual = residual_dbfs(&output, &ideal_gains(initial, changes));
+
+        assert!(residual < -60.0, "residual {residual} dBFS");
     }
 
     #[test]
@@ -176,26 +238,38 @@ mod tests {
     }
 
     #[test]
-    fn a_gain_change_through_the_graph_has_no_discontinuity_above_minus_60_dbfs() {
-        let samples = render_through_gain(1.0, &[(2, 0.5)], 8);
-
-        assert_eq!(samples[2 * BLOCK_FRAMES - 1], 0.5);
-        assert_eq!(*samples.last().unwrap(), 0.25);
-        assert!(peak_difference_dbfs(&samples) < -60.0);
+    fn muting_leaves_no_discontinuity_above_minus_60_dbfs() {
+        assert_follows_the_ideal_ramp(1.0, &[(2, 0.0)]);
     }
 
     #[test]
-    fn a_gain_change_back_up_has_no_discontinuity_above_minus_60_dbfs() {
-        let samples = render_through_gain(0.5, &[(2, 1.0)], 8);
-
-        assert_eq!(*samples.last().unwrap(), 0.5);
-        assert!(peak_difference_dbfs(&samples) < -60.0);
+    fn unmuting_leaves_no_discontinuity_above_minus_60_dbfs() {
+        assert_follows_the_ideal_ramp(0.0, &[(2, 1.0)]);
     }
 
     #[test]
-    fn changes_in_quick_succession_have_no_discontinuity_above_minus_60_dbfs() {
-        let samples = render_through_gain(1.0, &[(1, 0.5), (2, 1.0), (3, 0.5)], 10);
+    fn reversals_while_a_ramp_crosses_a_block_boundary_leave_no_discontinuity_above_minus_60_dbfs()
+    {
+        assert_follows_the_ideal_ramp(0.0, &[(2, 1.0), (3, 0.0), (4, 1.0)]);
+    }
 
-        assert!(peak_difference_dbfs(&samples) < -60.0);
+    #[test]
+    fn the_residual_catches_an_unramped_step() {
+        let ideal = ideal_gains(0.0, &[(2, 1.0)]);
+        let step: Vec<f64> = (0..TEST_BLOCKS * BLOCK_FRAMES)
+            .map(|frame| if frame < 2 * BLOCK_FRAMES { 0.0 } else { 1.0 })
+            .collect();
+
+        assert!(residual_dbfs(&sine_through(&step), &ideal) > -20.0);
+    }
+
+    #[test]
+    fn the_residual_catches_a_ramp_restarted_from_the_previous_target() {
+        let changes = [(2, 1.0), (3, 0.0)];
+        let restarted = gains_with_ramp_start(0.0, &changes, |_, previous_target| previous_target);
+
+        let residual = residual_dbfs(&sine_through(&restarted), &ideal_gains(0.0, &changes));
+
+        assert!(residual > -20.0);
     }
 }

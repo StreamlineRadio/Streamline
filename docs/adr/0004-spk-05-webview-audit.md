@@ -39,7 +39,7 @@ Total CPU for 64 meters, app plus webview, in % of one core:
 | macOS (runner)           | 11.2 | 38.2             | 7.9        | 16.7                  |
 
 - Linux: of the total, the app process (Channel delivery) is 4 to 5 % on X11 and about 10 % on Wayland. In every phase: 0 missed frames, draw time p95 at most 2 ms, animation-frame interval p95 16 to 17 ms, no frame over 50 ms, delivery latency p99 under 2 ms. Turning DMABUF off barely changes CPU (64 DOM 43.2 %). Compositing off is no cheaper (64 DOM 40.3 %).
-- macOS: a canvas per meter is the worst case. At 64 meters it had 8 frames over 50 ms and delivery latency p99 of 52 ms; with raw bytes 47 frames over 50 ms. One canvas for the bank stayed at 0 long frames.
+- macOS: a canvas per meter is the worst case, and it already shows with 8 canvases: 2 frames over 50 ms and delivery latency p99 of 66.7 ms, against 0 and 2.7 ms for the same 8 meters on one canvas. At 64 meters it had 8 frames over 50 ms and latency p99 of 52 ms; with raw bytes 47 frames over 50 ms. One canvas for the bank stayed at 0 long frames.
 - Windows: every renderer is cheap, but raw bytes cost more than JSON there (16 to 18 % against 5 to 6 %, latency p99 4 to 6 ms against under 2 ms). macOS shows the same.
 - Five windows at once (main with 32 DOM meters plus four pop-outs with 8 each, every window with its own Channel): Linux 79 % (X11) and 87 % (Wayland), Windows 20 %, macOS 50 % with latency p99 36 ms. 0 missed frames everywhere.
 
@@ -81,7 +81,7 @@ Linux rows hold for X11 and native Wayland unless they say otherwise:
 - File drops on Linux with the handler off reach the page as a `drop` with the type `text/uri-list`, but with no `File` objects and an empty URI list, so there is no path. With the handler on, Tauri sends `enter`, `over` and `drop` events with the full path (folders too) and a position that maps to the right drop zone, and the page's own `drop` doesn't fire. On Wayland the other window sometimes got a stray `enter` for the same drag; the `drop` still went to the window under the pointer.
 - Pointer drags on Wayland: `cursor_position()` returns (0, 0) without an error, and Wayland doesn't tell a client where its windows are. The lookup picks a window by chance and the drop lands in the wrong spot.
 - File drops on Windows with the handler off reach the page as a `drop` with the type `Files` and `File` objects that have a name and a MIME type but no path. The page passes them to `chrome.webview.postMessageWithAdditionalObjects`, and the app gets the full path of each from `ICoreWebView2File`, for a folder too. With the handler on, Tauri's events carry the paths, as on Linux.
-- macOS, from the Tauri tracker and docs, not measured: Tauri 2.13's native handler blocks the webview's own HTML5 drag and drop, and tauri-apps/tauri#16373 removes that block. With the handler on, file drops carry paths, as on Linux.
+- macOS, from the Tauri tracker and docs, not measured: Tauri 2.13's native handler blocks the webview's own HTML5 drag and drop, and tauri-apps/tauri#16373, an open PR, would remove that block. With the handler on, file drops carry paths, as on Linux.
 
 ### Key capture (HK-04)
 
@@ -111,13 +111,13 @@ From the docs, not measured:
 
 ## Decision
 
-1. **Meters:** draw each module's meters on one canvas, from the newest Channel frame, on `requestAnimationFrame`, and only when a new frame arrived. That is the cheapest renderer or close to it on every platform, and a canvas per meter stalls on macOS. Keep 30 Hz and JSON payloads: raw bytes save nothing on Linux and cost more on Windows and macOS.
-2. **Main thread:** every Tauri command is `async` (or `#[tauri::command(async)]`). Nothing slow runs on the main thread, because it delivers Channel messages to every window, on all three platforms. Add a lint or review rule for it.
-3. **Pop-outs (SHL-13):** budget about 85 MiB per pop-out, and about 45 MiB on Linux with DMABUF off (the default, see 6). No hard cap needed for a handful of windows.
+1. **Meters:** the host owns one meter canvas per window, and modules draw their meters into it. The host draws from the newest Channel frame, on `requestAnimationFrame`, and only when a new frame arrived. One canvas per window is what the bench measured as the cheapest renderer or close to it on every platform. Separate canvases stall on macOS from 8 on (latency p99 66.7 ms against 2.7 ms on one canvas), so one canvas per module would hit the same problem in a window with several modules. Keep 30 Hz and JSON payloads: raw bytes save nothing on Linux and cost more on Windows and macOS.
+2. **Main thread:** a command that can block (I/O, locks, heavy work) is `async` (or `#[tauri::command(async)]`), because the main thread delivers Channel messages to every window, on all three platforms. Trivial commands may stay sync. No blanket lint.
+3. **Pop-outs (SHL-13):** about 85 MiB per pop-out, and about 45 MiB on Linux with DMABUF off (the default, see 6), is a floor: it comes from a static page with 8 meters, not the Svelte shell with a module bundle and a store subscription. SHL-13 measures again with the real module host before it sets a budget or a cap.
 4. **Song drag and file drops (UIH-05):** songs move between windows with HTML5 drag and drop and the custom type `application/x-streamline-song`. File-manager drops need the file path, and each platform gets it its own way:
    - Linux: keep Tauri's native drag-drop handler on. Song drags still work, and file drops arrive as Tauri drag-drop events with paths and a position.
    - Windows: turn the native handler off, because it blocks HTML5 drag and drop in WebView2. File paths come through the WebView2 drop bridge: the page's `drop` handler passes `dataTransfer.files` to `chrome.webview.postMessageWithAdditionalObjects`, and the app reads each path from `ICoreWebView2File`. That worked on the runner for files and folders. The bridge stays until Tauri ships the same thing (tauri-apps/tauri#15861).
-   - macOS: keep the native handler on for file drops. Tauri 2.13's handler blocks the webview's own drag and drop on macOS; tauri-apps/tauri#16373 removes that block. Song drags between windows on macOS wait for that fix, with no workaround in the meantime.
+   - macOS: keep the native handler on for file drops. Tauri 2.13's handler blocks the webview's own drag and drop on macOS; tauri-apps/tauri#16373, an open PR, would remove that block. Song drags between windows on macOS wait for that fix, with no workaround in the meantime.
    - No pointer-event drags: they need the global cursor position and window positions, which native Wayland doesn't give.
 5. **Hotkeys (HK-01, HK-04):** one capture-phase `keydown` listener per window. F-keys are always captured; Space is captured unless a text field has focus, with `preventDefault()` so a focused button doesn't also fire. On Windows, call `browser_accelerator_keys(false)` on every window.
 6. **Linux graphics:** start WebKitGTK with the DMABUF renderer off (`WEBKIT_DISABLE_DMABUF_RENDERER=1`, set before GTK starts) and offer a setting to turn it back on. Off saved 35 to 40 MiB per window, cost no CPU here, and keeps clear of the blank-window and "Error 71" bugs on affected drivers.
@@ -125,9 +125,10 @@ From the docs, not measured:
 
 ## Consequences
 
-- SDK-02 and the module UI host get a canvas meter component, not a DOM one.
-- CORE and plugin host code must not register sync commands.
-- The window builder sets the drag-drop handler per platform: on for Linux and macOS, off plus the WebView2 bridge on Windows. The UI should see one "files dropped" shape (paths plus position) in every window, whichever way it arrived. The bridge goes away when tauri-apps/tauri#15861 lands; macOS song drags come when tauri-apps/tauri#16373 is released.
+- SDK-02 and the module UI host: the host gives each window one meter canvas, and modules register their meters on it through the host API instead of drawing their own.
+- CORE and plugin host code register commands that can block as `async`.
+- The window builder sets the drag-drop handler per platform: on for Linux and macOS, off plus the WebView2 bridge on Windows. The UI should see one "files dropped" shape (paths plus position) in every window, whichever way it arrived. Tauri's own IPC handler also receives the bridge's `postMessageWithAdditionalObjects` message, fails to parse it and logs a console error on every drop; UIH-05 needs a way around that. The bridge goes away when tauri-apps/tauri#15861 lands; macOS song drags come when tauri-apps/tauri#16373 is released.
+- Native Wayland gives no window positions: `inner_position()` and `cursor_position()` read (0, 0). Saving and restoring pop-out placement, and the missing-monitor clamp, need a Wayland answer in SHL-13 (#318), which depends on CORE-12b (#176).
 - The DMABUF setting is Linux-only and needs a restart, since the variable has to be set before WebKitGTK starts. The app reads it before it builds the Tauri app.
 - PKG-06 can take the dependency list above.
 - AGT and CI: macOS end-to-end tests need the embedded WebDriver route. Native Wayland input tests can use KWin's fake input the way `spk05-wl-input` does.

@@ -6,6 +6,12 @@
 # ../results/linux-wayland-interactive-<variant>.jsonl.
 set -uo pipefail
 
+# Never on the real desktop: place_windows would load a KWin script into the session's KWin.
+[[ "${WAYLAND_DISPLAY:-}" == spk05-* ]] || {
+	echo "run this through in-kwin.sh" >&2
+	exit 1
+}
+
 spike_dir="$(cd "$(dirname "$0")/.." && pwd)"
 binary="$spike_dir/src-tauri/target/release/spk05-webview"
 input="$spike_dir/src-tauri/target/release/spk05-wl-input"
@@ -13,6 +19,8 @@ variant="native-dnd-${SPK05_NATIVE_DND:-0}"
 [ "${SPK05_DRAG:-html5}" = pointer ] && variant="$variant-pointer"
 event_log="$spike_dir/results/linux-wayland-interactive-$variant.jsonl"
 control="$(mktemp)"
+drop_dir=""
+trap 'rm -rf "$control" "$drop_dir"' EXIT
 : >"$event_log"
 
 send() {
@@ -127,5 +135,4 @@ drag $((source_x + 120)) $((source_y + 60)) $((popout_x + 200)) $((popout_y + 60
 note "done"
 
 kill "$source_pid" "$app_pid"
-wait "$app_pid" 2>/dev/null
-rm -rf "$control" "$drop_dir"
+wait "$app_pid" 2>/dev/null || true

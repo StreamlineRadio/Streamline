@@ -4018,6 +4018,7 @@ version = "0.0.1"
 dependencies = [
  "mp3lame-encoder",
  "mp3lame-sys",
+ "streamline-db",
  "symphonia",
  "thiserror 2.0.21",
 ]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::clock::{ClockState, EngineClock, TimerClock};
 use crate::engine::Clock;
 
-/// Set to `null` or `device` to pick the backend. Tests and CI set it to `null`.
+/// Set to `null` or `device` to pick the backend. Debug builds only: release builds ignore it.
 pub const BACKEND_ENV: &str = "STREAMLINE_AUDIO_BACKEND";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,14 +39,15 @@ impl FromStr for Backend {
 }
 
 impl Backend {
-    /// The backend `BACKEND_ENV` names, or `Device` when it is unset or empty. A name that is
-    /// not a backend is an error: a typo must not put a CI run on real devices.
+    /// The backend `BACKEND_ENV` names, or `Device` when it is unset or empty, and always in
+    /// release builds. A name that is not a backend is an error: a typo must not put a CI run on
+    /// real devices.
     pub fn from_env() -> Result<Self, UnknownBackend> {
-        Self::pick(std::env::var_os(BACKEND_ENV))
+        Self::pick(cfg!(debug_assertions), std::env::var_os(BACKEND_ENV))
     }
 
-    fn pick(name: Option<OsString>) -> Result<Self, UnknownBackend> {
-        match name.filter(|name| !name.is_empty()) {
+    fn pick(allow_override: bool, name: Option<OsString>) -> Result<Self, UnknownBackend> {
+        match name.filter(|name| allow_override && !name.is_empty()) {
             Some(name) => name.to_string_lossy().parse(),
             None => Ok(Self::default()),
         }
@@ -81,12 +82,12 @@ mod tests {
     use super::*;
 
     fn pick(name: &str) -> Result<Backend, UnknownBackend> {
-        Backend::pick(Some(name.into()))
+        Backend::pick(true, Some(name.into()))
     }
 
     #[test]
     fn without_the_variable_the_backend_is_the_device() {
-        assert_eq!(Backend::pick(None).unwrap(), Backend::Device);
+        assert_eq!(Backend::pick(true, None).unwrap(), Backend::Device);
     }
 
     #[test]
@@ -106,11 +107,23 @@ mod tests {
     }
 
     #[test]
+    fn release_builds_ignore_the_variable() {
+        assert_eq!(
+            Backend::pick(false, Some("null".into())).unwrap(),
+            Backend::Device
+        );
+        assert_eq!(
+            Backend::pick(false, Some("nul".into())).unwrap(),
+            Backend::Device
+        );
+    }
+
+    #[test]
     fn an_unknown_name_is_an_error_that_names_it() {
-        let err = pick("nul").unwrap_err();
+        let unknown_backend = pick("nul").unwrap_err();
 
         assert_eq!(
-            err.to_string(),
+            unknown_backend.to_string(),
             "unknown audio backend \"nul\", expected \"device\" or \"null\""
         );
     }

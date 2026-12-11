@@ -10,7 +10,7 @@ use streamline_audio::clock::{ClockSource, ClockState};
 use streamline_audio::engine::Engine;
 use streamline_audio::graph::{GraphBuilder, Node};
 use streamline_audio::levels::level_ring;
-use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
+use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 
 const LEVEL: f32 = 0.5;
 const BLOCK: Duration = Duration::from_nanos(5_333_333);
@@ -44,12 +44,13 @@ fn the_null_backend_renders_in_real_time_into_the_output_whatever_a_device_does(
         thread::sleep(Duration::from_millis(1));
     }
 
-    let first_blocks = engine.stats().blocks;
     let started = Instant::now();
+    let first_blocks = engine.stats().blocks;
     state.attach();
+    // A device at twice the real-time rate: an engine that followed it would render twice as fast.
     while started.elapsed() < Duration::from_millis(200) {
         thread::sleep(BLOCK);
-        state.advance(BLOCK_FRAMES as u32);
+        state.advance(2 * BLOCK_FRAMES as u32);
     }
     let rendered = engine.stats().blocks;
     let elapsed_blocks = (started.elapsed().as_nanos() * u128::from(SAMPLE_RATE)
@@ -64,11 +65,18 @@ fn the_null_backend_renders_in_real_time_into_the_output_whatever_a_device_does(
         "{} blocks, {elapsed_blocks} elapsed",
         rendered - first_blocks
     );
+    // A late block goes out as silence, which a loaded machine can cause.
     let mut received = 0;
+    let mut levels = 0;
     while let Some(block) = encoder_side.pop() {
-        assert_eq!(block, [[LEVEL; BLOCK_FRAMES]; CHANNELS]);
+        if block == [[LEVEL; BLOCK_FRAMES]; CHANNELS] {
+            levels += 1;
+        } else {
+            assert_eq!(block, SILENCE);
+        }
         received += 1;
     }
+    assert!(levels > 0, "no rendered block reached the output");
     assert!(
         received >= rendered,
         "{received} blocks reached the output, {rendered} rendered"

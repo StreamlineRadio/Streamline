@@ -2,6 +2,7 @@
 
 mod ipc;
 mod lifecycle;
+mod plugins;
 #[cfg(test)]
 mod security_tests;
 mod state;
@@ -35,8 +36,8 @@ fn main() {
     });
 
     let exit_code = tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
+        .plugin(plugins::opener())
+        .plugin(plugins::dialog())
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
         .manage(background_pool)

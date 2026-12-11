@@ -1,7 +1,8 @@
 //! System commands: web links, the file manager, the logs folder, OS info and native file
-//! pickers. They run on the async runtime, never on the main thread.
+//! pickers. They never run on the main thread. The calls that can block (the file manager, the
+//! OS lookups) go to the blocking pool, so they never hold up a worker of the shared runtime.
 
-use std::path::PathBuf;
+use std::path::{Component, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -15,27 +16,34 @@ use tokio::sync::oneshot;
 #[tauri::command]
 pub async fn open_url<R: Runtime>(app: AppHandle<R>, url: String) -> Result<(), String> {
     let url = web_url(&url)?;
-    app.opener()
-        .open_url(url.as_str(), None::<&str>)
-        .map_err(|err| err.to_string())
+    blocking(move || {
+        app.opener()
+            .open_url(url.as_str(), None::<&str>)
+            .map_err(|err| err.to_string())
+    })
+    .await?
 }
 
 /// Shows a file or folder in the system file manager.
 #[tauri::command]
 pub async fn reveal_path<R: Runtime>(app: AppHandle<R>, path: PathBuf) -> Result<(), String> {
-    app.opener()
-        .reveal_item_in_dir(absolute(path)?)
-        .map_err(|err| err.to_string())
+    let path = absolute(path)?;
+    blocking(move || {
+        app.opener()
+            .reveal_item_in_dir(path)
+            .map_err(|err| err.to_string())
+    })
+    .await?
 }
 
 #[tauri::command]
-pub async fn open_logs_folder<R: Runtime>(
-    app: AppHandle<R>,
-    paths: State<'_, AppPaths>,
-) -> Result<(), String> {
-    app.opener()
-        .open_path(paths.logs().to_string_lossy(), None::<&str>)
-        .map_err(|err| err.to_string())
+pub async fn open_logs_folder(paths: State<'_, AppPaths>) -> Result<(), String> {
+    let logs = paths.logs();
+    blocking(move || {
+        tauri_plugin_opener::open_path(&logs, None::<&str>)
+            .map_err(|err| format!("cannot open the logs folder {}: {err}", logs.display()))
+    })
+    .await?
 }
 
 #[derive(Debug, Serialize, Type)]
@@ -48,12 +56,16 @@ pub struct OsInfo {
 
 #[tauri::command]
 pub async fn os_info() -> OsInfo {
-    let info = os_info::get();
-    OsInfo {
-        name: info.os_type().to_string(),
-        version: info.version().to_string(),
-        arch: std::env::consts::ARCH.to_owned(),
-    }
+    blocking(|| {
+        let info = os_info::get();
+        OsInfo {
+            name: info.os_type().to_string(),
+            version: info.version().to_string(),
+            arch: std::env::consts::ARCH.to_owned(),
+        }
+    })
+    .await
+    .expect("the OS lookup does not panic")
 }
 
 #[derive(Debug, Deserialize, Type)]
@@ -74,6 +86,7 @@ pub async fn pick_files<R: Runtime>(
 ) -> Result<Vec<PathBuf>, String> {
     let mut dialog = app.dialog().file().set_parent(&window);
     for filter in &filters {
+        filter.validate()?;
         let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
         dialog = dialog.add_filter(&filter.name, &extensions);
     }
@@ -105,6 +118,25 @@ pub async fn pick_folders<R: Runtime>(
     .await
 }
 
+impl FileFilter {
+    fn validate(&self) -> Result<(), String> {
+        if self.extensions.is_empty() {
+            return Err(format!("the {} filter has no extensions", self.name));
+        }
+        for extension in &self.extensions {
+            let valid = !extension.is_empty()
+                && !extension.starts_with('.')
+                && !extension.contains(['/', '\\', '*']);
+            if !valid {
+                return Err(format!(
+                    "{extension:?} is not an extension: use `mp3`, not `.mp3` or `*.mp3`"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 type SendPicked = Box<dyn FnOnce(Vec<FilePath>) + Send>;
 
 /// The dialog plugin answers through a callback. This awaits it, so no thread waits on the
@@ -127,6 +159,14 @@ async fn picked<R: Runtime>(
         .collect()
 }
 
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|err| err.to_string())
+}
+
 fn web_url(url: &str) -> Result<Url, String> {
     let parsed = Url::parse(url).map_err(|err| format!("not a valid URL: {err}"))?;
     match parsed.scheme() {
@@ -136,11 +176,18 @@ fn web_url(url: &str) -> Result<Url, String> {
 }
 
 fn absolute(path: PathBuf) -> Result<PathBuf, String> {
-    if path.is_absolute() {
-        Ok(path)
-    } else {
-        Err(format!("not an absolute path: {}", path.display()))
+    if !path.is_absolute() {
+        return Err(format!("not an absolute path: {}", path.display()));
     }
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && matches!(
+            prefix.kind(),
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(_)
+        )
+    {
+        return Err(format!("not a local path: {}", path.display()));
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -176,5 +223,56 @@ mod tests {
         let root = std::env::temp_dir();
         assert_eq!(absolute(root.clone()), Ok(root));
         assert!(absolute(PathBuf::from("logs/streamline.log")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reveal_refuses_network_paths() {
+        for path in [
+            r"\\host\share\song.mp3",
+            r"\\?\UNC\host\share\song.mp3",
+            r"\\.\pipe\song",
+            "//host/share/song.mp3",
+        ] {
+            assert!(
+                absolute(PathBuf::from(path)).is_err(),
+                "{path} was accepted"
+            );
+        }
+        assert!(absolute(PathBuf::from(r"C:\Music\song.mp3")).is_ok());
+    }
+
+    fn filter(extensions: &[&str]) -> FileFilter {
+        FileFilter {
+            name: "Audio".to_owned(),
+            extensions: extensions
+                .iter()
+                .map(|extension| (*extension).to_owned())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn filters_take_extensions_without_the_dot() {
+        assert!(filter(&["mp3", "flac"]).validate().is_ok());
+    }
+
+    #[test]
+    fn filters_that_match_nothing_are_refused() {
+        let cases: [&[&str]; 7] = [
+            &[],
+            &[""],
+            &[".mp3"],
+            &["*"],
+            &["mp3", "*.flac"],
+            &["mp3/flac"],
+            &[r"mp3\flac"],
+        ];
+        for extensions in cases {
+            assert!(
+                filter(extensions).validate().is_err(),
+                "{extensions:?} was accepted"
+            );
+        }
     }
 }

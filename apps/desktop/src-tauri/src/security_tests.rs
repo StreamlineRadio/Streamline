@@ -11,8 +11,8 @@ use tauri::{App, Context, WebviewWindowBuilder};
 
 fn app() -> App<MockRuntime> {
     mock_builder()
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
+        .plugin(crate::plugins::opener())
+        .plugin(crate::plugins::dialog())
         .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
         .build(tauri::generate_context!(test = true))
         .expect("mock app builds")
@@ -96,17 +96,22 @@ fn main_window_cannot_open_windows_or_reach_core_plugins() {
 }
 
 #[test]
-fn main_window_only_reaches_the_opener_and_dialog_plugins_through_app_commands() {
-    for command in [
-        "plugin:opener|open_url",
-        "plugin:opener|reveal_item_in_dir",
-        "plugin:dialog|open",
-    ] {
-        let denied = invoke_from("main", command).expect_err(command);
-        assert!(
-            denied.to_string().contains("not allowed"),
-            "{command}: {denied}"
-        );
+fn no_window_reaches_the_opener_and_dialog_plugins_except_through_app_commands() {
+    for window in ["main", "module-deck-1"] {
+        for command in [
+            "plugin:opener|open_url",
+            "plugin:opener|open_path",
+            "plugin:opener|reveal_item_in_dir",
+            "plugin:dialog|open",
+            "plugin:dialog|save",
+            "plugin:dialog|message",
+        ] {
+            let denied = invoke_from(window, command).expect_err(command);
+            assert!(
+                denied.to_string().contains("not allowed"),
+                "{window} {command}: {denied}"
+            );
+        }
     }
 }
 

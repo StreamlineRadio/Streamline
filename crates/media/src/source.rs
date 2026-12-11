@@ -113,7 +113,7 @@ impl Source {
     }
 }
 
-fn load_error(err: SymphoniaError) -> LoadError {
+pub(crate) fn load_error(err: SymphoniaError) -> LoadError {
     match err {
         SymphoniaError::IoError(err) => LoadError::Io(err.kind()),
         SymphoniaError::Unsupported(_) => LoadError::Unsupported,

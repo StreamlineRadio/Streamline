@@ -245,7 +245,7 @@ fn a_file_without_audio_fails_to_load() {
         next_event(&deck, &mut output),
         DeckEvent::LoadFailed {
             path: empty,
-            reason: LoadError::Corrupt,
+            reason: LoadError::NoAudio,
         }
     );
 }

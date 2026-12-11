@@ -14,7 +14,7 @@ use symphonia::core::io::MediaSource;
 
 use crate::ReadGate;
 use crate::engine_format::ToEngineFormat;
-use crate::source::Source;
+use crate::source::{Source, load_error};
 
 /// Audio a load decodes before the deck is ready: 100 ms (SPK-06).
 pub const READY_FRAMES: usize = 4_800;
@@ -89,8 +89,8 @@ pub struct DeckOutput {
 }
 
 impl Deck {
-    /// Starts the deck's decode thread. A load holds `read_gate` busy, so background reads wait
-    /// until the deck is ready.
+    /// Starts the deck's decode thread. A load holds `read_gate` busy while it opens the file and
+    /// decodes the first 100 ms, so background reads wait.
     pub fn new(read_gate: Arc<ReadGate>) -> io::Result<(Deck, DeckOutput)> {
         Deck::with_opener(read_gate, Box::new(|path| Ok(Box::new(File::open(path)?))))
     }
@@ -133,8 +133,8 @@ impl Deck {
         Ok((deck, output))
     }
 
-    /// Starts loading a file. A load that is still running is cancelled. The deck plays the song
-    /// it has until the new one is ready, and keeps it when the load fails.
+    /// Starts loading a file. A load that is still reading its file is cancelled. The deck plays
+    /// the song it has until the new one is ready, and keeps it when the load fails.
     pub fn load(&self, path: impl Into<PathBuf>) {
         let _ = self.commands.send(Command::Load(path.into()));
     }
@@ -210,6 +210,8 @@ struct Playing {
     source: Source,
     converter: ToEngineFormat,
     decoded_all: bool,
+    /// The error that ended the song early.
+    read_error: Option<LoadError>,
 }
 
 impl Playing {
@@ -221,16 +223,16 @@ impl Playing {
         match self.source.next_packet() {
             Ok(Some(packet)) => {
                 self.converter.push(packet.samples, packet.channels, out);
-                true
+                return true;
             }
-            // The end of the file, or a read error such as the file going away mid-play: either
-            // way playback runs out what was decoded and stops.
-            Ok(None) | Err(_) => {
-                self.converter.finish(out);
-                self.decoded_all = true;
-                false
-            }
+            Ok(None) => {}
+            // A read error, such as the file going away mid-play, ends the song: playback runs
+            // out what was decoded and stops.
+            Err(err) => self.read_error = Some(load_error(err)),
         }
+        self.converter.finish(out);
+        self.decoded_all = true;
+        false
     }
 }
 
@@ -284,7 +286,7 @@ impl DecodeThread {
 
     fn load(&mut self, path: PathBuf) {
         let read_gate = Arc::clone(&self.read_gate);
-        let _deck_busy = read_gate.deck_busy();
+        let deck_busy = read_gate.deck_busy();
         let was_ready = self.shared.ready.swap(false, Ordering::AcqRel);
         let started = panic::catch_unwind(AssertUnwindSafe(|| self.start(&path)))
             .unwrap_or(Err(LoadError::Corrupt));
@@ -307,19 +309,19 @@ impl DecodeThread {
         self.pending_at = 0;
         self.shared.at_end.store(false, Ordering::Release);
         let flush = self.shared.flush_requested.fetch_add(1, Ordering::AcqRel) + 1;
+        // The wait reads nothing from disk, and it lasts until the engine syncs.
+        drop(deck_busy);
         // Without an engine output nothing drops the old audio.
         while self.shared.flush_done.load(Ordering::Acquire) != flush && !self.ring.is_abandoned() {
             match self.commands.recv_timeout(SYNC_WAIT) {
-                Ok(command) => {
-                    self.next_command = Some(command);
-                    self.unload();
-                    return;
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
+                // The old song is on its way out, so a new load runs after this one: if it fails,
+                // the deck still has a song.
+                Ok(Command::Load(path)) => self.next_command = Some(Command::Load(path)),
+                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     self.next_command = Some(Command::Stop);
                     return;
                 }
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
         self.push_pending();
@@ -336,6 +338,7 @@ impl DecodeThread {
             converter: ToEngineFormat::new(source.sample_rate),
             source,
             decoded_all: false,
+            read_error: None,
         };
         let mut first = Vec::new();
         while first.len() < 2 * READY_FRAMES && playing.decode_into(&mut first) {
@@ -344,16 +347,9 @@ impl DecodeThread {
             }
         }
         if first.is_empty() {
-            return Err(LoadError::Corrupt);
+            return Err(playing.read_error.unwrap_or(LoadError::NoAudio));
         }
         Ok(Some((playing, first)))
-    }
-
-    fn unload(&mut self) {
-        self.playing = None;
-        self.pending.clear();
-        self.pending_at = 0;
-        self.shared.at_end.store(true, Ordering::Release);
     }
 
     fn command_arrived(&mut self) -> bool {
@@ -386,7 +382,9 @@ impl DecodeThread {
             let decoded =
                 panic::catch_unwind(AssertUnwindSafe(|| playing.decode_into(&mut self.pending)));
             if decoded.is_err() {
-                self.unload();
+                self.playing = None;
+                self.pending.clear();
+                self.shared.at_end.store(true, Ordering::Release);
                 return;
             }
         }
@@ -470,30 +468,38 @@ mod tests {
         })
     }
 
-    /// A file whose reads panic once `panic_after` bytes are read, like a decoder bug would.
-    struct PanickingFile {
+    /// A file that breaks once `broken_after` bytes are read: its reads panic, like a decoder bug
+    /// would, or fail like a share that drops.
+    struct BrokenFile {
         file: File,
-        panic_after: u64,
+        broken_after: u64,
+        panics: bool,
         read: u64,
     }
 
-    impl Read for PanickingFile {
+    impl Read for BrokenFile {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            assert!(self.read < self.panic_after, "a bug in the decoder");
-            let length = buffer.len().min(4_096);
+            if self.read >= self.broken_after {
+                assert!(!self.panics, "a bug in the decoder");
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            let length = buffer
+                .len()
+                .min(4_096)
+                .min((self.broken_after - self.read) as usize);
             let read = self.file.read(&mut buffer[..length])?;
             self.read += read as u64;
             Ok(read)
         }
     }
 
-    impl Seek for PanickingFile {
+    impl Seek for BrokenFile {
         fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
             self.file.seek(to)
         }
     }
 
-    impl MediaSource for PanickingFile {
+    impl MediaSource for BrokenFile {
         fn is_seekable(&self) -> bool {
             true
         }
@@ -503,17 +509,17 @@ mod tests {
         }
     }
 
-    /// Opens files whose name starts with "panic" through a `PanickingFile`.
-    fn deck_with_panicking_files(panic_after: u64) -> (Deck, DeckOutput) {
+    /// Opens files whose name starts with "panic" or "failing" through a `BrokenFile`.
+    fn deck_with_broken_files(broken_after: u64) -> (Deck, DeckOutput) {
         deck_with_opener(move |path| {
             let file = File::open(path)?;
-            let panics = path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("panic"));
-            if panics {
-                Ok(Box::new(PanickingFile {
+            let name = path.file_name().unwrap().to_string_lossy();
+            let panics = name.starts_with("panic");
+            if panics || name.starts_with("failing") {
+                Ok(Box::new(BrokenFile {
                     file,
-                    panic_after,
+                    broken_after,
+                    panics,
                     read: 0,
                 }))
             } else {
@@ -607,15 +613,39 @@ mod tests {
         deck.load(&song);
         opened.recv_timeout(Duration::from_secs(5)).unwrap();
         let shared = Arc::clone(&deck.shared);
-        let scan = thread::spawn(move || read_gate.read(|| shared.ready.load(Ordering::Acquire)));
+        let scan = thread::spawn(move || {
+            read_gate.read(|| shared.flush_requested.load(Ordering::Acquire))
+        });
         assert!(matches!(
             next_event(&deck, &mut output),
             DeckEvent::Loaded { .. }
         ));
-        assert!(
+        assert_eq!(
             scan.join().unwrap(),
-            "a background read ran during the load"
+            1,
+            "a background read ran before the first 100 ms were decoded"
         );
+    }
+
+    #[test]
+    fn a_load_waiting_for_the_engine_does_not_hold_up_background_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "flac.flac", "song.flac");
+        let read_gate = Arc::new(ReadGate::new());
+        let (deck, _output) = Deck::new(Arc::clone(&read_gate)).unwrap();
+
+        deck.load(&song);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while deck.shared.flush_requested.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the load did not decode its start"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || read_gate.read(|| done.send(()).unwrap()));
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]
@@ -656,7 +686,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let broken = fixture_copy(directory.path(), "flac.flac", "panic.flac");
         let fine = fixture_copy(directory.path(), "wav.wav", "fine.wav");
-        let (deck, mut output) = deck_with_panicking_files(0);
+        let (deck, mut output) = deck_with_broken_files(0);
 
         deck.load(&broken);
         assert_eq!(
@@ -678,7 +708,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let broken = fixture_copy(directory.path(), "wav.wav", "panic.wav");
         let fine = fixture_copy(directory.path(), "wav.wav", "fine.wav");
-        let (deck, mut output) = deck_with_panicking_files(200_000);
+        let (deck, mut output) = deck_with_broken_files(200_000);
 
         deck.load(&broken);
         assert!(matches!(
@@ -701,5 +731,58 @@ mod tests {
             next_event(&deck, &mut output),
             DeckEvent::Loaded { .. }
         ));
+    }
+
+    #[test]
+    fn a_load_during_the_switch_runs_after_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = fixture_copy(directory.path(), "wav.wav", "first.wav");
+        let second = fixture_copy(directory.path(), "flac.flac", "second.flac");
+        let (deck, mut output) = deck_with_slow_files(Duration::ZERO);
+        deck.load(&first);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+
+        deck.load(&second);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while deck.shared.flush_requested.load(Ordering::Acquire) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the load did not decode its start"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        deck.load(directory.path().join("missing.mp3"));
+        let event = next_event(&deck, &mut output);
+        assert!(
+            matches!(&event, DeckEvent::Loaded { path, .. } if *path == second),
+            "{event:?}"
+        );
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::LoadFailed { .. }
+        ));
+        assert!(deck.is_ready());
+        let mut block = [0.0; 2 * 256];
+        assert_eq!(output.read(&mut block), 256);
+    }
+
+    #[test]
+    fn a_read_error_before_any_audio_fails_the_load_with_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let failing = fixture_copy(directory.path(), "wav.wav", "failing.wav");
+        // The probe reads less than 4 KB of the fixture, so it succeeds and the first packet fails.
+        let (deck, mut output) = deck_with_broken_files(4_000);
+
+        deck.load(&failing);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::LoadFailed {
+                path: failing,
+                reason: LoadError::Io(io::ErrorKind::ConnectionReset),
+            }
+        );
     }
 }

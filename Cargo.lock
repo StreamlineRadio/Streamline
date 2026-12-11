@@ -3330,6 +3330,17 @@ dependencies = [
 [[package]]
 name = "streamline-library"
 version = "0.0.1"
+dependencies = [
+ "lofty",
+ "rusqlite",
+ "serde_json",
+ "streamline-core",
+ "streamline-db",
+ "streamline-media",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "streamline-media"

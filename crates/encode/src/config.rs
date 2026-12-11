@@ -1,6 +1,7 @@
 //! Checks an encoder config before an encoder starts. Every problem comes back with the field it
 //! belongs to, so the UI can show them next to the inputs.
 
+use std::net::Ipv6Addr;
 use std::ops::RangeInclusive;
 
 use streamline_db::encoder_configs::EncoderConfig;
@@ -16,6 +17,10 @@ pub enum ConfigField {
     Host,
     Port,
     Mount,
+    StreamName,
+    Description,
+    Genre,
+    Url,
     PathTemplate,
     RotateEveryMinutes,
 }
@@ -40,6 +45,8 @@ pub enum ConfigError {
     InvalidPort,
     #[error("the mount must start with / and have a name")]
     InvalidMount,
+    #[error("{0:?} has a control character, like a line break")]
+    ControlCharacter(ConfigField),
     #[error("the path template is missing")]
     MissingPathTemplate,
     #[error("a file rotates every 1 minute at the earliest")]
@@ -57,6 +64,7 @@ impl ConfigError {
             Self::InvalidHost => ConfigField::Host,
             Self::InvalidPort => ConfigField::Port,
             Self::InvalidMount => ConfigField::Mount,
+            Self::ControlCharacter(field) => *field,
             Self::MissingPathTemplate => ConfigField::PathTemplate,
             Self::InvalidRotation => ConfigField::RotateEveryMinutes,
         }
@@ -65,14 +73,17 @@ impl ConfigError {
 
 const SAMPLE_RATES: [u32; 4] = [22_050, 32_000, 44_100, 48_000];
 
-/// What the LAME builder takes at 32, 44.1 and 48 kHz (MPEG-1).
+/// The MPEG-1 bitrates at 32, 44.1 and 48 kHz that the `mp3lame-encoder` builder has a setting for.
+/// 56 kbps is missing because its `Bitrate` enum lacks it, not because LAME does.
 const MP3_KBPS_MPEG_1: [u32; 13] = [32, 40, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
-/// What the LAME builder takes at 22.05 kHz (MPEG-2).
+/// The MPEG-2 bitrates at 22.05 kHz that the builder has a setting for. Same gap: no 56 or 144.
 const MP3_KBPS_MPEG_2: [u32; 12] = [8, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128, 160];
-/// The other lossy formats take any bitrate in this range.
+/// A placeholder for AAC, Ogg Vorbis and Opus until their encoders exist. ENC-06 (AAC), ENC-04
+/// (Vorbis) and ENC-03 (Opus) replace it with the codec's real limits and a drift test like the one
+/// for MP3. It ignores channels: libvorbis refuses some bitrates in this range depending on them.
 const LOSSY_KBPS: RangeInclusive<u32> = 8..=512;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Kind {
     Icecast,
     Shoutcast,
@@ -90,7 +101,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Format {
     Mp3,
     Aac,
@@ -121,6 +132,14 @@ impl Format {
     }
 }
 
+/// libopus only encodes at 8, 12, 16, 24 and 48 kHz, and 48 kHz is the only one of those we offer.
+fn takes_sample_rate(format: Option<Format>, sample_rate: u32) -> bool {
+    match format {
+        Some(Format::Opus) => sample_rate == 48_000,
+        _ => SAMPLE_RATES.contains(&sample_rate),
+    }
+}
+
 /// Every problem in the config, or `Ok` when an encoder can start from it.
 pub fn validate_config(encoder_config: &EncoderConfig) -> Result<(), Vec<ConfigError>> {
     let mut errors = Vec::new();
@@ -138,7 +157,8 @@ pub fn validate_config(encoder_config: &EncoderConfig) -> Result<(), Vec<ConfigE
         Some(_) => {}
     }
 
-    if !SAMPLE_RATES.contains(&encoder_config.sample_rate) {
+    let sample_rate_is_valid = takes_sample_rate(format, encoder_config.sample_rate);
+    if !sample_rate_is_valid {
         errors.push(ConfigError::UnsupportedSampleRate(
             encoder_config.sample_rate,
         ));
@@ -147,6 +167,7 @@ pub fn validate_config(encoder_config: &EncoderConfig) -> Result<(), Vec<ConfigE
         errors.push(ConfigError::UnsupportedChannels(encoder_config.channels));
     }
     if let Some(format) = format
+        && sample_rate_is_valid
         && !format.takes_bitrate(encoder_config.bitrate_kbps, encoder_config.sample_rate)
     {
         errors.push(ConfigError::UnsupportedBitrate(encoder_config.bitrate_kbps));
@@ -169,21 +190,49 @@ pub fn validate_config(encoder_config: &EncoderConfig) -> Result<(), Vec<ConfigE
     }
 }
 
+/// A bare host name or address. A `:` only passes in an IPv6 address, so `host:port` is refused.
+fn is_plain_host(host: &str) -> bool {
+    !host.is_empty()
+        && (host.parse::<Ipv6Addr>().is_ok()
+            || !host.contains(|character: char| {
+                character.is_whitespace()
+                    || character.is_control()
+                    || matches!(character, '/' | ':' | '@' | '?' | '#')
+            }))
+}
+
 fn check_network(encoder_config: &EncoderConfig, errors: &mut Vec<ConfigError>) {
-    let host_is_plain = encoder_config.host.as_deref().is_some_and(|host| {
-        !host.is_empty() && !host.contains(|char: char| char.is_whitespace() || char == '/')
-    });
-    if !host_is_plain {
+    if !encoder_config.host.as_deref().is_some_and(is_plain_host) {
         errors.push(ConfigError::InvalidHost);
     }
     if encoder_config.port.is_none_or(|port| port == 0) {
         errors.push(ConfigError::InvalidPort);
     }
+    // These go out as ice-* HTTP headers, where a line break would split the request.
+    for (field, text) in [
+        (ConfigField::StreamName, &encoder_config.stream_name),
+        (ConfigField::Description, &encoder_config.description),
+        (ConfigField::Genre, &encoder_config.genre),
+        (ConfigField::Url, &encoder_config.url),
+    ] {
+        if text
+            .as_deref()
+            .is_some_and(|text| text.contains(char::is_control))
+        {
+            errors.push(ConfigError::ControlCharacter(field));
+        }
+    }
 }
 
 fn check_mount(encoder_config: &EncoderConfig, errors: &mut Vec<ConfigError>) {
     let mount_is_valid = encoder_config.mount.as_deref().is_some_and(|mount| {
-        mount.len() > 1 && mount.starts_with('/') && !mount.contains(char::is_whitespace)
+        mount.len() > 1
+            && mount.starts_with('/')
+            && !mount.contains(|character: char| {
+                character.is_whitespace()
+                    || character.is_control()
+                    || matches!(character, '?' | '#' | '%')
+            })
     });
     if !mount_is_valid {
         errors.push(ConfigError::InvalidMount);
@@ -287,6 +336,7 @@ mod tests {
         for format in ["mp3", "aac", "ogg-vorbis", "opus"] {
             let encoder_config = EncoderConfig {
                 format: format.to_string(),
+                sample_rate: 48_000,
                 ..icecast()
             };
             assert_eq!(validate_config(&encoder_config), Ok(()), "{format}");
@@ -361,6 +411,39 @@ mod tests {
                 "{sample_rate}"
             );
         }
+    }
+
+    #[test]
+    fn opus_only_takes_the_sample_rate_libopus_encodes() {
+        let opus_at = |sample_rate| EncoderConfig {
+            format: "opus".to_string(),
+            sample_rate,
+            bitrate_kbps: 64,
+            ..icecast()
+        };
+
+        assert_eq!(validate_config(&opus_at(48_000)), Ok(()));
+        for sample_rate in [22_050, 32_000, 44_100] {
+            assert_eq!(
+                errors(&opus_at(sample_rate)),
+                [ConfigError::UnsupportedSampleRate(sample_rate)],
+                "{sample_rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_sample_rate_does_not_also_refuse_the_bitrate() {
+        let encoder_config = EncoderConfig {
+            sample_rate: 16_000,
+            bitrate_kbps: 192,
+            ..icecast()
+        };
+
+        assert_eq!(
+            errors(&encoder_config),
+            [ConfigError::UnsupportedSampleRate(16_000)]
+        );
     }
 
     #[test]
@@ -447,6 +530,7 @@ mod tests {
             {
                 let encoder_config = EncoderConfig {
                     format: format.to_string(),
+                    sample_rate: 48_000,
                     bitrate_kbps,
                     ..icecast()
                 };
@@ -471,6 +555,12 @@ mod tests {
             Some(" "),
             Some("a b"),
             Some("http://example.com"),
+            Some("example.com:8000"),
+            Some("source@example.com"),
+            Some("example.com?x=1"),
+            Some("example.com#top"),
+            Some("example.com\n"),
+            Some("[::1]"),
         ] {
             let encoder_config = EncoderConfig {
                 host: host.map(str::to_string),
@@ -482,7 +572,13 @@ mod tests {
                 "{host:?}"
             );
         }
-        for host in ["localhost", "stream.example.com", "192.0.2.1", "::1"] {
+        for host in [
+            "localhost",
+            "stream.example.com",
+            "192.0.2.1",
+            "::1",
+            "2001:db8::1",
+        ] {
             let encoder_config = EncoderConfig {
                 host: Some(host.to_string()),
                 ..icecast()
@@ -517,7 +613,17 @@ mod tests {
 
     #[test]
     fn an_icecast_mount_starts_with_a_slash_and_has_a_name() {
-        for mount in [None, Some(""), Some("/"), Some("stream"), Some("/a b")] {
+        for mount in [
+            None,
+            Some(""),
+            Some("/"),
+            Some("stream"),
+            Some("/a b"),
+            Some("/live?x=1"),
+            Some("/live#top"),
+            Some("/100%"),
+            Some("/live\n"),
+        ] {
             let encoder_config = EncoderConfig {
                 mount: mount.map(str::to_string),
                 ..icecast()
@@ -542,6 +648,42 @@ mod tests {
         let encoder_config = EncoderConfig {
             mount: Some("not a mount".to_string()),
             ..shoutcast()
+        };
+
+        assert_eq!(validate_config(&encoder_config), Ok(()));
+    }
+
+    #[test]
+    fn stream_details_sent_as_headers_have_no_control_characters() {
+        for network in [icecast(), shoutcast()] {
+            let encoder_config = EncoderConfig {
+                stream_name: Some("Radio\nHost: elsewhere".to_string()),
+                description: Some("A\r\nshow".to_string()),
+                genre: Some("Jazz\t".to_string()),
+                url: Some("https://example.com/\0".to_string()),
+                ..network
+            };
+
+            assert_eq!(
+                errors(&encoder_config),
+                [
+                    ConfigError::ControlCharacter(ConfigField::StreamName),
+                    ConfigError::ControlCharacter(ConfigField::Description),
+                    ConfigError::ControlCharacter(ConfigField::Genre),
+                    ConfigError::ControlCharacter(ConfigField::Url),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_stream_details_are_accepted() {
+        let encoder_config = EncoderConfig {
+            stream_name: Some("Test radio".to_string()),
+            description: Some("Music, news & talk: live from Utrecht".to_string()),
+            genre: Some("Various".to_string()),
+            url: Some("https://example.com".to_string()),
+            ..icecast()
         };
 
         assert_eq!(validate_config(&encoder_config), Ok(()));
@@ -585,10 +727,10 @@ mod tests {
     fn every_problem_is_reported_with_its_field() {
         let encoder_config = EncoderConfig {
             bitrate_kbps: 33,
-            sample_rate: 45_000,
             channels: 5,
             host: None,
             port: Some(0),
+            stream_name: Some("a\nb".to_string()),
             mount: Some("stream".to_string()),
             ..icecast()
         };
@@ -601,11 +743,11 @@ mod tests {
         assert_eq!(
             fields,
             [
-                ConfigField::SampleRate,
                 ConfigField::Channels,
                 ConfigField::Bitrate,
                 ConfigField::Host,
                 ConfigField::Port,
+                ConfigField::StreamName,
                 ConfigField::Mount,
             ]
         );
@@ -617,6 +759,7 @@ mod tests {
             host: Some("a b".to_string()),
             port: Some(0),
             mount: Some("x".to_string()),
+            stream_name: Some("a\nb".to_string()),
             ..file()
         };
         let icecast_with_junk = EncoderConfig {

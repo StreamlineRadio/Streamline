@@ -9,6 +9,9 @@ mod security_tests;
 mod state;
 mod system;
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -53,6 +56,7 @@ fn main() {
         Secrets::open(
             Box::new(OsKeychain::new(keychain_service(
                 &context.config().identifier,
+                paths.root(),
             ))),
             db_writer,
             streamline_db::open(&paths.db()).expect("the database opens"),
@@ -94,10 +98,14 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-/// Debug builds keep their passwords apart, so a dev run never touches the installed app's.
-fn keychain_service(identifier: &str) -> String {
+/// Debug builds never use the installed app's keychain entries, and each data root gets entries
+/// of its own, so runs with their own `STREAMLINE_DATA_DIR` don't share `encoder:N`. A debug run
+/// without the override still shares the installed app's database.
+fn keychain_service(identifier: &str, data_root: &Path) -> String {
     if cfg!(debug_assertions) {
-        format!("{identifier}-debug")
+        let mut hasher = DefaultHasher::new();
+        data_root.hash(&mut hasher);
+        format!("{identifier}-debug-{:08x}", hasher.finish() as u32)
     } else {
         identifier.to_owned()
     }
@@ -134,8 +142,16 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
-    fn debug_builds_keep_their_passwords_apart_from_the_installed_app() {
-        assert_eq!(keychain_service("com.example.App"), "com.example.App-debug");
+    fn debug_builds_keep_their_passwords_apart_per_data_root() {
+        let first_root = Path::new("/work/tree/.data");
+        let service = keychain_service("com.example.App", first_root);
+
+        assert!(service.starts_with("com.example.App-debug-"));
+        assert_eq!(service, keychain_service("com.example.App", first_root));
+        assert_ne!(
+            service,
+            keychain_service("com.example.App", Path::new("/other/tree/.data"))
+        );
     }
 
     #[test]

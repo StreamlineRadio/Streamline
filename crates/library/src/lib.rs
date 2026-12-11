@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use streamline_core::pool::{BackgroundPool, JobHandle};
 use streamline_core::store::Store;
+use streamline_db::song_search::{self, SearchPage, SearchQuery};
 use streamline_db::{Connection, Error, Writer, library_folders};
 use tokio::sync::oneshot;
 
@@ -104,7 +105,38 @@ impl Library {
         })?;
         committed(removed).await
     }
+
+    /// The songs that match the query, as [`song_search::search`] finds them. It reads on the
+    /// library's read connection, never the writer's, so it works while a scan runs and while
+    /// the writer is busy.
+    ///
+    /// Text past [`MAX_SEARCH_TERMS`] terms of [`MAX_SEARCH_TERM_CHARS`] characters is left out.
+    pub fn search(&self, query: &SearchQuery) -> Result<SearchPage, Error> {
+        let text = query
+            .text
+            .split_whitespace()
+            .take(MAX_SEARCH_TERMS)
+            .map(|term| term.chars().take(MAX_SEARCH_TERM_CHARS).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let query = SearchQuery {
+            text,
+            ..query.clone()
+        };
+        let reader = self
+            .shared
+            .reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        song_search::search(&reader, &query)
+    }
 }
+
+/// Search terms past this many are left out, so the query stays within what SQLite accepts.
+const MAX_SEARCH_TERMS: usize = 20;
+
+/// Search terms are cut to this many characters.
+const MAX_SEARCH_TERM_CHARS: usize = 100;
 
 async fn committed(write: oneshot::Receiver<Result<(), Error>>) -> Result<(), Error> {
     write.await.map_err(|_| Error::WriterStopped)?
@@ -268,6 +300,29 @@ mod testing {
                 .map(|entry| entry.state)
         }
 
+        /// Adds a song with a title and no other tags, as a scan of a tagged file would.
+        pub fn add_song(&self, path: &str, title: &str) {
+            let song = songs::Song {
+                id: streamline_db::song_id(path, 1, 1),
+                path: path.to_owned(),
+                file_size: 1,
+                file_mtime: 1,
+                title: Some(title.to_owned()),
+                artist: None,
+                album: None,
+                duration_sec: None,
+                sample_rate: None,
+                channels: None,
+                bitrate_kbps: None,
+                codec: None,
+                added_at: 1,
+                last_played_at: None,
+                play_count: 0,
+                missing: false,
+            };
+            self.write(move |conn| songs::upsert(conn, &song));
+        }
+
         pub fn song(&self, path: &str) -> Option<songs::Song> {
             songs::get_by_path(&self.reader, path).unwrap()
         }
@@ -303,9 +358,29 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use serde_json::Value;
     use streamline_db::library_folders;
+    use streamline_db::song_search::{SearchPage, SearchQuery, SortDirection, SortField};
 
+    use crate::MAX_SEARCH_TERMS;
     use crate::testing::{TestLibrary, block_on, wait};
+
+    fn search_all() -> SearchQuery {
+        SearchQuery {
+            text: String::new(),
+            sort: SortField::Title,
+            direction: SortDirection::Ascending,
+            offset: 0,
+            limit: 100,
+        }
+    }
+
+    fn titles(page: &SearchPage) -> Vec<&str> {
+        page.songs
+            .iter()
+            .map(|song| song.title.as_deref().unwrap())
+            .collect()
+    }
 
     #[test]
     fn adding_a_folder_saves_it_and_scans_it() {
@@ -361,5 +436,52 @@ mod tests {
         assert_eq!(test.song_count(), 0);
         assert!(library_folders::list(&test.reader).unwrap().is_empty());
         assert_eq!(test.scan_state(), None);
+    }
+
+    #[test]
+    fn search_works_while_a_scan_is_running_and_the_writer_is_busy() {
+        let test = TestLibrary::new();
+        test.add_song("/old/a.mp3", "Old Song");
+        test.create("new.mp3", b"audio");
+        // The scan waits for the deck before it reads the folder.
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        block_on(test.library.add_folder(test.folder())).unwrap();
+        test.wait_for_scanning(&subscription, true);
+        let stalled = test.stall_writer();
+
+        let during = test.library.search(&search_all()).unwrap();
+
+        assert_eq!(test.scan_state().unwrap()["scanning"], Value::Bool(true));
+        assert_eq!(titles(&during), ["Old Song"]);
+        drop(stalled);
+        drop(busy);
+        test.wait_for_scan(&subscription);
+        let after = test.library.search(&search_all()).unwrap();
+        assert_eq!(after.total, 2);
+        assert_eq!(titles(&after), ["new", "Old Song"]);
+    }
+
+    #[test]
+    fn search_text_that_is_too_long_is_cut_instead_of_refused() {
+        let test = TestLibrary::new();
+        test.add_song("/a.mp3", "Song");
+        let many_terms = SearchQuery {
+            text: "song ".repeat(2_000),
+            ..search_all()
+        };
+        let long_term = SearchQuery {
+            text: "x".repeat(100_000),
+            ..search_all()
+        };
+        let late_term = SearchQuery {
+            text: format!("{} nothing", "song ".repeat(MAX_SEARCH_TERMS)),
+            ..search_all()
+        };
+
+        assert_eq!(test.library.search(&many_terms).unwrap().total, 1);
+        assert_eq!(test.library.search(&long_term).unwrap().total, 0);
+        // The terms past the limit are left out.
+        assert_eq!(test.library.search(&late_term).unwrap().total, 1);
     }
 }

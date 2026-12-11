@@ -1,0 +1,214 @@
+use audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Fft, FixedSync, Indexing, Resampler};
+
+use crate::ENGINE_SAMPLE_RATE;
+
+const CHUNK_FRAMES: usize = 1_024;
+
+/// Turns decoded audio into the engine format: 48 kHz interleaved stereo.
+pub(crate) struct ToEngineFormat {
+    resampler: Option<Resampling>,
+}
+
+struct Resampling {
+    resampler: Fft<f32>,
+    source_rate: u32,
+    /// Stereo at the source rate, waiting for a full chunk.
+    input: Vec<f32>,
+    chunk: Vec<f32>,
+    delay_left: usize,
+    frames_in: u64,
+    frames_out: u64,
+}
+
+impl ToEngineFormat {
+    pub fn new(sample_rate: u32) -> ToEngineFormat {
+        if sample_rate == ENGINE_SAMPLE_RATE {
+            return ToEngineFormat { resampler: None };
+        }
+        let resampler = Fft::new(
+            sample_rate as usize,
+            ENGINE_SAMPLE_RATE as usize,
+            CHUNK_FRAMES,
+            2,
+            FixedSync::Input,
+        )
+        .expect("both rates are above zero");
+        let chunk = vec![0.0; 2 * resampler.output_frames_max()];
+        let delay_left = resampler.output_delay();
+        ToEngineFormat {
+            resampler: Some(Resampling {
+                resampler,
+                source_rate: sample_rate,
+                input: Vec::new(),
+                chunk,
+                delay_left,
+                frames_in: 0,
+                frames_out: 0,
+            }),
+        }
+    }
+
+    /// Takes interleaved samples with `channels` channels and appends what is ready to `out`.
+    pub fn push(&mut self, samples: &[f32], channels: usize, out: &mut Vec<f32>) {
+        let Some(resampling) = &mut self.resampler else {
+            append_stereo(samples, channels, out);
+            return;
+        };
+        append_stereo(samples, channels, &mut resampling.input);
+        resampling.frames_in += (samples.len() / channels) as u64;
+        let chunk_frames = resampling.resampler.input_frames_next();
+        let mut offset = 0;
+        while resampling.input.len() / 2 - offset >= chunk_frames {
+            offset += resampling.process(offset, None, out);
+        }
+        resampling.input.drain(..2 * offset);
+    }
+
+    /// Appends the rest at the end of the file.
+    pub fn finish(&mut self, out: &mut Vec<f32>) {
+        let Some(resampling) = &mut self.resampler else {
+            return;
+        };
+        let expected = (resampling.frames_in * u64::from(ENGINE_SAMPLE_RATE))
+            .div_ceil(u64::from(resampling.source_rate));
+        let mut left = resampling.input.len() / 2;
+        while resampling.frames_out < expected {
+            resampling.process(0, Some(left), out);
+            left = 0;
+        }
+        let extra = resampling.frames_out - expected;
+        out.truncate(out.len() - 2 * extra as usize);
+        resampling.frames_out = expected;
+        resampling.input.clear();
+    }
+}
+
+impl Resampling {
+    /// Resamples one chunk from `offset` frames into the input. Returns the input frames used.
+    fn process(&mut self, offset: usize, partial: Option<usize>, out: &mut Vec<f32>) -> usize {
+        let input_frames = self.input.len() / 2;
+        let input = InterleavedSlice::new(&self.input, 2, input_frames).expect("stereo input");
+        let output_frames = self.chunk.len() / 2;
+        let mut output =
+            InterleavedSlice::new_mut(&mut self.chunk, 2, output_frames).expect("stereo output");
+        let indexing = Indexing {
+            input_offset: offset,
+            partial_len: partial,
+            ..Indexing::default()
+        };
+        let (frames_read, frames_written) = self
+            .resampler
+            .process_into_buffer(&input, &mut output, Some(&indexing))
+            .expect("buffers sized for the resampler");
+        let skipped = frames_written.min(self.delay_left);
+        self.delay_left -= skipped;
+        out.extend_from_slice(&self.chunk[2 * skipped..2 * frames_written]);
+        self.frames_out += (frames_written - skipped) as u64;
+        frames_read
+    }
+}
+
+fn append_stereo(samples: &[f32], channels: usize, out: &mut Vec<f32>) {
+    match channels {
+        2 => out.extend_from_slice(samples),
+        1 => out.extend(samples.iter().flat_map(|value| [*value, *value])),
+        _ => out.extend(
+            samples
+                .chunks_exact(channels)
+                .flat_map(|frame| [frame[0], frame[1]]),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(sample_rate: u32, frequency: f32, frames: usize, channels: usize) -> Vec<f32> {
+        (0..frames)
+            .flat_map(|frame| {
+                let phase = frame as f32 * frequency / sample_rate as f32;
+                let value = (phase * std::f32::consts::TAU).sin() * 0.5;
+                std::iter::repeat_n(value, channels)
+            })
+            .collect()
+    }
+
+    fn convert(sample_rate: u32, samples: &[f32], channels: usize, push_frames: usize) -> Vec<f32> {
+        let mut converter = ToEngineFormat::new(sample_rate);
+        let mut out = Vec::new();
+        for chunk in samples.chunks(push_frames * channels) {
+            converter.push(chunk, channels, &mut out);
+        }
+        converter.finish(&mut out);
+        out
+    }
+
+    fn zero_crossings(left_channel: impl Iterator<Item = f32>) -> usize {
+        let mut previous = 0.0_f32;
+        let mut crossings = 0;
+        for value in left_channel {
+            if previous < 0.0 && value >= 0.0 {
+                crossings += 1;
+            }
+            previous = value;
+        }
+        crossings
+    }
+
+    #[test]
+    fn engine_rate_stereo_passes_through_unchanged() {
+        let samples = sine(ENGINE_SAMPLE_RATE, 440.0, 10_000, 2);
+        assert_eq!(convert(ENGINE_SAMPLE_RATE, &samples, 2, 1_152), samples);
+    }
+
+    #[test]
+    fn mono_goes_to_both_channels() {
+        let samples = sine(ENGINE_SAMPLE_RATE, 440.0, 1_000, 1);
+        let out = convert(ENGINE_SAMPLE_RATE, &samples, 1, 256);
+        assert_eq!(out.len(), 2_000);
+        for (frame, value) in out.as_chunks::<2>().0.iter().zip(&samples) {
+            assert_eq!(*frame, [*value, *value]);
+        }
+    }
+
+    #[test]
+    fn more_than_two_channels_keep_the_front_pair() {
+        let samples: Vec<f32> = (0..600).map(|sample| (sample % 6) as f32).collect();
+        let out = convert(ENGINE_SAMPLE_RATE, &samples, 6, 64);
+        assert_eq!(out.len(), 200);
+        assert!(
+            out.as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| *frame == [0.0, 1.0])
+        );
+    }
+
+    #[test]
+    fn resamples_44_1_khz_to_48_khz_with_the_same_length_and_pitch() {
+        let samples = sine(44_100, 1_000.0, 44_100, 2);
+        let out = convert(44_100, &samples, 2, 1_152);
+        assert_eq!(out.len(), 2 * 48_000);
+        let crossings = zero_crossings(out.iter().step_by(2).copied());
+        assert!((999..=1_001).contains(&crossings), "{crossings} cycles");
+        let middle = &out[2 * 20_000..2 * 28_000];
+        let peak = middle
+            .iter()
+            .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+        assert!((0.49..0.51).contains(&peak), "peak {peak}");
+    }
+
+    #[test]
+    fn resampled_output_starts_without_the_resampler_delay() {
+        let mut samples = vec![0.0; 2 * 4_410];
+        samples.extend(std::iter::repeat_n(0.5, 2 * 4_410));
+        let out = convert(44_100, &samples, 2, 1_024);
+        let first_loud = out.iter().step_by(2).position(|left| *left > 0.25).unwrap();
+        assert!(
+            (4_790..=4_810).contains(&first_loud),
+            "step at {first_loud}"
+        );
+    }
+}

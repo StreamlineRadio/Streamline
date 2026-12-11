@@ -175,7 +175,8 @@ impl Store {
         self.lock().schemas.insert(interface.to_owned(), schema);
     }
 
-    /// Sequenced fields go out as one patch. Live fields only replace the latest value.
+    /// Sequenced fields go out as one patch. Live fields only replace the latest value. A new
+    /// instance always gets a patch, even an empty one, so its creation is ordered.
     pub fn publish(
         &self,
         instance: &str,
@@ -210,10 +211,9 @@ impl Store {
             }
         }
 
-        let entry = inner
-            .entries
-            .entry((instance.to_owned(), interface.to_owned()))
-            .or_default();
+        let key = (instance.to_owned(), interface.to_owned());
+        let created = !inner.entries.contains_key(&key);
+        let entry = inner.entries.entry(key).or_default();
         entry.extend(live.iter().cloned());
         entry.extend(sequenced.clone());
         if !live.is_empty() {
@@ -227,7 +227,7 @@ impl Store {
                 }
             }
         }
-        if !sequenced.is_empty() {
+        if created || !sequenced.is_empty() {
             inner.seq += 1;
             let message = StoreMessage::Patch {
                 epoch: self.epoch,
@@ -489,10 +489,12 @@ impl StoreMirror {
 
     pub fn apply_live(&mut self, values: &[LiveValue]) {
         for live in values {
-            self.entries
-                .entry((live.instance.clone(), live.interface.clone()))
-                .or_default()
-                .insert(live.field.clone(), live.value.clone());
+            if let Some(state) = self
+                .entries
+                .get_mut(&(live.instance.clone(), live.interface.clone()))
+            {
+                state.insert(live.field.clone(), live.value.clone());
+            }
         }
     }
 
@@ -740,6 +742,47 @@ mod tests {
     }
 
     #[test]
+    fn a_new_instance_is_announced_by_a_patch_even_when_its_first_publish_is_live() {
+        let store = deck_store();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        drain(&subscription);
+
+        store
+            .publish("deck-a", DECK, changes(json!({"position": 1.0})))
+            .unwrap();
+
+        assert_eq!(
+            Vec::from(subscription.queue.lock().messages.clone()),
+            [StoreMessage::Patch {
+                epoch: 7,
+                seq: 1,
+                instance: "deck-a".into(),
+                interface: DECK.into(),
+                changes: Map::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_stale_live_value_cannot_bring_back_a_removed_instance() {
+        let store = deck_store();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        store
+            .publish("deck-a", DECK, changes(json!({"position": 1.0})))
+            .unwrap();
+        let stale_live_values = block_on(subscription.live_values());
+        store.remove("deck-a", DECK);
+
+        let mut mirror = StoreMirror::default();
+        for message in drain(&subscription) {
+            mirror.apply(&message).unwrap();
+        }
+        mirror.apply_live(&stale_live_values);
+
+        assert_eq!(mirror.state("deck-a", DECK), None);
+    }
+
+    #[test]
     fn events_reach_connected_subscribers_once() {
         let store = deck_store();
         store
@@ -787,6 +830,9 @@ mod tests {
     #[test]
     fn live_fields_keep_only_the_latest_value() {
         let store = deck_store();
+        store
+            .publish("deck-a", DECK, changes(json!({"isPlaying": true})))
+            .unwrap();
         let subscription = store.subscribe(QUEUE_CAPACITY);
         drain(&subscription);
 
@@ -819,11 +865,11 @@ mod tests {
             drain(&late_subscriber),
             [StoreMessage::Snapshot {
                 epoch: 7,
-                seq: 0,
+                seq: 1,
                 entries: vec![StoreEntry {
                     instance: "deck-a".into(),
                     interface: DECK.into(),
-                    state: changes(json!({"position": 3.0})),
+                    state: changes(json!({"isPlaying": true, "position": 3.0})),
                 }],
             }]
         );

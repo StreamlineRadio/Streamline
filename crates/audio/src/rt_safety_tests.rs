@@ -1,0 +1,136 @@
+//! Every real-time path runs inside `assert_no_alloc` here, on the test thread, so the
+//! allocation count can be read back.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
+
+use crate::BLOCK_FRAMES;
+use crate::block_ring::block_ring;
+use crate::clock::{ClockState, EngineClock, TimerClock};
+use crate::engine::{Clock, Engine};
+use crate::graph::{GraphBuilder, swap_channel};
+use crate::test_nodes::{Gain, Sine, constant_graph};
+
+fn allocations_in(work: impl FnOnce()) -> u32 {
+    reset_violation_count();
+    assert_no_alloc(work);
+    violation_count()
+}
+
+#[test]
+fn the_guard_catches_an_allocation() {
+    assert_eq!(allocations_in(|| drop(Box::new(1))), 2);
+}
+
+#[test]
+fn rendering_a_graph_does_not_allocate() {
+    let mut builder = GraphBuilder::new();
+    let source = builder.add(Sine {
+        frequency: 440.0,
+        frame: 0,
+    });
+    let output_node = builder.add(Gain(0.5));
+    builder.connect(source, output_node);
+    let mut graph = builder.compile(output_node).unwrap();
+
+    assert_eq!(allocations_in(|| graph.render()), 0);
+}
+
+#[test]
+fn swapping_in_a_graph_does_not_allocate() {
+    let mut current = Box::new(constant_graph(0.5));
+    let (mut sender, mut receiver) = swap_channel();
+    assert!(sender.send(constant_graph(0.25)).is_ok());
+
+    assert_eq!(allocations_in(|| receiver.swap_in(&mut current)), 0);
+}
+
+#[test]
+fn the_clocks_do_not_allocate() {
+    let mut timer = TimerClock::new();
+    let state = ClockState::new();
+    let mut engine_clock = EngineClock::new(state.clone());
+
+    assert_eq!(
+        allocations_in(|| {
+            timer.wait();
+            timer.wait();
+            engine_clock.wait();
+        }),
+        0
+    );
+
+    state.attach();
+    assert_eq!(
+        allocations_in(|| {
+            state.advance(BLOCK_FRAMES as u32);
+            engine_clock.wait();
+            state.advance(BLOCK_FRAMES as u32);
+            engine_clock.wait();
+            state.lose();
+            engine_clock.wait();
+        }),
+        0
+    );
+}
+
+struct FreeRunning;
+
+impl Clock for FreeRunning {
+    fn wait(&mut self) -> u32 {
+        thread::sleep(Duration::from_millis(1));
+        1
+    }
+}
+
+fn wait_for_blocks(engine: &Engine, blocks: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.stats().blocks < blocks {
+        assert!(Instant::now() < deadline, "rendering stalled");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_stalled_control_side_never_stalls_rendering() {
+    let (writer, _reader) = block_ring(4);
+    let mut engine = Engine::start(constant_graph(0.5), FreeRunning, writer).unwrap();
+
+    // The control side fills the queue, then stops: nothing collects the swapped-out graphs.
+    while engine.send_graph(constant_graph(0.25)).is_ok() {}
+    let start = engine.stats().blocks;
+
+    wait_for_blocks(&engine, start + 10);
+}
+
+/// Reports the render thread's own allocation count: `violation_count` is per thread.
+struct CountingClock(Arc<AtomicU32>);
+
+impl Clock for CountingClock {
+    fn wait(&mut self) -> u32 {
+        self.0.store(violation_count(), Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(1));
+        2
+    }
+}
+
+#[test]
+fn the_render_loop_does_not_allocate() {
+    let allocations = Arc::new(AtomicU32::new(0));
+    let (writer, _reader) = block_ring(2);
+    let mut engine = Engine::start(
+        constant_graph(0.5),
+        CountingClock(allocations.clone()),
+        writer,
+    )
+    .unwrap();
+
+    assert!(engine.send_graph(constant_graph(0.25)).is_ok());
+    wait_for_blocks(&engine, 40);
+
+    assert_eq!(allocations.load(Ordering::Relaxed), 0);
+}

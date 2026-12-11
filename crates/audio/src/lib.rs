@@ -1,11 +1,20 @@
 //! Audio engine: clock, devices, routing graph and native nodes.
+//!
+//! Real-time code runs inside `assert_no_alloc`. That only checks anything when the binary
+//! installs `assert_no_alloc::AllocDisabler` as its global allocator in debug builds.
 
 pub mod block_ring;
 pub mod clock;
 pub mod engine;
 pub mod graph;
+#[cfg(all(test, debug_assertions))]
+mod rt_safety_tests;
 #[cfg(test)]
 mod test_nodes;
+
+#[cfg(all(test, debug_assertions))]
+#[global_allocator]
+static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 /// The engine runs at this rate. Encoders and devices convert on the way out.
 pub const SAMPLE_RATE: u32 = 48_000;

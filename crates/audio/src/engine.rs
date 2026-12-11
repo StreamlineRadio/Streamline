@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use assert_no_alloc::assert_no_alloc;
+
 use crate::block_ring::BlockWriter;
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
 use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
@@ -73,7 +75,11 @@ impl Engine {
         let thread_running = running.clone();
         let thread = thread::Builder::new()
             .name("streamline-render".into())
-            .spawn(move || render.run(clock, &thread_running))?;
+            .spawn(move || {
+                // Dropped after the guard: dropping them frees memory.
+                let (mut render, mut clock) = (render, clock);
+                assert_no_alloc(|| render.run(&mut clock, &thread_running));
+            })?;
         Ok(Self {
             graphs,
             stats,
@@ -120,7 +126,7 @@ struct RenderThread {
 }
 
 impl RenderThread {
-    fn run(mut self, mut clock: impl Clock, running: &AtomicBool) {
+    fn run(&mut self, clock: &mut impl Clock, running: &AtomicBool) {
         while running.load(Ordering::Relaxed) {
             let due = clock.wait();
             for _ in 1..due {
@@ -154,6 +160,7 @@ mod tests {
     use super::*;
     use crate::block_ring::{BlockReader, block_ring};
     use crate::test_nodes::{constant_graph, drop_flag_graph, filled};
+    use assert_no_alloc::permit_alloc;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::Duration;
 
@@ -161,9 +168,11 @@ mod tests {
 
     impl Clock for TestClock {
         fn wait(&mut self) -> u32 {
-            self.0
-                .recv_timeout(Duration::from_millis(5))
-                .unwrap_or_default()
+            permit_alloc(|| {
+                self.0
+                    .recv_timeout(Duration::from_millis(5))
+                    .unwrap_or_default()
+            })
         }
     }
 

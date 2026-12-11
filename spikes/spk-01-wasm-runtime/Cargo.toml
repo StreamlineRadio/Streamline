@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["host-wit", "host-modules", "host-extism", "baseline"]
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 4

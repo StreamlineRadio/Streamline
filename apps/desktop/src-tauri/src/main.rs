@@ -34,12 +34,13 @@ fn main() {
     });
 
     let exit_code = tauri::Builder::default()
-        .invoke_handler(ipc::builder().invoke_handler())
         .manage(lifecycle)
+        .invoke_handler(ipc::builder().invoke_handler())
         .manage(background_pool)
         .manage(Arc::new(Store::new(store_epoch())))
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
+        .on_window_event(state::on_window_event)
         .setup(lifecycle::start)
         .build(context)
         .expect("error while building Streamline")

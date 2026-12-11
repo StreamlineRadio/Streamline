@@ -1,6 +1,5 @@
 {
 	"$schema": "https://inlang.com/schema/inlang-message-format",
-	"app_name": "Streamline",
 	"status_bar_encoders_active": [
 		{
 			"declarations": ["input count", "local countPlural = count: plural"],

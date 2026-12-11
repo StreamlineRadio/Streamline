@@ -1,6 +1,10 @@
 //! Audio engine: clock, devices, routing graph and native nodes.
 
+pub mod block_ring;
+pub mod engine;
 pub mod graph;
+#[cfg(test)]
+mod test_nodes;
 
 /// The engine runs at this rate. Encoders and devices convert on the way out.
 pub const SAMPLE_RATE: u32 = 48_000;

@@ -1,5 +1,6 @@
 @import 'tailwindcss';
 @plugin '@tailwindcss/forms';
+@source '../../../../sdk/js/components/src';
 
 @layer base {
 	* {

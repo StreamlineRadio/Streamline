@@ -1,0 +1,77 @@
+<script lang="ts" module>
+	export interface EncoderStatus {
+		status: 'idle' | 'connecting' | 'streaming' | 'error' | 'stopped';
+	}
+</script>
+
+<script lang="ts">
+	import { onMount, onDestroy } from 'svelte';
+	import OnAirIndicator from './OnAirIndicator.svelte';
+
+	interface Props {
+		version: string;
+		cpuUsage?: number;
+		encoderStatuses?: EncoderStatus[];
+	}
+	let { version, cpuUsage, encoderStatuses = [] }: Props = $props();
+
+	let time = $state(formatTime(new Date()));
+
+	let clockTimer: ReturnType<typeof setInterval>;
+
+	onMount(() => {
+		clockTimer = setInterval(() => {
+			time = formatTime(new Date());
+		}, 1000);
+	});
+
+	onDestroy(() => {
+		clearInterval(clockTimer);
+	});
+
+	const activeEncoders = $derived(
+		encoderStatuses.filter((s) => s.status === 'streaming' || s.status === 'connecting').length
+	);
+
+	const encoderColor = $derived(
+		activeEncoders === 0
+			? 'text-primary-500'
+			: encoderStatuses.some((s) => s.status === 'error')
+				? 'text-red-500'
+				: 'text-green-500'
+	);
+
+	const encoderCountText = $derived(
+		`${activeEncoders} encoder${activeEncoders !== 1 ? 's' : ''} active`
+	);
+
+	const versionLabel = $derived(`v${version}`);
+	const cpuText = $derived(cpuUsage === undefined ? null : `CPU: ${Math.round(cpuUsage)}%`);
+
+	function formatTime(date: Date): string {
+		return date.toLocaleTimeString('en-US', { hour12: false });
+	}
+</script>
+
+<div
+	class="flex items-center border-t border-primary-800 bg-primary-950 px-4 py-1.5 text-xs text-primary-400 select-none"
+>
+	<div class="flex flex-1 items-center gap-4">
+		<OnAirIndicator active={activeEncoders > 0} />
+		<span class={encoderColor}>{encoderCountText}</span>
+	</div>
+	<div class="flex flex-1 justify-center">
+		<span>
+			Streamline
+			{#if version}
+				<span class="text-primary-600">&bull; </span>{versionLabel}
+			{/if}
+		</span>
+	</div>
+	<div class="flex flex-1 items-center justify-end gap-4">
+		{#if cpuText}
+			<span>{cpuText}</span>
+		{/if}
+		<span class="font-mono">{time}</span>
+	</div>
+</div>

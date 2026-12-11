@@ -1,0 +1,50 @@
+{
+	"name": "@streamline/components",
+	"version": "0.0.1",
+	"private": true,
+	"license": "AGPL-3.0-only",
+	"type": "module",
+	"svelte": "./src/index.ts",
+	"types": "./src/index.ts",
+	"exports": {
+		".": {
+			"types": "./src/index.ts",
+			"svelte": "./src/index.ts",
+			"default": "./src/index.ts"
+		}
+	},
+	"scripts": {
+		"check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+		"lint": "prettier --check . && eslint .",
+		"lint:fix": "prettier --write . && eslint --fix .",
+		"test": "vitest run"
+	},
+	"lint-staged": {
+		"*.{ts,js,svelte}": [
+			"prettier --write",
+			"eslint --fix --quiet"
+		],
+		"*.{json,css,html,md,yaml,yml}": "prettier --write"
+	},
+	"peerDependencies": {
+		"svelte": "^5.60.2"
+	},
+	"dependencies": {
+		"@fortawesome/fontawesome-svg-core": "^7.3.1",
+		"@fortawesome/free-solid-svg-icons": "^7.3.1",
+		"@fortawesome/svelte-fontawesome": "^0.2.4"
+	},
+	"devDependencies": {
+		"@sveltejs/vite-plugin-svelte": "^7.3.3",
+		"@testing-library/dom": "^10.4.2",
+		"@testing-library/jest-dom": "^8.0.0",
+		"@testing-library/svelte": "^5.4.2",
+		"@tsconfig/svelte": "^5.0.9",
+		"jsdom": "^31.0.1",
+		"svelte": "^5.60.2",
+		"svelte-check": "^4.7.9",
+		"typescript": "^6.0.3",
+		"vite": "^8.4.2",
+		"vitest": "^5.1.2"
+	}
+}

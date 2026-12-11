@@ -1,0 +1,22 @@
+package streamline:spike-modules;
+
+/// A host import that waits: it only returns once the user has picked a song.
+interface dialogs {
+	use streamline:deck/types@1.0.0.{song-ref};
+
+	pick-song: func() -> option<song-ref>;
+}
+
+world deck-module {
+	export streamline:deck/commands@1.0.0;
+}
+
+world queue-module {
+	import streamline:deck/client@1.0.0;
+	import dialogs;
+
+	use streamline:deck/types@1.0.0.{call-error};
+
+	export push-next: func(deck: string) -> result<string, call-error>;
+	export spin: func();
+}

@@ -6,7 +6,15 @@ import globals from 'globals';
 import ts from 'typescript-eslint';
 
 export default defineConfig([
-	{ ignores: ['**/dist/', '**/coverage/', 'target/', 'apps/desktop/ui/src/lib/bindings.ts'] },
+	{
+		ignores: [
+			'**/dist/',
+			'**/coverage/',
+			'target/',
+			'**/paraglide/',
+			'apps/desktop/ui/src/lib/bindings.ts'
+		]
+	},
 	{
 		extends: [
 			js.configs.recommended,

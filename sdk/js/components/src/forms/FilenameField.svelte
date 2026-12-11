@@ -1,5 +1,6 @@
 <script lang="ts">
 	import FormField from './FormField.svelte';
+	import { m } from '../paraglide/messages.js';
 
 	interface Props {
 		label: string;
@@ -7,7 +8,12 @@
 		extension: string;
 		placeholder?: string;
 	}
-	let { label, value = $bindable(), extension, placeholder = 'recording' }: Props = $props();
+	let {
+		label,
+		value = $bindable(),
+		extension,
+		placeholder = m.filename_field_placeholder()
+	}: Props = $props();
 
 	const suffix = $derived(`.${extension}`);
 	// `ch` is the width of the "0" glyph in monospace — accurate as long as the input

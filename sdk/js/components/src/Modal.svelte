@@ -9,6 +9,7 @@
 	import { faXmark } from '@fortawesome/free-solid-svg-icons';
 	import type { IconDefinition } from '@fortawesome/fontawesome-svg-core';
 	import IconButton from './IconButton.svelte';
+	import { m } from './paraglide/messages.js';
 
 	interface Props {
 		title: string;
@@ -72,7 +73,7 @@
 				{/if}
 				<span id={titleId} class="truncate text-sm font-semibold text-primary-100">{title}</span>
 			</div>
-			<IconButton icon={faXmark} title="Close" onclick={onClose} size="xs" />
+			<IconButton icon={faXmark} title={m.modal_close()} onclick={onClose} size="xs" />
 		</div>
 
 		<div class="flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm">

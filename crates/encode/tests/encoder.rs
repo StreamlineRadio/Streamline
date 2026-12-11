@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -163,4 +164,12 @@ fn listeners_reported_by_the_sink_show_in_the_status() {
     drop(encoder);
 
     assert_eq!(last_status(&statuses).listeners, Some(7));
+}
+
+#[test]
+fn a_bitrate_of_zero_is_rejected() {
+    let error = Encoder::start(Box::new(FakeCodec::new(0)), |_| {})
+        .err()
+        .expect("bitrate 0 starts an encoder");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }

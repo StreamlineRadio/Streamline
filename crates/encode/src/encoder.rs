@@ -81,11 +81,17 @@ pub struct Encoder {
 impl Encoder {
     /// Starts an encoder thread. The tap feeds the [`PcmWriter`] and the sink drains the
     /// [`ByteReader`]. `on_status` runs on the encoder thread, every [`STATUS_INTERVAL`] and once
-    /// at the end.
+    /// at the end. A codec with a bitrate of 0 is rejected with [`io::ErrorKind::InvalidInput`].
     pub fn start(
         codec: Box<dyn Codec>,
         on_status: impl FnMut(EncoderStatus) + Send + 'static,
     ) -> io::Result<(Encoder, PcmWriter, ByteReader)> {
+        if codec.bitrate_kbps() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the codec bitrate must be above 0",
+            ));
+        }
         let (writer, input) =
             pcm_ring(PCM_RING_SECONDS * INPUT_SAMPLE_RATE as usize * INPUT_CHANNELS);
         let byte_capacity = codec.bitrate_kbps() as usize * 125 * BYTE_RING_SECONDS;

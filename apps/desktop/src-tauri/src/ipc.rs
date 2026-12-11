@@ -18,6 +18,13 @@ mod tests {
 
     const BINDINGS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ui/src/lib/bindings.ts");
 
+    /// The origin the real webview reports. On Windows the webview serves the app over http.
+    const WEBVIEW_ORIGIN: &str = if cfg!(windows) {
+        "http://tauri.localhost"
+    } else {
+        "tauri://localhost"
+    };
+
     /// Writes the UI bindings. `pnpm bindings` runs only this test.
     #[test]
     fn export_bindings() {
@@ -47,7 +54,7 @@ mod tests {
                 cmd: "app_version".into(),
                 callback: tauri::ipc::CallbackFn(0),
                 error: tauri::ipc::CallbackFn(1),
-                url: "tauri://localhost".parse().expect("valid url"),
+                url: WEBVIEW_ORIGIN.parse().expect("valid url"),
                 body: tauri::ipc::InvokeBody::default(),
                 headers: Default::default(),
                 invoke_key: INVOKE_KEY.to_string(),

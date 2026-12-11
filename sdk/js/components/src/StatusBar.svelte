@@ -64,7 +64,7 @@
 	</div>
 	<div class="flex flex-1 justify-center">
 		<span>
-			{m.app_name()}
+			<span translate="no">Streamline</span>
 			{#if version}
 				<span class="text-primary-600">&bull; </span>{versionLabel}
 			{/if}

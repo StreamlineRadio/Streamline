@@ -1,4 +1,3 @@
 {
-	"$schema": "https://inlang.com/schema/inlang-message-format",
-	"app_name": "Streamline"
+	"$schema": "https://inlang.com/schema/inlang-message-format"
 }

@@ -5,7 +5,7 @@
 	"license": "AGPL-3.0-only",
 	"type": "module",
 	"scripts": {
-		"compile": "paraglide-js compile --project ./project.inlang --outdir ./src/paraglide --strategy localStorage preferredLanguage baseLocale",
+		"compile": "paraglide-js compile --project ./project.inlang --outdir ./src/paraglide --strategy preferredLanguage baseLocale",
 		"dev": "pnpm --workspace-root compile && vite",
 		"build": "pnpm --workspace-root compile && vite build",
 		"check": "pnpm --workspace-root compile && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",

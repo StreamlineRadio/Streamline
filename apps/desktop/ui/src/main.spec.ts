@@ -1,32 +1,48 @@
+import { screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./lib/bindings', () => ({
 	commands: { appVersion: () => Promise.resolve('1.2.3') }
 }));
 
+function launchWithSystemLanguages(languages: string[]) {
+	vi.spyOn(navigator, 'languages', 'get').mockReturnValue(languages);
+	document.body.innerHTML = '<div id="app"></div>';
+	return import('./main');
+}
+
 describe('main', () => {
 	afterEach(() => {
 		localStorage.clear();
 		document.body.innerHTML = '';
 		document.documentElement.lang = '';
+		vi.restoreAllMocks();
 		vi.resetModules();
 	});
 
-	it('mounts the app in the language the user chose', async () => {
-		localStorage.setItem('PARAGLIDE_LOCALE', 'nl');
-		document.body.innerHTML = '<div id="app"></div>';
-
-		await import('./main');
+	it('mounts the app in the system language', async () => {
+		await launchWithSystemLanguages(['nl-NL']);
 
 		expect(document.documentElement.lang).toBe('nl');
-		expect(document.querySelector('h1')).toHaveTextContent('Streamline');
+		expect(screen.getByText('0 encoders actief')).toBeInTheDocument();
 	});
 
-	it('falls back to English', async () => {
-		document.body.innerHTML = '<div id="app"></div>';
+	it('keeps the product name untranslated', async () => {
+		await launchWithSystemLanguages(['nl-NL']);
 
-		await import('./main');
+		expect(screen.getByRole('heading', { name: 'Streamline' })).toHaveAttribute('translate', 'no');
+	});
+
+	it('falls back to English for a language the app does not have', async () => {
+		await launchWithSystemLanguages(['ja-JP']);
 
 		expect(document.documentElement.lang).toBe('en');
+		expect(screen.getByText('0 encoders active')).toBeInTheDocument();
+	});
+
+	it('does not store the detected language', async () => {
+		await launchWithSystemLanguages(['nl-NL']);
+
+		expect(localStorage.getItem('PARAGLIDE_LOCALE')).toBeNull();
 	});
 });

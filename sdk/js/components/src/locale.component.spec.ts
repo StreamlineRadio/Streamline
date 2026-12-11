@@ -19,26 +19,37 @@ describe('locale detection', () => {
 		expect(getLocale()).toBe('en');
 	});
 
-	it('uses the browser language when nothing is stored', () => {
+	it('uses the browser language', () => {
 		browserLanguages(['nl-NL', 'en']);
 		expect(getLocale()).toBe('nl');
 	});
 
-	it('prefers the stored language over the browser language', () => {
+	it('does not store the detected language', async () => {
 		browserLanguages(['nl-NL']);
-		localStorage.setItem('PARAGLIDE_LOCALE', 'en');
-		expect(getLocale()).toBe('en');
+		vi.resetModules();
+		(await import('./paraglide/runtime.js')).getLocale();
+		expect(localStorage.getItem('PARAGLIDE_LOCALE')).toBeNull();
+	});
+
+	it('follows the system language again on every launch', async () => {
+		browserLanguages(['nl-NL']);
+		vi.resetModules();
+		expect((await import('./paraglide/runtime.js')).getLocale()).toBe('nl');
+
+		browserLanguages(['en-US']);
+		vi.resetModules();
+		expect((await import('./paraglide/runtime.js')).getLocale()).toBe('en');
 	});
 
 	it('renders component strings in the detected language', () => {
-		localStorage.setItem('PARAGLIDE_LOCALE', 'nl');
+		browserLanguages(['nl-NL']);
 		const { getByText } = render(FolderField, { label: 'L', value: '', pickFolder: vi.fn() });
 		expect(getByText('(niets gekozen)')).toBeTruthy();
 		expect(getByText('Bladeren')).toBeTruthy();
 	});
 
 	it('pluralizes the encoder count per language', async () => {
-		localStorage.setItem('PARAGLIDE_LOCALE', 'nl');
+		browserLanguages(['nl-NL']);
 		const { getByText, rerender } = render(StatusBar, {
 			version: '1.2.3',
 			encoderStatuses: [{ status: 'streaming' }]

@@ -9,6 +9,7 @@ use streamline_audio::block_ring::block_ring;
 use streamline_audio::clock::{ClockSource, ClockState};
 use streamline_audio::engine::Engine;
 use streamline_audio::graph::{GraphBuilder, Node};
+use streamline_audio::levels::level_ring;
 use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
 const LEVEL: f32 = 0.5;
@@ -28,12 +29,12 @@ fn the_null_backend_renders_in_real_time_into_the_output_whatever_a_device_does(
     let mut builder = GraphBuilder::new();
     let output_node = builder.add(Level);
     let (output, mut encoder_side) = block_ring(1024);
-    let (fan_out, _meters_side) = block_ring(1);
+    let (levels, _meters_side) = level_ring(1);
     let engine = Engine::start(
         builder.compile(output_node).unwrap(),
         Backend::Null.clock(state.clone()),
         output,
-        fan_out,
+        levels,
     )
     .unwrap();
     // The render thread asks for RT priority before its first block, which can take a while.

@@ -190,7 +190,9 @@ impl Secrets {
         match self.keychain.set(secret_ref, &password) {
             Ok(()) => {
                 lock(&self.in_memory).remove(secret_ref);
-                self.delete_from_file(secret_ref)?;
+                if let Err(err) = self.delete_from_file(secret_ref) {
+                    tracing::warn!(secret_ref, %err, "cannot remove the old local file copy");
+                }
                 Ok(SecretStorage::Keychain)
             }
             Err(KeychainError::Locked) => {
@@ -617,6 +619,18 @@ mod tests {
             revealed(secrets.resolve("encoder:1")).as_deref(),
             Some("hackme-new")
         );
+    }
+
+    #[test]
+    fn a_saved_password_is_no_failure_when_the_old_file_copy_stays() {
+        let app = TestApp::new(KeychainState::Working);
+        let secrets = app.start();
+        app.db().execute("DROP TABLE secrets", []).unwrap();
+
+        let stored = secrets.store("encoder:1", password("hackme"));
+
+        assert_eq!(stored, Ok(SecretStorage::Keychain));
+        assert_eq!(app.keychain.stored("encoder:1").as_deref(), Some("hackme"));
     }
 
     #[test]

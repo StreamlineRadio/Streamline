@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -446,11 +446,11 @@ async fn pointer_drop_outside(
 #[cfg(windows)]
 fn install_webview2_file_path_bridge(window: &tauri::WebviewWindow, event_log: Option<PathBuf>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_FILE_SYSTEM_HANDLE_KIND, COREWEBVIEW2_FILE_SYSTEM_HANDLE_KIND_DIRECTORY,
         ICoreWebView2File, ICoreWebView2FileSystemHandle,
-        ICoreWebView2WebMessageReceivedEventArgs2, COREWEBVIEW2_FILE_SYSTEM_HANDLE_KIND,
-        COREWEBVIEW2_FILE_SYSTEM_HANDLE_KIND_DIRECTORY,
+        ICoreWebView2WebMessageReceivedEventArgs2,
     };
-    use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
+    use webview2_com::{WebMessageReceivedEventHandler, take_pwstr};
     use windows_core::{Interface, PWSTR};
 
     let label = window.label().to_string();

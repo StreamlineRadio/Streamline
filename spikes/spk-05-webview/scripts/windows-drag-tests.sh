@@ -56,9 +56,9 @@ drop_dir="$(mktemp -d)"
 mkdir "$drop_dir/album"
 : >"$drop_dir/song.flac"
 note 'file-manager drop: file onto main queue'
-"$input" drop-file 'SPK-05 main' 370 60 "$(cygpath -w "$drop_dir/song.flac")"
+timeout 30 "$input" drop-file 'SPK-05 main' 370 60 "$(cygpath -w "$drop_dir/song.flac")"
 note 'file-manager drop: folder onto pop-out queue'
-"$input" drop-file 'SPK-05 module-1' 200 60 "$(cygpath -w "$drop_dir/album")"
+timeout 30 "$input" drop-file 'SPK-05 module-1' 200 60 "$(cygpath -w "$drop_dir/album")"
 sleep 1
 note 'done'
 

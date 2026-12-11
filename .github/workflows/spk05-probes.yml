@@ -16,8 +16,6 @@ jobs:
         include:
           - os: windows-latest
             label: windows-webview2
-          - os: macos-latest
-            label: macos-wkwebview
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults:
@@ -29,17 +27,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --release --features custom-protocol
-      - name: Run bench
-        timeout-minutes: 15
-        env:
-          SPK05_BENCH_OUT: ${{ github.workspace }}/spk05-${{ matrix.label }}.json
-          SPK05_LABEL: ${{ matrix.label }}
-          SPK05_PHASE_SECONDS: '10'
-        run: |
-          binary=./target/release/spk05-webview
-          [ -f "$binary.exe" ] && binary="$binary.exe"
-          "$binary" 2> "$GITHUB_WORKSPACE/spk05-${{ matrix.label }}-stderr.txt"
-          ls -la "$GITHUB_WORKSPACE"/spk05-*
       - name: Drag probes
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         timeout-minutes: 10

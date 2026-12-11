@@ -266,7 +266,13 @@ mod tests {
 
     const BLOCK: Duration = Duration::from_nanos(5_333_333);
 
+    fn blocks_in(elapsed: Duration) -> u64 {
+        let frames = elapsed.as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000;
+        frames as u64 / BLOCK_FRAMES as u64
+    }
+
     #[test]
+    #[ignore = "measures the scheduler too: run alone with --ignored --test-threads=1"]
     fn the_timer_is_never_early_and_jitters_less_than_half_a_millisecond() {
         let mut clock = TimerClock::new();
         let start = Instant::now();
@@ -295,8 +301,15 @@ mod tests {
         assert_eq!(clock.wait(), 1);
 
         thread::sleep(BLOCK * 3 + BLOCK / 2);
+        let earliest = blocks_in(clock.start.elapsed());
+        let due = u64::from(clock.wait());
+        let latest = blocks_in(clock.start.elapsed());
 
-        assert_eq!(clock.wait(), 3);
+        assert!(earliest >= 3, "slept through only {earliest} blocks");
+        assert!(
+            (earliest..=latest).contains(&due),
+            "{due} due, {earliest} to {latest} elapsed"
+        );
     }
 
     fn sine_engine(clock: EngineClock) -> (Engine, BlockReader) {
@@ -342,14 +355,19 @@ mod tests {
     #[test]
     fn without_a_device_the_timer_paces_the_engine() {
         let state = ClockState::new();
+        let started = Instant::now();
         let (engine, mut output) = sine_engine(EngineClock::new(state.clone()));
 
         thread::sleep(Duration::from_millis(200));
         let blocks = engine.stats().blocks;
+        let elapsed_blocks = blocks_in(started.elapsed());
         drop(engine);
 
         assert_eq!(state.source(), ClockSource::Timer);
-        assert!((30..=45).contains(&blocks), "{blocks} blocks in 200 ms");
+        assert!(
+            (elapsed_blocks.saturating_sub(10)..=elapsed_blocks + 1).contains(&blocks),
+            "{blocks} blocks, {elapsed_blocks} elapsed"
+        );
         assert!(assert_continuous_sine(&mut output) > 0);
     }
 

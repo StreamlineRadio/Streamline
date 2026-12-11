@@ -13,7 +13,8 @@ use crate::block_ring::block_ring;
 use crate::clock::{ClockState, EngineClock, TimerClock};
 use crate::engine::{Clock, Engine};
 use crate::graph::{GraphBuilder, swap_channel};
-use crate::test_nodes::{Gain, Sine, constant_graph};
+use crate::parameter::parameter;
+use crate::test_nodes::{Gain, RampedGain, Sine, constant_graph};
 
 fn allocations_in(work: impl FnOnce()) -> u32 {
     reset_violation_count();
@@ -38,6 +39,31 @@ fn rendering_a_graph_does_not_allocate() {
     let mut graph = builder.compile(output_node).unwrap();
 
     assert_eq!(allocations_in(|| graph.render()), 0);
+}
+
+#[test]
+fn ramping_a_parameter_does_not_allocate() {
+    let (handle, parameter) = parameter(1.0);
+    let mut builder = GraphBuilder::new();
+    let source = builder.add(Sine {
+        frequency: 440.0,
+        frame: 0,
+    });
+    let output_node = builder.add(RampedGain(parameter));
+    builder.connect(source, output_node);
+    let mut graph = builder.compile(output_node).unwrap();
+
+    handle.set(0.25);
+
+    assert_eq!(
+        allocations_in(|| {
+            graph.render();
+            handle.set(0.75);
+            graph.render();
+            graph.render();
+        }),
+        0
+    );
 }
 
 #[test]

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::graph::{Graph, GraphBuilder, Node};
+use crate::parameter::Parameter;
 use crate::{BLOCK_FRAMES, Block, CHANNELS};
 
 pub struct Constant(pub f32);
@@ -21,6 +22,22 @@ impl Node for Gain {
         for (output_channel, input_channel) in output.iter_mut().zip(input) {
             for (output_sample, input_sample) in output_channel.iter_mut().zip(input_channel) {
                 *output_sample = input_sample * self.0;
+            }
+        }
+    }
+}
+
+/// Gain that follows a ramped parameter.
+pub struct RampedGain(pub Parameter);
+
+impl Node for RampedGain {
+    fn process(&mut self, input: &Block, output: &mut Block) {
+        let gains = self.0.block();
+        for (output_channel, input_channel) in output.iter_mut().zip(input) {
+            for ((output_sample, input_sample), gain) in
+                output_channel.iter_mut().zip(input_channel).zip(&gains)
+            {
+                *output_sample = input_sample * gain;
             }
         }
     }

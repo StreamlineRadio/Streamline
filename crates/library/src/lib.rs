@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use streamline_core::pool::{BackgroundPool, JobHandle};
 use streamline_core::store::Store;
 use streamline_db::{Connection, Error, Writer, library_folders};
+use tokio::sync::oneshot;
 
 pub mod read_gate;
 mod scanner;
@@ -58,13 +59,15 @@ impl Library {
         }
     }
 
-    /// Saves the folder and starts scanning it.
-    pub fn add_folder(&self, folder: &str) -> Result<(), Error> {
+    /// Saves the folder, and once that is committed, starts scanning it.
+    pub async fn add_folder(&self, folder: &str) -> Result<(), Error> {
         let path = folder.to_owned();
         let added_at = now_millis();
-        self.shared
+        let saved = self
+            .shared
             .writer
             .write(move |conn| library_folders::add(conn, &path, added_at))?;
+        committed(saved).await?;
         self.scan(folder);
         Ok(())
     }
@@ -86,7 +89,7 @@ impl Library {
     }
 
     /// Cancels the folder's scan and forgets the folder. Its songs stay in the library.
-    pub fn remove_folder(&self, folder: &str) -> Result<(), Error> {
+    pub async fn remove_folder(&self, folder: &str) -> Result<(), Error> {
         {
             let mut scans = self.shared.scans();
             if let Some(running) = scans.remove(folder) {
@@ -95,12 +98,16 @@ impl Library {
             self.shared.store.remove(folder, SCAN_INTERFACE);
         }
         let path = folder.to_owned();
-        self.shared.writer.write(move |conn| {
+        let removed = self.shared.writer.write(move |conn| {
             conn.execute("DELETE FROM library_folders WHERE path = ?1", [path])?;
             Ok(())
         })?;
-        Ok(())
+        committed(removed).await
     }
+}
+
+async fn committed(write: oneshot::Receiver<Result<(), Error>>) -> Result<(), Error> {
+    write.await.map_err(|_| Error::WriterStopped)?
 }
 
 fn now_millis() -> i64 {
@@ -117,11 +124,12 @@ mod testing {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::mpsc;
     use std::time::Duration;
 
     use serde_json::{Map, Value};
     use streamline_core::pool::BackgroundPool;
-    use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, StoreMirror, Subscription};
+    use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
     use streamline_db::{Connection, Error, Writer, songs};
     use tempfile::TempDir;
     use tokio::sync::oneshot;
@@ -200,6 +208,16 @@ mod testing {
         /// Waits until the scan of the music folder publishes that it is done, and returns
         /// the patches it published.
         pub fn wait_for_scan(&self, subscription: &Subscription) -> Vec<Map<String, Value>> {
+            self.wait_for_scanning(subscription, false)
+        }
+
+        /// Waits until the scan of the music folder publishes `scanning`, and returns the
+        /// patches it published.
+        pub fn wait_for_scanning(
+            &self,
+            subscription: &Subscription,
+            scanning: bool,
+        ) -> Vec<Map<String, Value>> {
             let folder = self.folder();
             let mut patches = Vec::new();
             block_on(async {
@@ -210,9 +228,9 @@ mod testing {
                         } = message
                             && instance == folder
                         {
-                            let done = changes.get("scanning") == Some(&Value::Bool(false));
+                            let reached = changes.get("scanning") == Some(&Value::Bool(scanning));
                             patches.push(changes);
-                            if done {
+                            if reached {
                                 return;
                             }
                         }
@@ -222,14 +240,32 @@ mod testing {
             patches
         }
 
+        /// Stalls the writer until the returned sender is dropped.
+        pub fn stall_writer(&self) -> mpsc::Sender<()> {
+            let (started, wait_for_start) = mpsc::channel();
+            let (release, wait_for_release) = mpsc::channel();
+            self.writer
+                .write(move |_| {
+                    let _ = started.send(());
+                    let _ = wait_for_release.recv();
+                    Ok(())
+                })
+                .unwrap();
+            wait_for_start.recv().unwrap();
+            release
+        }
+
         /// The scan state of the music folder in the store.
         pub fn scan_state(&self) -> Option<Map<String, Value>> {
             let subscription = self.subscribe();
-            let mut mirror = StoreMirror::default();
-            for message in block_on(subscription.messages()) {
-                mirror.apply(&message).unwrap();
-            }
-            mirror.state(self.folder(), SCAN_INTERFACE).cloned()
+            let mut messages = block_on(subscription.messages());
+            let Some(StoreMessage::Snapshot { entries, .. }) = messages.pop() else {
+                panic!("a new subscription starts with a snapshot");
+            };
+            entries
+                .into_iter()
+                .find(|entry| entry.instance == self.folder() && entry.interface == SCAN_INTERFACE)
+                .map(|entry| entry.state)
         }
 
         pub fn song(&self, path: &str) -> Option<songs::Song> {
@@ -269,7 +305,7 @@ mod tests {
 
     use streamline_db::library_folders;
 
-    use crate::testing::{TestLibrary, wait};
+    use crate::testing::{TestLibrary, block_on, wait};
 
     #[test]
     fn adding_a_folder_saves_it_and_scans_it() {
@@ -277,7 +313,7 @@ mod tests {
         let song = test.create("a.mp3", b"not really audio");
         let subscription = test.subscribe();
 
-        test.library.add_folder(test.folder()).unwrap();
+        block_on(test.library.add_folder(test.folder())).unwrap();
         test.wait_for_scan(&subscription);
 
         assert_eq!(
@@ -288,15 +324,35 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_fails_to_save_is_reported_and_not_scanned() {
+        let test = TestLibrary::with_writer_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER no_folders BEFORE INSERT ON library_folders
+                 BEGIN SELECT RAISE(ABORT, 'no folders'); END",
+            )
+            .unwrap();
+        });
+        test.create("a.mp3", b"audio");
+
+        let added = block_on(test.library.add_folder(test.folder()));
+        // Long enough for a scan that was started anyway to publish its state.
+        thread::sleep(Duration::from_millis(200));
+
+        assert!(added.is_err());
+        assert_eq!(test.scan_state(), None);
+        assert_eq!(test.song_count(), 0);
+    }
+
+    #[test]
     fn removing_a_folder_mid_scan_cancels_the_scan() {
         let test = TestLibrary::new();
         test.create("a.mp3", b"a");
         test.create("rock/b.flac", b"b");
         // The scan waits for the deck before it reads the folder.
         let busy = test.read_gate.deck_busy();
-        test.library.add_folder(test.folder()).unwrap();
+        block_on(test.library.add_folder(test.folder())).unwrap();
 
-        test.library.remove_folder(test.folder()).unwrap();
+        block_on(test.library.remove_folder(test.folder())).unwrap();
         drop(busy);
         wait(test.writer.write(|_| Ok(())).unwrap()).unwrap();
         // Long enough for a scan of two files that was not cancelled to finish.

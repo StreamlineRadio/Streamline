@@ -12,10 +12,12 @@ publish.workspace = true
 serde_json = "1"
 streamline-core = { path = "../core" }
 streamline-db = { path = "../db" }
+streamline-media = { path = "../media" }
 tokio = { version = "1", features = ["sync"] }
 tracing = "0.1"
 
 [dev-dependencies]
+lofty = "0.26"
 rusqlite = { version = "0.43", features = ["hooks"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time"] }

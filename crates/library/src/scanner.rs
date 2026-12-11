@@ -1,8 +1,8 @@
 //! Scans a library folder: counts its supported files first, then reads the new and changed
 //! ones and writes them in batches through the DB writer.
 
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, DirEntry};
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use streamline_core::pool::CancelToken;
 use streamline_core::store::{FieldType, InterfaceSchema};
 use streamline_db::songs::{self, Song};
 use streamline_db::{Connection, Error, Writer, song_id};
+use streamline_media::read_metadata;
 use tokio::sync::oneshot;
 
 use crate::{ReadGate, Shared, millis, now_millis};
@@ -27,6 +28,9 @@ const SUPPORTED_EXTENSIONS: [&str; 7] = ["mp3", "aac", "m4a", "flac", "ogg", "op
 
 /// Songs per write. One write is one commit.
 const BATCH_SIZE: usize = 200;
+
+/// Writes of one scan that wait in the writer queue. The scan reads on once one is committed.
+const BATCHES_IN_FLIGHT: usize = 2;
 
 const FIRST_RETRY: Duration = Duration::from_millis(10);
 const LAST_RETRY: Duration = Duration::from_secs(1);
@@ -61,11 +65,18 @@ fn run(shared: &Shared, folder: &str, cancel: &CancelToken) -> Result<(), Error>
     );
     let walk = walk(Path::new(folder), &shared.read_gate, cancel);
     publish(shared, folder, cancel, [("total", walk.files.len().into())]);
+    let mut batches = Batches {
+        writer: &shared.writer,
+        cancel,
+        folder,
+        in_flight: VecDeque::new(),
+    };
+    // The writes of a scan that was cancelled for this one must be committed before reading.
+    batches.flush()?;
     let mut known = known_songs(shared, folder)?;
 
     let added_at = now_millis();
     let mut batch = Vec::new();
-    let mut committed = Vec::new();
     for (index, file) in walk.files.into_iter().enumerate() {
         if cancel.is_cancelled() {
             return Ok(());
@@ -74,15 +85,15 @@ fn run(shared: &Shared, folder: &str, cancel: &CancelToken) -> Result<(), Error>
             .remove(&file.path)
             .is_some_and(|song| song == (file.size, file.mtime, false));
         if !unchanged {
-            batch.push(song(file, added_at));
+            batch.push(song(file, added_at, &shared.read_gate));
         }
         if batch.len() == BATCH_SIZE {
-            committed.push(upsert(&shared.writer, cancel, mem::take(&mut batch))?);
+            batches.upsert(mem::take(&mut batch))?;
         }
         publish(shared, folder, cancel, [("scanned", (index + 1).into())]);
     }
     if !batch.is_empty() {
-        committed.push(upsert(&shared.writer, cancel, batch)?);
+        batches.upsert(batch)?;
     }
     // A folder that couldn't be read is no proof that its files are gone.
     if walk.complete && !cancel.is_cancelled() {
@@ -92,16 +103,10 @@ fn run(shared: &Shared, folder: &str, cancel: &CancelToken) -> Result<(), Error>
             .map(|(path, _)| path)
             .collect();
         for paths in gone.chunks(BATCH_SIZE) {
-            committed.push(mark_missing(&shared.writer, cancel, paths.into())?);
+            batches.mark_missing(paths.into())?;
         }
     }
-    for receiver in committed {
-        match receiver.blocking_recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => tracing::warn!(%err, folder, "a library scan batch failed"),
-            Err(_) => tracing::warn!(folder, "the DB writer dropped a library scan batch"),
-        }
-    }
+    batches.wait_for_commits();
     Ok(())
 }
 
@@ -127,7 +132,7 @@ fn walk(folder: &Path, read_gate: &ReadGate, cancel: &CancelToken) -> Walk {
         if cancel.is_cancelled() {
             break;
         }
-        if let Err(err) = read_gate.read(|| list(&folder, &mut folders, &mut walk.files)) {
+        if let Err(err) = read_gate.read(|| list(&folder, &mut folders, &mut walk)) {
             tracing::warn!(%err, ?folder, "library scan skipped a folder it can't read");
             walk.complete = false;
         }
@@ -136,25 +141,48 @@ fn walk(folder: &Path, read_gate: &ReadGate, cancel: &CancelToken) -> Walk {
 }
 
 /// Adds the subfolders and supported files of `folder`. Symlinks are skipped.
-fn list(folder: &Path, folders: &mut Vec<PathBuf>, files: &mut Vec<FoundFile>) -> io::Result<()> {
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let path = entry.path();
-        if file_type.is_dir() {
-            folders.push(path);
-        } else if file_type.is_file() && is_supported(&path) {
-            let metadata = entry.metadata()?;
-            let Ok(path) = path.into_os_string().into_string() else {
-                tracing::warn!(?entry, "library scan skipped a path that isn't UTF-8");
-                continue;
-            };
-            files.push(FoundFile {
-                path,
-                size: metadata.len() as i64,
-                mtime: millis(metadata.modified()?),
-            });
+fn list(folder: &Path, folders: &mut Vec<PathBuf>, walk: &mut Walk) -> io::Result<()> {
+    add_entries(fs::read_dir(folder)?, folders, walk);
+    Ok(())
+}
+
+/// An entry that vanished while listing is skipped. Any other entry that can't be read leaves
+/// the walk incomplete, and the entries after it are still listed.
+fn add_entries(
+    entries: impl Iterator<Item = io::Result<DirEntry>>,
+    folders: &mut Vec<PathBuf>,
+    walk: &mut Walk,
+) {
+    for entry in entries {
+        if let Err(err) = entry.and_then(|entry| add_entry(&entry, folders, &mut walk.files))
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%err, "library scan skipped an entry it can't read");
+            walk.complete = false;
         }
+    }
+}
+
+fn add_entry(
+    entry: &DirEntry,
+    folders: &mut Vec<PathBuf>,
+    files: &mut Vec<FoundFile>,
+) -> io::Result<()> {
+    let file_type = entry.file_type()?;
+    let path = entry.path();
+    if file_type.is_dir() {
+        folders.push(path);
+    } else if file_type.is_file() && is_supported(&path) {
+        let metadata = entry.metadata()?;
+        let Ok(path) = path.into_os_string().into_string() else {
+            tracing::warn!(?entry, "library scan skipped a path that isn't UTF-8");
+            return Ok(());
+        };
+        files.push(FoundFile {
+            path,
+            size: metadata.len() as i64,
+            mtime: millis(metadata.modified()?),
+        });
     }
     Ok(())
 }
@@ -189,21 +217,21 @@ fn known_songs(shared: &Shared, folder: &str) -> Result<HashMap<String, (i64, i6
     Ok(songs)
 }
 
-/// Tags stay empty until the scanner reads them with the media crate (MED-04).
-fn song(file: FoundFile, added_at: i64) -> Song {
+fn song(file: FoundFile, added_at: i64, read_gate: &ReadGate) -> Song {
+    let metadata = read_gate.read(|| read_metadata(Path::new(&file.path)));
     Song {
         id: song_id(&file.path, file.size, file.mtime),
         path: file.path,
         file_size: file.size,
         file_mtime: file.mtime,
-        title: None,
-        artist: None,
-        album: None,
-        duration_sec: None,
-        sample_rate: None,
-        channels: None,
-        bitrate_kbps: None,
-        codec: None,
+        title: Some(metadata.title),
+        artist: metadata.artist,
+        album: metadata.album,
+        duration_sec: metadata.duration_sec,
+        sample_rate: metadata.sample_rate,
+        channels: metadata.channels.map(u16::from),
+        bitrate_kbps: metadata.bitrate_kbps,
+        codec: metadata.codec.map(str::to_owned),
         added_at,
         last_played_at: None,
         play_count: 0,
@@ -211,43 +239,86 @@ fn song(file: FoundFile, added_at: i64) -> Song {
     }
 }
 
-fn upsert(writer: &Writer, cancel: &CancelToken, batch: Vec<Song>) -> Result<Committed, Error> {
-    let batch: Arc<[Song]> = batch.into();
-    send(writer, cancel, || {
-        let batch = Arc::clone(&batch);
-        move |conn: &Connection| batch.iter().try_for_each(|song| songs::upsert(conn, song))
-    })
+/// The writes of one scan. At most [`BATCHES_IN_FLIGHT`] wait in the writer queue.
+struct Batches<'a> {
+    writer: &'a Writer,
+    cancel: &'a CancelToken,
+    folder: &'a str,
+    in_flight: VecDeque<Committed>,
 }
 
-fn mark_missing(
-    writer: &Writer,
-    cancel: &CancelToken,
-    paths: Arc<[String]>,
-) -> Result<Committed, Error> {
-    send(writer, cancel, || {
-        let paths = Arc::clone(&paths);
-        move |conn: &Connection| {
-            paths
-                .iter()
-                .try_for_each(|path| songs::mark_missing(conn, path))
-        }
-    })
-}
+impl Batches<'_> {
+    fn upsert(&mut self, batch: Vec<Song>) -> Result<(), Error> {
+        let batch: Arc<[Song]> = batch.into();
+        self.queue(|| {
+            let batch = Arc::clone(&batch);
+            move |conn: &Connection| batch.iter().try_for_each(|song| songs::upsert(conn, song))
+        })
+    }
 
-/// Queues a write, and while the queue is full, tries again with a growing pause.
-fn send<W>(writer: &Writer, cancel: &CancelToken, write: impl Fn() -> W) -> Result<Committed, Error>
-where
-    W: FnOnce(&Connection) -> Result<(), Error> + Send + 'static,
-{
-    let mut pause = FIRST_RETRY;
-    loop {
-        match writer.write(write()) {
-            Err(Error::WriterFull) if !cancel.is_cancelled() => {
-                thread::sleep(pause);
-                pause = (pause * 2).min(LAST_RETRY);
+    fn mark_missing(&mut self, paths: Arc<[String]>) -> Result<(), Error> {
+        self.queue(|| {
+            let paths = Arc::clone(&paths);
+            move |conn: &Connection| {
+                paths
+                    .iter()
+                    .try_for_each(|path| songs::mark_missing(conn, path))
             }
-            queued => return queued,
+        })
+    }
+
+    /// Returns once every write queued before this call is committed.
+    fn flush(&mut self) -> Result<(), Error> {
+        self.queue(|| |_: &Connection| Ok(()))?;
+        self.wait_for_commits();
+        Ok(())
+    }
+
+    fn wait_for_commits(&mut self) {
+        while let Some(committed) = self.in_flight.pop_front() {
+            self.wait_for(committed);
         }
+    }
+
+    fn wait_for(&self, committed: Committed) {
+        match committed.blocking_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(%err, folder = self.folder, "a library scan batch failed")
+            }
+            Err(_) => tracing::warn!(
+                folder = self.folder,
+                "the DB writer dropped a library scan batch"
+            ),
+        }
+    }
+
+    /// Queues a write once fewer than [`BATCHES_IN_FLIGHT`] are waiting. While the writer
+    /// queue is full, tries again with a growing pause. Does nothing once cancelled.
+    fn queue<W>(&mut self, write: impl Fn() -> W) -> Result<(), Error>
+    where
+        W: FnOnce(&Connection) -> Result<(), Error> + Send + 'static,
+    {
+        if self.in_flight.len() == BATCHES_IN_FLIGHT
+            && let Some(oldest) = self.in_flight.pop_front()
+        {
+            self.wait_for(oldest);
+        }
+        let mut pause = FIRST_RETRY;
+        while !self.cancel.is_cancelled() {
+            match self.writer.write(write()) {
+                Ok(committed) => {
+                    self.in_flight.push_back(committed);
+                    break;
+                }
+                Err(Error::WriterFull) => {
+                    thread::sleep(pause);
+                    pause = (pause * 2).min(LAST_RETRY);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -274,20 +345,32 @@ fn publish<const N: usize>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::fs::{self, File};
+    use std::iter;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, UNIX_EPOCH};
 
+    use lofty::config::WriteOptions;
+    use lofty::tag::{Accessor, Tag, TagExt, TagType};
     use serde_json::{Map, Value, json};
+    use streamline_core::pool::BackgroundPool;
     use streamline_db::song_id;
     use streamline_db::songs::{self, Song};
 
-    use super::BATCH_SIZE;
+    use super::{BATCH_SIZE, Batches, Walk, add_entries};
     use crate::millis;
-    use crate::testing::TestLibrary;
+    use crate::testing::{TestLibrary, block_on};
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/audio")
+            .join(name)
+    }
 
     fn object(value: Value) -> Map<String, Value> {
         match value {
@@ -324,6 +407,33 @@ mod tests {
         assert_eq!(song.id, song_id(path, 5, mtime));
         assert_eq!((song.file_size, song.file_mtime), (5, mtime));
         assert!(!song.missing);
+    }
+
+    #[test]
+    fn a_scan_reads_the_tags_and_audio_properties() {
+        let test = TestLibrary::new();
+        let path = test.create("tagged.mp3", &fs::read(fixture("mp3-cbr.mp3")).unwrap());
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title("Test Title".to_owned());
+        tag.set_artist("Test Artist".to_owned());
+        tag.set_album("Test Album".to_owned());
+        tag.save_to_path(&path, WriteOptions::default()).unwrap();
+        let untagged = test.create("untagged.mp3", &fs::read(fixture("mp3-cbr.mp3")).unwrap());
+
+        test.scan();
+
+        let song = test.song(&path).unwrap();
+        assert_eq!(song.title.as_deref(), Some("Test Title"));
+        assert_eq!(song.artist.as_deref(), Some("Test Artist"));
+        assert_eq!(song.album.as_deref(), Some("Test Album"));
+        assert_eq!(song.codec.as_deref(), Some("MP3"));
+        assert_eq!((song.sample_rate, song.channels), (Some(44_100), Some(2)));
+        assert!((2.9..3.1).contains(&song.duration_sec.unwrap()));
+        assert!(song.bitrate_kbps.is_some());
+        assert_eq!(
+            test.song(&untagged).unwrap().title.as_deref(),
+            Some("untagged")
+        );
     }
 
     #[test]
@@ -373,7 +483,7 @@ mod tests {
             Some("Edited")
         );
         let after = test.song(&changed).unwrap();
-        assert_ne!(after.title.as_deref(), Some("Edited"));
+        assert_eq!(after.title.as_deref(), Some("changed"));
         assert_eq!(after.file_size, 9);
         assert_ne!(after.id, before.id);
     }
@@ -469,16 +579,7 @@ mod tests {
     fn a_scan_retries_while_the_writer_queue_is_full() {
         let test = TestLibrary::new();
         let song = test.create("a.mp3", b"audio");
-        let (started, wait_for_start) = mpsc::channel();
-        let (release, wait_for_release) = mpsc::channel::<()>();
-        test.writer
-            .write(move |_| {
-                let _ = started.send(());
-                let _ = wait_for_release.recv();
-                Ok(())
-            })
-            .unwrap();
-        wait_for_start.recv().unwrap();
+        let release = test.stall_writer();
         while test.writer.write(|_| Ok(())).is_ok() {}
         let subscription = test.subscribe();
 
@@ -491,6 +592,84 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_waits_for_the_writes_queued_before_it() {
+        let test = TestLibrary::new();
+        test.create("a.mp3", b"audio");
+        test.scan();
+        let release = test.stall_writer();
+        let subscription = test.subscribe();
+
+        test.library.scan(test.folder());
+        test.wait_for_scanning(&subscription, true);
+        thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(test.scan_state().unwrap()["scanning"], Value::Bool(true));
+        drop(release);
+        test.wait_for_scan(&subscription);
+    }
+
+    #[test]
+    fn only_two_batches_wait_in_the_writer_queue() {
+        let test = TestLibrary::new();
+        let cancel = BackgroundPool::new().submit(|cancel| cancel.clone()).join();
+        let cancel = block_on(cancel).unwrap();
+        let release = test.stall_writer();
+        let writer = Arc::clone(&test.writer);
+        let (queued, wait_for_queued) = mpsc::channel();
+        thread::spawn(move || {
+            let mut batches = Batches {
+                writer: &writer,
+                cancel: &cancel,
+                folder: "",
+                in_flight: VecDeque::new(),
+            };
+            for _ in 0..3 {
+                batches.mark_missing(Vec::new().into()).unwrap();
+                queued.send(()).unwrap();
+            }
+        });
+        for _ in 0..2 {
+            wait_for_queued
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+
+        assert!(
+            wait_for_queued
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        drop(release);
+        wait_for_queued
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_file_that_vanishes_while_listing_does_not_cut_the_listing_short() {
+        let test = TestLibrary::new();
+        for name in ["a.mp3", "b.mp3", "c.mp3"] {
+            test.create(name, b"audio");
+        }
+        let mut entries = fs::read_dir(&test.music).unwrap();
+        let first = entries.next().unwrap().unwrap();
+        fs::remove_file(first.path()).unwrap();
+        let mut walk = Walk {
+            files: Vec::new(),
+            complete: true,
+        };
+
+        add_entries(
+            iter::once(Ok(first)).chain(entries),
+            &mut Vec::new(),
+            &mut walk,
+        );
+
+        assert_eq!(walk.files.len(), 2);
+        assert!(walk.complete);
+    }
+
+    #[test]
     fn a_scan_waits_while_a_deck_loads() {
         let test = TestLibrary::new();
         let song = test.create("a.mp3", b"audio");
@@ -498,6 +677,7 @@ mod tests {
         let subscription = test.subscribe();
 
         test.library.scan(test.folder());
+        test.wait_for_scanning(&subscription, true);
         thread::sleep(Duration::from_millis(200));
 
         assert_eq!(test.scan_state().unwrap()["total"], Value::Null);

@@ -43,7 +43,9 @@ pub struct SearchPage {
 /// artist, album or path, without the missing ones. Blank text matches every song.
 ///
 /// Matching ignores case for ASCII only, which is as far as SQLite's `LIKE` goes. Songs
-/// without the sort field come last, and ties sort by path so pages don't overlap.
+/// without the sort field come last, and ties sort by path so pages don't overlap. The total
+/// and the page come from one snapshot, so they agree while a scan writes. It can't run inside
+/// a transaction.
 pub fn search(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Error> {
     let patterns: Vec<String> = query.text.split_whitespace().map(like_pattern).collect();
     let mut conditions = vec!["missing = 0".to_owned()];
@@ -54,11 +56,12 @@ pub fn search(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Erro
         conditions.push(format!("({in_any_field})"));
     }
     let filter = conditions.join(" AND ");
-    let mut params: Vec<&dyn ToSql> = patterns.iter().map(|pattern| pattern as _).collect();
+    let _snapshot = conn.unchecked_transaction()?;
+    let mut parameters: Vec<&dyn ToSql> = patterns.iter().map(|pattern| pattern as _).collect();
 
     let total = conn.query_row(
         &format!("SELECT COUNT(*) FROM songs WHERE {filter}"),
-        params.as_slice(),
+        parameters.as_slice(),
         |row| row.get(0),
     )?;
 
@@ -75,14 +78,14 @@ pub fn search(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Erro
     let limit_number = patterns.len() + 1;
     let offset_number = patterns.len() + 2;
     let limit = query.limit.min(MAX_PAGE_SIZE);
-    params.extend([&limit as &dyn ToSql, &query.offset]);
+    parameters.extend([&limit as &dyn ToSql, &query.offset]);
     let songs = conn
         .prepare(&format!(
             "SELECT * FROM songs WHERE {filter}
              ORDER BY {column} COLLATE NOCASE {direction} NULLS LAST, path
              LIMIT ?{limit_number} OFFSET ?{offset_number}"
         ))?
-        .query_map(params.as_slice(), songs::from_row)?
+        .query_map(parameters.as_slice(), songs::from_row)?
         .collect::<Result<_, _>>()?;
     Ok(SearchPage { songs, total })
 }
@@ -405,6 +408,32 @@ mod tests {
         assert!(past_the_end.songs.is_empty());
         assert_eq!(past_the_end.total, 5);
         assert!(page(0, 0).songs.is_empty());
+    }
+
+    #[test]
+    fn the_total_and_the_page_come_from_one_snapshot() {
+        let (dir, mut conn) = test_db();
+        seed_beatles_and_miles(&conn);
+        let writer = crate::open(&dir.path().join("streamline.db")).unwrap();
+        let mut written = false;
+        // A write that commits while the search runs, as a scan's batch does.
+        conn.progress_handler(
+            1,
+            Some(move || {
+                if !written {
+                    written = true;
+                    insert(&writer, "/music/late.mp3", Some("Late"), None, None);
+                }
+                false
+            }),
+        )
+        .unwrap();
+
+        let page = search(&conn, &query("")).unwrap();
+
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        assert_eq!(search(&conn, &query("")).unwrap().total, 4);
+        assert_eq!(page.songs.len(), page.total as usize);
     }
 
     #[test]

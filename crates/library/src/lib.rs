@@ -109,15 +109,34 @@ impl Library {
     /// The songs that match the query, as [`song_search::search`] finds them. It reads on the
     /// library's read connection, never the writer's, so it works while a scan runs and while
     /// the writer is busy.
+    ///
+    /// Text past [`MAX_SEARCH_TERMS`] terms of [`MAX_SEARCH_TERM_CHARS`] characters is left out.
     pub fn search(&self, query: &SearchQuery) -> Result<SearchPage, Error> {
+        let text = query
+            .text
+            .split_whitespace()
+            .take(MAX_SEARCH_TERMS)
+            .map(|term| term.chars().take(MAX_SEARCH_TERM_CHARS).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let query = SearchQuery {
+            text,
+            ..query.clone()
+        };
         let reader = self
             .shared
             .reader
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        song_search::search(&reader, query)
+        song_search::search(&reader, &query)
     }
 }
+
+/// Search terms past this many are left out, so the query stays within what SQLite accepts.
+const MAX_SEARCH_TERMS: usize = 20;
+
+/// Search terms are cut to this many characters.
+const MAX_SEARCH_TERM_CHARS: usize = 100;
 
 async fn committed(write: oneshot::Receiver<Result<(), Error>>) -> Result<(), Error> {
     write.await.map_err(|_| Error::WriterStopped)?
@@ -343,6 +362,7 @@ mod tests {
     use streamline_db::library_folders;
     use streamline_db::song_search::{SearchPage, SearchQuery, SortDirection, SortField};
 
+    use crate::MAX_SEARCH_TERMS;
     use crate::testing::{TestLibrary, block_on, wait};
 
     fn search_all() -> SearchQuery {
@@ -440,5 +460,28 @@ mod tests {
         let after = test.library.search(&search_all()).unwrap();
         assert_eq!(after.total, 2);
         assert_eq!(titles(&after), ["new", "Old Song"]);
+    }
+
+    #[test]
+    fn search_text_that_is_too_long_is_cut_instead_of_refused() {
+        let test = TestLibrary::new();
+        test.add_song("/a.mp3", "Song");
+        let many_terms = SearchQuery {
+            text: "song ".repeat(2_000),
+            ..search_all()
+        };
+        let long_term = SearchQuery {
+            text: "x".repeat(100_000),
+            ..search_all()
+        };
+        let late_term = SearchQuery {
+            text: format!("{} nothing", "song ".repeat(MAX_SEARCH_TERMS)),
+            ..search_all()
+        };
+
+        assert_eq!(test.library.search(&many_terms).unwrap().total, 1);
+        assert_eq!(test.library.search(&long_term).unwrap().total, 0);
+        // The terms past the limit are left out.
+        assert_eq!(test.library.search(&late_term).unwrap().total, 1);
     }
 }

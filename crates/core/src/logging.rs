@@ -47,9 +47,10 @@ pub fn register_secret(secret: &SecretString) {
     let debug_form = format!("{value:?}");
     let escaped = &debug_form[1..debug_form.len() - 1];
     let mut secrets = SECRETS.lock().unwrap_or_else(PoisonError::into_inner);
-    secrets.push(secret.clone());
-    if escaped != value {
-        secrets.push(SecretString::from(escaped));
+    for form in [value, escaped] {
+        if !secrets.iter().any(|known| known.expose_secret() == form) {
+            secrets.push(SecretString::from(form));
+        }
     }
 }
 
@@ -216,6 +217,23 @@ mod tests {
             redact(&format!("reply={value:?} raw={value}")),
             r#"reply="[REDACTED]" raw=[REDACTED]"#
         );
+    }
+
+    #[test]
+    fn registering_the_same_secret_again_adds_nothing() {
+        let value = r#"reconnecting-"s3cret""#;
+        let count_known = || {
+            SECRETS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter(|known| known.expose_secret().contains("reconnecting-"))
+                .count()
+        };
+        register_secret(&SecretString::from(value));
+        let after_first = count_known();
+        register_secret(&SecretString::from(value));
+        assert_eq!(count_known(), after_first);
     }
 
     #[test]

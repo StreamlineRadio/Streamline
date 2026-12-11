@@ -34,10 +34,12 @@ fn run_engine(
     let mut builder = GraphBuilder::new();
     let output_node = builder.add(Busy(render_time));
     let (writer, _reader) = block_ring(8);
+    let (fan_out, _fan_out_reader) = block_ring(8);
     let engine = Engine::start(
         builder.compile(output_node).unwrap(),
         EngineClock::new(state),
         writer,
+        fan_out,
     )
     .unwrap();
     drive();

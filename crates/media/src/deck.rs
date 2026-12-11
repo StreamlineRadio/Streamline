@@ -262,6 +262,7 @@ impl DeckOutput {
         let length = FADE_FRAMES.min(out.len() / 2);
         let (read, _) = self.ring.pop_partial_slice(&mut out[..2 * length]);
         let frames = read.len() / 2;
+        self.fade_in(&mut out[..2 * frames]);
         for (index, frame) in out[..2 * frames]
             .as_chunks_mut::<2>()
             .0

@@ -465,8 +465,10 @@ fn a_coarse_seek_lands_near_the_position_and_reports_where() {
     }
 }
 
-#[test]
-fn seeking_while_playing_fades_instead_of_clicking() {
+/// Plays a 20 s WAV that holds 0.25 block by block, like the engine, and sends each seek at its
+/// block. Stops 20 blocks after the last seek has landed. Returns the left channel as played, with
+/// silence where the deck had nothing.
+fn play_with_seeks(seeks: &[(usize, f64)]) -> Vec<f32> {
     let directory = tempfile::tempdir().unwrap();
     let song = directory.path().join("song.wav");
     write_wav(&song, ENGINE_SAMPLE_RATE, 20 * ENGINE_SAMPLE_RATE, |_| 0.25);
@@ -474,37 +476,56 @@ fn seeking_while_playing_fades_instead_of_clicking() {
     deck.load(&song);
     assert_loaded(next_event(&deck, &mut output), &song);
 
-    // The left channel as the engine plays it: silence where the deck has nothing.
-    let mut played: Vec<f32> = Vec::new();
+    let last = Duration::from_secs_f64(seeks.last().unwrap().1);
+    let mut played = Vec::new();
     let mut block = [0.0; 2 * 256];
-    let mut seeked_at = None;
+    let mut landed_at = None;
     let deadline = Instant::now() + Duration::from_secs(10);
     for count in 0.. {
-        if count == 20 {
-            deck.seek(Duration::from_secs(5), SeekMode::Exact);
+        for (at, seconds) in seeks {
+            if *at == count {
+                deck.seek(Duration::from_secs_f64(*seconds), SeekMode::Exact);
+            }
         }
         let frames = output.read(&mut block);
         block[2 * frames..].fill(0.0);
         played.extend(block.iter().step_by(2));
-        if let Ok(event) = deck.events().try_recv() {
-            let position = Duration::from_secs(5);
-            assert_eq!(event, DeckEvent::Seeked { position });
-            seeked_at = Some(count);
+        if let Ok(DeckEvent::Seeked { position }) = deck.events().try_recv()
+            && position == last
+        {
+            landed_at = Some(count);
         }
-        if seeked_at.is_some_and(|at| count >= at + 20) {
+        if landed_at.is_some_and(|at| count >= at + 20) {
             break;
         }
-        assert!(Instant::now() < deadline, "the seek did not finish");
+        assert!(Instant::now() < deadline, "the seeks did not finish");
         thread::sleep(Duration::from_millis(2));
     }
+    played
+}
 
-    let largest_step = played
+fn largest_step(played: &[f32]) -> f32 {
+    played
         .windows(2)
         .map(|pair| (pair[1] - pair[0]).abs())
-        .fold(0.0, f32::max);
-    assert!(largest_step < 0.01, "a step of {largest_step}");
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn seeking_while_playing_fades_instead_of_clicking() {
+    let played = play_with_seeks(&[(20, 5.0)]);
+    let step = largest_step(&played);
+    assert!(step < 0.01, "a step of {step}");
     let silent = played.iter().filter(|value| **value == 0.0).count();
     assert!(silent <= 2_400, "{silent} frames of silence");
+}
+
+#[test]
+fn scrubbing_while_playing_fades_every_switch() {
+    // Two seeks at once switch twice in a row, before the first switch has faded in.
+    let played = play_with_seeks(&[(20, 5.0), (20, 8.0), (21, 6.0), (22, 9.0), (23, 7.0)]);
+    let step = largest_step(&played);
+    assert!(step < 0.01, "a step of {step}");
 }
 
 #[test]

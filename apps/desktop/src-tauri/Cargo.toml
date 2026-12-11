@@ -13,10 +13,12 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 streamline-core = { path = "../../../crates/core" }
+serde = { version = "1", features = ["derive"] }
 specta = "=2.0.0-rc.29"
 specta-typescript = "=0.0.16"
 tauri = { version = "2", features = [] }
 tauri-specta = { version = "=2.0.0-rc.30", features = ["typescript"] }
+tokio = { version = "1", features = ["sync"] }
 tracing = "0.1"
 
 [dev-dependencies]

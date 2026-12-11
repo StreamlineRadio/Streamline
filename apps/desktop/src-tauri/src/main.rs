@@ -4,11 +4,16 @@ mod ipc;
 mod lifecycle;
 #[cfg(test)]
 mod security_tests;
+mod state;
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::logging;
 use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
+use streamline_core::store::Store;
 
 fn main() {
     let context = tauri::generate_context!();
@@ -32,7 +37,10 @@ fn main() {
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
         .manage(background_pool)
+        .manage(Arc::new(Store::new(store_epoch())))
+        .manage(state::StoreSubscriptions::default())
         .manage(paths)
+        .on_window_event(state::on_window_event)
         .setup(lifecycle::start)
         .build(context)
         .expect("error while building Streamline")
@@ -40,4 +48,12 @@ fn main() {
 
     drop(log_guard);
     std::process::exit(exit_code);
+}
+
+/// Differs from run to run, so a subscriber can tell a restarted store apart.
+fn store_epoch() -> u32 {
+    let since_unix_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    since_unix_epoch.as_secs() as u32
 }

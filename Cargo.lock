@@ -3255,6 +3255,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 name = "streamline"
 version = "0.0.1"
 dependencies = [
+ "serde",
  "serde_json",
  "specta",
  "specta-typescript",
@@ -3262,6 +3263,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-specta",
+ "tokio",
  "tracing",
 ]
 
@@ -3283,6 +3285,10 @@ dependencies = [
  "num_cpus",
  "rayon",
  "secrecy",
+ "serde",
+ "serde_json",
+ "specta",
+ "specta-typescript",
  "tempfile",
  "thread-priority",
  "tokio",

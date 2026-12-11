@@ -3053,6 +3053,7 @@ version = "0.0.1"
 name = "streamline-core"
 version = "0.0.1"
 dependencies = [
+ "dirs",
  "tokio",
 ]
 

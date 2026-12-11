@@ -11,6 +11,7 @@ pub mod module_instances;
 mod schema_tests;
 pub mod secrets;
 pub mod settings;
+pub mod song_search;
 pub mod songs;
 mod writer;
 

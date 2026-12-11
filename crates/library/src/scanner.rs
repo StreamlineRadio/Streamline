@@ -347,7 +347,6 @@ fn publish<const N: usize>(
 mod tests {
     use std::collections::VecDeque;
     use std::fs::{self, File};
-    use std::iter;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -362,7 +361,7 @@ mod tests {
     use streamline_db::song_id;
     use streamline_db::songs::{self, Song};
 
-    use super::{BATCH_SIZE, Batches, Walk, add_entries};
+    use super::{BATCH_SIZE, Batches};
     use crate::millis;
     use crate::testing::{TestLibrary, block_on};
 
@@ -645,8 +644,11 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_file_that_vanishes_while_listing_does_not_cut_the_listing_short() {
+        use super::{Walk, add_entries};
+
         let test = TestLibrary::new();
         for name in ["a.mp3", "b.mp3", "c.mp3"] {
             test.create(name, b"audio");
@@ -660,7 +662,7 @@ mod tests {
         };
 
         add_entries(
-            iter::once(Ok(first)).chain(entries),
+            std::iter::once(Ok(first)).chain(entries),
             &mut Vec::new(),
             &mut walk,
         );

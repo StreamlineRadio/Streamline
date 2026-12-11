@@ -4,11 +4,12 @@
 
 	type Levels = readonly [left: number, right: number];
 
-	let { peak, rms }: { peak: Levels; rms: Levels } = $props();
+	let { peak, rmsLevels }: { peak: Levels; rmsLevels: Levels } = $props();
 
 	const toDb = (linear: number) =>
 		linear > 0 ? Math.max(FLOOR_DB, 20 * Math.log10(linear)) : FLOOR_DB;
-	const toPercent = (linear: number) => ((toDb(linear) - FLOOR_DB) / -FLOOR_DB) * 100;
+	const toPercent = (linear: number) =>
+		Math.min(100, ((toDb(linear) - FLOOR_DB) / -FLOOR_DB) * 100);
 </script>
 
 <div class="flex h-full w-full gap-px">
@@ -17,13 +18,14 @@
 			<div class="absolute inset-0 bg-primary-800"></div>
 			<div
 				class="meter-fill absolute inset-0"
-				style="clip-path: inset({100 - toPercent(rms[channel])}% 0 0 0)"
+				style="clip-path: inset({100 - toPercent(rmsLevels[channel])}% 0 0 0)"
 			></div>
 			<div class="meter-segments pointer-events-none absolute inset-0"></div>
 			<div
-				class="meter-peak absolute right-0 left-0 h-0.5 rounded-sm"
-				class:bg-primary-300={toDb(peak[channel]) < CLIPPING_DB}
-				class:peak-clipping={toDb(peak[channel]) >= CLIPPING_DB}
+				class={[
+					'meter-peak absolute right-0 left-0 h-0.5 rounded-sm',
+					toDb(peak[channel]) < CLIPPING_DB ? 'bg-primary-300' : 'peak-clipping'
+				]}
 				style="bottom: calc({toPercent(peak[channel])}% - 1px)"
 			></div>
 		</div>

@@ -19,8 +19,8 @@ pub struct BlockLevel {
 }
 
 impl BlockLevel {
-    /// A NaN sample counts for neither: a block with one would otherwise poison the RMS of
-    /// every window it is in.
+    /// A block with a NaN sample adds no energy: it would otherwise poison the RMS of every
+    /// window it is in. Its peak still counts the other samples.
     pub fn of(block: &Block) -> Self {
         let mut level = Self::default();
         for (channel, samples) in block.iter().enumerate() {

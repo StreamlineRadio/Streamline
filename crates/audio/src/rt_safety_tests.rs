@@ -16,7 +16,7 @@ use crate::fan_out::FanOut;
 use crate::graph::{GraphBuilder, swap_channel};
 use crate::levels::level_ring;
 use crate::parameter::parameter;
-use crate::test_nodes::{Gain, RampedGain, Sine, constant_graph};
+use crate::test_nodes::{Constant, Gain, RampedGain, Sine, constant_graph};
 
 fn allocations_in(work: impl FnOnce()) -> u32 {
     reset_violation_count();
@@ -147,7 +147,14 @@ fn a_stalled_fan_out_never_stalls_rendering() {
     })
     .unwrap();
     let (writer, _reader) = block_ring(4);
-    let engine = Engine::start(constant_graph(0.5), FreeRunning, writer, feed).unwrap();
+    // 16 nodes fill the feed in 32 blocks.
+    let mut builder = GraphBuilder::new();
+    let output_node = builder.add(Constant(0.5));
+    for _ in 1..16 {
+        builder.add(Constant(0.5));
+    }
+    let graph = builder.compile(output_node).unwrap();
+    let engine = Engine::start(graph, FreeRunning, writer, feed).unwrap();
     wait_for_blocks(&engine, 1);
 
     // The consumer is stuck from its first frame on, so the feed fills and overflows.

@@ -36,7 +36,7 @@ struct Window {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Frame {
     peak: [f32; CHANNELS],
-    rms: [f32; CHANNELS],
+    rms_level: [f32; CHANNELS],
 }
 
 impl Window {
@@ -71,7 +71,7 @@ impl Window {
         let samples = (WINDOW_BLOCKS * BLOCK_FRAMES) as f64;
         Frame {
             peak: peak.map(|channel_peak| channel_peak.min(f32::MAX)),
-            rms: sum_squares
+            rms_level: sum_squares
                 .map(|channel_sum| ((channel_sum / samples).sqrt() as f32).min(f32::MAX)),
         }
     }
@@ -128,7 +128,7 @@ pub fn meter_publisher(store: Arc<Store>) -> impl FnMut(&[LevelEntry]) + Send + 
             meter.published = Some(frame);
             let mut changes = Map::new();
             changes.insert("peak".into(), json!(frame.peak));
-            changes.insert("rms".into(), json!(frame.rms));
+            changes.insert("rms".into(), json!(frame.rms_level));
             if let Err(err) = store.publish(&instance(node), METERS_INTERFACE, changes) {
                 tracing::error!(?err, node, "a meter was not published");
             }
@@ -199,7 +199,7 @@ mod tests {
         let frame = filled_window(level(0.5, 0.25)).frame();
 
         assert_close(frame.peak, [0.5, 0.25]);
-        assert_close(frame.rms, [0.5, 0.25]);
+        assert_close(frame.rms_level, [0.5, 0.25]);
     }
 
     #[test]
@@ -207,7 +207,7 @@ mod tests {
         let frame = filled_window(sine_and_square()).frame();
 
         assert_close(frame.peak, [1.0, 0.5]);
-        assert_close(frame.rms, [std::f64::consts::FRAC_1_SQRT_2, 0.5]);
+        assert_close(frame.rms_level, [std::f64::consts::FRAC_1_SQRT_2, 0.5]);
     }
 
     #[test]
@@ -220,7 +220,7 @@ mod tests {
 
         let frame = window.frame();
 
-        assert_close(frame.rms, [(1.0 / WINDOW_BLOCKS as f64).sqrt(), 0.0]);
+        assert_close(frame.rms_level, [(1.0 / WINDOW_BLOCKS as f64).sqrt(), 0.0]);
         assert_close(frame.peak, [1.0, 0.0]);
     }
 
@@ -229,7 +229,10 @@ mod tests {
         let mut window = Window::new();
         window.push(level(1.0, 1.0));
 
-        assert_close(window.frame().rms, [(1.0 / WINDOW_BLOCKS as f64).sqrt(); 2]);
+        assert_close(
+            window.frame().rms_level,
+            [(1.0 / WINDOW_BLOCKS as f64).sqrt(); 2],
+        );
     }
 
     #[test]
@@ -245,7 +248,7 @@ mod tests {
 
         let frame = window.frame();
         assert_eq!(frame.peak, [0.0, 0.0]);
-        assert_eq!(frame.rms, [0.0, 0.0]);
+        assert_eq!(frame.rms_level, [0.0, 0.0]);
     }
 
     #[test]
@@ -255,7 +258,7 @@ mod tests {
         window.clear();
 
         assert_eq!(window.frame().peak, [0.0, 0.0]);
-        assert_eq!(window.frame().rms, [0.0, 0.0]);
+        assert_eq!(window.frame().rms_level, [0.0, 0.0]);
     }
 
     #[test]
@@ -269,7 +272,7 @@ mod tests {
         let frame = window.frame();
 
         assert_eq!(frame.peak, [f32::MAX, 0.0]);
-        assert_eq!(frame.rms, [f32::MAX, 0.0]);
+        assert_eq!(frame.rms_level, [f32::MAX, 0.0]);
     }
 
     fn live_values(subscription: &Subscription) -> Option<Vec<LiveValue>> {

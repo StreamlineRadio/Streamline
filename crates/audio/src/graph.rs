@@ -1,0 +1,396 @@
+//! The routing graph: nodes joined by edges, compiled off the real-time threads into a
+//! render order with preallocated buffers, then swapped in on the render thread.
+
+use std::mem;
+
+use rtrb::{Consumer, Producer, PushError, RingBuffer};
+
+use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
+use crate::{Block, SILENCE};
+
+/// A processing step in the graph. `process` runs on the render thread.
+pub trait Node: Send {
+    /// `input` is the sum of every edge into this node, or silence when there are none.
+    fn process(&mut self, input: &Block, output: &mut Block);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeId(usize);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GraphError {
+    Cycle,
+}
+
+#[derive(Default)]
+pub struct GraphBuilder {
+    nodes: Vec<Box<dyn Node>>,
+    edges: Vec<(NodeId, NodeId)>,
+}
+
+impl GraphBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, node: impl Node + 'static) -> NodeId {
+        self.nodes.push(Box::new(node));
+        NodeId(self.nodes.len() - 1)
+    }
+
+    pub fn connect(&mut self, from: NodeId, to: NodeId) {
+        self.edges.push((from, to));
+    }
+
+    /// Orders the nodes so every node renders after its inputs, and preallocates the buffers.
+    pub fn compile(self, output_node: NodeId) -> Result<Graph, GraphError> {
+        let node_count = self.nodes.len();
+        let mut incoming_edges = vec![0usize; node_count];
+        for (_, to) in &self.edges {
+            incoming_edges[to.0] += 1;
+        }
+        let mut ready: Vec<usize> = (0..node_count)
+            .filter(|&node| incoming_edges[node] == 0)
+            .collect();
+        let mut order = Vec::with_capacity(node_count);
+        while let Some(node) = ready.pop() {
+            order.push(node);
+            for (from, to) in &self.edges {
+                if from.0 == node {
+                    incoming_edges[to.0] -= 1;
+                    if incoming_edges[to.0] == 0 {
+                        ready.push(to.0);
+                    }
+                }
+            }
+        }
+        if order.len() < node_count {
+            return Err(GraphError::Cycle);
+        }
+
+        let mut position = vec![0; node_count];
+        for (index, &node) in order.iter().enumerate() {
+            position[node] = index;
+        }
+        let sources = order
+            .iter()
+            .map(|&node| {
+                self.edges
+                    .iter()
+                    .filter(|(_, to)| to.0 == node)
+                    .map(|(from, _)| position[from.0])
+                    .collect()
+            })
+            .collect();
+        let mut levels = vec![
+            LevelEntry {
+                node: 0,
+                level: BlockLevel::default()
+            };
+            node_count
+        ];
+        for (node, &index) in position.iter().enumerate() {
+            levels[index].node = if node == output_node.0 {
+                MASTER_NODE
+            } else {
+                node as u32
+            };
+        }
+        let mut ordered_nodes: Vec<_> = self
+            .nodes
+            .into_iter()
+            .enumerate()
+            .map(|(node, boxed)| (position[node], boxed))
+            .collect();
+        ordered_nodes.sort_by_key(|(index, _)| *index);
+
+        Ok(Graph {
+            nodes: ordered_nodes.into_iter().map(|(_, boxed)| boxed).collect(),
+            sources,
+            outputs: vec![SILENCE; node_count],
+            input: Box::new(SILENCE),
+            output_index: position[output_node.0],
+            levels,
+        })
+    }
+}
+
+/// A compiled graph. Rendering it never allocates.
+pub struct Graph {
+    /// In render order: every node comes after its inputs.
+    nodes: Vec<Box<dyn Node>>,
+    /// For each node, the render-order indexes of the nodes feeding it.
+    sources: Vec<Vec<usize>>,
+    outputs: Vec<Block>,
+    input: Box<Block>,
+    output_index: usize,
+    /// What the last render measured of each node's output, in render order.
+    levels: Vec<LevelEntry>,
+}
+
+impl Graph {
+    pub fn render(&mut self) {
+        for index in 0..self.nodes.len() {
+            *self.input = SILENCE;
+            for &source in &self.sources[index] {
+                for (input_channel, source_channel) in
+                    self.input.iter_mut().zip(&self.outputs[source])
+                {
+                    for (input_sample, source_sample) in
+                        input_channel.iter_mut().zip(source_channel)
+                    {
+                        *input_sample += source_sample;
+                    }
+                }
+            }
+            self.nodes[index].process(&self.input, &mut self.outputs[index]);
+            self.levels[index].level = BlockLevel::of(&self.outputs[index]);
+        }
+    }
+
+    /// What the last render measured of every node's output.
+    pub fn levels(&self) -> &[LevelEntry] {
+        &self.levels
+    }
+
+    /// The last rendered block of the graph's output node.
+    pub fn output(&self) -> &Block {
+        &self.outputs[self.output_index]
+    }
+}
+
+/// Graphs waiting to be swapped in. The way back holds one more: a swap between `send`'s
+/// collect and its push retires a graph that collect didn't see.
+const PENDING_GRAPHS: usize = 4;
+
+/// The control side of the swap: sends compiled graphs and drops the ones swapped out.
+pub struct GraphSender {
+    incoming: Producer<Box<Graph>>,
+    retired: Consumer<Box<Graph>>,
+}
+
+/// The render thread's side of the swap.
+pub struct GraphReceiver {
+    incoming: Consumer<Box<Graph>>,
+    retired: Producer<Box<Graph>>,
+}
+
+pub fn swap_channel() -> (GraphSender, GraphReceiver) {
+    let (incoming_producer, incoming_consumer) = RingBuffer::new(PENDING_GRAPHS);
+    let (retired_producer, retired_consumer) = RingBuffer::new(PENDING_GRAPHS + 1);
+    (
+        GraphSender {
+            incoming: incoming_producer,
+            retired: retired_consumer,
+        },
+        GraphReceiver {
+            incoming: incoming_consumer,
+            retired: retired_producer,
+        },
+    )
+}
+
+impl GraphSender {
+    /// Queues a graph for the render thread. Gives it back when too many are still pending.
+    pub fn send(&mut self, graph: Graph) -> Result<(), Graph> {
+        self.collect();
+        self.incoming
+            .push(Box::new(graph))
+            .map_err(|PushError::Full(graph)| *graph)
+    }
+
+    /// Drops the graphs the render thread has swapped out.
+    pub fn collect(&mut self) {
+        while self.retired.pop().is_ok() {}
+    }
+}
+
+impl GraphReceiver {
+    /// Swaps in the next pending graph, if any. Never frees memory: the old graph goes back
+    /// to the sender, and a pending graph waits while the way back is full.
+    pub fn swap_in(&mut self, current: &mut Box<Graph>) {
+        if self.retired.is_full() {
+            return;
+        }
+        if let Ok(mut next) = self.incoming.pop() {
+            mem::swap(current, &mut next);
+            // Can't fail: this is the only producer and the ring isn't full.
+            let _ = self.retired.push(next);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_nodes::{Constant, Gain, constant_graph, drop_flag_graph, filled};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn rendered(mut graph: Graph) -> Block {
+        graph.render();
+        *graph.output()
+    }
+
+    #[test]
+    fn a_source_reaches_the_output() {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.25));
+        let output_node = builder.add(Gain(2.0));
+        builder.connect(source, output_node);
+
+        let block = rendered(builder.compile(output_node).unwrap());
+
+        assert_eq!(block, filled(0.5));
+    }
+
+    #[test]
+    fn fan_in_sums() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Gain(1.0));
+        let first = builder.add(Constant(0.25));
+        let second = builder.add(Constant(0.5));
+        builder.connect(first, output_node);
+        builder.connect(second, output_node);
+
+        let block = rendered(builder.compile(output_node).unwrap());
+
+        assert_eq!(block, filled(0.75));
+    }
+
+    #[test]
+    fn fan_out_feeds_every_target() {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.25));
+        let doubled = builder.add(Gain(2.0));
+        let halved = builder.add(Gain(0.5));
+        let output_node = builder.add(Gain(1.0));
+        builder.connect(source, doubled);
+        builder.connect(source, halved);
+        builder.connect(doubled, output_node);
+        builder.connect(halved, output_node);
+
+        let block = rendered(builder.compile(output_node).unwrap());
+
+        assert_eq!(block, filled(0.625));
+    }
+
+    fn sorted_levels(graph: &Graph) -> Vec<LevelEntry> {
+        let mut levels = graph.levels().to_vec();
+        levels.sort_by_key(|entry| entry.node);
+        levels
+    }
+
+    #[test]
+    fn rendering_measures_every_nodes_output() {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.25));
+        let output_node = builder.add(Gain(2.0));
+        builder.connect(source, output_node);
+        let mut graph = builder.compile(output_node).unwrap();
+
+        graph.render();
+
+        assert_eq!(
+            sorted_levels(&graph),
+            [
+                LevelEntry {
+                    node: 0,
+                    level: BlockLevel::of(&filled(0.25))
+                },
+                LevelEntry {
+                    node: MASTER_NODE,
+                    level: BlockLevel::of(&filled(0.5))
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_level_keeps_the_builder_index_of_its_node_whatever_the_render_order() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Gain(1.0));
+        let source = builder.add(Constant(0.25));
+        let other_source = builder.add(Constant(0.5));
+        builder.connect(source, output_node);
+        builder.connect(other_source, output_node);
+        let mut graph = builder.compile(output_node).unwrap();
+
+        graph.render();
+
+        let nodes: Vec<_> = sorted_levels(&graph)
+            .iter()
+            .map(|entry| (entry.node, entry.level.peak[0]))
+            .collect();
+        assert_eq!(nodes, [(1, 0.25), (2, 0.5), (MASTER_NODE, 0.75)]);
+    }
+
+    #[test]
+    fn a_node_without_inputs_gets_silence() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Gain(1.0));
+
+        let block = rendered(builder.compile(output_node).unwrap());
+
+        assert_eq!(block, SILENCE);
+    }
+
+    #[test]
+    fn cycles_are_rejected() {
+        let mut builder = GraphBuilder::new();
+        let first = builder.add(Gain(1.0));
+        let second = builder.add(Gain(1.0));
+        builder.connect(first, second);
+        builder.connect(second, first);
+
+        assert_eq!(builder.compile(first).err(), Some(GraphError::Cycle));
+    }
+
+    #[test]
+    fn a_self_loop_is_a_cycle() {
+        let mut builder = GraphBuilder::new();
+        let node = builder.add(Gain(1.0));
+        builder.connect(node, node);
+
+        assert_eq!(builder.compile(node).err(), Some(GraphError::Cycle));
+    }
+
+    #[test]
+    fn a_sent_graph_is_swapped_in_and_the_old_one_dropped_by_the_sender() {
+        let old_dropped = Arc::new(AtomicBool::new(false));
+        let mut current = Box::new(drop_flag_graph(old_dropped.clone()));
+        let (mut sender, mut receiver) = swap_channel();
+
+        receiver.swap_in(&mut current);
+        current.render();
+        assert_eq!(*current.output(), SILENCE);
+
+        assert!(sender.send(constant_graph(0.5)).is_ok());
+        receiver.swap_in(&mut current);
+        current.render();
+        assert_eq!(*current.output(), filled(0.5));
+        assert!(!old_dropped.load(Ordering::SeqCst));
+
+        sender.collect();
+        assert!(old_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_swap_between_collect_and_push_leaves_no_graph_pending() {
+        let mut current = Box::new(constant_graph(0.0));
+        let (mut sender, mut receiver) = swap_channel();
+        for value in [1.0, 2.0, 3.0, 4.0] {
+            assert!(sender.send(constant_graph(value)).is_ok());
+        }
+
+        sender.collect();
+        receiver.swap_in(&mut current);
+        assert!(sender.incoming.push(Box::new(constant_graph(5.0))).is_ok());
+
+        for _ in 0..6 {
+            receiver.swap_in(&mut current);
+            current.render();
+        }
+        assert_eq!(current.output()[0][0], 5.0);
+    }
+}

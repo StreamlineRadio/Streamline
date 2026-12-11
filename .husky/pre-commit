@@ -1,14 +1,6 @@
 #!/bin/sh
 
-LINT_STAGED="./node_modules/.bin/lint-staged"
-PACKAGES="packages/streamline packages/shared packages/modules packages/audio-worklet"
-
-LINT_FAILED=0
-for pkg in $PACKAGES; do
-  "$LINT_STAGED" --cwd "$pkg" || LINT_FAILED=1
-done
-
-if [ $LINT_FAILED -ne 0 ]; then
+if ! pnpm exec lint-staged; then
   echo ""
   echo "┌─────────────────────────────────────────────────────────────┐"
   echo "│                   Linting failed!                           │"

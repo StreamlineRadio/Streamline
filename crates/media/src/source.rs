@@ -9,12 +9,17 @@ use symphonia::core::formats::{
 };
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet as SymphoniaPacket;
 use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
 
 use crate::{LoadError, SeekMode};
 
 /// Packets in a row that may fail to decode before the rest of the file counts as corrupt.
 const MAX_DECODE_ERRORS: usize = 100;
+
+/// An MP3 frame can take part of its audio data from the bit reservoir of up to this many frames
+/// before it.
+const RESERVOIR_FRAMES: u64 = 4;
 
 /// A probed file with a decoder for its first audio track.
 pub(crate) struct Source {
@@ -24,10 +29,13 @@ pub(crate) struct Source {
     time_base: TimeBase,
     pub sample_rate: u32,
     pub duration: Option<Duration>,
-    /// An MP3 without a LAME or Xing tag only has a length guessed from its bitrate. Symphonia
-    /// cuts the audio off at that guess, which drops the end of a VBR file, so its end trim is
-    /// ignored and it has no `duration`.
-    guessed_length: bool,
+    /// An MP3 without a LAME or Xing tag only has a length guessed from its bitrate, ending at
+    /// this timestamp. Symphonia cuts the audio off at the guess and refuses seeks past it, which
+    /// drops the end of a VBR file, so its end trim is ignored and it has no `duration`.
+    guessed_end: Option<Timestamp>,
+    /// A seek past `guessed_end` lands on the guess. The packets from there to the position are
+    /// read without decoding, up to the bit reservoir.
+    reading_past_guess: bool,
     /// After an exact seek: the position in seconds. Decoded audio before it is dropped.
     skip_to: Option<f64>,
     /// Where the audio since the last seek starts, once a packet after it is decoded.
@@ -72,6 +80,10 @@ impl Source {
             .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
             .map_err(load_error)?;
         let guessed_length = codec_params.codec == CODEC_ID_MP3 && track.padding.is_none();
+        let guessed_end = track
+            .num_frames
+            .filter(|_| guessed_length)
+            .and_then(|frames| Timestamp::try_from(frames).ok());
         let duration = track
             .num_frames
             .filter(|_| !guessed_length)
@@ -88,7 +100,8 @@ impl Source {
             time_base,
             sample_rate,
             duration,
-            guessed_length,
+            guessed_end,
+            reading_past_guess: false,
             skip_to: None,
             landed: None,
             decoded: Vec::new(),
@@ -105,11 +118,30 @@ impl Source {
             SeekMode::Exact => SymphoniaSeekMode::Accurate,
             SeekMode::Coarse => SymphoniaSeekMode::Coarse,
         };
-        let track_id = Some(self.track_id);
-        self.format
-            .seek(symphonia_mode, SeekTo::Time { time, track_id })?;
+        let track_id = self.track_id;
+        let seeked = self.format.seek(
+            symphonia_mode,
+            SeekTo::Time {
+                time,
+                track_id: Some(track_id),
+            },
+        );
+        self.reading_past_guess = false;
+        match (seeked, self.guessed_end) {
+            (Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)), Some(ts)) => {
+                self.format.seek(
+                    SymphoniaSeekMode::Accurate,
+                    SeekTo::Timestamp { ts, track_id },
+                )?;
+                self.reading_past_guess = true;
+            }
+            (seeked, _) => {
+                seeked?;
+            }
+        }
         self.decoder.reset();
-        self.skip_to = (mode == SeekMode::Exact).then_some(position.as_secs_f64());
+        self.skip_to =
+            (mode == SeekMode::Exact || self.reading_past_guess).then_some(position.as_secs_f64());
         Ok(())
     }
 
@@ -121,10 +153,13 @@ impl Source {
             let Some(mut packet) = self.format.next_packet()? else {
                 return Ok(None);
             };
-            if self.guessed_length {
+            if self.guessed_end.is_some() {
                 packet.trim_end = Frames::ZERO;
             }
             if packet.track_id != self.track_id {
+                continue;
+            }
+            if self.reading_past_guess && self.before_the_reservoir(&packet) {
                 continue;
             }
             match self.decoder.decode(&packet) {
@@ -166,6 +201,14 @@ impl Source {
             self.skip_to = None;
         }
         skip
+    }
+
+    /// Whether the packet lies more than `RESERVOIR_FRAMES` frames before the one that holds the
+    /// position of a seek.
+    fn before_the_reservoir(&self, packet: &SymphoniaPacket) -> bool {
+        let frames = Frames::new((RESERVOIR_FRAMES + 1) * packet.dur.get());
+        let reservoir_end = self.seconds_at(packet.pts.saturating_add(frames));
+        self.skip_to.is_some_and(|skip_to| reservoir_end < skip_to)
     }
 
     fn seconds_at(&self, timestamp: Timestamp) -> f64 {

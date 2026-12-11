@@ -588,6 +588,44 @@ fn a_seek_without_a_song_does_nothing() {
     assert_eq!(output.position(), 0);
 }
 
+/// An MP3 without a Xing or LAME tag whose first frames are bigger than the rest: 3 s of the
+/// 192 kbps CBR fixture without its Info frame, then the 3 s VBR fixture. Symphonia guesses its
+/// length from the first frames, about 4 s.
+fn write_mp3_with_a_short_length_guess(path: &Path) {
+    let cbr = std::fs::read(fixture("mp3-cbr.mp3")).unwrap();
+    let vbr = std::fs::read(fixture("mp3-vbr-notoc.mp3")).unwrap();
+    // Both files start with a 20-byte ID3v2 tag, and the CBR file's first frame (626 bytes) is its
+    // Info tag.
+    let mut mp3 = cbr[20 + 626..].to_vec();
+    mp3.extend_from_slice(&vbr[20..]);
+    std::fs::write(path, mp3).unwrap();
+}
+
+#[test]
+fn an_mp3_seeks_past_a_length_guess_that_is_too_short() {
+    let directory = tempfile::tempdir().unwrap();
+    let song = directory.path().join("short-guess.mp3");
+    write_mp3_with_a_short_length_guess(&song);
+    let (deck, mut output) = new_deck();
+    deck.load(&song);
+    assert_loaded(next_event(&deck, &mut output), &song);
+    let reference = read_to_end(&mut output);
+    let seconds = reference.len() as f64 / 2.0 / f64::from(ENGINE_SAMPLE_RATE);
+    assert!(seconds > 5.9, "{seconds} s");
+
+    let position = Duration::from_secs(5);
+    deck.seek(position, SeekMode::Exact);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked { position }
+    );
+    let audio = read_frames(&mut output, 7_200);
+    assert_eq!(audio.len(), 2 * 7_200, "the song ended at the guess");
+    let frame = engine_frames(5.0) as usize;
+    let offset = offset_from(&reference, frame + 4_800, &audio[2 * 4_800..], 600);
+    assert!(offset.abs() <= 2, "{offset} frames off");
+}
+
 /// Seeks every format 5 times each way and checks the p95 time until the deck plays at the new
 /// position against the SPK-06 target.
 fn assert_seek_time(read_gate: &Arc<ReadGate>) {

@@ -1,2 +1,4 @@
 packages:
   - 'apps/desktop/ui'
+  - 'sdk/js/*'
+  - 'scripts'

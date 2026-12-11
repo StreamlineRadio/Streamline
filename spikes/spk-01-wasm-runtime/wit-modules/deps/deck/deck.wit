@@ -1,0 +1,30 @@
+package streamline:deck@1.0.0;
+
+interface types {
+	record song-ref {
+		id: u64,
+		title: string,
+	}
+
+	variant call-error {
+		unavailable,
+		denied,
+		unsupported,
+		failed(string),
+	}
+}
+
+/// Exported by a module that implements `streamline:deck@1`.
+interface commands {
+	use types.{song-ref, call-error};
+
+	load: func(song: song-ref) -> result<string, call-error>;
+}
+
+/// Imported by a module that requires `streamline:deck@1`: the same functions, with the target
+/// instance first. The host forwards each call to that instance's `commands`.
+interface client {
+	use types.{song-ref, call-error};
+
+	load: func(deck: string, song: song-ref) -> result<string, call-error>;
+}

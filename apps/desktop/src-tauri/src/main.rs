@@ -19,8 +19,8 @@ fn main() {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Streamline starting");
 
     let exit_code = tauri::Builder::default()
-        .invoke_handler(ipc::builder().invoke_handler())
         .manage(Lifecycle::new())
+        .invoke_handler(ipc::builder().invoke_handler())
         .manage(paths)
         .setup(lifecycle::start)
         .build(context)

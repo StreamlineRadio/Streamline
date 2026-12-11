@@ -3598,6 +3598,10 @@ dependencies = [
  "assert_no_alloc",
  "audio_thread_priority",
  "rtrb",
+ "serde_json",
+ "streamline-core",
+ "thread-priority",
+ "tokio",
  "tracing",
 ]
 

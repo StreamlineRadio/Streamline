@@ -12,6 +12,7 @@ use crate::BLOCK_FRAMES;
 use crate::block_ring::block_ring;
 use crate::clock::{ClockState, EngineClock, TimerClock};
 use crate::engine::{Clock, Engine};
+use crate::fan_out::FanOut;
 use crate::graph::{GraphBuilder, swap_channel};
 use crate::parameter::parameter;
 use crate::test_nodes::{Gain, RampedGain, Sine, constant_graph};
@@ -124,7 +125,8 @@ fn wait_for_blocks(engine: &Engine, blocks: u64) {
 #[test]
 fn a_stalled_control_side_never_stalls_rendering() {
     let (writer, _reader) = block_ring(4);
-    let mut engine = Engine::start(constant_graph(0.5), FreeRunning, writer).unwrap();
+    let (fan_out, _fan_out_reader) = block_ring(4);
+    let mut engine = Engine::start(constant_graph(0.5), FreeRunning, writer, fan_out).unwrap();
     // The thread asks for RT priority before its first block, which can take a while.
     wait_for_blocks(&engine, 1);
 
@@ -133,6 +135,32 @@ fn a_stalled_control_side_never_stalls_rendering() {
     let start = engine.stats().blocks;
 
     wait_for_blocks(&engine, start + 10);
+}
+
+#[test]
+fn a_stalled_fan_out_never_stalls_rendering() {
+    let (release, stuck) = std::sync::mpsc::channel::<()>();
+    let (fan_out, feed) = FanOut::start(move |_| {
+        // Stuck from the first frame on, until the sender is dropped.
+        let _ = stuck.recv_timeout(Duration::from_secs(5));
+    })
+    .unwrap();
+    let (writer, _reader) = block_ring(4);
+    let engine = Engine::start(constant_graph(0.5), FreeRunning, writer, feed).unwrap();
+    wait_for_blocks(&engine, 1);
+
+    // The consumer is stuck from its first frame on, so the feed fills and overflows.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.stats().fan_out_dropped_blocks == 0 {
+        assert!(Instant::now() < deadline, "the feed never overflowed");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let overflowed_at = engine.stats().blocks;
+    wait_for_blocks(&engine, overflowed_at + 10);
+
+    drop(release);
+    drop(engine);
+    drop(fan_out);
 }
 
 /// Reports the render thread's own allocation count: `violation_count` is per thread.
@@ -150,10 +178,12 @@ impl Clock for CountingClock {
 fn the_render_loop_does_not_allocate() {
     let allocations = Arc::new(AtomicU32::new(0));
     let (writer, _reader) = block_ring(2);
+    let (fan_out, _fan_out_reader) = block_ring(2);
     let mut engine = Engine::start(
         constant_graph(0.5),
         CountingClock(allocations.clone()),
         writer,
+        fan_out,
     )
     .unwrap();
 

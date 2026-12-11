@@ -33,6 +33,7 @@ struct EngineStats {
     late_blocks: AtomicU64,
     realtime_priority: AtomicBool,
     dropped_blocks: AtomicU64,
+    fan_out_dropped_blocks: AtomicU64,
     render_nanos: AtomicU64,
 }
 
@@ -44,6 +45,8 @@ pub struct StatsSnapshot {
     pub late_blocks: u64,
     /// Oldest blocks the output ring dropped because the consumer fell behind.
     pub dropped_blocks: u64,
+    /// Oldest blocks the fan-out feed dropped because the fan-out thread fell behind.
+    pub fan_out_dropped_blocks: u64,
     /// Total time spent rendering.
     pub render_nanos: u64,
     /// Whether the OS granted the render thread real-time priority.
@@ -71,8 +74,14 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Starts the render thread. Each rendered block of the graph's output goes into `output`.
-    pub fn start(graph: Graph, clock: impl Clock, output: BlockWriter) -> io::Result<Self> {
+    /// Starts the render thread. Each rendered block of the graph's output goes into `output`,
+    /// and a copy into `fan_out` for the meters.
+    pub fn start(
+        graph: Graph,
+        clock: impl Clock,
+        output: BlockWriter,
+        fan_out: BlockWriter,
+    ) -> io::Result<Self> {
         let (graphs, receiver) = swap_channel();
         let stats = Arc::new(EngineStats::default());
         let running = Arc::new(AtomicBool::new(true));
@@ -80,6 +89,7 @@ impl Engine {
             graph: Box::new(graph),
             graphs: receiver,
             output,
+            fan_out,
             stats: stats.clone(),
         };
         let thread_running = running.clone();
@@ -119,6 +129,7 @@ impl Engine {
             blocks: self.stats.blocks.load(Ordering::Relaxed),
             late_blocks: self.stats.late_blocks.load(Ordering::Relaxed),
             dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
+            fan_out_dropped_blocks: self.stats.fan_out_dropped_blocks.load(Ordering::Relaxed),
             render_nanos: self.stats.render_nanos.load(Ordering::Relaxed),
             realtime_priority: self.stats.realtime_priority.load(Ordering::Relaxed),
         }
@@ -138,6 +149,7 @@ struct RenderThread {
     graph: Box<Graph>,
     graphs: GraphReceiver,
     output: BlockWriter,
+    fan_out: BlockWriter,
     stats: Arc<EngineStats>,
 }
 
@@ -168,6 +180,11 @@ impl RenderThread {
         if self.output.push(&block) {
             self.stats.dropped_blocks.fetch_add(1, Ordering::Relaxed);
         }
+        if self.fan_out.push(&block) {
+            self.stats
+                .fan_out_dropped_blocks
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.stats.blocks.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -193,10 +210,20 @@ mod tests {
     }
 
     fn start(graph: Graph, ring_capacity: usize) -> (Engine, Sender<u32>, BlockReader) {
+        let (engine, ticks, reader, _fan_out) = start_with_fan_out(graph, ring_capacity, 8);
+        (engine, ticks, reader)
+    }
+
+    fn start_with_fan_out(
+        graph: Graph,
+        ring_capacity: usize,
+        fan_out_capacity: usize,
+    ) -> (Engine, Sender<u32>, BlockReader, BlockReader) {
         let (ticks, receiver) = mpsc::channel();
         let (writer, reader) = block_ring(ring_capacity);
-        let engine = Engine::start(graph, TestClock(receiver), writer).unwrap();
-        (engine, ticks, reader)
+        let (fan_out_writer, fan_out_reader) = block_ring(fan_out_capacity);
+        let engine = Engine::start(graph, TestClock(receiver), writer, fan_out_writer).unwrap();
+        (engine, ticks, reader, fan_out_reader)
     }
 
     fn wait_for_blocks(engine: &Engine, blocks: u64) {
@@ -314,6 +341,39 @@ mod tests {
         };
 
         assert!((later.load_percent_since(&earlier) - 25.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn every_delivered_block_is_copied_to_the_fan_out_feed() {
+        let (mut engine, ticks, _output, mut fan_out) =
+            start_with_fan_out(constant_graph(0.5), 8, 8);
+
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 1);
+        assert!(engine.send_graph(constant_graph(0.25)).is_ok());
+        ticks.send(2).unwrap();
+        wait_for_blocks(&engine, 3);
+
+        assert_eq!(fan_out.pop(), Some(filled(0.5)));
+        assert_eq!(fan_out.pop(), Some(SILENCE));
+        assert_eq!(fan_out.pop(), Some(filled(0.25)));
+        assert_eq!(fan_out.pop(), None);
+    }
+
+    #[test]
+    fn a_full_fan_out_feed_drops_blocks_and_counts_them_without_touching_the_output() {
+        let (engine, ticks, mut output, _fan_out) = start_with_fan_out(constant_graph(0.5), 8, 1);
+
+        for _ in 0..3 {
+            ticks.send(1).unwrap();
+        }
+        wait_for_blocks(&engine, 3);
+
+        assert_eq!(engine.stats().fan_out_dropped_blocks, 2);
+        assert_eq!(engine.stats().dropped_blocks, 0);
+        for _ in 0..3 {
+            assert_eq!(output.pop(), Some(filled(0.5)));
+        }
     }
 
     #[test]

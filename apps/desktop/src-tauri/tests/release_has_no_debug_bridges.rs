@@ -1,7 +1,7 @@
 //! Builds the app in release mode and checks that no dev-inspect or MCP bridge code made it into
 //! the binary.
 //! It's a full release build, so it only runs on request, and in the Linux CI job:
-//! `cargo test -p streamline --test release_has_no_dev_inspect --locked -- --ignored`
+//! `cargo test -p streamline --test release_has_no_debug_bridges --locked -- --ignored`
 
 use std::path::Path;
 use std::process::Command;
@@ -23,7 +23,7 @@ fn contains(binary: &[u8], needle: &str) -> bool {
 
 #[test]
 #[ignore = "builds the whole app in release mode"]
-fn release_binary_has_no_dev_inspect() {
+fn release_binary_has_no_debug_bridges() {
     let debug_binary = std::fs::read(env!("CARGO_BIN_EXE_streamline")).unwrap();
     for marker in DEBUG_ONLY_MARKERS {
         assert!(

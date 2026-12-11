@@ -1,6 +1,6 @@
 {
 	"identifier": "mcp-bridge",
-	"description": "Debug builds only: the Tauri MCP bridge drives the main window. Outside capabilities/ on purpose, so release builds never embed it. main.rs adds it at runtime.",
+	"description": "Debug builds only: the two bridge commands the main window itself has to call. The MCP server reaches everything else over the bridge's WebSocket, not through the ACL. Outside capabilities/ on purpose, so release builds never embed it. main.rs adds it at runtime.",
 	"windows": ["main"],
-	"permissions": ["mcp-bridge:default"]
+	"permissions": ["mcp-bridge:allow-script-result", "mcp-bridge:allow-request-script-injection"]
 }

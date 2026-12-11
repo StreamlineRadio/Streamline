@@ -106,12 +106,12 @@ Debug builds include the bridge plugin of the [Tauri MCP server](https://github.
 Register the server for this repo once. For Claude Code, from the repo root:
 
 ```bash
-claude mcp add --scope project tauri -- npx -y @hypothesi/tauri-mcp-server@0.13
+claude mcp add --scope project tauri -- npx -y @hypothesi/tauri-mcp-server@0.13.3
 ```
 
-That writes `.mcp.json` in the repo root. Git ignores the file, so it stays on your machine.
+That writes `.mcp.json` in the repo root. Git ignores the file, so it stays on your machine. Keep the exact version in the entry: `npx -y` runs whatever a range resolves to, with your user rights. Bump it together with `tauri-plugin-mcp-bridge` in `apps/desktop/src-tauri/Cargo.toml`.
 
-Then start the app with `pnpm dev` and ask the agent to connect (the `driver_session` tool, action `start`). The plugin listens on 127.0.0.1, from port 9223 up, and has no authentication. Don't forward the port.
+Then start the app with `pnpm dev` and ask the agent to connect (the `driver_session` tool, action `start`). The plugin listens on 127.0.0.1, from port 9223 up. It has no authentication: any process or user on the machine can connect and run JS in the main window. Web pages can't, because the plugin refuses browser origins. Don't forward the port, and don't run debug builds with a real stream password on a shared machine.
 
 The plugin only drives the webview. For what is specific to Streamline (the store dump, fixtures and fault injection), use the dev-inspect bridge in `crates/dev-inspect`.
 

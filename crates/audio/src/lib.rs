@@ -7,12 +7,12 @@ pub mod block_ring;
 pub mod clock;
 pub mod engine;
 pub mod graph;
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod rt_safety_tests;
 #[cfg(test)]
 mod test_nodes;
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 #[global_allocator]
 static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 

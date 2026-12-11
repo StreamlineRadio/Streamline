@@ -15,3 +15,6 @@ rtrb = "0.4"
 [dev-dependencies]
 # Tests count allocations on real-time paths instead of aborting.
 assert_no_alloc = { version = "1.1", features = ["warn_debug"] }
+
+[lints]
+workspace = true

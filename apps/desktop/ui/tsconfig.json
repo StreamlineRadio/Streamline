@@ -11,5 +11,5 @@
 		"checkJs": true,
 		"types": ["svelte", "vite/client"]
 	},
-	"include": ["src/**/*.ts", "src/**/*.svelte", "*.config.ts"]
+	"include": ["src/**/*.ts", "src/**/*.svelte", "*.ts"]
 }

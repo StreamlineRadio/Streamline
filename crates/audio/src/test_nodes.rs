@@ -1,5 +1,8 @@
 //! Small nodes for tests.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::graph::{Graph, GraphBuilder, Node};
 use crate::{BLOCK_FRAMES, Block, CHANNELS};
 
@@ -44,6 +47,19 @@ pub fn sine_sample(frequency: f64, frame: u64) -> f32 {
     (std::f64::consts::TAU * frequency * frame as f64 / f64::from(crate::SAMPLE_RATE)).sin() as f32
 }
 
+/// Silent node that raises its flag when dropped.
+pub struct DropFlag(pub Arc<AtomicBool>);
+
+impl Node for DropFlag {
+    fn process(&mut self, _input: &Block, _output: &mut Block) {}
+}
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 pub fn filled(value: f32) -> Block {
     [[value; BLOCK_FRAMES]; CHANNELS]
 }
@@ -51,5 +67,11 @@ pub fn filled(value: f32) -> Block {
 pub fn constant_graph(value: f32) -> Graph {
     let mut builder = GraphBuilder::new();
     let output_node = builder.add(Constant(value));
+    builder.compile(output_node).unwrap()
+}
+
+pub fn drop_flag_graph(dropped: Arc<AtomicBool>) -> Graph {
+    let mut builder = GraphBuilder::new();
+    let output_node = builder.add(DropFlag(dropped));
     builder.compile(output_node).unwrap()
 }

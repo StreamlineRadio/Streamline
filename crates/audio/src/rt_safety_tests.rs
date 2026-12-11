@@ -5,13 +5,13 @@ use std::thread;
 use std::time::Duration;
 
 use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
-use rtrb::RingBuffer;
 
+use crate::BLOCK_FRAMES;
+use crate::block_ring::block_ring;
 use crate::clock::{ClockState, EngineClock, TimerClock};
 use crate::engine::{Clock, Engine};
 use crate::graph::{GraphBuilder, swap_channel};
 use crate::test_nodes::{Gain, Sine, constant_graph};
-use crate::{BLOCK_FRAMES, Block};
 
 fn allocations_in(work: impl FnOnce()) -> u32 {
     reset_violation_count();
@@ -87,8 +87,8 @@ impl Clock for FreeRunning {
 
 #[test]
 fn a_stalled_control_side_never_stalls_rendering() {
-    let (producer, _consumer) = RingBuffer::<Block>::new(4);
-    let mut engine = Engine::start(constant_graph(0.5), FreeRunning, producer).unwrap();
+    let (writer, _reader) = block_ring(4);
+    let mut engine = Engine::start(constant_graph(0.5), FreeRunning, writer).unwrap();
 
     // The control side fills the queue, then stops: nothing collects the swapped-out graphs.
     while engine.send_graph(constant_graph(0.25)).is_ok() {}

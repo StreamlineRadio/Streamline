@@ -10,11 +10,10 @@ use streamline_db::song_search::{self, SearchPage, SearchQuery};
 use streamline_db::{Connection, Error, Writer, library_folders};
 use tokio::sync::oneshot;
 
-pub mod read_gate;
 mod scanner;
 
-pub use read_gate::ReadGate;
 pub use scanner::SCAN_INTERFACE;
+pub use streamline_media::ReadGate;
 
 /// The library folders and their scans.
 pub struct Library {

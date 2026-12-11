@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use streamline_core::priority::raise_above_normal;
+
 use crate::levels::{LevelEntry, LevelWriter, level_ring};
-use crate::priority::raise_above_normal;
 
 const FAN_OUT_THREAD: &str = "streamline-fan-out";
 

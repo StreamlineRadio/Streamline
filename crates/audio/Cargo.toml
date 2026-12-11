@@ -10,3 +10,6 @@ publish.workspace = true
 
 [dependencies]
 rtrb = "0.4"
+
+[lints]
+workspace = true

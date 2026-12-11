@@ -6,6 +6,8 @@ on:
   pull_request:
 
 jobs:
+  # The UI tests run in ui.yml now. This job only keeps the required "test"
+  # check reporting until CI-11 (#145) replaces it and the required-check list.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -19,4 +21,3 @@ jobs:
           node-version: lts/*
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm -r --if-present test -- --coverage

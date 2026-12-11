@@ -22,6 +22,9 @@ pub fn builder<R: Runtime>() -> Builder<R> {
     Builder::<R>::new()
         .commands(collect_commands![
             app_version,
+            crate::secrets::secret_store,
+            crate::secrets::secret_choose_fallback,
+            crate::secrets::secret_delete,
             crate::state::store_ack::<R>,
             crate::state::store_subscribe::<R>,
             crate::system::open_url::<R>,

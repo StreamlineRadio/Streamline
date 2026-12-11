@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::cmp::Reverse;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
@@ -52,6 +53,9 @@ pub fn register_secret(secret: &SecretString) {
             secrets.push(SecretString::from(form));
         }
     }
+    // Longest first: masking a shorter secret first would leave the rest of a longer one that
+    // starts with it.
+    secrets.sort_by_key(|known| Reverse(known.expose_secret().len()));
 }
 
 /// Debug builds panic when this thread logs anything.
@@ -102,7 +106,7 @@ fn build(
 }
 
 /// Masks registered secrets and the password in any `scheme://user:password@host` URL.
-fn redact(line: &str) -> Cow<'_, str> {
+pub(crate) fn redact(line: &str) -> Cow<'_, str> {
     let mut redacted = Cow::Borrowed(line);
     for secret in SECRETS
         .lock()
@@ -234,6 +238,16 @@ mod tests {
         let after_first = count_known();
         register_secret(&SecretString::from(value));
         assert_eq!(count_known(), after_first);
+    }
+
+    #[test]
+    fn a_secret_that_starts_with_another_is_masked_whole() {
+        register_secret(&SecretString::from("hackme-prefix"));
+        register_secret(&SecretString::from("hackme-prefix-and-more"));
+        assert_eq!(
+            redact("first hackme-prefix-and-more, then hackme-prefix"),
+            "first [REDACTED], then [REDACTED]"
+        );
     }
 
     #[test]

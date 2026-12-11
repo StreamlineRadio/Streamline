@@ -8,6 +8,15 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	appVersion: (options?: InvokeOptions) => __TAURI_INVOKE<string>("app_version", undefined, options),
+	/**
+	 * Stores a stream password under `secret_ref`, the key the encoder config refers to. On
+	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
+	 * then store again.
+	 */
+	secretStore: (secretRef: string, password: string, options?: InvokeOptions) => __TAURI_INVOKE<SecretStorage>("secret_store", { secretRef, password }, options),
+	/** The user's answer when there's no keychain. */
+	secretChooseFallback: (fallback: SecretFallback, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_choose_fallback", { fallback }, options),
+	secretDelete: (secretRef: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_delete", { secretRef }, options),
 	/** Tells the store the webview applied the last batch it got on `stream`. */
 	storeAck: (stream: StoreStream, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_ack", { stream }, options),
 	/**
@@ -114,6 +123,29 @@ export type OsInfo = {
 	version: string,
 	arch: string,
 };
+
+/**  Never holds a password. */
+export type SecretError = 
+/**
+ *  Nothing was stored. Ask the user what to do, pass the answer to
+ *  [`Secrets::choose_fallback`] and store again.
+ */
+{ kind: "noKeychain" } | { kind: "invalid"; message: string } | { kind: "keychain"; message: string } | { kind: "db"; message: string };
+
+/**  The user's answer when there's no keychain. */
+export type SecretFallback = 
+/**  "Don't save": ask at encoder start and keep the password in memory only. */
+"askAtStart" | 
+/**
+ *  "Store in a local file": an obfuscated copy that anyone with access to this account can
+ *  read.
+ */
+"localFile";
+
+/**  Where [`Secrets::store`] put the password. */
+export type SecretStorage = "keychain" | "localFile" | 
+/**  Until the app quits. After that, the user is asked again at encoder start. */
+"memory";
 
 export type StoreEntry = {
 	instance: string,

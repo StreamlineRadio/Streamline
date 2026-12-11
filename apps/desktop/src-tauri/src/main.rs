@@ -3,6 +3,7 @@
 mod ipc;
 mod lifecycle;
 mod plugins;
+mod secrets;
 #[cfg(test)]
 mod security_tests;
 mod state;
@@ -15,8 +16,10 @@ use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::logging;
 use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
+use streamline_core::secrets::{OsKeychain, Secrets};
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
+use streamline_db::Writer;
 #[cfg(debug_assertions)]
 use tauri::Manager;
 
@@ -38,6 +41,22 @@ fn main() {
         move || background_pool.shutdown()
     });
 
+    let db_writer = Arc::new(Writer::spawn(
+        streamline_db::open(&paths.db()).expect("the database opens"),
+    ));
+    lifecycle.on_shutdown(ShutdownStage::Db, {
+        let db_writer = Arc::clone(&db_writer);
+        move || flush(&db_writer)
+    });
+    let secrets = Arc::new(
+        Secrets::open(
+            Box::new(OsKeychain::new(&context.config().identifier)),
+            db_writer,
+            streamline_db::open(&paths.db()).expect("the database opens"),
+        )
+        .expect("the secrets setting loads"),
+    );
+
     let store = Arc::new(Store::new(store_epoch()));
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
 
@@ -52,6 +71,7 @@ fn main() {
         .manage(background_pool)
         .manage(store)
         .manage(toasts)
+        .manage(secrets)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(state::on_window_event)
@@ -69,6 +89,14 @@ fn main() {
 
     drop(log_guard);
     std::process::exit(exit_code);
+}
+
+/// The writer commits its queue in order, so once this empty write is done, so is every write
+/// queued before it.
+fn flush(db_writer: &Writer) {
+    if let Ok(committed) = db_writer.write(|_| Ok(())) {
+        let _ = committed.blocking_recv();
+    }
 }
 
 /// Differs from run to run, so a subscriber can tell a restarted store apart.

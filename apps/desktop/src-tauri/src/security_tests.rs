@@ -79,6 +79,17 @@ fn popout_window_cannot_call_system_commands() {
 }
 
 #[test]
+fn popout_window_cannot_reach_the_secrets() {
+    for command in ["secret_store", "secret_choose_fallback", "secret_delete"] {
+        let denied = invoke_from("module-deck-1", command).expect_err(command);
+        assert!(
+            denied.to_string().contains("not allowed"),
+            "{command}: {denied}"
+        );
+    }
+}
+
+#[test]
 fn only_the_main_window_closes_toasts() {
     let denied = invoke_from("module-deck-1", "toast_close").expect_err("pop-out closed a toast");
     assert!(denied.to_string().contains("not allowed"), "{denied}");

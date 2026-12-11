@@ -1,0 +1,180 @@
+//! Stream passwords go into the host through these commands and never come back out: no command
+//! returns one. The stream task resolves them itself.
+
+use std::sync::Arc;
+
+use secrecy::SecretString;
+use streamline_core::secrets::{SecretError, SecretFallback, SecretStorage, Secrets};
+use tauri::State;
+
+/// Stores a stream password under `secret_ref`, the key the encoder config refers to. On
+/// `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
+/// then store again.
+#[tauri::command]
+pub async fn secret_store(
+    secrets: State<'_, Arc<Secrets>>,
+    secret_ref: String,
+    password: String,
+) -> Result<SecretStorage, SecretError> {
+    let secrets = Arc::clone(&secrets);
+    let password = SecretString::from(password);
+    blocking(move || secrets.store(&secret_ref, password)).await
+}
+
+/// The user's answer when there's no keychain.
+#[tauri::command]
+pub async fn secret_choose_fallback(
+    secrets: State<'_, Arc<Secrets>>,
+    fallback: SecretFallback,
+) -> Result<(), SecretError> {
+    let secrets = Arc::clone(&secrets);
+    blocking(move || secrets.choose_fallback(fallback)).await
+}
+
+#[tauri::command]
+pub async fn secret_delete(
+    secrets: State<'_, Arc<Secrets>>,
+    secret_ref: String,
+) -> Result<(), SecretError> {
+    let secrets = Arc::clone(&secrets);
+    blocking(move || secrets.delete(&secret_ref)).await
+}
+
+/// The keychain may wait on its unlock prompt, and storing waits for the DB writer.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .expect("the secrets work does not panic")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use secrecy::SecretString;
+    use streamline_core::secrets::{Keychain, KeychainError, Secrets};
+    use streamline_db::Writer;
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
+    use tauri::webview::InvokeRequest;
+    use tauri::{WebviewWindow, WebviewWindowBuilder};
+    use tempfile::TempDir;
+
+    use crate::ipc::WEBVIEW_ORIGIN;
+
+    struct NoKeychain;
+
+    impl Keychain for NoKeychain {
+        fn set(&self, _secret_ref: &str, _password: &SecretString) -> Result<(), KeychainError> {
+            Err(KeychainError::Unavailable)
+        }
+
+        fn get(&self, _secret_ref: &str) -> Result<SecretString, KeychainError> {
+            Err(KeychainError::Unavailable)
+        }
+
+        fn delete(&self, _secret_ref: &str) -> Result<(), KeychainError> {
+            Err(KeychainError::Unavailable)
+        }
+    }
+
+    fn main_window(dir: &TempDir) -> (Arc<Secrets>, WebviewWindow<MockRuntime>) {
+        let db_path = dir.path().join("streamline.db");
+        let db_writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
+        let secrets = Arc::new(
+            Secrets::open(
+                Box::new(NoKeychain),
+                db_writer,
+                streamline_db::open(&db_path).unwrap(),
+            )
+            .unwrap(),
+        );
+        let app = mock_builder()
+            .manage(Arc::clone(&secrets))
+            .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
+            .build(mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview builds");
+        (secrets, window)
+    }
+
+    /// The reply as the webview gets it, success or error.
+    fn invoke(
+        window: &WebviewWindow<MockRuntime>,
+        command: &str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
+        let reply = get_ipc_response(
+            window,
+            InvokeRequest {
+                cmd: command.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: WEBVIEW_ORIGIN.parse().expect("valid url"),
+                body: InvokeBody::Json(args),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        );
+        match reply {
+            Ok(body) => body.deserialize().expect("a JSON reply"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn the_webview_stores_a_password_but_never_gets_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (secrets, window) = main_window(&dir);
+        let store = serde_json::json!({"secretRef": "encoder:1", "password": "hackme"});
+
+        let no_keychain = invoke(&window, "secret_store", store.clone());
+        let chosen = invoke(
+            &window,
+            "secret_choose_fallback",
+            serde_json::json!({"fallback": "askAtStart"}),
+        );
+        let stored = invoke(&window, "secret_store", store);
+
+        assert_eq!(no_keychain, serde_json::json!({"kind": "noKeychain"}));
+        assert_eq!(chosen, serde_json::Value::Null);
+        assert_eq!(stored, serde_json::json!("memory"));
+        assert!(secrets.resolve("encoder:1").is_some());
+        let deleted = invoke(
+            &window,
+            "secret_delete",
+            serde_json::json!({"secretRef": "encoder:1"}),
+        );
+        assert_eq!(deleted, serde_json::Value::Null);
+        assert!(secrets.resolve("encoder:1").is_none());
+    }
+
+    #[test]
+    fn a_refused_password_is_not_echoed_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_secrets, window) = main_window(&dir);
+
+        let refused = invoke(
+            &window,
+            "secret_store",
+            serde_json::json!({"secretRef": "hackme", "password": "h".repeat(2000)}),
+        );
+        let bad_ref = invoke(
+            &window,
+            "secret_store",
+            serde_json::json!({"secretRef": "../hackme", "password": "hackme"}),
+        );
+
+        assert_eq!(refused["kind"], "invalid");
+        assert_eq!(bad_ref["kind"], "invalid");
+        for reply in [refused, bad_ref] {
+            let reply = reply.to_string();
+            assert!(
+                !reply.contains("hackme") && !reply.contains("hhhh"),
+                "{reply}"
+            );
+        }
+    }
+}

@@ -1,5 +1,5 @@
 {
-  "identifier": "default",
-  "windows": ["main", "module-*"],
-  "permissions": ["core:default"]
+	"identifier": "default",
+	"windows": ["main", "module-*"],
+	"permissions": ["core:default"]
 }

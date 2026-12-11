@@ -1,15 +1,25 @@
-//! The master bus: master level and mute feeding the limiter. It is the last stage of the
-//! fixed graph, so its output is what the sinks and encoders get.
+//! The master bus: master level and mute feeding the limiter. Add it with `add_master_bus` as
+//! the last stage of a graph, so its output is what the sinks and encoders get.
 
 use crate::Block;
 use crate::graph::{GraphBuilder, Node, NodeId};
 use crate::limiter::Limiter;
-use crate::parameter::{Parameter, ParameterHandle, parameter};
+use crate::parameter::{Parameter, ParameterHandle};
 
-/// The control side of the master. Setting either value never locks.
+/// The control side of the master. Setting either value never locks. It outlives the graphs:
+/// a graph built later takes its own `Master` from it and starts at the level and mute set here.
 pub struct MasterHandle {
     level: ParameterHandle,
     mute: ParameterHandle,
+}
+
+impl Default for MasterHandle {
+    fn default() -> Self {
+        Self {
+            level: ParameterHandle::new(1.0),
+            mute: ParameterHandle::new(0.0),
+        }
+    }
 }
 
 impl MasterHandle {
@@ -21,24 +31,19 @@ impl MasterHandle {
     pub fn set_muted(&self, muted: bool) {
         self.mute.set(if muted { 1.0 } else { 0.0 });
     }
+
+    pub fn node(&self) -> Master {
+        Master {
+            level: self.level.attach(),
+            mute: self.mute.attach(),
+        }
+    }
 }
 
 /// Applies the master level and mute to the mix. Both ramp over 10 ms.
 pub struct Master {
     level: Parameter,
     mute: Parameter,
-}
-
-pub fn master() -> (MasterHandle, Master) {
-    let (level_handle, level) = parameter(1.0);
-    let (mute_handle, mute) = parameter(0.0);
-    (
-        MasterHandle {
-            level: level_handle,
-            mute: mute_handle,
-        },
-        Master { level, mute },
-    )
 }
 
 impl Node for Master {
@@ -64,19 +69,13 @@ pub struct MasterBus {
     pub input: NodeId,
     /// The graph's output: pass it to `GraphBuilder::compile`.
     pub output: NodeId,
-    pub master: MasterHandle,
 }
 
-pub fn add_master_bus(builder: &mut GraphBuilder) -> MasterBus {
-    let (handle, master) = master();
-    let input = builder.add(master);
+pub fn add_master_bus(builder: &mut GraphBuilder, master: &MasterHandle) -> MasterBus {
+    let input = builder.add(master.node());
     let output = builder.add(Limiter::new());
     builder.connect(input, output);
-    MasterBus {
-        input,
-        output,
-        master: handle,
-    }
+    MasterBus { input, output }
 }
 
 #[cfg(test)]
@@ -100,17 +99,17 @@ mod tests {
         output
     }
 
-    fn bus_graph(source: impl Node + 'static) -> (Graph, MasterHandle) {
+    fn bus_graph(master: &MasterHandle, source: impl Node + 'static) -> Graph {
         let mut builder = GraphBuilder::new();
-        let bus = add_master_bus(&mut builder);
+        let bus = add_master_bus(&mut builder, master);
         let source = builder.add(source);
         builder.connect(source, bus.input);
-        (builder.compile(bus.output).unwrap(), bus.master)
+        builder.compile(bus.output).unwrap()
     }
 
-    fn hot_sine_graph() -> (Graph, MasterHandle) {
+    fn hot_sine_graph(master: &MasterHandle) -> Graph {
         let mut builder = GraphBuilder::new();
-        let bus = add_master_bus(&mut builder);
+        let bus = add_master_bus(&mut builder, master);
         let sine = builder.add(Sine {
             frequency: 997.0,
             frame: 0,
@@ -118,19 +117,20 @@ mod tests {
         let hot = builder.add(Gain(4.0));
         builder.connect(sine, hot);
         builder.connect(hot, bus.input);
-        (builder.compile(bus.output).unwrap(), bus.master)
+        builder.compile(bus.output).unwrap()
     }
 
     #[test]
     fn a_new_master_passes_the_mix_unchanged() {
-        let (_handle, mut master) = master();
+        let mut master = MasterHandle::default().node();
 
         assert_eq!(processed(&mut master, &filled(0.5)), filled(0.5));
     }
 
     #[test]
     fn the_level_scales_the_mix() {
-        let (handle, mut master) = master();
+        let handle = MasterHandle::default();
+        let mut master = handle.node();
         handle.set_level(0.5);
 
         assert_eq!(render_blocks(&mut master, &filled(0.5), 3), filled(0.25));
@@ -138,7 +138,8 @@ mod tests {
 
     #[test]
     fn a_level_outside_zero_to_one_is_clamped() {
-        let (handle, mut master) = master();
+        let handle = MasterHandle::default();
+        let mut master = handle.node();
 
         handle.set_level(2.0);
         assert_eq!(render_blocks(&mut master, &filled(0.5), 3), filled(0.5));
@@ -149,7 +150,8 @@ mod tests {
 
     #[test]
     fn a_level_change_ramps_instead_of_stepping() {
-        let (handle, mut master) = master();
+        let handle = MasterHandle::default();
+        let mut master = handle.node();
         handle.set_level(0.0);
 
         let first = processed(&mut master, &filled(1.0));
@@ -162,7 +164,8 @@ mod tests {
 
     #[test]
     fn muting_ramps_to_silence() {
-        let (handle, mut master) = master();
+        let handle = MasterHandle::default();
+        let mut master = handle.node();
         handle.set_muted(true);
 
         let first = processed(&mut master, &filled(1.0));
@@ -174,7 +177,8 @@ mod tests {
 
     #[test]
     fn unmuting_returns_to_the_level_set_before() {
-        let (handle, mut master) = master();
+        let handle = MasterHandle::default();
+        let mut master = handle.node();
         handle.set_level(0.5);
         handle.set_muted(true);
         render_blocks(&mut master, &filled(1.0), 3);
@@ -187,8 +191,32 @@ mod tests {
     }
 
     #[test]
+    fn a_master_built_later_starts_at_the_level_and_mute_set_before() {
+        let handle = MasterHandle::default();
+        handle.set_level(0.5);
+
+        assert_eq!(processed(&mut handle.node(), &filled(1.0)), filled(0.5));
+
+        handle.set_muted(true);
+
+        assert_eq!(processed(&mut handle.node(), &filled(1.0)), SILENCE);
+    }
+
+    #[test]
+    fn the_handle_drives_every_master_built_from_it() {
+        let handle = MasterHandle::default();
+        let (mut old, mut new) = (handle.node(), handle.node());
+
+        handle.set_level(0.5);
+
+        assert_eq!(render_blocks(&mut old, &filled(1.0), 3), filled(0.5));
+        assert_eq!(render_blocks(&mut new, &filled(1.0), 3), filled(0.5));
+    }
+
+    #[test]
     fn the_bus_limits_after_the_level_is_applied() {
-        let (mut graph, handle) = bus_graph(Constant(2.0));
+        let handle = MasterHandle::default();
+        let mut graph = bus_graph(&handle, Constant(2.0));
         for _ in 0..3 {
             graph.render();
         }
@@ -204,7 +232,8 @@ mod tests {
 
     #[test]
     fn a_hot_signal_through_the_bus_is_held_below_the_ceiling() {
-        let (mut graph, handle) = hot_sine_graph();
+        let handle = MasterHandle::default();
+        let mut graph = hot_sine_graph(&handle);
         let mut loudest = 0.0f32;
 
         for block in 0..400 {

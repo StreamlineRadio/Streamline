@@ -1,0 +1,19 @@
+[package]
+name = "host-wit"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["wasmtime/default"]
+
+[dependencies]
+wasmtime = { version = "51.0.1", default-features = false, features = [
+    "component-model",
+    "cranelift",
+    "parallel-compilation",
+    "pulley",
+    "runtime",
+    "std",
+    "wat",
+] }

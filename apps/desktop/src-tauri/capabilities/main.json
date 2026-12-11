@@ -5,6 +5,7 @@
 	"windows": ["main"],
 	"permissions": [
 		"allow-app-version",
+		"allow-store-ack",
 		"allow-store-subscribe",
 		"allow-open-url",
 		"allow-reveal-path",

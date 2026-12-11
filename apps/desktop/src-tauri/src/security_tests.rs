@@ -19,7 +19,7 @@ fn app() -> App<MockRuntime> {
 }
 
 fn invoke_from(window_label: &str, command: &str) -> Result<InvokeResponseBody, serde_json::Value> {
-    invoke_from_url(window_label, "tauri://localhost", command)
+    invoke_from_url(window_label, crate::ipc::WEBVIEW_ORIGIN, command)
 }
 
 fn invoke_from_url(

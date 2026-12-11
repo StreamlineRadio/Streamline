@@ -2,6 +2,7 @@
 // capability grants. A command missing here can't be called from any window.
 const APP_COMMANDS: &[&str] = &[
     "app_version",
+    "store_ack",
     "store_subscribe",
     "open_url",
     "reveal_path",

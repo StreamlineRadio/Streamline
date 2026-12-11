@@ -137,15 +137,14 @@ mod tests {
         let mut previous_target = gain;
         let (mut first_frame, mut start, mut target) = (0, gain, gain);
         for frame in 0..TEST_BLOCKS * BLOCK_FRAMES {
-            if frame % BLOCK_FRAMES == 0 {
-                if let Some(&(_, value)) = changes
+            if frame % BLOCK_FRAMES == 0
+                && let Some(&(_, value)) = changes
                     .iter()
                     .find(|(block, _)| *block == frame / BLOCK_FRAMES)
-                {
-                    (first_frame, start, target) =
-                        (frame, ramp_start(gain, previous_target), f64::from(value));
-                    previous_target = target;
-                }
+            {
+                (first_frame, start, target) =
+                    (frame, ramp_start(gain, previous_target), f64::from(value));
+                previous_target = target;
             }
             let progress = ((frame - first_frame + 1) as f64 / RAMP_FRAMES as f64).min(1.0);
             gain = start + (target - start) * progress;

@@ -5,6 +5,7 @@ use std::mem;
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
+use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
 use crate::{Block, SILENCE};
 
 /// A processing step in the graph. `process` runs on the render thread.
@@ -81,6 +82,20 @@ impl GraphBuilder {
                     .collect()
             })
             .collect();
+        let mut levels = vec![
+            LevelEntry {
+                node: 0,
+                level: BlockLevel::default()
+            };
+            node_count
+        ];
+        for (node, &index) in position.iter().enumerate() {
+            levels[index].node = if node == output_node.0 {
+                MASTER_NODE
+            } else {
+                node as u32
+            };
+        }
         let mut ordered_nodes: Vec<_> = self
             .nodes
             .into_iter()
@@ -95,6 +110,7 @@ impl GraphBuilder {
             outputs: vec![SILENCE; node_count],
             input: Box::new(SILENCE),
             output_index: position[output_node.0],
+            levels,
         })
     }
 }
@@ -108,6 +124,8 @@ pub struct Graph {
     outputs: Vec<Block>,
     input: Box<Block>,
     output_index: usize,
+    /// What the last render measured of each node's output, in render order.
+    levels: Vec<LevelEntry>,
 }
 
 impl Graph {
@@ -126,7 +144,13 @@ impl Graph {
                 }
             }
             self.nodes[index].process(&self.input, &mut self.outputs[index]);
+            self.levels[index].level = BlockLevel::of(&self.outputs[index]);
         }
+    }
+
+    /// What the last render measured of every node's output.
+    pub fn levels(&self) -> &[LevelEntry] {
+        &self.levels
     }
 
     /// The last rendered block of the graph's output node.
@@ -249,6 +273,56 @@ mod tests {
         let block = rendered(builder.compile(output_node).unwrap());
 
         assert_eq!(block, filled(0.625));
+    }
+
+    fn sorted_levels(graph: &Graph) -> Vec<LevelEntry> {
+        let mut levels = graph.levels().to_vec();
+        levels.sort_by_key(|entry| entry.node);
+        levels
+    }
+
+    #[test]
+    fn rendering_measures_every_nodes_output() {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.25));
+        let output_node = builder.add(Gain(2.0));
+        builder.connect(source, output_node);
+        let mut graph = builder.compile(output_node).unwrap();
+
+        graph.render();
+
+        assert_eq!(
+            sorted_levels(&graph),
+            [
+                LevelEntry {
+                    node: 0,
+                    level: BlockLevel::of(&filled(0.25))
+                },
+                LevelEntry {
+                    node: MASTER_NODE,
+                    level: BlockLevel::of(&filled(0.5))
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_level_keeps_the_builder_index_of_its_node_whatever_the_render_order() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Gain(1.0));
+        let source = builder.add(Constant(0.25));
+        let other_source = builder.add(Constant(0.5));
+        builder.connect(source, output_node);
+        builder.connect(other_source, output_node);
+        let mut graph = builder.compile(output_node).unwrap();
+
+        graph.render();
+
+        let nodes: Vec<_> = sorted_levels(&graph)
+            .iter()
+            .map(|entry| (entry.node, entry.level.peak[0]))
+            .collect();
+        assert_eq!(nodes, [(1, 0.25), (2, 0.5), (MASTER_NODE, 0.75)]);
     }
 
     #[test]

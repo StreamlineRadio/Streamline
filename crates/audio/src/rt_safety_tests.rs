@@ -14,6 +14,7 @@ use crate::clock::{ClockState, EngineClock, TimerClock};
 use crate::engine::{Clock, Engine};
 use crate::fan_out::FanOut;
 use crate::graph::{GraphBuilder, swap_channel};
+use crate::levels::level_ring;
 use crate::parameter::parameter;
 use crate::test_nodes::{Gain, RampedGain, Sine, constant_graph};
 
@@ -125,7 +126,7 @@ fn wait_for_blocks(engine: &Engine, blocks: u64) {
 #[test]
 fn a_stalled_control_side_never_stalls_rendering() {
     let (writer, _reader) = block_ring(4);
-    let (fan_out, _fan_out_reader) = block_ring(4);
+    let (fan_out, _fan_out_reader) = level_ring(4);
     let mut engine = Engine::start(constant_graph(0.5), FreeRunning, writer, fan_out).unwrap();
     // The thread asks for RT priority before its first block, which can take a while.
     wait_for_blocks(&engine, 1);
@@ -151,7 +152,7 @@ fn a_stalled_fan_out_never_stalls_rendering() {
 
     // The consumer is stuck from its first frame on, so the feed fills and overflows.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while engine.stats().fan_out_dropped_blocks == 0 {
+    while engine.stats().fan_out_dropped_levels == 0 {
         assert!(Instant::now() < deadline, "the feed never overflowed");
         thread::sleep(Duration::from_millis(1));
     }
@@ -178,7 +179,7 @@ impl Clock for CountingClock {
 fn the_render_loop_does_not_allocate() {
     let allocations = Arc::new(AtomicU32::new(0));
     let (writer, _reader) = block_ring(2);
-    let (fan_out, _fan_out_reader) = block_ring(2);
+    let (fan_out, _fan_out_reader) = level_ring(2);
     let mut engine = Engine::start(
         constant_graph(0.5),
         CountingClock(allocations.clone()),

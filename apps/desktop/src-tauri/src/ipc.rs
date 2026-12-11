@@ -11,19 +11,21 @@ pub fn builder<R: Runtime>() -> Builder<R> {
     Builder::<R>::new().commands(collect_commands![app_version])
 }
 
+/// The origin the real webview reports. On Windows the webview serves the app over http.
+#[cfg(test)]
+pub(crate) const WEBVIEW_ORIGIN: &str = if cfg!(windows) {
+    "http://tauri.localhost"
+} else {
+    "tauri://localhost"
+};
+
 #[cfg(test)]
 mod tests {
+    use super::WEBVIEW_ORIGIN;
     use specta_typescript::Typescript;
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
 
     const BINDINGS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ui/src/lib/bindings.ts");
-
-    /// The origin the real webview reports. On Windows the webview serves the app over http.
-    const WEBVIEW_ORIGIN: &str = if cfg!(windows) {
-        "http://tauri.localhost"
-    } else {
-        "tauri://localhost"
-    };
 
     /// Writes the UI bindings. `pnpm bindings` runs only this test.
     #[test]

@@ -3,12 +3,15 @@
 //! Real-time code runs inside `assert_no_alloc`. That only checks anything when the binary
 //! installs `assert_no_alloc::AllocDisabler` as its global allocator in debug builds.
 
+pub mod backend;
 pub mod block_ring;
 pub mod clock;
 pub mod engine;
 pub mod fan_out;
 pub mod graph;
 pub mod levels;
+pub mod limiter;
+pub mod master;
 pub mod meters;
 pub mod parameter;
 mod priority;

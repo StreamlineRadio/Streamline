@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 mp3lame-encoder = "0.3"
 mp3lame-sys = "0.2"
+streamline-db = { path = "../db" }
 thiserror = "2"
 
 [dev-dependencies]

@@ -1,0 +1,24 @@
+{
+	"name": "@streamline/scripts",
+	"version": "0.0.1",
+	"private": true,
+	"license": "AGPL-3.0-only",
+	"type": "module",
+	"scripts": {
+		"check": "tsc --noEmit",
+		"lint": "prettier --check . && eslint .",
+		"lint:fix": "prettier --write . && eslint --fix .",
+		"test": "node --test \"*.test.ts\""
+	},
+	"lint-staged": {
+		"*.ts": [
+			"prettier --write",
+			"eslint --fix --quiet"
+		],
+		"*.json": "prettier --write"
+	},
+	"devDependencies": {
+		"@types/node": "^24.19.0",
+		"typescript": "^6.0.3"
+	}
+}

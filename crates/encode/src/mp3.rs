@@ -5,10 +5,12 @@ use std::fmt::Display;
 use std::num::NonZeroU32;
 
 use mp3lame_encoder::{
-    Bitrate, BuildError, Builder, FlushGap, InterleavedPcm, VbrMode, max_required_buffer_size,
+    Bitrate, BuildError, Builder, FlushGap, InterleavedPcm, MonoPcm, VbrMode,
+    max_required_buffer_size,
 };
 
-use crate::encoder::{Codec, CodecError, INPUT_CHANNELS, INPUT_SAMPLE_RATE};
+use crate::convert::PcmFormat;
+use crate::encoder::{Codec, CodecError};
 
 /// LAME needs this much room for its last frames.
 const FLUSH_BUFFER_SIZE: usize = 7_200;
@@ -23,21 +25,30 @@ pub enum BitrateMode {
 
 pub struct Mp3Codec {
     lame: mp3lame_encoder::Encoder,
+    format: PcmFormat,
     bitrate_kbps: u32,
     /// LAME needs worst-case room to write into. Chunks get a copy, so they keep no spare capacity.
     scratch: Vec<u8>,
 }
 
 impl Mp3Codec {
-    pub fn new(bitrate_kbps: u32, mode: BitrateMode) -> Result<Self, CodecError> {
-        let bitrate = lame_bitrate(bitrate_kbps).ok_or_else(|| {
+    /// An encoder for PCM in `format`. The sample rate picks the bitrates: MPEG-2 from 8 to 160
+    /// kbps up to 24 kHz, MPEG-1 from 32 to 320 kbps above.
+    pub fn new(
+        bitrate_kbps: u32,
+        mode: BitrateMode,
+        format: PcmFormat,
+    ) -> Result<Self, CodecError> {
+        let bitrate = lame_bitrate(bitrate_kbps, format.sample_rate).ok_or_else(|| {
             CodecError(format!(
-                "{bitrate_kbps} kbps is not an MP3 bitrate at 48 kHz"
+                "{bitrate_kbps} kbps is not an MP3 bitrate at {} Hz",
+                format.sample_rate
             ))
         })?;
-        let lame = build(bitrate, mode).map_err(lame_error)?;
+        let lame = build(bitrate, mode, format).map_err(lame_error)?;
         Ok(Self {
             lame,
+            format,
             bitrate_kbps,
             scratch: Vec::new(),
         })
@@ -45,6 +56,10 @@ impl Mp3Codec {
 }
 
 impl Codec for Mp3Codec {
+    fn pcm_format(&self) -> PcmFormat {
+        self.format
+    }
+
     fn bitrate_kbps(&self) -> u32 {
         self.bitrate_kbps
     }
@@ -52,10 +67,14 @@ impl Codec for Mp3Codec {
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
         self.scratch.clear();
         self.scratch
-            .reserve(max_required_buffer_size(pcm.len() / INPUT_CHANNELS));
-        self.lame
-            .encode_to_vec(InterleavedPcm(pcm), &mut self.scratch)
-            .map_err(lame_error)?;
+            .reserve(max_required_buffer_size(pcm.len() / self.format.channels));
+        match self.format.channels {
+            1 => self.lame.encode_to_vec(MonoPcm(pcm), &mut self.scratch),
+            _ => self
+                .lame
+                .encode_to_vec(InterleavedPcm(pcm), &mut self.scratch),
+        }
+        .map_err(lame_error)?;
         out.extend_from_slice(&self.scratch);
         Ok(())
     }
@@ -71,12 +90,16 @@ impl Codec for Mp3Codec {
     }
 }
 
-fn build(bitrate: Bitrate, mode: BitrateMode) -> Result<mp3lame_encoder::Encoder, BuildError> {
+fn build(
+    bitrate: Bitrate,
+    mode: BitrateMode,
+    format: PcmFormat,
+) -> Result<mp3lame_encoder::Encoder, BuildError> {
     let mut builder = Builder::new().ok_or(BuildError::NoMem)?;
-    builder.set_num_channels(INPUT_CHANNELS as u8)?;
-    builder.set_sample_rate(INPUT_SAMPLE_RATE)?;
-    // Without this LAME picks its own output rate for low bitrates.
-    builder.set_output_sample_rate(NonZeroU32::new(INPUT_SAMPLE_RATE))?;
+    builder.set_num_channels(format.channels as u8)?;
+    builder.set_sample_rate(format.sample_rate)?;
+    // Without this LAME picks its own output rate for low bitrates, and resamples to it.
+    builder.set_output_sample_rate(NonZeroU32::new(format.sample_rate))?;
     builder.set_brate(bitrate)?;
     // The Xing/LAME tag only makes sense in a file LAME can seek back into.
     builder.set_to_write_vbr_tag(false)?;
@@ -101,10 +124,12 @@ fn set_average_bitrate(builder: &mut Builder, bitrate: Bitrate) -> Result<(), Bu
     }
 }
 
-/// MPEG-1 at 48 kHz starts at 32 kbps. LAME rounds lower rates up, so they are refused until ENC-10
-/// brings output rates that allow them.
-fn lame_bitrate(kbps: u32) -> Option<Bitrate> {
-    Some(match kbps {
+/// Up to 24 kHz LAME writes MPEG-2 (8 to 160 kbps), above it MPEG-1 (32 to 320 kbps).
+fn lame_bitrate(kbps: u32, sample_rate: u32) -> Option<Bitrate> {
+    let bitrate = match kbps {
+        8 => Bitrate::Kbps8,
+        16 => Bitrate::Kbps16,
+        24 => Bitrate::Kbps24,
         32 => Bitrate::Kbps32,
         40 => Bitrate::Kbps40,
         48 => Bitrate::Kbps48,
@@ -119,7 +144,13 @@ fn lame_bitrate(kbps: u32) -> Option<Bitrate> {
         256 => Bitrate::Kbps256,
         320 => Bitrate::Kbps320,
         _ => return None,
-    })
+    };
+    let allowed = if sample_rate <= 24_000 {
+        8..=160
+    } else {
+        32..=320
+    };
+    allowed.contains(&kbps).then_some(bitrate)
 }
 
 fn lame_error(err: impl Display) -> CodecError {

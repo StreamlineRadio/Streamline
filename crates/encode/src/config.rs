@@ -255,7 +255,7 @@ fn check_file(encoder_config: &EncoderConfig, errors: &mut Vec<ConfigError>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BitrateMode, Mp3Codec};
+    use crate::{BitrateMode, Mp3Codec, PcmFormat};
 
     /// The Icecast config the Electron manager tests start encoders with.
     fn icecast() -> EncoderConfig {
@@ -474,17 +474,26 @@ mod tests {
 
     #[test]
     fn mp3_takes_the_bitrates_the_codec_takes() {
-        for bitrate_kbps in 0..=400 {
-            let encoder_config = EncoderConfig {
-                sample_rate: 48_000,
-                bitrate_kbps,
-                ..icecast()
-            };
-            assert_eq!(
-                validate_config(&encoder_config).is_ok(),
-                Mp3Codec::new(bitrate_kbps, BitrateMode::Constant).is_ok(),
-                "{bitrate_kbps} kbps"
-            );
+        for sample_rate in [22_050, 32_000, 44_100, 48_000] {
+            for channels in [1, 2] {
+                let format = PcmFormat {
+                    sample_rate,
+                    channels: usize::from(channels),
+                };
+                for bitrate_kbps in 0..=400 {
+                    let encoder_config = EncoderConfig {
+                        sample_rate,
+                        channels,
+                        bitrate_kbps,
+                        ..icecast()
+                    };
+                    assert_eq!(
+                        validate_config(&encoder_config).is_ok(),
+                        Mp3Codec::new(bitrate_kbps, BitrateMode::Constant, format).is_ok(),
+                        "{bitrate_kbps} kbps at {sample_rate} Hz with {channels} channels"
+                    );
+                }
+            }
         }
     }
 

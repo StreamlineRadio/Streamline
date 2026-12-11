@@ -10,7 +10,8 @@ mod state;
 mod system;
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::logging;
@@ -50,7 +51,9 @@ fn main() {
     });
     let secrets = Arc::new(
         Secrets::open(
-            Box::new(OsKeychain::new(&context.config().identifier)),
+            Box::new(OsKeychain::new(keychain_service(
+                &context.config().identifier,
+            ))),
             db_writer,
             streamline_db::open(&paths.db()).expect("the database opens"),
         )
@@ -91,11 +94,27 @@ fn main() {
     std::process::exit(exit_code);
 }
 
+/// Debug builds keep their passwords apart, so a dev run never touches the installed app's.
+fn keychain_service(identifier: &str) -> String {
+    if cfg!(debug_assertions) {
+        format!("{identifier}-debug")
+    } else {
+        identifier.to_owned()
+    }
+}
+
 /// The writer commits its queue in order, so once this empty write is done, so is every write
 /// queued before it.
 fn flush(db_writer: &Writer) {
-    if let Ok(committed) = db_writer.write(|_| Ok(())) {
-        let _ = committed.blocking_recv();
+    loop {
+        match db_writer.write(|_| Ok(())) {
+            Ok(committed) => {
+                let _ = committed.blocking_recv();
+                return;
+            }
+            Err(streamline_db::Error::WriterFull) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => return,
+        }
     }
 }
 
@@ -105,4 +124,39 @@ fn store_epoch() -> u32 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     since_unix_epoch.as_secs() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn debug_builds_keep_their_passwords_apart_from_the_installed_app() {
+        assert_eq!(keychain_service("com.example.App"), "com.example.App-debug");
+    }
+
+    #[test]
+    fn flush_waits_for_a_full_writer_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_writer =
+            Writer::spawn(streamline_db::open(&dir.path().join("streamline.db")).unwrap());
+        let (release, stalled) = mpsc::channel::<()>();
+        let _stall = db_writer
+            .write(move |_| {
+                let _ = stalled.recv();
+                Ok(())
+            })
+            .unwrap();
+        while db_writer.write(|_| Ok(())).is_ok() {}
+
+        let flushing = thread::spawn(move || flush(&db_writer));
+        thread::sleep(Duration::from_millis(100));
+        assert!(!flushing.is_finished());
+
+        release.send(()).unwrap();
+        flushing.join().unwrap();
+    }
 }

@@ -40,6 +40,12 @@ pub fn delete(conn: &Connection, secret_ref: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Removes every stored secret.
+pub fn clear(conn: &Connection) -> Result<(), Error> {
+    conn.execute("DELETE FROM secrets", [])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +79,18 @@ mod tests {
 
         assert_eq!(get(&conn, "encoder:main").unwrap(), Some(vec![2]));
         assert_eq!(timestamps(&conn, "encoder:main"), (10, 20));
+    }
+
+    #[test]
+    fn clear_removes_every_secret() {
+        let (_dir, conn) = test_db();
+        set(&conn, "encoder:1", &[1], 10).unwrap();
+        set(&conn, "encoder:2", &[2], 10).unwrap();
+
+        clear(&conn).unwrap();
+
+        assert_eq!(get(&conn, "encoder:1").unwrap(), None);
+        assert_eq!(get(&conn, "encoder:2").unwrap(), None);
     }
 
     #[test]

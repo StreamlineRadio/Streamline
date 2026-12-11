@@ -7,10 +7,11 @@
 //! show its unlock prompt, so none of them run on the main thread or an async worker.
 
 use std::collections::HashMap;
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use secrecy::zeroize::Zeroize;
+use secrecy::zeroize::{Zeroize, Zeroizing};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -20,7 +21,7 @@ use crate::logging;
 
 /// `true` once the user opted in to the local file, `false` once they picked "Don't save".
 /// Unset until they're asked.
-pub const FILE_FALLBACK_SETTING: &str = "secrets.fileFallback";
+const FILE_FALLBACK_SETTING: &str = "secrets.fileFallback";
 
 const MAX_REF_LENGTH: usize = 128;
 const MAX_PASSWORD_BYTES: usize = 1024;
@@ -128,10 +129,12 @@ impl Keychain for OsKeychain {
 fn keychain_error(err: keyring::Error) -> KeychainError {
     match err {
         keyring::Error::NoEntry => KeychainError::NoEntry,
-        keyring::Error::NoDefaultStore | keyring::Error::PlatformFailure(_) => {
-            KeychainError::Unavailable
+        keyring::Error::NoDefaultStore => KeychainError::Unavailable,
+        // A denied prompt on macOS and most Windows errors come back as platform failures.
+        // Asking at encoder start is the safe answer to both.
+        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
+            KeychainError::Locked
         }
-        keyring::Error::NoStorageAccess(_) => KeychainError::Locked,
         // These two carry the stored bytes.
         keyring::Error::BadEncoding(mut bytes) | keyring::Error::BadDataFormat(mut bytes, _) => {
             bytes.zeroize();
@@ -187,9 +190,7 @@ impl Secrets {
         match self.keychain.set(secret_ref, &password) {
             Ok(()) => {
                 lock(&self.in_memory).remove(secret_ref);
-                if self.fallback() == Some(SecretFallback::LocalFile) {
-                    self.delete_from_file(secret_ref)?;
-                }
+                self.delete_from_file(secret_ref)?;
                 Ok(SecretStorage::Keychain)
             }
             Err(KeychainError::Locked) => {
@@ -209,13 +210,17 @@ impl Secrets {
     }
 
     /// Saves the user's answer to "there's no keychain". Only `LocalFile` lets a password into
-    /// the database.
+    /// the database, and "Don't save" deletes every copy already there.
     pub fn choose_fallback(&self, fallback: SecretFallback) -> Result<(), SecretError> {
-        let value = match fallback {
-            SecretFallback::AskAtStart => "false",
-            SecretFallback::LocalFile => "true",
-        };
-        self.write(move |conn| streamline_db::settings::set(conn, FILE_FALLBACK_SETTING, value))?;
+        self.write(move |conn| match fallback {
+            SecretFallback::AskAtStart => {
+                streamline_db::settings::set(conn, FILE_FALLBACK_SETTING, "false")?;
+                streamline_db::secrets::clear(conn)
+            }
+            SecretFallback::LocalFile => {
+                streamline_db::settings::set(conn, FILE_FALLBACK_SETTING, "true")
+            }
+        })?;
         *lock(&self.fallback) = Some(fallback);
         Ok(())
     }
@@ -223,6 +228,9 @@ impl Secrets {
     /// The password for `secret_ref`. `None` means the stream task asks the user at encoder
     /// start: nothing is stored, the keychain is locked, or there's no keychain and no local
     /// file. Only the stream task calls this.
+    ///
+    /// A password kept in memory doesn't replace an older keychain or file copy. After a restart
+    /// that older copy comes back: when it's wrong, the server refuses it and the user is asked.
     pub fn resolve(&self, secret_ref: &str) -> Option<SecretString> {
         let in_memory = lock(&self.in_memory).get(secret_ref).cloned();
         let password = match in_memory {
@@ -245,9 +253,7 @@ impl Secrets {
     pub fn delete(&self, secret_ref: &str) -> Result<(), SecretError> {
         validate_ref(secret_ref)?;
         lock(&self.in_memory).remove(secret_ref);
-        if self.fallback() == Some(SecretFallback::LocalFile) {
-            self.delete_from_file(secret_ref)?;
-        }
+        self.delete_from_file(secret_ref)?;
         match self.keychain.delete(secret_ref) {
             Ok(()) | Err(KeychainError::NoEntry | KeychainError::Unavailable) => Ok(()),
             Err(err) => Err(SecretError::Keychain(err.to_string())),
@@ -281,8 +287,9 @@ impl Secrets {
         }
         let blob = streamline_db::secrets::get(&lock(&self.db_reader), secret_ref)
             .inspect_err(|err| tracing::warn!(secret_ref, %err, "cannot read the local file"))
-            .ok()??;
-        match String::from_utf8(obfuscate(&blob)) {
+            .ok()?
+            .map(Zeroizing::new)?;
+        match String::from_utf8(mem::take(&mut *obfuscate(&blob))) {
             Ok(password) => Some(SecretString::from(password)),
             Err(err) => {
                 err.into_bytes().zeroize();
@@ -318,13 +325,16 @@ impl From<streamline_db::Error> for SecretError {
 
 /// XOR with a fixed key, so the same call hides and reveals. Not encryption: anyone with
 /// access to this account can undo it. It keeps the password out of plain sight in the
-/// database file, and the user opted in knowing that.
-fn obfuscate(bytes: &[u8]) -> Vec<u8> {
-    bytes
-        .iter()
-        .zip(OBFUSCATION_KEY.iter().cycle())
-        .map(|(byte, key)| byte ^ key)
-        .collect()
+/// database file, and the user opted in knowing that. With the key in the binary, the blob is as
+/// good as the password, so it's zeroized too.
+fn obfuscate(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(
+        bytes
+            .iter()
+            .zip(OBFUSCATION_KEY.iter().cycle())
+            .map(|(byte, key)| byte ^ key)
+            .collect(),
+    )
 }
 
 fn validate_ref(secret_ref: &str) -> Result<(), SecretError> {
@@ -623,6 +633,46 @@ mod tests {
     }
 
     #[test]
+    fn dont_save_clears_every_local_file_copy() {
+        let app = TestApp::new(KeychainState::Unavailable);
+        let secrets = app.start();
+        secrets.choose_fallback(SecretFallback::LocalFile).unwrap();
+        secrets.store("encoder:1", password("hackme-1")).unwrap();
+        secrets.store("encoder:2", password("hackme-2")).unwrap();
+
+        secrets.choose_fallback(SecretFallback::AskAtStart).unwrap();
+
+        assert_eq!(app.file_rows(), 0);
+        assert_eq!(revealed(app.start().resolve("encoder:1")), None);
+    }
+
+    #[test]
+    fn delete_and_a_working_keychain_remove_the_local_file_copy_whatever_the_fallback() {
+        let app = TestApp::new(KeychainState::Unavailable);
+        let secrets = app.start();
+        secrets.choose_fallback(SecretFallback::LocalFile).unwrap();
+        secrets.store("encoder:1", password("hackme-1")).unwrap();
+        secrets.store("encoder:2", password("hackme-2")).unwrap();
+        streamline_db::settings::set(&app.db(), FILE_FALLBACK_SETTING, "false").unwrap();
+        let restarted = app.start();
+
+        restarted.delete("encoder:1").unwrap();
+        app.keychain.set_state(KeychainState::Working);
+        let stored = restarted.store("encoder:2", password("hackme-new"));
+
+        assert_eq!(stored, Ok(SecretStorage::Keychain));
+        assert_eq!(app.file_rows(), 0);
+    }
+
+    #[test]
+    fn the_obfuscated_copy_is_zeroized_when_dropped() {
+        let blob: Zeroizing<Vec<u8>> = obfuscate(b"hackme");
+
+        assert_ne!(blob.as_slice(), b"hackme");
+        assert_eq!(obfuscate(&blob).as_slice(), b"hackme");
+    }
+
+    #[test]
     fn invalid_refs_and_passwords_are_refused() {
         let app = TestApp::new(KeychainState::Working);
         let secrets = app.start();
@@ -678,9 +728,11 @@ mod tests {
             keychain_error(keyring::Error::NoDefaultStore),
             KeychainError::Unavailable
         );
+        // A denied prompt on macOS and most Windows errors arrive as platform failures. Only a
+        // missing store means there's no keychain.
         assert_eq!(
             keychain_error(keyring::Error::PlatformFailure(platform_error())),
-            KeychainError::Unavailable
+            KeychainError::Locked
         );
         assert_eq!(
             keychain_error(keyring::Error::NoStorageAccess(platform_error())),

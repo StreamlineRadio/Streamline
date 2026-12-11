@@ -1,6 +1,6 @@
 //! Builds the app in release mode and checks that no dev-inspect code made it into the binary.
-//! It's a full release build, so it only runs on request:
-//! `cargo test -p streamline --test release_has_no_dev_inspect -- --ignored`
+//! It's a full release build, so it only runs on request, and in the Linux CI job:
+//! `cargo test -p streamline --test release_has_no_dev_inspect --locked -- --ignored`
 
 use std::path::Path;
 use std::process::Command;
@@ -22,7 +22,14 @@ fn release_binary_has_no_dev_inspect() {
 
     let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("release-check");
     let status = Command::new(env!("CARGO"))
-        .args(["build", "--release", "-p", "streamline", "--target-dir"])
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "streamline",
+            "--target-dir",
+        ])
         .arg(&target_dir)
         .status()
         .unwrap();

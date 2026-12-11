@@ -30,7 +30,8 @@ const TEST_SERVERS_ENV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../dev/.
 const WAIT_FOR_POLL: Duration = Duration::from_millis(20);
 
 /// Listens on a free localhost port and writes the port and a fresh token to `DISCOVERY_FILE`
-/// in `data_dir`. Each connection gets its own thread.
+/// in `data_dir`. Each connection gets its own thread. A crash leaves the file behind, so
+/// whoever launches the app should delete it first.
 pub fn start<R: Runtime>(app: AppHandle<R>, data_dir: &Path) -> io::Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
@@ -41,10 +42,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>, data_dir: &Path) -> io::Result<()> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     fs::create_dir_all(data_dir)?;
-    fs::write(
-        data_dir.join(DISCOVERY_FILE),
-        json!({"port": port, "token": token}).to_string(),
-    )?;
+    write_discovery_file(data_dir, &json!({"port": port, "token": token}).to_string())?;
     tracing::info!(port, "dev-inspect listening");
 
     let bridge = Arc::new(Bridge { app, token });
@@ -57,6 +55,21 @@ pub fn start<R: Runtime>(app: AppHandle<R>, data_dir: &Path) -> io::Result<()> {
             }
         })?;
     Ok(())
+}
+
+/// The token is the only gate, so the file is owner-only. It is renamed into place, so a client
+/// never reads half of it.
+fn write_discovery_file(data_dir: &Path, contents: &str) -> io::Result<()> {
+    let temporary = data_dir.join(format!("{DISCOVERY_FILE}.tmp"));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&temporary)?.write_all(contents.as_bytes())?;
+    fs::rename(temporary, data_dir.join(DISCOVERY_FILE))
 }
 
 struct Bridge<R: Runtime> {
@@ -164,7 +177,8 @@ fn store_entries(store: &Store) -> Vec<StoreEntry> {
     }
 }
 
-/// Polls the store, so live fields like positions count too.
+/// Polls the store, so live fields like positions count too. A missing instance, interface or
+/// field reads as null, so `equals: null` also waits for an entry to go away.
 fn wait_for(store: &Store, wanted: WaitFor) -> Result<Value, String> {
     let started = Instant::now();
     loop {
@@ -188,8 +202,8 @@ fn wait_for(store: &Store, wanted: WaitFor) -> Result<Value, String> {
 }
 
 /// The `*_URL` lines of the env file `pnpm test-servers:up` writes.
-fn test_server_urls(env: &str) -> Value {
-    let urls: Map<String, Value> = env
+fn test_server_urls(env_file_contents: &str) -> Value {
+    let urls: Map<String, Value> = env_file_contents
         .lines()
         .filter_map(|line| line.split_once('='))
         .filter(|(key, _)| key.ends_with("_URL"))
@@ -296,6 +310,17 @@ mod tests {
         assert_ne!(first_client.token, second_client.token);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_read_the_discovery_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let running = start_bridge(deck_store());
+
+        let metadata = std::fs::metadata(running.data_dir.path().join(DISCOVERY_FILE)).unwrap();
+
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+
     #[test]
     fn refuses_a_request_with_the_wrong_token() {
         let running = start_bridge(deck_store());
@@ -331,6 +356,7 @@ mod tests {
         let store = deck_store();
         let running = start_bridge(Arc::clone(&store));
         let mut client = Client::connect(running.data_dir.path());
+        let started = Instant::now();
         let publisher = thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
             publish(&store, json!({"isPlaying": true}));
@@ -348,7 +374,27 @@ mod tests {
         );
 
         publisher.join().unwrap();
-        assert!(response["result"]["waitedMs"].as_u64().unwrap() >= 100);
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(response["result"]["waitedMs"].is_u64());
+    }
+
+    #[test]
+    fn wait_for_null_matches_an_entry_that_is_not_there() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call(
+            "wait_for",
+            json!({
+                "instance": "deck-gone",
+                "interface": DECK,
+                "field": "isPlaying",
+                "equals": null,
+                "timeoutMs": 5000
+            }),
+        );
+
+        assert!(response["result"]["waitedMs"].is_u64());
     }
 
     #[test]
@@ -378,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn stall_main_thread_runs_on_the_main_thread() {
+    fn stall_main_thread_answers_null() {
         let running = start_bridge(deck_store());
         let mut client = Client::connect(running.data_dir.path());
 

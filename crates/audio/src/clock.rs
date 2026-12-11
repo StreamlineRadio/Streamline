@@ -14,9 +14,9 @@ use crate::{BLOCK_FRAMES, SAMPLE_RATE};
 const SPIN: Duration = Duration::from_micros(250);
 /// How often the engine clock checks the device's frame count while it waits.
 const DEVICE_POLL: Duration = Duration::from_micros(500);
-/// A device that hasn't called back this long after it was attached is lost. A suspended
-/// sink took 232 ms to start in SPK-02.
-const START_GRACE: Duration = Duration::from_millis(500);
+/// A device that hasn't called back this long after it was attached is lost. SPK-02 measured
+/// 232 ms for a suspended sink and 2 s for a PulseAudio default input.
+const START_GRACE: Duration = Duration::from_millis(3000);
 /// A running device is lost after this long without a callback, or after
 /// `WATCHDOG_CALLBACKS` of its own callback periods when those are longer.
 const WATCHDOG: Duration = Duration::from_millis(100);
@@ -444,10 +444,27 @@ mod tests {
         let (engine, _output) = sine_engine(EngineClock::new(state.clone()));
 
         state.attach();
-        thread::sleep(Duration::from_millis(700));
+        thread::sleep(Duration::from_millis(3200));
 
         assert!(state.is_lost());
         assert_eq!(state.source(), ClockSource::Timer);
+        drop(engine);
+    }
+
+    #[test]
+    fn a_device_with_a_slow_first_callback_is_not_lost() {
+        let state = ClockState::new();
+        let (engine, _output) = sine_engine(EngineClock::new(state.clone()));
+        state.attach();
+        thread::sleep(Duration::from_millis(1000));
+
+        for _ in 0..20 {
+            thread::sleep(BLOCK);
+            state.advance(BLOCK_FRAMES as u32);
+        }
+
+        assert!(!state.is_lost());
+        assert_eq!(state.source(), ClockSource::Device);
         drop(engine);
     }
 

@@ -17,6 +17,8 @@ use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
+#[cfg(debug_assertions)]
+use tauri::Manager;
 
 fn main() {
     let context = tauri::generate_context!();
@@ -50,7 +52,12 @@ fn main() {
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(state::on_window_event)
-        .setup(lifecycle::start)
+        .setup(|app| {
+            lifecycle::start(app)?;
+            #[cfg(debug_assertions)]
+            streamline_dev_inspect::start(app.handle().clone(), app.state::<AppPaths>().root())?;
+            Ok(())
+        })
         .build(context)
         .expect("error while building Streamline")
         .run_return(lifecycle::on_run_event);

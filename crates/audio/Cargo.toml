@@ -7,3 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[dependencies]
+assert_no_alloc = "1.1"
+rtrb = "0.4"
+
+[dev-dependencies]
+# Tests count allocations on real-time paths instead of aborting.
+assert_no_alloc = { version = "1.1", features = ["warn_debug"] }
+
+[lints]
+workspace = true

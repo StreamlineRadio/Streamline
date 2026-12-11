@@ -1,0 +1,120 @@
+//! The webview gets only what the shell needs: the capabilities in `capabilities/` and the CSP in
+//! `tauri.conf.json`.
+
+use std::collections::HashMap;
+
+use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
+use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
+use tauri::utils::config::{Config, Csp, CspDirectiveSources};
+use tauri::webview::InvokeRequest;
+use tauri::{App, Context, WebviewWindowBuilder};
+
+fn app() -> App<MockRuntime> {
+    mock_builder()
+        .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
+        .build(tauri::generate_context!(test = true))
+        .expect("mock app builds")
+}
+
+fn invoke_from(window_label: &str, command: &str) -> Result<InvokeResponseBody, serde_json::Value> {
+    invoke_from_url(window_label, crate::ipc::WEBVIEW_ORIGIN, command)
+}
+
+fn invoke_from_url(
+    window_label: &str,
+    url: &str,
+    command: &str,
+) -> Result<InvokeResponseBody, serde_json::Value> {
+    let app = app();
+    let webview = WebviewWindowBuilder::new(&app, window_label, Default::default())
+        .build()
+        .expect("mock webview builds");
+    get_ipc_response(
+        &webview,
+        InvokeRequest {
+            cmd: command.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: url.parse().expect("valid url"),
+            body: InvokeBody::default(),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+}
+
+#[test]
+fn main_window_calls_the_shell_commands() {
+    assert!(invoke_from("main", "app_version").is_ok());
+}
+
+#[test]
+fn popout_window_cannot_call_shell_commands() {
+    assert!(invoke_from("module-deck-1", "app_version").is_err());
+}
+
+#[test]
+fn unknown_window_gets_no_commands() {
+    assert!(invoke_from("injected", "app_version").is_err());
+}
+
+#[test]
+fn remote_pages_get_no_commands() {
+    assert!(invoke_from_url("main", "https://example.com", "app_version").is_err());
+}
+
+#[test]
+fn main_window_cannot_open_windows_or_reach_core_plugins() {
+    assert!(invoke_from("main", "plugin:webview|create_webview_window").is_err());
+    assert!(invoke_from("main", "plugin:path|resolve_directory").is_err());
+    assert!(invoke_from("main", "plugin:event|listen").is_err());
+}
+
+fn config() -> Config {
+    let context: Context<MockRuntime> = tauri::generate_context!(test = true);
+    context.config().clone()
+}
+
+fn directives(csp: Option<Csp>) -> HashMap<String, Vec<String>> {
+    HashMap::<String, CspDirectiveSources>::from(csp.expect("a CSP is set"))
+        .into_iter()
+        .map(|(directive, sources)| (directive, Vec::from(sources)))
+        .collect()
+}
+
+fn assert_only_local_sources(directives: &HashMap<String, Vec<String>>, extra_allowed: &[&str]) {
+    let allowed = ["'self'", "'none'", "data:", "ipc:", "http://ipc.localhost"];
+    for (directive, sources) in directives {
+        for source in sources.iter().filter(|source| !source.is_empty()) {
+            assert!(
+                allowed.contains(&source.as_str()) || extra_allowed.contains(&source.as_str()),
+                "{directive} allows {source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn csp_allows_no_remote_code_and_no_eval() {
+    let csp = directives(config().app.security.csp);
+
+    assert_eq!(csp["default-src"], ["'self'"]);
+    assert_eq!(csp["script-src"], ["'self'"]);
+    assert_eq!(csp["object-src"], ["'none'"]);
+    assert_eq!(csp["connect-src"], ["ipc:", "http://ipc.localhost"]);
+    assert_only_local_sources(&csp, &[]);
+}
+
+#[test]
+fn webview_cannot_read_files_through_the_asset_protocol() {
+    assert!(!config().app.security.asset_protocol.enable);
+}
+
+#[test]
+fn dev_csp_only_adds_the_dev_server() {
+    let dev_csp = directives(config().app.security.dev_csp);
+
+    assert_eq!(dev_csp["script-src"], ["'self'"]);
+    assert_only_local_sources(&dev_csp, &["'unsafe-inline'", "ws://localhost:1420"]);
+    assert!(dev_csp["style-src"].contains(&"'unsafe-inline'".to_owned()));
+}

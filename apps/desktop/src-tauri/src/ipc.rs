@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use streamline_core::toasts::{OpenToast, ToastId, Toasts};
-use tauri::{Runtime, State};
+use tauri::{Manager, Runtime, Webview};
 use tauri_specta::{Builder, collect_commands};
 
 #[tauri::command]
@@ -11,13 +11,10 @@ fn app_version() -> String {
 
 /// The toast's countdown ended, or the user dismissed it or clicked its action.
 #[tauri::command]
-async fn toast_close(
-    toasts: State<'_, Arc<Toasts>>,
-    toast_id: ToastId,
-    action_clicked: bool,
-) -> Result<(), String> {
-    toasts.close(toast_id, action_clicked);
-    Ok(())
+async fn toast_close<R: Runtime>(webview: Webview<R>, toast_id: ToastId, action_clicked: bool) {
+    webview
+        .state::<Arc<Toasts>>()
+        .close(toast_id, action_clicked);
 }
 
 /// Every Tauri command and event the UI can use. The TypeScript bindings are generated from it.
@@ -33,7 +30,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::system::os_info,
             crate::system::pick_files::<R>,
             crate::system::pick_folders::<R>,
-            toast_close
+            toast_close::<R>
         ])
         .typ::<OpenToast>()
 }
@@ -101,10 +98,10 @@ mod tests {
     fn the_webview_closes_a_toast_and_clicks_its_action() {
         use std::sync::Arc;
         use streamline_core::store::Store;
-        use streamline_core::toasts::{Toast, Toasts};
+        use streamline_core::toasts::{Toast, ToastOutcome, Toasts};
 
         let toasts = Arc::new(Toasts::new(Arc::new(Store::new(1))));
-        let (toast_id, clicked) = toasts.raise_with_action(Toast::info("Update ready"), "Restart");
+        let (toast_id, outcome) = toasts.raise_with_action(Toast::info("update_ready"), "restart");
         let app = mock_builder()
             .manage(Arc::clone(&toasts))
             .invoke_handler(super::builder::<MockRuntime>().invoke_handler())
@@ -130,7 +127,7 @@ mod tests {
         )
         .expect("command succeeds");
 
-        assert_eq!(clicked.blocking_recv(), Ok(()));
+        assert_eq!(outcome.blocking_recv(), Ok(ToastOutcome::Clicked));
         assert!(!toasts.close(toast_id, false));
     }
 }

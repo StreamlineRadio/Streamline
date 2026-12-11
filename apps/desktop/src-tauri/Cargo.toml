@@ -21,6 +21,7 @@ specta-typescript = "=0.0.16"
 streamline-dev-inspect = { path = "../../../crates/dev-inspect" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-mcp-bridge = "0.13"
 tauri-plugin-opener = "2"
 tauri-specta = { version = "=2.0.0-rc.30", features = ["typescript"] }
 tokio = { version = "1", features = ["sync"] }

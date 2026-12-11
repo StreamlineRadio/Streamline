@@ -18,6 +18,15 @@ pub fn dialog<R: Runtime>() -> impl Plugin<R> {
     WithoutInitScript(tauri_plugin_dialog::init())
 }
 
+/// Debug builds only. Lets the Tauri MCP server drive the main window. The bridge binds to every
+/// interface by default and has no auth, so it is pinned to localhost.
+#[cfg(debug_assertions)]
+pub fn mcp_bridge<R: Runtime>() -> TauriPlugin<R> {
+    tauri_plugin_mcp_bridge::Builder::new()
+        .bind_address("127.0.0.1")
+        .build()
+}
+
 /// The dialog plugin always injects a script that replaces `window.alert` and `window.confirm`
 /// with its message command. `confirm` then returns a Promise, which is truthy, so a guarded
 /// action runs without asking. This keeps the plugin as it is and drops the script. The plugin

@@ -104,7 +104,7 @@ pub fn mark_missing(conn: &Connection, path: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn from_row(row: &Row<'_>) -> rusqlite::Result<Song> {
+pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Song> {
     Ok(Song {
         id: row.get("id")?,
         path: row.get("path")?,

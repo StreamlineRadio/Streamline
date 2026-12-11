@@ -30,11 +30,12 @@ interface Expression extends SvelteNode {
 	alternate?: Expression;
 	left?: Expression;
 	right?: Expression;
+	operator?: string;
 }
 
-interface PropsDeclarator extends SvelteNode {
-	id: { type: string; properties?: PropertyPattern[] };
-	init: { type: string; callee?: { name?: string } } | null;
+interface Declarator extends SvelteNode {
+	id: { type: string; name?: string; properties?: PropertyPattern[] };
+	init: { type: string; callee?: { name?: string }; arguments?: Expression[] } | null;
 }
 
 interface PropertyPattern {
@@ -54,6 +55,7 @@ const userFacingNames = new Set([
 ]);
 
 const hasLetter = /\p{L}/u;
+const hasWord = /\p{L}{2}/u;
 
 function isNonTranslatable(node: SvelteNode | null): boolean {
 	for (let current = node; current; current = current.parent) {
@@ -86,10 +88,29 @@ function stringsIn(expression: Expression | undefined): Array<{ node: SvelteNode
 	if (expression.type === 'ConditionalExpression') {
 		return [...stringsIn(expression.consequent), ...stringsIn(expression.alternate)];
 	}
-	if (expression.type === 'LogicalExpression') {
+	if (
+		expression.type === 'LogicalExpression' ||
+		(expression.type === 'BinaryExpression' && expression.operator === '+')
+	) {
 		return [...stringsIn(expression.left), ...stringsIn(expression.right)];
 	}
 	return [];
+}
+
+function attributeOf(tag: SvelteMustacheTag): SvelteAttribute | null {
+	return tag.parent?.type === 'SvelteAttribute' ? (tag.parent as SvelteAttribute) : null;
+}
+
+function showsText(tag: SvelteMustacheTag): boolean {
+	if (
+		tag.kind !== 'text' ||
+		tag.parent?.type === 'SvelteStyleDirective' ||
+		isNonTranslatable(tag)
+	) {
+		return false;
+	}
+	const attribute = attributeOf(tag);
+	return !attribute || userFacingNames.has(attribute.key.name);
 }
 
 function handle<T>(callback: (node: T) => void) {
@@ -104,13 +125,15 @@ export const noHardcodedText: Rule.RuleModule = {
 			text: 'Hard-coded text "{{text}}". Use a message, or mark text that must not be translated with translate="no".',
 			attribute:
 				'Hard-coded {{name}} "{{text}}". Use a message, or mark it with translate="no" on the element.',
-			prop: 'Hard-coded default for {{name}} "{{text}}". Use a message for the default.'
+			prop: 'Hard-coded default for {{name}} "{{text}}". Use a message for the default.',
+			derived:
+				'Hard-coded text "{{text}}" in {{name}}, which the markup shows. Use a message, or mark the element that shows it with translate="no".'
 		}
 	},
 	create(context) {
 		function report(
 			node: SvelteNode,
-			messageId: 'text' | 'attribute' | 'prop',
+			messageId: 'text' | 'attribute' | 'prop' | 'derived',
 			text: string,
 			name?: string
 		) {
@@ -120,6 +143,18 @@ export const noHardcodedText: Rule.RuleModule = {
 				messageId,
 				data: { text: text.trim(), name: name ?? '' }
 			});
+		}
+
+		function checkDerived(node: Declarator) {
+			const [variable] = context.sourceCode.getDeclaredVariables(node as unknown as Rule.Node);
+			const shown = variable.references.some(({ identifier }) => {
+				const tag = (identifier as unknown as SvelteNode).parent as SvelteMustacheTag | null;
+				return tag?.type === 'SvelteMustacheTag' && showsText(tag);
+			});
+			if (!shown) return;
+			for (const { node: stringNode, text } of stringsIn(node.init?.arguments?.[0])) {
+				if (hasWord.test(text)) report(stringNode, 'derived', text, node.id.name);
+			}
 		}
 
 		return {
@@ -135,17 +170,17 @@ export const noHardcodedText: Rule.RuleModule = {
 				}
 			}),
 			SvelteMustacheTag: handle<SvelteMustacheTag>((node) => {
-				if (node.kind !== 'text' || isNonTranslatable(node)) return;
-				const attribute =
-					node.parent?.type === 'SvelteAttribute' ? (node.parent as SvelteAttribute) : null;
-				if (attribute && !userFacingNames.has(attribute.key.name)) return;
+				if (!showsText(node)) return;
+				const attribute = attributeOf(node);
 				for (const { node: stringNode, text } of stringsIn(node.expression)) {
 					if (attribute) report(stringNode, 'attribute', text, attribute.key.name);
 					else report(stringNode, 'text', text);
 				}
 			}),
-			VariableDeclarator: handle<PropsDeclarator>((node) => {
-				if (node.init?.type !== 'CallExpression' || node.init.callee?.name !== '$props') return;
+			VariableDeclarator: handle<Declarator>((node) => {
+				if (node.init?.type !== 'CallExpression') return;
+				if (node.init.callee?.name === '$derived') return checkDerived(node);
+				if (node.init.callee?.name !== '$props') return;
 				for (const property of node.id.properties ?? []) {
 					const name = property.key.name;
 					if (!name || !userFacingNames.has(name) || property.value.type !== 'AssignmentPattern')

@@ -80,7 +80,9 @@ The UI talks to Rust through typed bindings in `apps/desktop/ui/src/lib/bindings
 
 Every user-facing string comes from a Paraglide message. The shell keeps its messages in `apps/desktop/ui/messages/` and the component library in `sdk/js/components/messages/`, one JSON file per language. `pnpm compile` turns them into `src/paraglide/` (git-ignored); `pnpm dev`, `pnpm build`, `pnpm check` and `pnpm test` run it for you. Use a message in a component with `import { m } from './paraglide/messages.js'` and `{m.some_key()}`.
 
-`pnpm lint` fails on hard-coded text in `.svelte` files: text in the markup, string values of `alt`, `aria-label`, `aria-description`, `eyebrow`, `label`, `message`, `placeholder` and `title`, string literals in `{...}` in those places, and string defaults for those props in `$props()`. Text that must stay as it is, like a product name or a file extension, gets the standard HTML attribute `translate="no"` on its element or an ancestor. Don't use `eslint-disable` for it.
+`pnpm lint` fails on hard-coded text in `.svelte` files: text in the markup, string values of `alt`, `aria-description`, `aria-label`, `eyebrow`, `label`, `message`, `placeholder` and `title`, string literals in `{...}` in those places (also in a `+` concatenation), and string defaults for those props in `$props()`. It also checks a `const text = $derived(...)` that the markup shows as `{text}` or in one of those attributes: a literal with a word in it (two letters in a row) is reported. Values that go elsewhere, like `class={classes}` or `id={inputId}`, and symbols like `v${version}` or `${value}%` pass. Text that must stay as it is, like a product name or a file extension, gets the standard HTML attribute `translate="no"` on the element that shows it or an ancestor. Don't use `eslint-disable` for it.
+
+The lint doesn't see text built anywhere else: `$derived.by`, `.ts` and `.svelte.ts` files, `{@render}` and `{@const}`. Reviewers check those by hand.
 
 ### Test servers
 

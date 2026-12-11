@@ -207,8 +207,11 @@ impl DeckOutput {
         }
     }
 
-    /// Fills `out` with interleaved 48 kHz stereo. Returns the frames written; fewer than asked
-    /// means the file ended or the decode thread fell behind.
+    /// Fills `out` with interleaved 48 kHz stereo. Returns the frames written; the caller fills
+    /// the rest with silence. Fewer than asked means the file ended, the decode thread fell behind,
+    /// or a load or seek is switching: the block that switches fades the old audio out over at
+    /// most `FADE_FRAMES` frames, and the blocks after it can be empty until the new audio is
+    /// ready.
     pub fn read(&mut self, out: &mut [f32]) -> usize {
         let wanted = out.len() / 2;
         let mut faded = 0;

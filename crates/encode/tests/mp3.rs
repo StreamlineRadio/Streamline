@@ -1,7 +1,7 @@
 use std::f32::consts::TAU;
 use std::io::Cursor;
 
-use streamline_encode::{BitrateMode, Codec, INPUT_SAMPLE_RATE, Mp3Codec};
+use streamline_encode::{BitrateMode, Codec, Encoder, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
@@ -11,6 +11,10 @@ use symphonia::core::meta::MetadataOptions;
 const TONE_HZ: f32 = 1_000.0;
 const TONE_AMPLITUDE: f32 = 0.5;
 const SECONDS: usize = 3;
+const STEREO_48_KHZ: PcmFormat = PcmFormat {
+    sample_rate: INPUT_SAMPLE_RATE,
+    channels: 2,
+};
 
 fn tone(seconds: usize) -> Vec<f32> {
     let frames = seconds * INPUT_SAMPLE_RATE as usize;
@@ -55,12 +59,12 @@ impl Decoded {
         (self.samples.len() / self.channels) as f64 / f64::from(self.sample_rate)
     }
 
-    /// The first channel of one second from the middle, away from the encoder delay and padding.
-    fn middle_second(&self) -> Vec<f32> {
+    /// The first channel of one second away from the encoder delay and padding.
+    fn steady_second(&self) -> Vec<f32> {
         let rate = self.sample_rate as usize;
         self.samples
             .chunks(self.channels)
-            .skip(rate)
+            .skip(rate / 4)
             .take(rate)
             .map(|frame| frame[0])
             .collect()
@@ -116,38 +120,39 @@ fn rms_level(samples: &[f32]) -> f32 {
     (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
-fn bitrate_kbps(mp3: &[u8], seconds: usize) -> f64 {
-    mp3.len() as f64 * 8.0 / seconds as f64 / 1_000.0
+fn bitrate_kbps(mp3: &[u8], seconds: f64) -> f64 {
+    mp3.len() as f64 * 8.0 / seconds / 1_000.0
 }
 
-fn assert_the_tone_survives(decoded: &Decoded) {
-    assert_eq!(decoded.sample_rate, 48_000);
-    assert_eq!(decoded.channels, 2);
+fn assert_the_tone_survives(decoded: &Decoded, format: PcmFormat, seconds: f64) {
+    assert_eq!(decoded.sample_rate, format.sample_rate);
+    assert_eq!(decoded.channels, format.channels);
     // LAME adds its encoder delay and pads the last frame.
-    let seconds = decoded.seconds();
-    assert!((3.0..3.1).contains(&seconds), "{seconds} s");
+    let length = decoded.seconds();
+    assert!((seconds..seconds + 0.1).contains(&length), "{length} s");
 
-    let middle = decoded.middle_second();
-    let frequency = frequency(&middle, decoded.sample_rate);
+    let steady = decoded.steady_second();
+    let frequency = frequency(&steady, decoded.sample_rate);
     assert!((frequency - 1_000.0).abs() < 10.0, "{frequency} Hz");
-    let rms_level = rms_level(&middle);
-    let expected_rms_level = TONE_AMPLITUDE / 2.0_f32.sqrt();
+    let rms_level = rms_level(&steady);
+    // LAME scales its output by 0.95 up to 160 kbps, to keep loud input from clipping.
+    let expected_rms_level = TONE_AMPLITUDE * 0.95 / 2.0_f32.sqrt();
     assert!(
-        (rms_level - expected_rms_level).abs() < 0.02,
-        "RMS {rms_level}"
+        (rms_level - expected_rms_level).abs() < 0.006,
+        "RMS {rms_level} for {format:?}"
     );
 }
 
 #[test]
 fn cbr_decodes_to_the_tone_at_the_configured_bitrate() {
-    let codec = Mp3Codec::new(128, BitrateMode::Constant).unwrap();
+    let codec = Mp3Codec::new(128, BitrateMode::Constant, STEREO_48_KHZ).unwrap();
     assert_eq!(codec.bitrate_kbps(), 128);
     let mp3 = encode(codec, &tone(SECONDS));
 
-    let bitrate = bitrate_kbps(&mp3, SECONDS);
+    let bitrate = bitrate_kbps(&mp3, SECONDS as f64);
     assert!((bitrate - 128.0).abs() < 3.0, "{bitrate} kbps");
     let decoded = decode(mp3);
-    assert_the_tone_survives(&decoded);
+    assert_the_tone_survives(&decoded, STEREO_48_KHZ, 3.0);
     let smallest = decoded.packet_sizes.iter().min().unwrap();
     let largest = decoded.packet_sizes.iter().max().unwrap();
     assert!(
@@ -158,10 +163,10 @@ fn cbr_decodes_to_the_tone_at_the_configured_bitrate() {
 
 #[test]
 fn vbr_decodes_to_the_tone_with_frames_of_varying_size() {
-    let codec = Mp3Codec::new(96, BitrateMode::Variable).unwrap();
+    let codec = Mp3Codec::new(96, BitrateMode::Variable, STEREO_48_KHZ).unwrap();
     assert_eq!(codec.bitrate_kbps(), 96);
     let decoded = decode(encode(codec, &tone(SECONDS)));
-    assert_the_tone_survives(&decoded);
+    assert_the_tone_survives(&decoded, STEREO_48_KHZ, 3.0);
     let smallest = decoded.packet_sizes.iter().min().unwrap();
     let largest = decoded.packet_sizes.iter().max().unwrap();
     assert!(largest - smallest > 1, "every frame is {smallest} bytes");
@@ -170,8 +175,8 @@ fn vbr_decodes_to_the_tone_with_frames_of_varying_size() {
 #[test]
 fn vbr_averages_the_configured_bitrate() {
     for target in [64, 192] {
-        let codec = Mp3Codec::new(target, BitrateMode::Variable).unwrap();
-        let bitrate = bitrate_kbps(&encode(codec, &noise(SECONDS)), SECONDS);
+        let codec = Mp3Codec::new(target, BitrateMode::Variable, STEREO_48_KHZ).unwrap();
+        let bitrate = bitrate_kbps(&encode(codec, &noise(SECONDS)), SECONDS as f64);
         let target = f64::from(target);
         assert!(
             (bitrate - target).abs() < target * 0.1,
@@ -182,21 +187,21 @@ fn vbr_averages_the_configured_bitrate() {
 
 #[test]
 fn rejects_a_bitrate_mp3_does_not_have() {
-    assert!(Mp3Codec::new(100, BitrateMode::Constant).is_err());
+    assert!(Mp3Codec::new(100, BitrateMode::Constant, STEREO_48_KHZ).is_err());
 }
 
 #[test]
 fn rejects_bitrates_below_what_48_khz_allows() {
     for bitrate in [8, 16, 24] {
-        assert!(Mp3Codec::new(bitrate, BitrateMode::Constant).is_err());
-        assert!(Mp3Codec::new(bitrate, BitrateMode::Variable).is_err());
+        assert!(Mp3Codec::new(bitrate, BitrateMode::Constant, STEREO_48_KHZ).is_err());
+        assert!(Mp3Codec::new(bitrate, BitrateMode::Variable, STEREO_48_KHZ).is_err());
     }
-    assert!(Mp3Codec::new(32, BitrateMode::Constant).is_ok());
+    assert!(Mp3Codec::new(32, BitrateMode::Constant, STEREO_48_KHZ).is_ok());
 }
 
 #[test]
 fn chunks_keep_no_spare_capacity() {
-    let mut codec = Mp3Codec::new(128, BitrateMode::Constant).unwrap();
+    let mut codec = Mp3Codec::new(128, BitrateMode::Constant, STEREO_48_KHZ).unwrap();
     let mut chunks = Vec::new();
     for block in tone(SECONDS).chunks(480 * 2) {
         let mut chunk = Vec::new();
@@ -216,5 +221,66 @@ fn chunks_keep_no_spare_capacity() {
             chunk.len(),
             chunk.capacity()
         );
+    }
+}
+
+/// Less than the 2 s PCM ring holds, so pushing it in one go drops nothing.
+fn short_tone() -> Vec<f32> {
+    let mut pcm = tone(2);
+    pcm.truncate(pcm.len() * 19 / 20);
+    pcm
+}
+
+/// Runs the codec in an encoder, as it runs in the app: the encoder thread resamples and
+/// downmixes the 48 kHz stereo to the format of the codec.
+fn encode_in_an_encoder(codec: Mp3Codec, pcm: &[f32]) -> Vec<u8> {
+    let (sender, statuses) = std::sync::mpsc::channel();
+    let (encoder, mut writer, mut reader) = Encoder::start(Box::new(codec), move |status| {
+        sender.send(status).unwrap();
+    })
+    .unwrap();
+    writer.push(pcm);
+    drop(encoder);
+
+    let status = statuses.try_iter().last().unwrap();
+    assert_eq!(status.last_error, None);
+    assert_eq!(status.dropouts.pcm, 0);
+    assert_eq!(status.dropouts.net, 0);
+    let mut mp3 = Vec::new();
+    while let Some(chunk) = reader.pop() {
+        mp3.extend(chunk);
+    }
+    mp3
+}
+
+#[test]
+fn every_sample_rate_and_channel_count_decodes_to_the_tone() {
+    for (sample_rate, channels, target_kbps) in [
+        (22_050, 2, 8),
+        (22_050, 2, 16),
+        (22_050, 2, 24),
+        (22_050, 1, 8),
+        (22_050, 1, 64),
+        (32_000, 2, 64),
+        (32_000, 1, 32),
+        (44_100, 2, 128),
+        (44_100, 1, 64),
+        (48_000, 1, 64),
+    ] {
+        let format = PcmFormat {
+            sample_rate,
+            channels,
+        };
+        let codec = Mp3Codec::new(target_kbps, BitrateMode::Constant, format).unwrap();
+        assert_eq!(codec.pcm_format(), format);
+        let mp3 = encode_in_an_encoder(codec, &short_tone());
+
+        let bitrate = bitrate_kbps(&mp3, 1.9);
+        let target = f64::from(target_kbps);
+        assert!(
+            (bitrate - target).abs() < target * 0.08,
+            "{bitrate} kbps for {target} at {sample_rate} Hz, {channels} ch"
+        );
+        assert_the_tone_survives(&decode(mp3), format, 1.9);
     }
 }

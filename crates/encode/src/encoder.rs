@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::byte_ring::ByteRing;
+use crate::convert::{Converter, PcmFormat};
 use crate::pcm_ring::{PcmReader, PcmWriter, pcm_ring};
 
 /// The sample rate of the audio an encoder takes in: the engine's internal rate.
@@ -24,8 +25,12 @@ const CHUNK_FRAMES: usize = 4_096;
 const IDLE_POLL: Duration = Duration::from_millis(5);
 const LISTENERS_UNKNOWN: u32 = u32::MAX;
 
-/// Turns 48 kHz interleaved stereo into encoded bytes. Runs on the encoder thread.
+/// Turns interleaved PCM into encoded bytes. Runs on the encoder thread.
 pub trait Codec: Send {
+    /// The PCM the codec takes. The encoder resamples and downmixes the engine's 48 kHz stereo to
+    /// it before every call to [`Codec::encode`].
+    fn pcm_format(&self) -> PcmFormat;
+
     /// The configured bitrate. Sizes the byte ring and shows in the status.
     fn bitrate_kbps(&self) -> u32;
 
@@ -68,7 +73,8 @@ pub struct EncoderStatus {
     /// As last reported by the sink.
     pub listeners: Option<u32>,
     pub dropouts: Dropouts,
-    /// Audio waiting in both rings.
+    /// Audio waiting in both rings. The up to about 170 ms the converter holds back for
+    /// resampling is not counted.
     pub buffered_seconds: f64,
     pub last_error: Option<CodecError>,
 }
@@ -83,7 +89,8 @@ pub struct Encoder {
 impl Encoder {
     /// Starts an encoder thread. The tap feeds the [`PcmWriter`] and the sink drains the
     /// [`ByteReader`]. `on_status` runs on the encoder thread, every [`STATUS_INTERVAL`] and once
-    /// at the end. A codec with a bitrate of 0 is rejected with [`io::ErrorKind::InvalidInput`].
+    /// at the end. A codec with a bitrate of 0, or with a [`PcmFormat`] the encoder can't make, is
+    /// rejected with [`io::ErrorKind::InvalidInput`].
     pub fn start(
         codec: Box<dyn Codec>,
         on_status: impl FnMut(EncoderStatus) + Send + 'static,
@@ -94,6 +101,7 @@ impl Encoder {
                 "the codec bitrate must be above 0",
             ));
         }
+        let converter = Converter::new(codec.pcm_format())?;
         let (writer, input) =
             pcm_ring(PCM_RING_SECONDS * INPUT_SAMPLE_RATE as usize * INPUT_CHANNELS);
         let byte_capacity = codec.bitrate_kbps() as usize * 125 * BYTE_RING_SECONDS;
@@ -103,6 +111,8 @@ impl Encoder {
         });
         let worker = Worker {
             codec,
+            converter,
+            converted: Vec::new(),
             input,
             output: Arc::clone(&output),
             frames: 0,
@@ -162,6 +172,9 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 
 struct Worker {
     codec: Box<dyn Codec>,
+    converter: Converter,
+    /// The input after conversion, in the codec's format.
+    converted: Vec<f32>,
     input: PcmReader,
     output: Arc<Output>,
     frames: u64,
@@ -211,10 +224,19 @@ impl Worker {
     }
 
     fn encode(&mut self, pcm: &[f32]) -> Result<(), CodecError> {
-        let mut chunk = Vec::new();
-        self.codec.encode(pcm, &mut chunk)?;
+        self.converted.clear();
+        self.converter.convert(pcm, &mut self.converted);
+        self.encode_converted()?;
         self.frames += (pcm.len() / INPUT_CHANNELS) as u64;
-        self.push(chunk);
+        Ok(())
+    }
+
+    fn encode_converted(&mut self) -> Result<(), CodecError> {
+        if !self.converted.is_empty() {
+            let mut chunk = Vec::new();
+            self.codec.encode(&self.converted, &mut chunk)?;
+            self.push(chunk);
+        }
         Ok(())
     }
 
@@ -227,6 +249,9 @@ impl Worker {
             self.encode(&pcm[..count])?;
             backlog -= count;
         }
+        self.converted.clear();
+        self.converter.finish(&mut self.converted);
+        self.encode_converted()?;
         let mut chunk = Vec::new();
         self.codec.finish(&mut chunk)?;
         self.push(chunk);

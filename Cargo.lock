@@ -4117,8 +4117,10 @@ dependencies = [
 name = "streamline-encode"
 version = "0.0.1"
 dependencies = [
+ "audioadapter-buffers",
  "mp3lame-encoder",
  "mp3lame-sys",
+ "rubato",
  "streamline-db",
  "symphonia",
  "thiserror 2.0.21",

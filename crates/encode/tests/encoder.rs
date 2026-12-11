@@ -1,11 +1,12 @@
 use std::io;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_encode::{
-    Codec, CodecError, Encoder, EncoderState, EncoderStatus, INPUT_SAMPLE_RATE, PcmWriter,
-    STATUS_INTERVAL,
+    Codec, CodecError, Encoder, EncoderState, EncoderStatus, INPUT_SAMPLE_RATE, PcmFormat,
+    PcmWriter, STATUS_INTERVAL,
 };
 
 /// Writes one byte per input frame, optionally slowly, with an error or with a panic.
@@ -28,6 +29,13 @@ impl FakeCodec {
 }
 
 impl Codec for FakeCodec {
+    fn pcm_format(&self) -> PcmFormat {
+        PcmFormat {
+            sample_rate: INPUT_SAMPLE_RATE,
+            channels: 2,
+        }
+    }
+
     fn bitrate_kbps(&self) -> u32 {
         self.bitrate_kbps
     }
@@ -195,4 +203,83 @@ fn a_bitrate_of_zero_is_rejected() {
         .err()
         .expect("bitrate 0 starts an encoder");
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[derive(Default)]
+struct Seen {
+    thread: Option<String>,
+    samples: usize,
+}
+
+/// Notes the thread it runs on and how many samples it is given.
+struct RecordingCodec {
+    format: PcmFormat,
+    seen: Arc<Mutex<Seen>>,
+}
+
+impl Codec for RecordingCodec {
+    fn pcm_format(&self) -> PcmFormat {
+        self.format
+    }
+
+    fn bitrate_kbps(&self) -> u32 {
+        128
+    }
+
+    fn encode(&mut self, pcm: &[f32], _out: &mut Vec<u8>) -> Result<(), CodecError> {
+        let mut seen = self.seen.lock().unwrap();
+        seen.thread = thread::current().name().map(str::to_string);
+        seen.samples += pcm.len();
+        Ok(())
+    }
+
+    fn finish(&mut self, _out: &mut Vec<u8>) -> Result<(), CodecError> {
+        Ok(())
+    }
+}
+
+fn samples_the_codec_gets(format: PcmFormat, seconds: f64) -> Seen {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let codec = RecordingCodec {
+        format,
+        seen: Arc::clone(&seen),
+    };
+    let (encoder, mut writer, _reader) = Encoder::start(Box::new(codec), |_| {}).unwrap();
+    push_seconds(&mut writer, seconds);
+    drop(encoder);
+    Arc::into_inner(seen).unwrap().into_inner().unwrap()
+}
+
+#[test]
+fn the_encoder_thread_resamples_and_downmixes_to_the_codec_format() {
+    for (sample_rate, channels) in [(44_100, 2), (32_000, 1), (22_050, 2), (22_050, 1)] {
+        let format = PcmFormat {
+            sample_rate,
+            channels,
+        };
+        let seen = samples_the_codec_gets(format, 1.5);
+        assert_eq!(
+            seen.samples,
+            sample_rate as usize * 3 / 2 * channels,
+            "{sample_rate} Hz, {channels} ch"
+        );
+        assert_eq!(seen.thread.as_deref(), Some("encoder"));
+    }
+}
+
+#[test]
+fn a_codec_format_the_encoder_cannot_make_is_rejected() {
+    for (sample_rate, channels) in [(32_000, 3), (32_000, 0), (0, 2)] {
+        let codec = RecordingCodec {
+            format: PcmFormat {
+                sample_rate,
+                channels,
+            },
+            seen: Arc::default(),
+        };
+        let error = Encoder::start(Box::new(codec), |_| {})
+            .err()
+            .expect("the encoder starts");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
 }

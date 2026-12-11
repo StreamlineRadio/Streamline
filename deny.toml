@@ -1,0 +1,59 @@
+# cargo-deny policy. Run it with `cargo deny check`.
+
+[graph]
+targets = [
+	"x86_64-unknown-linux-gnu",
+	"x86_64-pc-windows-msvc",
+	"x86_64-apple-darwin",
+	"aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# Unmaintained crates deeper in the tree (like the GTK 3 bindings under Tauri) are not ours to replace.
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+# Every license here must be compatible with AGPL-3.0-only. GPL is left out on purpose: GPL-only components are
+# never bundled.
+allow = [
+	"Apache-2.0",
+	"Apache-2.0 WITH LLVM-exception",
+	"BSD-3-Clause",
+	"MIT",
+	"MPL-2.0",
+	"Unicode-3.0",
+	"Zlib",
+]
+confidence-threshold = 0.93
+# LAME and its bindings are LGPL, which an AGPL-3.0-only app may link. Only these crates get it.
+exceptions = [
+	{ crate = "mp3lame-encoder", allow = ["LGPL-3.0"] },
+	{ crate = "mp3lame-sys", allow = ["LGPL-3.0"] },
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+# FFmpeg is only used for AAC, as a minimal LGPL build that runs as a separate sidecar process. Crates that link FFmpeg
+# can pull in a GPL or non-free build, and libfdk_aac can't be redistributed at all.
+deny = [
+	{ crate = "ffmpeg-next", reason = "FFmpeg runs as the LGPL sidecar, never linked" },
+	{ crate = "ffmpeg-sys-next", reason = "FFmpeg runs as the LGPL sidecar, never linked" },
+	{ crate = "ffmpeg-the-third", reason = "FFmpeg runs as the LGPL sidecar, never linked" },
+	{ crate = "ffmpeg-sys-the-third", reason = "FFmpeg runs as the LGPL sidecar, never linked" },
+	{ crate = "rsmpeg", reason = "FFmpeg runs as the LGPL sidecar, never linked" },
+	{ crate = "rusty_ffmpeg", reason = "FFmpeg runs as the LGPL sidecar, never linked" },
+	{ crate = "ac-ffmpeg", reason = "FFmpeg runs as the LGPL sidecar, never linked" },
+	{ crate = "fdk-aac", reason = "libfdk_aac is not redistributable" },
+	{ crate = "fdk-aac-sys", reason = "libfdk_aac is not redistributable" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -135,7 +135,8 @@ impl Graph {
     }
 }
 
-/// Graphs waiting to be swapped in, and swapped-out graphs waiting to be dropped.
+/// Graphs waiting to be swapped in. The way back holds one more: a swap between `send`'s
+/// collect and its push retires a graph that collect didn't see.
 const PENDING_GRAPHS: usize = 4;
 
 /// The control side of the swap: sends compiled graphs and drops the ones swapped out.
@@ -152,7 +153,7 @@ pub struct GraphReceiver {
 
 pub fn swap_channel() -> (GraphSender, GraphReceiver) {
     let (incoming_producer, incoming_consumer) = RingBuffer::new(PENDING_GRAPHS);
-    let (retired_producer, retired_consumer) = RingBuffer::new(PENDING_GRAPHS);
+    let (retired_producer, retired_consumer) = RingBuffer::new(PENDING_GRAPHS + 1);
     (
         GraphSender {
             incoming: incoming_producer,
@@ -198,7 +199,7 @@ impl GraphReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_nodes::{Constant, Gain, constant_graph, filled};
+    use crate::test_nodes::{Constant, Gain, constant_graph, drop_flag_graph, filled};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -280,24 +281,10 @@ mod tests {
         assert_eq!(builder.compile(node).err(), Some(GraphError::Cycle));
     }
 
-    struct DropFlag(Arc<AtomicBool>);
-
-    impl Node for DropFlag {
-        fn process(&mut self, _input: &Block, _output: &mut Block) {}
-    }
-
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
     #[test]
     fn a_sent_graph_is_swapped_in_and_the_old_one_dropped_by_the_sender() {
         let old_dropped = Arc::new(AtomicBool::new(false));
-        let mut builder = GraphBuilder::new();
-        let output_node = builder.add(DropFlag(old_dropped.clone()));
-        let mut current = Box::new(builder.compile(output_node).unwrap());
+        let mut current = Box::new(drop_flag_graph(old_dropped.clone()));
         let (mut sender, mut receiver) = swap_channel();
 
         receiver.swap_in(&mut current);
@@ -312,5 +299,24 @@ mod tests {
 
         sender.collect();
         assert!(old_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_swap_between_collect_and_push_leaves_no_graph_pending() {
+        let mut current = Box::new(constant_graph(0.0));
+        let (mut sender, mut receiver) = swap_channel();
+        for value in [1.0, 2.0, 3.0, 4.0] {
+            assert!(sender.send(constant_graph(value)).is_ok());
+        }
+
+        sender.collect();
+        receiver.swap_in(&mut current);
+        assert!(sender.incoming.push(Box::new(constant_graph(5.0))).is_ok());
+
+        for _ in 0..6 {
+            receiver.swap_in(&mut current);
+            current.render();
+        }
+        assert_eq!(current.output()[0][0], 5.0);
     }
 }

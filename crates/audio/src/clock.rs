@@ -256,11 +256,11 @@ impl Clock for EngineClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_ring::{BlockReader, block_ring};
     use crate::engine::Engine;
     use crate::graph::GraphBuilder;
     use crate::test_nodes::{Sine, sine_sample};
-    use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
-    use rtrb::{Consumer, RingBuffer};
+    use crate::{BLOCK_FRAMES, SAMPLE_RATE, SILENCE};
     use std::thread;
     use std::time::Duration;
 
@@ -299,21 +299,21 @@ mod tests {
         assert_eq!(clock.wait(), 3);
     }
 
-    fn sine_engine(clock: EngineClock) -> (Engine, Consumer<Block>) {
+    fn sine_engine(clock: EngineClock) -> (Engine, BlockReader) {
         let mut builder = GraphBuilder::new();
         let output_node = builder.add(Sine {
             frequency: 997.0,
             frame: 0,
         });
-        let (producer, consumer) = RingBuffer::new(1024);
-        let engine = Engine::start(builder.compile(output_node).unwrap(), clock, producer);
-        (engine.unwrap(), consumer)
+        let (writer, reader) = block_ring(1024);
+        let engine = Engine::start(builder.compile(output_node).unwrap(), clock, writer);
+        (engine.unwrap(), reader)
     }
 
     /// Checks the blocks that aren't silence continue the sine with no frame missing.
-    fn assert_continuous_sine(output: &mut Consumer<Block>) -> u64 {
+    fn assert_continuous_sine(output: &mut BlockReader) -> u64 {
         let mut frame = 0;
-        while let Ok(block) = output.pop() {
+        while let Some(block) = output.pop() {
             if block == SILENCE {
                 continue;
             }

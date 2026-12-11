@@ -1,0 +1,7 @@
+{
+	"$schema": "../gen/schemas/desktop-schema.json",
+	"identifier": "main",
+	"description": "Main window: only the app commands the shell calls.",
+	"windows": ["main"],
+	"permissions": ["allow-app-version"]
+}

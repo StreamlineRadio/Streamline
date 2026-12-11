@@ -7,3 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[dependencies]
+mp3lame-encoder = "0.3"
+mp3lame-sys = "0.2"
+thiserror = "2"
+
+[dev-dependencies]
+symphonia = { version = "0.6", default-features = false, features = ["mp3"] }
+
+[lints]
+workspace = true

@@ -3,5 +3,16 @@
 	"identifier": "main",
 	"description": "Main window: only the app commands the shell calls.",
 	"windows": ["main"],
-	"permissions": ["allow-app-version", "allow-store-subscribe", "allow-toast-close"]
+	"permissions": [
+		"allow-app-version",
+		"allow-store-ack",
+		"allow-store-subscribe",
+		"allow-toast-close",
+		"allow-open-url",
+		"allow-reveal-path",
+		"allow-open-logs-folder",
+		"allow-os-info",
+		"allow-pick-files",
+		"allow-pick-folders"
+	]
 }

@@ -1,6 +1,17 @@
 // Listing the app commands turns on the ACL for them: a window can only call the ones its
 // capability grants. A command missing here can't be called from any window.
-const APP_COMMANDS: &[&str] = &["app_version", "store_subscribe", "toast_close"];
+const APP_COMMANDS: &[&str] = &[
+    "app_version",
+    "store_ack",
+    "store_subscribe",
+    "toast_close",
+    "open_url",
+    "reveal_path",
+    "open_logs_folder",
+    "os_info",
+    "pick_files",
+    "pick_folders",
+];
 
 fn main() {
     tauri_build::try_build(

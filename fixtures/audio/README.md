@@ -1,0 +1,26 @@
+# Audio fixtures
+
+Small test files, one per format the deck has to load. `generate.sh` makes them from a synthesized signal (a slow chord, plus pink noise that switches off and on every 20 s). Nothing recorded goes in.
+
+| file                | what it covers                                                             |
+| ------------------- | -------------------------------------------------------------------------- |
+| `mp3-cbr.mp3`       | MP3 CBR 192 kbps with an Info tag                                          |
+| `mp3-cbr-art.mp3`   | the same with a cover in the ID3v2 tag (32 KB here, 1 MB in the bench set) |
+| `mp3-vbr-xing.mp3`  | MP3 VBR (LAME V2) with a Xing header and TOC                               |
+| `mp3-vbr-notoc.mp3` | MP3 VBR without a Xing header, so no TOC and no exact duration             |
+| `aac-faststart.m4a` | AAC-LC 192 kbps, `moov` before the audio                                   |
+| `aac-moov-end.m4a`  | AAC-LC 192 kbps, `moov` after the audio (ffmpeg's default)                 |
+| `flac.flac`         | FLAC 16-bit, no SEEKTABLE (ffmpeg doesn't write one)                       |
+| `vorbis.ogg`        | Ogg Vorbis q5                                                              |
+| `opus.opus`         | Ogg Opus 128 kbps, 48 kHz                                                  |
+| `wav.wav`           | WAV 16-bit PCM                                                             |
+
+Everything is 44.1 kHz stereo except Opus, which is always 48 kHz.
+
+The committed files are 3 s long. To rebuild them, run `./generate.sh` from this directory. It needs ffmpeg with libmp3lame, libvorbis and libopus; set `FFMPEG` to use a specific binary.
+
+The SPK-06 bench needs song-length files, which are too big to commit. Generate them where you want to measure:
+
+```sh
+fixtures/audio/generate.sh --duration 240 --art-kb 1024 <dir>
+```

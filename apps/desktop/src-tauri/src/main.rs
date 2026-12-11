@@ -2,9 +2,11 @@
 
 mod ipc;
 mod lifecycle;
+mod plugins;
 #[cfg(test)]
 mod security_tests;
 mod state;
+mod system;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,13 +40,16 @@ fn main() {
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
 
     let exit_code = tauri::Builder::default()
-        .invoke_handler(ipc::builder().invoke_handler())
+        .plugin(plugins::opener())
+        .plugin(plugins::dialog())
         .manage(lifecycle)
+        .invoke_handler(ipc::builder().invoke_handler())
         .manage(background_pool)
         .manage(store)
         .manage(toasts)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
+        .on_window_event(state::on_window_event)
         .setup(lifecycle::start)
         .build(context)
         .expect("error while building Streamline")

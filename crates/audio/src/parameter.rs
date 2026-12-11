@@ -3,12 +3,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use crate::{BLOCK_FRAMES, SAMPLE_RATE};
 
-/// Parameter changes ramp over this long unless a node asks for another length.
-pub const DEFAULT_RAMP: Duration = Duration::from_millis(10);
+/// Parameter changes ramp over 10 ms.
+const RAMP_FRAMES: usize = SAMPLE_RATE as usize / 100;
 
 /// The control side of a parameter. Setting it never locks.
 pub struct ParameterHandle {
@@ -25,26 +24,19 @@ impl ParameterHandle {
 /// The render side of a parameter, owned by a node. Reading it never locks or allocates.
 pub struct Parameter {
     target: Arc<AtomicU32>,
-    ramp_frames: u32,
     ramp_end: f32,
     ramp_step: f32,
-    frames_left: u32,
+    frames_left: usize,
 }
 
 pub fn parameter(initial: f32) -> (ParameterHandle, Parameter) {
-    parameter_with_ramp(initial, DEFAULT_RAMP)
-}
-
-pub fn parameter_with_ramp(initial: f32, ramp: Duration) -> (ParameterHandle, Parameter) {
     let target = Arc::new(AtomicU32::new(initial.to_bits()));
-    let ramp_frames = (ramp.as_secs_f64() * f64::from(SAMPLE_RATE)).round() as u32;
     (
         ParameterHandle {
             target: target.clone(),
         },
         Parameter {
             target,
-            ramp_frames: ramp_frames.max(1),
             ramp_end: initial,
             ramp_step: 0.0,
             frames_left: 0,
@@ -58,9 +50,9 @@ impl Parameter {
     pub fn block(&mut self) -> [f32; BLOCK_FRAMES] {
         let target = f32::from_bits(self.target.load(Ordering::Relaxed));
         if target.to_bits() != self.ramp_end.to_bits() {
-            self.ramp_step = (target - self.value()) / self.ramp_frames as f32;
+            self.ramp_step = (target - self.value()) / RAMP_FRAMES as f32;
             self.ramp_end = target;
-            self.frames_left = self.ramp_frames;
+            self.frames_left = RAMP_FRAMES;
         }
         let mut values = [0.0; BLOCK_FRAMES];
         for value in &mut values {
@@ -82,8 +74,6 @@ mod tests {
     use crate::test_nodes::{Constant, RampedGain};
     use std::thread;
 
-    const RAMP_FRAMES: usize = 480;
-
     fn frames(parameter: &mut Parameter, count: usize) -> Vec<f32> {
         let mut values = Vec::new();
         while values.len() < count {
@@ -104,13 +94,8 @@ mod tests {
     /// Left channel of a constant 0.5 (-6 dBFS) signal through a `RampedGain`, one block at a
     /// time. Constant input keeps the signal's own movement out of the difference signal, so
     /// the difference between samples is the discontinuity the gain change causes.
-    fn render_through_gain(
-        initial: f32,
-        ramp: Duration,
-        changes: &[(usize, f32)],
-        blocks: usize,
-    ) -> Vec<f32> {
-        let (handle, parameter) = parameter_with_ramp(initial, ramp);
+    fn render_through_gain(initial: f32, changes: &[(usize, f32)], blocks: usize) -> Vec<f32> {
+        let (handle, parameter) = parameter(initial);
         let mut builder = GraphBuilder::new();
         let source = builder.add(Constant(0.5));
         let output_node = builder.add(RampedGain(parameter));
@@ -191,19 +176,8 @@ mod tests {
     }
 
     #[test]
-    fn a_longer_ramp_takes_proportionally_longer() {
-        let (handle, mut parameter) = parameter_with_ramp(0.0, Duration::from_millis(50));
-        handle.set(1.0);
-
-        let values = frames(&mut parameter, 2500);
-
-        assert!(values[2398] < 1.0);
-        assert_eq!(values[2399], 1.0);
-    }
-
-    #[test]
     fn a_gain_change_through_the_graph_has_no_discontinuity_above_minus_60_dbfs() {
-        let samples = render_through_gain(1.0, DEFAULT_RAMP, &[(2, 0.5)], 8);
+        let samples = render_through_gain(1.0, &[(2, 0.5)], 8);
 
         assert_eq!(samples[2 * BLOCK_FRAMES - 1], 0.5);
         assert_eq!(*samples.last().unwrap(), 0.25);
@@ -212,7 +186,7 @@ mod tests {
 
     #[test]
     fn a_gain_change_back_up_has_no_discontinuity_above_minus_60_dbfs() {
-        let samples = render_through_gain(0.5, DEFAULT_RAMP, &[(2, 1.0)], 8);
+        let samples = render_through_gain(0.5, &[(2, 1.0)], 8);
 
         assert_eq!(*samples.last().unwrap(), 0.5);
         assert!(peak_difference_dbfs(&samples) < -60.0);
@@ -220,15 +194,8 @@ mod tests {
 
     #[test]
     fn changes_in_quick_succession_have_no_discontinuity_above_minus_60_dbfs() {
-        let samples = render_through_gain(1.0, DEFAULT_RAMP, &[(1, 0.5), (2, 1.0), (3, 0.5)], 10);
+        let samples = render_through_gain(1.0, &[(1, 0.5), (2, 1.0), (3, 0.5)], 10);
 
         assert!(peak_difference_dbfs(&samples) < -60.0);
-    }
-
-    #[test]
-    fn the_measurement_sees_a_change_that_is_not_ramped() {
-        let samples = render_through_gain(1.0, Duration::ZERO, &[(2, 0.5)], 8);
-
-        assert!(peak_difference_dbfs(&samples) > -20.0);
     }
 }

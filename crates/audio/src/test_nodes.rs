@@ -32,7 +32,7 @@ pub struct RampedGain(pub Parameter);
 
 impl Node for RampedGain {
     fn process(&mut self, input: &Block, output: &mut Block) {
-        let gains = self.0.block();
+        let gains = self.0.next_block();
         for (output_channel, input_channel) in output.iter_mut().zip(input) {
             for ((output_sample, input_sample), gain) in
                 output_channel.iter_mut().zip(input_channel).zip(&gains)

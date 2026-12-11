@@ -48,9 +48,10 @@ pub fn parameter(initial: f32) -> (ParameterHandle, Parameter) {
 }
 
 impl Parameter {
-    /// The parameter's value for each frame of the next block. A new target starts a linear
-    /// ramp from the value the last block ended on, so a change made mid-ramp has no jump.
-    pub fn block(&mut self) -> [f32; BLOCK_FRAMES] {
+    /// The parameter's value for each frame of the next block. Call it once per block, not once
+    /// per channel: it moves the ramp on. A new target starts a linear ramp from the value the
+    /// last block ended on, so a change made mid-ramp has no jump.
+    pub fn next_block(&mut self) -> [f32; BLOCK_FRAMES] {
         let target = f32::from_bits(self.target.load(Ordering::Relaxed));
         if target.to_bits() != self.ramp_end.to_bits() {
             self.ramp_step = (target - self.value()) / RAMP_FRAMES as f32;
@@ -77,13 +78,8 @@ mod tests {
     use crate::test_nodes::{RampedGain, Sine, sine_sample};
     use std::thread;
 
-    fn frames(parameter: &mut Parameter, count: usize) -> Vec<f32> {
-        let mut values = Vec::new();
-        while values.len() < count {
-            values.extend(parameter.block());
-        }
-        values.truncate(count);
-        values
+    fn render_blocks(parameter: &mut Parameter, blocks: usize) -> Vec<f32> {
+        (0..blocks).flat_map(|_| parameter.next_block()).collect()
     }
 
     const SINE_FREQUENCY: f64 = 997.0;
@@ -183,7 +179,10 @@ mod tests {
     fn a_new_parameter_holds_its_initial_value() {
         let (_handle, mut parameter) = parameter(0.75);
 
-        assert_eq!(frames(&mut parameter, 1000), vec![0.75; 1000]);
+        assert_eq!(
+            render_blocks(&mut parameter, 4),
+            vec![0.75; 4 * BLOCK_FRAMES]
+        );
     }
 
     #[test]
@@ -193,13 +192,10 @@ mod tests {
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             handle.set(value);
         }
-        assert_eq!(
-            frames(&mut parameter, BLOCK_FRAMES),
-            vec![0.5; BLOCK_FRAMES]
-        );
+        assert_eq!(render_blocks(&mut parameter, 1), vec![0.5; BLOCK_FRAMES]);
 
         handle.set(1.0);
-        assert_eq!(frames(&mut parameter, 2 * BLOCK_FRAMES).pop(), Some(1.0));
+        assert_eq!(render_blocks(&mut parameter, 2).pop(), Some(1.0));
     }
 
     #[test]
@@ -208,7 +204,7 @@ mod tests {
 
         thread::spawn(move || handle.set(1.0)).join().unwrap();
 
-        assert_eq!(frames(&mut parameter, RAMP_FRAMES).pop(), Some(1.0));
+        assert_eq!(render_blocks(&mut parameter, 2).pop(), Some(1.0));
     }
 
     #[test]
@@ -216,41 +212,45 @@ mod tests {
         let (handle, mut parameter) = parameter(0.0);
         handle.set(1.0);
 
-        let values = frames(&mut parameter, RAMP_FRAMES + 100);
+        let values = render_blocks(&mut parameter, 3);
 
         for (index, value) in values[..RAMP_FRAMES].iter().enumerate() {
             let expected = (index + 1) as f32 / RAMP_FRAMES as f32;
             assert!((value - expected).abs() < 1e-5, "frame {index}: {value}");
         }
         assert_eq!(values[RAMP_FRAMES - 1], 1.0);
-        assert_eq!(values[RAMP_FRAMES..], vec![1.0; 100]);
+        assert!(values[RAMP_FRAMES..].iter().all(|&value| value == 1.0));
     }
 
     #[test]
     fn a_change_made_mid_ramp_continues_from_where_the_ramp_is() {
         let (handle, mut parameter) = parameter(0.0);
         handle.set(1.0);
-        let mut values = frames(&mut parameter, BLOCK_FRAMES);
+        let mut values = render_blocks(&mut parameter, 1);
         let reached = values[BLOCK_FRAMES - 1];
         assert!(reached > 0.0 && reached < 1.0);
 
         handle.set(0.0);
-        values.extend(frames(&mut parameter, RAMP_FRAMES + 100));
+        values.extend(render_blocks(&mut parameter, 3));
 
         let first_step = (values[BLOCK_FRAMES] - reached).abs();
         assert!(first_step <= 1.0 / RAMP_FRAMES as f32 * 1.01);
         assert_eq!(values[BLOCK_FRAMES + RAMP_FRAMES - 1], 0.0);
-        assert_eq!(values[BLOCK_FRAMES + RAMP_FRAMES..], vec![0.0; 100]);
+        assert!(
+            values[BLOCK_FRAMES + RAMP_FRAMES..]
+                .iter()
+                .all(|&value| value == 0.0)
+        );
     }
 
     #[test]
     fn setting_the_same_target_again_does_not_restart_the_ramp() {
         let (handle, mut parameter) = parameter(0.0);
         handle.set(1.0);
-        let mut values = frames(&mut parameter, BLOCK_FRAMES);
+        let mut values = render_blocks(&mut parameter, 1);
 
         handle.set(1.0);
-        values.extend(frames(&mut parameter, RAMP_FRAMES - BLOCK_FRAMES));
+        values.extend(render_blocks(&mut parameter, 1));
 
         assert_eq!(values[RAMP_FRAMES - 1], 1.0);
     }

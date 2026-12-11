@@ -11,11 +11,16 @@ use crate::{Block, CHANNELS};
 pub const METERS_INTERFACE: &str = "streamline:meters@1";
 const MASTER: &str = "master";
 
+/// Frames without a block before the meter falls to zero: about 300 ms. A device callback
+/// longer than one frame leaves frames without blocks in the middle of playback.
+const IDLE_FRAMES_BEFORE_SILENCE: u32 = 9;
+
 fn schema() -> InterfaceSchema {
     InterfaceSchema::new().live_field("peak", FieldType::Json)
 }
 
-/// The largest absolute sample of each channel.
+/// The largest absolute sample of each channel. An infinite sample counts as `f32::MAX`, since
+/// JSON has no infinity.
 fn peak(blocks: &[Block]) -> [f32; CHANNELS] {
     let mut peak = [0.0_f32; CHANNELS];
     for block in blocks {
@@ -25,26 +30,36 @@ fn peak(blocks: &[Block]) -> [f32; CHANNELS] {
             }
         }
     }
-    peak
+    peak.map(|channel_peak| channel_peak.min(f32::MAX))
 }
 
 /// A consumer for `FanOut::start`. Registers the interface, and publishes `peak` as
-/// `[left, right]` on the `master` instance whenever it changes. A frame without blocks counts
-/// as silence.
+/// `[left, right]` on the `master` instance whenever it changes. Frames without blocks hold the
+/// last peak, until enough of them in a row say the engine is idle.
 pub fn master_peak_publisher(store: Arc<Store>) -> impl FnMut(&[Block]) + Send + 'static {
     store.register_interface(METERS_INTERFACE, schema());
     let mut published = None;
+    let mut idle_frames = 0;
     move |blocks| {
-        let current = peak(blocks);
+        let current = if blocks.is_empty() {
+            idle_frames += 1;
+            if idle_frames < IDLE_FRAMES_BEFORE_SILENCE {
+                return;
+            }
+            [0.0; CHANNELS]
+        } else {
+            idle_frames = 0;
+            peak(blocks)
+        };
         if published == Some(current) {
             return;
         }
         published = Some(current);
         let mut changes = Map::new();
         changes.insert("peak".into(), json!(current));
-        store
-            .publish(MASTER, METERS_INTERFACE, changes)
-            .expect("the peak field matches the meters interface");
+        if let Err(err) = store.publish(MASTER, METERS_INTERFACE, changes) {
+            tracing::error!(?err, "the master peak was not published");
+        }
     }
 }
 
@@ -55,7 +70,7 @@ mod tests {
     use crate::test_nodes::filled;
     use serde_json::json;
     use std::time::Duration;
-    use streamline_core::store::{LiveValue, QUEUE_CAPACITY, Subscription};
+    use streamline_core::store::{InterfaceSchema, LiveValue, QUEUE_CAPACITY, Subscription};
 
     fn block_with_peaks(left: f32, right: f32) -> Block {
         let mut block = SILENCE;
@@ -134,23 +149,79 @@ mod tests {
     }
 
     #[test]
-    fn silence_is_published_once_so_the_meter_exists_and_falls_back_to_zero() {
+    fn silence_is_published_once_after_the_idle_frames_so_the_meter_exists() {
         let store = Arc::new(Store::new(1));
         let subscription = store.subscribe(QUEUE_CAPACITY);
         let mut publish = master_peak_publisher(store);
 
+        for _ in 1..IDLE_FRAMES_BEFORE_SILENCE {
+            publish(&[]);
+        }
+        assert_eq!(live_values(&subscription), None);
+
         publish(&[]);
         assert_eq!(
             live_values(&subscription),
             Some(vec![master_peak(json!([0.0, 0.0]))])
         );
+        publish(&[]);
+        assert_eq!(live_values(&subscription), None);
+    }
 
+    #[test]
+    fn frames_without_blocks_hold_the_last_peak_until_the_idle_frames_pass() {
+        let store = Arc::new(Store::new(1));
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = master_peak_publisher(store);
         publish(&[block_with_peaks(0.5, 0.5)]);
         assert!(live_values(&subscription).is_some());
+
+        // A device callback longer than one frame leaves frames without blocks.
+        for _ in 1..IDLE_FRAMES_BEFORE_SILENCE {
+            publish(&[]);
+        }
+        assert_eq!(live_values(&subscription), None);
+
         publish(&[]);
         assert_eq!(
             live_values(&subscription),
             Some(vec![master_peak(json!([0.0, 0.0]))])
         );
+    }
+
+    #[test]
+    fn a_block_restarts_the_idle_count() {
+        let store = Arc::new(Store::new(1));
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = master_peak_publisher(store);
+        publish(&[block_with_peaks(0.5, 0.5)]);
+        assert!(live_values(&subscription).is_some());
+
+        for _ in 1..IDLE_FRAMES_BEFORE_SILENCE {
+            publish(&[]);
+        }
+        publish(&[block_with_peaks(0.5, 0.5)]);
+        for _ in 1..IDLE_FRAMES_BEFORE_SILENCE {
+            publish(&[]);
+        }
+
+        assert_eq!(live_values(&subscription), None);
+    }
+
+    #[test]
+    fn an_infinite_sample_gives_a_finite_peak() {
+        let peak = peak(&[block_with_peaks(f32::INFINITY, f32::NAN)]);
+
+        assert_eq!(peak, [f32::MAX, 0.0]);
+    }
+
+    #[test]
+    fn a_rejected_publish_does_not_end_the_thread() {
+        let store = Arc::new(Store::new(1));
+        let mut publish = master_peak_publisher(Arc::clone(&store));
+        store.register_interface(METERS_INTERFACE, InterfaceSchema::new());
+
+        publish(&[block_with_peaks(0.5, 0.5)]);
+        publish(&[block_with_peaks(0.25, 0.25)]);
     }
 }

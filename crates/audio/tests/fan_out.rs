@@ -44,11 +44,10 @@ fn the_master_peak_of_a_running_engine_reaches_a_store_subscriber() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        assert!(
-            Instant::now() < deadline,
-            "the peak never reached the store"
-        );
-        let values = runtime.block_on(subscription.live_values());
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let values = runtime
+            .block_on(async { tokio::time::timeout(wait, subscription.live_values()).await })
+            .expect("the peak never reached the store");
         if values
             .iter()
             .any(|live| live.interface == METERS_INTERFACE && live.value == json!([0.5, 0.5]))

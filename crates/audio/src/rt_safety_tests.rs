@@ -12,7 +12,7 @@ use crate::BLOCK_FRAMES;
 use crate::block_ring::block_ring;
 use crate::clock::{ClockState, EngineClock, TimerClock};
 use crate::engine::{Clock, Engine};
-use crate::fan_out::{FEED_BLOCKS, FanOut};
+use crate::fan_out::FanOut;
 use crate::graph::{GraphBuilder, swap_channel};
 use crate::parameter::parameter;
 use crate::test_nodes::{Gain, RampedGain, Sine, constant_graph};
@@ -149,9 +149,15 @@ fn a_stalled_fan_out_never_stalls_rendering() {
     let engine = Engine::start(constant_graph(0.5), FreeRunning, writer, feed).unwrap();
     wait_for_blocks(&engine, 1);
 
-    wait_for_blocks(&engine, FEED_BLOCKS as u64 + 10);
+    // The consumer is stuck from its first frame on, so the feed fills and overflows.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.stats().fan_out_dropped_blocks == 0 {
+        assert!(Instant::now() < deadline, "the feed never overflowed");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let overflowed_at = engine.stats().blocks;
+    wait_for_blocks(&engine, overflowed_at + 10);
 
-    assert!(engine.stats().fan_out_dropped_blocks > 0);
     drop(release);
     drop(engine);
     drop(fan_out);

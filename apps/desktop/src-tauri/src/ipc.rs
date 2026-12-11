@@ -10,6 +10,7 @@ fn app_version() -> String {
 pub fn builder<R: Runtime>() -> Builder<R> {
     Builder::<R>::new().commands(collect_commands![
         app_version,
+        crate::state::store_ack::<R>,
         crate::state::store_subscribe::<R>
     ])
 }

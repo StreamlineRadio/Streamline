@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::encoder::INPUT_CHANNELS;
+
 struct Ring {
     slots: Box<[AtomicU32]>,
     read: AtomicU64,
@@ -27,6 +29,7 @@ pub(crate) fn pcm_ring(capacity: usize) -> (PcmWriter, PcmReader) {
     (
         PcmWriter {
             ring: Arc::clone(&ring),
+            carry: None,
         },
         PcmReader { ring },
     )
@@ -35,12 +38,27 @@ pub(crate) fn pcm_ring(capacity: usize) -> (PcmWriter, PcmReader) {
 /// The input of an encoder. Safe to call from a real-time thread: it never blocks or allocates.
 pub struct PcmWriter {
     ring: Arc<Ring>,
+    carry: Option<f32>,
 }
 
 impl PcmWriter {
     /// Appends interleaved 48 kHz stereo samples. When the ring is full, the oldest samples are
-    /// dropped and counted.
-    pub fn push(&mut self, samples: &[f32]) {
+    /// dropped and counted. A trailing left sample without its right sample waits for the next
+    /// push, so the ring only ever holds whole frames.
+    pub fn push(&mut self, mut samples: &[f32]) {
+        if let (Some(left), Some((&right, rest))) = (self.carry, samples.split_first()) {
+            self.carry = None;
+            self.append(&[left, right]);
+            samples = rest;
+        }
+        let (frames, remainder) = samples.split_at(samples.len() - samples.len() % INPUT_CHANNELS);
+        self.append(frames);
+        if let Some(&left) = remainder.first() {
+            self.carry = Some(left);
+        }
+    }
+
+    fn append(&mut self, samples: &[f32]) {
         let ring = &*self.ring;
         let skipped = samples.len().saturating_sub(ring.slots.len());
         let samples = &samples[skipped..];
@@ -191,6 +209,22 @@ mod tests {
             writer.push(&samples(start..=start + 1));
             assert_eq!(pop_all(&mut reader), samples(start..=start + 1));
         }
+        assert_eq!(reader.dropped(), 0);
+    }
+
+    #[test]
+    fn an_odd_push_keeps_its_last_sample_for_the_next_push() {
+        let (mut writer, mut reader) = pcm_ring(8);
+        writer.push(&samples(1..=3));
+        assert_eq!(pop_all(&mut reader), samples(1..=2));
+
+        writer.push(&samples(4..=4));
+        assert_eq!(pop_all(&mut reader), samples(3..=4));
+
+        writer.push(&samples(5..=5));
+        writer.push(&[]);
+        writer.push(&samples(6..=8));
+        assert_eq!(pop_all(&mut reader), samples(5..=8));
         assert_eq!(reader.dropped(), 0);
     }
 

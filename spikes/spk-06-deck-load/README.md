@@ -1,6 +1,6 @@
 # SPK-06 deck-load bench
 
-Measures how fast a deck gets from "load this file" to playable audio, and what seeks, a library scan and memory look like. The result and the decision are in [ADR 0001](../../docs/adr/0001-spk-06-deck-loading.md). The reports are in `results/`: `ssd-and-simulated.md` is the main run (SSD and simulated HDD), `long-mp3.md` measures one-hour MP3s, and `scan-cost.md` measures what the yield rule costs a scan.
+Measures how fast a deck gets from "load this file" to playable audio, and what seeks, a library scan and memory look like. The result and the decision are in [ADR 0001](../../docs/adr/0001-spk-06-deck-loading.md). The reports are in `results/`: `ssd-and-simulated.md` is the main run (SATA SSD and simulated HDD), `long-mp3.md` measures one-hour MP3s, and `scan-cost.md` measures what the yield rule costs a scan. They were made with `bench --profiles disk,hdd --label ssd` and `scan-cost --profiles disk,hdd --label ssd`. The HDD is simulated: a real HDD run is still open.
 
 The deck under test is option (a) from the issue: open the file, probe it, decode the first 100 ms, call it ready, then keep a 10 s ring filled from a read-ahead thread. Decoding is Symphonia 0.6 plus libopus through `symphonia-adapter-libopus`. Full preload (option (c)) is measured next to it for memory and load time. Warm loads (the file already in the OS cache) show what warm-next (option (b)) could gain at most.
 
@@ -46,18 +46,18 @@ A NAS keeps recently read files in its own RAM, and the bench can't evict that. 
 `deck-load-bench bench --dir <DIR>` runs these steps for every audio file in `DIR`:
 
 - Memory: heap peak (counted by a global allocator) for a streaming deck that loads, fills its 10 s ring, seeks and refills. Then the size and time of a full decode into memory.
-- Per profile: 30 cold loads and 30 warm loads per file, 27 cold seeks per file in coarse and in accurate mode, loads and accurate seeks while a library scan runs, and real-time playback with 3 decks during a scan, counting xruns. The scan runs three ways: unthrottled, yielding (background reads don't start while a deck loads or seeks), and yielding one at a time (the same, plus one background read at a time, always).
+- Per profile: 30 cold loads and 30 warm loads per file, 27 cold seeks per file in coarse mode (what scrubbing would use) and in accurate mode (what a cue point uses), loads and accurate seeks while a library scan runs, and real-time playback with 3 decks during a scan, counting xruns. The scan runs three ways: unthrottled, yielding (background reads don't start while a deck loads or seeks), and yielding one at a time (the same, plus one background read at a time, always).
 
 Profiles:
 
 - `disk`: the disk `DIR` is on. Cold means evicted from the page cache.
 - `hdd`, `nas`, `wifi`: simulated storage on top of cached files (`src/simdisk.rs`). Each read pays per 128 or 512 KB chunk: a seek when the head isn't right behind it, a request overhead and transfer time. All readers share one queue, so a scan delays a deck the way it would on one spindle or one link.
 
-| profile | seek | per request | throughput | chunk |
-|---|---:|---:|---:|---:|
-| hdd | 15 ms | 0 | 100 MB/s | 128 KB |
-| nas | 12 ms | 1 ms | 100 MB/s | 512 KB |
-| wifi | 12 ms | 5 ms | 20 MB/s | 512 KB |
+| profile |  seek | per request | throughput |  chunk |
+| ------- | ----: | ----------: | ---------: | -----: |
+| hdd     | 15 ms |           0 |   100 MB/s | 128 KB |
+| nas     | 12 ms |        1 ms |   100 MB/s | 512 KB |
+| wifi    | 12 ms |        5 ms |    20 MB/s | 512 KB |
 
 The scan load is 2 threads reading the first 64 KB and last 32 KB of each file (tag reads) and a quarter of the CPU threads decoding whole files (the analysis pass), all at nice 10. On `disk` they read with `O_DIRECT`, so they hit the disk every time and don't evict the deck's pages.
 

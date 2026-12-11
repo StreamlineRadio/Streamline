@@ -157,7 +157,7 @@ impl Worker {
         let mut pcm = vec![0.0; CHUNK_FRAMES * INPUT_CHANNELS];
         on_status(self.status(EncoderState::Running, None));
         let mut last_status = Instant::now();
-        let result = loop {
+        let outcome = loop {
             if stop.load(Ordering::Acquire) {
                 break self.drain_and_finish(&mut pcm);
             }
@@ -172,7 +172,7 @@ impl Worker {
                 last_status = Instant::now();
             }
         };
-        on_status(match result {
+        on_status(match outcome {
             Ok(()) => self.status(EncoderState::Stopped, None),
             Err(err) => self.status(EncoderState::Failed, Some(err)),
         });

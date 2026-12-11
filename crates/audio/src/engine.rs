@@ -10,6 +10,7 @@ use assert_no_alloc::assert_no_alloc;
 
 use crate::block_ring::BlockWriter;
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
+use crate::levels::LevelWriter;
 use crate::priority::promote_to_realtime;
 use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
 
@@ -33,7 +34,7 @@ struct EngineStats {
     late_blocks: AtomicU64,
     realtime_priority: AtomicBool,
     dropped_blocks: AtomicU64,
-    fan_out_dropped_blocks: AtomicU64,
+    fan_out_dropped_levels: AtomicU64,
     render_nanos: AtomicU64,
 }
 
@@ -45,8 +46,8 @@ pub struct StatsSnapshot {
     pub late_blocks: u64,
     /// Oldest blocks the output ring dropped because the consumer fell behind.
     pub dropped_blocks: u64,
-    /// Oldest blocks the fan-out feed dropped because the fan-out thread fell behind.
-    pub fan_out_dropped_blocks: u64,
+    /// Oldest levels the fan-out feed dropped because the fan-out thread fell behind.
+    pub fan_out_dropped_levels: u64,
     /// Total time spent rendering.
     pub render_nanos: u64,
     /// Whether the OS granted the render thread real-time priority.
@@ -75,12 +76,12 @@ pub struct Engine {
 
 impl Engine {
     /// Starts the render thread. Each rendered block of the graph's output goes into `output`,
-    /// and a copy into `fan_out` for the meters.
+    /// and what was measured of every node's output into `levels` for the meters.
     pub fn start(
         graph: Graph,
         clock: impl Clock,
         output: BlockWriter,
-        fan_out: BlockWriter,
+        levels: LevelWriter,
     ) -> io::Result<Self> {
         let (graphs, receiver) = swap_channel();
         let stats = Arc::new(EngineStats::default());
@@ -89,7 +90,7 @@ impl Engine {
             graph: Box::new(graph),
             graphs: receiver,
             output,
-            fan_out,
+            levels,
             stats: stats.clone(),
         };
         let thread_running = running.clone();
@@ -129,7 +130,7 @@ impl Engine {
             blocks: self.stats.blocks.load(Ordering::Relaxed),
             late_blocks: self.stats.late_blocks.load(Ordering::Relaxed),
             dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
-            fan_out_dropped_blocks: self.stats.fan_out_dropped_blocks.load(Ordering::Relaxed),
+            fan_out_dropped_levels: self.stats.fan_out_dropped_levels.load(Ordering::Relaxed),
             render_nanos: self.stats.render_nanos.load(Ordering::Relaxed),
             realtime_priority: self.stats.realtime_priority.load(Ordering::Relaxed),
         }
@@ -149,7 +150,7 @@ struct RenderThread {
     graph: Box<Graph>,
     graphs: GraphReceiver,
     output: BlockWriter,
-    fan_out: BlockWriter,
+    levels: LevelWriter,
     stats: Arc<EngineStats>,
 }
 
@@ -173,17 +174,19 @@ impl RenderThread {
                 .render_nanos
                 .fetch_add(render_nanos, Ordering::Relaxed);
             self.deliver(*self.graph.output());
+            for &entry in self.graph.levels() {
+                if self.levels.push(entry) {
+                    self.stats
+                        .fan_out_dropped_levels
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
     fn deliver(&mut self, block: Block) {
         if self.output.push(&block) {
             self.stats.dropped_blocks.fetch_add(1, Ordering::Relaxed);
-        }
-        if self.fan_out.push(&block) {
-            self.stats
-                .fan_out_dropped_blocks
-                .fetch_add(1, Ordering::Relaxed);
         }
         self.stats.blocks.fetch_add(1, Ordering::Relaxed);
     }
@@ -193,6 +196,7 @@ impl RenderThread {
 mod tests {
     use super::*;
     use crate::block_ring::{BlockReader, block_ring};
+    use crate::levels::{BlockLevel, LevelEntry, LevelReader, MASTER_NODE, level_ring};
     use crate::test_nodes::{constant_graph, drop_flag_graph, filled};
     use assert_no_alloc::permit_alloc;
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -218,10 +222,10 @@ mod tests {
         graph: Graph,
         ring_capacity: usize,
         fan_out_capacity: usize,
-    ) -> (Engine, Sender<u32>, BlockReader, BlockReader) {
+    ) -> (Engine, Sender<u32>, BlockReader, LevelReader) {
         let (ticks, receiver) = mpsc::channel();
         let (writer, reader) = block_ring(ring_capacity);
-        let (fan_out_writer, fan_out_reader) = block_ring(fan_out_capacity);
+        let (fan_out_writer, fan_out_reader) = level_ring(fan_out_capacity);
         let engine = Engine::start(graph, TestClock(receiver), writer, fan_out_writer).unwrap();
         (engine, ticks, reader, fan_out_reader)
     }
@@ -343,8 +347,15 @@ mod tests {
         assert!((later.load_percent_since(&earlier) - 25.0).abs() < 0.01);
     }
 
+    fn master_level(value: f32) -> LevelEntry {
+        LevelEntry {
+            node: MASTER_NODE,
+            level: BlockLevel::of(&filled(value)),
+        }
+    }
+
     #[test]
-    fn every_delivered_block_is_copied_to_the_fan_out_feed() {
+    fn every_rendered_block_sends_the_levels_of_its_nodes_to_the_fan_out_feed() {
         let (mut engine, ticks, _output, mut fan_out) =
             start_with_fan_out(constant_graph(0.5), 8, 8);
 
@@ -354,14 +365,14 @@ mod tests {
         ticks.send(2).unwrap();
         wait_for_blocks(&engine, 3);
 
-        assert_eq!(fan_out.pop(), Some(filled(0.5)));
-        assert_eq!(fan_out.pop(), Some(SILENCE));
-        assert_eq!(fan_out.pop(), Some(filled(0.25)));
+        // The late block was never rendered, so there is nothing to measure.
+        assert_eq!(fan_out.pop(), Some(master_level(0.5)));
+        assert_eq!(fan_out.pop(), Some(master_level(0.25)));
         assert_eq!(fan_out.pop(), None);
     }
 
     #[test]
-    fn a_full_fan_out_feed_drops_blocks_and_counts_them_without_touching_the_output() {
+    fn a_full_fan_out_feed_drops_levels_and_counts_them_without_touching_the_output() {
         let (engine, ticks, mut output, _fan_out) = start_with_fan_out(constant_graph(0.5), 8, 1);
 
         for _ in 0..3 {
@@ -369,7 +380,7 @@ mod tests {
         }
         wait_for_blocks(&engine, 3);
 
-        assert_eq!(engine.stats().fan_out_dropped_blocks, 2);
+        assert_eq!(engine.stats().fan_out_dropped_levels, 2);
         assert_eq!(engine.stats().dropped_blocks, 0);
         for _ in 0..3 {
             assert_eq!(output.pop(), Some(filled(0.5)));

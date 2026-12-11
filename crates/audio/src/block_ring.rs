@@ -1,4 +1,4 @@
-//! The bounded ring between the render thread and its consumer.
+//! The bounded rings between the render thread and its consumers.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -7,30 +7,91 @@ use crate::{BLOCK_FRAMES, Block, CHANNELS, SILENCE};
 
 const SAMPLES_PER_BLOCK: usize = CHANNELS * BLOCK_FRAMES;
 
-struct Ring {
-    samples: Box<[AtomicU32]>,
+/// A ring of fixed-size slots of 32-bit words. When it is full the writer drops the oldest slot.
+pub(crate) struct Ring {
+    words: Box<[AtomicU32]>,
+    words_per_slot: usize,
     capacity: u64,
     read: AtomicU64,
     write: AtomicU64,
 }
 
 impl Ring {
+    pub(crate) fn new(capacity: usize, words_per_slot: usize) -> Arc<Self> {
+        Arc::new(Self {
+            words: (0..capacity * words_per_slot)
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            words_per_slot,
+            capacity: capacity as u64,
+            read: AtomicU64::new(0),
+            write: AtomicU64::new(0),
+        })
+    }
+
     fn slot(&self, index: u64) -> &[AtomicU32] {
-        let start = (index % self.capacity) as usize * SAMPLES_PER_BLOCK;
-        &self.samples[start..start + SAMPLES_PER_BLOCK]
+        let start = (index % self.capacity) as usize * self.words_per_slot;
+        &self.words[start..start + self.words_per_slot]
+    }
+
+    /// Appends a slot, which `store` fills. When the ring is full, the oldest slot is dropped to
+    /// make room and this returns true. Only one thread may push.
+    pub(crate) fn push_with(&self, store: impl FnOnce(&[AtomicU32])) -> bool {
+        let write = self.write.load(Ordering::Relaxed);
+        let oldest_kept = (write + 1).saturating_sub(self.capacity);
+
+        // The reader may advance `read` at the same time, so moving it past the slot this push
+        // overwrites takes a compare-and-swap. A reader that loses the race discards its copy.
+        let mut dropped = false;
+        let mut read = self.read.load(Ordering::Acquire);
+        while read < oldest_kept {
+            match self.read.compare_exchange_weak(
+                read,
+                oldest_kept,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    dropped = true;
+                    break;
+                }
+                Err(current) => read = current,
+            }
+        }
+
+        // Pairs with the reader's acquire fence: a reader that sees these stores also sees
+        // the new `read`, so its compare-and-swap fails.
+        fence(Ordering::Release);
+        store(self.slot(write));
+        self.write.store(write + 1, Ordering::Release);
+        dropped
+    }
+
+    /// Takes the oldest slot, which `load` reads, if there is one. Only one thread may pop.
+    pub(crate) fn pop_with<T>(&self, load: impl Fn(&[AtomicU32]) -> T) -> Option<T> {
+        loop {
+            let read = self.read.load(Ordering::Acquire);
+            let write = self.write.load(Ordering::Acquire);
+            if read == write {
+                return None;
+            }
+            let value = load(self.slot(read));
+            fence(Ordering::Acquire);
+            // A failed swap means the writer dropped this slot while it was copied.
+            if self
+                .read
+                .compare_exchange(read, read + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(value);
+            }
+        }
     }
 }
 
 /// Creates a ring that holds `capacity` blocks.
 pub fn block_ring(capacity: usize) -> (BlockWriter, BlockReader) {
-    let ring = Arc::new(Ring {
-        samples: (0..capacity * SAMPLES_PER_BLOCK)
-            .map(|_| AtomicU32::new(0))
-            .collect(),
-        capacity: capacity as u64,
-        read: AtomicU64::new(0),
-        write: AtomicU64::new(0),
-    });
+    let ring = Ring::new(capacity, SAMPLES_PER_BLOCK);
     (
         BlockWriter {
             ring: Arc::clone(&ring),
@@ -48,37 +109,11 @@ impl BlockWriter {
     /// Appends a block. When the ring is full, the oldest block is dropped to make room and
     /// this returns true.
     pub fn push(&mut self, block: &Block) -> bool {
-        let ring = &*self.ring;
-        let write = ring.write.load(Ordering::Relaxed);
-        let oldest_kept = (write + 1).saturating_sub(ring.capacity);
-
-        // The reader may advance `read` at the same time, so moving it past the slot this push
-        // overwrites takes a compare-and-swap. A reader that loses the race discards its copy.
-        let mut dropped = false;
-        let mut read = ring.read.load(Ordering::Acquire);
-        while read < oldest_kept {
-            match ring.read.compare_exchange_weak(
-                read,
-                oldest_kept,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    dropped = true;
-                    break;
-                }
-                Err(current) => read = current,
+        self.ring.push_with(|slot| {
+            for (slot, sample) in slot.iter().zip(block.iter().flatten()) {
+                slot.store(sample.to_bits(), Ordering::Relaxed);
             }
-        }
-
-        // Pairs with the reader's acquire fence: a reader that sees these stores also sees
-        // the new `read`, so its compare-and-swap fails.
-        fence(Ordering::Release);
-        for (slot, sample) in ring.slot(write).iter().zip(block.iter().flatten()) {
-            slot.store(sample.to_bits(), Ordering::Relaxed);
-        }
-        ring.write.store(write + 1, Ordering::Release);
-        dropped
+        })
     }
 }
 
@@ -89,27 +124,13 @@ pub struct BlockReader {
 impl BlockReader {
     /// Takes the oldest block, if there is one.
     pub fn pop(&mut self) -> Option<Block> {
-        let ring = &*self.ring;
-        let mut block = SILENCE;
-        loop {
-            let read = ring.read.load(Ordering::Acquire);
-            let write = ring.write.load(Ordering::Acquire);
-            if read == write {
-                return None;
-            }
-            for (sample, slot) in block.iter_mut().flatten().zip(ring.slot(read)) {
+        self.ring.pop_with(|slot| {
+            let mut block = SILENCE;
+            for (sample, slot) in block.iter_mut().flatten().zip(slot) {
                 *sample = f32::from_bits(slot.load(Ordering::Relaxed));
             }
-            fence(Ordering::Acquire);
-            // A failed swap means the writer dropped this block while it was copied.
-            if ring
-                .read
-                .compare_exchange(read, read + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Some(block);
-            }
-        }
+            block
+        })
     }
 }
 

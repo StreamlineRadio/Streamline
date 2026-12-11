@@ -12,6 +12,7 @@ use streamline_audio::block_ring::block_ring;
 use streamline_audio::clock::{ClockState, EngineClock};
 use streamline_audio::engine::{Engine, StatsSnapshot};
 use streamline_audio::graph::{GraphBuilder, Node};
+use streamline_audio::levels::level_ring;
 use streamline_audio::{BLOCK_FRAMES, Block};
 
 /// Burns CPU for a while on every block, without blocking.
@@ -34,7 +35,7 @@ fn run_engine(
     let mut builder = GraphBuilder::new();
     let output_node = builder.add(Busy(render_time));
     let (writer, _reader) = block_ring(8);
-    let (fan_out, _fan_out_reader) = block_ring(8);
+    let (fan_out, _fan_out_reader) = level_ring(8);
     let engine = Engine::start(
         builder.compile(output_node).unwrap(),
         EngineClock::new(state),

@@ -483,6 +483,7 @@ impl DecodeThread {
         let read_gate = Arc::clone(&self.read_gate);
         let deck_busy = read_gate.deck_busy();
         self.shared.ready.store(false, Ordering::Release);
+        self.shared.at_end.store(false, Ordering::Release);
         let opener = &self.opener;
         let seeked = panic::catch_unwind(AssertUnwindSafe(|| playing.seek(position, mode, opener)));
         let (first, landed) = seeked.unwrap_or_else(|_| {
@@ -914,6 +915,31 @@ mod tests {
             DeckEvent::Seeked { position }
         );
         assert_eq!(output.position(), 48_000);
+    }
+
+    #[test]
+    fn a_seeking_deck_is_not_finished() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let stalled = Arc::new(AtomicBool::new(false));
+        let (deck, mut output) = load_stallable(Arc::new(ReadGate::new()), &song, &stalled);
+        let mut block = [0.0; 2 * 4_096];
+        while !output.is_finished() {
+            output.read(&mut block);
+        }
+
+        stalled.store(true, Ordering::Relaxed);
+        let position = Duration::from_secs(1);
+        deck.seek(position, SeekMode::Exact);
+        wait_until(|| !deck.is_ready(), "the seek did not start");
+        let finished_while_seeking = output.is_finished();
+        stalled.store(false, Ordering::Relaxed);
+        assert!(!finished_while_seeking);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { position }
+        );
+        assert!(!output.is_finished());
     }
 
     #[test]

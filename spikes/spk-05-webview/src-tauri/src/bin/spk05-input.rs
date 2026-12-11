@@ -26,29 +26,34 @@ fn main() {
 
 #[cfg(windows)]
 mod windows_input {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::Duration;
 
-    use windows::Win32::Foundation::{E_INVALIDARG, POINT};
+    use windows::Win32::Foundation::{
+        DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_INVALIDARG, POINT, S_OK,
+    };
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::System::Com::{IBindCtx, IDataObject};
     use windows::Win32::System::Ole::{
-        IDropSource, OleInitialize, DROPEFFECT_COPY, DROPEFFECT_LINK,
+        DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, IDropSource, IDropSource_Impl, OleInitialize,
     };
+    use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
     use windows::Win32::UI::HiDpi::{
-        GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
     };
     use windows::Win32::UI::Shell::{
         BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetSystemMetrics, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN, SWP_NOZORDER,
+        FindWindowW, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SWP_NOZORDER, SetWindowPos,
     };
-    use windows_core::{Error, Result, HSTRING, PCWSTR};
+    use windows_core::{BOOL, Error, HRESULT, HSTRING, PCWSTR, Result, implement};
 
     pub unsafe fn run(arguments: &[&str]) -> Result<()> {
         unsafe {
@@ -132,10 +137,11 @@ mod windows_input {
         }
     }
 
-    /// Holds the left button down on an empty spot of the desktop (bottom right, above the
-    /// taskbar), starts a shell drag of
-    /// `path` (SHDoDragDrop with the default drop source) and, from a second thread, moves the
-    /// pointer onto the target and releases it there.
+    /// Drags `path` like Explorer does: a shell data object for the file and OLE's DoDragDrop
+    /// (through SHDoDragDrop). A second thread moves the pointer from the bottom right of the
+    /// screen onto the target. The drop source drops once the pointer is there instead of
+    /// watching the mouse button: with the default drop source the drag never ended on the
+    /// runner.
     unsafe fn drop_file(to: (i32, i32), path: &str) -> Result<()> {
         unsafe {
             OleInitialize(None)?;
@@ -147,24 +153,48 @@ mod windows_input {
                 GetSystemMetrics(SM_CYSCREEN) - 120,
             );
             mouse(MOUSEEVENTF_MOVE, start);
-            thread::sleep(Duration::from_millis(200));
-            mouse(MOUSEEVENTF_LEFTDOWN, start);
+            let arrived = Arc::new(AtomicBool::new(false));
+            let source: IDropSource = ScriptedDropSource {
+                arrived: arrived.clone(),
+            }
+            .into();
             let mover = thread::spawn(move || {
                 thread::sleep(Duration::from_millis(500));
                 glide(start, to);
                 thread::sleep(Duration::from_millis(500));
-                mouse(MOUSEEVENTF_LEFTUP, to);
+                arrived.store(true, Ordering::SeqCst);
+                // DoDragDrop asks the drop source again on the next mouse message.
+                mouse(MOUSEEVENTF_MOVE, (to.0 + 1, to.1));
+                thread::sleep(Duration::from_millis(50));
+                mouse(MOUSEEVENTF_MOVE, to);
             });
-            let effect = SHDoDragDrop(
-                None,
-                &data,
-                None::<&IDropSource>,
-                DROPEFFECT_COPY | DROPEFFECT_LINK,
-            );
+            eprintln!("drop-file {path}: drag starts");
+            let effect = SHDoDragDrop(None, &data, &source, DROPEFFECT_COPY | DROPEFFECT_LINK);
             let _ = mover.join();
             println!("drop-file {path} at {to:?}: {effect:?}");
             thread::sleep(Duration::from_millis(1000));
             Ok(())
+        }
+    }
+
+    #[implement(IDropSource)]
+    struct ScriptedDropSource {
+        arrived: Arc<AtomicBool>,
+    }
+
+    impl IDropSource_Impl for ScriptedDropSource_Impl {
+        fn QueryContinueDrag(&self, escape_pressed: BOOL, _keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+            if escape_pressed.as_bool() {
+                DRAGDROP_S_CANCEL
+            } else if self.arrived.load(Ordering::SeqCst) {
+                DRAGDROP_S_DROP
+            } else {
+                S_OK
+            }
+        }
+
+        fn GiveFeedback(&self, _effect: DROPEFFECT) -> HRESULT {
+            DRAGDROP_S_USEDEFAULTCURSORS
         }
     }
 }

@@ -15,6 +15,24 @@ pub struct ParameterHandle {
 }
 
 impl ParameterHandle {
+    pub fn new(initial: f32) -> Self {
+        Self {
+            target: Arc::new(AtomicU32::new(initial.to_bits())),
+        }
+    }
+
+    /// A new render side that starts at the current target. A graph built later takes one, so
+    /// the parameter keeps its value across the rebuild.
+    pub fn attach(&self) -> Parameter {
+        let current = f32::from_bits(self.target.load(Ordering::Relaxed));
+        Parameter {
+            target: self.target.clone(),
+            ramp_end: current,
+            ramp_step: 0.0,
+            frames_left: 0,
+        }
+    }
+
     /// Sets the value the parameter ramps to. The render thread picks it up at its next block.
     /// A NaN or infinite value is ignored: it would turn the output into NaN for good.
     pub fn set(&self, value: f32) {
@@ -33,18 +51,9 @@ pub struct Parameter {
 }
 
 pub fn parameter(initial: f32) -> (ParameterHandle, Parameter) {
-    let target = Arc::new(AtomicU32::new(initial.to_bits()));
-    (
-        ParameterHandle {
-            target: target.clone(),
-        },
-        Parameter {
-            target,
-            ramp_end: initial,
-            ramp_step: 0.0,
-            frames_left: 0,
-        },
-    )
+    let handle = ParameterHandle::new(initial);
+    let parameter = handle.attach();
+    (handle, parameter)
 }
 
 impl Parameter {
@@ -183,6 +192,18 @@ mod tests {
             render_blocks(&mut parameter, 4),
             vec![0.75; 4 * BLOCK_FRAMES]
         );
+    }
+
+    #[test]
+    fn a_render_side_attached_later_starts_at_the_current_target() {
+        let (handle, _first) = parameter(0.0);
+        handle.set(0.75);
+
+        let mut second = handle.attach();
+
+        assert_eq!(render_blocks(&mut second, 1), vec![0.75; BLOCK_FRAMES]);
+        handle.set(0.25);
+        assert_eq!(render_blocks(&mut second, 2).pop(), Some(0.25));
     }
 
     #[test]

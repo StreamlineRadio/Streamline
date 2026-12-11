@@ -1,0 +1,202 @@
+//! Every real-time path runs inside `assert_no_alloc` here, on the test thread, so the
+//! allocation count can be read back.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
+
+use crate::BLOCK_FRAMES;
+use crate::block_ring::block_ring;
+use crate::clock::{ClockState, EngineClock, TimerClock};
+use crate::engine::{Clock, Engine};
+use crate::fan_out::FanOut;
+use crate::graph::{GraphBuilder, swap_channel};
+use crate::levels::level_ring;
+use crate::parameter::parameter;
+use crate::test_nodes::{Constant, Gain, RampedGain, Sine, constant_graph};
+
+fn allocations_in(work: impl FnOnce()) -> u32 {
+    reset_violation_count();
+    assert_no_alloc(work);
+    violation_count()
+}
+
+#[test]
+fn the_guard_catches_an_allocation() {
+    assert_eq!(allocations_in(|| drop(Box::new(1))), 2);
+}
+
+#[test]
+fn rendering_a_graph_does_not_allocate() {
+    let mut builder = GraphBuilder::new();
+    let source = builder.add(Sine {
+        frequency: 440.0,
+        frame: 0,
+    });
+    let output_node = builder.add(Gain(0.5));
+    builder.connect(source, output_node);
+    let mut graph = builder.compile(output_node).unwrap();
+
+    assert_eq!(allocations_in(|| graph.render()), 0);
+}
+
+#[test]
+fn ramping_a_parameter_does_not_allocate() {
+    let (handle, parameter) = parameter(1.0);
+    let mut builder = GraphBuilder::new();
+    let source = builder.add(Sine {
+        frequency: 440.0,
+        frame: 0,
+    });
+    let output_node = builder.add(RampedGain(parameter));
+    builder.connect(source, output_node);
+    let mut graph = builder.compile(output_node).unwrap();
+
+    handle.set(0.25);
+
+    assert_eq!(
+        allocations_in(|| {
+            graph.render();
+            handle.set(0.75);
+            graph.render();
+            graph.render();
+        }),
+        0
+    );
+}
+
+#[test]
+fn swapping_in_a_graph_does_not_allocate() {
+    let mut current = Box::new(constant_graph(0.5));
+    let (mut sender, mut receiver) = swap_channel();
+    assert!(sender.send(constant_graph(0.25)).is_ok());
+
+    assert_eq!(allocations_in(|| receiver.swap_in(&mut current)), 0);
+}
+
+#[test]
+fn the_clocks_do_not_allocate() {
+    let mut timer = TimerClock::new();
+    let state = ClockState::new();
+    let mut engine_clock = EngineClock::new(state.clone());
+
+    assert_eq!(
+        allocations_in(|| {
+            timer.wait();
+            timer.wait();
+            engine_clock.wait();
+        }),
+        0
+    );
+
+    state.attach();
+    assert_eq!(
+        allocations_in(|| {
+            state.advance(BLOCK_FRAMES as u32);
+            engine_clock.wait();
+            state.advance(BLOCK_FRAMES as u32);
+            engine_clock.wait();
+            state.lose();
+            engine_clock.wait();
+        }),
+        0
+    );
+}
+
+struct FreeRunning;
+
+impl Clock for FreeRunning {
+    fn wait(&mut self) -> u32 {
+        thread::sleep(Duration::from_millis(1));
+        1
+    }
+}
+
+fn wait_for_blocks(engine: &Engine, blocks: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.stats().blocks < blocks {
+        assert!(Instant::now() < deadline, "rendering stalled");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_stalled_control_side_never_stalls_rendering() {
+    let (writer, _reader) = block_ring(4);
+    let (fan_out, _fan_out_reader) = level_ring(4);
+    let mut engine = Engine::start(constant_graph(0.5), FreeRunning, writer, fan_out).unwrap();
+    // The thread asks for RT priority before its first block, which can take a while.
+    wait_for_blocks(&engine, 1);
+
+    // The control side fills the queue, then stops: nothing collects the swapped-out graphs.
+    while engine.send_graph(constant_graph(0.25)).is_ok() {}
+    let start = engine.stats().blocks;
+
+    wait_for_blocks(&engine, start + 10);
+}
+
+#[test]
+fn a_stalled_fan_out_never_stalls_rendering() {
+    let (release, stuck) = std::sync::mpsc::channel::<()>();
+    let (fan_out, feed) = FanOut::start(move |_| {
+        // Stuck from the first frame on, until the sender is dropped.
+        let _ = stuck.recv_timeout(Duration::from_secs(5));
+    })
+    .unwrap();
+    let (writer, _reader) = block_ring(4);
+    // 16 nodes fill the feed in 32 blocks.
+    let mut builder = GraphBuilder::new();
+    let output_node = builder.add(Constant(0.5));
+    for _ in 1..16 {
+        builder.add(Constant(0.5));
+    }
+    let graph = builder.compile(output_node).unwrap();
+    let engine = Engine::start(graph, FreeRunning, writer, feed).unwrap();
+    wait_for_blocks(&engine, 1);
+
+    // The consumer is stuck from its first frame on, so the feed fills and overflows.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.stats().fan_out_dropped_levels == 0 {
+        assert!(Instant::now() < deadline, "the feed never overflowed");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let overflowed_at = engine.stats().blocks;
+    wait_for_blocks(&engine, overflowed_at + 10);
+
+    drop(release);
+    drop(engine);
+    drop(fan_out);
+}
+
+/// Reports the render thread's own allocation count: `violation_count` is per thread.
+struct CountingClock(Arc<AtomicU32>);
+
+impl Clock for CountingClock {
+    fn wait(&mut self) -> u32 {
+        self.0.store(violation_count(), Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(1));
+        2
+    }
+}
+
+#[test]
+fn the_render_loop_does_not_allocate() {
+    let allocations = Arc::new(AtomicU32::new(0));
+    let (writer, _reader) = block_ring(2);
+    let (fan_out, _fan_out_reader) = level_ring(2);
+    let mut engine = Engine::start(
+        constant_graph(0.5),
+        CountingClock(allocations.clone()),
+        writer,
+        fan_out,
+    )
+    .unwrap();
+
+    assert!(engine.send_graph(constant_graph(0.25)).is_ok());
+    wait_for_blocks(&engine, 40);
+
+    assert_eq!(allocations.load(Ordering::Relaxed), 0);
+}

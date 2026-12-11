@@ -7,3 +7,19 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[dependencies]
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+streamline-core = { path = "../core" }
+tauri = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+symphonia = { version = "0.6.1", default-features = false, features = ["flac", "mp3"] }
+tauri = { version = "2", features = ["test"] }
+tempfile = "3"
+
+[lints]
+workspace = true

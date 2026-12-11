@@ -1,0 +1,18 @@
+package streamline:spike;
+
+interface host {
+	tick: func() -> u64;
+	log: func(message: string);
+}
+
+world module {
+	import host;
+
+	export noop: func();
+	export add: func(a: u32, b: u32) -> u32;
+	export call-host: func(times: u32) -> u64;
+	export echo: func(payload: list<u8>) -> list<u8>;
+	export fib: func(n: u32) -> u64;
+	export spin: func();
+	export grow: func(pages: u32) -> bool;
+}

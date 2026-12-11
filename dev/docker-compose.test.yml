@@ -1,0 +1,18 @@
+# Streaming test servers. Start and stop them with `pnpm test-servers:up` and
+# `pnpm test-servers:down`: the script picks the project name and free host ports.
+# The passwords are dummies.
+
+services:
+  icecast:
+    image: libretime/icecast:2.5.0
+    ports:
+      - '127.0.0.1:${ICECAST_PORT:?run pnpm test-servers:up}:8000'
+    environment:
+      ICECAST_SOURCE_PASSWORD: hackme
+      ICECAST_ADMIN_PASSWORD: hackme
+      ICECAST_RELAY_PASSWORD: hackme
+    healthcheck:
+      test: ['CMD', 'bash', '-c', '</dev/tcp/127.0.0.1/8000']
+      interval: 1s
+      timeout: 2s
+      retries: 30

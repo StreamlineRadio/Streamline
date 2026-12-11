@@ -1,7 +1,7 @@
 //! The bounded PCM ring between an audio tap and an encoder thread.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::encoder::INPUT_CHANNELS;
 
@@ -88,6 +88,9 @@ impl PcmWriter {
             ring.dropped.fetch_add(dropped, Ordering::Relaxed);
         }
 
+        // Pairs with the reader's acquire fence: a reader that sees these stores also sees
+        // the new `read`, so its compare-and-swap fails.
+        fence(Ordering::Release);
         for (offset, sample) in samples.iter().enumerate() {
             ring.slot(write + offset as u64)
                 .store(sample.to_bits(), Ordering::Relaxed);
@@ -111,6 +114,7 @@ impl PcmReader {
             for (offset, sample) in out[..count].iter_mut().enumerate() {
                 *sample = f32::from_bits(ring.slot(read + offset as u64).load(Ordering::Relaxed));
             }
+            fence(Ordering::Acquire);
             // A failed swap means the writer dropped these samples while they were copied.
             if ring
                 .read

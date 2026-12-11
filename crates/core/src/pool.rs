@@ -5,11 +5,6 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-#[cfg(target_os = "linux")]
-use thread_priority::{
-    NormalThreadSchedulePolicy, ThreadSchedulePolicy, set_thread_priority_and_policy,
-    thread_native_id,
-};
 use thread_priority::{ThreadPriority, set_current_thread_priority};
 use tokio::sync::oneshot;
 
@@ -25,23 +20,6 @@ pub fn tokio_runtime() -> io::Result<tokio::runtime::Runtime> {
         .thread_name("streamline-tokio")
         .enable_all()
         .build()
-}
-
-/// On Linux the calling thread gets SCHED_IDLE: it only runs when a core has nothing else to do,
-/// so it can't delay a render thread that runs at normal priority. When the kernel refuses that,
-/// and on other systems, it gets the lowest priority instead.
-fn lower_priority() -> Result<(), thread_priority::Error> {
-    #[cfg(target_os = "linux")]
-    if set_thread_priority_and_policy(
-        thread_native_id(),
-        ThreadPriority::Min,
-        ThreadSchedulePolicy::Normal(NormalThreadSchedulePolicy::Idle),
-    )
-    .is_ok()
-    {
-        return Ok(());
-    }
-    set_current_thread_priority(ThreadPriority::Min)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +74,7 @@ impl BackgroundPool {
             .num_threads(background_thread_count())
             .thread_name(|index| format!("streamline-background-{index}"))
             .start_handler(|_| {
-                if let Err(err) = lower_priority() {
+                if let Err(err) = set_current_thread_priority(ThreadPriority::Min) {
                     tracing::warn!(?err, "background thread runs at normal priority");
                 }
             })
@@ -182,9 +160,6 @@ mod tests {
 
     use std::sync::mpsc;
     use std::time::Duration;
-
-    #[cfg(target_os = "linux")]
-    use thread_priority::thread_schedule_policy;
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -324,14 +299,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn background_threads_only_run_when_a_core_would_otherwise_idle() {
+    fn background_threads_run_at_the_lowest_priority() {
+        fn current_thread_niceness() -> i32 {
+            let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+            let after_name = &stat[stat.rfind(')').unwrap() + 2..];
+            after_name.split(' ').nth(16).unwrap().parse().unwrap()
+        }
+
         let pool = BackgroundPool::new();
-        let policy = block_on(pool.submit(|_| thread_schedule_policy().unwrap()).join());
-        assert_eq!(
-            policy,
-            Ok(ThreadSchedulePolicy::Normal(
-                NormalThreadSchedulePolicy::Idle
-            ))
-        );
+        let niceness = block_on(pool.submit(|_| current_thread_niceness()).join());
+        assert_eq!(niceness, Ok(19));
     }
 }

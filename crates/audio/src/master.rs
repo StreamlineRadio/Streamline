@@ -71,6 +71,7 @@ pub struct MasterBus {
     pub output: NodeId,
 }
 
+/// Everything after the bus comes out `LOOKAHEAD_FRAMES` late: that is the limiter's lookahead.
 pub fn add_master_bus(builder: &mut GraphBuilder, master: &MasterHandle) -> MasterBus {
     let input = builder.add(master.node());
     let output = builder.add(Limiter::new());

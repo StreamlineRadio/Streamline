@@ -54,6 +54,9 @@ jobs:
 
       - run: cargo test --workspace --locked
 
+      # Builds the app in release mode and checks that no dev-inspect or MCP bridge code is in the binary.
+      - run: cargo test -p streamline --test release_has_no_debug_bridges --locked -- --ignored
+
       # Timing tests that measure the scheduler too. They run alone, so other tests can't load the runner.
       - run: cargo test -p streamline-audio --locked -- --ignored --test-threads=1
 

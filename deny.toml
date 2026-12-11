@@ -27,6 +27,11 @@ allow = [
 	"Zlib",
 ]
 confidence-threshold = 0.93
+# LAME and its bindings are LGPL, which an AGPL-3.0-only app may link. Only these crates get it.
+exceptions = [
+	{ crate = "mp3lame-encoder", allow = ["LGPL-3.0"] },
+	{ crate = "mp3lame-sys", allow = ["LGPL-3.0"] },
+]
 
 [licenses.private]
 ignore = true

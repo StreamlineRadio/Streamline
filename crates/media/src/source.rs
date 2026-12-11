@@ -21,6 +21,10 @@ const MAX_DECODE_ERRORS: usize = 100;
 /// before it.
 const RESERVOIR_FRAMES: u64 = 4;
 
+/// Samples per channel in an MPEG-1 Layer III frame. MPEG-2 frames hold half as many, so for those
+/// a few more frames before the reservoir get decoded.
+const MP3_FRAME_SAMPLES: u64 = 1_152;
+
 /// A probed file with a decoder for its first audio track.
 pub(crate) struct Source {
     format: Box<dyn FormatReader>,
@@ -206,7 +210,8 @@ impl Source {
     /// Whether the packet lies more than `RESERVOIR_FRAMES` frames before the one that holds the
     /// position of a seek.
     fn before_the_reservoir(&self, packet: &SymphoniaPacket) -> bool {
-        let frames = Frames::new((RESERVOIR_FRAMES + 1) * packet.dur.get());
+        // Not `packet.dur`: past the guess all of a packet counts as trimmed, so it can be 0.
+        let frames = Frames::new((RESERVOIR_FRAMES + 1) * MP3_FRAME_SAMPLES);
         let reservoir_end = self.seconds_at(packet.pts.saturating_add(frames));
         self.skip_to.is_some_and(|skip_to| reservoir_end < skip_to)
     }

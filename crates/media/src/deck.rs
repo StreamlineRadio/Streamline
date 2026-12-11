@@ -485,8 +485,8 @@ impl DecodeThread {
         };
         let read_gate = Arc::clone(&self.read_gate);
         let deck_busy = read_gate.deck_busy();
-        self.shared.ready.store(false, Ordering::Release);
         self.shared.at_end.store(false, Ordering::Release);
+        self.shared.ready.store(false, Ordering::Release);
         let opener = &self.opener;
         let seeked = panic::catch_unwind(AssertUnwindSafe(|| playing.seek(position, mode, opener)));
         let (first, landed) = seeked.unwrap_or_else(|_| {

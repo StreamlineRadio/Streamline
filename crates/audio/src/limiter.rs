@@ -15,8 +15,11 @@ const WINDOW_FRAMES: usize = LOOKAHEAD_FRAMES + 1;
 /// The gain climbs back to unity with this time constant.
 const RELEASE_SECONDS: f32 = 0.1;
 /// After the gain drops, it stays put this long, so it doesn't ripple inside the half-cycles of
-/// a bass tone (10 ms at 50 Hz).
+/// a bass tone (10 ms at 50 Hz). Tones below 50 Hz have longer half-cycles and still ripple.
 const HOLD_FRAMES: usize = SAMPLE_RATE as usize / 100;
+/// The hold restarts when the lookahead gain is at the held gain or this far above it, since
+/// the next peak of a steady tone needs the held gain to within float rounding.
+const HOLD_REARM_MARGIN: f32 = 1e-4;
 /// The one-pole release stalls on float rounding before it reaches 1.0, so it snaps from here.
 const UNITY_SNAP: f32 = 0.9997;
 
@@ -91,8 +94,8 @@ impl Node for Limiter {
             let needed = if peak > CEILING { CEILING / peak } else { 1.0 };
             let lookahead_gain = self.lookahead_gain(needed);
             let released = self.released();
-            if lookahead_gain < released {
-                self.gain = lookahead_gain;
+            if lookahead_gain <= released * (1.0 + HOLD_REARM_MARGIN) {
+                self.gain = lookahead_gain.min(released);
                 self.hold_left = HOLD_FRAMES;
             } else {
                 self.gain = released;
@@ -337,10 +340,9 @@ mod tests {
         assert!(output[LOOKAHEAD_FRAMES + HOLD_FRAMES + 1] > held);
     }
 
-    #[test]
-    fn a_hot_bass_tone_gets_a_steady_gain() {
+    fn assert_steady_gain(frequency: f64) {
         let mut limiter = Limiter::new();
-        let input = stream(400, sine(50.0, 2.0 * CEILING));
+        let input = stream(400, sine(frequency, 2.0 * CEILING));
 
         let output = limit(&mut limiter, &input);
 
@@ -352,7 +354,25 @@ mod tests {
         let highest = gains.iter().copied().fold(f64::MIN, f64::max);
         let lowest = gains.iter().copied().fold(f64::MAX, f64::min);
         let ripple_db = 20.0 * (highest / lowest).log10();
-        assert!(ripple_db < 0.01, "gain ripple {ripple_db} dB");
+        assert!(
+            ripple_db < 0.001,
+            "gain ripple {ripple_db} dB at {frequency} Hz"
+        );
+    }
+
+    #[test]
+    fn a_hot_bass_tone_gets_a_steady_gain() {
+        assert_steady_gain(50.0);
+    }
+
+    #[test]
+    fn a_hot_tone_at_60_hz_gets_a_steady_gain() {
+        assert_steady_gain(60.0);
+    }
+
+    #[test]
+    fn a_hot_tone_at_61_3_hz_gets_a_steady_gain() {
+        assert_steady_gain(61.3);
     }
 
     #[test]

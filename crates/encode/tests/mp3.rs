@@ -181,3 +181,12 @@ fn vbr_averages_the_configured_bitrate() {
 fn rejects_a_bitrate_mp3_does_not_have() {
     assert!(Mp3Codec::new(100, BitrateMode::Constant).is_err());
 }
+
+#[test]
+fn rejects_bitrates_below_what_48_khz_allows() {
+    for bitrate in [8, 16, 24] {
+        assert!(Mp3Codec::new(bitrate, BitrateMode::Constant).is_err());
+        assert!(Mp3Codec::new(bitrate, BitrateMode::Variable).is_err());
+    }
+    assert!(Mp3Codec::new(32, BitrateMode::Constant).is_ok());
+}

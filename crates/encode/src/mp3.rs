@@ -28,8 +28,11 @@ pub struct Mp3Codec {
 
 impl Mp3Codec {
     pub fn new(bitrate_kbps: u32, mode: BitrateMode) -> Result<Self, CodecError> {
-        let bitrate = lame_bitrate(bitrate_kbps)
-            .ok_or_else(|| CodecError(format!("{bitrate_kbps} kbps is not an MP3 bitrate")))?;
+        let bitrate = lame_bitrate(bitrate_kbps).ok_or_else(|| {
+            CodecError(format!(
+                "{bitrate_kbps} kbps is not an MP3 bitrate at 48 kHz"
+            ))
+        })?;
         let lame = build(bitrate, mode).map_err(lame_error)?;
         Ok(Self { lame, bitrate_kbps })
     }
@@ -87,11 +90,10 @@ fn set_average_bitrate(builder: &mut Builder, bitrate: Bitrate) -> Result<(), Bu
     }
 }
 
+/// MPEG-1 at 48 kHz starts at 32 kbps. LAME rounds lower rates up, so they are refused until ENC-10
+/// brings output rates that allow them.
 fn lame_bitrate(kbps: u32) -> Option<Bitrate> {
     Some(match kbps {
-        8 => Bitrate::Kbps8,
-        16 => Bitrate::Kbps16,
-        24 => Bitrate::Kbps24,
         32 => Bitrate::Kbps32,
         40 => Bitrate::Kbps40,
         48 => Bitrate::Kbps48,

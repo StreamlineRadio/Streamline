@@ -116,8 +116,8 @@ impl ClockState {
         self.last_callback_frames.store(0, Ordering::Relaxed);
         self.last_callback_nanos
             .store(self.now_nanos(), Ordering::Relaxed);
-        self.lost.store(false, Ordering::Relaxed);
-        self.attached.store(true, Ordering::Relaxed);
+        self.lost.store(false, Ordering::Release);
+        self.attached.store(true, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);
     }
 
@@ -131,7 +131,7 @@ impl ClockState {
         self.last_callback_nanos
             .store(self.now_nanos(), Ordering::Relaxed);
         self.last_callback_frames
-            .store(u64::from(frames), Ordering::Relaxed);
+            .store(u64::from(frames), Ordering::Release);
         self.frames.fetch_add(u64::from(frames), Ordering::Release);
     }
 
@@ -158,7 +158,7 @@ impl ClockState {
         if !self.attached.load(Ordering::Acquire) || self.is_lost() {
             return false;
         }
-        let callback_frames = self.last_callback_frames.load(Ordering::Relaxed);
+        let callback_frames = self.last_callback_frames.load(Ordering::Acquire);
         let allowed = if callback_frames == 0 {
             START_GRACE
         } else {

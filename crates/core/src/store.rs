@@ -126,6 +126,7 @@ pub enum StoreMessage {
     },
 }
 
+#[cfg(test)]
 impl StoreMessage {
     fn position(&self) -> (u32, u32) {
         match self {
@@ -428,19 +429,23 @@ impl Subscription {
 }
 
 /// Applying a message needs a fresh snapshot first: subscribe again.
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
-pub struct ResyncNeeded;
+struct ResyncNeeded;
 
 /// A subscriber's copy of the store, following the subscriber rules: a snapshot replaces
-/// everything, and any other message must carry the same epoch and the next seq.
+/// everything, and any other message must carry the same epoch and the next seq. The webview
+/// keeps its own copy in TypeScript; this one pins down the rules in tests.
+#[cfg(test)]
 #[derive(Debug, Default)]
-pub struct StoreMirror {
+struct StoreMirror {
     position: Option<(u32, u32)>,
     entries: BTreeMap<EntryKey, Map<String, Value>>,
 }
 
+#[cfg(test)]
 impl StoreMirror {
-    pub fn apply(&mut self, message: &StoreMessage) -> Result<(), ResyncNeeded> {
+    fn apply(&mut self, message: &StoreMessage) -> Result<(), ResyncNeeded> {
         if let StoreMessage::Snapshot {
             epoch,
             seq,
@@ -487,7 +492,7 @@ impl StoreMirror {
         Ok(())
     }
 
-    pub fn apply_live(&mut self, values: &[LiveValue]) {
+    fn apply_live(&mut self, values: &[LiveValue]) {
         for live in values {
             if let Some(state) = self
                 .entries
@@ -498,7 +503,7 @@ impl StoreMirror {
         }
     }
 
-    pub fn state(&self, instance: &str, interface: &str) -> Option<&Map<String, Value>> {
+    fn state(&self, instance: &str, interface: &str) -> Option<&Map<String, Value>> {
         self.entries
             .get(&(instance.to_owned(), interface.to_owned()))
     }

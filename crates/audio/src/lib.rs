@@ -7,6 +7,8 @@ pub mod block_ring;
 pub mod clock;
 pub mod engine;
 pub mod graph;
+pub mod limiter;
+pub mod master;
 pub mod parameter;
 mod priority;
 #[cfg(all(test, debug_assertions))]

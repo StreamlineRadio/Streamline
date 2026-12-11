@@ -13,6 +13,7 @@ use crate::block_ring::block_ring;
 use crate::clock::{ClockState, EngineClock, TimerClock};
 use crate::engine::{Clock, Engine};
 use crate::graph::{GraphBuilder, swap_channel};
+use crate::master::add_master_bus;
 use crate::parameter::parameter;
 use crate::test_nodes::{Gain, RampedGain, Sine, constant_graph};
 
@@ -59,6 +60,31 @@ fn ramping_a_parameter_does_not_allocate() {
         allocations_in(|| {
             graph.render();
             handle.set(0.75);
+            graph.render();
+            graph.render();
+        }),
+        0
+    );
+}
+
+#[test]
+fn rendering_the_master_bus_does_not_allocate() {
+    let mut builder = GraphBuilder::new();
+    let bus = add_master_bus(&mut builder);
+    let source = builder.add(Sine {
+        frequency: 440.0,
+        frame: 0,
+    });
+    let hot = builder.add(Gain(4.0));
+    builder.connect(source, hot);
+    builder.connect(hot, bus.input);
+    let mut graph = builder.compile(bus.output).unwrap();
+
+    assert_eq!(
+        allocations_in(|| {
+            graph.render();
+            bus.master.set_level(0.5);
+            bus.master.set_muted(true);
             graph.render();
             graph.render();
         }),

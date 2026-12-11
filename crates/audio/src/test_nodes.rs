@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::graph::{Graph, GraphBuilder, Node};
+use crate::limiter::CEILING;
 use crate::parameter::Parameter;
 use crate::{BLOCK_FRAMES, Block, CHANNELS};
 
@@ -75,6 +76,17 @@ impl Drop for DropFlag {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }
+}
+
+/// One float rounding step above the limiter's ceiling.
+pub const CEILING_WITH_ROUNDING: f32 = CEILING * (1.0 + f32::EPSILON);
+
+/// The largest absolute sample in a block.
+pub fn peak(block: &Block) -> f32 {
+    block
+        .iter()
+        .flatten()
+        .fold(0.0, |peak, sample| f32::max(peak, sample.abs()))
 }
 
 pub fn filled(value: f32) -> Block {

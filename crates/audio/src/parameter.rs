@@ -16,8 +16,11 @@ pub struct ParameterHandle {
 
 impl ParameterHandle {
     /// Sets the value the parameter ramps to. The render thread picks it up at its next block.
+    /// A NaN or infinite value is ignored: it would turn the output into NaN for good.
     pub fn set(&self, value: f32) {
-        self.target.store(value.to_bits(), Ordering::Relaxed);
+        if value.is_finite() {
+            self.target.store(value.to_bits(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -181,6 +184,22 @@ mod tests {
         let (_handle, mut parameter) = parameter(0.75);
 
         assert_eq!(frames(&mut parameter, 1000), vec![0.75; 1000]);
+    }
+
+    #[test]
+    fn a_target_that_is_not_finite_is_ignored() {
+        let (handle, mut parameter) = parameter(0.5);
+
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            handle.set(value);
+        }
+        assert_eq!(
+            frames(&mut parameter, BLOCK_FRAMES),
+            vec![0.5; BLOCK_FRAMES]
+        );
+
+        handle.set(1.0);
+        assert_eq!(frames(&mut parameter, 2 * BLOCK_FRAMES).pop(), Some(1.0));
     }
 
     #[test]

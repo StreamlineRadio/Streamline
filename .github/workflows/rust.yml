@@ -83,3 +83,6 @@ jobs:
       - run: cargo build --workspace --locked
 
       - run: cargo test --workspace --locked
+
+      # Stores, reads and deletes a password in the Credential Manager, under a test service name.
+      - run: cargo test -p streamline-core --lib --locked secrets::tests::the_os_keychain -- --ignored

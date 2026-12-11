@@ -11,6 +11,9 @@ const APP_COMMANDS: &[&str] = &[
     "os_info",
     "pick_files",
     "pick_folders",
+    "secret_store",
+    "secret_choose_fallback",
+    "secret_delete",
 ];
 
 fn main() {

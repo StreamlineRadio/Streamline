@@ -6,5 +6,6 @@ pub mod logging;
 pub mod paths;
 pub mod pool;
 pub mod priority;
+pub mod secrets;
 pub mod store;
 pub mod toasts;

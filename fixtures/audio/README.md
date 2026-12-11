@@ -23,4 +23,7 @@ The SPK-06 bench needs song-length files, which are too big to commit. Generate 
 
 ```sh
 fixtures/audio/generate.sh --duration 240 --art-kb 1024 <dir>
+fixtures/audio/generate.sh --duration 3600 --mp3-only <dir>
 ```
+
+The second command writes only the three MP3 variants (CBR, VBR with a Xing header, VBR without), for one-hour files.

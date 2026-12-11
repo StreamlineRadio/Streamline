@@ -1,0 +1,16 @@
+[package]
+name = "deck-load-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+description = "SPK-06 bench: deck loading with streaming decode vs warm-next vs full preload"
+
+# Standalone: the spike must not join the app's future Cargo workspace.
+[workspace]
+
+[dependencies]
+symphonia = { version = "0.6.1", features = ["all-codecs", "all-formats"] }
+symphonia-adapter-libopus = "0.3.0"
+rtrb = "0.4.1"
+libc = "0.2"

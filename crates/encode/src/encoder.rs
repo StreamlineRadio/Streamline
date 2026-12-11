@@ -73,7 +73,8 @@ pub struct EncoderStatus {
     /// As last reported by the sink.
     pub listeners: Option<u32>,
     pub dropouts: Dropouts,
-    /// Audio waiting in both rings.
+    /// Audio waiting in both rings. The up to about 170 ms the converter holds back for
+    /// resampling is not counted.
     pub buffered_seconds: f64,
     pub last_error: Option<CodecError>,
 }

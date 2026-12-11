@@ -7,9 +7,6 @@ use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
 
 use crate::encoder::{INPUT_CHANNELS, INPUT_SAMPLE_RATE};
 
-/// One FFT block per chunk. `Fft::new` cuts a chunk into blocks of about 256 frames, and the
-/// anti-aliasing filter of a block that small is already 3.7 dB down at 90% of the new Nyquist
-/// frequency at 22.05 kHz. A whole 4,096-frame block stays flat to 98%.
 const CHUNK_FRAMES: usize = 4_096;
 
 /// The interleaved f32 PCM a codec takes in.
@@ -48,6 +45,10 @@ impl Converter {
         let resampling = if format.sample_rate == INPUT_SAMPLE_RATE {
             None
         } else {
+            // One FFT block per chunk (the `1`). `Fft::new` cuts a chunk into blocks of about 256
+            // frames, and the anti-aliasing filter of a block that small is already 3.7 dB down at
+            // 90% of the new Nyquist frequency at 22.05 kHz. A block of 4,098 to 4,160 frames stays
+            // flat to 98%.
             let resampler = Fft::new_custom(
                 INPUT_SAMPLE_RATE as usize,
                 format.sample_rate as usize,
@@ -97,10 +98,10 @@ impl Converter {
         };
         let expected = (resampling.frames_in * u64::from(resampling.output_rate))
             .div_ceil(u64::from(INPUT_SAMPLE_RATE));
-        let mut left = resampling.input.len() / self.channels;
+        let mut frames_left = resampling.input.len() / self.channels;
         while resampling.frames_out < expected {
-            resampling.process(self.channels, 0, Some(left), out);
-            left = 0;
+            resampling.process(self.channels, 0, Some(frames_left), out);
+            frames_left = 0;
         }
         let extra = resampling.frames_out - expected;
         out.truncate(out.len() - self.channels * extra as usize);

@@ -15,7 +15,7 @@ use crate::playhead::Playhead;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SILENCE};
 
 /// What the control side, the nodes and the playhead share. Nothing here locks.
-pub(crate) struct Shared {
+pub(crate) struct PlayerState {
     /// A deck can't get a new output, so it stays here. The node takes it for the length of a
     /// block and puts it back, which hands it from one graph's node to the next on a swap: the
     /// render thread never runs two graphs at once.
@@ -27,6 +27,10 @@ pub(crate) struct Shared {
     pub(crate) playing: AtomicBool,
     /// The frames the deck has handed out of the song, as of the last block.
     pub(crate) consumed_frames: AtomicU64,
+    /// Where the current run of audio started: the position when play started, or where a seek
+    /// or load switch landed while playing. The playhead never reads below it, so a resume or a
+    /// seek doesn't step it back while the audio from before is still on its way out.
+    pub(crate) run_start_frames: AtomicU64,
     ended: AtomicU64,
     underruns: AtomicU64,
 }
@@ -34,18 +38,19 @@ pub(crate) struct Shared {
 /// The control side of a player. It outlives the graphs: every node it makes plays the same deck,
 /// so a graph swap keeps the song, its position and any load in flight.
 pub struct PlayerHandle {
-    shared: Arc<Shared>,
+    state: Arc<PlayerState>,
     volume: ParameterHandle,
 }
 
 impl PlayerHandle {
     pub fn new(deck: DeckOutput) -> Self {
         Self {
-            shared: Arc::new(Shared {
+            state: Arc::new(PlayerState {
                 deck: AtomicCell::new(Some(Box::new(deck))),
                 play: AtomicBool::new(false),
                 playing: AtomicBool::new(false),
                 consumed_frames: AtomicU64::new(0),
+                run_start_frames: AtomicU64::new(0),
                 ended: AtomicU64::new(0),
                 underruns: AtomicU64::new(0),
             }),
@@ -56,24 +61,23 @@ impl PlayerHandle {
     /// A node for the graph being built. Put it in one graph at a time.
     pub fn node(&self) -> Player {
         Player {
-            shared: Arc::clone(&self.shared),
+            state: Arc::clone(&self.state),
             volume: self.volume.attach(),
             scratch: [0.0; CHANNELS * BLOCK_FRAMES],
-            playing: false,
         }
     }
 
     pub fn play(&self) {
-        self.shared.play.store(true, Ordering::Relaxed);
+        self.state.play.store(true, Ordering::Relaxed);
     }
 
     pub fn pause(&self) {
-        self.shared.play.store(false, Ordering::Relaxed);
+        self.state.play.store(false, Ordering::Relaxed);
     }
 
     /// Whether the player is set to play: false after `pause`, and once the song has ended.
     pub fn is_playing(&self) -> bool {
-        self.shared.play.load(Ordering::Relaxed)
+        self.state.play.load(Ordering::Relaxed)
     }
 
     /// Linear gain from 0.0 to 1.0, ramped over 10 ms. Anything outside that range is clamped.
@@ -83,42 +87,43 @@ impl PlayerHandle {
 
     /// How many songs the player has read to their end. Only goes up.
     pub fn ended(&self) -> u64 {
-        self.shared.ended.load(Ordering::Relaxed)
+        self.state.ended.load(Ordering::Relaxed)
     }
 
     /// Blocks that came up short because the decode thread was behind. Only goes up.
     pub fn underruns(&self) -> u64 {
-        self.shared.underruns.load(Ordering::Relaxed)
+        self.state.underruns.load(Ordering::Relaxed)
     }
 
     /// Reads where the song is as it is heard. `queue` is the ring the graph's output goes into,
     /// and `clock` the state of the clock device that plays it.
     pub fn playhead(&self, queue: QueueDepth, clock: Arc<ClockState>) -> Playhead {
-        Playhead::new(Arc::clone(&self.shared), queue, clock)
+        Playhead::new(Arc::clone(&self.state), queue, clock)
     }
 }
 
 /// The render side of a player: the deck's audio, as a source in the graph.
 pub struct Player {
-    shared: Arc<Shared>,
+    state: Arc<PlayerState>,
     volume: Parameter,
     scratch: [f32; CHANNELS * BLOCK_FRAMES],
-    playing: bool,
 }
 
 impl Node for Player {
     fn process(&mut self, _input: &Block, output: &mut Block) {
         let gains = self.volume.next_block();
-        let Some(mut deck) = self.shared.deck.take() else {
+        let Some(mut deck) = self.state.deck.take() else {
             *output = SILENCE;
             return;
         };
 
-        let mut playing = self.shared.play.load(Ordering::Relaxed);
+        let before = self.state.consumed_frames.load(Ordering::Relaxed);
+        let was_playing = self.state.playing.load(Ordering::Relaxed);
+        let mut playing = self.state.play.load(Ordering::Relaxed);
         let frames = if playing {
             let frames = deck.read(&mut self.scratch);
-            if frames < BLOCK_FRAMES && deck.is_starved() {
-                self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+            if deck.is_starved() {
+                self.state.underruns.fetch_add(1, Ordering::Relaxed);
             }
             frames
         } else {
@@ -137,20 +142,30 @@ impl Node for Player {
             right[index] = right_sample * gain;
         }
 
+        let position = deck.position();
+        if playing {
+            // A position that isn't where the frames read lead to is a seek or a load switch.
+            if position != before + frames as u64 {
+                self.state
+                    .run_start_frames
+                    .store(position, Ordering::Relaxed);
+            } else if !was_playing {
+                self.state.run_start_frames.store(before, Ordering::Relaxed);
+            }
+        }
         if playing && deck.is_finished() {
-            self.shared.play.store(false, Ordering::Relaxed);
+            self.state.play.store(false, Ordering::Relaxed);
             // Playing an empty deck, or a song that already ended, stops without an end.
-            if frames > 0 || self.playing {
-                self.shared.ended.fetch_add(1, Ordering::Relaxed);
+            if frames > 0 || was_playing {
+                self.state.ended.fetch_add(1, Ordering::Relaxed);
             }
             playing = false;
         }
-        self.playing = playing;
-        self.shared
+        self.state
             .consumed_frames
-            .store(deck.position(), Ordering::Relaxed);
-        self.shared.playing.store(playing, Ordering::Release);
-        self.shared.deck.store(Some(deck));
+            .store(position, Ordering::Relaxed);
+        self.state.playing.store(playing, Ordering::Release);
+        self.state.deck.store(Some(deck));
     }
 }
 
@@ -162,7 +177,7 @@ mod tests {
         new_deck, ramp_block, ramp_sample, ramp_song, render_until_event, render_until_loaded,
     };
     use std::path::Path;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use streamline_media::{Deck, DeckEvent, SeekMode};
 
     fn player_graph(player: &PlayerHandle) -> Graph {
@@ -296,6 +311,35 @@ mod tests {
         render(&mut graph, 4);
 
         assert_eq!(*graph.output(), ramp_block(3 * BLOCK_FRAMES as u64));
+        assert!(!player.is_playing());
+        assert_eq!(player.ended(), 1);
+    }
+
+    #[test]
+    fn an_end_found_in_the_first_block_after_a_graph_swap_is_counted() {
+        let directory = tempfile::tempdir().unwrap();
+        let (deck, player, old_graph) = loaded(&ramp_song(directory.path(), 2 * 48_000));
+        let mut graph = Box::new(old_graph);
+        player.play();
+        render(&mut graph, 3);
+        // A seek past the end ends the song once the deck has nothing left to hand out. The old
+        // graph renders only until it has taken the seek, so the end is still to be found.
+        deck.seek(Duration::from_secs(10), SeekMode::Exact);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while player.state.consumed_frames.load(Ordering::Relaxed) < 10 * 48_000 {
+            graph.render();
+            assert!(Instant::now() < deadline, "the seek was never taken");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let event = deck.events().recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
+        assert_eq!(player.ended(), 0);
+
+        let (mut sender, mut receiver) = swap_channel();
+        assert!(sender.send(player_graph(&player)).is_ok());
+        receiver.swap_in(&mut graph);
+        graph.render();
+
         assert!(!player.is_playing());
         assert_eq!(player.ended(), 1);
     }

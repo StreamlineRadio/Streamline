@@ -15,7 +15,7 @@ use crate::block_ring::QueueDepth;
 use crate::clock::ClockState;
 use crate::levels::LevelEntry;
 use crate::limiter::LOOKAHEAD_FRAMES;
-use crate::player::Shared;
+use crate::player::PlayerState;
 use crate::{BLOCK_FRAMES, SAMPLE_RATE};
 
 /// The interface the position is published on. The caller registers it with a live number field
@@ -25,7 +25,7 @@ pub const DECK_INTERFACE: &str = "streamline:deck@1";
 /// Reads where a player is in its song. Any thread may hold one: it only loads atomics.
 #[derive(Clone)]
 pub struct Playhead {
-    shared: Arc<Shared>,
+    state: Arc<PlayerState>,
     queue: QueueDepth,
     clock: Arc<ClockState>,
 }
@@ -34,15 +34,17 @@ pub struct Playhead {
 pub struct PlayheadReading {
     /// Whether the player played its last block.
     pub playing: bool,
-    /// Frames into the song. While playing, the frame being heard. Otherwise where the player
-    /// rests: the frames it has read, which is where it goes on from.
+    /// Frames into the song. While playing, the frame being heard, but never before where the
+    /// current run of audio started: after a resume or a seek the position holds there until
+    /// the new audio is heard. Otherwise where the player rests: the frames it has read, which
+    /// is where it goes on from.
     pub frames: u64,
 }
 
 impl Playhead {
-    pub(crate) fn new(shared: Arc<Shared>, queue: QueueDepth, clock: Arc<ClockState>) -> Self {
+    pub(crate) fn new(state: Arc<PlayerState>, queue: QueueDepth, clock: Arc<ClockState>) -> Self {
         Self {
-            shared,
+            state,
             queue,
             clock,
         }
@@ -51,10 +53,13 @@ impl Playhead {
     /// Reads the player's last block and what has queued since. A block that is being rendered
     /// right now can make the position off by a block.
     pub fn reading(&self) -> PlayheadReading {
-        let playing = self.shared.playing.load(Ordering::Acquire);
-        let consumed = self.shared.consumed_frames.load(Ordering::Relaxed);
+        let playing = self.state.playing.load(Ordering::Acquire);
+        let consumed = self.state.consumed_frames.load(Ordering::Relaxed);
         let frames = if playing {
-            consumed.saturating_sub(self.frames_before_the_speakers())
+            let run_start = self.state.run_start_frames.load(Ordering::Relaxed);
+            consumed
+                .saturating_sub(self.frames_before_the_speakers())
+                .max(run_start)
         } else {
             consumed
         };
@@ -79,6 +84,7 @@ pub fn playhead_publisher(
 ) -> impl FnMut(&[LevelEntry]) + Send + 'static {
     let instance = instance.into();
     let mut was_playing = false;
+    let mut rejected = false;
     move |_| {
         let PlayheadReading { playing, frames } = playhead.reading();
         let publish = playing || was_playing;
@@ -91,8 +97,14 @@ pub fn playhead_publisher(
             "position".into(),
             json!(frames as f64 / f64::from(SAMPLE_RATE)),
         );
-        if let Err(err) = store.publish(&instance, DECK_INTERFACE, changes) {
-            tracing::error!(?err, instance, "a position was not published");
+        match store.publish(&instance, DECK_INTERFACE, changes) {
+            Ok(()) => rejected = false,
+            // Logged once, not at every tick, until a publish goes through again.
+            Err(err) if !rejected => {
+                rejected = true;
+                tracing::error!(?err, instance, "a position was not published");
+            }
+            Err(_) => {}
         }
     }
 }
@@ -160,6 +172,23 @@ mod tests {
             for _ in 0..blocks {
                 self.graph.render();
                 self.writer.push(self.graph.output());
+            }
+        }
+
+        /// Renders blocks, queueing them, until the deck says a seek is done.
+        fn render_until_seeked(&mut self) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                self.render(1);
+                if let Ok(event) = self.deck.events().try_recv() {
+                    assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the seek never landed"
+                );
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
 
@@ -273,6 +302,55 @@ mod tests {
                 frames: 18 * BLOCK_FRAMES as u64
             }
         );
+    }
+
+    #[test]
+    fn after_a_resume_the_position_holds_at_the_resting_frame_until_the_new_audio_is_heard() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
+        rig.player.play();
+        rig.render(18);
+        rig.device_plays(10);
+        rig.player.pause();
+        rig.render(2);
+        let resting = rig.playhead.reading().frames;
+
+        rig.player.play();
+        rig.render(1);
+
+        // 11 blocks are queued: the 2 of silence from the pause, then the one that played again.
+        let mut previous = resting;
+        for _ in 0..11 {
+            assert!(rig.playhead.reading().playing);
+            rig.device_plays(1);
+            let frames = rig.playhead.reading().frames;
+            assert!(frames >= previous, "{frames} after {previous}");
+            previous = frames;
+        }
+        assert_eq!(
+            previous,
+            resting + BLOCK_FRAMES as u64 - LOOKAHEAD_FRAMES as u64
+        );
+    }
+
+    #[test]
+    fn a_seek_while_playing_holds_the_position_at_the_new_frame_until_it_is_heard() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(&ramp_song(directory.path(), 2 * 48_000));
+        rig.deck.seek(Duration::from_secs(1), SeekMode::Exact);
+        render_until_event(&rig.deck, &mut rig.graph);
+        rig.player.play();
+        rig.render(6);
+        rig.device_plays(6);
+        assert_eq!(rig.playhead.reading().frames, 48_000 + 6 * 256 - 96);
+
+        rig.deck.seek(Duration::from_millis(250), SeekMode::Exact);
+        rig.render_until_seeked();
+
+        // The old audio is still on its way to the speakers, so the new position can't be read
+        // from the pipeline yet. It is the frame the seek landed on, give or take the block.
+        let frames = rig.playhead.reading().frames;
+        assert!((12_000..12_000 + 4 * 256).contains(&frames), "{frames}");
     }
 
     #[test]

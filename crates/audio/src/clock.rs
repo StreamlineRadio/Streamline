@@ -118,6 +118,10 @@ impl ClockState {
     }
 
     /// Call before a clock device starts. The engine moves to it at its first callback.
+    ///
+    /// The output latency starts at 0 and stays unknown until the device has played 100 ms. A
+    /// device that attaches while a song plays leaves the playhead ahead by the latency until
+    /// then, and it steps back when the first reading comes in.
     pub fn attach(&self) {
         self.frames.store(0, Ordering::Relaxed);
         self.output_latency_nanos.store(0, Ordering::Relaxed);

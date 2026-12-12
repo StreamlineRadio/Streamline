@@ -174,19 +174,21 @@ fn csp_allows_no_remote_code_and_no_eval() {
     assert_eq!(csp["default-src"], ["'self'"]);
     assert_eq!(csp["script-src"], ["'self'"]);
     assert_eq!(csp["object-src"], ["'none'"]);
+    assert_eq!(
+        csp["img-src"],
+        ["'self'", "data:", MEDIA_SCHEME, MEDIA_ORIGIN]
+    );
+    assert_eq!(
+        csp["connect-src"],
+        ["ipc:", "http://ipc.localhost", MEDIA_SCHEME, MEDIA_ORIGIN]
+    );
     assert_only_local_sources(&csp, &[]);
 }
 
 #[test]
-fn csp_lets_the_webview_read_media_only_through_images_and_fetch() {
+fn only_images_and_fetch_may_load_media() {
     for csp in [config().app.security.csp, config().app.security.dev_csp] {
-        let csp = directives(csp);
-
-        assert!(csp["img-src"].contains(&MEDIA_SCHEME.to_owned()));
-        assert!(csp["img-src"].contains(&MEDIA_ORIGIN.to_owned()));
-        assert!(csp["connect-src"].contains(&MEDIA_SCHEME.to_owned()));
-        assert!(csp["connect-src"].contains(&MEDIA_ORIGIN.to_owned()));
-        for (directive, sources) in &csp {
+        for (directive, sources) in directives(csp) {
             if !["img-src", "connect-src"].contains(&directive.as_str()) {
                 assert!(!sources.contains(&MEDIA_SCHEME.to_owned()), "{directive}");
                 assert!(!sources.contains(&MEDIA_ORIGIN.to_owned()), "{directive}");
@@ -205,6 +207,20 @@ fn dev_csp_only_adds_the_dev_server() {
     let dev_csp = directives(config().app.security.dev_csp);
 
     assert_eq!(dev_csp["script-src"], ["'self'"]);
+    assert_eq!(
+        dev_csp["img-src"],
+        ["'self'", "data:", MEDIA_SCHEME, MEDIA_ORIGIN]
+    );
+    assert_eq!(
+        dev_csp["connect-src"],
+        [
+            "ipc:",
+            "http://ipc.localhost",
+            MEDIA_SCHEME,
+            MEDIA_ORIGIN,
+            "ws://localhost:1420"
+        ]
+    );
     assert_only_local_sources(&dev_csp, &["'unsafe-inline'", "ws://localhost:1420"]);
     assert!(dev_csp["style-src"].contains(&"'unsafe-inline'".to_owned()));
 }

@@ -69,6 +69,7 @@ fn main() {
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
 
     let cache_dir = paths.cache();
+    let media_origins = app_origins(context.config().build.dev_url.as_ref());
     let builder = tauri::Builder::default()
         .plugin(plugins::opener())
         .plugin(plugins::dialog())
@@ -76,8 +77,13 @@ fn main() {
             media_protocol::SCHEME,
             move |_app, request, responder| {
                 let cache_dir = cache_dir.clone();
+                let media_origins = media_origins.clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    responder.respond(media_protocol::respond(&cache_dir, &request));
+                    responder.respond(media_protocol::respond(
+                        &cache_dir,
+                        &media_origins,
+                        &request,
+                    ));
                 });
             },
         );
@@ -107,6 +113,19 @@ fn main() {
 
     drop(log_guard);
     std::process::exit(exit_code);
+}
+
+/// The origins of the app's own pages: `tauri://localhost` on Linux and macOS,
+/// `http://tauri.localhost` on Windows, and in debug builds the dev server.
+fn app_origins(dev_url: Option<&tauri::Url>) -> Vec<String> {
+    let mut origins = vec![
+        "tauri://localhost".to_owned(),
+        "http://tauri.localhost".to_owned(),
+    ];
+    if cfg!(debug_assertions) {
+        origins.extend(dev_url.map(|url| url.origin().ascii_serialization()));
+    }
+    origins
 }
 
 /// Debug builds never use the installed app's keychain entries, and each data root gets entries
@@ -163,6 +182,21 @@ mod tests {
             service,
             keychain_service("com.example.App", Path::new("/other/tree/.data"))
         );
+    }
+
+    #[test]
+    fn only_the_apps_own_pages_may_read_media() {
+        let dev_url: tauri::Url = "http://localhost:1420".parse().unwrap();
+
+        let origins = app_origins(Some(&dev_url));
+
+        assert!(origins.contains(&"tauri://localhost".to_owned()));
+        assert!(origins.contains(&"http://tauri.localhost".to_owned()));
+        assert_eq!(
+            origins.contains(&"http://localhost:1420".to_owned()),
+            cfg!(debug_assertions)
+        );
+        assert_eq!(app_origins(None).len(), 2);
     }
 
     #[test]

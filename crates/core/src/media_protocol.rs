@@ -7,18 +7,20 @@
 //! `peaks_path` are its one definition, for this handler and for whatever writes the files.
 
 use std::fmt::Display;
-use std::io::ErrorKind;
+use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use http::response::Builder;
-use http::{Method, Request, Response, StatusCode, Uri, header};
+use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, header};
 
 pub const SCHEME: &str = "streamline-media";
 
-/// Linux and macOS webviews send `streamline-media://localhost/...`, WebView2 sends
-/// `http://streamline-media.localhost/...`. A URL written as `streamline-media://art/<songId>`
-/// has the kind in the host instead.
-const LOCAL_HOSTS: [&str; 2] = ["localhost", "streamline-media.localhost"];
+/// The webview's URLs are `streamline-media://localhost/...` (Linux and macOS) and
+/// `http://streamline-media.localhost/...` (Windows), which wry turns into the first form before
+/// the handler runs. A URL written as `streamline-media://art/<songId>` has the kind in the host
+/// instead.
+const LOCAL_HOST: &str = "localhost";
 
 const ART_SIZES: [u32; 2] = [64, 256];
 const PEAK_LEVELS: [u8; 3] = [0, 1, 2];
@@ -26,29 +28,55 @@ const PEAK_LEVELS: [u8; 3] = [0, 1, 2];
 /// `songs.id`: 32 lowercase hex digits.
 const SONG_ID_LENGTH: usize = 32;
 
+/// A cache file bigger than this is not served. Art thumbnails and peaks stay far below it.
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Answers one request from the cache. It reads a file, so call it off the main thread.
-pub fn respond(cache_dir: &Path, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+///
+/// Only a webview page whose `Origin` is in `app_origins` may read the answer through `fetch`.
+pub fn respond(
+    cache_dir: &Path,
+    app_origins: &[String],
+    request: &Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .filter(|origin| app_origins.iter().any(|allowed| allowed == *origin));
     if request.method() != Method::GET {
-        return builder(StatusCode::METHOD_NOT_ALLOWED)
+        return builder(StatusCode::METHOD_NOT_ALLOWED, origin)
             .header(header::ALLOW, "GET")
             .body(Vec::new())
             .expect("a response with valid headers builds");
     }
     let (path, content_type) = match locate(cache_dir, request.uri()) {
         Ok(found) => found,
-        Err(status) => return empty(status),
+        Err(status) => return empty(status, origin),
     };
-    match std::fs::read(&path) {
-        Ok(bytes) => builder(StatusCode::OK)
+    match read_cache_file(&path) {
+        Ok(bytes) => builder(StatusCode::OK, origin)
             .header(header::CONTENT_TYPE, content_type)
             .body(bytes)
             .expect("a response with valid headers builds"),
-        Err(err) if err.kind() == ErrorKind::NotFound => empty(StatusCode::NOT_FOUND),
+        Err(err) if err.kind() == ErrorKind::NotFound => empty(StatusCode::NOT_FOUND, origin),
         Err(err) => {
-            tracing::warn!(path = %path.display(), %err, "cannot read a media cache entry");
-            empty(StatusCode::INTERNAL_SERVER_ERROR)
+            tracing::warn!(path = %path.display(), %err, "cannot serve a media cache entry");
+            empty(StatusCode::INTERNAL_SERVER_ERROR, origin)
         }
     }
+}
+
+/// Reads a regular file of a sane size. A link, a pipe or a device in the cache is refused
+/// without being opened, so it can neither leave the cache nor block the thread.
+fn read_cache_file(path: &Path) -> io::Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(io::Error::from(ErrorKind::FileTooLarge));
+    }
+    fs::read(path)
 }
 
 pub fn art_path(cache_dir: &Path, song_id: &str, size: u32) -> PathBuf {
@@ -68,7 +96,7 @@ pub fn peaks_path(cache_dir: &Path, song_id: &str, level: u8) -> PathBuf {
 /// The cache file a URL asks for and its content type. The path comes from the checked pieces
 /// only, never from the URL text.
 fn locate(cache_dir: &Path, uri: &Uri) -> Result<(PathBuf, &'static str), StatusCode> {
-    let host = uri.host().filter(|host| !LOCAL_HOSTS.contains(host));
+    let host = uri.host().filter(|host| *host != LOCAL_HOST);
     let path = uri.path().strip_prefix('/').unwrap_or(uri.path());
     let segments: Vec<&str> = host.into_iter().chain(path.split('/')).collect();
     let [kind, song_id] = segments[..] else {
@@ -118,16 +146,20 @@ fn fixed_value<T: Copy + Display>(candidates: &[T], given: Option<&str>) -> Opti
         .find(|candidate| candidate.to_string() == given)
 }
 
-/// Every answer, errors included, is readable by the webview's `fetch`, so the UI can tell a 404
-/// from a network failure and show a placeholder.
-fn builder(status: StatusCode) -> Builder {
-    Response::builder()
-        .status(status)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+/// Every answer, errors included, is readable by the app's own pages through `fetch`, so the UI
+/// can tell a 404 from a network failure and show a placeholder.
+fn builder(status: StatusCode, app_origin: Option<&HeaderValue>) -> Builder {
+    let builder = Response::builder().status(status);
+    match app_origin {
+        Some(origin) => builder
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
+            .header(header::VARY, "Origin"),
+        None => builder,
+    }
 }
 
-fn empty(status: StatusCode) -> Response<Vec<u8>> {
-    builder(status)
+fn empty(status: StatusCode, app_origin: Option<&HeaderValue>) -> Response<Vec<u8>> {
+    builder(status, app_origin)
         .body(Vec::new())
         .expect("a response with a status builds")
 }
@@ -140,17 +172,39 @@ mod tests {
 
     const SONG_ID: &str = "d2cb26a4358f79c069d3542f5dfec22b";
 
+    fn app_origins() -> Vec<String> {
+        vec![
+            "tauri://localhost".to_owned(),
+            "http://tauri.localhost".to_owned(),
+        ]
+    }
+
     fn get(cache_dir: &Path, uri: &str) -> Response<Vec<u8>> {
         request(cache_dir, Method::GET, uri)
     }
 
     fn request(cache_dir: &Path, method: Method, uri: &str) -> Response<Vec<u8>> {
-        let request = Request::builder()
-            .method(method)
-            .uri(uri)
+        send(cache_dir, method, None, uri)
+    }
+
+    fn get_from(cache_dir: &Path, origin: &str, uri: &str) -> Response<Vec<u8>> {
+        send(cache_dir, Method::GET, Some(origin), uri)
+    }
+
+    fn send(
+        cache_dir: &Path,
+        method: Method,
+        origin: Option<&str>,
+        uri: &str,
+    ) -> Response<Vec<u8>> {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        let request = request
             .body(b"overwritten".to_vec())
             .expect("a valid request");
-        respond(cache_dir, &request)
+        respond(cache_dir, &app_origins(), &request)
     }
 
     fn content_type(response: &Response<Vec<u8>>) -> &str {
@@ -204,12 +258,11 @@ mod tests {
     }
 
     #[test]
-    fn answers_to_the_url_form_of_every_platform() {
+    fn answers_to_the_url_forms_a_webview_sends() {
         let cache = tempfile::tempdir().unwrap();
         store(art_path(cache.path(), SONG_ID, 64), b"small");
 
         for uri in [
-            format!("http://streamline-media.localhost/art/{SONG_ID}?size=64"),
             format!("streamline-media://localhost/art/{SONG_ID}?size=64"),
             format!("streamline-media://art/{SONG_ID}?size=64"),
         ] {
@@ -355,16 +408,11 @@ mod tests {
         ];
 
         for (route, expected) in attempts {
-            for origin in [
-                "streamline-media://localhost/",
-                "http://streamline-media.localhost/",
-            ] {
-                let uri = format!("{origin}{route}");
-                let response = get(&cache_dir, &uri);
+            let uri = format!("streamline-media://localhost/{route}");
+            let response = get(&cache_dir, &uri);
 
-                assert_eq!(response.status(), expected, "{uri}");
-                assert!(response.body().is_empty(), "{uri}");
-            }
+            assert_eq!(response.status(), expected, "{uri}");
+            assert!(response.body().is_empty(), "{uri}");
         }
     }
 
@@ -431,23 +479,68 @@ mod tests {
     }
 
     #[test]
-    fn every_response_lets_the_webview_read_it() {
+    fn the_apps_own_origins_can_read_every_answer() {
         let cache = tempfile::tempdir().unwrap();
         store(art_path(cache.path(), SONG_ID, 64), b"small");
 
-        for uri in [
-            format!("streamline-media://localhost/art/{SONG_ID}?size=64"),
-            format!("streamline-media://localhost/art/{SONG_ID}?size=256"),
-            "streamline-media://localhost/art/nope".to_owned(),
-        ] {
-            let response = get(cache.path(), &uri);
+        for origin in app_origins() {
+            for (uri, status) in [
+                (
+                    format!("streamline-media://localhost/art/{SONG_ID}?size=64"),
+                    StatusCode::OK,
+                ),
+                (
+                    format!("streamline-media://localhost/art/{SONG_ID}?size=256"),
+                    StatusCode::NOT_FOUND,
+                ),
+                (
+                    "streamline-media://localhost/art/nope".to_owned(),
+                    StatusCode::BAD_REQUEST,
+                ),
+            ] {
+                let response = get_from(cache.path(), &origin, &uri);
 
-            assert_eq!(
-                response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-                "*",
-                "{uri}"
+                assert_eq!(response.status(), status, "{origin} {uri}");
+                assert_eq!(
+                    response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                    origin.as_str(),
+                    "{origin} {uri}"
+                );
+                assert_eq!(response.headers()[header::VARY], "Origin", "{origin} {uri}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_origins_cannot_read_an_answer() {
+        let cache = tempfile::tempdir().unwrap();
+        store(art_path(cache.path(), SONG_ID, 64), b"small");
+        let uri = format!("streamline-media://localhost/art/{SONG_ID}?size=64");
+
+        for origin in [
+            "http://plugin.localhost",
+            "https://example.com",
+            "null",
+            "tauri://localhost.example.com",
+            "http://tauri.localhost:1420",
+            "*",
+            "",
+        ] {
+            let response = get_from(cache.path(), origin, &uri);
+
+            assert_eq!(response.status(), StatusCode::OK, "{origin}");
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                "{origin}"
             );
         }
+        assert!(
+            !get(cache.path(), &uri)
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
     }
 
     #[test]
@@ -461,5 +554,44 @@ mod tests {
         );
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlink_in_the_cache_is_not_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let cache_dir = root.path().join("cache");
+        let secret = root.path().join("secret");
+        fs::write(&secret, b"outside the cache").unwrap();
+        let art = art_path(&cache_dir, SONG_ID, 64);
+        fs::create_dir_all(art.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&secret, &art).unwrap();
+
+        let response = get(
+            &cache_dir,
+            &format!("streamline-media://localhost/art/{SONG_ID}?size=64"),
+        );
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(response.body().is_empty());
+    }
+
+    #[test]
+    fn a_cache_file_over_the_size_limit_is_not_read() {
+        let cache = tempfile::tempdir().unwrap();
+        let peaks = peaks_path(cache.path(), SONG_ID, 2);
+        fs::create_dir_all(peaks.parent().unwrap()).unwrap();
+        fs::File::create(&peaks)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+
+        let response = get(
+            cache.path(),
+            &format!("streamline-media://localhost/peaks/{SONG_ID}?level=2"),
+        );
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(response.body().is_empty());
     }
 }

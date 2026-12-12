@@ -45,7 +45,8 @@ pub struct StatsSnapshot {
     pub blocks: u64,
     /// Blocks that came due before the render thread got to them. Each went out as silence.
     pub late_blocks: u64,
-    /// Device callbacks that played silence because the output ring had no block for them.
+    /// Device callbacks that played silence because the output ring had no block for them, and
+    /// xruns the device reported.
     pub device_underruns: u64,
     /// Oldest blocks the output ring dropped because the consumer fell behind.
     pub dropped_blocks: u64,

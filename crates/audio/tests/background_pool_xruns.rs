@@ -12,7 +12,7 @@ use streamline_audio::engine::Engine;
 use streamline_audio::graph::{GraphBuilder, Node};
 use streamline_audio::levels::level_ring;
 use streamline_audio::{Block, SILENCE};
-use streamline_core::pool::BackgroundPool;
+use streamline_core::pool::{BackgroundPool, Lane};
 
 const WINDOW: Duration = Duration::from_millis(200);
 const ROUNDS: u32 = 10;
@@ -27,8 +27,8 @@ impl Node for Silent {
 
 fn saturated_pool() -> BackgroundPool {
     let pool = BackgroundPool::new();
-    for _ in 0..pool.thread_count() * 4 {
-        let _ = pool.submit(|token| {
+    for _ in 0..pool.thread_count(Lane::Bulk) * 4 {
+        let _ = pool.submit(Lane::Bulk, "scan", |token| {
             let mut checksum = 0u64;
             while !token.is_cancelled() {
                 checksum = checksum.wrapping_mul(31).wrapping_add(1);

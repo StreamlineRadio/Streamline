@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use streamline_core::pool::{BackgroundPool, JobHandle};
+use streamline_core::pool::{BackgroundPool, JobHandle, Lane};
 use streamline_core::store::Store;
 use streamline_db::song_search::{self, SearchPage, SearchQuery};
 use streamline_db::{Connection, Error, Writer, library_folders};
@@ -82,9 +82,9 @@ impl Library {
         }
         let shared = Arc::clone(&self.shared);
         let job_folder = folder.to_owned();
-        let job = self
-            .pool
-            .submit(move |cancel| scanner::scan(&shared, &job_folder, cancel));
+        let job = self.pool.submit(Lane::Bulk, folder, move |cancel| {
+            scanner::scan(&shared, &job_folder, cancel)
+        });
         scans.insert(folder.to_owned(), job);
     }
 

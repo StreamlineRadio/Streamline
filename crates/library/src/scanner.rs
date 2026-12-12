@@ -357,7 +357,7 @@ mod tests {
     use lofty::config::WriteOptions;
     use lofty::tag::{Accessor, Tag, TagExt, TagType};
     use serde_json::{Map, Value, json};
-    use streamline_core::pool::BackgroundPool;
+    use streamline_core::pool::{BackgroundPool, Lane};
     use streamline_db::song_id;
     use streamline_db::songs::{self, Song};
 
@@ -610,7 +610,9 @@ mod tests {
     #[test]
     fn only_two_batches_wait_in_the_writer_queue() {
         let test = TestLibrary::new();
-        let cancel = BackgroundPool::new().submit(|cancel| cancel.clone()).join();
+        let cancel = BackgroundPool::new()
+            .submit(Lane::Bulk, "folder", |cancel| cancel.clone())
+            .join();
         let cancel = block_on(cancel).unwrap();
         let release = test.stall_writer();
         let writer = Arc::clone(&test.writer);

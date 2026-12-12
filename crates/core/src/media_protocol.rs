@@ -7,8 +7,10 @@
 //! `peaks_path` are its one definition, for this handler and for whatever writes the files.
 
 use std::fmt::Display;
-use std::fs;
-use std::io::{self, ErrorKind};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use http::response::Builder;
@@ -66,17 +68,39 @@ pub fn respond(
     }
 }
 
-/// Reads a regular file of a sane size. A link, a pipe or a device in the cache is refused
-/// without being opened, so it can neither leave the cache nor block the thread.
+/// Reads a regular file of a sane size. It opens the path once and checks the open handle, so
+/// nothing swapped into the cache after a check can slip through. On Unix the open refuses a
+/// symlink and never waits on a pipe, so a link can't lead out of the cache and a pipe can't
+/// block the thread.
 fn read_cache_file(path: &Path) -> io::Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(path)?.is_symlink() {
+            return Err(io::Error::other("a symlink"));
+        }
+    }
+    read_regular_file(options.open(path)?)
+}
+
+/// Reads the whole file, or fails without reading when it is not a regular file or is too big.
+fn read_regular_file(file: File) -> io::Result<Vec<u8>> {
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
     if metadata.len() > MAX_FILE_BYTES {
         return Err(io::Error::from(ErrorKind::FileTooLarge));
     }
-    fs::read(path)
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(io::Error::from(ErrorKind::FileTooLarge));
+    }
+    Ok(bytes)
 }
 
 pub fn art_path(cache_dir: &Path, song_id: &str, size: u32) -> PathBuf {
@@ -147,13 +171,14 @@ fn fixed_value<T: Copy + Display>(candidates: &[T], given: Option<&str>) -> Opti
 }
 
 /// Every answer, errors included, is readable by the app's own pages through `fetch`, so the UI
-/// can tell a 404 from a network failure and show a placeholder.
+/// can tell a 404 from a network failure and show a placeholder. `Vary` is always there, so a
+/// cached answer for an image is not reused for a `fetch` that then fails CORS.
 fn builder(status: StatusCode, app_origin: Option<&HeaderValue>) -> Builder {
-    let builder = Response::builder().status(status);
+    let builder = Response::builder()
+        .status(status)
+        .header(header::VARY, "Origin");
     match app_origin {
-        Some(origin) => builder
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
-            .header(header::VARY, "Origin"),
+        Some(origin) => builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin),
         None => builder,
     }
 }
@@ -535,12 +560,15 @@ mod tests {
                     .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
                 "{origin}"
             );
+            assert_eq!(response.headers()[header::VARY], "Origin", "{origin}");
         }
+        let without_origin = get(cache.path(), &uri);
         assert!(
-            !get(cache.path(), &uri)
+            !without_origin
                 .headers()
                 .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
         );
+        assert_eq!(without_origin.headers()[header::VARY], "Origin");
     }
 
     #[test]
@@ -593,5 +621,61 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(response.body().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pipe_in_the_cache_is_refused_without_blocking() {
+        let cache = tempfile::tempdir().unwrap();
+        let peaks = peaks_path(cache.path(), SONG_ID, 0);
+        fs::create_dir_all(peaks.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&peaks)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let response = get(
+            cache.path(),
+            &format!("streamline-media://localhost/peaks/{SONG_ID}?level=0"),
+        );
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_opened_device_or_directory_is_refused_unread() {
+        for path in ["/dev/zero", "/"] {
+            let err = read_regular_file(fs::File::open(path).unwrap()).unwrap_err();
+
+            assert_eq!(err.to_string(), "not a regular file", "{path}");
+        }
+    }
+
+    #[test]
+    fn an_opened_file_over_the_size_limit_is_refused_unread() {
+        let cache = tempfile::tempdir().unwrap();
+        let big = cache.path().join("big");
+        fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+
+        let err = read_regular_file(fs::File::open(big).unwrap()).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn an_opened_regular_file_is_read_whole() {
+        let cache = tempfile::tempdir().unwrap();
+        let small = cache.path().join("small");
+        fs::write(&small, b"small").unwrap();
+
+        assert_eq!(
+            read_regular_file(fs::File::open(small).unwrap()).unwrap(),
+            b"small"
+        );
     }
 }

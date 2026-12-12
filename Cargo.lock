@@ -4285,6 +4285,7 @@ dependencies = [
  "dirs",
  "http",
  "keyring",
+ "libc",
  "num_cpus",
  "rayon",
  "secrecy",

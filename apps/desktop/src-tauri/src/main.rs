@@ -116,13 +116,14 @@ fn main() {
 }
 
 /// The origins of the app's own pages: `tauri://localhost` on Linux and macOS,
-/// `http://tauri.localhost` on Windows, and in debug builds the dev server.
+/// `http://tauri.localhost` on Windows, and in dev builds, the ones Tauri points at `devUrl`, the
+/// dev server.
 fn app_origins(dev_url: Option<&tauri::Url>) -> Vec<String> {
     let mut origins = vec![
         "tauri://localhost".to_owned(),
         "http://tauri.localhost".to_owned(),
     ];
-    if cfg!(debug_assertions) {
+    if cfg!(dev) {
         origins.extend(dev_url.map(|url| url.origin().ascii_serialization()));
     }
     origins
@@ -194,7 +195,7 @@ mod tests {
         assert!(origins.contains(&"http://tauri.localhost".to_owned()));
         assert_eq!(
             origins.contains(&"http://localhost:1420".to_owned()),
-            cfg!(debug_assertions)
+            cfg!(dev)
         );
         assert_eq!(app_origins(None).len(), 2);
     }

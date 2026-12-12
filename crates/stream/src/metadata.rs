@@ -38,6 +38,23 @@ pub async fn send_titles(
     icecast_config: &IcecastConfig,
     titles: &mut watch::Receiver<String>,
 ) -> Result<(), StreamError> {
+    keep_updated(&icecast_config.mount, titles, |title| async move {
+        update(icecast_config, &title).await
+    })
+    .await
+}
+
+/// The loop of [`send_titles`], with the request as a parameter so the tests can run it without a
+/// network.
+async fn keep_updated<Request, Response>(
+    mount: &str,
+    titles: &mut watch::Receiver<String>,
+    mut request: Request,
+) -> Result<(), StreamError>
+where
+    Request: FnMut(String) -> Response,
+    Response: Future<Output = Result<(), StreamError>>,
+{
     let mut last_request: Option<Instant> = None;
     // The title that is there already, or one whose request failed.
     let mut unsent = true;
@@ -54,8 +71,8 @@ pub async fn send_titles(
             continue;
         }
         last_request = Some(Instant::now());
-        tracing::debug!(mount = %icecast_config.mount, "updating the title on Icecast");
-        let outcome = timeout(REQUEST_TIMEOUT, update(icecast_config, &title))
+        tracing::debug!(%mount, "updating the title on Icecast");
+        let outcome = timeout(REQUEST_TIMEOUT, request(title))
             .await
             .unwrap_or_else(|_| {
                 Err(StreamError::Network(
@@ -65,11 +82,11 @@ pub async fn send_titles(
         match outcome {
             Ok(()) => {}
             Err(err @ StreamError::Network(_)) => {
-                tracing::warn!(mount = %icecast_config.mount, %err, "cannot update the title");
+                tracing::warn!(%mount, %err, "cannot update the title");
                 unsent = true;
             }
             Err(err) => {
-                tracing::warn!(mount = %icecast_config.mount, %err, "Icecast refused the title");
+                tracing::warn!(%mount, %err, "Icecast refused the title");
                 return Err(err);
             }
         }
@@ -131,7 +148,11 @@ fn percent_encode(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
     use secrecy::SecretString;
+    use tokio::task::JoinHandle;
 
     use super::*;
 
@@ -193,5 +214,239 @@ mod tests {
 
         assert!(head.contains("Authorization: Basic "));
         assert_eq!(head.capacity(), head.len());
+    }
+
+    /// What the stand-in for the network does with a request.
+    #[derive(Clone)]
+    enum Reply {
+        Accept,
+        Fail(StreamError),
+        Hang,
+    }
+
+    /// Every request that came in, with the time it came in and the title in it.
+    type Requests = Arc<Mutex<Vec<(Instant, String)>>>;
+
+    /// Runs the loop on replies in order, and accepts every request after them. Time is paused, and
+    /// there is no network, so it runs the same every time.
+    fn run(
+        first_title: &str,
+        replies: Vec<Reply>,
+    ) -> (
+        watch::Sender<String>,
+        Requests,
+        JoinHandle<Result<(), StreamError>>,
+    ) {
+        let (titles, mut receiver) = watch::channel(first_title.to_owned());
+        let requests = Requests::default();
+        let recorded = Arc::clone(&requests);
+        let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
+        let running = tokio::spawn(async move {
+            keep_updated("/live", &mut receiver, |title| {
+                recorded.lock().unwrap().push((Instant::now(), title));
+                let reply = replies.lock().unwrap().pop_front().unwrap_or(Reply::Accept);
+                async move {
+                    match reply {
+                        Reply::Accept => Ok(()),
+                        Reply::Fail(err) => Err(err),
+                        Reply::Hang => std::future::pending().await,
+                    }
+                }
+            })
+            .await
+        });
+        (titles, requests, running)
+    }
+
+    fn titles_in(requests: &Requests) -> Vec<String> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, title)| title.clone())
+            .collect()
+    }
+
+    async fn wait(seconds: f64) {
+        tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_the_title_that_is_there_at_once() {
+        let started = Instant::now();
+
+        let (_titles, requests, _running) = run("Title", vec![]);
+        wait(0.1).await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1, "Title");
+        assert_eq!(requests[0].0, started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_nothing_for_a_title_that_is_empty() {
+        let (titles, requests, _running) = run("", vec![]);
+
+        wait(10.0).await;
+        titles.send(" \r\n".to_owned()).unwrap();
+        wait(10.0).await;
+        assert!(titles_in(&requests).is_empty());
+
+        titles.send("Title".to_owned()).unwrap();
+        wait(0.1).await;
+
+        assert_eq!(titles_in(&requests), ["Title"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_a_title_that_arrives_later_at_once() {
+        let (titles, requests, _running) = run("", vec![]);
+        wait(10.0).await;
+
+        let changed_at = Instant::now();
+        titles.send("Late".to_owned()).unwrap();
+        wait(0.1).await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, changed_at);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_one_request_every_three_seconds_with_the_newest_title() {
+        let (titles, requests, _running) = run("one", vec![]);
+        wait(0.5).await;
+        assert_eq!(titles_in(&requests), ["one"]);
+
+        for title in ["two", "three", "four"] {
+            titles.send(title.to_owned()).unwrap();
+            wait(0.5).await;
+        }
+        wait(1.0).await;
+        assert_eq!(
+            titles_in(&requests),
+            ["one"],
+            "a second request came too early"
+        );
+        wait(1.0).await;
+
+        assert_eq!(titles_in(&requests), ["one", "four"]);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[1].0 - requests[0].0, Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_a_title_after_a_quiet_spell_at_once() {
+        let (titles, requests, _running) = run("one", vec![]);
+        wait(10.0).await;
+
+        let changed_at = Instant::now();
+        titles.send("two".to_owned()).unwrap();
+        wait(0.1).await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].0, changed_at);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_run_of_changes_never_beats_one_request_per_three_seconds() {
+        let (titles, requests, _running) = run("0", vec![]);
+
+        for title in 1..=100 {
+            wait(0.25).await;
+            titles.send(title.to_string()).unwrap();
+        }
+        wait(5.0).await;
+
+        let requests = requests.lock().unwrap();
+        for pair in requests.windows(2) {
+            assert!(pair[1].0 - pair[0].0 >= Duration::from_secs(3));
+        }
+        assert!(requests.len() >= 8, "{}", requests.len());
+        assert_eq!(requests.last().unwrap().1, "100");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_failed_on_the_network_is_tried_again_at_the_next_slot() {
+        let (_titles, requests, running) = run(
+            "Title",
+            vec![Reply::Fail(StreamError::Network("hung up".to_owned()))],
+        );
+
+        wait(2.0).await;
+        assert_eq!(titles_in(&requests), ["Title"]);
+        wait(2.0).await;
+
+        assert_eq!(titles_in(&requests), ["Title", "Title"]);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[1].0 - requests[0].0, Duration::from_secs(3));
+        assert!(!running.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_sends_the_newest_title() {
+        let (titles, requests, _running) = run(
+            "old",
+            vec![Reply::Fail(StreamError::Network("hung up".to_owned()))],
+        );
+        wait(1.0).await;
+
+        titles.send("new".to_owned()).unwrap();
+        wait(5.0).await;
+
+        assert_eq!(titles_in(&requests), ["old", "new"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_never_ends_times_out_and_is_tried_again() {
+        let (_titles, requests, running) = run("Title", vec![Reply::Hang]);
+
+        wait(9.0).await;
+        assert_eq!(titles_in(&requests), ["Title"]);
+        wait(2.0).await;
+
+        assert_eq!(titles_in(&requests), ["Title", "Title"]);
+        assert!(!running.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_other_error_ends_the_run_and_is_not_tried_again() {
+        for err in [
+            StreamError::Auth,
+            StreamError::Forbidden,
+            StreamError::MountNotFound,
+            StreamError::Protocol("unexpected status 500".to_owned()),
+        ] {
+            let (_titles, requests, running) = run("Title", vec![Reply::Fail(err.clone())]);
+
+            assert_eq!(running.await.unwrap(), Err(err.clone()), "{err}");
+            wait(10.0).await;
+            assert_eq!(titles_in(&requests), ["Title"], "{err}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ends_when_nothing_can_change_the_title_anymore() {
+        let (titles, requests, running) = run("Title", vec![]);
+        wait(1.0).await;
+
+        drop(titles);
+
+        assert_eq!(running.await.unwrap(), Ok(()));
+        assert_eq!(titles_in(&requests), ["Title"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_the_last_title_before_it_ends() {
+        let (titles, requests, running) = run("one", vec![]);
+        wait(0.5).await;
+
+        titles.send("two".to_owned()).unwrap();
+        drop(titles);
+
+        assert_eq!(running.await.unwrap(), Ok(()));
+        assert_eq!(titles_in(&requests), ["one", "two"]);
     }
 }

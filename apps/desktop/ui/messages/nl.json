@@ -1,3 +1,11 @@
 {
-	"$schema": "https://inlang.com/schema/inlang-message-format"
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"deck_load_failed_missing": "Kan {file} niet laden: het bestand ontbreekt.",
+	"deck_load_failed_unreadable": "Kan {file} niet laden: het bestand kan niet worden gelezen.",
+	"deck_load_failed_empty": "Kan {file} niet laden: het bestand is leeg.",
+	"deck_load_failed_truncated": "Kan {file} niet laden: het bestand is afgekapt.",
+	"deck_load_failed_unsupported": "Kan {file} niet laden: dit is geen audioformaat dat Streamline kan afspelen.",
+	"deck_load_failed_unsupported_codec": "Kan {file} niet laden: Streamline kan de audio in dit bestand niet decoderen.",
+	"deck_load_failed_no_audio": "Kan {file} niet laden: er zit geen audio in het bestand.",
+	"deck_load_failed_corrupt": "Kan {file} niet laden: het bestand is beschadigd."
 }

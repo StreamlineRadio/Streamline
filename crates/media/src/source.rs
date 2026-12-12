@@ -1,4 +1,5 @@
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use symphonia::core::codecs::audio::well_known::CODEC_ID_MP3;
@@ -16,7 +17,8 @@ use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
 use crate::seek_points::{SeekPoint, SeekPoints};
 use crate::{LoadError, SeekMode};
 
-/// Packets in a row that may fail to decode before the rest of the file counts as corrupt.
+/// Packets in a row that may fail to decode before the rest of the file counts as corrupt. A
+/// packet that fails is skipped.
 const MAX_DECODE_ERRORS: usize = 100;
 
 /// An MP3 frame can take part of its audio data from the bit reservoir of up to this many frames
@@ -135,10 +137,9 @@ pub(crate) struct Packet<'a> {
 
 impl Source {
     pub fn open(media: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Source, LoadError> {
-        Source::from_format(probe(
-            MediaSourceStream::new(media, Default::default()),
-            extension,
-        )?)
+        let (stream, read_error) = start_reading(media)?;
+        let format = probe(stream, extension).map_err(|err| read_error.explain(err))?;
+        Source::from_format(format)
     }
 
     /// Like [`Source::open`], and for an MP3 the packets say where they start in the file. That
@@ -147,7 +148,8 @@ impl Source {
         media: Box<dyn MediaSource>,
         extension: Option<&str>,
     ) -> Result<Source, LoadError> {
-        let format = probe(MediaSourceStream::new(media, Default::default()), extension)?;
+        let (stream, read_error) = start_reading(media)?;
+        let format = probe(stream, extension).map_err(|err| read_error.explain(err))?;
         let is_mp3 = format
             .default_track(TrackType::Audio)
             .and_then(|track| track.codec_params.as_ref())
@@ -162,7 +164,8 @@ impl Source {
         stream
             .seek(SeekFrom::Start(0))
             .map_err(|err| LoadError::Io(err.kind()))?;
-        let mut source = Source::from_format(probe(stream, extension)?)?;
+        let format = probe(stream, extension).map_err(|err| read_error.explain(err))?;
+        let mut source = Source::from_format(format)?;
         source.next_offset = Some(first_packet);
         Ok(source)
     }
@@ -182,7 +185,10 @@ impl Source {
             .ok_or(LoadError::NoAudio)?;
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
-            .map_err(load_error)?;
+            .map_err(|err| match err {
+                SymphoniaError::Unsupported(_) => LoadError::UnsupportedCodec,
+                err => load_error(err),
+            })?;
         let is_mp3 = codec_params.codec == CODEC_ID_MP3;
         let guessed_length = is_mp3 && track.padding.is_none();
         let guessed_end = track
@@ -350,9 +356,11 @@ impl Source {
     }
 
     /// Decodes the next packet of the track, skipping packets that fail to decode. `None` at the
-    /// end of the file.
+    /// end of the file. An error from the file itself, such as a read that fails or a file that
+    /// ends mid-packet, ends the song.
     pub fn next_packet(&mut self) -> Result<Option<Packet<'_>>, SymphoniaError> {
         let mut decode_errors = 0;
+        let mut all_unsupported = true;
         loop {
             let next = match &mut self.window {
                 Some(window) => window.format.next_packet(),
@@ -406,10 +414,23 @@ impl Source {
                         location,
                     }));
                 }
-                Err(SymphoniaError::DecodeError(_)) if decode_errors < MAX_DECODE_ERRORS => {
+                // The packet is in memory, so whatever the decoder says about it is about its
+                // bits: a damaged AAC packet comes back as a read past its end, or as a syntax
+                // element the decoder doesn't have.
+                Err(err @ SymphoniaError::ResetRequired) => return Err(err),
+                Err(err) => {
+                    all_unsupported &= matches!(err, SymphoniaError::Unsupported(_));
                     decode_errors += 1;
+                    if decode_errors > MAX_DECODE_ERRORS {
+                        return Err(if all_unsupported {
+                            SymphoniaError::Unsupported("no packet of the track is supported")
+                        } else {
+                            SymphoniaError::DecodeError(
+                                "too many packets in a row failed to decode",
+                            )
+                        });
+                    }
                 }
-                Err(err) => return Err(err),
             }
         }
     }
@@ -460,8 +481,86 @@ fn probe(
         .map_err(load_error)
 }
 
+/// A file's media stream, with a check that it has bytes.
+fn start_reading(
+    media: Box<dyn MediaSource>,
+) -> Result<(MediaSourceStream<'static>, ReadError), LoadError> {
+    if media.byte_len() == Some(0) {
+        return Err(LoadError::Empty);
+    }
+    let read_error = ReadError::default();
+    let noting_media = ErrorNotingMedia {
+        media,
+        read_error: read_error.clone(),
+    };
+    let stream = MediaSourceStream::new(Box::new(noting_media), Default::default());
+    Ok((stream, read_error))
+}
+
+/// The first error that reading a file gave. The probe takes a file it can't read for a file it
+/// doesn't know, so this says which it was.
+#[derive(Clone, Default)]
+struct ReadError(Arc<OnceLock<io::ErrorKind>>);
+
+impl ReadError {
+    fn note<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(err) = &result {
+            let _ = self.0.set(err.kind());
+        }
+        result
+    }
+
+    /// `err`, a probe's, with the read error that was behind it, if any.
+    fn explain(&self, err: LoadError) -> LoadError {
+        match (err, self.0.get()) {
+            (LoadError::Unsupported, Some(kind)) => LoadError::Io(*kind),
+            (err, _) => err,
+        }
+    }
+}
+
+/// A file that notes the first error of reading it.
+struct ErrorNotingMedia {
+    media: Box<dyn MediaSource>,
+    read_error: ReadError,
+}
+
+impl Read for ErrorNotingMedia {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.read_error.note(self.media.read(buffer))
+    }
+}
+
+impl Seek for ErrorNotingMedia {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.read_error.note(self.media.seek(to))
+    }
+}
+
+impl MediaSource for ErrorNotingMedia {
+    fn is_seekable(&self) -> bool {
+        self.media.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.media.byte_len()
+    }
+}
+
+/// Like [`load_error`], for an error of the packets of a file that opened: what the decoder
+/// doesn't support is the codec.
+pub(crate) fn packet_error(err: SymphoniaError) -> LoadError {
+    match err {
+        SymphoniaError::Unsupported(_) => LoadError::UnsupportedCodec,
+        err => load_error(err),
+    }
+}
+
 pub(crate) fn load_error(err: SymphoniaError) -> LoadError {
     match err {
+        SymphoniaError::IoError(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            LoadError::Truncated
+        }
         SymphoniaError::IoError(err) => LoadError::Io(err.kind()),
         SymphoniaError::Unsupported(_) => LoadError::Unsupported,
         _ => LoadError::Corrupt,
@@ -470,10 +569,177 @@ pub(crate) fn load_error(err: SymphoniaError) -> LoadError {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
+    use std::fs::{self, File};
+    use std::io::Cursor;
+    use std::panic::{self, AssertUnwindSafe};
     use std::path::Path;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use super::*;
+
+    /// More packets than any of the 3 s fixtures has, even with the damage in them.
+    const MAX_PACKETS: usize = 100_000;
+
+    /// Cuts of `original`, and copies with noise written over some of it, the same every run.
+    /// Some of the noise lands in the first 2 KB and some in the last, where the headers are.
+    fn damaged_versions(original: &[u8]) -> Vec<Vec<u8>> {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let length = original.len();
+        let mut versions: Vec<Vec<u8>> = [0, 1, 4, 16, 64, 256, 1_024, length / 2, length - 1]
+            .into_iter()
+            .map(|cut| original[..cut].to_vec())
+            .collect();
+        for trial in 0..12 {
+            let (from, to) = match trial % 3 {
+                0 => (0, length.min(2_048)),
+                1 => (length.saturating_sub(2_048), length),
+                _ => (0, length),
+            };
+            let start = from + random() as usize % (to - from);
+            let end = (start + 1 + random() as usize % 64).min(to);
+            let mut copy = original.to_vec();
+            for byte in &mut copy[start..end] {
+                *byte = random() as u8;
+            }
+            versions.push(copy);
+        }
+        versions
+    }
+
+    /// Opens the file and decodes it to the end. The errors it ends with are the result of a bad
+    /// file, so only a panic or a stream that never ends is a failure.
+    fn decode_to_the_end(bytes: Vec<u8>, extension: &str) -> usize {
+        let Ok(mut source) = Source::open(Box::new(Cursor::new(bytes)), Some(extension)) else {
+            return 0;
+        };
+        let mut packets = 0;
+        while let Ok(Some(_)) = source.next_packet() {
+            packets += 1;
+            assert!(packets < MAX_PACKETS, "the file never ends");
+        }
+        packets
+    }
+
+    fn assert_survives_damage(name: &'static str) {
+        let original = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/audio")
+                .join(name),
+        )
+        .unwrap();
+        let extension = name.rsplit('.').next().unwrap();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            let panicked: Vec<usize> = damaged_versions(&original)
+                .into_iter()
+                .enumerate()
+                .filter(|(_, bytes)| {
+                    let bytes = bytes.clone();
+                    panic::catch_unwind(AssertUnwindSafe(|| decode_to_the_end(bytes, extension)))
+                        .is_err()
+                })
+                .map(|(version, _)| version)
+                .collect();
+            let _ = done.send(panicked);
+        });
+
+        let panicked = finished
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("{name}: a damaged copy hangs the decoder"));
+        assert_eq!(
+            panicked,
+            Vec::<usize>::new(),
+            "{name}: damaged versions that panic"
+        );
+    }
+
+    /// A file of `length` bytes that fail to read after `readable` of them.
+    struct DroppingShare {
+        readable: usize,
+        length: usize,
+    }
+
+    impl Read for DroppingShare {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.readable == 0 {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            let length = buffer.len().min(self.readable);
+            buffer[..length].fill(0x41);
+            self.readable -= length;
+            Ok(length)
+        }
+    }
+
+    impl Seek for DroppingShare {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+            Err(io::ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    impl MediaSource for DroppingShare {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.length as u64)
+        }
+    }
+
+    #[test]
+    fn a_file_that_fails_to_read_is_not_a_file_the_decoder_does_not_know() {
+        for readable in [0, 1, 100, 4_000, 100_000] {
+            for extension in ["mp3", "flac", "wav", "m4a", "ogg"] {
+                let share = DroppingShare {
+                    readable,
+                    length: 200_000,
+                };
+
+                let result = Source::open(Box::new(share), Some(extension)).err();
+
+                assert_eq!(
+                    result,
+                    Some(LoadError::Io(io::ErrorKind::ConnectionReset)),
+                    "{readable} bytes of {extension}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_mp3s_neither_panic_nor_hang() {
+        for name in [
+            "mp3-cbr.mp3",
+            "mp3-cbr-art.mp3",
+            "mp3-vbr-xing.mp3",
+            "mp3-vbr-notoc.mp3",
+        ] {
+            assert_survives_damage(name);
+        }
+    }
+
+    #[test]
+    fn damaged_m4as_neither_panic_nor_hang() {
+        for name in ["aac-faststart.m4a", "aac-moov-end.m4a"] {
+            assert_survives_damage(name);
+        }
+    }
+
+    #[test]
+    fn damaged_flacs_oggs_and_wavs_neither_panic_nor_hang() {
+        for name in ["flac.flac", "vorbis.ogg", "wav.wav"] {
+            assert_survives_damage(name);
+        }
+    }
 
     const MP3S: [&str; 4] = [
         "mp3-cbr.mp3",

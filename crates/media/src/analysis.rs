@@ -17,7 +17,7 @@ use tempfile::NamedTempFile;
 
 use crate::peaks::{PEAK_LEVELS, PeaksBuilder};
 use crate::seek_points::{SeekPointsBuilder, seek_points_path};
-use crate::source::{Source, load_error};
+use crate::source::{Source, packet_error};
 use crate::{LoadError, Peaks, ReadGate, SeekPoints};
 
 /// What one pass learned about a song.
@@ -76,7 +76,7 @@ fn decode(
         }
         let packet = source
             .next_packet()
-            .map_err(|err| AnalysisError::Failed(load_error(err)))?;
+            .map_err(|err| AnalysisError::Failed(packet_error(err)))?;
         let Some(packet) = packet else { break };
         heard_audio = true;
         peaks.push(packet.samples, packet.channels);

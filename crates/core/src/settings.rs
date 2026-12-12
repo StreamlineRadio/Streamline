@@ -25,7 +25,7 @@ pub const INTERFACE: &str = "streamline:settings@1";
 pub const INSTANCE: &str = "host";
 
 /// How many frames the engine renders at a time.
-pub const BUFFER_FRAMES: RangeInclusive<i32> = 64..=1024;
+const BUFFER_FRAMES: RangeInclusive<i32> = 64..=1024;
 const DEFAULT_BUFFER_FRAMES: i32 = 256;
 const MAX_CLOCK_LENGTH: usize = 256;
 /// The clock follows the Local Output device, and the timer takes over without one.
@@ -52,6 +52,10 @@ pub enum SettingKey {
 pub enum SettingValue {
     Bool(bool),
     Integer(i32),
+    /// Any other number. No setting takes one: it only lets such a number reach the checks, so
+    /// it is refused with an `invalid` error instead of a failure to read the arguments.
+    #[specta(skip)]
+    Real(f64),
     Text(String),
 }
 
@@ -74,7 +78,7 @@ impl From<streamline_db::Error> for SettingsError {
 }
 
 impl SettingKey {
-    pub const ALL: [SettingKey; 4] = [
+    const ALL: [SettingKey; 4] = [
         SettingKey::AudioClock,
         SettingKey::AudioBufferFrames,
         SettingKey::SecretsFileFallback,
@@ -126,18 +130,16 @@ impl SettingKey {
                 }
             }
             (SettingKey::AudioClock, _) => invalid("text"),
-            (SettingKey::AudioBufferFrames, SettingValue::Integer(frames)) => {
-                if BUFFER_FRAMES.contains(frames) {
-                    Ok(())
-                } else {
-                    invalid(&format!(
-                        "{} to {} frames",
-                        BUFFER_FRAMES.start(),
-                        BUFFER_FRAMES.end()
-                    ))
-                }
+            (SettingKey::AudioBufferFrames, SettingValue::Integer(frames))
+                if BUFFER_FRAMES.contains(frames) =>
+            {
+                Ok(())
             }
-            (SettingKey::AudioBufferFrames, _) => invalid("a whole number"),
+            (SettingKey::AudioBufferFrames, _) => invalid(&format!(
+                "a whole number from {} to {}",
+                BUFFER_FRAMES.start(),
+                BUFFER_FRAMES.end()
+            )),
             (
                 SettingKey::SecretsFileFallback | SettingKey::UpdatesAutoCheck,
                 SettingValue::Bool(_),
@@ -167,6 +169,7 @@ impl SettingValue {
         match self {
             SettingValue::Bool(value) => value.to_string(),
             SettingValue::Integer(value) => value.to_string(),
+            SettingValue::Real(value) => value.to_string(),
             SettingValue::Text(value) => value.clone(),
         }
     }
@@ -478,6 +481,8 @@ mod tests {
         let refused = [
             (SettingKey::AudioBufferFrames, SettingValue::Integer(63)),
             (SettingKey::AudioBufferFrames, SettingValue::Integer(1025)),
+            (SettingKey::AudioBufferFrames, SettingValue::Real(2.5)),
+            (SettingKey::AudioBufferFrames, SettingValue::Real(3e9)),
             (SettingKey::AudioBufferFrames, SettingValue::Bool(true)),
             (SettingKey::AudioBufferFrames, text("256")),
             (SettingKey::AudioClock, text("")),
@@ -668,18 +673,18 @@ mod tests {
     }
 
     #[test]
-    fn values_come_in_as_a_boolean_a_whole_number_or_text() {
+    fn values_come_in_as_a_boolean_a_number_or_text() {
         let parse = |json: Value| serde_json::from_value::<SettingValue>(json);
 
         assert_eq!(parse(json!(true)).unwrap(), SettingValue::Bool(true));
         assert_eq!(parse(json!(256)).unwrap(), SettingValue::Integer(256));
+        assert_eq!(parse(json!(2.5)).unwrap(), SettingValue::Real(2.5));
+        assert_eq!(
+            parse(json!(3_000_000_000_i64)).unwrap(),
+            SettingValue::Real(3e9)
+        );
         assert_eq!(parse(json!("timer")).unwrap(), text("timer"));
-        for refused in [
-            json!(null),
-            json!(2.5),
-            json!(3_000_000_000_i64),
-            json!([1]),
-        ] {
+        for refused in [json!(null), json!([1]), json!({"frames": 256})] {
             assert!(parse(refused.clone()).is_err(), "{refused}");
         }
     }

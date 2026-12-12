@@ -138,9 +138,21 @@ mod tests {
             "settings_set",
             json!({"key": "secrets.fileFallback", "value": true}),
         );
+        let fractional = invoke(
+            &window,
+            "settings_set",
+            json!({"key": "audio.bufferFrames", "value": 2.5}),
+        );
+        let too_big = invoke(
+            &window,
+            "settings_set",
+            json!({"key": "audio.bufferFrames", "value": 3_000_000_000_i64}),
+        );
 
         assert_eq!(too_small["kind"], "invalid");
         assert_eq!(wrong_type["kind"], "invalid");
+        assert_eq!(fractional["kind"], "invalid");
+        assert_eq!(too_big["kind"], "invalid");
         assert_eq!(
             fallback,
             json!({"kind": "readOnly", "message": "secrets.fileFallback"})
@@ -161,10 +173,6 @@ mod tests {
             (
                 "settings_set",
                 json!({"key": "audio.bufferFrames", "value": null}),
-            ),
-            (
-                "settings_set",
-                json!({"key": "audio.bufferFrames", "value": 2.5}),
             ),
             (
                 "settings_set",

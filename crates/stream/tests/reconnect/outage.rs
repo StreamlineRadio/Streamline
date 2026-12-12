@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use streamline_encode::EncoderState;
 use streamline_stream::{StreamError, StreamState};
-use tokio::time::sleep;
 
 use crate::server::{Server, Step, free_port};
 use crate::support::{
@@ -26,17 +25,21 @@ async fn the_encoder_keeps_running_through_an_outage() {
         reader,
     );
 
-    // Refused at 0 and 1 second. The server is back for the attempt at 3. The audio comes at twice
-    // the pace of real time, so even a slow machine has more than the 2 seconds of burst waiting.
-    sleep(Duration::from_secs(2)).await;
-    let encoded_while_down = frames_encoded.load(Ordering::Acquire);
-    assert!(
-        encoded_while_down > 48_000,
-        "the encoder stopped: {encoded_while_down} frames"
-    );
-    assert!(times_in(&recorded, StreamState::Live) == 0);
+    // The server is down, so the first attempt is refused. (Windows takes a couple of seconds to
+    // refuse.) The audio comes at twice the pace of real time, so even a slow machine has more than
+    // the 2 seconds of burst waiting by the time the server is back.
+    let limit = Duration::from_secs(15);
+    eventually("the first attempt to fail", limit, || {
+        times_in(&recorded, StreamState::Reconnecting) >= 1
+    })
+    .await;
+    eventually("the encoder to run on", limit, || {
+        frames_encoded.load(Ordering::Acquire) > 4 * 48_000
+    })
+    .await;
+    assert_eq!(times_in(&recorded, StreamState::Live), 0);
     let server = Server::start_on(port, vec![Step::Accept(None)]).await;
-    eventually("the stream to go live", Duration::from_secs(10), || {
+    eventually("the stream to go live", limit, || {
         times_in(&recorded, StreamState::Live) == 1
     })
     .await;

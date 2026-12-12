@@ -838,7 +838,7 @@ mod tests {
 
     /// Writes to the real keychain under a service name of its own, and deletes the entry again.
     #[test]
-    #[ignore = "uses the OS keychain; CI runs it on Windows"]
+    #[ignore = "uses the OS keychain; CI runs it on Windows and macOS"]
     fn the_os_keychain_round_trips_a_password() {
         let keychain = OsKeychain::new(format!("streamline-test-{}", std::process::id()));
         let secret_ref = "encoder:round-trip";

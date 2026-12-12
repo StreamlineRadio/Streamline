@@ -22,6 +22,13 @@ pub fn builder<R: Runtime>() -> Builder<R> {
     Builder::<R>::new()
         .commands(collect_commands![
             app_version,
+            crate::layouts::layout_list,
+            crate::layouts::layout_load,
+            crate::layouts::layout_active::<R>,
+            crate::layouts::layout_save,
+            crate::layouts::layout_update_instance::<R>,
+            crate::layouts::layout_export,
+            crate::layouts::layout_import,
             crate::secrets::secret_store,
             crate::secrets::secret_choose_fallback,
             crate::secrets::secret_delete,

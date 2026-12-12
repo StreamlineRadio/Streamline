@@ -4283,7 +4283,9 @@ name = "streamline-core"
 version = "0.0.1"
 dependencies = [
  "dirs",
+ "http",
  "keyring",
+ "libc",
  "num_cpus",
  "rayon",
  "secrecy",
@@ -4299,6 +4301,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -4307,7 +4310,10 @@ version = "0.0.1"
 dependencies = [
  "refinery",
  "rusqlite",
+ "serde",
  "sha2",
+ "specta",
+ "specta-typescript",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

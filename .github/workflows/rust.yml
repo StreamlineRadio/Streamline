@@ -102,14 +102,18 @@ jobs:
       - run: rustup toolchain install --profile minimal --component clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: workspace
 
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - run: cargo test --workspace --locked --no-fail-fast
 
-      - run: cargo test -p streamline-core --lib --locked --no-run
+      - if: ${{ !cancelled() }}
+        run: cargo test -p streamline-core --lib --locked --no-run
 
       # Stores, reads and deletes a password in Keychain Services, under a test service name.
       - name: Keychain test
+        if: ${{ !cancelled() }}
         timeout-minutes: 2
         run: cargo test -p streamline-core --lib --locked secrets::tests::the_os_keychain -- --ignored

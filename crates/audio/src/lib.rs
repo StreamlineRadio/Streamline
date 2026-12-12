@@ -19,6 +19,7 @@ mod priority;
 mod rt_safety_tests;
 #[cfg(test)]
 mod test_nodes;
+pub mod xruns;
 
 #[cfg(all(test, debug_assertions))]
 #[global_allocator]

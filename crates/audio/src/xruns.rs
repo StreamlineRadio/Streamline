@@ -1,0 +1,98 @@
+//! Xrun counters: blocks the render thread was late for, and device callbacks that ran dry.
+//! Counts only go up and are never reset: whoever reads them takes the difference between two
+//! reads. The health publisher keeps a handle and reads it from any thread.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Default)]
+struct Counts {
+    late_blocks: AtomicU64,
+    device_underruns: AtomicU64,
+}
+
+/// A handle on the counters. Clones share the counts. The record methods are safe to call from a
+/// real-time thread: a relaxed add on preallocated memory.
+#[derive(Clone, Default)]
+pub struct XrunCounters {
+    counts: Arc<Counts>,
+}
+
+impl XrunCounters {
+    /// From the render thread, once for each block that came due before it got to it.
+    pub fn record_late_block(&self) {
+        self.counts.late_blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// From a device callback, once for each callback that had to play silence because the output
+    /// ring had no block for it, and once for each xrun the device reports itself.
+    pub fn record_device_underrun(&self) {
+        self.counts.device_underruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn late_blocks(&self) -> u64 {
+        self.counts.late_blocks.load(Ordering::Relaxed)
+    }
+
+    pub fn device_underruns(&self) -> u64 {
+        self.counts.device_underruns.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn counters_start_at_zero() {
+        let xruns = XrunCounters::default();
+
+        assert_eq!(xruns.late_blocks(), 0);
+        assert_eq!(xruns.device_underruns(), 0);
+    }
+
+    #[test]
+    fn late_blocks_and_device_underruns_are_counted_apart() {
+        let xruns = XrunCounters::default();
+
+        xruns.record_late_block();
+        xruns.record_late_block();
+        xruns.record_device_underrun();
+
+        assert_eq!(xruns.late_blocks(), 2);
+        assert_eq!(xruns.device_underruns(), 1);
+    }
+
+    #[test]
+    fn clones_share_the_counts() {
+        let xruns = XrunCounters::default();
+        let device_side = xruns.clone();
+
+        device_side.record_device_underrun();
+
+        assert_eq!(xruns.device_underruns(), 1);
+    }
+
+    #[test]
+    fn counts_from_several_threads_add_up() {
+        let xruns = XrunCounters::default();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let xruns = xruns.clone();
+                thread::spawn(move || {
+                    for _ in 0..1000 {
+                        xruns.record_late_block();
+                        xruns.record_device_underrun();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        assert_eq!(xruns.late_blocks(), 4000);
+        assert_eq!(xruns.device_underruns(), 4000);
+    }
+}

@@ -17,6 +17,7 @@ use cpal::{
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::backend::Backend;
 use crate::clock::ClockState;
 use crate::output_latency::LatencyFilter;
 use crate::xruns::XrunCounters;
@@ -45,6 +46,8 @@ pub struct OutputDevice {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
+    #[error("the null backend has no output devices")]
+    NullBackend,
     #[error("the audio host failed: {0}")]
     Host(#[source] cpal::Error),
     #[error("{0:?} is not an output device id")]
@@ -60,8 +63,12 @@ pub enum DeviceError {
 }
 
 /// The output devices of the default host. Call it again to refresh: cpal has no device-added or
-/// device-removed event, and a host can hand out a snapshot, so every call starts a new host.
-pub fn list_output_devices() -> Result<Vec<OutputDevice>, DeviceError> {
+/// device-removed event, and a host can hand out a snapshot, so every call starts a new host. The
+/// null backend has no devices, and never asks the host.
+pub fn list_output_devices(backend: Backend) -> Result<Vec<OutputDevice>, DeviceError> {
+    if backend == Backend::Null {
+        return Ok(Vec::new());
+    }
     let host = cpal::default_host();
     let default_id = host
         .default_output_device()
@@ -358,6 +365,7 @@ pub struct PreparedOutput {
 /// The open output device, and the engine clock while it is open. Dropping it closes the device
 /// and hands the clock back to the timer without counting a loss.
 pub struct DeviceOutput {
+    backend: Backend,
     clock: Arc<ClockState>,
     xruns: XrunCounters,
     stream: Option<OpenStream>,
@@ -366,8 +374,9 @@ pub struct DeviceOutput {
 
 impl DeviceOutput {
     /// `xruns` is the engine's, from `Engine::xruns()`: the callback records its underruns there.
-    pub fn new(clock: Arc<ClockState>, xruns: XrunCounters) -> Self {
+    pub fn new(backend: Backend, clock: Arc<ClockState>, xruns: XrunCounters) -> Self {
         Self {
+            backend,
             clock,
             xruns,
             stream: None,
@@ -378,11 +387,16 @@ impl DeviceOutput {
     /// Builds the stream on the device with this id, from `list_output_devices`, or the host's
     /// default device for `None`, and plays it silent. Returns the writer for its ring, and the
     /// stream to pass to `start`. The device that is open keeps playing, and stays the clock
-    /// until `start`: when this fails, nothing changed.
+    /// until `start`: when this fails, nothing changed. The null backend has no devices: it fails
+    /// with `NullBackend` before it asks the host for one, so nothing opens and `start` has
+    /// nothing to attach to the clock.
     pub fn prepare(
         &mut self,
         device_id: Option<&str>,
     ) -> Result<(PreparedOutput, DeviceWriter), DeviceError> {
+        if self.backend == Backend::Null {
+            return Err(DeviceError::NullBackend);
+        }
         let device = find_device(device_id)?;
         let range = choose_config(
             device
@@ -459,6 +473,7 @@ mod tests {
     use cpal::ChannelCount;
 
     use super::*;
+    use crate::clock::ClockSource;
 
     const STEREO: ChannelCount = 2;
 
@@ -557,6 +572,30 @@ mod tests {
             ]),
             None
         );
+    }
+
+    #[test]
+    fn the_null_backend_lists_no_devices() {
+        assert_eq!(list_output_devices(Backend::Null).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn the_null_backend_opens_no_device_and_leaves_the_clock_alone() {
+        let state = ClockState::new();
+        let mut output = DeviceOutput::new(Backend::Null, state.clone(), XrunCounters::default());
+
+        // An id that is no device id would be `InvalidId` if the host were asked, and `None`
+        // would open the default device on a machine with sound.
+        for device_id in [None, Some("not a device id")] {
+            assert!(matches!(
+                output.prepare(device_id),
+                Err(DeviceError::NullBackend)
+            ));
+        }
+
+        assert_eq!(state.source(), ClockSource::Timer);
+        assert!(!state.is_lost());
+        assert_eq!(output.buffer_frames(), None);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::Block;
+use crate::backend::Backend;
 use crate::clock::{ClockSource, ClockState};
 use crate::device::{DeviceError, DeviceOutput, DeviceWriter};
 use crate::xruns::XrunCounters;
@@ -153,7 +154,7 @@ impl SinkControl {
 }
 
 /// The local output. Opens the output device that plays the engine's out, and while it is open
-/// the device is the engine's clock.
+/// the device is the engine's clock. On the null backend it has no device to open.
 pub struct OutputSink {
     device: DeviceOutput,
     clock: Arc<ClockState>,
@@ -161,9 +162,14 @@ pub struct OutputSink {
 }
 
 impl OutputSink {
-    pub(crate) fn new(clock: Arc<ClockState>, xruns: XrunCounters, control: SinkControl) -> Self {
+    pub(crate) fn new(
+        backend: Backend,
+        clock: Arc<ClockState>,
+        xruns: XrunCounters,
+        control: SinkControl,
+    ) -> Self {
         Self {
-            device: DeviceOutput::new(Arc::clone(&clock), xruns),
+            device: DeviceOutput::new(backend, Arc::clone(&clock), xruns),
             clock,
             control,
         }
@@ -172,7 +178,8 @@ impl OutputSink {
     /// Plays the engine's out on the device with this id, from `list_output_devices`, or on the
     /// host's default device for `None`. The device that was open before is closed once the new
     /// one plays, and the clock moves to the new one. When this fails, the device that was open
-    /// keeps playing.
+    /// keeps playing. On the null backend this always fails with `DeviceError::NullBackend`:
+    /// nothing opens, and the engine stays on the timer.
     pub fn open(&mut self, device_id: Option<&str>) -> Result<(), SinkError> {
         self.control.ready()?;
         let (prepared, writer) = self.device.prepare(device_id)?;
@@ -553,7 +560,9 @@ mod tests {
     fn the_engines_out_reaches_the_device_whole_and_in_order() {
         let state = ClockState::new();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
-        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let mut sink = engine
+            .output_sink(Backend::Device, Arc::clone(&state))
+            .unwrap();
         let (writer, ring) = device_ring(PRIMED_FRAMES);
         sink.install(writer);
         let device = start_device(&state, ring, 60);
@@ -570,7 +579,9 @@ mod tests {
     fn another_device_takes_over_the_sink_and_the_clock() {
         let state = ClockState::new();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
-        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let mut sink = engine
+            .output_sink(Backend::Device, Arc::clone(&state))
+            .unwrap();
         let (first_writer, first_ring) = device_ring(PRIMED_FRAMES);
         sink.install(first_writer);
         let first_device = start_device(&state, first_ring, 40);
@@ -620,7 +631,9 @@ mod tests {
             || matches!(deck.events().try_recv(), Ok(DeckEvent::Loaded { .. })),
             "the deck never loaded",
         );
-        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let mut sink = engine
+            .output_sink(Backend::Device, Arc::clone(&state))
+            .unwrap();
         let (writer, mut ring) = device_ring(PRIMED_FRAMES);
         sink.install(writer);
         state.attach();
@@ -659,7 +672,9 @@ mod tests {
     fn the_null_backend_never_feeds_a_device() {
         let state = ClockState::new();
         let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
-        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let mut sink = engine
+            .output_sink(Backend::Null, Arc::clone(&state))
+            .unwrap();
         let (writer, mut ring) = device_ring(0);
         state.attach();
         sink.install(writer);
@@ -677,11 +692,36 @@ mod tests {
     }
 
     #[test]
+    fn the_null_backend_opens_no_device_and_the_engine_stays_on_the_timer() {
+        let state = ClockState::new();
+        let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
+        let mut sink = engine
+            .output_sink(Backend::Null, Arc::clone(&state))
+            .unwrap();
+
+        // `None` would open the default device on a machine with sound.
+        let error = sink.open(None).unwrap_err();
+        let blocks = engine.stats().blocks;
+        wait_until(
+            || engine.stats().blocks >= blocks + 10,
+            "the engine stalled",
+        );
+
+        assert!(matches!(error, SinkError::Device(DeviceError::NullBackend)));
+        assert_eq!(state.source(), ClockSource::Timer);
+        assert!(!state.is_lost());
+        assert_eq!(sink.buffer_frames(), None);
+        sink.close();
+    }
+
+    #[test]
     fn the_stats_handle_counts_the_blocks_a_ring_with_no_room_dropped() {
         let state = ClockState::new();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let handle = engine.stats_handle();
-        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let mut sink = engine
+            .output_sink(Backend::Device, Arc::clone(&state))
+            .unwrap();
         let (writer, ring) = device_ring(PRIMED_FRAMES);
         let free_blocks =
             (ring.buffer().capacity() / (BLOCK_FRAMES * CHANNELS)) - PRIMED_FRAMES / BLOCK_FRAMES;
@@ -703,7 +743,9 @@ mod tests {
     fn a_device_that_stalls_and_calls_back_again_is_fed_again() {
         let state = ClockState::new();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
-        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let mut sink = engine
+            .output_sink(Backend::Device, Arc::clone(&state))
+            .unwrap();
         let (writer, ring) = device_ring(PRIMED_FRAMES);
         sink.install(writer);
         let (heard, ring) = start_device(&state, ring, 20).join().unwrap();
@@ -748,15 +790,21 @@ mod tests {
         let state = ClockState::new();
         let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
 
-        assert!(engine.output_sink(Arc::clone(&state)).is_some());
-        assert!(engine.output_sink(state).is_none());
+        assert!(
+            engine
+                .output_sink(Backend::Null, Arc::clone(&state))
+                .is_some()
+        );
+        assert!(engine.output_sink(Backend::Null, state).is_none());
     }
 
     #[test]
     fn an_id_that_is_not_a_device_id_fails_and_leaves_the_clock_alone() {
         let state = ClockState::new();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
-        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let mut sink = engine
+            .output_sink(Backend::Device, Arc::clone(&state))
+            .unwrap();
 
         let error = sink.open(Some("not a device id")).unwrap_err();
 
@@ -772,7 +820,9 @@ mod tests {
     fn a_sink_whose_engine_stopped_does_not_open_a_device() {
         let state = ClockState::new();
         let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
-        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let mut sink = engine
+            .output_sink(Backend::Device, Arc::clone(&state))
+            .unwrap();
         drop(engine);
 
         // Anything else would be a device error, or on a machine with sound a playing device.

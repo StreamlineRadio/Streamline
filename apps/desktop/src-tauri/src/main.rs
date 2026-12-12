@@ -82,7 +82,8 @@ fn main() {
     let store = Arc::new(Store::new(store_epoch()));
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
     let health = Arc::new(Health::new(Arc::clone(&store)));
-    health.spawn(runtime.handle());
+    let health_task = health.spawn(runtime.handle());
+    lifecycle.on_shutdown(ShutdownStage::BackgroundWork, move || health_task.abort());
 
     let cache_dir = paths.cache();
     let media_origins = app_origins(context.config().build.dev_url.as_ref());

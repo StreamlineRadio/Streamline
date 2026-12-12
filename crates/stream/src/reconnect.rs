@@ -102,9 +102,13 @@ pub async fn stream_with_reconnect(
     loop {
         let (failure, was_live) = match IcecastClient::connect(icecast_config).await {
             Ok(mut client) => {
+                let gap_before = status.gap_bytes;
                 // Trimming first, so a drop between the two calls is still in the count.
                 status.gap_bytes += reader.trim_to(burst_bytes) as u64;
                 status.gap_bytes += reader.dropped_bytes() - dropped_while_up;
+                if status.gap_bytes > gap_before {
+                    reader.record_buffering_event();
+                }
                 status.state = StreamState::Live;
                 on_status(status.clone());
                 let connected_at = Instant::now();

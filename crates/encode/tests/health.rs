@@ -48,6 +48,7 @@ fn start(codec: FakeCodec) -> (Health, Encoder, PcmWriter, ByteReader) {
     let counters = health.add_encoder("stream");
     let (encoder, writer, reader) = Encoder::start(Box::new(codec), move |status| {
         counters.record_dropouts(status.dropouts.pcm, status.dropouts.net);
+        counters.record_buffering_events(status.buffering_events);
     })
     .unwrap();
     (health, encoder, writer, reader)
@@ -92,5 +93,21 @@ fn an_induced_pcm_dropout_shows_in_the_next_health_frame() {
     let frame = health.sample(SECOND);
 
     assert!(frame.encoder_dropouts_pcm > 0);
+    assert!(frame.warning);
+}
+
+#[test]
+fn buffering_events_a_stream_reports_show_in_the_next_health_frame() {
+    let (health, encoder, _writer, reader) = start(FakeCodec {
+        bitrate_kbps: 128,
+        delay: Duration::ZERO,
+    });
+    reader.record_buffering_event();
+    reader.record_buffering_event();
+    drop(encoder);
+
+    let frame = health.sample(SECOND);
+
+    assert_eq!(frame.buffering_events, 2);
     assert!(frame.warning);
 }

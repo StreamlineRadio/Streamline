@@ -123,7 +123,7 @@ export type HealthFrame = {
 	encoderDropoutsNet: number,
 	/**
 	 *  Times a stream came back from an outage and skipped audio that had piled up while it was
-	 *  down.
+	 *  down. Each one is counted where it happens, so two in one second are two.
 	 */
 	bufferingEvents: number,
 	/**  Something went wrong in the last 60 seconds. */

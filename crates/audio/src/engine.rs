@@ -57,18 +57,6 @@ pub struct StatsSnapshot {
     pub realtime_priority: bool,
 }
 
-impl StatsSnapshot {
-    /// Render time as a percentage of the audio time between two snapshots.
-    pub fn load_percent_since(&self, earlier: &StatsSnapshot) -> f64 {
-        let blocks = self.blocks - earlier.blocks;
-        if blocks == 0 {
-            return 0.0;
-        }
-        let audio_nanos = blocks as f64 * BLOCK_FRAMES as f64 * 1e9 / f64::from(SAMPLE_RATE);
-        (self.render_nanos - earlier.render_nanos) as f64 / audio_nanos * 100.0
-    }
-}
-
 impl From<StatsSnapshot> for EngineReading {
     fn from(stats: StatsSnapshot) -> Self {
         Self {
@@ -388,23 +376,6 @@ mod tests {
         wait_for_blocks(&engine, 1);
 
         assert!(engine.stats().render_nanos > 0);
-    }
-
-    #[test]
-    fn load_is_render_time_over_audio_time() {
-        let block_nanos = 1_000_000_000 * BLOCK_FRAMES as u64 / u64::from(SAMPLE_RATE);
-        let earlier = StatsSnapshot {
-            blocks: 10,
-            render_nanos: 500,
-            ..StatsSnapshot::default()
-        };
-        let later = StatsSnapshot {
-            blocks: 14,
-            render_nanos: 500 + block_nanos,
-            ..StatsSnapshot::default()
-        };
-
-        assert!((later.load_percent_since(&earlier) - 25.0).abs() < 0.01);
     }
 
     #[test]

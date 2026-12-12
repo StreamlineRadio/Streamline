@@ -2,15 +2,15 @@
 //! as the `streamline:health@1` store interface.
 //!
 //! Other threads keep the counters health reads: the engine's late blocks and device underruns,
-//! the encoders' dropouts and the stream gaps. They only go up and never reset, so a sample takes
-//! the difference between two reads, and the real-time threads only ever do relaxed atomic adds.
-//! Health runs on a tokio task and never calls into them.
+//! the encoders' dropouts and the stream outages that skipped audio. They only go up and never
+//! reset, so a sample takes the difference between two reads, and the real-time threads only ever
+//! do relaxed atomic adds. Health runs on a tokio task and never calls into them.
 //!
 //! The CPU figure is the CPU time of the whole process, every thread of it, as a share of what
 //! all its logical cores could have done.
 //!
 //! The warning flag is up while the last 60 seconds hold a late block, a device underrun, a
-//! dropout or a gap. A busy CPU alone does not raise it: when load costs audio, one of those
+//! dropout or a stream outage that skipped audio. A busy CPU alone does not raise it: when load costs audio, one of those
 //! counters says so.
 
 use std::collections::BTreeMap;
@@ -63,7 +63,7 @@ pub struct HealthFrame {
     #[specta(type = Number)]
     pub encoder_dropouts_net: u64,
     /// Times a stream came back from an outage and skipped audio that had piled up while it was
-    /// down.
+    /// down. Each one is counted where it happens, so two in one second are two.
     #[specta(type = Number)]
     pub buffering_events: u64,
     /// Something went wrong in the last 60 seconds.
@@ -81,13 +81,13 @@ pub struct EngineReading {
     pub device_underruns: u64,
 }
 
-/// What an encoder and its stream keep up to date for health: the encoder's status callback
-/// records its dropouts, and the stream's status callback records its gap. They only go up.
+/// What an encoder keeps up to date for health: its status callback records the totals it
+/// reports. They only go up.
 #[derive(Default)]
 pub struct EncoderCounters {
     dropouts_pcm: AtomicU64,
     dropouts_net: AtomicU64,
-    gap_bytes: AtomicU64,
+    buffering_events: AtomicU64,
 }
 
 impl EncoderCounters {
@@ -97,17 +97,17 @@ impl EncoderCounters {
         self.dropouts_net.fetch_max(net_bytes, Ordering::Relaxed);
     }
 
-    /// The total of the stream's `gap_bytes`: encoded bytes that never went out because there was
-    /// no connection.
-    pub fn record_gap_bytes(&self, gap_bytes: u64) {
-        self.gap_bytes.fetch_max(gap_bytes, Ordering::Relaxed);
+    /// The total of the encoder's `buffering_events`.
+    pub fn record_buffering_events(&self, buffering_events: u64) {
+        self.buffering_events
+            .fetch_max(buffering_events, Ordering::Relaxed);
     }
 
     fn read(&self) -> EncoderReading {
         EncoderReading {
             dropouts_pcm: self.dropouts_pcm.load(Ordering::Relaxed),
             dropouts_net: self.dropouts_net.load(Ordering::Relaxed),
-            gap_bytes: self.gap_bytes.load(Ordering::Relaxed),
+            buffering_events: self.buffering_events.load(Ordering::Relaxed),
         }
     }
 }
@@ -116,7 +116,7 @@ impl EncoderCounters {
 struct EncoderReading {
     dropouts_pcm: u64,
     dropouts_net: u64,
-    gap_bytes: u64,
+    buffering_events: u64,
 }
 
 type EngineProbe = Box<dyn Fn() -> EngineReading + Send>;
@@ -177,17 +177,33 @@ fn render_load_percent(later: &EngineReading, earlier: &EngineReading) -> f64 {
     later.render_nanos.saturating_sub(earlier.render_nanos) as f64 / audio_nanos as f64 * 100.0
 }
 
-struct Inner {
+struct HealthInner {
     /// The sum of the intervals sampled: the clock the warning window runs on.
     uptime: Duration,
     last_incident: Option<Duration>,
-    cpu: CpuMeter,
+    cpu_meter: CpuMeter,
     engine: Option<(EngineProbe, EngineReading)>,
     encoders: BTreeMap<String, (Arc<EncoderCounters>, EncoderReading)>,
     incidents: Incidents,
 }
 
-impl Inner {
+impl HealthInner {
+    /// Adds what the engine counted since the last read to the totals, and returns the render
+    /// load over that time.
+    fn take_engine_counts(&mut self) -> f64 {
+        let Some((probe, previous)) = &mut self.engine else {
+            return 0.0;
+        };
+        let reading = probe();
+        let render_load = render_load_percent(&reading, previous);
+        self.incidents.late_blocks += reading.late_blocks.saturating_sub(previous.late_blocks);
+        self.incidents.device_underruns += reading
+            .device_underruns
+            .saturating_sub(previous.device_underruns);
+        *previous = reading;
+        render_load
+    }
+
     fn take_encoder_counts(
         incidents: &mut Incidents,
         counters: &EncoderCounters,
@@ -196,11 +212,17 @@ impl Inner {
         let reading = counters.read();
         incidents.dropouts_pcm += reading.dropouts_pcm.saturating_sub(previous.dropouts_pcm);
         incidents.dropouts_net += reading.dropouts_net.saturating_sub(previous.dropouts_net);
-        // The gap grows once per outage that skipped audio, so a growth is one event.
-        if reading.gap_bytes > previous.gap_bytes {
-            incidents.buffering_events += 1;
-        }
+        incidents.buffering_events += reading
+            .buffering_events
+            .saturating_sub(previous.buffering_events);
         *previous = reading;
+    }
+
+    /// Starts the warning window if the totals grew since `before`.
+    fn note_incidents_since(&mut self, before: Incidents) {
+        if self.incidents != before {
+            self.last_incident = Some(self.uptime);
+        }
     }
 
     fn warning_up(&self) -> bool {
@@ -212,7 +234,7 @@ impl Inner {
 /// Collects the counters and publishes a frame on every sample.
 pub struct Health {
     store: Arc<Store>,
-    inner: Mutex<Inner>,
+    inner: Mutex<HealthInner>,
 }
 
 impl Health {
@@ -234,10 +256,10 @@ impl Health {
         store.register_interface(INTERFACE, schema.field("warning", FieldType::Bool));
         let health = Self {
             store,
-            inner: Mutex::new(Inner {
+            inner: Mutex::new(HealthInner {
                 uptime: Duration::ZERO,
                 last_incident: None,
-                cpu: CpuMeter::new(),
+                cpu_meter: CpuMeter::new(),
                 engine: None,
                 encoders: BTreeMap::new(),
                 incidents: Incidents::default(),
@@ -248,32 +270,32 @@ impl Health {
     }
 
     /// Reads the engine through `probe` on every sample. The probe only reads atomics. It
-    /// replaces an earlier one, and its counts start from zero.
+    /// replaces an earlier one: what that one counted since the last sample is read first, and
+    /// the new one's counts start from zero.
     pub fn set_engine(&self, probe: impl Fn() -> EngineReading + Send + 'static) {
-        self.lock().engine = Some((Box::new(probe), EngineReading::default()));
+        let mut inner = self.lock();
+        let before = inner.incidents;
+        inner.take_engine_counts();
+        inner.note_incidents_since(before);
+        inner.engine = Some((Box::new(probe), EngineReading::default()));
     }
 
-    /// Starts reading an encoder. Adding an id again starts its counts over.
+    /// Starts reading an encoder. Adding an id again replaces the encoder: what the old one
+    /// counted since the last sample is read first, and the new one's counts start from zero.
     pub fn add_encoder(&self, id: impl Into<String>) -> Arc<EncoderCounters> {
+        let id = id.into();
         let counters = Arc::new(EncoderCounters::default());
-        self.lock().encoders.insert(
-            id.into(),
-            (Arc::clone(&counters), EncoderReading::default()),
-        );
-        counters
-    }
-
-    /// Stops reading an encoder. What it counted stays in the totals.
-    pub fn remove_encoder(&self, id: &str) {
         let mut guard = self.lock();
         let inner = &mut *guard;
-        if let Some((counters, mut previous)) = inner.encoders.remove(id) {
-            let before = inner.incidents;
-            Inner::take_encoder_counts(&mut inner.incidents, &counters, &mut previous);
-            if inner.incidents != before {
-                inner.last_incident = Some(inner.uptime);
-            }
+        let before = inner.incidents;
+        if let Some((old_counters, mut previous)) = inner.encoders.remove(&id) {
+            HealthInner::take_encoder_counts(&mut inner.incidents, &old_counters, &mut previous);
         }
+        inner.note_incidents_since(before);
+        inner
+            .encoders
+            .insert(id, (Arc::clone(&counters), EncoderReading::default()));
+        counters
     }
 
     /// Reads every counter, publishes the frame and returns it. `elapsed` is the time since the
@@ -283,23 +305,12 @@ impl Health {
         let inner = &mut *guard;
         inner.uptime += elapsed;
         let before = inner.incidents;
-        let cpu_percent = inner.cpu.percent_since_last(elapsed);
-        let mut render_load = 0.0;
-        if let Some((probe, previous)) = &mut inner.engine {
-            let reading = probe();
-            render_load = render_load_percent(&reading, previous);
-            inner.incidents.late_blocks += reading.late_blocks.saturating_sub(previous.late_blocks);
-            inner.incidents.device_underruns += reading
-                .device_underruns
-                .saturating_sub(previous.device_underruns);
-            *previous = reading;
-        }
+        let cpu_percent = inner.cpu_meter.percent_since_last(elapsed);
+        let render_load = inner.take_engine_counts();
         for (counters, previous) in inner.encoders.values_mut() {
-            Inner::take_encoder_counts(&mut inner.incidents, counters, previous);
+            HealthInner::take_encoder_counts(&mut inner.incidents, counters, previous);
         }
-        if inner.incidents != before {
-            inner.last_incident = Some(inner.uptime);
-        }
+        inner.note_incidents_since(before);
         let frame = self.frame(inner, cpu_percent, render_load);
         self.publish(&frame);
         frame
@@ -321,7 +332,12 @@ impl Health {
         })
     }
 
-    fn frame(&self, inner: &Inner, cpu_percent: f64, render_load_percent: f64) -> HealthFrame {
+    fn frame(
+        &self,
+        inner: &HealthInner,
+        cpu_percent: f64,
+        render_load_percent: f64,
+    ) -> HealthFrame {
         let Incidents {
             late_blocks,
             device_underruns,
@@ -351,7 +367,7 @@ impl Health {
             .expect("the health interface is registered with every frame field");
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    fn lock(&self) -> MutexGuard<'_, HealthInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -563,36 +579,61 @@ mod tests {
     }
 
     #[test]
-    fn each_gap_after_an_outage_is_one_buffering_event() {
+    fn buffering_events_count_one_each_even_when_several_come_in_one_interval() {
         let (_, health) = health();
         let counters = health.add_encoder("stream");
 
-        counters.record_gap_bytes(40_000);
+        counters.record_buffering_events(1);
         assert_eq!(health.sample(SECOND).buffering_events, 1);
         assert_eq!(health.sample(SECOND).buffering_events, 1);
-        counters.record_gap_bytes(90_000);
+        counters.record_buffering_events(3);
         let frame = health.sample(SECOND);
 
-        assert_eq!(frame.buffering_events, 2);
+        assert_eq!(frame.buffering_events, 3);
         assert!(frame.warning);
     }
 
     #[test]
-    fn a_removed_encoder_leaves_its_counts_in_the_totals() {
-        let (_, health) = health();
-        let counters = health.add_encoder("stream");
-        counters.record_dropouts(10, 20);
-        counters.record_gap_bytes(30);
-        health.sample(SECOND);
-        counters.record_dropouts(15, 20);
+    fn what_an_engine_counted_before_it_was_replaced_is_not_lost() {
+        let (health, engine) = health_with_engine();
+        engine.late_blocks.store(3, Ordering::Relaxed);
+        engine.device_underruns.store(1, Ordering::Relaxed);
 
-        health.remove_encoder("stream");
+        let replacement = Arc::new(FakeEngine::default());
+        let probe = Arc::clone(&replacement);
+        health.set_engine(move || probe.reading());
+        let frame = health.sample(SECOND);
+
+        assert_eq!(frame.late_blocks, 3);
+        assert_eq!(frame.device_underruns, 1);
+        assert!(frame.warning);
+    }
+
+    #[test]
+    fn what_an_encoder_counted_before_its_id_was_added_again_is_not_lost() {
+        let (_, health) = health();
+        health.add_encoder("stream").record_dropouts(480, 12_000);
+        health.add_encoder("stream").record_buffering_events(1);
+
+        let frame = health.sample(SECOND);
+
+        assert_eq!(frame.encoder_dropouts_pcm, 480);
+        assert_eq!(frame.encoder_dropouts_net, 12_000);
+        assert_eq!(frame.buffering_events, 1);
+        assert!(frame.warning);
+    }
+
+    #[test]
+    fn an_encoder_added_again_adds_its_counts_to_the_totals() {
+        let (_, health) = health();
+        health.add_encoder("stream").record_dropouts(10, 10);
+        health.sample(SECOND);
+
+        health.add_encoder("stream").record_dropouts(5, 5);
         let frame = health.sample(SECOND);
 
         assert_eq!(frame.encoder_dropouts_pcm, 15);
-        assert_eq!(frame.encoder_dropouts_net, 20);
-        assert_eq!(frame.buffering_events, 1);
-        assert!(frame.warning);
+        assert_eq!(frame.encoder_dropouts_net, 15);
     }
 
     #[test]
@@ -601,15 +642,15 @@ mod tests {
 
         counters.record_dropouts(10, 10);
         counters.record_dropouts(4, 4);
-        counters.record_gap_bytes(7);
-        counters.record_gap_bytes(2);
+        counters.record_buffering_events(7);
+        counters.record_buffering_events(2);
 
         let reading = counters.read();
         assert_eq!(
             (
                 reading.dropouts_pcm,
                 reading.dropouts_net,
-                reading.gap_bytes
+                reading.buffering_events
             ),
             (10, 10, 7)
         );

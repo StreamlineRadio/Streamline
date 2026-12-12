@@ -135,14 +135,13 @@ impl Source {
         (source, reader)
     }
 
-    /// Keeps feeding audio at the pace of real time, on a thread of its own, until the feeder is
-    /// stopped.
-    pub fn feed_in_real_time(mut self) -> Feeder {
+    /// Feeds `seconds` of audio every 0.1 s, on a thread of its own, until the feeder is stopped.
+    pub fn feed_continuously(mut self, seconds: f64) -> Feeder {
         let feeding = Arc::new(AtomicBool::new(true));
         let keep_feeding = Arc::clone(&feeding);
         let thread = thread::spawn(move || {
             while keep_feeding.load(Ordering::Acquire) {
-                self.feed(0.1);
+                self.feed(seconds);
                 thread::sleep(Duration::from_millis(100));
             }
             self
@@ -230,4 +229,30 @@ pub async fn eventually(what: &str, limit: Duration, mut condition: impl FnMut()
     tokio::time::timeout(limit, wait)
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+// The next three are for tests on paused time. They keep the clock still unless the test moves it.
+// A paused clock jumps ahead by itself whenever every task is waiting, and that includes waiting
+// for a socket, so the client's own timeouts would fire while the server is still answering.
+
+/// Waits until `condition` holds, without moving the clock. The task stays runnable, so the
+/// runtime never jumps the clock.
+pub async fn until(what: &str, mut condition: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !condition() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {what}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Gives the sockets and tasks real time to finish what they were doing, for a check that
+/// something did not happen.
+pub async fn settle() {
+    thread::sleep(Duration::from_millis(100));
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
 }

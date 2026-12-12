@@ -110,7 +110,7 @@ async fn restarting_icecast_reconnects_the_encoder_without_restarting() {
     let (source, reader) = mp3_source();
     let frames_encoded = source.frames_encoded.clone();
     let encoder_status = source.status.clone();
-    let feeder = source.feed_in_real_time();
+    let feeder = source.feed_continuously(0.1);
     let (stream, recorded) = spawn_stream(
         icecast_config(proxy_port, &mount, &icecast.source_password, BITRATE_KBPS),
         reader,

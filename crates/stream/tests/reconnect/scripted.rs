@@ -1,15 +1,16 @@
-//! The stream against servers that fail on a script. These tests run on paused time: the waits
-//! of 1 to 30 seconds take no real time, and the delays can be checked to the millisecond.
+//! The stream against servers that fail on a script. These tests run on a paused clock that only
+//! moves when the test says so: the waits of 1 to 30 seconds take no real time, and the delays can
+//! be checked to the millisecond.
 
 use std::time::Duration;
 
 use streamline_stream::{IcecastConfig, StreamError, StreamState};
-use tokio::time::sleep;
+use tokio::time::advance;
 
 use crate::server::{Server, Step, free_port};
 use crate::support::{
-    FRAME_NUMBERS_BYTES_PER_SECOND, FRAME_NUMBERS_KBPS, FrameNumbers, PASSWORD, Source,
-    frame_numbers, icecast_config, spawn_stream, statuses,
+    FRAME_NUMBERS_BYTES_PER_SECOND, FRAME_NUMBERS_KBPS, FrameNumbers, PASSWORD, Recorded, Source,
+    frame_numbers, icecast_config, settle, spawn_stream, statuses, times_in, until,
 };
 
 fn stream_config(port: u16) -> IcecastConfig {
@@ -20,23 +21,58 @@ fn seconds(count: u64) -> Duration {
     Duration::from_secs(count)
 }
 
+const MILLISECOND: Duration = Duration::from_millis(1);
+
+/// Waits until the stream has failed `count` times and waits for its next try.
+async fn until_waiting(recorded: &Recorded, count: usize) {
+    until("the stream to wait for a retry", || {
+        times_in(recorded, StreamState::Reconnecting) == count
+    })
+    .await;
+}
+
+/// Moves the clock to 1 ms before `delay` is up and checks that the stream has not tried again,
+/// then moves it past, and waits for the try.
+async fn wait_out(delay: Duration, server: &Server) {
+    let attempts = server.attempts().len();
+    advance(delay - MILLISECOND).await;
+    settle().await;
+    assert_eq!(
+        server.attempts().len(),
+        attempts,
+        "tried again before {delay:?} were up"
+    );
+    advance(MILLISECOND).await;
+    until("the next attempt", || {
+        server.attempts().len() == attempts + 1
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn retries_after_1_2_4_8_16_and_30_seconds() {
     let server = Server::start(Vec::new()).await;
     let (_source, reader) = Source::start(FrameNumbers::default());
-    let (stream, _) = spawn_stream(stream_config(server.port), reader);
+    let (stream, recorded) = spawn_stream(stream_config(server.port), reader);
 
-    sleep(seconds(100)).await;
+    for (failures, delay) in [1, 2, 4, 8, 16, 30, 30, 30].into_iter().enumerate() {
+        until_waiting(&recorded, failures + 1).await;
+        wait_out(seconds(delay), &server).await;
+    }
 
     let attempts = server.attempts();
     let waits: Vec<Duration> = attempts.windows(2).map(|pair| pair[1] - pair[0]).collect();
-    assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30].map(seconds), "{attempts:?}");
+    assert_eq!(
+        waits,
+        [1, 2, 4, 8, 16, 30, 30, 30].map(seconds),
+        "{attempts:?}"
+    );
     stream.abort();
 }
 
-/// Refuses twice, so the next wait would be 4 seconds. Then lets the source on, and drops it
-/// `connected` seconds after. Returns how long the stream waited before it tried again.
-async fn wait_after_a_connection_of(connected: u64) -> Duration {
+/// Refuses twice, so the next wait would be 4 seconds. Then lets the source on, and drops it after
+/// `connected` seconds. Checks how long the stream waits before it tries again.
+async fn assert_the_wait_after_a_connection_of(connected: u64, expected: Duration) {
     let server = Server::start(vec![
         Step::Hangup,
         Step::Hangup,
@@ -45,30 +81,41 @@ async fn wait_after_a_connection_of(connected: u64) -> Duration {
     .await;
     let (mut source, reader) = Source::start(FrameNumbers::default());
     let (stream, recorded) = spawn_stream(stream_config(server.port), reader);
-    // Connected at 3 seconds. The server closes at 8, but the stream only finds out when it writes.
-    sleep(seconds(3 + connected)).await;
-    source.feed(1.0);
-    sleep(seconds(60)).await;
+    until_waiting(&recorded, 1).await;
+    wait_out(seconds(1), &server).await;
+    until_waiting(&recorded, 2).await;
+    wait_out(seconds(2), &server).await;
+    until("the stream to go live", || {
+        times_in(&recorded, StreamState::Live) == 1
+    })
+    .await;
 
-    let recorded_statuses = statuses(&recorded);
-    let dropped_at = recorded_statuses
-        .iter()
-        .skip_while(|(_, status)| status.state != StreamState::Live)
-        .find(|(_, status)| status.state == StreamState::Reconnecting)
-        .expect("the stream never noticed the drop")
-        .0;
+    // The server hangs up after 5 seconds, but the stream only finds out when it writes. It writes
+    // when the encoder has audio, and looks for audio every 20 ms.
+    advance(seconds(connected)).await;
+    settle().await;
+    for _ in 0..40 {
+        if times_in(&recorded, StreamState::Reconnecting) == 3 {
+            break;
+        }
+        source.feed(0.25);
+        advance(Duration::from_millis(20)).await;
+        settle().await;
+    }
+
+    until_waiting(&recorded, 3).await;
+    wait_out(expected, &server).await;
     stream.abort();
-    server.attempts()[3] - dropped_at
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_connection_that_lasted_30_seconds_starts_the_backoff_over() {
-    assert_eq!(wait_after_a_connection_of(31).await, seconds(1));
+    assert_the_wait_after_a_connection_of(31, seconds(1)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_connection_that_lasted_less_does_not() {
-    assert_eq!(wait_after_a_connection_of(29).await, seconds(4));
+    assert_the_wait_after_a_connection_of(29, seconds(4)).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -82,20 +129,17 @@ async fn auth_forbidden_and_mount_not_found_are_not_retried() {
         let (_source, reader) = Source::start(FrameNumbers::default());
         let (stream, recorded) = spawn_stream(stream_config(server.port), reader);
 
-        let outcome = tokio::time::timeout(Duration::from_millis(500), stream).await;
+        until("the stream to end", || stream.is_finished()).await;
 
-        assert_eq!(
-            outcome.expect("the stream is still retrying").unwrap(),
-            expected
-        );
-
-        sleep(seconds(100)).await;
+        assert_eq!(stream.await.unwrap(), expected);
+        advance(seconds(100)).await;
+        settle().await;
         assert_eq!(server.attempts().len(), 1, "{status}");
-        let states: Vec<StreamState> = statuses(&recorded)
-            .iter()
-            .map(|(_, status)| status.state)
-            .collect();
-        assert_eq!(states, [StreamState::Connecting], "{status}");
+        assert_eq!(
+            times_in(&recorded, StreamState::Reconnecting),
+            0,
+            "{status}"
+        );
     }
 }
 
@@ -112,13 +156,16 @@ async fn the_other_errors_are_retried() {
         let server = Server::start(vec![Step::Reply(status), Step::Accept(None)]).await;
         let (_source, reader) = Source::start(FrameNumbers::default());
         let (stream, recorded) = spawn_stream(stream_config(server.port), reader);
+        until_waiting(&recorded, 1).await;
 
-        sleep(seconds(2)).await;
+        wait_out(seconds(1), &server).await;
 
+        until("the stream to go live", || {
+            times_in(&recorded, StreamState::Live) == 1
+        })
+        .await;
         let last = statuses(&recorded).pop().unwrap().1;
-        assert_eq!(last.state, StreamState::Live, "{status}");
         assert_eq!(last.last_error, Some(expected), "{status}");
-        assert_eq!(server.attempts().len(), 2, "{status}");
         stream.abort();
     }
 }
@@ -128,13 +175,16 @@ async fn a_dead_port_is_retried_like_any_network_error() {
     let port = free_port();
     let (_source, reader) = Source::start(FrameNumbers::default());
     let (stream, recorded) = spawn_stream(stream_config(port), reader);
-    sleep(seconds(2)).await;
+    until_waiting(&recorded, 1).await;
 
     let server = Server::start_on(port, vec![Step::Accept(None)]).await;
-    sleep(seconds(2)).await;
+    advance(seconds(1)).await;
 
+    until("the stream to go live", || {
+        times_in(&recorded, StreamState::Live) == 1
+    })
+    .await;
     let last = statuses(&recorded).pop().unwrap().1;
-    assert_eq!(last.state, StreamState::Live);
     assert!(matches!(last.last_error, Some(StreamError::Network(_))));
     assert_eq!(server.attempts().len(), 1);
     stream.abort();
@@ -144,14 +194,14 @@ async fn a_dead_port_is_retried_like_any_network_error() {
 async fn stopping_while_it_waits_for_a_retry_cancels_it() {
     let server = Server::start(Vec::new()).await;
     let (_source, reader) = Source::start(FrameNumbers::default());
-    let (stream, _) = spawn_stream(stream_config(server.port), reader);
-    sleep(Duration::from_millis(500)).await;
-    assert_eq!(server.attempts().len(), 1);
+    let (stream, recorded) = spawn_stream(stream_config(server.port), reader);
+    until_waiting(&recorded, 1).await;
 
     stream.abort();
     let _ = stream.await;
 
-    sleep(seconds(100)).await;
+    advance(seconds(100)).await;
+    settle().await;
     assert_eq!(server.attempts().len(), 1);
 }
 
@@ -159,16 +209,22 @@ async fn stopping_while_it_waits_for_a_retry_cancels_it() {
 async fn stopping_a_live_stream_hangs_up() {
     let server = Server::start(vec![Step::Accept(None)]).await;
     let (_source, reader) = Source::start(FrameNumbers::default());
-    let (stream, _) = spawn_stream(stream_config(server.port), reader);
-    sleep(seconds(1)).await;
+    let (stream, recorded) = spawn_stream(stream_config(server.port), reader);
+    until("the stream to go live", || {
+        times_in(&recorded, StreamState::Live) == 1
+    })
+    .await;
     assert!(!server.connections()[0].closed);
 
     stream.abort();
     let _ = stream.await;
 
-    sleep(Duration::from_millis(100)).await;
-    assert!(server.connections()[0].closed);
-    sleep(seconds(100)).await;
+    until("the server to see the hang up", || {
+        server.connections()[0].closed
+    })
+    .await;
+    advance(seconds(100)).await;
+    settle().await;
     assert_eq!(server.attempts().len(), 1);
 }
 
@@ -181,13 +237,25 @@ async fn the_newest_two_seconds_go_out_as_a_burst_and_older_audio_is_the_gap() {
     let port = free_port();
     let (stream, recorded) = spawn_stream(stream_config(port), reader);
     // Refused at 0 and 1 second. The server is back for the attempt at 3.
-    sleep(seconds(2)).await;
+    until_waiting(&recorded, 1).await;
+    advance(seconds(1)).await;
+    until_waiting(&recorded, 2).await;
     let server = Server::start_on(port, vec![Step::Accept(None)]).await;
-    sleep(seconds(2)).await;
+    advance(seconds(2)).await;
+    until("the stream to go live", || {
+        times_in(&recorded, StreamState::Live) == 1
+    })
+    .await;
 
+    let total_frames: u32 = 5 * 48_000;
+    let total_bytes = total_frames as usize * 4;
+    let gap_bytes = statuses(&recorded).pop().unwrap().1.gap_bytes as usize;
+    until("the burst to arrive", || {
+        server.connections()[0].body.len() + gap_bytes == total_bytes
+    })
+    .await;
     let body = server.connections()[0].body.clone();
     let numbers = frame_numbers(&body);
-    let total_frames: u32 = 5 * 48_000;
     let burst_bytes = 2 * FRAME_NUMBERS_BYTES_PER_SECOND;
     // The ring holds whole chunks of up to 4,096 frames, so the burst can fall short of 2 seconds.
     assert!(body.len() <= burst_bytes, "{} bytes", body.len());
@@ -200,12 +268,6 @@ async fn the_newest_two_seconds_go_out_as_a_burst_and_older_audio_is_the_gap() {
     assert!(
         numbers.windows(2).all(|pair| pair[1] == pair[0] + 1),
         "the audio is in order and whole"
-    );
-    let live = statuses(&recorded).pop().unwrap().1;
-    assert_eq!(live.state, StreamState::Live);
-    assert_eq!(
-        live.gap_bytes,
-        (total_frames as usize * 4 - body.len()) as u64
     );
     stream.abort();
 }

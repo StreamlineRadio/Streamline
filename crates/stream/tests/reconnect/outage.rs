@@ -19,15 +19,15 @@ async fn the_encoder_keeps_running_through_an_outage() {
     let (source, reader) = Source::start(FrameNumbers::default());
     let frames_encoded = Arc::clone(&source.frames_encoded);
     let encoder_status = Arc::clone(&source.status);
-    let feeder = source.feed_in_real_time();
+    let feeder = source.feed_continuously(0.2);
     let port = free_port();
     let (stream, recorded) = spawn_stream(
         icecast_config(port, "/live", PASSWORD, FRAME_NUMBERS_KBPS),
         reader,
     );
 
-    // Refused at 0 and 1 second. The server is back for the attempt at 3, with about 3 seconds of
-    // audio waiting.
+    // Refused at 0 and 1 second. The server is back for the attempt at 3. The audio comes at twice
+    // the pace of real time, so even a slow machine has more than the 2 seconds of burst waiting.
     sleep(Duration::from_secs(2)).await;
     let encoded_while_down = frames_encoded.load(Ordering::Acquire);
     assert!(

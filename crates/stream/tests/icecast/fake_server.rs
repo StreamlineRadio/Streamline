@@ -392,17 +392,6 @@ async fn stalled_server() -> StalledServer {
     }
 }
 
-/// Connects on the real clock, then freezes it. A frozen clock jumps ahead as soon as no socket
-/// is ready at that moment. macOS hands loopback data to the receiver a moment after the write, so
-/// a frozen clock times the handshake out before the server's answer arrives.
-async fn connect_then_freeze_the_clock(port: u16) -> IcecastClient {
-    let client = IcecastClient::connect(&icecast_config(port, "/live", PASSWORD))
-        .await
-        .unwrap();
-    tokio::time::pause();
-    client
-}
-
 /// Sends chunks until one fails. Returns the error and how many chunks went through.
 async fn send_until_it_fails(client: &mut IcecastClient) -> (StreamError, usize) {
     let mut sent = 0;
@@ -417,7 +406,6 @@ async fn send_until_it_fails(client: &mut IcecastClient) -> (StreamError, usize)
 /// Lets the server read everything it was sent, then checks that the client refuses to send on.
 /// Without that, the next send would put its bytes in the middle of the cut one.
 async fn assert_the_client_stays_unusable(client: &mut IcecastClient, server: StalledServer) {
-    tokio::time::resume();
     server.drain.send(()).unwrap();
     let mut last_count = u64::MAX;
     loop {
@@ -440,7 +428,9 @@ async fn assert_the_client_stays_unusable(client: &mut IcecastClient, server: St
 #[tokio::test]
 async fn a_server_that_stopped_reading_times_out_a_send_before_much_audio_is_buffered() {
     let server = stalled_server().await;
-    let mut client = connect_then_freeze_the_clock(server.port).await;
+    let mut client = IcecastClient::connect(&icecast_config(server.port, "/live", PASSWORD))
+        .await
+        .unwrap();
 
     let (failure, sent) =
         tokio::time::timeout(Duration::from_secs(60), send_until_it_fails(&mut client))
@@ -458,7 +448,9 @@ async fn a_server_that_stopped_reading_times_out_a_send_before_much_audio_is_buf
 #[tokio::test]
 async fn a_send_that_timed_out_leaves_the_client_unusable() {
     let server = stalled_server().await;
-    let mut client = connect_then_freeze_the_clock(server.port).await;
+    let mut client = IcecastClient::connect(&icecast_config(server.port, "/live", PASSWORD))
+        .await
+        .unwrap();
     let (failure, _) = send_until_it_fails(&mut client).await;
     assert!(matches!(failure, StreamError::Network(_)), "{failure:?}");
 
@@ -468,7 +460,9 @@ async fn a_send_that_timed_out_leaves_the_client_unusable() {
 #[tokio::test]
 async fn a_send_that_was_dropped_half_way_leaves_the_client_unusable() {
     let server = stalled_server().await;
-    let mut client = connect_then_freeze_the_clock(server.port).await;
+    let mut client = IcecastClient::connect(&icecast_config(server.port, "/live", PASSWORD))
+        .await
+        .unwrap();
     // Some systems take a whole large write into their buffers, so send chunks until one blocks.
     let dropped = tokio::time::timeout(Duration::from_secs(60), async {
         while tokio::time::timeout(Duration::from_millis(100), client.send(&[0; CHUNK]))

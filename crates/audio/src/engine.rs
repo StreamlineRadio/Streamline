@@ -12,6 +12,7 @@ use crate::block_ring::BlockWriter;
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
 use crate::levels::LevelWriter;
 use crate::priority::promote_to_realtime;
+use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
 
 const RENDER_THREAD: &str = "streamline-render";
@@ -31,7 +32,6 @@ pub trait Clock: Send + 'static {
 #[derive(Default)]
 struct EngineStats {
     blocks: AtomicU64,
-    late_blocks: AtomicU64,
     realtime_priority: AtomicBool,
     dropped_blocks: AtomicU64,
     fan_out_dropped_levels: AtomicU64,
@@ -44,6 +44,8 @@ pub struct StatsSnapshot {
     pub blocks: u64,
     /// Blocks that came due before the render thread got to them. Each went out as silence.
     pub late_blocks: u64,
+    /// Device callbacks that played silence because the output ring had no block for them.
+    pub device_underruns: u64,
     /// Oldest blocks the output ring dropped because the consumer fell behind.
     pub dropped_blocks: u64,
     /// Oldest levels the fan-out feed dropped because the fan-out thread fell behind.
@@ -70,6 +72,7 @@ impl StatsSnapshot {
 pub struct Engine {
     graphs: GraphSender,
     stats: Arc<EngineStats>,
+    xruns: XrunCounters,
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -85,6 +88,7 @@ impl Engine {
     ) -> io::Result<Self> {
         let (graphs, receiver) = swap_channel();
         let stats = Arc::new(EngineStats::default());
+        let xruns = XrunCounters::default();
         let running = Arc::new(AtomicBool::new(true));
         let render = RenderThread {
             graph: Box::new(graph),
@@ -92,6 +96,7 @@ impl Engine {
             output,
             levels,
             stats: stats.clone(),
+            xruns: xruns.clone(),
         };
         let thread_running = running.clone();
         let thread = thread::Builder::new()
@@ -109,6 +114,7 @@ impl Engine {
         Ok(Self {
             graphs,
             stats,
+            xruns,
             running,
             thread: Some(thread),
         })
@@ -125,10 +131,16 @@ impl Engine {
         self.graphs.collect();
     }
 
+    /// The handle a device callback records its underruns into. Health reads them with `stats()`.
+    pub fn xruns(&self) -> XrunCounters {
+        self.xruns.clone()
+    }
+
     pub fn stats(&self) -> StatsSnapshot {
         StatsSnapshot {
             blocks: self.stats.blocks.load(Ordering::Relaxed),
-            late_blocks: self.stats.late_blocks.load(Ordering::Relaxed),
+            late_blocks: self.xruns.late_blocks(),
+            device_underruns: self.xruns.device_underruns(),
             dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
             fan_out_dropped_levels: self.stats.fan_out_dropped_levels.load(Ordering::Relaxed),
             render_nanos: self.stats.render_nanos.load(Ordering::Relaxed),
@@ -152,6 +164,7 @@ struct RenderThread {
     output: BlockWriter,
     levels: LevelWriter,
     stats: Arc<EngineStats>,
+    xruns: XrunCounters,
 }
 
 impl RenderThread {
@@ -160,7 +173,7 @@ impl RenderThread {
             thread::sleep(PER_BLOCK_SLEEP);
             let due = clock.wait();
             for _ in 1..due {
-                self.stats.late_blocks.fetch_add(1, Ordering::Relaxed);
+                self.xruns.record_late_block();
                 self.deliver(SILENCE);
             }
             if due == 0 {
@@ -265,6 +278,18 @@ mod tests {
         assert_eq!(output.pop(), Some(SILENCE));
         assert_eq!(output.pop(), Some(filled(0.5)));
         assert_eq!(engine.stats().late_blocks, 2);
+        assert_eq!(engine.xruns().late_blocks(), 2);
+    }
+
+    #[test]
+    fn device_underruns_recorded_through_the_handle_show_in_the_stats() {
+        let (engine, _ticks, _output) = start(constant_graph(0.5), 8);
+
+        engine.xruns().record_device_underrun();
+        engine.xruns().record_device_underrun();
+
+        assert_eq!(engine.stats().device_underruns, 2);
+        assert_eq!(engine.stats().late_blocks, 0);
     }
 
     #[test]

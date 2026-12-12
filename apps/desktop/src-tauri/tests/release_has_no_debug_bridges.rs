@@ -6,11 +6,14 @@
 use std::path::Path;
 use std::process::Command;
 
-/// Strings from the code of each debug-only tool. The bridge's permission names stay in release
-/// builds, because tauri-build reads the permissions of every dependency. Its code is what must
-/// not: the log line is from its setup, the other from the script it injects into every webview.
-const DEBUG_ONLY_MARKERS: [&str; 3] = [
+/// Strings from the code of each debug-only tool. The first two are dev-inspect's: the file it
+/// writes for clients, and the name of one of its fault injection methods. The MCP bridge's
+/// permission names stay in release builds, because tauri-build reads the permissions of every
+/// dependency. Its code is what must not: the log line is from its setup, the other from the
+/// script it injects into every webview.
+const DEBUG_ONLY_MARKERS: [&str; 4] = [
     streamline_dev_inspect::DISCOVERY_FILE,
+    "stall_db_writer",
     "MCP Bridge plugin initialized",
     "__MCP_BRIDGE_READY__",
 ];

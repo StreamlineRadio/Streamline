@@ -178,7 +178,7 @@ fn real_device_missing_id_fails_and_leaves_the_open_one_playing() {
     let mut sink = setup.engine.output_sink(setup.clock.clone()).unwrap();
     sink.open(chosen_device().as_deref()).unwrap();
     wait_for_device_clock(&setup.clock);
-    let queued_before = setup.engine.stats().blocks;
+    let blocks_before = setup.engine.stats().blocks;
 
     let listed_id = &list_output_devices().unwrap()[0].id;
     let error = sink.open(Some(&format!("{listed_id}-missing"))).err();
@@ -188,7 +188,7 @@ fn real_device_missing_id_fails_and_leaves_the_open_one_playing() {
     assert!(error.is_some());
     assert_eq!(setup.clock.source(), ClockSource::Device);
     assert!(!setup.clock.is_lost());
-    assert!(setup.engine.stats().blocks > queued_before + 10);
+    assert!(setup.engine.stats().blocks > blocks_before + 10);
     assert_eq!(setup.engine.stats().sink_dropped_blocks, 0);
 }
 

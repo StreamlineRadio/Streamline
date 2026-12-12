@@ -24,6 +24,8 @@ pub enum SinkError {
     Device(#[from] DeviceError),
     #[error("the engine is not running")]
     EngineStopped,
+    #[error("the engine has not picked up the last device change yet")]
+    EngineBehind,
 }
 
 /// The ring of the open device, and the clock that says when to feed it.
@@ -123,12 +125,18 @@ impl SinkControl {
         Arc::clone(&self.counters)
     }
 
-    /// Drops the writers the render thread has swapped out, and says whether it will take
-    /// another one: it is running, and not so far behind that the queue is full. `send` needs a
-    /// yes.
-    fn ready(&mut self) -> bool {
+    /// Drops the writers the render thread has swapped out, and checks that it will take another
+    /// one: it is running, and has not left so many pending that the queue is full. `send`
+    /// needs an `Ok`.
+    fn ready(&mut self) -> Result<(), SinkError> {
         while self.retired.pop().is_ok() {}
-        !self.writers.is_abandoned() && !self.writers.is_full()
+        if self.writers.is_abandoned() {
+            Err(SinkError::EngineStopped)
+        } else if self.writers.is_full() {
+            Err(SinkError::EngineBehind)
+        } else {
+            Ok(())
+        }
     }
 
     /// Queues a writer for the render thread, or `None` to stop feeding.
@@ -160,11 +168,13 @@ impl OutputSink {
     /// one plays, and the clock moves to the new one. When this fails, the device that was open
     /// keeps playing.
     pub fn open(&mut self, device_id: Option<&str>) -> Result<(), SinkError> {
-        if !self.control.ready() {
-            return Err(SinkError::EngineStopped);
-        }
-        let writer = self.device.open(device_id)?;
+        self.control.ready()?;
+        let (prepared, writer) = self.device.prepare(device_id)?;
+        // The engine must have the new ring before the new device is its clock: a block it
+        // rendered for the new device before that would go to the old, dead ring.
+        self.device.close();
         self.install(writer);
+        self.device.start(prepared);
         Ok(())
     }
 
@@ -178,7 +188,7 @@ impl OutputSink {
     /// Closes the device. The engine goes on with the timer as its clock.
     pub fn close(&mut self) {
         self.device.close();
-        if self.control.ready() {
+        if self.control.ready().is_ok() {
             self.control.send(None);
         }
     }
@@ -365,7 +375,7 @@ mod tests {
         assert_eq!(take_all(&mut first_ring), frames_of(1.0));
         assert_eq!(take_all(&mut second_ring), frames_of(2.0));
         assert!(!first_ring.is_abandoned(), "the render thread freed it");
-        assert!(control.ready());
+        assert!(control.ready().is_ok());
         assert!(
             first_ring.is_abandoned(),
             "the control side did not free it"
@@ -385,7 +395,7 @@ mod tests {
 
         assert_eq!(take_all(&mut ring), frames_of(1.0));
         assert_eq!(control.counters().queued_frames(), 0);
-        assert!(control.ready());
+        assert!(control.ready().is_ok());
         assert!(ring.is_abandoned());
     }
 
@@ -409,7 +419,7 @@ mod tests {
             take_all(&mut last_ring).is_empty(),
             "swapped in on a full way back"
         );
-        assert!(control.ready());
+        assert!(control.ready().is_ok());
         feed.push(&filled(0.5));
 
         assert_eq!(take_all(&mut last_ring), frames_of(0.5));
@@ -480,13 +490,12 @@ mod tests {
     }
 
     /// A device that takes a block whenever its ring has one, so what it hears doesn't depend
-    /// on how the scheduler treats the render thread. Attaches the clock before it starts.
-    fn start_device(
+    /// on how the scheduler treats the render thread. Gives back what it heard and the ring.
+    fn run_device(
         state: &Arc<ClockState>,
         mut ring: Consumer<f32>,
         blocks: usize,
-    ) -> JoinHandle<Vec<f32>> {
-        state.attach();
+    ) -> JoinHandle<(Vec<f32>, Consumer<f32>)> {
         let state = Arc::clone(state);
         thread::spawn(move || {
             let mut heard = Vec::new();
@@ -499,8 +508,30 @@ mod tests {
                 heard.extend(chunk);
                 state.advance(BLOCK_FRAMES as u32);
             }
-            heard
+            (heard, ring)
         })
+    }
+
+    /// Like `run_device`, for a device that is new: attaches the clock first. Call `install`
+    /// before it, as `OutputSink::open` hands the engine the ring before the clock attaches.
+    fn start_device(
+        state: &Arc<ClockState>,
+        ring: Consumer<f32>,
+        blocks: usize,
+    ) -> JoinHandle<(Vec<f32>, Consumer<f32>)> {
+        state.attach();
+        run_device(state, ring, blocks)
+    }
+
+    /// Checks interleaved frames count up by one with the same value on both channels. Returns
+    /// the first and the last.
+    fn assert_ramp(samples: &[f32]) -> (f32, f32) {
+        let frames = samples.as_chunks::<2>().0;
+        for pair in frames.windows(2) {
+            assert_eq!(pair[0][0], pair[0][1]);
+            assert_eq!(pair[1][0], pair[0][0] + 1.0, "a gap or a repeat");
+        }
+        (frames[0][0], frames[frames.len() - 1][0])
     }
 
     /// Splits what a device heard into the silence its ring started with and the counted frames
@@ -508,12 +539,7 @@ mod tests {
     fn counted_frames(heard: &[f32]) -> (f32, f32) {
         let (silence, counted) = heard.split_at(PRIMED_FRAMES * CHANNELS);
         assert!(silence.iter().all(|sample| *sample == 0.0));
-        let frames = counted.as_chunks::<2>().0;
-        for pair in frames.windows(2) {
-            assert_eq!(pair[0][0], pair[0][1]);
-            assert_eq!(pair[1][0], pair[0][0] + 1.0, "a gap or a repeat");
-        }
-        (frames[0][0], frames[frames.len() - 1][0])
+        assert_ramp(counted)
     }
 
     #[test]
@@ -522,10 +548,10 @@ mod tests {
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
         let (writer, ring) = device_ring(PRIMED_FRAMES);
-        let device = start_device(&state, ring, 60);
         sink.install(writer);
+        let device = start_device(&state, ring, 60);
 
-        let heard = device.join().unwrap();
+        let (heard, _ring) = device.join().unwrap();
 
         assert_eq!(state.source(), ClockSource::Device);
         assert_eq!(heard.len(), 60 * BLOCK_FRAMES * CHANNELS);
@@ -539,15 +565,14 @@ mod tests {
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
         let (first_writer, first_ring) = device_ring(PRIMED_FRAMES);
-        let first_device = start_device(&state, first_ring, 40);
         sink.install(first_writer);
-        let (_, last_heard_on_first) = counted_frames(&first_device.join().unwrap());
+        let first_device = start_device(&state, first_ring, 40);
+        let (_, last_heard_on_first) = counted_frames(&first_device.join().unwrap().0);
 
-        // What `open` does for the new device: attach the clock, then hand over the ring.
         let (second_writer, second_ring) = device_ring(PRIMED_FRAMES);
-        let second_device = start_device(&state, second_ring, 40);
         sink.install(second_writer);
-        let (first_heard_on_second, _) = counted_frames(&second_device.join().unwrap());
+        let second_device = start_device(&state, second_ring, 40);
+        let (first_heard_on_second, _) = counted_frames(&second_device.join().unwrap().0);
 
         assert_eq!(state.source(), ClockSource::Device);
         assert!(
@@ -579,24 +604,70 @@ mod tests {
     }
 
     #[test]
-    fn the_stats_handle_reads_what_the_sink_counts() {
+    fn the_stats_handle_counts_the_blocks_a_ring_with_no_room_dropped() {
         let state = ClockState::new();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let handle = engine.stats_handle();
         let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
         let (writer, ring) = device_ring(PRIMED_FRAMES);
-        // The device only takes 10 blocks, so the engine's blocks pile up in the ring.
-        let device = start_device(&state, ring, 10);
+        let free_blocks =
+            (ring.buffer().capacity() / (BLOCK_FRAMES * CHANNELS)) - PRIMED_FRAMES / BLOCK_FRAMES;
         sink.install(writer);
-        device.join().unwrap();
+        state.attach();
+
+        // A device that takes frames from the clock and nothing from its ring.
+        for _ in 0..free_blocks + 5 {
+            state.advance(BLOCK_FRAMES as u32);
+        }
 
         wait_until(
-            || handle.snapshot().sink_queued_frames > 0,
-            "nothing was queued",
+            || handle.snapshot().sink_dropped_blocks == 5,
+            "the dropped blocks were not counted",
+        );
+    }
+
+    #[test]
+    fn a_device_that_stalls_and_calls_back_again_is_fed_again() {
+        let state = ClockState::new();
+        let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
+        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let (writer, ring) = device_ring(PRIMED_FRAMES);
+        sink.install(writer);
+        let (heard, ring) = start_device(&state, ring, 20).join().unwrap();
+        let (_, last_heard_before) = counted_frames(&heard);
+        // The device calls back no more: after the watchdog's 100 ms the timer is the clock.
+        wait_until(
+            || state.is_lost() && state.source() == ClockSource::Timer,
+            "the stall went unnoticed",
         );
 
-        assert_eq!(handle.snapshot().sink_dropped_blocks, 0);
-        assert_eq!(engine.stats(), handle.snapshot());
+        // It calls back again, with the same ring.
+        let (heard, _ring) = run_device(&state, ring, 30).join().unwrap();
+
+        assert!(!state.is_lost());
+        assert_eq!(state.source(), ClockSource::Device);
+        // First the blocks that were waiting in the ring, then what the engine renders now.
+        let (waiting, fed_again) = heard.split_at(PRIMED_FRAMES * CHANNELS);
+        let (first_waiting, last_waiting) = assert_ramp(waiting);
+        let (first_fed_again, _) = assert_ramp(fed_again);
+        assert_eq!(first_waiting, last_heard_before + 1.0);
+        assert!(first_fed_again > last_waiting, "the song went back");
+        assert_eq!(fed_again.len(), 26 * BLOCK_FRAMES * CHANNELS);
+        assert_eq!(engine.stats().sink_dropped_blocks, 0);
+    }
+
+    #[test]
+    fn a_queue_the_engine_has_not_emptied_is_not_a_stopped_engine() {
+        let state = ClockState::new();
+        let (mut control, feed) = sink_link();
+        for _ in 0..PENDING_WRITERS {
+            control.send(Some(writer_for(&state, 0).0));
+        }
+
+        assert!(matches!(control.ready(), Err(SinkError::EngineBehind)));
+
+        drop(feed);
+        assert!(matches!(control.ready(), Err(SinkError::EngineStopped)));
     }
 
     #[test]

@@ -57,7 +57,8 @@ pub struct StatsSnapshot {
     pub sink_dropped_blocks: u64,
     /// Frames the output device's ring held right after the last block went in, and 0 while the
     /// clock is the timer. What the device has taken since is not subtracted, so this reads up
-    /// to a block high. These frames are rendered and not yet heard: a playhead subtracts them.
+    /// to one callback high. The host's own buffer after the callback is not in it either. These
+    /// frames are rendered and not yet heard: a playhead subtracts them, and the host buffer.
     pub sink_queued_frames: u64,
     /// Oldest levels the fan-out feed dropped because the fan-out thread fell behind.
     pub fan_out_dropped_levels: u64,

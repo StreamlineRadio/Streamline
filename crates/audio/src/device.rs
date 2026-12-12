@@ -36,7 +36,7 @@ const SAMPLE_FORMATS: [SampleFormat; 3] = [SampleFormat::F32, SampleFormat::I32,
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputDevice {
     /// Stable across restarts and the same on every refresh: store it, never the name or the
-    /// position in the list. Hand it to `DeviceOutput::open`.
+    /// position in the list. Hand it to `DeviceOutput::prepare`.
     pub id: String,
     pub name: String,
     pub is_default: bool,
@@ -323,6 +323,15 @@ struct OpenStream {
     live: Arc<AtomicBool>,
 }
 
+/// A stream that is built and playing silence, waiting for `DeviceOutput::start`.
+pub struct PreparedOutput {
+    open_stream: OpenStream,
+    buffer_frames: Option<u32>,
+    device: String,
+    channels: cpal::ChannelCount,
+    format: SampleFormat,
+}
+
 /// The open output device, and the engine clock while it is open. Dropping it closes the device
 /// and hands the clock back to the timer without counting a loss.
 pub struct DeviceOutput {
@@ -343,11 +352,14 @@ impl DeviceOutput {
         }
     }
 
-    /// Opens the device with this id, from `list_output_devices`, or the host's default device
-    /// for `None`, and returns the writer for its ring. The device that was open before is
-    /// closed once the new one is built and playing: when this fails, it keeps playing and its
-    /// writer stays valid.
-    pub fn open(&mut self, device_id: Option<&str>) -> Result<DeviceWriter, DeviceError> {
+    /// Builds the stream on the device with this id, from `list_output_devices`, or the host's
+    /// default device for `None`, and plays it silent. Returns the writer for its ring, and the
+    /// stream to pass to `start`. The device that is open keeps playing, and stays the clock
+    /// until `start`: when this fails, nothing changed.
+    pub fn prepare(
+        &mut self,
+        device_id: Option<&str>,
+    ) -> Result<(PreparedOutput, DeviceWriter), DeviceError> {
         let device = find_device(device_id)?;
         let range = choose_config(
             device
@@ -362,24 +374,39 @@ impl DeviceOutput {
             .map_err(DeviceError::Open)?;
 
         open_stream.stream.play().map_err(DeviceError::Open)?;
+        let prepared = PreparedOutput {
+            open_stream,
+            buffer_frames: match buffer_size {
+                BufferSize::Fixed(frames) => Some(frames),
+                BufferSize::Default => None,
+            },
+            device: device
+                .id()
+                .map_or_else(|_| String::new(), |id| id.to_string()),
+            channels: range.channels(),
+            format: range.sample_format(),
+        };
+        Ok((prepared, writer))
+    }
+
+    /// Makes the prepared stream the open device and the engine's clock, and closes the device
+    /// that was open. To get the writer to the engine first, call `close` and hand it over
+    /// before this: the engine may render for the new device as soon as this returns.
+    pub fn start(&mut self, prepared: PreparedOutput) {
         // The new stream plays silence until it is live, and the old one is not live any more
         // when it drops, so neither reaches the clock while the device changes.
         self.close();
         self.clock.attach();
-        open_stream.live.store(true, Ordering::Release);
-        self.buffer_frames = match buffer_size {
-            BufferSize::Fixed(frames) => Some(frames),
-            BufferSize::Default => None,
-        };
+        prepared.open_stream.live.store(true, Ordering::Release);
+        self.buffer_frames = prepared.buffer_frames;
         tracing::info!(
-            device = %device.id().map_or_else(|_| String::new(), |id| id.to_string()),
-            channels = range.channels(),
-            format = %range.sample_format(),
+            device = %prepared.device,
+            channels = prepared.channels,
+            format = %prepared.format,
             buffer_frames = ?self.buffer_frames,
             "output device open"
         );
-        self.stream = Some(open_stream);
-        Ok(writer)
+        self.stream = Some(prepared.open_stream);
     }
 
     pub fn close(&mut self) {

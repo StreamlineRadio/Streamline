@@ -15,9 +15,11 @@ concurrency:
 jobs:
   # tauri-driver has no macOS WebDriver to talk to. The Windows runner has WebView2 but needs a matching msedgedriver,
   # which this job doesn't set up yet.
+  # The WebKit WebDriver package is called webkitgtk-webdriver on Ubuntu 26.04 and webkit2gtk-driver before, so the
+  # image is pinned.
   linux:
     name: E2E (Linux)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,6 +37,8 @@ jobs:
             webkitgtk-webdriver xvfb
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: e2e
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
@@ -46,6 +50,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       # The rust cache keeps ~/.cargo/bin, so this is a no-op after the first run.
-      - run: cargo install tauri-driver --locked
+      - run: cargo install tauri-driver --locked --version 2.2.0
 
       - run: xvfb-run --auto-servernum pnpm e2e

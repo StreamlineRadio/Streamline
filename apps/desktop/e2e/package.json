@@ -6,7 +6,7 @@
 	"type": "module",
 	"scripts": {
 		"build-app": "pnpm --workspace-root tauri build --debug --no-bundle",
-		"e2e": "pnpm build-app && node --test \"src/*.e2e.ts\"",
+		"e2e": "pnpm build-app && node --test --test-timeout=60000 \"src/*.e2e.ts\"",
 		"check": "tsc --noEmit",
 		"lint": "prettier --check . && eslint .",
 		"lint:fix": "prettier --write . && eslint --fix ."

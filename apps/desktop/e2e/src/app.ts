@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { DevInspect } from './dev-inspect.ts';
 import { waitUntil } from './wait.ts';
 import { Session } from './webdriver.ts';
@@ -46,7 +47,39 @@ interface Driver {
 	stop: () => Promise<void>;
 }
 
-const startDriver = async (dataDir: string): Promise<Driver> => {
+const DRIVER_START_ATTEMPTS = 3;
+const DRIVER_SETTLE_MS = 300;
+
+class DriverExitedError extends Error {}
+
+const liveDrivers = new Set<ChildProcess>();
+
+const killGroup = (driverProcess: ChildProcess): void => {
+	if (driverProcess.pid === undefined) return;
+	try {
+		if (process.platform === 'win32') driverProcess.kill();
+		else process.kill(-driverProcess.pid, 'SIGTERM');
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err;
+	}
+};
+
+const killLiveDrivers = (): void => liveDrivers.forEach(killGroup);
+
+process.once('exit', killLiveDrivers);
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+	process.once(signal, () => {
+		killLiveDrivers();
+		process.kill(process.pid, signal);
+	});
+}
+
+/**
+ * The driver is the leader of a process group of its own, with the native driver and the app in
+ * it. Every stop kills the whole group, also when the driver itself has exited: tauri-driver exits
+ * without a word when its port is taken, and leaves the native driver running.
+ */
+const spawnDriver = async (dataDir: string): Promise<Driver> => {
 	const port = await freePort();
 	const nativePort = await freePort();
 	const driverProcess = spawn(
@@ -58,43 +91,65 @@ const startDriver = async (dataDir: string): Promise<Driver> => {
 			detached: process.platform !== 'win32'
 		}
 	);
+	liveDrivers.add(driverProcess);
 	let output = '';
 	for (const stream of [driverProcess.stdout, driverProcess.stderr]) {
 		stream.on('data', (chunk) => (output = (output + chunk).slice(-OUTPUT_KEPT_CHARS)));
 	}
+	let hasExited = false;
 	const exited = new Promise<void>((resolve) => {
-		driverProcess.once('exit', () => resolve());
+		driverProcess.once('exit', () => {
+			hasExited = true;
+			resolve();
+		});
 		driverProcess.once('error', () => resolve());
 	});
-	const spawnFailed = new Promise<never>((_, reject) =>
+	const failed = new Promise<never>((_, reject) => {
 		driverProcess.once('error', (err) =>
 			reject(
 				new Error(`cannot start tauri-driver (cargo install tauri-driver --locked): ${err.message}`)
 			)
-		)
-	);
-	process.once('exit', () => killGroup(driverProcess));
-	const url = `http://127.0.0.1:${port}`;
-	const ready = waitUntil('tauri-driver', () =>
-		fetch(`${url}/status`).then((response) => response.ok)
-	);
-	await Promise.race([ready, spawnFailed]).catch(async (err) => {
-		await stopProcess(driverProcess, exited);
-		throw new Error(`${err.message}\ntauri-driver said:\n${output}`, { cause: err });
+		);
+		driverProcess.once('exit', (code, signal) =>
+			reject(
+				new DriverExitedError(`tauri-driver exited with ${code ?? signal} before it was ready`)
+			)
+		);
 	});
-	return { url, output: () => output, stop: () => stopProcess(driverProcess, exited) };
+	const stop = async () => {
+		killGroup(driverProcess);
+		await exited;
+		liveDrivers.delete(driverProcess);
+	};
+	const url = `http://127.0.0.1:${port}`;
+	// Another run's driver may have taken the port since freePort found it free. Then ours exits
+	// within a few milliseconds, but the status of the other one is already answering. So ours has to
+	// outlive the first answer by DRIVER_SETTLE_MS.
+	const ready = waitUntil('tauri-driver', async () => {
+		const response = await fetch(`${url}/status`, { signal: AbortSignal.timeout(2000) });
+		return response.ok && !hasExited;
+	});
+	try {
+		await Promise.race([ready, failed]);
+		await Promise.race([sleep(DRIVER_SETTLE_MS), failed]);
+	} catch (err) {
+		await stop();
+		const message = `${err instanceof Error ? err.message : err}\ntauri-driver said:\n${output}`;
+		throw new (err instanceof DriverExitedError ? DriverExitedError : Error)(message, {
+			cause: err
+		});
+	}
+	return { url, output: () => output, stop };
 };
 
-/** Takes the driver's whole process group with it: the native driver, and the app if it is still open. */
-const stopProcess = async (driverProcess: ChildProcess, exited: Promise<void>): Promise<void> => {
-	killGroup(driverProcess);
-	await exited;
-};
-
-const killGroup = (driverProcess: ChildProcess): void => {
-	if (driverProcess.exitCode !== null || driverProcess.pid === undefined) return;
-	if (process.platform === 'win32') driverProcess.kill();
-	else process.kill(-driverProcess.pid, 'SIGTERM');
+const startDriver = async (dataDir: string): Promise<Driver> => {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await spawnDriver(dataDir);
+		} catch (err) {
+			if (!(err instanceof DriverExitedError) || attempt === DRIVER_START_ATTEMPTS) throw err;
+		}
+	}
 };
 
 /**

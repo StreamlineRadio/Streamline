@@ -5,16 +5,18 @@ use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
 use streamline_encode::{
-    ByteReader, Codec, CodecError, Encoder, EncoderStatus, INPUT_CHANNELS, INPUT_SAMPLE_RATE,
-    PcmFormat, PcmWriter,
+    BitrateMode, ByteReader, Codec, CodecError, Encoder, EncoderStatus, INPUT_CHANNELS,
+    INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat, PcmWriter,
 };
 use streamline_stream::{IcecastConfig, StreamError, StreamStatus, stream_with_reconnect};
 use tokio::task::JoinHandle;
 
 pub const PASSWORD: &str = "s3cret-pass-1234";
-/// Bytes per second of the [`FrameNumbers`] codec: 4 bytes for each of the 48,000 frames.
+/// The bitrate of the [`FrameNumbers`] codec: 4 bytes for each of the 48,000 frames a second.
 pub const FRAME_NUMBERS_KBPS: u32 = 1_536;
 pub const FRAME_NUMBERS_BYTES_PER_SECOND: usize = 192_000;
+/// The bitrate of [`mp3_codec`].
+pub const MP3_KBPS: u32 = 128;
 
 pub fn icecast_config(port: u16, mount: &str, password: &str, bitrate_kbps: u32) -> IcecastConfig {
     IcecastConfig {
@@ -35,11 +37,37 @@ pub fn icecast_config(port: u16, mount: &str, password: &str, bitrate_kbps: u32)
     }
 }
 
+/// MP3 at 128 kbps, as the app makes it.
+pub fn mp3_codec() -> Mp3Codec {
+    let format = PcmFormat {
+        sample_rate: INPUT_SAMPLE_RATE,
+        channels: 2,
+    };
+    Mp3Codec::new(MP3_KBPS, BitrateMode::Constant, format).unwrap()
+}
+
 /// Writes the number of each input frame as 4 big-endian bytes, so a test can tell which audio
 /// reached the server.
-#[derive(Default)]
 pub struct FrameNumbers {
     next_frame: u32,
+    /// The bitrate the codec tells the encoder. It sizes the byte ring, and a smaller one than the
+    /// real 1,536 kbps makes the ring overflow sooner.
+    reported_kbps: u32,
+}
+
+impl Default for FrameNumbers {
+    fn default() -> Self {
+        Self::reporting(FRAME_NUMBERS_KBPS)
+    }
+}
+
+impl FrameNumbers {
+    pub fn reporting(reported_kbps: u32) -> Self {
+        Self {
+            next_frame: 0,
+            reported_kbps,
+        }
+    }
 }
 
 impl Codec for FrameNumbers {
@@ -51,7 +79,7 @@ impl Codec for FrameNumbers {
     }
 
     fn bitrate_kbps(&self) -> u32 {
-        FRAME_NUMBERS_KBPS
+        self.reported_kbps
     }
 
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -231,12 +259,14 @@ pub async fn eventually(what: &str, limit: Duration, mut condition: impl FnMut()
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
-// The next three are for tests on paused time. They keep the clock still unless the test moves it.
-// A paused clock jumps ahead by itself whenever every task is waiting, and that includes waiting
-// for a socket, so the client's own timeouts would fire while the server is still answering.
+// The next two are for tests on paused time, and they are what makes real sockets safe in them. A
+// paused clock jumps ahead by itself whenever every task is waiting, and that includes waiting for
+// a socket, so the client's own timeouts would fire while the server is still answering. A test
+// must not `sleep`, `timeout` or `.await` I/O itself: it waits with these, and moves the clock
+// with `tokio::time::advance`.
 
 /// Waits until `condition` holds, without moving the clock. The task stays runnable, so the
-/// runtime never jumps the clock.
+/// runtime never jumps the clock. It gives up after 10 s of real time.
 pub async fn until(what: &str, mut condition: impl FnMut() -> bool) {
     let started = Instant::now();
     while !condition() {

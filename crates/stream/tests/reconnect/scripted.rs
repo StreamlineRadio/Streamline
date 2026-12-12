@@ -1,16 +1,26 @@
 //! The stream against servers that fail on a script. These tests run on a paused clock that only
 //! moves when the test says so: the waits of 1 to 30 seconds take no real time, and the delays can
 //! be checked to the millisecond.
+//!
+//! They use real sockets, and that is only safe while the test never waits for I/O or for a timer
+//! on its own. A paused clock jumps to the next timer whenever every task is idle, and a task that
+//! waits for a socket is idle: the client's 10 s handshake timeout would fire while the server is
+//! still answering. So a test waits with `until` and `settle`, which keep a task runnable, and
+//! moves the clock with `advance`. Never `sleep`, never `timeout`, never a plain `.await` on I/O
+//! in the test body. (This is what broke on macOS and Windows with `sleep`.)
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use streamline_encode::ByteReader;
 use streamline_stream::{IcecastConfig, StreamError, StreamState};
+use tokio::task::JoinHandle;
 use tokio::time::advance;
 
 use crate::server::{Server, Step, free_port};
 use crate::support::{
     FRAME_NUMBERS_BYTES_PER_SECOND, FRAME_NUMBERS_KBPS, FrameNumbers, PASSWORD, Recorded, Source,
-    frame_numbers, icecast_config, settle, spawn_stream, statuses, times_in, until,
+    frame_numbers, icecast_config, mp3_codec, settle, spawn_stream, statuses, times_in, until,
 };
 
 fn stream_config(port: u16) -> IcecastConfig {
@@ -131,7 +141,7 @@ async fn auth_forbidden_and_mount_not_found_are_not_retried() {
 
         until("the stream to end", || stream.is_finished()).await;
 
-        assert_eq!(stream.await.unwrap(), expected);
+        assert_eq!(stream.await.unwrap(), expected.clone());
         advance(seconds(100)).await;
         settle().await;
         assert_eq!(server.attempts().len(), 1, "{status}");
@@ -228,15 +238,14 @@ async fn stopping_a_live_stream_hangs_up() {
     assert_eq!(server.attempts().len(), 1);
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_newest_two_seconds_go_out_as_a_burst_and_older_audio_is_the_gap() {
-    let (mut source, reader) = Source::start(FrameNumbers::default());
-    source.feed(5.0);
-    // Stopping the encoder makes sure its last chunk is in the ring.
-    drop(source);
+/// Refuses the first two attempts, then has the server back for the third, at 3 seconds. Returns
+/// the server and what it got, once the stream is live and has sent all there was to send.
+async fn connect_after_an_outage(
+    reader: ByteReader,
+    total_bytes: usize,
+) -> (Server, Vec<u8>, u64, JoinHandle<StreamError>) {
     let port = free_port();
     let (stream, recorded) = spawn_stream(stream_config(port), reader);
-    // Refused at 0 and 1 second. The server is back for the attempt at 3.
     until_waiting(&recorded, 1).await;
     advance(seconds(1)).await;
     until_waiting(&recorded, 2).await;
@@ -246,20 +255,18 @@ async fn the_newest_two_seconds_go_out_as_a_burst_and_older_audio_is_the_gap() {
         times_in(&recorded, StreamState::Live) == 1
     })
     .await;
-
-    let total_frames: u32 = 5 * 48_000;
-    let total_bytes = total_frames as usize * 4;
-    let gap_bytes = statuses(&recorded).pop().unwrap().1.gap_bytes as usize;
-    until("the burst to arrive", || {
-        server.connections()[0].body.len() + gap_bytes == total_bytes
+    let gap_bytes = statuses(&recorded).pop().unwrap().1.gap_bytes;
+    until("everything that was not skipped to arrive", || {
+        server.connections()[0].body.len() as u64 + gap_bytes == total_bytes as u64
     })
     .await;
     let body = server.connections()[0].body.clone();
-    let numbers = frame_numbers(&body);
-    let burst_bytes = 2 * FRAME_NUMBERS_BYTES_PER_SECOND;
-    // The ring holds whole chunks of up to 4,096 frames, so the burst can fall short of 2 seconds.
-    assert!(body.len() <= burst_bytes, "{} bytes", body.len());
-    assert!(body.len() > burst_bytes - 4_096 * 4, "{} bytes", body.len());
+    (server, body, gap_bytes, stream)
+}
+
+/// The frame numbers in `body` are the newest ones, in order and whole.
+fn assert_the_newest_audio(body: &[u8], total_frames: u32) {
+    let numbers = frame_numbers(body);
     assert_eq!(
         numbers.last(),
         Some(&(total_frames - 1)),
@@ -269,5 +276,76 @@ async fn the_newest_two_seconds_go_out_as_a_burst_and_older_audio_is_the_gap() {
         numbers.windows(2).all(|pair| pair[1] == pair[0] + 1),
         "the audio is in order and whole"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_newest_two_seconds_go_out_as_a_burst_and_older_audio_is_the_gap() {
+    let (mut source, reader) = Source::start(FrameNumbers::default());
+    source.feed(5.0);
+    // Stopping the encoder makes sure its last chunk is in the ring.
+    drop(source);
+    let total_frames: u32 = 5 * 48_000;
+
+    let (_server, body, gap_bytes, stream) =
+        connect_after_an_outage(reader, total_frames as usize * 4).await;
+
+    let burst_bytes = 2 * FRAME_NUMBERS_BYTES_PER_SECOND;
+    // The ring holds whole chunks of up to 4,096 frames, so the burst can fall short of 2 seconds.
+    assert!(body.len() <= burst_bytes, "{} bytes", body.len());
+    assert!(body.len() > burst_bytes - 4_096 * 4, "{} bytes", body.len());
+    assert_the_newest_audio(&body, total_frames);
+    assert_eq!(gap_bytes as usize, total_frames as usize * 4 - body.len());
+    stream.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_ring_dropped_in_a_long_outage_is_in_the_gap_too() {
+    // 192 kbps is 24,000 bytes a second, so the ring holds 720,000 bytes. That is 3.75 seconds of
+    // the frame numbers, which really are 192,000 bytes a second.
+    let (mut source, reader) = Source::start(FrameNumbers::reporting(192));
+    source.feed(6.0);
+    drop(source);
+    let total_frames: u32 = 6 * 48_000;
+
+    let (_server, body, gap_bytes, stream) =
+        connect_after_an_outage(reader, total_frames as usize * 4).await;
+
+    // The burst is 2 seconds at the bitrate the encoder reports: 48,000 bytes.
+    assert!(body.len() <= 48_000, "{} bytes", body.len());
+    assert!(body.len() > 48_000 - 4_096 * 4, "{} bytes", body.len());
+    assert_the_newest_audio(&body, total_frames);
+    assert!(
+        gap_bytes > 720_000,
+        "{gap_bytes} bytes is no more than the ring holds, so what it dropped is not in there"
+    );
+    stream.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_burst_of_an_mp3_stream_starts_at_a_frame() {
+    let (mut source, reader) = Source::start(mp3_codec());
+    let encoder_status = Arc::clone(&source.status);
+    source.feed(5.0);
+    drop(source);
+    let encoded_bytes = encoder_status.lock().unwrap().clone().unwrap().bytes;
+
+    let (_server, body, gap_bytes, stream) =
+        connect_after_an_outage(reader, encoded_bytes as usize).await;
+
+    // 128 kbps at 48 kHz: every frame is 384 bytes, and starts with 11 bits of sync.
+    assert!(gap_bytes > 0);
+    assert!(body.len() > 16_000, "{} bytes", body.len());
+    assert_eq!(
+        body.len() % 384,
+        0,
+        "the burst ends in the middle of a frame"
+    );
+    for (index, frame) in body.chunks(384).enumerate() {
+        assert!(
+            frame[0] == 0xFF && frame[1] & 0xE0 == 0xE0,
+            "frame {index} starts with {:02X?}",
+            &frame[..4]
+        );
+    }
     stream.abort();
 }

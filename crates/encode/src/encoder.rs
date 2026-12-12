@@ -34,7 +34,9 @@ pub trait Codec: Send {
     /// The configured bitrate. Sizes the byte ring and shows in the status.
     fn bitrate_kbps(&self) -> u32;
 
-    /// Encodes `pcm` and appends the output to `out`.
+    /// Encodes `pcm` and appends the output to `out`. The output of a call is whole frames of the
+    /// codec's format, so a chunk starts where a decoder can start. A codec that has only part of
+    /// a frame holds it back until the next call or [`Codec::finish`].
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError>;
 
     /// Flushes what the codec still holds when the encoder stops.
@@ -104,9 +106,10 @@ impl Encoder {
         let converter = Converter::new(codec.pcm_format())?;
         let (writer, input) =
             pcm_ring(PCM_RING_SECONDS * INPUT_SAMPLE_RATE as usize * INPUT_CHANNELS);
-        let byte_capacity = codec.bitrate_kbps() as usize * 125 * BYTE_RING_SECONDS;
+        let bytes_per_second = codec.bitrate_kbps() as usize * 125;
         let output = Arc::new(Output {
-            bytes: ByteRing::new(byte_capacity),
+            bytes: ByteRing::new(bytes_per_second * BYTE_RING_SECONDS),
+            bytes_per_second,
             listeners: AtomicU32::new(LISTENERS_UNKNOWN),
         });
         let worker = Worker {
@@ -158,6 +161,17 @@ impl ByteReader {
         self.output.bytes.trim_to(keep_bytes)
     }
 
+    /// How many bytes a second of audio takes at the codec's configured bitrate.
+    pub fn bytes_per_second(&self) -> usize {
+        self.output.bytes_per_second
+    }
+
+    /// Bytes the ring has dropped because it was full, since the encoder started. Bytes that
+    /// [`ByteReader::trim_to`] dropped are not in it.
+    pub fn dropped_bytes(&self) -> u64 {
+        self.output.bytes.dropped()
+    }
+
     /// Reports the listener count the server gave, for the status.
     pub fn set_listeners(&self, listeners: u32) {
         self.output.listeners.store(listeners, Ordering::Relaxed);
@@ -166,6 +180,7 @@ impl ByteReader {
 
 struct Output {
     bytes: ByteRing,
+    bytes_per_second: usize,
     listeners: AtomicU32,
 }
 

@@ -54,6 +54,8 @@ pub enum StreamState {
     Live,
     /// The connection was refused or dropped, and a new one is waiting or being made.
     Reconnecting,
+    /// The error was one that a retry can't fix, and the stream has stopped.
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +63,9 @@ pub struct StreamStatus {
     pub state: StreamState,
     /// Why the last connection failed or ended. It stays once the stream is live again.
     pub last_error: Option<StreamError>,
-    /// Encoded bytes that were never sent because they were older than the burst when the
-    /// connection came back. Audio the encoder's byte ring dropped is in `dropouts.net` instead.
+    /// Encoded bytes that never went out because there was no connection: what was older than the
+    /// burst when it came back, and what the byte ring dropped while it was down. The dropped part
+    /// is also in the encoder's `dropouts.net`.
     pub gap_bytes: u64,
 }
 
@@ -73,11 +76,11 @@ pub struct StreamStatus {
 /// Every error except [`StreamError::Auth`], [`StreamError::Forbidden`] and
 /// [`StreamError::MountNotFound`] is retried, after 1, 2, 4 ... 30 seconds. The delays start over
 /// once a connection has lasted 30 seconds. Those three errors never go away by retrying, so the
-/// function returns the error.
+/// function sends a [`StreamState::Failed`] status and returns the error.
 ///
 /// The audio the encoder wrote while there was no connection waits in its byte ring. A new
-/// connection sends the newest 2 seconds of it at once, and skips the rest. The burst is sized from
-/// [`IcecastConfig::bitrate_kbps`], which must be the encoder's.
+/// connection sends the newest 2 seconds of it at once, and skips the rest. The 2 seconds are
+/// counted at the encoder's bitrate.
 ///
 /// `on_status` runs on every change, inside this future, so it mustn't block.
 pub async fn stream_with_reconnect(
@@ -85,37 +88,49 @@ pub async fn stream_with_reconnect(
     reader: &mut ByteReader,
     mut on_status: impl FnMut(StreamStatus),
 ) -> StreamError {
-    let burst_bytes = icecast_config.bitrate_kbps as usize * 125 * BURST.as_secs() as usize;
+    let burst_bytes = reader.bytes_per_second() * BURST.as_secs() as usize;
     let mut backoff = ExponentialBackoff::new(BACKOFF_BASE, BACKOFF_MAX);
     let mut status = StreamStatus {
         state: StreamState::Connecting,
         last_error: None,
         gap_bytes: 0,
     };
+    // What the ring had dropped when the stream last was up, or when the encoder started. A slow
+    // sink while the stream is live is not a gap, but everything the ring drops after that is.
+    let mut dropped_while_up = 0;
     on_status(status.clone());
     loop {
-        let failure = match IcecastClient::connect(icecast_config).await {
+        let (failure, was_live) = match IcecastClient::connect(icecast_config).await {
             Ok(mut client) => {
+                status.gap_bytes += reader.dropped_bytes() - dropped_while_up;
                 status.gap_bytes += reader.trim_to(burst_bytes) as u64;
                 status.state = StreamState::Live;
                 on_status(status.clone());
                 let connected_at = Instant::now();
                 let failure = client.send_from(reader).await;
+                dropped_while_up = reader.dropped_bytes();
                 if connected_at.elapsed() >= HEALTHY_AFTER {
                     backoff.reset();
                 }
-                failure
+                (failure, true)
             }
-            Err(failure) => failure,
+            Err(failure) => (failure, false),
         };
         if matches!(
             failure,
             StreamError::Auth | StreamError::Forbidden | StreamError::MountNotFound
         ) {
+            status.state = StreamState::Failed;
+            status.last_error = Some(failure.clone());
+            on_status(status);
             return failure;
         }
         let delay = backoff.next_delay();
-        tracing::warn!(mount = %icecast_config.mount, %failure, ?delay, "the stream is down, retrying");
+        // A failed connect is already in the log, from the client.
+        if was_live {
+            tracing::warn!(mount = %icecast_config.mount, %failure, "the connection dropped");
+        }
+        tracing::info!(mount = %icecast_config.mount, ?delay, "retrying the stream");
         status.state = StreamState::Reconnecting;
         status.last_error = Some(failure);
         on_status(status.clone());

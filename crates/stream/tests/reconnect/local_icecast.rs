@@ -8,7 +8,7 @@ use std::process;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use streamline_encode::{BitrateMode, EncoderState, Mp3Codec, PcmFormat};
+use streamline_encode::EncoderState;
 use streamline_stream::{StreamError, StreamState};
 use streamline_test_servers::Icecast;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,10 +18,9 @@ use tokio::time::sleep;
 
 use crate::server::free_port;
 use crate::support::{
-    FrameNumbers, Source, eventually, icecast_config, spawn_stream, statuses, times_in,
+    FrameNumbers, MP3_KBPS, Source, eventually, icecast_config, mp3_codec, spawn_stream, statuses,
+    times_in,
 };
-
-const BITRATE_KBPS: u32 = 128;
 
 fn mount(name: &str) -> String {
     format!("/str06-{name}-{}", process::id())
@@ -91,14 +90,6 @@ async fn listen(icecast: &Icecast, mount: &str, wanted: usize) -> (u16, Vec<u8>)
     (status, audio)
 }
 
-fn mp3_source() -> (Source, streamline_encode::ByteReader) {
-    let format = PcmFormat {
-        sample_rate: streamline_encode::INPUT_SAMPLE_RATE,
-        channels: 2,
-    };
-    Source::start(Mp3Codec::new(BITRATE_KBPS, BitrateMode::Constant, format).unwrap())
-}
-
 #[tokio::test]
 async fn restarting_icecast_reconnects_the_encoder_without_restarting() {
     let Some(icecast) = streamline_test_servers::icecast() else {
@@ -107,12 +98,12 @@ async fn restarting_icecast_reconnects_the_encoder_without_restarting() {
     let mount = mount("restart");
     let proxy_port = free_port();
     let proxy = Proxy::start(proxy_port, icecast.port).await;
-    let (source, reader) = mp3_source();
+    let (source, reader) = Source::start(mp3_codec());
     let frames_encoded = source.frames_encoded.clone();
     let encoder_status = source.status.clone();
     let feeder = source.feed_continuously(0.1);
     let (stream, recorded) = spawn_stream(
-        icecast_config(proxy_port, &mount, &icecast.source_password, BITRATE_KBPS),
+        icecast_config(proxy_port, &mount, &icecast.source_password, MP3_KBPS),
         reader,
     );
     let limit = Duration::from_secs(15);
@@ -169,7 +160,7 @@ async fn a_wrong_password_ends_the_stream_with_an_auth_error_and_no_retry() {
             icecast.port,
             &mount("password"),
             "not-the-password",
-            BITRATE_KBPS,
+            MP3_KBPS,
         ),
         reader,
     );

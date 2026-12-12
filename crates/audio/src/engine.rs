@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use assert_no_alloc::assert_no_alloc;
 use streamline_core::health::EngineReading;
 
+use crate::backend::Backend;
 use crate::block_ring::BlockWriter;
 use crate::clock::ClockState;
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
@@ -158,11 +159,12 @@ impl Engine {
     }
 
     /// The local output: plays the engine's out on an output device that becomes the engine's
-    /// clock. `clock` is the state the engine's clock follows, the one passed to
-    /// `Backend::clock`. There is one sink, so this returns `None` the second time.
-    pub fn output_sink(&mut self, clock: Arc<ClockState>) -> Option<OutputSink> {
+    /// clock. `backend` and `clock` are the ones the engine's clock came from, `Backend::clock`
+    /// and the state it was given: on the null backend the sink opens no device. There is one
+    /// sink, so this returns `None` the second time.
+    pub fn output_sink(&mut self, backend: Backend, clock: Arc<ClockState>) -> Option<OutputSink> {
         let control = self.sink.take()?;
-        Some(OutputSink::new(clock, self.xruns(), control))
+        Some(OutputSink::new(backend, clock, self.xruns(), control))
     }
 
     /// Swaps in a new graph at the next block. Gives it back when too many are pending.

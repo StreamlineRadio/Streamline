@@ -16,7 +16,8 @@ pub enum Backend {
     /// Follows the clock device while there is one, and the timer otherwise.
     #[default]
     Device,
-    /// Always the timer: no device is followed, even when one is attached.
+    /// Always the timer: the device layer lists and opens no device, and the clock follows none
+    /// even when one is attached.
     Null,
 }
 

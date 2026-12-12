@@ -47,31 +47,16 @@ fn v2_adds_the_analysis_columns_to_songs() {
     )
     .unwrap();
 
-    let analysis: (
-        Option<String>,
-        Option<f64>,
-        Option<f64>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-    ) = conn
+    let without_analysis: i64 = conn
         .query_row(
-            "SELECT peaks_key, loudness_lufs, true_peak_dbtp, cue_in_ms, cue_out_ms, analyzed_at
-             FROM songs",
+            "SELECT COUNT(*) FROM songs
+             WHERE peaks_key IS NULL AND loudness_lufs IS NULL AND true_peak_dbtp IS NULL
+               AND cue_in_ms IS NULL AND cue_out_ms IS NULL AND analyzed_at IS NULL",
             [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
+            |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(analysis, (None, None, None, None, None, None));
+    assert_eq!(without_analysis, 1);
 }
 
 #[test]

@@ -7,6 +7,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -49,8 +50,18 @@ pub fn analyze(
     analyze_media(Box::new(media), extension, cancelled)
 }
 
-/// Analyses a stream. `extension` is a hint for the format, as in [`analyze`].
+/// Analyses a stream. `extension` is a hint for the format, as in [`analyze`]. A panic in a decoder
+/// fails the analysis like a corrupt file does.
 pub fn analyze_media(
+    media: Box<dyn MediaSource>,
+    extension: Option<&str>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Analysis, AnalysisError> {
+    panic::catch_unwind(AssertUnwindSafe(|| decode(media, extension, cancelled)))
+        .unwrap_or(Err(AnalysisError::Failed(LoadError::Corrupt)))
+}
+
+fn decode(
     media: Box<dyn MediaSource>,
     extension: Option<&str>,
     cancelled: impl Fn() -> bool,
@@ -310,6 +321,50 @@ mod tests {
             matches!(result, Err(AnalysisError::Failed(_))),
             "{result:?}"
         );
+    }
+
+    /// A stream whose reads panic once `panic_after` bytes are read, like a decoder bug would.
+    struct PanickingStream {
+        inner: Cursor<Vec<u8>>,
+        panic_after: u64,
+    }
+
+    impl Read for PanickingStream {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            assert!(
+                self.inner.position() < self.panic_after,
+                "a bug in the decoder"
+            );
+            self.inner.read(buffer)
+        }
+    }
+
+    impl Seek for PanickingStream {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    impl MediaSource for PanickingStream {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.inner.get_ref().len() as u64)
+        }
+    }
+
+    #[test]
+    fn a_panic_while_decoding_fails_the_analysis() {
+        let stream = PanickingStream {
+            inner: Cursor::new(long_mp3(10)),
+            panic_after: 200_000,
+        };
+
+        let result = analyze_media(Box::new(stream), Some("mp3"), || false);
+
+        assert_eq!(result, Err(AnalysisError::Failed(LoadError::Corrupt)));
     }
 
     #[test]

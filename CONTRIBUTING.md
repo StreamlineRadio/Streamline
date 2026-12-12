@@ -39,7 +39,7 @@ From Inc 1, the repo looks like this:
 
 | Path               | What's in it                                                                                                                                                      |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apps/desktop/`    | The Tauri app (`src-tauri/`) and the Svelte shell (`ui/`)                                                                                                         |
+| `apps/desktop/`    | The Tauri app (`src-tauri/`), the Svelte shell (`ui/`) and the WebDriver tests (`e2e/`)                                                                           |
 | `crates/`          | The Rust crates: `core`, `db`, `audio`, `media`, `library`, `encode`, `stream`, `plugin-api`, `plugin-host`, `plugin-index` and `dev-inspect` (debug builds only) |
 | `modules/`         | The built-in modules, one package per module. From Inc 2 they use the same plugin API as third-party plugins                                                      |
 | `sdk/`             | The plugin SDKs for Rust and JS, the `streamline-plugin` CLI, CI templates and examples                                                                           |
@@ -122,6 +122,21 @@ That writes `.mcp.json` in the repo root. Git ignores the file, so it stays on y
 Then start the app with `pnpm dev` and ask the agent to connect (the `driver_session` tool, action `start`). The plugin listens on 127.0.0.1, from port 9223 up. It has no authentication: any process or user on the machine can connect and run JS in the main window. Web pages can't, because the plugin refuses browser origins. Don't forward the port, and don't run debug builds with a real stream password on a shared machine.
 
 The plugin only drives the webview. For what is specific to Streamline (the store dump, fixtures and fault injection), use the dev-inspect bridge in `crates/dev-inspect`.
+
+### WebDriver tests
+
+`apps/desktop/e2e` holds tests that start the real debug app under [tauri-driver](https://v2.tauri.app/develop/tests/webdriver/), click through its window over WebDriver and call the dev-inspect bridge on the same run. They run in CI on Linux. macOS has no WebDriver for WKWebView. Windows needs an `msedgedriver` that matches the installed WebView2, and CI doesn't run there yet.
+
+On Linux you need `tauri-driver` (`cargo install tauri-driver --locked`), `WebKitWebDriver` (the `webkit2gtk-driver` package, which has to match your `libwebkit2gtk-4.1`) and a display. The tests open a real window, so run them on a virtual one, not on your own screen: `xvfb-run --auto-servernum pnpm e2e`, or with a nested compositor, `kwin_wayland --virtual --xwayland --socket <name>` and `WAYLAND_DISPLAY=<name> pnpm e2e`.
+
+`pnpm e2e` builds the app first (`tauri build --debug --no-bundle`, so the UI is in the binary and not loaded from the dev server) and then runs every `apps/desktop/e2e/src/*.e2e.ts`. `startApp()` gives you a fresh data folder, the window as `app.ui` and the bridge as `app.inspect`:
+
+```ts
+const app = await startApp();
+await app.ui.click('#some-button');
+const version = await app.inspect.call('rpc', { command: 'app_version' });
+await app.stop();
+```
 
 ---
 

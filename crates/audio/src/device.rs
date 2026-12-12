@@ -17,6 +17,7 @@ use cpal::{
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::clock::ClockState;
+use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
 /// The ring holds this many frames. SPK-02 saw callbacks of up to 2048 frames (PipeWire's largest
@@ -194,14 +195,16 @@ struct OutputCallback {
     ring: Consumer<f32>,
     channels: usize,
     clock: Arc<ClockState>,
+    xruns: XrunCounters,
 }
 
 impl OutputCallback {
     fn fill<T: Sample + FromSample<f32>>(&mut self, output: &mut [T]) {
         let frames = output.len() / self.channels;
         let copied_frames = self.copy_from_ring(output);
+        // The one place a ring underrun is detected: the rest of this callback is silence.
         if copied_frames < frames {
-            self.underrun(frames - copied_frames);
+            self.xruns.record_device_underrun();
         }
         self.clock.advance(frames as u32);
     }
@@ -230,23 +233,16 @@ impl OutputCallback {
         }
         copied_frames
     }
-
-    /// The ring had less than the callback asked for and the rest went out as silence. This is
-    /// the one place a ring underrun is detected.
-    // TODO(AUD-13): call `record_device_underrun()` here once XrunCounters (#523) is on main.
-    fn underrun(&mut self, _missing_frames: usize) {}
 }
 
 /// Only a device that is gone ends the clock. SPK-02: `Xrun` and `BackendError` come in floods on
-/// some hosts and don't mean the stream stopped. The error callback can run on the audio thread,
-/// so this stays an atomic store.
-fn report_stream_error(clock: &ClockState, err: &cpal::Error) {
-    // TODO(AUD-13): call `record_device_underrun()` for `ErrorKind::Xrun` once #523 is on main.
-    if matches!(
-        err.kind(),
-        ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated
-    ) {
-        clock.lose();
+/// some hosts and don't mean the stream stopped, so an `Xrun` is counted and nothing else. The
+/// error callback can run on the audio thread, so this stays atomic stores.
+fn report_stream_error(clock: &ClockState, xruns: &XrunCounters, err: &cpal::Error) {
+    match err.kind() {
+        ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => clock.lose(),
+        ErrorKind::Xrun => xruns.record_device_underrun(),
+        _ => {}
     }
 }
 
@@ -254,12 +250,12 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     stream_config: StreamConfig,
     mut callback: OutputCallback,
-    clock: Arc<ClockState>,
 ) -> Result<cpal::Stream, cpal::Error> {
+    let (clock, xruns) = (callback.clock.clone(), callback.xruns.clone());
     device.build_output_stream(
         stream_config,
         move |output: &mut [T], _info| assert_no_alloc(|| callback.fill(output)),
-        move |err| report_stream_error(&clock, &err),
+        move |err| report_stream_error(&clock, &xruns, &err),
         Some(OPEN_TIMEOUT),
     )
 }
@@ -269,6 +265,7 @@ fn build_output_stream(
     range: &SupportedStreamConfigRange,
     buffer_size: BufferSize,
     clock: &Arc<ClockState>,
+    xruns: &XrunCounters,
 ) -> Result<(cpal::Stream, DeviceWriter), cpal::Error> {
     let (writer, ring) = device_ring(PRIMED_FRAMES);
     let stream_config = StreamConfig {
@@ -280,12 +277,12 @@ fn build_output_stream(
         ring,
         channels: usize::from(range.channels()),
         clock: clock.clone(),
+        xruns: xruns.clone(),
     };
-    let clock = clock.clone();
     let stream = match range.sample_format() {
-        SampleFormat::F32 => build_stream::<f32>(device, stream_config, callback, clock),
-        SampleFormat::I32 => build_stream::<i32>(device, stream_config, callback, clock),
-        SampleFormat::I16 => build_stream::<i16>(device, stream_config, callback, clock),
+        SampleFormat::F32 => build_stream::<f32>(device, stream_config, callback),
+        SampleFormat::I32 => build_stream::<i32>(device, stream_config, callback),
+        SampleFormat::I16 => build_stream::<i16>(device, stream_config, callback),
         _ => Err(ErrorKind::UnsupportedConfig.into()),
     }?;
     Ok((stream, writer))
@@ -295,14 +292,17 @@ fn build_output_stream(
 /// and hands the clock back to the timer without counting a loss.
 pub struct DeviceOutput {
     clock: Arc<ClockState>,
+    xruns: XrunCounters,
     stream: Option<cpal::Stream>,
     buffer_frames: Option<u32>,
 }
 
 impl DeviceOutput {
-    pub fn new(clock: Arc<ClockState>) -> Self {
+    /// `xruns` is the engine's, from `Engine::xruns()`: the callback records its underruns there.
+    pub fn new(clock: Arc<ClockState>, xruns: XrunCounters) -> Self {
         Self {
             clock,
+            xruns,
             stream: None,
             buffer_frames: None,
         }
@@ -322,7 +322,7 @@ impl DeviceOutput {
         .ok_or(DeviceError::NoSupportedConfig)?;
         let ((stream, writer), buffer_size) =
             build_with_fallback(buffer_attempts(*range.buffer_size()), |buffer_size| {
-                build_output_stream(&device, &range, buffer_size, &self.clock)
+                build_output_stream(&device, &range, buffer_size, &self.clock, &self.xruns)
             })
             .map_err(DeviceError::Open)?;
 
@@ -604,6 +604,7 @@ mod tests {
                 ring,
                 channels,
                 clock,
+                xruns: XrunCounters::default(),
             },
         )
     }
@@ -750,6 +751,67 @@ mod tests {
         assert_eq!(callback.clock.frames_consumed(), 512 + 512);
     }
 
+    #[test]
+    fn a_starved_callback_counts_one_underrun() {
+        let (_writer, mut callback) = callback(2, 0);
+
+        callback.fill(&mut [0.0_f32; 2 * BLOCK_FRAMES]);
+
+        assert_eq!(callback.xruns.device_underruns(), 1);
+    }
+
+    #[test]
+    fn the_engine_stats_show_the_underruns_of_the_device_callback() {
+        let (output, _encoder_side) = crate::block_ring::block_ring(8);
+        let (levels, _meters_side) = crate::levels::level_ring(8);
+        let engine = crate::engine::Engine::start(
+            crate::test_nodes::constant_graph(0.5),
+            crate::clock::TimerClock::new(),
+            output,
+            levels,
+        )
+        .unwrap();
+        let (_writer, mut callback) = callback(2, 0);
+        callback.xruns = engine.xruns();
+
+        callback.fill(&mut [0.0_f32; 2 * BLOCK_FRAMES]);
+
+        assert_eq!(engine.stats().device_underruns, 1);
+    }
+
+    #[test]
+    fn a_callback_that_got_only_part_of_what_it_asked_for_counts_one_underrun() {
+        let (mut writer, mut callback) = callback(2, 0);
+        writer.push(&block_of(0.5, 0.5));
+
+        callback.fill(&mut [0.0_f32; 2 * 4 * BLOCK_FRAMES]);
+
+        assert_eq!(callback.xruns.device_underruns(), 1);
+    }
+
+    #[test]
+    fn every_starved_callback_counts_and_a_fed_one_does_not() {
+        let (mut writer, mut callback) = callback(2, 0);
+
+        callback.fill(&mut [0.0_f32; 2 * BLOCK_FRAMES]);
+        writer.push(&block_of(0.5, 0.5));
+        callback.fill(&mut [0.0_f32; 2 * BLOCK_FRAMES]);
+        callback.fill(&mut [0.0_f32; 2 * BLOCK_FRAMES]);
+
+        assert_eq!(callback.xruns.device_underruns(), 2);
+    }
+
+    #[test]
+    fn the_primed_ring_covers_the_first_callbacks_without_an_underrun() {
+        let (_writer, mut callback) = callback(2, PRIMED_FRAMES);
+
+        for _ in 0..PRIMED_FRAMES / BLOCK_FRAMES {
+            callback.fill(&mut [0.0_f32; 2 * BLOCK_FRAMES]);
+        }
+
+        assert_eq!(callback.xruns.device_underruns(), 0);
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn the_callback_and_the_writer_do_not_allocate() {
@@ -785,11 +847,12 @@ mod tests {
 
     #[test]
     fn a_lost_device_ends_the_clock_and_a_glitch_does_not() {
+        let xruns = XrunCounters::default();
         for kind in [ErrorKind::DeviceNotAvailable, ErrorKind::StreamInvalidated] {
             let clock = ClockState::new();
             clock.attach();
 
-            report_stream_error(&clock, &kind.into());
+            report_stream_error(&clock, &xruns, &kind.into());
 
             assert!(clock.is_lost(), "{kind:?}");
         }
@@ -801,9 +864,21 @@ mod tests {
             let clock = ClockState::new();
             clock.attach();
 
-            report_stream_error(&clock, &kind.into());
+            report_stream_error(&clock, &xruns, &kind.into());
 
             assert!(!clock.is_lost(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn an_xrun_the_device_reports_counts_and_other_errors_do_not() {
+        let clock = ClockState::new();
+        let xruns = XrunCounters::default();
+
+        report_stream_error(&clock, &xruns, &ErrorKind::Xrun.into());
+        report_stream_error(&clock, &xruns, &ErrorKind::BackendError.into());
+        report_stream_error(&clock, &xruns, &ErrorKind::DeviceNotAvailable.into());
+
+        assert_eq!(xruns.device_underruns(), 1);
     }
 }

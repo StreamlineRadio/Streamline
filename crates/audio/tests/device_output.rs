@@ -132,7 +132,7 @@ fn real_device_list_has_ids_names_and_one_default() {
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
     let setup = start_engine();
-    let mut output = DeviceOutput::new(setup.clock.clone());
+    let mut output = DeviceOutput::new(setup.clock.clone(), setup.engine.xruns());
     let device_id = chosen_device();
     let writer = output.open(device_id.as_deref()).unwrap();
     let running = Arc::new(AtomicBool::new(true));
@@ -156,9 +156,10 @@ fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
     let stats = setup.engine.stats();
     let rendered_blocks = stats.blocks - started_stats.blocks;
     println!(
-        "buffer {:?}, {consumed_frames} frames in {elapsed:?}, {rendered_blocks} blocks rendered, {} late",
+        "buffer {:?}, {consumed_frames} frames in {elapsed:?}, {rendered_blocks} blocks rendered, {} late, {} device underruns",
         output.buffer_frames(),
-        stats.late_blocks - started_stats.late_blocks
+        stats.late_blocks - started_stats.late_blocks,
+        stats.device_underruns
     );
 
     assert_eq!(
@@ -190,7 +191,7 @@ fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_missing_id_fails_and_leaves_the_open_one_playing() {
     let setup = start_engine();
-    let mut output = DeviceOutput::new(setup.clock.clone());
+    let mut output = DeviceOutput::new(setup.clock.clone(), setup.engine.xruns());
     let device_id = chosen_device();
     let writer = output.open(device_id.as_deref()).unwrap();
     let running = Arc::new(AtomicBool::new(true));
@@ -213,7 +214,7 @@ fn real_device_missing_id_fails_and_leaves_the_open_one_playing() {
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_reopening_keeps_the_clock_on_the_device() {
     let setup = start_engine();
-    let mut output = DeviceOutput::new(setup.clock.clone());
+    let mut output = DeviceOutput::new(setup.clock.clone(), setup.engine.xruns());
     let device_id = chosen_device();
     let writer = output.open(device_id.as_deref()).unwrap();
     let running = Arc::new(AtomicBool::new(true));

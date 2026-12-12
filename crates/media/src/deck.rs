@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use streamline_core::priority::raise_above_normal;
+use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::io::MediaSource;
 
 use crate::engine_format::ToEngineFormat;
 use crate::read_gate::DeckBusy;
 use crate::source::{Source, load_error};
-use crate::{ENGINE_SAMPLE_RATE, ReadGate};
+use crate::{ENGINE_SAMPLE_RATE, ReadGate, SeekPoints};
 
 /// Audio a load decodes before the deck is ready: 100 ms (SPK-06).
 pub const READY_FRAMES: usize = 4_800;
@@ -74,7 +75,7 @@ pub enum SeekMode {
 type Opener = Box<dyn Fn(&Path) -> io::Result<Box<dyn MediaSource>> + Send>;
 
 enum Command {
-    Load(PathBuf),
+    Load(PathBuf, Option<Arc<SeekPoints>>),
     Seek(Duration, SeekMode),
     Stop,
 }
@@ -162,7 +163,17 @@ impl Deck {
     /// Starts loading a file. A load that is still reading its file is cancelled. The deck plays
     /// the song it has until the new one is ready, and keeps it when the load fails.
     pub fn load(&self, path: impl Into<PathBuf>) {
-        let _ = self.commands.send(Command::Load(path.into()));
+        let _ = self.commands.send(Command::Load(path.into(), None));
+    }
+
+    /// Like [`Deck::load`], and exact seeks in the song start from the seek points that the
+    /// analysis pass found, which makes them fast in a long MP3. The points have to be those of
+    /// this file as it is now. Ones that don't fit it are not used, and the seek is as slow as
+    /// without them.
+    pub fn load_with_seek_points(&self, path: impl Into<PathBuf>, seek_points: Arc<SeekPoints>) {
+        let _ = self
+            .commands
+            .send(Command::Load(path.into(), Some(seek_points)));
     }
 
     /// Moves playback to `position`, and sends `DeckEvent::Seeked` once the audio there is ready.
@@ -296,6 +307,7 @@ impl DeckOutput {
 
 struct Playing {
     path: PathBuf,
+    seek_points: Option<Arc<SeekPoints>>,
     source: Source,
     converter: ToEngineFormat,
     decoded_all: bool,
@@ -324,6 +336,24 @@ impl Playing {
         false
     }
 
+    /// Moves the source to `position`. An exact seek starts from a seek point when one fits.
+    fn seek_source(
+        &mut self,
+        position: Duration,
+        mode: SeekMode,
+        opener: &Opener,
+    ) -> Result<(), SymphoniaError> {
+        if mode == SeekMode::Exact
+            && let Some(seek_points) = &self.seek_points
+            && let Some(point) = self.source.seek_point_before(seek_points, position)
+            && let Ok(media) = opener(&self.path)
+            && self.source.seek_from_point(position, point, media).is_ok()
+        {
+            return Ok(());
+        }
+        self.source.seek(position, mode)
+    }
+
     /// Moves to `position` and decodes the first 100 ms there. Returns that audio and where it
     /// starts.
     fn seek(
@@ -342,7 +372,7 @@ impl Playing {
         }
         self.converter = ToEngineFormat::new(self.source.sample_rate);
         // Past the end, or after a read error, nothing plays from the position on.
-        self.decoded_all = self.source.seek(position, mode).is_err();
+        self.decoded_all = self.seek_source(position, mode, opener).is_err();
         let mut first = Vec::new();
         while first.len() < 2 * READY_FRAMES && self.decode_into(&mut first) {}
         let landed = match mode {
@@ -373,7 +403,7 @@ struct DecodeThread {
 /// The commands still to run: the latest load, and the latest seek after it.
 #[derive(Default)]
 struct Queued {
-    load: Option<PathBuf>,
+    load: Option<(PathBuf, Option<Arc<SeekPoints>>)>,
     seek: Option<(Duration, SeekMode)>,
     stop: bool,
 }
@@ -381,8 +411,8 @@ struct Queued {
 impl Queued {
     fn add(&mut self, command: Command) {
         match command {
-            Command::Load(path) => {
-                self.load = Some(path);
+            Command::Load(path, seek_points) => {
+                self.load = Some((path, seek_points));
                 // A seek sent before the load was for the old song.
                 self.seek = None;
             }
@@ -399,8 +429,8 @@ impl DecodeThread {
             if self.queued.stop {
                 return;
             }
-            if let Some(path) = self.queued.load.take() {
-                self.load(path);
+            if let Some((path, seek_points)) = self.queued.load.take() {
+                self.load(path, seek_points);
                 continue;
             }
             if let Some((position, mode)) = self.queued.seek.take() {
@@ -424,11 +454,11 @@ impl DecodeThread {
         }
     }
 
-    fn load(&mut self, path: PathBuf) {
+    fn load(&mut self, path: PathBuf, seek_points: Option<Arc<SeekPoints>>) {
         let read_gate = Arc::clone(&self.read_gate);
         let deck_busy = read_gate.deck_busy();
         let was_ready = self.shared.ready.swap(false, Ordering::AcqRel);
-        let started = panic::catch_unwind(AssertUnwindSafe(|| self.start(&path)))
+        let started = panic::catch_unwind(AssertUnwindSafe(|| self.start(&path, seek_points)))
             .unwrap_or(Err(LoadError::Corrupt));
         let (next, first) = match started {
             Ok(Some(started)) => started,
@@ -454,10 +484,15 @@ impl DecodeThread {
 
     /// Opens the file and decodes its first 100 ms, while the old song plays on. `None` when a
     /// newer load or a stop cancelled the load.
-    fn start(&mut self, path: &Path) -> Result<Option<(Playing, Vec<f32>)>, LoadError> {
+    fn start(
+        &mut self,
+        path: &Path,
+        seek_points: Option<Arc<SeekPoints>>,
+    ) -> Result<Option<(Playing, Vec<f32>)>, LoadError> {
         let source = open(&self.opener, path)?;
         let mut playing = Playing {
             path: path.to_path_buf(),
+            seek_points,
             converter: ToEngineFormat::new(source.sample_rate),
             source,
             decoded_all: false,
@@ -785,6 +820,86 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "no deck event within 10 s");
         }
+    }
+
+    /// A file that counts the bytes read from it.
+    struct CountingFile {
+        file: File,
+        bytes_read: Arc<AtomicU64>,
+    }
+
+    impl Read for CountingFile {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = self.file.read(buffer)?;
+            self.bytes_read.fetch_add(read as u64, Ordering::Relaxed);
+            Ok(read)
+        }
+    }
+
+    impl Seek for CountingFile {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    impl MediaSource for CountingFile {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            self.file.metadata().ok().map(|metadata| metadata.len())
+        }
+    }
+
+    /// The bytes read from `song` by one exact seek to 500 s, once it has loaded.
+    fn bytes_read_by_an_exact_seek(song: &Path, seek_points: Option<Arc<SeekPoints>>) -> u64 {
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&bytes_read);
+        let (deck, mut output) = deck_with_opener(move |path| {
+            let file = File::open(path)?;
+            let bytes_read = Arc::clone(&counted);
+            Ok(Box::new(CountingFile { file, bytes_read }))
+        });
+        match seek_points {
+            Some(seek_points) => deck.load_with_seek_points(song, seek_points),
+            None => deck.load(song),
+        }
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+        wait_until(
+            || deck.shared.ready.load(Ordering::Acquire),
+            "the deck did not get ready",
+        );
+        let before = bytes_read.load(Ordering::Relaxed);
+
+        deck.seek(Duration::from_secs(500), SeekMode::Exact);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { .. }
+        ));
+        bytes_read.load(Ordering::Relaxed) - before
+    }
+
+    #[test]
+    fn an_exact_seek_in_a_long_mp3_reads_a_second_from_a_seek_point_instead_of_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = directory.path().join("long.mp3");
+        let cbr = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/mp3-cbr.mp3"),
+        )
+        .unwrap();
+        // 10 minutes of the fixture's frames, 14 MB.
+        std::fs::write(&song, cbr[20 + 626..].repeat(200)).unwrap();
+        let analysis = crate::analyze(&song, &Arc::new(ReadGate::new()), || false).unwrap();
+
+        let without = bytes_read_by_an_exact_seek(&song, None);
+        let with = bytes_read_by_an_exact_seek(&song, Some(Arc::new(analysis.seek_points)));
+
+        assert!(without > 10_000_000, "{without} bytes without seek points");
+        assert!(with < 300_000, "{with} bytes with seek points");
     }
 
     #[test]

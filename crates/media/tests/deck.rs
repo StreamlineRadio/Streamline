@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use common::{FORMATS, fixture, new_deck, next_event};
 use streamline_media::{
     Deck, DeckEvent, DeckOutput, ENGINE_SAMPLE_RATE, LoadError, READY_FRAMES, ReadGate, SeekMode,
-    read_metadata,
+    SeekPoints, analyze, read_metadata,
 };
 
 fn write_wav(path: &Path, sample_rate: u32, frames: u32, sample: impl Fn(u32) -> f32) {
@@ -717,4 +717,141 @@ fn exact_seeks_in_long_mp3s() {
             println!("{name} {cache}: forward {forward:.1?} ms, backward {backward:.1?} ms");
         }
     }
+}
+
+const MP3S: [&str; 4] = [
+    "mp3-cbr.mp3",
+    "mp3-cbr-art.mp3",
+    "mp3-vbr-xing.mp3",
+    "mp3-vbr-notoc.mp3",
+];
+
+fn seek_points_of(path: &Path) -> Arc<SeekPoints> {
+    let analysis = analyze(path, &Arc::new(ReadGate::new()), || false).unwrap();
+    Arc::new(analysis.seek_points)
+}
+
+fn load_with(path: &Path, seek_points: Option<&Arc<SeekPoints>>) -> (Deck, DeckOutput) {
+    let (deck, mut output) = new_deck();
+    match seek_points {
+        Some(seek_points) => deck.load_with_seek_points(path, Arc::clone(seek_points)),
+        None => deck.load(path),
+    }
+    assert_loaded(next_event(&deck, &mut output), path);
+    (deck, output)
+}
+
+/// Seeks exactly to `seconds` and plays the song to its end.
+fn play_from(path: &Path, seek_points: Option<&Arc<SeekPoints>>, seconds: f64) -> Vec<f32> {
+    let (deck, mut output) = load_with(path, seek_points);
+    let position = Duration::from_secs_f64(seconds);
+    deck.seek(position, SeekMode::Exact);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked { position }
+    );
+    read_to_end(&mut output)
+}
+
+/// Fails with where the two differ, not with both of them.
+fn assert_same_audio(actual: &[f32], expected: &[f32], context: &str) {
+    assert_eq!(actual.len(), expected.len(), "{context}: frames played");
+    let first_difference = actual.iter().zip(expected).position(|(a, e)| a != e);
+    assert_eq!(
+        first_difference, None,
+        "{context}: first sample that differs"
+    );
+}
+
+#[test]
+fn exact_seeks_from_seek_points_play_the_same_audio() {
+    for name in MP3S {
+        let path = fixture(name);
+        let seek_points = seek_points_of(&path);
+        assert!(!seek_points.is_empty(), "{name}");
+
+        // Past the last point, between points, right after one, and before the first.
+        for seconds in [2.95, 2.5, 1.9, 1.2, 1.05, 0.4] {
+            let without = play_from(&path, None, seconds);
+            let with = play_from(&path, Some(&seek_points), seconds);
+
+            assert!(!without.is_empty(), "{name} at {seconds} s");
+            assert_same_audio(&with, &without, &format!("{name} at {seconds} s"));
+        }
+    }
+}
+
+#[test]
+fn seeks_in_a_row_land_the_same_with_seek_points() {
+    let path = fixture("mp3-cbr.mp3");
+    let seek_points = seek_points_of(&path);
+    let steps = [
+        (2.5, SeekMode::Exact),
+        (0.5, SeekMode::Coarse),
+        (1.5, SeekMode::Exact),
+        (2.2, SeekMode::Exact),
+        (0.3, SeekMode::Exact),
+        (2.8, SeekMode::Exact),
+    ];
+
+    let play = |seek_points: Option<&Arc<SeekPoints>>| {
+        let (deck, mut output) = load_with(&path, seek_points);
+        let mut heard = Vec::new();
+        for (seconds, mode) in steps {
+            deck.seek(Duration::from_secs_f64(seconds), mode);
+            assert!(matches!(
+                next_event(&deck, &mut output),
+                DeckEvent::Seeked { .. }
+            ));
+            heard.push(read_frames(&mut output, 9_600));
+        }
+        heard
+    };
+
+    let with = play(Some(&seek_points));
+    let without = play(None);
+    for (step, (with, without)) in with.iter().zip(&without).enumerate() {
+        assert_same_audio(with, without, &format!("step {step}"));
+    }
+}
+
+/// The frames of the 192 kbps fixture three times, with junk between the copies that Symphonia
+/// skips, so the byte offsets of everything after the junk are not what its packets add up to.
+fn write_mp3_with_junk_between_frames(path: &Path) {
+    let cbr = std::fs::read(fixture("mp3-cbr.mp3")).unwrap();
+    let frames = &cbr[20 + 626..];
+    let mut mp3 = Vec::new();
+    for _ in 0..3 {
+        mp3.extend_from_slice(frames);
+        mp3.extend_from_slice(&[0; 1_001]);
+    }
+    std::fs::write(path, mp3).unwrap();
+}
+
+#[test]
+fn seek_points_that_no_longer_fit_the_file_are_not_used() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("junk.mp3");
+    write_mp3_with_junk_between_frames(&path);
+    let seek_points = seek_points_of(&path);
+    assert!(seek_points.len() > 6);
+
+    for seconds in [1.5, 4.5, 6.5, 8.5] {
+        let without = play_from(&path, None, seconds);
+        let with = play_from(&path, Some(&seek_points), seconds);
+
+        assert!(!without.is_empty(), "{seconds} s");
+        assert_same_audio(&with, &without, &format!("{seconds} s"));
+    }
+}
+
+#[test]
+fn seek_points_of_another_file_are_not_used() {
+    let seek_points = seek_points_of(&fixture("mp3-cbr-art.mp3"));
+    let path = fixture("mp3-vbr-xing.mp3");
+
+    let without = play_from(&path, None, 2.5);
+    let with = play_from(&path, Some(&seek_points), 2.5);
+
+    assert_same_audio(&with, &without, "another file's seek points");
 }

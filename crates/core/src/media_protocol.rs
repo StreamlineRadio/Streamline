@@ -148,7 +148,8 @@ fn locate(cache_dir: &Path, uri: &Uri) -> Result<(PathBuf, &'static str), Status
     }
 }
 
-fn is_song_id(text: &str) -> bool {
+/// Whether `text` has the shape of a `songs.id`, the only name the cache files go by.
+pub fn is_song_id(text: &str) -> bool {
     text.len() == SONG_ID_LENGTH
         && text
             .bytes()

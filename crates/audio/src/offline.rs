@@ -5,6 +5,10 @@
 //! The output is the same bits on every run, as long as nothing outside the graph feeds it. A
 //! graph with a player node is only repeatable while the deck's decode thread keeps ahead of the
 //! render: `PlayerHandle::underruns` counts the blocks where it did not.
+//!
+//! The render thread's floating-point mode is the process default. If flush-to-zero or
+//! denormals-are-zero is ever set on the render thread, offline render has to set the same mode,
+//! or the two stop giving the same bits.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -38,16 +42,15 @@ impl<'a> Script<'a> {
 
 /// A change that no block would pick up: its time is after the start of the last block.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("a change at {time:?} falls after the last block of a render of {duration:?}")]
+#[error("a change at {time:?} falls after the start of the last block of a render of {duration:?}")]
 pub struct ChangeAfterEnd {
     pub time: Duration,
     pub duration: Duration,
 }
 
-/// What follows the size of the `RIFF` chunk in a WAV file up to the samples: the `WAVE` tag and
-/// the headers of the `fmt `, `fact` and `data` chunks, with the 18 bytes of `fmt ` and the 4 of
-/// `fact`.
-const WAV_HEADER_BYTES: usize = 50;
+/// The bytes of a RIFF chunk that come before the samples: the `WAVE` tag and the headers of the
+/// `fmt `, `fact` and `data` chunks, with the 18 bytes of `fmt ` and the 4 of `fact`.
+const RIFF_BYTES_BEFORE_DATA: usize = 50;
 const BYTES_PER_FRAME: usize = CHANNELS * size_of::<f32>();
 
 /// What a render produced: planar stereo at the engine's sample rate.
@@ -67,7 +70,7 @@ impl Rendered {
     /// Writes a 32-bit float WAV file, which holds the samples as they are.
     pub fn write_wav(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let data_bytes = self.frames() * BYTES_PER_FRAME;
-        let riff_bytes = u32::try_from(WAV_HEADER_BYTES + data_bytes)
+        let riff_bytes = u32::try_from(RIFF_BYTES_BEFORE_DATA + data_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too long for a WAV file"))?;
         let mut file = BufWriter::new(File::create(path)?);
         file.write_all(b"RIFF")?;
@@ -97,18 +100,19 @@ impl Rendered {
 
 /// Renders `duration` of `graph` on the calling thread, making the changes of `script` on the
 /// way. Every block is rendered in full, and the last one is cut where the duration ends. The
-/// graph keeps its state, so a second render goes on from where the first stopped; its script
-/// counts from there. A change after the last block fails the call before anything renders.
+/// graph keeps its state, so a second render starts at the next block boundary: what was cut off
+/// the last block is not in either render. Its script counts from there. A change after the
+/// start of the last block fails the call before anything renders.
 pub fn render(
     graph: &mut Graph,
     duration: Duration,
     script: Script<'_>,
 ) -> Result<Rendered, ChangeAfterEnd> {
-    let frames = frames_at(duration);
+    let frames = frame_at(duration);
     let blocks = frames.div_ceil(BLOCK_FRAMES);
     let mut changes = Vec::with_capacity(script.changes.len());
     for (time, change) in script.changes {
-        let block = frames_at(time).div_ceil(BLOCK_FRAMES);
+        let block = frame_at(time).div_ceil(BLOCK_FRAMES);
         if block >= blocks {
             return Err(ChangeAfterEnd { time, duration });
         }
@@ -136,7 +140,7 @@ pub fn render(
 }
 
 /// The frame nearest to `time`.
-fn frames_at(time: Duration) -> usize {
+fn frame_at(time: Duration) -> usize {
     ((time.as_nanos() * u128::from(SAMPLE_RATE) + 500_000_000) / 1_000_000_000) as usize
 }
 
@@ -264,6 +268,18 @@ mod tests {
     }
 
     #[test]
+    fn a_second_render_starts_at_the_next_block_boundary_and_not_where_the_first_ended() {
+        let mut graph = sine_graph();
+
+        let first = render(&mut graph, at_frame(480), Script::new()).unwrap();
+        let second = render(&mut graph, at_frame(480), Script::new()).unwrap();
+
+        let expected = by_hand(&mut sine_graph(), 4);
+        assert_eq!(first.channel(0), &expected[0][..480]);
+        assert_eq!(second.channel(0), &expected[0][512..992]);
+    }
+
+    #[test]
     fn a_change_takes_effect_at_the_first_block_that_starts_at_or_after_its_time() {
         for (change_frame, first_frame_heard) in [
             (0, 0),
@@ -350,7 +366,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "a change at 1.5s falls after the last block of a render of 1s"
+            "a change at 1.5s falls after the start of the last block of a render of 1s"
         );
     }
 

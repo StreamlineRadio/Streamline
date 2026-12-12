@@ -54,7 +54,7 @@ fn graph(master: &MasterHandle) -> Graph {
     graph_with(master, Arc::default())
 }
 
-fn frames(count: usize) -> Duration {
+fn duration_of(count: usize) -> Duration {
     Duration::from_secs_f64(count as f64 / f64::from(SAMPLE_RATE))
 }
 
@@ -85,11 +85,12 @@ impl Clock for Blocks {
 fn a_graph_renders_what_the_live_engine_renders_of_it() {
     const BLOCKS: usize = 40;
     let live_master = MasterHandle::default();
+    let live_graph = graph(&live_master);
     live_master.set_level(0.5);
     let (output, mut live_output) = block_ring(BLOCKS);
     let (levels, _meters_side) = level_ring(1);
     let engine = Engine::start(
-        graph(&live_master),
+        live_graph,
         Blocks {
             left: BLOCKS as u32,
         },
@@ -108,10 +109,11 @@ fn a_graph_renders_what_the_live_engine_renders_of_it() {
     }
 
     let offline_master = MasterHandle::default();
+    let mut offline_graph = graph(&offline_master);
     offline_master.set_level(0.5);
     let rendered = render(
-        &mut graph(&offline_master),
-        frames(BLOCKS * BLOCK_FRAMES),
+        &mut offline_graph,
+        duration_of(BLOCKS * BLOCK_FRAMES),
         Script::new(),
     )
     .unwrap();
@@ -170,7 +172,7 @@ fn a_render_runs_on_the_calling_thread() {
 
     render(
         &mut graph_with(&master, rendered_on.clone()),
-        frames(8 * BLOCK_FRAMES),
+        duration_of(8 * BLOCK_FRAMES),
         Script::new(),
     )
     .unwrap();

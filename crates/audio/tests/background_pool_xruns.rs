@@ -91,9 +91,11 @@ fn saturated_background_pool_adds_no_late_blocks() {
     }
 
     // Outside load and a busy pool still make a normal-priority thread wake late now and then:
-    // up to 1 in 40 blocks in a run, measured with every core busy. A pool that starves the
-    // render thread makes it miss most blocks, so a margin of 1 in 20 still catches that.
-    let margin = loaded_blocks / 20;
+    // up to 1 in 40 blocks in a run with every core busy, and up to 1 in 10 on a single core
+    // that the render thread shares with the pool (measured, with real-time priority refused).
+    // A pool that starves the render thread makes it miss most blocks, so a margin of 1 in 3
+    // still catches that.
+    let margin = loaded_blocks / 3;
     eprintln!(
         "{loaded_late} late blocks under load, {baseline_late} without, of {loaded_blocks} \
          (real-time priority: {})",

@@ -65,3 +65,31 @@ fn reading_never_allocates_across_a_new_load_a_seek_and_the_end_of_a_song() {
 
     assert_eq!(violation_count(), 0);
 }
+
+#[test]
+fn reading_never_allocates_while_loads_fail() {
+    let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+    let mut block = [0.0; 2 * 256];
+    deck.load(fixture("flac.flac"));
+    let loaded = play_until_event(&deck, &mut output, &mut block);
+    assert!(matches!(loaded, DeckEvent::Loaded { .. }), "{loaded:?}");
+    reset_violation_count();
+
+    for name in [
+        "bad/empty.mp3",
+        "bad/not-audio.mp3",
+        "bad/truncated-in-tag.mp3",
+        "bad/zero-channels.wav",
+        "bad/adpcm.wav",
+        "missing.mp3",
+    ] {
+        deck.load(fixture(name));
+        let failed = play_until_event(&deck, &mut output, &mut block);
+        assert!(
+            matches!(failed, DeckEvent::LoadFailed { .. }),
+            "{name}: {failed:?}"
+        );
+    }
+
+    assert_eq!(violation_count(), 0);
+}

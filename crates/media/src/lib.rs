@@ -3,6 +3,7 @@
 mod analysis;
 mod deck;
 mod engine_format;
+mod load_error;
 mod metadata;
 mod peaks;
 mod read_gate;
@@ -10,7 +11,8 @@ mod seek_points;
 mod source;
 
 pub use analysis::{Analysis, AnalysisError, analyze, read_seek_points};
-pub use deck::{Deck, DeckEvent, DeckOutput, LoadError, READY_FRAMES, SeekMode};
+pub use deck::{Deck, DeckEvent, DeckOutput, READY_FRAMES, SeekMode};
+pub use load_error::LoadError;
 pub use metadata::{Metadata, read_metadata};
 pub use peaks::{PEAK_LEVELS, Peaks};
 pub use read_gate::ReadGate;

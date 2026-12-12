@@ -13,7 +13,7 @@ base64 = "0.23"
 secrecy = "0.10"
 streamline-encode = { path = "../encode" }
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "net", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
 tracing = "0.1"
 
 [dev-dependencies]

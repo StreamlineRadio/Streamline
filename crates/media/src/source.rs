@@ -1,3 +1,4 @@
+use std::io::{self, Read, Seek, SeekFrom};
 use std::time::Duration;
 
 use symphonia::core::codecs::audio::well_known::CODEC_ID_MP3;
@@ -7,11 +8,12 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{
     FormatOptions, FormatReader, SeekMode as SymphoniaSeekMode, SeekTo, TrackType,
 };
-use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet as SymphoniaPacket;
 use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
 
+use crate::seek_points::{SeekPoint, SeekPoints};
 use crate::{LoadError, SeekMode};
 
 /// Packets in a row that may fail to decode before the rest of the file counts as corrupt.
@@ -33,6 +35,9 @@ pub(crate) struct Source {
     time_base: TimeBase,
     pub sample_rate: u32,
     pub duration: Option<Duration>,
+    /// Where the audio ends, in frames, when the file says so. A reader that starts at a seek
+    /// point doesn't know it, so the end is trimmed here.
+    exact_end: Option<i64>,
     /// An MP3 without a LAME or Xing tag only has a length guessed from its bitrate, ending at
     /// this timestamp. Symphonia cuts the audio off at the guess and refuses seeks past it, which
     /// drops the end of a VBR file, so its end trim is ignored and it has no `duration`.
@@ -44,30 +49,120 @@ pub(crate) struct Source {
     skip_to: Option<f64>,
     /// Where the audio since the last seek starts, once a packet after it is decoded.
     pub landed: Option<Duration>,
+    /// After an exact seek from a seek point: a reader that starts at the point, which the packets
+    /// are read from instead of `format` until the next seek.
+    window: Option<Window>,
+    /// Where the next packet starts in the file. Only followed for an MP3 opened with
+    /// [`Source::open_with_offsets`], until the first seek.
+    next_offset: Option<u64>,
     decoded: Vec<f32>,
+}
+
+/// A reader that starts in the middle of the file, where the packets are numbered from 0.
+struct Window {
+    format: Box<dyn FormatReader>,
+    /// The timestamp in the whole file of the window's timestamp 0.
+    start: i64,
+}
+
+/// The file from a seek point on, as a file of its own.
+struct StartingAt {
+    media: Box<dyn MediaSource>,
+    start: u64,
+}
+
+impl StartingAt {
+    /// `InvalidData` when the file has no frame header like the point's at its offset.
+    fn open(mut media: Box<dyn MediaSource>, point: &SeekPoint) -> io::Result<Self> {
+        media.seek(SeekFrom::Start(point.byte_offset))?;
+        let mut header = [0; 4];
+        media.read_exact(&mut header)?;
+        if header != point.header {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        media.seek(SeekFrom::Start(point.byte_offset))?;
+        Ok(Self {
+            media,
+            start: point.byte_offset,
+        })
+    }
+}
+
+impl Read for StartingAt {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.media.read(buffer)
+    }
+}
+
+impl Seek for StartingAt {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let to = match to {
+            SeekFrom::Start(position) => SeekFrom::Start(self.start + position),
+            relative => relative,
+        };
+        let position = self.media.seek(to)?;
+        position
+            .checked_sub(self.start)
+            .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+    }
+}
+
+impl MediaSource for StartingAt {
+    fn is_seekable(&self) -> bool {
+        self.media.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.media
+            .byte_len()
+            .map(|length| length.saturating_sub(self.start))
+    }
 }
 
 /// One decoded packet: interleaved samples and the number of channels in them.
 pub(crate) struct Packet<'a> {
     pub samples: &'a [f32],
     pub channels: usize,
+    pub timestamp: i64,
+    /// Where the packet starts in the file, and its first four bytes.
+    pub location: Option<(u64, [u8; 4])>,
 }
 
 impl Source {
     pub fn open(media: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Source, LoadError> {
-        let stream = MediaSourceStream::new(media, Default::default());
-        let mut hint = Hint::new();
-        if let Some(extension) = extension {
-            hint.with_extension(extension);
+        Source::from_format(probe(
+            MediaSourceStream::new(media, Default::default()),
+            extension,
+        )?)
+    }
+
+    /// Like [`Source::open`], and for an MP3 the packets say where they start in the file. That
+    /// takes a second probe, so it is for the analysis pass only.
+    pub fn open_with_offsets(
+        media: Box<dyn MediaSource>,
+        extension: Option<&str>,
+    ) -> Result<Source, LoadError> {
+        let format = probe(MediaSourceStream::new(media, Default::default()), extension)?;
+        let is_mp3 = format
+            .default_track(TrackType::Audio)
+            .and_then(|track| track.codec_params.as_ref())
+            .and_then(|codec_params| codec_params.audio())
+            .is_some_and(|codec_params| codec_params.codec == CODEC_ID_MP3);
+        if !is_mp3 {
+            return Source::from_format(format);
         }
-        let format = symphonia::default::get_probe()
-            .probe(
-                &hint,
-                stream,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .map_err(load_error)?;
+        // The probe leaves the stream where the first packet starts, after the tags.
+        let mut stream = format.into_inner();
+        let first_packet = stream.pos();
+        stream
+            .seek(SeekFrom::Start(0))
+            .map_err(|err| LoadError::Io(err.kind()))?;
+        let mut source = Source::from_format(probe(stream, extension)?)?;
+        source.next_offset = Some(first_packet);
+        Ok(source)
+    }
+
+    fn from_format(format: Box<dyn FormatReader>) -> Result<Source, LoadError> {
         let track = format
             .default_track(TrackType::Audio)
             .ok_or(LoadError::NoAudio)?;
@@ -88,10 +183,10 @@ impl Source {
             .num_frames
             .filter(|_| guessed_length)
             .and_then(|frames| Timestamp::try_from(frames).ok());
-        let duration = track
-            .num_frames
-            .filter(|_| !guessed_length)
+        let exact_frames = track.num_frames.filter(|_| !guessed_length);
+        let duration = exact_frames
             .map(|frames| Duration::from_secs_f64(frames as f64 / f64::from(sample_rate)));
+        let exact_end = exact_frames.and_then(|frames| i64::try_from(frames).ok());
         let track_id = track.id;
         let time_base = track
             .time_base
@@ -104,10 +199,13 @@ impl Source {
             time_base,
             sample_rate,
             duration,
+            exact_end,
             guessed_end,
             reading_past_guess: false,
             skip_to: None,
             landed: None,
+            window: None,
+            next_offset: None,
             decoded: Vec::new(),
         })
     }
@@ -116,6 +214,8 @@ impl Source {
     /// near it.
     pub fn seek(&mut self, position: Duration, mode: SeekMode) -> Result<(), SymphoniaError> {
         self.landed = None;
+        self.next_offset = None;
+        self.window = None;
         let time = Time::try_from_secs_f64(position.as_secs_f64())
             .ok_or(SymphoniaError::SeekError(SeekErrorKind::OutOfRange))?;
         let symphonia_mode = match mode {
@@ -149,15 +249,88 @@ impl Source {
         Ok(())
     }
 
+    /// The last of the points that an exact seek to `position` can start from.
+    pub fn seek_point_before<'a>(
+        &self,
+        seek_points: &'a SeekPoints,
+        position: Duration,
+    ) -> Option<&'a SeekPoint> {
+        let timestamp = self.timestamp_at(position)?;
+        // Past a length guess the seek starts decoding further ahead of the position, so it
+        // plays other samples at the start than one from a point would.
+        if self.guessed_end.is_some_and(|end| timestamp > end) {
+            return None;
+        }
+        // The frames before the position hold the bit reservoir that the frame at the position
+        // needs.
+        let guard = ((RESERVOIR_FRAMES + 1) * MP3_FRAME_SAMPLES) as i64;
+        seek_points.before(timestamp.get(), guard)
+    }
+
+    /// Like an exact [`Source::seek`] in an MP3, but it reads the file from `point` on instead of
+    /// from the start. `media` is a new stream of the file. Fails without changing anything when
+    /// the file has no frame at the point, and the caller seeks the usual way.
+    pub fn seek_from_point(
+        &mut self,
+        position: Duration,
+        point: &SeekPoint,
+        media: Box<dyn MediaSource>,
+    ) -> Result<(), SymphoniaError> {
+        let required = self
+            .timestamp_at(position)
+            .ok_or(SymphoniaError::SeekError(SeekErrorKind::OutOfRange))?;
+        let starting_at_the_point = StartingAt::open(media, point)?;
+        let stream = MediaSourceStream::new(Box::new(starting_at_the_point), Default::default());
+        let mut format = probe(stream, Some("mp3"))
+            .map_err(|_| SymphoniaError::Unsupported("an MP3 at the seek point"))?;
+        let track_id = format
+            .default_track(TrackType::Audio)
+            .map(|track| track.id)
+            .ok_or(SymphoniaError::Unsupported("an MP3 at the seek point"))?;
+        format.seek(
+            SymphoniaSeekMode::Accurate,
+            SeekTo::Timestamp {
+                ts: Timestamp::new(required.get() - point.timestamp),
+                track_id,
+            },
+        )?;
+        self.decoder.reset();
+        self.window = Some(Window {
+            format,
+            start: point.timestamp,
+        });
+        self.landed = None;
+        self.next_offset = None;
+        self.reading_past_guess = false;
+        self.skip_to = Some(position.as_secs_f64());
+        Ok(())
+    }
+
+    fn timestamp_at(&self, position: Duration) -> Option<Timestamp> {
+        let time = Time::try_from_secs_f64(position.as_secs_f64())?;
+        self.time_base.calc_timestamp(time)
+    }
+
     /// Decodes the next packet of the track, skipping packets that fail to decode. `None` at the
     /// end of the file.
     pub fn next_packet(&mut self) -> Result<Option<Packet<'_>>, SymphoniaError> {
         let mut decode_errors = 0;
         loop {
-            let Some(mut packet) = self.format.next_packet()? else {
+            let next = match &mut self.window {
+                Some(window) => window.format.next_packet(),
+                None => self.format.next_packet(),
+            };
+            let Some(mut packet) = next? else {
                 return Ok(None);
             };
-            if self.guessed_end.is_some() {
+            if let Some(window) = &self.window {
+                packet.pts = Timestamp::new(packet.pts.get() + window.start);
+            }
+            let offset = self.next_offset;
+            if let Some(next) = &mut self.next_offset {
+                *next += packet.data.len() as u64;
+            }
+            if self.guessed_end.is_some() || self.window.is_some() {
                 packet.trim_end = Frames::ZERO;
             }
             if packet.track_id != self.track_id {
@@ -169,8 +342,15 @@ impl Source {
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
                     let channels = decoded.spec().channels().count();
-                    let frames = decoded.frames();
+                    let mut frames = decoded.frames();
                     decoded.copy_to_vec_interleaved(&mut self.decoded);
+                    if self.window.is_some()
+                        && let Some(end) = self.exact_end
+                    {
+                        let start = packet.pts.saturating_add(packet.trim_start).get();
+                        frames = (end - start).clamp(0, frames as i64) as usize;
+                        self.decoded.truncate(frames * channels);
+                    }
                     let start = self.seconds_at(packet.pts.saturating_add(packet.trim_start));
                     let skip = self.frames_to_skip(start, frames);
                     if skip == frames {
@@ -180,9 +360,12 @@ impl Source {
                         let landed = start + skip as f64 / f64::from(self.sample_rate);
                         self.landed = Some(Duration::from_secs_f64(landed.max(0.0)));
                     }
+                    let location = offset.zip(packet.data.first_chunk::<4>().copied());
                     return Ok(Some(Packet {
                         samples: &self.decoded[skip * channels..],
                         channels,
+                        timestamp: packet.pts.get(),
+                        location,
                     }));
                 }
                 Err(SymphoniaError::DecodeError(_)) if decode_errors < MAX_DECODE_ERRORS => {
@@ -219,6 +402,24 @@ impl Source {
     fn seconds_at(&self, timestamp: Timestamp) -> f64 {
         self.time_base.calc_time_saturating(timestamp).as_secs_f64()
     }
+}
+
+fn probe(
+    stream: MediaSourceStream<'static>,
+    extension: Option<&str>,
+) -> Result<Box<dyn FormatReader>, LoadError> {
+    let mut hint = Hint::new();
+    if let Some(extension) = extension {
+        hint.with_extension(extension);
+    }
+    symphonia::default::get_probe()
+        .probe(
+            &hint,
+            stream,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(load_error)
 }
 
 pub(crate) fn load_error(err: SymphoniaError) -> LoadError {

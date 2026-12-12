@@ -10,8 +10,10 @@ use streamline_db::song_search::{self, SearchPage, SearchQuery};
 use streamline_db::{Connection, Error, Writer, library_folders};
 use tokio::sync::oneshot;
 
+mod analyzer;
 mod scanner;
 
+pub use analyzer::{AnalyzeError, Analyzer};
 pub use scanner::SCAN_INTERFACE;
 pub use streamline_media::ReadGate;
 
@@ -318,6 +320,8 @@ mod testing {
                 last_played_at: None,
                 play_count: 0,
                 missing: false,
+                peaks_key: None,
+                analyzed_at: None,
             };
             self.write(move |conn| songs::upsert(conn, &song));
         }

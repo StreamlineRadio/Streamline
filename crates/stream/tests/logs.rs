@@ -5,9 +5,10 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use secrecy::SecretString;
-use streamline_stream::{IcecastClient, IcecastConfig};
+use streamline_stream::{IcecastClient, IcecastConfig, send_titles};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 const PASSWORD: &str = "s3cret-pass-1234";
 const BASIC_AUTH: &str = "c291cmNlOnMzY3JldC1wYXNzLTEyMzQ";
@@ -71,6 +72,8 @@ async fn logs_never_hold_the_password() {
     let _guard = tracing::subscriber::set_default(subscriber);
     let accepting = serve_once(b"HTTP/1.1 100 Continue\r\n\r\n").await;
     let refusing = serve_once(b"HTTP/1.1 401 Authentication Required\r\n\r\n").await;
+    let updating = serve_once(b"HTTP/1.1 200 OK\r\n\r\n").await;
+    let refusing_titles = serve_once(b"HTTP/1.1 401 Authentication Required\r\n\r\n").await;
 
     let _client = IcecastClient::connect(&icecast_config(accepting))
         .await
@@ -80,9 +83,22 @@ async fn logs_never_hold_the_password() {
             .await
             .is_err()
     );
+    let (titles, mut receiver) = watch::channel("Artist - Title".to_owned());
+    drop(titles);
+    assert_eq!(
+        send_titles(&icecast_config(updating), &mut receiver).await,
+        Ok(())
+    );
+    assert!(
+        send_titles(&icecast_config(refusing_titles), &mut receiver)
+            .await
+            .is_err()
+    );
 
     let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("/live"), "the client logged nothing: {logs}");
+    assert!(logs.contains("updating the title"), "{logs}");
+    assert!(logs.contains("refused the title"), "{logs}");
     assert!(!logs.contains(PASSWORD), "{logs}");
     assert!(!logs.contains(BASIC_AUTH), "{logs}");
 }

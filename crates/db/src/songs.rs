@@ -25,6 +25,17 @@ pub struct Song {
     pub last_played_at: Option<i64>,
     pub play_count: u32,
     pub missing: bool,
+    /// The song id the cached peaks were made for, once the analysis pass has run. A file that
+    /// changed has a new id, so its old key no longer matches.
+    pub peaks_key: Option<String>,
+    pub analyzed_at: Option<i64>,
+}
+
+impl Song {
+    /// The analysis pass has not run on the file as it is now.
+    pub fn needs_analysis(&self) -> bool {
+        self.analyzed_at.is_none() || self.peaks_key.as_deref() != Some(self.id.as_str())
+    }
 }
 
 /// The `songs` key: the first 32 hex digits of SHA-256 over `path|size|mtime`, so a file
@@ -98,6 +109,17 @@ pub fn get_by_path(conn: &Connection, path: &str) -> Result<Option<Song>, Error>
         .optional()?)
 }
 
+/// Records that the analysis pass has run on the song with this id. The peaks are keyed by that
+/// id. Returns false when no song has the id any more, because its file changed after the pass
+/// started: the result is for a file that no longer exists.
+pub fn set_analysis(conn: &Connection, id: &str, analyzed_at: i64) -> Result<bool, Error> {
+    let updated = conn.execute(
+        "UPDATE songs SET peaks_key = id, analyzed_at = ?2 WHERE id = ?1",
+        rusqlite::params![id, analyzed_at],
+    )?;
+    Ok(updated > 0)
+}
+
 /// Marks the song at this path as missing. Songs whose file disappears are kept.
 pub fn mark_missing(conn: &Connection, path: &str) -> Result<(), Error> {
     conn.execute("UPDATE songs SET missing = 1 WHERE path = ?1", [path])?;
@@ -122,6 +144,8 @@ pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Song> {
         last_played_at: row.get("last_played_at")?,
         play_count: row.get("play_count")?,
         missing: row.get("missing")?,
+        peaks_key: row.get("peaks_key")?,
+        analyzed_at: row.get("analyzed_at")?,
     })
 }
 
@@ -148,6 +172,8 @@ mod tests {
             last_played_at: None,
             play_count: 0,
             missing: false,
+            peaks_key: None,
+            analyzed_at: None,
         }
     }
 
@@ -239,6 +265,49 @@ mod tests {
 
         upsert(&conn, &original).unwrap();
         assert!(!get(&conn, &original.id).unwrap().unwrap().missing);
+    }
+
+    #[test]
+    fn a_new_song_needs_analysis() {
+        let (_dir, conn) = test_db();
+        let new = song("/music/a.mp3", 1024, 1);
+        upsert(&conn, &new).unwrap();
+
+        assert!(get(&conn, &new.id).unwrap().unwrap().needs_analysis());
+    }
+
+    #[test]
+    fn an_analyzed_song_needs_no_analysis_until_its_file_changes() {
+        let (_dir, conn) = test_db();
+        let original = song("/music/a.mp3", 1024, 1);
+        upsert(&conn, &original).unwrap();
+
+        assert!(set_analysis(&conn, &original.id, 5_000).unwrap());
+
+        let analyzed = get(&conn, &original.id).unwrap().unwrap();
+        assert_eq!(analyzed.peaks_key.as_deref(), Some(original.id.as_str()));
+        assert_eq!(analyzed.analyzed_at, Some(5_000));
+        assert!(!analyzed.needs_analysis());
+
+        upsert(&conn, &original).unwrap();
+        assert!(!get(&conn, &original.id).unwrap().unwrap().needs_analysis());
+
+        let changed = song("/music/a.mp3", 1024, 2);
+        upsert(&conn, &changed).unwrap();
+        assert!(get(&conn, &changed.id).unwrap().unwrap().needs_analysis());
+    }
+
+    #[test]
+    fn an_analysis_of_a_song_that_has_changed_since_is_dropped() {
+        let (_dir, conn) = test_db();
+        let original = song("/music/a.mp3", 1024, 1);
+        upsert(&conn, &original).unwrap();
+        let changed = song("/music/a.mp3", 1024, 2);
+        upsert(&conn, &changed).unwrap();
+
+        assert!(!set_analysis(&conn, &original.id, 5_000).unwrap());
+
+        assert!(get(&conn, &changed.id).unwrap().unwrap().needs_analysis());
     }
 
     #[test]

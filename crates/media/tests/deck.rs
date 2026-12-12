@@ -886,3 +886,38 @@ fn seek_points_of_another_file_are_not_used() {
 
     assert_same_audio(&with, &without, "another file's seek points");
 }
+
+/// Sends the seek together with the load. The load waits for the engine to drop the old audio, so
+/// the seek is queued behind it and runs before the read-ahead decodes anything past the first
+/// 100 ms, the same way every time.
+fn play_from_a_seek_sent_with_the_load(path: &Path, seconds: f64) -> Vec<f32> {
+    let (deck, mut output) = new_deck();
+    deck.load(path);
+    let position = Duration::from_secs_f64(seconds);
+    deck.seek(position, SeekMode::Exact);
+    assert_loaded(next_event(&deck, &mut output), path);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked { position }
+    );
+    read_to_end(&mut output)
+}
+
+#[test]
+fn an_exact_seek_sent_with_the_load_plays_the_same_audio() {
+    // Just past the first 100 ms, where the frames the seek scans don't hold the bit reservoir of
+    // the frames it lands on.
+    for name in MP3S {
+        let path = fixture(name);
+        for seconds in [0.14, 0.15, 0.18] {
+            let without = play_from(&path, None, seconds);
+            let with_the_load = play_from_a_seek_sent_with_the_load(&path, seconds);
+
+            assert_same_audio(
+                &with_the_load,
+                &without,
+                &format!("{name} at {seconds} s, sent with the load"),
+            );
+        }
+    }
+}

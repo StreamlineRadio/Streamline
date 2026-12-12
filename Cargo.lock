@@ -4283,6 +4283,7 @@ name = "streamline-core"
 version = "0.0.1"
 dependencies = [
  "dirs",
+ "http",
  "keyring",
  "num_cpus",
  "rayon",

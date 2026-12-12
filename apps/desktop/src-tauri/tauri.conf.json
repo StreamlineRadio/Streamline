@@ -23,9 +23,9 @@
 				"default-src": "'self'",
 				"script-src": "'self'",
 				"style-src": "'self'",
-				"img-src": "'self' data:",
+				"img-src": "'self' data: streamline-media: http://streamline-media.localhost",
 				"font-src": "'self' data:",
-				"connect-src": "ipc: http://ipc.localhost",
+				"connect-src": "ipc: http://ipc.localhost streamline-media: http://streamline-media.localhost",
 				"object-src": "'none'",
 				"base-uri": "'none'",
 				"form-action": "'none'"
@@ -34,9 +34,9 @@
 				"default-src": "'self'",
 				"script-src": "'self'",
 				"style-src": "'self' 'unsafe-inline'",
-				"img-src": "'self' data:",
+				"img-src": "'self' data: streamline-media: http://streamline-media.localhost",
 				"font-src": "'self' data:",
-				"connect-src": "ipc: http://ipc.localhost ws://localhost:1420",
+				"connect-src": "ipc: http://ipc.localhost streamline-media: http://streamline-media.localhost ws://localhost:1420",
 				"object-src": "'none'",
 				"base-uri": "'none'",
 				"form-action": "'none'"

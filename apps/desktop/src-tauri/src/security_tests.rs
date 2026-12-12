@@ -132,6 +132,9 @@ fn no_window_reaches_the_opener_and_dialog_plugins_except_through_app_commands()
     }
 }
 
+const MEDIA_SCHEME: &str = "streamline-media:";
+const MEDIA_ORIGIN: &str = "http://streamline-media.localhost";
+
 fn config() -> Config {
     let context: Context<MockRuntime> = tauri::generate_context!(test = true);
     context.config().clone()
@@ -145,7 +148,15 @@ fn directives(csp: Option<Csp>) -> HashMap<String, Vec<String>> {
 }
 
 fn assert_only_local_sources(directives: &HashMap<String, Vec<String>>, extra_allowed: &[&str]) {
-    let allowed = ["'self'", "'none'", "data:", "ipc:", "http://ipc.localhost"];
+    let allowed = [
+        "'self'",
+        "'none'",
+        "data:",
+        "ipc:",
+        "http://ipc.localhost",
+        MEDIA_SCHEME,
+        MEDIA_ORIGIN,
+    ];
     for (directive, sources) in directives {
         for source in sources.iter().filter(|source| !source.is_empty()) {
             assert!(
@@ -163,8 +174,25 @@ fn csp_allows_no_remote_code_and_no_eval() {
     assert_eq!(csp["default-src"], ["'self'"]);
     assert_eq!(csp["script-src"], ["'self'"]);
     assert_eq!(csp["object-src"], ["'none'"]);
-    assert_eq!(csp["connect-src"], ["ipc:", "http://ipc.localhost"]);
     assert_only_local_sources(&csp, &[]);
+}
+
+#[test]
+fn csp_lets_the_webview_read_media_only_through_images_and_fetch() {
+    for csp in [config().app.security.csp, config().app.security.dev_csp] {
+        let csp = directives(csp);
+
+        assert!(csp["img-src"].contains(&MEDIA_SCHEME.to_owned()));
+        assert!(csp["img-src"].contains(&MEDIA_ORIGIN.to_owned()));
+        assert!(csp["connect-src"].contains(&MEDIA_SCHEME.to_owned()));
+        assert!(csp["connect-src"].contains(&MEDIA_ORIGIN.to_owned()));
+        for (directive, sources) in &csp {
+            if !["img-src", "connect-src"].contains(&directive.as_str()) {
+                assert!(!sources.contains(&MEDIA_SCHEME.to_owned()), "{directive}");
+                assert!(!sources.contains(&MEDIA_ORIGIN.to_owned()), "{directive}");
+            }
+        }
+    }
 }
 
 #[test]

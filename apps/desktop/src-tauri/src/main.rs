@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::logging;
+use streamline_core::media_protocol;
 use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::secrets::{OsKeychain, Secrets};
@@ -67,9 +68,19 @@ fn main() {
     let store = Arc::new(Store::new(store_epoch()));
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
 
+    let cache_dir = paths.cache();
     let builder = tauri::Builder::default()
         .plugin(plugins::opener())
-        .plugin(plugins::dialog());
+        .plugin(plugins::dialog())
+        .register_asynchronous_uri_scheme_protocol(
+            media_protocol::SCHEME,
+            move |_app, request, responder| {
+                let cache_dir = cache_dir.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    responder.respond(media_protocol::respond(&cache_dir, &request));
+                });
+            },
+        );
     #[cfg(debug_assertions)]
     let builder = builder.plugin(plugins::mcp_bridge());
     let exit_code = builder

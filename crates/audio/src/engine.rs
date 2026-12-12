@@ -55,11 +55,6 @@ pub struct StatsSnapshot {
     /// Newest blocks the output device's ring dropped because it had no room: the device
     /// callback fell behind. They were never played.
     pub sink_dropped_blocks: u64,
-    /// Frames the output device's ring held right after the last block went in, and 0 while the
-    /// clock is the timer. What the device has taken since is not subtracted, so this reads up
-    /// to one callback high. The host's own buffer after the callback is not in it either. These
-    /// frames are rendered and not yet heard: a playhead subtracts them, and the host buffer.
-    pub sink_queued_frames: u64,
     /// Oldest levels the fan-out feed dropped because the fan-out thread fell behind.
     pub fan_out_dropped_levels: u64,
     /// Total time spent rendering.
@@ -96,7 +91,6 @@ impl StatsHandle {
             device_underruns: self.xruns.device_underruns(),
             dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
             sink_dropped_blocks: self.sink.dropped_blocks(),
-            sink_queued_frames: self.sink.queued_frames(),
             fan_out_dropped_levels: self.stats.fan_out_dropped_levels.load(Ordering::Relaxed),
             render_nanos: self.stats.render_nanos.load(Ordering::Relaxed),
             realtime_priority: self.stats.realtime_priority.load(Ordering::Relaxed),

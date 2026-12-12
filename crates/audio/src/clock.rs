@@ -96,6 +96,7 @@ pub struct ClockState {
     on_device: AtomicBool,
     frames: AtomicU64,
     output_latency_nanos: AtomicU64,
+    queued_frames: AtomicU64,
     /// Since `epoch`. Set at attach too, for the start grace.
     last_callback_nanos: AtomicU64,
     last_callback_frames: AtomicU64,
@@ -112,6 +113,7 @@ impl ClockState {
             on_device: AtomicBool::new(false),
             frames: AtomicU64::new(0),
             output_latency_nanos: AtomicU64::new(0),
+            queued_frames: AtomicU64::new(0),
             last_callback_nanos: AtomicU64::new(0),
             last_callback_frames: AtomicU64::new(0),
         })
@@ -129,6 +131,7 @@ impl ClockState {
     pub fn attach(&self) {
         self.frames.store(0, Ordering::Relaxed);
         self.output_latency_nanos.store(0, Ordering::Relaxed);
+        self.queued_frames.store(0, Ordering::Relaxed);
         self.last_callback_frames.store(0, Ordering::Relaxed);
         self.last_callback_nanos
             .store(self.now_nanos(), Ordering::Relaxed);
@@ -179,6 +182,24 @@ impl ClockState {
                 Duration::from_nanos(self.output_latency_nanos.load(Ordering::Relaxed))
             }
             ClockSource::Timer => Duration::ZERO,
+        }
+    }
+
+    /// From the render thread, right after it pushed a block into the clock device's ring: the
+    /// frames the ring holds. Lock-free and allocation-free.
+    pub fn set_queued_frames(&self, frames: usize) {
+        self.queued_frames.store(frames as u64, Ordering::Relaxed);
+    }
+
+    /// The frames rendered for the clock device that it has not taken yet, as of the last block
+    /// the engine pushed. What the device took since is not subtracted, so this reads up to one
+    /// callback high. The frames the device took are on their way to the speakers for
+    /// `output_latency`, which is where the host's own buffer is. Zero on the timer, where
+    /// nothing is played.
+    pub fn queued_frames(&self) -> u64 {
+        match self.source() {
+            ClockSource::Device => self.queued_frames.load(Ordering::Relaxed),
+            ClockSource::Timer => 0,
         }
     }
 
@@ -431,6 +452,48 @@ mod tests {
         clock.wait();
         assert_eq!(state.source(), ClockSource::Device);
         clock
+    }
+
+    #[test]
+    fn the_queued_frames_are_zero_on_the_timer_whatever_the_render_thread_said() {
+        let state = ClockState::new();
+        state.set_queued_frames(1_024);
+
+        assert_eq!(state.queued_frames(), 0);
+    }
+
+    #[test]
+    fn on_the_device_the_queued_frames_are_what_the_render_thread_said() {
+        let state = ClockState::new();
+        let _clock = clock_on_device(&state);
+
+        state.set_queued_frames(1_024);
+
+        assert_eq!(state.queued_frames(), 1_024);
+    }
+
+    #[test]
+    fn a_new_device_starts_with_nothing_queued() {
+        let state = ClockState::new();
+        let _clock = clock_on_device(&state);
+        state.set_queued_frames(1_024);
+
+        state.attach();
+
+        assert_eq!(state.queued_frames(), 0);
+    }
+
+    #[test]
+    fn nothing_is_queued_once_the_timer_takes_over() {
+        let state = ClockState::new();
+        let mut clock = clock_on_device(&state);
+        state.set_queued_frames(1_024);
+
+        state.lose();
+        clock.wait();
+
+        assert_eq!(state.source(), ClockSource::Timer);
+        assert_eq!(state.queued_frames(), 0);
     }
 
     #[test]

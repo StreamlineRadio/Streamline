@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crossbeam_utils::atomic::AtomicCell;
 use streamline_media::DeckOutput;
 
-use crate::block_ring::QueueDepth;
 use crate::clock::ClockState;
 use crate::graph::Node;
 use crate::parameter::{Parameter, ParameterHandle};
@@ -95,10 +94,10 @@ impl PlayerHandle {
         self.state.underruns.load(Ordering::Relaxed)
     }
 
-    /// Reads where the song is as it is heard. `queue` is the ring the graph's output goes into,
-    /// and `clock` the state of the clock device that plays it.
-    pub fn playhead(&self, queue: QueueDepth, clock: Arc<ClockState>) -> Playhead {
-        Playhead::new(Arc::clone(&self.state), queue, clock)
+    /// Reads where the song is as it is heard. `clock` is the state of the clock device that
+    /// plays it: the frames queued for the device, and the latency it reports.
+    pub fn playhead(&self, clock: Arc<ClockState>) -> Playhead {
+        Playhead::new(Arc::clone(&self.state), clock)
     }
 }
 

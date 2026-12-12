@@ -10,6 +10,7 @@
 //! from the first test's output into `STREAMLINE_TEST_OUTPUT_DEVICE`. A null sink works too
 //! (`pactl load-module module-null-sink`), and plays nothing.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,7 +22,11 @@ use streamline_audio::device::list_output_devices;
 use streamline_audio::engine::Engine;
 use streamline_audio::graph::{GraphBuilder, Node};
 use streamline_audio::levels::level_ring;
+use streamline_audio::limiter::LOOKAHEAD_FRAMES;
+use streamline_audio::master::{MasterHandle, add_master_bus};
+use streamline_audio::player::PlayerHandle;
 use streamline_audio::{BLOCK_FRAMES, Block, SAMPLE_RATE};
+use streamline_media::{Deck, DeckEvent, ReadGate};
 
 const DEVICE_ENV: &str = "STREAMLINE_TEST_OUTPUT_DEVICE";
 const TONE_HZ: f32 = 440.0;
@@ -139,7 +144,7 @@ fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
         sink.buffer_frames(),
         stats.late_blocks - started_stats.late_blocks,
         stats.device_underruns,
-        stats.sink_queued_frames,
+        setup.clock.queued_frames(),
         stats.sink_dropped_blocks,
     );
 
@@ -162,13 +167,13 @@ fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
     // silence for them, and the engine replaces every frame the device takes.
     assert_eq!(stats.device_underruns, 0, "the device ran the ring dry");
     assert_eq!(stats.sink_dropped_blocks, 0);
-    assert!(stats.sink_queued_frames > 0, "nothing reached the ring");
+    assert!(setup.clock.queued_frames() > 0, "nothing reached the ring");
 
     drop(sink);
     thread::sleep(Duration::from_millis(50));
     assert_eq!(setup.clock.source(), ClockSource::Timer);
     assert!(!setup.clock.is_lost(), "closing is not a loss");
-    assert_eq!(setup.engine.stats().sink_queued_frames, 0);
+    assert_eq!(setup.clock.queued_frames(), 0);
 }
 
 #[test]
@@ -213,14 +218,14 @@ fn real_device_reopening_moves_the_sink_and_the_clock_to_the_new_stream() {
         after.late_blocks - before.late_blocks,
         after.device_underruns - before.device_underruns,
         after.sink_dropped_blocks,
-        after.sink_queued_frames,
+        setup.clock.queued_frames(),
     );
 
     assert_eq!(setup.clock.source(), ClockSource::Device);
     assert!(!setup.clock.is_lost());
     assert_eq!(after.sink_dropped_blocks, 0);
     // The new ring is the one being fed: its queue is what the engine keeps ahead of the device.
-    assert!(after.sink_queued_frames > 0, "the new ring got nothing");
+    assert!(setup.clock.queued_frames() > 0, "the new ring got nothing");
     assert_eq!(after.device_underruns, before.device_underruns);
 }
 
@@ -243,5 +248,81 @@ fn real_device_closing_hands_the_clock_back_to_the_timer() {
         setup.engine.stats().blocks > blocks + 30,
         "the engine stopped"
     );
-    assert_eq!(setup.engine.stats().sink_queued_frames, 0);
+    assert_eq!(setup.clock.queued_frames(), 0);
+}
+
+#[test]
+#[ignore = "needs an audio device: run with --ignored --nocapture"]
+fn real_device_playhead_is_the_song_the_device_has_played_less_what_is_queued_and_latent() {
+    let clock = ClockState::new();
+    let (deck, deck_output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+    let player = PlayerHandle::new(deck_output);
+    player.set_volume(0.05);
+    let mut builder = GraphBuilder::new();
+    let bus = add_master_bus(&mut builder, &MasterHandle::default());
+    let node = builder.add(player.node());
+    builder.connect(node, bus.input);
+    let playhead = player.playhead(clock.clone());
+    let (writer, _encoder_side) = block_ring(64);
+    let (levels, _levels_reader) = level_ring(8);
+    let mut engine = Engine::start(
+        builder.compile(bus.output).unwrap(),
+        Backend::Device.clock(clock.clone()),
+        writer,
+        levels,
+    )
+    .unwrap();
+    deck.load(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/audio")
+            .join("wav.wav"),
+    );
+    let loaded_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(event) = deck.events().try_recv() {
+            assert!(matches!(event, DeckEvent::Loaded { .. }), "{event:?}");
+            break;
+        }
+        assert!(Instant::now() < loaded_deadline, "the deck never loaded");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let mut sink = engine.output_sink(clock.clone()).unwrap();
+    sink.open(chosen_device().as_deref()).unwrap();
+    wait_for_device_clock(&clock);
+    thread::sleep(Duration::from_millis(300));
+
+    // What the engine keeps ahead of the device when the song starts is what the device plays
+    // first, so the song is heard that many frames after the start, less the lookahead the
+    // limiter holds back at the start of the song.
+    let consumed_at_play = clock.frames_consumed();
+    let queued_at_play = clock.queued_frames();
+    player.play();
+    thread::sleep(Duration::from_secs(1));
+
+    let consumed = clock.frames_consumed();
+    let reading = playhead.reading();
+    let latency_frames = clock.output_latency().as_secs_f64() * f64::from(SAMPLE_RATE);
+    let heard_by_the_device = (consumed - consumed_at_play)
+        .saturating_sub(queued_at_play)
+        .saturating_sub(LOOKAHEAD_FRAMES as u64);
+    let expected = heard_by_the_device as f64 - latency_frames;
+    println!(
+        "playing {}, position {} frames, expected {expected:.0} ({heard_by_the_device} played by the device less {latency_frames:.0} of latency), {} frames queued, {} dropped, {} device underruns",
+        reading.playing,
+        reading.frames,
+        clock.queued_frames(),
+        engine.stats().sink_dropped_blocks,
+        engine.stats().device_underruns,
+    );
+
+    assert!(reading.playing);
+    assert!(
+        (reading.frames as f64 - expected).abs() <= 2.0 * BLOCK_FRAMES as f64,
+        "the position is {} frames, the device played {expected:.0}",
+        reading.frames
+    );
+    assert!(
+        reading.frames > SAMPLE_RATE as u64 / 2,
+        "the song never played"
+    );
 }

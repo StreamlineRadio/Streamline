@@ -243,6 +243,12 @@ impl DeckOutput {
         faded + frames
     }
 
+    /// The last `read` came up short because the decode thread had not read far enough ahead. A
+    /// short read while a load or seek switches, or at the end of the song, doesn't count.
+    pub fn is_starved(&self) -> bool {
+        self.shared.starved.load(Ordering::Relaxed)
+    }
+
     /// Where playback is in the song, in frames: where the last load or seek started, plus the
     /// frames read since.
     pub fn position(&self) -> u64 {
@@ -937,7 +943,9 @@ mod tests {
         ));
         assert!(!deck.is_buffering());
         let mut second = vec![0.0; 2 * 48_000];
+        assert!(!output.is_starved());
         assert!(output.read(&mut second) < 48_000);
+        assert!(output.is_starved());
         assert!(deck.is_buffering());
 
         while !output.is_finished() {

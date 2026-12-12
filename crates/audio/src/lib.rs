@@ -14,11 +14,16 @@ pub mod levels;
 pub mod limiter;
 pub mod master;
 pub mod meters;
+mod output_latency;
 pub mod parameter;
+pub mod player;
+pub mod playhead;
 mod priority;
 #[cfg(all(test, debug_assertions))]
 mod rt_safety_tests;
 pub mod sink;
+#[cfg(test)]
+mod test_decks;
 #[cfg(test)]
 mod test_nodes;
 pub mod xruns;

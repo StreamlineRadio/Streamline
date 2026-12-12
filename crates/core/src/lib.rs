@@ -4,6 +4,7 @@ pub mod dialogs;
 pub mod layouts;
 pub mod lifecycle;
 pub mod logging;
+pub mod media_protocol;
 pub mod paths;
 pub mod pool;
 pub mod priority;

@@ -1,6 +1,6 @@
 //! The `module_instances` table: the module windows of each layout.
 
-use rusqlite::{Connection, Row, named_params};
+use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use specta_typescript::Number;
@@ -36,6 +36,17 @@ pub fn list(conn: &Connection, layout_id: &str) -> Result<Vec<ModuleInstance>, E
         .query_map([layout_id], from_row)?
         .collect::<Result<_, _>>()?;
     Ok(instances)
+}
+
+/// The layout that owns the instance with this id, if any.
+pub fn layout_of(conn: &Connection, instance_id: &str) -> Result<Option<String>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT layout_id FROM module_instances WHERE id = ?1",
+            [instance_id],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 /// Replaces every instance of a layout with `instances`. Run it inside a transaction, as
@@ -75,6 +86,8 @@ pub fn replace(
 }
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<ModuleInstance> {
+    // SQLite stores any integer, and a value outside the i32 range must not fail the read.
+    let z_index: i64 = row.get("z_index")?;
     Ok(ModuleInstance {
         id: row.get("id")?,
         module_id: row.get("module_id")?,
@@ -83,7 +96,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<ModuleInstance> {
         y: row.get("y")?,
         width: row.get("width")?,
         height: row.get("height")?,
-        z_index: row.get("z_index")?,
+        z_index: z_index.clamp(i32::MIN.into(), i32::MAX.into()) as i32,
         minimized: row.get("minimized")?,
         settings_json: row.get("settings_json")?,
     })
@@ -153,6 +166,46 @@ mod tests {
             list(&conn, "other").unwrap(),
             [instance("library", "library")]
         );
+    }
+
+    #[test]
+    fn layout_of_finds_the_layout_that_owns_an_instance() {
+        let (_dir, conn) = test_db();
+        save_layout(&conn, "main");
+        replace(&conn, "main", &[instance("deck-a", "deck")]).unwrap();
+
+        assert_eq!(layout_of(&conn, "deck-a").unwrap().as_deref(), Some("main"));
+        assert_eq!(layout_of(&conn, "deck-b").unwrap(), None);
+    }
+
+    #[test]
+    fn a_stored_z_index_outside_the_i32_range_reads_as_the_nearest_limit() {
+        let (_dir, conn) = test_db();
+        save_layout(&conn, "main");
+        replace(
+            &conn,
+            "main",
+            &[instance("high", "deck"), instance("low", "deck")],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE module_instances SET z_index = 5000000000 WHERE id = 'high'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE module_instances SET z_index = -5000000000 WHERE id = 'low'",
+            [],
+        )
+        .unwrap();
+
+        let z_indexes: Vec<i32> = list(&conn, "main")
+            .unwrap()
+            .into_iter()
+            .map(|instance| instance.z_index)
+            .collect();
+
+        assert_eq!(z_indexes, [i32::MAX, i32::MIN]);
     }
 
     #[test]

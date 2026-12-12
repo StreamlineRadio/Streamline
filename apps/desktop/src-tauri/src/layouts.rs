@@ -232,9 +232,17 @@ mod tests {
 
         let not_found = invoke(&window, "layout_export", json!({"layoutId": "L1"}));
         let not_a_layout = invoke(&window, "layout_import", json!({"json": "[]"}));
+        invoke(&window, "layout_save", json!({"layout": deck_layout(true)}));
+        let mut copy = deck_layout(false);
+        copy["id"] = json!("copy");
+        let reused_id = invoke(&window, "layout_save", json!({"layout": copy}));
 
         assert_eq!(not_found, json!({"kind": "notFound", "message": "L1"}));
         assert_eq!(not_a_layout["kind"], "invalidJson");
+        assert_eq!(
+            reused_id,
+            json!({"kind": "instanceIdTaken", "message": "deck-a"})
+        );
     }
 
     #[test]

@@ -669,7 +669,7 @@ fn seek_time_meets_the_spk_06_target_during_a_scan() {
 
 /// Exact seek times in one-hour MP3s, where Symphonia parses every frame header from the start of
 /// the file (backward) or from the read-ahead (forward). ADR 0001 measured 78 to 145 ms cold on an
-/// SSD. Make the files with `fixtures/audio/generate.sh --duration 3600 --mp3-only <dir>` and run:
+/// SSD. Each file is also seeked with the seek points of its analysis pass. Make the files with `fixtures/audio/generate.sh --duration 3600 --mp3-only <dir>` and run:
 ///
 /// `STREAMLINE_LONG_MP3_DIR=<dir> cargo test -p streamline-media --release --test deck -- --ignored --nocapture long_mp3`
 ///
@@ -681,13 +681,13 @@ fn exact_seeks_in_long_mp3s() {
     let seconds = [600, 1_800, 3_000, 2_400, 1_200, 300, 3_300, 60, 2_700, 900];
     for name in ["mp3-cbr.mp3", "mp3-vbr-xing.mp3", "mp3-vbr-notoc.mp3"] {
         let path = Path::new(&directory).join(name);
-        for cold in [false, true] {
+        let seek_points = seek_points_of(&path);
+        for (cold, with_seek_points) in [(false, false), (false, true), (true, false), (true, true)]
+        {
             if !cold {
                 std::fs::read(&path).unwrap();
             }
-            let (deck, mut output) = new_deck();
-            deck.load(&path);
-            assert_loaded(next_event(&deck, &mut output), &path);
+            let (deck, mut output) = load_with(&path, with_seek_points.then_some(&seek_points));
             let mut forward = Vec::new();
             let mut backward = Vec::new();
             let mut at = 0;
@@ -714,7 +714,10 @@ fn exact_seeks_in_long_mp3s() {
                 at = second;
             }
             let cache = if cold { "cold" } else { "warm" };
-            println!("{name} {cache}: forward {forward:.1?} ms, backward {backward:.1?} ms");
+            let points = if with_seek_points { "with" } else { "without" };
+            println!(
+                "{name} {cache} {points} seek points: forward {forward:.1?} ms, backward {backward:.1?} ms"
+            );
         }
     }
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-layout-update-instance"
+description = "Enables the layout_update_instance command without any pre-configured scope."
+commands.allow = ["layout_update_instance"]
+
+[[permission]]
+identifier = "deny-layout-update-instance"
+description = "Denies the layout_update_instance command without any pre-configured scope."
+commands.deny = ["layout_update_instance"]

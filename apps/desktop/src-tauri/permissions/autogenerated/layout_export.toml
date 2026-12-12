@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-layout-export"
+description = "Enables the layout_export command without any pre-configured scope."
+commands.allow = ["layout_export"]
+
+[[permission]]
+identifier = "deny-layout-export"
+description = "Denies the layout_export command without any pre-configured scope."
+commands.deny = ["layout_export"]

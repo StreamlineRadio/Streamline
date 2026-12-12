@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-layout-active"
+description = "Enables the layout_active command without any pre-configured scope."
+commands.allow = ["layout_active"]
+
+[[permission]]
+identifier = "deny-layout-active"
+description = "Denies the layout_active command without any pre-configured scope."
+commands.deny = ["layout_active"]

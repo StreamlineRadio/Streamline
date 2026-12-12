@@ -8,7 +8,7 @@
 //! | Method | Params | Result |
 //! |---|---|---|
 //! | `store_dump` | | every store entry |
-//! | `stats` | | `{health, engine}`: the health frame, and what the engine hook reports |
+//! | `stats` | | `{health, engine, storeSeq}`: the health frame, what the engine hook reports, and the sequence number of the store, which goes up with every change it publishes |
 //! | `load_timings` | | `{pageLoadMs}`: the last page load of the main webview |
 //! | `test_servers` | | the `*_URL` lines of the test servers' env file |
 //! | `rpc` | `{command, args}` | what the app command answers, run on the main thread like the main webview's calls |
@@ -335,14 +335,15 @@ impl<R: Runtime> Bridge<R> {
     }
 
     fn stats(&self) -> Value {
-        let health_frame = store_entries(&self.app.state::<Arc<Store>>())
+        let (store_seq, entries) = store_snapshot(&self.app.state::<Arc<Store>>());
+        let health_frame = entries
             .into_iter()
             .find(|entry| {
                 entry.instance == health::INSTANCE && entry.interface == health::INTERFACE
             })
             .map(|entry| entry.state);
         let engine = self.hooks.engine_stats.as_ref().map(|stats| stats());
-        json!({"health": health_frame, "engine": engine})
+        json!({"health": health_frame, "engine": engine, "storeSeq": store_seq})
     }
 
     /// Calls an app command the way the main webview does, through Tauri's own IPC path on the
@@ -410,12 +411,17 @@ fn parse<T: DeserializeOwned>(params: Value) -> Result<T, String> {
 }
 
 fn store_entries(store: &Store) -> Vec<StoreEntry> {
+    store_snapshot(store).1
+}
+
+/// The entries, and the sequence number of the last change they include.
+fn store_snapshot(store: &Store) -> (u32, Vec<StoreEntry>) {
     let subscription = store.subscribe(1);
     match tauri::async_runtime::block_on(subscription.messages())
         .into_iter()
         .next()
     {
-        Some(StoreMessage::Snapshot { entries, .. }) => entries,
+        Some(StoreMessage::Snapshot { seq, entries, .. }) => (seq, entries),
         _ => unreachable!("a subscription starts with a snapshot"),
     }
 }
@@ -770,12 +776,27 @@ mod tests {
         let response = client.call("stats", json!({}));
 
         assert_eq!(
-            response["result"],
-            json!({
-                "health": serde_json::to_value(HealthFrame::default()).unwrap(),
-                "engine": {"lateBlocks": 2}
-            })
+            response["result"]["health"],
+            serde_json::to_value(HealthFrame::default()).unwrap()
         );
+        assert_eq!(response["result"]["engine"], json!({"lateBlocks": 2}));
+    }
+
+    #[test]
+    fn the_store_sequence_in_stats_goes_up_with_every_change_the_store_publishes() {
+        let store = deck_store();
+        let running = start_bridge(Arc::clone(&store));
+        let mut client = Client::connect(running.data_dir.path());
+        let before = client.call("stats", json!({}))["result"]["storeSeq"]
+            .as_u64()
+            .unwrap();
+
+        publish(&store, json!({"isPlaying": true}));
+
+        let after = client.call("stats", json!({}))["result"]["storeSeq"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(after, before + 1);
     }
 
     #[test]
@@ -785,7 +806,8 @@ mod tests {
 
         let response = client.call("stats", json!({}));
 
-        assert_eq!(response["result"], json!({"health": null, "engine": null}));
+        assert_eq!(response["result"]["health"], Value::Null);
+        assert_eq!(response["result"]["engine"], Value::Null);
     }
 
     #[test]

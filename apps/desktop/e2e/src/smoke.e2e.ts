@@ -23,10 +23,15 @@ const isFixtureCopies = (value: unknown): value is { files: string[] } =>
 	Array.isArray(value.files) &&
 	value.files.every((file) => typeof file === 'string');
 
-const healthFrame = async (app: RunningApp): Promise<Record<string, unknown>> => {
+const readStats = async (
+	app: RunningApp
+): Promise<{ health: Record<string, unknown>; storeSeq: number }> => {
 	const stats = await app.inspect.call('stats');
-	assert.ok(isRecord(stats) && isRecord(stats.health), JSON.stringify(stats));
-	return stats.health;
+	assert.ok(
+		isRecord(stats) && isRecord(stats.health) && typeof stats.storeSeq === 'number',
+		JSON.stringify(stats)
+	);
+	return { health: stats.health, storeSeq: stats.storeSeq };
 };
 
 describe('the app', () => {
@@ -80,18 +85,18 @@ describe('the app', () => {
 	});
 
 	it('stays healthy', async () => {
-		const first = await healthFrame(app);
-		// The frame has no sequence or time of its own, and the CPU share of every sample differs.
+		const first = await readStats(app);
+		// Once the settings are in, the store only changes when the health sampler publishes.
 		const later = await waitUntil(
-			'a health frame sampled after the first',
+			'the store to publish again',
 			async () => {
-				const frame = await healthFrame(app);
-				return frame.cpuPercent !== first.cpuPercent && frame;
+				const stats = await readStats(app);
+				return stats.storeSeq !== first.storeSeq && stats;
 			},
 			STORE_TIMEOUT_MS
 		);
 
-		assert.equal(later.warning, false);
-		for (const counter of COUNTERS) assert.equal(later[counter], 0, counter);
+		assert.equal(later.health.warning, false);
+		for (const counter of COUNTERS) assert.equal(later.health[counter], 0, counter);
 	});
 });

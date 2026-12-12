@@ -821,11 +821,11 @@ mod tests {
         let state = ClockState::new();
         let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
         let mut sink = engine
-            .output_sink(Backend::Device, Arc::clone(&state))
+            .output_sink(Backend::Null, Arc::clone(&state))
             .unwrap();
         drop(engine);
 
-        // Anything else would be a device error, or on a machine with sound a playing device.
+        // Without the guard this would be `NullBackend`, and never a device.
         let error = sink.open(None).unwrap_err();
 
         assert!(matches!(error, SinkError::EngineStopped));

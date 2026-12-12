@@ -744,9 +744,29 @@ fn load_with(path: &Path, seek_points: Option<&Arc<SeekPoints>>) -> (Deck, DeckO
     (deck, output)
 }
 
-/// Seeks exactly to `seconds` and plays the song to its end.
+/// Seeks exactly to `seconds` right after the load and plays the song to its end.
+fn play_from_right_after_the_load(
+    path: &Path,
+    seek_points: Option<&Arc<SeekPoints>>,
+    seconds: f64,
+) -> Vec<f32> {
+    let (deck, mut output) = load_with(path, seek_points);
+    let position = Duration::from_secs_f64(seconds);
+    deck.seek(position, SeekMode::Exact);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked { position }
+    );
+    read_to_end(&mut output)
+}
+
+/// Like [`play_from_right_after_the_load`], after playing the song to its end. A plain exact seek
+/// in an MP3 only decodes ahead of the position with the frames it scanned past, so the first
+/// frames after it depend on how far the deck had read when the seek came. At the end the deck
+/// opens the file again, and the seek scans it from the start.
 fn play_from(path: &Path, seek_points: Option<&Arc<SeekPoints>>, seconds: f64) -> Vec<f32> {
     let (deck, mut output) = load_with(path, seek_points);
+    read_to_end(&mut output);
     let position = Duration::from_secs_f64(seconds);
     deck.seek(position, SeekMode::Exact);
     assert_eq!(
@@ -776,10 +796,17 @@ fn exact_seeks_from_seek_points_play_the_same_audio() {
         // Past the last point, between points, right after one, and before the first.
         for seconds in [2.95, 2.5, 1.9, 1.2, 1.05, 0.4] {
             let without = play_from(&path, None, seconds);
-            let with = play_from(&path, Some(&seek_points), seconds);
+            let after_the_end = play_from(&path, Some(&seek_points), seconds);
+            let after_the_load = play_from_right_after_the_load(&path, Some(&seek_points), seconds);
 
             assert!(!without.is_empty(), "{name} at {seconds} s");
-            assert_same_audio(&with, &without, &format!("{name} at {seconds} s"));
+            let context = format!("{name} at {seconds} s");
+            assert_same_audio(&after_the_end, &without, &context);
+            assert_same_audio(
+                &after_the_load,
+                &without,
+                &format!("{context}, after the load"),
+            );
         }
     }
 }
@@ -797,24 +824,25 @@ fn seeks_in_a_row_land_the_same_with_seek_points() {
         (2.8, SeekMode::Exact),
     ];
 
-    let play = |seek_points: Option<&Arc<SeekPoints>>| {
-        let (deck, mut output) = load_with(&path, seek_points);
-        let mut heard = Vec::new();
-        for (seconds, mode) in steps {
-            deck.seek(Duration::from_secs_f64(seconds), mode);
-            assert!(matches!(
-                next_event(&deck, &mut output),
-                DeckEvent::Seeked { .. }
-            ));
-            heard.push(read_frames(&mut output, 9_600));
-        }
-        heard
-    };
+    let (deck, mut output) = load_with(&path, Some(&seek_points));
+    for (step, (seconds, mode)) in steps.into_iter().enumerate() {
+        deck.seek(Duration::from_secs_f64(seconds), mode);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { .. }
+        ));
+        let heard = read_frames(&mut output, 9_600);
 
-    let with = play(Some(&seek_points));
-    let without = play(None);
-    for (step, (with, without)) in with.iter().zip(&without).enumerate() {
-        assert_same_audio(with, without, &format!("step {step}"));
+        let (single, mut single_output) = load_with(&path, None);
+        read_to_end(&mut single_output);
+        single.seek(Duration::from_secs_f64(seconds), mode);
+        assert!(matches!(
+            next_event(&single, &mut single_output),
+            DeckEvent::Seeked { .. }
+        ));
+        let expected = read_frames(&mut single_output, 9_600);
+
+        assert_same_audio(&heard, &expected, &format!("step {step}"));
     }
 }
 

@@ -7,6 +7,7 @@ mod config;
 mod convert;
 mod encoder;
 mod mp3;
+mod mp3_frame;
 mod pcm_ring;
 
 pub use config::{ConfigError, ConfigField, validate_config};

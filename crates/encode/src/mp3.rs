@@ -11,6 +11,7 @@ use mp3lame_encoder::{
 
 use crate::convert::PcmFormat;
 use crate::encoder::{Codec, CodecError};
+use crate::mp3_frame::whole_frames;
 
 /// LAME needs this much room for its last frames.
 const FLUSH_BUFFER_SIZE: usize = 7_200;
@@ -28,6 +29,8 @@ pub struct Mp3Codec {
     format: PcmFormat,
     bitrate_kbps: u32,
     /// LAME needs worst-case room to write into. Chunks get a copy, so they keep no spare capacity.
+    /// It also holds the start of a frame that LAME wrote only the first part of, until the rest
+    /// comes with the next encode.
     scratch: Vec<u8>,
 }
 
@@ -64,8 +67,9 @@ impl Codec for Mp3Codec {
         self.bitrate_kbps
     }
 
+    /// Appends whole frames only. LAME hands back bytes, not frames, so a frame it hasn't finished
+    /// waits for the next call. A chunk that starts at a frame can be sent on its own.
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
-        self.scratch.clear();
         self.scratch
             .reserve(max_required_buffer_size(pcm.len() / self.format.channels));
         match self.format.channels {
@@ -75,17 +79,18 @@ impl Codec for Mp3Codec {
                 .encode_to_vec(InterleavedPcm(pcm), &mut self.scratch),
         }
         .map_err(lame_error)?;
-        out.extend_from_slice(&self.scratch);
+        let whole = whole_frames(&self.scratch)?;
+        out.extend_from_slice(&self.scratch[..whole]);
+        self.scratch.drain(..whole);
         Ok(())
     }
 
     fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), CodecError> {
-        self.scratch.clear();
         self.scratch.reserve(FLUSH_BUFFER_SIZE);
         self.lame
             .flush_to_vec::<FlushGap>(&mut self.scratch)
             .map_err(lame_error)?;
-        out.extend_from_slice(&self.scratch);
+        out.append(&mut self.scratch);
         Ok(())
     }
 }
@@ -155,4 +160,104 @@ fn lame_bitrate(kbps: u32, sample_rate: u32) -> Option<Bitrate> {
 
 fn lame_error(err: impl Display) -> CodecError {
     CodecError(format!("LAME: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::TAU;
+
+    use super::*;
+
+    const STEREO_48_KHZ: PcmFormat = PcmFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+
+    /// Three seconds of a tone, in the frames the codec takes.
+    fn tone(format: PcmFormat) -> Vec<f32> {
+        let rate = format.sample_rate as usize;
+        (0..3 * rate)
+            .flat_map(|frame| {
+                let sample = 0.5 * (TAU * 1_000.0 * frame as f32 / rate as f32).sin();
+                vec![sample; format.channels]
+            })
+            .collect()
+    }
+
+    /// What each call to the codec wrote, as the encoder thread would push it. The last one is
+    /// what `finish` wrote.
+    fn chunks(
+        format: PcmFormat,
+        kbps: u32,
+        mode: BitrateMode,
+        block_frames: usize,
+    ) -> Vec<Vec<u8>> {
+        let mut codec = Mp3Codec::new(kbps, mode, format).unwrap();
+        let mut chunks = Vec::new();
+        for block in tone(format).chunks(block_frames * format.channels) {
+            let mut chunk = Vec::new();
+            codec.encode(block, &mut chunk).unwrap();
+            chunks.push(chunk);
+        }
+        let mut last = Vec::new();
+        codec.finish(&mut last).unwrap();
+        chunks.push(last);
+        chunks
+    }
+
+    #[test]
+    fn every_chunk_is_whole_frames() {
+        // LAME sets the padding bit at 44.1 and 22.05 kHz, where a frame is not a whole number of
+        // bytes, so those frames come in two lengths.
+        for (format, kbps) in [
+            (STEREO_48_KHZ, 128),
+            (
+                PcmFormat {
+                    sample_rate: 44_100,
+                    channels: 2,
+                },
+                128,
+            ),
+            (
+                PcmFormat {
+                    sample_rate: 22_050,
+                    channels: 1,
+                },
+                64,
+            ),
+        ] {
+            for mode in [BitrateMode::Constant, BitrateMode::Variable] {
+                // Blocks that LAME doesn't turn into whole frames, like the encoder's 4,096 frames.
+                for block_frames in [4_096, 480, 1_000] {
+                    let chunks = chunks(format, kbps, mode, block_frames);
+
+                    let filled: Vec<_> = chunks.iter().filter(|chunk| !chunk.is_empty()).collect();
+                    let context = format!(
+                        "{} Hz, {} channels, {mode:?}, {block_frames} frames a block",
+                        format.sample_rate, format.channels
+                    );
+                    assert!(filled.len() > 10, "{context}: {} chunks", filled.len());
+                    for chunk in filled {
+                        assert_eq!(whole_frames(chunk), Ok(chunk.len()), "{context}");
+                        assert!(chunk.len() >= 4, "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_chunks_add_up_to_what_one_call_writes() {
+        for mode in [BitrateMode::Constant, BitrateMode::Variable] {
+            let joined: Vec<u8> = chunks(STEREO_48_KHZ, 128, mode, 4_096).concat();
+
+            let mut codec = Mp3Codec::new(128, mode, STEREO_48_KHZ).unwrap();
+            let mut whole = Vec::new();
+            codec.encode(&tone(STEREO_48_KHZ), &mut whole).unwrap();
+            codec.finish(&mut whole).unwrap();
+
+            assert_eq!(joined.len(), whole.len(), "{mode:?}");
+            assert!(joined == whole, "{mode:?}");
+        }
+    }
 }

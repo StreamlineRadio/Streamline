@@ -1,0 +1,75 @@
+//! A live encoder, on real time, while the server is gone.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use streamline_encode::EncoderState;
+use streamline_stream::{StreamError, StreamState};
+
+use crate::server::{Server, Step, free_port};
+use crate::support::{
+    FRAME_NUMBERS_KBPS, FrameNumbers, PASSWORD, Source, eventually, frame_numbers, icecast_config,
+    spawn_stream, statuses, times_in,
+};
+
+#[tokio::test]
+async fn the_encoder_keeps_running_through_an_outage() {
+    let (source, reader) = Source::start(FrameNumbers::default());
+    let frames_encoded = Arc::clone(&source.frames_encoded);
+    let encoder_status = Arc::clone(&source.status);
+    let feeder = source.feed_continuously(0.2);
+    let port = free_port();
+    let (stream, recorded) = spawn_stream(
+        icecast_config(port, "/live", PASSWORD, FRAME_NUMBERS_KBPS),
+        reader,
+    );
+
+    // The server is down, so the first attempt is refused. (Windows takes a couple of seconds to
+    // refuse.) The audio comes at twice the pace of real time, so even a slow machine has more than
+    // the 2 seconds of burst waiting by the time the server is back.
+    let limit = Duration::from_secs(15);
+    eventually("the first attempt to fail", limit, || {
+        times_in(&recorded, StreamState::Reconnecting) >= 1
+    })
+    .await;
+    eventually("the encoder to run on", limit, || {
+        frames_encoded.load(Ordering::Acquire) > 4 * 48_000
+    })
+    .await;
+    assert_eq!(times_in(&recorded, StreamState::Live), 0);
+    let server = Server::start_on(port, vec![Step::Accept(None)]).await;
+    eventually("the stream to go live", limit, || {
+        times_in(&recorded, StreamState::Live) == 1
+    })
+    .await;
+
+    let live = statuses(&recorded).pop().unwrap().1;
+    assert!(matches!(live.last_error, Some(StreamError::Network(_))));
+    assert!(live.gap_bytes > 0, "the old audio was not skipped");
+    let encoded_at_live = frames_encoded.load(Ordering::Acquire);
+    // Audio that the encoder made after the reconnect reaches the server too.
+    eventually("new audio at the server", Duration::from_secs(5), || {
+        let body = server.connections()[0].body.clone();
+        let last_frame = frame_numbers(&body[..body.len() - body.len() % 4]).pop();
+        last_frame.is_some_and(|frame| u64::from(frame) >= encoded_at_live + 14_400)
+    })
+    .await;
+
+    let _source = feeder.stop();
+    let body = server.connections()[0].body.clone();
+    let numbers = frame_numbers(&body[..body.len() - body.len() % 4]);
+    assert_eq!(
+        u64::from(numbers[0]) * 4,
+        live.gap_bytes,
+        "the gap is the audio before the burst"
+    );
+    assert!(
+        numbers.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "the audio is in order and whole"
+    );
+    let status = encoder_status.lock().unwrap().clone().unwrap();
+    assert_eq!(status.state, EncoderState::Running);
+    assert_eq!(server.attempts().len(), 1);
+    stream.abort();
+}

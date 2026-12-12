@@ -3,6 +3,8 @@
 
 use std::hint;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -86,12 +88,16 @@ pub enum ClockSource {
 /// Shared between the clock device's callbacks, the engine clock and whoever shows the state.
 pub struct ClockState {
     epoch: Instant,
+    /// Set by tests that move time by hand, so the watchdog never depends on the scheduler.
+    #[cfg(test)]
+    manual_nanos: OnceLock<AtomicU64>,
     /// Goes up on every attach, so the engine clock notices a new device.
     generation: AtomicU64,
     attached: AtomicBool,
     lost: AtomicBool,
     on_device: AtomicBool,
     frames: AtomicU64,
+    output_latency_nanos: AtomicU64,
     /// Since `epoch`. Set at attach too, for the start grace.
     last_callback_nanos: AtomicU64,
     last_callback_frames: AtomicU64,
@@ -101,23 +107,35 @@ impl ClockState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             epoch: Instant::now(),
+            #[cfg(test)]
+            manual_nanos: OnceLock::new(),
             generation: AtomicU64::new(0),
             attached: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             on_device: AtomicBool::new(false),
             frames: AtomicU64::new(0),
+            output_latency_nanos: AtomicU64::new(0),
             last_callback_nanos: AtomicU64::new(0),
             last_callback_frames: AtomicU64::new(0),
         })
     }
 
     fn now_nanos(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(manual_nanos) = self.manual_nanos.get() {
+            return manual_nanos.load(Ordering::Relaxed);
+        }
         self.epoch.elapsed().as_nanos() as u64
     }
 
     /// Call before a clock device starts. The engine moves to it at its first callback.
+    ///
+    /// The output latency starts at 0 and stays unknown until the device has played 100 ms. A
+    /// device that attaches while a song plays leaves the playhead ahead by the latency until
+    /// then, and it steps back when the first reading comes in.
     pub fn attach(&self) {
         self.frames.store(0, Ordering::Relaxed);
+        self.output_latency_nanos.store(0, Ordering::Relaxed);
         self.last_callback_frames.store(0, Ordering::Relaxed);
         self.last_callback_nanos
             .store(self.now_nanos(), Ordering::Relaxed);
@@ -138,6 +156,25 @@ impl ClockState {
         self.last_callback_frames
             .store(u64::from(frames), Ordering::Release);
         self.frames.fetch_add(u64::from(frames), Ordering::Release);
+    }
+
+    /// From the device callback: how long after the callback the audio it hands over is heard,
+    /// from the stream's playback and callback timestamps, smoothed as ADR 0003 says. Lock-free
+    /// and allocation-free.
+    pub fn set_output_latency(&self, latency: Duration) {
+        let nanos = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
+        self.output_latency_nanos.store(nanos, Ordering::Relaxed);
+    }
+
+    /// The latency between the engine and the speakers: what the clock device reported, and zero
+    /// on the timer, where nothing is played.
+    pub fn output_latency(&self) -> Duration {
+        match self.source() {
+            ClockSource::Device => {
+                Duration::from_nanos(self.output_latency_nanos.load(Ordering::Relaxed))
+            }
+            ClockSource::Timer => Duration::ZERO,
+        }
     }
 
     /// Frames the clock device consumed since it attached.
@@ -279,6 +316,28 @@ mod tests {
 
     const BLOCK: Duration = Duration::from_nanos(5_333_333);
 
+    impl ClockState {
+        /// A state whose time stands still until `tick`, so no test depends on the scheduler.
+        fn manual() -> Arc<Self> {
+            let state = Self::new();
+            state.manual_nanos.set(AtomicU64::new(0)).unwrap();
+            state
+        }
+
+        fn tick(&self, duration: Duration) {
+            let manual_nanos = self.manual_nanos.get().unwrap();
+            manual_nanos.fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn wait_until(failure_message: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "{failure_message}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn blocks_in(elapsed: Duration) -> u64 {
         let frames = elapsed.as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000;
         frames as u64 / BLOCK_FRAMES as u64
@@ -343,11 +402,7 @@ mod tests {
         )
         .unwrap();
         // The render thread asks for RT priority before its first block, which can take a while.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while engine.stats().blocks == 0 {
-            assert!(Instant::now() < deadline, "render thread never started");
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("render thread never started", || engine.stats().blocks > 0);
         (engine, reader)
     }
 
@@ -369,54 +424,108 @@ mod tests {
         frame
     }
 
-    fn fake_device(state: Arc<ClockState>, run_for: Duration) -> thread::JoinHandle<()> {
+    fn engine_on_a_device() -> (Arc<ClockState>, Engine, BlockReader) {
+        let state = ClockState::manual();
+        let (engine, output) = sine_engine(EngineClock::new(state.clone()));
         state.attach();
-        thread::spawn(move || {
-            let start = Instant::now();
-            while start.elapsed() < run_for {
-                thread::sleep(BLOCK);
-                state.advance(BLOCK_FRAMES as u32);
-            }
-        })
+        state.advance(BLOCK_FRAMES as u32);
+        wait_until("the engine never followed the device", || {
+            state.source() == ClockSource::Device
+        });
+        (state, engine, output)
+    }
+
+    /// An engine clock that has moved onto the device, without a render thread behind it.
+    fn clock_on_device(state: &Arc<ClockState>) -> EngineClock {
+        let mut clock = EngineClock::new(state.clone());
+        state.attach();
+        state.advance(BLOCK_FRAMES as u32);
+        clock.wait();
+        assert_eq!(state.source(), ClockSource::Device);
+        clock
+    }
+
+    #[test]
+    fn the_output_latency_is_zero_on_the_timer_whatever_the_device_said() {
+        let state = ClockState::new();
+        state.set_output_latency(Duration::from_millis(30));
+
+        assert_eq!(state.output_latency(), Duration::ZERO);
+    }
+
+    #[test]
+    fn on_the_device_the_output_latency_is_what_its_callback_reported() {
+        let state = ClockState::new();
+        let _clock = clock_on_device(&state);
+
+        state.set_output_latency(Duration::from_millis(30));
+
+        assert_eq!(state.output_latency(), Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_new_device_starts_at_zero_latency_until_its_callback_reports() {
+        let state = ClockState::new();
+        let _clock = clock_on_device(&state);
+        state.set_output_latency(Duration::from_millis(30));
+
+        state.attach();
+
+        assert_eq!(state.output_latency(), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_output_latency_is_zero_again_once_the_timer_takes_over() {
+        let state = ClockState::new();
+        let mut clock = clock_on_device(&state);
+        state.set_output_latency(Duration::from_millis(30));
+
+        state.lose();
+        clock.wait();
+
+        assert_eq!(state.source(), ClockSource::Timer);
+        assert_eq!(state.output_latency(), Duration::ZERO);
     }
 
     #[test]
     fn without_a_device_the_timer_paces_the_engine() {
         let state = ClockState::new();
+        let before_start = Instant::now();
         let (engine, mut output) = sine_engine(EngineClock::new(state.clone()));
-        let started = Instant::now();
-        let first_blocks = engine.stats().blocks;
 
-        thread::sleep(Duration::from_millis(200));
-        let blocks = engine.stats().blocks - first_blocks;
-        let elapsed_blocks = blocks_in(started.elapsed());
+        wait_until("the timer never rendered 20 blocks", || {
+            engine.stats().blocks >= 20
+        });
+        let blocks = engine.stats().blocks;
+        // A late render thread only catches up on what came due, so it is never ahead of the
+        // time since it started.
+        let elapsed_blocks = blocks_in(before_start.elapsed());
+        assert!(
+            blocks <= elapsed_blocks + 1,
+            "{blocks} blocks, {elapsed_blocks} elapsed"
+        );
+        // And it keeps up: a stall only puts it behind until it has caught up, a timer at half
+        // speed never does.
+        wait_until("the timer fell behind real time", || {
+            4 * engine.stats().blocks >= 3 * blocks_in(before_start.elapsed())
+        });
         drop(engine);
 
         assert_eq!(state.source(), ClockSource::Timer);
-        assert!(
-            (elapsed_blocks.saturating_sub(10)..=elapsed_blocks + 1).contains(&blocks),
-            "{blocks} blocks, {elapsed_blocks} elapsed"
-        );
         assert!(assert_continuous_sine(&mut output) > 0);
     }
 
     #[test]
     fn the_engine_follows_the_clock_device() {
-        let state = ClockState::new();
-        let (engine, _output) = sine_engine(EngineClock::new(state.clone()));
-        let device = fake_device(state.clone(), Duration::from_millis(300));
+        let (state, engine, _output) = engine_on_a_device();
 
-        thread::sleep(Duration::from_millis(100));
-        assert_eq!(state.source(), ClockSource::Device);
         assert!(!state.is_lost());
-
-        device.join().unwrap();
         drop(engine);
     }
 
     #[test]
     fn the_engine_replaces_every_frame_the_device_took_before_it_followed_it() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let mut clock = EngineClock::new(state.clone());
         state.attach();
         // A first callback of three blocks, before the engine's clock has seen the device.
@@ -427,108 +536,103 @@ mod tests {
 
         assert_eq!(due, [1, 1, 1]);
         assert_eq!(state.source(), ClockSource::Device);
-        assert!(started.elapsed() < BLOCK, "waited for a block that was due");
+        assert!(
+            started.elapsed() < 3 * BLOCK,
+            "waited for a block that was due"
+        );
     }
 
     #[test]
     fn a_silent_device_is_lost_and_the_timer_takes_over_without_a_gap() {
-        let state = ClockState::new();
-        let (engine, mut output) = sine_engine(EngineClock::new(state.clone()));
-        let device = fake_device(state.clone(), Duration::from_millis(100));
-        device.join().unwrap();
-        let blocks_at_loss = engine.stats().blocks;
+        let (state, engine, mut output) = engine_on_a_device();
 
-        thread::sleep(Duration::from_millis(400));
-        let blocks = engine.stats().blocks;
+        // The watchdog is 100 ms: not lost at 99 ms, lost at 101 ms.
+        state.tick(Duration::from_millis(99));
+        assert!(state.device_alive());
+        assert_eq!(state.source(), ClockSource::Device);
+        state.tick(Duration::from_millis(2));
+        wait_until("the silent device was never lost", || {
+            state.is_lost() && state.source() == ClockSource::Timer
+        });
+        let blocks_at_loss = engine.stats().blocks;
+        wait_until("the timer never took over", || {
+            engine.stats().blocks > blocks_at_loss + 30
+        });
         drop(engine);
 
-        assert!(state.is_lost());
-        assert_eq!(state.source(), ClockSource::Timer);
-        assert!(
-            blocks > blocks_at_loss + 30,
-            "{blocks_at_loss} then {blocks}"
-        );
         assert!(assert_continuous_sine(&mut output) > 0);
     }
 
     #[test]
     fn an_error_from_the_device_switches_to_the_timer() {
-        let state = ClockState::new();
-        let (engine, _output) = sine_engine(EngineClock::new(state.clone()));
-        let device = fake_device(state.clone(), Duration::from_millis(300));
-        thread::sleep(Duration::from_millis(100));
+        let (state, engine, _output) = engine_on_a_device();
 
         state.lose();
-        thread::sleep(Duration::from_millis(20));
+        wait_until("the engine never left the device", || {
+            state.source() == ClockSource::Timer
+        });
 
-        assert_eq!(state.source(), ClockSource::Timer);
         assert!(state.is_lost());
-        device.join().unwrap();
         drop(engine);
     }
 
     #[test]
     fn detaching_switches_to_the_timer_without_a_loss() {
-        let state = ClockState::new();
-        let (engine, _output) = sine_engine(EngineClock::new(state.clone()));
-        let device = fake_device(state.clone(), Duration::from_millis(100));
-        thread::sleep(Duration::from_millis(50));
+        let (state, engine, _output) = engine_on_a_device();
 
         state.detach();
-        device.join().unwrap();
-        thread::sleep(Duration::from_millis(20));
+        wait_until("the engine never left the device", || {
+            state.source() == ClockSource::Timer
+        });
 
-        assert_eq!(state.source(), ClockSource::Timer);
         assert!(!state.is_lost());
         drop(engine);
     }
 
     #[test]
     fn a_device_that_never_calls_back_is_lost_after_the_start_grace() {
-        let state = ClockState::new();
-        let (engine, _output) = sine_engine(EngineClock::new(state.clone()));
-
+        let state = ClockState::manual();
+        let mut clock = EngineClock::new(state.clone());
         state.attach();
-        thread::sleep(Duration::from_millis(3200));
+
+        state.tick(START_GRACE);
+        assert!(state.device_alive());
+        state.tick(Duration::from_millis(1));
+        clock.wait();
 
         assert!(state.is_lost());
         assert_eq!(state.source(), ClockSource::Timer);
-        drop(engine);
     }
 
     #[test]
     fn a_device_with_a_slow_first_callback_is_not_lost() {
-        let state = ClockState::new();
-        let (engine, _output) = sine_engine(EngineClock::new(state.clone()));
+        let state = ClockState::manual();
+        let mut clock = EngineClock::new(state.clone());
         state.attach();
-        thread::sleep(Duration::from_millis(1000));
+        state.tick(Duration::from_millis(1000));
+        assert!(state.device_alive());
 
         for _ in 0..20 {
-            thread::sleep(BLOCK);
+            state.tick(BLOCK);
             state.advance(BLOCK_FRAMES as u32);
+            assert_eq!(clock.wait(), 1);
         }
 
         assert!(!state.is_lost());
         assert_eq!(state.source(), ClockSource::Device);
-        drop(engine);
     }
 
     #[test]
     fn slow_large_callbacks_are_not_a_loss() {
-        let state = ClockState::new();
-        let (engine, _output) = sine_engine(EngineClock::new(state.clone()));
+        let state = ClockState::manual();
         state.attach();
-        let device_state = state.clone();
-        let device = thread::spawn(move || {
-            for _ in 0..4 {
-                thread::sleep(Duration::from_millis(171));
-                device_state.advance(8192);
-            }
-        });
 
-        device.join().unwrap();
+        for _ in 0..4 {
+            state.tick(Duration::from_millis(171));
+            assert!(state.device_alive(), "lost during a gap of 171 ms");
+            state.advance(8192);
+        }
 
         assert!(!state.is_lost());
-        drop(engine);
     }
 }

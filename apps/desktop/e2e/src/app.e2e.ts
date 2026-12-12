@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+import { startApp, type RunningApp } from './app.ts';
+import { waitUntil } from './wait.ts';
+
+interface StoreEntry {
+	instance: string;
+	interface: string;
+	state: Record<string, unknown>;
+}
+
+describe('the real app', () => {
+	let app: RunningApp;
+
+	before(
+		async () => {
+			app = await startApp();
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+	});
+
+	it('serves the UI from the binary and not from a dev server', async () => {
+		const origin = await app.ui.executeScript<string>('return window.location.origin');
+
+		assert.ok(['tauri://localhost', 'http://tauri.localhost'].includes(origin), origin);
+	});
+
+	it('shows the shell in the main window', async () => {
+		await waitUntil('the heading', async () => (await app.ui.text('h1')) === 'Streamline');
+	});
+
+	it('shows the version that the app answers to an rpc call', async () => {
+		const version = await app.inspect.call<string>('rpc', { command: 'app_version' });
+
+		await waitUntil('the version in the status bar', async () =>
+			(await app.ui.text('body')).includes(`v${version}`)
+		);
+	});
+
+	it('dumps the store that the app publishes', async () => {
+		const entries = await app.inspect.call<StoreEntry[]>('store_dump');
+
+		assert.ok(entries.some((entry) => entry.interface === 'streamline:settings@1'));
+	});
+
+	it('clicks and types in what a script puts in the page', async () => {
+		await app.inspect.call('eval', {
+			script: `
+				document.body.insertAdjacentHTML('beforeend', '<button id="e2e-probe">Probe</button><input id="e2e-input">');
+				document.getElementById('e2e-probe').addEventListener('click', () => {
+					document.title = document.getElementById('e2e-input').value;
+				});
+			`
+		});
+
+		await waitUntil('the probe', async () => (await app.ui.text('#e2e-probe')) === 'Probe');
+		await app.ui.type('#e2e-input', 'typed by the driver');
+		await app.ui.click('#e2e-probe');
+
+		assert.equal(await app.ui.title(), 'typed by the driver');
+	});
+});

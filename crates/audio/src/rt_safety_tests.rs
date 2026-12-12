@@ -17,6 +17,8 @@ use crate::graph::{GraphBuilder, swap_channel};
 use crate::levels::level_ring;
 use crate::master::{MasterHandle, add_master_bus};
 use crate::parameter::parameter;
+use crate::player::PlayerHandle;
+use crate::test_decks::{new_deck, ramp_song, render_until_loaded};
 use crate::test_nodes::{Constant, Gain, RampedGain, Sine, constant_graph};
 
 fn allocations_in(work: impl FnOnce()) -> u32 {
@@ -90,6 +92,61 @@ fn rendering_the_master_bus_does_not_allocate() {
             master.set_muted(true);
             graph.render();
             graph.render();
+        }),
+        0
+    );
+}
+
+#[test]
+fn rendering_a_player_does_not_allocate_across_play_pause_volume_and_the_end_of_the_song() {
+    let directory = tempfile::tempdir().unwrap();
+    let (deck, output) = new_deck();
+    let player = PlayerHandle::new(output);
+    let mut builder = GraphBuilder::new();
+    let node = builder.add(player.node());
+    let mut graph = builder.compile(node).unwrap();
+    deck.load(ramp_song(directory.path(), 2_000));
+    render_until_loaded(&deck, &mut graph);
+
+    assert_eq!(
+        allocations_in(|| {
+            graph.render();
+            player.play();
+            graph.render();
+            player.set_volume(0.5);
+            graph.render();
+            player.pause();
+            graph.render();
+            player.play();
+            for _ in 0..10 {
+                graph.render();
+            }
+        }),
+        0
+    );
+    assert_eq!(player.ended(), 1);
+}
+
+#[test]
+fn handing_the_deck_to_a_new_graph_does_not_allocate() {
+    let directory = tempfile::tempdir().unwrap();
+    let (deck, output) = new_deck();
+    let player = PlayerHandle::new(output);
+    let mut builder = GraphBuilder::new();
+    let node = builder.add(player.node());
+    let mut current = Box::new(builder.compile(node).unwrap());
+    deck.load(ramp_song(directory.path(), 2_000));
+    render_until_loaded(&deck, &mut current);
+    let mut builder = GraphBuilder::new();
+    let node = builder.add(player.node());
+    let (mut sender, mut receiver) = swap_channel();
+    assert!(sender.send(builder.compile(node).unwrap()).is_ok());
+    player.play();
+
+    assert_eq!(
+        allocations_in(|| {
+            receiver.swap_in(&mut current);
+            current.render();
         }),
         0
     );

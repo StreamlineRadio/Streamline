@@ -5,8 +5,9 @@
 //! The sources are synthetic and generated here. A graph with a player node would depend on the
 //! deck's decode thread, which offline render does not wait for.
 //!
-//! After a change that is meant to alter the output, rewrite the references and review them:
-//! `STREAMLINE_UPDATE_GOLDENS=1 cargo test -p streamline-audio --test engine_goldens`
+//! After a change that is meant to alter the output, rewrite the references. The WAV files have no
+//! diff in a PR, so the run prints the largest change per file:
+//! `STREAMLINE_UPDATE_GOLDENS=1 cargo test -p streamline-audio --test engine_goldens -- --nocapture`
 
 use std::env;
 use std::f64::consts::TAU;
@@ -30,6 +31,7 @@ const TOLERANCE: f32 = 1e-4;
 const UPDATE_VARIABLE: &str = "STREAMLINE_UPDATE_GOLDENS";
 /// The bytes `Rendered::write_wav` writes before the samples.
 const WAV_HEADER_BYTES: usize = 58;
+const BYTES_PER_FRAME: usize = CHANNELS * size_of::<f32>();
 const FRAMES_PER_MILLISECOND: u64 = SAMPLE_RATE as u64 / 1_000;
 
 fn at_millisecond(count: u64) -> u64 {
@@ -125,11 +127,62 @@ fn golden_path(name: &str) -> PathBuf {
         .join(format!("{name}.wav"))
 }
 
+/// The bytes `Rendered::write_wav` gives for `rendered`.
+fn wav_bytes(rendered: &Rendered) -> Vec<u8> {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("rendered.wav");
+    rendered.write_wav(&path).unwrap();
+    fs::read(path).unwrap()
+}
+
+fn samples_of(sample_bytes: &[u8]) -> Vec<f32> {
+    sample_bytes
+        .as_chunks::<{ size_of::<f32>() }>()
+        .0
+        .iter()
+        .map(|sample| f32::from_le_bytes(*sample))
+        .collect()
+}
+
+/// What an update did to a reference, for the person who reviews it: the PR shows no diff of a
+/// WAV file.
+fn describe_update(old_reference: &[u8], rendered: &Rendered) -> String {
+    let Some(old_samples) = old_reference.get(WAV_HEADER_BYTES..) else {
+        return "replaced a file too short to be a reference".to_string();
+    };
+    let old_samples = samples_of(old_samples);
+    if old_samples.len() != rendered.frames() * CHANNELS {
+        return format!(
+            "{} frames before, {} now",
+            old_samples.len() / CHANNELS,
+            rendered.frames()
+        );
+    }
+    let mut largest_change = 0.0_f32;
+    for frame in 0..rendered.frames() {
+        for channel in 0..CHANNELS {
+            let old_sample = old_samples[frame * CHANNELS + channel];
+            let change = (rendered.channel(channel)[frame] - old_sample).abs();
+            largest_change = largest_change.max(change);
+        }
+    }
+    if largest_change == 0.0 {
+        "unchanged".to_string()
+    } else {
+        format!("largest change of a sample {largest_change:e}")
+    }
+}
+
 fn assert_matches_golden(name: &str, rendered: &Rendered) {
     let path = golden_path(name);
-    if env::var_os(UPDATE_VARIABLE).is_some() {
+    if env::var(UPDATE_VARIABLE).is_ok_and(|value| value == "1") {
+        let change = match fs::read(&path) {
+            Ok(old_reference) => describe_update(&old_reference, rendered),
+            Err(_) => "new file".to_string(),
+        };
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         rendered.write_wav(&path).unwrap();
+        eprintln!("{name}: {change}");
         return;
     }
 
@@ -139,17 +192,21 @@ fn assert_matches_golden(name: &str, rendered: &Rendered) {
             path.display()
         )
     });
-    let reference: Vec<f32> = bytes[WAV_HEADER_BYTES..]
-        .as_chunks::<{ size_of::<f32>() }>()
-        .0
-        .iter()
-        .map(|sample| f32::from_le_bytes(*sample))
-        .collect();
+    let expected_bytes = WAV_HEADER_BYTES + rendered.frames() * BYTES_PER_FRAME;
     assert_eq!(
-        reference.len(),
-        rendered.frames() * CHANNELS,
-        "{name}: samples in the reference and in the render"
+        bytes.len(),
+        expected_bytes,
+        "{name}: the reference is {} bytes, and a render of {} frames makes a WAV file of \
+         {expected_bytes}",
+        bytes.len(),
+        rendered.frames()
     );
+    assert!(
+        bytes[..WAV_HEADER_BYTES] == wav_bytes(rendered)[..WAV_HEADER_BYTES],
+        "{name}: the header of the reference is not the one a render of this graph gets (format, \
+         channels, sample rate or length)"
+    );
+    let reference = samples_of(&bytes[WAV_HEADER_BYTES..]);
 
     let mut mismatches = Vec::new();
     for frame in 0..rendered.frames() {

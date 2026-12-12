@@ -12,12 +12,14 @@ Reference renders for `tests/engine_goldens.rs`. Each file is a short 32-bit flo
 
 The sources are generated in the test, never decoded, so a render does not depend on a deck's decode thread.
 
-A render passes when every sample is within `TOLERANCE` (1e-4) of its reference. The limiter's release rate comes from `f32::exp`, and that is the one place where platforms can differ in the last bit.
+A render passes when the reference has the header and the length `write_wav` gives for it, and every sample is within `TOLERANCE` (1e-4) of its reference. The limiter's release rate comes from `f32::exp`, and that is the one place where platforms can differ in the last bit.
 
-After a change that is meant to alter the output, rewrite the references and look at the difference in the PR:
+After a change that is meant to alter the output, rewrite the references:
 
 ```sh
-STREAMLINE_UPDATE_GOLDENS=1 cargo test -p streamline-audio --test engine_goldens
+STREAMLINE_UPDATE_GOLDENS=1 cargo test -p streamline-audio --test engine_goldens -- --nocapture
 ```
+
+Only the value `1` turns update mode on. A PR shows no diff for a WAV file, so the run prints the largest change of a sample per file, or that the file is new, unchanged or a different length. Read it before you commit the files, and put it in the PR description.
 
 To add a graph, write a `render_*` function and a test next to the others, then run the command above to create its file.

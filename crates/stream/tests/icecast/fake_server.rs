@@ -1,9 +1,11 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use streamline_stream::{IcecastClient, IcecastConfig, StreamError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 
 use crate::support::{PASSWORD, eventually, icecast_config, mp3_source};
 
@@ -358,34 +360,118 @@ async fn sending_to_a_server_that_went_away_is_a_network_error() {
     assert!(matches!(failure, StreamError::Network(_)), "{failure:?}");
 }
 
-#[tokio::test(start_paused = true)]
-async fn sending_to_a_server_that_stopped_reading_times_out_as_a_network_error() {
+const CHUNK: usize = 64 * 1024;
+
+/// A server that lets a source on and then stops reading until it's told to drain.
+struct StalledServer {
+    port: u16,
+    drain: oneshot::Sender<()>,
+    received: Arc<AtomicU64>,
+}
+
+async fn stalled_server() -> StalledServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (drain, drained) = oneshot::channel();
+    let received = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&received);
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let _ = socket.read(&mut [0; 1024]).await;
         let _ = socket.write_all(CONTINUE).await;
-        std::future::pending::<()>().await;
+        let _ = drained.await;
+        let mut buffer = vec![0; CHUNK];
+        while let Ok(count @ 1..) = socket.read(&mut buffer).await {
+            counted.fetch_add(count as u64, Ordering::Relaxed);
+        }
     });
-    let mut client = IcecastClient::connect(&icecast_config(port, "/live", PASSWORD))
+    StalledServer {
+        port,
+        drain,
+        received,
+    }
+}
+
+/// Sends chunks until one fails. Returns the error and how many chunks went through.
+async fn send_until_it_fails(client: &mut IcecastClient) -> (StreamError, usize) {
+    let mut sent = 0;
+    loop {
+        match client.send(&[0; CHUNK]).await {
+            Ok(()) => sent += 1,
+            Err(err) => return (err, sent),
+        }
+    }
+}
+
+/// Lets the server read everything it was sent, then checks that the client refuses to send on.
+/// Without that, the next send would put its bytes in the middle of the cut one.
+async fn assert_the_client_stays_unusable(client: &mut IcecastClient, server: StalledServer) {
+    tokio::time::resume();
+    server.drain.send(()).unwrap();
+    let mut last_count = u64::MAX;
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let count = server.received.load(Ordering::Relaxed);
+        if count > 0 && count == last_count {
+            break;
+        }
+        last_count = count;
+    }
+
+    let outcome = client.send(b"more audio").await;
+
+    assert!(
+        matches!(outcome, Err(StreamError::Network(_))),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_stopped_reading_times_out_a_send_before_much_audio_is_buffered() {
+    let server = stalled_server().await;
+    let mut client = IcecastClient::connect(&icecast_config(server.port, "/live", PASSWORD))
         .await
         .unwrap();
 
-    let failure = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            if let Err(err) = client.send(&[0; 65_536]).await {
-                break err;
-            }
-        }
-    })
-    .await
-    .expect("the send never failed");
+    let (failure, sent) =
+        tokio::time::timeout(Duration::from_secs(60), send_until_it_fails(&mut client))
+            .await
+            .expect("the send never failed");
 
     assert_eq!(
         failure,
         StreamError::Network("timed out sending to the server".into())
     );
+    // Audio in the kernel's buffers when the server stops reading is lost on a reconnect.
+    assert!(sent * CHUNK < 1024 * 1024, "{sent} chunks went through");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_that_timed_out_leaves_the_client_unusable() {
+    let server = stalled_server().await;
+    let mut client = IcecastClient::connect(&icecast_config(server.port, "/live", PASSWORD))
+        .await
+        .unwrap();
+    let (failure, _) = send_until_it_fails(&mut client).await;
+    assert!(matches!(failure, StreamError::Network(_)), "{failure:?}");
+
+    assert_the_client_stays_unusable(&mut client, server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_that_was_dropped_half_way_leaves_the_client_unusable() {
+    let server = stalled_server().await;
+    let mut client = IcecastClient::connect(&icecast_config(server.port, "/live", PASSWORD))
+        .await
+        .unwrap();
+    let cut = tokio::time::timeout(
+        Duration::from_millis(100),
+        client.send(&vec![0; 32 * 1024 * 1024]),
+    )
+    .await;
+    assert!(cut.is_err(), "the send fit in the buffers");
+
+    assert_the_client_stays_unusable(&mut client, server).await;
 }
 
 #[tokio::test]

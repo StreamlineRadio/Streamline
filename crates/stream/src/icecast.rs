@@ -1,6 +1,8 @@
 //! An Icecast 2 source client. A source is an HTTP PUT whose body is the encoded audio, and it
 //! stays open for as long as the stream does.
 
+use std::io;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -9,7 +11,7 @@ use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 use streamline_encode::ByteReader;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 use crate::StreamError;
 
@@ -19,6 +21,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one write may block before the server counts as gone. A server that keeps the
 /// connection open but stops reading would otherwise block it forever.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The size of the socket's send buffer. Audio in the kernel's buffers when the server stops
+/// reading is lost on a reconnect, and the write timeout only starts once they are full. 64 KiB
+/// is about 4 seconds at 128 kbps. The kernel may round the size up.
+const SEND_BUFFER_BYTES: u32 = 64 * 1024;
 /// How long to wait before asking the byte ring again when it's empty.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_RESPONSE_HEAD_BYTES: usize = 16 * 1024;
@@ -51,6 +57,8 @@ pub struct IcecastConfig {
 /// A source that Icecast let on. Dropping it hangs up.
 pub struct IcecastClient {
     socket: TcpStream,
+    /// A write started and didn't finish, so the server holds a cut-short piece of the stream.
+    interrupted: bool,
 }
 
 impl IcecastClient {
@@ -72,13 +80,25 @@ impl IcecastClient {
                 tracing::warn!(mount = %icecast_config.mount, %err, "cannot start the stream")
             }
         }
-        outcome.map(|socket| Self { socket })
+        outcome.map(|socket| Self {
+            socket,
+            interrupted: false,
+        })
     }
 
+    /// Writes the bytes. A write that fails, times out or is dropped half way leaves a cut-short
+    /// piece of the stream on the server, so every later call fails too: connect again.
     pub async fn send(&mut self, bytes: &[u8]) -> Result<(), StreamError> {
+        if self.interrupted {
+            return Err(StreamError::Network(
+                "an earlier write did not finish".to_owned(),
+            ));
+        }
+        self.interrupted = true;
         tokio::time::timeout(WRITE_TIMEOUT, self.socket.write_all(bytes))
             .await
             .map_err(|_| StreamError::Network("timed out sending to the server".to_owned()))??;
+        self.interrupted = false;
         Ok(())
     }
 
@@ -99,8 +119,7 @@ impl IcecastClient {
 }
 
 async fn handshake(icecast_config: &IcecastConfig) -> Result<TcpStream, StreamError> {
-    let mut socket =
-        TcpStream::connect((icecast_config.host.as_str(), icecast_config.port)).await?;
+    let mut socket = open_socket(&icecast_config.host, icecast_config.port).await?;
     socket
         .write_all(request_head(icecast_config).as_bytes())
         .await?;
@@ -113,6 +132,28 @@ async fn handshake(icecast_config: &IcecastConfig) -> Result<TcpStream, StreamEr
 
 /// The request, with the `Authorization` header in a buffer of exactly its size, so the
 /// credentials are never copied to a bigger one that is freed without being wiped.
+/// Connects to the first address of the host that answers, with a capped send buffer.
+async fn open_socket(host: &str, port: u16) -> io::Result<TcpStream> {
+    let mut last_error = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
+    for address in tokio::net::lookup_host((host, port)).await? {
+        match connect_to(address).await {
+            Ok(socket) => return Ok(socket),
+            Err(err) => last_error = err,
+        }
+    }
+    Err(last_error)
+}
+
+async fn connect_to(address: SocketAddr) -> io::Result<TcpStream> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_send_buffer_size(SEND_BUFFER_BYTES)?;
+    socket.connect(address).await
+}
+
 fn request_head(icecast_config: &IcecastConfig) -> Zeroizing<String> {
     let password = icecast_config.password.expose_secret();
     let mut credentials = Zeroizing::new(String::with_capacity(

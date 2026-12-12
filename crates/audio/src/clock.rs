@@ -92,6 +92,7 @@ pub struct ClockState {
     lost: AtomicBool,
     on_device: AtomicBool,
     frames: AtomicU64,
+    output_latency_nanos: AtomicU64,
     /// Since `epoch`. Set at attach too, for the start grace.
     last_callback_nanos: AtomicU64,
     last_callback_frames: AtomicU64,
@@ -106,6 +107,7 @@ impl ClockState {
             lost: AtomicBool::new(false),
             on_device: AtomicBool::new(false),
             frames: AtomicU64::new(0),
+            output_latency_nanos: AtomicU64::new(0),
             last_callback_nanos: AtomicU64::new(0),
             last_callback_frames: AtomicU64::new(0),
         })
@@ -118,6 +120,7 @@ impl ClockState {
     /// Call before a clock device starts. The engine moves to it at its first callback.
     pub fn attach(&self) {
         self.frames.store(0, Ordering::Relaxed);
+        self.output_latency_nanos.store(0, Ordering::Relaxed);
         self.last_callback_frames.store(0, Ordering::Relaxed);
         self.last_callback_nanos
             .store(self.now_nanos(), Ordering::Relaxed);
@@ -138,6 +141,25 @@ impl ClockState {
         self.last_callback_frames
             .store(u64::from(frames), Ordering::Release);
         self.frames.fetch_add(u64::from(frames), Ordering::Release);
+    }
+
+    /// From the device callback: how long after the callback the audio it hands over is heard,
+    /// from the stream's playback and callback timestamps, smoothed as ADR 0003 says. Lock-free
+    /// and allocation-free.
+    pub fn set_output_latency(&self, latency: Duration) {
+        let nanos = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
+        self.output_latency_nanos.store(nanos, Ordering::Relaxed);
+    }
+
+    /// The latency between the engine and the speakers: what the clock device reported, and zero
+    /// on the timer, where nothing is played.
+    pub fn output_latency(&self) -> Duration {
+        match self.source() {
+            ClockSource::Device => {
+                Duration::from_nanos(self.output_latency_nanos.load(Ordering::Relaxed))
+            }
+            ClockSource::Timer => Duration::ZERO,
+        }
     }
 
     /// From the device's error callback: the device is gone.
@@ -371,6 +393,58 @@ mod tests {
                 state.advance(BLOCK_FRAMES as u32);
             }
         })
+    }
+
+    /// An engine clock that has moved onto the device, without a render thread behind it.
+    fn clock_on_device(state: &Arc<ClockState>) -> EngineClock {
+        let mut clock = EngineClock::new(state.clone());
+        state.attach();
+        state.advance(BLOCK_FRAMES as u32);
+        clock.wait();
+        assert_eq!(state.source(), ClockSource::Device);
+        clock
+    }
+
+    #[test]
+    fn the_output_latency_is_zero_on_the_timer_whatever_the_device_said() {
+        let state = ClockState::new();
+        state.set_output_latency(Duration::from_millis(30));
+
+        assert_eq!(state.output_latency(), Duration::ZERO);
+    }
+
+    #[test]
+    fn on_the_device_the_output_latency_is_what_its_callback_reported() {
+        let state = ClockState::new();
+        let _clock = clock_on_device(&state);
+
+        state.set_output_latency(Duration::from_millis(30));
+
+        assert_eq!(state.output_latency(), Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_new_device_starts_at_zero_latency_until_its_callback_reports() {
+        let state = ClockState::new();
+        let _clock = clock_on_device(&state);
+        state.set_output_latency(Duration::from_millis(30));
+
+        state.attach();
+
+        assert_eq!(state.output_latency(), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_output_latency_is_zero_again_once_the_timer_takes_over() {
+        let state = ClockState::new();
+        let mut clock = clock_on_device(&state);
+        state.set_output_latency(Duration::from_millis(30));
+
+        state.lose();
+        clock.wait();
+
+        assert_eq!(state.source(), ClockSource::Timer);
+        assert_eq!(state.output_latency(), Duration::ZERO);
     }
 
     #[test]

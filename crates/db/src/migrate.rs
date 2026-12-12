@@ -113,7 +113,7 @@ mod tests {
 
     fn temp_db() -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("streamline.db");
+        let path = dir.path().canonicalize().unwrap().join("streamline.db");
         (dir, path)
     }
 
@@ -302,7 +302,8 @@ mod tests {
         assert!(foreign_keys_on(&conn));
     }
 
-    #[cfg(unix)]
+    // APFS refuses non-UTF-8 file names, so such a path can't exist on macOS.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_non_utf8_db_path_is_refused_instead_of_skipping_the_backup() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};

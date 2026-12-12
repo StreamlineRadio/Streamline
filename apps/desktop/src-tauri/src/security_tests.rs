@@ -243,3 +243,60 @@ fn dev_csp_only_adds_the_dev_server() {
     assert_only_local_sources(&dev_csp, &["'unsafe-inline'", "ws://localhost:1420"]);
     assert!(dev_csp["style-src"].contains(&"'unsafe-inline'".to_owned()));
 }
+
+/// What the dev-inspect bridge answers to `rpc` for `command`, with the real capabilities.
+#[cfg(debug_assertions)]
+fn bridge_rpc(command: &str) -> serde_json::Value {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    let app = app();
+    let _main_window = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("mock webview builds");
+    let data_dir = tempfile::tempdir().expect("temp dir");
+    streamline_dev_inspect::start(
+        app.handle().clone(),
+        data_dir.path(),
+        streamline_dev_inspect::Hooks::default(),
+    )
+    .expect("the bridge starts");
+    let discovery: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(data_dir.path().join(streamline_dev_inspect::DISCOVERY_FILE))
+            .expect("discovery file"),
+    )
+    .expect("discovery json");
+    let mut socket = TcpStream::connect(("127.0.0.1", discovery["port"].as_u64().unwrap() as u16))
+        .expect("bridge accepts");
+    let request = serde_json::json!({
+        "token": discovery["token"],
+        "id": 1,
+        "method": "rpc",
+        "params": {"command": command}
+    });
+    writeln!(socket, "{request}").expect("request goes out");
+    let mut answer = String::new();
+    BufReader::new(socket)
+        .read_line(&mut answer)
+        .expect("bridge answers");
+    serde_json::from_str(&answer).expect("answer is json")
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn bridge_rpc_calls_what_the_main_window_may_call() {
+    let answer = bridge_rpc("app_version");
+
+    assert_eq!(answer["result"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn bridge_rpc_cannot_call_more_than_the_main_window_may() {
+    let answer = bridge_rpc("plugin:opener|open_url");
+
+    assert!(
+        answer["error"].as_str().unwrap().contains("not allowed"),
+        "{answer}"
+    );
+}

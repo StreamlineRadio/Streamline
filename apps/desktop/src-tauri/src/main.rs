@@ -52,6 +52,8 @@ fn main() {
     let db_writer = Arc::new(Writer::spawn(
         streamline_db::open(&paths.db()).expect("the database opens"),
     ));
+    #[cfg(debug_assertions)]
+    let bridge_db_writer = Arc::clone(&db_writer);
     lifecycle.on_shutdown(ShutdownStage::Db, {
         let db_writer = Arc::clone(&db_writer);
         move || flush(&db_writer)
@@ -106,6 +108,12 @@ fn main() {
         );
     #[cfg(debug_assertions)]
     let builder = builder.plugin(plugins::mcp_bridge());
+    #[cfg(debug_assertions)]
+    let dev_inspect_hooks = streamline_dev_inspect::Hooks::default();
+    #[cfg(debug_assertions)]
+    let builder = builder
+        .manage(bridge_db_writer)
+        .on_page_load(dev_inspect_hooks.load_timings.on_page_load());
     let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
@@ -118,12 +126,16 @@ fn main() {
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(state::on_window_event)
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(debug_assertions)]
             app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
             lifecycle::start(app)?;
             #[cfg(debug_assertions)]
-            streamline_dev_inspect::start(app.handle().clone(), app.state::<AppPaths>().root())?;
+            streamline_dev_inspect::start(
+                app.handle().clone(),
+                app.state::<AppPaths>().root(),
+                dev_inspect_hooks,
+            )?;
             Ok(())
         })
         .build(context)

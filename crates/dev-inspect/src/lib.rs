@@ -4,35 +4,122 @@
 //! The protocol is one JSON object per line over TCP on 127.0.0.1. A request is
 //! `{"token", "id", "method", "params"}`, and the answer is `{"id", "result"}` or
 //! `{"id", "error"}`. The port and the token are in `DISCOVERY_FILE` in the app data folder.
+//!
+//! | Method | Params | Result |
+//! |---|---|---|
+//! | `store_dump` | | every store entry |
+//! | `stats` | | `{health, engine}`: the health frame, and what the engine hook reports |
+//! | `load_timings` | | `{pageLoadMs}`: the last page load of the main webview |
+//! | `test_servers` | | the `*_URL` lines of the test servers' env file |
+//! | `rpc` | `{command, args}` | what the app command answers, as the main webview would get it |
+//! | `wait_for` | `{instance, interface, field, equals, timeoutMs}` | `{waitedMs}` |
+//! | `load_fixtures` | `{names}` | `{folder, files}`: copies in `FIXTURES_FOLDER` |
+//! | `eval` | `{script}` | null: runs in the main webview, no result |
+//! | `stall_main_thread` | `{ms}` | null, at once |
+//! | `stall_db_writer` | `{ms}` | null, at once |
+//! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
+//! | `slow_sink` | `{kbps}` | null: needs `Hooks::slow_sink`. `null` lifts the limit |
 
 #![cfg(debug_assertions)]
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use streamline_core::health;
 use streamline_core::store::{Store, StoreEntry, StoreMessage};
-use tauri::{AppHandle, Manager, Runtime};
+use streamline_db::Writer;
+use tauri::ipc::{CallbackFn, InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody};
+use tauri::webview::{InvokeRequest, PageLoadEvent, PageLoadPayload};
+use tauri::{AppHandle, Manager, Runtime, Webview};
 
 pub mod fixtures;
 
 /// Holds `{"port", "token"}` for clients, in the app data folder.
 pub const DISCOVERY_FILE: &str = "dev-inspect.json";
 
+/// Where `load_fixtures` puts its copies, in the app data folder. A test run adds it to its
+/// library.
+pub const FIXTURES_FOLDER: &str = "test-library";
+
 const TEST_SERVERS_ENV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../dev/.test-servers.env");
 const WAIT_FOR_POLL: Duration = Duration::from_millis(20);
+const MAIN_WEBVIEW: &str = "main";
+
+type EngineStatsHook = Box<dyn Fn() -> Value + Send + Sync>;
+type DropDeviceHook = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+type SlowSinkHook = Box<dyn Fn(Option<u32>) -> Result<(), String> + Send + Sync>;
+
+/// What the app plugs into the bridge: the parts it inspects or breaks that this crate can't
+/// reach itself, because they live in crates it doesn't depend on. A method whose hook is `None`
+/// answers with an error.
+#[derive(Default)]
+pub struct Hooks {
+    /// Hand `load_timings.on_page_load()` to the Tauri builder.
+    pub load_timings: LoadTimings,
+    /// The engine's counters, for `stats`.
+    pub engine_stats: Option<EngineStatsHook>,
+    /// Makes the output device `id` fail like an unplugged one.
+    pub drop_device: Option<DropDeviceHook>,
+    /// Limits the stream sinks to `kbps`, or lifts the limit on `None`. `Some(0)` stops them.
+    pub slow_sink: Option<SlowSinkHook>,
+}
+
+/// How long the main webview took to load its page the last time, from the page load events of
+/// Tauri.
+#[derive(Clone, Default)]
+pub struct LoadTimings {
+    page: Arc<Mutex<PageLoad>>,
+}
+
+#[derive(Default)]
+struct PageLoad {
+    started: Option<Instant>,
+    last: Option<Duration>,
+}
+
+impl LoadTimings {
+    /// For `tauri::Builder::on_page_load`.
+    pub fn on_page_load<R: Runtime>(
+        &self,
+    ) -> impl Fn(&Webview<R>, &PageLoadPayload<'_>) + Send + Sync + 'static {
+        let timings = self.clone();
+        move |webview, payload| timings.record(webview.label(), payload.event(), Instant::now())
+    }
+
+    fn record(&self, webview_label: &str, event: PageLoadEvent, now: Instant) {
+        if webview_label != MAIN_WEBVIEW {
+            return;
+        }
+        let mut page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+        match event {
+            PageLoadEvent::Started => page.started = Some(now),
+            PageLoadEvent::Finished => {
+                if let Some(started) = page.started.take() {
+                    page.last = Some(now - started);
+                }
+            }
+        }
+    }
+
+    fn page_load_ms(&self) -> Option<u64> {
+        let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+        page.last.map(|elapsed| elapsed.as_millis() as u64)
+    }
+}
 
 /// Listens on a free localhost port and writes the port and a fresh token to `DISCOVERY_FILE`
 /// in `data_dir`. Each connection gets its own thread. A crash leaves the file behind, so
 /// whoever launches the app should delete it first.
-pub fn start<R: Runtime>(app: AppHandle<R>, data_dir: &Path) -> io::Result<()> {
+pub fn start<R: Runtime>(app: AppHandle<R>, data_dir: &Path, hooks: Hooks) -> io::Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let mut token_bytes = [0u8; 16];
@@ -45,7 +132,12 @@ pub fn start<R: Runtime>(app: AppHandle<R>, data_dir: &Path) -> io::Result<()> {
     write_discovery_file(data_dir, &json!({"port": port, "token": token}).to_string())?;
     tracing::info!(port, "dev-inspect listening");
 
-    let bridge = Arc::new(Bridge { app, token });
+    let bridge = Arc::new(Bridge {
+        app,
+        token,
+        data_dir: data_dir.to_owned(),
+        hooks,
+    });
     thread::Builder::new()
         .name("dev-inspect".into())
         .spawn(move || {
@@ -75,6 +167,8 @@ fn write_discovery_file(data_dir: &Path, contents: &str) -> io::Result<()> {
 struct Bridge<R: Runtime> {
     app: AppHandle<R>,
     token: String,
+    data_dir: PathBuf,
+    hooks: Hooks,
 }
 
 #[derive(Deserialize)]
@@ -103,8 +197,31 @@ struct Eval {
 }
 
 #[derive(Deserialize)]
+struct Rpc {
+    command: String,
+    args: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct LoadFixtures {
+    names: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct Stall {
     ms: u64,
+}
+
+#[derive(Deserialize)]
+struct DropDevice {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct SlowSink {
+    /// Required, so a misspelled key can't lift the limit by accident. `null` lifts it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    kbps: Option<u32>,
 }
 
 impl<R: Runtime> Bridge<R> {
@@ -137,15 +254,19 @@ impl<R: Runtime> Bridge<R> {
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         match method {
             "store_dump" => Ok(json!(store_entries(&self.app.state::<Arc<Store>>()))),
-            "wait_for" => wait_for(&self.app.state::<Arc<Store>>(), parse(params)?),
+            "stats" => Ok(self.stats()),
+            "load_timings" => Ok(json!({"pageLoadMs": self.hooks.load_timings.page_load_ms()})),
             "test_servers" => Ok(test_server_urls(
                 &fs::read_to_string(TEST_SERVERS_ENV).unwrap_or_default(),
             )),
+            "rpc" => self.rpc(parse(params)?),
+            "wait_for" => wait_for(&self.app.state::<Arc<Store>>(), parse(params)?),
+            "load_fixtures" => self.load_fixtures(&parse::<LoadFixtures>(params)?.names),
             "eval" => {
                 let Eval { script } = parse(params)?;
                 let window = self
                     .app
-                    .get_webview_window("main")
+                    .get_webview_window(MAIN_WEBVIEW)
                     .ok_or("no main window")?;
                 window.eval(&script).map_err(|err| err.to_string())?;
                 Ok(Value::Null)
@@ -157,9 +278,104 @@ impl<R: Runtime> Bridge<R> {
                     .map_err(|err| err.to_string())?;
                 Ok(Value::Null)
             }
+            "stall_db_writer" => {
+                let Stall { ms } = parse(params)?;
+                self.app
+                    .state::<Arc<Writer>>()
+                    .write(move |_| {
+                        thread::sleep(Duration::from_millis(ms));
+                        Ok(())
+                    })
+                    .map_err(|err| err.to_string())?;
+                Ok(Value::Null)
+            }
+            "drop_device" => {
+                let DropDevice { id } = parse(params)?;
+                let drop_device = self
+                    .hooks
+                    .drop_device
+                    .as_ref()
+                    .ok_or_else(|| missing_hook(method))?;
+                drop_device(&id)?;
+                Ok(Value::Null)
+            }
+            "slow_sink" => {
+                let SlowSink { kbps } = parse(params)?;
+                let slow_sink = self
+                    .hooks
+                    .slow_sink
+                    .as_ref()
+                    .ok_or_else(|| missing_hook(method))?;
+                slow_sink(kbps)?;
+                Ok(Value::Null)
+            }
             _ => Err(format!("unknown method: {method}")),
         }
     }
+
+    fn stats(&self) -> Value {
+        let health_frame = store_entries(&self.app.state::<Arc<Store>>())
+            .into_iter()
+            .find(|entry| {
+                entry.instance == health::INSTANCE && entry.interface == health::INTERFACE
+            })
+            .map(|entry| entry.state);
+        let engine = self.hooks.engine_stats.as_ref().map(|stats| stats());
+        json!({"health": health_frame, "engine": engine})
+    }
+
+    /// Calls an app command the way the main webview does, through Tauri's own IPC path, so the
+    /// capability of the main window decides what is allowed. Waits for the answer.
+    fn rpc(&self, Rpc { command, args }: Rpc) -> Result<Value, String> {
+        let window = self
+            .app
+            .get_webview_window(MAIN_WEBVIEW)
+            .ok_or("no main window")?;
+        let request = InvokeRequest {
+            cmd: command,
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: window.url().map_err(|err| err.to_string())?,
+            body: InvokeBody::Json(args.unwrap_or_else(|| json!({}))),
+            headers: Default::default(),
+            invoke_key: self.app.invoke_key().to_owned(),
+        };
+        let (answer, answered) = mpsc::sync_channel(1);
+        let webview: &Webview<R> = window.as_ref();
+        webview.clone().on_message(
+            request,
+            Box::new(move |_webview, _command, response, _callback, _error| {
+                let _ = answer.send(response);
+            }),
+        );
+        match answered.recv().map_err(|_| "the command did not answer")? {
+            InvokeResponse::Ok(InvokeResponseBody::Json(body)) => {
+                serde_json::from_str(&body).map_err(|err| err.to_string())
+            }
+            InvokeResponse::Ok(InvokeResponseBody::Raw(bytes)) => Err(format!(
+                "the command answered with {} raw bytes",
+                bytes.len()
+            )),
+            InvokeResponse::Err(InvokeError(Value::String(message))) => Err(message),
+            InvokeResponse::Err(InvokeError(other)) => Err(other.to_string()),
+        }
+    }
+
+    /// Copies the fixtures into `FIXTURES_FOLDER`, which then exists even when `names` is empty.
+    fn load_fixtures(&self, names: &[String]) -> Result<Value, String> {
+        let folder = self.data_dir.join(FIXTURES_FOLDER);
+        fs::create_dir_all(&folder).map_err(|err| err.to_string())?;
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let files = fixtures::load_into(&folder, &names).map_err(|err| err.to_string())?;
+        Ok(json!({
+            "folder": folder.to_string_lossy(),
+            "files": files.iter().map(|file| file.to_string_lossy()).collect::<Vec<_>>(),
+        }))
+    }
+}
+
+fn missing_hook(method: &str) -> String {
+    format!("{method} is not available: the app has not plugged it in")
 }
 
 fn parse<T: DeserializeOwned>(params: Value) -> Result<T, String> {
@@ -217,12 +433,15 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
+    use streamline_core::health::{Health, HealthFrame};
     use streamline_core::store::{FieldType, InterfaceSchema, Store};
+    use tauri::WebviewWindow;
     use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
 
     use super::*;
@@ -280,21 +499,60 @@ mod tests {
         }
     }
 
+    #[tauri::command]
+    fn add(left: i64, right: i64) -> i64 {
+        left + right
+    }
+
+    #[tauri::command]
+    fn refuse() -> Result<(), String> {
+        Err("no thanks".into())
+    }
+
     struct Running {
         _app: tauri::App<MockRuntime>,
+        _main_window: Option<WebviewWindow<MockRuntime>>,
         data_dir: tempfile::TempDir,
     }
 
+    /// What a test adds to the bare bridge.
+    #[derive(Default)]
+    struct Extras {
+        hooks: Hooks,
+        db_writer: Option<Arc<Writer>>,
+        main_window: bool,
+    }
+
     fn start_bridge(store: Arc<Store>) -> Running {
-        let app = mock_builder()
-            .manage(store)
-            .build(mock_context(noop_assets()))
-            .unwrap();
+        start_bridge_with(store, Extras::default())
+    }
+
+    fn start_bridge_with(store: Arc<Store>, extras: Extras) -> Running {
+        let mut builder = mock_builder()
+            .invoke_handler(tauri::generate_handler![add, refuse])
+            .manage(store);
+        if let Some(db_writer) = extras.db_writer {
+            builder = builder.manage(db_writer);
+        }
+        let app = builder.build(mock_context(noop_assets())).unwrap();
+        let main_window = extras.main_window.then(|| {
+            tauri::WebviewWindowBuilder::new(&app, MAIN_WEBVIEW, Default::default())
+                .build()
+                .unwrap()
+        });
         let data_dir = tempfile::tempdir().unwrap();
-        start(app.handle().clone(), data_dir.path()).unwrap();
+        start(app.handle().clone(), data_dir.path(), extras.hooks).unwrap();
         Running {
             _app: app,
+            _main_window: main_window,
             data_dir,
+        }
+    }
+
+    fn with_hooks(hooks: Hooks) -> Extras {
+        Extras {
+            hooks,
+            ..Extras::default()
         }
     }
 
@@ -457,6 +715,355 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("bad params: missing field `ms`")
+        );
+    }
+
+    #[test]
+    fn stats_has_the_health_frame_and_what_the_engine_hook_reports() {
+        let store = deck_store();
+        let _health = Health::new(Arc::clone(&store));
+        let engine_stats: EngineStatsHook = Box::new(|| json!({"lateBlocks": 2}));
+        let running = start_bridge_with(
+            store,
+            with_hooks(Hooks {
+                engine_stats: Some(engine_stats),
+                ..Hooks::default()
+            }),
+        );
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("stats", json!({}));
+
+        assert_eq!(
+            response["result"],
+            json!({
+                "health": serde_json::to_value(HealthFrame::default()).unwrap(),
+                "engine": {"lateBlocks": 2}
+            })
+        );
+    }
+
+    #[test]
+    fn stats_are_null_where_nothing_reports() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("stats", json!({}));
+
+        assert_eq!(response["result"], json!({"health": null, "engine": null}));
+    }
+
+    #[test]
+    fn a_page_load_takes_from_started_to_finished_of_the_main_webview() {
+        let timings = LoadTimings::default();
+        let started = Instant::now();
+
+        timings.record("popout", PageLoadEvent::Started, started);
+        timings.record("main", PageLoadEvent::Started, started);
+        timings.record(
+            "popout",
+            PageLoadEvent::Finished,
+            started + Duration::from_secs(9),
+        );
+        assert_eq!(timings.page_load_ms(), None);
+
+        timings.record(
+            "main",
+            PageLoadEvent::Finished,
+            started + Duration::from_millis(250),
+        );
+        assert_eq!(timings.page_load_ms(), Some(250));
+
+        timings.record(
+            "main",
+            PageLoadEvent::Finished,
+            started + Duration::from_secs(5),
+        );
+        assert_eq!(timings.page_load_ms(), Some(250));
+    }
+
+    #[test]
+    fn load_timings_answer_null_until_a_page_has_loaded() {
+        let hooks = Hooks::default();
+        let timings = hooks.load_timings.clone();
+        let running = start_bridge_with(deck_store(), with_hooks(hooks));
+        let mut client = Client::connect(running.data_dir.path());
+
+        let before = client.call("load_timings", json!({}));
+        let started = Instant::now();
+        timings.record(MAIN_WEBVIEW, PageLoadEvent::Started, started);
+        timings.record(
+            MAIN_WEBVIEW,
+            PageLoadEvent::Finished,
+            started + Duration::from_millis(120),
+        );
+        let after = client.call("load_timings", json!({}));
+
+        assert_eq!(before["result"], json!({"pageLoadMs": null}));
+        assert_eq!(after["result"], json!({"pageLoadMs": 120}));
+    }
+
+    fn with_main_window() -> Extras {
+        Extras {
+            main_window: true,
+            ..Extras::default()
+        }
+    }
+
+    #[test]
+    fn rpc_calls_an_app_command_like_the_main_webview() {
+        let running = start_bridge_with(deck_store(), with_main_window());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call(
+            "rpc",
+            json!({"command": "add", "args": {"left": 2, "right": 3}}),
+        );
+
+        assert_eq!(response, json!({"id": 1, "result": 5}));
+    }
+
+    #[test]
+    fn rpc_passes_on_what_a_command_refuses_with() {
+        let running = start_bridge_with(deck_store(), with_main_window());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("rpc", json!({"command": "refuse"}));
+
+        assert_eq!(response, json!({"id": 1, "error": "no thanks"}));
+    }
+
+    #[test]
+    fn rpc_refuses_a_command_the_app_does_not_have() {
+        let running = start_bridge_with(deck_store(), with_main_window());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("rpc", json!({"command": "reboot"}));
+
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("reboot not found")
+        );
+    }
+
+    #[test]
+    fn rpc_needs_the_main_window() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("rpc", json!({"command": "add"}));
+
+        assert_eq!(response["error"], "no main window");
+    }
+
+    #[test]
+    fn load_fixtures_copies_them_into_the_test_library_folder() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call(
+            "load_fixtures",
+            json!({"names": ["silence/edges.flac", "silence/silent.flac"]}),
+        );
+
+        let folder = running.data_dir.path().join(FIXTURES_FOLDER);
+        assert_eq!(
+            response["result"],
+            json!({
+                "folder": folder.to_str().unwrap(),
+                "files": [
+                    folder.join("silence/edges.flac").to_str().unwrap(),
+                    folder.join("silence/silent.flac").to_str().unwrap()
+                ]
+            })
+        );
+        assert!(folder.join("silence/edges.flac").is_file());
+        assert!(folder.join("silence/silent.flac").is_file());
+    }
+
+    #[test]
+    fn load_fixtures_makes_the_folder_even_when_it_loads_nothing() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("load_fixtures", json!({"names": []}));
+
+        assert_eq!(response["result"]["files"], json!([]));
+        assert!(running.data_dir.path().join(FIXTURES_FOLDER).is_dir());
+    }
+
+    #[test]
+    fn load_fixtures_refuses_a_path_outside_the_fixtures() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("load_fixtures", json!({"names": ["../../Cargo.toml"]}));
+
+        assert_eq!(
+            response["error"],
+            "not a fixture name: \"../../Cargo.toml\""
+        );
+    }
+
+    fn db_writer() -> (tempfile::TempDir, Arc<Writer>) {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = streamline_db::open(&dir.path().join("streamline.db")).unwrap();
+        (dir, Arc::new(Writer::spawn(connection)))
+    }
+
+    #[test]
+    fn stall_db_writer_holds_back_the_writes_queued_after_it() {
+        let (_db_dir, db_writer) = db_writer();
+        let running = start_bridge_with(
+            deck_store(),
+            Extras {
+                db_writer: Some(Arc::clone(&db_writer)),
+                ..Extras::default()
+            },
+        );
+        let mut client = Client::connect(running.data_dir.path());
+        let started = Instant::now();
+
+        let response = client.call("stall_db_writer", json!({"ms": 200}));
+        let committed = db_writer.write(|_| Ok(())).unwrap();
+        committed.blocking_recv().unwrap().unwrap();
+
+        assert_eq!(response, json!({"id": 1, "result": null}));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn stall_db_writer_says_so_when_the_writer_queue_is_full() {
+        let (_db_dir, db_writer) = db_writer();
+        let running = start_bridge_with(
+            deck_store(),
+            Extras {
+                db_writer: Some(Arc::clone(&db_writer)),
+                ..Extras::default()
+            },
+        );
+        let mut client = Client::connect(running.data_dir.path());
+        let (release, held) = mpsc::channel::<()>();
+        let (running_write, started) = mpsc::channel::<()>();
+        let _held_write = db_writer
+            .write(move |_| {
+                running_write.send(()).unwrap();
+                let _ = held.recv();
+                Ok(())
+            })
+            .unwrap();
+        started.recv().unwrap();
+        while db_writer.write(|_| Ok(())).is_ok() {}
+
+        let response = client.call("stall_db_writer", json!({"ms": 1}));
+
+        release.send(()).unwrap();
+        assert_eq!(response["error"], "the DB writer queue is full");
+    }
+
+    #[test]
+    fn drop_device_gives_its_hook_the_device_id() {
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let hook_dropped = Arc::clone(&dropped);
+        let drop_device: DropDeviceHook = Box::new(move |id| {
+            hook_dropped.lock().unwrap().push(id.to_owned());
+            Ok(())
+        });
+        let running = start_bridge_with(
+            deck_store(),
+            with_hooks(Hooks {
+                drop_device: Some(drop_device),
+                ..Hooks::default()
+            }),
+        );
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("drop_device", json!({"id": "hw:1,0"}));
+
+        assert_eq!(response, json!({"id": 1, "result": null}));
+        assert_eq!(*dropped.lock().unwrap(), ["hw:1,0"]);
+    }
+
+    #[test]
+    fn drop_device_passes_on_what_its_hook_refuses_with() {
+        let drop_device: DropDeviceHook = Box::new(|id| Err(format!("no device {id}")));
+        let running = start_bridge_with(
+            deck_store(),
+            with_hooks(Hooks {
+                drop_device: Some(drop_device),
+                ..Hooks::default()
+            }),
+        );
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("drop_device", json!({"id": "hw:9,9"}));
+
+        assert_eq!(response["error"], "no device hw:9,9");
+    }
+
+    #[test]
+    fn slow_sink_gives_its_hook_the_rate_and_null_lifts_the_limit() {
+        let limits = Arc::new(Mutex::new(Vec::new()));
+        let hook_limits = Arc::clone(&limits);
+        let slow_sink: SlowSinkHook = Box::new(move |kbps| {
+            hook_limits.lock().unwrap().push(kbps);
+            Ok(())
+        });
+        let running = start_bridge_with(
+            deck_store(),
+            with_hooks(Hooks {
+                slow_sink: Some(slow_sink),
+                ..Hooks::default()
+            }),
+        );
+        let mut client = Client::connect(running.data_dir.path());
+
+        let slowed = client.call("slow_sink", json!({"kbps": 32}));
+        let stopped = client.call("slow_sink", json!({"kbps": 0}));
+        let lifted = client.call("slow_sink", json!({"kbps": null}));
+
+        assert_eq!(slowed, json!({"id": 1, "result": null}));
+        assert_eq!(stopped, json!({"id": 1, "result": null}));
+        assert_eq!(lifted, json!({"id": 1, "result": null}));
+        assert_eq!(*limits.lock().unwrap(), [Some(32), Some(0), None]);
+    }
+
+    #[test]
+    fn slow_sink_needs_the_kbps_key_so_a_typo_cannot_lift_the_limit() {
+        let slow_sink: SlowSinkHook = Box::new(|_| panic!("the hook must not run"));
+        let running = start_bridge_with(
+            deck_store(),
+            with_hooks(Hooks {
+                slow_sink: Some(slow_sink),
+                ..Hooks::default()
+            }),
+        );
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("slow_sink", json!({"kpbs": 32}));
+
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("bad params: missing field `kbps`")
+        );
+    }
+
+    #[test]
+    fn faults_without_a_hook_say_the_app_has_not_plugged_them_in() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        assert_eq!(
+            client.call("drop_device", json!({"id": "hw:1,0"}))["error"],
+            "drop_device is not available: the app has not plugged it in"
+        );
+        assert_eq!(
+            client.call("slow_sink", json!({"kbps": 32}))["error"],
+            "slow_sink is not available: the app has not plugged it in"
         );
     }
 

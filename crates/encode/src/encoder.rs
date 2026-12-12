@@ -4,7 +4,7 @@ use std::any::Any;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,9 @@ pub struct EncoderStatus {
     /// As last reported by the sink.
     pub listeners: Option<u32>,
     pub dropouts: Dropouts,
+    /// Times a stream came back from an outage and skipped audio that had piled up in the byte
+    /// ring, as the stream reported with [`ByteReader::record_buffering_event`].
+    pub buffering_events: u64,
     /// Audio waiting in both rings. The up to about 170 ms the converter holds back for
     /// resampling is not counted.
     pub buffered_seconds: f64,
@@ -111,6 +114,7 @@ impl Encoder {
             bytes: ByteRing::new(bytes_per_second * BYTE_RING_SECONDS),
             bytes_per_second,
             listeners: AtomicU32::new(LISTENERS_UNKNOWN),
+            buffering_events: AtomicU64::new(0),
         });
         let worker = Worker {
             codec,
@@ -172,6 +176,12 @@ impl ByteReader {
         self.output.bytes.dropped()
     }
 
+    /// A stream calls this once each time it comes back from an outage and skips audio that piled
+    /// up in the ring. The status counts them, and a stream task that starts over keeps the count.
+    pub fn record_buffering_event(&self) {
+        self.output.buffering_events.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Reports the listener count the server gave, for the status.
     pub fn set_listeners(&self, listeners: u32) {
         self.output.listeners.store(listeners, Ordering::Relaxed);
@@ -182,6 +192,7 @@ struct Output {
     bytes: ByteRing,
     bytes_per_second: usize,
     listeners: AtomicU32,
+    buffering_events: AtomicU64,
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> &str {
@@ -303,6 +314,7 @@ impl Worker {
                 pcm: self.input.dropped() / INPUT_CHANNELS as u64,
                 net: self.output.bytes.dropped(),
             },
+            buffering_events: self.output.buffering_events.load(Ordering::Relaxed),
             buffered_seconds: pcm_seconds + byte_seconds,
             last_error,
         }

@@ -131,6 +131,17 @@ fn trimming_the_reader_drops_the_oldest_bytes_without_counting_dropouts_net() {
 }
 
 #[test]
+fn the_status_counts_the_buffering_events_a_stream_reports() {
+    let (encoder, _writer, reader, statuses) = start(FakeCodec::new(128));
+
+    reader.record_buffering_event();
+    reader.record_buffering_event();
+    drop(encoder);
+
+    assert_eq!(last_status(&statuses).buffering_events, 2);
+}
+
+#[test]
 fn a_slow_codec_drops_the_oldest_pcm_and_counts_dropouts_pcm() {
     let codec = FakeCodec {
         delay: Duration::from_millis(20),

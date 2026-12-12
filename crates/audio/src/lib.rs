@@ -6,6 +6,7 @@
 pub mod backend;
 pub mod block_ring;
 pub mod clock;
+pub mod device;
 pub mod engine;
 pub mod fan_out;
 pub mod graph;

@@ -1,0 +1,809 @@
+//! Output devices: listing them, and playing the engine's blocks on one through a cpal stream.
+//!
+//! The device callback only copies from an SPSC ring, whatever size the host asks for, and tells
+//! the `ClockState` how many frames it took. In Inc 1 that makes the device the engine clock.
+//! SPK-02 (ADR 0003) has the host behaviour behind the choices here.
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use assert_no_alloc::assert_no_alloc;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{
+    BufferSize, DeviceId, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, StreamConfig,
+    SupportedBufferSize, SupportedStreamConfigRange,
+};
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::clock::ClockState;
+use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
+
+/// The ring holds this many frames. SPK-02 saw callbacks of up to 2048 frames (PipeWire's largest
+/// quantum), so the ring holds four of those.
+const RING_FRAMES: usize = 8192;
+/// A new ring starts with this much silence, so the first callbacks find something to copy. The
+/// engine only renders replacements for what the device takes once it follows the device clock.
+const PRIMED_FRAMES: usize = 4 * BLOCK_FRAMES;
+/// On ALSA this is the poll timeout, and `None` would wait forever on a device that stops
+/// answering. On PulseAudio it bounds creating the stream.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Preferred first: the engine is f32, and raw ALSA devices only offer the integer formats.
+const SAMPLE_FORMATS: [SampleFormat; 3] = [SampleFormat::F32, SampleFormat::I32, SampleFormat::I16];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputDevice {
+    /// Stable across restarts and the same on every refresh: store it, never the name or the
+    /// position in the list. Hand it to `DeviceOutput::open`.
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DeviceError {
+    #[error("the audio host failed: {0}")]
+    Host(#[source] cpal::Error),
+    #[error("{0:?} is not an output device id")]
+    InvalidId(String),
+    #[error("no output device {0:?}")]
+    NotFound(String),
+    #[error("there is no default output device")]
+    NoDefault,
+    #[error("the device has no output of two or more channels at 48 kHz in f32, i32 or i16")]
+    NoSupportedConfig,
+    #[error("could not open the device: {0}")]
+    Open(#[source] cpal::Error),
+}
+
+/// The output devices of the default host. Call it again to refresh: cpal has no device-added or
+/// device-removed event, and a host can hand out a snapshot, so every call starts a new host.
+pub fn list_output_devices() -> Result<Vec<OutputDevice>, DeviceError> {
+    let host = cpal::default_host();
+    let default_id = host
+        .default_output_device()
+        .and_then(|device| device.id().ok());
+    let devices = host.output_devices().map_err(DeviceError::Host)?;
+    Ok(devices
+        .filter_map(|device| {
+            let id = device.id().ok()?;
+            if !is_listed(&id) {
+                return None;
+            }
+            let name = device.description().map_or_else(
+                |_| id.id().to_owned(),
+                |description| description.name().to_owned(),
+            );
+            Some(OutputDevice {
+                is_default: default_id.as_ref() == Some(&id),
+                id: id.to_string(),
+                name,
+            })
+        })
+        .collect())
+}
+
+/// ALSA lists plugin PCMs next to the cards: `default`, `pulse`, `null` and more. SPK-02 measured
+/// the ones that go through a sound server as 170-frame bursts with an error flood at the start,
+/// so only the cards themselves are offered.
+#[cfg(target_os = "linux")]
+fn is_listed(device_id: &DeviceId) -> bool {
+    device_id.host() != cpal::HostId::Alsa
+        || ["hw:", "plughw:"]
+            .iter()
+            .any(|prefix| device_id.id().starts_with(prefix))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_listed(_device_id: &DeviceId) -> bool {
+    true
+}
+
+fn find_device(device_id: Option<&str>) -> Result<cpal::Device, DeviceError> {
+    let Some(text) = device_id else {
+        return cpal::default_host()
+            .default_output_device()
+            .ok_or(DeviceError::NoDefault);
+    };
+    let id = DeviceId::from_str(text).map_err(|_| DeviceError::InvalidId(text.to_owned()))?;
+    cpal::host_from_id(id.host())
+        .map_err(DeviceError::Host)?
+        .device_by_id(&id)
+        .ok_or_else(|| DeviceError::NotFound(text.to_owned()))
+}
+
+/// The config closest to the engine's: two channels before more, then f32 before the integer
+/// formats. Devices with fewer than two channels or without 48 kHz have none: a raw device
+/// without 48 kHz waits for the v2 resampler (AUD-09b).
+fn choose_config(
+    ranges: impl Iterator<Item = SupportedStreamConfigRange>,
+) -> Option<SupportedStreamConfigRange> {
+    ranges
+        .filter(|range| {
+            usize::from(range.channels()) >= CHANNELS && range.contains_rate(SAMPLE_RATE)
+        })
+        .filter_map(|range| {
+            let format_rank = SAMPLE_FORMATS
+                .iter()
+                .position(|format| *format == range.sample_format())?;
+            Some(((range.channels(), format_rank), range))
+        })
+        .min_by_key(|(order, _)| *order)
+        .map(|(_, range)| range)
+}
+
+/// What to ask the host for, in order: 256 frames, or the nearest size the device offers when
+/// 256 is outside its range, then the host default. The default is only a last resort: it gave
+/// 171 ms on a raw ALSA device and a 2 s buffer on PulseAudio.
+fn buffer_attempts(supported: SupportedBufferSize) -> [BufferSize; 2] {
+    let frames = match supported {
+        SupportedBufferSize::Range { min, max } => (BLOCK_FRAMES as u32).max(min).min(max),
+        SupportedBufferSize::Unknown => BLOCK_FRAMES as u32,
+    };
+    [BufferSize::Fixed(frames), BufferSize::Default]
+}
+
+/// Builds with each buffer size in turn until the host accepts one. Any error other than an
+/// unsupported config stops the search: another buffer size won't fix a busy or missing device.
+fn build_with_fallback<S>(
+    attempts: [BufferSize; 2],
+    mut build: impl FnMut(BufferSize) -> Result<S, cpal::Error>,
+) -> Result<(S, BufferSize), cpal::Error> {
+    let [preferred, last_resort] = attempts;
+    match build(preferred) {
+        Ok(built) => Ok((built, preferred)),
+        Err(err) if err.kind() == ErrorKind::UnsupportedConfig => {
+            tracing::warn!(%err, ?preferred, "the device refused the buffer size, using the host default");
+            build(last_resort).map(|built| (built, last_resort))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// A ring of interleaved stereo f32, from the engine's output to the device callback.
+fn device_ring(primed_frames: usize) -> (DeviceWriter, Consumer<f32>) {
+    let (mut producer, consumer) = RingBuffer::new(RING_FRAMES * CHANNELS);
+    if let Ok(silence) = producer.write_chunk(primed_frames * CHANNELS) {
+        silence.commit_all();
+    }
+    (DeviceWriter { ring: producer }, consumer)
+}
+
+/// Feeds the open device. Whoever owns the sink pushes the engine's blocks here.
+pub struct DeviceWriter {
+    ring: Producer<f32>,
+}
+
+impl DeviceWriter {
+    /// Appends a block. A ring with no room for it drops the block, and this returns true: a
+    /// producer can't drop the oldest block the way `BlockWriter` does. The engine only gets
+    /// ahead of the device while the clock is the timer, so push while it follows the device.
+    pub fn push(&mut self, block: &Block) -> bool {
+        let Ok(chunk) = self.ring.write_chunk_uninit(BLOCK_FRAMES * CHANNELS) else {
+            return true;
+        };
+        chunk.fill_from_iter(
+            (0..BLOCK_FRAMES).flat_map(|frame| block.iter().map(move |channel| channel[frame])),
+        );
+        false
+    }
+}
+
+/// What the device calls on its audio thread. It never locks, allocates, logs or waits.
+struct OutputCallback {
+    ring: Consumer<f32>,
+    channels: usize,
+    clock: Arc<ClockState>,
+}
+
+impl OutputCallback {
+    fn fill<T: Sample + FromSample<f32>>(&mut self, output: &mut [T]) {
+        let frames = output.len() / self.channels;
+        let copied_frames = self.copy_from_ring(output);
+        if copied_frames < frames {
+            self.underrun(frames - copied_frames);
+        }
+        self.clock.advance(frames as u32);
+    }
+
+    /// Copies as many frames as the ring has, and silence for the rest. Channels past the
+    /// second get silence too. Returns the frames copied.
+    fn copy_from_ring<T: Sample + FromSample<f32>>(&mut self, output: &mut [T]) -> usize {
+        let wanted = output.len() / self.channels * CHANNELS;
+        let available = self.ring.slots().min(wanted);
+        let chunk = self.ring.read_chunk(available).ok();
+        let (first, second) = chunk
+            .as_ref()
+            .map_or((&[][..], &[][..]), |chunk| chunk.as_slices());
+        let mut samples = first.iter().chain(second).copied();
+        let mut copied_frames = 0;
+        for frame in output.chunks_exact_mut(self.channels) {
+            frame.fill(T::EQUILIBRIUM);
+            if let (Some(left), Some(right)) = (samples.next(), samples.next()) {
+                frame[0] = T::from_sample(left);
+                frame[1] = T::from_sample(right);
+                copied_frames += 1;
+            }
+        }
+        if let Some(chunk) = chunk {
+            chunk.commit_all();
+        }
+        copied_frames
+    }
+
+    /// The ring had less than the callback asked for and the rest went out as silence. This is
+    /// the one place a ring underrun is detected.
+    // TODO(AUD-13): call `record_device_underrun()` here once XrunCounters (#523) is on main.
+    fn underrun(&mut self, _missing_frames: usize) {}
+}
+
+/// Only a device that is gone ends the clock. SPK-02: `Xrun` and `BackendError` come in floods on
+/// some hosts and don't mean the stream stopped. The error callback can run on the audio thread,
+/// so this stays an atomic store.
+fn report_stream_error(clock: &ClockState, err: &cpal::Error) {
+    // TODO(AUD-13): call `record_device_underrun()` for `ErrorKind::Xrun` once #523 is on main.
+    if matches!(
+        err.kind(),
+        ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated
+    ) {
+        clock.lose();
+    }
+}
+
+fn build_stream<T: SizedSample + FromSample<f32>>(
+    device: &cpal::Device,
+    stream_config: StreamConfig,
+    mut callback: OutputCallback,
+    clock: Arc<ClockState>,
+) -> Result<cpal::Stream, cpal::Error> {
+    device.build_output_stream(
+        stream_config,
+        move |output: &mut [T], _info| assert_no_alloc(|| callback.fill(output)),
+        move |err| report_stream_error(&clock, &err),
+        Some(OPEN_TIMEOUT),
+    )
+}
+
+fn build_output_stream(
+    device: &cpal::Device,
+    range: &SupportedStreamConfigRange,
+    buffer_size: BufferSize,
+    clock: &Arc<ClockState>,
+) -> Result<(cpal::Stream, DeviceWriter), cpal::Error> {
+    let (writer, ring) = device_ring(PRIMED_FRAMES);
+    let stream_config = StreamConfig {
+        channels: range.channels(),
+        sample_rate: SAMPLE_RATE,
+        buffer_size,
+    };
+    let callback = OutputCallback {
+        ring,
+        channels: usize::from(range.channels()),
+        clock: clock.clone(),
+    };
+    let clock = clock.clone();
+    let stream = match range.sample_format() {
+        SampleFormat::F32 => build_stream::<f32>(device, stream_config, callback, clock),
+        SampleFormat::I32 => build_stream::<i32>(device, stream_config, callback, clock),
+        SampleFormat::I16 => build_stream::<i16>(device, stream_config, callback, clock),
+        _ => Err(ErrorKind::UnsupportedConfig.into()),
+    }?;
+    Ok((stream, writer))
+}
+
+/// The open output device, and the engine clock while it is open. Dropping it closes the device
+/// and hands the clock back to the timer without counting a loss.
+pub struct DeviceOutput {
+    clock: Arc<ClockState>,
+    stream: Option<cpal::Stream>,
+    buffer_frames: Option<u32>,
+}
+
+impl DeviceOutput {
+    pub fn new(clock: Arc<ClockState>) -> Self {
+        Self {
+            clock,
+            stream: None,
+            buffer_frames: None,
+        }
+    }
+
+    /// Opens the device with this id, from `list_output_devices`, or the host's default device
+    /// for `None`, and returns the writer for its ring. The device that was open before is
+    /// closed once the new one is built: when this fails, it keeps playing and its writer stays
+    /// valid.
+    pub fn open(&mut self, device_id: Option<&str>) -> Result<DeviceWriter, DeviceError> {
+        let device = find_device(device_id)?;
+        let range = choose_config(
+            device
+                .supported_output_configs()
+                .map_err(DeviceError::Open)?,
+        )
+        .ok_or(DeviceError::NoSupportedConfig)?;
+        let ((stream, writer), buffer_size) =
+            build_with_fallback(buffer_attempts(*range.buffer_size()), |buffer_size| {
+                build_output_stream(&device, &range, buffer_size, &self.clock)
+            })
+            .map_err(DeviceError::Open)?;
+
+        // Closing the old stream first keeps its late callbacks and errors off the new attach.
+        self.close();
+        self.clock.attach();
+        if let Err(err) = stream.play() {
+            self.clock.detach();
+            return Err(DeviceError::Open(err));
+        }
+        self.buffer_frames = match buffer_size {
+            BufferSize::Fixed(frames) => Some(frames),
+            BufferSize::Default => None,
+        };
+        tracing::info!(
+            device = %device.id().map_or_else(|_| String::new(), |id| id.to_string()),
+            channels = range.channels(),
+            format = %range.sample_format(),
+            buffer_frames = ?self.buffer_frames,
+            "output device open"
+        );
+        self.stream = Some(stream);
+        Ok(writer)
+    }
+
+    pub fn close(&mut self) {
+        if self.stream.take().is_some() {
+            self.clock.detach();
+        }
+    }
+
+    /// The buffer size the host accepted, or `None` when it runs on the host default.
+    pub fn buffer_frames(&self) -> Option<u32> {
+        self.buffer_frames
+    }
+}
+
+impl Drop for DeviceOutput {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::iter;
+
+    use cpal::ChannelCount;
+
+    use super::*;
+
+    const STEREO: ChannelCount = 2;
+
+    fn range(
+        channels: ChannelCount,
+        rates: (u32, u32),
+        format: SampleFormat,
+    ) -> SupportedStreamConfigRange {
+        SupportedStreamConfigRange::new(
+            channels,
+            rates.0,
+            rates.1,
+            SupportedBufferSize::Unknown,
+            format,
+        )
+    }
+
+    fn chosen(ranges: Vec<SupportedStreamConfigRange>) -> Option<(ChannelCount, SampleFormat)> {
+        choose_config(ranges.into_iter()).map(|range| (range.channels(), range.sample_format()))
+    }
+
+    #[test]
+    fn f32_is_chosen_before_the_integer_formats() {
+        let ranges = vec![
+            range(STEREO, (8000, 96_000), SampleFormat::I16),
+            range(STEREO, (8000, 96_000), SampleFormat::F32),
+            range(STEREO, (8000, 96_000), SampleFormat::I32),
+        ];
+
+        assert_eq!(chosen(ranges), Some((STEREO, SampleFormat::F32)));
+    }
+
+    #[test]
+    fn a_raw_device_with_only_integer_formats_gets_i32_before_i16() {
+        let ranges = vec![
+            range(STEREO, (44_100, 48_000), SampleFormat::I16),
+            range(STEREO, (44_100, 48_000), SampleFormat::I32),
+        ];
+
+        assert_eq!(chosen(ranges), Some((STEREO, SampleFormat::I32)));
+    }
+
+    #[test]
+    fn two_channels_are_chosen_before_more() {
+        let ranges = vec![
+            range(8, (48_000, 48_000), SampleFormat::F32),
+            range(STEREO, (48_000, 48_000), SampleFormat::I16),
+        ];
+
+        assert_eq!(chosen(ranges), Some((STEREO, SampleFormat::I16)));
+    }
+
+    #[test]
+    fn a_device_with_only_more_than_two_channels_gets_its_fewest() {
+        let ranges = vec![
+            range(8, (48_000, 48_000), SampleFormat::F32),
+            range(4, (48_000, 48_000), SampleFormat::F32),
+        ];
+
+        assert_eq!(chosen(ranges), Some((4, SampleFormat::F32)));
+    }
+
+    #[test]
+    fn ranges_without_48_khz_are_skipped() {
+        let ranges = vec![
+            range(STEREO, (44_100, 44_100), SampleFormat::F32),
+            range(STEREO, (8000, 47_999), SampleFormat::F32),
+            range(STEREO, (48_000, 96_000), SampleFormat::I16),
+        ];
+
+        assert_eq!(chosen(ranges), Some((STEREO, SampleFormat::I16)));
+    }
+
+    #[test]
+    fn a_device_without_48_khz_has_no_config() {
+        assert_eq!(
+            chosen(vec![range(STEREO, (44_100, 44_100), SampleFormat::F32)]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mono_device_has_no_config() {
+        assert_eq!(
+            chosen(vec![range(1, (8000, 96_000), SampleFormat::F32)]),
+            None
+        );
+    }
+
+    #[test]
+    fn formats_other_than_f32_i32_and_i16_are_skipped() {
+        assert_eq!(
+            chosen(vec![
+                range(STEREO, (48_000, 48_000), SampleFormat::U8),
+                range(STEREO, (48_000, 48_000), SampleFormat::F64),
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_buffer_is_256_frames_when_the_device_allows_it() {
+        let supported = SupportedBufferSize::Range { min: 32, max: 4096 };
+
+        assert_eq!(
+            buffer_attempts(supported),
+            [BufferSize::Fixed(256), BufferSize::Default]
+        );
+        assert_eq!(
+            buffer_attempts(SupportedBufferSize::Unknown),
+            [BufferSize::Fixed(256), BufferSize::Default]
+        );
+    }
+
+    #[test]
+    fn the_buffer_is_the_nearest_size_the_device_offers_when_256_is_outside_its_range() {
+        let too_small = SupportedBufferSize::Range {
+            min: 480,
+            max: 4800,
+        };
+        let too_large = SupportedBufferSize::Range { min: 16, max: 128 };
+
+        assert_eq!(buffer_attempts(too_small)[0], BufferSize::Fixed(480));
+        assert_eq!(buffer_attempts(too_large)[0], BufferSize::Fixed(128));
+    }
+
+    fn unsupported() -> cpal::Error {
+        ErrorKind::UnsupportedConfig.into()
+    }
+
+    #[test]
+    fn a_refused_buffer_size_falls_back_to_the_host_default() {
+        let mut tried = Vec::new();
+
+        let built = build_with_fallback(
+            [BufferSize::Fixed(256), BufferSize::Default],
+            |buffer_size| {
+                tried.push(buffer_size);
+                match buffer_size {
+                    BufferSize::Fixed(_) => Err(unsupported()),
+                    BufferSize::Default => Ok("stream"),
+                }
+            },
+        );
+
+        assert_eq!(built.unwrap(), ("stream", BufferSize::Default));
+        assert_eq!(tried, [BufferSize::Fixed(256), BufferSize::Default]);
+    }
+
+    #[test]
+    fn an_accepted_buffer_size_is_the_only_one_tried() {
+        let mut tried = 0;
+
+        let built = build_with_fallback(
+            [BufferSize::Fixed(256), BufferSize::Default],
+            |_buffer_size| {
+                tried += 1;
+                Ok::<_, cpal::Error>("stream")
+            },
+        );
+
+        assert_eq!(built.unwrap(), ("stream", BufferSize::Fixed(256)));
+        assert_eq!(tried, 1);
+    }
+
+    #[test]
+    fn any_other_error_ends_the_search() {
+        let mut tried = 0;
+
+        let built = build_with_fallback::<()>(
+            [BufferSize::Fixed(256), BufferSize::Default],
+            |_buffer_size| {
+                tried += 1;
+                Err(ErrorKind::DeviceBusy.into())
+            },
+        );
+
+        assert_eq!(built.unwrap_err().kind(), ErrorKind::DeviceBusy);
+        assert_eq!(tried, 1);
+    }
+
+    #[test]
+    fn a_host_default_that_fails_too_reports_its_error() {
+        let built = build_with_fallback::<()>(
+            [BufferSize::Fixed(256), BufferSize::Default],
+            |buffer_size| match buffer_size {
+                BufferSize::Fixed(_) => Err(unsupported()),
+                BufferSize::Default => Err(ErrorKind::DeviceNotAvailable.into()),
+            },
+        );
+
+        assert_eq!(built.unwrap_err().kind(), ErrorKind::DeviceNotAvailable);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_lists_the_cards_and_not_the_plugin_pcms() {
+        let alsa = |name: &str| DeviceId::new(cpal::HostId::Alsa, name);
+
+        assert!(is_listed(&alsa("hw:CARD=PCH,DEV=0")));
+        assert!(is_listed(&alsa("plughw:CARD=PCH,DEV=0")));
+        assert!(!is_listed(&alsa("default")));
+        assert!(!is_listed(&alsa("pulse")));
+        assert!(!is_listed(&alsa("null")));
+        assert!(!is_listed(&alsa("surround51:CARD=PCH,DEV=0")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sound_servers_list_every_device() {
+        let sink = DeviceId::new(cpal::HostId::PulseAudio, "default");
+
+        assert!(is_listed(&sink));
+    }
+
+    fn block_of(left: f32, right: f32) -> Block {
+        let mut block = [[left; BLOCK_FRAMES]; CHANNELS];
+        block[1] = [right; BLOCK_FRAMES];
+        block
+    }
+
+    fn callback(channels: usize, primed_frames: usize) -> (DeviceWriter, OutputCallback) {
+        let (writer, ring) = device_ring(primed_frames);
+        let clock = ClockState::new();
+        clock.attach();
+        (
+            writer,
+            OutputCallback {
+                ring,
+                channels,
+                clock,
+            },
+        )
+    }
+
+    #[test]
+    fn a_new_ring_starts_with_silence_for_the_first_callbacks() {
+        let (_writer, mut callback) = callback(2, PRIMED_FRAMES);
+        let mut output = [1.0_f32; 2 * BLOCK_FRAMES];
+
+        let copied_frames = callback.copy_from_ring(&mut output);
+
+        assert_eq!(copied_frames, BLOCK_FRAMES);
+        assert!(output.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn the_callback_copies_what_the_engine_pushed_as_interleaved_frames() {
+        let (mut writer, mut callback) = callback(2, 0);
+        assert!(!writer.push(&block_of(0.25, -0.5)));
+        let mut output = [0.0_f32; 2 * BLOCK_FRAMES];
+
+        let copied_frames = callback.copy_from_ring(&mut output);
+
+        assert_eq!(copied_frames, BLOCK_FRAMES);
+        for frame in output.as_chunks::<2>().0 {
+            assert_eq!(frame, &[0.25, -0.5]);
+        }
+    }
+
+    #[test]
+    fn frames_keep_their_order_across_blocks_and_odd_callback_sizes() {
+        let (mut writer, mut callback) = callback(2, 0);
+        for value in [1.0, 2.0, 3.0] {
+            writer.push(&block_of(value, -value));
+        }
+        let mut heard = Vec::new();
+
+        // 100 frames at a time: callbacks rarely line up with the 256-frame blocks.
+        for _ in 0..8 {
+            let mut output = [0.0_f32; 2 * 100];
+            callback.copy_from_ring(&mut output);
+            heard.extend(
+                output
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|frame| (frame[0], frame[1])),
+            );
+        }
+
+        let expected = [1.0_f32, 2.0, 3.0]
+            .into_iter()
+            .flat_map(|value| iter::repeat_n((value, -value), BLOCK_FRAMES));
+        assert!(
+            heard
+                .iter()
+                .take(3 * BLOCK_FRAMES)
+                .copied()
+                .eq(expected.take(3 * BLOCK_FRAMES))
+        );
+        assert!(
+            heard[3 * BLOCK_FRAMES..]
+                .iter()
+                .all(|frame| *frame == (0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn a_ring_that_ran_dry_gives_what_it_had_and_silence_for_the_rest() {
+        let (mut writer, mut callback) = callback(2, 0);
+        writer.push(&block_of(0.5, 0.5));
+        let mut output = [1.0_f32; 2 * 2 * BLOCK_FRAMES];
+
+        let copied_frames = callback.copy_from_ring(&mut output);
+
+        assert_eq!(copied_frames, BLOCK_FRAMES);
+        assert!(
+            output[..2 * BLOCK_FRAMES]
+                .iter()
+                .all(|sample| *sample == 0.5)
+        );
+        assert!(
+            output[2 * BLOCK_FRAMES..]
+                .iter()
+                .all(|sample| *sample == 0.0)
+        );
+    }
+
+    #[test]
+    fn an_empty_ring_gives_silence() {
+        let (_writer, mut callback) = callback(2, 0);
+        let mut output = [1.0_f32; 2 * BLOCK_FRAMES];
+
+        assert_eq!(callback.copy_from_ring(&mut output), 0);
+        assert!(output.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn channels_past_the_second_are_silent() {
+        let (mut writer, mut callback) = callback(4, 0);
+        writer.push(&block_of(0.25, -0.5));
+        let mut output = [1.0_f32; 4 * BLOCK_FRAMES];
+
+        callback.copy_from_ring(&mut output);
+
+        for frame in output.as_chunks::<4>().0 {
+            assert_eq!(frame, &[0.25, -0.5, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn integer_devices_get_converted_samples() {
+        let (mut writer, mut callback) = callback(2, 0);
+        writer.push(&block_of(0.5, -0.5));
+        let mut output_16 = [0_i16; 2 * BLOCK_FRAMES];
+        let mut output_32 = [0_i32; 2 * BLOCK_FRAMES];
+
+        callback.copy_from_ring(&mut output_16);
+        writer.push(&block_of(0.5, -0.5));
+        callback.copy_from_ring(&mut output_32);
+
+        assert_eq!(output_16[..2], [16384, -16384]);
+        assert_eq!(output_32[..2], [1 << 30, -(1 << 30)]);
+    }
+
+    #[test]
+    fn integer_devices_get_silence_as_zero() {
+        let (_writer, mut callback) = callback(2, 0);
+        let mut output = [7_i16; 2 * BLOCK_FRAMES];
+
+        callback.copy_from_ring(&mut output);
+
+        assert!(output.iter().all(|sample| *sample == 0));
+    }
+
+    #[test]
+    fn every_callback_tells_the_clock_how_many_frames_it_took_even_when_it_ran_dry() {
+        let (mut writer, mut callback) = callback(2, 0);
+        writer.push(&block_of(0.5, 0.5));
+
+        callback.fill(&mut [0.0_f32; 2 * 2 * BLOCK_FRAMES]);
+        callback.fill(&mut [0.0_f32; 2 * 512]);
+
+        assert_eq!(callback.clock.frames_consumed(), 512 + 512);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_callback_and_the_writer_do_not_allocate() {
+        use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
+
+        let (mut writer, mut callback) = callback(4, 0);
+        let mut output_32 = [0.0_f32; 4 * BLOCK_FRAMES];
+        let mut output_16 = [0_i16; 4 * BLOCK_FRAMES];
+        let block = block_of(0.5, -0.5);
+
+        reset_violation_count();
+        assert_no_alloc(|| {
+            writer.push(&block);
+            callback.fill(&mut output_32);
+            // The ring is empty by now: an underrun.
+            callback.fill(&mut output_16);
+        });
+
+        assert_eq!(violation_count(), 0);
+    }
+
+    #[test]
+    fn a_full_ring_drops_the_block_and_says_so() {
+        let (mut writer, _callback) = callback(2, 0);
+        let blocks = RING_FRAMES / BLOCK_FRAMES;
+
+        for _ in 0..blocks {
+            assert!(!writer.push(&block_of(0.5, 0.5)));
+        }
+
+        assert!(writer.push(&block_of(0.5, 0.5)));
+    }
+
+    #[test]
+    fn a_lost_device_ends_the_clock_and_a_glitch_does_not() {
+        for kind in [ErrorKind::DeviceNotAvailable, ErrorKind::StreamInvalidated] {
+            let clock = ClockState::new();
+            clock.attach();
+
+            report_stream_error(&clock, &kind.into());
+
+            assert!(clock.is_lost(), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::Xrun,
+            ErrorKind::BackendError,
+            ErrorKind::DeviceChanged,
+        ] {
+            let clock = ClockState::new();
+            clock.attach();
+
+            report_stream_error(&clock, &kind.into());
+
+            assert!(!clock.is_lost(), "{kind:?}");
+        }
+    }
+}

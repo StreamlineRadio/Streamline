@@ -140,6 +140,11 @@ impl ClockState {
         self.frames.fetch_add(u64::from(frames), Ordering::Release);
     }
 
+    /// Frames the clock device consumed since it attached.
+    pub fn frames_consumed(&self) -> u64 {
+        self.frames.load(Ordering::Acquire)
+    }
+
     /// From the device's error callback: the device is gone.
     pub fn lose(&self) {
         self.lost.store(true, Ordering::Release);

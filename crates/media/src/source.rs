@@ -29,11 +29,16 @@ const RESERVOIR_FRAMES: u64 = 4;
 /// a few more frames before the reservoir get decoded.
 const MP3_FRAME_SAMPLES: u64 = 1_152;
 
+/// How far before an exact seek's position the file reader has to start scanning for the frames
+/// that hold the bit reservoir of the frame at the position.
+const RESERVOIR_GUARD: i64 = ((RESERVOIR_FRAMES + 1) * MP3_FRAME_SAMPLES) as i64;
+
 /// A probed file with a decoder for its first audio track.
 pub(crate) struct Source {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
+    is_mp3: bool,
     time_base: TimeBase,
     pub sample_rate: u32,
     pub duration: Option<Duration>,
@@ -184,7 +189,8 @@ impl Source {
                 SymphoniaError::Unsupported(_) => LoadError::UnsupportedCodec,
                 err => load_error(err),
             })?;
-        let guessed_length = codec_params.codec == CODEC_ID_MP3 && track.padding.is_none();
+        let is_mp3 = codec_params.codec == CODEC_ID_MP3;
+        let guessed_length = is_mp3 && track.padding.is_none();
         let guessed_end = track
             .num_frames
             .filter(|_| guessed_length)
@@ -202,6 +208,7 @@ impl Source {
             format,
             decoder,
             track_id,
+            is_mp3,
             time_base,
             sample_rate,
             duration,
@@ -228,6 +235,12 @@ impl Source {
             SeekMode::Exact => SymphoniaSeekMode::Accurate,
             SeekMode::Coarse => SymphoniaSeekMode::Coarse,
         };
+        if mode == SeekMode::Exact
+            && self.is_mp3
+            && let Some(timestamp) = self.timestamp_at(position)
+        {
+            self.scan_to_the_reservoir(timestamp)?;
+        }
         let track_id = self.track_id;
         let seeked = self.format.seek(
             symphonia_mode,
@@ -239,6 +252,7 @@ impl Source {
         self.reading_past_guess = false;
         match (seeked, self.guessed_end) {
             (Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)), Some(ts)) => {
+                self.scan_to_the_reservoir(ts)?;
                 self.format.seek(
                     SymphoniaSeekMode::Accurate,
                     SeekTo::Timestamp { ts, track_id },
@@ -252,6 +266,30 @@ impl Source {
         self.decoder.reset();
         self.skip_to =
             (mode == SeekMode::Exact || self.reading_past_guess).then_some(position.as_secs_f64());
+        Ok(())
+    }
+
+    /// Moves the file reader to `RESERVOIR_GUARD` frames before `timestamp`, ahead of an exact MP3
+    /// seek.
+    ///
+    /// Symphonia's exact seek goes on from where the reader is, and only finds the frames that
+    /// hold the bit reservoir of the frame at `timestamp` among the ones it scans. A reader that
+    /// stands closer than the guard, such as one the read-ahead has just moved there, scans too
+    /// few, and the frames at `timestamp` decode as silence. Which ones depends on how far the
+    /// reader had got. This seek sends such a reader back to the start of the file, so the seek
+    /// after it scans the whole guard.
+    fn scan_to_the_reservoir(&mut self, timestamp: Timestamp) -> Result<(), SymphoniaError> {
+        // The seek past a length guess scans no frames: it lands on the guess.
+        if self.guessed_end.is_some_and(|end| timestamp > end) {
+            return Ok(());
+        }
+        self.format.seek(
+            SymphoniaSeekMode::Accurate,
+            SeekTo::Timestamp {
+                ts: Timestamp::new((timestamp.get() - RESERVOIR_GUARD).max(0)),
+                track_id: self.track_id,
+            },
+        )?;
         Ok(())
     }
 
@@ -269,8 +307,7 @@ impl Source {
         }
         // The frames before the position hold the bit reservoir that the frame at the position
         // needs.
-        let guard = ((RESERVOIR_FRAMES + 1) * MP3_FRAME_SAMPLES) as i64;
-        seek_points.before(timestamp.get(), guard)
+        seek_points.before(timestamp.get(), RESERVOIR_GUARD)
     }
 
     /// Like an exact [`Source::seek`] in an MP3, but it reads the file from `point` on instead of
@@ -531,7 +568,7 @@ pub(crate) fn load_error(err: SymphoniaError) -> LoadError {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
     use std::io::Cursor;
     use std::panic::{self, AssertUnwindSafe};
     use std::path::Path;
@@ -700,6 +737,56 @@ mod tests {
     fn damaged_flacs_oggs_and_wavs_neither_panic_nor_hang() {
         for name in ["flac.flac", "vorbis.ogg", "wav.wav"] {
             assert_survives_damage(name);
+        }
+    }
+
+    const MP3S: [&str; 4] = [
+        "mp3-cbr.mp3",
+        "mp3-cbr-art.mp3",
+        "mp3-vbr-xing.mp3",
+        "mp3-vbr-notoc.mp3",
+    ];
+
+    fn open_mp3(name: &str) -> Source {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/audio")
+            .join(name);
+        Source::open(Box::new(File::open(path).unwrap()), Some("mp3")).unwrap()
+    }
+
+    /// The first 10,000 samples after an exact seek.
+    fn heard_after_seeking(source: &mut Source, position: Duration) -> Vec<f32> {
+        source.seek(position, SeekMode::Exact).unwrap();
+        let mut heard = Vec::new();
+        while heard.len() < 10_000 {
+            let Some(packet) = source.next_packet().unwrap() else {
+                break;
+            };
+            heard.extend_from_slice(packet.samples);
+        }
+        heard
+    }
+
+    #[test]
+    fn an_exact_mp3_seek_sounds_the_same_wherever_the_reader_was() {
+        for name in MP3S {
+            for seconds in [0.14, 0.4, 1.9, 2.6, 2.95] {
+                let position = Duration::from_secs_f64(seconds);
+                let from_the_start = heard_after_seeking(&mut open_mp3(name), position);
+                assert!(!from_the_start.is_empty(), "{name} at {seconds} s");
+
+                // The read-ahead has read this many packets when the seek comes.
+                for packets_read in 0..120 {
+                    let mut source = open_mp3(name);
+                    for _ in 0..packets_read {
+                        source.format.next_packet().unwrap();
+                    }
+                    assert!(
+                        heard_after_seeking(&mut source, position) == from_the_start,
+                        "{name} at {seconds} s after reading {packets_read} packets"
+                    );
+                }
+            }
         }
     }
 }

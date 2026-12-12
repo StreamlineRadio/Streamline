@@ -760,10 +760,9 @@ fn play_from_right_after_the_load(
     read_to_end(&mut output)
 }
 
-/// Like [`play_from_right_after_the_load`], after playing the song to its end. A plain exact seek
-/// in an MP3 only decodes ahead of the position with the frames it scanned past, so the first
-/// frames after it depend on how far the deck had read when the seek came. At the end the deck
-/// opens the file again, and the seek scans it from the start.
+/// Like [`play_from_right_after_the_load`], after playing the song to its end. At the end the deck
+/// opens the file again, and the seek scans it from the start: the audio every other exact seek
+/// has to match.
 fn play_from(path: &Path, seek_points: Option<&Arc<SeekPoints>>, seconds: f64) -> Vec<f32> {
     let (deck, mut output) = load_with(path, seek_points);
     read_to_end(&mut output);
@@ -885,4 +884,39 @@ fn seek_points_of_another_file_are_not_used() {
     let with = play_from(&path, Some(&seek_points), 2.5);
 
     assert_same_audio(&with, &without, "another file's seek points");
+}
+
+/// Sends the seek together with the load. The load waits for the engine to drop the old audio, so
+/// the seek is queued behind it and runs before the read-ahead decodes anything past the first
+/// 100 ms, the same way every time.
+fn play_from_a_seek_sent_with_the_load(path: &Path, seconds: f64) -> Vec<f32> {
+    let (deck, mut output) = new_deck();
+    deck.load(path);
+    let position = Duration::from_secs_f64(seconds);
+    deck.seek(position, SeekMode::Exact);
+    assert_loaded(next_event(&deck, &mut output), path);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked { position }
+    );
+    read_to_end(&mut output)
+}
+
+#[test]
+fn an_exact_seek_sent_with_the_load_plays_the_same_audio() {
+    // Just past the first 100 ms, where the frames the seek scans don't hold the bit reservoir of
+    // the frames it lands on.
+    for name in MP3S {
+        let path = fixture(name);
+        for seconds in [0.14, 0.15, 0.18] {
+            let without = play_from(&path, None, seconds);
+            let with_the_load = play_from_a_seek_sent_with_the_load(&path, seconds);
+
+            assert_same_audio(
+                &with_the_load,
+                &without,
+                &format!("{name} at {seconds} s, sent with the load"),
+            );
+        }
+    }
 }

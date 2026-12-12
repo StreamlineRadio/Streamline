@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use assert_no_alloc::assert_no_alloc;
+use streamline_core::health::EngineReading;
 
 use crate::block_ring::BlockWriter;
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
@@ -65,6 +66,39 @@ impl StatsSnapshot {
         }
         let audio_nanos = blocks as f64 * BLOCK_FRAMES as f64 * 1e9 / f64::from(SAMPLE_RATE);
         (self.render_nanos - earlier.render_nanos) as f64 / audio_nanos * 100.0
+    }
+}
+
+impl From<StatsSnapshot> for EngineReading {
+    fn from(stats: StatsSnapshot) -> Self {
+        Self {
+            render_nanos: stats.render_nanos,
+            audio_nanos: (u128::from(stats.blocks) * BLOCK_FRAMES as u128 * 1_000_000_000
+                / u128::from(SAMPLE_RATE)) as u64,
+            late_blocks: stats.late_blocks,
+            device_underruns: stats.device_underruns,
+        }
+    }
+}
+
+/// Reads the engine's counters from any thread, without holding the engine. Health keeps one.
+#[derive(Clone)]
+pub struct StatsHandle {
+    stats: Arc<EngineStats>,
+    xruns: XrunCounters,
+}
+
+impl StatsHandle {
+    pub fn snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            blocks: self.stats.blocks.load(Ordering::Relaxed),
+            late_blocks: self.xruns.late_blocks(),
+            device_underruns: self.xruns.device_underruns(),
+            dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
+            fan_out_dropped_levels: self.stats.fan_out_dropped_levels.load(Ordering::Relaxed),
+            render_nanos: self.stats.render_nanos.load(Ordering::Relaxed),
+            realtime_priority: self.stats.realtime_priority.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -137,14 +171,15 @@ impl Engine {
     }
 
     pub fn stats(&self) -> StatsSnapshot {
-        StatsSnapshot {
-            blocks: self.stats.blocks.load(Ordering::Relaxed),
-            late_blocks: self.xruns.late_blocks(),
-            device_underruns: self.xruns.device_underruns(),
-            dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
-            fan_out_dropped_levels: self.stats.fan_out_dropped_levels.load(Ordering::Relaxed),
-            render_nanos: self.stats.render_nanos.load(Ordering::Relaxed),
-            realtime_priority: self.stats.realtime_priority.load(Ordering::Relaxed),
+        self.stats_handle().snapshot()
+    }
+
+    /// A handle that reads the same counters as `stats()`, for a thread that doesn't own the
+    /// engine. `Health::set_engine(move || handle.snapshot().into())` is what health reads.
+    pub fn stats_handle(&self) -> StatsHandle {
+        StatsHandle {
+            stats: Arc::clone(&self.stats),
+            xruns: self.xruns.clone(),
         }
     }
 }
@@ -370,6 +405,41 @@ mod tests {
         };
 
         assert!((later.load_percent_since(&earlier) - 25.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn health_reads_audio_time_from_the_blocks_passed() {
+        let stats = StatsSnapshot {
+            blocks: 375,
+            render_nanos: 7,
+            late_blocks: 2,
+            device_underruns: 1,
+            ..StatsSnapshot::default()
+        };
+
+        assert_eq!(
+            EngineReading::from(stats),
+            EngineReading {
+                render_nanos: 7,
+                audio_nanos: 2_000_000_000,
+                late_blocks: 2,
+                device_underruns: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_stats_handle_reads_what_the_engine_counts_without_holding_it() {
+        let (engine, ticks, _output) = start(constant_graph(0.5), 8);
+        let handle = engine.stats_handle();
+
+        ticks.send(3).unwrap();
+        wait_for_blocks(&engine, 3);
+        engine.xruns().record_device_underrun();
+
+        assert_eq!(handle.snapshot(), engine.stats());
+        assert_eq!(handle.snapshot().late_blocks, 2);
+        assert_eq!(handle.snapshot().device_underruns, 1);
     }
 
     fn master_level(value: f32) -> LevelEntry {

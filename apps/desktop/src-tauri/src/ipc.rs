@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use streamline_core::health::HealthFrame;
 use streamline_core::toasts::{OpenToast, ToastId, Toasts};
 use tauri::{Manager, Runtime, Webview};
 use tauri_specta::{Builder, collect_commands};
@@ -42,6 +43,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::system::pick_folders::<R>,
             toast_close::<R>
         ])
+        .typ::<HealthFrame>()
         .typ::<OpenToast>()
 }
 

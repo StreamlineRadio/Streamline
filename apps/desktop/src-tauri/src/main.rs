@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use streamline_core::health::Health;
 use streamline_core::layouts::{Layouts, SAVE_DEBOUNCE};
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::logging;
@@ -80,6 +81,8 @@ fn main() {
 
     let store = Arc::new(Store::new(store_epoch()));
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+    let health = Arc::new(Health::new(Arc::clone(&store)));
+    health.spawn(runtime.handle());
 
     let cache_dir = paths.cache();
     let media_origins = app_origins(context.config().build.dev_url.as_ref());
@@ -108,6 +111,7 @@ fn main() {
         .manage(background_pool)
         .manage(store)
         .manage(toasts)
+        .manage(health)
         .manage(secrets)
         .manage(layouts)
         .manage(state::StoreSubscriptions::default())

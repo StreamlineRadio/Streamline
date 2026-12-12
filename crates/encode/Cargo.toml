@@ -17,6 +17,7 @@ streamline-db = { path = "../db" }
 thiserror = "2"
 
 [dev-dependencies]
+streamline-core = { path = "../core" }
 symphonia = { version = "0.6", default-features = false, features = ["mp3"] }
 
 [lints]

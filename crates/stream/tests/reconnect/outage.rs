@@ -47,6 +47,17 @@ async fn the_encoder_keeps_running_through_an_outage() {
     let live = statuses(&recorded).pop().unwrap().1;
     assert!(matches!(live.last_error, Some(StreamError::Network(_))));
     assert!(live.gap_bytes > 0, "the old audio was not skipped");
+    eventually(
+        "the encoder to report the buffering event",
+        Duration::from_secs(5),
+        || {
+            let status = encoder_status.lock().unwrap();
+            status
+                .as_ref()
+                .is_some_and(|status| status.buffering_events == 1)
+        },
+    )
+    .await;
     let encoded_at_live = frames_encoded.load(Ordering::Acquire);
     // Audio that the encoder made after the reconnect reaches the server too.
     eventually("new audio at the server", Duration::from_secs(5), || {

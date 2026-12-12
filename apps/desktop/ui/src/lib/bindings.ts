@@ -101,6 +101,35 @@ export type FileFilter = {
 	extensions: string[],
 };
 
+/**  One published frame. The counts are totals since the app started. */
+export type HealthFrame = {
+	/**
+	 *  CPU time of the whole process over the last interval, as a percentage of all logical
+	 *  cores: 0 to 100.
+	 */
+	cpuPercent: number,
+	/**
+	 *  Time the render thread spent rendering, as a percentage of the audio time it rendered
+	 *  over the last interval. Above 100 it can't keep up. 0 while there is no engine.
+	 */
+	renderLoadPercent: number,
+	/**  Blocks the render thread was late for. Each went out as silence. */
+	lateBlocks: number,
+	/**  Device callbacks that played silence because the output ring had no block for them. */
+	deviceUnderruns: number,
+	/**  Input frames the encoders dropped because they fell behind. */
+	encoderDropoutsPcm: number,
+	/**  Encoded bytes the encoders dropped because their sinks fell behind. */
+	encoderDropoutsNet: number,
+	/**
+	 *  Times a stream came back from an outage and skipped audio that had piled up while it was
+	 *  down. Each one is counted where it happens, so two in one second are two.
+	 */
+	bufferingEvents: number,
+	/**  Something went wrong in the last 60 seconds. */
+	warning: boolean,
+};
+
 /**  The fields of a module window to change. A field left out stays as it is. */
 export type InstancePatch = InstancePatch_Serialize | InstancePatch_Deserialize;
 

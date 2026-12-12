@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+cpu-time = "1"
 dirs = "7"
 http = "1"
 keyring = "4"

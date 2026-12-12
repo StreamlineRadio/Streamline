@@ -76,6 +76,35 @@ impl Drop for JobDone {
     }
 }
 
+/// Held by the job of [`Analyzer::analyze`] for a song that was waiting in
+/// [`Analyzer::analyze_pending`]. When the job is cancelled, whether it had started or not, the
+/// song goes back to waiting.
+struct Requeue {
+    analyzer: Analyzer,
+    song: Option<Song>,
+}
+
+impl Requeue {
+    fn ended_without_a_cancel(&mut self) {
+        self.song = None;
+    }
+}
+
+impl Drop for Requeue {
+    fn drop(&mut self) {
+        let Some(song) = self.song.take() else {
+            return;
+        };
+        {
+            let mut pending = self.analyzer.pending();
+            if pending.claimed.insert(song.id.clone()) {
+                pending.waiting.push_back(song);
+            }
+        }
+        self.analyzer.start_jobs();
+    }
+}
+
 impl Analyzer {
     pub fn new(
         writer: Arc<Writer>,
@@ -95,24 +124,24 @@ impl Analyzer {
     /// Analyses one song on `lane`: [`Lane::Interactive`] for the song that plays next, which
     /// never waits for bulk work. Does nothing for a song that has been analysed as its file is
     /// now. The job's key is the song id, so `BackgroundPool::cancel_key` stops it. A song that
-    /// still waits in [`Analyzer::analyze_pending`] leaves it, so it isn't analysed twice.
+    /// still waits in [`Analyzer::analyze_pending`] leaves it, so it isn't analysed twice, and
+    /// goes back to waiting when this job is cancelled.
     pub fn analyze(&self, song: &Song, lane: Lane) -> JobHandle<Result<(), AnalyzeError>> {
-        {
-            let mut pending = self.pending();
-            if let Some(index) = pending
-                .waiting
-                .iter()
-                .position(|waiting| waiting.id == song.id)
-            {
-                pending.waiting.remove(index);
-                pending.claimed.remove(&song.id);
-            }
-        }
+        let was_waiting = self.take_from_waiting(&song.id);
         let analyzer = self.clone();
+        let mut requeue = Requeue {
+            analyzer: self.clone(),
+            song: was_waiting.then(|| song.clone()),
+        };
         let song = song.clone();
         let key = song.id.clone();
-        self.pool
-            .submit(lane, &key, move |cancel| analyzer.run(&song, cancel))
+        self.pool.submit(lane, &key, move |cancel| {
+            let outcome = analyzer.run(&song, cancel);
+            if !matches!(outcome, Err(AnalyzeError::Cancelled)) {
+                requeue.ended_without_a_cancel();
+            }
+            outcome
+        })
     }
 
     /// Analyses the songs that need it on the bulk lane, one job per song with the song id as its
@@ -133,6 +162,14 @@ impl Analyzer {
     }
 
     fn start_jobs(&self) {
+        // A pool that is shutting down runs no jobs, so the waiting songs are let go instead of
+        // being passed through one no-op job each.
+        if self.pool.is_shutting_down() {
+            let mut pending = self.pending();
+            pending.waiting.clear();
+            pending.claimed.clear();
+            return;
+        }
         let limit = self.pool.thread_count(Lane::Bulk);
         while let Some(song) = self.take_waiting(limit) {
             let analyzer = self.clone();
@@ -142,7 +179,7 @@ impl Analyzer {
             };
             let key = song.id.clone();
             // Dropping the handle only drops the result: the job runs, and the pool still
-            // cancels it. A pool that is shutting down runs no jobs, so each song ends at once.
+            // cancels it.
             drop(self.pool.submit(Lane::Bulk, &key, move |cancel| {
                 let _done = done;
                 match analyzer.run(&song, cancel) {
@@ -151,6 +188,21 @@ impl Analyzer {
                 }
             }));
         }
+    }
+
+    /// Takes the song out of the waiting ones. False when it wasn't waiting.
+    fn take_from_waiting(&self, song_id: &str) -> bool {
+        let mut pending = self.pending();
+        let Some(index) = pending
+            .waiting
+            .iter()
+            .position(|waiting| waiting.id == song_id)
+        else {
+            return false;
+        };
+        pending.waiting.remove(index);
+        pending.claimed.remove(song_id);
+        true
     }
 
     /// The next waiting song, counted as having a job. `None` when the lane has its jobs.
@@ -619,6 +671,92 @@ mod tests {
             "the other songs were not analysed",
         );
         assert!(songs[..threads].iter().all(|song| !setup.analyzed(song)));
+    }
+
+    #[test]
+    fn a_cancelled_analysis_of_a_waiting_song_puts_it_back_to_wait() {
+        let setup = Setup::new();
+        let threads = setup.pool.thread_count(Lane::Bulk);
+        let songs = setup.add_songs(threads + 3);
+        let release = setup.occupy_bulk_lane();
+        setup.analyzer.analyze_pending(songs.clone());
+        let next = songs.last().unwrap();
+        let deck_busy = setup.read_gate.deck_busy();
+
+        let handle = setup.analyzer.analyze(next, Lane::Interactive);
+        assert_eq!(setup.pending_counts(), (threads, 2));
+        handle.cancel();
+        drop(deck_busy);
+
+        setup.wait_until(
+            || setup.pending_counts() == (threads, 3),
+            "the song did not go back to waiting",
+        );
+        drop(release);
+        setup.wait_until(
+            || songs.iter().all(|song| setup.analyzed(song)),
+            "not every song was analysed",
+        );
+    }
+
+    #[test]
+    fn a_failed_analysis_of_a_waiting_song_does_not_put_it_back() {
+        let setup = Setup::new();
+        let threads = setup.pool.thread_count(Lane::Bulk);
+        let mut songs = setup.add_songs(threads + 2);
+        let path = setup.music.join("notes.mp3");
+        fs::write(&path, b"this is not audio").unwrap();
+        songs.push(setup.scan(&path));
+        let release = setup.occupy_bulk_lane();
+        setup.analyzer.analyze_pending(songs.clone());
+
+        let outcome = block_on(
+            setup
+                .analyzer
+                .analyze(songs.last().unwrap(), Lane::Interactive)
+                .join(),
+        );
+
+        assert!(
+            matches!(outcome, Ok(Err(AnalyzeError::Decode(_)))),
+            "{outcome:?}"
+        );
+        assert_eq!(setup.pending_counts(), (threads, 2));
+        drop(release);
+    }
+
+    #[test]
+    fn a_pool_that_is_shut_down_starts_no_jobs_and_keeps_no_songs() {
+        let setup = Setup::new();
+        let songs = setup.add_songs(4);
+        setup.pool.shutdown();
+
+        setup.analyzer.analyze_pending(songs.clone());
+
+        assert_eq!(setup.pending_counts(), (0, 0));
+        assert!(songs.iter().all(|song| !setup.analyzed(song)));
+    }
+
+    #[test]
+    fn a_shutdown_lets_go_of_the_waiting_songs_without_a_job_for_each() {
+        let setup = Setup::new();
+        let threads = setup.pool.thread_count(Lane::Bulk);
+        let songs = setup.add_songs(threads + 3);
+        let release = setup.occupy_bulk_lane();
+        setup.analyzer.analyze_pending(songs.clone());
+        assert_eq!(setup.pending_counts(), (threads, 3));
+        let pool = setup.pool.clone();
+        let shutdown = thread::spawn(move || pool.shutdown());
+        setup.wait_until(
+            || setup.pool.is_shutting_down(),
+            "the shutdown did not start",
+        );
+
+        drop(release);
+        shutdown.join().unwrap();
+
+        assert_eq!(setup.pending_counts(), (0, 0));
+        assert!(songs.iter().all(|song| !setup.analyzed(song)));
     }
 
     #[test]

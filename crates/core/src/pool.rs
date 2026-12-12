@@ -123,6 +123,9 @@ impl BackgroundPool {
         self.lane_threads(lane).spawn(move || {
             let _running = running;
             if job_token.is_cancelled() {
+                // What the job holds goes before the pool counts it as done, as it does for a job
+                // that ran, so `shutdown` also waits for that.
+                drop(job);
                 return;
             }
             let _ = sender.send(job(&job_token));
@@ -138,6 +141,10 @@ impl BackgroundPool {
                 cancelled.store(true, Ordering::Release);
             }
         }
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     /// Cancels every queued and running job, then waits for the running ones to return.
@@ -352,6 +359,37 @@ mod tests {
         for handle in queued {
             assert_eq!(block_on(handle.join()), Err(JobError::Cancelled));
         }
+    }
+
+    #[test]
+    fn a_pool_is_shutting_down_from_the_start_of_its_shutdown() {
+        let pool = BackgroundPool::new();
+        assert!(!pool.is_shutting_down());
+
+        pool.shutdown();
+
+        assert!(pool.is_shutting_down());
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_cancelled_job_to_drop_what_it_holds() {
+        struct SetsFlagOnDrop(Arc<AtomicBool>);
+        impl Drop for SetsFlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let pool = BackgroundPool::new();
+        let release = occupy_all_threads(&pool, Lane::Bulk);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let held = SetsFlagOnDrop(Arc::clone(&dropped));
+        let handle = pool.submit(Lane::Bulk, "job", move |_| drop(held));
+        handle.cancel();
+        drop(release);
+
+        pool.shutdown();
+
+        assert!(dropped.load(Ordering::SeqCst));
     }
 
     #[test]

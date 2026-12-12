@@ -132,6 +132,9 @@ fn no_window_reaches_the_opener_and_dialog_plugins_except_through_app_commands()
     }
 }
 
+const MEDIA_SCHEME: &str = "streamline-media:";
+const MEDIA_ORIGIN: &str = "http://streamline-media.localhost";
+
 fn config() -> Config {
     let context: Context<MockRuntime> = tauri::generate_context!(test = true);
     context.config().clone()
@@ -145,7 +148,15 @@ fn directives(csp: Option<Csp>) -> HashMap<String, Vec<String>> {
 }
 
 fn assert_only_local_sources(directives: &HashMap<String, Vec<String>>, extra_allowed: &[&str]) {
-    let allowed = ["'self'", "'none'", "data:", "ipc:", "http://ipc.localhost"];
+    let allowed = [
+        "'self'",
+        "'none'",
+        "data:",
+        "ipc:",
+        "http://ipc.localhost",
+        MEDIA_SCHEME,
+        MEDIA_ORIGIN,
+    ];
     for (directive, sources) in directives {
         for source in sources.iter().filter(|source| !source.is_empty()) {
             assert!(
@@ -163,8 +174,27 @@ fn csp_allows_no_remote_code_and_no_eval() {
     assert_eq!(csp["default-src"], ["'self'"]);
     assert_eq!(csp["script-src"], ["'self'"]);
     assert_eq!(csp["object-src"], ["'none'"]);
-    assert_eq!(csp["connect-src"], ["ipc:", "http://ipc.localhost"]);
+    assert_eq!(
+        csp["img-src"],
+        ["'self'", "data:", MEDIA_SCHEME, MEDIA_ORIGIN]
+    );
+    assert_eq!(
+        csp["connect-src"],
+        ["ipc:", "http://ipc.localhost", MEDIA_SCHEME, MEDIA_ORIGIN]
+    );
     assert_only_local_sources(&csp, &[]);
+}
+
+#[test]
+fn only_images_and_fetch_may_load_media() {
+    for csp in [config().app.security.csp, config().app.security.dev_csp] {
+        for (directive, sources) in directives(csp) {
+            if !["img-src", "connect-src"].contains(&directive.as_str()) {
+                assert!(!sources.contains(&MEDIA_SCHEME.to_owned()), "{directive}");
+                assert!(!sources.contains(&MEDIA_ORIGIN.to_owned()), "{directive}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -177,6 +207,20 @@ fn dev_csp_only_adds_the_dev_server() {
     let dev_csp = directives(config().app.security.dev_csp);
 
     assert_eq!(dev_csp["script-src"], ["'self'"]);
+    assert_eq!(
+        dev_csp["img-src"],
+        ["'self'", "data:", MEDIA_SCHEME, MEDIA_ORIGIN]
+    );
+    assert_eq!(
+        dev_csp["connect-src"],
+        [
+            "ipc:",
+            "http://ipc.localhost",
+            MEDIA_SCHEME,
+            MEDIA_ORIGIN,
+            "ws://localhost:1420"
+        ]
+    );
     assert_only_local_sources(&dev_csp, &["'unsafe-inline'", "ws://localhost:1420"]);
     assert!(dev_csp["style-src"].contains(&"'unsafe-inline'".to_owned()));
 }

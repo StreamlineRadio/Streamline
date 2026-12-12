@@ -135,6 +135,8 @@ mod tests {
                 last_played_at: None,
                 play_count: 0,
                 missing: false,
+                peaks_key: None,
+                analyzed_at: None,
             },
         )
         .unwrap();

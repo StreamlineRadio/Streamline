@@ -318,6 +318,8 @@ mod testing {
                 last_played_at: None,
                 play_count: 0,
                 missing: false,
+                peaks_key: None,
+                analyzed_at: None,
             };
             self.write(move |conn| songs::upsert(conn, &song));
         }

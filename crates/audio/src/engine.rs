@@ -168,7 +168,7 @@ impl Engine {
     }
 
     /// Swaps in a new graph at the next block. Gives it back when too many are pending.
-    pub fn send_graph(&mut self, graph: Graph) -> Result<(), Graph> {
+    pub fn send_graph(&mut self, graph: Graph) -> Result<(), Box<Graph>> {
         self.graphs.send(graph)
     }
 
@@ -224,6 +224,7 @@ impl RenderThread {
             let due = clock.wait();
             for _ in 1..due {
                 self.xruns.record_late_block();
+                self.graph.tap_silence();
                 self.deliver(SILENCE);
             }
             if due == 0 {
@@ -260,8 +261,10 @@ impl RenderThread {
 mod tests {
     use super::*;
     use crate::block_ring::{BlockReader, block_ring};
+    use crate::graph::GraphBuilder;
     use crate::levels::{BlockLevel, LevelEntry, LevelReader, MASTER_NODE, level_ring};
-    use crate::test_nodes::{constant_graph, drop_flag_graph, filled};
+    use crate::tap::{TapHandle, tap_ring};
+    use crate::test_nodes::{Constant, constant_graph, drop_flag_graph, filled};
     use assert_no_alloc::permit_alloc;
     use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -475,6 +478,83 @@ mod tests {
         wait_for_blocks(&engine, 3);
 
         assert_eq!(engine.stats().fan_out_dropped_levels, 2);
+        assert_eq!(engine.stats().dropped_blocks, 0);
+        for _ in 0..3 {
+            assert_eq!(output.pop(), Some(filled(0.5)));
+        }
+    }
+
+    fn constant_graph_with_tap(value: f32, tap: &TapHandle) -> Graph {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Constant(value));
+        builder.tap(output_node, tap);
+        builder.compile(output_node).unwrap()
+    }
+
+    #[test]
+    fn a_tap_gets_every_rendered_block() {
+        let (tap, mut reader) = tap_ring(8);
+        let (engine, ticks, mut output) = start(constant_graph_with_tap(0.5, &tap), 8);
+
+        ticks.send(3).unwrap();
+        wait_for_blocks(&engine, 3);
+
+        // The two late blocks went out as silence, on the tap as on the output.
+        for _ in 0..3 {
+            assert_eq!(reader.pop(), output.pop());
+        }
+        assert_eq!(reader.pop(), None);
+        assert_eq!(reader.dropped_blocks(), 0);
+    }
+
+    #[test]
+    fn a_tap_goes_on_across_a_graph_swap() {
+        let (tap, mut reader) = tap_ring(8);
+        let (mut engine, ticks, _output) = start(constant_graph_with_tap(0.5, &tap), 8);
+
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 1);
+        assert!(
+            engine
+                .send_graph(constant_graph_with_tap(0.25, &tap))
+                .is_ok()
+        );
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 2);
+
+        assert_eq!(reader.pop(), Some(filled(0.5)));
+        assert_eq!(reader.pop(), Some(filled(0.25)));
+        assert_eq!(reader.pop(), None);
+    }
+
+    #[test]
+    fn a_graph_built_without_the_tap_ends_it() {
+        let (tap, mut reader) = tap_ring(8);
+        let (mut engine, ticks, _output) = start(constant_graph_with_tap(0.5, &tap), 8);
+
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 1);
+        assert!(engine.send_graph(constant_graph(0.25)).is_ok());
+        ticks.send(1).unwrap();
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 3);
+
+        assert_eq!(reader.pop(), Some(filled(0.5)));
+        assert_eq!(reader.pop(), None);
+    }
+
+    #[test]
+    fn a_full_tap_drops_its_oldest_blocks_without_touching_the_output() {
+        let (tap, mut reader) = tap_ring(1);
+        let (engine, ticks, mut output) = start(constant_graph_with_tap(0.5, &tap), 8);
+
+        for _ in 0..3 {
+            ticks.send(1).unwrap();
+        }
+        wait_for_blocks(&engine, 3);
+
+        assert_eq!(reader.dropped_blocks(), 2);
+        assert_eq!(reader.pop(), Some(filled(0.5)));
         assert_eq!(engine.stats().dropped_blocks, 0);
         for _ in 0..3 {
             assert_eq!(output.pop(), Some(filled(0.5)));

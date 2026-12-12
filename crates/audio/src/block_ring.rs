@@ -106,6 +106,14 @@ pub struct BlockWriter {
 }
 
 impl BlockWriter {
+    /// Another writer on the same ring, for a tap that outlives the graph it was built into.
+    /// Only one of them may push at a time.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            ring: Arc::clone(&self.ring),
+        }
+    }
+
     /// Appends a block. When the ring is full, the oldest block is dropped to make room and
     /// this returns true.
     pub fn push(&mut self, block: &Block) -> bool {

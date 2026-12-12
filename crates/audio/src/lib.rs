@@ -23,6 +23,7 @@ mod priority;
 #[cfg(all(test, debug_assertions))]
 mod rt_safety_tests;
 pub mod sink;
+pub mod tap;
 #[cfg(test)]
 mod test_decks;
 #[cfg(test)]

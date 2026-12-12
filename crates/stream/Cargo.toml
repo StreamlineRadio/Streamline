@@ -8,5 +8,19 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+base64 = "0.23"
+secrecy = "0.10"
+streamline-encode = { path = "../encode" }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+serde_json = "1"
+streamline-test-servers = { path = "../../dev/test-servers" }
+tokio = { version = "1", features = ["macros", "rt", "sync", "test-util"] }
+tracing-subscriber = "0.3"
+
 [lints]
 workspace = true

@@ -4391,6 +4391,17 @@ version = "0.0.1"
 [[package]]
 name = "streamline-stream"
 version = "0.0.1"
+dependencies = [
+ "base64 0.23.1",
+ "secrecy",
+ "serde_json",
+ "streamline-encode",
+ "streamline-test-servers",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "streamline-test-servers"

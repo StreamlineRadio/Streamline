@@ -46,7 +46,7 @@ fn main() {
     tauri::async_runtime::set(runtime.handle().clone());
     let background_pool = BackgroundPool::new();
     let lifecycle = Lifecycle::new();
-    lifecycle.on_shutdown(ShutdownStage::Jobs, {
+    lifecycle.on_shutdown(ShutdownStage::Jobs, "background pool", {
         let background_pool = background_pool.clone();
         move || background_pool.shutdown()
     });
@@ -56,7 +56,7 @@ fn main() {
     ));
     #[cfg(debug_assertions)]
     let bridge_db_writer = Arc::clone(&db_writer);
-    lifecycle.on_shutdown(ShutdownStage::Db, {
+    lifecycle.on_shutdown(ShutdownStage::Db, "database writer", {
         let db_writer = Arc::clone(&db_writer);
         move || flush(&db_writer)
     });
@@ -67,7 +67,7 @@ fn main() {
         SAVE_DEBOUNCE,
     )
     .expect("the layouts load");
-    lifecycle.on_shutdown(ShutdownStage::Modules, {
+    lifecycle.on_shutdown(ShutdownStage::Modules, "layouts", {
         let layouts = layouts.clone();
         move || layouts.flush()
     });
@@ -95,7 +95,9 @@ fn main() {
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
     let health = Arc::new(Health::new(Arc::clone(&store)));
     let health_task = health.spawn(runtime.handle());
-    lifecycle.on_shutdown(ShutdownStage::BackgroundWork, move || health_task.abort());
+    lifecycle.on_shutdown(ShutdownStage::BackgroundWork, "health sampler", move || {
+        health_task.abort()
+    });
 
     let cache_dir = paths.cache();
     let media_origins = app_origins(context.config().build.dev_url.as_ref());

@@ -14,7 +14,7 @@ const BLOCKED: Duration = Duration::from_secs(5);
 
 #[test]
 fn stalled_main_thread_blocks_nothing() {
-    let lifecycle = Arc::new(Lifecycle::new());
+    let lifecycle = Arc::new(Lifecycle::with_timeouts(|_| BLOCKED * 2));
     let dialogs = Arc::new(Dialogs::default());
     lifecycle.mark_ready();
 
@@ -22,7 +22,7 @@ fn stalled_main_thread_blocks_nothing() {
 
     let (stalled_sender, stalled) = mpsc::channel();
     let (release, release_receiver) = mpsc::channel::<()>();
-    lifecycle.on_shutdown(ShutdownStage::Jobs, move || {
+    lifecycle.on_shutdown(ShutdownStage::Jobs, "stalled job", move || {
         stalled_sender.send(()).unwrap();
         release_receiver.recv().unwrap();
     });
@@ -42,7 +42,7 @@ fn stalled_main_thread_blocks_nothing() {
         move || {
             assert_eq!(lifecycle.phase(), Phase::Quitting);
             let (late_hook_sender, late_hook_ran) = mpsc::channel();
-            lifecycle.on_shutdown(ShutdownStage::Encoders, move || {
+            lifecycle.on_shutdown(ShutdownStage::Encoders, "late encoder", move || {
                 late_hook_sender.send(()).unwrap();
             });
             late_hook_ran.try_recv().expect("late hook ran at once");

@@ -5,20 +5,29 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use secrecy::zeroize::Zeroizing;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::icecast::{head_with_authorization, host_header, open_socket, read_status, single_line};
+use crate::icecast::{
+    find, head_with_authorization, host_header, open_socket, parse_status, single_line,
+};
 use crate::{IcecastConfig, StreamError};
 
 /// The least time between the starts of two requests.
 const MIN_INTERVAL: Duration = Duration::from_secs(3);
 /// How long connecting, sending the request and the server's answer may take together.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// Icecast drops a request whose head is over 4096 bytes, without an answer. A character takes at
-/// most 12 bytes once percent-encoded, so the longest title leaves room for the rest of the head.
+/// Icecast drops a request whose head is over 4096 bytes, without an answer.
+const MAX_HEAD_BYTES: usize = 4096;
+/// A character takes at most 12 bytes once percent-encoded, so the longest title leaves room for
+/// the rest of a head of a typical size.
 const MAX_TITLE_CHARS: usize = 256;
+/// The most of an answer that is read. The answers of Icecast are a few hundred bytes.
+const MAX_RESPONSE_BYTES: usize = 8 * 1024;
+/// What Icecast answers, with status 200, to a mount that can't take a title, like an Ogg stream.
+const URL_UPDATES_REFUSED: &str = "will not accept URL updates";
 
 /// Keeps the title that Icecast shows for the mount up to date with the newest value of `titles`,
 /// until the sender of `titles` is gone. The title that is there when it starts goes out first.
@@ -29,9 +38,11 @@ const MAX_TITLE_CHARS: usize = 256;
 /// 256 characters.
 ///
 /// The credentials are those of the source: Icecast lets a source change the title of its own
-/// mount. A request that fails on the network is tried again in its turn. Any other refusal ends
-/// the run with its error, since asking again won't change the answer: [`StreamError::Auth`],
-/// [`StreamError::Forbidden`], and [`StreamError::MountNotFound`] when no source is on the mount.
+/// mount. A request that fails on the network is tried again in its turn, unless the sender of
+/// `titles` is gone by then, which ends the run at once. Any other refusal ends the run with its
+/// error, since asking again won't change the answer: [`StreamError::Auth`],
+/// [`StreamError::Forbidden`], [`StreamError::MountNotFound`] when no source is on the mount, and
+/// [`StreamError::Protocol`] for a mount that takes no titles or a request too long for Icecast.
 /// A source that connects again has to start a new run, because the server shows no title for it
 /// until it hears one.
 pub async fn send_titles(
@@ -83,6 +94,9 @@ where
             Ok(()) => {}
             Err(err @ StreamError::Network(_)) => {
                 tracing::warn!(%mount, %err, "cannot update the title");
+                if titles.has_changed().is_err() {
+                    return Ok(());
+                }
                 unsent = true;
             }
             Err(err) => {
@@ -94,14 +108,63 @@ where
 }
 
 async fn update(icecast_config: &IcecastConfig, title: &str) -> Result<(), StreamError> {
-    let mut socket = open_socket(&icecast_config.host, icecast_config.port).await?;
-    socket
-        .write_all(request_head(icecast_config, title).as_bytes())
-        .await?;
-    match read_status(&mut socket).await? {
-        200..=299 => Ok(()),
-        status => Err(StreamError::from_status(status)),
+    let head = request_head(icecast_config, title);
+    if head.len() > MAX_HEAD_BYTES {
+        return Err(StreamError::Protocol(
+            "the request is too long for Icecast".to_owned(),
+        ));
     }
+    let mut socket = open_socket(&icecast_config.host, icecast_config.port).await?;
+    socket.write_all(head.as_bytes()).await?;
+    match read_response(&mut socket).await? {
+        (200..=299, body) if body.contains(URL_UPDATES_REFUSED) => Err(StreamError::Protocol(
+            "the mount does not take title updates".to_owned(),
+        )),
+        (200..=299, _) => Ok(()),
+        (status, _) => Err(StreamError::from_status(status)),
+    }
+}
+
+/// The status of the response and its body, read as far as the `Content-Length` says. A status
+/// line that isn't HTTP fails as soon as it is in.
+async fn read_response(socket: &mut TcpStream) -> Result<(u16, String), StreamError> {
+    let mut received = Vec::new();
+    loop {
+        let status = find(&received, b"\r\n")
+            .map(|line_end| parse_status(&received[..line_end]))
+            .transpose()?;
+        if let (Some(status), Some(head_end)) = (status, find(&received, b"\r\n\r\n")) {
+            let body_start = head_end + 4;
+            if received.len() >= body_start + content_length(&received[..head_end]) {
+                let body = String::from_utf8_lossy(&received[body_start..]).into_owned();
+                return Ok((status, body));
+            }
+        }
+        if received.len() > MAX_RESPONSE_BYTES {
+            return Err(StreamError::Protocol("the response is too long".to_owned()));
+        }
+        let mut buffer = [0; 1024];
+        let count = socket.read(&mut buffer).await?;
+        if count == 0 {
+            return Err(StreamError::Network(
+                "the server closed the connection".to_owned(),
+            ));
+        }
+        received.extend_from_slice(&buffer[..count]);
+    }
+}
+
+/// The `Content-Length` of a response head, or 0 when it has none.
+fn content_length(head: &[u8]) -> usize {
+    String::from_utf8_lossy(head)
+        .split("\r\n")
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0)
 }
 
 /// The `GET` request. The title goes in the query and the credentials in the header only. The
@@ -448,5 +511,76 @@ mod tests {
 
         assert_eq!(running.await.unwrap(), Ok(()));
         assert_eq!(titles_in(&requests), ["one", "two"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ends_when_the_sender_is_gone_while_requests_keep_failing() {
+        let network_error = Reply::Fail(StreamError::Network("hung up".to_owned()));
+        let (titles, requests, running) = run("Title", vec![network_error; 10]);
+        wait(1.0).await;
+
+        drop(titles);
+
+        assert_eq!(running.await.unwrap(), Ok(()));
+        // The request that was already due for another try is the last one.
+        assert_eq!(titles_in(&requests), ["Title", "Title"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ends_when_the_sender_is_gone_while_a_request_is_in_flight() {
+        let (titles, requests, running) = run("Title", vec![Reply::Hang]);
+        wait(1.0).await;
+
+        drop(titles);
+
+        assert_eq!(running.await.unwrap(), Ok(()));
+        assert_eq!(titles_in(&requests), ["Title"]);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_request_too_long_for_icecast_without_connecting() {
+        // Nothing listens on port 1: connecting would fail as a network error instead.
+        let icecast_config = IcecastConfig {
+            port: 1,
+            ..icecast_config(&format!("/{}", "m".repeat(5_000)), "password")
+        };
+
+        let outcome = update(&icecast_config, "Title").await;
+
+        assert_eq!(
+            outcome,
+            Err(StreamError::Protocol(
+                "the request is too long for Icecast".to_owned()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_password_makes_the_request_too_long_for_icecast() {
+        let icecast_config = icecast_config("/live", &"p".repeat(5_000));
+
+        let outcome = update(&icecast_config, "Title").await;
+
+        assert!(
+            matches!(outcome, Err(StreamError::Protocol(_))),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn reads_the_content_length_of_a_response_head_in_any_case() {
+        assert_eq!(
+            content_length(b"HTTP/1.1 200 OK\r\nContent-Length: 123"),
+            123
+        );
+        assert_eq!(
+            content_length(b"HTTP/1.1 200 OK\r\ncontent-length:7\r\nX: y"),
+            7
+        );
+        assert_eq!(content_length(b"HTTP/1.1 200 OK\r\nX: y"), 0);
+        assert_eq!(
+            content_length(b"HTTP/1.1 200 OK\r\nContent-Length: many"),
+            0
+        );
     }
 }

@@ -39,7 +39,19 @@ impl Request {
     }
 }
 
-/// An Icecast stand-in that records every request and answers all of them with one status.
+const UPDATED: &str = "<?xml version=\"1.0\"?>\n<iceresponse><modules/><message>Metadata update successful</message><return>1</return></iceresponse>\n";
+/// What Icecast 2.5.0 answers, with status 200, to an Ogg mount.
+const NOT_ACCEPTED: &str = "<?xml version=\"1.0\"?>\n<iceresponse><modules/><message>Mountpoint will not accept URL updates</message><return>1</return></iceresponse>\n";
+
+/// How a server answers: a status and a body, with the body in a write of its own or not.
+#[derive(Clone, Copy)]
+struct Answer {
+    status: u16,
+    body: &'static str,
+    body_in_second_write: bool,
+}
+
+/// An Icecast stand-in that records every request and answers all of them the same way.
 struct MetadataServer {
     port: u16,
     requests: Arc<Mutex<Vec<Request>>>,
@@ -47,20 +59,34 @@ struct MetadataServer {
 
 impl MetadataServer {
     async fn start(status: u16) -> Self {
+        Self::answering(Answer {
+            status,
+            body: "",
+            body_in_second_write: false,
+        })
+        .await
+    }
+
+    async fn answering(answer: Answer) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(serve(socket, status, Arc::clone(&recorded)));
+                tokio::spawn(serve(socket, answer, Arc::clone(&recorded)));
             }
         });
         Self { port, requests }
     }
 
     async fn ok() -> Self {
-        Self::start(200).await
+        Self::answering(Answer {
+            status: 200,
+            body: UPDATED,
+            body_in_second_write: false,
+        })
+        .await
     }
 
     fn requests(&self) -> MutexGuard<'_, Vec<Request>> {
@@ -73,7 +99,7 @@ impl MetadataServer {
     }
 }
 
-async fn serve(mut socket: TcpStream, status: u16, requests: Arc<Mutex<Vec<Request>>>) {
+async fn serve(mut socket: TcpStream, answer: Answer, requests: Arc<Mutex<Vec<Request>>>) {
     let mut received = Vec::new();
     while !received.ends_with(b"\r\n\r\n") {
         let mut buffer = [0; 4096];
@@ -89,8 +115,19 @@ async fn serve(mut socket: TcpStream, status: u16, requests: Arc<Mutex<Vec<Reque
             at: Instant::now(),
             head: String::from_utf8_lossy(&received).into_owned(),
         });
-    let reply = format!("HTTP/1.1 {status} Whatever\r\nContent-Length: 0\r\n\r\n");
-    let _ = socket.write_all(reply.as_bytes()).await;
+    let head = format!(
+        "HTTP/1.1 {} Whatever\r\nContent-Length: {}\r\n\r\n",
+        answer.status,
+        answer.body.len()
+    );
+    if answer.body_in_second_write {
+        let _ = socket.write_all(head.as_bytes()).await;
+        let _ = socket.flush().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = socket.write_all(answer.body.as_bytes()).await;
+    } else {
+        let _ = socket.write_all((head + answer.body).as_bytes()).await;
+    }
 }
 
 type Sending = JoinHandle<Result<(), StreamError>>;
@@ -233,7 +270,51 @@ async fn a_refusal_ends_the_run_with_its_error_and_is_not_tried_again() {
 }
 
 #[tokio::test]
-async fn a_second_title_goes_out_three_seconds_after_the_first_with_the_newest_title() {
+async fn a_mount_that_takes_no_title_updates_is_a_protocol_error_even_with_status_200() {
+    for body_in_second_write in [false, true] {
+        let server = MetadataServer::answering(Answer {
+            status: 200,
+            body: NOT_ACCEPTED,
+            body_in_second_write,
+        })
+        .await;
+
+        let (_titles, sending) = send_titles_to(&server, "Title");
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .expect("the run never ended");
+        assert_eq!(
+            outcome.unwrap(),
+            Err(StreamError::Protocol(
+                "the mount does not take title updates".to_owned()
+            )),
+            "body in a second write: {body_in_second_write}"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_title_that_went_through_keeps_the_run_going_when_the_body_comes_late() {
+    let server = MetadataServer::answering(Answer {
+        status: 200,
+        body: UPDATED,
+        body_in_second_write: true,
+    })
+    .await;
+    let (titles, sending) = send_titles_to(&server, "Title");
+    drop(server.first_request().await);
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert!(!sending.is_finished());
+    drop(titles);
+    assert_eq!(sending.await.unwrap(), Ok(()));
+}
+
+#[tokio::test]
+async fn a_second_title_waits_for_its_turn_and_is_the_newest_title() {
     let server = MetadataServer::ok().await;
     let (titles, _sending) = send_titles_to(&server, "one");
     drop(server.first_request().await);
@@ -247,6 +328,6 @@ async fn a_second_title_goes_out_three_seconds_after_the_first_with_the_newest_t
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].song(), "one");
     assert_eq!(requests[1].song(), "three");
-    // The two instants are those of the server, a few milliseconds off the client's.
-    assert!(requests[1].at - requests[0].at >= Duration::from_millis(2900));
+    // The exact 3 seconds are tested on a paused clock. Here the second one only has to have waited.
+    assert!(requests[1].at - requests[0].at >= Duration::from_secs(2));
 }

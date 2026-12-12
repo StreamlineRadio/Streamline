@@ -324,3 +324,28 @@ async fn a_title_for_a_mount_without_a_source_is_refused() {
 
     assert_eq!(outcome, Err(StreamError::MountNotFound));
 }
+
+#[tokio::test]
+async fn an_ogg_mount_takes_no_title_updates() {
+    let Some(icecast) = streamline_test_servers::icecast() else {
+        return;
+    };
+    let _turn = SOURCES.lock().await;
+    let mount = mount("title-ogg");
+    let icecast_config = IcecastConfig {
+        content_type: "application/ogg".to_owned(),
+        ..source_config(&icecast, &mount)
+    };
+    let pump = go_live(&icecast, &icecast_config).await;
+    let (_titles, mut receiver) = watch::channel("Title".to_owned());
+
+    let outcome = send_titles(&icecast_config, &mut receiver).await;
+
+    assert_eq!(
+        outcome,
+        Err(StreamError::Protocol(
+            "the mount does not take title updates".to_owned()
+        ))
+    );
+    hang_up(&icecast, &mount, pump).await;
+}

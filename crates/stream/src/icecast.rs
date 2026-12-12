@@ -250,7 +250,7 @@ pub(crate) fn single_line(text: &str) -> String {
 
 /// The status of the server's first response, read up to the end of its head. A body stays unread.
 /// A status line that isn't HTTP fails as soon as it is in, without waiting for a head to end.
-pub(crate) async fn read_status(socket: &mut TcpStream) -> Result<u16, StreamError> {
+async fn read_status(socket: &mut TcpStream) -> Result<u16, StreamError> {
     let mut head = Vec::new();
     let mut status = None;
     loop {
@@ -280,13 +280,13 @@ pub(crate) async fn read_status(socket: &mut TcpStream) -> Result<u16, StreamErr
     }
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
 }
 
-fn parse_status(status_line: &[u8]) -> Result<u16, StreamError> {
+pub(crate) fn parse_status(status_line: &[u8]) -> Result<u16, StreamError> {
     let mut words = str::from_utf8(status_line).unwrap_or_default().split(' ');
     match (words.next(), words.next().map(str::parse::<u16>)) {
         (Some(version), Some(Ok(status))) if version.starts_with("HTTP/1.") => Ok(status),

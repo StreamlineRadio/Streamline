@@ -151,6 +151,13 @@ impl ByteReader {
         self.output.bytes.pop()
     }
 
+    /// Drops the oldest chunks until at most `keep_bytes` are left, and returns how many bytes
+    /// that was. Unlike an overflow of the ring, this isn't counted in [`Dropouts::net`]: the
+    /// caller owns the reason, like a gap while the stream was down.
+    pub fn trim_to(&mut self, keep_bytes: usize) -> usize {
+        self.output.bytes.trim_to(keep_bytes)
+    }
+
     /// Reports the listener count the server gave, for the status.
     pub fn set_listeners(&self, listeners: u32) {
         self.output.listeners.store(listeners, Ordering::Relaxed);

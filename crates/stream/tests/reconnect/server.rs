@@ -1,0 +1,154 @@
+use std::net::TcpListener as StdTcpListener;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
+
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n";
+
+/// What the server does with the connection that is accepted next.
+#[derive(Clone, Copy)]
+pub enum Step {
+    /// Reads the request and closes the connection.
+    Hangup,
+    /// Reads the request, answers with this status and closes the connection.
+    Reply(u16),
+    /// Lets the source on and takes its audio, until the source hangs up or the time is up.
+    Accept(Option<Duration>),
+}
+
+#[derive(Clone)]
+pub struct Connection {
+    pub at: Instant,
+    pub body: Vec<u8>,
+    /// The client hung up.
+    pub closed: bool,
+}
+
+/// An Icecast stand-in whose answers go by a script, one step for each connection. After the
+/// script it hangs up. It goes away when dropped, and drops its connections with it.
+pub struct Server {
+    pub port: u16,
+    connections: Arc<Mutex<Vec<Connection>>>,
+    task: JoinHandle<()>,
+}
+
+/// A port that nothing listens on, until a [`Server`] starts on it.
+pub fn free_port() -> u16 {
+    StdTcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+impl Server {
+    pub async fn start(steps: Vec<Step>) -> Self {
+        Self::start_on(0, steps).await
+    }
+
+    pub async fn start_on(port: u16, steps: Vec<Step>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(Mutex::new(Vec::new()));
+        let accepted = Arc::clone(&connections);
+        let task = tokio::spawn(async move {
+            let mut serving = JoinSet::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                let index = {
+                    let mut connections = lock(&accepted);
+                    connections.push(Connection {
+                        at: Instant::now(),
+                        body: Vec::new(),
+                        closed: false,
+                    });
+                    connections.len() - 1
+                };
+                let step = steps.get(index).copied().unwrap_or(Step::Hangup);
+                serving.spawn(serve(socket, step, Arc::clone(&accepted), index));
+            }
+        });
+        Self {
+            port,
+            connections,
+            task,
+        }
+    }
+
+    pub fn connections(&self) -> Vec<Connection> {
+        lock(&self.connections).clone()
+    }
+
+    /// When each connection was accepted.
+    pub fn attempts(&self) -> Vec<Instant> {
+        lock(&self.connections)
+            .iter()
+            .map(|connection| connection.at)
+            .collect()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn lock(connections: &Mutex<Vec<Connection>>) -> MutexGuard<'_, Vec<Connection>> {
+    connections.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+async fn serve(
+    mut socket: TcpStream,
+    step: Step,
+    connections: Arc<Mutex<Vec<Connection>>>,
+    index: usize,
+) {
+    let mut received = Vec::new();
+    let head_end = loop {
+        if let Some(position) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+        let mut buffer = [0; 1024];
+        match socket.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(count) => received.extend_from_slice(&buffer[..count]),
+        }
+    };
+    lock(&connections)[index]
+        .body
+        .extend_from_slice(&received[head_end..]);
+    match step {
+        Step::Hangup => {}
+        Step::Reply(status) => {
+            let reply = format!("HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\n\r\n");
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+        Step::Accept(limit) => {
+            if socket.write_all(CONTINUE).await.is_err() {
+                return;
+            }
+            let take_audio = async {
+                let mut buffer = [0; 16 * 1024];
+                loop {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => lock(&connections)[index]
+                            .body
+                            .extend_from_slice(&buffer[..count]),
+                    }
+                }
+                lock(&connections)[index].closed = true;
+            };
+            match limit {
+                Some(limit) => {
+                    let _ = tokio::time::timeout(limit, take_audio).await;
+                }
+                None => take_audio.await,
+            }
+        }
+    }
+}

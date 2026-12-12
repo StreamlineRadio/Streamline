@@ -46,6 +46,19 @@ impl ByteRing {
         Some(chunk)
     }
 
+    /// Drops the oldest chunks until at most `keep` bytes are left, and returns how many bytes
+    /// that was. They don't count as dropped: the caller knows why it let them go.
+    pub(crate) fn trim_to(&self, keep: usize) -> usize {
+        let mut chunks = self.lock();
+        let before = chunks.len;
+        while chunks.len > keep
+            && let Some(oldest) = chunks.queue.pop_front()
+        {
+            chunks.len -= oldest.len();
+        }
+        before - chunks.len
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.lock().len
     }
@@ -89,5 +102,31 @@ mod tests {
         assert_eq!(ring.len(), 4);
         assert_eq!(ring.pop(), Some(vec![3, 4]));
         assert_eq!(ring.pop(), Some(vec![5, 6]));
+    }
+
+    #[test]
+    fn trimming_drops_the_oldest_whole_chunks_without_counting_them_as_dropped() {
+        let ring = ByteRing::new(100);
+        ring.push(vec![1, 2]);
+        ring.push(vec![3, 4]);
+        ring.push(vec![5, 6]);
+
+        assert_eq!(ring.trim_to(5), 2);
+
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring.dropped(), 0);
+        assert_eq!(ring.pop(), Some(vec![3, 4]));
+        assert_eq!(ring.pop(), Some(vec![5, 6]));
+    }
+
+    #[test]
+    fn trimming_a_ring_that_fits_drops_nothing() {
+        let ring = ByteRing::new(100);
+        ring.push(vec![1, 2, 3]);
+
+        assert_eq!(ring.trim_to(3), 0);
+        assert_eq!(ring.trim_to(10), 0);
+
+        assert_eq!(ring.len(), 3);
     }
 }

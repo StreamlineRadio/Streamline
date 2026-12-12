@@ -112,6 +112,25 @@ fn a_slow_sink_drops_the_oldest_bytes_and_counts_dropouts_net() {
 }
 
 #[test]
+fn trimming_the_reader_drops_the_oldest_bytes_without_counting_dropouts_net() {
+    let (encoder, mut writer, mut reader, statuses) = start(FakeCodec::new(128));
+    push_seconds(&mut writer, 1.5);
+    drop(encoder);
+
+    let trimmed = reader.trim_to(30_000);
+
+    let status = last_status(&statuses);
+    let mut kept = 0;
+    while let Some(chunk) = reader.pop() {
+        kept += chunk.len();
+    }
+    assert!(trimmed > 0);
+    assert!(kept <= 30_000);
+    assert_eq!(kept + trimmed, status.bytes as usize);
+    assert_eq!(status.dropouts.net, 0);
+}
+
+#[test]
 fn a_slow_codec_drops_the_oldest_pcm_and_counts_dropouts_pcm() {
     let codec = FakeCodec {
         delay: Duration::from_millis(20),

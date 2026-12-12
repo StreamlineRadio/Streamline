@@ -6,6 +6,7 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use assert_no_alloc::assert_no_alloc;
@@ -196,10 +197,18 @@ struct OutputCallback {
     channels: usize,
     clock: Arc<ClockState>,
     xruns: XrunCounters,
+    live: Arc<AtomicBool>,
 }
 
 impl OutputCallback {
     fn fill<T: Sample + FromSample<f32>>(&mut self, output: &mut [T]) {
+        // Hosts call back before `play()`, and a stream that is closing may still call back. Until
+        // `DeviceOutput` says this stream is the one the clock follows, it plays silence and
+        // leaves the ring, the clock and the xrun counts alone.
+        if !self.live.load(Ordering::Acquire) {
+            output.fill(T::EQUILIBRIUM);
+            return;
+        }
         let frames = output.len() / self.channels;
         let copied_frames = self.copy_from_ring(output);
         // The one place a ring underrun is detected: the rest of this callback is silence.
@@ -236,9 +245,18 @@ impl OutputCallback {
 }
 
 /// Only a device that is gone ends the clock. SPK-02: `Xrun` and `BackendError` come in floods on
-/// some hosts and don't mean the stream stopped, so an `Xrun` is counted and nothing else. The
-/// error callback can run on the audio thread, so this stays atomic stores.
-fn report_stream_error(clock: &ClockState, xruns: &XrunCounters, err: &cpal::Error) {
+/// some hosts and don't mean the stream stopped, so an `Xrun` is counted and nothing else. A stream
+/// that isn't live reports nothing: PipeWire reports `DeviceNotAvailable` on every drop of a
+/// healthy stream. The error callback can run on the audio thread, so this stays atomic stores.
+fn report_stream_error(
+    live: &AtomicBool,
+    clock: &ClockState,
+    xruns: &XrunCounters,
+    err: &cpal::Error,
+) {
+    if !live.load(Ordering::Acquire) {
+        return;
+    }
     match err.kind() {
         ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => clock.lose(),
         ErrorKind::Xrun => xruns.record_device_underrun(),
@@ -251,11 +269,15 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
     stream_config: StreamConfig,
     mut callback: OutputCallback,
 ) -> Result<cpal::Stream, cpal::Error> {
-    let (clock, xruns) = (callback.clock.clone(), callback.xruns.clone());
+    let (live, clock, xruns) = (
+        callback.live.clone(),
+        callback.clock.clone(),
+        callback.xruns.clone(),
+    );
     device.build_output_stream(
         stream_config,
         move |output: &mut [T], _info| assert_no_alloc(|| callback.fill(output)),
-        move |err| report_stream_error(&clock, &xruns, &err),
+        move |err| report_stream_error(&live, &clock, &xruns, &err),
         Some(OPEN_TIMEOUT),
     )
 }
@@ -266,8 +288,9 @@ fn build_output_stream(
     buffer_size: BufferSize,
     clock: &Arc<ClockState>,
     xruns: &XrunCounters,
-) -> Result<(cpal::Stream, DeviceWriter), cpal::Error> {
+) -> Result<(OpenStream, DeviceWriter), cpal::Error> {
     let (writer, ring) = device_ring(PRIMED_FRAMES);
+    let live = Arc::new(AtomicBool::new(false));
     let stream_config = StreamConfig {
         channels: range.channels(),
         sample_rate: SAMPLE_RATE,
@@ -278,6 +301,7 @@ fn build_output_stream(
         channels: usize::from(range.channels()),
         clock: clock.clone(),
         xruns: xruns.clone(),
+        live: live.clone(),
     };
     let stream = match range.sample_format() {
         SampleFormat::F32 => build_stream::<f32>(device, stream_config, callback),
@@ -285,7 +309,13 @@ fn build_output_stream(
         SampleFormat::I16 => build_stream::<i16>(device, stream_config, callback),
         _ => Err(ErrorKind::UnsupportedConfig.into()),
     }?;
-    Ok((stream, writer))
+    Ok((OpenStream { stream, live }, writer))
+}
+
+/// A built stream, and the switch that makes its callbacks count.
+struct OpenStream {
+    stream: cpal::Stream,
+    live: Arc<AtomicBool>,
 }
 
 /// The open output device, and the engine clock while it is open. Dropping it closes the device
@@ -293,7 +323,7 @@ fn build_output_stream(
 pub struct DeviceOutput {
     clock: Arc<ClockState>,
     xruns: XrunCounters,
-    stream: Option<cpal::Stream>,
+    stream: Option<OpenStream>,
     buffer_frames: Option<u32>,
 }
 
@@ -310,8 +340,8 @@ impl DeviceOutput {
 
     /// Opens the device with this id, from `list_output_devices`, or the host's default device
     /// for `None`, and returns the writer for its ring. The device that was open before is
-    /// closed once the new one is built: when this fails, it keeps playing and its writer stays
-    /// valid.
+    /// closed once the new one is built and playing: when this fails, it keeps playing and its
+    /// writer stays valid.
     pub fn open(&mut self, device_id: Option<&str>) -> Result<DeviceWriter, DeviceError> {
         let device = find_device(device_id)?;
         let range = choose_config(
@@ -320,19 +350,18 @@ impl DeviceOutput {
                 .map_err(DeviceError::Open)?,
         )
         .ok_or(DeviceError::NoSupportedConfig)?;
-        let ((stream, writer), buffer_size) =
+        let ((open_stream, writer), buffer_size) =
             build_with_fallback(buffer_attempts(*range.buffer_size()), |buffer_size| {
                 build_output_stream(&device, &range, buffer_size, &self.clock, &self.xruns)
             })
             .map_err(DeviceError::Open)?;
 
-        // Closing the old stream first keeps its late callbacks and errors off the new attach.
+        open_stream.stream.play().map_err(DeviceError::Open)?;
+        // The new stream plays silence until it is live, and the old one is not live any more
+        // when it drops, so neither reaches the clock while the device changes.
         self.close();
         self.clock.attach();
-        if let Err(err) = stream.play() {
-            self.clock.detach();
-            return Err(DeviceError::Open(err));
-        }
+        open_stream.live.store(true, Ordering::Release);
         self.buffer_frames = match buffer_size {
             BufferSize::Fixed(frames) => Some(frames),
             BufferSize::Default => None,
@@ -344,12 +373,14 @@ impl DeviceOutput {
             buffer_frames = ?self.buffer_frames,
             "output device open"
         );
-        self.stream = Some(stream);
+        self.stream = Some(open_stream);
         Ok(writer)
     }
 
     pub fn close(&mut self) {
-        if self.stream.take().is_some() {
+        if let Some(open_stream) = self.stream.take() {
+            open_stream.live.store(false, Ordering::Release);
+            drop(open_stream);
             self.clock.detach();
         }
     }
@@ -605,6 +636,7 @@ mod tests {
                 channels,
                 clock,
                 xruns: XrunCounters::default(),
+                live: Arc::new(AtomicBool::new(true)),
             },
         )
     }
@@ -847,12 +879,13 @@ mod tests {
 
     #[test]
     fn a_lost_device_ends_the_clock_and_a_glitch_does_not() {
+        let live = AtomicBool::new(true);
         let xruns = XrunCounters::default();
         for kind in [ErrorKind::DeviceNotAvailable, ErrorKind::StreamInvalidated] {
             let clock = ClockState::new();
             clock.attach();
 
-            report_stream_error(&clock, &xruns, &kind.into());
+            report_stream_error(&live, &clock, &xruns, &kind.into());
 
             assert!(clock.is_lost(), "{kind:?}");
         }
@@ -864,7 +897,7 @@ mod tests {
             let clock = ClockState::new();
             clock.attach();
 
-            report_stream_error(&clock, &xruns, &kind.into());
+            report_stream_error(&live, &clock, &xruns, &kind.into());
 
             assert!(!clock.is_lost(), "{kind:?}");
         }
@@ -872,13 +905,67 @@ mod tests {
 
     #[test]
     fn an_xrun_the_device_reports_counts_and_other_errors_do_not() {
+        let live = AtomicBool::new(true);
         let clock = ClockState::new();
         let xruns = XrunCounters::default();
 
-        report_stream_error(&clock, &xruns, &ErrorKind::Xrun.into());
-        report_stream_error(&clock, &xruns, &ErrorKind::BackendError.into());
-        report_stream_error(&clock, &xruns, &ErrorKind::DeviceNotAvailable.into());
+        report_stream_error(&live, &clock, &xruns, &ErrorKind::Xrun.into());
+        report_stream_error(&live, &clock, &xruns, &ErrorKind::BackendError.into());
+        report_stream_error(&live, &clock, &xruns, &ErrorKind::DeviceNotAvailable.into());
 
         assert_eq!(xruns.device_underruns(), 1);
+    }
+
+    #[test]
+    fn a_stream_that_is_not_live_reports_nothing() {
+        // PipeWire reports DeviceNotAvailable on every drop of a healthy stream.
+        let live = AtomicBool::new(false);
+        let clock = ClockState::new();
+        clock.attach();
+        let xruns = XrunCounters::default();
+
+        for kind in [
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::StreamInvalidated,
+            ErrorKind::Xrun,
+        ] {
+            report_stream_error(&live, &clock, &xruns, &kind.into());
+        }
+
+        assert!(!clock.is_lost());
+        assert_eq!(xruns.device_underruns(), 0);
+    }
+
+    #[test]
+    fn a_callback_before_the_stream_is_live_plays_silence_and_touches_nothing() {
+        // PulseAudio calls back once before play(). The old device still owns the clock then.
+        let (mut writer, mut callback) = callback(2, 0);
+        callback.live.store(false, Ordering::Release);
+        writer.push(&block_of(0.5, 0.5));
+        let mut output = [1.0_f32; 2 * BLOCK_FRAMES];
+
+        callback.fill(&mut output);
+        callback.fill(&mut [0_i16; 2 * 8 * BLOCK_FRAMES]);
+
+        assert!(output.iter().all(|sample| *sample == 0.0));
+        assert_eq!(callback.clock.frames_consumed(), 0);
+        assert_eq!(callback.xruns.device_underruns(), 0);
+        assert_eq!(callback.ring.slots(), 2 * BLOCK_FRAMES);
+    }
+
+    #[test]
+    fn a_stream_that_goes_live_plays_what_was_waiting_in_its_ring() {
+        let (mut writer, mut callback) = callback(2, 0);
+        callback.live.store(false, Ordering::Release);
+        writer.push(&block_of(0.5, 0.5));
+        callback.fill(&mut [0.0_f32; 2 * BLOCK_FRAMES]);
+        callback.live.store(true, Ordering::Release);
+        let mut output = [0.0_f32; 2 * BLOCK_FRAMES];
+
+        callback.fill(&mut output);
+
+        assert!(output.iter().all(|sample| *sample == 0.5));
+        assert_eq!(callback.clock.frames_consumed(), BLOCK_FRAMES as u64);
+        assert_eq!(callback.xruns.device_underruns(), 0);
     }
 }

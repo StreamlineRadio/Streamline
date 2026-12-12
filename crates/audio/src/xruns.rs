@@ -25,7 +25,7 @@ impl XrunCounters {
     }
 
     /// From a device callback, once for each callback that had to play silence because the output
-    /// ring had no block for it.
+    /// ring had no block for it, and once for each xrun the device itself reports.
     pub fn record_device_underrun(&self) {
         self.counts.device_underruns.fetch_add(1, Ordering::Relaxed);
     }

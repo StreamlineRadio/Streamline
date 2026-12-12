@@ -140,6 +140,11 @@ impl ClockState {
         self.frames.fetch_add(u64::from(frames), Ordering::Release);
     }
 
+    /// Frames the clock device consumed since it attached.
+    pub fn frames_consumed(&self) -> u64 {
+        self.frames.load(Ordering::Acquire)
+    }
+
     /// From the device's error callback: the device is gone.
     pub fn lose(&self) {
         self.lost.store(true, Ordering::Release);
@@ -250,7 +255,9 @@ impl Clock for EngineClock {
                 }
             }
         } else if self.state.device_alive() && self.device_blocks_consumed() > 0 {
-            self.device_blocks = self.device_blocks_consumed();
+            // The blocks the engine rendered on the timer never reached the device, so it
+            // replaces every frame the device took since it attached.
+            self.device_blocks = 0;
             self.set_on_device(true);
             return self.wait();
         }
@@ -405,6 +412,22 @@ mod tests {
 
         device.join().unwrap();
         drop(engine);
+    }
+
+    #[test]
+    fn the_engine_replaces_every_frame_the_device_took_before_it_followed_it() {
+        let state = ClockState::new();
+        let mut clock = EngineClock::new(state.clone());
+        state.attach();
+        // A first callback of three blocks, before the engine's clock has seen the device.
+        state.advance(3 * BLOCK_FRAMES as u32);
+        let started = Instant::now();
+
+        let due: Vec<u32> = (0..3).map(|_| clock.wait()).collect();
+
+        assert_eq!(due, [1, 1, 1]);
+        assert_eq!(state.source(), ClockSource::Device);
+        assert!(started.elapsed() < BLOCK, "waited for a block that was due");
     }
 
     #[test]

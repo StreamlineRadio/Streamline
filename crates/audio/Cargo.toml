@@ -11,11 +11,17 @@ publish.workspace = true
 [dependencies]
 assert_no_alloc = "1.1"
 audio_thread_priority = "0.38"
+cpal = "0.18.2"
 rtrb = "0.4"
 serde_json = "1"
 streamline-core = { path = "../core" }
 thiserror = "2"
 tracing = "0.1"
+
+# PulseAudio is a pure Rust client and works against PipeWire's pulse server. The `pipewire` feature
+# links libpipewire and waits for the SPK-02 packaging check.
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
 
 [dev-dependencies]
 # Tests count allocations on real-time paths instead of aborting.

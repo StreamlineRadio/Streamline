@@ -3,7 +3,7 @@
 //! counts are its own.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -80,12 +80,15 @@ fn the_null_backend_host_quits_in_order_and_leaks_no_threads() {
     let background_pool = BackgroundPool::new();
     let job_cancelled = Arc::new(AtomicBool::new(false));
     let job_saw_cancel = Arc::clone(&job_cancelled);
+    let (job_started_sender, job_started) = mpsc::channel();
     let _job = background_pool.submit(Lane::Bulk, "scan", move |token| {
+        job_started_sender.send(()).unwrap();
         while !token.is_cancelled() {
             thread::yield_now();
         }
         job_saw_cancel.store(true, Ordering::SeqCst);
     });
+    job_started.recv_timeout(WAIT).expect("the job started");
     stop_on_shutdown(
         &lifecycle,
         &stopped,

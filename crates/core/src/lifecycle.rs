@@ -164,6 +164,13 @@ fn run_stage(stage: ShutdownStage, timeout: Duration, hooks: Vec<(String, Shutdo
     }
     if running.is_empty() {
         tracing::info!(?stage, elapsed = ?started.elapsed(), "shutdown stage done");
+    } else if stage == ShutdownStage::Db {
+        tracing::error!(
+            ?stage,
+            ?timeout,
+            still_running = %names(&running),
+            "shutdown stage timed out, moving on, writes may be lost"
+        );
     } else {
         tracing::warn!(
             ?stage,
@@ -226,7 +233,7 @@ mod tests {
 
     #[test]
     fn runs_hooks_in_the_shutdown_order() {
-        let lifecycle = Lifecycle::new();
+        let lifecycle = Lifecycle::with_timeouts(|_| WAIT);
         let (log, hook) = recorder();
         lifecycle.on_shutdown(ShutdownStage::AppUpdate, "update", hook("update"));
         lifecycle.on_shutdown(ShutdownStage::Db, "db", hook("db"));
@@ -248,7 +255,7 @@ mod tests {
 
     #[test]
     fn a_stage_is_done_before_the_next_one_starts() {
-        let lifecycle = Lifecycle::new();
+        let lifecycle = Lifecycle::with_timeouts(|_| WAIT);
         let (log, hook) = recorder();
         for (name, delay) in [("slow encoder", 50), ("quick encoder", 0)] {
             let log = Arc::clone(&log);
@@ -267,7 +274,7 @@ mod tests {
 
     #[test]
     fn shutdown_runs_each_hook_once() {
-        let lifecycle = Lifecycle::new();
+        let lifecycle = Lifecycle::with_timeouts(|_| WAIT);
         let (log, hook) = recorder();
         lifecycle.on_shutdown(ShutdownStage::Db, "db", hook("db"));
 
@@ -279,7 +286,7 @@ mod tests {
 
     #[test]
     fn hook_registered_after_quit_began_runs_at_once() {
-        let lifecycle = Lifecycle::new();
+        let lifecycle = Lifecycle::with_timeouts(|_| WAIT);
         lifecycle.shutdown();
         let (log, hook) = recorder();
 
@@ -294,7 +301,7 @@ mod tests {
 
     #[test]
     fn mark_ready_after_quit_began_keeps_the_phase() {
-        let lifecycle = Lifecycle::new();
+        let lifecycle = Lifecycle::with_timeouts(|_| WAIT);
         lifecycle.shutdown();
         lifecycle.mark_ready();
         assert_eq!(lifecycle.phase(), Phase::Stopped);
@@ -302,7 +309,10 @@ mod tests {
 
     #[test]
     fn a_hung_stage_times_out_and_the_later_stages_still_run() {
-        let lifecycle = Arc::new(Lifecycle::with_timeouts(|_| Duration::from_millis(50)));
+        let lifecycle = Arc::new(Lifecycle::with_timeouts(|stage| match stage {
+            ShutdownStage::Encoders => Duration::from_millis(50),
+            _ => WAIT,
+        }));
         let (log, hook) = recorder();
         let (release, released) = mpsc::channel::<()>();
         lifecycle.on_shutdown(ShutdownStage::Encoders, "hung encoder", move || {
@@ -344,7 +354,7 @@ mod tests {
 
     #[test]
     fn a_panicking_hook_does_not_stop_the_shutdown() {
-        let lifecycle = Lifecycle::new();
+        let lifecycle = Lifecycle::with_timeouts(|_| WAIT);
         let (log, hook) = recorder();
         lifecycle.on_shutdown(ShutdownStage::Jobs, "jobs", || panic!("cannot stop"));
         lifecycle.on_shutdown(ShutdownStage::Db, "db", hook("db"));
@@ -357,7 +367,7 @@ mod tests {
 
     #[test]
     fn a_second_quit_while_the_first_is_still_running_is_ignored() {
-        let lifecycle = Arc::new(Lifecycle::new());
+        let lifecycle = Arc::new(Lifecycle::with_timeouts(|_| WAIT));
         let (release, released) = mpsc::channel::<()>();
         let (started_sender, started) = mpsc::channel();
         lifecycle.on_shutdown(ShutdownStage::Jobs, "slow job", move || {

@@ -42,18 +42,22 @@ fn shutdown_logs_what_it_waited_for_and_what_timed_out() {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
     let lifecycle = Lifecycle::with_timeouts(|stage| match stage {
-        ShutdownStage::Encoders => Duration::from_millis(50),
+        ShutdownStage::Encoders | ShutdownStage::Db => Duration::from_millis(50),
         _ => Duration::from_secs(60),
     });
     let (release, released) = mpsc::channel::<()>();
+    let (db_release, db_released) = mpsc::channel::<()>();
     lifecycle.on_shutdown(ShutdownStage::Jobs, "background pool", || {});
     lifecycle.on_shutdown(ShutdownStage::Encoders, "hung encoder", move || {
         let _ = released.recv();
     });
     lifecycle.on_shutdown(ShutdownStage::Encoders, "quick encoder", || {});
+    lifecycle.on_shutdown(ShutdownStage::Db, "stalled writer", move || {
+        let _ = db_released.recv();
+    });
 
     lifecycle.shutdown();
-    drop(release);
+    drop((release, db_release));
 
     let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
     let jobs_started = line_with(&logs, "stage=Jobs waiting_for=background pool");
@@ -62,8 +66,13 @@ fn shutdown_logs_what_it_waited_for_and_what_timed_out() {
     let encoders_started = line_with(&logs, "stage=Encoders waiting_for=");
     assert!(encoders_started.contains("hung encoder"), "{logs}");
     assert!(encoders_started.contains("quick encoder"), "{logs}");
-    let timed_out = line_with(&logs, "shutdown stage timed out");
-    assert!(timed_out.contains("stage=Encoders"), "{logs}");
+    let timed_out = line_with(&logs, "timed out, moving on stage=Encoders");
+    assert!(timed_out.contains("WARN"), "{logs}");
     assert!(timed_out.contains("still_running=hung encoder"), "{logs}");
-    assert!(!timed_out.contains("quick encoder"), "{logs}");
+    let db_timed_out = line_with(&logs, "writes may be lost stage=Db");
+    assert!(db_timed_out.contains("ERROR"), "{logs}");
+    assert!(
+        db_timed_out.contains("still_running=stalled writer"),
+        "{logs}"
+    );
 }

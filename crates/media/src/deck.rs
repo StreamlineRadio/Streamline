@@ -15,8 +15,8 @@ use symphonia::core::io::MediaSource;
 
 use crate::engine_format::ToEngineFormat;
 use crate::read_gate::DeckBusy;
-use crate::source::{Source, load_error};
-use crate::{ENGINE_SAMPLE_RATE, ReadGate, SeekPoints};
+use crate::source::{Source, packet_error};
+use crate::{ENGINE_SAMPLE_RATE, LoadError, ReadGate, SeekPoints};
 
 /// Audio a load decodes before the deck is ready: 100 ms (SPK-06).
 pub const READY_FRAMES: usize = 4_800;
@@ -35,14 +35,6 @@ const REFILL_FRAMES: usize = 4_096;
 /// 5 ms, so a seek doesn't click. It fits in one 256-frame engine block.
 const FADE_FRAMES: usize = 240;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoadError {
-    Io(io::ErrorKind),
-    Unsupported,
-    NoAudio,
-    Corrupt,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeckEvent {
     Loaded {
@@ -50,10 +42,10 @@ pub enum DeckEvent {
         /// `None` when the file doesn't say, such as an MP3 without a LAME or Xing tag.
         duration: Option<Duration>,
     },
-    LoadFailed {
-        path: PathBuf,
-        reason: LoadError,
-    },
+    /// The file didn't load, and the deck is as it was: a song that was playing plays on. A file
+    /// that goes bad after it loaded isn't reported: a damaged packet is skipped, and a file that
+    /// can't be read on ends the song like its end does.
+    LoadFailed { path: PathBuf, reason: LoadError },
     /// The audio at the new position is ready.
     Seeked {
         /// Where playback goes on: the asked position for an exact seek, near it for a coarse one.
@@ -335,7 +327,7 @@ impl Playing {
             Ok(None) => {}
             // A read error, such as the file going away mid-play, ends the song: playback runs
             // out what was decoded and stops.
-            Err(err) => self.read_error = Some(load_error(err)),
+            Err(err) => self.read_error = Some(packet_error(err)),
         }
         self.converter.finish(out);
         self.decoded_all = true;

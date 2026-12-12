@@ -141,7 +141,9 @@ export type Layout = {
 	instances: ModuleInstance[],
 };
 
-export type LayoutError = { kind: "notFound"; message: string } | { kind: "invalidJson"; message: string } | { kind: "db"; message: string };
+export type LayoutError = { kind: "notFound"; message: string } | { kind: "invalidJson"; message: string } | 
+/**  Instance ids are unique across all layouts, so a copy needs new ones. */
+{ kind: "instanceIdTaken"; message: string } | { kind: "db"; message: string };
 
 /**  A layout without its module windows, as listed. */
 export type LayoutSummary = {

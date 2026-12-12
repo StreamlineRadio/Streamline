@@ -40,7 +40,7 @@ async fn serve_once(reply: &'static [u8]) -> u16 {
     port
 }
 
-fn config(port: u16) -> IcecastConfig {
+fn icecast_config(port: u16) -> IcecastConfig {
     IcecastConfig {
         host: "127.0.0.1".to_owned(),
         port,
@@ -48,6 +48,14 @@ fn config(port: u16) -> IcecastConfig {
         username: "source".to_owned(),
         password: SecretString::from(PASSWORD),
         content_type: "audio/mpeg".to_owned(),
+        stream_name: None,
+        description: None,
+        genre: None,
+        url: None,
+        public_listing: false,
+        bitrate_kbps: 128,
+        sample_rate: 48_000,
+        channels: 2,
     }
 }
 
@@ -64,8 +72,14 @@ async fn logs_never_hold_the_password() {
     let accepting = serve_once(b"HTTP/1.1 100 Continue\r\n\r\n").await;
     let refusing = serve_once(b"HTTP/1.1 401 Authentication Required\r\n\r\n").await;
 
-    let _client = IcecastClient::connect(&config(accepting)).await.unwrap();
-    assert!(IcecastClient::connect(&config(refusing)).await.is_err());
+    let _client = IcecastClient::connect(&icecast_config(accepting))
+        .await
+        .unwrap();
+    assert!(
+        IcecastClient::connect(&icecast_config(refusing))
+            .await
+            .is_err()
+    );
 
     let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("/live"), "the client logged nothing: {logs}");

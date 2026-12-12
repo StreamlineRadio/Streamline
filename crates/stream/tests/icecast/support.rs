@@ -8,7 +8,7 @@ use streamline_stream::IcecastConfig;
 
 pub const PASSWORD: &str = "s3cret-pass-1234";
 
-pub fn config(port: u16, mount: &str, password: &str) -> IcecastConfig {
+pub fn icecast_config(port: u16, mount: &str, password: &str) -> IcecastConfig {
     IcecastConfig {
         host: "127.0.0.1".to_owned(),
         port,
@@ -16,6 +16,14 @@ pub fn config(port: u16, mount: &str, password: &str) -> IcecastConfig {
         username: "source".to_owned(),
         password: SecretString::from(password),
         content_type: "audio/mpeg".to_owned(),
+        stream_name: None,
+        description: None,
+        genre: None,
+        url: None,
+        public_listing: false,
+        bitrate_kbps: 128,
+        sample_rate: INPUT_SAMPLE_RATE,
+        channels: 2,
     }
 }
 

@@ -7,43 +7,59 @@
 use std::process;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
-use streamline_stream::{IcecastClient, StreamError};
+use streamline_stream::{IcecastClient, IcecastConfig, StreamError};
 use streamline_test_servers::Icecast;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::support::{config, mp3_source};
+use crate::support::{icecast_config, mp3_source};
 
-/// The server takes 2 sources. Tests that put sources on it take turns.
+/// `dev/docker-compose.test.yml` limits the server to 2 sources. Tests that put sources on it take
+/// turns.
 static SOURCES: Mutex<()> = Mutex::const_new(());
 
 fn mount(name: &str) -> String {
     format!("/str01-{name}-{}", process::id())
 }
 
-/// The mounts with a live source, with their content type.
-async fn live_mounts(icecast: &Icecast) -> Vec<(String, String)> {
+/// The body of a GET, with Basic credentials when there are any.
+async fn get(icecast: &Icecast, path: &str, credentials: Option<&str>) -> String {
     let mut socket = TcpStream::connect((icecast.host.as_str(), icecast.port))
         .await
         .unwrap();
+    let authorization = credentials
+        .map(|credentials| format!("Authorization: Basic {}\r\n", STANDARD.encode(credentials)))
+        .unwrap_or_default();
     socket
-        .write_all(b"GET /status-json.xsl HTTP/1.0\r\n\r\n")
+        .write_all(format!("GET {path} HTTP/1.0\r\n{authorization}\r\n").as_bytes())
         .await
         .unwrap();
     let mut response = String::new();
     socket.read_to_string(&mut response).await.unwrap();
     let (_, body) = response.split_once("\r\n\r\n").unwrap();
-    let stats: Value = serde_json::from_str(body).unwrap();
-    let sources = match &stats["icestats"]["source"] {
+    body.to_owned()
+}
+
+/// What `status-json.xsl` lists for the mounts with a source.
+async fn sources(icecast: &Icecast) -> Vec<Value> {
+    let stats: Value = serde_json::from_str(&get(icecast, "/status-json.xsl", None).await).unwrap();
+    match &stats["icestats"]["source"] {
         Value::Array(sources) => sources.clone(),
         Value::Object(_) => vec![stats["icestats"]["source"].clone()],
         _ => Vec::new(),
-    };
-    // A source Icecast is still setting up has no listen URL yet.
-    sources
+    }
+}
+
+/// The mounts with a live source, with their content type. A source Icecast is still setting up
+/// has no listen URL yet.
+async fn live_mounts(icecast: &Icecast) -> Vec<(String, String)> {
+    sources(icecast)
+        .await
         .iter()
         .filter_map(|source| {
             let listen_url = source["listenurl"].as_str()?;
@@ -84,14 +100,16 @@ async fn hang_up(icecast: &Icecast, mount: &str, pump: JoinHandle<StreamError>) 
     wait_for_mount(icecast, mount, false).await;
 }
 
+fn source_config(icecast: &Icecast, mount: &str) -> IcecastConfig {
+    icecast_config(icecast.port, mount, &icecast.source_password)
+}
+
 /// Connects, then sends a second of MP3 and goes on sending until aborted.
-async fn go_live(icecast: &Icecast, mount: &str) -> JoinHandle<StreamError> {
-    let mut client = IcecastClient::connect(&config(icecast.port, mount, &icecast.source_password))
-        .await
-        .unwrap();
+async fn go_live(icecast: &Icecast, icecast_config: &IcecastConfig) -> JoinHandle<StreamError> {
+    let mut client = IcecastClient::connect(icecast_config).await.unwrap();
     let mut source = mp3_source();
     let pump = tokio::spawn(async move { client.send_from(&mut source.reader).await });
-    wait_for_mount(icecast, mount, true).await;
+    wait_for_mount(icecast, &icecast_config.mount, true).await;
     pump
 }
 
@@ -102,7 +120,7 @@ async fn a_wrong_password_is_refused_at_once() {
     };
     let started = Instant::now();
 
-    let outcome = IcecastClient::connect(&config(
+    let outcome = IcecastClient::connect(&icecast_config(
         icecast.port,
         &mount("password"),
         "not-the-password",
@@ -121,7 +139,7 @@ async fn streams_mp3_until_the_client_is_dropped() {
     let _turn = SOURCES.lock().await;
     let mount = mount("stream");
 
-    let pump = go_live(&icecast, &mount).await;
+    let pump = go_live(&icecast, &source_config(&icecast, &mount)).await;
 
     let mounts = live_mounts(&icecast).await;
     assert!(
@@ -138,10 +156,9 @@ async fn a_mount_in_use_is_refused() {
     };
     let _turn = SOURCES.lock().await;
     let mount = mount("in-use");
-    let pump = go_live(&icecast, &mount).await;
+    let pump = go_live(&icecast, &source_config(&icecast, &mount)).await;
 
-    let outcome =
-        IcecastClient::connect(&config(icecast.port, &mount, &icecast.source_password)).await;
+    let outcome = IcecastClient::connect(&source_config(&icecast, &mount)).await;
 
     assert_eq!(outcome.err(), Some(StreamError::MountInUse));
     hang_up(&icecast, &mount, pump).await;
@@ -154,17 +171,64 @@ async fn a_server_with_no_room_for_another_source_refuses_it() {
     };
     let _turn = SOURCES.lock().await;
     let (first_mount, second_mount) = (mount("full-1"), mount("full-2"));
-    let first = go_live(&icecast, &first_mount).await;
-    let second = go_live(&icecast, &second_mount).await;
+    let first = go_live(&icecast, &source_config(&icecast, &first_mount)).await;
+    let second = go_live(&icecast, &source_config(&icecast, &second_mount)).await;
 
-    let outcome = IcecastClient::connect(&config(
-        icecast.port,
-        &mount("full-3"),
-        &icecast.source_password,
-    ))
-    .await;
+    let outcome = IcecastClient::connect(&source_config(&icecast, &mount("full-3"))).await;
 
     assert_eq!(outcome.err(), Some(StreamError::ServerFull));
     hang_up(&icecast, &first_mount, first).await;
     hang_up(&icecast, &second_mount, second).await;
+}
+
+/// The part of the admin stats that belongs to one mount.
+fn mount_stats<'a>(admin_stats: &'a str, mount: &str) -> &'a str {
+    let start = admin_stats
+        .find(&format!("<source mount=\"{mount}\">"))
+        .unwrap();
+    let end = start + admin_stats[start..].find("</source>").unwrap();
+    &admin_stats[start..end]
+}
+
+#[tokio::test]
+async fn the_server_shows_the_station_details() {
+    let Some(icecast) = streamline_test_servers::icecast() else {
+        return;
+    };
+    let _turn = SOURCES.lock().await;
+    let mount = mount("details");
+    let icecast_config = IcecastConfig {
+        stream_name: Some("Test Radio".to_owned()),
+        description: Some("Music all day".to_owned()),
+        genre: Some("Jazz".to_owned()),
+        url: Some("https://radio.example/".to_owned()),
+        public_listing: true,
+        bitrate_kbps: 128,
+        sample_rate: 44_100,
+        channels: 2,
+        ..source_config(&icecast, &mount)
+    };
+    let pump = go_live(&icecast, &icecast_config).await;
+
+    let listed = sources(&icecast).await;
+    let source = listed
+        .iter()
+        .find(|source| {
+            source["listenurl"]
+                .as_str()
+                .is_some_and(|url| url.ends_with(&mount))
+        })
+        .unwrap();
+    assert_eq!(source["server_name"], "Test Radio");
+    assert_eq!(source["server_description"], "Music all day");
+    assert_eq!(source["genre"], "Jazz");
+    assert_eq!(source["server_url"], "https://radio.example/");
+    assert_eq!(
+        source["audio_info"],
+        "ice-bitrate=128;ice-samplerate=44100;ice-channels=2"
+    );
+    // The default admin account of the test server. The password is a dummy.
+    let admin_stats = get(&icecast, "/admin/stats.xml", Some("admin:hackme")).await;
+    assert!(mount_stats(&admin_stats, &mount).contains("<public>1</public>"));
+    hang_up(&icecast, &mount, pump).await;
 }

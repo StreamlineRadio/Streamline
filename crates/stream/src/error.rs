@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn any_other_status_is_a_protocol_error() {
-        for status in [200, 400, 418, 500] {
+        for status in [302, 400, 418, 500] {
             assert_eq!(
                 StreamError::from_status(status),
                 StreamError::Protocol(format!("unexpected status {status}"))

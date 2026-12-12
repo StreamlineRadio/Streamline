@@ -369,6 +369,8 @@ struct StalledServer {
     received: Arc<AtomicU64>,
 }
 
+// These tests must stay off `start_paused`: macOS delivers loopback data late, so a paused clock
+// jumps ahead of the server.
 async fn stalled_server() -> StalledServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -392,30 +394,43 @@ async fn stalled_server() -> StalledServer {
     }
 }
 
-/// Sends chunks until one fails. Returns the error and how many chunks went through.
-async fn send_until_it_fails(client: &mut IcecastClient) -> (StreamError, usize) {
-    let mut sent = 0;
-    loop {
-        match client.send(&[0; CHUNK]).await {
-            Ok(()) => sent += 1,
-            Err(err) => return (err, sent),
+/// Sends chunks until the write timeout fires. Returns how many chunks went through.
+async fn send_until_the_send_times_out(client: &mut IcecastClient) -> usize {
+    let (failure, sent) = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut sent = 0;
+        loop {
+            match client.send(&[0; CHUNK]).await {
+                Ok(()) => sent += 1,
+                Err(err) => return (err, sent),
+            }
         }
-    }
+    })
+    .await
+    .expect("the send never failed");
+    assert_eq!(
+        failure,
+        StreamError::Network("timed out sending to the server".into())
+    );
+    sent
 }
 
 /// Lets the server read everything it was sent, then checks that the client refuses to send on.
 /// Without that, the next send would put its bytes in the middle of the cut one.
 async fn assert_the_client_stays_unusable(client: &mut IcecastClient, server: StalledServer) {
     server.drain.send(()).unwrap();
-    let mut last_count = u64::MAX;
-    loop {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let count = server.received.load(Ordering::Relaxed);
-        if count > 0 && count == last_count {
-            break;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut last_count = u64::MAX;
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let count = server.received.load(Ordering::Relaxed);
+            if count > 0 && count == last_count {
+                break;
+            }
+            last_count = count;
         }
-        last_count = count;
-    }
+    })
+    .await
+    .expect("the server never finished reading");
 
     let outcome = client.send(b"more audio").await;
 
@@ -432,15 +447,8 @@ async fn a_server_that_stopped_reading_times_out_a_send_before_much_audio_is_buf
         .await
         .unwrap();
 
-    let (failure, sent) =
-        tokio::time::timeout(Duration::from_secs(60), send_until_it_fails(&mut client))
-            .await
-            .expect("the send never failed");
+    let sent = send_until_the_send_times_out(&mut client).await;
 
-    assert_eq!(
-        failure,
-        StreamError::Network("timed out sending to the server".into())
-    );
     // Audio in the kernel's buffers when the server stops reading is lost on a reconnect.
     assert!(sent * CHUNK < 1024 * 1024, "{sent} chunks went through");
 }
@@ -451,8 +459,7 @@ async fn a_send_that_timed_out_leaves_the_client_unusable() {
     let mut client = IcecastClient::connect(&icecast_config(server.port, "/live", PASSWORD))
         .await
         .unwrap();
-    let (failure, _) = send_until_it_fails(&mut client).await;
-    assert!(matches!(failure, StreamError::Network(_)), "{failure:?}");
+    send_until_the_send_times_out(&mut client).await;
 
     assert_the_client_stays_unusable(&mut client, server).await;
 }

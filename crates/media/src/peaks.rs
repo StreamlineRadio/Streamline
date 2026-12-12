@@ -9,7 +9,7 @@
 ///
 /// Each level has a whole number of peaks in each peak of the level below it, so every level is
 /// exactly the maximum of the one after it.
-pub const PEAKS_PER_SECOND: [u32; 3] = [5, 25, 125];
+pub(crate) const PEAKS_PER_SECOND: [u32; 3] = [5, 25, 125];
 
 pub const PEAK_LEVELS: usize = PEAKS_PER_SECOND.len();
 

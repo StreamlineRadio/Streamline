@@ -52,7 +52,7 @@ pub fn analyze(
 
 /// Analyses a stream. `extension` is a hint for the format, as in [`analyze`]. A panic in a decoder
 /// fails the analysis like a corrupt file does.
-pub fn analyze_media(
+pub(crate) fn analyze_media(
     media: Box<dyn MediaSource>,
     extension: Option<&str>,
     cancelled: impl Fn() -> bool,
@@ -127,6 +127,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::create_dir_all(directory)?;
     let mut file = NamedTempFile::new_in(directory)?;
     file.write_all(bytes)?;
+    file.as_file().sync_all()?;
     file.persist(path).map_err(|err| err.error)?;
     Ok(())
 }

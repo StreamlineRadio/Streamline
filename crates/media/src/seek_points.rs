@@ -82,7 +82,7 @@ impl SeekPoints {
     }
 }
 
-pub fn seek_points_path(cache_dir: &Path, song_id: &str) -> Option<PathBuf> {
+pub(crate) fn seek_points_path(cache_dir: &Path, song_id: &str) -> Option<PathBuf> {
     is_song_id(song_id).then(|| cache_dir.join("seek-points").join(format!("{song_id}.bin")))
 }
 

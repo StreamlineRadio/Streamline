@@ -464,12 +464,15 @@ async fn a_send_that_was_dropped_half_way_leaves_the_client_unusable() {
     let mut client = IcecastClient::connect(&icecast_config(server.port, "/live", PASSWORD))
         .await
         .unwrap();
-    let cut = tokio::time::timeout(
-        Duration::from_millis(100),
-        client.send(&vec![0; 32 * 1024 * 1024]),
-    )
+    // Some systems take a whole large write into their buffers, so send chunks until one blocks.
+    let dropped = tokio::time::timeout(Duration::from_secs(60), async {
+        while tokio::time::timeout(Duration::from_millis(100), client.send(&[0; CHUNK]))
+            .await
+            .is_ok_and(|outcome| outcome.is_ok())
+        {}
+    })
     .await;
-    assert!(cut.is_err(), "the send fit in the buffers");
+    assert!(dropped.is_ok(), "no send ever blocked");
 
     assert_the_client_stays_unusable(&mut client, server).await;
 }

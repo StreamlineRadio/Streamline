@@ -90,6 +90,17 @@ fn popout_window_cannot_reach_the_secrets() {
 }
 
 #[test]
+fn popout_window_cannot_reach_the_settings() {
+    for command in ["settings_get", "settings_set"] {
+        let denied = invoke_from("module-deck-1", command).expect_err(command);
+        assert!(
+            denied.to_string().contains("not allowed"),
+            "{command}: {denied}"
+        );
+    }
+}
+
+#[test]
 fn popout_window_cannot_reach_the_layouts() {
     for command in [
         "layout_list",

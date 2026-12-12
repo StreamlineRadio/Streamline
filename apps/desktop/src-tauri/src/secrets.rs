@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use secrecy::SecretString;
 use streamline_core::secrets::{SecretError, SecretFallback, SecretStorage, Secrets};
+use streamline_core::settings::{SettingKey, Settings};
 use tauri::State;
 
 /// Stores a stream password under `secret_ref`, the key the encoder config refers to. On
@@ -21,14 +22,23 @@ pub async fn secret_store(
     blocking(move || secrets.store(&secret_ref, password)).await
 }
 
-/// The user's answer when there's no keychain.
+/// The user's answer when there's no keychain. The settings show it as `secrets.fileFallback`.
 #[tauri::command]
 pub async fn secret_choose_fallback(
     secrets: State<'_, Arc<Secrets>>,
+    settings: State<'_, Arc<Settings>>,
     fallback: SecretFallback,
 ) -> Result<(), SecretError> {
     let secrets = Arc::clone(&secrets);
-    blocking(move || secrets.choose_fallback(fallback)).await
+    let settings = Arc::clone(&settings);
+    blocking(move || {
+        secrets.choose_fallback(fallback)?;
+        if let Err(err) = settings.reload(SettingKey::SecretsFileFallback) {
+            tracing::warn!(%err, "cannot publish the fallback answer to the settings");
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -53,6 +63,8 @@ mod tests {
 
     use secrecy::SecretString;
     use streamline_core::secrets::{Keychain, KeychainError, Secrets};
+    use streamline_core::settings::Settings;
+    use streamline_core::store::Store;
     use streamline_db::Writer;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -81,6 +93,14 @@ mod tests {
     fn main_window(dir: &TempDir) -> (Arc<Secrets>, WebviewWindow<MockRuntime>) {
         let db_path = dir.path().join("streamline.db");
         let db_writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
+        let settings = Arc::new(
+            Settings::open(
+                Arc::new(Store::new(1)),
+                Arc::clone(&db_writer),
+                streamline_db::open(&db_path).unwrap(),
+            )
+            .unwrap(),
+        );
         let secrets = Arc::new(
             Secrets::open(
                 Box::new(NoKeychain),
@@ -91,6 +111,7 @@ mod tests {
         );
         let app = mock_builder()
             .manage(Arc::clone(&secrets))
+            .manage(settings)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
@@ -149,6 +170,31 @@ mod tests {
         );
         assert_eq!(deleted, serde_json::Value::Null);
         assert!(secrets.resolve("encoder:1").is_none());
+    }
+
+    #[test]
+    fn the_settings_show_the_fallback_answer_once_the_user_gave_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_secrets, window) = main_window(&dir);
+        let key = serde_json::json!({"key": "secrets.fileFallback"});
+
+        let before = invoke(&window, "settings_get", key.clone());
+        invoke(
+            &window,
+            "secret_choose_fallback",
+            serde_json::json!({"fallback": "localFile"}),
+        );
+        let file = invoke(&window, "settings_get", key.clone());
+        invoke(
+            &window,
+            "secret_choose_fallback",
+            serde_json::json!({"fallback": "askAtStart"}),
+        );
+        let ask = invoke(&window, "settings_get", key);
+
+        assert_eq!(before, serde_json::Value::Null);
+        assert_eq!(file, serde_json::json!(true));
+        assert_eq!(ask, serde_json::json!(false));
     }
 
     #[test]

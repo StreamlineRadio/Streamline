@@ -33,9 +33,16 @@ export const commands = {
 	 * then store again.
 	 */
 	secretStore: (secretRef: string, password: string, options?: InvokeOptions) => __TAURI_INVOKE<SecretStorage>("secret_store", { secretRef, password }, options),
-	/** The user's answer when there's no keychain. */
+	/** The user's answer when there's no keychain. The settings show it as `secrets.fileFallback`. */
 	secretChooseFallback: (fallback: SecretFallback, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_choose_fallback", { fallback }, options),
 	secretDelete: (secretRef: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_delete", { secretRef }, options),
+	/** The value of `key`, or its default. `null` for `secrets.fileFallback` until the user answered. */
+	settingsGet: (key: SettingKey, options?: InvokeOptions) => __TAURI_INVOKE<SettingValue | null>("settings_get", { key }, options),
+	/**
+	 * Stores the value and publishes it to the store. A value outside the key's range is refused,
+	 * and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes.
+	 */
+	settingsSet: (key: SettingKey, value: SettingValue, options?: InvokeOptions) => __TAURI_INVOKE<null>("settings_set", { key, value }, options),
 	/** Tells the store the webview applied the last batch it got on `stream`. */
 	storeAck: (stream: StoreStream, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_ack", { stream }, options),
 	/**
@@ -264,6 +271,23 @@ export type SecretFallback =
 export type SecretStorage = "keychain" | "localFile" | 
 /**  Until the app quits. After that, the user is asked again at encoder start. */
 "memory";
+
+export type SettingKey = 
+/**  `"auto"`, `"timer"`, or the id of the device that paces the engine. */
+"audio.clock" | 
+/**  Frames per engine block, 64 to 1024. */
+"audio.bufferFrames" | 
+/**
+ *  `true` once the user opted in to the local file for stream passwords, `false` once they
+ *  picked "Don't save". Unset until they're asked. Read-only here.
+ */
+"secrets.fileFallback" | "updates.autoCheck";
+
+export type SettingValue = boolean | number | string;
+
+export type SettingsError = 
+/**  The value has the wrong type or is out of range. */
+{ kind: "invalid"; message: string } | { kind: "readOnly"; message: string } | { kind: "db"; message: string };
 
 export type StoreEntry = {
 	instance: string,

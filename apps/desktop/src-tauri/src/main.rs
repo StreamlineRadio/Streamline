@@ -7,6 +7,7 @@ mod plugins;
 mod secrets;
 #[cfg(test)]
 mod security_tests;
+mod settings;
 mod state;
 mod system;
 
@@ -25,6 +26,7 @@ use streamline_core::media_protocol;
 use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::secrets::{OsKeychain, Secrets};
+use streamline_core::settings::Settings;
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_db::Writer;
@@ -73,13 +75,21 @@ fn main() {
                 &context.config().identifier,
                 paths.root(),
             ))),
-            db_writer,
+            Arc::clone(&db_writer),
             streamline_db::open(&paths.db()).expect("the database opens"),
         )
         .expect("the secrets setting loads"),
     );
 
     let store = Arc::new(Store::new(store_epoch()));
+    let settings = Arc::new(
+        Settings::open(
+            Arc::clone(&store),
+            db_writer,
+            streamline_db::open(&paths.db()).expect("the database opens"),
+        )
+        .expect("the settings load"),
+    );
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
     let health = Arc::new(Health::new(Arc::clone(&store)));
     let health_task = health.spawn(runtime.handle());
@@ -114,6 +124,7 @@ fn main() {
         .manage(toasts)
         .manage(health)
         .manage(secrets)
+        .manage(settings)
         .manage(layouts)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)

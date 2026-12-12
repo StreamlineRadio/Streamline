@@ -19,7 +19,7 @@ use crate::{IcecastConfig, StreamError};
 const MIN_INTERVAL: Duration = Duration::from_secs(3);
 /// How long connecting, sending the request and the server's answer may take together.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// Icecast drops a request whose head is over 4096 bytes, without an answer.
+/// Icecast drops a request whose head is 4096 bytes or more, without an answer.
 const MAX_HEAD_BYTES: usize = 4096;
 /// A character takes at most 12 bytes once percent-encoded, so the longest title leaves room for
 /// the rest of a head of a typical size.
@@ -39,7 +39,7 @@ const URL_UPDATES_REFUSED: &str = "will not accept URL updates";
 ///
 /// The credentials are those of the source: Icecast lets a source change the title of its own
 /// mount. A request that fails on the network is tried again in its turn, unless the sender of
-/// `titles` is gone by then, which ends the run at once. Any other refusal ends the run with its
+/// `titles` is gone by then, which ends the run without another request. Any other refusal ends the run with its
 /// error, since asking again won't change the answer: [`StreamError::Auth`],
 /// [`StreamError::Forbidden`], [`StreamError::MountNotFound`] when no source is on the mount, and
 /// [`StreamError::Protocol`] for a mount that takes no titles or a request too long for Icecast.
@@ -67,17 +67,23 @@ where
     Response: Future<Output = Result<(), StreamError>>,
 {
     let mut last_request: Option<Instant> = None;
-    // The title that is there already, or one whose request failed.
-    let mut unsent = true;
+    // The title that is there goes out first.
+    let mut first = true;
+    // The last request failed on the network, and its title has to go out again.
+    let mut failed = false;
     loop {
-        if !unsent && titles.changed().await.is_err() {
+        if !(first || failed) && titles.changed().await.is_err() {
             return Ok(());
         }
         if let Some(last_request) = last_request {
             sleep_until(last_request + MIN_INTERVAL).await;
         }
+        if failed && titles.has_changed().is_err() {
+            return Ok(());
+        }
         let title = song(&titles.borrow_and_update());
-        unsent = false;
+        first = false;
+        failed = false;
         if title.is_empty() {
             continue;
         }
@@ -97,7 +103,7 @@ where
                 if titles.has_changed().is_err() {
                     return Ok(());
                 }
-                unsent = true;
+                failed = true;
             }
             Err(err) => {
                 tracing::warn!(%mount, %err, "Icecast refused the title");
@@ -109,7 +115,7 @@ where
 
 async fn update(icecast_config: &IcecastConfig, title: &str) -> Result<(), StreamError> {
     let head = request_head(icecast_config, title);
-    if head.len() > MAX_HEAD_BYTES {
+    if head.len() >= MAX_HEAD_BYTES {
         return Err(StreamError::Protocol(
             "the request is too long for Icecast".to_owned(),
         ));
@@ -135,7 +141,7 @@ async fn read_response(socket: &mut TcpStream) -> Result<(u16, String), StreamEr
             .transpose()?;
         if let (Some(status), Some(head_end)) = (status, find(&received, b"\r\n\r\n")) {
             let body_start = head_end + 4;
-            if received.len() >= body_start + content_length(&received[..head_end]) {
+            if received.len() >= body_start.saturating_add(content_length(&received[..head_end])) {
                 let body = String::from_utf8_lossy(&received[body_start..]).into_owned();
                 return Ok((status, body));
             }
@@ -522,8 +528,17 @@ mod tests {
         drop(titles);
 
         assert_eq!(running.await.unwrap(), Ok(()));
-        // The request that was already due for another try is the last one.
-        assert_eq!(titles_in(&requests), ["Title", "Title"]);
+        assert_eq!(titles_in(&requests), ["Title"], "another try was made");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_the_title_that_is_there_when_the_sender_is_already_gone() {
+        let (titles, requests, running) = run("Title", vec![]);
+
+        drop(titles);
+
+        assert_eq!(running.await.unwrap(), Ok(()));
+        assert_eq!(titles_in(&requests), ["Title"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -552,6 +567,55 @@ mod tests {
             Err(StreamError::Protocol(
                 "the request is too long for Icecast".to_owned()
             ))
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_request_head_of_4096_bytes_which_icecast_drops() {
+        let title = "Title";
+        let head_length = |mount: &str| {
+            request_head(
+                &IcecastConfig {
+                    port: 1,
+                    ..icecast_config(mount, "password")
+                },
+                title,
+            )
+            .len()
+        };
+        let padding = MAX_HEAD_BYTES - head_length("/m") + 1;
+        let one_too_long = format!("/m{}", "m".repeat(padding - 1));
+        let longest_allowed = format!("/m{}", "m".repeat(padding - 2));
+        assert_eq!(head_length(&one_too_long), MAX_HEAD_BYTES);
+        assert_eq!(head_length(&longest_allowed), MAX_HEAD_BYTES - 1);
+
+        let refused = update(
+            &IcecastConfig {
+                port: 1,
+                ..icecast_config(&one_too_long, "password")
+            },
+            title,
+        )
+        .await;
+        let allowed = update(
+            &IcecastConfig {
+                port: 1,
+                ..icecast_config(&longest_allowed, "password")
+            },
+            title,
+        )
+        .await;
+
+        assert_eq!(
+            refused,
+            Err(StreamError::Protocol(
+                "the request is too long for Icecast".to_owned()
+            ))
+        );
+        // It got as far as connecting to a port where nothing listens.
+        assert!(
+            matches!(allowed, Err(StreamError::Network(_))),
+            "{allowed:?}"
         );
     }
 

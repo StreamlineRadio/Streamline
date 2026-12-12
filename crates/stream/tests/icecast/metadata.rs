@@ -44,11 +44,24 @@ const UPDATED: &str = "<?xml version=\"1.0\"?>\n<iceresponse><modules/><message>
 const NOT_ACCEPTED: &str = "<?xml version=\"1.0\"?>\n<iceresponse><modules/><message>Mountpoint will not accept URL updates</message><return>1</return></iceresponse>\n";
 
 /// How a server answers: a status and a body, with the body in a write of its own or not.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Answer {
     status: u16,
-    body: &'static str,
+    body: String,
+    /// The `Content-Length` to send, when it isn't the length of the body.
+    declared_length: Option<&'static str>,
     body_in_second_write: bool,
+}
+
+impl Answer {
+    fn new(status: u16, body: &str) -> Self {
+        Self {
+            status,
+            body: body.to_owned(),
+            declared_length: None,
+            body_in_second_write: false,
+        }
+    }
 }
 
 /// An Icecast stand-in that records every request and answers all of them the same way.
@@ -59,12 +72,7 @@ struct MetadataServer {
 
 impl MetadataServer {
     async fn start(status: u16) -> Self {
-        Self::answering(Answer {
-            status,
-            body: "",
-            body_in_second_write: false,
-        })
-        .await
+        Self::answering(Answer::new(status, "")).await
     }
 
     async fn answering(answer: Answer) -> Self {
@@ -74,19 +82,14 @@ impl MetadataServer {
         let recorded = Arc::clone(&requests);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(serve(socket, answer, Arc::clone(&recorded)));
+                tokio::spawn(serve(socket, answer.clone(), Arc::clone(&recorded)));
             }
         });
         Self { port, requests }
     }
 
     async fn ok() -> Self {
-        Self::answering(Answer {
-            status: 200,
-            body: UPDATED,
-            body_in_second_write: false,
-        })
-        .await
+        Self::answering(Answer::new(200, UPDATED)).await
     }
 
     fn requests(&self) -> MutexGuard<'_, Vec<Request>> {
@@ -115,10 +118,12 @@ async fn serve(mut socket: TcpStream, answer: Answer, requests: Arc<Mutex<Vec<Re
             at: Instant::now(),
             head: String::from_utf8_lossy(&received).into_owned(),
         });
+    let length = answer
+        .declared_length
+        .map_or_else(|| answer.body.len().to_string(), str::to_owned);
     let head = format!(
-        "HTTP/1.1 {} Whatever\r\nContent-Length: {}\r\n\r\n",
-        answer.status,
-        answer.body.len()
+        "HTTP/1.1 {} Whatever\r\nContent-Length: {length}\r\n\r\n",
+        answer.status
     );
     if answer.body_in_second_write {
         let _ = socket.write_all(head.as_bytes()).await;
@@ -126,7 +131,7 @@ async fn serve(mut socket: TcpStream, answer: Answer, requests: Arc<Mutex<Vec<Re
         tokio::time::sleep(Duration::from_millis(100)).await;
         let _ = socket.write_all(answer.body.as_bytes()).await;
     } else {
-        let _ = socket.write_all((head + answer.body).as_bytes()).await;
+        let _ = socket.write_all((head + &answer.body).as_bytes()).await;
     }
 }
 
@@ -234,7 +239,7 @@ async fn leaves_space_around_the_title_out() {
 async fn cuts_a_title_that_would_make_the_request_too_long_for_icecast() {
     let server = MetadataServer::ok().await;
 
-    // Icecast drops a request whose head is over 4096 bytes without answering.
+    // Icecast drops a request whose head is 4096 bytes or more, without answering.
     let (_titles, _sending) = send_titles_to(&server, &"☃".repeat(5_000));
 
     let requests = server.first_request().await;
@@ -273,9 +278,8 @@ async fn a_refusal_ends_the_run_with_its_error_and_is_not_tried_again() {
 async fn a_mount_that_takes_no_title_updates_is_a_protocol_error_even_with_status_200() {
     for body_in_second_write in [false, true] {
         let server = MetadataServer::answering(Answer {
-            status: 200,
-            body: NOT_ACCEPTED,
             body_in_second_write,
+            ..Answer::new(200, NOT_ACCEPTED)
         })
         .await;
 
@@ -296,11 +300,29 @@ async fn a_mount_that_takes_no_title_updates_is_a_protocol_error_even_with_statu
 }
 
 #[tokio::test]
+async fn a_content_length_too_big_to_add_is_a_protocol_error_and_not_a_panic() {
+    let server = MetadataServer::answering(Answer {
+        declared_length: Some("18446744073709551615"),
+        ..Answer::new(200, &"x".repeat(10_000))
+    })
+    .await;
+
+    let (_titles, sending) = send_titles_to(&server, "Title");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), sending)
+        .await
+        .expect("the run never ended");
+    assert_eq!(
+        outcome.expect("the run panicked"),
+        Err(StreamError::Protocol("the response is too long".to_owned()))
+    );
+}
+
+#[tokio::test]
 async fn a_title_that_went_through_keeps_the_run_going_when_the_body_comes_late() {
     let server = MetadataServer::answering(Answer {
-        status: 200,
-        body: UPDATED,
         body_in_second_write: true,
+        ..Answer::new(200, UPDATED)
     })
     .await;
     let (titles, sending) = send_titles_to(&server, "Title");

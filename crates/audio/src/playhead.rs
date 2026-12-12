@@ -1,9 +1,10 @@
 //! The playhead: where the song is as it is heard, and the publisher that puts it in the store.
 //!
 //! The player reads frames from the deck a block ahead of the device. What is heard now is the
-//! frames read, less what is still on its way to the speakers: the blocks queued in the output
-//! ring, the limiter's lookahead at the end of the master bus, and the device's own latency
-//! (zero on the timer clock, where nothing is played).
+//! frames read, less what is still on its way to the speakers: the frames the output sink has
+//! queued in the device's ring, the limiter's lookahead at the end of the master bus, and the
+//! device's own latency, which is where the host's buffer is (ADR 0003). The queue and the
+//! latency are zero on the timer clock, where nothing is played.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -11,12 +12,11 @@ use std::sync::atomic::Ordering;
 use serde_json::{Map, json};
 use streamline_core::store::Store;
 
-use crate::block_ring::QueueDepth;
+use crate::SAMPLE_RATE;
 use crate::clock::ClockState;
 use crate::levels::LevelEntry;
 use crate::limiter::LOOKAHEAD_FRAMES;
 use crate::player::PlayerState;
-use crate::{BLOCK_FRAMES, SAMPLE_RATE};
 
 /// The interface the position is published on. The caller registers it with a live number field
 /// `position`.
@@ -26,7 +26,6 @@ pub const DECK_INTERFACE: &str = "streamline:deck@1";
 #[derive(Clone)]
 pub struct Playhead {
     state: Arc<PlayerState>,
-    queue: QueueDepth,
     clock: Arc<ClockState>,
 }
 
@@ -42,16 +41,13 @@ pub struct PlayheadReading {
 }
 
 impl Playhead {
-    pub(crate) fn new(state: Arc<PlayerState>, queue: QueueDepth, clock: Arc<ClockState>) -> Self {
-        Self {
-            state,
-            queue,
-            clock,
-        }
+    pub(crate) fn new(state: Arc<PlayerState>, clock: Arc<ClockState>) -> Self {
+        Self { state, clock }
     }
 
     /// Reads the player's last block and what has queued since. A block that is being rendered
-    /// right now can make the position off by a block.
+    /// right now can make the position off by a block, and so can the device taking one before
+    /// the next is pushed: the queue is as of the last block.
     pub fn reading(&self) -> PlayheadReading {
         let playing = self.state.playing.load(Ordering::Acquire);
         let consumed = self.state.consumed_frames.load(Ordering::Relaxed);
@@ -67,7 +63,7 @@ impl Playhead {
     }
 
     fn frames_before_the_speakers(&self) -> u64 {
-        let queued = (self.queue.blocks() * BLOCK_FRAMES + LOOKAHEAD_FRAMES) as u64;
+        let queued = self.clock.queued_frames() + LOOKAHEAD_FRAMES as u64;
         let latency = self.clock.output_latency().as_nanos() * u128::from(SAMPLE_RATE);
         queued + (latency / 1_000_000_000) as u64
     }
@@ -112,17 +108,18 @@ pub fn playhead_publisher(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_ring::{BlockReader, BlockWriter, block_ring};
-    use crate::clock::EngineClock;
+    use crate::clock::{ClockSource, EngineClock};
     use crate::engine::Clock;
     use crate::graph::{Graph, GraphBuilder};
     use crate::limiter::LOOKAHEAD_FRAMES;
     use crate::master::{MasterHandle, add_master_bus};
     use crate::player::PlayerHandle;
+    use crate::sink::{SinkControl, SinkFeed, feed_with_ring};
     use crate::test_decks::{
         new_deck, ramp_frame, ramp_song, render_until_event, render_until_loaded,
     };
-    use crate::{BLOCK_FRAMES, Block};
+    use crate::{BLOCK_FRAMES, Block, CHANNELS, SILENCE};
+    use rtrb::Consumer;
     use std::path::Path;
     use std::time::Duration;
     use streamline_core::store::{
@@ -130,16 +127,18 @@ mod tests {
     };
     use streamline_media::{Deck, DeckEvent, SeekMode};
 
-    /// A deck with a song loaded, played through the master bus into a ring that the test
-    /// empties by hand, like a device would.
+    /// A deck with a song loaded, played through the master bus into the output sink. The device
+    /// is the clock, and the test empties its ring by hand, like the device does.
     struct Rig {
         deck: Deck,
         player: PlayerHandle,
         graph: Graph,
-        writer: BlockWriter,
-        reader: BlockReader,
+        feed: SinkFeed,
+        ring: Consumer<f32>,
         clock: Arc<ClockState>,
+        engine_clock: EngineClock,
         playhead: Playhead,
+        _control: SinkControl,
     }
 
     impl Rig {
@@ -151,31 +150,38 @@ mod tests {
             let node = builder.add(player.node());
             builder.connect(node, bus.input);
             let mut graph = builder.compile(bus.output).unwrap();
-            let (writer, reader) = block_ring(64);
             let clock = ClockState::new();
-            let playhead = player.playhead(writer.depth(), Arc::clone(&clock));
+            let mut engine_clock = EngineClock::new(Arc::clone(&clock));
+            clock.attach();
+            clock.advance(BLOCK_FRAMES as u32);
+            engine_clock.wait();
+            assert_eq!(clock.source(), ClockSource::Device);
+            let (control, feed, ring) = feed_with_ring(&clock);
+            let playhead = player.playhead(Arc::clone(&clock));
             deck.load(song);
             render_until_loaded(&deck, &mut graph);
             Self {
                 deck,
                 player,
                 graph,
-                writer,
-                reader,
+                feed,
+                ring,
                 clock,
+                engine_clock,
                 playhead,
+                _control: control,
             }
         }
 
-        /// What the engine does: renders blocks and queues them for the device.
+        /// What the engine does: renders blocks and plays them on the device.
         fn render(&mut self, blocks: usize) {
             for _ in 0..blocks {
                 self.graph.render();
-                self.writer.push(self.graph.output());
+                self.feed.push(self.graph.output());
             }
         }
 
-        /// Renders blocks, queueing them, until the deck says a seek is done.
+        /// Renders blocks, playing them, until the deck says a seek is done.
         fn render_until_seeked(&mut self) {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             loop {
@@ -192,23 +198,35 @@ mod tests {
             }
         }
 
-        /// What the device does: takes blocks off the ring. Returns the last one.
+        /// What the device does: takes blocks off its ring, and the engine, which follows the
+        /// device block for block, renders a block for each. Returns the last one taken.
         fn device_plays(&mut self, blocks: usize) -> Block {
-            let mut last = None;
+            let mut last = SILENCE;
             for _ in 0..blocks {
-                last = Some(self.reader.pop().expect("the ring ran dry"));
+                let chunk = self
+                    .ring
+                    .read_chunk(BLOCK_FRAMES * CHANNELS)
+                    .expect("the ring ran dry");
+                let samples: Vec<f32> = chunk.into_iter().collect();
+                for (frame, pair) in samples.as_chunks::<CHANNELS>().0.iter().enumerate() {
+                    last[0][frame] = pair[0];
+                    last[1][frame] = pair[1];
+                }
+                self.render(1);
             }
-            last.unwrap()
+            last
         }
 
-        /// Moves the engine clock onto a device that reports `latency`.
-        fn on_device_with_latency(&self, latency: Duration) -> EngineClock {
-            let mut clock = EngineClock::new(Arc::clone(&self.clock));
-            self.clock.attach();
-            self.clock.advance(BLOCK_FRAMES as u32);
-            clock.wait();
+        /// The device reports that what it takes is heard `latency` later.
+        fn set_latency(&self, latency: Duration) {
             self.clock.set_output_latency(latency);
-            clock
+        }
+
+        /// The device is lost, and the timer is the clock.
+        fn lose_the_device(&mut self) {
+            self.clock.lose();
+            self.engine_clock.wait();
+            assert_eq!(self.clock.source(), ClockSource::Timer);
         }
     }
 
@@ -222,7 +240,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
         rig.player.play();
-        rig.render(18);
+        rig.render(8);
 
         let last = rig.device_plays(10);
 
@@ -238,31 +256,46 @@ mod tests {
     }
 
     #[test]
-    fn the_position_is_within_a_block_of_the_frames_played_while_the_device_keeps_taking_blocks() {
+    fn the_position_follows_the_frames_played_while_the_device_keeps_taking_blocks() {
         let directory = tempfile::tempdir().unwrap();
         let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
         rig.player.play();
         rig.render(2);
 
         for _ in 0..16 {
-            rig.render(1);
             let last = rig.device_plays(1);
 
             let reading = rig.playhead.reading();
-            assert!(
-                reading.frames.abs_diff(played_frames(&last)) <= BLOCK_FRAMES as u64,
-                "{reading:?} after {last:?}"
-            );
+            assert_eq!(reading.frames, played_frames(&last), "{reading:?}");
         }
+    }
+
+    #[test]
+    fn the_position_is_the_frames_rendered_less_the_lookahead_while_the_timer_is_the_clock() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
+        rig.lose_the_device();
+        rig.player.play();
+
+        rig.render(5);
+
+        // Nothing is played on the timer, so nothing is queued or late.
+        assert_eq!(
+            rig.playhead.reading(),
+            PlayheadReading {
+                playing: true,
+                frames: (5 * BLOCK_FRAMES - LOOKAHEAD_FRAMES) as u64
+            }
+        );
     }
 
     #[test]
     fn the_device_latency_is_taken_off_the_position() {
         let directory = tempfile::tempdir().unwrap();
         let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
-        let _clock = rig.on_device_with_latency(Duration::from_millis(30));
+        rig.set_latency(Duration::from_millis(30));
         rig.player.play();
-        rig.render(18);
+        rig.render(8);
 
         let last = rig.device_plays(10);
 
@@ -274,7 +307,7 @@ mod tests {
     fn the_position_stays_at_zero_until_the_device_has_played_the_start() {
         let directory = tempfile::tempdir().unwrap();
         let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
-        let _clock = rig.on_device_with_latency(Duration::from_millis(30));
+        rig.set_latency(Duration::from_millis(30));
         rig.player.play();
 
         rig.render(3);
@@ -289,7 +322,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
         rig.player.play();
-        rig.render(18);
+        rig.render(8);
         rig.device_plays(10);
 
         rig.player.pause();
@@ -307,9 +340,9 @@ mod tests {
     #[test]
     fn after_a_resume_the_position_holds_at_the_resting_frame_until_the_new_audio_is_heard() {
         let directory = tempfile::tempdir().unwrap();
-        let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
+        let mut rig = Rig::new(&ramp_song(directory.path(), 12_000));
         rig.player.play();
-        rig.render(18);
+        rig.render(8);
         rig.device_plays(10);
         rig.player.pause();
         rig.render(2);
@@ -318,7 +351,8 @@ mod tests {
         rig.player.play();
         rig.render(1);
 
-        // 11 blocks are queued: the 2 of silence from the pause, then the one that played again.
+        // 11 blocks are queued: the 8 from before the pause, the 2 of silence from the pause, and
+        // the one that played again. The engine renders a block for each the device takes.
         let mut previous = resting;
         for _ in 0..11 {
             assert!(rig.playhead.reading().playing);
@@ -340,7 +374,7 @@ mod tests {
         rig.deck.seek(Duration::from_secs(1), SeekMode::Exact);
         render_until_event(&rig.deck, &mut rig.graph);
         rig.player.play();
-        rig.render(6);
+        rig.render(1);
         rig.device_plays(6);
         assert_eq!(rig.playhead.reading().frames, 48_000 + 6 * 256 - 96);
 
@@ -427,7 +461,7 @@ mod tests {
         let subscription = store.subscribe(QUEUE_CAPACITY);
         let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
         rig.player.play();
-        rig.render(18);
+        rig.render(8);
         rig.device_plays(10);
 
         publish(&[]);
@@ -448,7 +482,7 @@ mod tests {
         assert_eq!(published_position(&subscription), None);
 
         rig.player.play();
-        rig.render(18);
+        rig.render(8);
         rig.device_plays(10);
         publish(&[]);
         assert!(published_position(&subscription).is_some());

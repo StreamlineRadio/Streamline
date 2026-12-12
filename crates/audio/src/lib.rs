@@ -21,6 +21,7 @@ pub mod playhead;
 mod priority;
 #[cfg(all(test, debug_assertions))]
 mod rt_safety_tests;
+pub mod sink;
 #[cfg(test)]
 mod test_decks;
 #[cfg(test)]

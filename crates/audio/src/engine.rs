@@ -10,9 +10,11 @@ use assert_no_alloc::assert_no_alloc;
 use streamline_core::health::EngineReading;
 
 use crate::block_ring::BlockWriter;
+use crate::clock::ClockState;
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
 use crate::levels::LevelWriter;
 use crate::priority::promote_to_realtime;
+use crate::sink::{OutputSink, SinkControl, SinkCounters, SinkFeed, sink_link};
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
 
@@ -50,6 +52,9 @@ pub struct StatsSnapshot {
     pub device_underruns: u64,
     /// Oldest blocks the output ring dropped because the consumer fell behind.
     pub dropped_blocks: u64,
+    /// Newest blocks the output device's ring dropped because it had no room: the device
+    /// callback fell behind. They were never played.
+    pub sink_dropped_blocks: u64,
     /// Oldest levels the fan-out feed dropped because the fan-out thread fell behind.
     pub fan_out_dropped_levels: u64,
     /// Total time spent rendering.
@@ -75,6 +80,7 @@ impl From<StatsSnapshot> for EngineReading {
 pub struct StatsHandle {
     stats: Arc<EngineStats>,
     xruns: XrunCounters,
+    sink: Arc<SinkCounters>,
 }
 
 impl StatsHandle {
@@ -84,6 +90,7 @@ impl StatsHandle {
             late_blocks: self.xruns.late_blocks(),
             device_underruns: self.xruns.device_underruns(),
             dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
+            sink_dropped_blocks: self.sink.dropped_blocks(),
             fan_out_dropped_levels: self.stats.fan_out_dropped_levels.load(Ordering::Relaxed),
             render_nanos: self.stats.render_nanos.load(Ordering::Relaxed),
             realtime_priority: self.stats.realtime_priority.load(Ordering::Relaxed),
@@ -96,6 +103,8 @@ pub struct Engine {
     graphs: GraphSender,
     stats: Arc<EngineStats>,
     xruns: XrunCounters,
+    sink: Option<SinkControl>,
+    sink_counters: Arc<SinkCounters>,
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -112,11 +121,14 @@ impl Engine {
         let (graphs, receiver) = swap_channel();
         let stats = Arc::new(EngineStats::default());
         let xruns = XrunCounters::default();
+        let (sink, sink_feed) = sink_link();
+        let sink_counters = sink.counters();
         let running = Arc::new(AtomicBool::new(true));
         let render = RenderThread {
             graph: Box::new(graph),
             graphs: receiver,
             output,
+            sink: sink_feed,
             levels,
             stats: stats.clone(),
             xruns: xruns.clone(),
@@ -138,9 +150,19 @@ impl Engine {
             graphs,
             stats,
             xruns,
+            sink: Some(sink),
+            sink_counters,
             running,
             thread: Some(thread),
         })
+    }
+
+    /// The local output: plays the engine's out on an output device that becomes the engine's
+    /// clock. `clock` is the state the engine's clock follows, the one passed to
+    /// `Backend::clock`. There is one sink, so this returns `None` the second time.
+    pub fn output_sink(&mut self, clock: Arc<ClockState>) -> Option<OutputSink> {
+        let control = self.sink.take()?;
+        Some(OutputSink::new(clock, self.xruns(), control))
     }
 
     /// Swaps in a new graph at the next block. Gives it back when too many are pending.
@@ -169,6 +191,7 @@ impl Engine {
         StatsHandle {
             stats: Arc::clone(&self.stats),
             xruns: self.xruns.clone(),
+            sink: Arc::clone(&self.sink_counters),
         }
     }
 }
@@ -186,6 +209,7 @@ struct RenderThread {
     graph: Box<Graph>,
     graphs: GraphReceiver,
     output: BlockWriter,
+    sink: SinkFeed,
     levels: LevelWriter,
     stats: Arc<EngineStats>,
     xruns: XrunCounters,
@@ -225,6 +249,7 @@ impl RenderThread {
         if self.output.push(&block) {
             self.stats.dropped_blocks.fetch_add(1, Ordering::Relaxed);
         }
+        self.sink.push(&block);
         self.stats.blocks.fetch_add(1, Ordering::Relaxed);
     }
 }

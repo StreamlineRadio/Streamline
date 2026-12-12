@@ -10,19 +10,23 @@
 //! from the first test's output into `STREAMLINE_TEST_OUTPUT_DEVICE`. A null sink works too
 //! (`pactl load-module module-null-sink`), and plays nothing.
 
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_audio::backend::Backend;
 use streamline_audio::block_ring::{BlockReader, block_ring};
 use streamline_audio::clock::{ClockSource, ClockState};
-use streamline_audio::device::{DeviceOutput, DeviceWriter, list_output_devices};
+use streamline_audio::device::list_output_devices;
 use streamline_audio::engine::Engine;
 use streamline_audio::graph::{GraphBuilder, Node};
 use streamline_audio::levels::level_ring;
+use streamline_audio::limiter::LOOKAHEAD_FRAMES;
+use streamline_audio::master::{MasterHandle, add_master_bus};
+use streamline_audio::player::PlayerHandle;
 use streamline_audio::{BLOCK_FRAMES, Block, SAMPLE_RATE};
+use streamline_media::{Deck, DeckEvent, ReadGate};
 
 const DEVICE_ENV: &str = "STREAMLINE_TEST_OUTPUT_DEVICE";
 const TONE_HZ: f32 = 440.0;
@@ -52,14 +56,15 @@ fn chosen_device() -> Option<String> {
 struct Setup {
     engine: Engine,
     clock: Arc<ClockState>,
-    reader: BlockReader,
+    // The encoder side of the engine's output. Nothing reads it here.
+    _encoder_side: BlockReader,
 }
 
 fn start_engine() -> Setup {
     let clock = ClockState::new();
     let mut builder = GraphBuilder::new();
     let output_node = builder.add(Tone { phase: 0.0 });
-    let (writer, reader) = block_ring(64);
+    let (writer, encoder_side) = block_ring(64);
     let (levels, _levels_reader) = level_ring(8);
     let engine = Engine::start(
         builder.compile(output_node).unwrap(),
@@ -71,30 +76,20 @@ fn start_engine() -> Setup {
     Setup {
         engine,
         clock,
-        reader,
+        _encoder_side: encoder_side,
     }
 }
 
-/// Moves the engine's blocks to the device while the clock follows it. Before that the engine
-/// runs on the timer, ahead of the device, and its blocks would only pile up as latency.
-fn feed(
-    clock: Arc<ClockState>,
-    mut reader: BlockReader,
-    mut writer: DeviceWriter,
-    running: Arc<AtomicBool>,
-) -> JoinHandle<u64> {
-    thread::spawn(move || {
-        let mut dropped_blocks = 0;
-        while running.load(Ordering::Relaxed) {
-            while let Some(block) = reader.pop() {
-                if clock.source() == ClockSource::Device {
-                    dropped_blocks += u64::from(writer.push(&block));
-                }
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        dropped_blocks
-    })
+fn wait_for_device_clock(clock: &ClockState) {
+    // A sink that was suspended takes a while to deliver its first callback (SPK-02: 232 ms).
+    let first_callback_deadline = Instant::now() + Duration::from_secs(3);
+    while clock.source() != ClockSource::Device {
+        assert!(
+            Instant::now() < first_callback_deadline,
+            "the device never became the clock"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -131,22 +126,11 @@ fn real_device_list_has_ids_names_and_one_default() {
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
-    let setup = start_engine();
-    let mut output = DeviceOutput::new(setup.clock.clone(), setup.engine.xruns());
-    let device_id = chosen_device();
-    let writer = output.open(device_id.as_deref()).unwrap();
-    let running = Arc::new(AtomicBool::new(true));
-    let feeder = feed(setup.clock.clone(), setup.reader, writer, running.clone());
+    let mut setup = start_engine();
+    let mut sink = setup.engine.output_sink(setup.clock.clone()).unwrap();
+    sink.open(chosen_device().as_deref()).unwrap();
 
-    // A sink that was suspended takes a while to deliver its first callback (SPK-02: 232 ms).
-    let first_callback_deadline = Instant::now() + Duration::from_secs(3);
-    while setup.clock.source() != ClockSource::Device {
-        assert!(
-            Instant::now() < first_callback_deadline,
-            "the device never became the clock"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_device_clock(&setup.clock);
     let started = Instant::now();
     let started_frames = setup.clock.frames_consumed();
     let started_stats = setup.engine.stats();
@@ -156,14 +140,16 @@ fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
     let stats = setup.engine.stats();
     let rendered_blocks = stats.blocks - started_stats.blocks;
     println!(
-        "buffer {:?}, {consumed_frames} frames in {elapsed:?}, {rendered_blocks} blocks rendered, {} late, {} device underruns",
-        output.buffer_frames(),
+        "buffer {:?}, {consumed_frames} frames in {elapsed:?}, {rendered_blocks} blocks rendered, {} late, {} device underruns, {} frames queued, {} dropped",
+        sink.buffer_frames(),
         stats.late_blocks - started_stats.late_blocks,
-        stats.device_underruns
+        stats.device_underruns,
+        setup.clock.queued_frames(),
+        stats.sink_dropped_blocks,
     );
 
     assert_eq!(
-        output.buffer_frames(),
+        sink.buffer_frames(),
         Some(256),
         "the host did not accept 256 frames"
     );
@@ -180,57 +166,163 @@ fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
     // The first callbacks come in batches of a few blocks on some hosts. The ring starts with
     // silence for them, and the engine replaces every frame the device takes.
     assert_eq!(stats.device_underruns, 0, "the device ran the ring dry");
+    assert_eq!(stats.sink_dropped_blocks, 0);
+    assert!(setup.clock.queued_frames() > 0, "nothing reached the ring");
 
-    running.store(false, Ordering::Relaxed);
-    let dropped_blocks = feeder.join().unwrap();
-    assert_eq!(dropped_blocks, 0);
-    drop(output);
+    drop(sink);
     thread::sleep(Duration::from_millis(50));
     assert_eq!(setup.clock.source(), ClockSource::Timer);
     assert!(!setup.clock.is_lost(), "closing is not a loss");
+    assert_eq!(setup.clock.queued_frames(), 0);
 }
 
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_missing_id_fails_and_leaves_the_open_one_playing() {
-    let setup = start_engine();
-    let mut output = DeviceOutput::new(setup.clock.clone(), setup.engine.xruns());
-    let device_id = chosen_device();
-    let writer = output.open(device_id.as_deref()).unwrap();
-    let running = Arc::new(AtomicBool::new(true));
-    let feeder = feed(setup.clock.clone(), setup.reader, writer, running.clone());
-    thread::sleep(Duration::from_millis(500));
+    let mut setup = start_engine();
+    let mut sink = setup.engine.output_sink(setup.clock.clone()).unwrap();
+    sink.open(chosen_device().as_deref()).unwrap();
+    wait_for_device_clock(&setup.clock);
+    let blocks_before = setup.engine.stats().blocks;
 
     let listed_id = &list_output_devices().unwrap()[0].id;
-    let error = output.open(Some(&format!("{listed_id}-missing"))).err();
+    let error = sink.open(Some(&format!("{listed_id}-missing"))).err();
     println!("{error:?}");
     thread::sleep(Duration::from_millis(300));
 
     assert!(error.is_some());
     assert_eq!(setup.clock.source(), ClockSource::Device);
     assert!(!setup.clock.is_lost());
-    running.store(false, Ordering::Relaxed);
-    feeder.join().unwrap();
+    assert!(setup.engine.stats().blocks > blocks_before + 10);
+    assert_eq!(setup.engine.stats().sink_dropped_blocks, 0);
 }
 
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
-fn real_device_reopening_keeps_the_clock_on_the_device() {
-    let setup = start_engine();
-    let mut output = DeviceOutput::new(setup.clock.clone(), setup.engine.xruns());
+fn real_device_reopening_moves_the_sink_and_the_clock_to_the_new_stream() {
+    let mut setup = start_engine();
+    let mut sink = setup.engine.output_sink(setup.clock.clone()).unwrap();
     let device_id = chosen_device();
-    let writer = output.open(device_id.as_deref()).unwrap();
-    let running = Arc::new(AtomicBool::new(true));
-    let feeder = feed(setup.clock.clone(), setup.reader, writer, running.clone());
+    sink.open(device_id.as_deref()).unwrap();
+    wait_for_device_clock(&setup.clock);
     thread::sleep(Duration::from_millis(500));
-    assert_eq!(setup.clock.source(), ClockSource::Device);
+    let before = setup.engine.stats();
 
-    // The feeder still holds the first ring, so only the clock is checked here.
-    let _second_writer = output.open(device_id.as_deref()).unwrap();
+    sink.open(device_id.as_deref()).unwrap();
+    wait_for_device_clock(&setup.clock);
     thread::sleep(Duration::from_millis(500));
+    let after = setup.engine.stats();
+    println!(
+        "{} blocks, {} late, {} device underruns, {} dropped, {} frames queued",
+        after.blocks - before.blocks,
+        after.late_blocks - before.late_blocks,
+        after.device_underruns - before.device_underruns,
+        after.sink_dropped_blocks,
+        setup.clock.queued_frames(),
+    );
 
     assert_eq!(setup.clock.source(), ClockSource::Device);
     assert!(!setup.clock.is_lost());
-    running.store(false, Ordering::Relaxed);
-    feeder.join().unwrap();
+    assert_eq!(after.sink_dropped_blocks, 0);
+    // The new ring is the one being fed: its queue is what the engine keeps ahead of the device.
+    assert!(setup.clock.queued_frames() > 0, "the new ring got nothing");
+    assert_eq!(after.device_underruns, before.device_underruns);
+}
+
+#[test]
+#[ignore = "needs an audio device: run with --ignored --nocapture"]
+fn real_device_closing_hands_the_clock_back_to_the_timer() {
+    let mut setup = start_engine();
+    let mut sink = setup.engine.output_sink(setup.clock.clone()).unwrap();
+    sink.open(chosen_device().as_deref()).unwrap();
+    wait_for_device_clock(&setup.clock);
+
+    sink.close();
+    thread::sleep(Duration::from_millis(100));
+    let blocks = setup.engine.stats().blocks;
+    thread::sleep(Duration::from_millis(300));
+
+    assert_eq!(setup.clock.source(), ClockSource::Timer);
+    assert!(!setup.clock.is_lost());
+    assert!(
+        setup.engine.stats().blocks > blocks + 30,
+        "the engine stopped"
+    );
+    assert_eq!(setup.clock.queued_frames(), 0);
+}
+
+#[test]
+#[ignore = "needs an audio device: run with --ignored --nocapture"]
+fn real_device_playhead_is_the_song_the_device_has_played_less_what_is_queued_and_latent() {
+    let clock = ClockState::new();
+    let (deck, deck_output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+    let player = PlayerHandle::new(deck_output);
+    player.set_volume(0.05);
+    let mut builder = GraphBuilder::new();
+    let bus = add_master_bus(&mut builder, &MasterHandle::default());
+    let node = builder.add(player.node());
+    builder.connect(node, bus.input);
+    let playhead = player.playhead(clock.clone());
+    let (writer, _encoder_side) = block_ring(64);
+    let (levels, _levels_reader) = level_ring(8);
+    let mut engine = Engine::start(
+        builder.compile(bus.output).unwrap(),
+        Backend::Device.clock(clock.clone()),
+        writer,
+        levels,
+    )
+    .unwrap();
+    deck.load(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/audio")
+            .join("wav.wav"),
+    );
+    let loaded_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(event) = deck.events().try_recv() {
+            assert!(matches!(event, DeckEvent::Loaded { .. }), "{event:?}");
+            break;
+        }
+        assert!(Instant::now() < loaded_deadline, "the deck never loaded");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let mut sink = engine.output_sink(clock.clone()).unwrap();
+    sink.open(chosen_device().as_deref()).unwrap();
+    wait_for_device_clock(&clock);
+    thread::sleep(Duration::from_millis(300));
+
+    // What the engine keeps ahead of the device when the song starts is what the device plays
+    // first, so the song is heard that many frames after the start, less the lookahead the
+    // limiter holds back at the start of the song.
+    let consumed_at_play = clock.frames_consumed();
+    let queued_at_play = clock.queued_frames();
+    player.play();
+    thread::sleep(Duration::from_secs(1));
+
+    let consumed = clock.frames_consumed();
+    let reading = playhead.reading();
+    let latency_frames = clock.output_latency().as_secs_f64() * f64::from(SAMPLE_RATE);
+    let heard_by_the_device = (consumed - consumed_at_play)
+        .saturating_sub(queued_at_play)
+        .saturating_sub(LOOKAHEAD_FRAMES as u64);
+    let expected = heard_by_the_device as f64 - latency_frames;
+    println!(
+        "playing {}, position {} frames, expected {expected:.0} ({heard_by_the_device} played by the device less {latency_frames:.0} of latency), {} frames queued, {} dropped, {} device underruns",
+        reading.playing,
+        reading.frames,
+        clock.queued_frames(),
+        engine.stats().sink_dropped_blocks,
+        engine.stats().device_underruns,
+    );
+
+    assert!(reading.playing);
+    assert!(
+        (reading.frames as f64 - expected).abs() <= 2.0 * BLOCK_FRAMES as f64,
+        "the position is {} frames, the device played {expected:.0}",
+        reading.frames
+    );
+    assert!(
+        reading.frames > SAMPLE_RATE as u64 / 2,
+        "the song never played"
+    );
 }

@@ -94,10 +94,14 @@ pub struct ClockState {
     /// Goes up on every attach, so the engine clock notices a new device.
     generation: AtomicU64,
     attached: AtomicBool,
+    /// The device's error callback said it is gone. Only a new device ends this.
     lost: AtomicBool,
+    /// The watchdog gave up on a device that stopped calling back. Its next callback ends this.
+    stalled: AtomicBool,
     on_device: AtomicBool,
     frames: AtomicU64,
     output_latency_nanos: AtomicU64,
+    queued_frames: AtomicU64,
     /// Since `epoch`. Set at attach too, for the start grace.
     last_callback_nanos: AtomicU64,
     last_callback_frames: AtomicU64,
@@ -112,9 +116,11 @@ impl ClockState {
             generation: AtomicU64::new(0),
             attached: AtomicBool::new(false),
             lost: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
             on_device: AtomicBool::new(false),
             frames: AtomicU64::new(0),
             output_latency_nanos: AtomicU64::new(0),
+            queued_frames: AtomicU64::new(0),
             last_callback_nanos: AtomicU64::new(0),
             last_callback_frames: AtomicU64::new(0),
         })
@@ -136,10 +142,12 @@ impl ClockState {
     pub fn attach(&self) {
         self.frames.store(0, Ordering::Relaxed);
         self.output_latency_nanos.store(0, Ordering::Relaxed);
+        self.queued_frames.store(0, Ordering::Relaxed);
         self.last_callback_frames.store(0, Ordering::Relaxed);
         self.last_callback_nanos
             .store(self.now_nanos(), Ordering::Relaxed);
         self.lost.store(false, Ordering::Release);
+        self.stalled.store(false, Ordering::Release);
         self.attached.store(true, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);
     }
@@ -150,12 +158,23 @@ impl ClockState {
     }
 
     /// From the device callback, after it consumed `frames`. Lock-free and allocation-free.
+    ///
+    /// A callback after the watchdog gave up on the device brings it back, as if it had attached
+    /// again: the engine follows it for the frames it takes from here on.
     pub fn advance(&self, frames: u32) {
+        let resumed = self.stalled.load(Ordering::Acquire);
+        if resumed {
+            self.frames.store(0, Ordering::Relaxed);
+        }
         self.last_callback_nanos
             .store(self.now_nanos(), Ordering::Relaxed);
         self.last_callback_frames
             .store(u64::from(frames), Ordering::Release);
         self.frames.fetch_add(u64::from(frames), Ordering::Release);
+        if resumed {
+            self.generation.fetch_add(1, Ordering::Release);
+            self.stalled.store(false, Ordering::Release);
+        }
     }
 
     /// From the device callback: how long after the callback the audio it hands over is heard,
@@ -177,7 +196,26 @@ impl ClockState {
         }
     }
 
-    /// Frames the clock device consumed since it attached.
+    /// From the render thread, right after it pushed a block into the clock device's ring: the
+    /// frames the ring holds. Lock-free and allocation-free.
+    pub fn set_queued_frames(&self, frames: usize) {
+        self.queued_frames.store(frames as u64, Ordering::Relaxed);
+    }
+
+    /// The frames rendered for the clock device that it has not taken yet, as of the last block
+    /// the engine pushed. What the device took since is not subtracted, so this reads up to one
+    /// callback high. The frames the device took are on their way to the speakers for
+    /// `output_latency`, which is where the host's own buffer is. Zero on the timer, where
+    /// nothing is played.
+    pub fn queued_frames(&self) -> u64 {
+        match self.source() {
+            ClockSource::Device => self.queued_frames.load(Ordering::Relaxed),
+            ClockSource::Timer => 0,
+        }
+    }
+
+    /// Frames the clock device consumed since it attached, or since it called back again after a
+    /// stall.
     pub fn frames_consumed(&self) -> u64 {
         self.frames.load(Ordering::Acquire)
     }
@@ -187,9 +225,9 @@ impl ClockState {
         self.lost.store(true, Ordering::Release);
     }
 
-    /// The clock device stopped calling back or reported an error since it was attached.
+    /// The clock device reported an error, or has stopped calling back and hasn't started again.
     pub fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Acquire)
+        self.lost.load(Ordering::Acquire) || self.stalled.load(Ordering::Acquire)
     }
 
     pub fn source(&self) -> ClockSource {
@@ -200,7 +238,7 @@ impl ClockState {
         }
     }
 
-    /// Whether the attached device still counts as alive, and marks it lost when it doesn't.
+    /// Whether the attached device still counts as alive, and marks it stalled when it doesn't.
     fn device_alive(&self) -> bool {
         if !self.attached.load(Ordering::Acquire) || self.is_lost() {
             return false;
@@ -217,7 +255,7 @@ impl ClockState {
             .now_nanos()
             .saturating_sub(self.last_callback_nanos.load(Ordering::Relaxed));
         if Duration::from_nanos(silent_for) > allowed {
-            self.lose();
+            self.stalled.store(true, Ordering::Release);
             return false;
         }
         true
@@ -446,6 +484,48 @@ mod tests {
     }
 
     #[test]
+    fn the_queued_frames_are_zero_on_the_timer_whatever_the_render_thread_said() {
+        let state = ClockState::new();
+        state.set_queued_frames(1_024);
+
+        assert_eq!(state.queued_frames(), 0);
+    }
+
+    #[test]
+    fn on_the_device_the_queued_frames_are_what_the_render_thread_said() {
+        let state = ClockState::new();
+        let _clock = clock_on_device(&state);
+
+        state.set_queued_frames(1_024);
+
+        assert_eq!(state.queued_frames(), 1_024);
+    }
+
+    #[test]
+    fn a_new_device_starts_with_nothing_queued() {
+        let state = ClockState::new();
+        let _clock = clock_on_device(&state);
+        state.set_queued_frames(1_024);
+
+        state.attach();
+
+        assert_eq!(state.queued_frames(), 0);
+    }
+
+    #[test]
+    fn nothing_is_queued_once_the_timer_takes_over() {
+        let state = ClockState::new();
+        let mut clock = clock_on_device(&state);
+        state.set_queued_frames(1_024);
+
+        state.lose();
+        clock.wait();
+
+        assert_eq!(state.source(), ClockSource::Timer);
+        assert_eq!(state.queued_frames(), 0);
+    }
+
+    #[test]
     fn the_output_latency_is_zero_on_the_timer_whatever_the_device_said() {
         let state = ClockState::new();
         state.set_output_latency(Duration::from_millis(30));
@@ -598,6 +678,47 @@ mod tests {
         state.tick(START_GRACE);
         assert!(state.device_alive());
         state.tick(Duration::from_millis(1));
+        clock.wait();
+
+        assert!(state.is_lost());
+        assert_eq!(state.source(), ClockSource::Timer);
+    }
+
+    #[test]
+    fn a_device_that_calls_back_after_a_stall_is_followed_for_the_frames_it_takes_from_then_on() {
+        let state = ClockState::new();
+        let mut clock = EngineClock::new(state.clone());
+        state.attach();
+        for _ in 0..10 {
+            state.advance(BLOCK_FRAMES as u32);
+            clock.wait();
+        }
+        assert_eq!(state.source(), ClockSource::Device);
+
+        thread::sleep(WATCHDOG + Duration::from_millis(50));
+        clock.wait();
+        assert!(state.is_lost());
+        assert_eq!(state.source(), ClockSource::Timer);
+        state.advance(2 * BLOCK_FRAMES as u32);
+        let due = [clock.wait(), clock.wait()];
+
+        assert_eq!(due, [1, 1], "not the 12 blocks since it attached");
+        assert!(!state.is_lost());
+        assert_eq!(state.source(), ClockSource::Device);
+    }
+
+    #[test]
+    fn a_device_that_reported_an_error_stays_lost_whatever_its_callbacks_do() {
+        let state = ClockState::new();
+        let mut clock = EngineClock::new(state.clone());
+        state.attach();
+        state.advance(BLOCK_FRAMES as u32);
+        clock.wait();
+
+        state.lose();
+        state.advance(BLOCK_FRAMES as u32);
+        // The block the device took first, then the loss.
+        clock.wait();
         clock.wait();
 
         assert!(state.is_lost());

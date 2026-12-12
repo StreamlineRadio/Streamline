@@ -67,13 +67,6 @@ impl Ring {
         dropped
     }
 
-    /// The slots waiting to be popped.
-    fn queued(&self) -> usize {
-        let read = self.read.load(Ordering::Acquire);
-        let write = self.write.load(Ordering::Acquire);
-        write.saturating_sub(read).min(self.capacity) as usize
-    }
-
     /// Takes the oldest slot, which `load` reads, if there is one. Only one thread may pop.
     pub(crate) fn pop_with<T>(&self, load: impl Fn(&[AtomicU32]) -> T) -> Option<T> {
         loop {
@@ -113,13 +106,6 @@ pub struct BlockWriter {
 }
 
 impl BlockWriter {
-    /// A handle that counts the blocks still queued, for a thread that doesn't own the writer.
-    pub fn depth(&self) -> QueueDepth {
-        QueueDepth {
-            ring: Arc::clone(&self.ring),
-        }
-    }
-
     /// Appends a block. When the ring is full, the oldest block is dropped to make room and
     /// this returns true.
     pub fn push(&mut self, block: &Block) -> bool {
@@ -133,18 +119,6 @@ impl BlockWriter {
 
 pub struct BlockReader {
     ring: Arc<Ring>,
-}
-
-/// How many blocks a ring holds right now. Reading it never blocks or allocates.
-#[derive(Clone)]
-pub struct QueueDepth {
-    ring: Arc<Ring>,
-}
-
-impl QueueDepth {
-    pub fn blocks(&self) -> usize {
-        self.ring.queued()
-    }
 }
 
 impl BlockReader {
@@ -195,32 +169,6 @@ mod tests {
         assert_eq!(reader.pop(), Some(filled(2.0)));
         assert_eq!(reader.pop(), Some(filled(3.0)));
         assert_eq!(reader.pop(), None);
-    }
-
-    #[test]
-    fn the_depth_counts_the_blocks_waiting_to_be_popped() {
-        let (mut writer, mut reader) = block_ring(3);
-        let depth = writer.depth();
-        assert_eq!(depth.blocks(), 0);
-
-        writer.push(&filled(1.0));
-        writer.push(&filled(2.0));
-        assert_eq!(depth.blocks(), 2);
-
-        reader.pop();
-        assert_eq!(depth.blocks(), 1);
-    }
-
-    #[test]
-    fn the_depth_stops_at_the_capacity_when_the_oldest_blocks_are_dropped() {
-        let (mut writer, _reader) = block_ring(2);
-        let depth = writer.depth();
-
-        for value in [1.0, 2.0, 3.0, 4.0] {
-            writer.push(&filled(value));
-        }
-
-        assert_eq!(depth.blocks(), 2);
     }
 
     #[test]

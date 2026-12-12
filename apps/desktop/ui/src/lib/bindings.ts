@@ -8,6 +8,25 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	appVersion: (options?: InvokeOptions) => __TAURI_INVOKE<string>("app_version", undefined, options),
+	layoutList: (options?: InvokeOptions) => __TAURI_INVOKE<LayoutSummary[]>("layout_list", undefined, options),
+	/** The layout with its module windows. `null` when there is no such layout. */
+	layoutLoad: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_load", { layoutId }, options),
+	/**
+	 * The layout the app restored at startup, or the last one saved as active. `null` on a first
+	 * run, before the first layout is saved.
+	 */
+	layoutActive: (options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_active", undefined, options),
+	/** Saves the layout and replaces its module windows. An active layout becomes the active one. */
+	layoutSave: (layout: Layout, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
+	/**
+	 * Changes one module window of the active layout, such as its position, size or settings. The
+	 * database follows once nothing has changed for half a second.
+	 */
+	layoutUpdateInstance: (instanceId: string, patch: InstancePatch_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<void>("layout_update_instance", { instanceId, patch }, options),
+	/** The layout as JSON text, to write to a file. */
+	layoutExport: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("layout_export", { layoutId }, options),
+	/** Reads an exported layout. The copy has new ids and is not saved yet. */
+	layoutImport: (json: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout>("layout_import", { json }, options),
 	/**
 	 * Stores a stream password under `secret_ref`, the key the encoder config refers to. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
@@ -82,11 +101,81 @@ export type FileFilter = {
 	extensions: string[],
 };
 
+/**  The fields of a module window to change. A field left out stays as it is. */
+export type InstancePatch = InstancePatch_Serialize | InstancePatch_Deserialize;
+
+/**  The fields of a module window to change. A field left out stays as it is. */
+export type InstancePatch_Deserialize = {
+	title?: string | null,
+	x?: number | null,
+	y?: number | null,
+	width?: number | null,
+	height?: number | null,
+	zIndex?: number | null,
+	minimized?: boolean | null,
+	settingsJson?: string | null,
+};
+
+/**  The fields of a module window to change. A field left out stays as it is. */
+export type InstancePatch_Serialize = {
+	title: string | null,
+	x: number | null,
+	y: number | null,
+	width: number | null,
+	height: number | null,
+	zIndex: number | null,
+	minimized: boolean | null,
+	settingsJson: string | null,
+};
+
+/**
+ *  A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which
+ *  a JS number holds exactly.
+ */
+export type Layout = {
+	id: string,
+	name: string,
+	isActive: boolean,
+	createdAt: number,
+	updatedAt: number,
+	instances: ModuleInstance[],
+};
+
+export type LayoutError = { kind: "notFound"; message: string } | { kind: "invalidJson"; message: string } | 
+/**  Instance ids are unique across all layouts, so a copy needs new ones. */
+{ kind: "instanceIdTaken"; message: string } | { kind: "db"; message: string };
+
+/**  A layout without its module windows, as listed. */
+export type LayoutSummary = {
+	id: string,
+	name: string,
+	isActive: boolean,
+	createdAt: number,
+	updatedAt: number,
+};
+
 export type LiveValue = {
 	instance: string,
 	interface: string,
 	field: string,
 	value: unknown,
+};
+
+/**
+ *  A module window in a layout. The layout is the key it is listed and replaced by. Positions
+ *  and sizes are in pixels. It is also the shape the webview and layout exports use.
+ */
+export type ModuleInstance = {
+	id: string,
+	moduleId: string,
+	title: string,
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+	zIndex: number,
+	minimized: boolean,
+	settingsJson: string,
 };
 
 /**  A toast as the webview gets it, in the `open` list of the toasts interface. */

@@ -90,6 +90,25 @@ fn popout_window_cannot_reach_the_secrets() {
 }
 
 #[test]
+fn popout_window_cannot_reach_the_layouts() {
+    for command in [
+        "layout_list",
+        "layout_load",
+        "layout_active",
+        "layout_save",
+        "layout_update_instance",
+        "layout_export",
+        "layout_import",
+    ] {
+        let denied = invoke_from("module-deck-1", command).expect_err(command);
+        assert!(
+            denied.to_string().contains("not allowed"),
+            "{command}: {denied}"
+        );
+    }
+}
+
+#[test]
 fn only_the_main_window_closes_toasts() {
     let denied = invoke_from("module-deck-1", "toast_close").expect_err("pop-out closed a toast");
     assert!(denied.to_string().contains("not allowed"), "{denied}");

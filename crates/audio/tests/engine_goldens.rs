@@ -1,0 +1,304 @@
+//! Engine goldens: a fixed set of graphs is rendered offline and compared sample by sample with
+//! the WAV files in `tests/goldens/`. A change in what the graph, the master bus or the limiter
+//! do to a signal shows up here as a failing test.
+//!
+//! The sources are synthetic and generated here. A graph with a player node would depend on the
+//! deck's decode thread, which offline render does not wait for.
+//!
+//! After a change that is meant to alter the output, rewrite the references and review them:
+//! `STREAMLINE_UPDATE_GOLDENS=1 cargo test -p streamline-audio --test engine_goldens`
+
+use std::env;
+use std::f64::consts::TAU;
+use std::fs;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use streamline_audio::graph::{GraphBuilder, Node};
+use streamline_audio::master::{MasterHandle, add_master_bus};
+use streamline_audio::offline::{Rendered, Script, render};
+use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
+
+/// The largest difference allowed between a rendered sample and its reference, about -80 dBFS.
+/// The limiter's release rate comes from `f32::exp`, which each platform's math library computes,
+/// and a rate one step in the last place off moves a rendered sample by up to 6.2e-5. Nothing
+/// else varies between platforms in a way that matters: the graph and the master only add,
+/// multiply and divide, and another math library's sine differs in the 16th digit, which the
+/// cast to `f32` drops.
+const TOLERANCE: f32 = 1e-4;
+const UPDATE_VARIABLE: &str = "STREAMLINE_UPDATE_GOLDENS";
+/// The bytes `Rendered::write_wav` writes before the samples.
+const WAV_HEADER_BYTES: usize = 58;
+const FRAMES_PER_MILLISECOND: u64 = SAMPLE_RATE as u64 / 1_000;
+
+fn at_millisecond(count: u64) -> u64 {
+    count * FRAMES_PER_MILLISECOND
+}
+
+/// A sine with its own amplitude per channel, silent outside the frames it is heard in.
+struct Tone {
+    frequency: f64,
+    amplitude: [f32; CHANNELS],
+    heard: Range<u64>,
+    frame: u64,
+}
+
+impl Tone {
+    fn new(frequency: f64, amplitude: [f32; CHANNELS]) -> Self {
+        Self {
+            frequency,
+            amplitude,
+            heard: 0..u64::MAX,
+            frame: 0,
+        }
+    }
+
+    fn heard_between(mut self, milliseconds: Range<u64>) -> Self {
+        self.heard = at_millisecond(milliseconds.start)..at_millisecond(milliseconds.end);
+        self
+    }
+}
+
+impl Node for Tone {
+    fn process(&mut self, _input: &Block, output: &mut Block) {
+        for index in 0..BLOCK_FRAMES {
+            let sample = if self.heard.contains(&self.frame) {
+                (TAU * self.frequency * self.frame as f64 / f64::from(SAMPLE_RATE)).sin() as f32
+            } else {
+                0.0
+            };
+            for (channel, amplitude) in output.iter_mut().zip(self.amplitude) {
+                channel[index] = amplitude * sample;
+            }
+            self.frame += 1;
+        }
+    }
+}
+
+/// Single-frame spikes, the same on both channels, as `(frame, value)`.
+struct Impulses {
+    spikes: Vec<(u64, f32)>,
+    frame: u64,
+}
+
+impl Impulses {
+    fn new(spikes: &[(u64, f32)]) -> Self {
+        Self {
+            spikes: spikes.to_vec(),
+            frame: 0,
+        }
+    }
+}
+
+impl Node for Impulses {
+    fn process(&mut self, _input: &Block, output: &mut Block) {
+        for index in 0..BLOCK_FRAMES {
+            let value = self
+                .spikes
+                .iter()
+                .find(|(frame, _)| *frame == self.frame)
+                .map_or(0.0, |(_, value)| *value);
+            for channel in output.iter_mut() {
+                channel[index] = value;
+            }
+            self.frame += 1;
+        }
+    }
+}
+
+struct Gain(f32);
+
+impl Node for Gain {
+    fn process(&mut self, input: &Block, output: &mut Block) {
+        for (output_channel, input_channel) in output.iter_mut().zip(input) {
+            for (output_sample, input_sample) in output_channel.iter_mut().zip(input_channel) {
+                *output_sample = input_sample * self.0;
+            }
+        }
+    }
+}
+
+fn golden_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/goldens")
+        .join(format!("{name}.wav"))
+}
+
+fn assert_matches_golden(name: &str, rendered: &Rendered) {
+    let path = golden_path(name);
+    if env::var_os(UPDATE_VARIABLE).is_some() {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        rendered.write_wav(&path).unwrap();
+        return;
+    }
+
+    let bytes = fs::read(&path).unwrap_or_else(|err| {
+        panic!(
+            "no reference {}: {err}. Write it with {UPDATE_VARIABLE}=1",
+            path.display()
+        )
+    });
+    let reference: Vec<f32> = bytes[WAV_HEADER_BYTES..]
+        .as_chunks::<{ size_of::<f32>() }>()
+        .0
+        .iter()
+        .map(|sample| f32::from_le_bytes(*sample))
+        .collect();
+    assert_eq!(
+        reference.len(),
+        rendered.frames() * CHANNELS,
+        "{name}: samples in the reference and in the render"
+    );
+
+    let mut mismatches = Vec::new();
+    for frame in 0..rendered.frames() {
+        for channel in 0..CHANNELS {
+            let expected = reference[frame * CHANNELS + channel];
+            let actual = rendered.channel(channel)[frame];
+            let within_tolerance = (actual - expected).abs() <= TOLERANCE;
+            if !within_tolerance {
+                mismatches.push((frame, channel, expected, actual));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{name}: {} samples are more than {TOLERANCE} from the reference. The first, as \
+         (frame, channel, reference, rendered): {:?}. If the change is meant, rewrite the \
+         references with {UPDATE_VARIABLE}=1",
+        mismatches.len(),
+        mismatches[0]
+    );
+}
+
+/// Fan-in and fan-out: a tone feeds the bus directly and through a gain, a second tone with
+/// unequal channels feeds it too, and the bus halves the sum.
+fn render_bus_sum() -> Rendered {
+    let mut builder = GraphBuilder::new();
+    let bus = builder.add(Gain(0.5));
+    let low = builder.add(Tone::new(330.0, [0.4, 0.4]));
+    let low_halved = builder.add(Gain(0.5));
+    let high = builder.add(Tone::new(1_000.0, [0.3, 0.1]));
+    builder.connect(low, bus);
+    builder.connect(low, low_halved);
+    builder.connect(low_halved, bus);
+    builder.connect(high, bus);
+    let mut graph = builder.compile(bus).unwrap();
+
+    render(&mut graph, Duration::from_millis(40), Script::new()).unwrap()
+}
+
+/// A tone under the ceiling through the master bus while the level drops and the master is muted
+/// and unmuted. Each change ramps over 10 ms.
+fn render_master_level_and_mute() -> Rendered {
+    let master = MasterHandle::default();
+    let mut builder = GraphBuilder::new();
+    let bus = add_master_bus(&mut builder, &master);
+    let tone = builder.add(Tone::new(440.0, [0.5, 0.25]));
+    builder.connect(tone, bus.input);
+    let mut graph = builder.compile(bus.output).unwrap();
+
+    render(
+        &mut graph,
+        Duration::from_millis(100),
+        Script::new()
+            .at(Duration::from_millis(10), || master.set_level(0.5))
+            .at(Duration::from_millis(40), || master.set_muted(true))
+            .at(Duration::from_millis(70), || master.set_muted(false)),
+    )
+    .unwrap()
+}
+
+/// A quiet tone, then a hot one for 30 ms, then quiet again: the limiter's attack, its hold and
+/// the start of its release.
+fn render_limiter_hot_tone() -> Rendered {
+    let master = MasterHandle::default();
+    let mut builder = GraphBuilder::new();
+    let bus = add_master_bus(&mut builder, &master);
+    let quiet = builder.add(Tone::new(220.0, [0.2, 0.2]));
+    let hot = builder.add(Tone::new(997.0, [4.0, 2.0]).heard_between(20..50));
+    builder.connect(quiet, bus.input);
+    builder.connect(hot, bus.input);
+    let mut graph = builder.compile(bus.output).unwrap();
+
+    render(&mut graph, Duration::from_millis(120), Script::new()).unwrap()
+}
+
+/// Spikes of both polarities over a quiet tone, one just over the ceiling and two close together.
+fn render_limiter_transients() -> Rendered {
+    let master = MasterHandle::default();
+    let mut builder = GraphBuilder::new();
+    let bus = add_master_bus(&mut builder, &master);
+    let quiet = builder.add(Tone::new(220.0, [0.3, 0.3]));
+    let spikes = builder.add(Impulses::new(&[
+        (at_millisecond(20), 2.0),
+        (at_millisecond(40), -3.0),
+        (at_millisecond(60), 0.95),
+        (at_millisecond(80), 1.5),
+        (at_millisecond(80) + 50, 1.5),
+    ]));
+    builder.connect(quiet, bus.input);
+    builder.connect(spikes, bus.input);
+    let mut graph = builder.compile(bus.output).unwrap();
+
+    render(&mut graph, Duration::from_millis(100), Script::new()).unwrap()
+}
+
+/// Three sources mixed into the master bus, loud enough together to reach the limiter. The level
+/// comes down below the ceiling and goes back, then the master is muted.
+fn render_master_bus_mix() -> Rendered {
+    let master = MasterHandle::default();
+    let mut builder = GraphBuilder::new();
+    let bus = add_master_bus(&mut builder, &master);
+    let mix = builder.add(Gain(1.0));
+    let low = builder.add(Tone::new(330.0, [0.7, 0.7]));
+    let low_trimmed = builder.add(Gain(0.8));
+    let high = builder.add(Tone::new(1_000.0, [0.6, 0.3]).heard_between(30..120));
+    let spikes = builder.add(Impulses::new(&[
+        (at_millisecond(10), 1.0),
+        (at_millisecond(50), -1.0),
+    ]));
+    builder.connect(low, mix);
+    builder.connect(low, low_trimmed);
+    builder.connect(low_trimmed, mix);
+    builder.connect(high, mix);
+    builder.connect(spikes, mix);
+    builder.connect(mix, bus.input);
+    let mut graph = builder.compile(bus.output).unwrap();
+
+    render(
+        &mut graph,
+        Duration::from_millis(120),
+        Script::new()
+            .at(Duration::from_millis(60), || master.set_level(0.4))
+            .at(Duration::from_millis(90), || master.set_level(1.0))
+            .at(Duration::from_millis(105), || master.set_muted(true)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_bus_sum_matches_its_golden() {
+    assert_matches_golden("bus_sum", &render_bus_sum());
+}
+
+#[test]
+fn the_master_level_and_mute_match_their_golden() {
+    assert_matches_golden("master_level_and_mute", &render_master_level_and_mute());
+}
+
+#[test]
+fn the_limiter_on_a_hot_tone_matches_its_golden() {
+    assert_matches_golden("limiter_hot_tone", &render_limiter_hot_tone());
+}
+
+#[test]
+fn the_limiter_on_transients_matches_its_golden() {
+    assert_matches_golden("limiter_transients", &render_limiter_transients());
+}
+
+#[test]
+fn the_master_bus_mix_matches_its_golden() {
+    assert_matches_golden("master_bus_mix", &render_master_bus_mix());
+}

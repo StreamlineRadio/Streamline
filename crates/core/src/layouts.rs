@@ -7,7 +7,9 @@
 //! covers yet at shutdown.
 
 use std::collections::HashSet;
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -186,6 +188,14 @@ impl State {
     }
 }
 
+/// What a save took the active layout's place from, to put back if the write fails.
+struct Replaced {
+    previous: Option<Layout>,
+    previous_revision: u64,
+    /// The revision the save made, which covers the saved layout.
+    revision: u64,
+}
+
 type Committed = oneshot::Receiver<Result<(), streamline_db::Error>>;
 
 impl Layouts {
@@ -250,16 +260,16 @@ impl Layouts {
     /// windows share an id, or use the id of a window in another layout, is refused: those ids
     /// are unique across all layouts.
     ///
-    /// Saving an active layout makes it the active one, in memory too, once the write has
-    /// committed. A write that fails leaves the active layout as it was. When another layout
-    /// takes over as the active one, the changes the old one was still waiting to save are
-    /// written first.
+    /// Saving an active layout makes it the active one in memory as soon as the write is
+    /// queued, so changes made while it commits land on it. When another layout takes over, the
+    /// changes the old one was still waiting to save are written first. If the write fails, the
+    /// previous active layout comes back, unless a change was made in the meantime.
     pub fn save(&self, mut layout: Layout) -> Result<(), LayoutError> {
         if let Some(created_at) = self.inner.check_before_save(&layout)? {
             layout.created_at = created_at;
         }
         layout.updated_at = now_millis();
-        let (old_active_write, committed) = {
+        let (old_active_write, committed, replaced) = {
             let mut state = lock(&self.inner.state);
             let is_active_layout = state
                 .active
@@ -270,30 +280,45 @@ impl Layouts {
                 .active
                 .as_ref()
                 .filter(|_| takes_over && state.is_dirty())
-                .map(|active| self.inner.queue_write(active))
+                .map(|active| {
+                    self.inner
+                        .queue_write(active)
+                        .map(|queued| (queued, state.revision))
+                })
                 .transpose()?;
             let committed = self.inner.queue_write(&layout)?;
-            if takes_over || is_active_layout {
+            let replaced = (layout.is_active || is_active_layout).then(|| {
+                let previous_revision = state.revision;
                 state.cancel_timer();
-            }
-            (old_active_write, committed)
+                state.revision += 1;
+                let previous = mem::replace(&mut state.active, layout.is_active.then_some(layout));
+                Replaced {
+                    previous,
+                    previous_revision,
+                    revision: state.revision,
+                }
+            });
+            (old_active_write, committed, replaced)
         };
-        if let Some(old_active_write) = old_active_write
-            && let Err(err) = committed_result(old_active_write.blocking_recv())
-        {
-            tracing::warn!(%err, "cannot save the layout that was active");
+        if let Some((old_active_write, revision)) = old_active_write {
+            match committed_result(old_active_write.blocking_recv()) {
+                Ok(()) => self.inner.mark_saved(revision),
+                Err(err) => tracing::warn!(%err, "cannot save the layout that was active"),
+            }
         }
-        committed_result(committed.blocking_recv())?;
-        let mut state = lock(&self.inner.state);
-        let was_active = state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.id == layout.id);
-        if layout.is_active || was_active {
-            state.active = layout.is_active.then_some(layout);
-            state.saved_revision = state.revision;
+        let result = committed_result(committed.blocking_recv());
+        if let Some(replaced) = replaced {
+            let mut state = lock(&self.inner.state);
+            match result {
+                Ok(()) => state.saved_revision = state.saved_revision.max(replaced.revision),
+                Err(_) if state.revision == replaced.revision => {
+                    state.active = replaced.previous;
+                    state.revision = replaced.previous_revision;
+                }
+                Err(_) => {}
+            }
         }
-        Ok(())
+        result
     }
 
     /// Changes one module window of the active layout and schedules a save. Does nothing
@@ -334,29 +359,37 @@ impl Layouts {
     }
 
     /// Writes every change that no commit covers yet: one still waiting out its debounce, or
-    /// one whose write failed. Waits for the commit.
+    /// one whose write failed. Waits for the commit, and for room in a full writer queue.
     pub fn flush(&self) {
-        let queued = {
-            let mut state = lock(&self.inner.state);
-            state.cancel_timer();
-            let revision = state.revision;
-            state
-                .active
-                .as_ref()
-                .filter(|_| state.is_dirty())
-                .map(|active| {
-                    self.inner
-                        .queue_write(active)
-                        .map(|queued| (queued, revision))
-                })
-        };
-        match queued {
-            Some(Ok((queued, revision))) => match committed_result(queued.blocking_recv()) {
-                Ok(()) => self.inner.mark_saved(revision),
-                Err(err) => tracing::warn!(%err, "cannot save the layout"),
-            },
-            Some(Err(err)) => tracing::warn!(%err, "cannot save the layout"),
-            None => {}
+        loop {
+            let queued = {
+                let mut state = lock(&self.inner.state);
+                state.cancel_timer();
+                let revision = state.revision;
+                state
+                    .active
+                    .as_ref()
+                    .filter(|_| state.is_dirty())
+                    .map(|active| {
+                        self.inner
+                            .queue_write(active)
+                            .map(|queued| (queued, revision))
+                    })
+            };
+            match queued {
+                None => return,
+                Some(Err(streamline_db::Error::WriterFull)) => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Some(Err(err)) => return tracing::warn!(%err, "cannot save the layout"),
+                Some(Ok((queued, revision))) => {
+                    match committed_result(queued.blocking_recv()) {
+                        Ok(()) => self.inner.mark_saved(revision),
+                        Err(err) => tracing::warn!(%err, "cannot save the layout"),
+                    }
+                    return;
+                }
+            }
         }
     }
 }
@@ -408,13 +441,13 @@ impl Inner {
 
     /// Queues the write and returns at once. Callers hold the state lock while they queue, so
     /// writes reach the writer in the order the state changed.
-    fn queue_write(&self, layout: &Layout) -> Result<Committed, LayoutError> {
+    fn queue_write(&self, layout: &Layout) -> Result<Committed, streamline_db::Error> {
         let row = layout.row();
         let instances = layout.instances.clone();
-        Ok(self.db_writer.write(move |conn| {
+        self.db_writer.write(move |conn| {
             streamline_db::layouts::save(conn, &row)?;
             streamline_db::module_instances::replace(conn, &row.id, &instances)
-        })?)
+        })
     }
 }
 
@@ -500,6 +533,21 @@ mod tests {
                 module_instances::list(&conn, id).unwrap(),
                 layout.updated_at,
             ))
+        }
+
+        /// Holds the writer inside a write until the returned sender is dropped or sent to.
+        fn stall_writer(&self) -> mpsc::Sender<()> {
+            let (started, wait_for_start) = mpsc::channel();
+            let (release, wait_for_release) = mpsc::channel::<()>();
+            self.db_writer
+                .write(move |_| {
+                    started.send(()).unwrap();
+                    let _ = wait_for_release.recv();
+                    Ok(())
+                })
+                .unwrap();
+            wait_for_start.recv().unwrap();
+            release
         }
 
         /// Runs SQL on the writer, like a write of another part of the app would.
@@ -757,17 +805,7 @@ mod tests {
         let fixture = running();
         let layouts = fixture.open(SAVE_DEBOUNCE);
         layouts.save(layout("main", true)).unwrap();
-        let (started, wait_for_start) = mpsc::channel();
-        let (release, wait_for_release) = mpsc::channel::<()>();
-        fixture
-            .db_writer
-            .write(move |_| {
-                started.send(()).unwrap();
-                let _ = wait_for_release.recv();
-                Ok(())
-            })
-            .unwrap();
-        wait_for_start.recv().unwrap();
+        let release = fixture.stall_writer();
         let rival = fixture
             .db_writer
             .write(|conn| {
@@ -1133,5 +1171,80 @@ mod tests {
             .collect();
         assert_eq!(active, ["b"]);
         assert_eq!(layouts.active().unwrap().id, "b");
+    }
+
+    #[test]
+    fn a_change_made_while_a_save_commits_lands_on_the_new_layout() {
+        let fixture = paused();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.save(layout("a", true)).unwrap();
+        let release = fixture.stall_writer();
+        let saving = {
+            let layouts = layouts.clone();
+            std::thread::spawn(move || layouts.save(layout("b", true)))
+        };
+        wait_until(|| layouts.active().is_some_and(|active| active.id == "b"));
+
+        layouts.update_instance("b-deck", move_to(99.0));
+        release.send(()).unwrap();
+        saving.join().unwrap().unwrap();
+
+        assert_eq!(layouts.active().unwrap().instances[0].x, 99.0);
+        advance(&fixture, SAVE_DEBOUNCE);
+        wait_until(|| fixture.stored_instance("b", "b-deck").unwrap().x == 99.0);
+    }
+
+    #[test]
+    fn a_slow_switch_is_not_overtaken_by_a_write_of_the_old_layout() {
+        let fixture = paused();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.save(layout("a", true)).unwrap();
+        let release = fixture.stall_writer();
+        let saving = {
+            let layouts = layouts.clone();
+            std::thread::spawn(move || layouts.save(layout("b", true)))
+        };
+        wait_until(|| layouts.active().is_some_and(|active| active.id == "b"));
+
+        layouts.update_instance("a-deck", move_to(99.0));
+        advance(&fixture, SAVE_DEBOUNCE);
+        release.send(()).unwrap();
+        saving.join().unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        advance(&fixture, Duration::from_millis(1));
+
+        let active: Vec<_> = layouts
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|summary| summary.is_active)
+            .map(|summary| summary.id)
+            .collect();
+        assert_eq!(active, ["b"]);
+        assert_eq!(layouts.active().unwrap().id, "b");
+    }
+
+    #[test]
+    fn flush_waits_for_a_full_writer_queue_and_then_writes() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(layout("main", true)).unwrap();
+        layouts.update_instance("main-deck", move_to(99.0));
+        let release = fixture.stall_writer();
+        while fixture.db_writer.write(|_| Ok(())).is_ok() {}
+
+        let flushing = {
+            let layouts = layouts.clone();
+            std::thread::spawn(move || layouts.flush())
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!flushing.is_finished());
+
+        release.send(()).unwrap();
+        flushing.join().unwrap();
+        assert_eq!(
+            fixture.stored_instance("main", "main-deck").unwrap().x,
+            99.0
+        );
     }
 }

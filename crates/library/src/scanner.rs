@@ -236,6 +236,8 @@ fn song(file: FoundFile, added_at: i64, read_gate: &ReadGate) -> Song {
         last_played_at: None,
         play_count: 0,
         missing: false,
+        peaks_key: None,
+        analyzed_at: None,
     }
 }
 
@@ -510,6 +512,8 @@ mod tests {
             last_played_at: None,
             play_count: 0,
             missing: false,
+            peaks_key: None,
+            analyzed_at: None,
         };
         test.write(move |conn| songs::upsert(conn, &sibling_song));
         test.scan();

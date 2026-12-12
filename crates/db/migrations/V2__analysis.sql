@@ -1,0 +1,6 @@
+ALTER TABLE songs ADD COLUMN peaks_key TEXT;
+ALTER TABLE songs ADD COLUMN loudness_lufs REAL;
+ALTER TABLE songs ADD COLUMN true_peak_dbtp REAL;
+ALTER TABLE songs ADD COLUMN cue_in_ms INTEGER;
+ALTER TABLE songs ADD COLUMN cue_out_ms INTEGER;
+ALTER TABLE songs ADD COLUMN analyzed_at INTEGER;

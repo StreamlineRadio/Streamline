@@ -39,6 +39,27 @@ fn v1_creates_the_inc_1_tables() {
 }
 
 #[test]
+fn v2_adds_the_analysis_columns_to_songs() {
+    let (_dir, conn) = test_db();
+    conn.execute(
+        "INSERT INTO songs (id, path, file_size, file_mtime, added_at) VALUES ('a', '/music/a.mp3', 1, 1, 0)",
+        [],
+    )
+    .unwrap();
+
+    let without_analysis: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM songs
+             WHERE peaks_key IS NULL AND loudness_lufs IS NULL AND true_peak_dbtp IS NULL
+               AND cue_in_ms IS NULL AND cue_out_ms IS NULL AND analyzed_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(without_analysis, 1);
+}
+
+#[test]
 fn can_insert_and_retrieve_a_song() {
     let (_dir, conn) = test_db();
     let id = song_id("/music/test.mp3", 1024, 1_700_000_000_000);

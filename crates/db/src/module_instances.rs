@@ -1,20 +1,29 @@
 //! The `module_instances` table: the module windows of each layout.
 
 use rusqlite::{Connection, Row, named_params};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use specta_typescript::Number;
 
 use crate::Error;
 
-/// A module window in a layout. The layout is the key it is listed and replaced by.
-#[derive(Debug, Clone, PartialEq)]
+/// A module window in a layout. The layout is the key it is listed and replaced by. Positions
+/// and sizes are in pixels. It is also the shape the webview and layout exports use.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct ModuleInstance {
     pub id: String,
     pub module_id: String,
     pub title: String,
+    #[specta(type = Number)]
     pub x: f64,
+    #[specta(type = Number)]
     pub y: f64,
+    #[specta(type = Number)]
     pub width: f64,
+    #[specta(type = Number)]
     pub height: f64,
-    pub z_index: i64,
+    pub z_index: i32,
     pub minimized: bool,
     pub settings_json: String,
 }

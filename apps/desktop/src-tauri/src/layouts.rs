@@ -1,0 +1,246 @@
+//! The window manager reads and changes the layouts through these commands. Geometry changes go
+//! to `layout_update_instance`, which writes to the database after a debounce.
+
+use streamline_core::layouts::{InstancePatch, Layout, LayoutError, LayoutSummary, Layouts};
+use tauri::{Manager, Runtime, State, Webview};
+
+#[tauri::command]
+pub async fn layout_list(layouts: State<'_, Layouts>) -> Result<Vec<LayoutSummary>, LayoutError> {
+    let layouts = layouts.inner().clone();
+    blocking(move || layouts.list()).await
+}
+
+/// The layout with its module windows. `null` when there is no such layout.
+#[tauri::command]
+pub async fn layout_load(
+    layouts: State<'_, Layouts>,
+    layout_id: String,
+) -> Result<Option<Layout>, LayoutError> {
+    let layouts = layouts.inner().clone();
+    blocking(move || layouts.load(&layout_id)).await
+}
+
+/// The layout the app restored at startup, or the last one saved as active. `null` on a first
+/// run, before the first layout is saved.
+#[tauri::command]
+pub async fn layout_active<R: Runtime>(webview: Webview<R>) -> Option<Layout> {
+    webview.state::<Layouts>().active()
+}
+
+/// Saves the layout and replaces its module windows. An active layout becomes the active one.
+#[tauri::command]
+pub async fn layout_save(layouts: State<'_, Layouts>, layout: Layout) -> Result<(), LayoutError> {
+    let layouts = layouts.inner().clone();
+    blocking(move || layouts.save(layout)).await
+}
+
+/// Changes one module window of the active layout, such as its position, size or settings. The
+/// database follows once nothing has changed for half a second.
+#[tauri::command]
+pub async fn layout_update_instance<R: Runtime>(
+    webview: Webview<R>,
+    instance_id: String,
+    patch: InstancePatch,
+) {
+    webview
+        .state::<Layouts>()
+        .update_instance(&instance_id, patch);
+}
+
+/// The layout as JSON text, to write to a file.
+#[tauri::command]
+pub async fn layout_export(
+    layouts: State<'_, Layouts>,
+    layout_id: String,
+) -> Result<String, LayoutError> {
+    let layouts = layouts.inner().clone();
+    blocking(move || layouts.export(&layout_id)).await
+}
+
+/// Reads an exported layout. The copy has new ids and is not saved yet.
+#[tauri::command]
+pub async fn layout_import(json: String) -> Result<Layout, LayoutError> {
+    Layout::import(&json)
+}
+
+/// The database reads wait for the reader connection, and saving waits for the DB writer.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .expect("the layout work does not panic")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::{Value, json};
+    use streamline_core::layouts::SAVE_DEBOUNCE;
+    use streamline_db::Writer;
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
+    use tauri::webview::InvokeRequest;
+    use tauri::{WebviewWindow, WebviewWindowBuilder};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::ipc::WEBVIEW_ORIGIN;
+
+    struct Fixture {
+        dir: TempDir,
+        runtime: tokio::runtime::Runtime,
+        layouts: Layouts,
+        window: WebviewWindow<MockRuntime>,
+    }
+
+    fn open_layouts(dir: &TempDir, runtime: &tokio::runtime::Runtime) -> Layouts {
+        let path = dir.path().join("streamline.db");
+        Layouts::open(
+            Arc::new(Writer::spawn(streamline_db::open(&path).unwrap())),
+            streamline_db::open(&path).unwrap(),
+            runtime.handle().clone(),
+            SAVE_DEBOUNCE,
+        )
+        .unwrap()
+    }
+
+    fn main_window(layouts: &Layouts) -> WebviewWindow<MockRuntime> {
+        let app = mock_builder()
+            .manage(layouts.clone())
+            .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
+            .build(mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview builds")
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let layouts = open_layouts(&dir, &runtime);
+        let window = main_window(&layouts);
+        Fixture {
+            dir,
+            runtime,
+            layouts,
+            window,
+        }
+    }
+
+    /// The reply as the webview gets it, success or error.
+    fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, args: Value) -> Value {
+        let reply = get_ipc_response(
+            window,
+            InvokeRequest {
+                cmd: command.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: WEBVIEW_ORIGIN.parse().expect("valid url"),
+                body: InvokeBody::Json(args),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        );
+        match reply {
+            Ok(body) => body.deserialize().expect("a JSON reply"),
+            Err(err) => err,
+        }
+    }
+
+    fn deck_layout(is_active: bool) -> Value {
+        json!({
+            "id": "main",
+            "name": "Main",
+            "isActive": is_active,
+            "createdAt": 1000,
+            "updatedAt": 1000,
+            "instances": [{
+                "id": "deck-a", "moduleId": "deck", "title": "A",
+                "x": 20.0, "y": 60.0, "width": 420.0, "height": 280.0,
+                "zIndex": 1, "minimized": false, "settingsJson": "{\"sendMetadata\":true}"
+            }]
+        })
+    }
+
+    #[test]
+    fn the_webview_saves_a_layout_and_gets_it_back() {
+        let Fixture { window, .. } = fixture();
+
+        let saved = invoke(&window, "layout_save", json!({"layout": deck_layout(true)}));
+        let loaded = invoke(&window, "layout_load", json!({"layoutId": "main"}));
+        let unknown = invoke(&window, "layout_load", json!({"layoutId": "other"}));
+        let listed = invoke(&window, "layout_list", json!({}));
+        let active = invoke(&window, "layout_active", json!({}));
+
+        assert_eq!(saved, Value::Null);
+        assert_eq!(loaded["instances"], deck_layout(true)["instances"]);
+        assert_eq!(loaded["name"], "Main");
+        assert_eq!(unknown, Value::Null);
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["isActive"], true);
+        assert!(listed[0].get("instances").is_none());
+        assert_eq!(active["id"], "main");
+    }
+
+    #[test]
+    fn the_webview_moves_a_window_and_the_layout_follows() {
+        let Fixture {
+            window,
+            layouts,
+            dir,
+            runtime,
+        } = fixture();
+        invoke(&window, "layout_save", json!({"layout": deck_layout(true)}));
+
+        invoke(
+            &window,
+            "layout_update_instance",
+            json!({"instanceId": "deck-a", "patch": {"x": 99.5, "zIndex": 7}}),
+        );
+
+        let active = invoke(&window, "layout_active", json!({}));
+        assert_eq!(active["instances"][0]["x"], 99.5);
+        assert_eq!(active["instances"][0]["zIndex"], 7);
+        assert_eq!(active["instances"][0]["y"], 60.0);
+        layouts.flush();
+        drop((layouts, window));
+        let restarted = open_layouts(&dir, &runtime);
+        assert_eq!(restarted.active().unwrap().instances[0].x, 99.5);
+    }
+
+    #[test]
+    fn the_webview_exports_a_layout_and_imports_it_as_a_copy() {
+        let Fixture { window, .. } = fixture();
+        invoke(&window, "layout_save", json!({"layout": deck_layout(true)}));
+
+        let exported = invoke(&window, "layout_export", json!({"layoutId": "main"}));
+        let imported = invoke(&window, "layout_import", json!({"json": exported}));
+        let saved = invoke(&window, "layout_save", json!({"layout": imported}));
+
+        assert_eq!(saved, Value::Null);
+        assert_ne!(imported["id"], "main");
+        assert_ne!(imported["instances"][0]["id"], "deck-a");
+        assert_eq!(imported["isActive"], false);
+        let listed = invoke(&window, "layout_list", json!({}));
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_webview_gets_errors_it_can_tell_apart() {
+        let Fixture { window, .. } = fixture();
+
+        let not_found = invoke(&window, "layout_export", json!({"layoutId": "L1"}));
+        let not_a_layout = invoke(&window, "layout_import", json!({"json": "[]"}));
+
+        assert_eq!(not_found, json!({"kind": "notFound", "message": "L1"}));
+        assert_eq!(not_a_layout["kind"], "invalidJson");
+    }
+
+    #[test]
+    fn a_first_run_has_no_active_layout() {
+        let Fixture { window, .. } = fixture();
+
+        assert_eq!(invoke(&window, "layout_active", json!({})), Value::Null);
+    }
+}

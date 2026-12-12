@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-layout-import"
+description = "Enables the layout_import command without any pre-configured scope."
+commands.allow = ["layout_import"]
+
+[[permission]]
+identifier = "deny-layout-import"
+description = "Denies the layout_import command without any pre-configured scope."
+commands.deny = ["layout_import"]

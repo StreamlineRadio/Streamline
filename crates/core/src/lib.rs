@@ -1,6 +1,7 @@
 //! Host core: state store, worker pools, shutdown, health and secrets.
 
 pub mod dialogs;
+pub mod layouts;
 pub mod lifecycle;
 pub mod logging;
 pub mod paths;

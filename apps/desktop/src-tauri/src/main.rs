@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ipc;
+mod layouts;
 mod lifecycle;
 mod plugins;
 mod secrets;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use streamline_core::layouts::{Layouts, SAVE_DEBOUNCE};
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::logging;
 use streamline_core::paths::AppPaths;
@@ -52,6 +54,17 @@ fn main() {
         let db_writer = Arc::clone(&db_writer);
         move || flush(&db_writer)
     });
+    let layouts = Layouts::open(
+        Arc::clone(&db_writer),
+        streamline_db::open(&paths.db()).expect("the database opens"),
+        runtime.handle().clone(),
+        SAVE_DEBOUNCE,
+    )
+    .expect("the layouts load");
+    lifecycle.on_shutdown(ShutdownStage::Modules, {
+        let layouts = layouts.clone();
+        move || layouts.flush()
+    });
     let secrets = Arc::new(
         Secrets::open(
             Box::new(OsKeychain::new(keychain_service(
@@ -79,6 +92,7 @@ fn main() {
         .manage(store)
         .manage(toasts)
         .manage(secrets)
+        .manage(layouts)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(state::on_window_event)

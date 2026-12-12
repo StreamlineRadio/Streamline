@@ -33,6 +33,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::secrets::secret_store,
             crate::secrets::secret_choose_fallback,
             crate::secrets::secret_delete,
+            crate::settings::settings_get,
+            crate::settings::settings_set,
             crate::state::store_ack::<R>,
             crate::state::store_subscribe::<R>,
             crate::system::open_url::<R>,

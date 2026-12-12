@@ -21,7 +21,7 @@ pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
 }
 
 /// Runs on the main thread, so it only flips the phase. Shutdown waits for the event loop to
-/// end: by then no window is left to freeze.
+/// end: by then no window is left to freeze, and every stage has a timeout, so it returns.
 pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
     match event {
         RunEvent::Ready => app.state::<Lifecycle>().mark_ready(),
@@ -48,7 +48,7 @@ mod tests {
         let hook_flag = Arc::clone(&hook_ran);
         handle
             .state::<Lifecycle>()
-            .on_shutdown(ShutdownStage::Db, move || {
+            .on_shutdown(ShutdownStage::Db, "db", move || {
                 hook_flag.store(true, Ordering::SeqCst)
             });
 

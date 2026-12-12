@@ -4518,6 +4518,8 @@ dependencies = [
  "rtrb",
  "serde_json",
  "streamline-core",
+ "streamline-db",
+ "streamline-encode",
  "streamline-media",
  "tempfile",
  "thiserror 2.0.21",

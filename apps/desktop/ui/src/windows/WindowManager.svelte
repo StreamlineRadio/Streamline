@@ -39,7 +39,7 @@
 			})}
 		>
 			<div
-				class="cursor-move truncate bg-primary-800 px-3 py-2 text-xs font-medium text-primary-100"
+				class="truncate bg-primary-800 px-3 py-2 text-xs font-medium text-primary-100"
 				data-drag-handle
 			>
 				{moduleWindow.title}

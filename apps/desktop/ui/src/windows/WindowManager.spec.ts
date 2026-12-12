@@ -199,6 +199,15 @@ describe('WindowManager', () => {
 			expect(await windowTitled('Window a')).toContainElement(titleBar as HTMLElement);
 		});
 
+		it('leaves the cursor of the title bar to interact.js, so the resize cursor shows at its edges', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager);
+
+			const titleBar = (await screen.findByText('Window a')).closest('[data-drag-handle]');
+
+			expect(titleBar).not.toHaveClass('cursor-move');
+		});
+
 		it('moves the window along with the drag but saves only when the drag ends', async () => {
 			activeLayout(instance('a'));
 			render(WindowManager);

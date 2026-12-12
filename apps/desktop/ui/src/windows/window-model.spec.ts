@@ -353,7 +353,9 @@ describe('WindowModel', () => {
 
 			for (const id of ['a', 'c', 'b', 'a', 'a', 'c', 'b', 'b', 'a']) model.bringToFront(id);
 
-			expect(Object.values(zIndexes(model)).sort()).toEqual([1, 2, 3]);
+			expect(Object.values(zIndexes(model)).sort((first, second) => first - second)).toEqual([
+				1, 2, 3
+			]);
 			expect(model.frontId).toBe('a');
 		});
 

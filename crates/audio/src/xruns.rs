@@ -1,6 +1,6 @@
 //! Xrun counters: blocks the render thread was late for, and device callbacks that ran dry.
 //! Counts only go up and are never reset: whoever reads them takes the difference between two
-//! reads. The health publisher keeps a handle and reads it from any thread.
+//! reads.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +25,7 @@ impl XrunCounters {
     }
 
     /// From a device callback, once for each callback that had to play silence because the output
-    /// ring had no block for it, and once for each xrun the device reports itself.
+    /// ring had no block for it.
     pub fn record_device_underrun(&self) {
         self.counts.device_underruns.fetch_add(1, Ordering::Relaxed);
     }

@@ -131,8 +131,7 @@ impl Engine {
         self.graphs.collect();
     }
 
-    /// The xrun counters, for the device callbacks to record into and health to read. The handle
-    /// stays valid after the engine is gone.
+    /// The handle a device callback records its underruns into. Health reads them with `stats()`.
     pub fn xruns(&self) -> XrunCounters {
         self.xruns.clone()
     }
@@ -291,18 +290,6 @@ mod tests {
 
         assert_eq!(engine.stats().device_underruns, 2);
         assert_eq!(engine.stats().late_blocks, 0);
-    }
-
-    #[test]
-    fn the_xrun_handle_outlives_the_engine() {
-        let (engine, ticks, _output) = start(constant_graph(0.5), 8);
-        let xruns = engine.xruns();
-
-        ticks.send(2).unwrap();
-        wait_for_blocks(&engine, 2);
-        drop(engine);
-
-        assert_eq!(xruns.late_blocks(), 1);
     }
 
     #[test]

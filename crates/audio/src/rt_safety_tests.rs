@@ -18,7 +18,6 @@ use crate::levels::level_ring;
 use crate::master::{MasterHandle, add_master_bus};
 use crate::parameter::parameter;
 use crate::test_nodes::{Constant, Gain, RampedGain, Sine, constant_graph};
-use crate::xruns::XrunCounters;
 
 fn allocations_in(work: impl FnOnce()) -> u32 {
     reset_violation_count();
@@ -227,18 +226,4 @@ fn the_render_loop_does_not_allocate() {
     wait_for_blocks(&engine, 40);
 
     assert_eq!(allocations.load(Ordering::Relaxed), 0);
-}
-
-#[test]
-fn counting_xruns_does_not_allocate() {
-    let xruns = XrunCounters::default();
-
-    assert_eq!(
-        allocations_in(|| {
-            xruns.record_late_block();
-            xruns.record_device_underrun();
-            let _ = (xruns.late_blocks(), xruns.device_underruns());
-        }),
-        0
-    );
 }

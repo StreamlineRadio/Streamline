@@ -14,6 +14,7 @@ pub mod levels;
 pub mod limiter;
 pub mod master;
 pub mod meters;
+pub mod offline;
 mod output_latency;
 pub mod parameter;
 pub mod player;

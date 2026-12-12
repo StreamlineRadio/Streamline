@@ -460,27 +460,18 @@ mod tests {
     fn cancelling_a_key_stops_its_running_jobs_in_both_lanes() {
         let pool = BackgroundPool::new();
         let (started_sender, started) = mpsc::channel();
-        let spin_until_cancelled = |lane: Lane, key: &str| {
+        let spin_until_cancelled = |lane: Lane| {
             let started_sender = started_sender.clone();
-            pool.submit(lane, key, move |token| {
+            pool.submit(lane, "folder", move |token| {
                 started_sender.send(()).unwrap();
                 while !token.is_cancelled() {
                     std::thread::yield_now();
                 }
             })
         };
-        let bulk = spin_until_cancelled(Lane::Bulk, "folder");
-        let interactive = spin_until_cancelled(Lane::Interactive, "folder");
-        let unrelated = pool.submit(Lane::Bulk, "other folder", {
-            let started_sender = started_sender.clone();
-            move |token| {
-                started_sender.send(()).unwrap();
-                while !token.is_cancelled() {
-                    std::thread::yield_now();
-                }
-            }
-        });
-        for _ in 0..3 {
+        let bulk = spin_until_cancelled(Lane::Bulk);
+        let interactive = spin_until_cancelled(Lane::Interactive);
+        for _ in 0..2 {
             started.recv_timeout(WAIT).unwrap();
         }
 
@@ -488,8 +479,24 @@ mod tests {
 
         assert_eq!(block_on(bulk.join()), Err(JobError::Cancelled));
         assert_eq!(block_on(interactive.join()), Err(JobError::Cancelled));
-        unrelated.cancel();
-        assert_eq!(block_on(unrelated.join()), Err(JobError::Cancelled));
+    }
+
+    #[test]
+    fn cancelling_a_key_leaves_the_running_jobs_of_other_keys_alone() {
+        let pool = BackgroundPool::new();
+        let (started_sender, started) = mpsc::channel();
+        let (finish, finished) = mpsc::channel::<()>();
+        let other = pool.submit(Lane::Bulk, "other folder", move |token| {
+            started_sender.send(()).unwrap();
+            finished.recv().unwrap();
+            token.is_cancelled()
+        });
+        started.recv_timeout(WAIT).unwrap();
+
+        pool.cancel_key("folder");
+        finish.send(()).unwrap();
+
+        assert_eq!(block_on(other.join()), Ok(false));
     }
 
     #[test]

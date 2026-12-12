@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Holds whole chunks of codec output, so a drop never cuts a codec frame in half. Both sides are
-/// normal threads, so a short lock is fine here.
+/// Holds whole chunks of codec output. A codec writes chunks that start and end at a frame, so a
+/// drop never cuts a frame in half. Both sides are normal threads, so a short lock is fine here.
 pub(crate) struct ByteRing {
     capacity: usize,
     chunks: Mutex<Chunks>,

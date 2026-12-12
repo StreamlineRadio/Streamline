@@ -177,6 +177,9 @@ fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
         "{rendered_blocks} blocks rendered for {consumed_blocks} consumed"
     );
     assert_eq!(stats.late_blocks, started_stats.late_blocks);
+    // The first callbacks come in batches of a few blocks on some hosts. The ring starts with
+    // silence for them, and the engine replaces every frame the device takes.
+    assert_eq!(stats.device_underruns, 0, "the device ran the ring dry");
 
     running.store(false, Ordering::Relaxed);
     let dropped_blocks = feeder.join().unwrap();

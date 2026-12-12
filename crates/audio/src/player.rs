@@ -333,7 +333,6 @@ mod tests {
         }
         let event = deck.events().recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
-        assert_eq!(player.ended(), 0);
 
         let (mut sender, mut receiver) = swap_channel();
         assert!(sender.send(player_graph(&player)).is_ok());

@@ -50,7 +50,7 @@ jobs:
 
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - run: pnpm run --if-present test-servers:up
+      - run: pnpm run test-servers:up
 
       - run: cargo test --workspace --locked
 
@@ -63,7 +63,7 @@ jobs:
       # The SPK-06 time-to-first-audio and seek targets are for release builds. Debug builds only check a looser budget.
       - run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio seek_time --test-threads=1
 
-      - run: pnpm run --if-present bindings:check
+      - run: pnpm run bindings:check
 
   # The runner image has the MSVC build tools and the WebView2 runtime. STREAMLINE_TEST_SERVERS stays unset: the test
   # servers are Linux containers, so the streaming tests skip here.
@@ -87,25 +87,29 @@ jobs:
       # Stores, reads and deletes a password in the Credential Manager, under a test service name.
       - run: cargo test -p streamline-core --lib --locked secrets::tests::the_os_keychain -- --ignored
 
-  # Only the secrets tests, including the real keychain round trip. The runner's login keychain is unlocked and shows
-  # no prompt. The build and the run are separate steps, so a prompt that hangs costs the run step's two minutes and
-  # not the job's twenty.
+  # The full workspace suite and the real keychain round trip. STREAMLINE_TEST_SERVERS stays unset: the runner has no
+  # Docker, so the streaming tests skip here. The runner's login keychain is unlocked and shows no prompt. The keychain
+  # test is built in a step of its own, so a prompt that hangs costs the run step's two minutes and not the job's hour.
   macos:
     name: Rust (macOS)
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - run: rustup toolchain install --profile minimal
+      - run: rustup toolchain install --profile minimal --component clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - run: cargo test --workspace --locked
 
       - run: cargo test -p streamline-core --lib --locked --no-run
 
       # Stores, reads and deletes a password in Keychain Services, under a test service name.
-      - name: Secrets tests
+      - name: Keychain test
         timeout-minutes: 2
-        run: cargo test -p streamline-core --lib --locked secrets::tests -- --include-ignored
+        run: cargo test -p streamline-core --lib --locked secrets::tests::the_os_keychain -- --ignored

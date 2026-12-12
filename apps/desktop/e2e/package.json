@@ -1,0 +1,26 @@
+{
+	"name": "@streamline/desktop-e2e",
+	"version": "0.0.1",
+	"private": true,
+	"license": "AGPL-3.0-only",
+	"type": "module",
+	"scripts": {
+		"build-app": "pnpm --workspace-root tauri build --debug --no-bundle",
+		"e2e": "pnpm build-app && node --test --test-timeout=60000 \"src/*.e2e.ts\"",
+		"check": "tsc --noEmit",
+		"lint": "prettier --check . && eslint .",
+		"lint:fix": "prettier --write . && eslint --fix ."
+	},
+	"lint-staged": {
+		"*.ts": [
+			"prettier --write",
+			"eslint --fix --quiet"
+		],
+		"*.json": "prettier --write"
+	},
+	"devDependencies": {
+		"@types/node": "^26.6.11",
+		"eslint": "^10.16.0",
+		"typescript": "^6.0.3"
+	}
+}

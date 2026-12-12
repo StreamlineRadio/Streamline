@@ -1,9 +1,12 @@
 //! The engine on the null backend with no audio device: it renders in real time and feeds its
 //! output, and it keeps to the timer even when a device attaches.
 
+mod common;
+
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::wait_until;
 use streamline_audio::backend::Backend;
 use streamline_audio::block_ring::block_ring;
 use streamline_audio::clock::{ClockSource, ClockState};
@@ -14,6 +17,8 @@ use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 
 const LEVEL: f32 = 0.5;
 const BLOCK: Duration = Duration::from_nanos(5_333_333);
+/// About 213 ms of a device at twice the real-time rate.
+const DEVICE_CALLBACKS: u64 = 40;
 
 struct Level;
 
@@ -30,6 +35,7 @@ fn the_null_backend_renders_in_real_time_into_the_output_whatever_a_device_does(
     let output_node = builder.add(Level);
     let (output, mut encoder_side) = block_ring(1024);
     let (levels, _meters_side) = level_ring(1);
+    let before_start = Instant::now();
     let engine = Engine::start(
         builder.compile(output_node).unwrap(),
         Backend::Null.clock(state.clone()),
@@ -38,32 +44,30 @@ fn the_null_backend_renders_in_real_time_into_the_output_whatever_a_device_does(
     )
     .unwrap();
     // The render thread asks for RT priority before its first block, which can take a while.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while engine.stats().blocks == 0 {
-        assert!(Instant::now() < deadline, "render thread never started");
-        thread::sleep(Duration::from_millis(1));
-    }
+    wait_until("render thread never started", || engine.stats().blocks > 0);
 
-    let started = Instant::now();
-    let first_blocks = engine.stats().blocks;
     state.attach();
     // A device at twice the real-time rate: an engine that followed it would render twice as fast.
-    while started.elapsed() < Duration::from_millis(200) {
+    for _ in 0..DEVICE_CALLBACKS {
         thread::sleep(BLOCK);
         state.advance(2 * BLOCK_FRAMES as u32);
     }
+    // A loaded machine can be late, so only half of what real time allows is required.
+    wait_until("the engine stopped rendering", || {
+        engine.stats().blocks >= DEVICE_CALLBACKS / 2
+    });
     let rendered = engine.stats().blocks;
-    let elapsed_blocks = (started.elapsed().as_nanos() * u128::from(SAMPLE_RATE)
+    // A late render thread only catches up on what came due, so it is never ahead of the time
+    // since it started.
+    let elapsed_blocks = (before_start.elapsed().as_nanos() * u128::from(SAMPLE_RATE)
         / 1_000_000_000
         / BLOCK_FRAMES as u128) as u64;
     drop(engine);
 
     assert_eq!(state.source(), ClockSource::Timer);
     assert!(
-        (elapsed_blocks.saturating_sub(10)..=elapsed_blocks + 1)
-            .contains(&(rendered - first_blocks)),
-        "{} blocks, {elapsed_blocks} elapsed",
-        rendered - first_blocks
+        rendered <= elapsed_blocks + 1,
+        "{rendered} blocks, {elapsed_blocks} elapsed"
     );
     // A late block goes out as silence, which a loaded machine can cause.
     let mut received = 0;

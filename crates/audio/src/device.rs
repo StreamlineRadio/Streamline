@@ -18,6 +18,7 @@ use cpal::{
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::clock::ClockState;
+use crate::output_latency::LatencyFilter;
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
@@ -198,9 +199,30 @@ struct OutputCallback {
     clock: Arc<ClockState>,
     xruns: XrunCounters,
     live: Arc<AtomicBool>,
+    latency: LatencyFilter,
 }
 
 impl OutputCallback {
+    /// One callback of the stream: fills `output`, and passes on how long the host says it takes
+    /// to be heard, for the playhead.
+    fn run<T: Sample + FromSample<f32>>(
+        &mut self,
+        output: &mut [T],
+        info: &cpal::OutputCallbackInfo,
+    ) {
+        self.fill(output);
+        if self.live.load(Ordering::Acquire) {
+            let timestamp = info.timestamp();
+            let latency = timestamp
+                .playback
+                .saturating_duration_since(timestamp.callback);
+            let frames = (output.len() / self.channels) as u64;
+            if let Some(smoothed) = self.latency.record(frames, latency) {
+                self.clock.set_output_latency(smoothed);
+            }
+        }
+    }
+
     fn fill<T: Sample + FromSample<f32>>(&mut self, output: &mut [T]) {
         // Hosts call back before `play()`, and a stream that is closing may still call back. Until
         // `DeviceOutput` says this stream is the one the clock follows, it plays silence and
@@ -276,7 +298,7 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
     );
     device.build_output_stream(
         stream_config,
-        move |output: &mut [T], _info| assert_no_alloc(|| callback.fill(output)),
+        move |output: &mut [T], info| assert_no_alloc(|| callback.run(output, info)),
         move |err| report_stream_error(&live, &clock, &xruns, &err),
         Some(OPEN_TIMEOUT),
     )
@@ -302,6 +324,7 @@ fn build_output_stream(
         clock: clock.clone(),
         xruns: xruns.clone(),
         live: live.clone(),
+        latency: LatencyFilter::new(),
     };
     let stream = match range.sample_format() {
         SampleFormat::F32 => build_stream::<f32>(device, stream_config, callback),
@@ -637,8 +660,18 @@ mod tests {
                 clock,
                 xruns: XrunCounters::default(),
                 live: Arc::new(AtomicBool::new(true)),
+                latency: LatencyFilter::new(),
             },
         )
+    }
+
+    /// What a host hands the callback when the audio it plays now is heard after `latency`.
+    fn info(latency: Duration) -> cpal::OutputCallbackInfo {
+        let callback = cpal::StreamInstant::new(10, 0);
+        cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
+            callback,
+            playback: callback + latency,
+        })
     }
 
     #[test]
@@ -844,6 +877,33 @@ mod tests {
         assert_eq!(callback.xruns.device_underruns(), 0);
     }
 
+    #[test]
+    fn the_latency_the_host_reports_reaches_the_clock_once_the_device_is_the_clock() {
+        let (_writer, mut callback) = callback(2, 0);
+        for _ in 0..30 {
+            callback.run(
+                &mut [0.0_f32; 2 * BLOCK_FRAMES],
+                &info(Duration::from_millis(30)),
+            );
+        }
+        let mut engine_clock = crate::clock::EngineClock::new(callback.clock.clone());
+        crate::engine::Clock::wait(&mut engine_clock);
+
+        assert_eq!(callback.clock.output_latency(), Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_host_that_reports_no_latency_leaves_it_unknown() {
+        let (_writer, mut callback) = callback(2, 0);
+        for _ in 0..30 {
+            callback.run(&mut [0.0_f32; 2 * BLOCK_FRAMES], &info(Duration::ZERO));
+        }
+        let mut engine_clock = crate::clock::EngineClock::new(callback.clock.clone());
+        crate::engine::Clock::wait(&mut engine_clock);
+
+        assert_eq!(callback.clock.output_latency(), Duration::ZERO);
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn the_callback_and_the_writer_do_not_allocate() {
@@ -857,9 +917,9 @@ mod tests {
         reset_violation_count();
         assert_no_alloc(|| {
             writer.push(&block);
-            callback.fill(&mut output_32);
+            callback.run(&mut output_32, &info(Duration::from_millis(20)));
             // The ring is empty by now: an underrun.
-            callback.fill(&mut output_16);
+            callback.run(&mut output_16, &info(Duration::from_millis(20)));
         });
 
         assert_eq!(violation_count(), 0);

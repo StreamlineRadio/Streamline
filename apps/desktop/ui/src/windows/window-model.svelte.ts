@@ -14,6 +14,7 @@ export class WindowModel {
 	async load() {
 		const layout = await commands.layoutActive();
 		this.windows = layout?.instances ?? [];
+		this.#renumber(this.#stackingOrder());
 	}
 
 	rectOf({ x, y, width, height }: Rect): Rect {
@@ -53,11 +54,25 @@ export class WindowModel {
 	bringToFront(instanceId: string) {
 		const moduleWindow = this.#find(instanceId);
 		if (!moduleWindow || this.frontId === instanceId) return;
-		const zIndex = Math.max(...this.windows.map((candidate) => candidate.zIndex)) + 1;
-		moduleWindow.zIndex = zIndex;
-		commands
-			.layoutUpdateInstance(instanceId, { zIndex })
-			.catch((err) => console.warn('cannot save the window order', err));
+		const others = this.#stackingOrder().filter((candidate) => candidate.id !== instanceId);
+		this.#renumber([...others, moduleWindow]);
+	}
+
+	// A stable sort puts the later window on top when z-indexes are equal, as the browser paints them.
+	#stackingOrder() {
+		return [...this.windows].sort((first, second) => first.zIndex - second.zIndex);
+	}
+
+	// Numbering from 1 keeps z-indexes small, whatever the saved layout held.
+	#renumber(stackingOrder: ModuleInstance[]) {
+		stackingOrder.forEach((moduleWindow, index) => {
+			const zIndex = index + 1;
+			if (moduleWindow.zIndex === zIndex) return;
+			moduleWindow.zIndex = zIndex;
+			commands
+				.layoutUpdateInstance(moduleWindow.id, { zIndex })
+				.catch((err) => console.warn('cannot save the window order', err));
+		});
 	}
 
 	#find(instanceId: string) {

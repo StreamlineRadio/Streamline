@@ -144,12 +144,12 @@ describe('WindowManager', () => {
 			});
 		});
 
-		it('stacks the windows by their saved z-index', async () => {
-			activeLayout(instance('a', { zIndex: 4 }), instance('b', { zIndex: 9 }));
+		it('stacks the windows in the order of their saved z-index, numbered from 1', async () => {
+			activeLayout(instance('a', { zIndex: 9 }), instance('b', { zIndex: 4 }));
 			render(WindowManager);
 
-			expect(await windowTitled('Window a')).toHaveStyle({ zIndex: '4' });
-			expect(await windowTitled('Window b')).toHaveStyle({ zIndex: '9' });
+			expect(await windowTitled('Window a')).toHaveStyle({ zIndex: '2' });
+			expect(await windowTitled('Window b')).toHaveStyle({ zIndex: '1' });
 		});
 
 		it('keeps a window that was saved outside the viewport inside it', async () => {
@@ -262,7 +262,7 @@ describe('WindowManager', () => {
 
 	describe('z-order and focus', () => {
 		beforeEach(() => {
-			activeLayout(instance('a', { zIndex: 2 }), instance('b', { zIndex: 5 }));
+			activeLayout(instance('a', { zIndex: 1 }), instance('b', { zIndex: 2 }));
 		});
 
 		it('brings a window to the front when the pointer goes down on it', async () => {
@@ -270,8 +270,10 @@ describe('WindowManager', () => {
 
 			await fireEvent.pointerDown(await windowTitled('Window a'));
 
-			expect(await windowTitled('Window a')).toHaveStyle({ zIndex: '6' });
-			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('a', { zIndex: 6 });
+			expect(await windowTitled('Window a')).toHaveStyle({ zIndex: '2' });
+			expect(await windowTitled('Window b')).toHaveStyle({ zIndex: '1' });
+			expect(layoutUpdateInstance).toHaveBeenCalledWith('a', { zIndex: 2 });
+			expect(layoutUpdateInstance).toHaveBeenCalledWith('b', { zIndex: 1 });
 		});
 
 		it('brings a window to the front when the pointer goes down in its content', async () => {
@@ -281,7 +283,7 @@ describe('WindowManager', () => {
 
 			await fireEvent.pointerDown(screen.getAllByRole('button', { name: 'Play' })[0]);
 
-			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('a', { zIndex: 6 });
+			expect(layoutUpdateInstance).toHaveBeenCalledWith('a', { zIndex: 2 });
 		});
 
 		it('brings a window to the front when focus moves into it', async () => {
@@ -291,7 +293,7 @@ describe('WindowManager', () => {
 
 			screen.getAllByRole('button', { name: 'Play' })[0].focus();
 
-			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('a', { zIndex: 6 });
+			expect(layoutUpdateInstance).toHaveBeenCalledWith('a', { zIndex: 2 });
 		});
 
 		it('saves nothing when the window is already in front', async () => {

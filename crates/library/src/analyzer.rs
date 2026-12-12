@@ -1,10 +1,10 @@
 //! Runs the analysis pass over songs on the background pool and records the result.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -45,6 +45,35 @@ pub struct Analyzer {
     read_gate: Arc<ReadGate>,
     pool: BackgroundPool,
     cache_dir: PathBuf,
+    pending: Arc<Mutex<Pending>>,
+}
+
+/// What [`Analyzer::analyze_pending`] has still to do. Every clone of the analyzer shares it.
+#[derive(Default)]
+struct Pending {
+    waiting: VecDeque<Song>,
+    /// The ids of the songs that are waiting or have a job.
+    claimed: HashSet<String>,
+    /// The jobs that are queued or running.
+    jobs: usize,
+}
+
+/// Held by the job of a pending song. Whatever ends the job (it ran, it was cancelled before it
+/// started, or it panicked) drops this, and the job's slot goes to the next song.
+struct JobDone {
+    analyzer: Analyzer,
+    song_id: String,
+}
+
+impl Drop for JobDone {
+    fn drop(&mut self) {
+        {
+            let mut pending = self.analyzer.pending();
+            pending.claimed.remove(&self.song_id);
+            pending.jobs -= 1;
+        }
+        self.analyzer.start_jobs();
+    }
 }
 
 impl Analyzer {
@@ -59,13 +88,26 @@ impl Analyzer {
             read_gate,
             pool,
             cache_dir,
+            pending: Arc::default(),
         }
     }
 
     /// Analyses one song on `lane`: [`Lane::Interactive`] for the song that plays next, which
     /// never waits for bulk work. Does nothing for a song that has been analysed as its file is
-    /// now. The job's key is the song id, so `BackgroundPool::cancel_key` stops it.
+    /// now. The job's key is the song id, so `BackgroundPool::cancel_key` stops it. A song that
+    /// still waits in [`Analyzer::analyze_pending`] leaves it, so it isn't analysed twice.
     pub fn analyze(&self, song: &Song, lane: Lane) -> JobHandle<Result<(), AnalyzeError>> {
+        {
+            let mut pending = self.pending();
+            if let Some(index) = pending
+                .waiting
+                .iter()
+                .position(|waiting| waiting.id == song.id)
+            {
+                pending.waiting.remove(index);
+                pending.claimed.remove(&song.id);
+            }
+        }
         let analyzer = self.clone();
         let song = song.clone();
         let key = song.id.clone();
@@ -74,37 +116,56 @@ impl Analyzer {
     }
 
     /// Analyses the songs that need it on the bulk lane, one job per song with the song id as its
-    /// key. Only as many jobs are queued or running as the lane has threads: each job starts the
-    /// next song when it is done, so a whole library never sits in the pool's queue.
+    /// key. Only as many jobs are queued or running as the lane has threads, however many calls
+    /// there are: each job starts the next song when it ends, so a whole library never sits in
+    /// the pool's queue. A song that is already waiting or running from an earlier call is left
+    /// out.
     pub fn analyze_pending(&self, songs: Vec<Song>) {
-        let pending: VecDeque<Song> = songs.into_iter().filter(Song::needs_analysis).collect();
-        let pending = Arc::new(Mutex::new(pending));
-        for _ in 0..self.pool.thread_count(Lane::Bulk) {
-            self.start_next(&pending);
+        {
+            let mut pending = self.pending();
+            for song in songs.into_iter().filter(Song::needs_analysis) {
+                if pending.claimed.insert(song.id.clone()) {
+                    pending.waiting.push_back(song);
+                }
+            }
+        }
+        self.start_jobs();
+    }
+
+    fn start_jobs(&self) {
+        let limit = self.pool.thread_count(Lane::Bulk);
+        while let Some(song) = self.take_waiting(limit) {
+            let analyzer = self.clone();
+            let done = JobDone {
+                analyzer: self.clone(),
+                song_id: song.id.clone(),
+            };
+            let key = song.id.clone();
+            // Dropping the handle only drops the result: the job runs, and the pool still
+            // cancels it. A pool that is shutting down runs no jobs, so each song ends at once.
+            drop(self.pool.submit(Lane::Bulk, &key, move |cancel| {
+                let _done = done;
+                match analyzer.run(&song, cancel) {
+                    Ok(()) | Err(AnalyzeError::Cancelled) => {}
+                    Err(err) => tracing::warn!(%err, path = song.path, "cannot analyse a song"),
+                }
+            }));
         }
     }
 
-    fn start_next(&self, pending: &Arc<Mutex<VecDeque<Song>>>) {
-        let Some(song) = pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop_front()
-        else {
-            return;
-        };
-        let analyzer = self.clone();
-        let pending = Arc::clone(pending);
-        let key = song.id.clone();
-        // Dropping the handle only drops the result: the job runs, and the pool still cancels it.
-        drop(self.pool.submit(Lane::Bulk, &key, move |cancel| {
-            match analyzer.run(&song, cancel) {
-                Ok(()) | Err(AnalyzeError::Cancelled) => {}
-                Err(err) => tracing::warn!(%err, path = song.path, "cannot analyse a song"),
-            }
-            // A cancelled song doesn't end the others. A pool that is shutting down runs no more
-            // jobs, so the chain ends there.
-            analyzer.start_next(&pending);
-        }));
+    /// The next waiting song, counted as having a job. `None` when the lane has its jobs.
+    fn take_waiting(&self, limit: usize) -> Option<Song> {
+        let mut pending = self.pending();
+        if pending.jobs >= limit {
+            return None;
+        }
+        let song = pending.waiting.pop_front()?;
+        pending.jobs += 1;
+        Some(song)
+    }
+
+    fn pending(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn run(&self, song: &Song, cancel: &CancelToken) -> Result<(), AnalyzeError> {
@@ -241,6 +302,18 @@ mod tests {
             let path = self.music.join(name);
             fs::copy(fixture(fixture_name), &path).unwrap();
             self.scan(&path)
+        }
+
+        fn add_songs(&self, count: usize) -> Vec<Song> {
+            (0..count)
+                .map(|index| self.add_song("flac.flac", &format!("{index}.flac")))
+                .collect()
+        }
+
+        /// The jobs of the pending songs, and the songs that wait for one.
+        fn pending_counts(&self) -> (usize, usize) {
+            let pending = self.analyzer.pending();
+            (pending.jobs, pending.waiting.len())
         }
 
         /// Upserts the song for the file as it is now.
@@ -469,18 +542,83 @@ mod tests {
     }
 
     #[test]
-    fn pending_songs_are_all_analysed_a_few_jobs_at_a_time() {
+    fn pending_songs_are_analysed_a_few_jobs_at_a_time() {
         let setup = Setup::new();
-        let songs: Vec<Song> = (0..40)
-            .map(|index| setup.add_song("flac.flac", &format!("{index}.flac")))
-            .collect();
+        let threads = setup.pool.thread_count(Lane::Bulk);
+        let songs = setup.add_songs(threads + 5);
+        let release = setup.occupy_bulk_lane();
 
         setup.analyzer.analyze_pending(songs.clone());
 
+        assert_eq!(setup.pending_counts(), (threads, 5));
+        drop(release);
         setup.wait_until(
             || songs.iter().all(|song| setup.analyzed(song)),
             "not every song was analysed",
         );
+        setup.wait_until(
+            || setup.pending_counts() == (0, 0),
+            "the pending songs were not let go",
+        );
+    }
+
+    #[test]
+    fn calls_that_overlap_share_one_set_of_jobs_and_analyse_a_song_once() {
+        let setup = Setup::new();
+        let threads = setup.pool.thread_count(Lane::Bulk);
+        let songs = setup.add_songs(threads + 3);
+        let release = setup.occupy_bulk_lane();
+
+        setup.analyzer.analyze_pending(songs.clone());
+        setup.analyzer.analyze_pending(songs.clone());
+
+        assert_eq!(setup.pending_counts(), (threads, 3));
+        drop(release);
+        setup.wait_until(
+            || songs.iter().all(|song| setup.analyzed(song)),
+            "not every song was analysed",
+        );
+    }
+
+    #[test]
+    fn a_song_that_becomes_next_leaves_the_pending_ones() {
+        let setup = Setup::new();
+        let threads = setup.pool.thread_count(Lane::Bulk);
+        let songs = setup.add_songs(threads + 3);
+        let release = setup.occupy_bulk_lane();
+        setup.analyzer.analyze_pending(songs.clone());
+        let next = songs.last().unwrap();
+
+        let outcome = block_on(setup.analyzer.analyze(next, Lane::Interactive).join());
+
+        assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+        assert!(setup.analyzed(next));
+        assert_eq!(setup.pending_counts(), (threads, 2));
+        drop(release);
+        setup.wait_until(
+            || songs.iter().all(|song| setup.analyzed(song)),
+            "not every song was analysed",
+        );
+    }
+
+    #[test]
+    fn cancelling_the_queued_jobs_leaves_the_other_songs_to_analyse() {
+        let setup = Setup::new();
+        let threads = setup.pool.thread_count(Lane::Bulk);
+        let songs = setup.add_songs(threads + 4);
+        let release = setup.occupy_bulk_lane();
+        setup.analyzer.analyze_pending(songs.clone());
+
+        for song in &songs[..threads] {
+            setup.pool.cancel_key(&song.id);
+        }
+        drop(release);
+
+        setup.wait_until(
+            || songs[threads..].iter().all(|song| setup.analyzed(song)),
+            "the other songs were not analysed",
+        );
+        assert!(songs[..threads].iter().all(|song| !setup.analyzed(song)));
     }
 
     #[test]
@@ -498,25 +636,5 @@ mod tests {
         setup.analyzer.analyze_pending(vec![done, todo.clone()]);
 
         setup.wait_until(|| setup.analyzed(&todo), "the song was not analysed");
-    }
-
-    #[test]
-    fn cancelling_one_pending_song_leaves_the_others_running() {
-        let setup = Setup::new();
-        let songs: Vec<Song> = (0..6)
-            .map(|index| setup.add_song("flac.flac", &format!("{index}.flac")))
-            .collect();
-        let deck_busy = setup.read_gate.deck_busy();
-
-        setup.analyzer.analyze_pending(songs.clone());
-        thread::sleep(Duration::from_millis(100));
-        setup.pool.cancel_key(&songs[0].id);
-        drop(deck_busy);
-
-        setup.wait_until(
-            || songs[1..].iter().all(|song| setup.analyzed(song)),
-            "the other songs were not analysed",
-        );
-        assert!(setup.song(&songs[0].path).needs_analysis());
     }
 }

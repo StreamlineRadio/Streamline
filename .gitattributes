@@ -1,0 +1,2 @@
+# Reference renders are binary on every platform.
+crates/audio/tests/goldens/*.wav binary

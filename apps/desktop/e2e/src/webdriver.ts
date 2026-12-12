@@ -1,0 +1,76 @@
+const ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
+const REQUEST_TIMEOUT_MS = 60_000;
+
+interface ErrorValue {
+	error: string;
+	message: string;
+}
+
+const send = async <T>(
+	method: 'GET' | 'POST' | 'DELETE',
+	url: string,
+	body?: object
+): Promise<T> => {
+	const response = await fetch(url, {
+		method,
+		headers: { 'content-type': 'application/json' },
+		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+		body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined
+	});
+	const { value } = (await response.json()) as { value: T };
+	if (!response.ok) {
+		const { error, message } = value as ErrorValue;
+		throw new Error(`${method} ${url}: ${error}: ${message}`);
+	}
+	return value;
+};
+
+/** A W3C WebDriver session with the main window of the app, through tauri-driver. */
+export class Session {
+	readonly #url: string;
+
+	private constructor(url: string) {
+		this.#url = url;
+	}
+
+	/** Starts the app at `application` and waits until the driver has its window. */
+	static async create(driverUrl: string, application: string): Promise<Session> {
+		const { sessionId } = await send<{ sessionId: string }>('POST', `${driverUrl}/session`, {
+			capabilities: { alwaysMatch: { 'tauri:options': { application } } }
+		});
+		return new Session(`${driverUrl}/session/${sessionId}`);
+	}
+
+	/** Ends the session, which closes the app. */
+	async close(): Promise<void> {
+		await send('DELETE', this.#url);
+	}
+
+	title(): Promise<string> {
+		return send('GET', `${this.#url}/title`);
+	}
+
+	async text(selector: string): Promise<string> {
+		return send('GET', `${this.#url}/element/${await this.#find(selector)}/text`);
+	}
+
+	async click(selector: string): Promise<void> {
+		await send('POST', `${this.#url}/element/${await this.#find(selector)}/click`);
+	}
+
+	async type(selector: string, text: string): Promise<void> {
+		await send('POST', `${this.#url}/element/${await this.#find(selector)}/value`, { text });
+	}
+
+	executeScript<T>(script: string, ...args: unknown[]): Promise<T> {
+		return send('POST', `${this.#url}/execute/sync`, { script, args });
+	}
+
+	async #find(selector: string): Promise<string> {
+		const element = await send<Record<string, string>>('POST', `${this.#url}/element`, {
+			using: 'css selector',
+			value: selector
+		});
+		return element[ELEMENT_KEY];
+	}
+}

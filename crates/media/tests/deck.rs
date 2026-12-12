@@ -760,10 +760,9 @@ fn play_from_right_after_the_load(
     read_to_end(&mut output)
 }
 
-/// Like [`play_from_right_after_the_load`], after playing the song to its end. A plain exact seek
-/// in an MP3 only decodes ahead of the position with the frames it scanned past, so the first
-/// frames after it depend on how far the deck had read when the seek came. At the end the deck
-/// opens the file again, and the seek scans it from the start.
+/// Like [`play_from_right_after_the_load`], after playing the song to its end. At the end the deck
+/// opens the file again, and the seek scans it from the start: the audio every other exact seek
+/// has to match.
 fn play_from(path: &Path, seek_points: Option<&Arc<SeekPoints>>, seconds: f64) -> Vec<f32> {
     let (deck, mut output) = load_with(path, seek_points);
     read_to_end(&mut output);

@@ -307,8 +307,7 @@ impl Source {
         }
         // The frames before the position hold the bit reservoir that the frame at the position
         // needs.
-        let guard = ((RESERVOIR_FRAMES + 1) * MP3_FRAME_SAMPLES) as i64;
-        seek_points.before(timestamp.get(), guard)
+        seek_points.before(timestamp.get(), RESERVOIR_GUARD)
     }
 
     /// Like an exact [`Source::seek`] in an MP3, but it reads the file from `point` on instead of

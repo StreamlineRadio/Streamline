@@ -2,4 +2,5 @@
 
 mod fake_server;
 mod local_icecast;
+mod metadata;
 mod support;

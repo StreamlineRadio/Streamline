@@ -131,7 +131,7 @@ async fn handshake(icecast_config: &IcecastConfig) -> Result<TcpStream, StreamEr
 }
 
 /// Connects to the first address of the host that answers, with a capped send buffer.
-async fn open_socket(host: &str, port: u16) -> io::Result<TcpStream> {
+pub(crate) async fn open_socket(host: &str, port: u16) -> io::Result<TcpStream> {
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
     for address in tokio::net::lookup_host((host, port)).await? {
         match connect_to(address).await {
@@ -152,28 +152,12 @@ async fn connect_to(address: SocketAddr) -> io::Result<TcpStream> {
     socket.connect(address).await
 }
 
-/// The request, with the `Authorization` header in a buffer of exactly its size, so the
-/// credentials are never copied to a bigger one that is freed without being wiped.
+/// The `PUT` request that asks to become the source of the mount.
 fn request_head(icecast_config: &IcecastConfig) -> Zeroizing<String> {
-    let password = icecast_config.password.expose_secret();
-    let mut credentials = Zeroizing::new(String::with_capacity(
-        icecast_config.username.len() + 1 + password.len(),
-    ));
-    credentials.push_str(&icecast_config.username);
-    credentials.push(':');
-    credentials.push_str(password);
-    let authorization = Zeroizing::new(STANDARD.encode(credentials.as_bytes()));
-
-    let host = single_line(&icecast_config.host);
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host
-    };
     let before_authorization = format!(
-        "PUT {mount} HTTP/1.1\r\nHost: {host}:{port}\r\n",
+        "PUT {mount} HTTP/1.1\r\nHost: {host}\r\n",
         mount = single_line(&icecast_config.mount),
-        port = icecast_config.port,
+        host = host_header(icecast_config),
     );
     let after_authorization = format!(
         "User-Agent: Streamline/{version}\r\n\
@@ -191,6 +175,37 @@ fn request_head(icecast_config: &IcecastConfig) -> Zeroizing<String> {
         sample_rate = icecast_config.sample_rate,
         channels = icecast_config.channels,
     );
+    head_with_authorization(icecast_config, &before_authorization, &after_authorization)
+}
+
+/// The value of the `Host` header.
+pub(crate) fn host_header(icecast_config: &IcecastConfig) -> String {
+    let host = single_line(&icecast_config.host);
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    format!("{host}:{port}", port = icecast_config.port)
+}
+
+/// The request head with the `Authorization` header between the two halves, in a buffer of
+/// exactly its size, so the credentials are never copied to a bigger one that is freed without
+/// being wiped.
+pub(crate) fn head_with_authorization(
+    icecast_config: &IcecastConfig,
+    before_authorization: &str,
+    after_authorization: &str,
+) -> Zeroizing<String> {
+    let password = icecast_config.password.expose_secret();
+    let mut credentials = Zeroizing::new(String::with_capacity(
+        icecast_config.username.len() + 1 + password.len(),
+    ));
+    credentials.push_str(&icecast_config.username);
+    credentials.push(':');
+    credentials.push_str(password);
+    let authorization = Zeroizing::new(STANDARD.encode(credentials.as_bytes()));
+
     let authorization_line = ["Authorization: Basic ", authorization.as_str(), "\r\n"];
     let length = before_authorization.len()
         + authorization_line
@@ -199,11 +214,11 @@ fn request_head(icecast_config: &IcecastConfig) -> Zeroizing<String> {
             .sum::<usize>()
         + after_authorization.len();
     let mut head = Zeroizing::new(String::with_capacity(length));
-    head.push_str(&before_authorization);
+    head.push_str(before_authorization);
     for part in authorization_line {
         head.push_str(part);
     }
-    head.push_str(&after_authorization);
+    head.push_str(after_authorization);
     head
 }
 
@@ -227,7 +242,7 @@ fn station_headers(icecast_config: &IcecastConfig) -> String {
 
 /// The text without control characters. A line break in a request value would end its line and
 /// start another header.
-fn single_line(text: &str) -> String {
+pub(crate) fn single_line(text: &str) -> String {
     text.chars()
         .filter(|character| !character.is_control())
         .collect()
@@ -235,7 +250,7 @@ fn single_line(text: &str) -> String {
 
 /// The status of the server's first response, read up to the end of its head. A body stays unread.
 /// A status line that isn't HTTP fails as soon as it is in, without waiting for a head to end.
-async fn read_status(socket: &mut TcpStream) -> Result<u16, StreamError> {
+pub(crate) async fn read_status(socket: &mut TcpStream) -> Result<u16, StreamError> {
     let mut head = Vec::new();
     let mut status = None;
     loop {

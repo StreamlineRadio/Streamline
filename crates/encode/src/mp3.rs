@@ -173,21 +173,28 @@ mod tests {
         channels: 2,
     };
 
-    fn tone() -> Vec<f32> {
-        (0..3 * 48_000)
+    /// Three seconds of a tone, in the frames the codec takes.
+    fn tone(format: PcmFormat) -> Vec<f32> {
+        let rate = format.sample_rate as usize;
+        (0..3 * rate)
             .flat_map(|frame| {
-                let sample = 0.5 * (TAU * 1_000.0 * frame as f32 / 48_000.0).sin();
-                [sample, sample]
+                let sample = 0.5 * (TAU * 1_000.0 * frame as f32 / rate as f32).sin();
+                vec![sample; format.channels]
             })
             .collect()
     }
 
     /// What each call to the codec wrote, as the encoder thread would push it. The last one is
     /// what `finish` wrote.
-    fn chunks(mode: BitrateMode, block_frames: usize) -> Vec<Vec<u8>> {
-        let mut codec = Mp3Codec::new(128, mode, STEREO_48_KHZ).unwrap();
+    fn chunks(
+        format: PcmFormat,
+        kbps: u32,
+        mode: BitrateMode,
+        block_frames: usize,
+    ) -> Vec<Vec<u8>> {
+        let mut codec = Mp3Codec::new(kbps, mode, format).unwrap();
         let mut chunks = Vec::new();
-        for block in tone().chunks(block_frames * 2) {
+        for block in tone(format).chunks(block_frames * format.channels) {
             let mut chunk = Vec::new();
             codec.encode(block, &mut chunk).unwrap();
             chunks.push(chunk);
@@ -200,20 +207,40 @@ mod tests {
 
     #[test]
     fn every_chunk_is_whole_frames() {
-        for mode in [BitrateMode::Constant, BitrateMode::Variable] {
-            // Blocks that LAME doesn't turn into whole frames, like the encoder's 4,096 frames.
-            for block_frames in [4_096, 480, 1_000] {
-                let chunks = chunks(mode, block_frames);
+        // LAME sets the padding bit at 44.1 and 22.05 kHz, where a frame is not a whole number of
+        // bytes, so those frames come in two lengths.
+        for (format, kbps) in [
+            (STEREO_48_KHZ, 128),
+            (
+                PcmFormat {
+                    sample_rate: 44_100,
+                    channels: 2,
+                },
+                128,
+            ),
+            (
+                PcmFormat {
+                    sample_rate: 22_050,
+                    channels: 1,
+                },
+                64,
+            ),
+        ] {
+            for mode in [BitrateMode::Constant, BitrateMode::Variable] {
+                // Blocks that LAME doesn't turn into whole frames, like the encoder's 4,096 frames.
+                for block_frames in [4_096, 480, 1_000] {
+                    let chunks = chunks(format, kbps, mode, block_frames);
 
-                let filled: Vec<_> = chunks.iter().filter(|chunk| !chunk.is_empty()).collect();
-                assert!(filled.len() > 10, "{mode:?}: {} chunks", filled.len());
-                for chunk in filled {
-                    assert_eq!(
-                        whole_frames(chunk),
-                        Ok(chunk.len()),
-                        "{mode:?} at {block_frames} frames a block"
+                    let filled: Vec<_> = chunks.iter().filter(|chunk| !chunk.is_empty()).collect();
+                    let context = format!(
+                        "{} Hz, {} channels, {mode:?}, {block_frames} frames a block",
+                        format.sample_rate, format.channels
                     );
-                    assert!(chunk.len() >= 4, "{mode:?}");
+                    assert!(filled.len() > 10, "{context}: {} chunks", filled.len());
+                    for chunk in filled {
+                        assert_eq!(whole_frames(chunk), Ok(chunk.len()), "{context}");
+                        assert!(chunk.len() >= 4, "{context}");
+                    }
                 }
             }
         }
@@ -222,11 +249,11 @@ mod tests {
     #[test]
     fn the_chunks_add_up_to_what_one_call_writes() {
         for mode in [BitrateMode::Constant, BitrateMode::Variable] {
-            let joined: Vec<u8> = chunks(mode, 4_096).concat();
+            let joined: Vec<u8> = chunks(STEREO_48_KHZ, 128, mode, 4_096).concat();
 
             let mut codec = Mp3Codec::new(128, mode, STEREO_48_KHZ).unwrap();
             let mut whole = Vec::new();
-            codec.encode(&tone(), &mut whole).unwrap();
+            codec.encode(&tone(STEREO_48_KHZ), &mut whole).unwrap();
             codec.finish(&mut whole).unwrap();
 
             assert_eq!(joined.len(), whole.len(), "{mode:?}");

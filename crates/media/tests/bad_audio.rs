@@ -131,6 +131,35 @@ fn a_song_plays_on_unbroken_while_bad_files_fail_to_load() {
 }
 
 #[test]
+fn an_aac_the_decoder_has_no_syntax_for_fails_as_an_unsupported_codec() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut bytes = fs::read(fixture("aac-faststart.m4a")).unwrap();
+    // 0x40 starts every packet with a coupling channel element, which the AAC decoder lacks.
+    let mdat = bytes
+        .windows(4)
+        .position(|window| window == b"mdat")
+        .unwrap();
+    bytes[mdat + 4..].fill(0x40);
+    let path = directory.path().join("coupled.m4a");
+    fs::write(&path, bytes).unwrap();
+
+    let (deck, mut output) = new_deck();
+    deck.load(&path);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::LoadFailed {
+            path: path.clone(),
+            reason: LoadError::UnsupportedCodec,
+        }
+    );
+    let analysis = analyze(&path, &Arc::new(ReadGate::new()), || false);
+    assert_eq!(
+        analysis,
+        Err(AnalysisError::Failed(LoadError::UnsupportedCodec))
+    );
+}
+
+#[test]
 fn a_directory_fails_to_load() {
     let directory = tempfile::tempdir().unwrap();
     let (deck, mut output) = new_deck();

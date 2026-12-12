@@ -1,5 +1,5 @@
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use symphonia::core::codecs::audio::well_known::CODEC_ID_MP3;
@@ -322,6 +322,7 @@ impl Source {
     /// ends mid-packet, ends the song.
     pub fn next_packet(&mut self) -> Result<Option<Packet<'_>>, SymphoniaError> {
         let mut decode_errors = 0;
+        let mut all_unsupported = true;
         loop {
             let next = match &mut self.window {
                 Some(window) => window.format.next_packet(),
@@ -378,12 +379,19 @@ impl Source {
                 // The packet is in memory, so whatever the decoder says about it is about its
                 // bits: a damaged AAC packet comes back as a read past its end, or as a syntax
                 // element the decoder doesn't have.
-                Err(SymphoniaError::ResetRequired) => return Err(SymphoniaError::ResetRequired),
-                Err(_) if decode_errors < MAX_DECODE_ERRORS => decode_errors += 1,
-                Err(_) => {
-                    return Err(SymphoniaError::DecodeError(
-                        "too many packets in a row failed to decode",
-                    ));
+                Err(err @ SymphoniaError::ResetRequired) => return Err(err),
+                Err(err) => {
+                    all_unsupported &= matches!(err, SymphoniaError::Unsupported(_));
+                    decode_errors += 1;
+                    if decode_errors > MAX_DECODE_ERRORS {
+                        return Err(if all_unsupported {
+                            SymphoniaError::Unsupported("no packet of the track is supported")
+                        } else {
+                            SymphoniaError::DecodeError(
+                                "too many packets in a row failed to decode",
+                            )
+                        });
+                    }
                 }
             }
         }
@@ -443,62 +451,70 @@ fn start_reading(
         return Err(LoadError::Empty);
     }
     let read_error = ReadError::default();
-    let recording = Recording {
+    let noting_media = ErrorNotingMedia {
         media,
         read_error: read_error.clone(),
     };
-    let stream = MediaSourceStream::new(Box::new(recording), Default::default());
+    let stream = MediaSourceStream::new(Box::new(noting_media), Default::default());
     Ok((stream, read_error))
 }
 
 /// The first error that reading a file gave. The probe takes a file it can't read for a file it
 /// doesn't know, so this says which it was.
 #[derive(Clone, Default)]
-struct ReadError(Arc<Mutex<Option<io::ErrorKind>>>);
+struct ReadError(Arc<OnceLock<io::ErrorKind>>);
 
 impl ReadError {
     fn note<T>(&self, result: io::Result<T>) -> io::Result<T> {
         if let Err(err) = &result {
-            let mut first = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            first.get_or_insert(err.kind());
+            let _ = self.0.set(err.kind());
         }
         result
     }
 
     /// `err`, a probe's, with the read error that was behind it, if any.
     fn explain(&self, err: LoadError) -> LoadError {
-        let first = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match (err, first) {
-            (LoadError::Unsupported, Some(kind)) => LoadError::Io(kind),
+        match (err, self.0.get()) {
+            (LoadError::Unsupported, Some(kind)) => LoadError::Io(*kind),
             (err, _) => err,
         }
     }
 }
 
-struct Recording {
+/// A file that notes the first error of reading it.
+struct ErrorNotingMedia {
     media: Box<dyn MediaSource>,
     read_error: ReadError,
 }
 
-impl Read for Recording {
+impl Read for ErrorNotingMedia {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.read_error.note(self.media.read(buffer))
     }
 }
 
-impl Seek for Recording {
+impl Seek for ErrorNotingMedia {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         self.read_error.note(self.media.seek(to))
     }
 }
 
-impl MediaSource for Recording {
+impl MediaSource for ErrorNotingMedia {
     fn is_seekable(&self) -> bool {
         self.media.is_seekable()
     }
 
     fn byte_len(&self) -> Option<u64> {
         self.media.byte_len()
+    }
+}
+
+/// Like [`load_error`], for an error of the packets of a file that opened: what the decoder
+/// doesn't support is the codec.
+pub(crate) fn packet_error(err: SymphoniaError) -> LoadError {
+    match err {
+        SymphoniaError::Unsupported(_) => LoadError::UnsupportedCodec,
+        err => load_error(err),
     }
 }
 

@@ -37,7 +37,7 @@ head -c 200 "$good_dir/flac.flac" >"$out_dir/truncated.flac"
 head -c 40 "$good_dir/vorbis.ogg" >"$out_dir/truncated.ogg"
 head -c 4096 "$good_dir/aac-moov-end.m4a" >"$out_dir/truncated.m4a"
 
-# Headers that say something impossible: no channels, a sample rate of 0, a 0-bit sample.
+# Headers that say something impossible: no channels, a sample rate of 0.
 head -c 100 "$good_dir/wav.wav" >"$out_dir/zero-channels.wav"
 patch "$out_dir/zero-channels.wav" 22 0000
 head -c 100 "$good_dir/flac.flac" >"$out_dir/zero-sample-rate.flac"

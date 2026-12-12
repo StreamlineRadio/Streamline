@@ -15,7 +15,7 @@ use symphonia::core::io::MediaSource;
 
 use crate::engine_format::ToEngineFormat;
 use crate::read_gate::DeckBusy;
-use crate::source::{Source, load_error};
+use crate::source::{Source, packet_error};
 use crate::{ENGINE_SAMPLE_RATE, LoadError, ReadGate, SeekPoints};
 
 /// Audio a load decodes before the deck is ready: 100 ms (SPK-06).
@@ -321,7 +321,7 @@ impl Playing {
             Ok(None) => {}
             // A read error, such as the file going away mid-play, ends the song: playback runs
             // out what was decoded and stops.
-            Err(err) => self.read_error = Some(load_error(err)),
+            Err(err) => self.read_error = Some(packet_error(err)),
         }
         self.converter.finish(out);
         self.decoded_all = true;

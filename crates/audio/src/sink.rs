@@ -1,0 +1,639 @@
+//! The output sink: plays the engine's out on the output device. The render thread pushes every
+//! block it delivers into the ring of the open device while the device is the clock, and the
+//! device callback copies it out (see `device`). In Inc 1 there is one sink, and its device is
+//! the clock. `Engine::output_sink` hands out the control side.
+
+use std::mem;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::Block;
+use crate::clock::{ClockSource, ClockState};
+use crate::device::{DeviceError, DeviceOutput, DeviceWriter};
+use crate::xruns::XrunCounters;
+
+/// Writers waiting for the render thread. The way back holds one more: a swap between `ready`'s
+/// collect and `send`'s push retires a writer that collect didn't see.
+const PENDING_WRITERS: usize = 2;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SinkError {
+    #[error(transparent)]
+    Device(#[from] DeviceError),
+    #[error("the engine is not running")]
+    EngineStopped,
+}
+
+/// The ring of the open device, and the clock that says when to feed it.
+pub(crate) struct SinkWriter {
+    writer: DeviceWriter,
+    clock: Arc<ClockState>,
+}
+
+/// What the render thread counts for health and the playhead. Readable from any thread.
+#[derive(Default)]
+pub(crate) struct SinkCounters {
+    dropped_blocks: AtomicU64,
+    queued_frames: AtomicU64,
+}
+
+impl SinkCounters {
+    pub(crate) fn dropped_blocks(&self) -> u64 {
+        self.dropped_blocks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn queued_frames(&self) -> u64 {
+        self.queued_frames.load(Ordering::Relaxed)
+    }
+}
+
+/// The render thread's side. `push` never locks, allocates or waits.
+pub(crate) struct SinkFeed {
+    writers: Consumer<Option<SinkWriter>>,
+    retired: Producer<SinkWriter>,
+    current: Option<SinkWriter>,
+    counters: Arc<SinkCounters>,
+}
+
+/// The control side of the swap: sends writers and drops the ones swapped out.
+pub(crate) struct SinkControl {
+    writers: Producer<Option<SinkWriter>>,
+    retired: Consumer<SinkWriter>,
+    counters: Arc<SinkCounters>,
+}
+
+pub(crate) fn sink_link() -> (SinkControl, SinkFeed) {
+    let (writers_producer, writers_consumer) = RingBuffer::new(PENDING_WRITERS);
+    let (retired_producer, retired_consumer) = RingBuffer::new(PENDING_WRITERS + 1);
+    let counters = Arc::new(SinkCounters::default());
+    (
+        SinkControl {
+            writers: writers_producer,
+            retired: retired_consumer,
+            counters: Arc::clone(&counters),
+        },
+        SinkFeed {
+            writers: writers_consumer,
+            retired: retired_producer,
+            current: None,
+            counters,
+        },
+    )
+}
+
+impl SinkFeed {
+    /// Plays a block on the open device, if there is one and it is the clock. The engine only
+    /// gets ahead of the device while the clock is the timer, and blocks pushed then would only
+    /// pile up as latency. A block the ring has no room for is dropped and counted.
+    pub(crate) fn push(&mut self, block: &Block) {
+        self.adopt_pending();
+        let queued_frames = match &mut self.current {
+            Some(sink) if sink.clock.source() == ClockSource::Device => {
+                if sink.writer.push(block) {
+                    self.counters.dropped_blocks.fetch_add(1, Ordering::Relaxed);
+                }
+                sink.writer.queued_frames()
+            }
+            _ => 0,
+        };
+        self.counters
+            .queued_frames
+            .store(queued_frames as u64, Ordering::Relaxed);
+    }
+
+    /// Takes the next pending writer, if any. Never frees memory: the old writer goes back to
+    /// the control side, and a pending one waits while the way back is full.
+    fn adopt_pending(&mut self) {
+        if self.retired.is_full() {
+            return;
+        }
+        if let Ok(next) = self.writers.pop()
+            && let Some(previous) = mem::replace(&mut self.current, next)
+        {
+            // Can't fail: this is the only producer and the ring isn't full.
+            let _ = self.retired.push(previous);
+        }
+    }
+}
+
+impl SinkControl {
+    pub(crate) fn counters(&self) -> Arc<SinkCounters> {
+        Arc::clone(&self.counters)
+    }
+
+    /// Drops the writers the render thread has swapped out, and says whether it will take
+    /// another one: it is running, and not so far behind that the queue is full. `send` needs a
+    /// yes.
+    fn ready(&mut self) -> bool {
+        while self.retired.pop().is_ok() {}
+        !self.writers.is_abandoned() && !self.writers.is_full()
+    }
+
+    /// Queues a writer for the render thread, or `None` to stop feeding.
+    fn send(&mut self, writer: Option<SinkWriter>) {
+        // Can't fail after `ready`: this is the only producer.
+        let _ = self.writers.push(writer);
+    }
+}
+
+/// The local output. Opens the output device that plays the engine's out, and while it is open
+/// the device is the engine's clock.
+pub struct OutputSink {
+    device: DeviceOutput,
+    clock: Arc<ClockState>,
+    control: SinkControl,
+}
+
+impl OutputSink {
+    pub(crate) fn new(clock: Arc<ClockState>, xruns: XrunCounters, control: SinkControl) -> Self {
+        Self {
+            device: DeviceOutput::new(Arc::clone(&clock), xruns),
+            clock,
+            control,
+        }
+    }
+
+    /// Plays the engine's out on the device with this id, from `list_output_devices`, or on the
+    /// host's default device for `None`. The device that was open before is closed once the new
+    /// one plays, and the clock moves to the new one. When this fails, the device that was open
+    /// keeps playing.
+    pub fn open(&mut self, device_id: Option<&str>) -> Result<(), SinkError> {
+        if !self.control.ready() {
+            return Err(SinkError::EngineStopped);
+        }
+        let writer = self.device.open(device_id)?;
+        self.install(writer);
+        Ok(())
+    }
+
+    fn install(&mut self, writer: DeviceWriter) {
+        self.control.send(Some(SinkWriter {
+            writer,
+            clock: Arc::clone(&self.clock),
+        }));
+    }
+
+    /// Closes the device. The engine goes on with the timer as its clock.
+    pub fn close(&mut self) {
+        self.device.close();
+        if self.control.ready() {
+            self.control.send(None);
+        }
+    }
+
+    /// The buffer size the host accepted, or `None` when it runs on the host default.
+    pub fn buffer_frames(&self) -> Option<u32> {
+        self.device.buffer_frames()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::backend::Backend;
+    use crate::block_ring::{BlockReader, block_ring};
+    use crate::clock::EngineClock;
+    use crate::device::device_ring;
+    use crate::engine::{Clock, Engine};
+    use crate::graph::{GraphBuilder, Node};
+    use crate::levels::level_ring;
+    use crate::test_nodes::filled;
+    use crate::{BLOCK_FRAMES, CHANNELS};
+
+    /// The silence a test device's ring starts with, as the real one's does.
+    const PRIMED_FRAMES: usize = 4 * BLOCK_FRAMES;
+
+    fn writer_for(clock: &Arc<ClockState>, primed_frames: usize) -> (SinkWriter, Consumer<f32>) {
+        let (writer, ring) = device_ring(primed_frames);
+        let sink_writer = SinkWriter {
+            writer,
+            clock: Arc::clone(clock),
+        };
+        (sink_writer, ring)
+    }
+
+    /// A clock that has moved onto the device, with no render thread behind it.
+    fn clock_on_device() -> (Arc<ClockState>, EngineClock) {
+        let state = ClockState::new();
+        let mut clock = EngineClock::new(Arc::clone(&state));
+        state.attach();
+        state.advance(BLOCK_FRAMES as u32);
+        clock.wait();
+        assert_eq!(state.source(), ClockSource::Device);
+        (state, clock)
+    }
+
+    fn state_on_device() -> Arc<ClockState> {
+        clock_on_device().0
+    }
+
+    fn take_all(ring: &mut Consumer<f32>) -> Vec<f32> {
+        ring.read_chunk(ring.slots()).unwrap().into_iter().collect()
+    }
+
+    fn frames_of(value: f32) -> Vec<f32> {
+        vec![value; BLOCK_FRAMES * CHANNELS]
+    }
+
+    #[test]
+    fn a_block_reaches_the_ring_of_the_device_that_is_the_clock() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link();
+        let (writer, mut ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+
+        feed.push(&filled(0.25));
+
+        assert_eq!(take_all(&mut ring), frames_of(0.25));
+    }
+
+    #[test]
+    fn blocks_keep_their_order() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link();
+        let (writer, mut ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+
+        for value in [1.0, 2.0, 3.0] {
+            feed.push(&filled(value));
+        }
+
+        let expected: Vec<f32> = [1.0, 2.0, 3.0].into_iter().flat_map(frames_of).collect();
+        assert_eq!(take_all(&mut ring), expected);
+    }
+
+    #[test]
+    fn nothing_is_played_while_the_clock_is_the_timer() {
+        let state = ClockState::new();
+        let (mut control, mut feed) = sink_link();
+        let (writer, mut ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+
+        feed.push(&filled(0.25));
+
+        assert!(take_all(&mut ring).is_empty());
+        assert_eq!(control.counters().queued_frames(), 0);
+    }
+
+    #[test]
+    fn nothing_is_played_before_a_device_is_open() {
+        let (control, mut feed) = sink_link();
+
+        feed.push(&filled(0.25));
+
+        assert_eq!(control.counters().dropped_blocks(), 0);
+        assert_eq!(control.counters().queued_frames(), 0);
+    }
+
+    #[test]
+    fn a_ring_with_no_room_drops_the_block_and_counts_it() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link();
+        let (writer, mut ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+        let capacity_blocks = ring.buffer().capacity() / (BLOCK_FRAMES * CHANNELS);
+
+        for _ in 0..capacity_blocks {
+            feed.push(&filled(0.5));
+        }
+        assert_eq!(control.counters().dropped_blocks(), 0);
+        feed.push(&filled(0.75));
+        feed.push(&filled(0.75));
+
+        assert_eq!(control.counters().dropped_blocks(), 2);
+        let heard = take_all(&mut ring);
+        assert_eq!(heard.len(), capacity_blocks * BLOCK_FRAMES * CHANNELS);
+        assert!(
+            heard.iter().all(|sample| *sample == 0.5),
+            "the newest block won"
+        );
+    }
+
+    #[test]
+    fn the_queue_is_what_the_ring_held_after_the_last_block() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link();
+        let (writer, mut ring) = writer_for(&state, PRIMED_FRAMES);
+        control.send(Some(writer));
+        let counters = control.counters();
+
+        feed.push(&filled(0.5));
+        assert_eq!(
+            counters.queued_frames(),
+            (PRIMED_FRAMES + BLOCK_FRAMES) as u64
+        );
+
+        take_all(&mut ring);
+        feed.push(&filled(0.5));
+        assert_eq!(counters.queued_frames(), BLOCK_FRAMES as u64);
+    }
+
+    #[test]
+    fn the_queue_reads_zero_again_once_the_timer_takes_over() {
+        let (state, mut clock) = clock_on_device();
+        let (mut control, mut feed) = sink_link();
+        let (writer, _ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+        feed.push(&filled(0.5));
+        assert_eq!(control.counters().queued_frames(), BLOCK_FRAMES as u64);
+
+        state.lose();
+        clock.wait();
+        assert_eq!(state.source(), ClockSource::Timer);
+        feed.push(&filled(0.5));
+
+        assert_eq!(control.counters().queued_frames(), 0);
+    }
+
+    #[test]
+    fn a_new_writer_takes_over_and_the_old_one_is_freed_on_the_control_side() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link();
+        let (first, mut first_ring) = writer_for(&state, 0);
+        let (second, mut second_ring) = writer_for(&state, 0);
+        control.send(Some(first));
+        feed.push(&filled(1.0));
+
+        control.send(Some(second));
+        feed.push(&filled(2.0));
+
+        assert_eq!(take_all(&mut first_ring), frames_of(1.0));
+        assert_eq!(take_all(&mut second_ring), frames_of(2.0));
+        assert!(!first_ring.is_abandoned(), "the render thread freed it");
+        assert!(control.ready());
+        assert!(
+            first_ring.is_abandoned(),
+            "the control side did not free it"
+        );
+    }
+
+    #[test]
+    fn closing_stops_the_feed() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link();
+        let (writer, mut ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+        feed.push(&filled(1.0));
+
+        control.send(None);
+        feed.push(&filled(2.0));
+
+        assert_eq!(take_all(&mut ring), frames_of(1.0));
+        assert_eq!(control.counters().queued_frames(), 0);
+        assert!(control.ready());
+        assert!(ring.is_abandoned());
+    }
+
+    #[test]
+    fn a_pending_writer_waits_while_the_way_back_is_full() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link();
+        let mut rings = Vec::new();
+        // Retire writers until the way back is full: nobody collects them.
+        for _ in 0..=PENDING_WRITERS + 1 {
+            let (writer, ring) = writer_for(&state, 0);
+            rings.push(ring);
+            control.send(Some(writer));
+            feed.push(&filled(0.5));
+        }
+        let (last, mut last_ring) = writer_for(&state, 0);
+        control.send(Some(last));
+
+        feed.push(&filled(0.5));
+        assert!(
+            take_all(&mut last_ring).is_empty(),
+            "swapped in on a full way back"
+        );
+        assert!(control.ready());
+        feed.push(&filled(0.5));
+
+        assert_eq!(take_all(&mut last_ring), frames_of(0.5));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn feeding_and_swapping_writers_do_not_allocate() {
+        use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
+
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link();
+        let (first, _first_ring) = writer_for(&state, 0);
+        let (second, _second_ring) = writer_for(&state, 0);
+        let block = filled(0.5);
+        control.send(Some(first));
+
+        reset_violation_count();
+        assert_no_alloc(|| {
+            feed.push(&block);
+            control.send(Some(second));
+            feed.push(&block);
+            control.send(None);
+            feed.push(&block);
+        });
+
+        assert_eq!(violation_count(), 0);
+    }
+
+    /// Counts frames: frame `n` of the output is `n + 1` on both channels, so a gap or a repeat
+    /// in what the device heard shows.
+    struct Count {
+        frame: u64,
+    }
+
+    impl Node for Count {
+        fn process(&mut self, _input: &Block, output: &mut Block) {
+            for index in 0..BLOCK_FRAMES {
+                self.frame += 1;
+                for channel in output.iter_mut() {
+                    channel[index] = self.frame as f32;
+                }
+            }
+        }
+    }
+
+    fn counting_engine(clock: impl Clock) -> (Engine, BlockReader) {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Count { frame: 0 });
+        let (output, encoder_side) = block_ring(1024);
+        let (levels, _meters_side) = level_ring(1);
+        let engine =
+            Engine::start(builder.compile(output_node).unwrap(), clock, output, levels).unwrap();
+        // The render thread asks for RT priority before its first block, which can take a while.
+        wait_until(
+            || engine.stats().blocks > 0,
+            "the render thread never started",
+        );
+        (engine, encoder_side)
+    }
+
+    fn wait_until(reached: impl Fn() -> bool, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !reached() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A device that takes a block whenever its ring has one, so what it hears doesn't depend
+    /// on how the scheduler treats the render thread. Attaches the clock before it starts.
+    fn start_device(
+        state: &Arc<ClockState>,
+        mut ring: Consumer<f32>,
+        blocks: usize,
+    ) -> JoinHandle<Vec<f32>> {
+        state.attach();
+        let state = Arc::clone(state);
+        thread::spawn(move || {
+            let mut heard = Vec::new();
+            for _ in 0..blocks {
+                wait_until(
+                    || ring.slots() >= BLOCK_FRAMES * CHANNELS,
+                    "the engine stopped feeding the device",
+                );
+                let chunk = ring.read_chunk(BLOCK_FRAMES * CHANNELS).unwrap();
+                heard.extend(chunk);
+                state.advance(BLOCK_FRAMES as u32);
+            }
+            heard
+        })
+    }
+
+    /// Splits what a device heard into the silence its ring started with and the counted frames
+    /// after it, and checks those follow each other with no gap. Returns the first and last.
+    fn counted_frames(heard: &[f32]) -> (f32, f32) {
+        let (silence, counted) = heard.split_at(PRIMED_FRAMES * CHANNELS);
+        assert!(silence.iter().all(|sample| *sample == 0.0));
+        let frames = counted.as_chunks::<2>().0;
+        for pair in frames.windows(2) {
+            assert_eq!(pair[0][0], pair[0][1]);
+            assert_eq!(pair[1][0], pair[0][0] + 1.0, "a gap or a repeat");
+        }
+        (frames[0][0], frames[frames.len() - 1][0])
+    }
+
+    #[test]
+    fn the_engines_out_reaches_the_device_whole_and_in_order() {
+        let state = ClockState::new();
+        let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
+        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let (writer, ring) = device_ring(PRIMED_FRAMES);
+        let device = start_device(&state, ring, 60);
+        sink.install(writer);
+
+        let heard = device.join().unwrap();
+
+        assert_eq!(state.source(), ClockSource::Device);
+        assert_eq!(heard.len(), 60 * BLOCK_FRAMES * CHANNELS);
+        counted_frames(&heard);
+        assert_eq!(engine.stats().sink_dropped_blocks, 0);
+    }
+
+    #[test]
+    fn another_device_takes_over_the_sink_and_the_clock() {
+        let state = ClockState::new();
+        let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
+        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let (first_writer, first_ring) = device_ring(PRIMED_FRAMES);
+        let first_device = start_device(&state, first_ring, 40);
+        sink.install(first_writer);
+        let (_, last_heard_on_first) = counted_frames(&first_device.join().unwrap());
+
+        // What `open` does for the new device: attach the clock, then hand over the ring.
+        let (second_writer, second_ring) = device_ring(PRIMED_FRAMES);
+        let second_device = start_device(&state, second_ring, 40);
+        sink.install(second_writer);
+        let (first_heard_on_second, _) = counted_frames(&second_device.join().unwrap());
+
+        assert_eq!(state.source(), ClockSource::Device);
+        assert!(
+            first_heard_on_second > last_heard_on_first,
+            "the song went back"
+        );
+        assert_eq!(engine.stats().sink_dropped_blocks, 0);
+    }
+
+    #[test]
+    fn the_null_backend_never_feeds_a_device() {
+        let state = ClockState::new();
+        let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
+        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let (writer, mut ring) = device_ring(0);
+        state.attach();
+        sink.install(writer);
+
+        state.advance(2 * BLOCK_FRAMES as u32);
+        let blocks = engine.stats().blocks;
+        wait_until(
+            || engine.stats().blocks >= blocks + 10,
+            "the engine stalled",
+        );
+
+        assert_eq!(state.source(), ClockSource::Timer);
+        assert!(take_all(&mut ring).is_empty());
+        assert_eq!(engine.stats().sink_queued_frames, 0);
+    }
+
+    #[test]
+    fn the_stats_handle_reads_what_the_sink_counts() {
+        let state = ClockState::new();
+        let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
+        let handle = engine.stats_handle();
+        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        let (writer, ring) = device_ring(PRIMED_FRAMES);
+        // The device only takes 10 blocks, so the engine's blocks pile up in the ring.
+        let device = start_device(&state, ring, 10);
+        sink.install(writer);
+        device.join().unwrap();
+
+        wait_until(
+            || handle.snapshot().sink_queued_frames > 0,
+            "nothing was queued",
+        );
+
+        assert_eq!(handle.snapshot().sink_dropped_blocks, 0);
+        assert_eq!(engine.stats(), handle.snapshot());
+    }
+
+    #[test]
+    fn the_sink_can_be_taken_once() {
+        let state = ClockState::new();
+        let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
+
+        assert!(engine.output_sink(Arc::clone(&state)).is_some());
+        assert!(engine.output_sink(state).is_none());
+    }
+
+    #[test]
+    fn an_id_that_is_not_a_device_id_fails_and_leaves_the_clock_alone() {
+        let state = ClockState::new();
+        let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
+        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+
+        let error = sink.open(Some("not a device id")).unwrap_err();
+
+        assert!(matches!(
+            error,
+            SinkError::Device(DeviceError::InvalidId(_))
+        ));
+        assert_eq!(state.source(), ClockSource::Timer);
+        assert!(!state.is_lost());
+    }
+
+    #[test]
+    fn a_sink_whose_engine_stopped_does_not_open_a_device() {
+        let state = ClockState::new();
+        let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
+        let mut sink = engine.output_sink(Arc::clone(&state)).unwrap();
+        drop(engine);
+
+        // Anything else would be a device error, or on a machine with sound a playing device.
+        let error = sink.open(None).unwrap_err();
+
+        assert!(matches!(error, SinkError::EngineStopped));
+    }
+}

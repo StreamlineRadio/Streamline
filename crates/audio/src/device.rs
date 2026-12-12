@@ -163,7 +163,7 @@ fn build_with_fallback<S>(
 }
 
 /// A ring of interleaved stereo f32, from the engine's output to the device callback.
-fn device_ring(primed_frames: usize) -> (DeviceWriter, Consumer<f32>) {
+pub(crate) fn device_ring(primed_frames: usize) -> (DeviceWriter, Consumer<f32>) {
     let (mut producer, consumer) = RingBuffer::new(RING_FRAMES * CHANNELS);
     if let Ok(silence) = producer.write_chunk(primed_frames * CHANNELS) {
         silence.commit_all();
@@ -188,6 +188,11 @@ impl DeviceWriter {
             (0..BLOCK_FRAMES).flat_map(|frame| block.iter().map(move |channel| channel[frame])),
         );
         false
+    }
+
+    /// The frames in the ring that the device hasn't taken yet.
+    pub fn queued_frames(&self) -> usize {
+        (self.ring.buffer().capacity() - self.ring.slots()) / CHANNELS
     }
 }
 
@@ -875,6 +880,18 @@ mod tests {
         }
 
         assert!(writer.push(&block_of(0.5, 0.5)));
+    }
+
+    #[test]
+    fn the_writer_counts_the_frames_the_callback_has_not_taken() {
+        let (mut writer, mut callback) = callback(2, PRIMED_FRAMES);
+        assert_eq!(writer.queued_frames(), PRIMED_FRAMES);
+
+        writer.push(&block_of(0.5, 0.5));
+        assert_eq!(writer.queued_frames(), PRIMED_FRAMES + BLOCK_FRAMES);
+
+        callback.fill(&mut [0.0_f32; 2 * 3 * BLOCK_FRAMES]);
+        assert_eq!(writer.queued_frames(), 2 * BLOCK_FRAMES);
     }
 
     #[test]

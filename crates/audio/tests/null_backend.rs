@@ -1,9 +1,12 @@
 //! The engine on the null backend with no audio device: it renders in real time and feeds its
 //! output, and it keeps to the timer even when a device attaches.
 
+mod common;
+
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::wait_until;
 use streamline_audio::backend::Backend;
 use streamline_audio::block_ring::block_ring;
 use streamline_audio::clock::{ClockSource, ClockState};
@@ -22,14 +25,6 @@ struct Level;
 impl Node for Level {
     fn process(&mut self, _input: &Block, output: &mut Block) {
         *output = [[LEVEL; BLOCK_FRAMES]; CHANNELS];
-    }
-}
-
-fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !condition() {
-        assert!(Instant::now() < deadline, "{what}");
-        thread::sleep(Duration::from_millis(1));
     }
 }
 

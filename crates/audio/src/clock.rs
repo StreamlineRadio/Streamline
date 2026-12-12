@@ -298,16 +298,16 @@ mod tests {
             state
         }
 
-        fn tick(&self, by: Duration) {
+        fn tick(&self, duration: Duration) {
             let manual_nanos = self.manual_nanos.get().unwrap();
-            manual_nanos.fetch_add(by.as_nanos() as u64, Ordering::Relaxed);
+            manual_nanos.fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
         }
     }
 
-    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    fn wait_until(failure_message: &str, mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !condition() {
-            assert!(Instant::now() < deadline, "{what}");
+            assert!(Instant::now() < deadline, "{failure_message}");
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -422,13 +422,18 @@ mod tests {
         // A late render thread only catches up on what came due, so it is never ahead of the
         // time since it started.
         let elapsed_blocks = blocks_in(before_start.elapsed());
-        drop(engine);
-
-        assert_eq!(state.source(), ClockSource::Timer);
         assert!(
             blocks <= elapsed_blocks + 1,
             "{blocks} blocks, {elapsed_blocks} elapsed"
         );
+        // And it keeps up: a stall only puts it behind until it has caught up, a timer at half
+        // speed never does.
+        wait_until("the timer fell behind real time", || {
+            4 * engine.stats().blocks >= 3 * blocks_in(before_start.elapsed())
+        });
+        drop(engine);
+
+        assert_eq!(state.source(), ClockSource::Timer);
         assert!(assert_continuous_sine(&mut output) > 0);
     }
 
@@ -447,18 +452,27 @@ mod tests {
         state.attach();
         // A first callback of three blocks, before the engine's clock has seen the device.
         state.advance(3 * BLOCK_FRAMES as u32);
+        let started = Instant::now();
 
         let due: Vec<u32> = (0..3).map(|_| clock.wait()).collect();
 
         assert_eq!(due, [1, 1, 1]);
         assert_eq!(state.source(), ClockSource::Device);
+        assert!(
+            started.elapsed() < 3 * BLOCK,
+            "waited for a block that was due"
+        );
     }
 
     #[test]
     fn a_silent_device_is_lost_and_the_timer_takes_over_without_a_gap() {
         let (state, engine, mut output) = engine_on_a_device();
 
-        state.tick(WATCHDOG + Duration::from_millis(1));
+        // The watchdog is 100 ms: not lost at 99 ms, lost at 101 ms.
+        state.tick(Duration::from_millis(99));
+        assert!(state.device_alive());
+        assert_eq!(state.source(), ClockSource::Device);
+        state.tick(Duration::from_millis(2));
         wait_until("the silent device was never lost", || {
             state.is_lost() && state.source() == ClockSource::Timer
         });

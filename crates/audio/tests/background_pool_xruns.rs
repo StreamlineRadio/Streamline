@@ -2,9 +2,12 @@
 //! backend and counts the blocks it woke up too late for, with the background pool idle and
 //! with it saturated.
 
-use std::thread;
-use std::time::{Duration, Instant};
+mod common;
 
+use std::thread;
+use std::time::Duration;
+
+use common::wait_until;
 use streamline_audio::backend::Backend;
 use streamline_audio::block_ring::block_ring;
 use streamline_audio::clock::ClockState;
@@ -70,11 +73,7 @@ fn saturated_background_pool_adds_no_late_blocks() {
     )
     .unwrap();
     // The render thread asks for RT priority before its first block, which can take a while.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while engine.stats().blocks == 0 {
-        assert!(Instant::now() < deadline, "render thread never started");
-        thread::sleep(Duration::from_millis(1));
-    }
+    wait_until("render thread never started", || engine.stats().blocks > 0);
 
     // Outside load comes and goes, so short windows with and without the pool alternate and both
     // see the same load.
@@ -90,12 +89,13 @@ fn saturated_background_pool_adds_no_late_blocks() {
         loaded_late += late;
     }
 
-    // Outside load and a busy pool still make a normal-priority thread wake late now and then:
-    // up to 1 in 40 blocks in a run with every core busy, and up to 1 in 10 on a single core
-    // that the render thread shares with the pool (measured, with real-time priority refused).
-    // A pool that starves the render thread makes it miss most blocks, so a margin of 1 in 3
-    // still catches that.
-    let margin = loaded_blocks / 3;
+    // A smoke test, not a measurement: outside load and a busy pool still make a normal-priority
+    // thread wake late now and then, up to 1 in 40 blocks with every core busy and up to 1 in 10
+    // on a single core that the render thread shares with the pool (real-time priority refused).
+    // The margin of 1 in 4 only catches a gross failure. That the bulk threads run at the lowest
+    // priority is checked in streamline-core, because here a pool without that priority is
+    // within the single-core noise.
+    let margin = loaded_blocks / 4;
     eprintln!(
         "{loaded_late} late blocks under load, {baseline_late} without, of {loaded_blocks} \
          (real-time priority: {})",

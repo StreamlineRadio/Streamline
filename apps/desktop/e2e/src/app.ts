@@ -21,7 +21,7 @@ const OUTPUT_KEPT_CHARS = 20_000;
 
 export interface StartOptions {
 	/** More variables for the app, on top of the ones of this process. */
-	env?: Record<string, string>;
+	environment?: Record<string, string>;
 }
 
 export interface RunningApp {
@@ -46,11 +46,11 @@ const freePort = (): Promise<number> =>
 		});
 	});
 
-/** The data folder is the run's own: `env` can't point a run at another one. */
+/** The data folder is the run's own: `variables` can't point a run at another one. */
 export const appEnvironment = (
 	dataDir: string,
-	env: Record<string, string> = {}
-): NodeJS.ProcessEnv => ({ ...process.env, ...env, STREAMLINE_DATA_DIR: dataDir });
+	variables: Record<string, string> = {}
+): NodeJS.ProcessEnv => ({ ...process.env, ...variables, STREAMLINE_DATA_DIR: dataDir });
 
 interface Driver {
 	url: string;
@@ -168,7 +168,7 @@ const startDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
  * connects to it by WebDriver and by dev-inspect. The build has to have its UI built in:
  * `pnpm --filter @streamline/desktop-e2e build-app`.
  */
-export const startApp = async ({ env }: StartOptions = {}): Promise<RunningApp> => {
+export const startApp = async ({ environment }: StartOptions = {}): Promise<RunningApp> => {
 	if (!existsSync(appPath)) {
 		throw new Error(
 			`${appPath} does not exist: build it with pnpm --filter @streamline/desktop-e2e build-app`
@@ -185,7 +185,7 @@ export const startApp = async ({ env }: StartOptions = {}): Promise<RunningApp> 
 		await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
 	};
 	try {
-		driver = await startDriver(appEnvironment(dataDir, env));
+		driver = await startDriver(appEnvironment(dataDir, environment));
 		ui = await Session.create(driver.url, appPath);
 		inspect = await DevInspect.connect(dataDir);
 	} catch (err) {

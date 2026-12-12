@@ -66,11 +66,16 @@ describe('the real app', () => {
 });
 
 describe('the environment of the app', () => {
-	it('adds the given variables to the ones of this process', () => {
+	it('adds the given variables to the ones of this process', (testContext) => {
+		process.env.STREAMLINE_E2E_INHERITED = 'yes';
+		testContext.after(() => {
+			delete process.env.STREAMLINE_E2E_INHERITED;
+		});
+
 		const environment = appEnvironment('/run/data', { STREAMLINE_AUDIO_BACKEND: 'null' });
 
 		assert.equal(environment.STREAMLINE_AUDIO_BACKEND, 'null');
-		assert.equal(environment.PATH, process.env.PATH);
+		assert.equal(environment.STREAMLINE_E2E_INHERITED, 'yes');
 	});
 
 	it('keeps the data folder of the run, whatever the variables say', () => {

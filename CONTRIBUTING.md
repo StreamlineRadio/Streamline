@@ -138,9 +138,9 @@ const version = await app.inspect.call('rpc', { command: 'app_version' });
 await app.stop();
 ```
 
-`startApp({ env })` adds environment variables for the app, on top of the ones of the test process. `STREAMLINE_DATA_DIR` always stays the run's own folder.
+`startApp({ environment })` adds environment variables for the app, on top of the ones of the test process. `STREAMLINE_DATA_DIR` always stays the run's own folder.
 
-`smoke.e2e.ts` is the smoke test. It starts the app on the null backend (`STREAMLINE_AUDIO_BACKEND=null`: no audio device. The app reads it once the engine is wired in) and checks that the shell shows, the store is healthy, a fixture lands in the test library and a setting changed over IPC reaches the store. It runs in the `E2E (Linux)` job with the other WebDriver tests.
+`smoke.e2e.ts` is the smoke test. It starts the app with `STREAMLINE_AUDIO_BACKEND=null` (no audio device; the app reads it once the engine is wired in) and checks that the shell shows, a fixture lands in the test library, a setting changed over IPC reaches the store and the health frames keep coming without a warning. It runs in the `E2E (Linux)` job with the other WebDriver tests.
 
 ---
 

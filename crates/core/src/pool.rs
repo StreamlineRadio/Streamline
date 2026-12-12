@@ -87,10 +87,10 @@ pub struct BackgroundPool {
 
 impl BackgroundPool {
     pub fn new() -> Self {
-        let interactive = lane_threads("interactive", INTERACTIVE_THREADS)
+        let interactive = lane_builder("interactive", INTERACTIVE_THREADS)
             .build()
             .expect("interactive pool threads start");
-        let bulk = lane_threads("bulk", background_thread_count())
+        let bulk = lane_builder("bulk", background_thread_count())
             .start_handler(|_| {
                 if let Err(err) = set_current_thread_priority(ThreadPriority::Min) {
                     tracing::warn!(?err, "bulk thread runs at normal priority");
@@ -170,7 +170,7 @@ impl Default for BackgroundPool {
     }
 }
 
-fn lane_threads(lane: &'static str, count: usize) -> rayon::ThreadPoolBuilder {
+fn lane_builder(lane: &'static str, count: usize) -> rayon::ThreadPoolBuilder {
     rayon::ThreadPoolBuilder::new()
         .num_threads(count)
         .thread_name(move |index| format!("streamline-{lane}-{index}"))

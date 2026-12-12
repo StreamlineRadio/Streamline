@@ -130,8 +130,6 @@ async fn handshake(icecast_config: &IcecastConfig) -> Result<TcpStream, StreamEr
     }
 }
 
-/// The request, with the `Authorization` header in a buffer of exactly its size, so the
-/// credentials are never copied to a bigger one that is freed without being wiped.
 /// Connects to the first address of the host that answers, with a capped send buffer.
 async fn open_socket(host: &str, port: u16) -> io::Result<TcpStream> {
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
@@ -154,6 +152,8 @@ async fn connect_to(address: SocketAddr) -> io::Result<TcpStream> {
     socket.connect(address).await
 }
 
+/// The request, with the `Authorization` header in a buffer of exactly its size, so the
+/// credentials are never copied to a bigger one that is freed without being wiped.
 fn request_head(icecast_config: &IcecastConfig) -> Zeroizing<String> {
     let password = icecast_config.password.expose_secret();
     let mut credentials = Zeroizing::new(String::with_capacity(

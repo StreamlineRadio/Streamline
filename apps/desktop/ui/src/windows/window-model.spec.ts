@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
 import { WindowModel } from './window-model.svelte';
 
@@ -43,9 +43,14 @@ function windowOf(model: WindowModel, id: string) {
 }
 
 describe('WindowModel', () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	beforeEach(() => {
 		layoutActive.mockReset();
 		layoutUpdateInstance.mockReset();
+		layoutUpdateInstance.mockResolvedValue(undefined);
 	});
 
 	describe('load', () => {
@@ -214,6 +219,21 @@ describe('WindowModel', () => {
 
 			expect(layoutUpdateInstance).not.toHaveBeenCalled();
 		});
+
+		it('warns in the console when Rust does not save the geometry', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			layoutUpdateInstance.mockRejectedValue(new Error('ipc failed'));
+			const model = await modelWith(instance('a'));
+
+			model.saveGeometry('a');
+
+			await vi.waitFor(() =>
+				expect(warn).toHaveBeenCalledWith(
+					'cannot save the window geometry',
+					new Error('ipc failed')
+				)
+			);
+		});
 	});
 
 	describe('z-order', () => {
@@ -275,6 +295,18 @@ describe('WindowModel', () => {
 			model.bringToFront('gone');
 
 			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+
+		it('warns in the console when Rust does not save the z-index', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			layoutUpdateInstance.mockRejectedValue(new Error('ipc failed'));
+			const model = await modelWith(instance('a', { zIndex: 1 }), instance('b', { zIndex: 2 }));
+
+			model.bringToFront('a');
+
+			await vi.waitFor(() =>
+				expect(warn).toHaveBeenCalledWith('cannot save the window order', new Error('ipc failed'))
+			);
 		});
 	});
 });

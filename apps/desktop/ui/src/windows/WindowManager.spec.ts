@@ -20,8 +20,28 @@ vi.mock('./interact-window', () => ({
 	}
 }));
 
-const resizeObservers: ResizeObserverCallback[] = [];
+const resizeObservations: { callback: ResizeObserverCallback; target: Element }[] = [];
 const viewport = { width: 1000, height: 600 };
+
+class ResizeObserverStub {
+	callback: ResizeObserverCallback;
+	constructor(callback: ResizeObserverCallback) {
+		this.callback = callback;
+	}
+	observe(target: Element) {
+		resizeObservations.push({ callback: this.callback, target });
+	}
+	unobserve() {}
+	disconnect() {}
+}
+
+function resizeViewport(workspace: Element, width: number, height: number) {
+	viewport.width = width;
+	viewport.height = height;
+	const observation = resizeObservations.filter(({ target }) => target === workspace).at(-1);
+	if (!observation) throw new Error('the workspace is not observed');
+	observation.callback([{ target: workspace } as ResizeObserverEntry], {} as ResizeObserver);
+}
 
 function instance(id: string, overrides: Partial<ModuleInstance> = {}): ModuleInstance {
 	return {
@@ -65,22 +85,14 @@ describe('WindowManager', () => {
 	beforeEach(() => {
 		layoutActive.mockReset();
 		layoutUpdateInstance.mockReset();
+		layoutUpdateInstance.mockResolvedValue(undefined);
 		gesturesByElement.clear();
+		resizeObservations.length = 0;
 		viewport.width = 1000;
 		viewport.height = 600;
 		vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(() => viewport.width);
 		vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(() => viewport.height);
-		vi.stubGlobal(
-			'ResizeObserver',
-			class {
-				constructor(callback: ResizeObserverCallback) {
-					resizeObservers.push(callback);
-				}
-				observe() {}
-				unobserve() {}
-				disconnect() {}
-			}
-		);
+		vi.stubGlobal('ResizeObserver', ResizeObserverStub);
 	});
 
 	afterEach(() => {
@@ -105,7 +117,8 @@ describe('WindowManager', () => {
 			expect(screen.queryAllByRole('region')).toHaveLength(0);
 		});
 
-		it('stays empty without throwing when Rust does not answer', async () => {
+		it('stays empty and warns in the console when Rust does not answer', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			layoutActive.mockRejectedValue(new Error('no IPC'));
 			const unhandledRejection = vi.fn();
 			process.on('unhandledRejection', unhandledRejection);
@@ -115,6 +128,7 @@ describe('WindowManager', () => {
 			process.off('unhandledRejection', unhandledRejection);
 
 			expect(unhandledRejection).not.toHaveBeenCalled();
+			expect(warn).toHaveBeenCalledWith('cannot load the layout', new Error('no IPC'));
 			expect(screen.queryAllByRole('region')).toHaveLength(0);
 		});
 
@@ -145,21 +159,22 @@ describe('WindowManager', () => {
 			expect(await windowTitled('Window a')).toHaveStyle({ left: '700px', top: '400px' });
 		});
 
-		it('pulls windows back inside when the viewport shrinks', async () => {
+		it('pulls windows back inside when the viewport shrinks and puts them back when it grows', async () => {
 			activeLayout(instance('a', { x: 600, y: 300 }));
 			const { container } = render(WindowManager);
-			const window = await windowTitled('Window a');
-			expect(window).toHaveStyle({ left: '600px', top: '300px' });
+			const windowElement = await windowTitled('Window a');
+			const workspace = container.firstElementChild as Element;
+			expect(windowElement).toHaveStyle({ left: '600px', top: '300px' });
 
-			viewport.width = 800;
-			viewport.height = 400;
-			resizeObservers[0](
-				[{ target: container.firstElementChild } as ResizeObserverEntry],
-				{} as ResizeObserver
-			);
+			resizeViewport(workspace, 800, 400);
 			await tick();
 
-			expect(window).toHaveStyle({ left: '500px', top: '200px' });
+			expect(windowElement).toHaveStyle({ left: '500px', top: '200px' });
+
+			resizeViewport(workspace, 1000, 600);
+			await tick();
+
+			expect(windowElement).toHaveStyle({ left: '600px', top: '300px' });
 		});
 
 		it('puts the module content in the window', async () => {

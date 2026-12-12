@@ -10,7 +10,7 @@
 
 	// Without Tauri (plain vite) there is no IPC: the workspace then stays empty.
 	onMount(() => {
-		model.load().catch(() => {});
+		model.load().catch((err) => console.warn('cannot load the layout', err));
 	});
 </script>
 

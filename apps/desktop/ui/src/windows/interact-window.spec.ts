@@ -94,6 +94,12 @@ describe('interactWindow', () => {
 		expect(resizeOptions().edges).toEqual({ left: true, right: true, bottom: true, top: false });
 	});
 
+	it('grabs an edge from 8 px inside it', () => {
+		attach();
+
+		expect(resizeOptions().margin).toBe(8);
+	});
+
 	it('does not resize from inside a modal, which covers the window', () => {
 		attach();
 

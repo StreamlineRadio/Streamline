@@ -9,6 +9,7 @@ export interface WindowGestures {
 }
 
 const MIN_SIZE = { width: 200, height: 150 };
+const RESIZE_MARGIN = 8;
 
 export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement> {
 	return (element) => {
@@ -23,6 +24,7 @@ export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement
 			})
 			.resizable({
 				edges: { left: true, right: true, bottom: true, top: false },
+				margin: RESIZE_MARGIN,
 				ignoreFrom: '[data-modal]',
 				modifiers: [
 					interact.modifiers.restrictEdges({ outer: 'parent' }),

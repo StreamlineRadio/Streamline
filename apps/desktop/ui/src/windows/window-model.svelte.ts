@@ -45,7 +45,9 @@ export class WindowModel {
 	saveGeometry(instanceId: string) {
 		const moduleWindow = this.#find(instanceId);
 		if (!moduleWindow) return;
-		commands.layoutUpdateInstance(instanceId, this.rectOf(moduleWindow));
+		commands
+			.layoutUpdateInstance(instanceId, this.rectOf(moduleWindow))
+			.catch((err) => console.warn('cannot save the window geometry', err));
 	}
 
 	bringToFront(instanceId: string) {
@@ -53,7 +55,9 @@ export class WindowModel {
 		if (!moduleWindow || this.frontId === instanceId) return;
 		const zIndex = Math.max(...this.windows.map((candidate) => candidate.zIndex)) + 1;
 		moduleWindow.zIndex = zIndex;
-		commands.layoutUpdateInstance(instanceId, { zIndex });
+		commands
+			.layoutUpdateInstance(instanceId, { zIndex })
+			.catch((err) => console.warn('cannot save the window order', err));
 	}
 
 	#find(instanceId: string) {

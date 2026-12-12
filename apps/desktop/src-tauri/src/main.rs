@@ -111,9 +111,7 @@ fn main() {
     #[cfg(debug_assertions)]
     let dev_inspect_hooks = streamline_dev_inspect::Hooks::default();
     #[cfg(debug_assertions)]
-    let builder = builder
-        .manage(bridge_db_writer)
-        .on_page_load(dev_inspect_hooks.load_timings.on_page_load());
+    let builder = builder.on_page_load(dev_inspect_hooks.load_timings.on_page_load());
     let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
@@ -134,6 +132,7 @@ fn main() {
             streamline_dev_inspect::start(
                 app.handle().clone(),
                 app.state::<AppPaths>().root(),
+                bridge_db_writer,
                 dev_inspect_hooks,
             )?;
             Ok(())

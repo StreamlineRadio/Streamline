@@ -255,9 +255,13 @@ fn bridge_rpc(command: &str) -> serde_json::Value {
         .build()
         .expect("mock webview builds");
     let data_dir = tempfile::tempdir().expect("temp dir");
+    let db_writer = std::sync::Arc::new(streamline_db::Writer::spawn(
+        streamline_db::open(&data_dir.path().join("streamline.db")).expect("the database opens"),
+    ));
     streamline_dev_inspect::start(
         app.handle().clone(),
         data_dir.path(),
+        db_writer,
         streamline_dev_inspect::Hooks::default(),
     )
     .expect("the bridge starts");

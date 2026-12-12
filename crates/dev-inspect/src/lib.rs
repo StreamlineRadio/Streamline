@@ -11,12 +11,12 @@
 //! | `stats` | | `{health, engine}`: the health frame, and what the engine hook reports |
 //! | `load_timings` | | `{pageLoadMs}`: the last page load of the main webview |
 //! | `test_servers` | | the `*_URL` lines of the test servers' env file |
-//! | `rpc` | `{command, args}` | what the app command answers, as the main webview would get it |
+//! | `rpc` | `{command, args}` | what the app command answers, run on the main thread like the main webview's calls |
 //! | `wait_for` | `{instance, interface, field, equals, timeoutMs}` | `{waitedMs}` |
 //! | `load_fixtures` | `{names}` | `{folder, files}`: copies in `FIXTURES_FOLDER` |
 //! | `eval` | `{script}` | null: runs in the main webview, no result |
-//! | `stall_main_thread` | `{ms}` | null, at once |
-//! | `stall_db_writer` | `{ms}` | null, at once |
+//! | `stall_main_thread` | `{ms}` | null, at once. At most `MAX_STALL_MS` |
+//! | `stall_db_writer` | `{ms}` | null, at once. At most `MAX_STALL_MS` |
 //! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
 //! | `slow_sink` | `{kbps}` | null: needs `Hooks::slow_sink`. `null` lifts the limit |
 
@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use streamline_core::health;
 use streamline_core::store::{Store, StoreEntry, StoreMessage};
@@ -53,6 +53,10 @@ pub const FIXTURES_FOLDER: &str = "test-library";
 const TEST_SERVERS_ENV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../dev/.test-servers.env");
 const WAIT_FOR_POLL: Duration = Duration::from_millis(20);
 const MAIN_WEBVIEW: &str = "main";
+
+/// The longest a stall may last. A longer one would hang the quit, which waits for the DB writer,
+/// or freeze the UI for good.
+pub const MAX_STALL_MS: u64 = 60_000;
 
 type EngineStatsHook = Box<dyn Fn() -> Value + Send + Sync>;
 type DropDeviceHook = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
@@ -119,7 +123,12 @@ impl LoadTimings {
 /// Listens on a free localhost port and writes the port and a fresh token to `DISCOVERY_FILE`
 /// in `data_dir`. Each connection gets its own thread. A crash leaves the file behind, so
 /// whoever launches the app should delete it first.
-pub fn start<R: Runtime>(app: AppHandle<R>, data_dir: &Path, hooks: Hooks) -> io::Result<()> {
+pub fn start<R: Runtime>(
+    app: AppHandle<R>,
+    data_dir: &Path,
+    db_writer: Arc<Writer>,
+    hooks: Hooks,
+) -> io::Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let mut token_bytes = [0u8; 16];
@@ -136,6 +145,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>, data_dir: &Path, hooks: Hooks) -> io
         app,
         token,
         data_dir: data_dir.to_owned(),
+        db_writer,
         hooks,
     });
     thread::Builder::new()
@@ -168,6 +178,7 @@ struct Bridge<R: Runtime> {
     app: AppHandle<R>,
     token: String,
     data_dir: PathBuf,
+    db_writer: Arc<Writer>,
     hooks: Hooks,
 }
 
@@ -209,7 +220,18 @@ struct LoadFixtures {
 
 #[derive(Deserialize)]
 struct Stall {
+    #[serde(deserialize_with = "stall_ms")]
     ms: u64,
+}
+
+fn stall_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let ms = u64::deserialize(deserializer)?;
+    if ms > MAX_STALL_MS {
+        return Err(D::Error::custom(format!(
+            "ms is {ms}, at most {MAX_STALL_MS}"
+        )));
+    }
+    Ok(ms)
 }
 
 #[derive(Deserialize)]
@@ -280,8 +302,7 @@ impl<R: Runtime> Bridge<R> {
             }
             "stall_db_writer" => {
                 let Stall { ms } = parse(params)?;
-                self.app
-                    .state::<Arc<Writer>>()
+                self.db_writer
                     .write(move |_| {
                         thread::sleep(Duration::from_millis(ms));
                         Ok(())
@@ -324,8 +345,9 @@ impl<R: Runtime> Bridge<R> {
         json!({"health": health_frame, "engine": engine})
     }
 
-    /// Calls an app command the way the main webview does, through Tauri's own IPC path, so the
-    /// capability of the main window decides what is allowed. Waits for the answer.
+    /// Calls an app command the way the main webview does, through Tauri's own IPC path on the
+    /// main thread, so the capability of the main window decides what is allowed and a stalled
+    /// main thread holds the call up. Waits for the answer.
     fn rpc(&self, Rpc { command, args }: Rpc) -> Result<Value, String> {
         let window = self
             .app
@@ -342,12 +364,17 @@ impl<R: Runtime> Bridge<R> {
         };
         let (answer, answered) = mpsc::sync_channel(1);
         let webview: &Webview<R> = window.as_ref();
-        webview.clone().on_message(
-            request,
-            Box::new(move |_webview, _command, response, _callback, _error| {
-                let _ = answer.send(response);
-            }),
-        );
+        let webview = webview.clone();
+        self.app
+            .run_on_main_thread(move || {
+                webview.on_message(
+                    request,
+                    Box::new(move |_webview, _command, response, _callback, _error| {
+                        let _ = answer.send(response);
+                    }),
+                );
+            })
+            .map_err(|err| err.to_string())?;
         match answered.recv().map_err(|_| "the command did not answer")? {
             InvokeResponse::Ok(InvokeResponseBody::Json(body)) => {
                 serde_json::from_str(&body).map_err(|err| err.to_string())
@@ -512,6 +539,8 @@ mod tests {
     struct Running {
         _app: tauri::App<MockRuntime>,
         _main_window: Option<WebviewWindow<MockRuntime>>,
+        _db_dir: tempfile::TempDir,
+        db_writer: Arc<Writer>,
         data_dir: tempfile::TempDir,
     }
 
@@ -519,7 +548,6 @@ mod tests {
     #[derive(Default)]
     struct Extras {
         hooks: Hooks,
-        db_writer: Option<Arc<Writer>>,
         main_window: bool,
     }
 
@@ -528,23 +556,30 @@ mod tests {
     }
 
     fn start_bridge_with(store: Arc<Store>, extras: Extras) -> Running {
-        let mut builder = mock_builder()
+        let app = mock_builder()
             .invoke_handler(tauri::generate_handler![add, refuse])
-            .manage(store);
-        if let Some(db_writer) = extras.db_writer {
-            builder = builder.manage(db_writer);
-        }
-        let app = builder.build(mock_context(noop_assets())).unwrap();
+            .manage(store)
+            .build(mock_context(noop_assets()))
+            .unwrap();
         let main_window = extras.main_window.then(|| {
             tauri::WebviewWindowBuilder::new(&app, MAIN_WEBVIEW, Default::default())
                 .build()
                 .unwrap()
         });
+        let (db_dir, db_writer) = db_writer();
         let data_dir = tempfile::tempdir().unwrap();
-        start(app.handle().clone(), data_dir.path(), extras.hooks).unwrap();
+        start(
+            app.handle().clone(),
+            data_dir.path(),
+            Arc::clone(&db_writer),
+            extras.hooks,
+        )
+        .unwrap();
         Running {
             _app: app,
             _main_window: main_window,
+            _db_dir: db_dir,
+            db_writer,
             data_dir,
         }
     }
@@ -915,19 +950,12 @@ mod tests {
 
     #[test]
     fn stall_db_writer_holds_back_the_writes_queued_after_it() {
-        let (_db_dir, db_writer) = db_writer();
-        let running = start_bridge_with(
-            deck_store(),
-            Extras {
-                db_writer: Some(Arc::clone(&db_writer)),
-                ..Extras::default()
-            },
-        );
+        let running = start_bridge(deck_store());
         let mut client = Client::connect(running.data_dir.path());
         let started = Instant::now();
 
         let response = client.call("stall_db_writer", json!({"ms": 200}));
-        let committed = db_writer.write(|_| Ok(())).unwrap();
+        let committed = running.db_writer.write(|_| Ok(())).unwrap();
         committed.blocking_recv().unwrap().unwrap();
 
         assert_eq!(response, json!({"id": 1, "result": null}));
@@ -936,18 +964,12 @@ mod tests {
 
     #[test]
     fn stall_db_writer_says_so_when_the_writer_queue_is_full() {
-        let (_db_dir, db_writer) = db_writer();
-        let running = start_bridge_with(
-            deck_store(),
-            Extras {
-                db_writer: Some(Arc::clone(&db_writer)),
-                ..Extras::default()
-            },
-        );
+        let running = start_bridge(deck_store());
         let mut client = Client::connect(running.data_dir.path());
         let (release, held) = mpsc::channel::<()>();
         let (running_write, started) = mpsc::channel::<()>();
-        let _held_write = db_writer
+        let _held_write = running
+            .db_writer
             .write(move |_| {
                 running_write.send(()).unwrap();
                 let _ = held.recv();
@@ -955,12 +977,39 @@ mod tests {
             })
             .unwrap();
         started.recv().unwrap();
-        while db_writer.write(|_| Ok(())).is_ok() {}
+        while running.db_writer.write(|_| Ok(())).is_ok() {}
 
         let response = client.call("stall_db_writer", json!({"ms": 1}));
 
         release.send(()).unwrap();
         assert_eq!(response["error"], "the DB writer queue is full");
+    }
+
+    #[test]
+    fn a_stall_may_last_a_minute_at_most() {
+        let longest: Stall = serde_json::from_value(json!({"ms": MAX_STALL_MS})).unwrap();
+        let too_long = serde_json::from_value::<Stall>(json!({"ms": MAX_STALL_MS + 1}));
+
+        assert_eq!(longest.ms, 60_000);
+        assert_eq!(
+            too_long.err().unwrap().to_string(),
+            "ms is 60001, at most 60000"
+        );
+    }
+
+    #[test]
+    fn a_stall_over_the_limit_is_refused_instead_of_run() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        for method in ["stall_main_thread", "stall_db_writer"] {
+            let response = client.call(method, json!({"ms": MAX_STALL_MS + 1}));
+
+            assert_eq!(
+                response["error"], "bad params: ms is 60001, at most 60000",
+                "{method}"
+            );
+        }
     }
 
     #[test]

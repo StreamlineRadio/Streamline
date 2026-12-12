@@ -12,7 +12,7 @@ interface Pending {
 	reject: (reason: Error) => void;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === 'object' && value !== null;
 
 const readDiscovery = async (dataDir: string): Promise<{ port: number; token: string }> => {

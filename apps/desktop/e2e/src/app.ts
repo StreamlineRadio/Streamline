@@ -19,6 +19,11 @@ const appPath = path.join(
 
 const OUTPUT_KEPT_CHARS = 20_000;
 
+export interface StartOptions {
+	/** More variables for the app, on top of the ones of this process. */
+	environment?: Record<string, string>;
+}
+
 export interface RunningApp {
 	/** The main window, through WebDriver. */
 	ui: Session;
@@ -40,6 +45,12 @@ const freePort = (): Promise<number> =>
 			server.close(() => resolve(port));
 		});
 	});
+
+/** The data folder is the run's own: `variables` can't point a run at another one. */
+export const appEnvironment = (
+	dataDir: string,
+	variables: Record<string, string> = {}
+): NodeJS.ProcessEnv => ({ ...process.env, ...variables, STREAMLINE_DATA_DIR: dataDir });
 
 interface Driver {
 	url: string;
@@ -79,14 +90,14 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
  * it. Every stop kills the whole group, also when the driver itself has exited: tauri-driver exits
  * without a word when its port is taken, and leaves the native driver running.
  */
-const spawnDriver = async (dataDir: string): Promise<Driver> => {
+const spawnDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
 	const port = await freePort();
 	const nativePort = await freePort();
 	const driverProcess = spawn(
 		'tauri-driver',
 		['--port', String(port), '--native-port', String(nativePort)],
 		{
-			env: { ...process.env, STREAMLINE_DATA_DIR: dataDir },
+			env: environment,
 			stdio: ['ignore', 'pipe', 'pipe'],
 			detached: process.platform !== 'win32'
 		}
@@ -142,10 +153,10 @@ const spawnDriver = async (dataDir: string): Promise<Driver> => {
 	return { url, output: () => output, stop };
 };
 
-const startDriver = async (dataDir: string): Promise<Driver> => {
+const startDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
 	for (let attempt = 1; ; attempt++) {
 		try {
-			return await spawnDriver(dataDir);
+			return await spawnDriver(environment);
 		} catch (err) {
 			if (!(err instanceof DriverExitedError) || attempt === DRIVER_START_ATTEMPTS) throw err;
 		}
@@ -157,7 +168,7 @@ const startDriver = async (dataDir: string): Promise<Driver> => {
  * connects to it by WebDriver and by dev-inspect. The build has to have its UI built in:
  * `pnpm --filter @streamline/desktop-e2e build-app`.
  */
-export const startApp = async (): Promise<RunningApp> => {
+export const startApp = async ({ environment }: StartOptions = {}): Promise<RunningApp> => {
 	if (!existsSync(appPath)) {
 		throw new Error(
 			`${appPath} does not exist: build it with pnpm --filter @streamline/desktop-e2e build-app`
@@ -174,7 +185,7 @@ export const startApp = async (): Promise<RunningApp> => {
 		await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
 	};
 	try {
-		driver = await startDriver(dataDir);
+		driver = await startDriver(appEnvironment(dataDir, environment));
 		ui = await Session.create(driver.url, appPath);
 		inspect = await DevInspect.connect(dataDir);
 	} catch (err) {

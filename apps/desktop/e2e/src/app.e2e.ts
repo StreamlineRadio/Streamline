@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { startApp, type RunningApp } from './app.ts';
+import { appEnvironment, startApp, type RunningApp } from './app.ts';
 import { waitUntil } from './wait.ts';
 
 interface StoreEntry {
@@ -62,5 +62,25 @@ describe('the real app', () => {
 		await app.ui.click('#e2e-probe');
 
 		assert.equal(await app.ui.title(), 'typed by the driver');
+	});
+});
+
+describe('the environment of the app', () => {
+	it('adds the given variables to the ones of this process', (testContext) => {
+		process.env.STREAMLINE_E2E_INHERITED = 'yes';
+		testContext.after(() => {
+			delete process.env.STREAMLINE_E2E_INHERITED;
+		});
+
+		const environment = appEnvironment('/run/data', { STREAMLINE_AUDIO_BACKEND: 'null' });
+
+		assert.equal(environment.STREAMLINE_AUDIO_BACKEND, 'null');
+		assert.equal(environment.STREAMLINE_E2E_INHERITED, 'yes');
+	});
+
+	it('keeps the data folder of the run, whatever the variables say', () => {
+		const environment = appEnvironment('/run/data', { STREAMLINE_DATA_DIR: '/somewhere/else' });
+
+		assert.equal(environment.STREAMLINE_DATA_DIR, '/run/data');
 	});
 });

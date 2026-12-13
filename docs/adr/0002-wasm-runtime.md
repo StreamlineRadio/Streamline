@@ -232,3 +232,7 @@ Why not Extism:
 - Toolchain (WS-01): wasmtime 51 needs Rust 1.97 or newer, and wasmtime raises its minimum Rust version regularly, so the workspace toolchain has to stay recent. The workspace is on Rust 1.100.0 (`rust-toolchain.toml`), which is enough. Guests need the `wasm32-wasip2` target.
 - App size: wasmtime adds about 14 to 15 MB to the stripped app binary with a trimmed feature set. Most of that is Cranelift.
 - Other guest languages: components can be built from C, Go, C#, Python and JS, but those toolchains are less mature than wit-bindgen for Rust, and JS and Python components are large because they embed an interpreter. They may also call WASI while running, which the trap stubs turn into a crash. That's for the SDK work to check per language, not a blocker.
+
+## Open questions
+
+- Apple Silicon is not measured, so the entitlement wasmtime needs under the hardened runtime there is open (see PKG-03 above). Run `macos-hardened-runtime.sh` on an arm64 Mac before PKG-03 lands.

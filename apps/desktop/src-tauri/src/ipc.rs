@@ -44,6 +44,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             app_version,
             dialog_answer::<R>,
             dialog_shown::<R>,
+            crate::encoders::encoder_start,
+            crate::encoders::encoder_stop::<R>,
             crate::layouts::layout_list,
             crate::layouts::layout_load,
             crate::layouts::layout_active::<R>,

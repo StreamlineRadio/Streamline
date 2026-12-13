@@ -11,5 +11,11 @@
 	"quit_on_air_title": "On air",
 	"quit_on_air_message": "Er wordt uitgezonden. Toch afsluiten?",
 	"quit_on_air_quit": "Afsluiten",
-	"quit_on_air_cancel": "Annuleren"
+	"quit_on_air_cancel": "Annuleren",
+	"audio_backend_unknown": "Streamline draait zonder audio: STREAMLINE_AUDIO_BACKEND noemt een onbekende audio-backend.",
+	"audio_output_no_device": "Streamline draait zonder audio: er is geen audio-uitvoerapparaat.",
+	"audio_output_not_found": "Streamline draait zonder audio: het audio-uitvoerapparaat is er niet.",
+	"audio_output_unsupported": "Streamline draait zonder audio: het audio-uitvoerapparaat kan geen 48 kHz stereo afspelen.",
+	"audio_output_failed": "Streamline draait zonder audio: de audio-uitvoer is niet gestart.",
+	"encoders_too_many": "Streamline draait hooguit {max} encoders. Stop er een om een andere te starten."
 }

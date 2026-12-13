@@ -10,6 +10,8 @@
 		"allow-toast-close",
 		"allow-dialog-answer",
 		"allow-dialog-shown",
+		"allow-encoder-start",
+		"allow-encoder-stop",
 		"allow-layout-list",
 		"allow-layout-load",
 		"allow-layout-active",

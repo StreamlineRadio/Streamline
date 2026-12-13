@@ -18,6 +18,14 @@ export const commands = {
 	 * Returns false when no such dialog is open.
 	 */
 	dialogShown: (dialogId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("dialog_shown", { dialogId }, options),
+	/**
+	 * Starts the stream of `config`, in place of a running one with the same encoder id. A stream
+	 * that the server refuses for good (a wrong password, a forbidden source, no such mount), or
+	 * that has no stored password, stops its encoder and is gone.
+	 */
+	encoderStart: (config: StreamConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_start", { config }, options),
+	/** Stops the stream and the encoder. An id that isn't running is left alone. */
+	encoderStop: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<void>("encoder_stop", { encoderId }, options),
 	layoutList: (options?: InvokeOptions) => __TAURI_INVOKE<LayoutSummary[]>("layout_list", undefined, options),
 	/** The layout with its module windows. `null` when there is no such layout. */
 	layoutLoad: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_load", { layoutId }, options),
@@ -119,6 +127,16 @@ export type DialogButton = {
 	labelKey: string,
 };
 
+export type EncoderError = 
+/**  What is wrong with the config, per field. Nothing started. */
+{ kind: "invalid"; fields: InvalidField[] } | 
+/**  The app runs without an audio engine. */
+{ kind: "noEngine" } | 
+/**  The app is quitting. */
+{ kind: "quitting" } | 
+/**  `max` encoders already run, and the config starts another. */
+{ kind: "tooMany"; max: number } | { kind: "failed"; message: string };
+
 export type FileFilter = {
 	name: string,
 	/**  Without the dot: `mp3`, not `.mp3`. */
@@ -185,6 +203,12 @@ export type InstancePatch_Serialize = {
 	zIndex: number | null,
 	minimized: boolean | null,
 	settingsJson: string | null,
+};
+
+export type InvalidField = {
+	/**  The `StreamConfig` field, in camel case. */
+	field: string,
+	message: string,
 };
 
 /**
@@ -331,6 +355,53 @@ export type StoreMessage = { kind: "snapshot"; epoch: number; seq: number; entri
 
 /**  The channel a batch was sent on. */
 export type StoreStream = "messages" | "live";
+
+/**  An MP3 stream to an Icecast server. */
+export type StreamConfig = StreamConfig_Serialize | StreamConfig_Deserialize;
+
+/**  An MP3 stream to an Icecast server. */
+export type StreamConfig_Deserialize = {
+	encoderId: string,
+	bitrateKbps: number,
+	sampleRate: number,
+	/**  1 or 2. */
+	channels: number,
+	host: string,
+	port: number,
+	/**  Starts with `/`. */
+	mount: string,
+	/**  `source` when there is none. */
+	username?: string | null,
+	/**  The ref `secret_store` stored the password under. The stream reads the password itself. */
+	passwordRef: string,
+	publicListing: boolean,
+	streamName?: string | null,
+	description?: string | null,
+	genre?: string | null,
+	url?: string | null,
+};
+
+/**  An MP3 stream to an Icecast server. */
+export type StreamConfig_Serialize = {
+	encoderId: string,
+	bitrateKbps: number,
+	sampleRate: number,
+	/**  1 or 2. */
+	channels: number,
+	host: string,
+	port: number,
+	/**  Starts with `/`. */
+	mount: string,
+	/**  `source` when there is none. */
+	username: string | null,
+	/**  The ref `secret_store` stored the password under. The stream reads the password itself. */
+	passwordRef: string,
+	publicListing: boolean,
+	streamName: string | null,
+	description: string | null,
+	genre: string | null,
+	url: string | null,
+};
 
 export type ToastKind = "success" | "info" | "warning" | "error";
 

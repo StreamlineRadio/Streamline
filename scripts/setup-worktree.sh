@@ -16,6 +16,7 @@ need() {
 
 need cargo "install Rust with rustup, see https://rustup.rs/"
 need pnpm "run 'npm install -g pnpm'"
+need cmake "install CMake with your package manager, the Opus decoder builds libopus with it"
 
 if [ "$(uname -s)" = "Linux" ]; then
 	need pkg-config "install it with your package manager"

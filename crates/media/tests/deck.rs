@@ -1,8 +1,9 @@
 mod common;
+mod ogg;
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -917,6 +918,203 @@ fn an_exact_seek_sent_with_the_load_plays_the_same_audio() {
                 &without,
                 &format!("{name} at {seconds} s, sent with the load"),
             );
+        }
+    }
+}
+
+const OPUS_FRAMES: usize = 3 * ENGINE_SAMPLE_RATE as usize;
+
+/// How far `audio` is from `expected` relative to `expected`, as the root of the mean squares.
+fn relative_error(expected: &[f32], audio: &[f32]) -> f32 {
+    let difference: f32 = expected
+        .iter()
+        .zip(audio)
+        .map(|(expected, actual)| (expected - actual).powi(2))
+        .sum();
+    let energy: f32 = expected.iter().map(|value| value.powi(2)).sum();
+    (difference / energy).sqrt()
+}
+
+#[test]
+fn an_opus_song_is_as_long_as_what_was_encoded() {
+    for name in ["opus.opus", "opus-mono.opus", "opus.m4a"] {
+        let (deck, mut output) = new_deck();
+        deck.load(fixture(name));
+        let event = next_event(&deck, &mut output);
+        let DeckEvent::Loaded { duration, .. } = event else {
+            panic!("{name}: expected a load, got {event:?}");
+        };
+        let duration = duration.unwrap().as_secs_f64();
+        assert!((2.999..3.001).contains(&duration), "{name}: {duration} s");
+
+        // The pre-skip at the start and the padding at the end are not played.
+        let samples = read_to_end(&mut output);
+        assert_eq!(samples.len(), 2 * OPUS_FRAMES, "{name}");
+    }
+}
+
+#[test]
+fn an_opus_song_starts_where_the_same_song_in_flac_does() {
+    let (flac_deck, mut flac_output) = new_deck();
+    flac_deck.load(fixture("flac.flac"));
+    next_event(&flac_deck, &mut flac_output);
+    let flac = read_to_end(&mut flac_output);
+
+    for name in ["opus.opus", "opus.m4a"] {
+        let (opus_deck, mut opus_output) = new_deck();
+        opus_deck.load(fixture(name));
+        next_event(&opus_deck, &mut opus_output);
+        let opus = read_to_end(&mut opus_output);
+
+        for frame in [4_800, 48_000, 100_000] {
+            let offset = offset_from(&flac, frame, &opus[2 * frame..2 * (frame + 4_800)], 600);
+            assert!(
+                offset.abs() <= 2,
+                "{name} at frame {frame}: {offset} frames off"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_exact_opus_seek_plays_the_audio_of_the_position_from_its_first_frame() {
+    for name in ["opus.opus", "opus-mono.opus", "opus.m4a"] {
+        let (deck, mut output) = new_deck();
+        deck.load(fixture(name));
+        assert_loaded(next_event(&deck, &mut output), &fixture(name));
+        let reference = read_to_end(&mut output);
+
+        // Past the read-ahead, back, forward, inside the pre-skip frames, and onto the start.
+        for seconds in [2.2, 1.0, 2.9, 0.003, 0.0] {
+            let position = Duration::from_secs_f64(seconds);
+            deck.seek(position, SeekMode::Exact);
+            assert_eq!(
+                next_event(&deck, &mut output),
+                DeckEvent::Seeked { position },
+                "{name}"
+            );
+            let frame = engine_frames(seconds) as usize;
+            let audio = read_frames(&mut output, 4_800);
+            let error = relative_error(&reference[2 * frame..2 * frame + audio.len()], &audio);
+            assert!(error < 0.01, "{name} at {seconds} s: {error} off");
+        }
+    }
+}
+
+#[test]
+fn an_opus_song_plays_on_to_its_end_after_a_seek() {
+    for name in ["opus.opus", "opus-mono.opus", "opus.m4a"] {
+        let (deck, mut output) = new_deck();
+        deck.load(fixture(name));
+        assert_loaded(next_event(&deck, &mut output), &fixture(name));
+
+        deck.seek(Duration::from_secs_f64(1.5), SeekMode::Exact);
+        next_event(&deck, &mut output);
+        let samples = read_to_end(&mut output);
+
+        assert_eq!(samples.len(), OPUS_FRAMES, "{name}");
+    }
+}
+
+/// A copy of an Ogg fixture with its pages changed.
+fn changed_ogg(directory: &Path, name: &str, change: impl FnOnce(&mut Vec<ogg::Page>)) -> PathBuf {
+    let mut pages = ogg::read_pages(&fs::read(fixture(name)).unwrap());
+    change(&mut pages);
+    let path = directory.join(name);
+    fs::write(&path, ogg::write_pages(&pages)).unwrap();
+    path
+}
+
+fn play_whole(path: &Path) -> (Option<Duration>, Vec<f32>) {
+    let (deck, mut output) = new_deck();
+    deck.load(path);
+    let event = next_event(&deck, &mut output);
+    let DeckEvent::Loaded { duration, .. } = event else {
+        panic!("expected {} to load, got {event:?}", path.display());
+    };
+    (duration, read_to_end(&mut output))
+}
+
+#[test]
+fn an_opus_output_gain_is_applied() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, plain) = play_whole(&fixture("opus.opus"));
+
+    // The gain is the i16 at byte 16 of the OpusHead packet, in 1/256 dB.
+    for gain in [-1_536_i16, 1_280] {
+        let path = changed_ogg(directory.path(), "opus.opus", |pages| {
+            pages[0].packets[0][16..18].copy_from_slice(&gain.to_le_bytes());
+        });
+
+        let (_, played) = play_whole(&path);
+
+        let factor = 10_f32.powf(f32::from(gain) / 5_120.0);
+        assert_eq!(played.len(), plain.len());
+        for (index, (sample, plain_sample)) in played.iter().zip(&plain).enumerate() {
+            assert!(
+                (sample - plain_sample * factor).abs() < 1e-5,
+                "gain {gain}, sample {index}: {sample} for {plain_sample}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_opus_packet_plays_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, plain) = play_whole(&fixture("opus.opus"));
+    let path = changed_ogg(directory.path(), "opus.opus", |pages| {
+        pages[2].packets.insert(10, Vec::new());
+    });
+
+    let (_, played) = play_whole(&path);
+
+    assert!(
+        played == plain,
+        "{} samples for {}",
+        played.len(),
+        plain.len()
+    );
+}
+
+#[test]
+fn a_stream_cut_from_a_longer_one_plays_and_seeks_like_a_whole_file() {
+    let directory = tempfile::tempdir().unwrap();
+    // Where the cut starts in the stream, in frames of the file's sample rate: 10 s.
+    for (name, offset) in [("opus.opus", 480_000), ("vorbis.ogg", 441_000)] {
+        let cut = changed_ogg(directory.path(), name, |pages| {
+            for page in pages.iter_mut().filter(|page| page.granule > 0) {
+                page.granule += offset;
+            }
+        });
+        let (whole_duration, whole_audio) = play_whole(&fixture(name));
+        let (cut_duration, cut_audio) = play_whole(&cut);
+        assert_eq!(cut_duration, whole_duration, "{name}");
+        assert!(cut_audio == whole_audio, "{name}: the song");
+
+        let (whole_deck, mut whole_output) = new_deck();
+        whole_deck.load(fixture(name));
+        assert_loaded(next_event(&whole_deck, &mut whole_output), &fixture(name));
+        let (cut_deck, mut cut_output) = new_deck();
+        cut_deck.load(&cut);
+        assert_loaded(next_event(&cut_deck, &mut cut_output), &cut);
+        for (seconds, mode) in [
+            (2.2, SeekMode::Exact),
+            (1.0, SeekMode::Coarse),
+            (0.0, SeekMode::Exact),
+        ] {
+            let position = Duration::from_secs_f64(seconds);
+            whole_deck.seek(position, mode);
+            cut_deck.seek(position, mode);
+            assert_eq!(
+                next_event(&cut_deck, &mut cut_output),
+                next_event(&whole_deck, &mut whole_output),
+                "{name} at {seconds} s"
+            );
+            assert_eq!(cut_output.position(), whole_output.position(), "{name}");
+            let from_whole = read_frames(&mut whole_output, 7_200);
+            let from_cut = read_frames(&mut cut_output, 7_200);
+            assert!(from_cut == from_whole, "{name} at {seconds} s");
         }
     }
 }

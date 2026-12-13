@@ -5,7 +5,7 @@
 #
 #   generate.sh [OUT_DIR]
 #
-# Needs ffmpeg with the adpcm_ms and alac encoders. Set FFMPEG to pick a binary.
+# Needs ffmpeg with the adpcm_ms, alac and libopus encoders. Set FFMPEG to pick a binary.
 
 set -euo pipefail
 
@@ -31,10 +31,12 @@ echo "This is a text file, not audio." >"$out_dir/not-audio.mp3"
 head -c 6000 "$good_dir/mp3-cbr.mp3" >"$out_dir/mp3-named-flac.flac"
 
 # Cut inside the 32 KB cover of the ID3 tag, inside the padding of the FLAC metadata, inside the
-# first Ogg page, and before the moov atom of an M4A that has it at the end.
+# first Ogg page (of a Vorbis and of an Opus file), and before the moov atom of an M4A that has it
+# at the end.
 head -c 1000 "$good_dir/mp3-cbr-art.mp3" >"$out_dir/truncated-in-tag.mp3"
 head -c 200 "$good_dir/flac.flac" >"$out_dir/truncated.flac"
 head -c 40 "$good_dir/vorbis.ogg" >"$out_dir/truncated.ogg"
+head -c 40 "$good_dir/opus.opus" >"$out_dir/truncated.opus"
 head -c 4096 "$good_dir/aac-moov-end.m4a" >"$out_dir/truncated.m4a"
 
 # Headers that say something impossible: no channels, a sample rate of 0.
@@ -48,3 +50,7 @@ ffmpeg_quiet -f lavfi -i "sine=frequency=440:sample_rate=8000:duration=0.1" -ac 
 	-c:a adpcm_ms -fflags +bitexact -flags:a +bitexact "$out_dir/adpcm.wav"
 ffmpeg_quiet -f lavfi -i "sine=frequency=440:sample_rate=8000:duration=0.1" -ac 1 \
 	-c:a alac -map_metadata -1 -fflags +bitexact -flags:a +bitexact "$out_dir/alac.m4a"
+
+# Opus with 6 channels (5.1), which the Opus decoder doesn't take.
+ffmpeg_quiet -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.1" -ac 6 \
+	-c:a libopus -b:a 192k -map_metadata -1 -fflags +bitexact -flags:a +bitexact "$out_dir/opus-5.1.opus"

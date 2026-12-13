@@ -28,12 +28,12 @@ jobs:
 
       - run: rustup toolchain install --profile minimal
 
-      - name: Install Tauri and ALSA system packages, the WebKit WebDriver and Xvfb
+      - name: Install Tauri, ALSA and CMake system packages, the WebKit WebDriver and Xvfb
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
+            libayatana-appindicator3-dev librsvg2-dev libasound2-dev cmake \
             webkitgtk-webdriver xvfb
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

@@ -1,28 +1,12 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
-import { isRecord, type DevInspect } from './dev-inspect.ts';
+import { DIALOGS, openDialogIds, windowShowsDialog } from './dialogs.ts';
 import { waitUntil } from './wait.ts';
 import { killWebProcesses } from './webprocess.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const STORE_TIMEOUT_MS = 10_000;
-const DIALOGS = { instance: 'host', interface: 'streamline:dialogs@1', field: 'open' };
-
-const openDialogCount = async (inspect: DevInspect): Promise<number> => {
-	const entries = await inspect.call<unknown[]>('store_dump');
-	const dialogs = entries.find(
-		(entry) =>
-			isRecord(entry) &&
-			entry.instance === DIALOGS.instance &&
-			entry.interface === DIALOGS.interface
-	);
-	const open = isRecord(dialogs) && isRecord(dialogs.state) ? dialogs.state[DIALOGS.field] : [];
-	return Array.isArray(open) ? open.length : 0;
-};
-
-const quitDialogIsShown = (app: RunningApp): Promise<boolean> =>
-	app.ui.executeScript<boolean>('return document.querySelector("[role=dialog]") !== null');
 
 // Only WebKitGTK has the hook for a crashed web process so far.
 describe(
@@ -52,7 +36,7 @@ describe(
 			await app.inspect.call('close_main_window');
 			await waitUntil(
 				'the quit dialog in the window',
-				() => quitDialogIsShown(app),
+				() => windowShowsDialog(app.ui),
 				STORE_TIMEOUT_MS
 			);
 
@@ -63,7 +47,7 @@ describe(
 			await app.inspect.call('close_main_window');
 			await waitUntil(
 				'the dialog of the second close',
-				async () => (await openDialogCount(app.inspect)) === 1,
+				async () => (await openDialogIds(app.inspect)).length === 1,
 				STORE_TIMEOUT_MS
 			);
 		});

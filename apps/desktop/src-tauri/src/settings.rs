@@ -2,7 +2,7 @@
 //! or a value of the wrong type is refused while the arguments are read, before the settings see
 //! it. The store carries every change to the webviews.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use streamline_core::settings::{AudioHost, SettingKey, SettingValue, Settings, SettingsError};
 use tauri::State;
@@ -32,15 +32,33 @@ pub async fn settings_set(
     let settings = Arc::clone(&settings);
     let audio_engine = audio_engine.inner().clone();
     blocking(move || {
-        settings.set(key, value)?;
-        if key == SettingKey::AudioHost
-            && let Some(audio_engine) = audio_engine
-        {
-            audio_engine.set_host(settings.audio_host()?);
+        if key != SettingKey::AudioHost {
+            return settings.set(key, value);
         }
-        Ok(())
+        change_audio_host(&settings, value, |host| {
+            if let Some(audio_engine) = audio_engine {
+                audio_engine.set_host(host);
+            }
+        })
     })
     .await
+}
+
+/// Held from storing a new `audio.host` until the output has moved to it. Two quick picks would
+/// otherwise move the output in another order than they were stored.
+static AUDIO_HOST_CHANGE: Mutex<()> = Mutex::new(());
+
+fn change_audio_host(
+    settings: &Settings,
+    value: SettingValue,
+    move_output: impl FnOnce(AudioHost),
+) -> Result<(), SettingsError> {
+    let _change = AUDIO_HOST_CHANGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    settings.set(SettingKey::AudioHost, value)?;
+    move_output(settings.audio_host()?);
+    Ok(())
 }
 
 /// The values `audio.host` can take here. Only Linux has more than one host to pick from.
@@ -62,6 +80,10 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
     use serde_json::{Value, json};
     use streamline_audio::backend::Backend;
     use streamline_core::health::Health;
@@ -72,22 +94,26 @@ mod tests {
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
     use tauri::webview::InvokeRequest;
-    use tauri::{WebviewWindow, WebviewWindowBuilder};
+    use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
 
     use super::*;
     use crate::ipc::WEBVIEW_ORIGIN;
 
-    fn main_window(dir: &TempDir) -> WebviewWindow<MockRuntime> {
+    fn open_settings(dir: &TempDir) -> Arc<Settings> {
         let path = dir.path().join("streamline.db");
-        let settings = Arc::new(
+        Arc::new(
             Settings::open(
                 Arc::new(Store::new(1)),
                 Arc::new(Writer::spawn(streamline_db::open(&path).unwrap())),
                 streamline_db::open(&path).unwrap(),
             )
             .unwrap(),
-        );
+        )
+    }
+
+    fn main_window(dir: &TempDir) -> WebviewWindow<MockRuntime> {
+        let settings = open_settings(dir);
         let store = Arc::new(Store::new(1));
         let audio_engine = crate::audio::start(
             Ok(Backend::Null),
@@ -192,6 +218,47 @@ mod tests {
         assert_eq!(set, Value::Null);
         assert_eq!(unknown["kind"], "invalid");
         assert_eq!(host, json!("pulseaudio"));
+        let audio_engine = window.state::<Option<Arc<AudioEngine>>>();
+        assert_eq!(
+            audio_engine.as_ref().unwrap().host(),
+            Some(AudioHost::PulseAudio)
+        );
+    }
+
+    #[test]
+    fn two_quick_host_picks_move_the_output_in_the_order_they_were_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = open_settings(&dir);
+        let moves = Arc::new(Mutex::new(Vec::new()));
+        let (first_moving, first_is_moving) = mpsc::channel();
+
+        let first = thread::spawn({
+            let settings = Arc::clone(&settings);
+            let moves = Arc::clone(&moves);
+            move || {
+                change_audio_host(&settings, text("pulseaudio"), |host| {
+                    first_moving.send(()).unwrap();
+                    thread::sleep(Duration::from_millis(200));
+                    moves.lock().unwrap().push(host);
+                })
+            }
+        });
+        first_is_moving.recv().unwrap();
+        change_audio_host(&settings, text("alsa"), |host| {
+            moves.lock().unwrap().push(host);
+        })
+        .unwrap();
+        first.join().unwrap().unwrap();
+
+        assert_eq!(settings.audio_host().unwrap(), AudioHost::Alsa);
+        assert_eq!(
+            *moves.lock().unwrap(),
+            [AudioHost::PulseAudio, AudioHost::Alsa]
+        );
+    }
+
+    fn text(value: &str) -> SettingValue {
+        SettingValue::Text(value.to_owned())
     }
 
     #[test]

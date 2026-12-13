@@ -292,12 +292,12 @@ impl Settings {
         Ok(value.or_else(|| key.default_value()))
     }
 
-    /// The `audio.host` setting, or its default.
+    /// The `audio.host` setting, or its default. `get` only returns values that pass `check`.
     pub fn audio_host(&self) -> Result<AudioHost, SettingsError> {
-        Ok(match self.get(SettingKey::AudioHost)? {
-            Some(SettingValue::Text(host)) => host.parse().unwrap_or_default(),
-            _ => AudioHost::default(),
-        })
+        match self.get(SettingKey::AudioHost)? {
+            Some(SettingValue::Text(host)) => Ok(host.parse().expect("a checked audio host")),
+            other => unreachable!("audio.host is text with a default, not {other:?}"),
+        }
     }
 
     /// Stores and publishes the value, and waits for the commit. A full writer queue refuses
@@ -703,6 +703,7 @@ mod tests {
             settings.get(SettingKey::AudioBufferFrames).unwrap(),
             Some(SettingValue::Integer(256))
         );
+        assert_eq!(settings.audio_host().unwrap(), AudioHost::Auto);
         assert_eq!(
             fixture.stored("audio.bufferFrames").as_deref(),
             Some("5000")

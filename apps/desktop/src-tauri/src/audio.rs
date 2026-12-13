@@ -2,6 +2,7 @@
 //! which is the engine's clock. Encoders read taps on the master bus's out.
 
 use std::io;
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,6 +41,8 @@ pub struct AudioEngine {
 
 struct Parts {
     backend: Backend,
+    /// The host the output was last asked to play on.
+    host: AudioHost,
     sink: OutputSink,
     engine: Engine,
     _fan_out: FanOut,
@@ -106,6 +109,14 @@ pub fn start(
     let started = backend.map_err(StartFailure::from).and_then(|backend| {
         AudioEngine::start(backend, host, output_device, store, Arc::clone(toasts))
     });
+    report_start(started, toasts, health)
+}
+
+fn report_start(
+    started: Result<(AudioEngine, Option<HostFallback>), StartFailure>,
+    toasts: &Toasts,
+    health: &Health,
+) -> Option<Arc<AudioEngine>> {
     match started {
         Ok((audio_engine, host_fallback)) => {
             if let Some(host_fallback) = host_fallback {
@@ -122,6 +133,18 @@ pub fn start(
             );
             toasts.raise(Toast::error(failure.message_key));
             None
+        }
+    }
+}
+
+/// A failed reopen leaves the output on the device that was open.
+fn report_reopen(toasts: &Toasts, reopened: Result<Option<HostFallback>, SinkError>) {
+    match reopened {
+        Ok(Some(host_fallback)) => raise_host_fallback(toasts, host_fallback),
+        Ok(None) => {}
+        Err(err) => {
+            tracing::error!(%err, "the output stays on the device that was open");
+            toasts.raise(Toast::error(REOPEN_FAILED));
         }
     }
 }
@@ -164,6 +187,7 @@ impl AudioEngine {
             toasts,
             parts: Mutex::new(Some(Parts {
                 backend,
+                host,
                 sink,
                 engine,
                 _fan_out: fan_out,
@@ -181,21 +205,15 @@ impl AudioEngine {
     pub fn set_host(&self, host: AudioHost) {
         let mut parts = self.lock();
         let Some(parts) = parts.as_mut() else { return };
+        let previous = mem::replace(&mut parts.host, host);
         if parts.backend == Backend::Null {
             return;
         }
-        match parts.sink.open(host, None) {
-            Ok(host_fallback) => {
-                tracing::info!(?host, device = ?parts.sink.device_id(), "the output moved to a new audio host");
-                if let Some(host_fallback) = host_fallback {
-                    raise_host_fallback(&self.toasts, host_fallback);
-                }
-            }
-            Err(err) => {
-                tracing::error!(%err, ?host, "the output stays on the device that was open");
-                self.toasts.raise(Toast::error(REOPEN_FAILED));
-            }
+        let reopened = parts.sink.open(host, None);
+        if reopened.is_ok() {
+            tracing::info!(from = ?previous, to = ?host, device = ?parts.sink.device_id(), "the output moved to a new audio host");
         }
+        report_reopen(&self.toasts, reopened);
     }
 
     /// A new tap on the out. `remove_tap(tap_id)` removes it, and no other.
@@ -221,6 +239,11 @@ impl AudioEngine {
                 "the tap stays until the engine takes the next graph"
             );
         }
+    }
+
+    #[cfg(test)]
+    pub fn host(&self) -> Option<AudioHost> {
+        self.lock().as_ref().map(|parts| parts.host)
     }
 
     #[cfg(test)]
@@ -469,17 +492,26 @@ mod tests {
     }
 
     #[test]
-    fn a_host_that_is_not_available_raises_a_warning_that_names_both_hosts() {
+    fn an_engine_that_starts_on_another_host_raises_a_warning_that_names_both_hosts() {
         let host = host();
+        let Ok(started) = AudioEngine::start(
+            Backend::Null,
+            AudioHost::PipeWire,
+            None,
+            &host.store,
+            Arc::clone(&host.toasts),
+        ) else {
+            panic!("the null backend starts");
+        };
+        let fallback = HostFallback {
+            chosen: "PipeWire",
+            in_use: "PulseAudio",
+        };
 
-        raise_host_fallback(
-            &host.toasts,
-            HostFallback {
-                chosen: "PipeWire",
-                in_use: "PulseAudio",
-            },
-        );
+        let audio_engine =
+            report_start(Ok((started.0, Some(fallback))), &host.toasts, &host.health);
 
+        assert!(audio_engine.is_some());
         let open = open_toasts(&host.store);
         assert_eq!(open[0]["kind"], "warning");
         assert_eq!(open[0]["messageKey"], "audio_host_fallback");
@@ -498,10 +530,41 @@ mod tests {
     }
 
     #[test]
-    fn an_output_that_does_not_reopen_on_the_new_host_has_a_toast_in_every_language() {
+    fn an_output_that_does_not_reopen_on_the_new_host_raises_an_error_with_text_in_every_language()
+    {
+        let host = host();
+
+        report_reopen(&host.toasts, Err(SinkError::EngineBehind));
+
+        let open = open_toasts(&host.store);
+        assert_eq!(open[0]["kind"], "error");
+        assert_eq!(open[0]["messageKey"], REOPEN_FAILED);
         for language in ["en", "nl"] {
             assert!(messages(language)[REOPEN_FAILED].is_string(), "{language}");
         }
+    }
+
+    #[test]
+    fn an_output_that_reopens_on_another_host_raises_the_warning_and_on_the_chosen_one_nothing() {
+        let host = host();
+
+        report_reopen(&host.toasts, Ok(None));
+        let after_the_chosen_host = open_toasts(&host.store);
+        report_reopen(
+            &host.toasts,
+            Ok(Some(HostFallback {
+                chosen: "PulseAudio",
+                in_use: "ALSA",
+            })),
+        );
+
+        assert_eq!(after_the_chosen_host, json!([]));
+        let open = open_toasts(&host.store);
+        assert_eq!(open[0]["messageKey"], "audio_host_fallback");
+        assert_eq!(
+            open[0]["params"],
+            json!({"chosen": "PulseAudio", "inUse": "ALSA"})
+        );
     }
 
     #[test]
@@ -513,6 +576,7 @@ mod tests {
         let blocks_after = blocks(&audio_engine);
 
         wait_until("blocks", || blocks(&audio_engine) > blocks_after + 10);
+        assert_eq!(audio_engine.host(), Some(AudioHost::PulseAudio));
         assert_eq!(output_device(&audio_engine), None);
         assert_eq!(open_toasts(&host.store), json!([]));
     }

@@ -102,6 +102,17 @@ fn wait_for_device_clock(clock: &ClockState) {
     }
 }
 
+/// The frames the device has played, and `read`, with no device callback in between.
+fn between_callbacks<T>(clock: &ClockState, mut read: impl FnMut() -> T) -> (u64, T) {
+    loop {
+        let consumed = clock.frames_consumed();
+        let value = read();
+        if clock.frames_consumed() == consumed {
+            return (consumed, value);
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_list_has_ids_names_and_one_default() {
@@ -354,13 +365,12 @@ fn real_device_playhead_is_the_song_the_device_has_played_less_what_is_queued_an
     // What the engine keeps ahead of the device when the song starts is what the device plays
     // first, so the song is heard that many frames after the start, less the lookahead the
     // limiter holds back at the start of the song.
-    let consumed_at_play = clock.frames_consumed();
-    let queued_at_play = clock.queued_frames();
+    let underruns_at_play = engine.stats().device_underruns;
+    let (consumed_at_play, queued_at_play) = between_callbacks(&clock, || clock.queued_frames());
     player.play();
     thread::sleep(Duration::from_secs(1));
 
-    let consumed = clock.frames_consumed();
-    let reading = playhead.reading();
+    let (consumed, reading) = between_callbacks(&clock, || playhead.reading());
     let latency_frames = clock.output_latency().as_secs_f64() * f64::from(SAMPLE_RATE);
     let heard_by_the_device = (consumed - consumed_at_play)
         .saturating_sub(queued_at_play)
@@ -376,6 +386,12 @@ fn real_device_playhead_is_the_song_the_device_has_played_less_what_is_queued_an
     );
 
     assert!(reading.playing);
+    // The clock counts the silence of an underrun as played, and the song doesn't move on.
+    assert_eq!(
+        engine.stats().device_underruns,
+        underruns_at_play,
+        "the device played silence while the song played"
+    );
     assert!(
         (reading.frames as f64 - expected).abs() <= 2.0 * BLOCK_FRAMES as f64,
         "the position is {} frames, the device played {expected:.0}",

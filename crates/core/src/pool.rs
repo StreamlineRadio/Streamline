@@ -92,7 +92,13 @@ impl BackgroundPool {
             .build()
             .expect("interactive pool threads start");
         let bulk = lane_builder("bulk", background_thread_count())
-            .start_handler(|index| lower_to_lowest(&format!("streamline-bulk-{index}")))
+            .start_handler(|_| {
+                lower_to_lowest(
+                    std::thread::current()
+                        .name()
+                        .expect("lane_builder names its threads"),
+                )
+            })
             .build()
             .expect("bulk pool threads start");
         Self {
@@ -613,8 +619,8 @@ mod tests {
             .collect();
 
         for job in jobs {
-            let thread = block_on(job.join()).unwrap();
-            let logged = captured::logged_by(thread);
+            let thread_id = block_on(job.join()).unwrap();
+            let logged = captured::logged_by(thread_id);
             assert_eq!(logged.len(), 1, "{logged:?}");
             assert!(logged[0].text.contains("priority"), "{logged:?}");
         }

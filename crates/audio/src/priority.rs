@@ -33,15 +33,10 @@ mod tests {
     use streamline_core::priority::realtime_fallbacks;
 
     #[test]
-    fn a_refused_promotion_falls_back_to_normal_priority() {
-        // A zero sample rate is always refused.
-        assert!(promote_with("test", BLOCK_FRAMES as u32, 0).is_none());
-    }
-
-    #[test]
-    fn a_refused_promotion_is_counted_for_health() {
+    fn a_refused_promotion_falls_back_to_normal_priority_and_is_counted() {
         let before = realtime_fallbacks();
 
+        // A zero sample rate is always refused.
         assert!(promote_with("test", BLOCK_FRAMES as u32, 0).is_none());
 
         assert!(realtime_fallbacks() > before);

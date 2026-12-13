@@ -53,22 +53,22 @@ fn report_to(
     priority: Priority,
     outcome: Result<(), impl Display>,
 ) {
-    let name = priority.name();
+    let priority_name = priority.name();
     let Err(err) = outcome else {
-        tracing::info!(thread = thread_name, "{name} priority granted");
+        tracing::info!(thread = thread_name, "{priority_name} priority granted");
         return;
     };
     match priority {
         Priority::RealTime => {
             realtime_fallbacks.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(thread = thread_name, %err, "{name} priority refused, running at normal priority");
+            tracing::warn!(thread = thread_name, %err, "{priority_name} priority refused, running at normal priority");
         }
         // Linux refuses it unless the user may lower a nice value, so it is not a warning.
         Priority::AboveNormal => {
-            tracing::info!(thread = thread_name, %err, "{name} priority refused, running at normal priority");
+            tracing::info!(thread = thread_name, %err, "{priority_name} priority refused, running at normal priority");
         }
         Priority::Lowest => {
-            tracing::warn!(thread = thread_name, %err, "{name} priority refused, running at normal priority");
+            tracing::warn!(thread = thread_name, %err, "{priority_name} priority refused, running at normal priority");
         }
     }
 }
@@ -153,15 +153,6 @@ mod tests {
         }
 
         assert_eq!(fallbacks.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn a_refused_realtime_priority_shows_in_the_global_count() {
-        let before = realtime_fallbacks();
-
-        report("test-thread", Priority::RealTime, Err("refused"));
-
-        assert!(realtime_fallbacks() > before);
     }
 
     #[test]
@@ -252,12 +243,12 @@ pub(crate) mod captured {
         });
     }
 
-    /// What `thread` logged since the last call, taken out of the list.
-    pub(crate) fn logged_by(thread: ThreadId) -> Vec<Logged> {
+    /// What `thread_id` logged since the last call, taken out of the list.
+    pub(crate) fn logged_by(thread_id: ThreadId) -> Vec<Logged> {
         let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
         let (of_thread, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *logged)
             .into_iter()
-            .partition(|(logged_by, _)| *logged_by == thread);
+            .partition(|(logged_by, _)| *logged_by == thread_id);
         *logged = others;
         of_thread.into_iter().map(|(_, entry)| entry).collect()
     }

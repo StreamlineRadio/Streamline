@@ -1,6 +1,6 @@
 //! The quit dialog the host shows itself when the webview can't show it. There is no webview to
-//! run Paraglide here, so it reads the message files the UI compiles from, in the language the
-//! UI would pick.
+//! run Paraglide here, so it reads the message files the UI compiles from, in the language of the
+//! OS.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -46,8 +46,9 @@ pub fn ask<R: Runtime>(app: &AppHandle<R>) -> oneshot::Receiver<bool> {
     receiver
 }
 
-/// `preferred` is the user's languages, best first, as the UI's `preferredLanguage` strategy
-/// reads them from the webview.
+/// `preferred` is the user's languages, best first. The OS gives them (`sys-locale` reads
+/// LANGUAGE, LC_ALL, LC_MESSAGES, then LANG on Linux), which is close to, but not always the
+/// same as, the webview's `navigator.languages` that the UI's `preferredLanguage` strategy reads.
 fn strings_for(preferred: &[String]) -> Strings {
     let messages = messages(pick_locale(preferred));
     let text = |key: &str| {

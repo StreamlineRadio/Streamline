@@ -131,6 +131,9 @@ pub struct Encoders {
     #[cfg(debug_assertions)]
     slow_sink: SlowSink,
     running: Mutex<Running>,
+    /// The run of each running encoder id, for the on-air reports. Never held across a wait, so a
+    /// stream's status report doesn't wait on a start or a stop.
+    on_air_runs: Mutex<HashMap<String, u64>>,
 }
 
 #[derive(Default)]
@@ -175,6 +178,7 @@ impl Encoders {
             #[cfg(debug_assertions)]
             slow_sink: SlowSink::default(),
             running: Mutex::default(),
+            on_air_runs: Mutex::default(),
         }
     }
 
@@ -236,6 +240,7 @@ impl Encoders {
         .map_err(failed)?;
         let tap = audio_engine.add_tap(run).map_err(failed)?;
 
+        lock(&self.on_air_runs).insert(encoder_id.clone(), run);
         let pump = self.runtime.spawn(pump(tap, pcm, tap_dropped_blocks));
         let stream = self
             .runtime
@@ -296,13 +301,16 @@ impl Encoders {
     /// an id reports to `OnAir`, so a stream that is being stopped can't put it back on.
     fn take(&self, running: &mut Running, encoder_id: &str) -> Option<RunningEncoder> {
         let taken = running.encoders.remove(encoder_id)?;
+        let mut on_air_runs = lock(&self.on_air_runs);
+        on_air_runs.remove(encoder_id);
         self.on_air.set(encoder_id, false);
+        drop(on_air_runs);
         Some(taken)
     }
 
     fn report_on_air(&self, encoder_id: &str, run: u64, on_air: bool) {
-        let running = self.lock();
-        if is_current(&running, encoder_id, run) {
+        let on_air_runs = lock(&self.on_air_runs);
+        if on_air_runs.get(encoder_id) == Some(&run) {
             self.on_air.set(encoder_id, on_air);
         }
     }
@@ -363,13 +371,17 @@ impl Encoders {
     }
 
     fn lock(&self) -> MutexGuard<'_, Running> {
-        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.running)
     }
 
     #[cfg(test)]
     fn is_running(&self, encoder_id: &str) -> bool {
         self.lock().encoders.contains_key(encoder_id)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn is_current(running: &Running, encoder_id: &str, run: u64) -> bool {
@@ -970,6 +982,30 @@ mod tests {
 
         host.encoders.stop("main");
         host.encoders.report_on_air("main", 0, true);
+
+        assert!(!host.on_air.is_on_air());
+    }
+
+    #[test]
+    fn a_status_report_does_not_wait_on_a_start_or_a_stop_in_progress() {
+        let host = host();
+        host.store_password("hackme");
+        let (port, _sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.start(config(port, "/live")).unwrap();
+        wait_until("on air", || host.on_air.is_on_air());
+
+        let start_in_progress = host.encoders.lock();
+        let encoders = Arc::clone(&host.encoders);
+        let report = thread::spawn(move || encoders.report_on_air("main", 0, false));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !report.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the report waits on the running encoders"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(start_in_progress);
 
         assert!(!host.on_air.is_on_air());
     }

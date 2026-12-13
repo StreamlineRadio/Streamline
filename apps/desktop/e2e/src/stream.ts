@@ -8,8 +8,6 @@ import { waitUntil } from './wait.ts';
 
 const BITRATE_KBPS = 128;
 const BYTES_PER_SECOND = BITRATE_KBPS * 125;
-const PASSWORD_REF = 'encoder:main';
-const ENCODER_ID = 'main';
 const SHELL_TIMEOUT_MS = 30_000;
 const LIVE_TIMEOUT_MS = 20_000;
 const SAMPLE_INTERVAL_MS = 1_000;
@@ -24,39 +22,58 @@ const STALL_MARGIN_MS = 1_000;
 /** A mount of this run alone: the Rust tests use the same server. */
 export const uniqueMount = (name: string): string => `/e2e-${name}-${process.pid}`;
 
-const call = <T>(inspect: DevInspect, command: string, args: object): Promise<T> =>
+/** What a stream is called in the app: its encoder, and where its password is kept. */
+export interface StreamIdentity {
+	encoderId: string;
+	secretRef: string;
+}
+
+const MAIN_STREAM: StreamIdentity = { encoderId: 'main', secretRef: 'encoder:main' };
+
+const callAppCommand = <T>(inspect: DevInspect, command: string, args: object): Promise<T> =>
 	inspect.call<T>('rpc', { command, args });
 
 /**
  * Stores the password the way the window does. Without a keychain, which CI has none of, it
  * answers "Don't save", so the password stays in memory and nothing reaches the disk.
  */
-const storePassword = async (inspect: DevInspect, password: string): Promise<void> => {
-	const store = () => call(inspect, 'secret_store', { secretRef: PASSWORD_REF, password });
+export const storePassword = async (
+	inspect: DevInspect,
+	password: string,
+	{ secretRef }: StreamIdentity = MAIN_STREAM
+): Promise<void> => {
+	const store = () => callAppCommand(inspect, 'secret_store', { secretRef, password });
 	try {
 		await store();
 	} catch (err) {
 		if (!String(err).includes('"noKeychain"')) throw err;
-		await call(inspect, 'secret_choose_fallback', { fallback: 'askAtStart' });
+		await callAppCommand(inspect, 'secret_choose_fallback', { fallback: 'askAtStart' });
 		await store();
 	}
 };
 
 /** Removes the password from the keychain too, where a test must not leave one. */
-const deletePassword = (inspect: DevInspect): Promise<unknown> =>
-	call(inspect, 'secret_delete', { secretRef: PASSWORD_REF });
+export const deletePassword = (
+	inspect: DevInspect,
+	{ secretRef }: StreamIdentity = MAIN_STREAM
+): Promise<unknown> => callAppCommand(inspect, 'secret_delete', { secretRef });
 
-const startStream = (inspect: DevInspect, icecast: Icecast, mount: string): Promise<unknown> =>
-	call(inspect, 'encoder_start', {
+export const startStream = (
+	inspect: DevInspect,
+	icecast: Icecast,
+	mount: string,
+	{ encoderId, secretRef }: StreamIdentity = MAIN_STREAM
+): Promise<unknown> =>
+	callAppCommand(inspect, 'encoder_start', {
 		config: {
-			encoderId: ENCODER_ID,
+			encoderId,
 			bitrateKbps: BITRATE_KBPS,
 			sampleRate: 48_000,
 			channels: 2,
 			host: icecast.host,
 			port: icecast.port,
 			mount,
-			passwordRef: PASSWORD_REF,
+			passwordRef: secretRef,
 			publicListing: false
 		}
 	});
@@ -64,7 +81,7 @@ const startStream = (inspect: DevInspect, icecast: Icecast, mount: string): Prom
 const waitUntilLive = (icecast: Icecast, mount: string): Promise<true> =>
 	waitUntil(`${mount} to go live`, () => mountIsLive(icecast, mount), LIVE_TIMEOUT_MS);
 
-export interface Run {
+export interface StreamingRun {
 	app: RunningApp;
 	/** A second connection: dev-inspect answers a connection one call at a time, so a call that waits holds up the next. */
 	probe: DevInspect;
@@ -80,7 +97,7 @@ export const startStreaming = async (
 	icecast: Icecast,
 	mount: string,
 	beforeStream: (app: RunningApp) => Promise<unknown> = async () => {}
-): Promise<Run> => {
+): Promise<StreamingRun> => {
 	// Debug logs, the most the app writes, so that a password that leaks into one shows.
 	const app = await startApp({
 		environment: { STREAMLINE_AUDIO_BACKEND: 'null', RUST_LOG: 'debug' }
@@ -111,7 +128,11 @@ export const startStreaming = async (
 };
 
 /** Ends a run, or what of it a failed start got to. */
-export const stopStreaming = async ({ app, probe, listener }: Partial<Run>): Promise<void> => {
+export const stopStreaming = async ({
+	app,
+	probe,
+	listener
+}: Partial<StreamingRun>): Promise<void> => {
 	listener?.stop();
 	probe?.close();
 	await app?.stop();
@@ -162,19 +183,27 @@ export const watchStall = async (
 	stallMs: number,
 	waiting: Promise<unknown>
 ): Promise<Sample[]> => {
-	let hasAnswered = false;
-	const answered = waiting.finally(() => {
-		hasAnswered = true;
-	});
+	const outcome: { hasAnswered: boolean; error?: unknown } = { hasAnswered: false };
+	// This promise never rejects, so a call that fails early is not an unhandled rejection. Its
+	// error is thrown once the watch is over.
+	const settled = waiting.then(
+		() => {
+			outcome.hasAnswered = true;
+		},
+		(error: unknown) => {
+			outcome.hasAnswered = true;
+			outcome.error = error;
+		}
+	);
 	let samples: Sample[];
 	try {
 		samples = await watchStream(listener, probe, stallMs - STALL_MARGIN_MS);
-		assert.equal(hasAnswered, false, 'the thread was not stalled');
-	} catch (err) {
-		await answered.catch(() => {});
-		throw err;
+		if (outcome.error !== undefined) throw outcome.error;
+		assert.equal(outcome.hasAnswered, false, 'the thread was not stalled');
+	} finally {
+		await settled;
 	}
-	await answered;
+	if (outcome.error !== undefined) throw outcome.error;
 	return samples;
 };
 

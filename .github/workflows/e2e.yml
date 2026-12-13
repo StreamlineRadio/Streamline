@@ -58,3 +58,10 @@ jobs:
       - run: pnpm run test-servers:up
 
       - run: xvfb-run --auto-servernum pnpm e2e
+
+      - name: Show the test servers
+        if: failure()
+        run: |
+          pnpm test-servers status
+          docker ps --all --filter name=streamline-test
+          docker ps --all --quiet --filter name=streamline-test | xargs --no-run-if-empty --max-args=1 docker logs --tail 200

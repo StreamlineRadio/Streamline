@@ -8,7 +8,7 @@ import {
 	stopStreaming,
 	uniqueMount,
 	watchStream,
-	type Run
+	type StreamingRun
 } from './stream.ts';
 import { waitUntil } from './wait.ts';
 
@@ -23,24 +23,24 @@ const QUIT_TIMEOUT_MS = 20_000;
  */
 await describeWithIcecast('the app asked to quit while a live encoder streams', (icecast) => {
 	const mount = uniqueMount('hold');
-	let run: Run;
+	let streamingRun: StreamingRun;
 
 	before(
 		async () => {
-			run = await startStreaming(icecast, mount);
+			streamingRun = await startStreaming(icecast, mount);
 		},
 		{ timeout: 120_000 }
 	);
 
 	after(async () => {
-		if (run) await stopStreaming(run);
+		if (streamingRun) await stopStreaming(streamingRun);
 	});
 
 	it(
 		'streams on with no lost audio while the quit dialog is open for 60 s',
 		{ timeout: HOLD_MS + 60_000 },
 		async () => {
-			const { app, listener, probe } = run;
+			const { app, listener, probe } = streamingRun;
 			await app.inspect.call('close_main_window');
 			await waitUntil(
 				'the quit dialog in the window',
@@ -57,8 +57,10 @@ await describeWithIcecast('the app asked to quit while a live encoder streams', 
 	);
 
 	it('hangs up the stream once the user confirms the quit', async () => {
-		const { app, probe } = run;
-		const [dialogId] = await openDialogIds(probe);
+		const { app, probe } = streamingRun;
+		const dialogIds = await openDialogIds(probe);
+		assert.equal(dialogIds.length, 1, 'the quit dialog of the first test is not open');
+		const [dialogId] = dialogIds;
 
 		await app.inspect.call('rpc', { command: 'dialog_answer', args: { dialogId, choice: 'quit' } });
 

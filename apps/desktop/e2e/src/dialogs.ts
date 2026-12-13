@@ -13,7 +13,13 @@ export const openDialogIds = async (inspect: DevInspect): Promise<number[]> => {
 			entry.interface === DIALOGS.interface
 	);
 	const open = isRecord(dialogs) && isRecord(dialogs.state) ? dialogs.state[DIALOGS.field] : [];
-	return Array.isArray(open) ? open.filter(isRecord).map((dialog) => Number(dialog.id)) : [];
+	if (!Array.isArray(open)) return [];
+	return open.map((dialog) => {
+		if (!isRecord(dialog) || typeof dialog.id !== 'number') {
+			throw new Error(`an open dialog has no id: ${JSON.stringify(dialog)}`);
+		}
+		return dialog.id;
+	});
 };
 
 /** Whether the main window shows a dialog. */

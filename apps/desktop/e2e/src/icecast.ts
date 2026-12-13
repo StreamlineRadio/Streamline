@@ -15,7 +15,7 @@ export interface Icecast {
 	sourcePassword: string;
 }
 
-const answers = (port: number): Promise<boolean> =>
+const portAcceptsConnections = (port: number): Promise<boolean> =>
 	new Promise((resolve) => {
 		const socket = createConnection({ host: HOST, port, timeout: CONNECT_TIMEOUT_MS });
 		const finish = (isUp: boolean) => {
@@ -43,7 +43,8 @@ const findIcecast = async (): Promise<Icecast | undefined> => {
 	const envFile = await readFile(ENV_FILE, 'utf8').catch(() => undefined);
 	const port = Number(envFile && envValue(envFile, 'ICECAST_PORT'));
 	const sourcePassword = envFile && envValue(envFile, 'ICECAST_SOURCE_PASSWORD');
-	if (port && sourcePassword && (await answers(port))) return { host: HOST, port, sourcePassword };
+	if (port && sourcePassword && (await portAcceptsConnections(port)))
+		return { host: HOST, port, sourcePassword };
 	const message = 'the Icecast test server is not up; start it with `pnpm test-servers:up`';
 	if (process.env.STREAMLINE_TEST_SERVERS === 'required') {
 		throw new Error(`${message} (STREAMLINE_TEST_SERVERS=required)`);

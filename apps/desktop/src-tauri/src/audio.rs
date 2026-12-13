@@ -1,30 +1,34 @@
 //! The app's audio engine: the master bus on the render thread, played on the output device,
 //! which is the engine's clock. Encoders read taps on the master bus's out.
 
+use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
 use streamline_audio::block_ring::{BlockReader, block_ring};
 use streamline_audio::clock::ClockState;
+use streamline_audio::device::DeviceError;
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::meters::meter_publisher;
-use streamline_audio::sink::OutputSink;
+use streamline_audio::sink::{OutputSink, SinkError};
 use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
 use streamline_core::health::Health;
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 
-/// The toast when the app runs without an engine. Its `reason` param is the error.
-pub const NO_ENGINE_TOAST: &str = "audio_output_unavailable";
-
 /// About 2 seconds, like the PCM ring of the encoder it feeds (ENC-01).
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
 
 const STOPPED: &str = "the audio engine has stopped";
+/// The engine takes one pending graph per block of 5.3 ms, and holds at most 4. Taps that change
+/// faster than that wait for a free slot.
+const GRAPH_WAIT: Duration = Duration::from_millis(250);
 
 pub struct AudioEngine {
     stats: StatsHandle,
@@ -39,7 +43,50 @@ struct Parts {
     /// this one.
     _output: BlockReader,
     master: MasterHandle,
-    taps: Vec<(String, TapHandle)>,
+    taps: Vec<(u64, TapHandle)>,
+}
+
+/// Why the engine didn't start: the toast that tells the user, and the error for the log.
+#[derive(Debug)]
+struct StartFailure {
+    message_key: &'static str,
+    error: String,
+}
+
+impl From<UnknownBackend> for StartFailure {
+    fn from(err: UnknownBackend) -> Self {
+        Self {
+            message_key: "audio_backend_unknown",
+            error: err.to_string(),
+        }
+    }
+}
+
+/// An engine thread didn't start.
+impl From<io::Error> for StartFailure {
+    fn from(err: io::Error) -> Self {
+        Self {
+            message_key: "audio_output_failed",
+            error: err.to_string(),
+        }
+    }
+}
+
+impl From<SinkError> for StartFailure {
+    fn from(err: SinkError) -> Self {
+        let message_key = match &err {
+            SinkError::Device(DeviceError::NoDefault) => "audio_output_no_device",
+            SinkError::Device(DeviceError::InvalidId(_) | DeviceError::NotFound(_)) => {
+                "audio_output_not_found"
+            }
+            SinkError::Device(DeviceError::NoSupportedConfig) => "audio_output_unsupported",
+            _ => "audio_output_failed",
+        };
+        Self {
+            message_key,
+            error: err.to_string(),
+        }
+    }
 }
 
 /// Starts the engine on `backend`. On the device backend it plays on `output_device`, or on the
@@ -53,7 +100,7 @@ pub fn start(
     health: &Health,
 ) -> Option<Arc<AudioEngine>> {
     let started = backend
-        .map_err(|err| err.to_string())
+        .map_err(StartFailure::from)
         .and_then(|backend| AudioEngine::start(backend, output_device, store));
     match started {
         Ok(audio_engine) => {
@@ -61,9 +108,12 @@ pub fn start(
             health.set_engine(move || stats.snapshot().into());
             Some(Arc::new(audio_engine))
         }
-        Err(reason) => {
-            tracing::error!(%reason, "the app runs without an audio engine");
-            toasts.raise(Toast::error(NO_ENGINE_TOAST).param("reason", reason));
+        Err(failure) => {
+            tracing::error!(
+                error = failure.error,
+                "the app runs without an audio engine"
+            );
+            toasts.raise(Toast::error(failure.message_key));
             None
         }
     }
@@ -74,24 +124,22 @@ impl AudioEngine {
         backend: Backend,
         output_device: Option<&str>,
         store: &Arc<Store>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, StartFailure> {
         let master = MasterHandle::default();
         let clock = ClockState::new();
-        let (fan_out, levels) =
-            FanOut::start(meter_publisher(Arc::clone(store))).map_err(|err| err.to_string())?;
+        let (fan_out, levels) = FanOut::start(meter_publisher(Arc::clone(store)))?;
         let (output, unread_output) = block_ring(1);
         let mut engine = Engine::start(
             graph(&master, &[]),
             backend.clock(Arc::clone(&clock)),
             output,
             levels,
-        )
-        .map_err(|err| err.to_string())?;
+        )?;
         let mut sink = engine
             .output_sink(backend, clock)
             .expect("a new engine has its sink");
         if backend == Backend::Device {
-            sink.open(output_device).map_err(|err| err.to_string())?;
+            sink.open(output_device)?;
         }
         tracing::info!(?backend, device = ?sink.device_id(), "the audio engine runs");
         Ok(Self {
@@ -107,12 +155,12 @@ impl AudioEngine {
         })
     }
 
-    /// A new tap on the out, for the encoder `encoder_id`.
-    pub fn add_tap(&self, encoder_id: &str) -> Result<TapReader, String> {
+    /// A new tap on the out. `remove_tap(tap_id)` removes it, and no other.
+    pub fn add_tap(&self, tap_id: u64) -> Result<TapReader, String> {
         let mut parts = self.lock();
         let parts = parts.as_mut().ok_or(STOPPED)?;
         let (tap, reader) = tap_ring(ENCODER_TAP_BLOCKS);
-        parts.taps.push((encoder_id.to_owned(), tap));
+        parts.taps.push((tap_id, tap));
         if parts.send_graph().is_err() {
             parts.taps.pop();
             return Err("the engine has not taken the last graph yet".to_owned());
@@ -120,16 +168,24 @@ impl AudioEngine {
         Ok(reader)
     }
 
-    pub fn remove_tap(&self, encoder_id: &str) {
+    pub fn remove_tap(&self, tap_id: u64) {
         let mut parts = self.lock();
         let Some(parts) = parts.as_mut() else { return };
-        parts.taps.retain(|(id, _)| id != encoder_id);
+        parts.taps.retain(|(id, _)| *id != tap_id);
         if parts.send_graph().is_err() {
             tracing::warn!(
-                encoder_id,
+                tap_id,
                 "the tap stays until the engine takes the next graph"
             );
         }
+    }
+
+    #[cfg(test)]
+    pub fn tap_ids(&self) -> Vec<u64> {
+        self.lock()
+            .as_ref()
+            .map(|parts| parts.taps.iter().map(|(tap_id, _)| *tap_id).collect())
+            .unwrap_or_default()
     }
 
     /// The engine's counters, for dev-inspect's `stats`.
@@ -176,11 +232,22 @@ impl AudioEngine {
 
 impl Parts {
     fn send_graph(&mut self) -> Result<(), Box<Graph>> {
-        self.engine.send_graph(graph(&self.master, &self.taps))
+        let mut pending = Box::new(graph(&self.master, &self.taps));
+        let deadline = Instant::now() + GRAPH_WAIT;
+        loop {
+            match self.engine.send_graph(*pending) {
+                Ok(()) => return Ok(()),
+                Err(returned) if Instant::now() < deadline => {
+                    pending = returned;
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(returned) => return Err(returned),
+            }
+        }
     }
 }
 
-fn graph(master: &MasterHandle, taps: &[(String, TapHandle)]) -> Graph {
+fn graph(master: &MasterHandle, taps: &[(u64, TapHandle)]) -> Graph {
     let mut builder = GraphBuilder::new();
     let bus = add_master_bus(&mut builder, master);
     for (_, tap) in taps {
@@ -249,7 +316,7 @@ mod tests {
     }
 
     fn blocks(audio_engine: &AudioEngine) -> u64 {
-        audio_engine.stats()["blocks"].as_u64().unwrap()
+        audio_engine.stats.snapshot().blocks
     }
 
     #[test]
@@ -259,7 +326,7 @@ mod tests {
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
 
         wait_until("blocks", || blocks(&audio_engine) > 10);
-        assert_eq!(audio_engine.stats()["outputDevice"], Value::Null);
+        assert_eq!(audio_engine.lock().as_ref().unwrap().sink.device_id(), None);
         assert_eq!(open_toasts(&host.store), json!([]));
     }
 
@@ -289,26 +356,41 @@ mod tests {
         assert!(audio_engine.is_none());
         let open = open_toasts(&host.store);
         assert_eq!(open[0]["kind"], "error");
-        assert_eq!(open[0]["messageKey"], NO_ENGINE_TOAST);
-        assert_eq!(
-            open[0]["params"]["reason"],
-            "\"not a device id\" is not an output device id"
-        );
+        assert_eq!(open[0]["messageKey"], "audio_output_not_found");
+        assert_eq!(open[0]["params"], json!({}));
     }
 
     #[test]
-    fn the_toast_has_its_text_in_every_language() {
+    fn every_cause_has_its_own_toast_with_its_text_in_every_language() {
+        let causes = [
+            StartFailure::from("nul".parse::<Backend>().unwrap_err()),
+            StartFailure::from(SinkError::Device(DeviceError::NoDefault)),
+            StartFailure::from(SinkError::Device(DeviceError::NotFound(
+                "alsa:x".to_owned(),
+            ))),
+            StartFailure::from(SinkError::Device(DeviceError::NoSupportedConfig)),
+            StartFailure::from(io::Error::other("no thread")),
+        ];
+        let message_keys: Vec<_> = causes.iter().map(|cause| cause.message_key).collect();
+
+        assert_eq!(
+            message_keys,
+            [
+                "audio_backend_unknown",
+                "audio_output_no_device",
+                "audio_output_not_found",
+                "audio_output_unsupported",
+                "audio_output_failed"
+            ]
+        );
         for messages in [
             include_str!("../../ui/messages/en.json"),
             include_str!("../../ui/messages/nl.json"),
         ] {
             let messages: Value = serde_json::from_str(messages).unwrap();
-            assert!(
-                messages[NO_ENGINE_TOAST]
-                    .as_str()
-                    .unwrap()
-                    .contains("{reason}")
-            );
+            for message_key in &message_keys {
+                assert!(messages[message_key].is_string(), "{message_key}");
+            }
         }
     }
 
@@ -319,10 +401,14 @@ mod tests {
         let audio_engine = start_on(&host, "nul".parse());
 
         assert!(audio_engine.is_none());
-        assert_eq!(open_toasts(&host.store)[0]["messageKey"], NO_ENGINE_TOAST);
+        assert_eq!(
+            open_toasts(&host.store)[0]["messageKey"],
+            "audio_backend_unknown"
+        );
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     fn drop_device_on_the_null_backend_is_an_error() {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
@@ -337,9 +423,10 @@ mod tests {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
 
-        let mut tap = audio_engine.add_tap("main").unwrap();
+        let mut tap = audio_engine.add_tap(0).unwrap();
+        let mut other_tap = audio_engine.add_tap(1).unwrap();
         wait_until("a block on the tap", || tap.pop().is_some());
-        audio_engine.remove_tap("main");
+        audio_engine.remove_tap(0);
         let after_removal = blocks(&audio_engine);
         wait_until("the next graph", || {
             blocks(&audio_engine) > after_removal + 2
@@ -349,6 +436,22 @@ mod tests {
         wait_until("more blocks", || blocks(&audio_engine) > later + 10);
 
         assert_eq!(tap.pop(), None);
+        assert!(other_tap.pop().is_some());
+        assert_eq!(audio_engine.tap_ids(), [1]);
+    }
+
+    #[test]
+    fn taps_added_faster_than_the_engine_takes_graphs_all_get_the_out() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+
+        let mut taps: Vec<_> = (0..20)
+            .map(|tap_id| audio_engine.add_tap(tap_id).unwrap())
+            .collect();
+
+        for tap in &mut taps {
+            wait_until("a block on every tap", || tap.pop().is_some());
+        }
     }
 
     #[test]
@@ -361,7 +464,8 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
 
         assert_eq!(blocks(&audio_engine), stopped_at);
-        assert_eq!(audio_engine.add_tap("main").err().unwrap(), STOPPED);
+        assert_eq!(audio_engine.add_tap(0).err().unwrap(), STOPPED);
+        #[cfg(debug_assertions)]
         assert_eq!(
             audio_engine.drop_device("alsa:hw:0,0").unwrap_err(),
             STOPPED

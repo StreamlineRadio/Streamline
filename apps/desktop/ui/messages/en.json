@@ -8,5 +8,9 @@
 	"deck_load_failed_unsupported_codec": "Couldn't load {file}: Streamline can't decode the audio in it.",
 	"deck_load_failed_no_audio": "Couldn't load {file}: there is no audio in the file.",
 	"deck_load_failed_corrupt": "Couldn't load {file}: the file is damaged.",
-	"audio_output_unavailable": "Streamline couldn't open the audio output and runs without audio: {reason}"
+	"audio_backend_unknown": "Streamline runs without audio: STREAMLINE_AUDIO_BACKEND names an audio backend it doesn't know.",
+	"audio_output_no_device": "Streamline runs without audio: there is no audio output device.",
+	"audio_output_not_found": "Streamline runs without audio: the audio output device isn't there.",
+	"audio_output_unsupported": "Streamline runs without audio: the audio output device can't play 48 kHz stereo.",
+	"audio_output_failed": "Streamline runs without audio: the audio output didn't start."
 }

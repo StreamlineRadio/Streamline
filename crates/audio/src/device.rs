@@ -54,6 +54,7 @@ pub enum DeviceError {
     InvalidId(String),
     #[error("no output device {0:?}")]
     NotFound(String),
+    #[cfg(debug_assertions)]
     #[error("{0:?} is not the open output device")]
     NotOpen(String),
     #[error("there is no default output device")]
@@ -473,6 +474,7 @@ impl DeviceOutput {
     /// For fault injection: the open device fails like one that was unplugged. Its callbacks stop
     /// counting and the clock counts it lost, so the engine moves to the timer. Like after a real
     /// loss, only `close` or a newly started device ends it. `device_id` must be the open device's.
+    #[cfg(debug_assertions)]
     pub fn fail(&mut self, device_id: &str) -> Result<(), DeviceError> {
         if self.backend == Backend::Null {
             return Err(DeviceError::NullBackend);
@@ -631,6 +633,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     fn the_null_backend_has_no_device_to_fail() {
         let state = ClockState::new();
         let mut output = DeviceOutput::new(Backend::Null, state.clone(), XrunCounters::default());
@@ -643,6 +646,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     fn a_device_that_is_not_open_cannot_fail() {
         let state = ClockState::new();
         let mut output = DeviceOutput::new(Backend::Device, state.clone(), XrunCounters::default());

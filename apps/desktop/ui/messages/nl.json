@@ -8,5 +8,9 @@
 	"deck_load_failed_unsupported_codec": "Kan {file} niet laden: Streamline kan de audio in dit bestand niet decoderen.",
 	"deck_load_failed_no_audio": "Kan {file} niet laden: er zit geen audio in het bestand.",
 	"deck_load_failed_corrupt": "Kan {file} niet laden: het bestand is beschadigd.",
-	"audio_output_unavailable": "Streamline kon de audio-uitvoer niet openen en draait zonder audio: {reason}"
+	"audio_backend_unknown": "Streamline draait zonder audio: STREAMLINE_AUDIO_BACKEND noemt een onbekende audio-backend.",
+	"audio_output_no_device": "Streamline draait zonder audio: er is geen audio-uitvoerapparaat.",
+	"audio_output_not_found": "Streamline draait zonder audio: het audio-uitvoerapparaat is er niet.",
+	"audio_output_unsupported": "Streamline draait zonder audio: het audio-uitvoerapparaat kan geen 48 kHz stereo afspelen.",
+	"audio_output_failed": "Streamline draait zonder audio: de audio-uitvoer is niet gestart."
 }

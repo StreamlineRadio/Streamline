@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use secrecy::SecretString;
@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use streamline_audio::tap::TapReader;
 use streamline_audio::{BLOCK_FRAMES, CHANNELS};
-use streamline_core::health::Health;
-use streamline_core::secrets::Secrets;
+use streamline_core::health::{EncoderCounters, Health};
+use streamline_core::secrets::{Secrets, validate_ref};
 use streamline_db::encoder_configs::EncoderConfig;
 use streamline_encode::{
-    BitrateMode, ByteReader, ConfigField, Encoder, Mp3Codec, PcmFormat, PcmWriter, validate_config,
+    BitrateMode, ByteReader, Codec, ConfigField, Encoder, EncoderState, EncoderStatus, Mp3Codec,
+    PcmFormat, PcmWriter, validate_config,
 };
 use streamline_stream::{IcecastConfig, stream_with_reconnect};
 use tauri::{AppHandle, Manager, Runtime, State};
@@ -32,6 +33,9 @@ use crate::slow_sink::SlowSink;
 const PUMP_INTERVAL: Duration = Duration::from_millis(10);
 /// The Icecast source user when the config names none.
 const DEFAULT_USERNAME: &str = "source";
+/// Each encoder has its own thread and a tap on the engine's out.
+const MAX_ENCODERS: u32 = 16;
+const MAX_ENCODER_ID_LENGTH: usize = 64;
 
 /// An MP3 stream to an Icecast server.
 #[derive(Debug, Clone, Deserialize, Type)]
@@ -72,6 +76,10 @@ pub enum EncoderError {
     NoEngine,
     /// The app is quitting.
     Quitting,
+    /// `max` encoders already run, and the config starts another.
+    TooMany {
+        max: u32,
+    },
     Failed {
         message: String,
     },
@@ -162,7 +170,12 @@ impl Encoders {
         }
     }
 
-    /// The limit every stream goes through, for dev-inspect's `slow_sink`.
+    #[cfg(debug_assertions)]
+    pub fn audio_engine(&self) -> Option<Arc<AudioEngine>> {
+        self.audio_engine.clone()
+    }
+
+    /// The limit of the streams that connect after it is set, for dev-inspect's `slow_sink`.
     #[cfg(debug_assertions)]
     pub fn slow_sink(&self) -> SlowSink {
         self.slow_sink.clone()
@@ -170,6 +183,20 @@ impl Encoders {
 
     pub fn start(self: &Arc<Self>, config: StreamConfig) -> Result<(), EncoderError> {
         check(&config)?;
+        let format = PcmFormat {
+            sample_rate: config.sample_rate,
+            channels: usize::from(config.channels),
+        };
+        let codec =
+            Mp3Codec::new(config.bitrate_kbps, BitrateMode::Constant, format).map_err(failed)?;
+        self.start_with(config, Box::new(codec))
+    }
+
+    fn start_with(
+        self: &Arc<Self>,
+        config: StreamConfig,
+        codec: Box<dyn Codec>,
+    ) -> Result<(), EncoderError> {
         let audio_engine = self.audio_engine.as_ref().ok_or(EncoderError::NoEngine)?;
         let mut running = self.lock();
         if running.quitting {
@@ -178,31 +205,27 @@ impl Encoders {
         let encoder_id = config.encoder_id.clone();
         if let Some(replaced) = running.encoders.remove(&encoder_id) {
             self.retire(&encoder_id, replaced);
+        } else if running.encoders.len() >= MAX_ENCODERS as usize {
+            return Err(EncoderError::TooMany { max: MAX_ENCODERS });
         }
-
-        let format = PcmFormat {
-            sample_rate: config.sample_rate,
-            channels: usize::from(config.channels),
-        };
-        let codec =
-            Mp3Codec::new(config.bitrate_kbps, BitrateMode::Constant, format).map_err(failed)?;
-        let counters = self.health.add_encoder(&encoder_id);
-        let tap_dropped_blocks = Arc::new(AtomicU64::new(0));
-        let status_tap_dropped_blocks = Arc::clone(&tap_dropped_blocks);
-        let (encoder, pcm, bytes) = Encoder::start(Box::new(codec), move |status| {
-            let tap_dropped_frames =
-                status_tap_dropped_blocks.load(Ordering::Relaxed) * BLOCK_FRAMES as u64;
-            counters.record_dropouts(
-                status.dropouts.pcm + tap_dropped_frames,
-                status.dropouts.net,
-            );
-            counters.record_buffering_events(status.buffering_events);
-        })
-        .map_err(failed)?;
-        let tap = audio_engine.add_tap(&encoder_id).map_err(failed)?;
 
         let run = running.next_run;
         running.next_run += 1;
+        let counters = self.health.add_encoder(&encoder_id);
+        let tap_dropped_blocks = Arc::new(AtomicU64::new(0));
+        let status_tap_dropped_blocks = Arc::clone(&tap_dropped_blocks);
+        let encoders = Arc::downgrade(self);
+        let status_encoder_id = encoder_id.clone();
+        let (encoder, pcm, bytes) = Encoder::start(codec, move |status| {
+            let tap_dropped_blocks = status_tap_dropped_blocks.load(Ordering::Relaxed);
+            record_status(&counters, &status, tap_dropped_blocks);
+            if status.state == EncoderState::Failed {
+                stop_failed(&encoders, &status_encoder_id, run, &status);
+            }
+        })
+        .map_err(failed)?;
+        let tap = audio_engine.add_tap(run).map_err(failed)?;
+
         let pump = self.runtime.spawn(pump(tap, pcm, tap_dropped_blocks));
         let stream = self
             .runtime
@@ -220,6 +243,8 @@ impl Encoders {
         Ok(())
     }
 
+    /// Removes the tap of the run it stops, so a start of the same id that comes in between
+    /// keeps its own tap.
     pub fn stop(&self, encoder_id: &str) {
         let stopped = self.lock().encoders.remove(encoder_id);
         if let Some(stopped) = stopped {
@@ -255,7 +280,7 @@ impl Encoders {
 
     fn retire(&self, encoder_id: &str, encoder: RunningEncoder) {
         if let Some(audio_engine) = &self.audio_engine {
-            audio_engine.remove_tap(encoder_id);
+            audio_engine.remove_tap(encoder.run);
         }
         drop(encoder);
         tracing::info!(encoder_id, "encoder stopped");
@@ -309,6 +334,26 @@ impl Encoders {
     fn is_running(&self, encoder_id: &str) -> bool {
         self.lock().encoders.contains_key(encoder_id)
     }
+}
+
+/// Health counts the blocks the tap dropped as PCM dropouts too: the encoder never got them.
+fn record_status(counters: &EncoderCounters, status: &EncoderStatus, tap_dropped_blocks: u64) {
+    counters.record_dropouts(
+        status.dropouts.pcm + tap_dropped_blocks * BLOCK_FRAMES as u64,
+        status.dropouts.net,
+    );
+    counters.record_buffering_events(status.buffering_events);
+}
+
+/// Runs on the encoder thread, which stopping the encoder waits for, so it stops it elsewhere.
+fn stop_failed(encoders: &Weak<Encoders>, encoder_id: &str, run: u64, status: &EncoderStatus) {
+    tracing::error!(encoder_id, error = ?status.last_error, "the encoder failed, so it stops");
+    let Some(encoders) = encoders.upgrade() else {
+        return;
+    };
+    let encoder_id = encoder_id.to_owned();
+    let runtime = encoders.runtime.clone();
+    runtime.spawn_blocking(move || encoders.stop_run(&encoder_id, run));
 }
 
 fn failed(err: impl ToString) -> EncoderError {
@@ -387,15 +432,40 @@ fn check(config: &StreamConfig) -> Result<(), EncoderError> {
         auto_start: false,
         last_started_at: None,
     };
-    validate_config(&encoder_config).map_err(|errors| EncoderError::Invalid {
-        fields: errors
-            .iter()
-            .map(|error| InvalidField {
-                field: field_name(error.field()).to_owned(),
-                message: error.to_string(),
-            })
-            .collect(),
-    })
+    let mut fields = Vec::new();
+    if !valid_encoder_id(&config.encoder_id) {
+        fields.push(InvalidField {
+            field: "encoderId".to_owned(),
+            message: format!(
+                "an encoder id is 1 to {MAX_ENCODER_ID_LENGTH} letters, digits, `:`, `.`, `_` or `-`"
+            ),
+        });
+    }
+    if let Err(errors) = validate_config(&encoder_config) {
+        fields.extend(errors.iter().map(|error| InvalidField {
+            field: field_name(error.field()).to_owned(),
+            message: error.to_string(),
+        }));
+    }
+    if let Err(err) = validate_ref(&config.password_ref) {
+        fields.push(InvalidField {
+            field: "passwordRef".to_owned(),
+            message: err.to_string(),
+        });
+    }
+    if fields.is_empty() {
+        Ok(())
+    } else {
+        Err(EncoderError::Invalid { fields })
+    }
+}
+
+/// It names the encoder in the log and in health.
+fn valid_encoder_id(encoder_id: &str) -> bool {
+    (1..=MAX_ENCODER_ID_LENGTH).contains(&encoder_id.len())
+        && encoder_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || ":._-".contains(character))
 }
 
 /// Only the fields `StreamConfig` has come up: it is always MP3 to Icecast.
@@ -428,10 +498,12 @@ mod tests {
 
     use serde_json::{Value, json};
     use streamline_audio::backend::Backend;
+    use streamline_core::lifecycle::Lifecycle;
     use streamline_core::secrets::{Keychain, KeychainError};
     use streamline_core::store::Store;
     use streamline_core::toasts::Toasts;
     use streamline_db::Writer;
+    use streamline_encode::CodecError;
     use tempfile::TempDir;
 
     use super::*;
@@ -518,6 +590,34 @@ mod tests {
         fn start(&self, config: StreamConfig) -> Result<(), EncoderError> {
             let _entered = self.runtime.enter();
             self.encoders.start(config)
+        }
+
+        fn tap_ids(&self) -> Vec<u64> {
+            self.encoders.audio_engine.as_ref().unwrap().tap_ids()
+        }
+    }
+
+    /// Fails on the first audio it gets.
+    struct FailingCodec;
+
+    impl Codec for FailingCodec {
+        fn pcm_format(&self) -> PcmFormat {
+            PcmFormat {
+                sample_rate: 48_000,
+                channels: 2,
+            }
+        }
+
+        fn bitrate_kbps(&self) -> u32 {
+            128
+        }
+
+        fn encode(&mut self, _pcm: &[f32], _out: &mut Vec<u8>) -> Result<(), CodecError> {
+            Err(CodecError("the test codec fails".to_owned()))
+        }
+
+        fn finish(&mut self, _out: &mut Vec<u8>) -> Result<(), CodecError> {
+            Ok(())
         }
     }
 
@@ -615,6 +715,62 @@ mod tests {
     }
 
     #[test]
+    fn the_encoder_id_and_the_password_ref_are_checked() {
+        let host = host();
+
+        let refused: Vec<_> = ["", &"e".repeat(65), "main\nfake log line"]
+            .into_iter()
+            .map(|encoder_id| {
+                host.start(StreamConfig {
+                    encoder_id: encoder_id.to_owned(),
+                    password_ref: "encoder main".to_owned(),
+                    ..config(1, "/live")
+                })
+            })
+            .collect();
+
+        let expected = json!({"kind": "invalid", "fields": [
+            {"field": "encoderId", "message": "an encoder id is 1 to 64 letters, digits, `:`, `.`, `_` or `-`"},
+            {"field": "passwordRef", "message": "a secret ref is 1 to 128 letters, digits, `:`, `.`, `_` or `-`"}
+        ]});
+        for refused in refused {
+            assert_eq!(
+                serde_json::to_value(refused.unwrap_err()).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            host.start(StreamConfig {
+                encoder_id: "e".repeat(64),
+                ..config(1, "/live")
+            }),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn no_more_than_the_max_encoders_run_but_a_running_one_can_restart() {
+        let host = host();
+        host.store_password("hackme");
+        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent_server.local_addr().unwrap().port();
+        let config_of = |encoder_id: String| StreamConfig {
+            encoder_id,
+            ..config(port, "/live")
+        };
+        for i in 0..MAX_ENCODERS {
+            host.start(config_of(format!("e{i}"))).unwrap();
+        }
+
+        let one_more = host.start(config_of("one-more".to_owned()));
+        let restarted = host.start(config_of("e0".to_owned()));
+
+        assert_eq!(one_more, Err(EncoderError::TooMany { max: MAX_ENCODERS }));
+        assert_eq!(restarted, Ok(()));
+        assert_eq!(host.tap_ids().len(), MAX_ENCODERS as usize);
+    }
+
+    #[test]
     fn without_an_engine_no_encoder_starts() {
         let host = host_with(false);
 
@@ -688,6 +844,67 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_that_ends_after_a_new_start_of_its_id_leaves_the_new_tap() {
+        let host = host();
+        host.store_password("hackme");
+        let (first_port, _first_sources) = fake_icecast("HTTP/1.1 100 Continue");
+        let (second_port, _second_sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.start(config(first_port, "/live")).unwrap();
+
+        // `stop` takes the encoder out under the lock, and retires it after letting go.
+        let stopped = host.encoders.lock().encoders.remove("main").unwrap();
+        host.start(config(second_port, "/live")).unwrap();
+        host.encoders.retire("main", stopped);
+
+        assert!(host.encoders.is_running("main"));
+        assert_eq!(host.tap_ids(), [1]);
+    }
+
+    #[test]
+    fn an_encoder_that_fails_stops_with_its_stream() {
+        let host = host();
+        host.store_password("hackme");
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+
+        {
+            let _entered = host.runtime.enter();
+            host.encoders
+                .start_with(config(port, "/live"), Box::new(FailingCodec))
+                .unwrap();
+        }
+
+        wait_until("the encoder to stop", || !host.encoders.is_running("main"));
+        assert_eq!(host.tap_ids(), Vec::<u64>::new());
+        if let Ok(source) = sources.recv_timeout(Duration::from_secs(1)) {
+            assert!(source.hung_up());
+        }
+    }
+
+    #[test]
+    fn the_encoder_dropouts_and_the_blocks_the_tap_dropped_reach_health() {
+        let health = Health::new(Arc::new(Store::new(1)));
+        let counters = health.add_encoder("main");
+        let status = EncoderStatus {
+            state: EncoderState::Running,
+            bytes: 0,
+            seconds_encoded: 0.0,
+            bitrate_kbps: 128,
+            listeners: None,
+            dropouts: streamline_encode::Dropouts { pcm: 10, net: 20 },
+            buffering_events: 1,
+            buffered_seconds: 0.0,
+            last_error: None,
+        };
+
+        record_status(&counters, &status, 2);
+        let frame = health.sample(Duration::from_secs(1));
+
+        assert_eq!(frame.encoder_dropouts_pcm, 10 + 2 * BLOCK_FRAMES as u64);
+        assert_eq!(frame.encoder_dropouts_net, 20);
+        assert_eq!(frame.buffering_events, 1);
+    }
+
+    #[test]
     fn a_refused_password_stops_the_encoder() {
         let host = host();
         host.store_password("wrong");
@@ -724,6 +941,45 @@ mod tests {
         assert_eq!(
             host.start(config(port, "/live")),
             Err(EncoderError::Quitting)
+        );
+    }
+
+    #[test]
+    fn at_quit_the_app_stops_its_encoders_and_its_engine() {
+        let host = host_with(false);
+        host.store_password("hackme");
+        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent_server.local_addr().unwrap().port();
+        let store = Arc::new(Store::new(1));
+        let lifecycle = Lifecycle::new();
+        let encoders = crate::start_audio(
+            Ok(Backend::Null),
+            &lifecycle,
+            &store,
+            &Toasts::new(Arc::clone(&store)),
+            &Arc::new(Health::new(Arc::clone(&store))),
+            &host.secrets,
+            host.runtime.handle().clone(),
+        );
+        let _entered = host.runtime.enter();
+        encoders.start(config(port, "/live")).unwrap();
+
+        lifecycle.shutdown();
+
+        assert!(!encoders.is_running("main"));
+        assert_eq!(
+            encoders.start(config(port, "/live")),
+            Err(EncoderError::Quitting)
+        );
+        assert_eq!(
+            encoders
+                .audio_engine
+                .as_ref()
+                .unwrap()
+                .add_tap(99)
+                .err()
+                .unwrap(),
+            "the audio engine has stopped"
         );
     }
 

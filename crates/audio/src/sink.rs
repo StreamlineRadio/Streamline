@@ -218,6 +218,7 @@ impl OutputSink {
 
     /// For fault injection: the open device fails like one that was unplugged, and the engine
     /// moves to the timer. See `DeviceOutput::fail`.
+    #[cfg(debug_assertions)]
     pub fn fail(&mut self, device_id: &str) -> Result<(), SinkError> {
         Ok(self.device.fail(device_id)?)
     }

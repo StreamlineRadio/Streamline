@@ -116,7 +116,9 @@ export type EncoderError =
 /**  The app runs without an audio engine. */
 { kind: "noEngine" } | 
 /**  The app is quitting. */
-{ kind: "quitting" } | { kind: "failed"; message: string };
+{ kind: "quitting" } | 
+/**  `max` encoders already run, and the config starts another. */
+{ kind: "tooMany"; max: number } | { kind: "failed"; message: string };
 
 export type FileFilter = {
 	name: string,

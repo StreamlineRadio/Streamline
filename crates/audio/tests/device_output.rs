@@ -239,6 +239,7 @@ fn real_device_reopening_moves_the_sink_and_the_clock_to_the_new_stream() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_that_fails_like_an_unplugged_one_hands_the_clock_to_the_timer() {
     let mut setup = start_engine();

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use streamline_audio::backend::Backend;
+use streamline_audio::backend::{Backend, UnknownBackend};
 use streamline_core::health::Health;
 use streamline_core::layouts::{Layouts, SAVE_DEBOUNCE};
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
@@ -115,25 +115,15 @@ fn main() {
         health_task.abort()
     });
 
-    let audio_engine = audio::start(Backend::from_env(), None, &store, &toasts, &health);
-    lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", {
-        let audio_engine = audio_engine.clone();
-        move || {
-            if let Some(audio_engine) = audio_engine {
-                audio_engine.stop();
-            }
-        }
-    });
-    let encoders = Arc::new(Encoders::new(
-        audio_engine.clone(),
-        Arc::clone(&secrets),
-        Arc::clone(&health),
+    let encoders = start_audio(
+        Backend::from_env(),
+        &lifecycle,
+        &store,
+        &toasts,
+        &health,
+        &secrets,
         runtime.handle().clone(),
-    ));
-    lifecycle.on_shutdown(ShutdownStage::Encoders, "encoders", {
-        let encoders = Arc::clone(&encoders);
-        move || encoders.stop_all()
-    });
+    );
 
     let cache_dir = paths.cache();
     let media_origins = app_origins(context.config().build.dev_url.as_ref());
@@ -157,7 +147,7 @@ fn main() {
     #[cfg(debug_assertions)]
     let builder = builder.plugin(plugins::mcp_bridge());
     #[cfg(debug_assertions)]
-    let dev_inspect_hooks = dev_inspect_hooks(audio_engine, encoders.slow_sink());
+    let dev_inspect_hooks = dev_inspect_hooks(encoders.audio_engine(), encoders.slow_sink());
     #[cfg(debug_assertions)]
     let builder = builder.on_page_load(dev_inspect_hooks.load_timings.on_page_load());
     let exit_code = builder
@@ -193,6 +183,38 @@ fn main() {
 
     drop(log_guard);
     std::process::exit(exit_code);
+}
+
+/// Starts the engine and the encoders, and stops both at quit: the encoders first.
+fn start_audio(
+    backend: Result<Backend, UnknownBackend>,
+    lifecycle: &Lifecycle,
+    store: &Arc<Store>,
+    toasts: &Toasts,
+    health: &Arc<Health>,
+    secrets: &Arc<Secrets>,
+    runtime: tokio::runtime::Handle,
+) -> Arc<Encoders> {
+    let audio_engine = audio::start(backend, None, store, toasts, health);
+    lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", {
+        let audio_engine = audio_engine.clone();
+        move || {
+            if let Some(audio_engine) = audio_engine {
+                audio_engine.stop();
+            }
+        }
+    });
+    let encoders = Arc::new(Encoders::new(
+        audio_engine.clone(),
+        Arc::clone(secrets),
+        Arc::clone(health),
+        runtime,
+    ));
+    lifecycle.on_shutdown(ShutdownStage::Encoders, "encoders", {
+        let encoders = Arc::clone(&encoders);
+        move || encoders.stop_all()
+    });
+    encoders
 }
 
 /// What dev-inspect reads and breaks of the engine and the streams.

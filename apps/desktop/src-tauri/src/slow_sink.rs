@@ -1,11 +1,12 @@
-//! Debug builds only: the limit behind dev-inspect's `slow_sink`. Every stream connects through a
-//! local relay to its server, and the relay passes the stream's bytes on at most at the limit.
-//! The stream crate stays as it ships.
+//! Debug builds only: the limit behind dev-inspect's `slow_sink`. Once it is set, every stream that
+//! connects after goes through a local relay to its server, and the relay passes the stream's
+//! bytes on at most at the limit. Until then streams go straight to their server. The stream
+//! crate stays as it ships.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use streamline_stream::IcecastConfig;
@@ -26,12 +27,15 @@ const RECEIVE_BUFFER_BYTES: u32 = 16 * 1024;
 #[derive(Clone)]
 pub struct SlowSink {
     limit_kbps: Arc<AtomicU64>,
+    /// Whether `set` was ever called.
+    routes: Arc<AtomicBool>,
 }
 
 impl Default for SlowSink {
     fn default() -> Self {
         Self {
             limit_kbps: Arc::new(AtomicU64::new(NO_LIMIT)),
+            routes: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -48,10 +52,12 @@ impl Drop for Relay {
 }
 
 impl SlowSink {
-    /// Limits every stream to `kbps`, or lifts the limit on `None`. `Some(0)` stops them.
+    /// Limits every relayed stream to `kbps`, or lifts the limit on `None`. `Some(0)` stops
+    /// them. From the first call, streams that connect go through a relay.
     pub fn set(&self, kbps: Option<u32>) {
         let limit = kbps.map_or(NO_LIMIT, u64::from);
         self.limit_kbps.store(limit, Ordering::Relaxed);
+        self.routes.store(true, Ordering::Relaxed);
         tracing::warn!(?kbps, "the stream sink limit changed");
     }
 
@@ -60,8 +66,15 @@ impl SlowSink {
         (limit != NO_LIMIT).then_some(limit)
     }
 
-    /// Starts a relay to the server of `icecast_config`, and returns the config pointed at it.
-    pub async fn route(&self, icecast_config: IcecastConfig) -> io::Result<(IcecastConfig, Relay)> {
+    /// Once `set` was called, starts a relay to the server of `icecast_config` and returns the
+    /// config pointed at it. Until then it returns `icecast_config` as it is.
+    pub async fn route(
+        &self,
+        icecast_config: IcecastConfig,
+    ) -> io::Result<(IcecastConfig, Option<Relay>)> {
+        if !self.routes.load(Ordering::Relaxed) {
+            return Ok((icecast_config, None));
+        }
         let socket = TcpSocket::new_v4()?;
         socket.set_recv_buffer_size(RECEIVE_BUFFER_BYTES)?;
         socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
@@ -77,7 +90,7 @@ impl SlowSink {
             port,
             ..icecast_config
         };
-        Ok((routed, Relay { task }))
+        Ok((routed, Some(Relay { task })))
     }
 
     async fn serve(self, listener: TcpListener, host: String, port: u16) {
@@ -168,7 +181,7 @@ mod tests {
         let client = TcpStream::connect((routed.host.as_str(), routed.port))
             .await
             .unwrap();
-        (client, arrivals, relay)
+        (client, arrivals, relay.unwrap())
     }
 
     /// The bytes that arrive within `within`, stopping once `expected` are in.
@@ -189,8 +202,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn until_it_is_set_a_stream_goes_straight_to_its_server() {
+        let (routed, relay) = SlowSink::default().route(config_for(1)).await.unwrap();
+
+        assert_eq!((routed.host.as_str(), routed.port), ("127.0.0.1", 1));
+        assert!(relay.is_none());
+    }
+
+    #[tokio::test]
     async fn without_a_limit_everything_goes_through_at_once() {
         let slow_sink = SlowSink::default();
+        slow_sink.set(None);
         let (mut client, mut arrivals, _relay) = relayed(&slow_sink).await;
 
         client.write_all(&[7; 64 * 1024]).await.unwrap();
@@ -250,10 +272,9 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let (routed, _relay) = SlowSink::default()
-            .route(config_for(server_port))
-            .await
-            .unwrap();
+        let slow_sink = SlowSink::default();
+        slow_sink.set(None);
+        let (routed, _relay) = slow_sink.route(config_for(server_port)).await.unwrap();
         let mut client = TcpStream::connect((routed.host.as_str(), routed.port))
             .await
             .unwrap();

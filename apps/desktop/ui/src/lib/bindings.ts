@@ -54,11 +54,14 @@ export const commands = {
 	/** The user's answer when there's no keychain. The settings show it as `secrets.fileFallback`. */
 	secretChooseFallback: (fallback: SecretFallback, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_choose_fallback", { fallback }, options),
 	secretDelete: (secretRef: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_delete", { secretRef }, options),
+	/** The values `audio.host` can take here. Only Linux has more than one host to pick from. */
+	audioHosts: (options?: InvokeOptions) => __TAURI_INVOKE<AudioHost[]>("audio_hosts", undefined, options),
 	/** The value of `key`, or its default. `null` for `secrets.fileFallback` until the user answered. */
 	settingsGet: (key: SettingKey, options?: InvokeOptions) => __TAURI_INVOKE<SettingValue | null>("settings_get", { key }, options),
 	/**
 	 * Stores the value and publishes it to the store. A value outside the key's range is refused,
-	 * and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes.
+	 * and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes. A new
+	 * `audio.host` reopens the output on that host once it is stored.
 	 */
 	settingsSet: (key: SettingKey, value: SettingValue, options?: InvokeOptions) => __TAURI_INVOKE<null>("settings_set", { key, value }, options),
 	/** Tells the store the webview applied the last batch it got on `stream`. */
@@ -120,6 +123,13 @@ export const tauriEvents = {
 };
 
 /* Types */
+/**
+ *  The values of `audio.host`. Auto is cpal's order: PipeWire when its daemon runs, then
+ *  PulseAudio, then ALSA. A host that isn't available gives way to the next one in that order,
+ *  and the setting stays as chosen.
+ */
+export type AudioHost = "auto" | "pipewire" | "pulseaudio" | "alsa";
+
 export type DialogButton = {
 	/**  What the answer carries when the user picks this button. */
 	choice: string,
@@ -333,6 +343,8 @@ export type SettingKey =
 "audio.clock" | 
 /**  Frames per engine block, 64 to 1024. */
 "audio.bufferFrames" | 
+/**  The audio host on Linux, one of the [`AudioHost`] values. */
+"audio.host" | 
 /**
  *  `true` once the user opted in to the local file for stream passwords, `false` once they
  *  picked "Don't save". Unset until they're asked. Read-only here.

@@ -565,6 +565,7 @@ mod tests {
     use streamline_audio::backend::Backend;
     use streamline_core::lifecycle::Lifecycle;
     use streamline_core::secrets::{Keychain, KeychainError};
+    use streamline_core::settings::AudioHost;
     use streamline_core::store::{Store, StoreMessage};
     use streamline_db::Writer;
     use streamline_encode::CodecError;
@@ -621,9 +622,10 @@ mod tests {
             .then(|| {
                 crate::audio::start(
                     Ok(Backend::Null),
+                    AudioHost::Auto,
                     None,
                     &store,
-                    &Toasts::new(Arc::clone(&store)),
+                    &Arc::new(Toasts::new(Arc::clone(&store))),
                     &health,
                 )
             })
@@ -1126,8 +1128,14 @@ mod tests {
         let lifecycle = Lifecycle::new();
         let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
         let health = Arc::new(Health::new(Arc::clone(&store)));
-        let audio_engine =
-            crate::start_audio(Ok(Backend::Null), &lifecycle, &store, &toasts, &health);
+        let audio_engine = crate::start_audio(
+            Ok(Backend::Null),
+            AudioHost::Auto,
+            &lifecycle,
+            &store,
+            &toasts,
+            &health,
+        );
         let encoders = crate::start_encoders(
             &lifecycle,
             Encoders::new(

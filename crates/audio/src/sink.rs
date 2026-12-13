@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtrb::{Consumer, Producer, RingBuffer};
+use streamline_core::settings::AudioHost;
 
 use crate::Block;
 use crate::backend::Backend;
 use crate::clock::{ClockSource, ClockState};
-use crate::device::{DeviceError, DeviceOutput, DeviceWriter};
+use crate::device::{DeviceError, DeviceOutput, DeviceWriter, HostFallback};
 use crate::xruns::XrunCounters;
 
 /// Writers waiting for the render thread. The way back holds one more: a swap between `ready`'s
@@ -176,19 +177,25 @@ impl OutputSink {
     }
 
     /// Plays the engine's out on the device with this id, from `list_output_devices`, or on the
-    /// host's default device for `None`. The device that was open before is closed once the new
-    /// one plays, and the clock moves to the new one. When this fails, the device that was open
-    /// keeps playing. On the null backend this always fails with `DeviceError::NullBackend`:
-    /// nothing opens, and the engine stays on the timer.
-    pub fn open(&mut self, device_id: Option<&str>) -> Result<(), SinkError> {
+    /// default device of the chosen host for `None`. Returns the fallback when the chosen host
+    /// wasn't available and the device opened on another one. The device that was open before is
+    /// closed once the new one plays, and the clock moves to the new one. When this fails, the
+    /// device that was open keeps playing. On the null backend this always fails with
+    /// `DeviceError::NullBackend`: nothing opens, and the engine stays on the timer.
+    pub fn open(
+        &mut self,
+        host: AudioHost,
+        device_id: Option<&str>,
+    ) -> Result<Option<HostFallback>, SinkError> {
         self.control.ready()?;
-        let (prepared, writer) = self.device.prepare(device_id)?;
+        let (prepared, writer) = self.device.prepare(host, device_id)?;
+        let host_fallback = prepared.host_fallback();
         // The engine must have the new ring before the new device is its clock: a block it
         // rendered for the new device before that would go to the old, dead ring.
         self.device.close();
         self.install(writer);
         self.device.start(prepared);
-        Ok(())
+        Ok(host_fallback)
     }
 
     fn install(&mut self, writer: DeviceWriter) {
@@ -712,7 +719,7 @@ mod tests {
             .unwrap();
 
         // `None` would open the default device on a machine with sound.
-        let error = sink.open(None).unwrap_err();
+        let error = sink.open(AudioHost::Auto, None).unwrap_err();
         let blocks = engine.stats().blocks;
         wait_until(
             || engine.stats().blocks >= blocks + 10,
@@ -818,7 +825,9 @@ mod tests {
             .output_sink(Backend::Device, Arc::clone(&state))
             .unwrap();
 
-        let error = sink.open(Some("not a device id")).unwrap_err();
+        let error = sink
+            .open(AudioHost::Auto, Some("not a device id"))
+            .unwrap_err();
 
         assert!(matches!(
             error,
@@ -838,7 +847,7 @@ mod tests {
         drop(engine);
 
         // Without the guard this would be `NullBackend`, and never a device.
-        let error = sink.open(None).unwrap_err();
+        let error = sink.open(AudioHost::Auto, None).unwrap_err();
 
         assert!(matches!(error, SinkError::EngineStopped));
     }

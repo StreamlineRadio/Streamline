@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use streamline_audio::backend::{Backend, UnknownBackend};
 use streamline_audio::block_ring::{BlockReader, block_ring};
 use streamline_audio::clock::ClockState;
-use streamline_audio::device::DeviceError;
+use streamline_audio::device::{DeviceError, HostFallback};
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
@@ -19,6 +19,7 @@ use streamline_audio::sink::{OutputSink, SinkError};
 use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
 use streamline_core::health::Health;
+use streamline_core::settings::AudioHost;
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 
@@ -26,16 +27,20 @@ use streamline_core::toasts::{Toast, Toasts};
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
 
 const STOPPED: &str = "the audio engine has stopped";
+/// The toast when the output doesn't open on a new host, and the old device keeps playing.
+const REOPEN_FAILED: &str = "audio_host_reopen_failed";
 /// The engine takes one pending graph per block of 5.3 ms, and holds at most 4. Taps that change
 /// faster than that wait for a free slot.
 const GRAPH_WAIT: Duration = Duration::from_millis(250);
 
 pub struct AudioEngine {
     stats: StatsHandle,
+    toasts: Arc<Toasts>,
     parts: Mutex<Option<Parts>>,
 }
 
 struct Parts {
+    backend: Backend,
     sink: OutputSink,
     engine: Engine,
     _fan_out: FanOut,
@@ -90,20 +95,26 @@ impl From<SinkError> for StartFailure {
 }
 
 /// Starts the engine on `backend`. On the device backend it plays on `output_device`, or on the
-/// host's default device for `None`, and the null backend opens no device. When the engine can't
-/// start, the app runs without one: this logs why, raises a toast and returns `None`.
+/// default device of `host` for `None`, and the null backend opens no device. When `host` isn't
+/// available, the device opens on the next host in cpal's order and a toast says so. When the
+/// engine can't start, the app runs without one: this logs why, raises a toast and returns
+/// `None`.
 pub fn start(
     backend: Result<Backend, UnknownBackend>,
+    host: AudioHost,
     output_device: Option<&str>,
     store: &Arc<Store>,
-    toasts: &Toasts,
+    toasts: &Arc<Toasts>,
     health: &Health,
 ) -> Option<Arc<AudioEngine>> {
-    let started = backend
-        .map_err(StartFailure::from)
-        .and_then(|backend| AudioEngine::start(backend, output_device, store));
+    let started = backend.map_err(StartFailure::from).and_then(|backend| {
+        AudioEngine::start(backend, host, output_device, store, Arc::clone(toasts))
+    });
     match started {
-        Ok(audio_engine) => {
+        Ok((audio_engine, host_fallback)) => {
+            if let Some(host_fallback) = host_fallback {
+                raise_host_fallback(toasts, host_fallback);
+            }
             let stats = audio_engine.stats.clone();
             health.set_engine(move || stats.snapshot().into());
             Some(Arc::new(audio_engine))
@@ -119,12 +130,23 @@ pub fn start(
     }
 }
 
+/// The setting stays as chosen, so the next start tries the chosen host again.
+fn raise_host_fallback(toasts: &Toasts, host_fallback: HostFallback) {
+    toasts.raise(
+        Toast::warning("audio_host_fallback")
+            .param("chosen", host_fallback.chosen)
+            .param("inUse", host_fallback.in_use),
+    );
+}
+
 impl AudioEngine {
     fn start(
         backend: Backend,
+        host: AudioHost,
         output_device: Option<&str>,
         store: &Arc<Store>,
-    ) -> Result<Self, StartFailure> {
+        toasts: Arc<Toasts>,
+    ) -> Result<(Self, Option<HostFallback>), StartFailure> {
         let master = MasterHandle::default();
         let clock = ClockState::new();
         let (fan_out, levels) = FanOut::start(meter_publisher(Arc::clone(store)))?;
@@ -138,13 +160,16 @@ impl AudioEngine {
         let mut sink = engine
             .output_sink(backend, clock)
             .expect("a new engine has its sink");
-        if backend == Backend::Device {
-            sink.open(output_device)?;
-        }
+        let host_fallback = match backend {
+            Backend::Device => sink.open(host, output_device)?,
+            Backend::Null => None,
+        };
         tracing::info!(?backend, device = ?sink.device_id(), "the audio engine runs");
-        Ok(Self {
+        let audio_engine = Self {
             stats: engine.stats_handle(),
+            toasts,
             parts: Mutex::new(Some(Parts {
+                backend,
                 sink,
                 engine,
                 _fan_out: fan_out,
@@ -152,7 +177,32 @@ impl AudioEngine {
                 master,
                 taps: Vec::new(),
             })),
-        })
+        };
+        Ok((audio_engine, host_fallback))
+    }
+
+    /// Reopens the output on the default device of `host`, for a new `audio.host` setting. The
+    /// render thread, the taps and the encoders go on, and the clock moves to the new device.
+    /// When the new device doesn't open, the one that was open keeps playing. Either way a toast
+    /// tells when the output isn't on the chosen host. The null backend has nothing to reopen.
+    pub fn set_host(&self, host: AudioHost) {
+        let mut parts = self.lock();
+        let Some(parts) = parts.as_mut() else { return };
+        if parts.backend == Backend::Null {
+            return;
+        }
+        match parts.sink.open(host, None) {
+            Ok(host_fallback) => {
+                tracing::info!(?host, device = ?parts.sink.device_id(), "the output moved to a new audio host");
+                if let Some(host_fallback) = host_fallback {
+                    raise_host_fallback(&self.toasts, host_fallback);
+                }
+            }
+            Err(err) => {
+                tracing::error!(%err, ?host, "the output stays on the device that was open");
+                self.toasts.raise(Toast::error(REOPEN_FAILED));
+            }
+        }
     }
 
     /// A new tap on the out. `remove_tap(tap_id)` removes it, and no other.
@@ -271,21 +321,44 @@ mod tests {
 
     struct Host {
         store: Arc<Store>,
-        toasts: Toasts,
+        toasts: Arc<Toasts>,
         health: Health,
     }
 
     fn host() -> Host {
         let store = Arc::new(Store::new(1));
         Host {
-            toasts: Toasts::new(Arc::clone(&store)),
+            toasts: Arc::new(Toasts::new(Arc::clone(&store))),
             health: Health::new(Arc::clone(&store)),
             store,
         }
     }
 
     fn start_on(host: &Host, backend: Result<Backend, UnknownBackend>) -> Option<Arc<AudioEngine>> {
-        start(backend, None, &host.store, &host.toasts, &host.health)
+        start(
+            backend,
+            AudioHost::Auto,
+            None,
+            &host.store,
+            &host.toasts,
+            &host.health,
+        )
+    }
+
+    fn output_device(audio_engine: &AudioEngine) -> Option<String> {
+        audio_engine
+            .lock()
+            .as_ref()
+            .and_then(|parts| parts.sink.device_id().map(str::to_owned))
+    }
+
+    fn messages(language: &str) -> Value {
+        let messages = match language {
+            "en" => include_str!("../../ui/messages/en.json"),
+            "nl" => include_str!("../../ui/messages/nl.json"),
+            _ => unreachable!(),
+        };
+        serde_json::from_str(messages).unwrap()
     }
 
     fn entries(store: &Store) -> Vec<StoreEntry> {
@@ -347,6 +420,7 @@ mod tests {
 
         let audio_engine = start(
             Ok(Backend::Device),
+            AudioHost::Auto,
             Some("not a device id"),
             &host.store,
             &host.toasts,
@@ -383,15 +457,104 @@ mod tests {
                 "audio_output_failed"
             ]
         );
-        for messages in [
-            include_str!("../../ui/messages/en.json"),
-            include_str!("../../ui/messages/nl.json"),
-        ] {
-            let messages: Value = serde_json::from_str(messages).unwrap();
+        for language in ["en", "nl"] {
+            let messages = messages(language);
             for message_key in &message_keys {
                 assert!(messages[message_key].is_string(), "{message_key}");
             }
         }
+    }
+
+    #[test]
+    fn a_host_that_is_not_available_raises_a_warning_that_names_both_hosts() {
+        let host = host();
+
+        raise_host_fallback(
+            &host.toasts,
+            HostFallback {
+                chosen: "PipeWire",
+                in_use: "PulseAudio",
+            },
+        );
+
+        let open = open_toasts(&host.store);
+        assert_eq!(open[0]["kind"], "warning");
+        assert_eq!(open[0]["messageKey"], "audio_host_fallback");
+        assert_eq!(
+            open[0]["params"],
+            json!({"chosen": "PipeWire", "inUse": "PulseAudio"})
+        );
+        for language in ["en", "nl"] {
+            let message = messages(language)["audio_host_fallback"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(message.contains("{chosen}"), "{language}: {message}");
+            assert!(message.contains("{inUse}"), "{language}: {message}");
+        }
+    }
+
+    #[test]
+    fn an_output_that_does_not_reopen_on_the_new_host_has_a_toast_in_every_language() {
+        for language in ["en", "nl"] {
+            assert!(messages(language)[REOPEN_FAILED].is_string(), "{language}");
+        }
+    }
+
+    #[test]
+    fn a_new_host_on_the_null_backend_opens_nothing_and_raises_no_toast() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+
+        audio_engine.set_host(AudioHost::PulseAudio);
+        let blocks_after = blocks(&audio_engine);
+
+        wait_until("blocks", || blocks(&audio_engine) > blocks_after + 10);
+        assert_eq!(output_device(&audio_engine), None);
+        assert_eq!(open_toasts(&host.store), json!([]));
+    }
+
+    #[test]
+    fn a_stopped_engine_ignores_a_new_host() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        audio_engine.stop();
+
+        audio_engine.set_host(AudioHost::Alsa);
+
+        assert_eq!(open_toasts(&host.store), json!([]));
+    }
+
+    /// Plays nothing on a null sink. On a machine with one host only, run it with that host.
+    #[test]
+    #[ignore = "needs an audio device on PipeWire, PulseAudio and ALSA: run with --ignored"]
+    fn real_device_a_new_host_reopens_the_output_on_it_and_the_engine_goes_on() {
+        let host = host();
+        let audio_engine = start(
+            Ok(Backend::Device),
+            AudioHost::Auto,
+            None,
+            &host.store,
+            &host.toasts,
+            &host.health,
+        )
+        .unwrap();
+        let mut tap = audio_engine.add_tap(0).unwrap();
+
+        for (chosen, prefix) in [
+            (AudioHost::PulseAudio, "pulseaudio:"),
+            (AudioHost::Alsa, "alsa:"),
+            (AudioHost::PipeWire, "pipewire:"),
+        ] {
+            audio_engine.set_host(chosen);
+            let device = output_device(&audio_engine).unwrap();
+            println!("{chosen:?}: {device}");
+            assert!(device.starts_with(prefix), "{chosen:?}: {device}");
+            while tap.pop().is_some() {}
+            wait_until("a block on the tap", || tap.pop().is_some());
+        }
+        assert_eq!(open_toasts(&host.store), json!([]));
+        assert_eq!(audio_engine.stats.snapshot().sink_dropped_blocks, 0);
     }
 
     #[test]

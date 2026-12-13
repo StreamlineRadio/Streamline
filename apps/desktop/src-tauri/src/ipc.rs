@@ -56,6 +56,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::secrets::secret_store,
             crate::secrets::secret_choose_fallback,
             crate::secrets::secret_delete,
+            crate::settings::audio_hosts,
             crate::settings::settings_get,
             crate::settings::settings_set,
             crate::state::store_ack::<R>,

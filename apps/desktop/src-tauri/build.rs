@@ -25,6 +25,7 @@ const APP_COMMANDS: &[&str] = &[
     "secret_store",
     "secret_choose_fallback",
     "secret_delete",
+    "audio_hosts",
     "settings_get",
     "settings_set",
 ];

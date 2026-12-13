@@ -4,8 +4,10 @@
 
 use std::sync::Arc;
 
-use streamline_core::settings::{SettingKey, SettingValue, Settings, SettingsError};
+use streamline_core::settings::{AudioHost, SettingKey, SettingValue, Settings, SettingsError};
 use tauri::State;
+
+use crate::audio::AudioEngine;
 
 /// The value of `key`, or its default. `null` for `secrets.fileFallback` until the user answered.
 #[tauri::command]
@@ -18,15 +20,37 @@ pub async fn settings_get(
 }
 
 /// Stores the value and publishes it to the store. A value outside the key's range is refused,
-/// and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes.
+/// and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes. A new
+/// `audio.host` reopens the output on that host once it is stored.
 #[tauri::command]
 pub async fn settings_set(
     settings: State<'_, Arc<Settings>>,
+    audio_engine: State<'_, Option<Arc<AudioEngine>>>,
     key: SettingKey,
     value: SettingValue,
 ) -> Result<(), SettingsError> {
     let settings = Arc::clone(&settings);
-    blocking(move || settings.set(key, value)).await
+    let audio_engine = audio_engine.inner().clone();
+    blocking(move || {
+        settings.set(key, value)?;
+        if key == SettingKey::AudioHost
+            && let Some(audio_engine) = audio_engine
+        {
+            audio_engine.set_host(settings.audio_host()?);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The values `audio.host` can take here. Only Linux has more than one host to pick from.
+#[tauri::command]
+pub async fn audio_hosts() -> Vec<AudioHost> {
+    if cfg!(target_os = "linux") {
+        AudioHost::ALL.to_vec()
+    } else {
+        vec![AudioHost::Auto]
+    }
 }
 
 /// The database reads wait for the reader connection, and a change waits for the DB writer.
@@ -39,7 +63,11 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use streamline_audio::backend::Backend;
+    use streamline_core::health::Health;
+    use streamline_core::settings::AudioHost;
     use streamline_core::store::Store;
+    use streamline_core::toasts::Toasts;
     use streamline_db::Writer;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -60,8 +88,18 @@ mod tests {
             )
             .unwrap(),
         );
+        let store = Arc::new(Store::new(1));
+        let audio_engine = crate::audio::start(
+            Ok(Backend::Null),
+            AudioHost::Auto,
+            None,
+            &store,
+            &Arc::new(Toasts::new(Arc::clone(&store))),
+            &Health::new(Arc::clone(&store)),
+        );
         let app = mock_builder()
             .manage(settings)
+            .manage(audio_engine)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
@@ -116,6 +154,44 @@ mod tests {
         assert_eq!(answer, Value::Null);
         assert_eq!(set, Value::Null);
         assert_eq!(frames, json!(128));
+    }
+
+    #[test]
+    fn only_linux_offers_a_choice_of_audio_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let window = main_window(&dir);
+
+        let hosts = invoke(&window, "audio_hosts", json!({}));
+
+        if cfg!(target_os = "linux") {
+            assert_eq!(hosts, json!(["auto", "pipewire", "pulseaudio", "alsa"]));
+        } else {
+            assert_eq!(hosts, json!(["auto"]));
+        }
+    }
+
+    #[test]
+    fn the_webview_picks_an_audio_host_and_reads_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let window = main_window(&dir);
+
+        let default = invoke(&window, "settings_get", json!({"key": "audio.host"}));
+        let set = invoke(
+            &window,
+            "settings_set",
+            json!({"key": "audio.host", "value": "pulseaudio"}),
+        );
+        let unknown = invoke(
+            &window,
+            "settings_set",
+            json!({"key": "audio.host", "value": "jack"}),
+        );
+        let host = invoke(&window, "settings_get", json!({"key": "audio.host"}));
+
+        assert_eq!(default, json!("auto"));
+        assert_eq!(set, Value::Null);
+        assert_eq!(unknown["kind"], "invalid");
+        assert_eq!(host, json!("pulseaudio"));
     }
 
     #[test]

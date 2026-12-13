@@ -12,6 +12,7 @@
 //! Stream passwords never go into settings.
 
 use std::ops::RangeInclusive;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -39,12 +40,62 @@ pub enum SettingKey {
     /// Frames per engine block, 64 to 1024.
     #[serde(rename = "audio.bufferFrames")]
     AudioBufferFrames,
+    /// The audio host on Linux, one of the [`AudioHost`] values.
+    #[serde(rename = "audio.host")]
+    AudioHost,
     /// `true` once the user opted in to the local file for stream passwords, `false` once they
     /// picked "Don't save". Unset until they're asked. Read-only here.
     #[serde(rename = "secrets.fileFallback")]
     SecretsFileFallback,
     #[serde(rename = "updates.autoCheck")]
     UpdatesAutoCheck,
+}
+
+/// The values of `audio.host`. Auto is cpal's order: PipeWire when its daemon runs, then
+/// PulseAudio, then ALSA. A host that isn't available gives way to the next one in that order,
+/// and the setting stays as chosen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioHost {
+    #[default]
+    Auto,
+    PipeWire,
+    PulseAudio,
+    Alsa,
+}
+
+impl AudioHost {
+    pub const ALL: [AudioHost; 4] = [
+        AudioHost::Auto,
+        AudioHost::PipeWire,
+        AudioHost::PulseAudio,
+        AudioHost::Alsa,
+    ];
+
+    /// The value the setting has for this host.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AudioHost::Auto => "auto",
+            AudioHost::PipeWire => "pipewire",
+            AudioHost::PulseAudio => "pulseaudio",
+            AudioHost::Alsa => "alsa",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, thiserror::Error)]
+#[error("{0:?} is not an audio host")]
+pub struct UnknownAudioHost(String);
+
+impl FromStr for AudioHost {
+    type Err = UnknownAudioHost;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        AudioHost::ALL
+            .into_iter()
+            .find(|host| host.as_str() == value)
+            .ok_or_else(|| UnknownAudioHost(value.to_owned()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -78,9 +129,10 @@ impl From<streamline_db::Error> for SettingsError {
 }
 
 impl SettingKey {
-    const ALL: [SettingKey; 4] = [
+    const ALL: [SettingKey; 5] = [
         SettingKey::AudioClock,
         SettingKey::AudioBufferFrames,
+        SettingKey::AudioHost,
         SettingKey::SecretsFileFallback,
         SettingKey::UpdatesAutoCheck,
     ];
@@ -90,6 +142,7 @@ impl SettingKey {
         match self {
             SettingKey::AudioClock => "audio.clock",
             SettingKey::AudioBufferFrames => "audio.bufferFrames",
+            SettingKey::AudioHost => "audio.host",
             SettingKey::SecretsFileFallback => "secrets.fileFallback",
             SettingKey::UpdatesAutoCheck => "updates.autoCheck",
         }
@@ -97,7 +150,7 @@ impl SettingKey {
 
     fn field_type(self) -> FieldType {
         match self {
-            SettingKey::AudioClock => FieldType::String,
+            SettingKey::AudioClock | SettingKey::AudioHost => FieldType::String,
             SettingKey::AudioBufferFrames => FieldType::Number,
             SettingKey::SecretsFileFallback | SettingKey::UpdatesAutoCheck => FieldType::Bool,
         }
@@ -108,6 +161,9 @@ impl SettingKey {
         match self {
             SettingKey::AudioClock => Some(SettingValue::Text(DEFAULT_CLOCK.to_owned())),
             SettingKey::AudioBufferFrames => Some(SettingValue::Integer(DEFAULT_BUFFER_FRAMES)),
+            SettingKey::AudioHost => {
+                Some(SettingValue::Text(AudioHost::default().as_str().to_owned()))
+            }
             SettingKey::SecretsFileFallback => None,
             SettingKey::UpdatesAutoCheck => Some(SettingValue::Bool(true)),
         }
@@ -140,6 +196,12 @@ impl SettingKey {
                 BUFFER_FRAMES.start(),
                 BUFFER_FRAMES.end()
             )),
+            (SettingKey::AudioHost, SettingValue::Text(host))
+                if host.parse::<AudioHost>().is_ok() =>
+            {
+                Ok(())
+            }
+            (SettingKey::AudioHost, _) => invalid("auto, pipewire, pulseaudio or alsa"),
             (
                 SettingKey::SecretsFileFallback | SettingKey::UpdatesAutoCheck,
                 SettingValue::Bool(_),
@@ -153,7 +215,7 @@ impl SettingKey {
     /// The value a stored text stands for, if it fits.
     fn parse(self, stored: &str) -> Option<SettingValue> {
         let value = match self {
-            SettingKey::AudioClock => SettingValue::Text(stored.to_owned()),
+            SettingKey::AudioClock | SettingKey::AudioHost => SettingValue::Text(stored.to_owned()),
             SettingKey::AudioBufferFrames => SettingValue::Integer(stored.parse().ok()?),
             SettingKey::SecretsFileFallback | SettingKey::UpdatesAutoCheck => {
                 SettingValue::Bool(stored.parse().ok()?)
@@ -228,6 +290,14 @@ impl Settings {
             value
         });
         Ok(value.or_else(|| key.default_value()))
+    }
+
+    /// The `audio.host` setting, or its default.
+    pub fn audio_host(&self) -> Result<AudioHost, SettingsError> {
+        Ok(match self.get(SettingKey::AudioHost)? {
+            Some(SettingValue::Text(host)) => host.parse().unwrap_or_default(),
+            _ => AudioHost::default(),
+        })
     }
 
     /// Stores and publishes the value, and waits for the commit. A full writer queue refuses
@@ -392,6 +462,7 @@ mod tests {
             json!({
                 "audio.clock": "auto",
                 "audio.bufferFrames": 256,
+                "audio.host": "auto",
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true
             })
@@ -490,6 +561,10 @@ mod tests {
             (SettingKey::AudioClock, SettingValue::Integer(1)),
             (SettingKey::UpdatesAutoCheck, text("true")),
             (SettingKey::UpdatesAutoCheck, SettingValue::Integer(1)),
+            (SettingKey::AudioHost, text("jack")),
+            (SettingKey::AudioHost, text("PipeWire")),
+            (SettingKey::AudioHost, text("")),
+            (SettingKey::AudioHost, SettingValue::Integer(1)),
         ];
 
         for (key, value) in refused {
@@ -505,6 +580,35 @@ mod tests {
             settings.get(SettingKey::AudioBufferFrames).unwrap(),
             Some(SettingValue::Integer(256))
         );
+    }
+
+    #[test]
+    fn every_audio_host_is_stored_and_read_back() {
+        let fixture = Fixture::new();
+        assert_eq!(fixture.settings.audio_host().unwrap(), AudioHost::Auto);
+
+        for host in AudioHost::ALL {
+            fixture
+                .settings
+                .set(SettingKey::AudioHost, text(host.as_str()))
+                .unwrap();
+
+            let (store, settings) = fixture.restart();
+            assert_eq!(settings.audio_host().unwrap(), host);
+            assert_eq!(published(&store)["audio.host"], json!(host.as_str()));
+        }
+    }
+
+    #[test]
+    fn audio_hosts_go_over_the_wire_under_their_setting_values() {
+        let values: Vec<_> = AudioHost::ALL.iter().map(|host| host.as_str()).collect();
+
+        assert_eq!(values, ["auto", "pipewire", "pulseaudio", "alsa"]);
+        for host in AudioHost::ALL {
+            assert_eq!(serde_json::to_value(host).unwrap(), json!(host.as_str()));
+            assert_eq!(host.as_str().parse::<AudioHost>(), Ok(host));
+        }
+        assert!("ALSA".parse::<AudioHost>().is_err());
     }
 
     #[test]
@@ -576,6 +680,7 @@ mod tests {
         fixture.write_row("audio.bufferFrames", "5000");
         fixture.write_row("updates.autoCheck", "maybe");
         fixture.write_row("audio.clock", "");
+        fixture.write_row("audio.host", "jack");
         fixture.write_row("secrets.fileFallback", "perhaps");
         fixture.write_row("firstRunComplete", "1");
 
@@ -586,6 +691,7 @@ mod tests {
             json!({
                 "audio.clock": "auto",
                 "audio.bufferFrames": 256,
+                "audio.host": "auto",
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true
             })

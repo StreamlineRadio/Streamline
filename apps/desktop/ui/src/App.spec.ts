@@ -4,24 +4,37 @@ import App from './App.svelte';
 
 const {
 	appVersion,
+	audioHosts,
 	layoutActive,
 	dialogAnswer,
 	dialogShown,
+	settingsSet,
 	storeSubscribe,
 	storeAck,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
+	audioHosts: vi.fn(),
 	layoutActive: vi.fn(),
 	dialogAnswer: vi.fn(),
 	dialogShown: vi.fn(),
+	settingsSet: vi.fn(),
 	storeSubscribe: vi.fn(),
 	storeAck: vi.fn(),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
 vi.mock('./lib/bindings', () => ({
-	commands: { appVersion, layoutActive, dialogAnswer, dialogShown, storeSubscribe, storeAck }
+	commands: {
+		appVersion,
+		audioHosts,
+		layoutActive,
+		dialogAnswer,
+		dialogShown,
+		settingsSet,
+		storeSubscribe,
+		storeAck
+	}
 }));
 vi.mock('@tauri-apps/api/core', () => ({
 	Channel: class {
@@ -32,6 +45,8 @@ vi.mock('@tauri-apps/api/core', () => ({
 describe('App', () => {
 	beforeEach(() => {
 		appVersion.mockResolvedValue('1.2.3');
+		audioHosts.mockResolvedValue(['auto', 'pipewire', 'pulseaudio', 'alsa']);
+		settingsSet.mockResolvedValue(null);
 		layoutActive.mockResolvedValue(null);
 		dialogAnswer.mockResolvedValue(true);
 		dialogShown.mockResolvedValue(true);
@@ -101,6 +116,35 @@ describe('App', () => {
 		const { container } = render(App);
 
 		expect(container.firstElementChild).toHaveClass('h-screen', 'w-screen', 'bg-primary-950');
+	});
+
+	describe('the audio host', () => {
+		const settingsSnapshot = (host: string) => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq: 1,
+			entries: [
+				{ instance: 'host', interface: 'streamline:settings@1', state: { 'audio.host': host } }
+			]
+		});
+
+		it('shows the stored audio host and stores the one the user picks', async () => {
+			render(App);
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage([settingsSnapshot('pipewire')]);
+
+			const select = await screen.findByRole('combobox', { name: 'Audio host' });
+			await vi.waitFor(() => expect(select).toHaveValue('pipewire'));
+			await fireEvent.change(select, { target: { value: 'pulseaudio' } });
+
+			expect(settingsSet).toHaveBeenCalledExactlyOnceWith('audio.host', 'pulseaudio');
+		});
+
+		it('shows Auto until the store says otherwise', async () => {
+			render(App);
+
+			expect(await screen.findByRole('combobox', { name: 'Audio host' })).toHaveValue('auto');
+		});
 	});
 
 	describe('the quit dialog', () => {

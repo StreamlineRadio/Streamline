@@ -28,6 +28,7 @@
 		"allow-secret-store",
 		"allow-secret-choose-fallback",
 		"allow-secret-delete",
+		"allow-audio-hosts",
 		"allow-settings-get",
 		"allow-settings-set"
 	]

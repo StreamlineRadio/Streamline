@@ -26,7 +26,7 @@ struct LogsOnRequest(Arc<AtomicBool>);
 impl Node for LogsOnRequest {
     fn process(&mut self, _input: &Block, output: &mut Block) {
         if self.0.load(Ordering::Relaxed) {
-            tracing::info!("from inside the render loop");
+            tracing::error!("from inside the render loop");
         }
         *output = SILENCE;
     }
@@ -39,9 +39,10 @@ fn logging_inside_the_render_loop_panics_the_render_thread() {
     let (panics, panicked) = mpsc::channel();
     let previous_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current().name().unwrap_or_default().to_owned();
-        if thread == "streamline-render" {
-            let _ = panics.send((thread, info.to_string()));
+        let message = info.to_string();
+        if message.contains("a real-time thread logged") {
+            let thread = std::thread::current().name().unwrap_or_default().to_owned();
+            let _ = panics.send((thread, message));
         } else {
             previous_hook(info);
         }
@@ -63,15 +64,13 @@ fn logging_inside_the_render_loop_panics_the_render_thread() {
     wait_until("the render thread rendered nothing", || {
         engine.stats().blocks > 0
     });
-    assert!(
-        panicked.try_recv().is_err(),
-        "the render thread panicked before it was asked to log"
-    );
+    if let Ok((thread, message)) = panicked.try_recv() {
+        panic!("{thread} panicked before it was asked to log: {message}");
+    }
 
     log_now.store(true, Ordering::Relaxed);
     let (thread, message) = panicked
         .recv_timeout(Duration::from_secs(5))
         .expect("logging in the render loop did not panic the render thread");
-    assert_eq!(thread, "streamline-render");
-    assert!(message.contains("a real-time thread logged"), "{message}");
+    assert_eq!(thread, "streamline-render", "{message}");
 }

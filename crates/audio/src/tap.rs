@@ -33,8 +33,8 @@ pub fn tap_ring(capacity: usize) -> (TapHandle, TapReader) {
     )
 }
 
-/// The control side of a tap. Attach it to one node of a graph: a graph with it on two nodes
-/// would interleave their blocks. A graph that is swapped out and the one that replaces it both
+/// The control side of a tap. Attach it to one node of a graph: `GraphBuilder::compile` refuses
+/// a handle that is attached twice, since the blocks of two nodes would interleave. A graph that is swapped out and the one that replaces it both
 /// hold a writer, but only the graph that renders pushes.
 pub struct TapHandle {
     writer: BlockWriter,
@@ -57,6 +57,10 @@ pub(crate) struct TapWriter {
 }
 
 impl TapWriter {
+    pub(crate) fn shares_ring(&self, other: &Self) -> bool {
+        self.writer.shares_ring(&other.writer)
+    }
+
     /// Appends a copy of a block. When the ring is full, the oldest block is dropped to make
     /// room and counted.
     pub(crate) fn push(&mut self, block: &Block) {

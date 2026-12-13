@@ -114,6 +114,10 @@ impl BlockWriter {
         }
     }
 
+    pub(crate) fn shares_ring(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.ring, &other.ring)
+    }
+
     /// Appends a block. When the ring is full, the oldest block is dropped to make room and
     /// this returns true.
     pub fn push(&mut self, block: &Block) -> bool {

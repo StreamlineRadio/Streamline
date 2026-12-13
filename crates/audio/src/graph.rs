@@ -21,6 +21,7 @@ pub struct NodeId(usize);
 #[derive(Debug, PartialEq, Eq)]
 pub enum GraphError {
     Cycle,
+    RepeatedTapHandle,
 }
 
 #[derive(Default)]
@@ -74,6 +75,14 @@ impl GraphBuilder {
         }
         if order.len() < node_count {
             return Err(GraphError::Cycle);
+        }
+        for (index, (_, writer)) in self.taps.iter().enumerate() {
+            if self.taps[..index]
+                .iter()
+                .any(|(_, earlier)| earlier.shares_ring(writer))
+            {
+                return Err(GraphError::RepeatedTapHandle);
+            }
         }
 
         let mut position = vec![0; node_count];
@@ -466,6 +475,36 @@ mod tests {
 
         assert_eq!(first.pop(), Some(filled(0.25)));
         assert_eq!(second.pop(), Some(filled(0.25)));
+    }
+
+    #[test]
+    fn one_tap_handle_on_two_nodes_is_rejected() {
+        let (tap, _reader) = tap_ring(8);
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.25));
+        let output_node = builder.add(Gain(2.0));
+        builder.connect(source, output_node);
+        builder.tap(source, &tap);
+        builder.tap(output_node, &tap);
+
+        assert_eq!(
+            builder.compile(output_node).err(),
+            Some(GraphError::RepeatedTapHandle)
+        );
+    }
+
+    #[test]
+    fn one_tap_handle_twice_on_a_node_is_rejected() {
+        let (tap, _reader) = tap_ring(8);
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Constant(0.25));
+        builder.tap(output_node, &tap);
+        builder.tap(output_node, &tap);
+
+        assert_eq!(
+            builder.compile(output_node).err(),
+            Some(GraphError::RepeatedTapHandle)
+        );
     }
 
     #[test]

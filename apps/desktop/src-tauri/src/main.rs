@@ -3,6 +3,7 @@
 mod ipc;
 mod layouts;
 mod lifecycle;
+mod native_quit;
 mod plugins;
 mod secrets;
 #[cfg(test)]
@@ -130,6 +131,9 @@ fn main() {
     let dev_inspect_hooks = streamline_dev_inspect::Hooks::default();
     #[cfg(debug_assertions)]
     let builder = builder.on_page_load(dev_inspect_hooks.load_timings.on_page_load());
+    #[cfg(target_os = "macos")]
+    let builder =
+        builder.on_web_content_process_terminate(lifecycle::on_web_content_process_terminate);
     let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())

@@ -16,6 +16,12 @@ use crate::onair::OnAir;
 pub const QUIT: &str = "quit";
 pub const CANCEL: &str = "cancel";
 
+/// The Paraglide message keys of the quit dialog.
+pub const TITLE_KEY: &str = "quit_on_air_title";
+pub const MESSAGE_KEY: &str = "quit_on_air_message";
+pub const QUIT_KEY: &str = "quit_on_air_quit";
+pub const CANCEL_KEY: &str = "quit_on_air_cancel";
+
 /// How long the webview has to say it shows the dialog before a native one asks instead: its
 /// page may have crashed, or never subscribed to the store.
 pub const SHOWN_WITHIN: Duration = Duration::from_secs(3);
@@ -51,8 +57,9 @@ impl Question {
         ask_natively: impl FnOnce() -> oneshot::Receiver<bool>,
     ) -> bool {
         let confirmed = match timeout(shown_within, &mut self.shown).await {
-            Ok(Ok(())) => matches!(self.answer.await.as_deref(), Ok(QUIT)),
-            Ok(Err(_)) => false,
+            // The report and the answer are separate commands, and can land in either order. The
+            // report may also fail. Closing the dialog ends both waits, so that still cancels.
+            Ok(_) => matches!(self.answer.await.as_deref(), Ok(QUIT)),
             Err(_) => {
                 tracing::warn!(
                     ?shown_within,
@@ -95,9 +102,9 @@ impl QuitConfirmation {
         if self.asking.swap(true, Ordering::AcqRel) {
             return QuitRequest::Ignore;
         }
-        let dialog = Dialog::new("quit_on_air_title", "quit_on_air_message", CANCEL)
-            .button(QUIT, "quit_on_air_quit")
-            .button(CANCEL, "quit_on_air_cancel");
+        let dialog = Dialog::new(TITLE_KEY, MESSAGE_KEY, CANCEL)
+            .button(QUIT, QUIT_KEY)
+            .button(CANCEL, CANCEL_KEY);
         let (dialog_id, answer, shown) = self.dialogs.open(dialog);
         QuitRequest::Ask(Question {
             dialog_id,
@@ -305,6 +312,16 @@ mod tests {
         fixture.on_air.set("main", false);
 
         assert!(matches!(fixture.quit.request(), QuitRequest::Proceed));
+    }
+
+    #[test]
+    fn an_answer_that_lands_before_the_report_that_the_dialog_is_shown_still_counts() {
+        let fixture = fixture();
+        let question = fixture.ask_while_on_air();
+
+        assert!(fixture.dialogs.answer(fixture.dialog_id(), "quit".into()));
+
+        assert!(confirmed(question));
     }
 
     #[test]

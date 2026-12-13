@@ -1,23 +1,15 @@
 use std::error::Error;
 use std::sync::Arc;
 
+use crate::native_quit;
 use streamline_core::dialogs::Dialogs;
 use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;
 use streamline_core::quit::{Question, QuitConfirmation, QuitRequest, SHOWN_WITHIN};
 use tauri::webview::PageLoadEvent;
 use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tokio::sync::oneshot;
 
 const MAIN_WINDOW: &str = "main";
-
-/// The native dialog stands in for a webview that can't show anything, so it has no Paraglide
-/// messages to resolve: it is English only.
-const NATIVE_TITLE: &str = "On air";
-const NATIVE_MESSAGE: &str = "You are on air. Quit anyway?";
-const NATIVE_QUIT: &str = "Quit";
-const NATIVE_CANCEL: &str = "Cancel";
 
 /// Opens the main window with its webview storage under the app paths, so a dev data dir
 /// override isolates WebKit too. A page that starts loading has lost its dialogs, so they close.
@@ -29,11 +21,41 @@ pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
         .iter()
         .find(|window| window.label == MAIN_WINDOW)
         .ok_or("tauri.conf.json has no main window")?;
-    WebviewWindowBuilder::from_config(app, window_config)?
+    let window = WebviewWindowBuilder::from_config(app, window_config)?
         .data_directory(app.state::<AppPaths>().webview())
         .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()))
         .build()?;
+    #[cfg(target_os = "linux")]
+    close_dialogs_when_the_web_process_ends(&window, Arc::clone(&app.state::<Arc<Dialogs>>()))?;
     Ok(())
+}
+
+/// A web process that crashes takes its page, and the dialog on it, with it, and starts no page
+/// load, so the page load event doesn't close the dialog. A crash counts as Cancel, like a
+/// reload. WebKitGTK is hooked here and macOS in `on_web_content_process_terminate`. Windows
+/// has no hook yet: it needs WebView2's `ProcessFailed` event.
+#[cfg(target_os = "linux")]
+fn close_dialogs_when_the_web_process_ends<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    dialogs: Arc<Dialogs>,
+) -> tauri::Result<()> {
+    use webkit2gtk::WebViewExt;
+
+    window.with_webview(move |platform_webview| {
+        platform_webview
+            .inner()
+            .connect_web_process_terminated(move |_, reason| {
+                tracing::warn!(?reason, "the web process ended, closing the dialogs");
+                dialogs.close_all();
+            });
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn on_web_content_process_terminate<R: Runtime>(webview: &tauri::Webview<R>) {
+    if webview.label() == MAIN_WINDOW {
+        webview.state::<Arc<Dialogs>>().close_all();
+    }
 }
 
 fn on_main_page_load<R: Runtime>(app: &AppHandle<R>, event: PageLoadEvent) {
@@ -93,29 +115,12 @@ fn hold_back<R: Runtime>(app: &AppHandle<R>) -> bool {
 fn ask<R: Runtime>(app: AppHandle<R>, question: Question) {
     tauri::async_runtime::spawn(async move {
         if question
-            .confirmed(SHOWN_WITHIN, || ask_natively(&app))
+            .confirmed(SHOWN_WITHIN, || native_quit::ask(&app))
             .await
         {
             app.exit(0);
         }
     });
-}
-
-/// Doesn't wait for the dialog: the answer comes through the receiver.
-fn ask_natively<R: Runtime>(app: &AppHandle<R>) -> oneshot::Receiver<bool> {
-    let (sender, receiver) = oneshot::channel();
-    app.dialog()
-        .message(NATIVE_MESSAGE)
-        .title(NATIVE_TITLE)
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            NATIVE_QUIT.into(),
-            NATIVE_CANCEL.into(),
-        ))
-        .show(move |quit| {
-            let _ = sender.send(quit);
-        });
-    receiver
 }
 
 #[cfg(test)]

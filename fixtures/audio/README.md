@@ -13,9 +13,10 @@ Small test files, one per format the deck has to load. `generate.sh` makes them 
 | `flac.flac`         | FLAC 16-bit, no SEEKTABLE (ffmpeg doesn't write one)                       |
 | `vorbis.ogg`        | Ogg Vorbis q5                                                              |
 | `opus.opus`         | Ogg Opus 128 kbps, 48 kHz                                                  |
+| `opus-mono.opus`    | the same in mono, at 64 kbps                                               |
 | `wav.wav`           | WAV 16-bit PCM                                                             |
 
-Everything is 44.1 kHz stereo except Opus, which is always 48 kHz.
+Everything is 44.1 kHz stereo except Opus, which is always 48 kHz (and mono in `opus-mono.opus`).
 
 `bad/` holds files that can't play, for the deck's failure handling.
 

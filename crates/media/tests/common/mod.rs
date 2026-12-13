@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use streamline_media::{Deck, DeckEvent, DeckOutput, ReadGate};
 
-/// Every fixture symphonia decodes. Opus is MED-01b.
-pub const FORMATS: [&str; 9] = [
+/// Every fixture the deck decodes.
+pub const FORMATS: [&str; 11] = [
     "mp3-cbr.mp3",
     "mp3-cbr-art.mp3",
     "mp3-vbr-xing.mp3",
@@ -14,6 +14,8 @@ pub const FORMATS: [&str; 9] = [
     "aac-moov-end.m4a",
     "flac.flac",
     "vorbis.ogg",
+    "opus.opus",
+    "opus-mono.opus",
     "wav.wav",
 ];
 

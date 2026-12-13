@@ -94,4 +94,5 @@ encode aac-moov-end.m4a -c:a aac -b:a 192k
 encode flac.flac -c:a flac
 encode vorbis.ogg -c:a libvorbis -q:a 5
 encode opus.opus -c:a libopus -b:a 128k
+encode opus-mono.opus -ac 1 -c:a libopus -b:a 64k
 encode wav.wav -c:a pcm_s16le

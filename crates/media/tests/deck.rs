@@ -920,3 +920,91 @@ fn an_exact_seek_sent_with_the_load_plays_the_same_audio() {
         }
     }
 }
+
+const OPUS_FRAMES: usize = 3 * ENGINE_SAMPLE_RATE as usize;
+
+/// How far `audio` is from `expected` relative to `expected`, as the root of the mean squares.
+fn relative_error(expected: &[f32], audio: &[f32]) -> f32 {
+    let difference: f32 = expected
+        .iter()
+        .zip(audio)
+        .map(|(expected, actual)| (expected - actual).powi(2))
+        .sum();
+    let energy: f32 = expected.iter().map(|value| value.powi(2)).sum();
+    (difference / energy).sqrt()
+}
+
+#[test]
+fn an_opus_song_is_as_long_as_what_was_encoded() {
+    for name in ["opus.opus", "opus-mono.opus"] {
+        let (deck, mut output) = new_deck();
+        deck.load(fixture(name));
+        let event = next_event(&deck, &mut output);
+        let DeckEvent::Loaded { duration, .. } = event else {
+            panic!("{name}: expected a load, got {event:?}");
+        };
+        let duration = duration.unwrap().as_secs_f64();
+        assert!((2.999..3.001).contains(&duration), "{name}: {duration} s");
+
+        // The pre-skip at the start and the padding at the end are not played.
+        let samples = read_to_end(&mut output);
+        assert_eq!(samples.len(), 2 * OPUS_FRAMES, "{name}");
+    }
+}
+
+#[test]
+fn an_opus_song_starts_where_the_same_song_in_flac_does() {
+    let (flac_deck, mut flac_output) = new_deck();
+    flac_deck.load(fixture("flac.flac"));
+    next_event(&flac_deck, &mut flac_output);
+    let flac = read_to_end(&mut flac_output);
+    let (opus_deck, mut opus_output) = new_deck();
+    opus_deck.load(fixture("opus.opus"));
+    next_event(&opus_deck, &mut opus_output);
+    let opus = read_to_end(&mut opus_output);
+
+    for frame in [4_800, 48_000, 100_000] {
+        let offset = offset_from(&flac, frame, &opus[2 * frame..2 * (frame + 4_800)], 600);
+        assert!(offset.abs() <= 2, "at frame {frame}: {offset} frames off");
+    }
+}
+
+#[test]
+fn an_exact_opus_seek_plays_the_audio_of_the_position_from_its_first_frame() {
+    for name in ["opus.opus", "opus-mono.opus"] {
+        let (deck, mut output) = new_deck();
+        deck.load(fixture(name));
+        assert_loaded(next_event(&deck, &mut output), &fixture(name));
+        let reference = read_to_end(&mut output);
+
+        // Past the read-ahead, back, forward, inside the pre-skip frames, and onto the start.
+        for seconds in [2.2, 1.0, 2.9, 0.003, 0.0] {
+            let position = Duration::from_secs_f64(seconds);
+            deck.seek(position, SeekMode::Exact);
+            assert_eq!(
+                next_event(&deck, &mut output),
+                DeckEvent::Seeked { position },
+                "{name}"
+            );
+            let frame = engine_frames(seconds) as usize;
+            let audio = read_frames(&mut output, 4_800);
+            let error = relative_error(&reference[2 * frame..2 * frame + audio.len()], &audio);
+            assert!(error < 0.01, "{name} at {seconds} s: {error} off");
+        }
+    }
+}
+
+#[test]
+fn an_opus_song_plays_on_to_its_end_after_a_seek() {
+    for name in ["opus.opus", "opus-mono.opus"] {
+        let (deck, mut output) = new_deck();
+        deck.load(fixture(name));
+        assert_loaded(next_event(&deck, &mut output), &fixture(name));
+
+        deck.seek(Duration::from_secs_f64(1.5), SeekMode::Exact);
+        next_event(&deck, &mut output);
+        let samples = read_to_end(&mut output);
+
+        assert_eq!(samples.len(), 2 * OPUS_FRAMES / 2, "{name}");
+    }
+}

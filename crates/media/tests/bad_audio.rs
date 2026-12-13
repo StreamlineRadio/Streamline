@@ -12,18 +12,21 @@ use streamline_media::{
 };
 
 /// The files in `fixtures/audio/bad` that can't play, and why.
-const BAD_FIXTURES: [(&str, LoadError); 10] = [
+const BAD_FIXTURES: [(&str, LoadError); 12] = [
     ("empty.mp3", LoadError::Empty),
     ("not-audio.mp3", LoadError::Unsupported),
     ("truncated-in-tag.mp3", LoadError::Truncated),
     ("truncated.flac", LoadError::Truncated),
     ("truncated.ogg", LoadError::Truncated),
+    ("truncated.opus", LoadError::Truncated),
     // Without its moov atom an M4A can't be told from any other file.
     ("truncated.m4a", LoadError::Unsupported),
     ("zero-channels.wav", LoadError::Corrupt),
     ("zero-sample-rate.flac", LoadError::Corrupt),
     ("adpcm.wav", LoadError::UnsupportedCodec),
     ("alac.m4a", LoadError::UnsupportedCodec),
+    // The Opus decoder takes mono and stereo.
+    ("opus-5.1.opus", LoadError::UnsupportedCodec),
 ];
 
 fn bad_fixture(name: &str) -> PathBuf {
@@ -236,6 +239,28 @@ fn a_damaged_packet_is_skipped_and_the_song_plays_on() {
         // A packet is 20 to 100 ms, so the rest of the 3 s plays.
         let seconds = samples.len() as f64 / 2.0 / f64::from(ENGINE_SAMPLE_RATE);
         assert!(seconds > 2.7, "{name}: played {seconds} s");
+    }
+}
+
+#[test]
+fn a_damaged_ogg_page_is_skipped_and_the_song_plays_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let (deck, mut output) = new_deck();
+    for name in ["opus.opus", "opus-mono.opus"] {
+        let middle = fs::metadata(fixture(name)).unwrap().len() as usize / 2;
+        let path = damaged_copy(directory.path(), name, middle, 64);
+
+        deck.load(&path);
+        let event = next_event(&deck, &mut output);
+        assert!(
+            matches!(event, DeckEvent::Loaded { .. }),
+            "{name}: {event:?}"
+        );
+        let samples = play_to_end(&mut output);
+
+        // Ogg checks a page as a whole, and a page of these files holds a second of audio.
+        let seconds = samples.len() as f64 / 2.0 / f64::from(ENGINE_SAMPLE_RATE);
+        assert!((1.5..3.0).contains(&seconds), "{name}: played {seconds} s");
     }
 }
 

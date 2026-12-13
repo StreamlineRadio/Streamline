@@ -17,6 +17,8 @@ lofty = "0.26"
 rtrb = "0.4.1"
 rubato = "5.1"
 streamline-core = { path = "../core" }
+# Symphonia has no Opus decoder. This builds libopus from source, which needs CMake.
+symphonia-adapter-libopus = "0.3.0"
 symphonia = { version = "0.6.1", default-features = false, features = [
     "aac",
     "all-meta",

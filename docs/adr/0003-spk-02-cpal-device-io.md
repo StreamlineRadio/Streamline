@@ -1,6 +1,10 @@
 # ADR 0003: cpal device I/O (SPK-02)
 
-Status: proposed. Spike for #128. Probe: [`spikes/spk-02-cpal-io`](../../spikes/spk-02-cpal-io).
+- Status: accepted. The Windows and macOS findings are from source, not measured (see Open questions)
+- Date: 2026-12-10
+- Issue: #128 (SPK-02)
+- Spike: [`spikes/spk-02-cpal-io`](../../spikes/spk-02-cpal-io)
+- Feeds: AUD-01, AUD-03, AUD-07, AUD-24, the mic module (Inc 3)
 
 ## Context
 
@@ -11,7 +15,7 @@ The engine needs four things from cpal before AUD-01 (device output), AUD-03 (re
 - how input channels are exposed, for mic channel select;
 - what a lost or newly plugged device looks like.
 
-This ADR records what cpal 0.18.2 actually does, then recommends how the engine should use it.
+This ADR records what cpal 0.18.2 actually does, then decides how the engine uses it.
 
 ## How I measured
 
@@ -165,7 +169,7 @@ WASAPI:
 
 All hosts: cpal has no device-added or device-removed notification. Apps poll `devices()` and match by `DeviceId`.
 
-## Recommendation
+## Decision
 
 Use cpal 0.18 with the rules below. Every host broke at least one assumption the engine would otherwise make (callback size, `buffer_size()`, latency at startup, or the error path), so the rules apply on all platforms.
 
@@ -220,8 +224,33 @@ Open the input at the device's own channel count (`default_input_config().channe
 
 Default the mic buffer to 256. 64 worked on a raw USB mic (1.8 ms) but gave 8 xruns in 5 s at normal priority, so 64 and 128 wait for RT priority (AUD-18).
 
-## Follow-ups
+## Consequences
 
+Built so far, in `crates/audio` (AUD-24 #186, AUD-01 #191, AUD-07 #192, AUD-09 #193):
+
+- Linux builds cpal with the `pulseaudio` feature only. On a PipeWire system the engine reaches the card through `pipewire-pulse`.
+- `list_output_devices` starts a new host on every call, so calling it again is the refresh. On ALSA it lists only `hw:` and `plughw:` cards. There is no input listing yet.
+- A device opens with `Fixed(256)`, or the nearest size in its range when 256 is outside it, then the host default, with a warning. Formats are tried in the order f32, i32, i16. A device with one channel is refused, and so is one without 48 kHz (it waits for the v2 resampler, AUD-09b).
+- The device callback copies from an rtrb ring of 8192 frames (four of PipeWire's largest quantum) inside `assert_no_alloc`. The stream is built with a 2 s timeout.
+- The error callback marks the clock lost on `DeviceNotAvailable` and `StreamInvalidated`, counts `Xrun` as a device underrun and ignores everything else, `BackendError` included. The decision says to count `BackendError`, and `report_stream_error` in `crates/audio/src/device.rs` doesn't. Errors from a stream that isn't live (not started yet, or being dropped) are ignored.
+- The clock watchdog is as decided: 3 s of grace before the first callback, then `max(100 ms, 3 × the last callback's length)`. AUD-09 added one thing. A device that went quiet past the watchdog is stalled, not lost: the engine follows it again at its next callback. A device that reported an error stays lost until a new device attaches.
+- The playhead smooths `playback - callback` as decided (median of the last 0.5 s, first 100 ms skipped, 0 means unknown). It is the frames read, minus the frames queued in the device ring, minus the limiter lookahead, minus that latency. The host buffer is not subtracted on its own, because the reported latency already contains it. A host that reports 0 makes the playhead read up to one host buffer (256 frames, 5.3 ms) high.
+- A full device ring drops the newest block and counts it in `sink_dropped_blocks`, because an rtrb producer can't drop the oldest.
+
+Decided but not built:
+
+- PipeWire host (#542, decided 2026-12-13): enable the `pipewire` feature and keep cpal's order. Add a setting with Auto, PipeWire, PulseAudio and ALSA, and a toast when the chosen host isn't there. deb and rpm depend on libpipewire, the AppImage bundles it, and the packaging check runs on the release binary. If the check fails, the package is built without the `pipewire` feature. #542 also filters other apps' streams out of the PipeWire device list.
+- Real-time priority for the device callbacks (#558): cpal's `realtime` feature, with `realtime-dbus` on Linux.
+
+Not built, with an issue:
+
+- Polling `devices()`, noticing a lost `DeviceId`, input devices and several open devices: AUD-01b (#200). Today a device that disappears leaves the clock on the timer, nothing switches to another device, and opening a device again recovers.
+- Going back to the clock device when it returns, only while off air: AUD-24b (#201).
+- Mic channel select is Inc 3.
+
+## Open questions
+
+- With no stored device id the app opens the host's default device. The decision says to bind to a concrete device, not to PipeWire's `sink_default`. Check that this holds once the PipeWire host is on (#542).
 - All latency numbers here are what cpal reports. I didn't do a loopback measurement, so they show what the playhead would use, not what a listener hears.
 - AUD-07: check the CoreAudio latency path on a Mac.
 - Measure on real Windows and macOS hardware when the app first plays audio there (the first AUD-01 run on each). The probe builds on both without features. Replace the "from source" findings with measured rows, and check the two rules that depend on them: the CoreAudio latency being more than the buffer (AUD-07) and WASAPI's variable callback size.

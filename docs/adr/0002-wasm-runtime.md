@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-10
 - Issue: #127 (SPK-01)
+- Spike: [`spikes/spk-01-wasm-runtime`](../../spikes/spk-01-wasm-runtime)
 - Feeds: PLG-01, PLG-05, PLG-17, PKG-03
 
 ## Context
@@ -222,11 +223,16 @@ Why not Extism:
 
 ## Consequences
 
+- Nothing in the decision is built yet. `crates/plugin-host` is an empty crate and no workspace crate depends on wasmtime. PLG-01 (#255), PLG-05 (#259) and PLG-17 (#276) are open.
 - PKG-03 (macOS entitlements): on macOS x64 wasmtime needs no JIT entitlement under the hardened runtime. Apple Silicon is not measured, because no `macos-latest` runner picked the probe up in two tries. Until it is, plan for `com.apple.security.cs.allow-unsigned-executable-memory` on arm64, since wasmtime doesn't use `MAP_JIT`, and run `macos-hardened-runtime.sh` on an arm64 Mac before PKG-03 lands. If `allow-jit` or no entitlement turns out to be enough there, use that instead. Running modules on Pulley avoids the entitlement entirely, at 13 to 51 times slower compute.
 - PLG-01 (host API): defines `call-error`, the `commands` and `client` convention, and which host imports are async. Module interfaces use plain data, no resources.
 - PLG-08 (commands): calls between modules go through the target's mailbox, so the host needs the call-chain check against loops.
 - PLG-17 (watchdog): a guest can be interrupted at any point in its own code, from another thread, within tens of microseconds (253 µs worst case on the macOS runner). Epoch checks cost 13% (Linux) to 38% (macOS) on a tight compute loop (`fib(30)`).
 - Inc 4 DSP: don't pass audio as WIT `list<f32>` arguments and results. Lifting a returned list allocates a `Vec` on the host, which the RT thread isn't allowed to do. Use a core-module ABI on the same engine instead: the host writes the block into the guest's memory and calls `process(frames)`, about 14 to 21 ns per call on Linux and Windows. Check it with `assert_no_alloc` in that step.
-- Toolchain (WS-01): wasmtime 51 needs Rust 1.97 or newer, and wasmtime raises its minimum Rust version regularly, so the workspace toolchain has to stay recent. Guests need the `wasm32-wasip2` target.
+- Toolchain (WS-01): wasmtime 51 needs Rust 1.97 or newer, and wasmtime raises its minimum Rust version regularly, so the workspace toolchain has to stay recent. The workspace is on Rust 1.100.0 (`rust-toolchain.toml`), which is enough. Guests need the `wasm32-wasip2` target.
 - App size: wasmtime adds about 14 to 15 MB to the stripped app binary with a trimmed feature set. Most of that is Cranelift.
 - Other guest languages: components can be built from C, Go, C#, Python and JS, but those toolchains are less mature than wit-bindgen for Rust, and JS and Python components are large because they embed an interpreter. They may also call WASI while running, which the trap stubs turn into a crash. That's for the SDK work to check per language, not a blocker.
+
+## Open questions
+
+- Apple Silicon is not measured, so the entitlement wasmtime needs under the hardened runtime there is open (see PKG-03 above). Run `macos-hardened-runtime.sh` on an arm64 Mac before PKG-03 lands.

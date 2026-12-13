@@ -17,5 +17,6 @@
 	"audio_output_not_found": "Streamline runs without audio: the audio output device isn't there.",
 	"audio_output_unsupported": "Streamline runs without audio: the audio output device can't play 48 kHz stereo.",
 	"audio_output_failed": "Streamline runs without audio: the audio output didn't start.",
-	"encoders_too_many": "Streamline runs at most {max} encoders. Stop one to start another."
+	"encoders_too_many": "Streamline runs at most {max} encoders. Stop one to start another.",
+	"snap_windows": "Snap windows"
 }

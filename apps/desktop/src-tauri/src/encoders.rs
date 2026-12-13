@@ -661,12 +661,8 @@ mod tests {
             bytes
         }
 
-        /// Whether the source hung up within a few seconds.
+        /// Whether the source hung up within the read timeout.
         fn hung_up(mut self) -> bool {
-            self.reader
-                .get_ref()
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
             let mut rest = Vec::new();
             self.reader.read_to_end(&mut rest).is_ok()
         }
@@ -679,6 +675,10 @@ mod tests {
         let (sources, accepted) = mpsc::channel();
         thread::spawn(move || {
             let (connection, _) = listener.accept().unwrap();
+            // Set while the connection is open: macOS refuses it on one the peer has closed.
+            connection
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let mut reader = BufReader::new(connection);
             let mut head = String::new();
             while !head.ends_with("\r\n\r\n") {

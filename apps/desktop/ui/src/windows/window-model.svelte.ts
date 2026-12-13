@@ -6,6 +6,9 @@ export class WindowModel {
 	windows = $state<ModuleInstance[]>([]);
 	viewport = $state<Size>({ width: 0, height: 0 });
 	guides = $state<Guide[]>([]);
+	// Snapping shows the window somewhere else than the pointer took it. Following the pointer from
+	// the snapped position instead would never let the window go again.
+	#pointer?: { instanceId: string; rect: Rect };
 	frontId = $derived(
 		this.windows.reduce<ModuleInstance | undefined>(
 			(front, candidate) => (!front || candidate.zIndex >= front.zIndex ? candidate : front),
@@ -23,7 +26,6 @@ export class WindowModel {
 		return this.#fit({ x, y, width, height });
 	}
 
-	/** With `snapping`, the window goes onto the edges of the others and of the workspace, or onto the grid. */
 	moveBy(instanceId: string, dx: number, dy: number, snapping = false) {
 		const moduleWindow = this.#find(instanceId);
 		if (!moduleWindow) return;
@@ -38,7 +40,6 @@ export class WindowModel {
 		);
 	}
 
-	/** With `snapEdges`, the edges being dragged, those edges snap like a moved window does. */
 	resizeBy(instanceId: string, delta: Rect, snapEdges?: ResizeEdges) {
 		const moduleWindow = this.#find(instanceId);
 		if (!moduleWindow) return;
@@ -84,10 +85,6 @@ export class WindowModel {
 		const others = this.#stackingOrder().filter((candidate) => candidate.id !== instanceId);
 		this.#renumber([...others, moduleWindow]);
 	}
-
-	// Snapping shows the window somewhere else than the pointer took it. Following the pointer from
-	// the snapped position instead would never let the window go again.
-	#pointer?: { instanceId: string; rect: Rect };
 
 	#pointerRect(moduleWindow: ModuleInstance) {
 		return this.#pointer?.instanceId === moduleWindow.id

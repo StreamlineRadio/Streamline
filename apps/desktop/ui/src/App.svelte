@@ -47,7 +47,7 @@
 				onchange={(event) => setSnapWindows(event.currentTarget)}
 			/>
 			<span
-				class="relative h-4 w-7 rounded-full bg-primary-700 transition-colors peer-checked:bg-secondary-500 peer-focus-visible:ring-2 peer-focus-visible:ring-secondary-300 after:absolute after:top-0.5 after:left-0.5 after:size-3 after:rounded-full after:bg-primary-100 after:transition-transform peer-checked:after:translate-x-3"
+				class="relative h-4 w-7 rounded-full bg-primary-400 transition-colors peer-checked:bg-secondary-600 peer-focus-visible:ring-2 peer-focus-visible:ring-secondary-300 after:absolute after:top-0.5 after:left-0.5 after:size-3 after:rounded-full after:bg-primary-950 after:transition-transform peer-checked:after:translate-x-3 peer-checked:after:bg-primary-50"
 				aria-hidden="true"
 			></span>
 			{m.snap_windows()}

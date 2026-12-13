@@ -18,5 +18,5 @@
 	"audio_output_unsupported": "Streamline draait zonder audio: het audio-uitvoerapparaat kan geen 48 kHz stereo afspelen.",
 	"audio_output_failed": "Streamline draait zonder audio: de audio-uitvoer is niet gestart.",
 	"encoders_too_many": "Streamline draait hooguit {max} encoders. Stop er een om een andere te starten.",
-	"snap_windows": "Vensters uitlijnen"
+	"snap_windows": "Vensters laten vastklikken"
 }

@@ -97,6 +97,23 @@ describe('snapMove', () => {
 			expect(guides).toContainEqual({ orientation: 'vertical', position: 500 });
 		});
 
+		it('shows no guide for a line near the edge that the window did not snap to', () => {
+			const near = [rect(100, 0, 200, 100), rect(98, 200, 200, 100)];
+
+			const { rect: snapped, guides } = snapMove(rect(302, 450, 200, 100), near, workspace);
+
+			expect(snapped.x).toBe(300);
+			expect(guides).toEqual([{ orientation: 'vertical', position: 300 }]);
+		});
+
+		it('treats lines less than half a pixel apart as one line', () => {
+			const apart = [rect(100, 0, 200, 100), rect(100.3, 200, 200, 100)];
+
+			const { guides } = snapMove(rect(302, 450, 200, 100), apart, workspace);
+
+			expect(guides).toHaveLength(2);
+		});
+
 		it('shows one guide when several windows share the edge', () => {
 			const column = [rect(400, 0, 200, 100), rect(400, 300, 200, 100)];
 
@@ -291,10 +308,74 @@ describe('snapResize', () => {
 			expect(snapped.width).toBe(205);
 		});
 
+		it('does not snap the left edge to a line that makes the window too small', () => {
+			const { rect: snapped } = resize(rect(101, 300, 200, 200), { left: true }, [
+				rect(6, 400, 100, 100)
+			]);
+
+			expect(snapped).toMatchObject({ x: 96, width: 205 });
+		});
+
 		it('does the same for the bottom edge', () => {
 			const { rect: snapped } = resize(rect(100, 3, 300, 150), { bottom: true });
 
 			expect(snapped.height).toBe(157);
 		});
+	});
+});
+
+describe('every snap', () => {
+	let seed = 1;
+	function random(low: number, high: number) {
+		seed = (seed * 1664525 + 1013904223) % 2 ** 32;
+		return low + Math.floor((seed / 2 ** 32) * (high - low + 1));
+	}
+
+	it('leaves a window inside the workspace, and above the minimum size when it is resized', () => {
+		for (let round = 0; round < 2000; round++) {
+			const area = { width: random(400, 1200), height: random(300, 800) };
+			const width = random(minimumSize.width, Math.min(500, area.width));
+			const height = random(minimumSize.height, Math.min(400, area.height));
+			const moving = rect(
+				random(0, area.width - width),
+				random(0, area.height - height),
+				width,
+				height
+			);
+			const others = Array.from({ length: random(0, 3) }, () => {
+				const otherWidth = random(minimumSize.width, Math.min(500, area.width));
+				const otherHeight = random(minimumSize.height, Math.min(400, area.height));
+				return rect(
+					random(0, area.width - otherWidth),
+					random(0, area.height - otherHeight),
+					otherWidth,
+					otherHeight
+				);
+			});
+			const results = [
+				snapMove(moving, others, area).rect,
+				...[{ left: true }, { right: true }, { bottom: true }].map(
+					(draggedEdges) =>
+						snapResize(
+							moving,
+							{ left: false, right: false, bottom: false, ...draggedEdges },
+							others,
+							area,
+							minimumSize
+						).rect
+				)
+			];
+
+			for (const snapped of results) {
+				expect(snapped.x).toBeGreaterThanOrEqual(0);
+				expect(snapped.y).toBeGreaterThanOrEqual(0);
+				expect(snapped.x + snapped.width).toBeLessThanOrEqual(area.width);
+				expect(snapped.y + snapped.height).toBeLessThanOrEqual(area.height);
+			}
+			for (const snapped of results.slice(1)) {
+				expect(snapped.width).toBeGreaterThanOrEqual(minimumSize.width);
+				expect(snapped.height).toBeGreaterThanOrEqual(minimumSize.height);
+			}
+		}
 	});
 });

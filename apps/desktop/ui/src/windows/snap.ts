@@ -1,7 +1,7 @@
 import type { Rect, Size } from './geometry';
 
-export const SNAP_DISTANCE = 8;
-export const GRID_SIZE = 8;
+const SNAP_DISTANCE = 8;
+const GRID_SIZE = 8;
 
 // Two edges that differ by less than this are the same line, whatever the rounding of the pointer.
 const SAME_LINE = 0.5;
@@ -29,16 +29,18 @@ interface AxisSnap {
 
 /**
  * How far to shift the `edges` so one of them lies on a target line within the snap distance, or
- * else so `gridEdge` lies on a grid line. A shift outside `allowed` is never taken. Target lines
- * win over the grid, and the lines that end up under an edge are returned for the guides.
+ * else so `gridEdge` lies on a grid line. Target lines win over the grid, and the lines that end
+ * up under an edge are returned for the guides. A shift that `fits` refuses is never taken.
+ *
+ * The workspace edges are targets, so a window inside the workspace stays inside: a shift that
+ * would take it out is always farther away than the one to the workspace edge.
  */
 function snapAxis(
 	edges: number[],
 	gridEdge: number,
 	targets: number[],
-	allowed: { min: number; max: number }
+	fits: (shift: number) => boolean = () => true
 ): AxisSnap {
-	const fits = (shift: number) => shift >= allowed.min && shift <= allowed.max;
 	let nearest: number | undefined;
 	for (const edge of edges) {
 		for (const target of targets) {
@@ -75,28 +77,24 @@ function guidesOf(horizontal: AxisSnap, vertical: AxisSnap): Guide[] {
 	];
 }
 
-/** Where a dragged window lands: its edges on the edges of the others and the workspace, else its corner on the grid. */
 export function snapMove(rect: Rect, others: Rect[], workspace: Size): Snapped {
 	const lines = edgeLines(others);
-	const horizontal = snapAxis(
-		[rect.x, rect.x + rect.width],
-		rect.x,
-		[0, workspace.width, ...lines.horizontal],
-		{ min: -rect.x, max: workspace.width - rect.width - rect.x }
-	);
-	const vertical = snapAxis(
-		[rect.y, rect.y + rect.height],
-		rect.y,
-		[0, workspace.height, ...lines.vertical],
-		{ min: -rect.y, max: workspace.height - rect.height - rect.y }
-	);
+	const horizontal = snapAxis([rect.x, rect.x + rect.width], rect.x, [
+		0,
+		workspace.width,
+		...lines.horizontal
+	]);
+	const vertical = snapAxis([rect.y, rect.y + rect.height], rect.y, [
+		0,
+		workspace.height,
+		...lines.vertical
+	]);
 	return {
 		rect: { ...rect, x: rect.x + horizontal.shift, y: rect.y + vertical.shift },
 		guides: guidesOf(horizontal, vertical)
 	};
 }
 
-/** Where a resized window ends: only the dragged edges move, onto the same lines as in `snapMove`. */
 export function snapResize(
 	rect: Rect,
 	edges: ResizeEdges,
@@ -113,25 +111,31 @@ export function snapResize(
 	const bottom = rect.y + rect.height;
 
 	if (edges.left) {
-		horizontal = snapAxis([rect.x], rect.x, targetsX, {
-			min: -rect.x,
-			max: rect.width - minimumSize.width
-		});
+		horizontal = snapAxis(
+			[rect.x],
+			rect.x,
+			targetsX,
+			(shift) => shift <= rect.width - minimumSize.width
+		);
 		snapped.x += horizontal.shift;
 		snapped.width -= horizontal.shift;
 	}
 	if (edges.right) {
-		horizontal = snapAxis([right], right, targetsX, {
-			min: minimumSize.width - rect.width,
-			max: workspace.width - right
-		});
+		horizontal = snapAxis(
+			[right],
+			right,
+			targetsX,
+			(shift) => shift >= minimumSize.width - rect.width
+		);
 		snapped.width += horizontal.shift;
 	}
 	if (edges.bottom) {
-		vertical = snapAxis([bottom], bottom, [0, workspace.height, ...lines.vertical], {
-			min: minimumSize.height - rect.height,
-			max: workspace.height - bottom
-		});
+		vertical = snapAxis(
+			[bottom],
+			bottom,
+			[0, workspace.height, ...lines.vertical],
+			(shift) => shift >= minimumSize.height - rect.height
+		);
 		snapped.height += vertical.shift;
 	}
 	return { rect: snapped, guides: guidesOf(horizontal, vertical) };

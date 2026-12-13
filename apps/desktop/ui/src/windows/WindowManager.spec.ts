@@ -300,26 +300,44 @@ describe('WindowManager', () => {
 			expect(await windowTitled('Window a')).toHaveStyle({ left: '100px', width: '400px' });
 		});
 
-		it('does not snap while the bypass key is held', async () => {
+		it('does not snap a dragged window while the bypass key is held', async () => {
 			render(WindowManager);
 			const gestures = await gesturesOf('Window a');
 
 			gestures.onMove(97, 0, true);
+			await tick();
+
+			expect(await windowTitled('Window a')).toHaveStyle({ left: '197px' });
+		});
+
+		it('does not snap a resized window while the bypass key is held', async () => {
+			render(WindowManager);
+			const gestures = await gesturesOf('Window a');
+
 			gestures.onResize({ x: 0, y: 0, width: 3, height: 0 }, rightEdge, true);
 			await tick();
 
-			expect(await windowTitled('Window a')).toHaveStyle({ left: '197px', width: '303px' });
+			expect(await windowTitled('Window a')).toHaveStyle({ width: '303px' });
 		});
 
-		it('does not snap when the snap windows setting is off', async () => {
+		it('does not snap a dragged window when the snap windows setting is off', async () => {
 			render(WindowManager, { snapWindows: false });
 			const gestures = await gesturesOf('Window a');
 
 			gestures.onMove(97, 0, false);
+			await tick();
+
+			expect(await windowTitled('Window a')).toHaveStyle({ left: '197px' });
+		});
+
+		it('does not snap a resized window when the snap windows setting is off', async () => {
+			render(WindowManager, { snapWindows: false });
+			const gestures = await gesturesOf('Window a');
+
 			gestures.onResize({ x: 0, y: 0, width: 3, height: 0 }, rightEdge, false);
 			await tick();
 
-			expect(await windowTitled('Window a')).toHaveStyle({ left: '197px', width: '303px' });
+			expect(await windowTitled('Window a')).toHaveStyle({ width: '303px' });
 		});
 
 		it('starts snapping when the setting is switched on during the session', async () => {

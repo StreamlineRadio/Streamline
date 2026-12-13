@@ -11,7 +11,6 @@ export interface WindowGestures {
 
 const RESIZE_MARGIN = 8;
 
-// Ctrl, and Cmd on macOS, whichever the platform has.
 function holdsBypassKey({ ctrlKey, metaKey }: { ctrlKey: boolean; metaKey: boolean }) {
 	return ctrlKey || metaKey;
 }

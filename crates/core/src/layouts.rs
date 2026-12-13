@@ -106,13 +106,13 @@ impl Layout {
         layout.is_active = false;
         layout.created_at = now;
         layout.updated_at = now;
-        let mut new_ids = HashMap::new();
+        let mut new_id_by_old_id = HashMap::new();
         for instance in &mut layout.instances {
             let old_id = mem::replace(&mut instance.id, new_id());
-            new_ids.insert(old_id, instance.id.clone());
+            new_id_by_old_id.insert(old_id, instance.id.clone());
         }
         for instance in &mut layout.instances {
-            replace_instance_ids(&mut instance.settings_json, &new_ids);
+            replace_instance_ids(&mut instance.settings_json, &new_id_by_old_id);
         }
         Ok(layout)
     }
@@ -482,36 +482,38 @@ fn new_id() -> String {
 /// Settings may hold the id of another window of the layout, such as the decks a queue follows.
 /// Replaces every string in them that is an old id with its new one, wherever it sits. Settings
 /// that are not JSON, or hold no such id, stay as they are.
-fn replace_instance_ids(settings_json: &mut String, new_ids: &HashMap<String, String>) {
+fn replace_instance_ids(settings_json: &mut String, new_id_by_old_id: &HashMap<String, String>) {
     let Ok(mut settings) = serde_json::from_str::<Value>(settings_json) else {
         return;
     };
-    let original = settings.clone();
-    replace_in_value(&mut settings, new_ids);
-    if settings != original {
+    if replace_in_value(&mut settings, new_id_by_old_id) {
         *settings_json = settings.to_string();
     }
 }
 
-fn replace_in_value(value: &mut Value, new_ids: &HashMap<String, String>) {
+/// Whether anything was replaced.
+fn replace_in_value(value: &mut Value, new_id_by_old_id: &HashMap<String, String>) -> bool {
+    let mut replaced = false;
     match value {
         Value::String(text) => {
-            if let Some(new_id) = new_ids.get(text.as_str()) {
+            if let Some(new_id) = new_id_by_old_id.get(text.as_str()) {
                 text.clone_from(new_id);
+                replaced = true;
             }
         }
         Value::Array(items) => {
             for item in items {
-                replace_in_value(item, new_ids);
+                replaced |= replace_in_value(item, new_id_by_old_id);
             }
         }
         Value::Object(fields) => {
             for field in fields.values_mut() {
-                replace_in_value(field, new_ids);
+                replaced |= replace_in_value(field, new_id_by_old_id);
             }
         }
         _ => {}
     }
+    replaced
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

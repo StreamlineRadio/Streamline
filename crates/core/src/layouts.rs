@@ -6,13 +6,14 @@
 //! only one that survives a restart, so [`Layouts::flush`] writes every change no commit
 //! covers yet at shutdown.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use specta::Type;
 use specta_typescript::Number;
 use streamline_db::{Connection, Writer};
@@ -94,7 +95,9 @@ impl From<streamline_db::Error> for LayoutError {
 
 impl Layout {
     /// Reads a layout export and gives the layout and every module window a new id, so the copy
-    /// can be saved next to the original. It is inactive, and made now. The caller saves it.
+    /// can be saved next to the original. Ids of module windows in their settings, such as the
+    /// decks a queue follows, become the new ids. It is inactive, and made now. The caller saves
+    /// it.
     pub fn import(json: &str) -> Result<Layout, LayoutError> {
         let mut layout: Layout =
             serde_json::from_str(json).map_err(|err| LayoutError::InvalidJson(err.to_string()))?;
@@ -103,8 +106,13 @@ impl Layout {
         layout.is_active = false;
         layout.created_at = now;
         layout.updated_at = now;
+        let mut new_ids = HashMap::new();
         for instance in &mut layout.instances {
-            instance.id = new_id();
+            let old_id = mem::replace(&mut instance.id, new_id());
+            new_ids.insert(old_id, instance.id.clone());
+        }
+        for instance in &mut layout.instances {
+            replace_instance_ids(&mut instance.settings_json, &new_ids);
         }
         Ok(layout)
     }
@@ -471,6 +479,41 @@ fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+/// Settings may hold the id of another window of the layout, such as the decks a queue follows.
+/// Replaces every string in them that is an old id with its new one, wherever it sits. Settings
+/// that are not JSON, or hold no such id, stay as they are.
+fn replace_instance_ids(settings_json: &mut String, new_ids: &HashMap<String, String>) {
+    let Ok(mut settings) = serde_json::from_str::<Value>(settings_json) else {
+        return;
+    };
+    let original = settings.clone();
+    replace_in_value(&mut settings, new_ids);
+    if settings != original {
+        *settings_json = settings.to_string();
+    }
+}
+
+fn replace_in_value(value: &mut Value, new_ids: &HashMap<String, String>) {
+    match value {
+        Value::String(text) => {
+            if let Some(new_id) = new_ids.get(text.as_str()) {
+                text.clone_from(new_id);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                replace_in_value(item, new_ids);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                replace_in_value(field, new_ids);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -488,7 +531,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Instant;
 
-    use serde_json::Value;
+    use serde_json::json;
     use streamline_db::{layouts, module_instances};
     use tempfile::TempDir;
 
@@ -922,6 +965,127 @@ mod tests {
         }
         assert_ne!(imported.instances[0].id, imported.instances[1].id);
         assert_ne!(Layout::import(&json).unwrap().id, imported.id);
+    }
+
+    fn with_settings(mut instance: ModuleInstance, settings: &str) -> ModuleInstance {
+        instance.settings_json = settings.to_string();
+        instance
+    }
+
+    fn settings_of(instance: &ModuleInstance) -> Value {
+        serde_json::from_str(&instance.settings_json).unwrap()
+    }
+
+    fn import_instances(instances: Vec<ModuleInstance>) -> Vec<ModuleInstance> {
+        let mut original = layout("L1", true);
+        original.instances = instances;
+        Layout::import(&serde_json::to_string(&original).unwrap())
+            .unwrap()
+            .instances
+    }
+
+    #[test]
+    fn import_points_a_queue_at_the_copied_decks_and_leaves_the_original_alone() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        let mut original = layout("main", true);
+        original.instances = vec![
+            instance("deck-a", "deck", "A"),
+            instance("deck-b", "deck", "B"),
+            with_settings(
+                instance("queue", "queue", "Queue"),
+                r#"{"linkedDeckIds":["deck-a","deck-b"]}"#,
+            ),
+        ];
+        layouts.save(original.clone()).unwrap();
+
+        let copy = Layout::import(&layouts.export("main").unwrap()).unwrap();
+        layouts.save(copy.clone()).unwrap();
+
+        let [deck_a, deck_b, queue] = &copy.instances[..] else {
+            panic!("the copy has three windows");
+        };
+        assert_eq!(
+            settings_of(queue),
+            json!({ "linkedDeckIds": [deck_a.id, deck_b.id] })
+        );
+        assert_eq!(
+            layouts.load("main").unwrap().unwrap().instances,
+            original.instances
+        );
+    }
+
+    #[test]
+    fn import_replaces_an_instance_id_wherever_it_sits_in_the_settings() {
+        let imported = import_instances(vec![
+            instance("deck-a", "deck", "A"),
+            instance("deck-b", "deck", "B"),
+            with_settings(
+                instance("mixer", "mixer", "Mixer"),
+                r#"{"main":"deck-a","groups":[{"members":["deck-b",["deck-a"]]}],"label":"deck-a 2","volume":0.5,"muted":false,"next":null}"#,
+            ),
+        ]);
+
+        assert_eq!(
+            settings_of(&imported[2]),
+            json!({
+                "main": imported[0].id,
+                "groups": [{ "members": [imported[1].id, [imported[0].id]] }],
+                "label": "deck-a 2",
+                "volume": 0.5,
+                "muted": false,
+                "next": null,
+            })
+        );
+    }
+
+    #[test]
+    fn import_leaves_a_reference_to_an_id_outside_the_layout_as_it_is() {
+        let imported = import_instances(vec![
+            instance("deck-a", "deck", "A"),
+            with_settings(
+                instance("queue", "queue", "Queue"),
+                r#"{"linkedDeckIds":["deleted-deck","deck-a"]}"#,
+            ),
+        ]);
+
+        assert_eq!(
+            settings_of(&imported[1]),
+            json!({ "linkedDeckIds": ["deleted-deck", imported[0].id] })
+        );
+    }
+
+    #[test]
+    fn import_leaves_settings_that_are_not_json_as_they_are_and_remaps_the_rest() {
+        let imported = import_instances(vec![
+            instance("deck-a", "deck", "A"),
+            with_settings(
+                instance("queue", "queue", "Queue"),
+                r#"{"linkedDeckIds": ["deck-a""#,
+            ),
+            with_settings(
+                instance("other-queue", "queue", "Other"),
+                r#"{"linkedDeckIds":["deck-a"]}"#,
+            ),
+        ]);
+
+        assert_eq!(imported[1].settings_json, r#"{"linkedDeckIds": ["deck-a""#);
+        assert_eq!(
+            settings_of(&imported[2]),
+            json!({ "linkedDeckIds": [imported[0].id] })
+        );
+    }
+
+    #[test]
+    fn import_keeps_settings_without_a_reference_exactly_as_written() {
+        let settings = "{ \"volume\": 0.50,\n  \"label\": \"deck-z\" }";
+
+        let imported = import_instances(vec![
+            instance("deck-a", "deck", "A"),
+            with_settings(instance("mixer", "mixer", "Mixer"), settings),
+        ]);
+
+        assert_eq!(imported[1].settings_json, settings);
     }
 
     #[test]

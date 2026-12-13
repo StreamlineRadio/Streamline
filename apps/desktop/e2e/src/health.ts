@@ -25,8 +25,17 @@ export const readStats = async (inspect: DevInspect): Promise<Stats> => {
 	return { health: stats.health, storeSeq: stats.storeSeq };
 };
 
-/** Fails when health has ever counted lost audio or raised its warning. */
+/**
+ * Fails when health has ever counted lost audio or raised its warning. Without real-time priority
+ * late blocks are expected, so then late blocks, and the warning they alone raise, pass.
+ */
 export const assertNothingWentWrong = (health: Stats['health']): void => {
-	for (const counter of COUNTERS) assert.equal(health[counter], 0, JSON.stringify(health));
-	assert.equal(health.warning, false, JSON.stringify(health));
+	const frame = JSON.stringify(health);
+	const lateBlocksExpected = Number(health.realtimeFallbacks) > 0;
+	for (const counter of COUNTERS) {
+		if (counter === 'lateBlocks' && lateBlocksExpected) continue;
+		assert.equal(health[counter], 0, frame);
+	}
+	const warnsOfLateBlocks = lateBlocksExpected && Number(health.lateBlocks) > 0;
+	if (!warnsOfLateBlocks) assert.equal(health.warning, false, frame);
 };

@@ -14,9 +14,12 @@
 		message: string;
 		type: 'error' | 'warning' | 'success' | 'info';
 		onClose: () => void;
-		durationMs?: number;
+		/** How long the toast stays open. `null` keeps it open until the user closes it. */
+		durationMs?: number | null;
+		actionLabel?: string;
+		onAction?: () => void;
 	}
-	const { message, type, onClose, durationMs = 8000 }: Props = $props();
+	const { message, type, onClose, durationMs = 8000, actionLabel, onAction }: Props = $props();
 
 	const styles = {
 		success: {
@@ -24,6 +27,7 @@
 			accent: 'bg-success-500',
 			glyph: 'text-success-300',
 			close: 'text-success-300 hover:text-success-50',
+			action: 'border-success-500 hover:bg-success-900',
 			icon: faCircleCheck
 		},
 		error: {
@@ -31,6 +35,7 @@
 			accent: 'bg-danger-500',
 			glyph: 'text-danger-300',
 			close: 'text-danger-300 hover:text-danger-50',
+			action: 'border-danger-500 hover:bg-danger-900',
 			icon: faCircleXmark
 		},
 		warning: {
@@ -38,6 +43,7 @@
 			accent: 'bg-warning-500',
 			glyph: 'text-warning-300',
 			close: 'text-warning-300 hover:text-warning-50',
+			action: 'border-warning-500 hover:bg-warning-900',
 			icon: faTriangleExclamation
 		},
 		info: {
@@ -45,6 +51,7 @@
 			accent: 'bg-info-500',
 			glyph: 'text-info-300',
 			close: 'text-info-300 hover:text-info-50',
+			action: 'border-info-500 hover:bg-info-900',
 			icon: faCircleInfo
 		}
 	} as const;
@@ -56,7 +63,7 @@
 
 	function startTimer() {
 		clearTimeout(timer);
-		timer = setTimeout(onClose, durationMs);
+		if (durationMs !== null) timer = setTimeout(onClose, durationMs);
 	}
 
 	function resetTimer() {
@@ -79,27 +86,44 @@
 	<span class="shrink-0 leading-5 {style.glyph}" aria-hidden="true">
 		<FontAwesomeIcon icon={style.icon} />
 	</span>
-	<span class="flex-1 leading-5">{message}</span>
+	<div class="flex flex-1 flex-col items-start gap-2">
+		<span class="leading-5">{message}</span>
+		{#if actionLabel}
+			<button
+				type="button"
+				onclick={onAction}
+				class="rounded border px-2 py-0.5 text-xs font-medium {style.action}"
+			>
+				{actionLabel}
+			</button>
+		{/if}
+	</div>
 	<button
 		onclick={onClose}
 		aria-label={m.toast_dismiss()}
 		class="relative flex h-6 w-6 shrink-0 items-center justify-center {style.close}"
 	>
-		{#key cycle}
-			<svg class="absolute inset-0 h-full w-full -rotate-90" viewBox="0 0 24 24" aria-hidden="true">
-				<circle
-					class="toast-ring"
-					cx="12"
-					cy="12"
-					r="11"
-					pathLength="1"
-					fill="none"
-					stroke="currentColor"
-					stroke-width="1.5"
-					style="animation-duration: {durationMs}ms"
-				/>
-			</svg>
-		{/key}
+		{#if durationMs !== null}
+			{#key cycle}
+				<svg
+					class="absolute inset-0 h-full w-full -rotate-90"
+					viewBox="0 0 24 24"
+					aria-hidden="true"
+				>
+					<circle
+						class="toast-ring"
+						cx="12"
+						cy="12"
+						r="11"
+						pathLength="1"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.5"
+						style="animation-duration: {durationMs}ms"
+					/>
+				</svg>
+			{/key}
+		{/if}
 		<FontAwesomeIcon icon={faXmark} />
 	</button>
 </div>

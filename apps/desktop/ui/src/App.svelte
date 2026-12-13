@@ -1,14 +1,19 @@
 <script lang="ts">
 	import { StatusBar } from '@streamline/components';
 	import { onMount } from 'svelte';
-	import { commands, type OpenDialog } from './lib/bindings';
+	import { commands, type OpenDialog, type OpenToast } from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
 	import { HostStore } from './lib/store.svelte';
+	import ToastHost from './lib/ToastHost.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 
 	const store = new HostStore();
 	const openDialogs = $derived(
 		(store.state('host', 'streamline:dialogs@1')?.open ?? []) as OpenDialog[]
+	);
+
+	const openToasts = $derived(
+		(store.state('host', 'streamline:toasts@1')?.open ?? []) as OpenToast[]
 	);
 
 	onMount(() => {
@@ -31,3 +36,4 @@
 	<StatusBar {version} />
 </div>
 <DialogHost dialogs={openDialogs} />
+<ToastHost toasts={openToasts} />

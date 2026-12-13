@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { render, fireEvent } from '@testing-library/svelte';
 import Toast from './Toast.svelte';
 
@@ -37,5 +37,101 @@ describe('Toast', () => {
 	it('applies success surface for success type', () => {
 		const { container } = render(Toast, { message: 'Done', type: 'success', onClose: vi.fn() });
 		expect(container.querySelector('.bg-success-950')).toBeTruthy();
+	});
+
+	describe('the countdown', () => {
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it('closes the toast when the countdown ends', () => {
+			const onClose = vi.fn();
+			render(Toast, { message: 'Test', type: 'info', onClose, durationMs: 5000 });
+
+			vi.advanceTimersByTime(4999);
+			expect(onClose).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			expect(onClose).toHaveBeenCalledOnce();
+		});
+
+		it('starts the countdown over when the pointer enters', async () => {
+			const onClose = vi.fn();
+			const { getByRole } = render(Toast, {
+				message: 'Test',
+				type: 'info',
+				onClose,
+				durationMs: 5000
+			});
+
+			vi.advanceTimersByTime(4000);
+			await fireEvent.mouseEnter(getByRole('alert'));
+			vi.advanceTimersByTime(4999);
+			expect(onClose).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			expect(onClose).toHaveBeenCalledOnce();
+		});
+
+		it('stays open without a countdown, even when the pointer enters', async () => {
+			const onClose = vi.fn();
+			const { getByRole } = render(Toast, {
+				message: 'Test',
+				type: 'info',
+				onClose,
+				durationMs: null
+			});
+
+			await fireEvent.mouseEnter(getByRole('alert'));
+			vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+
+			expect(onClose).not.toHaveBeenCalled();
+		});
+
+		it('shows the countdown ring only with a countdown', () => {
+			const withCountdown = render(Toast, {
+				message: 'Test',
+				type: 'info',
+				onClose: vi.fn(),
+				durationMs: 5000
+			});
+			expect(withCountdown.container.querySelector('.toast-ring')).toBeTruthy();
+			withCountdown.unmount();
+
+			const withoutCountdown = render(Toast, {
+				message: 'Test',
+				type: 'info',
+				onClose: vi.fn(),
+				durationMs: null
+			});
+			expect(withoutCountdown.container.querySelector('.toast-ring')).toBeNull();
+		});
+	});
+
+	describe('the action', () => {
+		it('has no action button unless it gets an action label', () => {
+			const { getAllByRole } = render(Toast, { message: 'Test', type: 'info', onClose: vi.fn() });
+
+			expect(getAllByRole('button')).toHaveLength(1);
+		});
+
+		it('calls onAction when the action button is clicked, and leaves closing to the caller', async () => {
+			const onAction = vi.fn();
+			const onClose = vi.fn();
+			const { getByRole } = render(Toast, {
+				message: 'Test',
+				type: 'warning',
+				onClose,
+				actionLabel: 'Restart',
+				onAction
+			});
+
+			await fireEvent.click(getByRole('button', { name: 'Restart' }));
+
+			expect(onAction).toHaveBeenCalledOnce();
+			expect(onClose).not.toHaveBeenCalled();
+		});
 	});
 });

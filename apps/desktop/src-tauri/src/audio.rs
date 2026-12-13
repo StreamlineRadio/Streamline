@@ -7,7 +7,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
-use streamline_audio::block_ring::{BlockReader, block_ring};
 use streamline_audio::clock::ClockState;
 use streamline_audio::device::{DeviceError, HostFallback};
 use streamline_audio::engine::{Engine, StatsHandle};
@@ -44,9 +43,6 @@ struct Parts {
     sink: OutputSink,
     engine: Engine,
     _fan_out: FanOut,
-    /// `Engine::start` still takes an output ring, but the encoders read taps, so nothing reads
-    /// this one.
-    _output: BlockReader,
     master: MasterHandle,
     taps: Vec<(u64, TapHandle)>,
 }
@@ -150,11 +146,9 @@ impl AudioEngine {
         let master = MasterHandle::default();
         let clock = ClockState::new();
         let (fan_out, levels) = FanOut::start(meter_publisher(Arc::clone(store)))?;
-        let (output, unread_output) = block_ring(1);
-        let mut engine = Engine::start(
+        let mut engine = Engine::start_without_output_ring(
             graph(&master, &[]),
             backend.clock(Arc::clone(&clock)),
-            output,
             levels,
         )?;
         let mut sink = engine
@@ -173,7 +167,6 @@ impl AudioEngine {
                 sink,
                 engine,
                 _fan_out: fan_out,
-                _output: unread_output,
                 master,
                 taps: Vec::new(),
             })),
@@ -401,6 +394,16 @@ mod tests {
         wait_until("blocks", || blocks(&audio_engine) > 10);
         assert_eq!(audio_engine.lock().as_ref().unwrap().sink.device_id(), None);
         assert_eq!(open_toasts(&host.store), json!([]));
+    }
+
+    #[test]
+    fn the_engine_drops_no_blocks_because_it_keeps_no_output_ring() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+
+        wait_until("blocks", || blocks(&audio_engine) > 10);
+
+        assert_eq!(audio_engine.stats.snapshot().dropped_blocks, 0);
     }
 
     #[test]

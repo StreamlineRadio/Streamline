@@ -62,7 +62,8 @@ jobs:
       # tests need a sound card or server, which the runner doesn't have.
       - run: cargo test -p streamline-audio --locked -- --ignored --test-threads=1 --skip real_device
 
-      # The SPK-06 time-to-first-audio and seek targets are for release builds. Debug builds only check a looser budget.
+      # The SPK-06 time-to-first-audio and seek targets are only measured in release builds. The debug suite skips them,
+      # and they run alone so other tests can't load the runner. The Windows and macOS jobs run the same step.
       - run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio seek_time --test-threads=1
 
       - run: pnpm run bindings:check
@@ -85,6 +86,8 @@ jobs:
       - run: cargo build --workspace --locked
 
       - run: cargo test --workspace --locked
+
+      - run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio seek_time --test-threads=1
 
       # Stores, reads and deletes a password in the Credential Manager, under a test service name.
       - run: cargo test -p streamline-core --lib --locked secrets::tests::the_os_keychain -- --ignored
@@ -110,6 +113,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - run: cargo test --workspace --locked --no-fail-fast
+
+      - if: ${{ !cancelled() }}
+        run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio seek_time --test-threads=1
 
       - if: ${{ !cancelled() }}
         run: cargo test -p streamline-core --lib --locked --no-run

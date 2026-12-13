@@ -13,6 +13,7 @@ use specta::Type;
 use streamline_audio::tap::TapReader;
 use streamline_audio::{BLOCK_FRAMES, CHANNELS};
 use streamline_core::health::{EncoderCounters, Health};
+use streamline_core::onair::OnAir;
 use streamline_core::secrets::{Secrets, validate_ref};
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::encoder_configs::EncoderConfig;
@@ -20,7 +21,7 @@ use streamline_encode::{
     BitrateMode, ByteReader, Codec, ConfigField, Encoder, EncoderState, EncoderStatus, Mp3Codec,
     PcmFormat, PcmWriter, validate_config,
 };
-use streamline_stream::{IcecastConfig, stream_with_reconnect};
+use streamline_stream::{IcecastConfig, StreamState, stream_with_reconnect};
 use tauri::{AppHandle, Manager, Runtime, State};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -125,6 +126,7 @@ pub struct Encoders {
     secrets: Arc<Secrets>,
     health: Arc<Health>,
     toasts: Arc<Toasts>,
+    on_air: Arc<OnAir>,
     runtime: Handle,
     #[cfg(debug_assertions)]
     slow_sink: SlowSink,
@@ -160,6 +162,7 @@ impl Encoders {
         secrets: Arc<Secrets>,
         health: Arc<Health>,
         toasts: Arc<Toasts>,
+        on_air: Arc<OnAir>,
         runtime: Handle,
     ) -> Self {
         Self {
@@ -167,6 +170,7 @@ impl Encoders {
             secrets,
             health,
             toasts,
+            on_air,
             runtime,
             #[cfg(debug_assertions)]
             slow_sink: SlowSink::default(),
@@ -207,7 +211,7 @@ impl Encoders {
             return Err(EncoderError::Quitting);
         }
         let encoder_id = config.encoder_id.clone();
-        if let Some(replaced) = running.encoders.remove(&encoder_id) {
+        if let Some(replaced) = self.take(&mut running, &encoder_id) {
             self.retire(&encoder_id, replaced);
         } else if running.encoders.len() >= MAX_ENCODERS as usize {
             self.toasts
@@ -252,7 +256,7 @@ impl Encoders {
     /// Removes the tap of the run it stops, so a start of the same id that comes in between
     /// keeps its own tap.
     pub fn stop(&self, encoder_id: &str) {
-        let stopped = self.lock().encoders.remove(encoder_id);
+        let stopped = self.take(&mut self.lock(), encoder_id);
         if let Some(stopped) = stopped {
             self.retire(encoder_id, stopped);
         }
@@ -263,7 +267,14 @@ impl Encoders {
         let stopped: Vec<_> = {
             let mut running = self.lock();
             running.quitting = true;
-            running.encoders.drain().collect()
+            let encoder_ids: Vec<_> = running.encoders.keys().cloned().collect();
+            encoder_ids
+                .into_iter()
+                .filter_map(|encoder_id| {
+                    let encoder = self.take(&mut running, &encoder_id)?;
+                    Some((encoder_id, encoder))
+                })
+                .collect()
         };
         for (encoder_id, encoder) in stopped {
             self.retire(&encoder_id, encoder);
@@ -273,14 +284,26 @@ impl Encoders {
     /// Stops the encoder of a stream that ended, unless a newer one took its id since.
     fn stop_run(&self, encoder_id: &str, run: u64) {
         let mut running = self.lock();
-        if running
-            .encoders
-            .get(encoder_id)
-            .is_some_and(|encoder| encoder.run == run)
-            && let Some(stopped) = running.encoders.remove(encoder_id)
+        if is_current(&running, encoder_id, run)
+            && let Some(stopped) = self.take(&mut running, encoder_id)
         {
             drop(running);
             self.retire(encoder_id, stopped);
+        }
+    }
+
+    /// Takes the encoder out of the running ones, which takes it off air. Only the current run of
+    /// an id reports to `OnAir`, so a stream that is being stopped can't put it back on.
+    fn take(&self, running: &mut Running, encoder_id: &str) -> Option<RunningEncoder> {
+        let taken = running.encoders.remove(encoder_id)?;
+        self.on_air.set(encoder_id, false);
+        Some(taken)
+    }
+
+    fn report_on_air(&self, encoder_id: &str, run: u64, on_air: bool) {
+        let running = self.lock();
+        if is_current(&running, encoder_id, run) {
+            self.on_air.set(encoder_id, on_air);
         }
     }
 
@@ -296,7 +319,8 @@ impl Encoders {
         let encoder_id = config.encoder_id.clone();
         let failure = match self.password(&config.password_ref).await {
             Some(password) => {
-                self.stream_until_refused(icecast_config(&config, password), &mut bytes)
+                let icecast_config = icecast_config(&config, password);
+                self.stream_until_refused(&encoder_id, run, icecast_config, &mut bytes)
                     .await
             }
             None => "no password is stored for the stream".to_owned(),
@@ -319,6 +343,8 @@ impl Encoders {
 
     async fn stream_until_refused(
         &self,
+        encoder_id: &str,
+        run: u64,
         icecast_config: IcecastConfig,
         bytes: &mut ByteReader,
     ) -> String {
@@ -327,9 +353,13 @@ impl Encoders {
             Ok(routed) => routed,
             Err(err) => return format!("the slow sink relay did not start: {err}"),
         };
-        stream_with_reconnect(&icecast_config, bytes, |_status| {})
-            .await
-            .to_string()
+        let mut has_been_live = false;
+        stream_with_reconnect(&icecast_config, bytes, |status| {
+            has_been_live |= status.state == StreamState::Live;
+            self.report_on_air(encoder_id, run, is_on_air(status.state, has_been_live));
+        })
+        .await
+        .to_string()
     }
 
     fn lock(&self) -> MutexGuard<'_, Running> {
@@ -339,6 +369,23 @@ impl Encoders {
     #[cfg(test)]
     fn is_running(&self, encoder_id: &str) -> bool {
         self.lock().encoders.contains_key(encoder_id)
+    }
+}
+
+fn is_current(running: &Running, encoder_id: &str, run: u64) -> bool {
+    running
+        .encoders
+        .get(encoder_id)
+        .is_some_and(|encoder| encoder.run == run)
+}
+
+/// The rule of the `OnAir` docs: live, or reconnecting after an outage. A stream whose first
+/// connect failed and that retries is still making its first connection.
+fn is_on_air(state: StreamState, has_been_live: bool) -> bool {
+    match state {
+        StreamState::Live => true,
+        StreamState::Reconnecting => has_been_live,
+        StreamState::Connecting | StreamState::Failed => false,
     }
 }
 
@@ -536,6 +583,7 @@ mod tests {
         encoders: Arc<Encoders>,
         secrets: Arc<Secrets>,
         store: Arc<Store>,
+        on_air: Arc<OnAir>,
         runtime: tokio::runtime::Runtime,
         _dir: TempDir,
     }
@@ -572,17 +620,20 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        let on_air = Arc::new(OnAir::default());
         let encoders = Arc::new(Encoders::new(
             audio_engine,
             Arc::clone(&secrets),
             health,
             Arc::new(Toasts::new(Arc::clone(&store))),
+            Arc::clone(&on_air),
             runtime.handle().clone(),
         ));
         Host {
             encoders,
             secrets,
             store,
+            on_air,
             runtime,
             _dir: dir,
         }
@@ -851,6 +902,7 @@ mod tests {
         assert_eq!(first_frame[0], 0xFF);
         assert_eq!(first_frame[1] & 0xFE, 0xFA);
         assert!(host.encoders.is_running("main"));
+        assert!(host.on_air.is_on_air());
     }
 
     #[test]
@@ -862,8 +914,11 @@ mod tests {
         let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
         source.read(4);
 
+        assert!(host.on_air.is_on_air());
+
         host.encoders.stop("main");
 
+        assert!(!host.on_air.is_on_air());
         assert!(source.hung_up());
         assert!(!host.encoders.is_running("main"));
         host.encoders.stop("main");
@@ -902,6 +957,41 @@ mod tests {
 
         assert!(host.encoders.is_running("main"));
         assert_eq!(host.tap_ids(), [1]);
+        wait_until("the new run on air", || host.on_air.is_on_air());
+    }
+
+    #[test]
+    fn a_run_that_was_stopped_cannot_put_its_id_back_on_air() {
+        let host = host();
+        host.store_password("hackme");
+        let (port, _sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.start(config(port, "/live")).unwrap();
+        wait_until("on air", || host.on_air.is_on_air());
+
+        host.encoders.stop("main");
+        host.encoders.report_on_air("main", 0, true);
+
+        assert!(!host.on_air.is_on_air());
+    }
+
+    #[test]
+    fn a_stream_is_on_air_while_live_or_reconnecting_after_an_outage() {
+        let cases = [
+            (StreamState::Connecting, false, false),
+            (StreamState::Live, false, true),
+            (StreamState::Reconnecting, false, false),
+            (StreamState::Reconnecting, true, true),
+            (StreamState::Live, true, true),
+            (StreamState::Failed, true, false),
+        ];
+
+        for (state, has_been_live, on_air) in cases {
+            assert_eq!(
+                is_on_air(state, has_been_live),
+                on_air,
+                "{state:?}, has been live: {has_been_live}"
+            );
+        }
     }
 
     #[test]
@@ -919,6 +1009,7 @@ mod tests {
 
         wait_until("the encoder to stop", || !host.encoders.is_running("main"));
         assert_eq!(host.tap_ids(), Vec::<u64>::new());
+        assert!(!host.on_air.is_on_air());
         if let Ok(source) = sources.recv_timeout(Duration::from_secs(1)) {
             assert!(source.hung_up());
         }
@@ -957,6 +1048,7 @@ mod tests {
         host.start(config(port, "/live")).unwrap();
 
         wait_until("the encoder to stop", || !host.encoders.is_running("main"));
+        assert!(!host.on_air.is_on_air());
     }
 
     #[test]
@@ -996,14 +1088,20 @@ mod tests {
         let port = silent_server.local_addr().unwrap().port();
         let store = Arc::new(Store::new(1));
         let lifecycle = Lifecycle::new();
-        let encoders = crate::start_audio(
-            Ok(Backend::Null),
+        let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+        let health = Arc::new(Health::new(Arc::clone(&store)));
+        let audio_engine =
+            crate::start_audio(Ok(Backend::Null), &lifecycle, &store, &toasts, &health);
+        let encoders = crate::start_encoders(
             &lifecycle,
-            &store,
-            &Arc::new(Toasts::new(Arc::clone(&store))),
-            &Arc::new(Health::new(Arc::clone(&store))),
-            &host.secrets,
-            host.runtime.handle().clone(),
+            Encoders::new(
+                audio_engine,
+                Arc::clone(&host.secrets),
+                health,
+                toasts,
+                Arc::new(OnAir::default()),
+                host.runtime.handle().clone(),
+            ),
         );
         let _entered = host.runtime.enter();
         encoders.start(config(port, "/live")).unwrap();

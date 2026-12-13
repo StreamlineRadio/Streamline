@@ -42,7 +42,6 @@ use streamline_db::Writer;
 #[cfg(debug_assertions)]
 use tauri::Manager;
 
-#[cfg(debug_assertions)]
 use crate::audio::AudioEngine;
 use crate::encoders::Encoders;
 #[cfg(debug_assertions)]
@@ -122,14 +121,17 @@ fn main() {
         health_task.abort()
     });
 
-    let encoders = start_audio(
-        Backend::from_env(),
+    let audio_engine = start_audio(Backend::from_env(), &lifecycle, &store, &toasts, &health);
+    let encoders = start_encoders(
         &lifecycle,
-        &store,
-        &toasts,
-        &health,
-        &secrets,
-        runtime.handle().clone(),
+        Encoders::new(
+            audio_engine,
+            Arc::clone(&secrets),
+            Arc::clone(&health),
+            Arc::clone(&toasts),
+            Arc::clone(&on_air),
+            runtime.handle().clone(),
+        ),
     );
 
     let cache_dir = paths.cache();
@@ -198,16 +200,14 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-/// Starts the engine and the encoders, and stops both at quit: the encoders first.
+/// Starts the engine, and stops it at quit, after the encoders.
 fn start_audio(
     backend: Result<Backend, UnknownBackend>,
     lifecycle: &Lifecycle,
     store: &Arc<Store>,
-    toasts: &Arc<Toasts>,
-    health: &Arc<Health>,
-    secrets: &Arc<Secrets>,
-    runtime: tokio::runtime::Handle,
-) -> Arc<Encoders> {
+    toasts: &Toasts,
+    health: &Health,
+) -> Option<Arc<AudioEngine>> {
     let audio_engine = audio::start(backend, None, store, toasts, health);
     lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", {
         let audio_engine = audio_engine.clone();
@@ -217,13 +217,12 @@ fn start_audio(
             }
         }
     });
-    let encoders = Arc::new(Encoders::new(
-        audio_engine.clone(),
-        Arc::clone(secrets),
-        Arc::clone(health),
-        Arc::clone(toasts),
-        runtime,
-    ));
+    audio_engine
+}
+
+/// Stops the encoders at quit, before the engine.
+fn start_encoders(lifecycle: &Lifecycle, encoders: Encoders) -> Arc<Encoders> {
+    let encoders = Arc::new(encoders);
     lifecycle.on_shutdown(ShutdownStage::Encoders, "encoders", {
         let encoders = Arc::clone(&encoders);
         move || encoders.stop_all()

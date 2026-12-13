@@ -210,6 +210,17 @@ impl OutputSink {
     pub fn buffer_frames(&self) -> Option<u32> {
         self.device.buffer_frames()
     }
+
+    /// The id of the open device, as `list_output_devices` has it.
+    pub fn device_id(&self) -> Option<&str> {
+        self.device.device_id()
+    }
+
+    /// For fault injection: the open device fails like one that was unplugged, and the engine
+    /// moves to the timer. See `DeviceOutput::fail`.
+    pub fn fail(&mut self, device_id: &str) -> Result<(), SinkError> {
+        Ok(self.device.fail(device_id)?)
+    }
 }
 
 #[cfg(test)]

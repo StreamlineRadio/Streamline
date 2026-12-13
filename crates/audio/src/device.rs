@@ -54,6 +54,8 @@ pub enum DeviceError {
     InvalidId(String),
     #[error("no output device {0:?}")]
     NotFound(String),
+    #[error("{0:?} is not the open output device")]
+    NotOpen(String),
     #[error("there is no default output device")]
     NoDefault,
     #[error("the device has no output of two or more channels at 48 kHz in f32, i32 or i16")]
@@ -369,6 +371,8 @@ pub struct DeviceOutput {
     clock: Arc<ClockState>,
     xruns: XrunCounters,
     stream: Option<OpenStream>,
+    /// The id of the device `stream` plays on.
+    device_id: String,
     buffer_frames: Option<u32>,
 }
 
@@ -380,6 +384,7 @@ impl DeviceOutput {
             clock,
             xruns,
             stream: None,
+            device_id: String::new(),
             buffer_frames: None,
         }
     }
@@ -444,6 +449,7 @@ impl DeviceOutput {
             "output device open"
         );
         self.stream = Some(prepared.open_stream);
+        self.device_id = prepared.device;
     }
 
     pub fn close(&mut self) {
@@ -457,6 +463,32 @@ impl DeviceOutput {
     /// The buffer size the host accepted, or `None` when it runs on the host default.
     pub fn buffer_frames(&self) -> Option<u32> {
         self.buffer_frames
+    }
+
+    /// The id of the open device, as `list_output_devices` has it.
+    pub fn device_id(&self) -> Option<&str> {
+        self.stream.as_ref().map(|_| self.device_id.as_str())
+    }
+
+    /// For fault injection: the open device fails like one that was unplugged. Its callbacks stop
+    /// counting and the clock counts it lost, so the engine moves to the timer. Like after a real
+    /// loss, only `close` or a newly started device ends it. `device_id` must be the open device's.
+    pub fn fail(&mut self, device_id: &str) -> Result<(), DeviceError> {
+        if self.backend == Backend::Null {
+            return Err(DeviceError::NullBackend);
+        }
+        match &self.stream {
+            Some(open_stream) if self.device_id == device_id => {
+                open_stream.live.store(false, Ordering::Release);
+                self.clock.lose();
+                tracing::warn!(
+                    device = device_id,
+                    "the output device was failed on purpose"
+                );
+                Ok(())
+            }
+            _ => Err(DeviceError::NotOpen(device_id.to_owned())),
+        }
     }
 }
 
@@ -596,6 +628,32 @@ mod tests {
         assert_eq!(state.source(), ClockSource::Timer);
         assert!(!state.is_lost());
         assert_eq!(output.buffer_frames(), None);
+    }
+
+    #[test]
+    fn the_null_backend_has_no_device_to_fail() {
+        let state = ClockState::new();
+        let mut output = DeviceOutput::new(Backend::Null, state.clone(), XrunCounters::default());
+
+        assert!(matches!(
+            output.fail("alsa:hw:0,0"),
+            Err(DeviceError::NullBackend)
+        ));
+        assert!(!state.is_lost());
+    }
+
+    #[test]
+    fn a_device_that_is_not_open_cannot_fail() {
+        let state = ClockState::new();
+        let mut output = DeviceOutput::new(Backend::Device, state.clone(), XrunCounters::default());
+
+        let error = output.fail("alsa:hw:0,0").unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "\"alsa:hw:0,0\" is not the open output device"
+        );
+        assert!(!state.is_lost());
     }
 
     #[test]

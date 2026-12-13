@@ -22,7 +22,6 @@ describe('the app', () => {
 
 	before(
 		async () => {
-			// Nothing reads the backend yet: #503 adds the check that the engine honours it.
 			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null' } });
 		},
 		{ timeout: 120_000 }
@@ -38,6 +37,27 @@ describe('the app', () => {
 			async () => (await app.ui.text('h1')) === 'Streamline',
 			SHELL_TIMEOUT_MS
 		);
+	});
+
+	it('runs the engine on the null backend without an output device', async () => {
+		const engine = await waitUntil(
+			'the engine to render',
+			async () => {
+				const stats = await app.inspect.call('stats');
+				return isRecord(stats) && isRecord(stats.engine) && Number(stats.engine.blocks) > 0
+					? stats.engine
+					: false;
+			},
+			STORE_TIMEOUT_MS
+		);
+
+		assert.equal(engine.outputDevice, null);
+		await assert.rejects(
+			app.inspect.call('drop_device', { id: 'alsa:hw:0,0' }),
+			/the null backend has no output devices/
+		);
+		assert.equal(await app.inspect.call('slow_sink', { kbps: 32 }), null);
+		assert.equal(await app.inspect.call('slow_sink', { kbps: null }), null);
 	});
 
 	it('puts a fixture in its test library', async () => {

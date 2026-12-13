@@ -1,0 +1,837 @@
+//! The encoders the app runs. Each reads a tap on the engine's out, encodes MP3 on its own
+//! thread and streams it to an Icecast server. `encoder_start` carries the whole config: the app
+//! starts no encoder by itself.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use streamline_audio::tap::TapReader;
+use streamline_audio::{BLOCK_FRAMES, CHANNELS};
+use streamline_core::health::Health;
+use streamline_core::secrets::Secrets;
+use streamline_db::encoder_configs::EncoderConfig;
+use streamline_encode::{
+    BitrateMode, ByteReader, ConfigField, Encoder, Mp3Codec, PcmFormat, PcmWriter, validate_config,
+};
+use streamline_stream::{IcecastConfig, stream_with_reconnect};
+use tauri::{AppHandle, Manager, Runtime, State};
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+
+use crate::audio::AudioEngine;
+#[cfg(debug_assertions)]
+use crate::slow_sink::SlowSink;
+
+/// How often the blocks on an encoder's tap move into its PCM ring.
+const PUMP_INTERVAL: Duration = Duration::from_millis(10);
+/// The Icecast source user when the config names none.
+const DEFAULT_USERNAME: &str = "source";
+
+/// An MP3 stream to an Icecast server.
+#[derive(Debug, Clone, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamConfig {
+    pub encoder_id: String,
+    pub bitrate_kbps: u32,
+    pub sample_rate: u32,
+    /// 1 or 2.
+    pub channels: u16,
+    pub host: String,
+    pub port: u16,
+    /// Starts with `/`.
+    pub mount: String,
+    /// `source` when there is none.
+    pub username: Option<String>,
+    /// The ref `secret_store` stored the password under. The stream reads the password itself.
+    pub password_ref: String,
+    pub public_listing: bool,
+    pub stream_name: Option<String>,
+    pub description: Option<String>,
+    pub genre: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum EncoderError {
+    /// What is wrong with the config, per field. Nothing started.
+    Invalid {
+        fields: Vec<InvalidField>,
+    },
+    /// The app runs without an audio engine.
+    NoEngine,
+    /// The app is quitting.
+    Quitting,
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct InvalidField {
+    /// The `StreamConfig` field, in camel case.
+    pub field: String,
+    pub message: String,
+}
+
+/// Starts the stream of `config`, in place of a running one with the same encoder id. A stream
+/// that the server refuses for good (a wrong password, a forbidden source, no such mount), or
+/// that has no stored password, stops its encoder and is gone.
+#[tauri::command]
+pub async fn encoder_start(
+    encoders: State<'_, Arc<Encoders>>,
+    config: StreamConfig,
+) -> Result<(), EncoderError> {
+    let encoders = Arc::clone(&encoders);
+    blocking(move || encoders.start(config)).await
+}
+
+/// Stops the stream and the encoder. An id that isn't running is left alone.
+#[tauri::command]
+pub async fn encoder_stop<R: Runtime>(app: AppHandle<R>, encoder_id: String) {
+    let encoders = Arc::clone(&app.state::<Arc<Encoders>>());
+    blocking(move || encoders.stop(&encoder_id)).await
+}
+
+/// Stopping an encoder waits for its thread to flush.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .expect("the encoder work does not panic")
+}
+
+pub struct Encoders {
+    audio_engine: Option<Arc<AudioEngine>>,
+    secrets: Arc<Secrets>,
+    health: Arc<Health>,
+    runtime: Handle,
+    #[cfg(debug_assertions)]
+    slow_sink: SlowSink,
+    running: Mutex<Running>,
+}
+
+#[derive(Default)]
+struct Running {
+    encoders: HashMap<String, RunningEncoder>,
+    /// Tells a stream that ended apart from a newer one with the same encoder id.
+    next_run: u64,
+    quitting: bool,
+}
+
+/// Dropping it stops the stream, then the encoder, which encodes what is left in its ring.
+struct RunningEncoder {
+    run: u64,
+    stream: JoinHandle<()>,
+    pump: JoinHandle<()>,
+    _encoder: Encoder,
+}
+
+impl Drop for RunningEncoder {
+    fn drop(&mut self) {
+        self.stream.abort();
+        self.pump.abort();
+    }
+}
+
+impl Encoders {
+    pub fn new(
+        audio_engine: Option<Arc<AudioEngine>>,
+        secrets: Arc<Secrets>,
+        health: Arc<Health>,
+        runtime: Handle,
+    ) -> Self {
+        Self {
+            audio_engine,
+            secrets,
+            health,
+            runtime,
+            #[cfg(debug_assertions)]
+            slow_sink: SlowSink::default(),
+            running: Mutex::default(),
+        }
+    }
+
+    /// The limit every stream goes through, for dev-inspect's `slow_sink`.
+    #[cfg(debug_assertions)]
+    pub fn slow_sink(&self) -> SlowSink {
+        self.slow_sink.clone()
+    }
+
+    pub fn start(self: &Arc<Self>, config: StreamConfig) -> Result<(), EncoderError> {
+        check(&config)?;
+        let audio_engine = self.audio_engine.as_ref().ok_or(EncoderError::NoEngine)?;
+        let mut running = self.lock();
+        if running.quitting {
+            return Err(EncoderError::Quitting);
+        }
+        let encoder_id = config.encoder_id.clone();
+        if let Some(replaced) = running.encoders.remove(&encoder_id) {
+            self.retire(&encoder_id, replaced);
+        }
+
+        let format = PcmFormat {
+            sample_rate: config.sample_rate,
+            channels: usize::from(config.channels),
+        };
+        let codec =
+            Mp3Codec::new(config.bitrate_kbps, BitrateMode::Constant, format).map_err(failed)?;
+        let counters = self.health.add_encoder(&encoder_id);
+        let tap_dropped_blocks = Arc::new(AtomicU64::new(0));
+        let status_tap_dropped_blocks = Arc::clone(&tap_dropped_blocks);
+        let (encoder, pcm, bytes) = Encoder::start(Box::new(codec), move |status| {
+            let tap_dropped_frames =
+                status_tap_dropped_blocks.load(Ordering::Relaxed) * BLOCK_FRAMES as u64;
+            counters.record_dropouts(
+                status.dropouts.pcm + tap_dropped_frames,
+                status.dropouts.net,
+            );
+            counters.record_buffering_events(status.buffering_events);
+        })
+        .map_err(failed)?;
+        let tap = audio_engine.add_tap(&encoder_id).map_err(failed)?;
+
+        let run = running.next_run;
+        running.next_run += 1;
+        let pump = self.runtime.spawn(pump(tap, pcm, tap_dropped_blocks));
+        let stream = self
+            .runtime
+            .spawn(Arc::clone(self).stream(config, run, bytes));
+        running.encoders.insert(
+            encoder_id.clone(),
+            RunningEncoder {
+                run,
+                stream,
+                pump,
+                _encoder: encoder,
+            },
+        );
+        tracing::info!(encoder_id, "encoder started");
+        Ok(())
+    }
+
+    pub fn stop(&self, encoder_id: &str) {
+        let stopped = self.lock().encoders.remove(encoder_id);
+        if let Some(stopped) = stopped {
+            self.retire(encoder_id, stopped);
+        }
+    }
+
+    /// At quit: stops every encoder, and refuses to start another.
+    pub fn stop_all(&self) {
+        let stopped: Vec<_> = {
+            let mut running = self.lock();
+            running.quitting = true;
+            running.encoders.drain().collect()
+        };
+        for (encoder_id, encoder) in stopped {
+            self.retire(&encoder_id, encoder);
+        }
+    }
+
+    /// Stops the encoder of a stream that ended, unless a newer one took its id since.
+    fn stop_run(&self, encoder_id: &str, run: u64) {
+        let mut running = self.lock();
+        if running
+            .encoders
+            .get(encoder_id)
+            .is_some_and(|encoder| encoder.run == run)
+            && let Some(stopped) = running.encoders.remove(encoder_id)
+        {
+            drop(running);
+            self.retire(encoder_id, stopped);
+        }
+    }
+
+    fn retire(&self, encoder_id: &str, encoder: RunningEncoder) {
+        if let Some(audio_engine) = &self.audio_engine {
+            audio_engine.remove_tap(encoder_id);
+        }
+        drop(encoder);
+        tracing::info!(encoder_id, "encoder stopped");
+    }
+
+    async fn stream(self: Arc<Self>, config: StreamConfig, run: u64, mut bytes: ByteReader) {
+        let encoder_id = config.encoder_id.clone();
+        let failure = match self.password(&config.password_ref).await {
+            Some(password) => {
+                self.stream_until_refused(icecast_config(&config, password), &mut bytes)
+                    .await
+            }
+            None => "no password is stored for the stream".to_owned(),
+        };
+        tracing::error!(encoder_id, %failure, "the stream ended, so its encoder stops");
+        let encoders = Arc::clone(&self);
+        self.runtime
+            .spawn_blocking(move || encoders.stop_run(&encoder_id, run));
+    }
+
+    /// The keychain may wait on its unlock prompt.
+    async fn password(&self, password_ref: &str) -> Option<SecretString> {
+        let secrets = Arc::clone(&self.secrets);
+        let password_ref = password_ref.to_owned();
+        tokio::task::spawn_blocking(move || secrets.resolve(&password_ref))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn stream_until_refused(
+        &self,
+        icecast_config: IcecastConfig,
+        bytes: &mut ByteReader,
+    ) -> String {
+        #[cfg(debug_assertions)]
+        let (icecast_config, _relay) = match self.slow_sink.route(icecast_config).await {
+            Ok(routed) => routed,
+            Err(err) => return format!("the slow sink relay did not start: {err}"),
+        };
+        stream_with_reconnect(&icecast_config, bytes, |_status| {})
+            .await
+            .to_string()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Running> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    fn is_running(&self, encoder_id: &str) -> bool {
+        self.lock().encoders.contains_key(encoder_id)
+    }
+}
+
+fn failed(err: impl ToString) -> EncoderError {
+    EncoderError::Failed {
+        message: err.to_string(),
+    }
+}
+
+/// Moves the blocks on the tap into the encoder's PCM ring, interleaved.
+async fn pump(mut tap: TapReader, mut pcm: PcmWriter, tap_dropped_blocks: Arc<AtomicU64>) {
+    let mut interleaved = [0.0; BLOCK_FRAMES * CHANNELS];
+    let mut ticker = tokio::time::interval(PUMP_INTERVAL);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        while let Some(block) = tap.pop() {
+            for (frame, samples) in interleaved
+                .as_chunks_mut::<CHANNELS>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                for (channel, sample) in samples.iter_mut().enumerate() {
+                    *sample = block[channel][frame];
+                }
+            }
+            pcm.push(&interleaved);
+        }
+        tap_dropped_blocks.store(tap.dropped_blocks(), Ordering::Relaxed);
+    }
+}
+
+fn icecast_config(config: &StreamConfig, password: SecretString) -> IcecastConfig {
+    IcecastConfig {
+        host: config.host.clone(),
+        port: config.port,
+        mount: config.mount.clone(),
+        username: config
+            .username
+            .clone()
+            .unwrap_or_else(|| DEFAULT_USERNAME.to_owned()),
+        password,
+        content_type: "audio/mpeg".to_owned(),
+        stream_name: config.stream_name.clone(),
+        description: config.description.clone(),
+        genre: config.genre.clone(),
+        url: config.url.clone(),
+        public_listing: config.public_listing,
+        bitrate_kbps: config.bitrate_kbps,
+        sample_rate: config.sample_rate,
+        channels: config.channels,
+    }
+}
+
+fn check(config: &StreamConfig) -> Result<(), EncoderError> {
+    let encoder_config = EncoderConfig {
+        id: config.encoder_id.clone(),
+        name: String::new(),
+        kind: "icecast".to_owned(),
+        format: "mp3".to_owned(),
+        bitrate_kbps: config.bitrate_kbps,
+        sample_rate: config.sample_rate,
+        channels: config.channels,
+        host: Some(config.host.clone()),
+        port: Some(config.port),
+        mount: Some(config.mount.clone()),
+        username: config.username.clone(),
+        password_ref: Some(config.password_ref.clone()),
+        public_listing: config.public_listing,
+        stream_name: config.stream_name.clone(),
+        description: config.description.clone(),
+        genre: config.genre.clone(),
+        url: config.url.clone(),
+        path_template: None,
+        rotate_every_minutes: None,
+        auto_start: false,
+        last_started_at: None,
+    };
+    validate_config(&encoder_config).map_err(|errors| EncoderError::Invalid {
+        fields: errors
+            .iter()
+            .map(|error| InvalidField {
+                field: field_name(error.field()).to_owned(),
+                message: error.to_string(),
+            })
+            .collect(),
+    })
+}
+
+/// Only the fields `StreamConfig` has come up: it is always MP3 to Icecast.
+fn field_name(field: ConfigField) -> &'static str {
+    match field {
+        ConfigField::Kind => "kind",
+        ConfigField::Format => "format",
+        ConfigField::Bitrate => "bitrateKbps",
+        ConfigField::SampleRate => "sampleRate",
+        ConfigField::Channels => "channels",
+        ConfigField::Host => "host",
+        ConfigField::Port => "port",
+        ConfigField::Mount => "mount",
+        ConfigField::StreamName => "streamName",
+        ConfigField::Description => "description",
+        ConfigField::Genre => "genre",
+        ConfigField::Url => "url",
+        ConfigField::PathTemplate => "pathTemplate",
+        ConfigField::RotateEveryMinutes => "rotateEveryMinutes",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
+    use serde_json::{Value, json};
+    use streamline_audio::backend::Backend;
+    use streamline_core::secrets::{Keychain, KeychainError};
+    use streamline_core::store::Store;
+    use streamline_core::toasts::Toasts;
+    use streamline_db::Writer;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const PASSWORD_REF: &str = "encoder:main";
+
+    /// A keychain that is always locked, so a stored password stays in memory.
+    struct LockedKeychain;
+
+    impl Keychain for LockedKeychain {
+        fn set(&self, _secret_ref: &str, _password: &SecretString) -> Result<(), KeychainError> {
+            Err(KeychainError::Locked)
+        }
+
+        fn get(&self, _secret_ref: &str) -> Result<SecretString, KeychainError> {
+            Err(KeychainError::Locked)
+        }
+
+        fn delete(&self, _secret_ref: &str) -> Result<(), KeychainError> {
+            Ok(())
+        }
+    }
+
+    struct Host {
+        encoders: Arc<Encoders>,
+        secrets: Arc<Secrets>,
+        runtime: tokio::runtime::Runtime,
+        _dir: TempDir,
+    }
+
+    fn host() -> Host {
+        host_with(true)
+    }
+
+    fn host_with(with_engine: bool) -> Host {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("streamline.db");
+        let secrets = Arc::new(
+            Secrets::open(
+                Box::new(LockedKeychain),
+                Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap())),
+                streamline_db::open(&db_path).unwrap(),
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(Store::new(1));
+        let health = Arc::new(Health::new(Arc::clone(&store)));
+        let audio_engine = with_engine
+            .then(|| {
+                crate::audio::start(
+                    Ok(Backend::Null),
+                    None,
+                    &store,
+                    &Toasts::new(Arc::clone(&store)),
+                    &health,
+                )
+            })
+            .flatten();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let encoders = Arc::new(Encoders::new(
+            audio_engine,
+            Arc::clone(&secrets),
+            health,
+            runtime.handle().clone(),
+        ));
+        Host {
+            encoders,
+            secrets,
+            runtime,
+            _dir: dir,
+        }
+    }
+
+    impl Host {
+        fn store_password(&self, password: &str) {
+            self.secrets
+                .store(PASSWORD_REF, SecretString::from(password))
+                .unwrap();
+        }
+
+        fn start(&self, config: StreamConfig) -> Result<(), EncoderError> {
+            let _entered = self.runtime.enter();
+            self.encoders.start(config)
+        }
+    }
+
+    fn config(port: u16, mount: &str) -> StreamConfig {
+        StreamConfig {
+            encoder_id: "main".to_owned(),
+            bitrate_kbps: 128,
+            sample_rate: 44_100,
+            channels: 2,
+            host: "127.0.0.1".to_owned(),
+            port,
+            mount: mount.to_owned(),
+            username: None,
+            password_ref: PASSWORD_REF.to_owned(),
+            public_listing: false,
+            stream_name: Some("Test FM".to_owned()),
+            description: None,
+            genre: None,
+            url: None,
+        }
+    }
+
+    /// A source connection to a fake Icecast server: its request head, then the audio.
+    struct Source {
+        head: String,
+        reader: BufReader<TcpStream>,
+    }
+
+    impl Source {
+        fn read(&mut self, count: usize) -> Vec<u8> {
+            let mut bytes = vec![0; count];
+            self.reader.read_exact(&mut bytes).unwrap();
+            bytes
+        }
+
+        /// Whether the source hung up within a few seconds.
+        fn hung_up(mut self) -> bool {
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut rest = Vec::new();
+            self.reader.read_to_end(&mut rest).is_ok()
+        }
+    }
+
+    /// Answers the first source with `status_line` and hands it over.
+    fn fake_icecast(status_line: &'static str) -> (u16, mpsc::Receiver<Source>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sources, accepted) = mpsc::channel();
+        thread::spawn(move || {
+            let (connection, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(connection);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut head).unwrap() == 0 {
+                    return;
+                }
+            }
+            write!(reader.get_mut(), "{status_line}\r\n\r\n").unwrap();
+            let _ = sources.send(Source { head, reader });
+        });
+        (port, accepted)
+    }
+
+    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn the_config_is_checked_per_field_before_anything_starts() {
+        let host = host();
+
+        let refused = host.start(StreamConfig {
+            sample_rate: 8_000,
+            ..config(0, "live")
+        });
+
+        assert_eq!(
+            serde_json::to_value(refused.unwrap_err()).unwrap(),
+            json!({"kind": "invalid", "fields": [
+                {"field": "sampleRate", "message": "8000 Hz is not a supported sample rate"},
+                {"field": "port", "message": "the port must be between 1 and 65535"},
+                {"field": "mount", "message": "the mount must start with / and have a name"}
+            ]})
+        );
+        assert!(!host.encoders.is_running("main"));
+    }
+
+    #[test]
+    fn without_an_engine_no_encoder_starts() {
+        let host = host_with(false);
+
+        assert_eq!(host.start(config(1, "/live")), Err(EncoderError::NoEngine));
+    }
+
+    #[test]
+    fn the_encoder_streams_the_engine_out_as_mp3() {
+        let host = host();
+        host.store_password("hackme");
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+
+        host.start(config(port, "/live")).unwrap();
+        let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        let first_frame = source.read(4);
+
+        assert!(
+            source.head.starts_with("PUT /live HTTP/1.1\r\n"),
+            "{}",
+            source.head
+        );
+        assert!(
+            source
+                .head
+                .contains("Authorization: Basic c291cmNlOmhhY2ttZQ==\r\n")
+        );
+        assert!(source.head.contains("ice-name: Test FM\r\n"));
+        assert!(
+            source.head.contains(
+                "ice-audio-info: ice-bitrate=128;ice-samplerate=44100;ice-channels=2\r\n"
+            )
+        );
+        // An MP3 frame header: 11 bits of sync, then MPEG-1 Layer III.
+        assert_eq!(first_frame[0], 0xFF);
+        assert_eq!(first_frame[1] & 0xFE, 0xFA);
+        assert!(host.encoders.is_running("main"));
+    }
+
+    #[test]
+    fn stopping_hangs_up_and_frees_the_id() {
+        let host = host();
+        host.store_password("hackme");
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.start(config(port, "/live")).unwrap();
+        let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        source.read(4);
+
+        host.encoders.stop("main");
+
+        assert!(source.hung_up());
+        assert!(!host.encoders.is_running("main"));
+        host.encoders.stop("main");
+    }
+
+    #[test]
+    fn starting_an_id_again_replaces_its_stream() {
+        let host = host();
+        host.store_password("hackme");
+        let (first_port, first_sources) = fake_icecast("HTTP/1.1 100 Continue");
+        let (second_port, second_sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.start(config(first_port, "/live")).unwrap();
+        let mut first = first_sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        first.read(4);
+
+        host.start(config(second_port, "/live")).unwrap();
+        let mut second = second_sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+
+        assert!(first.hung_up());
+        assert_eq!(second.read(1), [0xFF]);
+        assert!(host.encoders.is_running("main"));
+    }
+
+    #[test]
+    fn a_refused_password_stops_the_encoder() {
+        let host = host();
+        host.store_password("wrong");
+        let (port, _sources) = fake_icecast("HTTP/1.1 401 Unauthorized");
+
+        host.start(config(port, "/live")).unwrap();
+
+        wait_until("the encoder to stop", || !host.encoders.is_running("main"));
+    }
+
+    #[test]
+    fn without_a_stored_password_the_encoder_stops() {
+        let host = host();
+        let (port, _sources) = fake_icecast("HTTP/1.1 100 Continue");
+
+        host.start(config(port, "/live")).unwrap();
+
+        wait_until("the encoder to stop", || !host.encoders.is_running("main"));
+    }
+
+    #[test]
+    fn after_quit_every_encoder_is_stopped_and_none_starts() {
+        let host = host();
+        host.store_password("hackme");
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.start(config(port, "/live")).unwrap();
+        let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        source.read(4);
+
+        host.encoders.stop_all();
+
+        assert!(source.hung_up());
+        assert!(!host.encoders.is_running("main"));
+        assert_eq!(
+            host.start(config(port, "/live")),
+            Err(EncoderError::Quitting)
+        );
+    }
+
+    /// The mounts the Icecast test server lists with a live source.
+    fn live_mounts(icecast: &streamline_test_servers::Icecast) -> Vec<String> {
+        let mut connection = TcpStream::connect((icecast.host.as_str(), icecast.port)).unwrap();
+        connection
+            .write_all(b"GET /status-json.xsl HTTP/1.0\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        connection.read_to_string(&mut response).unwrap();
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let stats: Value = serde_json::from_str(body).unwrap();
+        let sources = match &stats["icestats"]["source"] {
+            Value::Array(sources) => sources.clone(),
+            source @ Value::Object(_) => vec![source.clone()],
+            _ => Vec::new(),
+        };
+        sources
+            .iter()
+            .filter_map(|source| {
+                let listen_url = source["listenurl"].as_str()?;
+                let path_start = listen_url.find("://")? + 3;
+                let mount_start = path_start + listen_url[path_start..].find('/')?;
+                Some(listen_url[mount_start..].to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn with_the_icecast_test_server_the_stream_shows_up_on_the_mount() {
+        let Some(icecast) = streamline_test_servers::icecast() else {
+            return;
+        };
+        let host = host();
+        host.store_password(&icecast.source_password);
+        let mount = format!("/app-wiring-{}", std::process::id());
+
+        host.start(config(icecast.port, &mount)).unwrap();
+        wait_until("the mount to go live", || {
+            live_mounts(&icecast).contains(&mount)
+        });
+        host.encoders.stop("main");
+
+        wait_until("the mount to go away", || {
+            !live_mounts(&icecast).contains(&mount)
+        });
+    }
+
+    #[test]
+    fn the_webview_starts_and_stops_a_stream_and_reads_why_it_was_refused() {
+        use tauri::ipc::{CallbackFn, InvokeBody};
+        use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
+        use tauri::webview::InvokeRequest;
+
+        let host = host();
+        host.store_password("hackme");
+        let (port, _sources) = fake_icecast("HTTP/1.1 100 Continue");
+        let app = mock_builder()
+            .manage(Arc::clone(&host.encoders))
+            .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
+            .build(mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview builds");
+        let invoke = |command: &str, args: Value| {
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: command.into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: crate::ipc::WEBVIEW_ORIGIN.parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .map(|body| body.deserialize::<Value>().unwrap())
+        };
+        let mut config = json!({
+            "encoderId": "main",
+            "bitrateKbps": 128,
+            "sampleRate": 48000,
+            "channels": 2,
+            "host": "127.0.0.1",
+            "port": port,
+            "mount": "no-slash",
+            "passwordRef": PASSWORD_REF,
+            "publicListing": false
+        });
+
+        let refused = invoke("encoder_start", json!({ "config": config }));
+        config["mount"] = json!("/live");
+        let started = invoke("encoder_start", json!({ "config": config }));
+        let running = host.encoders.is_running("main");
+        let stopped = invoke("encoder_stop", json!({ "encoderId": "main" }));
+
+        assert_eq!(
+            refused.unwrap_err(),
+            json!({"kind": "invalid", "fields": [
+                {"field": "mount", "message": "the mount must start with / and have a name"}
+            ]})
+        );
+        assert_eq!(started, Ok(Value::Null));
+        assert!(running);
+        assert_eq!(stopped, Ok(Value::Null));
+        assert!(!host.encoders.is_running("main"));
+    }
+}

@@ -23,6 +23,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
     Builder::<R>::new()
         .commands(collect_commands![
             app_version,
+            crate::encoders::encoder_start,
+            crate::encoders::encoder_stop::<R>,
             crate::layouts::layout_list,
             crate::layouts::layout_load,
             crate::layouts::layout_active::<R>,

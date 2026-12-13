@@ -7,5 +7,6 @@
 	"deck_load_failed_unsupported": "Kan {file} niet laden: dit is geen audioformaat dat Streamline kan afspelen.",
 	"deck_load_failed_unsupported_codec": "Kan {file} niet laden: Streamline kan de audio in dit bestand niet decoderen.",
 	"deck_load_failed_no_audio": "Kan {file} niet laden: er zit geen audio in het bestand.",
-	"deck_load_failed_corrupt": "Kan {file} niet laden: het bestand is beschadigd."
+	"deck_load_failed_corrupt": "Kan {file} niet laden: het bestand is beschadigd.",
+	"audio_output_unavailable": "Streamline kon de audio-uitvoer niet openen en draait zonder audio: {reason}"
 }

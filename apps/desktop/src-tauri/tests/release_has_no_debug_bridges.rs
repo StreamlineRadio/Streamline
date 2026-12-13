@@ -7,12 +7,13 @@ use std::path::Path;
 use std::process::Command;
 
 /// Strings from the code of each debug-only tool. The first two are dev-inspect's: the file it
-/// writes for clients, and the name of one of its fault injection methods. The MCP bridge's
-/// permission names stay in release builds, because tauri-build reads the permissions of every
-/// dependency. Its code is what must not: the log line is from its setup, the other from the
-/// script it injects into every webview.
+/// writes for clients (`DISCOVERY_FILE`, which release builds don't have, so it is spelled out
+/// and the check on the debug binary catches a rename), and the name of one of its fault injection
+/// methods. The MCP bridge's permission names stay in release builds, because tauri-build reads
+/// the permissions of every dependency. Its code is what must not: the log line is from its
+/// setup, the other from the script it injects into every webview.
 const DEBUG_ONLY_MARKERS: [&str; 4] = [
-    streamline_dev_inspect::DISCOVERY_FILE,
+    "dev-inspect.json",
     "stall_db_writer",
     "MCP Bridge plugin initialized",
     "__MCP_BRIDGE_READY__",
@@ -27,12 +28,14 @@ fn contains(binary: &[u8], needle: &str) -> bool {
 #[test]
 #[ignore = "builds the whole app in release mode"]
 fn release_binary_has_no_debug_bridges() {
-    let debug_binary = std::fs::read(env!("CARGO_BIN_EXE_streamline")).unwrap();
-    for marker in DEBUG_ONLY_MARKERS {
-        assert!(
-            contains(&debug_binary, marker),
-            "{marker:?} is missing from the debug binary, so this test can't see it"
-        );
+    if cfg!(debug_assertions) {
+        let debug_binary = std::fs::read(env!("CARGO_BIN_EXE_streamline")).unwrap();
+        for marker in DEBUG_ONLY_MARKERS {
+            assert!(
+                contains(&debug_binary, marker),
+                "{marker:?} is missing from the debug binary, so this test can't see it"
+            );
+        }
     }
 
     let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("release-check");

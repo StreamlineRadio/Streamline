@@ -180,8 +180,6 @@ impl<S: Subscriber> Layer<S> for RealtimeGuard {
 mod tests {
     use super::*;
 
-    use std::thread;
-
     #[test]
     fn masks_the_password_in_a_url() {
         assert_eq!(
@@ -305,6 +303,8 @@ mod tests {
     #[test]
     #[cfg(debug_assertions)]
     fn a_realtime_thread_that_logs_panics_in_debug_builds() {
+        use std::thread;
+
         let logged_from_realtime = thread::spawn(|| {
             let subscriber = tracing_subscriber::registry().with(RealtimeGuard);
             tracing::subscriber::with_default(subscriber, || {

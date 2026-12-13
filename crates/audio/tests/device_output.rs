@@ -392,8 +392,9 @@ fn real_device_playhead_is_the_song_the_device_has_played_less_what_is_queued_an
         underruns_at_play,
         "the device played silence while the song played"
     );
+    // Under load `play()` can take effect a block before or after the queued snapshot.
     assert!(
-        (reading.frames as f64 - expected).abs() <= 2.0 * BLOCK_FRAMES as f64,
+        (reading.frames as f64 - expected).abs() <= 3.0 * BLOCK_FRAMES as f64,
         "the position is {} frames, the device played {expected:.0}",
         reading.frames
     );

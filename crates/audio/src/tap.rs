@@ -21,6 +21,7 @@ pub const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
 /// Creates a tap whose ring holds `capacity` blocks, and the reader of its ring. Attach the
 /// handle to a node of every graph that should feed the reader, with `GraphBuilder::tap`.
 pub fn tap_ring(capacity: usize) -> (TapHandle, TapReader) {
+    assert!(capacity > 0, "a tap ring holds at least one block");
     let (writer, reader) = block_ring(capacity);
     let dropped = Arc::new(AtomicU64::new(0));
     (
@@ -132,6 +133,12 @@ mod tests {
         assert_eq!(reader.dropped_blocks(), 1);
         assert_eq!(reader.pop(), Some(filled(2.0)));
         assert_eq!(reader.pop(), Some(filled(3.0)));
+    }
+
+    #[test]
+    #[should_panic(expected = "a tap ring holds at least one block")]
+    fn a_ring_that_holds_no_block_is_refused() {
+        tap_ring(0);
     }
 
     #[test]

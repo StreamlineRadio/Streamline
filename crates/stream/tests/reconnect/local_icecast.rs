@@ -15,6 +15,7 @@ use streamline_stream::{StreamError, StreamState};
 use streamline_test_servers::Icecast;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
+use tokio::sync::Mutex;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::sleep;
 
@@ -23,6 +24,10 @@ use crate::support::{
     FrameNumbers, MP3_KBPS, Source, assert_the_encoder_runs_on, eventually, icecast_config,
     mp3_codec, spawn_stream, statuses, times_in,
 };
+
+/// `dev/docker-compose.test.yml` limits the server to 2 sources, and Icecast may free a source a
+/// moment after it hangs up. Tests that put sources on it take turns.
+static SOURCES: Mutex<()> = Mutex::const_new(());
 
 fn mount(name: &str) -> String {
     format!("/str06-{name}-{}", process::id())
@@ -147,6 +152,7 @@ async fn restarting_icecast_reconnects_the_encoder_without_restarting() {
     let Some(icecast) = streamline_test_servers::icecast() else {
         return;
     };
+    let _turn = SOURCES.lock().await;
     let mount = mount("restart");
     let proxy_port = free_port();
     let proxy = Proxy::start(proxy_port, icecast.port, false).await;
@@ -200,6 +206,7 @@ async fn a_slow_sink_counts_dropouts_net_while_the_stream_stays_live() {
     let Some(icecast) = streamline_test_servers::icecast() else {
         return;
     };
+    let _turn = SOURCES.lock().await;
     let mount = mount("slow");
     let proxy_port = free_port();
     let proxy = Proxy::start(proxy_port, icecast.port, true).await;

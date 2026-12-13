@@ -430,12 +430,7 @@ mod tests {
     #[test]
     fn a_tap_on_the_output_node_gets_what_the_graph_outputs() {
         let (tap, mut reader) = tap_ring(8);
-        let mut builder = GraphBuilder::new();
-        let source = builder.add(Constant(0.25));
-        let output_node = builder.add(Gain(2.0));
-        builder.connect(source, output_node);
-        builder.tap(output_node, &tap);
-        let mut graph = builder.compile(output_node).unwrap();
+        let mut graph = tapped(&tap);
 
         graph.render();
 

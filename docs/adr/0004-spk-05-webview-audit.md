@@ -125,6 +125,8 @@ From the docs, not measured:
 
 ## Consequences
 
+- Built so far: every Tauri command in `apps/desktop/src-tauri` is `async` except `app_version`, which only returns the version (decision 2). Nothing else from the decision is built: no meter canvas, no per-platform drag-drop handler, no key listener, and the app doesn't set the DMABUF variable.
+- Open issues that take the decision: UIH-05 (#302) for drags and drops, HK-01 (#328) and HK-04 (#331) for keys, SHL-13 (#318) for pop-outs, SDK-02 (#361) for the meter canvas in the module UI host, PKG-06 (#380) for the dependency list.
 - SDK-02 and the module UI host: the host gives each window one meter canvas, and modules register their meters on it through the host API instead of drawing their own.
 - CORE and plugin host code register commands that can block as `async`.
 - The window builder sets the drag-drop handler per platform: on for Linux and macOS, off plus the WebView2 bridge on Windows. The UI should see one "files dropped" shape (paths plus position) in every window, whichever way it arrived. Tauri's own IPC handler also receives the bridge's `postMessageWithAdditionalObjects` message, fails to parse it and logs a console error on every drop; UIH-05 needs a way around that. The bridge goes away when tauri-apps/tauri#15861 lands; macOS song drags come when tauri-apps/tauri#16373 is released.
@@ -135,6 +137,7 @@ From the docs, not measured:
 
 ## Open questions
 
+- No issue builds decision 6, the DMABUF default and its setting. PKG-06 (#380) only documents the workaround.
 - The DMABUF blank-window bug needs a check on a real session with the affected driver.
 - macOS drag and drop is not measured. Check song drags and file drops on a real Mac once tauri-apps/tauri#16373 is in a release.
 - The Windows and macOS numbers come from shared runner VMs. A run on real hardware would firm up the meter and memory numbers.

@@ -2,16 +2,18 @@
 //! as the `streamline:health@1` store interface.
 //!
 //! Other threads keep the counters health reads: the engine's late blocks and device underruns,
-//! the encoders' dropouts and the stream outages that skipped audio. They only go up and never
-//! reset, so a sample takes the difference between two reads, and the real-time threads only ever
-//! do relaxed atomic adds. Health runs on a tokio task and never calls into them.
+//! the encoders' dropouts, the stream outages that skipped audio and the jobs the background pool
+//! refused. They only go up and never reset, so a sample takes the difference between two reads,
+//! and the real-time threads only ever do relaxed atomic adds. Health runs on a tokio task and
+//! never calls into them.
 //!
 //! The CPU figure is the CPU time of the whole process, every thread of it, as a share of what
 //! all its logical cores could have done.
 //!
 //! The warning flag is up while the last 60 seconds hold a late block, a device underrun, a
 //! dropout or a stream outage that skipped audio. A busy CPU alone does not raise it: when load costs audio, one of those
-//! counters says so.
+//! counters says so. A refused background job does not raise it either: its caller retries
+//! or reports it, and no audio is lost.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +29,7 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::pool::BackgroundPool;
 use crate::priority;
 use crate::store::{FieldType, InterfaceSchema, Store};
 
@@ -72,6 +75,11 @@ pub struct HealthFrame {
     /// machine, not a thing that went wrong in the last minute.
     #[specta(type = Number)]
     pub realtime_fallbacks: u64,
+    /// Background jobs the pool refused because the queue of their lane was full. It only goes
+    /// up, and it does not raise the warning: a refused caller retries or reports it, and no
+    /// audio is lost.
+    #[specta(type = Number)]
+    pub refused_jobs: u64,
     /// Something went wrong in the last 60 seconds.
     pub warning: bool,
 }
@@ -189,6 +197,7 @@ struct HealthInner {
     last_incident: Option<Duration>,
     cpu_meter: CpuMeter,
     engine: Option<(EngineProbe, EngineReading)>,
+    pool: Option<BackgroundPool>,
     encoders: BTreeMap<String, (Arc<EncoderCounters>, EncoderReading)>,
     incidents: Incidents,
 }
@@ -257,6 +266,7 @@ impl Health {
             "encoderDropoutsNet",
             "bufferingEvents",
             "realtimeFallbacks",
+            "refusedJobs",
         ] {
             schema = schema.field(field, FieldType::Number);
         }
@@ -268,6 +278,7 @@ impl Health {
                 last_incident: None,
                 cpu_meter: CpuMeter::new(),
                 engine: None,
+                pool: None,
                 encoders: BTreeMap::new(),
                 incidents: Incidents::default(),
             }),
@@ -285,6 +296,11 @@ impl Health {
         inner.take_engine_counts();
         inner.note_incidents_since(before);
         inner.engine = Some((Box::new(probe), EngineReading::default()));
+    }
+
+    /// Reads how many jobs `pool` refused on every sample. The app has one pool.
+    pub fn set_pool(&self, pool: &BackgroundPool) {
+        self.lock().pool = Some(pool.clone());
     }
 
     /// Starts reading an encoder. Adding an id again replaces the encoder: what the old one
@@ -361,6 +377,7 @@ impl Health {
             encoder_dropouts_net: dropouts_net,
             buffering_events,
             realtime_fallbacks: priority::realtime_fallbacks(),
+            refused_jobs: inner.pool.as_ref().map_or(0, BackgroundPool::refused_jobs),
             warning: inner.warning_up(),
         }
     }
@@ -383,6 +400,7 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pool::Lane;
     use crate::priority::{self, Priority};
     use crate::store::{QUEUE_CAPACITY, StoreMessage, StoreMirror};
     use serde_json::json;
@@ -434,6 +452,34 @@ mod tests {
 
         assert!(frame.realtime_fallbacks > before);
         assert!(!frame.warning);
+    }
+
+    #[test]
+    fn jobs_the_pool_refused_show_in_the_frame_without_raising_the_warning() {
+        let (_, health) = health();
+        let pool = BackgroundPool::new();
+        health.set_pool(&pool);
+        assert_eq!(health.sample(SECOND).refused_jobs, 0);
+
+        let lane = Lane::Interactive;
+        let places: Vec<_> = (0..lane.queue_limit())
+            .map(|_| pool.reserve(lane).unwrap())
+            .collect();
+        assert!(pool.reserve(lane).is_err());
+        assert!(pool.submit(lane, "next song", |_| ()).is_err());
+        let frame = health.sample(SECOND);
+        drop(places);
+
+        assert_eq!(frame.refused_jobs, 2);
+        assert!(!frame.warning);
+        assert_eq!(health.sample(SECOND).refused_jobs, 2);
+    }
+
+    #[test]
+    fn without_a_pool_no_job_was_refused() {
+        let (_, health) = health();
+
+        assert_eq!(health.sample(SECOND).refused_jobs, 0);
     }
 
     #[test]
@@ -716,6 +762,7 @@ mod tests {
 
         let published = mirror.state(INSTANCE, INTERFACE).unwrap();
         assert_eq!(published["lateBlocks"], json!(0));
+        assert_eq!(published["refusedJobs"], json!(0));
         assert_eq!(published["warning"], json!(false));
     }
 

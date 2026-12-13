@@ -14,8 +14,9 @@
 		version: string;
 		cpuUsage?: number;
 		encoderStatuses?: EncoderStatus[];
+		onAir?: boolean;
 	}
-	let { version, cpuUsage, encoderStatuses = [] }: Props = $props();
+	let { version, cpuUsage, encoderStatuses = [], onAir = false }: Props = $props();
 
 	let time = $state(formatTime(new Date()));
 
@@ -59,7 +60,7 @@
 	class="flex items-center border-t border-primary-800 bg-primary-950 px-4 py-1.5 text-xs text-primary-400 select-none"
 >
 	<div class="flex flex-1 items-center gap-4">
-		<OnAirIndicator active={activeEncoders > 0} />
+		<OnAirIndicator active={onAir} />
 		<span class={encoderColor}>{encoderCountText}</span>
 	</div>
 	<div class="flex flex-1 justify-center">

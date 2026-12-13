@@ -10,6 +10,7 @@
 	const openDialogs = $derived(
 		(store.state('host', 'streamline:dialogs@1')?.open ?? []) as OpenDialog[]
 	);
+	const onAir = $derived(store.state('host', 'streamline:on-air@1')?.active === true);
 
 	onMount(() => {
 		store.connect().catch((err) => console.warn('cannot reach the host store', err));
@@ -28,6 +29,6 @@
 		<h1 class="text-lg font-semibold" translate="no">Streamline</h1>
 		<WindowManager />
 	</main>
-	<StatusBar {version} />
+	<StatusBar {version} {onAir} />
 </div>
 <DialogHost dialogs={openDialogs} />

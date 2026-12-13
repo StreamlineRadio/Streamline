@@ -632,7 +632,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let on_air = Arc::new(OnAir::default());
+        let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
         let encoders = Arc::new(Encoders::new(
             audio_engine,
             Arc::clone(&secrets),
@@ -1135,7 +1135,7 @@ mod tests {
                 Arc::clone(&host.secrets),
                 health,
                 toasts,
-                Arc::new(OnAir::default()),
+                Arc::new(OnAir::new(Arc::clone(&store))),
                 host.runtime.handle().clone(),
             ),
         );

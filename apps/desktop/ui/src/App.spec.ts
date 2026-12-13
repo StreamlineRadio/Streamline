@@ -103,6 +103,61 @@ describe('App', () => {
 		expect(container.firstElementChild).toHaveClass('h-screen', 'w-screen', 'bg-primary-950');
 	});
 
+	const hostSends = async (messages: unknown[]) => {
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+		subscriptions[0][0].onmessage(messages);
+	};
+
+	describe('the on-air indicator', () => {
+		const onAirSnapshot = (seq: number, active: boolean) => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq,
+			entries: [{ instance: 'host', interface: 'streamline:on-air@1', state: { active } }]
+		});
+
+		it('says off air before the host has said anything', () => {
+			render(App);
+
+			expect(screen.getByText('OFF AIR')).toBeInTheDocument();
+		});
+
+		it('says off air while the host says nothing is on air', async () => {
+			render(App);
+
+			await hostSends([onAirSnapshot(1, false)]);
+
+			expect(screen.getByText('OFF AIR')).toBeInTheDocument();
+		});
+
+		it('says on air while the host says the app is on air', async () => {
+			render(App);
+
+			await hostSends([onAirSnapshot(1, true)]);
+
+			await screen.findByText('ON AIR');
+		});
+
+		it('follows the host on and off air', async () => {
+			render(App);
+			await hostSends([onAirSnapshot(1, false)]);
+			const patch = (seq: number, active: boolean) => ({
+				kind: 'patch',
+				epoch: 1,
+				seq,
+				instance: 'host',
+				interface: 'streamline:on-air@1',
+				changes: { active }
+			});
+
+			subscriptions[0][0].onmessage([patch(2, true)]);
+			await screen.findByText('ON AIR');
+
+			subscriptions[0][0].onmessage([patch(3, false)]);
+			await screen.findByText('OFF AIR');
+		});
+	});
+
 	describe('the quit dialog', () => {
 		const quitDialog = {
 			id: 0,
@@ -113,11 +168,6 @@ describe('App', () => {
 				{ choice: 'cancel', labelKey: 'quit_on_air_cancel' }
 			],
 			cancelChoice: 'cancel'
-		};
-
-		const hostSends = async (messages: unknown[]) => {
-			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
-			subscriptions[0][0].onmessage(messages);
 		};
 
 		const dialogsSnapshot = (seq: number, open: unknown[]) => ({

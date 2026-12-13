@@ -586,7 +586,7 @@ mod tests {
     }
 
     fn start_bridge_with(store: Arc<Store>, extras: Extras) -> Running {
-        let on_air = Arc::new(OnAir::default());
+        let on_air = Arc::new(OnAir::new(Arc::new(Store::new(1))));
         let app = mock_builder()
             .invoke_handler(tauri::generate_handler![add, refuse])
             .manage(store)

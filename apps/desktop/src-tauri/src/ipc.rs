@@ -30,12 +30,20 @@ async fn dialog_answer<R: Runtime>(
     webview.state::<Arc<Dialogs>>().answer(dialog_id, choice)
 }
 
+/// The webview shows an open dialog. Without this, the host asks with a native dialog instead.
+/// Returns false when no such dialog is open.
+#[tauri::command]
+async fn dialog_shown<R: Runtime>(webview: Webview<R>, dialog_id: DialogId) -> bool {
+    webview.state::<Arc<Dialogs>>().shown(dialog_id)
+}
+
 /// Every Tauri command and event the UI can use. The TypeScript bindings are generated from it.
 pub fn builder<R: Runtime>() -> Builder<R> {
     Builder::<R>::new()
         .commands(collect_commands![
             app_version,
             dialog_answer::<R>,
+            dialog_shown::<R>,
             crate::layouts::layout_list,
             crate::layouts::layout_load,
             crate::layouts::layout_active::<R>,
@@ -166,7 +174,7 @@ mod tests {
         use streamline_core::store::Store;
 
         let dialogs = Arc::new(Dialogs::new(Arc::new(Store::new(1))));
-        let (dialog_id, answer) = dialogs.open(
+        let (dialog_id, answer, _) = dialogs.open(
             Dialog::new("title", "message", "cancel")
                 .button("quit", "quit_label")
                 .button("cancel", "cancel_label"),
@@ -202,5 +210,45 @@ mod tests {
         assert!(!answer_with("not a button"));
         assert!(answer_with("quit"));
         assert_eq!(answer.blocking_recv().as_deref(), Ok("quit"));
+    }
+
+    #[test]
+    fn the_webview_reports_that_it_shows_a_dialog() {
+        use std::sync::Arc;
+        use streamline_core::dialogs::{Dialog, Dialogs};
+        use streamline_core::store::Store;
+
+        let dialogs = Arc::new(Dialogs::new(Arc::new(Store::new(1))));
+        let (dialog_id, _answer, shown) = dialogs
+            .open(Dialog::new("title", "message", "cancel").button("cancel", "cancel_label"));
+        let app = mock_builder()
+            .manage(Arc::clone(&dialogs))
+            .invoke_handler(super::builder::<MockRuntime>().invoke_handler())
+            .build(mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview builds");
+        let report_shown = |dialog_id: u32| {
+            get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: "dialog_shown".into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: WEBVIEW_ORIGIN.parse().expect("valid url"),
+                    body: tauri::ipc::InvokeBody::Json(serde_json::json!({"dialogId": dialog_id})),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .expect("command succeeds")
+            .deserialize::<bool>()
+            .expect("bool response")
+        };
+
+        assert!(!report_shown(dialog_id + 1));
+        assert!(report_shown(dialog_id));
+        assert_eq!(shown.blocking_recv(), Ok(()));
     }
 }

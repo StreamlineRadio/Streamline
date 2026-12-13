@@ -1,7 +1,11 @@
 //! Dialogs are webview modals. Rust opens one and awaits the answer, so nothing ever blocks on a
 //! native dialog. The open dialogs are state on the `streamline:dialogs@1` store interface, so a
-//! webview that subscribes late, or reloads, still shows them. The webview answers with the
-//! `choice` of the button the user picked.
+//! webview that subscribes late still shows them. The webview says it shows a dialog with
+//! `shown`, and answers with the `choice` of the button the user picked.
+//!
+//! A webview that reloads has lost its modal for good, so the host closes every dialog when the
+//! page starts loading: the wait ends without an answer, which counts as cancelling. A dialog the
+//! webview never shows is closed the same way by whoever waits on it.
 //!
 //! A dialog carries Paraglide message keys, never display text: the webview resolves them in the
 //! user's language.
@@ -25,6 +29,10 @@ pub type DialogId = u32;
 /// Resolves to the choice of the button the user picked, or to an error when the dialog was
 /// closed without an answer.
 pub type DialogAnswer = oneshot::Receiver<String>;
+
+/// Resolves when the webview says it shows the dialog, or to an error when the dialog was closed
+/// before that.
+pub type DialogShown = oneshot::Receiver<()>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[cfg_attr(test, derive(serde::Deserialize))]
@@ -93,6 +101,7 @@ struct DialogsInner {
     next_id: DialogId,
     open: Vec<OpenDialog>,
     answers: HashMap<DialogId, oneshot::Sender<String>>,
+    shown: HashMap<DialogId, oneshot::Sender<()>>,
 }
 
 impl Dialogs {
@@ -109,8 +118,9 @@ impl Dialogs {
         dialogs
     }
 
-    pub fn open(&self, dialog: Dialog) -> (DialogId, DialogAnswer) {
-        let (sender, receiver) = oneshot::channel();
+    pub fn open(&self, dialog: Dialog) -> (DialogId, DialogAnswer, DialogShown) {
+        let (answer_sender, answer) = oneshot::channel();
+        let (shown_sender, shown) = oneshot::channel();
         let mut inner = self.lock();
         let dialog_id = inner.next_id;
         inner.next_id = inner.next_id.wrapping_add(1);
@@ -121,9 +131,22 @@ impl Dialogs {
             buttons: dialog.buttons,
             cancel_choice: dialog.cancel_choice,
         });
-        inner.answers.insert(dialog_id, sender);
+        inner.answers.insert(dialog_id, answer_sender);
+        inner.shown.insert(dialog_id, shown_sender);
         self.publish(&inner);
-        (dialog_id, receiver)
+        (dialog_id, answer, shown)
+    }
+
+    /// The webview shows the dialog. Returns false when no such dialog is open.
+    pub fn shown(&self, dialog_id: DialogId) -> bool {
+        let mut inner = self.lock();
+        if !inner.open.iter().any(|open| open.id == dialog_id) {
+            return false;
+        }
+        if let Some(shown) = inner.shown.remove(&dialog_id) {
+            let _ = shown.send(());
+        }
+        true
     }
 
     /// Returns false when no dialog with this id is waiting for an answer, or when `choice` is
@@ -141,16 +164,28 @@ impl Dialogs {
             return false;
         }
         inner.open.remove(index);
+        inner.shown.remove(&dialog_id);
         let sender = inner.answers.remove(&dialog_id);
         self.publish(&inner);
         sender.is_some_and(|sender| sender.send(choice).is_ok())
     }
 
-    /// Ends every open dialog without an answer: the webview that showed them is gone.
+    /// Ends one open dialog without an answer.
+    pub fn close(&self, dialog_id: DialogId) {
+        let mut inner = self.lock();
+        inner.open.retain(|open| open.id != dialog_id);
+        inner.answers.remove(&dialog_id);
+        inner.shown.remove(&dialog_id);
+        self.publish(&inner);
+    }
+
+    /// Ends every open dialog without an answer: the webview that showed them is gone, or has
+    /// reloaded and lost them.
     pub fn close_all(&self) {
         let mut inner = self.lock();
         inner.open.clear();
         inner.answers.clear();
+        inner.shown.clear();
         self.publish(&inner);
     }
 
@@ -200,7 +235,7 @@ mod tests {
     #[test]
     fn answer_resolves_the_dialog() {
         let (_store, dialogs) = dialogs();
-        let (dialog_id, answer) = dialogs.open(quit_dialog());
+        let (dialog_id, answer, _) = dialogs.open(quit_dialog());
 
         assert!(dialogs.answer(dialog_id, "quit".into()));
 
@@ -210,8 +245,8 @@ mod tests {
     #[test]
     fn each_dialog_gets_its_own_answer() {
         let (_store, dialogs) = dialogs();
-        let (first_id, first_answer) = dialogs.open(quit_dialog());
-        let (second_id, second_answer) = dialogs.open(quit_dialog());
+        let (first_id, first_answer, _) = dialogs.open(quit_dialog());
+        let (second_id, second_answer, _) = dialogs.open(quit_dialog());
         assert_ne!(first_id, second_id);
 
         dialogs.answer(second_id, "cancel".into());
@@ -224,7 +259,7 @@ mod tests {
     #[test]
     fn a_dialog_is_answered_once() {
         let (_store, dialogs) = dialogs();
-        let (dialog_id, _answer) = dialogs.open(quit_dialog());
+        let (dialog_id, _answer, _) = dialogs.open(quit_dialog());
 
         assert!(dialogs.answer(dialog_id, "quit".into()));
         assert!(!dialogs.answer(dialog_id, "cancel".into()));
@@ -239,7 +274,7 @@ mod tests {
     #[test]
     fn open_dialog_waits_without_blocking() {
         let (_store, dialogs) = dialogs();
-        let (_dialog_id, mut answer) = dialogs.open(quit_dialog());
+        let (_dialog_id, mut answer, _) = dialogs.open(quit_dialog());
 
         assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     }
@@ -247,7 +282,7 @@ mod tests {
     #[test]
     fn a_choice_that_is_not_a_button_leaves_the_dialog_open() {
         let (_store, dialogs) = dialogs();
-        let (dialog_id, mut answer) = dialogs.open(quit_dialog());
+        let (dialog_id, mut answer, _) = dialogs.open(quit_dialog());
 
         assert!(!dialogs.answer(dialog_id, "delete everything".into()));
 
@@ -256,13 +291,55 @@ mod tests {
     }
 
     #[test]
+    fn the_webview_reports_that_it_shows_a_dialog() {
+        let (_store, dialogs) = dialogs();
+        let (dialog_id, _answer, mut shown) = dialogs.open(quit_dialog());
+        assert_eq!(shown.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        assert!(dialogs.shown(dialog_id));
+        assert!(dialogs.shown(dialog_id), "once more changes nothing");
+
+        assert_eq!(shown.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn a_dialog_that_is_not_open_is_not_shown() {
+        let (_store, dialogs) = dialogs();
+        let (dialog_id, _answer, _shown) = dialogs.open(quit_dialog());
+        dialogs.close(dialog_id);
+
+        assert!(!dialogs.shown(dialog_id));
+        assert!(!dialogs.shown(42));
+    }
+
+    #[test]
+    fn closing_one_dialog_leaves_the_others_and_ends_its_waits() {
+        let (store, dialogs) = dialogs();
+        let (closed_id, answer, shown) = dialogs.open(quit_dialog());
+        let (other_id, _other_answer, _other_shown) = dialogs.open(quit_dialog());
+
+        dialogs.close(closed_id);
+
+        assert!(answer.blocking_recv().is_err());
+        assert!(shown.blocking_recv().is_err());
+        assert!(!dialogs.answer(closed_id, "quit".into()));
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let open = open_in(&subscription, &mut StoreMirror::default());
+        assert_eq!(
+            open.iter().map(|dialog| dialog.id).collect::<Vec<_>>(),
+            [other_id]
+        );
+    }
+
+    #[test]
     fn closing_all_dialogs_ends_every_wait_without_an_answer() {
         let (_store, dialogs) = dialogs();
-        let (dialog_id, answer) = dialogs.open(quit_dialog());
+        let (dialog_id, answer, shown) = dialogs.open(quit_dialog());
 
         dialogs.close_all();
 
         assert!(answer.blocking_recv().is_err());
+        assert!(shown.blocking_recv().is_err());
         assert!(!dialogs.answer(dialog_id, "quit".into()));
     }
 
@@ -272,7 +349,7 @@ mod tests {
         let subscription = store.subscribe(QUEUE_CAPACITY);
         let mut mirror = StoreMirror::default();
 
-        let (dialog_id, _answer) = dialogs.open(quit_dialog());
+        let (dialog_id, _answer, _) = dialogs.open(quit_dialog());
 
         assert_eq!(
             open_in(&subscription, &mut mirror),
@@ -300,7 +377,7 @@ mod tests {
         let (store, dialogs) = dialogs();
         let subscription = store.subscribe(QUEUE_CAPACITY);
         let mut mirror = StoreMirror::default();
-        let (answered_id, _answer) = dialogs.open(quit_dialog());
+        let (answered_id, _answer, _) = dialogs.open(quit_dialog());
         dialogs.open(quit_dialog());
 
         dialogs.answer(answered_id, "quit".into());
@@ -324,7 +401,7 @@ mod tests {
     fn the_webview_sees_camel_case_fields() {
         let (store, dialogs) = dialogs();
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        let (dialog_id, _answer) = dialogs.open(quit_dialog());
+        let (dialog_id, _answer, _) = dialogs.open(quit_dialog());
 
         let messages = tokio::runtime::Builder::new_current_thread()
             .build()

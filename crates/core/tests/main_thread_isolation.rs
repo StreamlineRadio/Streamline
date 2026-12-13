@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use streamline_core::dialogs::{Dialog, Dialogs};
 use streamline_core::lifecycle::{Lifecycle, Phase, ShutdownStage};
 use streamline_core::onair::OnAir;
-use streamline_core::quit::{QuitConfirmation, QuitRequest};
+use streamline_core::quit::{QuitConfirmation, QuitRequest, SHOWN_WITHIN};
 use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage};
 
 const BLOCKED: Duration = Duration::from_secs(5);
@@ -35,7 +35,7 @@ fn stalled_main_thread_blocks_nothing() {
     let dialogs = Arc::new(Dialogs::new(Arc::new(Store::new(1))));
     lifecycle.mark_ready();
 
-    let (quit_dialog_id, quit_answer) = dialogs.open(quit_dialog());
+    let (quit_dialog_id, quit_answer, _) = dialogs.open(quit_dialog());
 
     let (stalled_sender, stalled) = mpsc::channel();
     let (release, release_receiver) = mpsc::channel::<()>();
@@ -63,7 +63,7 @@ fn stalled_main_thread_blocks_nothing() {
                 late_hook_sender.send(()).unwrap();
             });
             late_hook_ran.try_recv().expect("late hook ran at once");
-            let (other_dialog_id, _other_answer) = dialogs.open(quit_dialog());
+            let (other_dialog_id, _other_answer, _) = dialogs.open(quit_dialog());
             assert!(dialogs.answer(other_dialog_id, "cancel".into()));
             done_sender.send(()).unwrap();
         }
@@ -80,8 +80,8 @@ fn stalled_main_thread_blocks_nothing() {
     assert_eq!(lifecycle.phase(), Phase::Stopped);
 }
 
-/// Stands in for the encode and network threads: it keeps its own pace, and calls what they call
-/// on the on-air state and the lifecycle.
+/// Stands in for the encode and network threads: it keeps its own pace, and reads what they read
+/// from the on-air state and the lifecycle.
 struct Producer {
     stop: Arc<AtomicBool>,
     thread: thread::JoinHandle<Report>,
@@ -94,7 +94,9 @@ struct Report {
 }
 
 impl Producer {
+    /// On air from the start, as an encoder that is streaming already.
     fn start(on_air: Arc<OnAir>, lifecycle: Arc<Lifecycle>) -> Self {
+        on_air.set("main", true);
         let stop = Arc::new(AtomicBool::new(false));
         let thread = thread::spawn({
             let stop = Arc::clone(&stop);
@@ -106,7 +108,6 @@ impl Producer {
                 };
                 while !stop.load(Ordering::Acquire) {
                     let tick_started = Instant::now();
-                    on_air.set("main", true);
                     report.went_off_air |=
                         !on_air.is_on_air() || lifecycle.phase() != Phase::Running;
                     thread::sleep(TICK);
@@ -152,9 +153,6 @@ fn an_open_quit_dialog_does_not_disturb_the_stream() {
     lifecycle.mark_ready();
     let quit = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let producer = Producer::start(Arc::clone(&on_air), Arc::clone(&lifecycle));
-    while !on_air.is_on_air() {
-        thread::yield_now();
-    }
 
     let QuitRequest::Ask(question) = quit.request() else {
         panic!("quitting on air asks");
@@ -173,11 +171,15 @@ fn an_open_quit_dialog_does_not_disturb_the_stream() {
     );
     assert_eq!(report.late_ticks, 0, "no tick was late");
     assert!(!report.went_off_air, "the stream stayed on air and running");
+    assert!(dialogs.shown(dialog_id));
     assert!(dialogs.answer(dialog_id, "quit".into()));
     assert!(
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap()
-            .block_on(question.confirmed())
+            .block_on(
+                question.confirmed(SHOWN_WITHIN, || { panic!("the webview shows the dialog") })
+            )
     );
 }

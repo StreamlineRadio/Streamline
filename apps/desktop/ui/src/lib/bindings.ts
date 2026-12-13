@@ -13,6 +13,11 @@ export const commands = {
 	 * when `choice` is not one of its buttons.
 	 */
 	dialogAnswer: (dialogId: number, choice: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("dialog_answer", { dialogId, choice }, options),
+	/**
+	 * The webview shows an open dialog. Without this, the host asks with a native dialog instead.
+	 * Returns false when no such dialog is open.
+	 */
+	dialogShown: (dialogId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("dialog_shown", { dialogId }, options),
 	layoutList: (options?: InvokeOptions) => __TAURI_INVOKE<LayoutSummary[]>("layout_list", undefined, options),
 	/** The layout with its module windows. `null` when there is no such layout. */
 	layoutLoad: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_load", { layoutId }, options),

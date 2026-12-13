@@ -3,9 +3,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OpenDialog } from './bindings';
 import DialogHost from './DialogHost.svelte';
 
-const { dialogAnswer } = vi.hoisted(() => ({ dialogAnswer: vi.fn() }));
+const { dialogAnswer, dialogShown } = vi.hoisted(() => ({
+	dialogAnswer: vi.fn(),
+	dialogShown: vi.fn()
+}));
 
-vi.mock('./bindings', () => ({ commands: { dialogAnswer } }));
+vi.mock('./bindings', () => ({ commands: { dialogAnswer, dialogShown } }));
 
 const quitDialog = (overrides: Partial<OpenDialog> = {}): OpenDialog => ({
 	id: 3,
@@ -23,6 +26,8 @@ describe('DialogHost', () => {
 	beforeEach(() => {
 		dialogAnswer.mockReset();
 		dialogAnswer.mockResolvedValue(true);
+		dialogShown.mockReset();
+		dialogShown.mockResolvedValue(true);
 	});
 
 	it('shows nothing while no dialog is open', () => {
@@ -38,6 +43,24 @@ describe('DialogHost', () => {
 		expect(dialog).toHaveTextContent('You are on air. Quit anyway?');
 		expect(screen.getByRole('button', { name: 'Quit' })).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+	});
+
+	it('tells the host it shows the dialog, once, and again for the next one', async () => {
+		const { rerender } = render(DialogHost, { dialogs: [quitDialog()] });
+		expect(dialogShown).toHaveBeenCalledExactlyOnceWith(3);
+
+		await rerender({ dialogs: [quitDialog()] });
+		expect(dialogShown).toHaveBeenCalledTimes(1);
+
+		await rerender({ dialogs: [quitDialog({ id: 4 })] });
+		expect(dialogShown).toHaveBeenLastCalledWith(4);
+		expect(dialogShown).toHaveBeenCalledTimes(2);
+	});
+
+	it('tells the host nothing while no dialog is open', () => {
+		render(DialogHost, { dialogs: [] });
+
+		expect(dialogShown).not.toHaveBeenCalled();
 	});
 
 	it('answers with the choice of the button that was clicked', async () => {

@@ -2,6 +2,10 @@
 //!
 //! Whatever runs an encoder reports whether it is on air. Quitting asks first, and later the
 //! on-air indicator and the update restart read the same answer.
+//!
+//! A stream is on air while it is live or reconnecting after an outage. It is not while it makes
+//! its first connection, once it has failed for good or stopped, and a file-only output is never
+//! on air.
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};

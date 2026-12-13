@@ -2,18 +2,26 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 
-const { appVersion, layoutActive, dialogAnswer, storeSubscribe, storeAck, subscriptions } =
-	vi.hoisted(() => ({
-		appVersion: vi.fn(),
-		layoutActive: vi.fn(),
-		dialogAnswer: vi.fn(),
-		storeSubscribe: vi.fn(),
-		storeAck: vi.fn(),
-		subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
-	}));
+const {
+	appVersion,
+	layoutActive,
+	dialogAnswer,
+	dialogShown,
+	storeSubscribe,
+	storeAck,
+	subscriptions
+} = vi.hoisted(() => ({
+	appVersion: vi.fn(),
+	layoutActive: vi.fn(),
+	dialogAnswer: vi.fn(),
+	dialogShown: vi.fn(),
+	storeSubscribe: vi.fn(),
+	storeAck: vi.fn(),
+	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
+}));
 
 vi.mock('./lib/bindings', () => ({
-	commands: { appVersion, layoutActive, dialogAnswer, storeSubscribe, storeAck }
+	commands: { appVersion, layoutActive, dialogAnswer, dialogShown, storeSubscribe, storeAck }
 }));
 vi.mock('@tauri-apps/api/core', () => ({
 	Channel: class {
@@ -26,6 +34,7 @@ describe('App', () => {
 		appVersion.mockResolvedValue('1.2.3');
 		layoutActive.mockResolvedValue(null);
 		dialogAnswer.mockResolvedValue(true);
+		dialogShown.mockResolvedValue(true);
 		storeAck.mockResolvedValue(undefined);
 		subscriptions.length = 0;
 		storeSubscribe.mockImplementation(async (onMessage, onLive) => {

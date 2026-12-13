@@ -6,6 +6,16 @@
 	let { dialogs }: { dialogs: OpenDialog[] } = $props();
 
 	const current = $derived(dialogs[0]);
+	const currentId = $derived(current?.id);
+
+	// Without this report the host closes the dialog and asks natively, as the webview is not
+	// showing anything.
+	$effect(() => {
+		if (currentId === undefined) return;
+		commands
+			.dialogShown(currentId)
+			.catch((err) => console.warn('cannot tell the host the dialog is shown', err));
+	});
 
 	function answer(dialog: OpenDialog, choice: string) {
 		commands

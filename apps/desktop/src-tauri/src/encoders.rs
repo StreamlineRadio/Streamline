@@ -14,6 +14,7 @@ use streamline_audio::tap::TapReader;
 use streamline_audio::{BLOCK_FRAMES, CHANNELS};
 use streamline_core::health::{EncoderCounters, Health};
 use streamline_core::secrets::{Secrets, validate_ref};
+use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::encoder_configs::EncoderConfig;
 use streamline_encode::{
     BitrateMode, ByteReader, Codec, ConfigField, Encoder, EncoderState, EncoderStatus, Mp3Codec,
@@ -123,6 +124,7 @@ pub struct Encoders {
     audio_engine: Option<Arc<AudioEngine>>,
     secrets: Arc<Secrets>,
     health: Arc<Health>,
+    toasts: Arc<Toasts>,
     runtime: Handle,
     #[cfg(debug_assertions)]
     slow_sink: SlowSink,
@@ -157,12 +159,14 @@ impl Encoders {
         audio_engine: Option<Arc<AudioEngine>>,
         secrets: Arc<Secrets>,
         health: Arc<Health>,
+        toasts: Arc<Toasts>,
         runtime: Handle,
     ) -> Self {
         Self {
             audio_engine,
             secrets,
             health,
+            toasts,
             runtime,
             #[cfg(debug_assertions)]
             slow_sink: SlowSink::default(),
@@ -206,6 +210,8 @@ impl Encoders {
         if let Some(replaced) = running.encoders.remove(&encoder_id) {
             self.retire(&encoder_id, replaced);
         } else if running.encoders.len() >= MAX_ENCODERS as usize {
+            self.toasts
+                .raise(Toast::error("encoders_too_many").param("max", MAX_ENCODERS));
             return Err(EncoderError::TooMany { max: MAX_ENCODERS });
         }
 
@@ -500,8 +506,7 @@ mod tests {
     use streamline_audio::backend::Backend;
     use streamline_core::lifecycle::Lifecycle;
     use streamline_core::secrets::{Keychain, KeychainError};
-    use streamline_core::store::Store;
-    use streamline_core::toasts::Toasts;
+    use streamline_core::store::{Store, StoreMessage};
     use streamline_db::Writer;
     use streamline_encode::CodecError;
     use tempfile::TempDir;
@@ -530,6 +535,7 @@ mod tests {
     struct Host {
         encoders: Arc<Encoders>,
         secrets: Arc<Secrets>,
+        store: Arc<Store>,
         runtime: tokio::runtime::Runtime,
         _dir: TempDir,
     }
@@ -570,11 +576,13 @@ mod tests {
             audio_engine,
             Arc::clone(&secrets),
             health,
+            Arc::new(Toasts::new(Arc::clone(&store))),
             runtime.handle().clone(),
         ));
         Host {
             encoders,
             secrets,
+            store,
             runtime,
             _dir: dir,
         }
@@ -768,6 +776,42 @@ mod tests {
         assert_eq!(one_more, Err(EncoderError::TooMany { max: MAX_ENCODERS }));
         assert_eq!(restarted, Ok(()));
         assert_eq!(host.tap_ids().len(), MAX_ENCODERS as usize);
+        let open = open_toasts(&host.store);
+        assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
+        assert_eq!(open[0]["kind"], "error");
+        assert_eq!(open[0]["messageKey"], "encoders_too_many");
+        assert_eq!(open[0]["params"], json!({"max": 16}));
+    }
+
+    #[test]
+    fn the_too_many_toast_has_its_text_in_every_language() {
+        for messages in [
+            include_str!("../../ui/messages/en.json"),
+            include_str!("../../ui/messages/nl.json"),
+        ] {
+            let messages: Value = serde_json::from_str(messages).unwrap();
+            assert!(
+                messages["encoders_too_many"]
+                    .as_str()
+                    .unwrap()
+                    .contains("{max}")
+            );
+        }
+    }
+
+    fn open_toasts(store: &Store) -> Value {
+        let messages = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(store.subscribe(1).messages());
+        match messages.into_iter().next() {
+            Some(StoreMessage::Snapshot { entries, .. }) => entries
+                .into_iter()
+                .find(|entry| entry.interface == streamline_core::toasts::INTERFACE)
+                .map(|entry| entry.state["open"].clone())
+                .unwrap_or_default(),
+            other => panic!("expected a snapshot, got {other:?}"),
+        }
     }
 
     #[test]
@@ -956,7 +1000,7 @@ mod tests {
             Ok(Backend::Null),
             &lifecycle,
             &store,
-            &Toasts::new(Arc::clone(&store)),
+            &Arc::new(Toasts::new(Arc::clone(&store))),
             &Arc::new(Health::new(Arc::clone(&store))),
             &host.secrets,
             host.runtime.handle().clone(),

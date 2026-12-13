@@ -190,7 +190,7 @@ fn start_audio(
     backend: Result<Backend, UnknownBackend>,
     lifecycle: &Lifecycle,
     store: &Arc<Store>,
-    toasts: &Toasts,
+    toasts: &Arc<Toasts>,
     health: &Arc<Health>,
     secrets: &Arc<Secrets>,
     runtime: tokio::runtime::Handle,
@@ -208,6 +208,7 @@ fn start_audio(
         audio_engine.clone(),
         Arc::clone(secrets),
         Arc::clone(health),
+        Arc::clone(toasts),
         runtime,
     ));
     lifecycle.on_shutdown(ShutdownStage::Encoders, "encoders", {

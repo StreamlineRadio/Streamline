@@ -34,7 +34,8 @@ fn mount(name: &str) -> String {
 }
 
 /// How much of the audio the slow proxy passes on at once, and how long it waits after that: 80
-/// kbps, which is less than the 128 kbps that the encoder makes.
+/// kbps. The test feeds the encoder at 10 times real time, so the byte ring overflows within
+/// seconds.
 const SLOW_CHUNK_BYTES: usize = 1_000;
 const SLOW_PAUSE: Duration = Duration::from_millis(100);
 /// Small, so that the audio a stopped reader leaves behind in the kernel is a few dozen KB and not
@@ -212,7 +213,7 @@ async fn a_slow_sink_counts_dropouts_net_while_the_stream_stays_live() {
     let proxy = Proxy::start(proxy_port, icecast.port, true).await;
     let (source, reader) = Source::start(mp3_codec());
     let encoder_status = source.status.clone();
-    // The encoder makes audio 10 times as fast as real time, and the proxy passes 80 of its 128 kbps.
+    // The encoder gets audio at 10 times real time, far more than the 80 kbps that the proxy passes.
     let feeder = source.feed_continuously(1.0);
     let (stream, recorded) = spawn_stream(
         icecast_config(proxy_port, &mount, &icecast.source_password, MP3_KBPS),

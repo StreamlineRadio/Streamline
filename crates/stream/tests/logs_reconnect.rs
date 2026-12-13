@@ -19,7 +19,7 @@ use streamline_stream::{IcecastConfig, StreamError, StreamState, stream_with_rec
 use tokio::time::{sleep, timeout};
 
 const WRONG_PASSWORD: &str = "not-the-password-4321";
-const LIMIT: Duration = Duration::from_secs(15);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct Capture(Arc<Mutex<Vec<u8>>>);
 
@@ -97,7 +97,7 @@ async fn logs_never_hold_the_password_when_the_stream_goes_live_is_refused_or_re
         })
         .await
     });
-    timeout(LIMIT, async {
+    timeout(STATUS_TIMEOUT, async {
         while live.load(Ordering::SeqCst) == 0 {
             sleep(Duration::from_millis(10)).await;
         }
@@ -131,7 +131,7 @@ async fn logs_never_hold_the_password_when_the_stream_goes_live_is_refused_or_re
         )
         .await
     });
-    timeout(LIMIT, async {
+    timeout(STATUS_TIMEOUT, async {
         while retried.load(Ordering::SeqCst) == 0 {
             sleep(Duration::from_millis(10)).await;
         }

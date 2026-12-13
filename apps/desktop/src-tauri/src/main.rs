@@ -18,13 +18,16 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use streamline_core::dialogs::Dialogs;
 use streamline_core::health::Health;
 use streamline_core::layouts::{Layouts, SAVE_DEBOUNCE};
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::logging;
 use streamline_core::media_protocol;
+use streamline_core::onair::OnAir;
 use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
+use streamline_core::quit::QuitConfirmation;
 use streamline_core::secrets::{OsKeychain, Secrets};
 use streamline_core::settings::Settings;
 use streamline_core::store::Store;
@@ -93,6 +96,9 @@ fn main() {
         .expect("the settings load"),
     );
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+    let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
+    let on_air = Arc::new(OnAir::default());
+    let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));
     let health_task = health.spawn(runtime.handle());
     lifecycle.on_shutdown(ShutdownStage::BackgroundWork, "health sampler", move || {
@@ -130,6 +136,9 @@ fn main() {
         .manage(background_pool)
         .manage(store)
         .manage(toasts)
+        .manage(dialogs)
+        .manage(on_air)
+        .manage(quit_confirmation)
         .manage(health)
         .manage(secrets)
         .manage(settings)

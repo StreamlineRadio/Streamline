@@ -1,0 +1,102 @@
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { OpenDialog } from './bindings';
+import DialogHost from './DialogHost.svelte';
+
+const { dialogAnswer } = vi.hoisted(() => ({ dialogAnswer: vi.fn() }));
+
+vi.mock('./bindings', () => ({ commands: { dialogAnswer } }));
+
+const quitDialog = (overrides: Partial<OpenDialog> = {}): OpenDialog => ({
+	id: 3,
+	titleKey: 'quit_on_air_title',
+	messageKey: 'quit_on_air_message',
+	buttons: [
+		{ choice: 'quit', labelKey: 'quit_on_air_quit' },
+		{ choice: 'cancel', labelKey: 'quit_on_air_cancel' }
+	],
+	cancelChoice: 'cancel',
+	...overrides
+});
+
+describe('DialogHost', () => {
+	beforeEach(() => {
+		dialogAnswer.mockReset();
+		dialogAnswer.mockResolvedValue(true);
+	});
+
+	it('shows nothing while no dialog is open', () => {
+		render(DialogHost, { dialogs: [] });
+
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('shows the title, the message and the buttons in the language of the user', () => {
+		render(DialogHost, { dialogs: [quitDialog()] });
+
+		const dialog = screen.getByRole('dialog', { name: 'On air' });
+		expect(dialog).toHaveTextContent('You are on air. Quit anyway?');
+		expect(screen.getByRole('button', { name: 'Quit' })).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+	});
+
+	it('answers with the choice of the button that was clicked', async () => {
+		render(DialogHost, { dialogs: [quitDialog()] });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Quit' }));
+
+		expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(3, 'quit');
+	});
+
+	it('has the cancel button focused, so Enter does not quit', () => {
+		render(DialogHost, { dialogs: [quitDialog()] });
+
+		expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+	});
+
+	it('answers with the cancel choice on Escape', async () => {
+		render(DialogHost, { dialogs: [quitDialog()] });
+
+		await fireEvent.keyDown(window, { key: 'Escape' });
+
+		expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(3, 'cancel');
+	});
+
+	it('answers with the cancel choice from the close button', async () => {
+		render(DialogHost, { dialogs: [quitDialog()] });
+
+		await fireEvent.click(screen.getByTitle('Close'));
+
+		expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(3, 'cancel');
+	});
+
+	it('shows the first dialog and moves on to the next one when it is answered', async () => {
+		const { rerender } = render(DialogHost, {
+			dialogs: [quitDialog(), quitDialog({ id: 4, messageKey: 'other_message' })]
+		});
+		expect(screen.getAllByRole('dialog')).toHaveLength(1);
+		expect(screen.getByRole('dialog')).toHaveTextContent('You are on air');
+
+		await rerender({ dialogs: [quitDialog({ id: 4, messageKey: 'other_message' })] });
+
+		expect(screen.getByRole('dialog')).toHaveTextContent('other_message');
+	});
+
+	it('shows a key that has no message as itself', () => {
+		render(DialogHost, { dialogs: [quitDialog({ titleKey: 'no_such_message' })] });
+
+		expect(screen.getByRole('dialog', { name: 'no_such_message' })).toBeInTheDocument();
+	});
+
+	it('keeps the dialog open when the host does not answer', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		dialogAnswer.mockRejectedValue(new Error('no IPC'));
+		render(DialogHost, { dialogs: [quitDialog()] });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Quit' }));
+		await Promise.resolve();
+
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+		expect(warn).toHaveBeenCalled();
+	});
+});

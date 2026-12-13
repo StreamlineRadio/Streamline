@@ -126,6 +126,19 @@ fn only_the_main_window_closes_toasts() {
 }
 
 #[test]
+fn main_window_may_answer_dialogs() {
+    // No arguments, so the command itself refuses it, but the ACL does not.
+    let refused = invoke_from("main", "dialog_answer").expect_err("no arguments");
+    assert!(!refused.to_string().contains("not allowed"), "{refused}");
+}
+
+#[test]
+fn only_the_main_window_answers_dialogs() {
+    let denied = invoke_from("module-deck-1", "dialog_answer").expect_err("pop-out answered");
+    assert!(denied.to_string().contains("not allowed"), "{denied}");
+}
+
+#[test]
 fn unknown_window_gets_no_commands() {
     assert!(invoke_from("injected", "app_version").is_err());
 }

@@ -58,6 +58,14 @@ pub enum StreamState {
     Failed,
 }
 
+impl StreamState {
+    /// Listeners are, or are about to be, getting the audio: a stream that is still reconnecting
+    /// counts, one that has not connected yet or has given up does not.
+    pub const fn is_on_air(self) -> bool {
+        matches!(self, Self::Live | Self::Reconnecting)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamStatus {
     pub state: StreamState,
@@ -146,6 +154,14 @@ pub async fn stream_with_reconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_or_reconnecting_stream_is_on_air() {
+        assert!(StreamState::Live.is_on_air());
+        assert!(StreamState::Reconnecting.is_on_air());
+        assert!(!StreamState::Connecting.is_on_air());
+        assert!(!StreamState::Failed.is_on_air());
+    }
 
     #[test]
     fn produces_correct_sequence() {

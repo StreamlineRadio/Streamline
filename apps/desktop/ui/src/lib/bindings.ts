@@ -8,6 +8,11 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	appVersion: (options?: InvokeOptions) => __TAURI_INVOKE<string>("app_version", undefined, options),
+	/**
+	 * The user picked a button of an open dialog. Returns false when no such dialog is waiting, or
+	 * when `choice` is not one of its buttons.
+	 */
+	dialogAnswer: (dialogId: number, choice: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("dialog_answer", { dialogId, choice }, options),
 	layoutList: (options?: InvokeOptions) => __TAURI_INVOKE<LayoutSummary[]>("layout_list", undefined, options),
 	/** The layout with its module windows. `null` when there is no such layout. */
 	layoutLoad: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_load", { layoutId }, options),
@@ -102,6 +107,13 @@ export const tauriEvents = {
 };
 
 /* Types */
+export type DialogButton = {
+	/**  What the answer carries when the user picks this button. */
+	choice: string,
+	/**  A Paraglide message key. */
+	labelKey: string,
+};
+
 export type FileFilter = {
 	name: string,
 	/**  Without the dot: `mp3`, not `.mp3`. */
@@ -212,6 +224,15 @@ export type ModuleInstance = {
 	zIndex: number,
 	minimized: boolean,
 	settingsJson: string,
+};
+
+/**  A dialog as the webview gets it, in the `open` list of the dialogs interface. */
+export type OpenDialog = {
+	id: number,
+	titleKey: string,
+	messageKey: string,
+	buttons: DialogButton[],
+	cancelChoice: string,
 };
 
 /**  A toast as the webview gets it, in the `open` list of the toasts interface. */

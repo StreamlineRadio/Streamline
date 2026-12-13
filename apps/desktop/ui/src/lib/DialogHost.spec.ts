@@ -45,6 +45,12 @@ describe('DialogHost', () => {
 		expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
 	});
 
+	it('sets the message in the light text colour, as the host sits outside the root that sets it', () => {
+		render(DialogHost, { dialogs: [quitDialog()] });
+
+		expect(screen.getByText('You are on air. Quit anyway?')).toHaveClass('text-primary-100');
+	});
+
 	it('tells the host it shows the dialog, once, and again for the next one', async () => {
 		const { rerender } = render(DialogHost, { dialogs: [quitDialog()] });
 		expect(dialogShown).toHaveBeenCalledExactlyOnceWith(3);

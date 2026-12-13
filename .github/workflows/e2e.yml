@@ -21,6 +21,9 @@ jobs:
     name: E2E (Linux)
     runs-on: ubuntu-26.04
     timeout-minutes: 45
+    env:
+      # Streaming tests fail instead of skipping when the test servers are down.
+      STREAMLINE_TEST_SERVERS: required
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,5 +54,7 @@ jobs:
 
       # The rust cache keeps ~/.cargo/bin, so this is a no-op after the first run.
       - run: cargo install tauri-driver --locked --version 2.2.0
+
+      - run: pnpm run test-servers:up
 
       - run: xvfb-run --auto-servernum pnpm e2e

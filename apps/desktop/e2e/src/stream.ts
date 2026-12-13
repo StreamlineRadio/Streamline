@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { startApp, type RunningApp } from './app.ts';
+import { DevInspect } from './dev-inspect.ts';
+import { assertNothingWentWrong, readStats } from './health.ts';
+import { Listener, mountIsLive, type Icecast } from './icecast.ts';
+import { waitUntil } from './wait.ts';
+
+const BITRATE_KBPS = 128;
+const BYTES_PER_SECOND = BITRATE_KBPS * 125;
+const PASSWORD_REF = 'encoder:main';
+const ENCODER_ID = 'main';
+const SHELL_TIMEOUT_MS = 30_000;
+const LIVE_TIMEOUT_MS = 20_000;
+const SAMPLE_INTERVAL_MS = 1_000;
+/** A listener of a 128 kbps stream gets a chunk every few tens of milliseconds. */
+const MAX_GAP_MS = 1_000;
+/** How far the bytes of a watch may be off the bitrate times the time, as a share of it. */
+const RATE_TOLERANCE = 0.2;
+
+/** `watchStall` stops watching this long before the stall ends, so what waits for it still waits. */
+const STALL_MARGIN_MS = 1_000;
+
+/** A mount of this run alone: the Rust tests use the same server. */
+export const uniqueMount = (name: string): string => `/e2e-${name}-${process.pid}`;
+
+const call = <T>(inspect: DevInspect, command: string, args: object): Promise<T> =>
+	inspect.call<T>('rpc', { command, args });
+
+/**
+ * Stores the password the way the window does. Without a keychain, which CI has none of, it
+ * answers "Don't save", so the password stays in memory and nothing reaches the disk.
+ */
+const storePassword = async (inspect: DevInspect, password: string): Promise<void> => {
+	const store = () => call(inspect, 'secret_store', { secretRef: PASSWORD_REF, password });
+	try {
+		await store();
+	} catch (err) {
+		if (!String(err).includes('"noKeychain"')) throw err;
+		await call(inspect, 'secret_choose_fallback', { fallback: 'askAtStart' });
+		await store();
+	}
+};
+
+/** Removes the password from the keychain too, where a test must not leave one. */
+const deletePassword = (inspect: DevInspect): Promise<unknown> =>
+	call(inspect, 'secret_delete', { secretRef: PASSWORD_REF });
+
+const startStream = (inspect: DevInspect, icecast: Icecast, mount: string): Promise<unknown> =>
+	call(inspect, 'encoder_start', {
+		config: {
+			encoderId: ENCODER_ID,
+			bitrateKbps: BITRATE_KBPS,
+			sampleRate: 48_000,
+			channels: 2,
+			host: icecast.host,
+			port: icecast.port,
+			mount,
+			passwordRef: PASSWORD_REF,
+			publicListing: false
+		}
+	});
+
+const waitUntilLive = (icecast: Icecast, mount: string): Promise<true> =>
+	waitUntil(`${mount} to go live`, () => mountIsLive(icecast, mount), LIVE_TIMEOUT_MS);
+
+export interface Run {
+	app: RunningApp;
+	/** A second connection: dev-inspect answers a connection one call at a time, so a call that waits holds up the next. */
+	probe: DevInspect;
+	/** Listens to the mount from the moment it is live. */
+	listener: Listener;
+}
+
+/**
+ * Starts the app on the null backend, stores the password and starts an encoder that streams to
+ * `mount`, once `beforeStream` has run, and listens to the mount when it is live.
+ */
+export const startStreaming = async (
+	icecast: Icecast,
+	mount: string,
+	beforeStream: (app: RunningApp) => Promise<unknown> = async () => {}
+): Promise<Run> => {
+	// Debug logs, the most the app writes, so that a password that leaks into one shows.
+	const app = await startApp({
+		environment: { STREAMLINE_AUDIO_BACKEND: 'null', RUST_LOG: 'debug' }
+	});
+	let probe: DevInspect | undefined;
+	let listener: Listener | undefined;
+	try {
+		probe = await DevInspect.connect(app.dataDir);
+		await waitUntil(
+			'the heading',
+			async () => (await app.ui.text('h1')) === 'Streamline',
+			SHELL_TIMEOUT_MS
+		);
+		await storePassword(app.inspect, icecast.sourcePassword);
+		await beforeStream(app);
+		await startStream(app.inspect, icecast, mount);
+		await waitUntilLive(icecast, mount);
+		// The stream has the password from the moment it connects, and a reconnect keeps it.
+		await deletePassword(app.inspect);
+		listener = await Listener.join(icecast, mount);
+		return { app, probe, listener };
+	} catch (err) {
+		// The error to report is the one that got us here.
+		await deletePassword(app.inspect).catch(() => {});
+		await stopStreaming({ app, probe, listener });
+		throw err;
+	}
+};
+
+/** Ends a run, or what of it a failed start got to. */
+export const stopStreaming = async ({ app, probe, listener }: Partial<Run>): Promise<void> => {
+	listener?.stop();
+	probe?.close();
+	await app?.stop();
+};
+
+export interface Sample {
+	takenAtMs: number;
+	/** What the listener has heard in all. */
+	bytes: number;
+	/** The longest wait for a chunk since the sample before. */
+	longestGapMs: number;
+}
+
+/**
+ * Looks at what `listener` hears once a second for `durationMs`, and at the health of the app,
+ * which `probe` reads on a connection of its own. It fails at once when Icecast hangs up on the
+ * listener, which it does when the source goes, or when the app has counted lost audio.
+ */
+export const watchStream = async (
+	listener: Listener,
+	probe: DevInspect,
+	durationMs: number
+): Promise<Sample[]> => {
+	const samples: Sample[] = [];
+	const startedAtMs = Date.now();
+	listener.takeLongestGapMs();
+	do {
+		await sleep(SAMPLE_INTERVAL_MS);
+		assert.equal(listener.hasEnded, false, 'Icecast hung up on the listener');
+		samples.push({
+			takenAtMs: Date.now(),
+			bytes: listener.bytes,
+			longestGapMs: listener.takeLongestGapMs()
+		});
+		assertNothingWentWrong((await readStats(probe)).health);
+	} while (Date.now() - startedAtMs < durationMs);
+	return samples;
+};
+
+/**
+ * `watchStream` while a thread is stalled. `waiting` is a call that only that thread can answer, so
+ * it can't have answered before the stall is over: when it has, there was no stall. It is settled
+ * before this returns, so no stall is left running for the next test.
+ */
+export const watchStall = async (
+	listener: Listener,
+	probe: DevInspect,
+	stallMs: number,
+	waiting: Promise<unknown>
+): Promise<Sample[]> => {
+	let hasAnswered = false;
+	const answered = waiting.finally(() => {
+		hasAnswered = true;
+	});
+	let samples: Sample[];
+	try {
+		samples = await watchStream(listener, probe, stallMs - STALL_MARGIN_MS);
+		assert.equal(hasAnswered, false, 'the thread was not stalled');
+	} catch (err) {
+		await answered.catch(() => {});
+		throw err;
+	}
+	await answered;
+	return samples;
+};
+
+/** The audio of the bitrate, at the pace of time, without a gap. */
+export const assertSteadyStream = (samples: Sample[]): void => {
+	assert.ok(samples.length > 1, 'the watch took one sample');
+	const longestGapMs = Math.max(...samples.map((sample) => sample.longestGapMs));
+	assert.ok(longestGapMs < MAX_GAP_MS, `the listener waited ${Math.round(longestGapMs)} ms`);
+	const [first, last] = [samples[0], samples[samples.length - 1]];
+	const seconds = (last.takenAtMs - first.takenAtMs) / 1_000;
+	const expectedBytes = seconds * BYTES_PER_SECOND;
+	const bytes = last.bytes - first.bytes;
+	assert.ok(
+		Math.abs(bytes - expectedBytes) <= expectedBytes * RATE_TOLERANCE,
+		`${bytes} bytes in ${seconds.toFixed(1)} s, expected about ${Math.round(expectedBytes)}`
+	);
+};

@@ -1,8 +1,10 @@
 # ADR 0001: Decks stream from disk (SPK-06)
 
-Status: accepted, pending a real HDD run and a real network share run (see the end)
-Date: 2026-12-11
-Issue: #126
+- Status: accepted, pending a real HDD run and a real network share run (see the end)
+- Date: 2026-12-11
+- Issue: #126 (SPK-06)
+- Spike: [`spikes/spk-06-deck-load`](../../spikes/spk-06-deck-load)
+- Feeds: MED-01, MED-02, MED-06, MED-03, QUE-05
 
 ## Context
 
@@ -85,6 +87,8 @@ MED-03 (warm next) and QUE-05 (warm-next trigger): close them. A cold load alrea
 
 ## Consequences
 
+- MED-01 (#218) built option (a) in `crates/media/src/deck.rs`. `crates/media/tests/memory.rs` fails a deck that peaks above 8 MB.
+- MED-03 (#223) and QUE-05 (#351) were closed as not planned on 2026-12-13, with a pointer to this ADR.
 - Memory stays at about 4 to 6 MB per deck.
 - `isReady` can arrive late on a slow disk; the deck shows `isBuffering` (edge case in 3.11).
 - Exact MP3 seeks read the file from the start on a backward seek, so on one-hour files they pass 100 ms (78 to 145 ms on the SSD, 435 to 840 ms on the simulated HDD). If real libraries hold long MP3s (mixes, recorded shows) and the real share or HDD run confirms it, MED-02 can keep a frame index from the read-ahead and seek from that.
@@ -104,7 +108,8 @@ A review of the bench found these. None of them changes the decision, but they m
 - A decode error during read-ahead counts as the end of the file.
 - SSD numbers move between runs on this shared machine, most on the one-hour files, where an exact seek reads tens of MB. A run of the same bench under a load average of 20 gave 83 to 1198 ms for exact seeks on those files. The numbers above are from a run that started at a load average of 2.5.
 
-## Still open
+## Open questions
 
+- `ReadGate` (`crates/media/src/read_gate.rs`, from MED-01 (#218) and LIB-01 (#228)) yields to decks as decision 2 says, and it also runs background reads one at a time. The LIB-01 PR (#485) calls that "the yield rule from ADR 0001", but decision 2 says the opposite: nothing is serialized while no deck is busy. In the bench, one at a time cut an SSD scan from 764 to 283 tag reads/s and from 4.4 to 1.6 full decodes/s. On the simulated HDD it read tags faster (25 against 10 per second), decoded slower (0.5 against 1.4 per second) and kept a seek in a scan at 119 ms against 212 ms. Either the gate drops the one-at-a-time rule, or this ADR changes. Not settled.
 - TODO: a real run on an HDD, and on a network share, by the user. Both HDD results above are simulated. The command is in `spikes/spk-06-deck-load/README.md`. If either misses 150 ms TTFA at p95 with a yielding scan, reopen MED-03. If exact seeks during a scan miss 100 ms on the real HDD, try the cap on background reads in flight.
 - The simulated NAS and wifi profiles were not run (`--profiles nas,wifi`). The real share run matters more.

@@ -36,10 +36,13 @@ fn the_guard_catches_an_allocation() {
 #[test]
 fn rendering_a_graph_does_not_allocate() {
     let mut builder = GraphBuilder::new();
-    let source = builder.add(Sine {
-        frequency: 440.0,
-        frame: 0,
-    });
+    let source = builder.add_metered(
+        1,
+        Sine {
+            frequency: 440.0,
+            frame: 0,
+        },
+    );
     let output_node = builder.add(Gain(0.5));
     builder.connect(source, output_node);
     let mut graph = builder.compile(output_node).unwrap();
@@ -261,8 +264,8 @@ fn a_stalled_fan_out_never_stalls_rendering() {
     // 16 nodes fill the feed in 32 blocks.
     let mut builder = GraphBuilder::new();
     let output_node = builder.add(Constant(0.5));
-    for _ in 1..16 {
-        builder.add(Constant(0.5));
+    for stable_id in 1..16 {
+        builder.add_metered(stable_id, Constant(0.5));
     }
     let graph = builder.compile(output_node).unwrap();
     let engine = Engine::start(graph, FreeRunning, writer, feed).unwrap();

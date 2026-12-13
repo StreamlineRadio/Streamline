@@ -3,20 +3,26 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use rustls::ClientConfig;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls_platform_verifier::Verifier;
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 use streamline_encode::ByteReader;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
+use tokio_rustls::TlsConnector;
 
 use crate::StreamError;
 
-/// How long the connect and the server's go-ahead may take together. Icecast gives a client 15
-/// seconds to send its request head.
+/// How long the connect, the TLS handshake and the server's go-ahead may take together. Icecast
+/// gives a client 15 seconds to send its request head.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one write may block before the server counts as gone. A server that keeps the
 /// connection open but stops reading would otherwise block it forever.
@@ -33,6 +39,10 @@ const MAX_RESPONSE_HEAD_BYTES: usize = 16 * 1024;
 pub struct IcecastConfig {
     pub host: String,
     pub port: u16,
+    /// Whether the server speaks TLS (`https`). The client checks the server's certificate
+    /// against the operating system's trusted roots and refuses a server it can't verify. The
+    /// credentials only go out once the TLS handshake has succeeded.
+    pub tls: bool,
     /// Starts with `/`.
     pub mount: String,
     pub username: String,
@@ -54,9 +64,16 @@ pub struct IcecastConfig {
     pub channels: u16,
 }
 
+/// A connection to the server, with TLS over it or without.
+pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
+
+pub(crate) type Socket = Box<dyn Transport>;
+
 /// A source that Icecast let on. Dropping it hangs up.
 pub struct IcecastClient {
-    socket: TcpStream,
+    socket: Socket,
     /// A write started and didn't finish, so the server holds a cut-short piece of the stream.
     interrupted: bool,
 }
@@ -65,15 +82,37 @@ impl IcecastClient {
     /// Connects and asks to become the source of the mount. It asks with `Expect: 100-continue`,
     /// so a refusal comes back before any audio goes out. `100 Continue` and any 2xx status let
     /// the source on. Every refusal is final: there's no retry here.
+    ///
+    /// With [`IcecastConfig::tls`], the TLS handshake comes first and the request only goes out
+    /// once it has succeeded. A certificate the client can't verify, or a server that doesn't
+    /// speak TLS, is a [`StreamError::Tls`].
     pub async fn connect(icecast_config: &IcecastConfig) -> Result<Self, StreamError> {
-        tracing::debug!(host = %icecast_config.host, port = icecast_config.port, mount = %icecast_config.mount, "connecting to Icecast");
-        let outcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(icecast_config))
-            .await
-            .unwrap_or_else(|_| {
-                Err(StreamError::Network(
-                    "timed out waiting for the server".to_owned(),
-                ))
-            });
+        Self::connect_trusting_roots(icecast_config, &[]).await
+    }
+
+    /// [`IcecastClient::connect`] that also trusts the DER-encoded root certificates, so a test
+    /// server can use a certificate from its own authority.
+    #[cfg(feature = "test-roots")]
+    pub async fn connect_trusting(
+        icecast_config: &IcecastConfig,
+        extra_roots: &[Vec<u8>],
+    ) -> Result<Self, StreamError> {
+        Self::connect_trusting_roots(icecast_config, extra_roots).await
+    }
+
+    async fn connect_trusting_roots(
+        icecast_config: &IcecastConfig,
+        extra_roots: &[Vec<u8>],
+    ) -> Result<Self, StreamError> {
+        tracing::debug!(host = %icecast_config.host, port = icecast_config.port, tls = icecast_config.tls, mount = %icecast_config.mount, "connecting to Icecast");
+        let outcome =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(icecast_config, extra_roots))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(StreamError::Network(
+                        "timed out waiting for the server".to_owned(),
+                    ))
+                });
         match &outcome {
             Ok(_) => tracing::info!(mount = %icecast_config.mount, "Icecast accepted the source"),
             Err(err) => {
@@ -95,7 +134,7 @@ impl IcecastClient {
             ));
         }
         self.interrupted = true;
-        tokio::time::timeout(WRITE_TIMEOUT, self.socket.write_all(bytes))
+        tokio::time::timeout(WRITE_TIMEOUT, write_and_flush(&mut self.socket, bytes))
             .await
             .map_err(|_| StreamError::Network("timed out sending to the server".to_owned()))??;
         self.interrupted = false;
@@ -118,11 +157,23 @@ impl IcecastClient {
     }
 }
 
-async fn handshake(icecast_config: &IcecastConfig) -> Result<TcpStream, StreamError> {
-    let mut socket = open_socket(&icecast_config.host, icecast_config.port).await?;
-    socket
-        .write_all(request_head(icecast_config).as_bytes())
-        .await?;
+/// Writes all of `bytes` and waits until the socket has taken them. A TLS stream can keep what it
+/// encrypted in a buffer of its own after a write returns. Flushing makes the write wait for the
+/// kernel, so the timeout starts as soon as its buffers are full, as it does without TLS.
+pub(crate) async fn write_and_flush(
+    socket: &mut (impl AsyncWrite + Unpin),
+    bytes: &[u8],
+) -> io::Result<()> {
+    socket.write_all(bytes).await?;
+    socket.flush().await
+}
+
+async fn handshake(
+    icecast_config: &IcecastConfig,
+    extra_roots: &[Vec<u8>],
+) -> Result<Socket, StreamError> {
+    let mut socket = open(icecast_config, extra_roots).await?;
+    write_and_flush(&mut socket, request_head(icecast_config).as_bytes()).await?;
     match read_status(&mut socket).await? {
         // A server or proxy that ignores `Expect` answers with the final status at once.
         100 | 200..=299 => Ok(socket),
@@ -130,8 +181,65 @@ async fn handshake(icecast_config: &IcecastConfig) -> Result<TcpStream, StreamEr
     }
 }
 
+/// Connects to the server, and starts TLS over the connection when the config asks for it.
+pub(crate) async fn open(
+    icecast_config: &IcecastConfig,
+    extra_roots: &[Vec<u8>],
+) -> Result<Socket, StreamError> {
+    let socket = open_socket(&icecast_config.host, icecast_config.port).await?;
+    if !icecast_config.tls {
+        return Ok(Box::new(socket));
+    }
+    let server_name = ServerName::try_from(icecast_config.host.clone())
+        .map_err(|err| StreamError::Tls(format!("the host is not a valid server name: {err}")))?;
+    let connector = TlsConnector::from(Arc::new(tls_config(extra_roots)?));
+    let stream = connector
+        .connect(server_name, socket)
+        .await
+        .map_err(tls_error)?;
+    Ok(Box::new(stream))
+}
+
+/// The `ring` provider, so the build needs no cmake or NASM, which `aws-lc-rs` does. rustls
+/// deprecates it because it has no post-quantum key exchange, which a source client can do
+/// without.
+#[expect(deprecated, reason = "ring is the provider chosen in #517")]
+fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Trusts the roots of the operating system, checked by its own verifier, and the extra roots.
+fn tls_config(extra_roots: &[Vec<u8>]) -> Result<ClientConfig, StreamError> {
+    let provider = crypto_provider();
+    let roots = extra_roots.iter().cloned().map(CertificateDer::from);
+    let verifier = Verifier::new_with_extra_roots(roots, Arc::clone(&provider))
+        .map_err(|err| StreamError::Tls(err.to_string()))?;
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| StreamError::Tls(err.to_string()))?;
+    // `dangerous` only marks a verifier that isn't rustls's own. This one checks the chain, the
+    // name and the dates.
+    Ok(config
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth())
+}
+
+/// A failure of the handshake itself: rustls rejected the certificate or the server's messages, or
+/// the server hung up in the middle of it. Any other I/O error is the network's.
+fn tls_error(err: io::Error) -> StreamError {
+    let from_rustls = err
+        .get_ref()
+        .is_some_and(|inner| inner.is::<rustls::Error>());
+    if from_rustls || err.kind() == io::ErrorKind::UnexpectedEof {
+        StreamError::Tls(err.to_string())
+    } else {
+        StreamError::Network(err.to_string())
+    }
+}
+
 /// Connects to the first address of the host that answers, with a capped send buffer.
-pub(crate) async fn open_socket(host: &str, port: u16) -> io::Result<TcpStream> {
+async fn open_socket(host: &str, port: u16) -> io::Result<TcpStream> {
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
     for address in tokio::net::lookup_host((host, port)).await? {
         match connect_to(address).await {
@@ -250,7 +358,7 @@ pub(crate) fn single_line(text: &str) -> String {
 
 /// The status of the server's first response, read up to the end of its head. A body stays unread.
 /// A status line that isn't HTTP fails as soon as it is in, without waiting for a head to end.
-async fn read_status(socket: &mut TcpStream) -> Result<u16, StreamError> {
+async fn read_status(socket: &mut (impl AsyncRead + Unpin)) -> Result<u16, StreamError> {
     let mut head = Vec::new();
     let mut status = None;
     loop {
@@ -313,6 +421,7 @@ mod tests {
             genre: Some(long.clone()),
             url: Some(long),
             public_listing: true,
+            tls: false,
             bitrate_kbps: 128,
             sample_rate: 44_100,
             channels: 2,

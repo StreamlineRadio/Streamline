@@ -21,12 +21,12 @@ pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
         .iter()
         .find(|window| window.label == MAIN_WINDOW)
         .ok_or("tauri.conf.json has no main window")?;
-    let window = WebviewWindowBuilder::from_config(app, window_config)?
+    WebviewWindowBuilder::from_config(app, window_config)?
         .data_directory(app.state::<AppPaths>().webview())
         .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()))
         .build()?;
     #[cfg(target_os = "linux")]
-    close_dialogs_when_the_web_process_ends(&window, Arc::clone(&app.state::<Arc<Dialogs>>()))?;
+    close_dialogs_when_the_web_process_ends(app)?;
     Ok(())
 }
 
@@ -35,20 +35,21 @@ pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
 /// reload. WebKitGTK is hooked here and macOS in `on_web_content_process_terminate`. Windows
 /// has no hook yet: it needs WebView2's `ProcessFailed` event.
 #[cfg(target_os = "linux")]
-fn close_dialogs_when_the_web_process_ends<R: Runtime>(
-    window: &tauri::WebviewWindow<R>,
-    dialogs: Arc<Dialogs>,
-) -> tauri::Result<()> {
+fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn Error>> {
     use webkit2gtk::WebViewExt;
 
-    window.with_webview(move |platform_webview| {
-        platform_webview
-            .inner()
-            .connect_web_process_terminated(move |_, reason| {
-                tracing::warn!(?reason, "the web process ended, closing the dialogs");
-                dialogs.close_all();
-            });
-    })
+    let dialogs = Arc::clone(&app.state::<Arc<Dialogs>>());
+    app.get_webview_window(MAIN_WINDOW)
+        .ok_or("the main window is gone")?
+        .with_webview(move |platform_webview| {
+            platform_webview
+                .inner()
+                .connect_web_process_terminated(move |_, reason| {
+                    tracing::warn!(?reason, "the web process ended, closing the dialogs");
+                    dialogs.close_all();
+                });
+        })?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

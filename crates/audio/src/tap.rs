@@ -12,11 +12,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::Block;
 use crate::block_ring::{BlockReader, BlockWriter, block_ring};
-use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE};
-
-/// The ring of an encoder tap holds two seconds, the PCM ring of an encoder.
-pub const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
 
 /// Creates a tap whose ring holds `capacity` blocks, and the reader of its ring. Attach the
 /// handle to a node of every graph that should feed the reader, with `GraphBuilder::tap`.
@@ -143,10 +140,5 @@ mod tests {
     #[should_panic(expected = "a tap ring holds at least one block")]
     fn a_ring_that_holds_no_block_is_refused() {
         tap_ring(0);
-    }
-
-    #[test]
-    fn an_encoder_tap_holds_two_seconds() {
-        assert_eq!(ENCODER_TAP_BLOCKS * BLOCK_FRAMES, 2 * SAMPLE_RATE as usize);
     }
 }

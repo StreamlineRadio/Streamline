@@ -125,7 +125,7 @@ export function snapResize(
 			[right],
 			right,
 			targetsX,
-			(shift) => shift >= minimumSize.width - rect.width
+			(shift) => shift >= minimumSize.width - rect.width && shift <= workspace.width - right
 		);
 		snapped.width += horizontal.shift;
 	}
@@ -134,7 +134,7 @@ export function snapResize(
 			[bottom],
 			bottom,
 			[0, workspace.height, ...lines.vertical],
-			(shift) => shift >= minimumSize.height - rect.height
+			(shift) => shift >= minimumSize.height - rect.height && shift <= workspace.height - bottom
 		);
 		snapped.height += vertical.shift;
 	}

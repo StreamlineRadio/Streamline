@@ -308,6 +308,30 @@ describe('snapResize', () => {
 			expect(snapped.width).toBe(205);
 		});
 
+		it('keeps the right edge inside a workspace that is narrower than the minimum', () => {
+			const { rect: snapped } = snapResize(
+				rect(772, 100, 196, 200),
+				{ left: false, right: true, bottom: false },
+				[],
+				{ width: 968, height: 600 },
+				minimumSize
+			);
+
+			expect(snapped.width).toBe(196);
+		});
+
+		it('keeps the bottom edge inside a workspace that is lower than the minimum', () => {
+			const { rect: snapped } = snapResize(
+				rect(100, 256, 300, 144),
+				{ left: false, right: false, bottom: true },
+				[],
+				{ width: 1000, height: 400 },
+				minimumSize
+			);
+
+			expect(snapped.height).toBe(144);
+		});
+
 		it('does not snap the left edge to a line that makes the window too small', () => {
 			const { rect: snapped } = resize(rect(101, 300, 200, 200), { left: true }, [
 				rect(6, 400, 100, 100)

@@ -1,4 +1,4 @@
-//! The fan-out thread: takes what the render thread measured of every node's output over a
+//! The fan-out thread: takes what the render thread measured of the metered nodes' outputs over a
 //! bounded ring, and hands it to a consumer 30 times a second. The consumer turns it into meter
 //! values for the webview. The render thread never waits for it: when the consumer falls
 //! behind, the ring drops the oldest entries and the engine counts them.
@@ -19,7 +19,7 @@ const FAN_OUT_THREAD: &str = "streamline-fan-out";
 const FRAME_INTERVAL: Duration = Duration::from_micros(33_334);
 
 /// Entries the feed holds: 32 blocks, about 170 ms or five frames of slack for a slow consumer,
-/// of a graph with 16 nodes. A bigger graph leaves less slack.
+/// of a graph with 16 metered nodes, the output node included. A bigger graph leaves less slack.
 pub(crate) const FEED_LEVELS: usize = 32 * 16;
 
 /// The running fan-out thread. Dropping it stops the thread.
@@ -29,9 +29,10 @@ pub struct FanOut {
 }
 
 impl FanOut {
-    /// Starts the thread, and returns the feed to pass to `Engine::start`. `consumer` runs on
-    /// the fan-out thread once per frame, with the entries that arrived since the last frame.
-    /// That is none when the engine is idle.
+    /// Starts the thread, and returns the feed for the engine to write its levels to: pass it to
+    /// `Engine::start` or `Engine::start_without_output_ring`. `consumer` runs on the fan-out
+    /// thread once per frame, with the entries that arrived since the last frame. That is none
+    /// when the engine is idle.
     pub fn start(
         mut consumer: impl FnMut(&[LevelEntry]) + Send + 'static,
     ) -> io::Result<(Self, LevelWriter)> {

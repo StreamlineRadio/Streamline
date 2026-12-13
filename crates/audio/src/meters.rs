@@ -93,7 +93,9 @@ impl Meter {
     }
 }
 
-fn instance(node: u32) -> String {
+/// The instance of `METERS_INTERFACE` that holds the meter of `node`: its stable id, or
+/// `MASTER_NODE` for the graph's output node.
+pub fn meter_instance(node: u32) -> String {
     if node == MASTER_NODE {
         "master".into()
     } else {
@@ -103,8 +105,10 @@ fn instance(node: u32) -> String {
 
 /// A consumer for `FanOut::start`. Registers the interface, and publishes `peak` and `rms` as
 /// `[left, right]` whenever they change: on the `master` instance for the graph's output node,
-/// and on `node-<index>` for the other nodes. Frames without entries hold the last values, until
-/// enough of them in a row say the engine is idle.
+/// and on `node-<stable id>` for the nodes added with `GraphBuilder::add_metered`. Frames
+/// without entries hold the last values, until enough of them in a row say the engine is idle.
+/// A node's meter then falls to zero and, unless it is the master's, leaves the store: its node
+/// is not in the graph any more.
 pub fn meter_publisher(store: Arc<Store>) -> impl FnMut(&[LevelEntry]) + Send + 'static {
     store.register_interface(METERS_INTERFACE, schema());
     let mut meters = HashMap::from([(MASTER_NODE, Meter::new())]);
@@ -117,6 +121,13 @@ pub fn meter_publisher(store: Arc<Store>) -> impl FnMut(&[LevelEntry]) + Send + 
             meter.window.push(entry.level);
             meter.idle_frames = 0;
         }
+        meters.retain(|&node, meter| {
+            let gone = node != MASTER_NODE && meter.idle_frames == IDLE_FRAMES_BEFORE_SILENCE;
+            if gone {
+                store.remove(&meter_instance(node), METERS_INTERFACE);
+            }
+            !gone
+        });
         for (&node, meter) in &mut meters {
             if meter.idle_frames == IDLE_FRAMES_BEFORE_SILENCE {
                 meter.window.clear();
@@ -129,7 +140,7 @@ pub fn meter_publisher(store: Arc<Store>) -> impl FnMut(&[LevelEntry]) + Send + 
             let mut changes = Map::new();
             changes.insert("peak".into(), json!(frame.peak));
             changes.insert("rms".into(), json!(frame.rms_level));
-            if let Err(err) = store.publish(&instance(node), METERS_INTERFACE, changes) {
+            if let Err(err) = store.publish(&meter_instance(node), METERS_INTERFACE, changes) {
                 tracing::error!(?err, node, "a meter was not published");
             }
         }
@@ -141,7 +152,7 @@ mod tests {
     use super::*;
     use crate::{Block, SILENCE};
     use std::time::Duration;
-    use streamline_core::store::{LiveValue, QUEUE_CAPACITY, Subscription};
+    use streamline_core::store::{LiveValue, QUEUE_CAPACITY, StoreMessage, Subscription};
 
     const EPSILON: f64 = 1e-6;
 
@@ -326,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn every_node_has_a_meter_named_after_its_index() {
+    fn every_node_has_a_meter_named_after_its_stable_id() {
         let store = Arc::new(Store::new(1));
         let subscription = store.subscribe(QUEUE_CAPACITY);
         let mut publish = meter_publisher(store);
@@ -336,9 +347,32 @@ mod tests {
         publish(&entries);
 
         let values = live_values(&subscription).unwrap();
-        assert_reading(&values, "node-3", "peak", [0.25, 0.125]);
-        assert_reading(&values, "node-3", "rms", [0.25, 0.125]);
-        assert_reading(&values, "master", "peak", [0.5, 0.5]);
+        assert_reading(&values, &meter_instance(3), "peak", [0.25, 0.125]);
+        assert_reading(&values, &meter_instance(3), "rms", [0.25, 0.125]);
+        assert_reading(&values, &meter_instance(MASTER_NODE), "peak", [0.5, 0.5]);
+    }
+
+    #[test]
+    fn the_instance_of_a_meter_is_node_and_its_stable_id_or_master() {
+        assert_eq!(meter_instance(3), "node-3");
+        assert_eq!(meter_instance(MASTER_NODE), "master");
+    }
+
+    #[test]
+    fn a_meter_follows_its_node_when_the_node_set_changes() {
+        let store = Arc::new(Store::new(1));
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = meter_publisher(store);
+        publish(&full_window_of(3, 0.5, 0.5));
+        assert!(live_values(&subscription).is_some());
+
+        let mut entries = full_window_of(4, 0.25, 0.25);
+        entries.extend(full_window_of(3, 0.125, 0.125));
+        publish(&entries);
+
+        let values = live_values(&subscription).unwrap();
+        assert_reading(&values, "node-4", "peak", [0.25, 0.25]);
+        assert_reading(&values, "node-3", "peak", [0.125, 0.125]);
     }
 
     #[test]
@@ -426,23 +460,124 @@ mod tests {
         assert_eq!(live_values(&subscription), None);
     }
 
+    fn messages(subscription: &Subscription) -> Vec<StoreMessage> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_millis(300), subscription.messages())
+                    .await
+                    .unwrap_or_default()
+            })
+    }
+
+    fn removed_instances(messages: &[StoreMessage]) -> Vec<&str> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                StoreMessage::Removed { instance, .. } => Some(instance.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn snapshot_instances(store: &Store) -> Vec<String> {
+        match messages(&store.subscribe(QUEUE_CAPACITY))
+            .into_iter()
+            .next()
+        {
+            Some(StoreMessage::Snapshot { entries, .. }) => {
+                entries.into_iter().map(|entry| entry.instance).collect()
+            }
+            other => panic!("expected a snapshot, got {other:?}"),
+        }
+    }
+
+    fn master_plays_for(publish: &mut impl FnMut(&[LevelEntry]), frames: u32) {
+        for _ in 0..frames {
+            publish(&full_window_of(MASTER_NODE, 0.5, 0.5));
+        }
+    }
+
     #[test]
-    fn a_node_without_entries_goes_silent_while_the_others_play() {
+    fn a_node_without_entries_is_removed_from_the_store_once_its_window_is_empty() {
         let store = Arc::new(Store::new(1));
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        let mut publish = meter_publisher(store);
+        let mut publish = meter_publisher(Arc::clone(&store));
         let mut entries = full_window_of(3, 0.5, 0.5);
         entries.extend(full_window_of(MASTER_NODE, 0.5, 0.5));
         publish(&entries);
-        assert!(live_values(&subscription).is_some());
+        assert!(removed_instances(&messages(&subscription)).is_empty());
 
-        for _ in 0..IDLE_FRAMES_BEFORE_SILENCE {
-            publish(&full_window_of(MASTER_NODE, 0.5, 0.5));
-        }
+        master_plays_for(&mut publish, IDLE_FRAMES_BEFORE_SILENCE - 1);
+        assert!(removed_instances(&messages(&subscription)).is_empty());
+        assert!(snapshot_instances(&store).contains(&"node-3".to_owned()));
+
+        master_plays_for(&mut publish, 1);
+        assert_eq!(removed_instances(&messages(&subscription)), ["node-3"]);
+        assert_eq!(snapshot_instances(&store), ["master"]);
+        let values = live_values(&subscription).unwrap_or_default();
+        assert_eq!(reading(&values, "node-3", "peak"), None);
+    }
+
+    #[test]
+    fn a_removed_node_is_removed_once() {
+        let store = Arc::new(Store::new(1));
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = meter_publisher(store);
+        publish(&full_window_of(3, 0.5, 0.5));
+        master_plays_for(&mut publish, IDLE_FRAMES_BEFORE_SILENCE);
+        assert_eq!(removed_instances(&messages(&subscription)), ["node-3"]);
+
+        master_plays_for(&mut publish, 3 * IDLE_FRAMES_BEFORE_SILENCE);
+
+        assert!(removed_instances(&messages(&subscription)).is_empty());
+    }
+
+    #[test]
+    fn a_removed_meter_comes_back_with_its_node() {
+        let store = Arc::new(Store::new(1));
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = meter_publisher(Arc::clone(&store));
+        publish(&full_window_of(3, 0.5, 0.5));
+        master_plays_for(&mut publish, IDLE_FRAMES_BEFORE_SILENCE);
+        assert_eq!(removed_instances(&messages(&subscription)), ["node-3"]);
+
+        publish(&full_window_of(3, 0.25, 0.25));
 
         let values = live_values(&subscription).unwrap();
-        assert_reading(&values, "node-3", "peak", [0.0, 0.0]);
-        assert_eq!(reading(&values, "master", "peak"), None);
+        assert_reading(&values, "node-3", "peak", [0.25, 0.25]);
+        assert_eq!(snapshot_instances(&store), ["master", "node-3"]);
+    }
+
+    #[test]
+    fn a_node_that_returns_before_its_window_empties_keeps_its_meter() {
+        let store = Arc::new(Store::new(1));
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = meter_publisher(store);
+        publish(&full_window_of(3, 0.5, 0.5));
+
+        master_plays_for(&mut publish, IDLE_FRAMES_BEFORE_SILENCE - 1);
+        publish(&full_window_of(3, 0.5, 0.5));
+        master_plays_for(&mut publish, IDLE_FRAMES_BEFORE_SILENCE - 1);
+
+        assert!(removed_instances(&messages(&subscription)).is_empty());
+    }
+
+    #[test]
+    fn the_master_meter_is_never_removed_not_even_in_an_idle_engine() {
+        let store = Arc::new(Store::new(1));
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = meter_publisher(Arc::clone(&store));
+        publish(&full_window_of(MASTER_NODE, 0.5, 0.5));
+
+        for _ in 0..3 * IDLE_FRAMES_BEFORE_SILENCE {
+            publish(&[]);
+        }
+
+        assert!(removed_instances(&messages(&subscription)).is_empty());
+        assert_eq!(snapshot_instances(&store), ["master"]);
     }
 
     #[test]

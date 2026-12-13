@@ -25,15 +25,14 @@ pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
         .data_directory(app.state::<AppPaths>().webview())
         .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()))
         .build()?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     close_dialogs_when_the_web_process_ends(app)?;
     Ok(())
 }
 
 /// A web process that crashes takes its page, and the dialog on it, with it, and starts no page
 /// load, so the page load event doesn't close the dialog. A crash counts as Cancel, like a
-/// reload. WebKitGTK is hooked here and macOS in `on_web_content_process_terminate`. Windows
-/// has no hook yet: it needs WebView2's `ProcessFailed` event.
+/// reload. WebKitGTK and WebView2 are hooked here and macOS in `on_web_content_process_terminate`.
 #[cfg(target_os = "linux")]
 fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn Error>> {
     use webkit2gtk::WebViewExt;
@@ -50,6 +49,87 @@ fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(
                 });
         })?;
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn Error>> {
+    let dialogs = Arc::clone(&app.state::<Arc<Dialogs>>());
+    app.get_webview_window(MAIN_WINDOW)
+        .ok_or("the main window is gone")?
+        .with_webview(move |platform_webview| {
+            if let Err(err) = watch_process_failures(&platform_webview, dialogs) {
+                tracing::error!(%err, "cannot watch the web process, a crash leaves the dialogs open");
+            }
+        })?;
+    Ok(())
+}
+
+/// WebView2 reports every process it runs, so only the failures that take the main page with
+/// them close the dialogs: a crashed GPU or utility process leaves the page standing.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn watch_process_failures(
+    platform_webview: &tauri::webview::PlatformWebview,
+    dialogs: Arc<Dialogs>,
+) -> webview2_com::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
+    use webview2_com::ProcessFailedEventHandler;
+
+    let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut failed_kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+        // SAFETY: `args` is the live event argument WebView2 passes in, and `failed_kind` is a
+        // local that outlives the call.
+        unsafe { args.ProcessFailedKind(&mut failed_kind) }?;
+        if webview2_failure::takes_the_page_with_it(failed_kind.0) {
+            tracing::warn!(?failed_kind, "the web process ended, closing the dialogs");
+            dialogs.close_all();
+        }
+        Ok(())
+    }));
+    let mut registration_token = 0;
+    // SAFETY: the controller is live, WebView2 keeps its own reference to the handler, and the
+    // token is a local that outlives the call. The registration lasts as long as the webview.
+    unsafe {
+        platform_webview
+            .controller()
+            .CoreWebView2()?
+            .add_ProcessFailed(&handler, &mut registration_token)
+    }?;
+    Ok(())
+}
+
+/// The `COREWEBVIEW2_PROCESS_FAILED_KIND` values that take the main page with them: the browser
+/// process exiting, and the render process exiting or hanging. A frame-only render process
+/// exiting leaves the main frame standing.
+#[cfg(any(target_os = "windows", test))]
+mod webview2_failure {
+    const BROWSER_PROCESS_EXITED: i32 = 0;
+    const RENDER_PROCESS_EXITED: i32 = 1;
+    const RENDER_PROCESS_UNRESPONSIVE: i32 = 2;
+
+    #[cfg(target_os = "windows")]
+    const _: () = {
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+
+        assert!(
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED.0 == BROWSER_PROCESS_EXITED
+        );
+        assert!(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0 == RENDER_PROCESS_EXITED);
+        assert!(
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE.0
+                == RENDER_PROCESS_UNRESPONSIVE
+        );
+    };
+
+    pub fn takes_the_page_with_it(failed_kind: i32) -> bool {
+        matches!(
+            failed_kind,
+            BROWSER_PROCESS_EXITED | RENDER_PROCESS_EXITED | RENDER_PROCESS_UNRESPONSIVE
+        )
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -390,5 +470,30 @@ mod tests {
 
         assert!(!quitting.dialogs.answer(dialog_id, "quit".into()));
         assert!(answer.blocking_recv().is_err());
+    }
+
+    #[test]
+    fn only_a_webview2_failure_that_takes_the_main_page_closes_the_dialogs() {
+        // COREWEBVIEW2_PROCESS_FAILED_KIND, in the order of its documentation.
+        let kinds = [
+            ("browser process exited", 0, true),
+            ("render process exited", 1, true),
+            ("render process unresponsive", 2, true),
+            ("frame render process exited", 3, false),
+            ("utility process exited", 4, false),
+            ("sandbox helper process exited", 5, false),
+            ("GPU process exited", 6, false),
+            ("PPAPI plugin process exited", 7, false),
+            ("PPAPI broker process exited", 8, false),
+            ("unknown process exited", 9, false),
+        ];
+        for (name, failed_kind, takes_the_page) in kinds {
+            assert_eq!(
+                webview2_failure::takes_the_page_with_it(failed_kind),
+                takes_the_page,
+                "{name}"
+            );
+        }
+        assert!(!webview2_failure::takes_the_page_with_it(10));
     }
 }

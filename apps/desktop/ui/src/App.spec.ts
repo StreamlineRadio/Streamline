@@ -2,13 +2,17 @@ import { render, screen } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 
-const { appVersion } = vi.hoisted(() => ({ appVersion: vi.fn() }));
+const { appVersion, layoutActive } = vi.hoisted(() => ({
+	appVersion: vi.fn(),
+	layoutActive: vi.fn()
+}));
 
-vi.mock('./lib/bindings', () => ({ commands: { appVersion } }));
+vi.mock('./lib/bindings', () => ({ commands: { appVersion, layoutActive } }));
 
 describe('App', () => {
 	beforeEach(() => {
 		appVersion.mockResolvedValue('1.2.3');
+		layoutActive.mockResolvedValue(null);
 	});
 
 	it('shows the app name', () => {
@@ -35,6 +39,35 @@ describe('App', () => {
 
 		expect(unhandledRejection).not.toHaveBeenCalled();
 		expect(container.textContent).not.toMatch(/\bv\b/);
+	});
+
+	it('shows the module windows of the active layout above the status bar', async () => {
+		layoutActive.mockResolvedValue({
+			id: 'main',
+			name: 'Main',
+			isActive: true,
+			createdAt: 0,
+			updatedAt: 0,
+			instances: [
+				{
+					id: 'deck-a',
+					moduleId: 'deck',
+					title: 'Deck A',
+					x: 10,
+					y: 10,
+					width: 300,
+					height: 200,
+					zIndex: 1,
+					minimized: false,
+					settingsJson: '{}'
+				}
+			]
+		});
+
+		render(App);
+
+		const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
+		expect(screen.getByRole('main')).toContainElement(moduleWindow);
 	});
 
 	it('fills the window with the theme background', () => {

@@ -5,6 +5,8 @@ const APP_COMMANDS: &[&str] = &[
     "store_ack",
     "store_subscribe",
     "toast_close",
+    "dialog_answer",
+    "dialog_shown",
     "encoder_start",
     "encoder_stop",
     "layout_list",

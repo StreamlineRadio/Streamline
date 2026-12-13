@@ -1,41 +1,141 @@
 use std::error::Error;
+use std::sync::Arc;
 
+use crate::native_quit;
+use streamline_core::dialogs::Dialogs;
 use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;
-use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WebviewWindowBuilder};
+use streamline_core::quit::{Question, QuitConfirmation, QuitRequest, SHOWN_WITHIN};
+use tauri::webview::PageLoadEvent;
+use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WebviewWindowBuilder, WindowEvent};
+
+const MAIN_WINDOW: &str = "main";
 
 /// Opens the main window with its webview storage under the app paths, so a dev data dir
-/// override isolates WebKit too.
+/// override isolates WebKit too. A page that starts loading has lost its dialogs, so they close.
 pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
     let window_config = app
         .config()
         .app
         .windows
         .iter()
-        .find(|window| window.label == "main")
+        .find(|window| window.label == MAIN_WINDOW)
         .ok_or("tauri.conf.json has no main window")?;
     WebviewWindowBuilder::from_config(app, window_config)?
         .data_directory(app.state::<AppPaths>().webview())
+        .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()))
         .build()?;
+    #[cfg(target_os = "linux")]
+    close_dialogs_when_the_web_process_ends(app)?;
     Ok(())
 }
 
-/// Runs on the main thread, so it only flips the phase. Shutdown waits for the event loop to
-/// end: by then no window is left to freeze, and every stage has a timeout, so it returns.
+/// A web process that crashes takes its page, and the dialog on it, with it, and starts no page
+/// load, so the page load event doesn't close the dialog. A crash counts as Cancel, like a
+/// reload. WebKitGTK is hooked here and macOS in `on_web_content_process_terminate`. Windows
+/// has no hook yet: it needs WebView2's `ProcessFailed` event.
+#[cfg(target_os = "linux")]
+fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn Error>> {
+    use webkit2gtk::WebViewExt;
+
+    let dialogs = Arc::clone(&app.state::<Arc<Dialogs>>());
+    app.get_webview_window(MAIN_WINDOW)
+        .ok_or("the main window is gone")?
+        .with_webview(move |platform_webview| {
+            platform_webview
+                .inner()
+                .connect_web_process_terminated(move |_, reason| {
+                    tracing::warn!(?reason, "the web process ended, closing the dialogs");
+                    dialogs.close_all();
+                });
+        })?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn on_web_content_process_terminate<R: Runtime>(webview: &tauri::Webview<R>) {
+    if webview.label() == MAIN_WINDOW {
+        webview.state::<Arc<Dialogs>>().close_all();
+    }
+}
+
+fn on_main_page_load<R: Runtime>(app: &AppHandle<R>, event: PageLoadEvent) {
+    if matches!(event, PageLoadEvent::Started) {
+        app.state::<Arc<Dialogs>>().close_all();
+    }
+}
+
+/// Runs on the main thread, so it only flips the phase, or opens the quit dialog and moves on.
+/// Shutdown waits for the event loop to end: by then no window is left to freeze, and every
+/// stage has a timeout, so it returns.
+///
+/// Closing the main window, or quitting the app, while on air asks first. Closing any other
+/// window never does.
 pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
     match event {
         RunEvent::Ready => app.state::<Lifecycle>().mark_ready(),
+        RunEvent::WindowEvent { label, event, .. } if label == MAIN_WINDOW => {
+            on_main_window_event(app, event);
+        }
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } if app.get_webview_window(MAIN_WINDOW).is_some() && hold_back(app) => {
+            api.prevent_exit();
+        }
         RunEvent::Exit => app.state::<Lifecycle>().shutdown(),
         _ => {}
     }
 }
 
+fn on_main_window_event<R: Runtime>(app: &AppHandle<R>, event: WindowEvent) {
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            if hold_back(app) {
+                api.prevent_close();
+            }
+        }
+        WindowEvent::Destroyed => app.state::<Arc<Dialogs>>().close_all(),
+        _ => {}
+    }
+}
+
+/// True when the quit has to wait: for the user's answer, or because one is already being asked.
+fn hold_back<R: Runtime>(app: &AppHandle<R>) -> bool {
+    match app.state::<QuitConfirmation>().request() {
+        QuitRequest::Proceed => false,
+        QuitRequest::Ignore => true,
+        QuitRequest::Ask(question) => {
+            ask(app.clone(), question);
+            true
+        }
+    }
+}
+
+/// The dialog is a webview modal, so nothing waits for it here: a task does, and the streams run
+/// on meanwhile. Quitting leaves the event loop, which runs the shutdown stages.
+fn ask<R: Runtime>(app: AppHandle<R>, question: Question) {
+    tauri::async_runtime::spawn(async move {
+        if question
+            .confirmed(SHOWN_WITHIN, || native_quit::ask(&app))
+            .await
+        {
+            app.exit(0);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use streamline_core::dialogs::Dialog;
     use streamline_core::lifecycle::{Phase, ShutdownStage};
+    use streamline_core::onair::OnAir;
+    use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage};
+    use tauri::test::MockRuntime;
 
     #[test]
     fn ready_and_exit_drive_the_lifecycle() {
@@ -58,5 +158,237 @@ mod tests {
         on_run_event(handle, RunEvent::Exit);
         assert_eq!(handle.state::<Lifecycle>().phase(), Phase::Stopped);
         assert!(hook_ran.load(Ordering::SeqCst));
+    }
+
+    struct QuittingApp {
+        app: App<MockRuntime>,
+        on_air: Arc<OnAir>,
+        dialogs: Arc<Dialogs>,
+        store: Arc<Store>,
+    }
+
+    impl QuittingApp {
+        fn new() -> Self {
+            let store = Arc::new(Store::new(1));
+            let on_air = Arc::new(OnAir::default());
+            let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
+            let app = tauri::test::mock_builder()
+                .manage(Lifecycle::new())
+                .manage(QuitConfirmation::new(
+                    Arc::clone(&on_air),
+                    Arc::clone(&dialogs),
+                ))
+                .manage(Arc::clone(&dialogs))
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .expect("mock app builds");
+            for label in [MAIN_WINDOW, "module-deck-1"] {
+                tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                    .build()
+                    .expect("mock window builds");
+            }
+            Self {
+                app,
+                on_air,
+                dialogs,
+                store,
+            }
+        }
+
+        /// Runs the event loop until the app exits, while `driver` plays the user. The mock loop
+        /// handles one window message a second. A driver that fails still ends the loop, so the
+        /// test fails instead of hanging.
+        fn run(self, driver: impl FnOnce(&Driver) + Send + 'static) -> Phase {
+            let exited = Arc::new(AtomicBool::new(false));
+            let driver_side = Driver {
+                main: self.app.get_webview_window(MAIN_WINDOW).unwrap(),
+                popout: self.app.get_webview_window("module-deck-1").unwrap(),
+                on_air: self.on_air,
+                dialogs: self.dialogs,
+                store: self.store,
+                exited: Arc::clone(&exited),
+            };
+            let handle = self.app.handle().clone();
+            let driver = thread::spawn(move || {
+                let outcome = catch_unwind(AssertUnwindSafe(|| driver(&driver_side)));
+                let _ = driver_side.popout.destroy();
+                let _ = driver_side.main.destroy();
+                outcome
+            });
+            self.app.run_return(move |app, event| {
+                if matches!(event, RunEvent::Exit) {
+                    exited.store(true, Ordering::SeqCst);
+                }
+                on_run_event(app, event);
+            });
+            if let Err(failure) = driver.join().unwrap() {
+                resume_unwind(failure);
+            }
+            handle.state::<Lifecycle>().phase()
+        }
+    }
+
+    struct Driver {
+        main: tauri::WebviewWindow<MockRuntime>,
+        popout: tauri::WebviewWindow<MockRuntime>,
+        on_air: Arc<OnAir>,
+        dialogs: Arc<Dialogs>,
+        store: Arc<Store>,
+        exited: Arc<AtomicBool>,
+    }
+
+    impl Driver {
+        fn open_dialog_ids(&self) -> Vec<u32> {
+            let subscription = self.store.subscribe(QUEUE_CAPACITY);
+            let messages = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(subscription.messages());
+            let StoreMessage::Snapshot { entries, .. } = &messages[0] else {
+                panic!("a subscription starts with a snapshot");
+            };
+            entries
+                .iter()
+                .flat_map(|entry| entry.state["open"].as_array().unwrap())
+                .map(|dialog| dialog["id"].as_u64().unwrap() as u32)
+                .collect()
+        }
+
+        fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what} did not happen");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        /// The webview shows the dialog as soon as it opens.
+        fn wait_for_dialog(&self) -> u32 {
+            self.wait_until("a dialog opening", || !self.open_dialog_ids().is_empty());
+            let dialog_id = self.open_dialog_ids()[0];
+            assert!(self.dialogs.shown(dialog_id));
+            dialog_id
+        }
+
+        fn wait_for_exit(&self) {
+            self.wait_until("the app exiting", || self.exited.load(Ordering::SeqCst));
+        }
+
+        /// Gives the loop time to handle the messages sent before.
+        fn let_the_loop_run(&self) {
+            thread::sleep(Duration::from_millis(2500));
+        }
+    }
+
+    #[test]
+    fn closing_the_main_window_off_air_quits_without_asking() {
+        let phase = QuittingApp::new().run(|driver| {
+            driver.popout.close().unwrap();
+            driver.main.close().unwrap();
+            driver.wait_for_exit();
+            assert_eq!(driver.open_dialog_ids(), Vec::<u32>::new());
+        });
+
+        assert_eq!(phase, Phase::Stopped);
+    }
+
+    #[test]
+    fn closing_the_main_window_on_air_asks_and_cancel_keeps_the_app_running() {
+        let phase = QuittingApp::new().run(|driver| {
+            driver.on_air.set("main", true);
+            driver.main.close().unwrap();
+            let dialog_id = driver.wait_for_dialog();
+
+            driver.main.close().unwrap();
+            driver.let_the_loop_run();
+            assert_eq!(driver.open_dialog_ids(), [dialog_id], "one dialog only");
+
+            assert!(driver.dialogs.answer(dialog_id, "cancel".into()));
+            driver.main.close().unwrap();
+            let second_dialog_id = driver.wait_for_dialog();
+            assert_ne!(second_dialog_id, dialog_id, "the next quit asks again");
+            assert!(!driver.exited.load(Ordering::SeqCst));
+
+            driver.on_air.set("main", false);
+            assert!(driver.dialogs.answer(second_dialog_id, "cancel".into()));
+            driver.popout.close().unwrap();
+            driver.main.close().unwrap();
+            driver.wait_for_exit();
+        });
+
+        assert_eq!(phase, Phase::Stopped);
+    }
+
+    #[test]
+    fn a_reload_cancels_the_quit_and_the_next_close_asks_again() {
+        let phase = QuittingApp::new().run(|driver| {
+            driver.on_air.set("main", true);
+            driver.main.close().unwrap();
+            let dialog_id = driver.wait_for_dialog();
+
+            on_main_page_load(driver.main.app_handle(), PageLoadEvent::Started);
+            assert_eq!(driver.open_dialog_ids(), Vec::<u32>::new());
+            driver.main.close().unwrap();
+            let second_dialog_id = driver.wait_for_dialog();
+            assert_ne!(second_dialog_id, dialog_id);
+
+            driver.on_air.set("main", false);
+            assert!(driver.dialogs.answer(second_dialog_id, "cancel".into()));
+            driver.popout.close().unwrap();
+            driver.main.close().unwrap();
+            driver.wait_for_exit();
+        });
+
+        assert_eq!(phase, Phase::Stopped);
+    }
+
+    #[test]
+    fn a_page_that_starts_loading_has_lost_its_dialogs_but_one_that_finished_has_not() {
+        let quitting = QuittingApp::new();
+        let (dialog_id, mut answer, _) = quitting.dialogs.open(
+            Dialog::new("title", "message", "cancel")
+                .button("quit", "quit_label")
+                .button("cancel", "cancel_label"),
+        );
+
+        on_main_page_load(quitting.app.handle(), PageLoadEvent::Finished);
+        assert_eq!(
+            answer.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+
+        on_main_page_load(quitting.app.handle(), PageLoadEvent::Started);
+        assert!(answer.blocking_recv().is_err());
+        assert!(!quitting.dialogs.answer(dialog_id, "quit".into()));
+    }
+
+    #[test]
+    fn closing_a_pop_out_window_on_air_never_asks() {
+        let phase = QuittingApp::new().run(|driver| {
+            driver.on_air.set("main", true);
+            driver.popout.close().unwrap();
+            driver.let_the_loop_run();
+            assert_eq!(driver.open_dialog_ids(), Vec::<u32>::new());
+
+            driver.on_air.set("main", false);
+            driver.main.close().unwrap();
+            driver.wait_for_exit();
+        });
+
+        assert_eq!(phase, Phase::Stopped);
+    }
+
+    #[test]
+    fn a_window_that_is_gone_takes_its_open_dialogs_with_it() {
+        let quitting = QuittingApp::new();
+        quitting.on_air.set("main", true);
+        let (dialog_id, answer, _) = quitting.dialogs.open(
+            Dialog::new("title", "message", "cancel")
+                .button("quit", "quit_label")
+                .button("cancel", "cancel_label"),
+        );
+        on_main_window_event(quitting.app.handle(), WindowEvent::Destroyed);
+
+        assert!(!quitting.dialogs.answer(dialog_id, "quit".into()));
+        assert!(answer.blocking_recv().is_err());
     }
 }

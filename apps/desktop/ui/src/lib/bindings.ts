@@ -9,6 +9,16 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 export const commands = {
 	appVersion: (options?: InvokeOptions) => __TAURI_INVOKE<string>("app_version", undefined, options),
 	/**
+	 * The user picked a button of an open dialog. Returns false when no such dialog is waiting, or
+	 * when `choice` is not one of its buttons.
+	 */
+	dialogAnswer: (dialogId: number, choice: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("dialog_answer", { dialogId, choice }, options),
+	/**
+	 * The webview shows an open dialog. Without this, the host asks with a native dialog instead.
+	 * Returns false when no such dialog is open.
+	 */
+	dialogShown: (dialogId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("dialog_shown", { dialogId }, options),
+	/**
 	 * Starts the stream of `config`, in place of a running one with the same encoder id. A stream
 	 * that the server refuses for good (a wrong password, a forbidden source, no such mount), or
 	 * that has no stored password, stops its encoder and is gone.
@@ -110,6 +120,13 @@ export const tauriEvents = {
 };
 
 /* Types */
+export type DialogButton = {
+	/**  What the answer carries when the user picks this button. */
+	choice: string,
+	/**  A Paraglide message key. */
+	labelKey: string,
+};
+
 export type EncoderError = 
 /**  What is wrong with the config, per field. Nothing started. */
 { kind: "invalid"; fields: InvalidField[] } | 
@@ -242,6 +259,15 @@ export type ModuleInstance = {
 	zIndex: number,
 	minimized: boolean,
 	settingsJson: string,
+};
+
+/**  A dialog as the webview gets it, in the `open` list of the dialogs interface. */
+export type OpenDialog = {
+	id: number,
+	titleKey: string,
+	messageKey: string,
+	buttons: DialogButton[],
+	cancelChoice: string,
 };
 
 /**  A toast as the webview gets it, in the `open` list of the toasts interface. */

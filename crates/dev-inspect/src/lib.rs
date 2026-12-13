@@ -19,6 +19,8 @@
 //! | `stall_db_writer` | `{ms}` | null, at once. At most `MAX_STALL_MS` |
 //! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
 //! | `slow_sink` | `{kbps}` | null: needs `Hooks::slow_sink`. `null` lifts the limit |
+//! | `set_on_air` | `{encoderId, onAir}` | null: reports the encoder as streaming or not, as a real encoder would |
+//! | `close_main_window` | | null: asks the main window to close, as its close button does |
 
 #![cfg(debug_assertions)]
 
@@ -35,6 +37,7 @@ use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use streamline_core::health;
+use streamline_core::onair::OnAir;
 use streamline_core::store::{Store, StoreEntry, StoreMessage};
 use streamline_db::Writer;
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody};
@@ -235,6 +238,13 @@ fn stall_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error>
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetOnAir {
+    encoder_id: String,
+    on_air: bool,
+}
+
+#[derive(Deserialize)]
 struct DropDevice {
     id: String,
 }
@@ -328,6 +338,19 @@ impl<R: Runtime> Bridge<R> {
                     .as_ref()
                     .ok_or_else(|| missing_hook(method))?;
                 slow_sink(kbps)?;
+                Ok(Value::Null)
+            }
+            "set_on_air" => {
+                let SetOnAir { encoder_id, on_air } = parse(params)?;
+                self.app.state::<Arc<OnAir>>().set(&encoder_id, on_air);
+                Ok(Value::Null)
+            }
+            "close_main_window" => {
+                self.app
+                    .get_webview_window(MAIN_WEBVIEW)
+                    .ok_or("no main window")?
+                    .close()
+                    .map_err(|err| err.to_string())?;
                 Ok(Value::Null)
             }
             _ => Err(format!("unknown method: {method}")),
@@ -543,6 +566,7 @@ mod tests {
     }
 
     struct Running {
+        on_air: Arc<OnAir>,
         _app: tauri::App<MockRuntime>,
         _main_window: Option<WebviewWindow<MockRuntime>>,
         _db_dir: tempfile::TempDir,
@@ -562,9 +586,11 @@ mod tests {
     }
 
     fn start_bridge_with(store: Arc<Store>, extras: Extras) -> Running {
+        let on_air = Arc::new(OnAir::default());
         let app = mock_builder()
             .invoke_handler(tauri::generate_handler![add, refuse])
             .manage(store)
+            .manage(Arc::clone(&on_air))
             .build(mock_context(noop_assets()))
             .unwrap();
         let main_window = extras.main_window.then(|| {
@@ -582,6 +608,7 @@ mod tests {
         )
         .unwrap();
         Running {
+            on_air,
             _app: app,
             _main_window: main_window,
             _db_dir: db_dir,
@@ -1032,6 +1059,61 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[test]
+    fn set_on_air_reports_an_encoder_like_a_real_one_would() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let started = client.call("set_on_air", json!({"encoderId": "main", "onAir": true}));
+        assert_eq!(started["result"], Value::Null);
+        assert!(running.on_air.is_on_air());
+
+        client.call("set_on_air", json!({"encoderId": "main", "onAir": false}));
+        assert!(!running.on_air.is_on_air());
+    }
+
+    #[test]
+    fn set_on_air_needs_both_params() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("set_on_air", json!({"encoderId": "main"}));
+
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("bad params")
+        );
+        assert!(!running.on_air.is_on_air());
+    }
+
+    #[test]
+    fn close_main_window_asks_the_window_to_close() {
+        let running = start_bridge_with(
+            deck_store(),
+            Extras {
+                main_window: true,
+                ..Extras::default()
+            },
+        );
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("close_main_window", json!({}));
+
+        assert_eq!(response["result"], Value::Null);
+    }
+
+    #[test]
+    fn close_main_window_without_a_main_window_is_an_error() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("close_main_window", json!({}));
+
+        assert_eq!(response["error"], "no main window");
     }
 
     #[test]

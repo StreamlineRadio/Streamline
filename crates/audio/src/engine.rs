@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use assert_no_alloc::assert_no_alloc;
 use streamline_core::health::EngineReading;
+use streamline_core::logging;
 
 use crate::backend::Backend;
 use crate::block_ring::BlockWriter;
@@ -145,6 +146,8 @@ impl Engine {
                     .store(priority.is_some(), Ordering::Relaxed);
                 // Dropped after the guard: dropping them frees memory.
                 let (mut render, mut clock) = (render, clock);
+                // After the priority log above: from here on, a log call panics in debug builds.
+                logging::mark_realtime_thread();
                 assert_no_alloc(|| render.run(&mut clock, &thread_running));
             })?;
         Ok(Self {

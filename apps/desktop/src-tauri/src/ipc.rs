@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use streamline_core::dialogs::{DialogId, Dialogs, OpenDialog};
 use streamline_core::health::HealthFrame;
 use streamline_core::toasts::{OpenToast, ToastId, Toasts};
 use tauri::{Manager, Runtime, Webview};
@@ -18,11 +19,31 @@ async fn toast_close<R: Runtime>(webview: Webview<R>, toast_id: ToastId, action_
         .close(toast_id, action_clicked);
 }
 
+/// The user picked a button of an open dialog. Returns false when no such dialog is waiting, or
+/// when `choice` is not one of its buttons.
+#[tauri::command]
+async fn dialog_answer<R: Runtime>(
+    webview: Webview<R>,
+    dialog_id: DialogId,
+    choice: String,
+) -> bool {
+    webview.state::<Arc<Dialogs>>().answer(dialog_id, choice)
+}
+
+/// The webview shows an open dialog. Without this, the host asks with a native dialog instead.
+/// Returns false when no such dialog is open.
+#[tauri::command]
+async fn dialog_shown<R: Runtime>(webview: Webview<R>, dialog_id: DialogId) -> bool {
+    webview.state::<Arc<Dialogs>>().shown(dialog_id)
+}
+
 /// Every Tauri command and event the UI can use. The TypeScript bindings are generated from it.
 pub fn builder<R: Runtime>() -> Builder<R> {
     Builder::<R>::new()
         .commands(collect_commands![
             app_version,
+            dialog_answer::<R>,
+            dialog_shown::<R>,
             crate::encoders::encoder_start,
             crate::encoders::encoder_stop::<R>,
             crate::layouts::layout_list,
@@ -48,6 +69,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             toast_close::<R>
         ])
         .typ::<HealthFrame>()
+        .typ::<OpenDialog>()
         .typ::<OpenToast>()
 }
 
@@ -145,5 +167,90 @@ mod tests {
 
         assert_eq!(outcome.blocking_recv(), Ok(ToastOutcome::Clicked));
         assert!(!toasts.close(toast_id, false));
+    }
+
+    #[test]
+    fn the_webview_answers_an_open_dialog_with_one_of_its_buttons() {
+        use std::sync::Arc;
+        use streamline_core::dialogs::{Dialog, Dialogs};
+        use streamline_core::store::Store;
+
+        let dialogs = Arc::new(Dialogs::new(Arc::new(Store::new(1))));
+        let (dialog_id, answer, _) = dialogs.open(
+            Dialog::new("title", "message", "cancel")
+                .button("quit", "quit_label")
+                .button("cancel", "cancel_label"),
+        );
+        let app = mock_builder()
+            .manage(Arc::clone(&dialogs))
+            .invoke_handler(super::builder::<MockRuntime>().invoke_handler())
+            .build(mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview builds");
+        let answer_with = |choice: &str| {
+            get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: "dialog_answer".into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: WEBVIEW_ORIGIN.parse().expect("valid url"),
+                    body: tauri::ipc::InvokeBody::Json(
+                        serde_json::json!({"dialogId": dialog_id, "choice": choice}),
+                    ),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .expect("command succeeds")
+            .deserialize::<bool>()
+            .expect("bool response")
+        };
+
+        assert!(!answer_with("not a button"));
+        assert!(answer_with("quit"));
+        assert_eq!(answer.blocking_recv().as_deref(), Ok("quit"));
+    }
+
+    #[test]
+    fn the_webview_reports_that_it_shows_a_dialog() {
+        use std::sync::Arc;
+        use streamline_core::dialogs::{Dialog, Dialogs};
+        use streamline_core::store::Store;
+
+        let dialogs = Arc::new(Dialogs::new(Arc::new(Store::new(1))));
+        let (dialog_id, _answer, shown) = dialogs
+            .open(Dialog::new("title", "message", "cancel").button("cancel", "cancel_label"));
+        let app = mock_builder()
+            .manage(Arc::clone(&dialogs))
+            .invoke_handler(super::builder::<MockRuntime>().invoke_handler())
+            .build(mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview builds");
+        let report_shown = |dialog_id: u32| {
+            get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: "dialog_shown".into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: WEBVIEW_ORIGIN.parse().expect("valid url"),
+                    body: tauri::ipc::InvokeBody::Json(serde_json::json!({"dialogId": dialog_id})),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .expect("command succeeds")
+            .deserialize::<bool>()
+            .expect("bool response")
+        };
+
+        assert!(!report_shown(dialog_id + 1));
+        assert!(report_shown(dialog_id));
+        assert_eq!(shown.blocking_recv(), Ok(()));
     }
 }

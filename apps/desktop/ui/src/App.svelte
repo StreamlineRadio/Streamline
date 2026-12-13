@@ -1,7 +1,19 @@
 <script lang="ts">
 	import { StatusBar } from '@streamline/components';
-	import { commands } from './lib/bindings';
+	import { onMount } from 'svelte';
+	import { commands, type OpenDialog } from './lib/bindings';
+	import DialogHost from './lib/DialogHost.svelte';
+	import { HostStore } from './lib/store.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
+
+	const store = new HostStore();
+	const openDialogs = $derived(
+		(store.state('host', 'streamline:dialogs@1')?.open ?? []) as OpenDialog[]
+	);
+
+	onMount(() => {
+		store.connect().catch((err) => console.warn('cannot reach the host store', err));
+	});
 
 	let version = $state('');
 	// Without Tauri (plain vite) there is no IPC: the status bar then shows no version.
@@ -18,3 +30,4 @@
 	</main>
 	<StatusBar {version} />
 </div>
+<DialogHost dialogs={openDialogs} />

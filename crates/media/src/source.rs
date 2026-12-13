@@ -2,11 +2,12 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
-use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP3, CODEC_ID_OPUS};
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_VORBIS};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::well_known::FORMAT_ID_ISOMP4;
 use symphonia::core::formats::{
     FormatOptions, FormatReader, SeekMode as SymphoniaSeekMode, SeekTo, TrackType,
 };
@@ -48,10 +49,15 @@ pub(crate) struct Source {
     track_id: u32,
     is_mp3: bool,
     is_opus: bool,
-    /// Opus only: the frames at the start of the stream that warm up the decoder, and that aren't
-    /// audio. Symphonia counts them in its timestamps and in the length of the file, so
-    /// `next_packet` and `seek` take them out.
-    pre_skip: i64,
+    /// Ogg Vorbis and Opus: the timestamp of the first packet. A file cut from a longer stream
+    /// starts above 0. 0 for the other codecs.
+    stream_start: i64,
+    /// Ogg Vorbis and Opus: the timestamp of the first frame of audio, after the delay at the start
+    /// of the stream. Symphonia counts the stream's timestamps and its length from `stream_start`,
+    /// so `next_packet` and `seek` count from here instead. 0 for the other codecs.
+    audio_start: i64,
+    /// Opus only: what the header's output gain makes of the decoded samples.
+    output_gain: f32,
     time_base: TimeBase,
     pub sample_rate: u32,
     pub duration: Option<Duration>,
@@ -197,15 +203,29 @@ impl Source {
             .filter(|rate| *rate > 0)
             .ok_or(LoadError::NoAudio)?;
         let is_opus = codec_params.codec == CODEC_ID_OPUS;
-        let pre_skip = if is_opus {
-            i64::from(track.delay.unwrap_or(0))
+        let opus_header = codec_params
+            .extra_data
+            .as_deref()
+            .filter(|_| is_opus)
+            .and_then(|extra_data| {
+                let in_mp4 = format.format_info().format == FORMAT_ID_ISOMP4;
+                OpusHeader::read(extra_data, in_mp4)
+            });
+        let (stream_start, audio_start) = if is_opus || codec_params.codec == CODEC_ID_VORBIS {
+            let delay = match &opus_header {
+                Some(header) => header.pre_skip,
+                None => i64::from(track.delay.unwrap_or(0)),
+            };
+            (track.start_ts.get(), track.start_ts.get() + delay)
         } else {
-            0
+            (0, 0)
         };
+        let output_gain = opus_header.as_ref().map_or(1.0, |header| header.gain);
         let mut decoder_params = codec_params.clone();
         if is_opus {
             // The decoder would trim the pre-skip from the first packet it decodes, also when a
-            // seek made that a packet from the middle of the file.
+            // seek made that a packet from the middle of the file. It reads the pre-skip from an
+            // Ogg header only, and gets no gain from it.
             decoder_params.extra_data = None;
         }
         let decoder = codecs()
@@ -223,7 +243,7 @@ impl Source {
         let exact_frames = track
             .num_frames
             .filter(|_| !guessed_length)
-            .map(|frames| frames.saturating_sub(pre_skip as u64));
+            .map(|frames| frames.saturating_add_signed(-audio_start));
         let duration = exact_frames
             .map(|frames| Duration::from_secs_f64(frames as f64 / f64::from(sample_rate)));
         let exact_end = exact_frames.and_then(|frames| i64::try_from(frames).ok());
@@ -238,7 +258,9 @@ impl Source {
             track_id,
             is_mp3,
             is_opus,
-            pre_skip,
+            stream_start,
+            audio_start,
+            output_gain,
             time_base,
             sample_rate,
             duration,
@@ -295,17 +317,17 @@ impl Source {
     /// What to ask the file reader for to move to `position`.
     fn seek_target(&self, position: Duration, mode: SeekMode) -> Result<SeekTo, SymphoniaError> {
         let out_of_range = || SymphoniaError::SeekError(SeekErrorKind::OutOfRange);
-        if !self.is_opus {
+        if !self.is_opus && self.audio_start == 0 {
             let time = Time::try_from_secs_f64(position.as_secs_f64()).ok_or_else(out_of_range)?;
             return Ok(SeekTo::Time {
                 time,
                 track_id: Some(self.track_id),
             });
         }
-        // An exact seek starts early, so the decoder has settled by the position. The reader
-        // starts at the packet that holds the timestamp, and the decoded audio before the
+        // The reader starts at the packet that holds the timestamp. For Opus an exact seek starts
+        // early, so the decoder has settled by the position, and the decoded audio before the
         // position is dropped.
-        let preroll = if mode == SeekMode::Exact {
+        let preroll = if self.is_opus && mode == SeekMode::Exact {
             OPUS_PREROLL
         } else {
             0
@@ -313,9 +335,9 @@ impl Source {
         let timestamp = self.timestamp_at(position).ok_or_else(out_of_range)?;
         let start = timestamp
             .get()
-            .saturating_add(self.pre_skip)
+            .saturating_add(self.audio_start)
             .saturating_sub(preroll)
-            .max(0);
+            .max(self.stream_start);
         Ok(SeekTo::Timestamp {
             ts: Timestamp::new(start),
             track_id: self.track_id,
@@ -431,14 +453,20 @@ impl Source {
             if self.guessed_end.is_some() || self.window.is_some() {
                 packet.trim_end = Frames::ZERO;
             }
-            if self.is_opus {
-                let warm_up = (self.pre_skip - packet.pts.get()).clamp(0, packet.dur.get() as i64);
-                packet.trim_start = Frames::new(warm_up as u64);
-                packet.pts = Timestamp::new(packet.pts.get() - self.pre_skip);
-            }
             if packet.track_id != self.track_id {
                 continue;
             }
+            // A packet without data would make libopus invent audio for a lost packet.
+            if self.is_opus && packet.data.is_empty() {
+                continue;
+            }
+            if self.is_opus {
+                // The pre-skip is in the first packet, and the decoder doesn't drop it.
+                let warm_up =
+                    (self.audio_start - packet.pts.get()).clamp(0, packet.dur.get() as i64);
+                packet.trim_start = Frames::new(warm_up as u64);
+            }
+            packet.pts = Timestamp::new(packet.pts.get().saturating_sub(self.audio_start));
             if self.reading_past_guess && self.before_the_reservoir(&packet) {
                 continue;
             }
@@ -447,6 +475,17 @@ impl Source {
                     let channels = decoded.spec().channels().count();
                     let mut frames = decoded.frames();
                     decoded.copy_to_vec_interleaved(&mut self.decoded);
+                    if self.is_opus {
+                        // An MP4 gives its last packet a shorter duration than what it decodes to.
+                        let playable = packet.dur.get().saturating_sub(packet.trim_start.get());
+                        frames = frames.min(playable as usize);
+                        self.decoded.truncate(frames * channels);
+                        if self.output_gain != 1.0 {
+                            for sample in &mut self.decoded {
+                                *sample *= self.output_gain;
+                            }
+                        }
+                    }
                     if self.window.is_some()
                         && let Some(end) = self.exact_end
                     {
@@ -517,6 +556,34 @@ impl Source {
 
     fn seconds_at(&self, timestamp: Timestamp) -> f64 {
         self.time_base.calc_time_saturating(timestamp).as_secs_f64()
+    }
+}
+
+/// What decoding needs from the identification header of an Opus stream.
+struct OpusHeader {
+    /// The frames at the start of the stream that warm up the decoder, and that aren't audio.
+    pre_skip: i64,
+    /// What the header's output gain makes of the decoded samples.
+    gain: f32,
+}
+
+impl OpusHeader {
+    /// `extra_data` is an `OpusHead` packet. An MP4 holds the same fields behind the `OpusHead`
+    /// that Symphonia puts in front of them, but big-endian.
+    fn read(extra_data: &[u8], big_endian: bool) -> Option<OpusHeader> {
+        let field =
+            |start: usize| -> Option<[u8; 2]> { extra_data.get(start..start + 2)?.try_into().ok() };
+        let (pre_skip, gain) = (field(10)?, field(16)?);
+        let (pre_skip, gain) = if big_endian {
+            (u16::from_be_bytes(pre_skip), i16::from_be_bytes(gain))
+        } else {
+            (u16::from_le_bytes(pre_skip), i16::from_le_bytes(gain))
+        };
+        Some(OpusHeader {
+            pre_skip: i64::from(pre_skip),
+            // The gain is in 1/256 dB (RFC 7845, section 5.1).
+            gain: 10_f32.powf(f32::from(gain) / 5_120.0),
+        })
     }
 }
 
@@ -784,6 +851,28 @@ mod tests {
     }
 
     #[test]
+    fn an_opus_header_holds_its_fields_little_endian_in_ogg_and_big_endian_in_mp4() {
+        let header = |pre_skip: [u8; 2], gain: [u8; 2]| {
+            let mut bytes = vec![0; 19];
+            bytes[10..12].copy_from_slice(&pre_skip);
+            bytes[16..18].copy_from_slice(&gain);
+            bytes
+        };
+        let ogg = header(312_u16.to_le_bytes(), (-1_536_i16).to_le_bytes());
+        let mp4 = header(312_u16.to_be_bytes(), (-1_536_i16).to_be_bytes());
+
+        let from_ogg = OpusHeader::read(&ogg, false).unwrap();
+        let from_mp4 = OpusHeader::read(&mp4, true).unwrap();
+
+        assert_eq!(from_ogg.pre_skip, 312);
+        assert_eq!(from_mp4.pre_skip, 312);
+        // -6 dB.
+        assert!((from_ogg.gain - 0.501).abs() < 0.001, "{}", from_ogg.gain);
+        assert_eq!(from_mp4.gain, from_ogg.gain);
+        assert!(OpusHeader::read(&ogg[..10], false).is_none());
+    }
+
+    #[test]
     fn damaged_mp3s_neither_panic_nor_hang() {
         for name in [
             "mp3-cbr.mp3",
@@ -797,7 +886,7 @@ mod tests {
 
     #[test]
     fn damaged_m4as_neither_panic_nor_hang() {
-        for name in ["aac-faststart.m4a", "aac-moov-end.m4a"] {
+        for name in ["aac-faststart.m4a", "aac-moov-end.m4a", "opus.m4a"] {
             assert_survives_damage(name);
         }
     }

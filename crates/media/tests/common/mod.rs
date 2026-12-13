@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use streamline_media::{Deck, DeckEvent, DeckOutput, ReadGate};
 
 /// Every fixture the deck decodes.
-pub const FORMATS: [&str; 11] = [
+pub const FORMATS: [&str; 12] = [
     "mp3-cbr.mp3",
     "mp3-cbr-art.mp3",
     "mp3-vbr-xing.mp3",
@@ -16,6 +16,7 @@ pub const FORMATS: [&str; 11] = [
     "vorbis.ogg",
     "opus.opus",
     "opus-mono.opus",
+    "opus.m4a",
     "wav.wav",
 ];
 

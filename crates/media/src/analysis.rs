@@ -170,7 +170,7 @@ mod tests {
 
     use super::*;
 
-    const FORMATS: [&str; 11] = [
+    const FORMATS: [&str; 12] = [
         "mp3-cbr.mp3",
         "mp3-cbr-art.mp3",
         "mp3-vbr-xing.mp3",
@@ -181,6 +181,7 @@ mod tests {
         "vorbis.ogg",
         "opus.opus",
         "opus-mono.opus",
+        "opus.m4a",
         "wav.wav",
     ];
 

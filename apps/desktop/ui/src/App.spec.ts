@@ -1,18 +1,45 @@
-import { render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 
-const { appVersion, layoutActive } = vi.hoisted(() => ({
+const {
+	appVersion,
+	layoutActive,
+	dialogAnswer,
+	dialogShown,
+	storeSubscribe,
+	storeAck,
+	subscriptions
+} = vi.hoisted(() => ({
 	appVersion: vi.fn(),
-	layoutActive: vi.fn()
+	layoutActive: vi.fn(),
+	dialogAnswer: vi.fn(),
+	dialogShown: vi.fn(),
+	storeSubscribe: vi.fn(),
+	storeAck: vi.fn(),
+	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
-vi.mock('./lib/bindings', () => ({ commands: { appVersion, layoutActive } }));
+vi.mock('./lib/bindings', () => ({
+	commands: { appVersion, layoutActive, dialogAnswer, dialogShown, storeSubscribe, storeAck }
+}));
+vi.mock('@tauri-apps/api/core', () => ({
+	Channel: class {
+		onmessage: (payload: unknown) => void = () => {};
+	}
+}));
 
 describe('App', () => {
 	beforeEach(() => {
 		appVersion.mockResolvedValue('1.2.3');
 		layoutActive.mockResolvedValue(null);
+		dialogAnswer.mockResolvedValue(true);
+		dialogShown.mockResolvedValue(true);
+		storeAck.mockResolvedValue(undefined);
+		subscriptions.length = 0;
+		storeSubscribe.mockImplementation(async (onMessage, onLive) => {
+			subscriptions.push([onMessage, onLive]);
+		});
 	});
 
 	it('shows the app name', () => {
@@ -74,5 +101,79 @@ describe('App', () => {
 		const { container } = render(App);
 
 		expect(container.firstElementChild).toHaveClass('h-screen', 'w-screen', 'bg-primary-950');
+	});
+
+	describe('the quit dialog', () => {
+		const quitDialog = {
+			id: 0,
+			titleKey: 'quit_on_air_title',
+			messageKey: 'quit_on_air_message',
+			buttons: [
+				{ choice: 'quit', labelKey: 'quit_on_air_quit' },
+				{ choice: 'cancel', labelKey: 'quit_on_air_cancel' }
+			],
+			cancelChoice: 'cancel'
+		};
+
+		const hostSends = async (messages: unknown[]) => {
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage(messages);
+		};
+
+		const dialogsSnapshot = (seq: number, open: unknown[]) => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq,
+			entries: [{ instance: 'host', interface: 'streamline:dialogs@1', state: { open } }]
+		});
+
+		it('asks nothing while the host has no dialog open', async () => {
+			render(App);
+
+			await hostSends([dialogsSnapshot(1, [])]);
+
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		});
+
+		it('shows the dialog the host opened, and answers it with the button that was clicked', async () => {
+			render(App);
+
+			await hostSends([dialogsSnapshot(1, [quitDialog])]);
+
+			expect(await screen.findByRole('dialog', { name: 'On air' })).toHaveTextContent(
+				'You are on air. Quit anyway?'
+			);
+			await fireEvent.click(screen.getByRole('button', { name: 'Quit' }));
+			expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(0, 'quit');
+		});
+
+		it('closes the dialog when the host takes it off the list', async () => {
+			render(App);
+			await hostSends([dialogsSnapshot(1, [quitDialog])]);
+			await screen.findByRole('dialog');
+
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'patch',
+					epoch: 1,
+					seq: 2,
+					instance: 'host',
+					interface: 'streamline:dialogs@1',
+					changes: { open: [] }
+				}
+			]);
+
+			await vi.waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		});
+
+		it('still shows the app when the host store cannot be reached', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			storeSubscribe.mockRejectedValue(new Error('no IPC'));
+
+			render(App);
+
+			expect(screen.getByRole('heading', { name: 'Streamline' })).toBeInTheDocument();
+			await vi.waitFor(() => expect(warn).toHaveBeenCalled());
+		});
 	});
 });

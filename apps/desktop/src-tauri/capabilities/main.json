@@ -8,6 +8,8 @@
 		"allow-store-ack",
 		"allow-store-subscribe",
 		"allow-toast-close",
+		"allow-dialog-answer",
+		"allow-dialog-shown",
 		"allow-layout-list",
 		"allow-layout-load",
 		"allow-layout-active",

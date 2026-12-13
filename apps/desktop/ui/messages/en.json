@@ -7,5 +7,9 @@
 	"deck_load_failed_unsupported": "Couldn't load {file}: this isn't an audio format Streamline can play.",
 	"deck_load_failed_unsupported_codec": "Couldn't load {file}: Streamline can't decode the audio in it.",
 	"deck_load_failed_no_audio": "Couldn't load {file}: there is no audio in the file.",
-	"deck_load_failed_corrupt": "Couldn't load {file}: the file is damaged."
+	"deck_load_failed_corrupt": "Couldn't load {file}: the file is damaged.",
+	"quit_on_air_title": "On air",
+	"quit_on_air_message": "You are on air. Quit anyway?",
+	"quit_on_air_quit": "Quit",
+	"quit_on_air_cancel": "Cancel"
 }

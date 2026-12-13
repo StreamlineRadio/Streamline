@@ -2,15 +2,15 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use streamline_encode::EncoderState;
 use streamline_stream::{StreamError, StreamState};
 
 use crate::server::{Server, Step, free_port};
 use crate::support::{
-    FRAME_NUMBERS_KBPS, FrameNumbers, PASSWORD, Source, eventually, frame_numbers, icecast_config,
-    spawn_stream, statuses, times_in,
+    FRAME_NUMBERS_KBPS, FrameNumbers, PASSWORD, Source, assert_the_encoder_runs_on, eventually,
+    frame_numbers, icecast_config, spawn_stream, statuses, times_in,
 };
 
 #[tokio::test]
@@ -83,4 +83,36 @@ async fn the_encoder_keeps_running_through_an_outage() {
     assert_eq!(status.state, EncoderState::Running);
     assert_eq!(server.attempts().len(), 1);
     stream.abort();
+}
+
+/// The Icecast test server has no mount that answers a source with 403 or 404, so this is the fake
+/// server. A wrong password, the third refusal, is in `local_icecast`.
+#[tokio::test]
+async fn the_encoder_keeps_running_when_the_server_forbids_the_source_or_has_no_mount() {
+    for (status, expected) in [
+        (403, StreamError::Forbidden),
+        (404, StreamError::MountNotFound),
+    ] {
+        let server = Server::start(vec![Step::Reply(status)]).await;
+        let (source, reader) = Source::start(FrameNumbers::default());
+        let frames_encoded = Arc::clone(&source.frames_encoded);
+        let encoder_status = Arc::clone(&source.status);
+        let feeder = source.feed_continuously(0.2);
+        let started = Instant::now();
+
+        let (stream, recorded) = spawn_stream(
+            icecast_config(server.port, "/live", PASSWORD, FRAME_NUMBERS_KBPS),
+            reader,
+        );
+
+        assert_eq!(stream.await.unwrap(), expected);
+        assert!(started.elapsed() < Duration::from_secs(2), "{status}");
+        assert_eq!(
+            times_in(&recorded, StreamState::Reconnecting),
+            0,
+            "{status}"
+        );
+        assert_the_encoder_runs_on(feeder, &frames_encoded, &encoder_status).await;
+        assert_eq!(server.attempts().len(), 1, "{status}");
+    }
 }

@@ -4,35 +4,18 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
+import { assertNothingWentWrong, readStats } from './health.ts';
 import { waitUntil } from './wait.ts';
 
 const FIXTURES_DIR = path.resolve(import.meta.dirname, '../../../../fixtures/audio');
 const FIXTURE = 'wav.wav';
 const STORE_TIMEOUT_MS = 10_000;
 const SHELL_TIMEOUT_MS = 30_000;
-const COUNTERS = [
-	'lateBlocks',
-	'deviceUnderruns',
-	'encoderDropoutsPcm',
-	'encoderDropoutsNet',
-	'bufferingEvents'
-];
 
 const isFixtureCopies = (value: unknown): value is { files: string[] } =>
 	isRecord(value) &&
 	Array.isArray(value.files) &&
 	value.files.every((file) => typeof file === 'string');
-
-const readStats = async (
-	app: RunningApp
-): Promise<{ health: Record<string, unknown>; storeSeq: number }> => {
-	const stats = await app.inspect.call('stats');
-	assert.ok(
-		isRecord(stats) && isRecord(stats.health) && typeof stats.storeSeq === 'number',
-		JSON.stringify(stats)
-	);
-	return { health: stats.health, storeSeq: stats.storeSeq };
-};
 
 describe('the app', () => {
 	let app: RunningApp;
@@ -85,18 +68,17 @@ describe('the app', () => {
 	});
 
 	it('stays healthy', async () => {
-		const first = await readStats(app);
+		const first = await readStats(app.inspect);
 		// Once the settings are in, the store only changes when the health sampler publishes.
 		const later = await waitUntil(
 			'the store to publish again',
 			async () => {
-				const stats = await readStats(app);
+				const stats = await readStats(app.inspect);
 				return stats.storeSeq !== first.storeSeq && stats;
 			},
 			STORE_TIMEOUT_MS
 		);
 
-		assert.equal(later.health.warning, false);
-		for (const counter of COUNTERS) assert.equal(later.health[counter], 0, counter);
+		assertNothingWentWrong(later.health);
 	});
 });

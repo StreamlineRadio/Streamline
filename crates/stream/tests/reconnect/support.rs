@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
 use streamline_encode::{
-    BitrateMode, ByteReader, Codec, CodecError, Encoder, EncoderStatus, INPUT_CHANNELS,
-    INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat, PcmWriter,
+    BitrateMode, ByteReader, Codec, CodecError, Encoder, EncoderState, EncoderStatus,
+    INPUT_CHANNELS, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat, PcmWriter,
 };
 use streamline_stream::{IcecastConfig, StreamError, StreamStatus, stream_with_reconnect};
 use tokio::task::JoinHandle;
@@ -209,6 +209,28 @@ impl Feeder {
         self.feeding.store(false, Ordering::Release);
         self.thread.join().unwrap()
     }
+}
+
+/// Checks that the encoder takes more audio from the feeder and is still running, as it must when
+/// the stream has ended. Stops the feeder.
+pub async fn assert_the_encoder_runs_on(
+    feeder: Feeder,
+    frames_encoded: &AtomicU64,
+    status: &Mutex<Option<EncoderStatus>>,
+) {
+    let encoded_before = frames_encoded.load(Ordering::Acquire);
+    eventually(
+        "the encoder to take more audio",
+        Duration::from_secs(15),
+        || frames_encoded.load(Ordering::Acquire) > encoded_before + INPUT_SAMPLE_RATE as u64,
+    )
+    .await;
+    let _source = feeder.stop();
+    let last = status
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(last.unwrap().state, EncoderState::Running);
 }
 
 pub type Recorded = Arc<Mutex<Vec<(tokio::time::Instant, StreamStatus)>>>;

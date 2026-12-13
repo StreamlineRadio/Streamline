@@ -31,10 +31,10 @@ const within = async <T>(promise: Promise<T>, timeoutMs: number, what: string): 
 
 /** Waits until the store has published a few more times, which the health sampler does every second. */
 const waitForPublishes = async (probe: DevInspect): Promise<void> => {
-	const { storeSeq: before } = await readStats(probe);
+	const { storeSeq: storeSeqBefore } = await readStats(probe);
 	await waitUntil(
 		`${PUBLISHES_DURING_STALL} more publishes of the store`,
-		async () => (await readStats(probe)).storeSeq >= before + PUBLISHES_DURING_STALL,
+		async () => (await readStats(probe)).storeSeq >= storeSeqBefore + PUBLISHES_DURING_STALL,
 		PUBLISHES_TIMEOUT_MS
 	);
 };

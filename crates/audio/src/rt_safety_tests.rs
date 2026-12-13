@@ -18,6 +18,7 @@ use crate::levels::level_ring;
 use crate::master::{MasterHandle, add_master_bus};
 use crate::parameter::parameter;
 use crate::player::PlayerHandle;
+use crate::tap::tap_ring;
 use crate::test_decks::{new_deck, ramp_song, render_until_loaded};
 use crate::test_nodes::{Constant, Gain, RampedGain, Sine, constant_graph};
 
@@ -95,6 +96,32 @@ fn rendering_the_master_bus_does_not_allocate() {
         }),
         0
     );
+}
+
+#[test]
+fn rendering_into_taps_does_not_allocate_even_when_their_rings_overflow() {
+    let (tap, mut reader) = tap_ring(2);
+    let mut builder = GraphBuilder::new();
+    let source = builder.add(Sine {
+        frequency: 440.0,
+        frame: 0,
+    });
+    let output_node = builder.add(Gain(0.5));
+    builder.connect(source, output_node);
+    builder.tap(source, &tap);
+    let mut graph = builder.compile(output_node).unwrap();
+
+    assert_eq!(
+        allocations_in(|| {
+            for _ in 0..5 {
+                graph.render();
+            }
+            graph.tap_silence();
+        }),
+        0
+    );
+    assert_eq!(reader.dropped_blocks(), 4);
+    assert!(reader.pop().is_some());
 }
 
 #[test]
@@ -255,6 +282,33 @@ fn a_stalled_fan_out_never_stalls_rendering() {
     drop(fan_out);
 }
 
+#[test]
+fn a_tap_nobody_reads_never_stalls_rendering() {
+    let (tap, reader) = tap_ring(2);
+    let (writer, _reader) = block_ring(4);
+    let (fan_out, _fan_out_reader) = level_ring(4);
+    let mut builder = GraphBuilder::new();
+    let output_node = builder.add(Constant(0.5));
+    builder.tap(output_node, &tap);
+    let engine = Engine::start(
+        builder.compile(output_node).unwrap(),
+        FreeRunning,
+        writer,
+        fan_out,
+    )
+    .unwrap();
+    wait_for_blocks(&engine, 1);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reader.dropped_blocks() == 0 {
+        assert!(Instant::now() < deadline, "the tap never overflowed");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let overflowed_at = engine.stats().blocks;
+
+    wait_for_blocks(&engine, overflowed_at + 10);
+}
+
 /// Reports the render thread's own allocation count: `violation_count` is per thread.
 struct CountingClock(Arc<AtomicU32>);
 
@@ -283,4 +337,31 @@ fn the_render_loop_does_not_allocate() {
     wait_for_blocks(&engine, 40);
 
     assert_eq!(allocations.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn the_render_loop_does_not_allocate_with_a_tap_through_a_swap_and_late_blocks() {
+    let allocations = Arc::new(AtomicU32::new(0));
+    let (tap, reader) = tap_ring(2);
+    let (writer, _reader) = block_ring(2);
+    let (fan_out, _fan_out_reader) = level_ring(2);
+    let tapped_graph = |value: f32| {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Constant(value));
+        builder.tap(output_node, &tap);
+        builder.compile(output_node).unwrap()
+    };
+    let mut engine = Engine::start(
+        tapped_graph(0.5),
+        CountingClock(allocations.clone()),
+        writer,
+        fan_out,
+    )
+    .unwrap();
+
+    assert!(engine.send_graph(tapped_graph(0.25)).is_ok());
+    wait_for_blocks(&engine, 40);
+
+    assert_eq!(allocations.load(Ordering::Relaxed), 0);
+    assert!(reader.dropped_blocks() > 0);
 }

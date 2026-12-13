@@ -6,6 +6,7 @@ use std::mem;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
+use crate::tap::{TapHandle, TapWriter};
 use crate::{Block, SILENCE};
 
 /// A processing step in the graph. `process` runs on the render thread.
@@ -20,12 +21,14 @@ pub struct NodeId(usize);
 #[derive(Debug, PartialEq, Eq)]
 pub enum GraphError {
     Cycle,
+    RepeatedTapHandle,
 }
 
 #[derive(Default)]
 pub struct GraphBuilder {
     nodes: Vec<Box<dyn Node>>,
     edges: Vec<(NodeId, NodeId)>,
+    taps: Vec<(NodeId, TapWriter)>,
 }
 
 impl GraphBuilder {
@@ -40,6 +43,12 @@ impl GraphBuilder {
 
     pub fn connect(&mut self, from: NodeId, to: NodeId) {
         self.edges.push((from, to));
+    }
+
+    /// Copies the output of `node` into `tap` every time the graph renders. The copy is read
+    /// only: it adds no node or edge, and nothing downstream sees it.
+    pub fn tap(&mut self, node: NodeId, tap: &TapHandle) {
+        self.taps.push((node, tap.writer()));
     }
 
     /// Orders the nodes so every node renders after its inputs, and preallocates the buffers.
@@ -66,6 +75,14 @@ impl GraphBuilder {
         }
         if order.len() < node_count {
             return Err(GraphError::Cycle);
+        }
+        for (index, (_, writer)) in self.taps.iter().enumerate() {
+            if self.taps[..index]
+                .iter()
+                .any(|(_, earlier)| earlier.shares_ring(writer))
+            {
+                return Err(GraphError::RepeatedTapHandle);
+            }
         }
 
         let mut position = vec![0; node_count];
@@ -111,6 +128,14 @@ impl GraphBuilder {
             input: Box::new(SILENCE),
             output_index: position[output_node.0],
             levels,
+            taps: self
+                .taps
+                .into_iter()
+                .map(|(node, writer)| TapPoint {
+                    source: position[node.0],
+                    writer,
+                })
+                .collect(),
         })
     }
 }
@@ -126,6 +151,13 @@ pub struct Graph {
     output_index: usize,
     /// What the last render measured of each node's output, in render order.
     levels: Vec<LevelEntry>,
+    taps: Vec<TapPoint>,
+}
+
+struct TapPoint {
+    /// The render-order index of the tapped node.
+    source: usize,
+    writer: TapWriter,
 }
 
 impl Graph {
@@ -145,6 +177,17 @@ impl Graph {
             }
             self.nodes[index].process(&self.input, &mut self.outputs[index]);
             self.levels[index].level = BlockLevel::of(&self.outputs[index]);
+        }
+        for tap in &mut self.taps {
+            tap.writer.push(&self.outputs[tap.source]);
+        }
+    }
+
+    /// Puts a silent block into every tap, for a block the render thread was too late for. The
+    /// taps then keep time with the output, which gets silence for it too.
+    pub fn tap_silence(&mut self) {
+        for tap in &mut self.taps {
+            tap.writer.push(&SILENCE);
         }
     }
 
@@ -192,11 +235,11 @@ pub fn swap_channel() -> (GraphSender, GraphReceiver) {
 
 impl GraphSender {
     /// Queues a graph for the render thread. Gives it back when too many are still pending.
-    pub fn send(&mut self, graph: Graph) -> Result<(), Graph> {
+    pub fn send(&mut self, graph: Graph) -> Result<(), Box<Graph>> {
         self.collect();
         self.incoming
             .push(Box::new(graph))
-            .map_err(|PushError::Full(graph)| *graph)
+            .map_err(|PushError::Full(graph)| graph)
     }
 
     /// Drops the graphs the render thread has swapped out.
@@ -223,6 +266,7 @@ impl GraphReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tap::{TapHandle, tap_ring};
     use crate::test_nodes::{Constant, Gain, constant_graph, drop_flag_graph, filled};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -353,6 +397,165 @@ mod tests {
         builder.connect(node, node);
 
         assert_eq!(builder.compile(node).err(), Some(GraphError::Cycle));
+    }
+
+    /// A constant of 0.25 through a gain of 2, with a tap on the output node.
+    fn tapped(tap: &TapHandle) -> Graph {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.25));
+        let output_node = builder.add(Gain(2.0));
+        builder.connect(source, output_node);
+        builder.tap(output_node, tap);
+        builder.compile(output_node).unwrap()
+    }
+
+    #[test]
+    fn a_tap_gets_a_copy_of_the_output_of_its_node_every_render() {
+        let (tap, mut reader) = tap_ring(8);
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.25));
+        let output_node = builder.add(Gain(2.0));
+        builder.connect(source, output_node);
+        builder.tap(source, &tap);
+        let mut graph = builder.compile(output_node).unwrap();
+
+        graph.render();
+        graph.render();
+
+        assert_eq!(reader.pop(), Some(filled(0.25)));
+        assert_eq!(reader.pop(), Some(filled(0.25)));
+        assert_eq!(reader.pop(), None);
+    }
+
+    #[test]
+    fn a_tap_on_the_output_node_gets_what_the_graph_outputs() {
+        let (tap, mut reader) = tap_ring(8);
+        let mut graph = tapped(&tap);
+
+        graph.render();
+
+        assert_eq!(reader.pop(), Some(*graph.output()));
+        assert_eq!(*graph.output(), filled(0.5));
+    }
+
+    #[test]
+    fn a_tap_follows_its_node_whatever_the_render_order() {
+        let (tap, mut reader) = tap_ring(8);
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Gain(1.0));
+        let source = builder.add(Constant(0.25));
+        let other_source = builder.add(Constant(0.5));
+        builder.connect(source, output_node);
+        builder.connect(other_source, output_node);
+        builder.tap(other_source, &tap);
+        let mut graph = builder.compile(output_node).unwrap();
+
+        graph.render();
+
+        assert_eq!(reader.pop(), Some(filled(0.5)));
+        assert_eq!(reader.pop(), None);
+    }
+
+    #[test]
+    fn taps_on_one_node_each_get_a_copy() {
+        let (first_tap, mut first) = tap_ring(8);
+        let (second_tap, mut second) = tap_ring(8);
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Constant(0.25));
+        builder.tap(output_node, &first_tap);
+        builder.tap(output_node, &second_tap);
+        let mut graph = builder.compile(output_node).unwrap();
+
+        graph.render();
+
+        assert_eq!(first.pop(), Some(filled(0.25)));
+        assert_eq!(second.pop(), Some(filled(0.25)));
+    }
+
+    #[test]
+    fn one_tap_handle_on_two_nodes_is_rejected() {
+        let (tap, _reader) = tap_ring(8);
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.25));
+        let output_node = builder.add(Gain(2.0));
+        builder.connect(source, output_node);
+        builder.tap(source, &tap);
+        builder.tap(output_node, &tap);
+
+        assert_eq!(
+            builder.compile(output_node).err(),
+            Some(GraphError::RepeatedTapHandle)
+        );
+    }
+
+    #[test]
+    fn one_tap_handle_twice_on_a_node_is_rejected() {
+        let (tap, _reader) = tap_ring(8);
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Constant(0.25));
+        builder.tap(output_node, &tap);
+        builder.tap(output_node, &tap);
+
+        assert_eq!(
+            builder.compile(output_node).err(),
+            Some(GraphError::RepeatedTapHandle)
+        );
+    }
+
+    #[test]
+    fn a_tap_changes_nothing_in_what_the_graph_renders() {
+        let (tap, _reader) = tap_ring(2);
+        let mut with_taps = tapped(&tap);
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.25));
+        let output_node = builder.add(Gain(2.0));
+        builder.connect(source, output_node);
+        let mut without_taps = builder.compile(output_node).unwrap();
+
+        for _ in 0..5 {
+            with_taps.render();
+            without_taps.render();
+            assert_eq!(with_taps.output(), without_taps.output());
+            assert_eq!(with_taps.levels(), without_taps.levels());
+        }
+    }
+
+    #[test]
+    fn a_tap_nobody_reads_drops_its_oldest_blocks_and_counts_them_without_stopping_the_render() {
+        let (tap, mut reader) = tap_ring(1);
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Constant(0.5));
+        builder.tap(output_node, &tap);
+        let mut graph = builder.compile(output_node).unwrap();
+
+        for _ in 0..4 {
+            graph.render();
+        }
+
+        assert_eq!(*graph.output(), filled(0.5));
+        assert_eq!(reader.dropped_blocks(), 3);
+        assert_eq!(reader.pop(), Some(filled(0.5)));
+        assert_eq!(reader.pop(), None);
+    }
+
+    #[test]
+    fn a_skipped_block_puts_silence_into_every_tap() {
+        let (first_tap, mut first) = tap_ring(8);
+        let (second_tap, mut second) = tap_ring(8);
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Constant(0.25));
+        builder.tap(output_node, &first_tap);
+        builder.tap(output_node, &second_tap);
+        let mut graph = builder.compile(output_node).unwrap();
+
+        graph.tap_silence();
+        graph.render();
+
+        for reader in [&mut first, &mut second] {
+            assert_eq!(reader.pop(), Some(SILENCE));
+            assert_eq!(reader.pop(), Some(filled(0.25)));
+            assert_eq!(reader.pop(), None);
+        }
     }
 
     #[test]

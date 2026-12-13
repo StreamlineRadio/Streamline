@@ -19,6 +19,7 @@ use std::time::Duration;
 use streamline_audio::graph::{GraphBuilder, Node};
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::offline::{Rendered, Script, render};
+use streamline_audio::tap::{TapHandle, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
 /// The largest difference allowed between a rendered sample and its reference, about -80 dBFS.
@@ -119,6 +120,10 @@ impl Node for Gain {
             }
         }
     }
+}
+
+fn bits(samples: &[f32]) -> Vec<u32> {
+    samples.iter().map(|sample| sample.to_bits()).collect()
 }
 
 fn golden_path(name: &str) -> PathBuf {
@@ -303,8 +308,8 @@ fn render_limiter_transients() -> Rendered {
 }
 
 /// Three sources mixed into the master bus, loud enough together to reach the limiter. The level
-/// comes down below the ceiling and goes back, then the master is muted.
-fn render_master_bus_mix() -> Rendered {
+/// comes down below the ceiling and goes back, then the master is muted. `tap` hangs off the out.
+fn render_master_bus_mix(tap: Option<&TapHandle>) -> Rendered {
     let master = MasterHandle::default();
     let mut builder = GraphBuilder::new();
     let bus = add_master_bus(&mut builder, &master);
@@ -322,6 +327,9 @@ fn render_master_bus_mix() -> Rendered {
     builder.connect(high, mix);
     builder.connect(spikes, mix);
     builder.connect(mix, bus.input);
+    if let Some(tap) = tap {
+        builder.tap(bus.output, tap);
+    }
     let mut graph = builder.compile(bus.output).unwrap();
 
     render(
@@ -357,5 +365,35 @@ fn the_limiter_on_transients_matches_its_golden() {
 
 #[test]
 fn the_master_bus_mix_matches_its_golden() {
-    assert_matches_golden("master_bus_mix", &render_master_bus_mix());
+    assert_matches_golden("master_bus_mix", &render_master_bus_mix(None));
+}
+
+#[test]
+fn a_tap_on_the_out_changes_no_sample_of_the_master_bus_mix_and_holds_a_copy_of_it() {
+    let untapped = render_master_bus_mix(None);
+    let (tap, mut reader) = tap_ring(64);
+
+    let tapped = render_master_bus_mix(Some(&tap));
+
+    assert_matches_golden("master_bus_mix", &tapped);
+    for channel in 0..CHANNELS {
+        assert_eq!(
+            bits(tapped.channel(channel)),
+            bits(untapped.channel(channel))
+        );
+    }
+    let mut copy = [Vec::new(), Vec::new()];
+    while let Some(block) = reader.pop() {
+        for (samples, block_samples) in copy.iter_mut().zip(block) {
+            samples.extend_from_slice(&block_samples);
+        }
+    }
+    assert_eq!(reader.dropped_blocks(), 0);
+    for (channel, samples) in copy.iter().enumerate() {
+        // The render cuts its last block where the duration ends; the tap holds it whole.
+        assert_eq!(
+            bits(&samples[..tapped.frames()]),
+            bits(tapped.channel(channel))
+        );
+    }
 }

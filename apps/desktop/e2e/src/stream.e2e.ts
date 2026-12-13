@@ -104,11 +104,11 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 		// The test server only takes its own password, so a unique one is refused. It is a second
 		// stream, and the first one keeps its live mount.
 		const refusedPassword = `hackme-${process.pid}-${randomBytes(4).toString('hex')}`;
-		await storePassword(app.inspect, refusedPassword, REFUSED_STREAM);
-		await startStream(app.inspect, icecast, uniqueMount('refused'), REFUSED_STREAM);
 
 		let logs: string;
 		try {
+			await storePassword(app.inspect, refusedPassword, REFUSED_STREAM);
+			await startStream(app.inspect, icecast, uniqueMount('refused'), REFUSED_STREAM);
 			logs = await waitUntil(
 				'the app to log the refusal',
 				async () => {

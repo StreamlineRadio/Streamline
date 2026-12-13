@@ -11,6 +11,23 @@ const SHELL_TIMEOUT_MS = 30_000;
 const PUBLISHES_DURING_STALL = 3;
 /** Well inside the stall: three publishes take about 3 s, and a stalled sampler would take the whole stall. */
 const PUBLISHES_TIMEOUT_MS = 6_000;
+const HEADING_TIMEOUT_MS = 2_000;
+
+/** A WebDriver call that waits for a stalled thread would take its own 60 s to fail. */
+const within = async <T>(promise: Promise<T>, timeoutMs: number, what: string): Promise<T> => {
+	let timer: NodeJS.Timeout | undefined;
+	const timedOut = new Promise<never>((_, reject) => {
+		timer = setTimeout(
+			() => reject(new Error(`${what} did not answer within ${timeoutMs} ms`)),
+			timeoutMs
+		);
+	});
+	try {
+		return await Promise.race([promise, timedOut]);
+	} finally {
+		clearTimeout(timer);
+	}
+};
 
 /** Waits until the store has published a few more times, which the health sampler does every second. */
 const waitForPublishes = async (probe: DevInspect): Promise<void> => {
@@ -72,7 +89,7 @@ describe('the app under fault injection', () => {
 			});
 
 		await waitForPublishes(probe);
-		assert.equal(await app.ui.text('h1'), 'Streamline');
+		assert.equal(await within(app.ui.text('h1'), HEADING_TIMEOUT_MS, 'the window'), 'Streamline');
 
 		assert.equal(answered, false, 'the DB writer was not stalled');
 		await change;

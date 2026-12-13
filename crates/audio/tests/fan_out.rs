@@ -84,8 +84,7 @@ fn the_levels_of_a_running_engine_reach_a_store_subscriber() {
     drop(fan_out);
 }
 
-/// Two metered sources into the output node, then the same graph without the first source and
-/// with the second one at another builder index.
+/// The output node with one metered source into it for each `(stable id, level)`.
 fn graph_with_sources(sources: &[(u32, f32)]) -> streamline_audio::graph::Graph {
     let mut builder = GraphBuilder::new();
     let output_node = builder.add(Gain(1.0));
@@ -111,6 +110,8 @@ fn instances_in_store(runtime: &tokio::runtime::Runtime, store: &Store) -> Vec<S
         .collect()
 }
 
+/// Two metered sources, then the same graph without the first one, with the second at another
+/// builder index.
 #[test]
 fn a_node_that_leaves_the_graph_loses_its_meter_and_the_others_keep_theirs() {
     let store = Arc::new(Store::new(1));

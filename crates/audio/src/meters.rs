@@ -1,6 +1,6 @@
-//! Meters v1. The fan-out thread keeps the last 300 ms of every node's block levels and
-//! publishes the per-channel peak and true RMS of that window as live fields of the store, which
-//! reach the webview over the latest-value Channel.
+//! Meters v1. The fan-out thread keeps the last 300 ms of the block levels of the output node
+//! and of every metered node, and publishes the per-channel peak and true RMS of that window as
+//! live fields of the store, which reach the webview over the latest-value Channel.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,8 +16,9 @@ pub const METERS_INTERFACE: &str = "streamline:meters@1";
 /// Blocks in 300 ms: 56, or 299 ms.
 const WINDOW_BLOCKS: usize = SAMPLE_RATE as usize * 3 / 10 / BLOCK_FRAMES;
 
-/// Frames without an entry before a meter falls to zero: about 300 ms. A device callback
-/// longer than one frame leaves frames without entries in the middle of playback.
+/// Frames without an entry before a meter falls to zero, and a node's meter leaves the store:
+/// about 300 ms. A device callback longer than one frame leaves frames without entries in the
+/// middle of playback.
 const IDLE_FRAMES_BEFORE_SILENCE: u32 = 9;
 
 fn schema() -> InterfaceSchema {
@@ -107,8 +108,10 @@ pub fn meter_instance(node: u32) -> String {
 /// `[left, right]` whenever they change: on the `master` instance for the graph's output node,
 /// and on `node-<stable id>` for the nodes added with `GraphBuilder::add_metered`. Frames
 /// without entries hold the last values, until enough of them in a row say the engine is idle.
-/// A node's meter then falls to zero and, unless it is the master's, leaves the store: its node
-/// is not in the graph any more.
+/// A meter then falls to zero, and unless it is the master's it leaves the store: a node that
+/// left the graph sends no entries. A node still in the graph leaves the same way when it sends
+/// none for that long, in a pause or a stall of the engine, and its meter comes back with its
+/// next entries.
 pub fn meter_publisher(store: Arc<Store>) -> impl FnMut(&[LevelEntry]) + Send + 'static {
     store.register_interface(METERS_INTERFACE, schema());
     let mut meters = HashMap::from([(MASTER_NODE, Meter::new())]);

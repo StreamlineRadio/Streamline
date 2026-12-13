@@ -113,7 +113,8 @@ pub struct Engine {
 
 impl Engine {
     /// Starts the render thread. Each rendered block of the graph's output goes into `output`,
-    /// and what was measured of every node's output into `levels` for the meters.
+    /// and what was measured of the output node and of every metered node into `levels` for the
+    /// meters.
     pub fn start(
         graph: Graph,
         clock: impl Clock,

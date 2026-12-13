@@ -27,6 +27,7 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::priority;
 use crate::store::{FieldType, InterfaceSchema, Store};
 
 pub const INTERFACE: &str = "streamline:health@1";
@@ -66,6 +67,11 @@ pub struct HealthFrame {
     /// down. Each one is counted where it happens, so two in one second are two.
     #[specta(type = Number)]
     pub buffering_events: u64,
+    /// Real-time threads that run at normal priority because the OS refused them real-time
+    /// priority. It only goes up, and it does not raise the warning: it is a fact about this
+    /// machine, not a thing that went wrong in the last minute.
+    #[specta(type = Number)]
+    pub realtime_fallbacks: u64,
     /// Something went wrong in the last 60 seconds.
     pub warning: bool,
 }
@@ -250,6 +256,7 @@ impl Health {
             "encoderDropoutsPcm",
             "encoderDropoutsNet",
             "bufferingEvents",
+            "realtimeFallbacks",
         ] {
             schema = schema.field(field, FieldType::Number);
         }
@@ -353,6 +360,7 @@ impl Health {
             encoder_dropouts_pcm: dropouts_pcm,
             encoder_dropouts_net: dropouts_net,
             buffering_events,
+            realtime_fallbacks: priority::realtime_fallbacks(),
             warning: inner.warning_up(),
         }
     }
@@ -375,6 +383,7 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::priority::{self, Priority};
     use crate::store::{QUEUE_CAPACITY, StoreMessage, StoreMirror};
     use serde_json::json;
     use std::thread;
@@ -413,6 +422,18 @@ mod tests {
         let probe = Arc::clone(&engine);
         health.set_engine(move || probe.reading());
         (health, engine)
+    }
+
+    #[test]
+    fn a_real_time_thread_that_fell_back_shows_without_raising_the_warning() {
+        let (_, health) = health();
+        let before = health.sample(SECOND).realtime_fallbacks;
+
+        priority::report("test-thread", Priority::RealTime, Err("refused"));
+        let frame = health.sample(SECOND);
+
+        assert!(frame.realtime_fallbacks > before);
+        assert!(!frame.warning);
     }
 
     #[test]

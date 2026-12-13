@@ -7,8 +7,9 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use thread_priority::{ThreadPriority, set_current_thread_priority};
 use tokio::sync::oneshot;
+
+use crate::priority::lower_to_lowest;
 
 /// The interactive lane has a thread of its own on top of the bulk lane's threads: a job on it
 /// never waits for a bulk job to finish, and the thread sits idle when nobody is waiting.
@@ -91,11 +92,7 @@ impl BackgroundPool {
             .build()
             .expect("interactive pool threads start");
         let bulk = lane_builder("bulk", background_thread_count())
-            .start_handler(|_| {
-                if let Err(err) = set_current_thread_priority(ThreadPriority::Min) {
-                    tracing::warn!(?err, "bulk thread runs at normal priority");
-                }
-            })
+            .start_handler(|index| lower_to_lowest(&format!("streamline-bulk-{index}")))
             .build()
             .expect("bulk pool threads start");
         Self {
@@ -252,6 +249,8 @@ mod tests {
 
     use std::sync::mpsc;
     use std::time::Duration;
+
+    use crate::priority::captured;
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -595,6 +594,30 @@ mod tests {
     #[test]
     fn the_interactive_lane_has_one_thread_of_its_own() {
         assert_eq!(BackgroundPool::new().thread_count(Lane::Interactive), 1);
+    }
+
+    #[test]
+    fn every_bulk_thread_logs_its_priority_once() {
+        captured::install();
+        let pool = BackgroundPool::new();
+        let threads = pool.thread_count(Lane::Bulk);
+        let all_started = Arc::new(std::sync::Barrier::new(threads));
+        let jobs: Vec<_> = (0..threads)
+            .map(|_| {
+                let all_started = Arc::clone(&all_started);
+                pool.submit(Lane::Bulk, "ids", move |_| {
+                    all_started.wait();
+                    std::thread::current().id()
+                })
+            })
+            .collect();
+
+        for job in jobs {
+            let thread = block_on(job.join()).unwrap();
+            let logged = captured::logged_by(thread);
+            assert_eq!(logged.len(), 1, "{logged:?}");
+            assert!(logged[0].text.contains("priority"), "{logged:?}");
+        }
     }
 
     #[cfg(target_os = "linux")]

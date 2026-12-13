@@ -133,6 +133,12 @@ export type HealthFrame = {
 	 *  down. Each one is counted where it happens, so two in one second are two.
 	 */
 	bufferingEvents: number,
+	/**
+	 *  Real-time threads that run at normal priority because the OS refused them real-time
+	 *  priority. It only goes up, and it does not raise the warning: it is a fact about this
+	 *  machine, not a thing that went wrong in the last minute.
+	 */
+	realtimeFallbacks: number,
 	/**  Something went wrong in the last 60 seconds. */
 	warning: boolean,
 };

@@ -27,6 +27,6 @@ export const readStats = async (inspect: DevInspect): Promise<Stats> => {
 
 /** Fails when health has ever counted lost audio or raised its warning. */
 export const assertNothingWentWrong = (health: Stats['health']): void => {
-	assert.equal(health.warning, false);
-	for (const counter of COUNTERS) assert.equal(health[counter], 0, counter);
+	for (const counter of COUNTERS) assert.equal(health[counter], 0, JSON.stringify(health));
+	assert.equal(health.warning, false, JSON.stringify(health));
 };

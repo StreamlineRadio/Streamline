@@ -34,11 +34,11 @@ impl DroppedFiles {
         *self.paths.lock().unwrap_or_else(PoisonError::into_inner) = paths;
     }
 
-    /// The user dropped `paths` at `x`, `y` in CSS pixels of the window. A path that isn't UTF-8
-    /// can't come back as a command argument, so the webview doesn't get it.
-    pub fn dropped(&self, paths: Vec<PathBuf>, x: f64, y: f64) {
+    /// The user dropped `paths` at `x`, `y` in CSS pixels of the window, with Shift held or not. A
+    /// path that isn't UTF-8 can't come back as a command argument, so the webview doesn't get it.
+    pub fn dropped(&self, paths: Vec<PathBuf>, x: f64, y: f64, shift: bool) {
         let names: Vec<&str> = paths.iter().filter_map(|path| path.to_str()).collect();
-        let payload = json!({"paths": names, "x": x, "y": y});
+        let payload = json!({"paths": names, "x": x, "y": y, "shift": shift});
         self.set(paths);
         if let Err(err) = self.store.emit("host", INTERFACE, "dropped", payload) {
             tracing::error!(?err, "the drop did not reach the webview");
@@ -61,10 +61,32 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     }
     if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) = event {
         let position = position.to_logical::<f64>(window.scale_factor().unwrap_or(1.0));
-        window
-            .state::<Arc<DroppedFiles>>()
-            .dropped(paths.clone(), position.x, position.y);
+        window.state::<Arc<DroppedFiles>>().dropped(
+            paths.clone(),
+            position.x,
+            position.y,
+            shift_held(),
+        );
     }
+}
+
+/// Whether Shift is down right now. The drop event doesn't say, and the webview hears of no key
+/// while the program the files come from holds the drag, so the keyboard is asked.
+#[cfg(target_os = "linux")]
+fn shift_held() -> bool {
+    use gtk::gdk::{Display, Keymap, ModifierType};
+
+    gtk::is_initialized_main_thread()
+        && Display::default()
+            .and_then(|display| Keymap::for_display(&display))
+            .is_some_and(|keymap| keymap.modifier_state() & ModifierType::SHIFT_MASK.bits() != 0)
+}
+
+/// Only Linux can ask: reading a key outside the webview takes `unsafe` code on Windows and macOS,
+/// which this crate denies. A drop there never has Shift held.
+#[cfg(not(target_os = "linux"))]
+fn shift_held() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -93,7 +115,12 @@ mod tests {
         let dropped = DroppedFiles::new(Arc::new(Store::new(1)));
         assert!(!dropped.contains(Path::new("/music/a.mp3")));
 
-        dropped.dropped(vec!["/music/a.mp3".into(), "/music/b.mp3".into()], 0.0, 0.0);
+        dropped.dropped(
+            vec!["/music/a.mp3".into(), "/music/b.mp3".into()],
+            0.0,
+            0.0,
+            false,
+        );
         assert!(dropped.contains(Path::new("/music/b.mp3")));
 
         dropped.set(vec!["/music/c.mp3".into()]);
@@ -107,13 +134,25 @@ mod tests {
         let dropped = DroppedFiles::new(Arc::clone(&store));
 
         let payload = dropped_payload(&store, || {
-            dropped.dropped(vec!["/music/a.mp3".into()], 120.5, 80.0);
+            dropped.dropped(vec!["/music/a.mp3".into()], 120.5, 80.0, false);
         });
 
         assert_eq!(
             payload,
-            Some(json!({"paths": ["/music/a.mp3"], "x": 120.5, "y": 80.0}))
+            Some(json!({"paths": ["/music/a.mp3"], "x": 120.5, "y": 80.0, "shift": false}))
         );
+    }
+
+    #[test]
+    fn the_webview_hears_that_shift_was_held_at_the_drop() {
+        let store = Arc::new(Store::new(1));
+        let dropped = DroppedFiles::new(Arc::clone(&store));
+
+        let payload = dropped_payload(&store, || {
+            dropped.dropped(vec!["/music/a.mp3".into()], 1.0, 2.0, true);
+        });
+
+        assert_eq!(payload.unwrap()["shift"], true);
     }
 
     #[test]
@@ -143,6 +182,7 @@ mod tests {
 
         let payload = drop_on(MAIN_WINDOW, "/music/main.mp3").unwrap();
         assert_eq!(payload["paths"], json!(["/music/main.mp3"]));
+        assert_eq!(payload["shift"], false);
         assert!(dropped.contains(Path::new("/music/main.mp3")));
     }
 
@@ -156,7 +196,7 @@ mod tests {
         let not_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(b"/music/\xff.mp3"));
 
         let payload = dropped_payload(&store, || {
-            dropped.dropped(vec![not_utf8, "/music/b.mp3".into()], 0.0, 0.0);
+            dropped.dropped(vec![not_utf8, "/music/b.mp3".into()], 0.0, 0.0, false);
         });
 
         assert_eq!(payload.unwrap()["paths"], json!(["/music/b.mp3"]));

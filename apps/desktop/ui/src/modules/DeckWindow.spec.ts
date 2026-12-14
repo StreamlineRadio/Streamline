@@ -75,8 +75,8 @@ function dropPayload(payload: unknown) {
 	]);
 }
 
-function drop(paths: string[], x: number, y: number) {
-	dropPayload({ paths, x, y });
+function drop(paths: string[], x: number, y: number, shift = false) {
+	dropPayload({ paths, x, y, shift });
 }
 
 describe('DeckWindow', () => {
@@ -224,6 +224,46 @@ describe('DeckWindow', () => {
 		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', false);
 	});
 
+	it('replaces the song when a file is dropped with Shift held', async () => {
+		const { container } = render(DeckWindow, {
+			store: await connectedStore([
+				{ instance: 'deck', interface: DECK, state: { ...deckState, isPlaying: true } }
+			])
+		});
+		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+
+		drop(['/music/a.wav'], 40, 30, true);
+
+		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', true);
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it('keeps the song and says in the deck why a replacement failed to load', async () => {
+		const { container } = render(DeckWindow, {
+			store: await connectedStore([
+				{ instance: 'deck', interface: DECK, state: { ...deckState, isPlaying: true } }
+			])
+		});
+		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+
+		drop(['/music/empty.mp3'], 40, 30, true);
+		hostSends([
+			sequenced({
+				kind: 'event',
+				instance: 'deck',
+				interface: DECK,
+				event: 'loadFailed',
+				payload: { reason: 'empty', file: 'empty.mp3' }
+			})
+		]);
+
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			"Couldn't load empty.mp3: the file is empty."
+		);
+		expect(screen.getByText('Fixture')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled();
+	});
+
 	it('says in the deck why a file dropped on a playing deck did not load', async () => {
 		commands.deckLoadFile.mockRejectedValue({ kind: 'playing' });
 		const { container } = render(DeckWindow, {
@@ -236,7 +276,7 @@ describe('DeckWindow', () => {
 		drop(['/music/a.wav'], 40, 30);
 
 		expect(await screen.findByRole('alert')).toHaveTextContent(
-			"The deck is playing, so it won't load another song. Pause the song or fade it out first."
+			"The deck is playing, so it won't load another song. Pause the song or fade it out first, or hold Shift while you drop a song to replace it."
 		);
 		expect(screen.getByText('Fixture')).toBeInTheDocument();
 	});
@@ -284,10 +324,11 @@ describe('DeckWindow', () => {
 		for (const payload of [
 			null,
 			{},
-			{ paths: '/music/a.wav', x: 1, y: 1 },
-			{ paths: [7], x: 1, y: 1 },
-			{ paths: ['/music/a.wav'], x: 'left', y: 1 },
-			{ paths: ['/music/a.wav'], x: 1, y: Number.NaN }
+			{ paths: '/music/a.wav', x: 1, y: 1, shift: false },
+			{ paths: [7], x: 1, y: 1, shift: false },
+			{ paths: ['/music/a.wav'], x: 'left', y: 1, shift: false },
+			{ paths: ['/music/a.wav'], x: 1, y: Number.NaN, shift: false },
+			{ paths: ['/music/a.wav'], x: 1, y: 1 }
 		]) {
 			dropPayload(payload);
 		}

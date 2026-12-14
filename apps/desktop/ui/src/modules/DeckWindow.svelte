@@ -49,9 +49,9 @@
 		typeof err === 'object' && err !== null && 'kind' in err && err.kind === 'playing';
 
 	/** Whatever the deck said about an earlier load is not about this one. */
-	function loadDroppedFile(path: string) {
+	function loadDroppedFile(path: string, replace: boolean) {
 		loadError = null;
-		commands.deckLoadFile(path, false).catch((err) => {
+		commands.deckLoadFile(path, replace).catch((err) => {
 			if (isPlayingRefusal(err)) {
 				loadError = m.deck_load_refused_playing();
 			} else {
@@ -67,7 +67,7 @@
 			if (!dropped || dropped.paths.length === 0) return;
 			const target = document.elementFromPoint(dropped.x, dropped.y);
 			if (target && deckElement.contains(target)) {
-				loadDroppedFile(dropped.paths[0]);
+				loadDroppedFile(dropped.paths[0], dropped.shift);
 			}
 		});
 </script>

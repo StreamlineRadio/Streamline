@@ -18,11 +18,14 @@ fn tls_config(port: u16) -> IcecastConfig {
     }
 }
 
-fn tls_failure(outcome: Result<IcecastClient, StreamError>) -> String {
-    match outcome {
-        Err(StreamError::Tls(message)) => message,
-        other => panic!("expected a TLS error, got {:?}", other.err()),
-    }
+/// The wording of a TLS error differs per platform, because Windows and macOS verify the
+/// certificate themselves. So the tests check the kind of error and what the server saw.
+fn assert_tls_error(outcome: Result<IcecastClient, StreamError>) {
+    assert!(
+        matches!(outcome, Err(StreamError::Tls(_))),
+        "expected a TLS error, got {:?}",
+        outcome.err()
+    );
 }
 
 /// The server saw the handshake fail, and nothing of the request.
@@ -62,9 +65,8 @@ async fn a_certificate_from_an_authority_the_client_does_not_trust_is_a_tls_erro
     let (server, _root) =
         FakeServer::start_tls(Answer::Reply(CONTINUE.to_vec()), Certificate::Valid).await;
 
-    let message = tls_failure(IcecastClient::connect(&tls_config(server.port)).await);
+    assert_tls_error(IcecastClient::connect(&tls_config(server.port)).await);
 
-    assert!(message.contains("UnknownIssuer"), "{message}");
     assert_no_request_went_out(&server).await;
 }
 
@@ -73,10 +75,10 @@ async fn an_expired_certificate_is_a_tls_error() {
     let (server, root) =
         FakeServer::start_tls(Answer::Reply(CONTINUE.to_vec()), Certificate::Expired).await;
 
-    let message =
-        tls_failure(IcecastClient::connect_trusting(&tls_config(server.port), &[root]).await);
+    // The client trusts the authority, as it does in the first test, so the certificate itself
+    // is what it refuses.
+    assert_tls_error(IcecastClient::connect_trusting(&tls_config(server.port), &[root]).await);
 
-    assert!(message.contains("certificate expired"), "{message}");
     assert_no_request_went_out(&server).await;
 }
 
@@ -88,10 +90,8 @@ async fn a_certificate_for_another_name_is_a_tls_error() {
     )
     .await;
 
-    let message =
-        tls_failure(IcecastClient::connect_trusting(&tls_config(server.port), &[root]).await);
+    assert_tls_error(IcecastClient::connect_trusting(&tls_config(server.port), &[root]).await);
 
-    assert!(message.contains("not valid for name"), "{message}");
     assert_no_request_went_out(&server).await;
 }
 
@@ -111,14 +111,20 @@ async fn answer_at_once(bytes: &'static [u8]) -> u16 {
 async fn a_server_that_answers_the_handshake_with_plain_http_is_a_tls_error() {
     let port = answer_at_once(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
 
-    tls_failure(IcecastClient::connect(&tls_config(port)).await);
+    assert_tls_error(IcecastClient::connect(&tls_config(port)).await);
 }
 
 #[tokio::test]
-async fn a_server_that_hangs_up_during_the_handshake_is_a_tls_error() {
+async fn a_server_that_hangs_up_during_the_handshake_is_a_network_error() {
     let port = answer_at_once(b"").await;
 
-    tls_failure(IcecastClient::connect(&tls_config(port)).await);
+    let outcome = IcecastClient::connect(&tls_config(port)).await;
+
+    assert!(
+        matches!(outcome, Err(StreamError::Network(_))),
+        "{:?}",
+        outcome.err()
+    );
 }
 
 #[tokio::test]

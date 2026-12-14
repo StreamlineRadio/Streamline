@@ -159,7 +159,7 @@ async fn logs_never_hold_the_password() {
     assert!(logs.contains("updating the title"), "{logs}");
     assert!(logs.contains("refused the title"), "{logs}");
     assert!(logs.contains("tls=true"), "{logs}");
-    assert!(logs.contains("certificate expired"), "{logs}");
+    assert!(logs.contains("TLS error"), "{logs}");
     assert!(!logs.contains(PASSWORD), "{logs}");
     assert!(!logs.contains(BASIC_AUTH), "{logs}");
 }

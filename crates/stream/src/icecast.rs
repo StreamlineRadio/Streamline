@@ -209,6 +209,9 @@ fn crypto_provider() -> Arc<CryptoProvider> {
 }
 
 /// Trusts the roots of the operating system, checked by its own verifier, and the extra roots.
+/// rustls calls the verifier inside the poll of the handshake. On Windows and macOS it can block
+/// that worker on a revocation fetch (Windows gives up after 10 s), and `HANDSHAKE_TIMEOUT` can
+/// only fire once it returns.
 fn tls_config(extra_roots: &[Vec<u8>]) -> Result<ClientConfig, StreamError> {
     let provider = crypto_provider();
     let roots = extra_roots.iter().cloned().map(CertificateDer::from);
@@ -225,13 +228,14 @@ fn tls_config(extra_roots: &[Vec<u8>]) -> Result<ClientConfig, StreamError> {
         .with_no_client_auth())
 }
 
-/// A failure of the handshake itself: rustls rejected the certificate or the server's messages, or
-/// the server hung up in the middle of it. Any other I/O error is the network's.
+/// A failure of the handshake itself: rustls rejected the certificate or the server's messages.
+/// A connection that drops during the handshake is the network's, like any other drop, and is
+/// retried as one.
 fn tls_error(err: io::Error) -> StreamError {
     let from_rustls = err
         .get_ref()
         .is_some_and(|inner| inner.is::<rustls::Error>());
-    if from_rustls || err.kind() == io::ErrorKind::UnexpectedEof {
+    if from_rustls {
         StreamError::Tls(err.to_string())
     } else {
         StreamError::Network(err.to_string())

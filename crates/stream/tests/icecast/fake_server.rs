@@ -441,12 +441,14 @@ async fn stall(
     }
 }
 
-/// Sends chunks until the write timeout fires. Returns how many chunks went through.
-async fn send_until_the_send_times_out(client: &mut IcecastClient) -> usize {
+/// Sends chunks of `chunk_bytes` until the write timeout fires. Returns how many chunks went
+/// through.
+async fn send_until_the_send_times_out(client: &mut IcecastClient, chunk_bytes: usize) -> usize {
+    let chunk = vec![0; chunk_bytes];
     let (failure, sent) = tokio::time::timeout(Duration::from_secs(60), async {
         let mut sent = 0;
         loop {
-            match client.send(&[0; CHUNK]).await {
+            match client.send(&chunk).await {
                 Ok(()) => sent += 1,
                 Err(err) => return (err, sent),
             }
@@ -494,15 +496,18 @@ async fn a_server_that_stopped_reading_times_out_a_send_before_much_audio_is_buf
         .await
         .unwrap();
 
-    let sent = send_until_the_send_times_out(&mut client).await;
+    let sent = send_until_the_send_times_out(&mut client, CHUNK).await;
 
     // Audio in the kernel's buffers when the server stops reading is lost on a reconnect.
     assert!(sent * CHUNK < 1024 * 1024, "{sent} chunks went through");
 }
 
-/// The TLS layer buffers what it encrypts, so a send has to wait until the socket has taken it all.
+/// The TLS layer keeps what it encrypts in a buffer of up to 64 KiB until it is flushed. A send
+/// that returned has to be past that buffer, or the write timeout would start 64 KiB late, and
+/// those bytes would stay in the buffer for as long as the server doesn't read.
 #[tokio::test]
-async fn a_server_that_stopped_reading_times_out_a_send_over_tls_before_much_audio_is_buffered() {
+async fn every_byte_a_send_over_tls_reported_as_sent_has_reached_the_server() {
+    const SMALL_CHUNK: usize = 4 * 1024;
     let tls_server = TlsServer::new(Certificate::Valid);
     let server = stalled_server_behind(Some(tls_server.acceptor)).await;
     let config = IcecastConfig {
@@ -512,10 +517,13 @@ async fn a_server_that_stopped_reading_times_out_a_send_over_tls_before_much_aud
     let mut client = IcecastClient::connect_trusting(&config, &[tls_server.root])
         .await
         .unwrap();
+    let sent = send_until_the_send_times_out(&mut client, SMALL_CHUNK).await;
+    server.drain.send(()).unwrap();
 
-    let sent = send_until_the_send_times_out(&mut client).await;
-
-    assert!(sent * CHUNK < 1024 * 1024, "{sent} chunks went through");
+    eventually("the server to read every byte that was sent", || {
+        server.received.load(Ordering::Relaxed) >= (sent * SMALL_CHUNK) as u64
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -524,7 +532,7 @@ async fn a_send_that_timed_out_leaves_the_client_unusable() {
     let mut client = IcecastClient::connect(&icecast_config(server.port, "/live", PASSWORD))
         .await
         .unwrap();
-    send_until_the_send_times_out(&mut client).await;
+    send_until_the_send_times_out(&mut client, CHUNK).await;
 
     assert_the_client_stays_unusable(&mut client, server).await;
 }

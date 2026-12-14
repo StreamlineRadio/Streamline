@@ -142,7 +142,7 @@ describe('the deck in the app', () => {
 		const volume = await dragVolumeDown();
 
 		const decibels = 20 * Math.log10(volume);
-		assert.ok(decibels > -35 && decibels < -8, `the volume is ${decibels} dB, not about halfway`);
+		assert.ok(decibels > -16 && decibels < -4, `the volume is ${decibels} dB, not about -10 dB`);
 		assert.match(await text('deck-volume'), /^\s*-\d+\.\d dB\s*$/);
 		assert.ok(!(await text('deck-volume')).includes('%'));
 	});

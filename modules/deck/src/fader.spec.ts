@@ -11,18 +11,33 @@ describe('the volume fader', () => {
 		expect(gainToDecibels(MAX_GAIN)).toBeCloseTo(3, 10);
 	});
 
-	it('moves the same number of dB for the same stretch of travel from -60 dB up to 0 dB', () => {
-		expect(decibelsAt(0.05)).toBeCloseTo(-60);
-		expect(decibelsAt(0.4)).toBeCloseTo(-30);
-		const stretch = decibelsAt(0.45) - decibelsAt(0.35);
-		expect(decibelsAt(0.65) - decibelsAt(0.55)).toBeCloseTo(stretch);
-		expect(decibelsAt(0.25) - decibelsAt(0.15)).toBeCloseTo(stretch);
-		expect(stretch).toBeGreaterThan(8);
-		expect(stretch).toBeLessThan(9);
+	it('passes the marks of a mixing desk', () => {
+		const marks: [number, number][] = [
+			[1, 3],
+			[0.75, 0],
+			[0.5, -10],
+			[0.3, -20],
+			[0.15, -35],
+			[0.05, -50]
+		];
+		for (const [position, decibels] of marks) {
+			expect(decibelsAt(position)).toBeCloseTo(decibels, 10);
+		}
 	});
 
-	it('moves the same number of dB for the same stretch of travel from 0 dB up to +3 dB', () => {
-		expect(decibelsAt(0.875)).toBeCloseTo(1.5);
+	it('runs in a straight line in dB between two marks', () => {
+		expect(decibelsAt(0.875)).toBeCloseTo(1.5, 10);
+		expect(decibelsAt(0.625)).toBeCloseTo(-5, 10);
+		expect(decibelsAt(0.4)).toBeCloseTo(-15, 10);
+		expect(decibelsAt(0.225)).toBeCloseTo(-27.5, 10);
+		expect(decibelsAt(0.1)).toBeCloseTo(-42.5, 10);
+	});
+
+	it('runs in a straight line in gain from silence to -50 dB at the bottom', () => {
+		const lowest = positionToGain(0.05);
+		expect(positionToGain(0.025)).toBeCloseTo(lowest / 2, 12);
+		expect(positionToGain(0.01)).toBeCloseTo(lowest / 5, 12);
+		expect(lowest).toBeCloseTo(10 ** (-50 / 20), 12);
 	});
 
 	it('only ever gets louder as it moves up', () => {
@@ -40,7 +55,7 @@ describe('the volume fader', () => {
 	});
 
 	it('gives the position of a gain back, and keeps a gain outside the range at the nearest end', () => {
-		for (const position of [0, 0.01, 0.05, 0.2, 0.5, 0.75, 0.8, 0.99, 1]) {
+		for (const position of [0, 0.01, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 0.8, 0.99, 1]) {
 			expect(gainToPosition(positionToGain(position))).toBeCloseTo(position, 10);
 		}
 		expect(gainToPosition(1)).toBe(0.75);

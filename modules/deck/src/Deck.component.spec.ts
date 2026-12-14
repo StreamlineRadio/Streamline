@@ -290,7 +290,7 @@ describe('Deck', () => {
 			expect(fader()).toHaveAttribute('aria-valuetext', '-inf');
 		});
 
-		it('puts the fader where the dB curve has the volume: 0 dB three quarters up', async () => {
+		it('puts the fader where its law has the volume: 0 dB three quarters up', async () => {
 			const { rerender } = renderDeck(loaded);
 			expect(fader()).toHaveValue('0.75');
 
@@ -300,7 +300,7 @@ describe('Deck', () => {
 			expect(fader()).toHaveValue('1');
 		});
 
-		it('sets the gain the dB curve has for the position of the fader', async () => {
+		it('sets the gain the fader law has for the position of the fader', async () => {
 			const { onvolume } = renderDeck(loaded);
 
 			await fireEvent.input(fader(), { target: { value: '0.4' } });
@@ -308,7 +308,7 @@ describe('Deck', () => {
 			await fireEvent.input(fader(), { target: { value: '0' } });
 
 			expect(onvolume).toHaveBeenCalledTimes(3);
-			expect(onvolume.mock.calls[0][0]).toBeCloseTo(10 ** (-30 / 20), 10);
+			expect(onvolume.mock.calls[0][0]).toBeCloseTo(10 ** (-15 / 20), 10);
 			expect(onvolume).toHaveBeenNthCalledWith(2, MAX_GAIN);
 			expect(onvolume).toHaveBeenNthCalledWith(3, 0);
 		});

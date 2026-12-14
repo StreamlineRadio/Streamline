@@ -22,11 +22,18 @@ pub struct NodeId(usize);
 pub enum GraphError {
     Cycle,
     RepeatedTapHandle,
+    /// Two nodes have the same stable id, or a node has `MASTER_NODE`: the output node's level
+    /// is already `MASTER_NODE`.
+    RepeatedStableId,
+    /// The output node's level is always `MASTER_NODE`: it takes no stable id of its own.
+    StableIdOnOutputNode,
 }
 
 #[derive(Default)]
 pub struct GraphBuilder {
     nodes: Vec<Box<dyn Node>>,
+    /// For each node, the id its level goes out under. Parallel to `nodes`.
+    stable_ids: Vec<Option<u32>>,
     edges: Vec<(NodeId, NodeId)>,
     taps: Vec<(NodeId, TapWriter)>,
 }
@@ -36,9 +43,20 @@ impl GraphBuilder {
         Self::default()
     }
 
+    /// Adds a node without a meter: its output is not measured.
     pub fn add(&mut self, node: impl Node + 'static) -> NodeId {
         self.nodes.push(Box::new(node));
+        self.stable_ids.push(None);
         NodeId(self.nodes.len() - 1)
+    }
+
+    /// Adds a node whose output is measured every render, as the `LevelEntry::node` of
+    /// `stable_id`. The caller picks the id and uses it in every graph that has the node, so
+    /// its meter follows it across swaps. The builder index changes with every graph.
+    pub fn add_metered(&mut self, stable_id: u32, node: impl Node + 'static) -> NodeId {
+        let node_id = self.add(node);
+        self.stable_ids[node_id.0] = Some(stable_id);
+        node_id
     }
 
     pub fn connect(&mut self, from: NodeId, to: NodeId) {
@@ -99,19 +117,26 @@ impl GraphBuilder {
                     .collect()
             })
             .collect();
-        let mut levels = vec![
-            LevelEntry {
-                node: 0,
-                level: BlockLevel::default()
+        if self.stable_ids[output_node.0].is_some() {
+            return Err(GraphError::StableIdOnOutputNode);
+        }
+        let mut level_sources = vec![position[output_node.0]];
+        let mut levels = vec![LevelEntry {
+            node: MASTER_NODE,
+            level: BlockLevel::default(),
+        }];
+        for (node, stable_id) in self.stable_ids.iter().enumerate() {
+            let Some(stable_id) = *stable_id else {
+                continue;
             };
-            node_count
-        ];
-        for (node, &index) in position.iter().enumerate() {
-            levels[index].node = if node == output_node.0 {
-                MASTER_NODE
-            } else {
-                node as u32
-            };
+            if levels.iter().any(|entry| entry.node == stable_id) {
+                return Err(GraphError::RepeatedStableId);
+            }
+            level_sources.push(position[node]);
+            levels.push(LevelEntry {
+                node: stable_id,
+                level: BlockLevel::default(),
+            });
         }
         let mut ordered_nodes: Vec<_> = self
             .nodes
@@ -128,6 +153,7 @@ impl GraphBuilder {
             input: Box::new(SILENCE),
             output_index: position[output_node.0],
             levels,
+            level_sources,
             taps: self
                 .taps
                 .into_iter()
@@ -149,8 +175,10 @@ pub struct Graph {
     outputs: Vec<Block>,
     input: Box<Block>,
     output_index: usize,
-    /// What the last render measured of each node's output, in render order.
+    /// What the last render measured of the output of the output node and of each metered node.
     levels: Vec<LevelEntry>,
+    /// For each of `levels`, the render-order index of the node it measures.
+    level_sources: Vec<usize>,
     taps: Vec<TapPoint>,
 }
 
@@ -176,7 +204,9 @@ impl Graph {
                 }
             }
             self.nodes[index].process(&self.input, &mut self.outputs[index]);
-            self.levels[index].level = BlockLevel::of(&self.outputs[index]);
+        }
+        for (entry, &source) in self.levels.iter_mut().zip(&self.level_sources) {
+            entry.level = BlockLevel::of(&self.outputs[source]);
         }
         for tap in &mut self.taps {
             tap.writer.push(&self.outputs[tap.source]);
@@ -191,7 +221,8 @@ impl Graph {
         }
     }
 
-    /// What the last render measured of every node's output.
+    /// What the last render measured of the output node's output, as `MASTER_NODE`, and of the
+    /// output of each node added with `add_metered`.
     pub fn levels(&self) -> &[LevelEntry] {
         &self.levels
     }
@@ -326,9 +357,9 @@ mod tests {
     }
 
     #[test]
-    fn rendering_measures_every_nodes_output() {
+    fn rendering_measures_the_output_node_and_every_node_with_a_stable_id() {
         let mut builder = GraphBuilder::new();
-        let source = builder.add(Constant(0.25));
+        let source = builder.add_metered(7, Constant(0.25));
         let output_node = builder.add(Gain(2.0));
         builder.connect(source, output_node);
         let mut graph = builder.compile(output_node).unwrap();
@@ -339,7 +370,7 @@ mod tests {
             sorted_levels(&graph),
             [
                 LevelEntry {
-                    node: 0,
+                    node: 7,
                     level: BlockLevel::of(&filled(0.25))
                 },
                 LevelEntry {
@@ -351,22 +382,88 @@ mod tests {
     }
 
     #[test]
-    fn a_level_keeps_the_builder_index_of_its_node_whatever_the_render_order() {
+    fn a_node_without_a_stable_id_is_not_measured() {
         let mut builder = GraphBuilder::new();
-        let output_node = builder.add(Gain(1.0));
         let source = builder.add(Constant(0.25));
-        let other_source = builder.add(Constant(0.5));
+        let output_node = builder.add(Gain(2.0));
         builder.connect(source, output_node);
-        builder.connect(other_source, output_node);
         let mut graph = builder.compile(output_node).unwrap();
 
         graph.render();
 
-        let nodes: Vec<_> = sorted_levels(&graph)
-            .iter()
-            .map(|entry| (entry.node, entry.level.peak[0]))
-            .collect();
-        assert_eq!(nodes, [(1, 0.25), (2, 0.5), (MASTER_NODE, 0.75)]);
+        let nodes: Vec<_> = graph.levels().iter().map(|entry| entry.node).collect();
+        assert_eq!(nodes, [MASTER_NODE]);
+    }
+
+    #[test]
+    fn a_level_keeps_the_stable_id_of_its_node_whatever_its_builder_index_and_render_order() {
+        let mut first = GraphBuilder::new();
+        let output_node = first.add(Gain(1.0));
+        let mic = first.add_metered(3, Constant(0.25));
+        let deck = first.add_metered(4, Constant(0.5));
+        first.connect(mic, output_node);
+        first.connect(deck, output_node);
+        let mut first_graph = first.compile(output_node).unwrap();
+
+        let mut second = GraphBuilder::new();
+        let deck = second.add_metered(4, Constant(0.5));
+        let extra = second.add(Constant(0.125));
+        let output_node = second.add(Gain(1.0));
+        second.connect(deck, output_node);
+        second.connect(extra, output_node);
+        let mut second_graph = second.compile(output_node).unwrap();
+        first_graph.render();
+        second_graph.render();
+
+        let level_of = |graph: &Graph, node: u32| {
+            sorted_levels(graph)
+                .iter()
+                .find(|entry| entry.node == node)
+                .map(|entry| entry.level.peak[0])
+        };
+        assert_eq!(level_of(&first_graph, 3), Some(0.25));
+        assert_eq!(level_of(&first_graph, 4), Some(0.5));
+        assert_eq!(level_of(&second_graph, 3), None);
+        assert_eq!(level_of(&second_graph, 4), Some(0.5));
+    }
+
+    #[test]
+    fn two_nodes_with_one_stable_id_are_rejected() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Gain(1.0));
+        let first = builder.add_metered(3, Constant(0.25));
+        let second = builder.add_metered(3, Constant(0.5));
+        builder.connect(first, output_node);
+        builder.connect(second, output_node);
+
+        assert_eq!(
+            builder.compile(output_node).err(),
+            Some(GraphError::RepeatedStableId)
+        );
+    }
+
+    #[test]
+    fn the_stable_id_of_the_output_nodes_level_is_taken() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Gain(1.0));
+        let source = builder.add_metered(MASTER_NODE, Constant(0.25));
+        builder.connect(source, output_node);
+
+        assert_eq!(
+            builder.compile(output_node).err(),
+            Some(GraphError::RepeatedStableId)
+        );
+    }
+
+    #[test]
+    fn the_output_node_takes_no_stable_id() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add_metered(3, Gain(1.0));
+
+        assert_eq!(
+            builder.compile(output_node).err(),
+            Some(GraphError::StableIdOnOutputNode)
+        );
     }
 
     #[test]

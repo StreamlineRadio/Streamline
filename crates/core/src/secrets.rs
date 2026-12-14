@@ -211,6 +211,28 @@ impl Secrets {
         }
     }
 
+    /// For a password that couldn't be stored: keeps it in memory until the app quits, and
+    /// removes the copies stored before, so the old password doesn't come back after a restart.
+    /// A copy that can't be removed is logged and stays. In memory the new password still wins.
+    pub fn keep_in_memory_only(
+        &self,
+        secret_ref: &str,
+        password: SecretString,
+    ) -> Result<(), SecretError> {
+        validate_ref(secret_ref)?;
+        validate_password(&password)?;
+        logging::register_secret(&password);
+        self.keep_in_memory(secret_ref, password);
+        match self.keychain.delete(secret_ref) {
+            Ok(()) | Err(KeychainError::NoEntry | KeychainError::Unavailable) => {}
+            Err(err) => tracing::warn!(secret_ref, %err, "cannot remove the old keychain copy"),
+        }
+        if let Err(err) = self.delete_from_file(secret_ref) {
+            tracing::warn!(secret_ref, %err, "cannot remove the old local file copy");
+        }
+        Ok(())
+    }
+
     /// Saves the user's answer to "there's no keychain". Only `LocalFile` lets a password into
     /// the database, and "Don't save" removes the rows already there.
     pub fn choose_fallback(&self, fallback: SecretFallback) -> Result<(), SecretError> {
@@ -231,8 +253,9 @@ impl Secrets {
     /// start: nothing is stored, the keychain is locked, or there's no keychain and no local
     /// file. Only the stream task calls this.
     ///
-    /// A password kept in memory doesn't replace an older keychain or file copy. After a restart
-    /// that older copy comes back: when it's wrong, the server refuses it and the user is asked.
+    /// A password kept in memory by [`Secrets::store`] doesn't replace an older keychain or file
+    /// copy. After a restart that older copy comes back: when it's wrong, the server refuses it
+    /// and the user is asked. [`Secrets::keep_in_memory_only`] removes the older copies.
     pub fn resolve(&self, secret_ref: &str) -> Option<SecretString> {
         let in_memory = lock(&self.in_memory).get(secret_ref).cloned();
         let password = match in_memory {
@@ -677,6 +700,78 @@ mod tests {
 
         assert_eq!(stored, Ok(SecretStorage::Keychain));
         assert_eq!(app.file_rows(), 0);
+    }
+
+    #[test]
+    fn a_password_that_could_not_be_stored_is_kept_in_memory_and_the_old_copy_goes() {
+        let app = TestApp::new(KeychainState::Working);
+        let secrets = app.start();
+        secrets.store("encoder:1", password("hackme-old")).unwrap();
+
+        let kept = secrets.keep_in_memory_only("encoder:1", password("hackme-new"));
+
+        assert_eq!(kept, Ok(()));
+        assert_eq!(
+            revealed(secrets.resolve("encoder:1")).as_deref(),
+            Some("hackme-new")
+        );
+        assert_eq!(app.keychain.stored("encoder:1"), None);
+        assert_eq!(revealed(app.start().resolve("encoder:1")), None);
+    }
+
+    #[test]
+    fn a_password_kept_in_memory_removes_the_old_local_file_copy_too() {
+        let app = TestApp::new(KeychainState::Unavailable);
+        let secrets = app.start();
+        secrets.choose_fallback(SecretFallback::LocalFile).unwrap();
+        secrets.store("encoder:1", password("hackme-old")).unwrap();
+
+        secrets
+            .keep_in_memory_only("encoder:1", password("hackme-new"))
+            .unwrap();
+
+        assert_eq!(app.file_blob("encoder:1"), None);
+        assert_eq!(
+            revealed(secrets.resolve("encoder:1")).as_deref(),
+            Some("hackme-new")
+        );
+        assert_eq!(revealed(app.start().resolve("encoder:1")), None);
+    }
+
+    #[test]
+    fn a_locked_keychain_keeps_its_old_copy_but_the_new_password_still_wins_in_memory() {
+        let app = TestApp::new(KeychainState::Working);
+        let secrets = app.start();
+        secrets.store("encoder:1", password("hackme-old")).unwrap();
+        app.keychain.set_state(KeychainState::Locked);
+
+        let kept = secrets.keep_in_memory_only("encoder:1", password("hackme-new"));
+
+        assert_eq!(kept, Ok(()));
+        assert_eq!(
+            revealed(secrets.resolve("encoder:1")).as_deref(),
+            Some("hackme-new")
+        );
+        assert_eq!(
+            app.keychain.stored("encoder:1").as_deref(),
+            Some("hackme-old")
+        );
+    }
+
+    #[test]
+    fn a_password_kept_in_memory_is_checked_like_a_stored_one() {
+        let app = TestApp::new(KeychainState::Working);
+        let secrets = app.start();
+
+        assert!(matches!(
+            secrets.keep_in_memory_only("../encoder", password("hackme")),
+            Err(SecretError::Invalid(_))
+        ));
+        assert!(matches!(
+            secrets.keep_in_memory_only("encoder:1", password("")),
+            Err(SecretError::Invalid(_))
+        ));
+        assert_eq!(revealed(secrets.resolve("encoder:1")), None);
     }
 
     #[test]

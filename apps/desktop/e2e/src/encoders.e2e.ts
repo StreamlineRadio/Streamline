@@ -72,6 +72,22 @@ await describeWithIcecast('the encoders module', (icecast) => {
 		});
 	};
 
+	// There is no keychain here, so the first password makes the app ask where it goes. Cancelling
+	// keeps the password in memory for this session.
+	const saveAndCancelTheKeychainQuestion = async (password: string) => {
+		await fill('Password', password);
+		assert.ok(await press('Save'));
+		await waitUntil('the keychain question', async () =>
+			app.ui.executeScript<boolean>(
+				`return document.querySelectorAll('[role="dialog"]').length === 2;`
+			)
+		);
+		assert.ok(await press('Cancel'));
+		await waitUntil('the modal to close', async () =>
+			app.ui.executeScript<boolean>(`return !document.querySelector('[role="dialog"]');`)
+		);
+	};
+
 	before(
 		async () => {
 			// No session bus: the run can't reach the keychain of the user who runs it.
@@ -122,7 +138,7 @@ await describeWithIcecast('the encoders module', (icecast) => {
 	});
 
 	it(
-		'adds an Icecast MP3 encoder and streams to the test server',
+		'adds an Icecast MP3 encoder, keeps its password in memory when the keychain question is cancelled, and streams to the test server',
 		{ timeout: ANSWER_TIMEOUT_MS + 60_000 },
 		async () => {
 			await waitUntil('the add button', () => press('Add encoder'), SHELL_TIMEOUT_MS);
@@ -130,7 +146,7 @@ await describeWithIcecast('the encoders module', (icecast) => {
 			await fill('Host', icecast.host);
 			await fill('Port', String(icecast.port));
 			await fill('Mount', MOUNT);
-			await saveWithPassword(icecast.sourcePassword);
+			await saveAndCancelTheKeychainQuestion(icecast.sourcePassword);
 			await waitUntil('the encoder in the list', async () => (await cardState()) === 'off');
 
 			assert.ok(await press('Start'));

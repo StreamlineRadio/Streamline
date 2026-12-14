@@ -30,7 +30,7 @@ export const commands = {
 	deckPause: (options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_pause", undefined, options),
 	/** Moves to `seconds` into the song, exactly. Past the end, the song ends. */
 	deckSeek: (seconds: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_seek", { seconds }, options),
-	/** Linear gain, from 0 to 1. */
+	/** Linear gain, from 0 to 1.4125 (+3 dB). 1 is 0 dB. */
 	deckSetVolume: (volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_set_volume", { volume }, options),
 	/** Fades the playing song out over `duration_ms`, then empties the deck. */
 	deckFadeOut: (durationMs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_fade_out", { durationMs }, options),

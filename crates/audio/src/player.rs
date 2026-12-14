@@ -14,6 +14,10 @@ use crate::parameter::{Parameter, ParameterHandle};
 use crate::playhead::Playhead;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 
+/// The most gain a deck takes: +3 dB. A deck volume above 1.0 boosts the song, and nothing limits
+/// it before the master bus.
+pub const MAX_VOLUME: f64 = 1.412_537_544_622_754_4;
+
 /// What the control side, the nodes and the playhead share. Nothing here locks.
 pub(crate) struct PlayerState {
     /// A deck can't get a new output, so it stays here. The node takes it for the length of a
@@ -103,9 +107,10 @@ impl PlayerHandle {
         self.state.play.load(Ordering::Relaxed)
     }
 
-    /// Linear gain from 0.0 to 1.0, ramped over 10 ms. Anything outside that range is clamped.
+    /// Linear gain from 0.0 to `MAX_VOLUME`, ramped over 10 ms. Anything outside that range is
+    /// clamped.
     pub fn set_volume(&self, volume: f32) {
-        self.volume.set(volume.clamp(0.0, 1.0));
+        self.volume.set(volume.clamp(0.0, MAX_VOLUME as f32));
     }
 
     /// Fades the song out over `length`, then pauses. The gain falls with the square of the
@@ -466,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn the_volume_ramps_to_what_was_set_and_stays_between_zero_and_one() {
+    fn the_volume_ramps_to_what_was_set_and_stays_between_zero_and_the_most_a_deck_takes() {
         let directory = tempfile::tempdir().unwrap();
         let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
         player.play();
@@ -483,9 +488,21 @@ mod tests {
             -ramp_sample(frame) * 0.5
         );
 
+        player.set_volume(1.2);
+        render(&mut graph, 3);
+        let frame = 6 * BLOCK_FRAMES as u64 - 1;
+        assert_eq!(
+            graph.output()[0][BLOCK_FRAMES - 1],
+            ramp_sample(frame) * 1.2
+        );
+
         player.set_volume(7.0);
         render(&mut graph, 3);
-        assert_eq!(*graph.output(), ramp_block(5 * BLOCK_FRAMES as u64));
+        let frame = 9 * BLOCK_FRAMES as u64 - 1;
+        assert_eq!(
+            graph.output()[0][BLOCK_FRAMES - 1],
+            ramp_sample(frame) * MAX_VOLUME as f32
+        );
 
         player.set_volume(-1.0);
         render(&mut graph, 3);

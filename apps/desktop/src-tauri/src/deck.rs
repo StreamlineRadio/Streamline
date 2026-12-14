@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use specta::Type;
-use streamline_audio::player::PlayerHandle;
+use streamline_audio::player::{MAX_VOLUME, PlayerHandle};
 use streamline_audio::playhead::DECK_INTERFACE;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_db::{Connection, songs};
@@ -111,7 +111,7 @@ pub async fn deck_seek(
     Ok(())
 }
 
-/// Linear gain, from 0 to 1.
+/// Linear gain, from 0 to 1.4125 (+3 dB). 1 is 0 dB.
 #[tauri::command]
 pub async fn deck_set_volume(
     deck: State<'_, Option<Arc<DeckControl>>>,
@@ -144,11 +144,11 @@ fn seek_position(seconds: f64) -> Result<Duration, DeckError> {
 }
 
 fn checked_volume(volume: f64) -> Result<f32, DeckError> {
-    if (0.0..=1.0).contains(&volume) {
+    if (0.0..=MAX_VOLUME).contains(&volume) {
         Ok(volume as f32)
     } else {
         Err(DeckError::Invalid {
-            message: format!("the volume is {volume}, not 0 to 1"),
+            message: format!("the volume is {volume}, not 0 to {MAX_VOLUME}"),
         })
     }
 }
@@ -968,8 +968,10 @@ mod tests {
         let rig = Rig::new();
 
         rig.deck.set_volume(0.5);
-
         rig.wait_for("the volume", |state| state["volume"] == 0.5);
+
+        rig.deck.set_volume(1.25);
+        rig.wait_for("a boost", |state| state["volume"] == 1.25);
     }
 
     #[test]
@@ -1150,7 +1152,9 @@ mod tests {
             ));
         }
         assert_eq!(checked_volume(0.25), Ok(0.25));
-        for volume in [-0.1, 1.1, f64::NAN] {
+        assert_eq!(checked_volume(1.2), Ok(1.2));
+        assert_eq!(checked_volume(MAX_VOLUME), Ok(MAX_VOLUME as f32));
+        for volume in [-0.1, MAX_VOLUME + 1e-9, 2.0, f64::NAN] {
             assert!(matches!(
                 checked_volume(volume),
                 Err(DeckError::Invalid { .. })

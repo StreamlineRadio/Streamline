@@ -11,6 +11,7 @@ const STATE_TIMEOUT_MS = 10_000;
 const DECK_INTERFACE = 'streamline:deck@1';
 const SAMPLE_RATE = 48_000;
 const SONG_SECONDS = 30;
+const FADE_OUT_SECONDS = 3;
 
 /** A 16-bit stereo WAV of silence: the deck plays it, and nothing else about it matters. */
 const silentWav = (seconds: number): Buffer => {
@@ -29,6 +30,12 @@ const silentWav = (seconds: number): Buffer => {
 	header.write('data', 36);
 	header.writeUInt32LE(dataBytes, 40);
 	return Buffer.concat([header, Buffer.alloc(dataBytes)]);
+};
+
+/** The text of a time display, such as `-0:02.6`, in seconds. */
+const seconds = (display: string): number => {
+	const [, minutes, wholeSeconds, tenths] = /(\d+):(\d+)\.(\d)/.exec(display) ?? [];
+	return Number(minutes) * 60 + Number(wholeSeconds) + Number(tenths) / 10;
 };
 
 describe('the deck in the app', () => {
@@ -128,5 +135,25 @@ describe('the deck in the app', () => {
 			STATE_TIMEOUT_MS
 		);
 		assert.ok(volume > 0.35 && volume < 0.65, `the volume is ${volume}, not about half`);
+	});
+
+	it('counts the remaining time down to the end of the fade while it fades out', async () => {
+		await app.ui.click('button[title="Play"]');
+		await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);
+		assert.ok(seconds(await text('deck-remaining')) > SONG_SECONDS - 5);
+
+		await app.ui.click('button[title="Fade out"]');
+
+		const remaining = await waitUntil(
+			'the remaining time to show the fade',
+			async () => {
+				const shown = seconds(await text('deck-remaining'));
+				return shown <= FADE_OUT_SECONDS ? shown : false;
+			},
+			STATE_TIMEOUT_MS
+		);
+		assert.ok(remaining > 0, 'the remaining time is already at the end of the fade');
+		await waitUntil('the deck to empty', async () => (await deckState()).currentSong === null);
+		assert.equal(await text('deck-remaining'), '-0:00.0');
 	});
 });

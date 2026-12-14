@@ -16,6 +16,8 @@
 		 * with it, so the deck stops showing where that seek was to go.
 		 */
 		loadFailures?: number;
+		/** How long the fade-out lasts, which `onfadeout` asks the host for. */
+		fadeOutMs: number;
 		/** The level meter of the deck. */
 		meter?: Snippet;
 		onplay: () => void;
@@ -31,6 +33,7 @@
 		deck,
 		loadError = null,
 		loadFailures = 0,
+		fadeOutMs,
 		meter,
 		onplay,
 		onpause,
@@ -42,18 +45,28 @@
 
 	/** How close the deck has to come to where a seek was asked for, in seconds, to have landed. */
 	const SEEK_LANDED_WITHIN = 0.25;
+	const FADE_TICK_MS = 50;
+	/** How long after the end of a fade the deck may keep playing before it is shown playing on. */
+	const FADE_GRACE_MS = 1000;
 
 	/** Where the position slider was dragged to, until the deck has gone there. */
 	let seekPreview = $state<number | null>(null);
 	/** Whether the slider was let go, so the host was asked to seek to `seekPreview`. */
 	let seekAsked = $state(false);
 	let volumeTrackHeight = $state(0);
+	/** When the fade-out that was asked for ends, as `Date.now()`. `null` while none runs. */
+	let fadeEndsAt = $state<number | null>(null);
+	let now = $state(Date.now());
 
 	const song = $derived(deck?.song ?? null);
 	const position = $derived(seekPreview ?? deck?.position ?? 0);
 	const duration = $derived(deck?.duration ?? 0);
-	const remaining = $derived(Math.max(0, duration - position));
 	const isPlaying = $derived(deck?.isPlaying === true);
+	const isFading = $derived(fadeEndsAt !== null);
+	/** While the song fades out, the time left is the time left of the fade. */
+	const remaining = $derived(
+		fadeEndsAt === null ? Math.max(0, duration - position) : Math.max(0, fadeEndsAt - now) / 1000
+	);
 	const remainingClass = $derived(
 		isPlaying && remaining > 0 && remaining < 10
 			? 'text-danger-400'
@@ -81,6 +94,25 @@
 		seekPreview = null;
 		seekAsked = false;
 	});
+
+	$effect(() => {
+		if (fadeEndsAt !== null && (song === null || !isPlaying)) fadeEndsAt = null;
+	});
+
+	$effect(() => {
+		if (fadeEndsAt === null) return;
+		const timer = setInterval(() => {
+			now = Date.now();
+			if (fadeEndsAt !== null && now >= fadeEndsAt + FADE_GRACE_MS) fadeEndsAt = null;
+		}, FADE_TICK_MS);
+		return () => clearInterval(timer);
+	});
+
+	function fadeOut() {
+		now = Date.now();
+		fadeEndsAt = now + fadeOutMs;
+		onfadeout();
+	}
 
 	function seek(seconds: number) {
 		seekPreview = seconds;
@@ -173,8 +205,8 @@
 					icon={faArrowTrendDown}
 					title={m.deck_fade_out()}
 					size="xs"
-					disabled={song === null || !isPlaying}
-					onclick={onfadeout}
+					disabled={song === null || !isPlaying || isFading}
+					onclick={fadeOut}
 				/>
 				<input
 					type="range"

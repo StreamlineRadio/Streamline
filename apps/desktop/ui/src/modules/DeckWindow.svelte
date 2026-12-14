@@ -77,6 +77,7 @@
 		{deck}
 		{loadError}
 		{loadFailures}
+		fadeOutMs={FADE_OUT_MS}
 		onplay={() => warnIfRefused(commands.deckPlay())}
 		onpause={() => warnIfRefused(commands.deckPause())}
 		onseek={seek}

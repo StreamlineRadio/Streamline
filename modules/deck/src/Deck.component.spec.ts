@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import Deck from './Deck.svelte';
 import type { DeckState } from './deck-state';
 
@@ -24,13 +25,17 @@ function renderDeck(deck: DeckState | undefined, extra: Record<string, unknown> 
 		onfadeout: vi.fn(),
 		ondismisserror: vi.fn()
 	};
-	const rendered = render(Deck, { deck, ...actions, ...extra });
+	const rendered = render(Deck, { deck, fadeOutMs: 3000, ...actions, ...extra });
 	return { ...rendered, ...actions };
 }
 
 const remaining = () => screen.getByTestId('deck-remaining');
 
 describe('Deck', () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
 	it('asks for a song while it is empty, and has nothing to play, fade or seek', () => {
 		renderDeck(empty);
 
@@ -161,6 +166,80 @@ describe('Deck', () => {
 		await rerender({ loadFailures: 1 });
 
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+	});
+
+	describe('while it fades out', () => {
+		const playing: DeckState = { ...loaded, isPlaying: true };
+
+		async function pass(milliseconds: number) {
+			await vi.advanceTimersByTimeAsync(milliseconds);
+			await tick();
+		}
+
+		async function startFade(extra: Record<string, unknown> = {}) {
+			vi.useFakeTimers();
+			const rendered = renderDeck(playing, extra);
+			await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+			return rendered;
+		}
+
+		it('counts the time left down to the end of the fade, not to the end of the song', async () => {
+			await startFade();
+
+			expect(remaining()).toHaveTextContent('-0:03.0');
+			await pass(1000);
+			expect(remaining()).toHaveTextContent('-0:02.0');
+			await pass(2000);
+			expect(remaining()).toHaveTextContent('-0:00.0');
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4');
+			expect(screen.getByTestId('deck-duration')).toHaveTextContent('3:00.0');
+		});
+
+		it('counts the fade the host was asked for', async () => {
+			await startFade({ fadeOutMs: 1500 });
+
+			expect(remaining()).toHaveTextContent('-0:01.5');
+		});
+
+		it('asks the host once, and no second fade starts over it', async () => {
+			const { onfadeout } = await startFade();
+
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+			await pass(1000);
+			expect(onfadeout).toHaveBeenCalledOnce();
+			expect(remaining()).toHaveTextContent('-0:02.0');
+		});
+
+		it('shows the time left in the song again when a pause drops the fade', async () => {
+			const { rerender } = await startFade();
+			await pass(1000);
+
+			await rerender({ deck: loaded });
+
+			expect(remaining()).toHaveTextContent('-1:54.6');
+			await rerender({ deck: playing });
+			expect(remaining()).toHaveTextContent('-1:54.6');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
+		});
+
+		it('shows an empty deck once the fade has emptied it', async () => {
+			const { rerender } = await startFade();
+			await pass(3000);
+
+			await rerender({ deck: empty });
+
+			expect(remaining()).toHaveTextContent('-0:00.0');
+		});
+
+		it('gives the song back its time left when the deck still plays a second after the fade', async () => {
+			await startFade();
+
+			await pass(3000);
+			expect(remaining()).toHaveTextContent('-0:00.0');
+			await pass(1000);
+
+			expect(remaining()).toHaveTextContent('-1:54.6');
+		});
 	});
 
 	it('draws the labels of the times in a tone that reads on the panel', () => {

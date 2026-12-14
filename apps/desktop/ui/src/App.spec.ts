@@ -50,7 +50,7 @@ describe('App', () => {
 		dialogAnswer.mockResolvedValue(true);
 		dialogShown.mockResolvedValue(true);
 		storeAck.mockResolvedValue(undefined);
-		settingsSet.mockResolvedValue(null);
+		settingsSet.mockReset().mockResolvedValue(null);
 		subscriptions.length = 0;
 		storeSubscribe.mockImplementation(async (onMessage, onLive) => {
 			subscriptions.push([onMessage, onLive]);

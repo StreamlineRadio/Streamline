@@ -20,6 +20,7 @@
 	"encoders_too_many": "Streamline draait hooguit {max} encoders. Stop er een om een andere te starten.",
 	"audio_host_fallback": "{chosen} is niet beschikbaar, dus Streamline speelt af via {inUse}. De volgende keer dat de audio start, probeert Streamline {chosen} opnieuw.",
 	"audio_host_reopen_failed": "De audio-uitvoer is niet geopend op de nieuwe audiohost, dus die blijft op het apparaat waarop hij speelde.",
+	"audio_host_next_start": "De audio draait niet. Streamline gebruikt de nieuwe audiohost de volgende keer dat de audio start.",
 	"settings_audio_host": "Audiohost",
 	"settings_audio_host_auto": "Automatisch",
 	"settings_audio_host_pipewire": "PipeWire",

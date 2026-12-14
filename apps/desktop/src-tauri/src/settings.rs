@@ -5,9 +5,10 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use streamline_core::settings::{AudioHost, SettingKey, SettingValue, Settings, SettingsError};
+use streamline_core::toasts::Toasts;
 use tauri::State;
 
-use crate::audio::AudioEngine;
+use crate::audio::{self, AudioEngine};
 
 /// The value of `key`, or its default. `null` for `secrets.fileFallback` until the user answered.
 #[tauri::command]
@@ -26,19 +27,19 @@ pub async fn settings_get(
 pub async fn settings_set(
     settings: State<'_, Arc<Settings>>,
     audio_engine: State<'_, Option<Arc<AudioEngine>>>,
+    toasts: State<'_, Arc<Toasts>>,
     key: SettingKey,
     value: SettingValue,
 ) -> Result<(), SettingsError> {
     let settings = Arc::clone(&settings);
     let audio_engine = audio_engine.inner().clone();
+    let toasts = Arc::clone(&toasts);
     blocking(move || {
         if key != SettingKey::AudioHost {
             return settings.set(key, value);
         }
         change_audio_host(&settings, value, |host| {
-            if let Some(audio_engine) = audio_engine {
-                audio_engine.set_host(host);
-            }
+            audio::change_host(audio_engine.as_deref(), &toasts, host);
         })
     })
     .await
@@ -88,8 +89,8 @@ mod tests {
     use streamline_audio::backend::Backend;
     use streamline_core::health::Health;
     use streamline_core::settings::AudioHost;
-    use streamline_core::store::Store;
-    use streamline_core::toasts::Toasts;
+    use streamline_core::store::{Store, StoreMessage};
+    use streamline_core::toasts::{self, Toasts};
     use streamline_db::Writer;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -113,19 +114,28 @@ mod tests {
     }
 
     fn main_window(dir: &TempDir) -> WebviewWindow<MockRuntime> {
-        let settings = open_settings(dir);
         let store = Arc::new(Store::new(1));
+        let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
         let audio_engine = crate::audio::start(
             Ok(Backend::Null),
             AudioHost::Auto,
             None,
             &store,
-            &Arc::new(Toasts::new(Arc::clone(&store))),
+            &toasts,
             &Health::new(Arc::clone(&store)),
         );
+        window_with(dir, audio_engine, toasts)
+    }
+
+    fn window_with(
+        dir: &TempDir,
+        audio_engine: Option<Arc<AudioEngine>>,
+        toasts: Arc<Toasts>,
+    ) -> WebviewWindow<MockRuntime> {
         let app = mock_builder()
-            .manage(settings)
+            .manage(open_settings(dir))
             .manage(audio_engine)
+            .manage(toasts)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
@@ -223,6 +233,43 @@ mod tests {
             audio_engine.as_ref().unwrap().host(),
             Some(AudioHost::PulseAudio)
         );
+    }
+
+    #[test]
+    fn a_host_picked_while_the_app_runs_without_an_engine_is_stored_and_a_toast_says_when_it_applies()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::new(1));
+        let window = window_with(&dir, None, Arc::new(Toasts::new(Arc::clone(&store))));
+
+        let set = invoke(
+            &window,
+            "settings_set",
+            json!({"key": "audio.host", "value": "alsa"}),
+        );
+        let host = invoke(&window, "settings_get", json!({"key": "audio.host"}));
+
+        assert_eq!(set, Value::Null);
+        assert_eq!(host, json!("alsa"));
+        assert_eq!(
+            open_toasts(&store)[0]["messageKey"],
+            "audio_host_next_start"
+        );
+    }
+
+    fn open_toasts(store: &Store) -> Value {
+        let messages = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(store.subscribe(1).messages());
+        let Some(StoreMessage::Snapshot { entries, .. }) = messages.into_iter().next() else {
+            panic!("expected a snapshot");
+        };
+        entries
+            .into_iter()
+            .find(|entry| entry.interface == toasts::INTERFACE)
+            .map(|entry| entry.state["open"].clone())
+            .unwrap_or_default()
     }
 
     #[test]

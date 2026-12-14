@@ -149,6 +149,18 @@ fn report_reopen(toasts: &Toasts, reopened: Result<Option<HostFallback>, SinkErr
     }
 }
 
+/// The toast when a new host is stored while no engine runs.
+const HOST_AT_NEXT_START: &str = "audio_host_next_start";
+
+/// Moves the output to `host`, for a new `audio.host` setting. When the app runs without an
+/// engine, or the engine has stopped, the stored host waits for the next start, and a toast says
+/// so.
+pub fn change_host(audio_engine: Option<&AudioEngine>, toasts: &Toasts, host: AudioHost) {
+    if !audio_engine.is_some_and(|audio_engine| audio_engine.set_host(host)) {
+        toasts.raise(Toast::info(HOST_AT_NEXT_START));
+    }
+}
+
 /// The setting stays as chosen, so the next start tries the chosen host again.
 fn raise_host_fallback(toasts: &Toasts, host_fallback: HostFallback) {
     toasts.raise(
@@ -198,22 +210,26 @@ impl AudioEngine {
         Ok((audio_engine, host_fallback))
     }
 
-    /// Reopens the output on the default device of `host`, for a new `audio.host` setting. The
-    /// render thread, the taps and the encoders go on, and the clock moves to the new device.
-    /// When the new device doesn't open, the one that was open keeps playing. Either way a toast
-    /// tells when the output isn't on the chosen host. The null backend has nothing to reopen.
-    pub fn set_host(&self, host: AudioHost) {
+    /// Reopens the output on the default device of `host`. The render thread, the taps and the
+    /// encoders go on, and the clock moves to the new device. When the new device doesn't open,
+    /// the one that was open keeps playing. Either way a toast tells when the output isn't on the
+    /// chosen host. The null backend has nothing to reopen. Returns false when the engine has
+    /// stopped.
+    fn set_host(&self, host: AudioHost) -> bool {
         let mut parts = self.lock();
-        let Some(parts) = parts.as_mut() else { return };
+        let Some(parts) = parts.as_mut() else {
+            return false;
+        };
         let previous = mem::replace(&mut parts.host, host);
         if parts.backend == Backend::Null {
-            return;
+            return true;
         }
         let reopened = parts.sink.open(host, None);
         if reopened.is_ok() {
             tracing::info!(from = ?previous, to = ?host, device = ?parts.sink.device_id(), "the output moved to a new audio host");
         }
         report_reopen(&self.toasts, reopened);
+        true
     }
 
     /// A new tap on the out. `remove_tap(tap_id)` removes it, and no other.
@@ -572,7 +588,7 @@ mod tests {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
 
-        audio_engine.set_host(AudioHost::PulseAudio);
+        change_host(Some(&audio_engine), &host.toasts, AudioHost::PulseAudio);
         let blocks_after = blocks(&audio_engine);
 
         wait_until("blocks", || blocks(&audio_engine) > blocks_after + 10);
@@ -582,14 +598,35 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_engine_ignores_a_new_host() {
+    fn a_new_host_while_the_engine_is_stopped_raises_a_toast_that_it_applies_at_the_next_start() {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
         audio_engine.stop();
 
-        audio_engine.set_host(AudioHost::Alsa);
+        change_host(Some(&audio_engine), &host.toasts, AudioHost::Alsa);
 
-        assert_eq!(open_toasts(&host.store), json!([]));
+        let open = open_toasts(&host.store);
+        assert_eq!(open.as_array().unwrap().len(), 1);
+        assert_eq!(open[0]["kind"], "info");
+        assert_eq!(open[0]["messageKey"], HOST_AT_NEXT_START);
+        for language in ["en", "nl"] {
+            assert!(
+                messages(language)[HOST_AT_NEXT_START].is_string(),
+                "{language}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_host_while_the_app_runs_without_an_engine_raises_the_same_toast() {
+        let host = host();
+
+        change_host(None, &host.toasts, AudioHost::PipeWire);
+
+        assert_eq!(
+            open_toasts(&host.store)[0]["messageKey"],
+            HOST_AT_NEXT_START
+        );
     }
 
     /// Plays nothing on a null sink. On a machine with one host only, run it with that host.
@@ -613,7 +650,7 @@ mod tests {
             (AudioHost::Alsa, "alsa:"),
             (AudioHost::PipeWire, "pipewire:"),
         ] {
-            audio_engine.set_host(chosen);
+            change_host(Some(&audio_engine), &host.toasts, chosen);
             let device = output_device(&audio_engine).unwrap();
             println!("{chosen:?}: {device}");
             assert!(device.starts_with(prefix), "{chosen:?}: {device}");

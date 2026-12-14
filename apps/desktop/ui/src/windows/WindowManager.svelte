@@ -4,7 +4,10 @@
 	import { interactWindow } from './interact-window';
 	import { WindowModel } from './window-model.svelte';
 
-	let { content }: { content?: Snippet<[ModuleInstance]> } = $props();
+	let {
+		content,
+		snapWindows = true
+	}: { content?: Snippet<[ModuleInstance]>; snapWindows?: boolean } = $props();
 
 	const model = new WindowModel();
 
@@ -33,9 +36,11 @@
 			onpointerdowncapture={() => model.bringToFront(moduleWindow.id)}
 			onfocusin={() => model.bringToFront(moduleWindow.id)}
 			{@attach interactWindow({
-				onMove: (dx, dy) => model.moveBy(moduleWindow.id, dx, dy),
-				onResize: (delta) => model.resizeBy(moduleWindow.id, delta),
-				onEnd: () => model.saveGeometry(moduleWindow.id)
+				onMove: (dx, dy, bypassSnap) =>
+					model.moveBy(moduleWindow.id, dx, dy, snapWindows && !bypassSnap),
+				onResize: (delta, edges, bypassSnap) =>
+					model.resizeBy(moduleWindow.id, delta, snapWindows && !bypassSnap ? edges : undefined),
+				onEnd: () => model.endGesture(moduleWindow.id)
 			})}
 		>
 			<div
@@ -48,5 +53,20 @@
 				{@render content?.(moduleWindow)}
 			</div>
 		</section>
+	{/each}
+	{#each model.guides as guide (`${guide.orientation}-${guide.position}`)}
+		<div
+			class={[
+				'pointer-events-none absolute bg-secondary-500',
+				guide.orientation === 'vertical'
+					? 'inset-y-0 w-0.5 -translate-x-1/2'
+					: 'inset-x-0 h-0.5 -translate-y-1/2'
+			]}
+			style:left={guide.orientation === 'vertical' ? `${guide.position}px` : undefined}
+			style:top={guide.orientation === 'horizontal' ? `${guide.position}px` : undefined}
+			style:z-index={model.windows.length + 1}
+			aria-hidden="true"
+			data-snap-guide={guide.orientation}
+		></div>
 	{/each}
 </div>

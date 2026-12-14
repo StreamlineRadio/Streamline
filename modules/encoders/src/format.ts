@@ -1,7 +1,14 @@
+import { m } from './paraglide/messages.js';
+import type { Locale } from './paraglide/runtime.js';
 import type { EncoderStatus } from './types';
 
 const ENGINE_SAMPLE_RATE = 48_000;
-const BYTE_UNITS = ['B', 'KB', 'MB', 'GB'];
+const BYTE_SIZES = [
+	m.encoders_size_bytes,
+	m.encoders_size_kilobytes,
+	m.encoders_size_megabytes,
+	m.encoders_size_gigabytes
+];
 
 /** `hh:mm:ss`, hours past 99 included. */
 export function formatDuration(totalSeconds: number): string {
@@ -10,15 +17,15 @@ export function formatDuration(totalSeconds: number): string {
 	return parts.map((part) => String(part).padStart(2, '0')).join(':');
 }
 
-export function formatBytes(bytes: number, locale: string): string {
+export function formatBytes(bytes: number, locale: Locale): string {
 	let value = bytes;
 	let unit = 0;
-	while (value >= 1024 && unit < BYTE_UNITS.length - 1) {
+	while (value >= 1024 && unit < BYTE_SIZES.length - 1) {
 		value /= 1024;
 		unit++;
 	}
 	const number = new Intl.NumberFormat(locale, { maximumFractionDigits: unit === 0 ? 0 : 1 });
-	return `${number.format(value)} ${BYTE_UNITS[unit]}`;
+	return BYTE_SIZES[unit]({ value: number.format(value) }, { locale });
 }
 
 /** The audio both rings dropped, as seconds: the PCM ring counts frames, the byte ring bytes. */
@@ -28,10 +35,10 @@ export function droppedSeconds(status: EncoderStatus): number {
 	return status.dropoutsPcm / ENGINE_SAMPLE_RATE + netSeconds;
 }
 
-export function formatSeconds(seconds: number, locale: string): string {
+export function formatSeconds(seconds: number, locale: Locale): string {
 	const number = new Intl.NumberFormat(locale, {
 		minimumFractionDigits: 1,
 		maximumFractionDigits: 1
 	});
-	return `${number.format(seconds)} s`;
+	return m.encoders_duration_seconds({ value: number.format(seconds) }, { locale });
 }

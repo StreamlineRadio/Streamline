@@ -63,6 +63,7 @@
 	let name = $state(initial?.name ?? '');
 	let serverHost = $state(initial?.host ?? '');
 	let port = $state(initial?.port ?? 8000);
+	let tls = $state(initial?.tls ?? false);
 	let mount = $state(initial?.mount ?? '/stream');
 	let username = $state(initial?.username ?? 'source');
 	let password = $state('');
@@ -92,6 +93,7 @@
 			channels,
 			host: serverHost.trim(),
 			port,
+			tls,
 			mount: mount.trim(),
 			username: optional(username),
 			passwordRef,
@@ -151,6 +153,12 @@
 		}
 	}
 
+	function cancelFallback() {
+		isAskingFallback = false;
+		password = '';
+		fieldErrors = { password: m.encoders_error_password_not_saved() };
+	}
+
 	async function chooseFallback(fallback: SecretFallback) {
 		isAskingFallback = false;
 		isBusy = true;
@@ -193,6 +201,15 @@
 			<TextField label={m.encoders_field_host()} bind:value={serverHost} error={fieldErrors.host} />
 			<NumberField label={m.encoders_field_port()} bind:value={port} error={fieldErrors.port} />
 		</div>
+		<label class="flex items-center gap-2 text-xs text-primary-200">
+			<input
+				type="checkbox"
+				role="switch"
+				bind:checked={tls}
+				class="rounded border-primary-600 bg-primary-900 text-secondary-600 focus:ring-secondary-500"
+			/>
+			{m.encoders_field_tls()}
+		</label>
 		<TextField label={m.encoders_field_mount()} bind:value={mount} mono error={fieldErrors.mount} />
 		<div class="grid grid-cols-2 gap-2">
 			<TextField
@@ -285,7 +302,7 @@
 </Modal>
 
 {#if isAskingFallback}
-	<Modal title={m.encoders_no_keychain_title()} onClose={() => (isAskingFallback = false)}>
+	<Modal title={m.encoders_no_keychain_title()} onClose={cancelFallback}>
 		<p class="text-primary-200">{m.encoders_no_keychain_message()}</p>
 		{#each fallbackChoices as choice (choice.fallback)}
 			<button
@@ -300,7 +317,7 @@
 		{#snippet actions()}
 			<button
 				type="button"
-				onclick={() => (isAskingFallback = false)}
+				onclick={cancelFallback}
 				class="rounded border border-primary-700 bg-primary-800 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-100 uppercase transition-colors hover:border-primary-600 hover:bg-primary-700"
 			>
 				{m.encoders_cancel()}

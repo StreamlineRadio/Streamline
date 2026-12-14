@@ -72,15 +72,17 @@ describe('Encoders', () => {
 		expect(queryByText("Can't reach the server.")).not.toBeInTheDocument();
 	});
 
-	it('starts an encoder with its config, and stops a running one', async () => {
-		const { findByTitle, host, statuses, getByTitle } = await renderWith(savedEncoder());
+	it('starts an encoder with its config, TLS included, and stops a running one', async () => {
+		const { findByTitle, host, statuses, getByTitle } = await renderWith(
+			savedEncoder({ tls: true })
+		);
 
 		await fireEvent.click(await findByTitle('Start'));
 		statuses.set('main', liveStatus({ state: 'connecting' }));
 		flushSync();
 		await fireEvent.click(getByTitle('Stop'));
 
-		expect(host.start).toHaveBeenCalledWith(savedEncoder());
+		expect(host.start).toHaveBeenCalledWith(savedEncoder({ tls: true }));
 		expect(host.stop).toHaveBeenCalledWith('main');
 	});
 

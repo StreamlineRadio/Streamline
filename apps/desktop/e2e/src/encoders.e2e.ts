@@ -15,6 +15,8 @@ const STREAM_TIMEOUT_MS = 20_000;
 const ANSWER_TIMEOUT_MS = 120_000;
 const MOUNT = uniqueMount('encoders');
 const CARD = 'li[data-encoder-id]';
+/** The time and a size that is not zero, in any unit and with a thousands separator: 512 B, 1,000 KB, 1 MB. */
+const DATA_SHOWN = /Time\s*\d\d:\d\d:\d\d\s+Data\s*[1-9][\d.,]*\s(?:B|KB|MB|GB)\b/;
 
 await describeWithIcecast('the encoders module', (icecast) => {
 	let app: RunningApp;
@@ -62,12 +64,10 @@ await describeWithIcecast('the encoders module', (icecast) => {
 	const saveWithPassword = async (password: string) => {
 		await fill('Password', password);
 		assert.ok(await press('Save'));
-		await waitUntil(
-			'the modal to close, after the keychain question if there is one',
-			async () =>
-				(await press("Don't save")) ||
-				(await app.ui.executeScript<boolean>(`return !document.querySelector('[role="dialog"]');`))
-		);
+		await waitUntil('the modal to close, after the keychain question if there is one', async () => {
+			await press("Don't save");
+			return app.ui.executeScript<boolean>(`return !document.querySelector('[role="dialog"]');`);
+		});
 	};
 
 	before(
@@ -142,7 +142,9 @@ await describeWithIcecast('the encoders module', (icecast) => {
 				() => mountIsLive(icecast, MOUNT),
 				STREAM_TIMEOUT_MS
 			);
-			assert.match(await app.ui.text(CARD), /Time\s*\d\d:\d\d:\d\d\s+Data\s*[\d.]+ kB/i);
+			await waitUntil('the card to show the encoded data', async () =>
+				DATA_SHOWN.test(await app.ui.text(CARD))
+			);
 
 			assert.ok(await press('Stop'));
 			await waitUntil('the encoder to stop', async () => (await cardState()) === 'stopped');

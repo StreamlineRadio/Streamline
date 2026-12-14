@@ -138,6 +138,7 @@ fn saved_encoder(row: EncoderConfig) -> Option<SavedEncoder> {
             channels: row.channels,
             host: row.host?,
             port: row.port?,
+            tls: row.tls,
             mount: row.mount?,
             username: row.username,
             password_ref: row.password_ref?,
@@ -183,6 +184,7 @@ mod tests {
         let encoder = saved(
             "Main stream",
             StreamConfig {
+                tls: true,
                 username: Some("dj".to_owned()),
                 public_listing: true,
                 description: Some("Live".to_owned()),
@@ -318,6 +320,7 @@ mod tests {
             "channels": 2,
             "host": "127.0.0.1",
             "port": port,
+            "tls": true,
             "mount": "/live",
             "username": null,
             "passwordRef": PASSWORD_REF,

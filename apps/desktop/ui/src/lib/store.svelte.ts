@@ -22,8 +22,9 @@ export class HostStore {
 			const next = inSync ? commands.storeAck('messages') : this.connect();
 			next.catch((err) => console.warn('the store stopped answering', err));
 		};
-		// No live value is shown yet, but the host waits for each batch to be acknowledged.
-		onLive.onmessage = () => {
+		onLive.onmessage = (values) => {
+			this.#mirror.applyLive(values);
+			this.#changes++;
 			commands.storeAck('live').catch((err) => console.warn('the store stopped answering', err));
 		};
 		await commands.storeSubscribe(onMessage, onLive);

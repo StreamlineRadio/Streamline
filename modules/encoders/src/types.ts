@@ -37,6 +37,7 @@ export interface StreamConfig {
 	channels: number;
 	host: string;
 	port: number;
+	tls: boolean;
 	mount: string;
 	username: string | null;
 	passwordRef: string;

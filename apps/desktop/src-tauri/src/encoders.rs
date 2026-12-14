@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use specta::Type;
 use specta_typescript::Number;
 use streamline_audio::tap::TapReader;
@@ -123,8 +124,8 @@ pub enum EncoderFieldError {
 }
 
 /// The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
-/// instance. The encoder sends its counts twice a second, the stream its state when it changes. A stopped or failed encoder keeps its last
-/// counts until it starts again.
+/// instance. The encoder sends its counts twice a second, as live values. The stream sends its
+/// state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct EncoderStatusView {
@@ -242,22 +243,19 @@ impl EncoderStatusView {
     }
 }
 
+/// The counts change twice a second, so only their latest value matters. The state, the last error
+/// and the bitrate change now and then, and every change has to arrive.
 fn status_schema() -> InterfaceSchema {
-    [
-        ("state", FieldType::String),
-        ("lastError", FieldType::String),
-        ("bytes", FieldType::Number),
-        ("secondsEncoded", FieldType::Number),
-        ("bitrateKbps", FieldType::Number),
-        ("listeners", FieldType::Number),
-        ("dropoutsPcm", FieldType::Number),
-        ("dropoutsNet", FieldType::Number),
-        ("bufferedSeconds", FieldType::Number),
-    ]
-    .into_iter()
-    .fold(InterfaceSchema::new(), |schema, (field, field_type)| {
-        schema.field(field, field_type)
-    })
+    InterfaceSchema::new()
+        .field("state", FieldType::String)
+        .field("lastError", FieldType::String)
+        .field("bitrateKbps", FieldType::Number)
+        .live_field("bytes", FieldType::Number)
+        .live_field("secondsEncoded", FieldType::Number)
+        .live_field("listeners", FieldType::Number)
+        .live_field("dropoutsPcm", FieldType::Number)
+        .live_field("dropoutsNet", FieldType::Number)
+        .live_field("bufferedSeconds", FieldType::Number)
 }
 
 /// Starts the stream of `config`, in place of a running one with the same encoder id. A stream
@@ -422,7 +420,7 @@ impl Encoders {
         let tap = audio_engine.add_tap(run).map_err(failed)?;
 
         let status = EncoderStatusView::starting(bitrate_kbps);
-        self.publish_status(&encoder_id, &status);
+        self.publish_status(&encoder_id, None, &status);
         lock(&self.runs).insert(encoder_id.clone(), CurrentRun { run, status });
         let pump = self.runtime.spawn(pump(tap, pcm, tap_dropped_blocks));
         let stream = self
@@ -486,11 +484,14 @@ impl Encoders {
     fn take(&self, running: &mut Running, encoder_id: &str) -> Option<RunningEncoder> {
         let taken = running.encoders.remove(encoder_id)?;
         let mut runs = lock(&self.runs);
-        if let Some(CurrentRun { mut status, .. }) = runs.remove(encoder_id)
+        if let Some(CurrentRun { status, .. }) = runs.remove(encoder_id)
             && status.state != EncoderRunState::Failed
         {
-            status.state = EncoderRunState::Stopped;
-            self.publish_status(encoder_id, &status);
+            let stopped = EncoderStatusView {
+                state: EncoderRunState::Stopped,
+                ..status.clone()
+            };
+            self.publish_status(encoder_id, Some(&status), &stopped);
         }
         self.on_air.set(encoder_id, false);
         drop(runs);
@@ -512,15 +513,28 @@ impl Encoders {
         if let Some(current) = runs.get_mut(encoder_id)
             && current.run == run
         {
+            let previous = current.status.clone();
             update(&mut current.status);
-            self.publish_status(encoder_id, &current.status);
+            self.publish_status(encoder_id, Some(&previous), &current.status);
         }
     }
 
-    fn publish_status(&self, encoder_id: &str, status: &EncoderStatusView) {
-        let Ok(serde_json::Value::Object(changes)) = serde_json::to_value(status) else {
-            unreachable!("a status serializes as an object");
-        };
+    /// Publishes the fields that differ from `previous`, or every field when there is none. A
+    /// field that didn't change would make a patch on the sequenced stream all the same.
+    fn publish_status(
+        &self,
+        encoder_id: &str,
+        previous: Option<&EncoderStatusView>,
+        status: &EncoderStatusView,
+    ) {
+        let mut changes = status_fields(status);
+        if let Some(previous) = previous {
+            let previous = status_fields(previous);
+            changes.retain(|field, value| previous.get(field) != Some(value));
+            if changes.is_empty() {
+                return;
+            }
+        }
         if let Err(err) = self.store.publish(encoder_id, STATUS_INTERFACE, changes) {
             tracing::warn!(encoder_id, ?err, "cannot publish the encoder status");
         }
@@ -644,6 +658,13 @@ fn stop_failed(encoders: &Arc<Encoders>, encoder_id: &str, run: u64, status: &En
     runtime.spawn_blocking(move || encoders.stop_run(&encoder_id, run));
 }
 
+fn status_fields(status: &EncoderStatusView) -> Map<String, Value> {
+    let Ok(Value::Object(fields)) = serde_json::to_value(status) else {
+        unreachable!("a status serializes as an object");
+    };
+    fields
+}
+
 pub(crate) fn failed(err: impl ToString) -> EncoderError {
     EncoderError::Failed {
         message: err.to_string(),
@@ -718,6 +739,7 @@ pub(crate) fn encoder_config(config: &StreamConfig, name: String) -> EncoderConf
         channels: config.channels,
         host: Some(config.host.clone()),
         port: Some(config.port),
+        tls: config.tls,
         mount: Some(config.mount.clone()),
         username: config.username.clone(),
         password_ref: Some(config.password_ref.clone()),
@@ -748,7 +770,7 @@ pub(crate) fn invalid_fields(config: &StreamConfig) -> Vec<InvalidField> {
             "the encoder config is invalid"
         );
         fields.extend(errors.into_iter().map(|error| InvalidField {
-            field: field_name(error.field()).to_owned(),
+            field: field_name(error.field()),
             error: FieldError::Config(error),
         }));
     }
@@ -776,23 +798,10 @@ fn valid_encoder_id(encoder_id: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || ":._-".contains(character))
 }
 
-/// Only the fields `StreamConfig` has come up: it is always MP3 to Icecast.
-fn field_name(field: ConfigField) -> &'static str {
-    match field {
-        ConfigField::Kind => "kind",
-        ConfigField::Format => "format",
-        ConfigField::Bitrate => "bitrateKbps",
-        ConfigField::SampleRate => "sampleRate",
-        ConfigField::Channels => "channels",
-        ConfigField::Host => "host",
-        ConfigField::Port => "port",
-        ConfigField::Mount => "mount",
-        ConfigField::StreamName => "streamName",
-        ConfigField::Description => "description",
-        ConfigField::Genre => "genre",
-        ConfigField::Url => "url",
-        ConfigField::PathTemplate => "pathTemplate",
-        ConfigField::RotateEveryMinutes => "rotateEveryMinutes",
+fn field_name(field: ConfigField) -> String {
+    match serde_json::to_value(field) {
+        Ok(Value::String(name)) => name,
+        _ => unreachable!("a config field serializes as its camel case name"),
     }
 }
 
@@ -1398,6 +1407,58 @@ pub(crate) mod tests {
         for counter in ["dropoutsPcm", "dropoutsNet", "bufferedSeconds"] {
             assert!(status[counter].is_number(), "{counter}: {status}");
         }
+    }
+
+    #[test]
+    fn the_counts_are_live_values_and_a_report_without_a_change_in_state_makes_no_patch() {
+        let host = host();
+        host.store_password("hackme");
+        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent_server.local_addr().unwrap().port();
+        host.start(config(port, "/live")).unwrap();
+        let subscription = host.store.subscribe(256);
+        let wait = |wait_for: Duration| {
+            let subscription = &subscription;
+            host.runtime.block_on(async move {
+                tokio::time::timeout(wait_for, subscription.messages())
+                    .await
+                    .ok()
+            })
+        };
+        assert!(matches!(
+            wait(SOURCE_TIMEOUT).as_deref(),
+            Some([StoreMessage::Snapshot { .. }])
+        ));
+
+        host.encoders.report("main", 0, |view| {
+            view.bytes = 4096;
+            view.seconds_encoded = 2.0;
+        });
+
+        assert_eq!(wait(Duration::from_millis(200)), None);
+        let live = host
+            .runtime
+            .block_on(async {
+                tokio::time::timeout(SOURCE_TIMEOUT, subscription.live_values()).await
+            })
+            .unwrap();
+        let fields: Vec<_> = live.iter().map(|value| value.field.as_str()).collect();
+        assert!(fields.contains(&"bytes"), "{fields:?}");
+        assert!(fields.contains(&"secondsEncoded"), "{fields:?}");
+
+        host.encoders
+            .report("main", 0, |view| view.fail(EncoderFailure::Network));
+
+        let Some(messages) = wait(SOURCE_TIMEOUT) else {
+            panic!("the failure made no patch");
+        };
+        let [StoreMessage::Patch { changes, .. }] = messages.as_slice() else {
+            panic!("expected one patch, got {messages:?}");
+        };
+        assert_eq!(
+            Value::Object(changes.clone()),
+            json!({"state": "failed", "lastError": "network"})
+        );
     }
 
     #[test]

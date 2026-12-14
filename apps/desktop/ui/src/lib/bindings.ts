@@ -182,15 +182,15 @@ export type EncoderRunState =
 
 /**
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
- *  instance. The encoder sends its counts twice a second, the stream its state when it changes. A stopped or failed encoder keeps its last
- *  counts until it starts again.
+ *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
+ *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
  */
 export type EncoderStatusView = EncoderStatusView_Serialize | EncoderStatusView_Deserialize;
 
 /**
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
- *  instance. The encoder sends its counts twice a second, the stream its state when it changes. A stopped or failed encoder keeps its last
- *  counts until it starts again.
+ *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
+ *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
  */
 export type EncoderStatusView_Deserialize = {
 	state: EncoderRunState,
@@ -214,8 +214,8 @@ export type EncoderStatusView_Deserialize = {
 
 /**
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
- *  instance. The encoder sends its counts twice a second, the stream its state when it changes. A stopped or failed encoder keeps its last
- *  counts until it starts again.
+ *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
+ *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
  */
 export type EncoderStatusView_Serialize = {
 	state: EncoderRunState,

@@ -47,6 +47,7 @@ describe('EncoderModal', () => {
 			channels: 2,
 			host: 'radio.example',
 			port: 8000,
+			tls: false,
 			mount: '/stream',
 			username: 'source',
 			passwordRef: `encoder:${saved.encoderId}`,
@@ -59,6 +60,33 @@ describe('EncoderModal', () => {
 		expect(JSON.stringify(saved)).not.toContain('hackme');
 		expect(host.storePassword).toHaveBeenCalledWith(saved.passwordRef, 'hackme');
 		expect(input(baseElement, 'Password').value).toBe('');
+	});
+
+	it('saves with TLS on once the switch is turned on', async () => {
+		const { host } = fakeHost();
+		const { getByText, getByRole } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose: vi.fn()
+		});
+		expect(getByRole('switch', { name: 'Use TLS (https)' })).not.toBeChecked();
+
+		await fireEvent.click(getByRole('switch', { name: 'Use TLS (https)' }));
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() => expect(host.save).toHaveBeenCalled());
+		expect(host.save.mock.calls[0][0]).toMatchObject({ tls: true });
+	});
+
+	it('shows the switch on for an encoder that streams over TLS', () => {
+		const { host } = fakeHost();
+		const { getByRole } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder({ tls: true }),
+			onClose: vi.fn()
+		});
+
+		expect(getByRole('switch', { name: 'Use TLS (https)' })).toBeChecked();
 	});
 
 	it('shows each error the host found next to its field', async () => {
@@ -141,7 +169,7 @@ describe('EncoderModal', () => {
 		expect(host.storePassword).toHaveBeenCalledTimes(2);
 	});
 
-	it('keeps the modal open with the password unsaved when the choice is cancelled', async () => {
+	it('keeps the modal open, says the password is not stored and drops it when the choice is cancelled', async () => {
 		const { host } = fakeHost();
 		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
 		const onClose = vi.fn();
@@ -159,6 +187,26 @@ describe('EncoderModal', () => {
 		expect(host.chooseFallback).not.toHaveBeenCalled();
 		expect(onClose).not.toHaveBeenCalled();
 		expect(getByText('Edit encoder')).toBeInTheDocument();
+		expect(getByText("Streamline couldn't store the password.")).toBeInTheDocument();
+		expect(input(baseElement, 'Password').value).toBe('');
+	});
+
+	it('drops the password when the keychain question is closed instead of answered', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		const { getByText, findByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose: vi.fn()
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+		await findByText('There is no keychain');
+		await fireEvent.keyDown(window, { key: 'Escape' });
+
+		expect(getByText("Streamline couldn't store the password.")).toBeInTheDocument();
+		expect(input(baseElement, 'Password').value).toBe('');
 	});
 
 	it('says when the host could not store the password', async () => {

@@ -277,6 +277,7 @@ mod tests {
             channels: 2,
             host: Some("localhost".to_string()),
             port: Some(8000),
+            tls: false,
             mount: Some("/stream".to_string()),
             username: None,
             password_ref: Some("ref-1".to_string()),

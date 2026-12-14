@@ -27,6 +27,7 @@ export function savedEncoder(overrides: Partial<SavedEncoder> = {}): SavedEncode
 		channels: 2,
 		host: 'radio.example',
 		port: 8000,
+		tls: false,
 		mount: '/live',
 		username: null,
 		passwordRef: 'encoder:main',

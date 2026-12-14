@@ -116,6 +116,7 @@ fn main() {
     let on_air = Arc::new(OnAir::default());
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));
+    health.set_pool(&background_pool);
     let health_task = health.spawn(runtime.handle());
     lifecycle.on_shutdown(ShutdownStage::BackgroundWork, "health sampler", move || {
         health_task.abort()

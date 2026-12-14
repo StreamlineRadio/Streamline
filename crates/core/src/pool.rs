@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::oneshot;
@@ -14,6 +14,15 @@ use crate::priority::lower_to_lowest;
 /// The interactive lane has a thread of its own on top of the bulk lane's threads: a job on it
 /// never waits for a bulk job to finish, and the thread sits idle when nobody is waiting.
 const INTERACTIVE_THREADS: usize = 1;
+
+/// Jobs that may wait for a thread of the interactive lane. Its callers analyse the song that
+/// plays next: one job per deck or queue, and the lane's one thread works through them in turn.
+const INTERACTIVE_QUEUE_LIMIT: usize = 16;
+
+/// Jobs that may wait for a thread of the bulk lane. Today's callers queue one scan per library
+/// folder and as many analysis jobs as the lane has threads. This is well above what a library
+/// of dozens of folders needs, and far below a job per file.
+const BULK_QUEUE_LIMIT: usize = 256;
 
 /// The bulk lane and the runtime each get half the physical cores, so the real-time threads
 /// always have cores left.
@@ -29,6 +38,12 @@ pub fn tokio_runtime() -> io::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
 }
+
+/// A lane already has as many jobs waiting for a thread as it may. The caller decides whether to
+/// try again later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the background queue is full")]
+pub struct QueueFull;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobError {
@@ -78,12 +93,23 @@ pub enum Lane {
     Bulk,
 }
 
+impl Lane {
+    /// How many jobs of the lane may wait for a thread. A job that has started no longer counts.
+    pub const fn queue_limit(self) -> usize {
+        match self {
+            Lane::Interactive => INTERACTIVE_QUEUE_LIMIT,
+            Lane::Bulk => BULK_QUEUE_LIMIT,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct BackgroundPool {
     interactive: Arc<rayon::ThreadPool>,
     bulk: Arc<rayon::ThreadPool>,
     shutting_down: Arc<AtomicBool>,
     jobs: Arc<Jobs>,
+    queue: Arc<Queue>,
 }
 
 impl BackgroundPool {
@@ -106,34 +132,47 @@ impl BackgroundPool {
             bulk: Arc::new(bulk),
             shutting_down: Arc::new(AtomicBool::new(false)),
             jobs: Arc::new(Jobs::default()),
+            queue: Arc::new(Queue::default()),
         }
     }
 
     /// Runs the job on the lane's threads. `key` names what the job works on, such as a library
-    /// folder, so [`BackgroundPool::cancel_key`] can stop it.
-    pub fn submit<T, F>(&self, lane: Lane, key: &str, job: F) -> JobHandle<T>
+    /// folder, so [`BackgroundPool::cancel_key`] can stop it. A lane that has
+    /// [`Lane::queue_limit`] jobs waiting for a thread refuses the job with [`QueueFull`]; nothing
+    /// of the job is kept, and the refusal counts in [`BackgroundPool::refused_jobs`].
+    pub fn submit<T, F>(&self, lane: Lane, key: &str, job: F) -> Result<JobHandle<T>, QueueFull>
     where
         F: FnOnce(&CancelToken) -> T + Send + 'static,
         T: Send + 'static,
     {
-        let token = CancelToken {
-            job: Arc::new(AtomicBool::new(false)),
-            pool: Arc::clone(&self.shutting_down),
-        };
-        let (sender, result) = oneshot::channel();
-        let running = RunningJob::start(Arc::clone(&self.jobs), key, Arc::clone(&token.job));
-        let job_token = token.clone();
-        self.lane_threads(lane).spawn(move || {
-            let _running = running;
-            if job_token.is_cancelled() {
-                // What the job holds goes before the pool counts it as done, as it does for a job
-                // that ran, so `shutdown` also waits for that.
-                drop(job);
-                return;
-            }
-            let _ = sender.send(job(&job_token));
+        Ok(self.reserve(lane)?.submit(key, job))
+    }
+
+    /// Takes a place in the lane's queue for a job that is submitted next with
+    /// [`QueuePlace::submit`], so a caller can find out that the lane is full before it changes
+    /// anything, such as cancelling the job this one replaces. A place that is dropped unused
+    /// goes back. A refusal counts in [`BackgroundPool::refused_jobs`], as it does for `submit`.
+    pub fn reserve(&self, lane: Lane) -> Result<QueuePlace<'_>, QueueFull> {
+        let waiting = &self.queue.waiting[lane as usize];
+        let reserved = waiting.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < lane.queue_limit()).then_some(count + 1)
         });
-        JobHandle { token, result }
+        if reserved.is_err() {
+            self.queue.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(QueueFull);
+        }
+        Ok(QueuePlace {
+            pool: self,
+            waiting: Waiting {
+                queue: Arc::clone(&self.queue),
+                lane,
+            },
+        })
+    }
+
+    /// How many jobs [`QueueFull`] refused since the pool started.
+    pub fn refused_jobs(&self) -> u64 {
+        self.queue.refused.load(Ordering::Relaxed)
     }
 
     /// Cancels the queued and running jobs of `key` in both lanes. Jobs submitted with the key
@@ -177,6 +216,62 @@ impl BackgroundPool {
 impl Default for BackgroundPool {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The jobs of each lane that wait for a thread, and the jobs that were refused.
+#[derive(Default)]
+struct Queue {
+    waiting: [AtomicUsize; 2],
+    refused: AtomicU64,
+}
+
+/// Counts a job as waiting for a thread of its lane until it is dropped.
+struct Waiting {
+    queue: Arc<Queue>,
+    lane: Lane,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.queue.waiting[self.lane as usize].fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A place in a lane's queue that [`BackgroundPool::reserve`] took.
+pub struct QueuePlace<'pool> {
+    pool: &'pool BackgroundPool,
+    waiting: Waiting,
+}
+
+impl QueuePlace<'_> {
+    /// Like [`BackgroundPool::submit`], which can't be refused now.
+    pub fn submit<T, F>(self, key: &str, job: F) -> JobHandle<T>
+    where
+        F: FnOnce(&CancelToken) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let pool = self.pool;
+        let waiting = self.waiting;
+        let token = CancelToken {
+            job: Arc::new(AtomicBool::new(false)),
+            pool: Arc::clone(&pool.shutting_down),
+        };
+        let (sender, result) = oneshot::channel();
+        let running = RunningJob::start(Arc::clone(&pool.jobs), key, Arc::clone(&token.job));
+        let job_token = token.clone();
+        pool.lane_threads(waiting.lane).spawn(move || {
+            drop(waiting);
+            let _running = running;
+            if job_token.is_cancelled() {
+                // What the job holds goes before the pool counts it as done, as it does for a job
+                // that ran, so `shutdown` also waits for that.
+                drop(job);
+                return;
+            }
+            let _ = sender.send(job(&job_token));
+        });
+        JobHandle { token, result }
     }
 }
 
@@ -267,6 +362,14 @@ mod tests {
             .block_on(future)
     }
 
+    struct SetsFlagOnDrop(Arc<AtomicBool>);
+
+    impl Drop for SetsFlagOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Fills every thread of the lane with a job that waits until `release` is dropped.
     fn occupy_all_threads(pool: &BackgroundPool, lane: Lane) -> mpsc::Sender<()> {
         let (release, released) = mpsc::channel::<()>();
@@ -275,10 +378,12 @@ mod tests {
         for _ in 0..pool.thread_count(lane) {
             let released = Arc::clone(&released);
             let started_sender = started_sender.clone();
-            let _ = pool.submit(lane, "occupy", move |_| {
-                started_sender.send(()).unwrap();
-                let _ = released.lock().unwrap().recv();
-            });
+            let _ = pool
+                .submit(lane, "occupy", move |_| {
+                    started_sender.send(()).unwrap();
+                    let _ = released.lock().unwrap().recv();
+                })
+                .unwrap();
         }
         for _ in 0..pool.thread_count(lane) {
             started.recv_timeout(WAIT).expect("pool thread started");
@@ -287,9 +392,143 @@ mod tests {
     }
 
     #[test]
+    fn a_full_queue_refuses_the_next_job() {
+        let pool = BackgroundPool::new();
+        let release = occupy_all_threads(&pool, Lane::Bulk);
+        let queued: Vec<_> = (0..Lane::Bulk.queue_limit())
+            .map(|_| pool.submit(Lane::Bulk, "queued", |_| 1).unwrap())
+            .collect();
+        assert_eq!(pool.refused_jobs(), 0);
+
+        let refused = pool.submit(Lane::Bulk, "refused", |_| 2);
+
+        assert_eq!(refused.err(), Some(QueueFull));
+        assert_eq!(pool.refused_jobs(), 1);
+        drop(release);
+        for handle in queued {
+            assert_eq!(block_on(handle.join()), Ok(1));
+        }
+    }
+
+    #[test]
+    fn a_refused_job_leaves_nothing_behind() {
+        let pool = BackgroundPool::new();
+        let places: Vec<_> = (0..Lane::Bulk.queue_limit())
+            .map(|_| pool.reserve(Lane::Bulk).unwrap())
+            .collect();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let held = SetsFlagOnDrop(Arc::clone(&dropped));
+
+        let refused = pool.submit(Lane::Bulk, "refused", move |_| drop(held));
+
+        assert!(refused.is_err());
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(pool.jobs.state().count, 0);
+        assert!(pool.jobs.state().by_key.is_empty());
+        drop(places);
+    }
+
+    #[test]
+    fn the_queue_has_room_again_once_its_jobs_have_started() {
+        let pool = BackgroundPool::new();
+        let release = occupy_all_threads(&pool, Lane::Bulk);
+        let queued: Vec<_> = (0..Lane::Bulk.queue_limit())
+            .map(|_| pool.submit(Lane::Bulk, "queued", |_| ()).unwrap())
+            .collect();
+        assert!(pool.submit(Lane::Bulk, "refused", |_| ()).is_err());
+
+        drop(release);
+        for handle in queued {
+            block_on(handle.join()).unwrap();
+        }
+
+        let accepted = pool.submit(Lane::Bulk, "again", |_| 3).unwrap();
+        assert_eq!(block_on(accepted.join()), Ok(3));
+    }
+
+    #[test]
+    fn a_job_cancelled_while_queued_still_fills_a_place_until_a_thread_takes_it() {
+        let pool = BackgroundPool::new();
+        let release = occupy_all_threads(&pool, Lane::Bulk);
+        let queued: Vec<_> = (0..Lane::Bulk.queue_limit())
+            .map(|_| pool.submit(Lane::Bulk, "folder", |_| ()).unwrap())
+            .collect();
+
+        pool.cancel_key("folder");
+
+        assert!(pool.submit(Lane::Bulk, "other", |_| ()).is_err());
+        drop(release);
+        for handle in queued {
+            assert_eq!(block_on(handle.join()), Err(JobError::Cancelled));
+        }
+        assert!(pool.submit(Lane::Bulk, "other", |_| ()).is_ok());
+    }
+
+    #[test]
+    fn each_lane_has_a_queue_of_its_own() {
+        let pool = BackgroundPool::new();
+        let places: Vec<_> = (0..Lane::Interactive.queue_limit())
+            .map(|_| pool.reserve(Lane::Interactive).unwrap())
+            .collect();
+
+        assert!(pool.submit(Lane::Interactive, "next song", |_| ()).is_err());
+        let bulk = pool.submit(Lane::Bulk, "scan", |_| 5).unwrap();
+
+        assert_eq!(block_on(bulk.join()), Ok(5));
+        drop(places);
+        assert!(pool.submit(Lane::Interactive, "next song", |_| ()).is_ok());
+    }
+
+    #[test]
+    fn a_place_that_is_not_used_goes_back_to_the_queue() {
+        let pool = BackgroundPool::new();
+        let mut places: Vec<_> = (0..Lane::Bulk.queue_limit())
+            .map(|_| pool.reserve(Lane::Bulk).unwrap())
+            .collect();
+        assert!(pool.reserve(Lane::Bulk).is_err());
+
+        places.pop();
+
+        assert!(pool.reserve(Lane::Bulk).is_ok());
+    }
+
+    #[test]
+    fn a_job_in_a_reserved_place_runs() {
+        let pool = BackgroundPool::new();
+        let place = pool.reserve(Lane::Bulk).unwrap();
+
+        let handle = place.submit("job", |_| 8);
+
+        assert_eq!(block_on(handle.join()), Ok(8));
+    }
+
+    #[test]
+    fn threads_racing_for_the_last_places_never_overfill_the_queue() {
+        const RACERS: usize = 8;
+        let pool = BackgroundPool::new();
+        let lane = Lane::Bulk;
+        let granted = std::sync::atomic::AtomicUsize::new(0);
+        let all_tried = std::sync::Barrier::new(RACERS);
+
+        std::thread::scope(|scope| {
+            for _ in 0..RACERS {
+                scope.spawn(|| {
+                    let places: Vec<_> = (0..lane.queue_limit())
+                        .filter_map(|_| pool.reserve(lane).ok())
+                        .collect();
+                    granted.fetch_add(places.len(), Ordering::SeqCst);
+                    all_tried.wait();
+                });
+            }
+        });
+
+        assert_eq!(granted.load(Ordering::SeqCst), lane.queue_limit());
+    }
+
+    #[test]
     fn a_job_delivers_its_result() {
         let pool = BackgroundPool::new();
-        let handle = pool.submit(Lane::Bulk, "job", |_| 6 * 7);
+        let handle = pool.submit(Lane::Bulk, "job", |_| 6 * 7).unwrap();
         assert_eq!(block_on(handle.join()), Ok(42));
     }
 
@@ -300,9 +539,11 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         let ran_flag = Arc::clone(&ran);
 
-        let handle = pool.submit(Lane::Bulk, "job", move |_| {
-            ran_flag.store(true, Ordering::SeqCst)
-        });
+        let handle = pool
+            .submit(Lane::Bulk, "job", move |_| {
+                ran_flag.store(true, Ordering::SeqCst)
+            })
+            .unwrap();
         handle.cancel();
         drop(release);
 
@@ -314,13 +555,15 @@ mod tests {
     fn a_running_job_sees_its_cancellation() {
         let pool = BackgroundPool::new();
         let (started_sender, started) = mpsc::channel();
-        let handle = pool.submit(Lane::Bulk, "job", move |token| {
-            started_sender.send(()).unwrap();
-            while !token.is_cancelled() {
-                std::thread::yield_now();
-            }
-            "stopped early"
-        });
+        let handle = pool
+            .submit(Lane::Bulk, "job", move |token| {
+                started_sender.send(()).unwrap();
+                while !token.is_cancelled() {
+                    std::thread::yield_now();
+                }
+                "stopped early"
+            })
+            .unwrap();
         started.recv_timeout(WAIT).unwrap();
 
         handle.cancel();
@@ -334,14 +577,16 @@ mod tests {
         let (started_sender, started) = mpsc::channel();
         let returned = Arc::new(AtomicBool::new(false));
         let returned_flag = Arc::clone(&returned);
-        let running = pool.submit(Lane::Bulk, "job", move |token| {
-            started_sender.send(()).unwrap();
-            while !token.is_cancelled() {
-                std::thread::yield_now();
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            returned_flag.store(true, Ordering::SeqCst);
-        });
+        let running = pool
+            .submit(Lane::Bulk, "job", move |token| {
+                started_sender.send(()).unwrap();
+                while !token.is_cancelled() {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                returned_flag.store(true, Ordering::SeqCst);
+            })
+            .unwrap();
         started.recv_timeout(WAIT).unwrap();
         let queued_ran = Arc::new(AtomicBool::new(false));
         let queued_flag = Arc::clone(&queued_ran);
@@ -354,6 +599,7 @@ mod tests {
                     }
                     queued_flag.store(true, Ordering::SeqCst);
                 })
+                .unwrap()
             })
             .collect();
 
@@ -378,17 +624,11 @@ mod tests {
 
     #[test]
     fn shutdown_waits_for_a_cancelled_job_to_drop_what_it_holds() {
-        struct SetsFlagOnDrop(Arc<AtomicBool>);
-        impl Drop for SetsFlagOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
         let pool = BackgroundPool::new();
         let release = occupy_all_threads(&pool, Lane::Bulk);
         let dropped = Arc::new(AtomicBool::new(false));
         let held = SetsFlagOnDrop(Arc::clone(&dropped));
-        let handle = pool.submit(Lane::Bulk, "job", move |_| drop(held));
+        let handle = pool.submit(Lane::Bulk, "job", move |_| drop(held)).unwrap();
         handle.cancel();
         drop(release);
 
@@ -404,9 +644,11 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         let ran_flag = Arc::clone(&ran);
 
-        let handle = pool.submit(Lane::Bulk, "job", move |_| {
-            ran_flag.store(true, Ordering::SeqCst)
-        });
+        let handle = pool
+            .submit(Lane::Bulk, "job", move |_| {
+                ran_flag.store(true, Ordering::SeqCst)
+            })
+            .unwrap();
 
         assert_eq!(block_on(handle.join()), Err(JobError::Cancelled));
         assert!(!ran.load(Ordering::SeqCst));
@@ -415,11 +657,13 @@ mod tests {
     #[test]
     fn a_panicking_job_fails_without_taking_the_pool_down() {
         let pool = BackgroundPool::new();
-        let failing = pool.submit(Lane::Bulk, "job", |_| -> u32 { panic!("bad file") });
+        let failing = pool
+            .submit(Lane::Bulk, "job", |_| -> u32 { panic!("bad file") })
+            .unwrap();
         assert_eq!(block_on(failing.join()), Err(JobError::Panicked));
 
         assert_eq!(
-            block_on(pool.submit(Lane::Bulk, "job", |_| 1).join()),
+            block_on(pool.submit(Lane::Bulk, "job", |_| 1).unwrap().join()),
             Ok(1)
         );
     }
@@ -430,9 +674,11 @@ mod tests {
         let release = occupy_all_threads(&pool, Lane::Bulk);
         let (started_sender, started) = mpsc::channel();
 
-        let handle = pool.submit(Lane::Interactive, "next song", move |_| {
-            started_sender.send(()).unwrap();
-        });
+        let handle = pool
+            .submit(Lane::Interactive, "next song", move |_| {
+                started_sender.send(()).unwrap();
+            })
+            .unwrap();
 
         started
             .recv_timeout(WAIT)
@@ -446,7 +692,7 @@ mod tests {
         let pool = BackgroundPool::new();
         let release = occupy_all_threads(&pool, Lane::Interactive);
 
-        let handle = pool.submit(Lane::Bulk, "scan", |_| 7);
+        let handle = pool.submit(Lane::Bulk, "scan", |_| 7).unwrap();
 
         assert_eq!(block_on(handle.join()), Ok(7));
         drop(release);
@@ -459,8 +705,12 @@ mod tests {
         }
 
         let pool = BackgroundPool::new();
-        let interactive = pool.submit(Lane::Interactive, "next song", |_| current_thread_name());
-        let bulk = pool.submit(Lane::Bulk, "scan", |_| current_thread_name());
+        let interactive = pool
+            .submit(Lane::Interactive, "next song", |_| current_thread_name())
+            .unwrap();
+        let bulk = pool
+            .submit(Lane::Bulk, "scan", |_| current_thread_name())
+            .unwrap();
 
         assert!(
             block_on(interactive.join())
@@ -485,9 +735,12 @@ mod tests {
                 pool.submit(Lane::Bulk, "folder", move |_| {
                     ran.store(true, Ordering::SeqCst)
                 })
+                .unwrap()
             })
             .collect();
-        let other = pool.submit(Lane::Bulk, "other folder", |token| token.is_cancelled());
+        let other = pool
+            .submit(Lane::Bulk, "other folder", |token| token.is_cancelled())
+            .unwrap();
 
         pool.cancel_key("folder");
         drop(release);
@@ -511,6 +764,7 @@ mod tests {
                     std::thread::yield_now();
                 }
             })
+            .unwrap()
         };
         let bulk = spin_until_cancelled(Lane::Bulk);
         let interactive = spin_until_cancelled(Lane::Interactive);
@@ -529,11 +783,13 @@ mod tests {
         let pool = BackgroundPool::new();
         let (started_sender, started) = mpsc::channel();
         let (finish, finished) = mpsc::channel::<()>();
-        let other = pool.submit(Lane::Bulk, "other folder", move |token| {
-            started_sender.send(()).unwrap();
-            finished.recv().unwrap();
-            token.is_cancelled()
-        });
+        let other = pool
+            .submit(Lane::Bulk, "other folder", move |token| {
+                started_sender.send(()).unwrap();
+                finished.recv().unwrap();
+                token.is_cancelled()
+            })
+            .unwrap();
         started.recv_timeout(WAIT).unwrap();
 
         pool.cancel_key("folder");
@@ -546,11 +802,11 @@ mod tests {
     fn a_job_submitted_after_its_key_was_cancelled_runs() {
         let pool = BackgroundPool::new();
         pool.cancel_key("folder");
-        let first = pool.submit(Lane::Bulk, "folder", |_| 1);
+        let first = pool.submit(Lane::Bulk, "folder", |_| 1).unwrap();
         assert_eq!(block_on(first.join()), Ok(1));
 
         pool.cancel_key("folder");
-        let second = pool.submit(Lane::Interactive, "folder", |_| 2);
+        let second = pool.submit(Lane::Interactive, "folder", |_| 2).unwrap();
         assert_eq!(block_on(second.join()), Ok(2));
     }
 
@@ -558,11 +814,13 @@ mod tests {
     fn finished_jobs_leave_no_key_behind() {
         let pool = BackgroundPool::new();
         let release = occupy_all_threads(&pool, Lane::Bulk);
-        let cancelled_while_queued = pool.submit(Lane::Bulk, "queued", |_| ());
+        let cancelled_while_queued = pool.submit(Lane::Bulk, "queued", |_| ()).unwrap();
         cancelled_while_queued.cancel();
         drop(release);
-        let finished = pool.submit(Lane::Interactive, "finished", |_| ());
-        let panicked = pool.submit(Lane::Bulk, "panicked", |_| -> () { panic!("bad file") });
+        let finished = pool.submit(Lane::Interactive, "finished", |_| ()).unwrap();
+        let panicked = pool
+            .submit(Lane::Bulk, "panicked", |_| -> () { panic!("bad file") })
+            .unwrap();
         let _ = block_on(cancelled_while_queued.join());
         let _ = block_on(finished.join());
         let _ = block_on(panicked.join());
@@ -576,12 +834,14 @@ mod tests {
     fn shutdown_cancels_interactive_jobs_too() {
         let pool = BackgroundPool::new();
         let (started_sender, started) = mpsc::channel();
-        let running = pool.submit(Lane::Interactive, "next song", move |token| {
-            started_sender.send(()).unwrap();
-            while !token.is_cancelled() {
-                std::thread::yield_now();
-            }
-        });
+        let running = pool
+            .submit(Lane::Interactive, "next song", move |token| {
+                started_sender.send(()).unwrap();
+                while !token.is_cancelled() {
+                    std::thread::yield_now();
+                }
+            })
+            .unwrap();
         started.recv_timeout(WAIT).unwrap();
 
         pool.shutdown();
@@ -615,6 +875,7 @@ mod tests {
                     all_started.wait();
                     std::thread::current().id()
                 })
+                .unwrap()
             })
             .collect();
 
@@ -639,6 +900,7 @@ mod tests {
         let pool = BackgroundPool::new();
         let niceness = block_on(
             pool.submit(Lane::Bulk, "job", |_| current_thread_niceness())
+                .unwrap()
                 .join(),
         );
         assert_eq!(niceness, Ok(19));
@@ -650,6 +912,7 @@ mod tests {
         let pool = BackgroundPool::new();
         let niceness = block_on(
             pool.submit(Lane::Interactive, "job", |_| current_thread_niceness())
+                .unwrap()
                 .join(),
         );
         assert_eq!(niceness, Ok(current_thread_niceness()));

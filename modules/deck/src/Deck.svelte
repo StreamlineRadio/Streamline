@@ -194,7 +194,8 @@
 		<div class="flex gap-1.5 py-1 pr-1">
 			<div class="flex w-5 flex-col items-center gap-1">
 				<span class={sideLabel}>{m.deck_volume_short()}</span>
-				<div class="min-h-0 flex-1" bind:clientHeight={volumeTrackHeight}>
+				<div class="relative min-h-0 w-5 flex-1" bind:clientHeight={volumeTrackHeight}>
+					<!-- Turned upright by hand: WebKitGTK ignores writing-mode on a range input. -->
 					<input
 						type="range"
 						min="0"
@@ -202,8 +203,8 @@
 						step="0.01"
 						value={deck.volume}
 						aria-label={m.deck_volume()}
-						class="block w-5 cursor-pointer accent-secondary-500 [direction:rtl] [writing-mode:vertical-lr]"
-						style:height="{volumeTrackHeight}px"
+						class="absolute bottom-0 left-full h-5 origin-bottom-left -rotate-90 cursor-pointer accent-secondary-500"
+						style:width="{volumeTrackHeight}px"
 						oninput={(event) => onvolume(sliderValue(event))}
 					/>
 				</div>

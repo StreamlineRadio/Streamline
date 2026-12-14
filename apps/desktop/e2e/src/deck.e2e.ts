@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { startApp, type RunningApp } from './app.ts';
+import { isRecord } from './dev-inspect.ts';
+import { waitUntil } from './wait.ts';
+
+const SHELL_TIMEOUT_MS = 30_000;
+const STATE_TIMEOUT_MS = 10_000;
+const DECK_INTERFACE = 'streamline:deck@1';
+const SAMPLE_RATE = 48_000;
+const SONG_SECONDS = 30;
+
+/** A 16-bit stereo WAV of silence: the deck plays it, and nothing else about it matters. */
+const silentWav = (seconds: number): Buffer => {
+	const dataBytes = seconds * SAMPLE_RATE * 4;
+	const header = Buffer.alloc(44);
+	header.write('RIFF', 0);
+	header.writeUInt32LE(36 + dataBytes, 4);
+	header.write('WAVEfmt ', 8);
+	header.writeUInt32LE(16, 16);
+	header.writeUInt16LE(1, 20);
+	header.writeUInt16LE(2, 22);
+	header.writeUInt32LE(SAMPLE_RATE, 24);
+	header.writeUInt32LE(SAMPLE_RATE * 4, 28);
+	header.writeUInt16LE(4, 32);
+	header.writeUInt16LE(16, 34);
+	header.write('data', 36);
+	header.writeUInt32LE(dataBytes, 40);
+	return Buffer.concat([header, Buffer.alloc(dataBytes)]);
+};
+
+describe('the deck in the app', () => {
+	let app: RunningApp;
+
+	const deckState = async (): Promise<Record<string, unknown>> => {
+		const entries = await app.inspect.call<unknown>('store_dump');
+		const entry = Array.isArray(entries)
+			? entries.find(
+					(candidate) =>
+						isRecord(candidate) &&
+						candidate.instance === 'deck' &&
+						candidate.interface === DECK_INTERFACE
+				)
+			: undefined;
+		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
+	};
+
+	const text = (testId: string) =>
+		app.ui.executeScript<string>(
+			`return document.querySelector('[data-testid="${testId}"]')?.textContent ?? ''`
+		);
+
+	before(
+		async () => {
+			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null' } });
+			await waitUntil(
+				'the heading',
+				async () => (await app.ui.text('h1')) === 'Streamline',
+				SHELL_TIMEOUT_MS
+			);
+			await app.inspect.call('rpc', {
+				command: 'layout_save',
+				args: {
+					layout: {
+						id: 'main',
+						name: 'Main',
+						isActive: true,
+						createdAt: 0,
+						updatedAt: 0,
+						instances: [
+							{
+								id: 'deck-a',
+								moduleId: 'deck',
+								title: 'Deck',
+								x: 40,
+								y: 40,
+								width: 420,
+								height: 200,
+								zIndex: 1,
+								minimized: false,
+								settingsJson: '{}'
+							}
+						]
+					}
+				}
+			});
+			await app.ui.executeScript('location.reload(); return null;');
+			await waitUntil(
+				'the deck window',
+				async () => (await text('deck-duration')) !== '',
+				SHELL_TIMEOUT_MS
+			);
+			const song = path.join(app.dataDir, 'thirty-seconds.wav');
+			await writeFile(song, silentWav(SONG_SECONDS));
+			await app.inspect.call('drop_files', { paths: [song] });
+			await app.inspect.call('rpc', { command: 'deck_load_file', args: { path: song } });
+			await waitUntil('the song in the deck', async () => (await deckState()).isReady === true);
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+	});
+
+	it('sets the volume when the volume slider is dragged with the mouse', async () => {
+		const track = await app.ui.executeScript<{
+			x: number;
+			y: number;
+			width: number;
+			height: number;
+		}>(
+			`const { x, y, width, height } = document.querySelector('input[aria-label="Volume"]').getBoundingClientRect();
+			return { x, y, width, height };`
+		);
+		const middle = { x: track.x + track.width / 2, y: track.y + track.height / 2 };
+
+		await app.ui.drag({ x: middle.x, y: track.y + 8 }, middle);
+
+		const volume = await waitUntil(
+			'the volume to change',
+			async () => {
+				const { volume } = await deckState();
+				return typeof volume === 'number' && volume < 1 ? volume : false;
+			},
+			STATE_TIMEOUT_MS
+		);
+		assert.ok(volume > 0.35 && volume < 0.65, `the volume is ${volume}, not about half`);
+	});
+});

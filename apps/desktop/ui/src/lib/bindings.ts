@@ -18,6 +18,18 @@ export const commands = {
 	 * Returns false when no such dialog is open.
 	 */
 	dialogShown: (dialogId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("dialog_shown", { dialogId }, options),
+	/** The saved encoders, in the order they were first saved. */
+	encoderList: (options?: InvokeOptions) => __TAURI_INVOKE<SavedEncoder_Serialize[]>("encoder_list", undefined, options),
+	/**
+	 * Checks the encoder like `encoder_start` does, and that it has a name, then saves it in place
+	 * of the one with the same id. A running encoder keeps streaming with the config it started with.
+	 */
+	encoderSave: (encoder: SavedEncoder_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_save", { encoder }, options),
+	/**
+	 * Stops the encoder, then removes its password, its config and its status. An id that isn't
+	 * saved is left alone.
+	 */
+	encoderDelete: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_delete", { encoderId }, options),
 	/**
 	 * Starts the stream of `config`, in place of a running one with the same encoder id. A stream
 	 * that the server refuses for good (a wrong password, a forbidden source, no such mount), or
@@ -120,6 +132,12 @@ export const tauriEvents = {
 };
 
 /* Types */
+/**  The UI words it by its `kind`. The text is for the log. */
+export type ConfigError = { kind: "unknownKind"; value: string } | { kind: "unknownFormat"; value: string } | { kind: "flacNeedsFile" } | { kind: "unsupportedBitrate"; value: number } | { kind: "unsupportedSampleRate"; value: number } | { kind: "unsupportedChannels"; value: number } | { kind: "invalidHost" } | { kind: "invalidPort" } | { kind: "invalidMount" } | { kind: "controlCharacter"; value: ConfigField } | { kind: "missingPathTemplate" } | { kind: "invalidRotation" };
+
+/**  The config field a [`ConfigError`] belongs to. It serializes as the field's camel case name. */
+export type ConfigField = "kind" | "format" | "bitrateKbps" | "sampleRate" | "channels" | "host" | "port" | "mount" | "streamName" | "description" | "genre" | "url" | "pathTemplate" | "rotateEveryMinutes";
+
 export type DialogButton = {
 	/**  What the answer carries when the user picks this button. */
 	choice: string,
@@ -136,6 +154,91 @@ export type EncoderError =
 { kind: "quitting" } | 
 /**  `max` encoders already run, and the config starts another. */
 { kind: "tooMany"; max: number } | { kind: "failed"; message: string };
+
+export type EncoderFailure = 
+/**  The server refused the user name or password. */
+"auth" | "forbidden" | "mountNotFound" | "mountInUse" | "serverFull" | "network" | "tls" | "protocol" | 
+/**  No password is stored for the stream. */
+"noPassword" | 
+/**  The MP3 encoder failed. */
+"codec";
+
+/**  What the app checks on top of `validate_config`. */
+export type EncoderFieldError = 
+/**  1 to 64 letters, digits, `:`, `.`, `_` or `-`: it names the encoder in the log and in health. */
+{ kind: "invalidEncoderId" } | 
+/**  See `secrets::validate_ref`. */
+{ kind: "invalidPasswordRef" } | { kind: "missingName" };
+
+export type EncoderRunState = 
+/**  The first connection is being made. */
+"connecting" | "live" | 
+/**  The connection was refused or dropped, and a new one is waiting or being made. */
+"reconnecting" | 
+/**  Stopped by an error that a retry can't fix. */
+"failed" | 
+/**  Stopped by the user. */
+"stopped";
+
+/**
+ *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
+ *  instance. The encoder sends its counts twice a second, the stream its state when it changes. A stopped or failed encoder keeps its last
+ *  counts until it starts again.
+ */
+export type EncoderStatusView = EncoderStatusView_Serialize | EncoderStatusView_Deserialize;
+
+/**
+ *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
+ *  instance. The encoder sends its counts twice a second, the stream its state when it changes. A stopped or failed encoder keeps its last
+ *  counts until it starts again.
+ */
+export type EncoderStatusView_Deserialize = {
+	state: EncoderRunState,
+	/**
+	 *  Why the last connection failed or ended, or why the encoder stopped. It stays once the
+	 *  stream is live again.
+	 */
+	lastError?: EncoderFailure | null,
+	/**  Encoded bytes, including any that were dropped later. */
+	bytes: number,
+	secondsEncoded: number,
+	bitrateKbps: number,
+	/**  None until the stream reports a count. */
+	listeners?: number | null,
+	/**  Input frames at 48 kHz that never reached the encoder. */
+	dropoutsPcm: number,
+	/**  Encoded bytes the stream fell too far behind to send. */
+	dropoutsNet: number,
+	bufferedSeconds: number,
+};
+
+/**
+ *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
+ *  instance. The encoder sends its counts twice a second, the stream its state when it changes. A stopped or failed encoder keeps its last
+ *  counts until it starts again.
+ */
+export type EncoderStatusView_Serialize = {
+	state: EncoderRunState,
+	/**
+	 *  Why the last connection failed or ended, or why the encoder stopped. It stays once the
+	 *  stream is live again.
+	 */
+	lastError: EncoderFailure | null,
+	/**  Encoded bytes, including any that were dropped later. */
+	bytes: number,
+	secondsEncoded: number,
+	bitrateKbps: number,
+	/**  None until the stream reports a count. */
+	listeners: number | null,
+	/**  Input frames at 48 kHz that never reached the encoder. */
+	dropoutsPcm: number,
+	/**  Encoded bytes the stream fell too far behind to send. */
+	dropoutsNet: number,
+	bufferedSeconds: number,
+};
+
+/**  The UI words it by its `kind`. */
+export type FieldError = ConfigError | EncoderFieldError;
 
 export type FileFilter = {
 	name: string,
@@ -206,9 +309,9 @@ export type InstancePatch_Serialize = {
 };
 
 export type InvalidField = {
-	/**  The `StreamConfig` field, in camel case. */
+	/**  The `StreamConfig` or `SavedEncoder` field, in camel case. */
 	field: string,
-	message: string,
+	error: FieldError,
 };
 
 /**
@@ -304,6 +407,16 @@ export type OsInfo = {
 	version: string,
 	arch: string,
 };
+
+export type SavedEncoder = SavedEncoder_Serialize | SavedEncoder_Deserialize;
+
+export type SavedEncoder_Deserialize = {
+	name: string,
+} & StreamConfig_Deserialize;
+
+export type SavedEncoder_Serialize = {
+	name: string,
+} & StreamConfig_Serialize;
 
 /**  Never holds a password. */
 export type SecretError = 

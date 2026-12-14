@@ -44,6 +44,9 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             app_version,
             dialog_answer::<R>,
             dialog_shown::<R>,
+            crate::encoder_configs::encoder_list,
+            crate::encoder_configs::encoder_save,
+            crate::encoder_configs::encoder_delete,
             crate::encoders::encoder_start,
             crate::encoders::encoder_stop::<R>,
             crate::layouts::layout_list,
@@ -68,6 +71,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::system::pick_folders::<R>,
             toast_close::<R>
         ])
+        .typ::<crate::encoders::EncoderStatusView>()
         .typ::<HealthFrame>()
         .typ::<OpenDialog>()
         .typ::<OpenToast>()

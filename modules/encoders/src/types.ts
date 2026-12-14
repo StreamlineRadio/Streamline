@@ -1,0 +1,98 @@
+// The shapes of the host's encoder commands and of `streamline:encoder@1`. The app's adapter
+// implements `EncodersHost` with its generated bindings, so a change on the Rust side fails its
+// type check.
+
+export type EncoderRunState = 'connecting' | 'live' | 'reconnecting' | 'failed' | 'stopped';
+
+export type EncoderFailure =
+	| 'auth'
+	| 'forbidden'
+	| 'mountNotFound'
+	| 'mountInUse'
+	| 'serverFull'
+	| 'network'
+	| 'tls'
+	| 'protocol'
+	| 'noPassword'
+	| 'codec';
+
+export interface EncoderStatus {
+	state: EncoderRunState;
+	lastError: EncoderFailure | null;
+	bytes: number;
+	secondsEncoded: number;
+	bitrateKbps: number;
+	listeners: number | null;
+	/** Input frames at 48 kHz. */
+	dropoutsPcm: number;
+	/** Encoded bytes. */
+	dropoutsNet: number;
+	bufferedSeconds: number;
+}
+
+export interface StreamConfig {
+	encoderId: string;
+	bitrateKbps: number;
+	sampleRate: number;
+	channels: number;
+	host: string;
+	port: number;
+	mount: string;
+	username: string | null;
+	passwordRef: string;
+	publicListing: boolean;
+	streamName: string | null;
+	description: string | null;
+	genre: string | null;
+	url: string | null;
+}
+
+export interface SavedEncoder extends StreamConfig {
+	name: string;
+}
+
+export interface FieldError {
+	kind: string;
+	value?: unknown;
+}
+
+export interface InvalidField {
+	field: string;
+	error: FieldError;
+}
+
+export type EncoderError =
+	| { kind: 'invalid'; fields: InvalidField[] }
+	| { kind: 'noEngine' }
+	| { kind: 'quitting' }
+	| { kind: 'tooMany'; max: number }
+	| { kind: 'failed'; message: string };
+
+export type SecretFallback = 'askAtStart' | 'localFile';
+
+/** What the module needs from the host. The promises reject with the command's error. */
+export interface EncodersHost {
+	list(): Promise<SavedEncoder[]>;
+	/** Rejects with an `EncoderError`. */
+	save(encoder: SavedEncoder): Promise<unknown>;
+	/** Stops the encoder, then removes its password, config and status. */
+	remove(encoderId: string): Promise<unknown>;
+	/** Rejects with an `EncoderError`. */
+	start(config: StreamConfig): Promise<unknown>;
+	stop(encoderId: string): Promise<unknown>;
+	/** Rejects with `{ kind: 'noKeychain' }` when the user has to pick a fallback first. */
+	storePassword(passwordRef: string, password: string): Promise<unknown>;
+	chooseFallback(fallback: SecretFallback): Promise<unknown>;
+	/** Reactive: reading it in a template or `$derived` follows the store. */
+	status(encoderId: string): EncoderStatus | undefined;
+}
+
+export function hasKind(value: unknown): value is { kind: string } {
+	return (
+		typeof value === 'object' && value !== null && typeof Reflect.get(value, 'kind') === 'string'
+	);
+}
+
+export function isEncoderError(value: unknown): value is EncoderError {
+	return hasKind(value);
+}

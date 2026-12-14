@@ -1,0 +1,178 @@
+import { describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, waitFor, within } from '@testing-library/svelte';
+
+vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
+
+import EncoderModal from './EncoderModal.svelte';
+import { fakeHost, savedEncoder } from './fake-host';
+
+function input(container: HTMLElement, label: string): HTMLInputElement {
+	const field = within(container).getByText(label).closest('label');
+	const element = field?.querySelector('input');
+	if (!element) throw new Error(`no input labelled ${label}`);
+	return element;
+}
+
+describe('EncoderModal', () => {
+	it('asks for the password of a new encoder before saving it', async () => {
+		const { host } = fakeHost();
+		const { getByText, baseElement } = render(EncoderModal, { host, onClose: vi.fn() });
+
+		await fireEvent.input(input(baseElement, 'Name'), { target: { value: 'Main' } });
+		await fireEvent.click(getByText('Save'));
+
+		expect(getByText('Enter the source password.')).toBeInTheDocument();
+		expect(input(baseElement, 'Password')).toHaveAttribute('aria-invalid', 'true');
+		expect(host.save).not.toHaveBeenCalled();
+	});
+
+	it('saves a new encoder, sends the password to the host and forgets it', async () => {
+		const { host } = fakeHost();
+		const onClose = vi.fn();
+		const { getByText, baseElement } = render(EncoderModal, { host, onClose });
+
+		await fireEvent.input(input(baseElement, 'Name'), { target: { value: ' Main ' } });
+		await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'radio.example' } });
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.input(input(baseElement, 'Genre'), { target: { value: 'Jazz' } });
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() => expect(onClose).toHaveBeenCalled());
+		const saved = host.save.mock.calls[0][0];
+		expect(saved).toEqual({
+			name: 'Main',
+			encoderId: expect.any(String),
+			bitrateKbps: 128,
+			sampleRate: 44100,
+			channels: 2,
+			host: 'radio.example',
+			port: 8000,
+			mount: '/stream',
+			username: 'source',
+			passwordRef: `encoder:${saved.encoderId}`,
+			publicListing: false,
+			streamName: null,
+			description: null,
+			genre: 'Jazz',
+			url: null
+		});
+		expect(JSON.stringify(saved)).not.toContain('hackme');
+		expect(host.storePassword).toHaveBeenCalledWith(saved.passwordRef, 'hackme');
+		expect(input(baseElement, 'Password').value).toBe('');
+	});
+
+	it('shows each error the host found next to its field', async () => {
+		const { host } = fakeHost();
+		host.save.mockRejectedValueOnce({
+			kind: 'invalid',
+			fields: [
+				{ field: 'name', error: { kind: 'missingName' } },
+				{ field: 'bitrateKbps', error: { kind: 'unsupportedBitrate', value: 33 } },
+				{ field: 'mount', error: { kind: 'invalidMount' } },
+				{ field: 'streamName', error: { kind: 'controlCharacter', value: 'streamName' } }
+			]
+		});
+		const onClose = vi.fn();
+		const { getByText, findByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose
+		});
+
+		await fireEvent.click(getByText('Save'));
+
+		expect(await findByText('Give the encoder a name.')).toBeInTheDocument();
+		expect(getByText("MP3 can't use 33 kbps at this sample rate.")).toBeInTheDocument();
+		expect(getByText('A mount starts with / and has a name, like /live.')).toBeInTheDocument();
+		expect(getByText('Remove the line break or other control character.')).toBeInTheDocument();
+		expect(input(baseElement, 'Mount')).toHaveAttribute('aria-invalid', 'true');
+		expect(input(baseElement, 'Host')).not.toHaveAttribute('aria-invalid');
+		expect(host.storePassword).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
+	});
+
+	it('says the encoder was not saved when the error has no field in the form', async () => {
+		const { host } = fakeHost();
+		host.save.mockRejectedValueOnce({
+			kind: 'invalid',
+			fields: [{ field: 'passwordRef', error: { kind: 'invalidPasswordRef' } }]
+		});
+		const { getByText, findByRole } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose: vi.fn()
+		});
+
+		await fireEvent.click(getByText('Save'));
+
+		expect(await findByRole('alert')).toHaveTextContent("Streamline couldn't save the encoder.");
+	});
+
+	it('keeps the stored password of an encoder when the field stays empty', async () => {
+		const { host } = fakeHost();
+		const onClose = vi.fn();
+		const encoder = savedEncoder({ username: 'dj', streamName: 'Test FM' });
+		const { getByText, baseElement } = render(EncoderModal, { host, encoder, onClose });
+
+		expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', 'Leave empty to keep it');
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() => expect(onClose).toHaveBeenCalled());
+		expect(host.save).toHaveBeenCalledWith(encoder);
+		expect(host.storePassword).not.toHaveBeenCalled();
+	});
+
+	it('asks where the password goes when there is no keychain, then stores it there', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		const onClose = vi.fn();
+		const { getByText, findByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+		await fireEvent.click(await findByText("Don't save"));
+
+		await waitFor(() => expect(onClose).toHaveBeenCalled());
+		expect(host.chooseFallback).toHaveBeenCalledWith('askAtStart');
+		expect(host.storePassword).toHaveBeenCalledTimes(2);
+	});
+
+	it('keeps the modal open with the password unsaved when the choice is cancelled', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		const onClose = vi.fn();
+		const { getByText, findByText, getAllByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+		await findByText('There is no keychain');
+		await fireEvent.click(getAllByText('Cancel')[1]);
+
+		expect(host.chooseFallback).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
+		expect(getByText('Edit encoder')).toBeInTheDocument();
+	});
+
+	it('says when the host could not store the password', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockRejectedValueOnce({ kind: 'keychain', message: 'denied' });
+		const { getByText, findByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose: vi.fn()
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+
+		expect(await findByText("Streamline couldn't store the password.")).toBeInTheDocument();
+	});
+});

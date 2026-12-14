@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod encoder_configs;
 mod encoders;
 mod ipc;
 mod layouts;
@@ -43,6 +44,7 @@ use streamline_db::Writer;
 use tauri::Manager;
 
 use crate::audio::AudioEngine;
+use crate::encoder_configs::EncoderConfigs;
 use crate::encoders::Encoders;
 #[cfg(debug_assertions)]
 use crate::slow_sink::SlowSink;
@@ -102,6 +104,11 @@ fn main() {
         .expect("the secrets setting loads"),
     );
 
+    let encoder_configs = Arc::new(EncoderConfigs::new(
+        Arc::clone(&db_writer),
+        streamline_db::open(&paths.db()).expect("the database opens"),
+    ));
+
     let store = Arc::new(Store::new(store_epoch()));
     let settings = Arc::new(
         Settings::open(
@@ -130,6 +137,7 @@ fn main() {
             Arc::clone(&health),
             Arc::clone(&toasts),
             Arc::clone(&on_air),
+            Arc::clone(&store),
             runtime.handle().clone(),
         ),
     );
@@ -174,6 +182,7 @@ fn main() {
         .manage(health)
         .manage(secrets)
         .manage(encoders)
+        .manage(encoder_configs)
         .manage(settings)
         .manage(layouts)
         .manage(state::StoreSubscriptions::default())

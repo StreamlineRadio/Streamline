@@ -1,0 +1,83 @@
+import { m } from './paraglide/messages.js';
+import type { EncoderError, EncoderFailure, EncoderRunState, FieldError } from './types';
+
+export function stateText(state: EncoderRunState | undefined): string {
+	switch (state) {
+		case 'connecting':
+			return m.encoders_state_connecting();
+		case 'live':
+			return m.encoders_state_live();
+		case 'reconnecting':
+			return m.encoders_state_reconnecting();
+		case 'failed':
+			return m.encoders_state_failed();
+		case 'stopped':
+			return m.encoders_state_stopped();
+		case undefined:
+			return m.encoders_state_off();
+	}
+}
+
+export function failureText(failure: EncoderFailure): string {
+	switch (failure) {
+		case 'auth':
+			return m.encoders_failure_auth();
+		case 'forbidden':
+			return m.encoders_failure_forbidden();
+		case 'mountNotFound':
+			return m.encoders_failure_mount_not_found();
+		case 'mountInUse':
+			return m.encoders_failure_mount_in_use();
+		case 'serverFull':
+			return m.encoders_failure_server_full();
+		case 'network':
+			return m.encoders_failure_network();
+		case 'tls':
+			return m.encoders_failure_tls();
+		case 'protocol':
+			return m.encoders_failure_protocol();
+		case 'noPassword':
+			return m.encoders_failure_no_password();
+		case 'codec':
+			return m.encoders_failure_codec();
+	}
+}
+
+export function startErrorText(error: EncoderError): string {
+	switch (error.kind) {
+		case 'invalid':
+			return m.encoders_start_invalid();
+		case 'noEngine':
+			return m.encoders_start_no_engine();
+		case 'quitting':
+			return m.encoders_start_quitting();
+		case 'tooMany':
+			return m.encoders_start_too_many({ max: error.max });
+		case 'failed':
+			return m.encoders_start_failed();
+	}
+}
+
+/** Kinds the form can't cause, like an unknown format, get the generic text. */
+export function fieldErrorText(error: FieldError): string {
+	switch (error.kind) {
+		case 'missingName':
+			return m.encoders_error_missing_name();
+		case 'invalidHost':
+			return m.encoders_error_invalid_host();
+		case 'invalidPort':
+			return m.encoders_error_invalid_port();
+		case 'invalidMount':
+			return m.encoders_error_invalid_mount();
+		case 'unsupportedBitrate':
+			return m.encoders_error_unsupported_bitrate({ kbps: String(error.value) });
+		case 'unsupportedSampleRate':
+			return m.encoders_error_unsupported_sample_rate();
+		case 'unsupportedChannels':
+			return m.encoders_error_unsupported_channels();
+		case 'controlCharacter':
+			return m.encoders_error_control_character();
+		default:
+			return m.encoders_error_unsupported();
+	}
+}

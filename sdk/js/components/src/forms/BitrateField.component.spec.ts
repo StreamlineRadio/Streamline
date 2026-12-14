@@ -32,4 +32,14 @@ describe('BitrateField', () => {
 		const { container } = render(BitrateField, { label: 'L', value: 192 });
 		expect((container.querySelector('input') as HTMLInputElement).value).toBe('192');
 	});
+
+	it('marks the input invalid and shows the error', () => {
+		const { getByText, container } = render(BitrateField, {
+			label: 'Bitrate',
+			value: 33,
+			error: 'Not a bitrate MP3 has'
+		});
+		expect(getByText('Not a bitrate MP3 has')).toBeTruthy();
+		expect(container.querySelector('input')).toHaveAttribute('aria-invalid', 'true');
+	});
 });

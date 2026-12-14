@@ -207,6 +207,30 @@ describe('EncoderModal', () => {
 		expect(host.storePassword).toHaveBeenCalledTimes(2);
 	});
 
+	it('hands onSaved the encoder it saved, whatever the form says by the time the keychain is answered', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		const onSaved = vi.fn();
+		const onClose = vi.fn();
+		const { getByText, findByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder({ username: 'source' }),
+			onSaved,
+			onClose
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+		await findByText('There is no keychain');
+		await fireEvent.input(input(baseElement, 'Mount'), { target: { value: '/changed' } });
+		await fireEvent.click(getByText("Don't save"));
+
+		await waitFor(() => expect(onClose).toHaveBeenCalled());
+		expect(host.save).toHaveBeenCalledOnce();
+		expect(host.save.mock.calls[0][0].mount).toBe('/live');
+		expect(onSaved).toHaveBeenCalledExactlyOnceWith(host.save.mock.calls[0][0]);
+	});
+
 	it('keeps the modal open, says the password is not stored and drops it when the choice is cancelled', async () => {
 		const { host } = fakeHost();
 		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });

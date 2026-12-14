@@ -80,7 +80,8 @@
 
 	let hasPassword = $state(initial !== undefined);
 	let isBusy = $state(false);
-	let isAskingFallback = $state(false);
+	/** The encoder that is saved while the keychain question is open. */
+	let fallbackFor = $state.raw<SavedEncoder | undefined>(undefined);
 	let fieldErrors = $state<Record<string, string>>({});
 	let formError = $state('');
 
@@ -129,8 +130,9 @@
 		}
 		isBusy = true;
 		try {
-			await host.save(draft());
-			await storePassword();
+			const saved = draft();
+			await host.save(saved);
+			await storePassword(saved);
 		} catch (err) {
 			showSaveError(err);
 		} finally {
@@ -138,40 +140,40 @@
 		}
 	}
 
-	function finish() {
-		onSaved?.(draft());
+	function finish(saved: SavedEncoder) {
+		onSaved?.(saved);
 		onClose();
 	}
 
 	// The password goes to the host and is then dropped: the module never reads one back.
-	async function storePassword() {
+	async function storePassword(saved: SavedEncoder) {
 		if (password === '') {
-			finish();
+			finish(saved);
 			return;
 		}
 		try {
 			await host.storePassword(passwordRef, password);
 			hasPassword = true;
 			password = '';
-			finish();
+			finish(saved);
 		} catch (err) {
-			if (hasKind(err) && err.kind === 'noKeychain') isAskingFallback = true;
+			if (hasKind(err) && err.kind === 'noKeychain') fallbackFor = saved;
 			else fieldErrors = { password: m.encoders_error_password_not_saved() };
 		}
 	}
 
 	function cancelFallback() {
-		isAskingFallback = false;
+		fallbackFor = undefined;
 		password = '';
 		fieldErrors = { password: m.encoders_error_password_not_saved() };
 	}
 
-	async function chooseFallback(fallback: SecretFallback) {
-		isAskingFallback = false;
+	async function chooseFallback(saved: SavedEncoder, fallback: SecretFallback) {
+		fallbackFor = undefined;
 		isBusy = true;
 		try {
 			await host.chooseFallback(fallback);
-			await storePassword();
+			await storePassword(saved);
 		} catch {
 			fieldErrors = { password: m.encoders_error_password_not_saved() };
 		} finally {
@@ -307,13 +309,14 @@
 	{/snippet}
 </Modal>
 
-{#if isAskingFallback}
+{#if fallbackFor}
+	{@const saved = fallbackFor}
 	<Modal title={m.encoders_no_keychain_title()} onClose={cancelFallback}>
 		<p class="text-primary-200">{m.encoders_no_keychain_message()}</p>
 		{#each fallbackChoices as choice (choice.fallback)}
 			<button
 				type="button"
-				onclick={() => chooseFallback(choice.fallback)}
+				onclick={() => chooseFallback(saved, choice.fallback)}
 				class="flex flex-col gap-0.5 rounded border border-primary-700 bg-primary-900 px-3 py-2 text-left transition-colors hover:border-secondary-600"
 			>
 				<span class="text-sm font-semibold text-primary-100">{choice.label}</span>

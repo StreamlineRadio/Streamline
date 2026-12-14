@@ -15,7 +15,8 @@
 		meter?: Snippet;
 		onplay: () => void;
 		onpause: () => void;
-		onseek: (seconds: number) => void;
+		/** A promise that rejects tells the deck the seek failed. */
+		onseek: (seconds: number) => void | Promise<unknown>;
 		onvolume: (volume: number) => void;
 		onfadeout: () => void;
 		ondismisserror?: () => void;
@@ -33,8 +34,13 @@
 		ondismisserror
 	}: Props = $props();
 
-	/** Where a drag of the position slider is, until it is let go. */
+	/** How close the deck has to come to where a seek was asked for, in seconds, to have landed. */
+	const SEEK_LANDED_WITHIN = 0.25;
+
+	/** Where the position slider was dragged to, until the deck has gone there. */
 	let seekPreview = $state<number | null>(null);
+	/** Whether the slider was let go, so the host was asked to seek to `seekPreview`. */
+	let seekAsked = $state(false);
 	let volumeTrackHeight = $state(0);
 
 	const song = $derived(deck?.song ?? null);
@@ -50,11 +56,32 @@
 				: 'text-primary-200'
 	);
 
+	const sideLabel = 'text-[0.5rem] leading-none tracking-widest text-primary-400 uppercase';
+
 	const sliderValue = (event: Event) => Number((event.currentTarget as HTMLInputElement).value);
 
+	$effect(() => {
+		if (seekPreview === null || !seekAsked) return;
+		if (song === null || Math.abs((deck?.position ?? 0) - seekPreview) <= SEEK_LANDED_WITHIN) {
+			seekPreview = null;
+			seekAsked = false;
+		}
+	});
+
 	function seek(seconds: number) {
-		seekPreview = null;
-		onseek(seconds);
+		seekPreview = seconds;
+		seekAsked = true;
+		Promise.resolve(onseek(seconds)).catch(() => {
+			if (seekPreview === seconds) {
+				seekPreview = null;
+				seekAsked = false;
+			}
+		});
+	}
+
+	function preview(seconds: number) {
+		seekPreview = seconds;
+		seekAsked = false;
 	}
 </script>
 
@@ -75,13 +102,13 @@
 			]}
 		></div>
 
-		<div class="flex min-w-0 flex-1 flex-col gap-1.5 p-2">
+		<div class="flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-y-auto py-1 pr-1 pl-1.5">
 			<div class="flex min-w-0 items-start gap-2">
 				<div class="min-w-0 flex-1">
-					<div class="truncate text-sm leading-snug font-semibold">
+					<div class="truncate text-sm leading-tight font-semibold">
 						{song?.title ?? m.deck_empty()}
 					</div>
-					<div class="truncate text-xs leading-snug text-primary-300">
+					<div class="truncate text-xs leading-tight text-primary-300">
 						{song?.artist ?? ' '}
 					</div>
 				</div>
@@ -93,7 +120,7 @@
 			{#if loadError}
 				<div
 					role="alert"
-					class="flex items-center gap-2 rounded border border-danger-800 bg-danger-950 px-2 py-1 text-xs text-danger-200"
+					class="flex items-center gap-1 rounded border border-danger-800 bg-danger-950 py-0.5 pl-1.5 text-xs leading-tight text-danger-200"
 				>
 					<span class="min-w-0 flex-1">{loadError}</span>
 					<IconButton
@@ -105,27 +132,8 @@
 				</div>
 			{/if}
 
-			<div class="flex items-center gap-1">
-				<IconButton
-					icon={isPlaying ? faPause : faPlay}
-					title={isPlaying ? m.deck_pause() : m.deck_play()}
-					size="sm"
-					disabled={song === null}
-					active={isPlaying}
-					activeVariant="success"
-					onclick={isPlaying ? onpause : onplay}
-				/>
-				<IconButton
-					icon={faArrowTrendDown}
-					title={m.deck_fade_out()}
-					size="sm"
-					disabled={song === null || !isPlaying}
-					onclick={onfadeout}
-				/>
-			</div>
-
 			<div
-				class="grid grid-cols-3 divide-x divide-primary-800 rounded border border-primary-800 bg-primary-900"
+				class="flex flex-wrap justify-between gap-x-0.5 rounded border border-primary-800 bg-primary-900 px-0.5 py-0.5"
 			>
 				{@render time(m.deck_position(), formatTime(position), 'deck-position', 'text-primary-200')}
 				{@render time(m.deck_duration(), formatTime(duration), 'deck-duration', 'text-primary-200')}
@@ -137,23 +145,41 @@
 				)}
 			</div>
 
-			<input
-				type="range"
-				min="0"
-				max={duration}
-				step="0.1"
-				value={position}
-				disabled={song === null || duration === 0}
-				aria-label={m.deck_seek()}
-				class="w-full accent-secondary-500 disabled:opacity-40"
-				oninput={(event) => (seekPreview = sliderValue(event))}
-				onchange={(event) => seek(sliderValue(event))}
-			/>
+			<div class="flex items-center gap-1">
+				<IconButton
+					icon={isPlaying ? faPause : faPlay}
+					title={isPlaying ? m.deck_pause() : m.deck_play()}
+					size="xs"
+					disabled={song === null}
+					active={isPlaying}
+					activeVariant="success"
+					onclick={isPlaying ? onpause : onplay}
+				/>
+				<IconButton
+					icon={faArrowTrendDown}
+					title={m.deck_fade_out()}
+					size="xs"
+					disabled={song === null || !isPlaying}
+					onclick={onfadeout}
+				/>
+				<input
+					type="range"
+					min="0"
+					max={duration}
+					step="0.1"
+					value={position}
+					disabled={song === null || duration === 0}
+					aria-label={m.deck_seek()}
+					class="min-w-0 flex-1 accent-secondary-500 disabled:opacity-40"
+					oninput={(event) => preview(sliderValue(event))}
+					onchange={(event) => seek(sliderValue(event))}
+				/>
+			</div>
 		</div>
 
-		<div class="flex gap-1.5 py-2 pr-2">
+		<div class="flex gap-1.5 py-1 pr-1">
 			<div class="flex w-5 flex-col items-center gap-1">
-				<span class="side-label">{m.deck_volume_short()}</span>
+				<span class={sideLabel}>{m.deck_volume_short()}</span>
 				<div class="min-h-0 flex-1" bind:clientHeight={volumeTrackHeight}>
 					<input
 						type="range"
@@ -170,7 +196,7 @@
 			</div>
 			{#if meter}
 				<div class="flex w-3 flex-col gap-1">
-					<span class="side-label">{m.deck_level_short()}</span>
+					<span class={sideLabel}>{m.deck_level_short()}</span>
 					<div class="min-h-0 flex-1">
 						{@render meter()}
 					</div>
@@ -181,22 +207,15 @@
 {/if}
 
 {#snippet time(label: string, value: string, testId: string, valueClass: string)}
-	<div class="flex min-w-0 flex-col items-center px-1 py-1">
-		<span class="text-[0.55rem] leading-none tracking-widest text-primary-400 uppercase">
+	<div class="flex flex-col items-center">
+		<span class="text-[0.55rem] leading-none tracking-widest text-primary-300 uppercase">
 			{label}
 		</span>
-		<span data-testid={testId} class={['font-mono text-xs leading-tight tabular-nums', valueClass]}>
+		<span
+			data-testid={testId}
+			class={['font-mono text-[0.7rem] leading-tight tabular-nums', valueClass]}
+		>
 			{value}
 		</span>
 	</div>
 {/snippet}
-
-<style>
-	.side-label {
-		font-size: 0.5rem;
-		line-height: 1;
-		letter-spacing: 0.1em;
-		text-transform: uppercase;
-		color: var(--color-primary-400);
-	}
-</style>

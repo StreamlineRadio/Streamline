@@ -100,6 +100,53 @@ describe('Deck', () => {
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.2');
 	});
 
+	it('keeps showing where a seek was asked until the deck has gone there', async () => {
+		const { rerender } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+
+		await rerender({ deck: { ...loaded, isPlaying: true, position: 66 } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+
+		await rerender({ deck: { ...loaded, isPlaying: true, position: 30.2 } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.2');
+
+		await rerender({ deck: { ...loaded, isPlaying: true, position: 66 } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('1:06.0');
+	});
+
+	it('shows the deck again when the seek failed', async () => {
+		renderDeck(loaded, { onseek: vi.fn().mockRejectedValue(new Error('refused')) });
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+
+		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await vi.waitFor(() => expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4'));
+	});
+
+	it('stops waiting for a seek when the song is gone', async () => {
+		const { rerender } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await rerender({ deck: empty });
+		await rerender({ deck: { ...loaded, position: 2 } });
+
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:02.0');
+	});
+
+	it('draws the labels of the times in a tone that reads on the panel', () => {
+		renderDeck(loaded);
+
+		for (const label of ['Pos', 'Dur', 'Rem']) {
+			expect(screen.getByText(label)).toHaveClass('text-primary-300');
+		}
+	});
+
 	it('sets the volume from its slider', async () => {
 		const { onvolume } = renderDeck(loaded);
 		const slider = screen.getByRole('slider', { name: 'Volume' });

@@ -136,10 +136,11 @@ fn a_new_load_replaces_the_audio_of_the_old_one() {
 fn a_missing_file_fails_to_load_and_the_deck_stays_usable() {
     let (deck, mut output) = new_deck();
     let missing = fixture("missing.mp3");
-    deck.load(&missing);
+    let load_id = deck.load(&missing);
     assert_eq!(
         next_event(&deck, &mut output),
         DeckEvent::LoadFailed {
+            load_id,
             path: missing,
             reason: LoadError::Io(ErrorKind::NotFound),
         }
@@ -242,10 +243,11 @@ fn a_file_without_audio_fails_to_load() {
     let empty = directory.path().join("empty.wav");
     write_wav(&empty, ENGINE_SAMPLE_RATE, 0, |_| 0.0);
     let (deck, mut output) = new_deck();
-    deck.load(&empty);
+    let load_id = deck.load(&empty);
     assert_eq!(
         next_event(&deck, &mut output),
         DeckEvent::LoadFailed {
+            load_id,
             path: empty,
             reason: LoadError::NoAudio,
         }
@@ -736,8 +738,12 @@ fn seek_points_of(path: &Path) -> Arc<SeekPoints> {
 fn load_with(path: &Path, seek_points: Option<&Arc<SeekPoints>>) -> (Deck, DeckOutput) {
     let (deck, mut output) = new_deck();
     match seek_points {
-        Some(seek_points) => deck.load_with_seek_points(path, Arc::clone(seek_points)),
-        None => deck.load(path),
+        Some(seek_points) => {
+            deck.load_with_seek_points(path, Arc::clone(seek_points));
+        }
+        None => {
+            deck.load(path);
+        }
     }
     assert_loaded(next_event(&deck, &mut output), path);
     (deck, output)

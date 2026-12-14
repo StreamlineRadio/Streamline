@@ -52,6 +52,10 @@ pub enum DeckError {
     Db {
         message: String,
     },
+    /// The work stopped on a bug, such as a decoder that panicked.
+    Failed {
+        message: String,
+    },
 }
 
 /// Loads the library song with this id. A song that is playing plays on until the new one is
@@ -158,11 +162,19 @@ fn fade_length(duration_ms: u32) -> Result<Duration, DeckError> {
     }
 }
 
-/// Song lookups and tag reads touch the disk.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+/// Song lookups and tag reads touch the disk. A panic in them answers with an error: a command
+/// that panicked would never answer, and the webview would wait for it forever.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, DeckError> + Send + 'static,
+) -> Result<T, DeckError> {
     tauri::async_runtime::spawn_blocking(work)
         .await
-        .expect("the deck work does not panic")
+        .unwrap_or_else(|err| {
+            tracing::error!(?err, "the deck work panicked");
+            Err(DeckError::Failed {
+                message: "the deck stopped on an unexpected error".to_owned(),
+            })
+        })
 }
 
 /// The `currentSong` of the deck's state.
@@ -201,9 +213,10 @@ pub struct DeckControl {
 struct Inner {
     /// `None` once the deck has stopped.
     deck: Option<Deck>,
-    /// The loads the deck has not answered yet, oldest first. A newer load cancels an older one
-    /// that is still reading its file, and a cancelled load is never answered.
-    loads: VecDeque<Load>,
+    /// The loads the deck has not answered yet, with the id `Deck::load` gave them, oldest first.
+    /// A newer load cancels an older one that is still reading its file, and a cancelled load is
+    /// never answered: the answer to a newer load drops it.
+    loads: VecDeque<(u64, Load)>,
     /// `None` while the deck is empty: before the first load, and after a song ended.
     song: Option<LoadedSong>,
     play_when_loaded: bool,
@@ -346,11 +359,11 @@ impl DeckControl {
     fn load(&self, load: Load, seek_points: Option<SeekPoints>) -> Result<(), DeckError> {
         let mut inner = self.lock();
         let deck = inner.deck.as_ref().ok_or(DeckError::NoEngine)?;
-        match seek_points {
+        let load_id = match seek_points {
             Some(seek_points) => deck.load_with_seek_points(&load.path, Arc::new(seek_points)),
             None => deck.load(&load.path),
-        }
-        inner.loads.push_back(load);
+        };
+        inner.loads.push_back((load_id, load));
         Ok(())
     }
 
@@ -424,8 +437,10 @@ impl DeckControl {
 
     fn take_in(&self, inner: &mut Inner, event: DeckEvent) {
         match event {
-            DeckEvent::Loaded { path, duration } => {
-                let Some(load) = answered(&mut inner.loads, &path) else {
+            DeckEvent::Loaded {
+                load_id, duration, ..
+            } => {
+                let Some(load) = answered(&mut inner.loads, load_id) else {
                     return;
                 };
                 inner.song = Some(LoadedSong {
@@ -442,8 +457,12 @@ impl DeckControl {
                     self.start_playing(inner);
                 }
             }
-            DeckEvent::LoadFailed { path, reason } => {
-                answered(&mut inner.loads, &path);
+            DeckEvent::LoadFailed {
+                load_id,
+                path,
+                reason,
+            } => {
+                answered(&mut inner.loads, load_id);
                 if inner.loads.is_empty() {
                     inner.play_when_loaded = false;
                 }
@@ -495,7 +514,7 @@ impl DeckControl {
     }
 
     /// While the song plays, the playhead publishes the position. A load or a seek while it is
-    /// paused, and an end, move it here.
+    /// paused move it here, and so does an end, which the playhead also rests at 0.
     fn publish_position(&self, seconds: f64) {
         let mut changes = Map::new();
         changes.insert("position".to_owned(), json!(seconds));
@@ -522,14 +541,11 @@ impl DeckControl {
     }
 }
 
-/// Takes the load the deck answered, and the older ones a newer load cancelled before it.
-fn answered(loads: &mut VecDeque<Load>, path: &Path) -> Option<Load> {
-    while let Some(load) = loads.pop_front() {
-        if load.path == path {
-            return Some(load);
-        }
-    }
-    None
+/// Takes the load the deck answered, and drops the older ones a newer load cancelled before it.
+/// The path can't tell them apart: the same file can be loaded twice.
+fn answered(loads: &mut VecDeque<(u64, Load)>, load_id: u64) -> Option<Load> {
+    let index = loads.iter().position(|(id, _)| *id == load_id)?;
+    loads.drain(..=index).next_back().map(|(_, load)| load)
 }
 
 fn file_name(path: &Path) -> String {
@@ -569,6 +585,19 @@ mod tests {
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(FIXTURES).join(name)
+    }
+
+    fn load_of(path: &Path) -> Load {
+        Load {
+            path: path.to_path_buf(),
+            song: CurrentSong {
+                id: None,
+                title: file_name(path),
+                artist: None,
+                album: None,
+            },
+            duration_sec: None,
+        }
     }
 
     /// A deck in an engine on the null backend, which plays in real time without a device.
@@ -695,6 +724,28 @@ mod tests {
 
         fn position(&self) -> f64 {
             self.state()["position"].as_f64().unwrap()
+        }
+
+        /// The playhead publishes at 30 Hz, and the publish after a stop is the last one: what
+        /// the position is after it is where the deck rests.
+        fn wait_past_the_next_position_publish(&self) {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        /// Loads the file without reading its tags first, so that two loads follow each other
+        /// closer than the deck needs to read the start of a file.
+        fn load_without_tags(&self, path: &Path) {
+            self.deck.load(load_of(path), None).unwrap();
+        }
+
+        /// Waits until the deck has answered the loads it was asked for. A load that never ends
+        /// fails the test, as `play` would wait for it forever.
+        fn wait_until_all_loads_are_answered(&self) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.deck.lock().loads.is_empty() {
+                assert!(Instant::now() < deadline, "a load was never answered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
         /// The payload of the next `name` event of the deck.
@@ -858,6 +909,40 @@ mod tests {
     }
 
     #[test]
+    fn play_works_after_the_same_file_was_loaded_twice_in_a_row() {
+        let rig = Rig::new();
+        let path = fixture("wav.wav");
+        // A newer load cancels an older one that still reads its file, and the older one is then
+        // never answered. Once in a while is enough to leave a load behind.
+        for _ in 0..40 {
+            rig.load_without_tags(&path);
+            rig.load_without_tags(&path);
+            rig.wait_until_all_loads_are_answered();
+        }
+
+        rig.deck.play();
+
+        rig.wait_for("the song to play", |state| state["isPlaying"] == true);
+    }
+
+    #[test]
+    fn an_answer_drops_the_older_loads_it_cancelled_even_of_the_same_file() {
+        let path = Path::new("/music/a.wav");
+        let mut loads = VecDeque::from([
+            (1, load_of(path)),
+            (2, load_of(path)),
+            (3, load_of(Path::new("/music/b.wav"))),
+        ]);
+
+        let answered_load = answered(&mut loads, 2).unwrap();
+
+        assert_eq!(answered_load.path, path);
+        assert_eq!(loads.len(), 1);
+        assert!(answered(&mut loads, 2).is_none());
+        assert_eq!(loads.len(), 1);
+    }
+
+    #[test]
     fn play_on_an_empty_deck_does_nothing() {
         let rig = Rig::new();
         rig.wait_for("the deck", |state| !state.is_empty());
@@ -904,6 +989,7 @@ mod tests {
             _ => None,
         });
         assert_eq!(last_song, Some(&Value::Null), "{messages:?}");
+        rig.wait_past_the_next_position_publish();
         let state = rig.state();
         assert_eq!(state["isPlaying"], false);
         assert_eq!(state["isReady"], false);
@@ -924,6 +1010,8 @@ mod tests {
         rig.wait_for("an empty deck", |state| {
             state["currentSong"].is_null() && state["isPlaying"] == false
         });
+        rig.wait_past_the_next_position_publish();
+        assert_eq!(rig.position(), 0.0);
     }
 
     #[test]
@@ -1000,6 +1088,15 @@ mod tests {
                 Err(DeckError::Invalid { .. })
             ));
         }
+    }
+
+    #[test]
+    fn work_that_panics_answers_with_an_error() {
+        let answer = tauri::async_runtime::block_on(blocking(|| -> Result<(), DeckError> {
+            panic!("a bug in the decoder")
+        }));
+
+        assert!(matches!(answer, Err(DeckError::Failed { .. })));
     }
 
     #[test]

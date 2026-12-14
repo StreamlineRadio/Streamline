@@ -127,6 +127,29 @@ describe('HostStore', () => {
 		expect(heard).toHaveBeenCalledExactlyOnceWith({ reason: 'empty' });
 	});
 
+	it('goes on with the batch and acknowledges it when a listener throws', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const store = new HostStore();
+		await store.connect();
+		const heard = vi.fn();
+		store.onEvent('deck', DECK, 'ended', () => {
+			throw new Error('a bug in a listener');
+		});
+		store.onEvent('deck', DECK, 'ended', heard);
+
+		lastSubscription().onMessage.onmessage([
+			snapshot(1),
+			event(2, 'deck', 'ended', null),
+			patch(3, [{ id: 0 }])
+		]);
+
+		expect(heard).toHaveBeenCalledOnce();
+		expect(store.state('host', DIALOGS)).toEqual({ open: [{ id: 0 }] });
+		expect(storeAck).toHaveBeenCalledExactlyOnceWith('messages');
+		expect(warn).toHaveBeenCalledOnce();
+		warn.mockRestore();
+	});
+
 	it('drops the events after a gap, since it subscribes again', async () => {
 		const store = new HostStore();
 		await store.connect();

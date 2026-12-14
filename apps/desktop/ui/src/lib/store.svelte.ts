@@ -47,7 +47,13 @@ export class HostStore {
 		if (message.kind === 'event') {
 			const eventKey = key(message.instance, message.interface, message.event);
 			for (const entry of this.#listeners) {
-				if (entry.eventKey === eventKey) entry.listener(message.payload);
+				if (entry.eventKey !== eventKey) continue;
+				try {
+					entry.listener(message.payload);
+				} catch (err) {
+					// A throw here would skip the acknowledgement, and the host would send no more.
+					console.warn('a store listener threw', err);
+				}
 			}
 		}
 		return true;

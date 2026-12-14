@@ -83,10 +83,14 @@ fn every_bad_fixture_fails_to_load_with_its_reason() {
     let (deck, mut output) = new_deck();
     for (name, reason) in BAD_FIXTURES {
         let path = bad_fixture(name);
-        deck.load(&path);
+        let load_id = deck.load(&path);
         assert_eq!(
             next_event(&deck, &mut output),
-            DeckEvent::LoadFailed { path, reason },
+            DeckEvent::LoadFailed {
+                load_id,
+                path,
+                reason
+            },
             "{name}"
         );
         assert!(!deck.is_ready(), "{name}");
@@ -147,10 +151,11 @@ fn an_aac_the_decoder_has_no_syntax_for_fails_as_an_unsupported_codec() {
     fs::write(&path, bytes).unwrap();
 
     let (deck, mut output) = new_deck();
-    deck.load(&path);
+    let load_id = deck.load(&path);
     assert_eq!(
         next_event(&deck, &mut output),
         DeckEvent::LoadFailed {
+            load_id,
             path: path.clone(),
             reason: LoadError::UnsupportedCodec,
         }
@@ -198,11 +203,12 @@ fn a_file_plays_by_what_is_in_it_not_by_its_extension() {
 fn a_truncated_song_plays_what_is_there_and_ends() {
     let (deck, mut output) = new_deck();
     let path = bad_fixture("mp3-named-flac.flac");
-    deck.load(&path);
+    let load_id = deck.load(&path);
     // The Info frame still says 3 s.
     assert_eq!(
         next_event(&deck, &mut output),
         DeckEvent::Loaded {
+            load_id,
             path,
             duration: Some(Duration::from_secs(3)),
         }

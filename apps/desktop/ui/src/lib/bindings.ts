@@ -142,7 +142,9 @@ export type DeckError =
 /**  No song in the library has this id. */
 { kind: "unknownSong" } | 
 /**  The path is not one of the files the user last dropped on a window. */
-{ kind: "notDropped" } | { kind: "invalid"; message: string } | { kind: "db"; message: string };
+{ kind: "notDropped" } | { kind: "invalid"; message: string } | { kind: "db"; message: string } | 
+/**  The work stopped on a bug, such as a decoder that panicked. */
+{ kind: "failed"; message: string };
 
 export type DialogButton = {
 	/**  What the answer carries when the user picks this button. */

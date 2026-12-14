@@ -1,6 +1,8 @@
 //! Files the user drops on a window from the file manager. A command that opens a file the webview
 //! names only takes one of the last drop, so the webview can't open a path the user didn't hand
 //! it. The webview hears of a drop through the store, as a `dropped` event of the `host` instance.
+//! Only drops on the main window count: the position is in that window, and the event reaches
+//! every subscriber of the store, so a pop-out would hit-test it in the wrong window.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,6 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::json;
 use streamline_core::store::{InterfaceSchema, Store};
 use tauri::{DragDropEvent, Manager, Runtime, Window, WindowEvent};
+
+use crate::lifecycle::MAIN_WINDOW;
 
 pub const INTERFACE: &str = "streamline:file-drop@1";
 
@@ -52,6 +56,9 @@ impl DroppedFiles {
 
 /// Tauri runs this on the main thread, before the webview can call back with one of the paths.
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    if window.label() != MAIN_WINDOW {
+        return;
+    }
     if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) = event {
         let position = position.to_logical::<f64>(window.scale_factor().unwrap_or(1.0));
         window
@@ -64,6 +71,8 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
 mod tests {
     use serde_json::Value;
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage};
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+    use tauri::{PhysicalPosition, WebviewWindowBuilder};
 
     use super::*;
 
@@ -105,6 +114,36 @@ mod tests {
             payload,
             Some(json!({"paths": ["/music/a.mp3"], "x": 120.5, "y": 80.0}))
         );
+    }
+
+    #[test]
+    fn only_a_drop_on_the_main_window_counts() {
+        let store = Arc::new(Store::new(1));
+        let dropped = Arc::new(DroppedFiles::new(Arc::clone(&store)));
+        let app = mock_builder()
+            .manage(Arc::clone(&dropped))
+            .build(mock_context(noop_assets()))
+            .expect("mock app builds");
+        for label in [MAIN_WINDOW, "module-deck-1"] {
+            WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .expect("mock window builds");
+        }
+        let drop_on = |label: &str, path: &str| {
+            let event = WindowEvent::DragDrop(DragDropEvent::Drop {
+                paths: vec![path.into()],
+                position: PhysicalPosition::new(10.0, 20.0),
+            });
+            let window = app.get_webview_window(label).unwrap().as_ref().window();
+            dropped_payload(&store, || on_window_event(&window, &event))
+        };
+
+        assert_eq!(drop_on("module-deck-1", "/music/popout.mp3"), None);
+        assert!(!dropped.contains(Path::new("/music/popout.mp3")));
+
+        let payload = drop_on(MAIN_WINDOW, "/music/main.mp3").unwrap();
+        assert_eq!(payload["paths"], json!(["/music/main.mp3"]));
+        assert!(dropped.contains(Path::new("/music/main.mp3")));
     }
 
     #[cfg(unix)]

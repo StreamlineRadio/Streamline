@@ -9,7 +9,7 @@ use streamline_core::quit::{Question, QuitConfirmation, QuitRequest, SHOWN_WITHI
 use tauri::webview::PageLoadEvent;
 use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WebviewWindowBuilder, WindowEvent};
 
-const MAIN_WINDOW: &str = "main";
+pub(crate) const MAIN_WINDOW: &str = "main";
 
 /// Opens the main window with its webview storage under the app paths, so a dev data dir
 /// override isolates WebKit too. A page that starts loading has lost its dialogs, so they close.

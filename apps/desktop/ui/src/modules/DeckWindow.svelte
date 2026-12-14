@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { commands } from '../lib/bindings';
 	import DbMeter from '../lib/DbMeter.svelte';
+	import { FILE_DROP_INTERFACE, readDropped } from '../lib/file-drop';
 	import { translate } from '../lib/messages';
 	import type { HostStore } from '../lib/store.svelte';
 
@@ -27,6 +28,13 @@
 	const warnIfRefused = (command: Promise<unknown>) =>
 		command.catch((err) => console.warn('the deck refused', err));
 
+	/** Rejects when the host refuses, so the deck stops showing where the seek was to go. */
+	const seek = (seconds: number) =>
+		commands.deckSeek(seconds).catch((err) => {
+			console.warn('the deck refused', err);
+			throw err;
+		});
+
 	onMount(() =>
 		store.onEvent(DECK_INSTANCE, DECK_INTERFACE, 'loadFailed', (payload) => {
 			const { reason, file } = readLoadFailed(payload);
@@ -36,11 +44,12 @@
 
 	/** A file the user drops on the deck window loads into the deck. */
 	const loadDroppedFiles = (deckElement: HTMLElement) =>
-		store.onEvent('host', 'streamline:file-drop@1', 'dropped', (payload) => {
-			const { paths, x, y } = payload as { paths: string[]; x: number; y: number };
-			const target = document.elementFromPoint(x, y);
-			if (paths.length > 0 && target && deckElement.contains(target)) {
-				warnIfRefused(commands.deckLoadFile(paths[0]));
+		store.onEvent('host', FILE_DROP_INTERFACE, 'dropped', (payload) => {
+			const dropped = readDropped(payload);
+			if (!dropped || dropped.paths.length === 0) return;
+			const target = document.elementFromPoint(dropped.x, dropped.y);
+			if (target && deckElement.contains(target)) {
+				warnIfRefused(commands.deckLoadFile(dropped.paths[0]));
 			}
 		});
 </script>
@@ -51,7 +60,7 @@
 		{loadError}
 		onplay={() => warnIfRefused(commands.deckPlay())}
 		onpause={() => warnIfRefused(commands.deckPause())}
-		onseek={(seconds) => warnIfRefused(commands.deckSeek(seconds))}
+		onseek={seek}
 		onvolume={(volume) => warnIfRefused(commands.deckSetVolume(volume))}
 		onfadeout={() => warnIfRefused(commands.deckFadeOut(FADE_OUT_MS))}
 		ondismisserror={() => (loadError = null)}

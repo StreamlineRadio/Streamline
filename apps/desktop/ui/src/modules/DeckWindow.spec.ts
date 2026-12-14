@@ -63,16 +63,20 @@ function hostSends(messages: StoreMessage[]) {
 	channels.at(-2)?.onmessage(messages);
 }
 
-function drop(paths: string[], x: number, y: number) {
+function dropPayload(payload: unknown) {
 	hostSends([
 		sequenced({
 			kind: 'event',
 			instance: 'host',
 			interface: 'streamline:file-drop@1',
 			event: 'dropped',
-			payload: { paths, x, y }
+			payload
 		})
 	]);
+}
+
+function drop(paths: string[], x: number, y: number) {
+	dropPayload({ paths, x, y });
 }
 
 describe('DeckWindow', () => {
@@ -111,6 +115,20 @@ describe('DeckWindow', () => {
 		expect(commands.deckPlay).toHaveBeenCalledOnce();
 		expect(commands.deckSeek).toHaveBeenCalledExactlyOnceWith(1.5);
 		expect(commands.deckSetVolume).toHaveBeenCalledExactlyOnceWith(0.5);
+	});
+
+	it('shows the position of the deck again when the host refuses a seek', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		commands.deckSeek.mockRejectedValue('refused');
+		render(DeckWindow, { store: await connectedStore() });
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '1.5' } });
+
+		await fireEvent.change(slider, { target: { value: '1.5' } });
+
+		await vi.waitFor(() => expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0'));
+		expect(warn).toHaveBeenCalledWith('the deck refused', 'refused');
+		warn.mockRestore();
 	});
 
 	it('pauses and fades out a playing song over 3 seconds', async () => {
@@ -183,6 +201,25 @@ describe('DeckWindow', () => {
 
 		expect(document.elementFromPoint).toHaveBeenCalledWith(40, 30);
 		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav');
+	});
+
+	it('leaves a drop alone when its payload is not what the host sends', async () => {
+		render(DeckWindow, { store: await connectedStore() });
+		document.elementFromPoint = vi.fn(() => document.body);
+
+		for (const payload of [
+			null,
+			{},
+			{ paths: '/music/a.wav', x: 1, y: 1 },
+			{ paths: [7], x: 1, y: 1 },
+			{ paths: ['/music/a.wav'], x: 'left', y: 1 },
+			{ paths: ['/music/a.wav'], x: 1, y: Number.NaN }
+		]) {
+			dropPayload(payload);
+		}
+
+		expect(document.elementFromPoint).not.toHaveBeenCalled();
+		expect(commands.deckLoadFile).not.toHaveBeenCalled();
 	});
 
 	it('leaves a file dropped somewhere else alone', async () => {

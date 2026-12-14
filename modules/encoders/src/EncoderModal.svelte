@@ -140,6 +140,11 @@
 		}
 	}
 
+	// A save that is under way can't be undone, so the modal stays until it is done.
+	function close() {
+		if (!isBusy) onClose();
+	}
+
 	function finish(saved: SavedEncoder) {
 		onSaved?.(saved);
 		onClose();
@@ -187,7 +192,7 @@
 	eyebrow={initial ? m.encoders_modal_edit() : m.encoders_modal_new()}
 	icon={faTowerBroadcast}
 	width="30rem"
-	{onClose}
+	onClose={close}
 >
 	{#if running}
 		<p
@@ -293,8 +298,9 @@
 	{#snippet actions()}
 		<button
 			type="button"
-			onclick={onClose}
-			class="rounded border border-primary-700 bg-primary-800 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-100 uppercase transition-colors hover:border-primary-600 hover:bg-primary-700"
+			onclick={close}
+			disabled={isBusy}
+			class="rounded border border-primary-700 bg-primary-800 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-100 uppercase transition-colors hover:border-primary-600 hover:bg-primary-700 disabled:opacity-50"
 		>
 			{m.encoders_cancel()}
 		</button>

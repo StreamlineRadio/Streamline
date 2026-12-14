@@ -231,6 +231,31 @@ describe('EncoderModal', () => {
 		expect(onSaved).toHaveBeenCalledExactlyOnceWith(host.save.mock.calls[0][0]);
 	});
 
+	it('stays open until a save that is under way is done', async () => {
+		const { host } = fakeHost();
+		let finishSave: () => void = () => {};
+		host.save.mockReturnValueOnce(new Promise((resolve) => (finishSave = () => resolve(null))));
+		const onSaved = vi.fn();
+		const onClose = vi.fn();
+		const { getByText, getByTitle } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onSaved,
+			onClose
+		});
+
+		await fireEvent.click(getByText('Save'));
+		expect(getByText('Cancel')).toBeDisabled();
+		await fireEvent.click(getByText('Cancel'));
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		await fireEvent.click(getByTitle('Close'));
+		expect(onClose).not.toHaveBeenCalled();
+		finishSave();
+
+		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+		expect(onSaved).toHaveBeenCalledOnce();
+	});
+
 	it('keeps the modal open, says the password is not stored and drops it when the choice is cancelled', async () => {
 		const { host } = fakeHost();
 		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });

@@ -31,6 +31,7 @@ pub fn icecast_config(port: u16, mount: &str, password: &str, bitrate_kbps: u32)
         genre: None,
         url: None,
         public_listing: false,
+        tls: false,
         bitrate_kbps,
         sample_rate: INPUT_SAMPLE_RATE,
         channels: 2,

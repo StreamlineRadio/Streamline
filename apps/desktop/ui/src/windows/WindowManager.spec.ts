@@ -22,6 +22,8 @@ vi.mock('./interact-window', () => ({
 
 const resizeObservations: { callback: ResizeObserverCallback; target: Element }[] = [];
 const viewport = { width: 1000, height: 600 };
+const noEdges = { left: false, right: false, bottom: false };
+const rightEdge = { left: false, right: true, bottom: false };
 
 class ResizeObserverStub {
 	callback: ResizeObserverCallback;
@@ -210,11 +212,11 @@ describe('WindowManager', () => {
 
 		it('moves the window along with the drag but saves only when the drag ends', async () => {
 			activeLayout(instance('a'));
-			render(WindowManager);
+			render(WindowManager, { snapWindows: false });
 			const gestures = await gesturesOf('Window a');
 
-			gestures.onMove(30, 20);
-			gestures.onMove(5, 5);
+			gestures.onMove(30, 20, false);
+			gestures.onMove(5, 5, false);
 			await tick();
 
 			expect(await windowTitled('Window a')).toHaveStyle({ left: '135px', top: '75px' });
@@ -232,11 +234,11 @@ describe('WindowManager', () => {
 
 		it('resizes the window along with the drag but saves only when the drag ends', async () => {
 			activeLayout(instance('a'));
-			render(WindowManager);
+			render(WindowManager, { snapWindows: false });
 			const gestures = await gesturesOf('Window a');
 
-			gestures.onResize({ x: -10, y: 0, width: 10, height: 0 });
-			gestures.onResize({ x: 0, y: 0, width: 25, height: 15 });
+			gestures.onResize({ x: -10, y: 0, width: 10, height: 0 }, noEdges, false);
+			gestures.onResize({ x: 0, y: 0, width: 25, height: 15 }, noEdges, false);
 			await tick();
 
 			expect(await windowTitled('Window a')).toHaveStyle({
@@ -262,10 +264,148 @@ describe('WindowManager', () => {
 			render(WindowManager);
 			const gestures = await gesturesOf('Window a');
 
-			gestures.onMove(5000, -5000);
+			gestures.onMove(5000, -5000, false);
 			await tick();
 
 			expect(await windowTitled('Window a')).toHaveStyle({ left: '700px', top: '0px' });
+		});
+	});
+
+	describe('snapping', () => {
+		beforeEach(() => {
+			activeLayout(instance('a', { x: 100, y: 56 }), instance('b', { x: 500, y: 400 }));
+		});
+
+		function guideLines(container: HTMLElement) {
+			return [...container.querySelectorAll<HTMLElement>('[data-snap-guide]')];
+		}
+
+		it('snaps a dragged window to the edge of another window', async () => {
+			render(WindowManager);
+			const gestures = await gesturesOf('Window a');
+
+			gestures.onMove(97, 0, false);
+			await tick();
+
+			expect(await windowTitled('Window a')).toHaveStyle({ left: '200px' });
+		});
+
+		it('snaps a resized window to the edge of another window', async () => {
+			render(WindowManager);
+			const gestures = await gesturesOf('Window a');
+
+			gestures.onResize({ x: 0, y: 0, width: 97, height: 0 }, rightEdge, false);
+			await tick();
+
+			expect(await windowTitled('Window a')).toHaveStyle({ left: '100px', width: '400px' });
+		});
+
+		it('does not snap a dragged window while the bypass key is held', async () => {
+			render(WindowManager);
+			const gestures = await gesturesOf('Window a');
+
+			gestures.onMove(97, 0, true);
+			await tick();
+
+			expect(await windowTitled('Window a')).toHaveStyle({ left: '197px' });
+		});
+
+		it('does not snap a resized window while the bypass key is held', async () => {
+			render(WindowManager);
+			const gestures = await gesturesOf('Window a');
+
+			gestures.onResize({ x: 0, y: 0, width: 3, height: 0 }, rightEdge, true);
+			await tick();
+
+			expect(await windowTitled('Window a')).toHaveStyle({ width: '303px' });
+		});
+
+		it('does not snap a dragged window when the snap windows setting is off', async () => {
+			render(WindowManager, { snapWindows: false });
+			const gestures = await gesturesOf('Window a');
+
+			gestures.onMove(97, 0, false);
+			await tick();
+
+			expect(await windowTitled('Window a')).toHaveStyle({ left: '197px' });
+		});
+
+		it('does not snap a resized window when the snap windows setting is off', async () => {
+			render(WindowManager, { snapWindows: false });
+			const gestures = await gesturesOf('Window a');
+
+			gestures.onResize({ x: 0, y: 0, width: 3, height: 0 }, rightEdge, false);
+			await tick();
+
+			expect(await windowTitled('Window a')).toHaveStyle({ width: '303px' });
+		});
+
+		it('starts snapping when the setting is switched on during the session', async () => {
+			const { rerender } = render(WindowManager, { snapWindows: false });
+			const gestures = await gesturesOf('Window a');
+
+			await rerender({ snapWindows: true });
+			gestures.onMove(97, 0, false);
+			await tick();
+
+			expect(await windowTitled('Window a')).toHaveStyle({ left: '200px' });
+		});
+
+		it('shows a guide line along the edge a dragged window snapped to, until the drag ends', async () => {
+			const { container } = render(WindowManager);
+			const gestures = await gesturesOf('Window a');
+			expect(guideLines(container)).toHaveLength(0);
+
+			gestures.onMove(97, 0, false);
+			await tick();
+
+			const [guide] = guideLines(container);
+			expect(guide).toHaveAttribute('data-snap-guide', 'vertical');
+			expect(guide).toHaveStyle({ left: '500px' });
+
+			gestures.onEnd();
+			await tick();
+
+			expect(guideLines(container)).toHaveLength(0);
+		});
+
+		it('shows a horizontal guide line along the edge a resized window snapped to', async () => {
+			const { container } = render(WindowManager);
+			const gestures = await gesturesOf('Window a');
+
+			gestures.onResize(
+				{ x: 0, y: 0, width: 0, height: 141 },
+				{ left: false, right: false, bottom: true },
+				false
+			);
+			await tick();
+
+			const [guide] = guideLines(container);
+			expect(guide).toHaveAttribute('data-snap-guide', 'horizontal');
+			expect(guide).toHaveStyle({ top: '400px' });
+		});
+
+		it('shows no guide line while the bypass key is held', async () => {
+			const { container } = render(WindowManager);
+			const gestures = await gesturesOf('Window a');
+
+			gestures.onMove(97, 0, true);
+			await tick();
+
+			expect(guideLines(container)).toHaveLength(0);
+		});
+
+		it('keeps guide lines out of the way of the pointer and above the windows', async () => {
+			const { container } = render(WindowManager);
+			const gestures = await gesturesOf('Window a');
+
+			gestures.onMove(97, 0, false);
+			await tick();
+
+			const [guide] = guideLines(container);
+			expect(guide).toHaveClass('pointer-events-none');
+			expect(guide).toHaveAttribute('aria-hidden', 'true');
+			expect(Number(guide.style.zIndex)).toBeGreaterThan(2);
 		});
 	});
 

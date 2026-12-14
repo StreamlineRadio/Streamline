@@ -343,7 +343,12 @@ export type SettingKey =
  *  `true` once the user opted in to the local file for stream passwords, `false` once they
  *  picked "Don't save". Unset until they're asked. Read-only here.
  */
-"secrets.fileFallback" | "updates.autoCheck";
+"secrets.fileFallback" | "updates.autoCheck" | 
+/**
+ *  Whether module windows snap to each other, the workspace edges and the grid while they
+ *  are dragged or resized.
+ */
+"ui.snapWindows";
 
 export type SettingValue = boolean | number | string;
 
@@ -374,6 +379,11 @@ export type StreamConfig_Deserialize = {
 	channels: number,
 	host: string,
 	port: number,
+	/**
+	 *  Whether the server speaks TLS (`https`). The server's certificate has to verify against
+	 *  the operating system's trusted roots, and the stream fails when it doesn't.
+	 */
+	tls: boolean,
 	/**  Starts with `/`. */
 	mount: string,
 	/**  `source` when there is none. */
@@ -396,6 +406,11 @@ export type StreamConfig_Serialize = {
 	channels: number,
 	host: string,
 	port: number,
+	/**
+	 *  Whether the server speaks TLS (`https`). The server's certificate has to verify against
+	 *  the operating system's trusted roots, and the stream fails when it doesn't.
+	 */
+	tls: boolean,
 	/**  Starts with `/`. */
 	mount: string,
 	/**  `source` when there is none. */

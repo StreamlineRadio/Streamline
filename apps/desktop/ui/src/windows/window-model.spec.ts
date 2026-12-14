@@ -233,6 +233,235 @@ describe('WindowModel', () => {
 		});
 	});
 
+	describe('snapping', () => {
+		const rightEdge = { left: false, right: true, bottom: false };
+		const leftEdge = { left: true, right: false, bottom: false };
+		const bottomEdge = { left: false, right: false, bottom: true };
+
+		async function snappingModel() {
+			const model = await modelWith(
+				instance('a', { x: 100, y: 56 }),
+				instance('b', { x: 500, y: 400 })
+			);
+			model.viewport = { width: 1000, height: 600 };
+			return model;
+		}
+
+		describe('while moving', () => {
+			it('snaps the window to the edge of another window', async () => {
+				const model = await snappingModel();
+
+				model.moveBy('a', 97, 0, true);
+
+				expect(windowOf(model, 'a')).toMatchObject({ x: 200, y: 56 });
+			});
+
+			it('snaps the window to the edge of the workspace', async () => {
+				const model = await snappingModel();
+
+				model.moveBy('a', -96, 0, true);
+
+				expect(windowOf(model, 'a').x).toBe(0);
+			});
+
+			it('snaps the window to the grid', async () => {
+				const model = await snappingModel();
+
+				model.moveBy('a', 1, 1, true);
+
+				expect(windowOf(model, 'a')).toMatchObject({ x: 104, y: 56 });
+			});
+
+			it('does not snap when snapping is not asked for', async () => {
+				const model = await snappingModel();
+
+				model.moveBy('a', 97, 0);
+
+				expect(windowOf(model, 'a').x).toBe(197);
+			});
+
+			it('does not snap before the viewport is measured', async () => {
+				const model = await modelWith(instance('a', { x: 100, y: 56 }));
+
+				model.moveBy('a', 3, 3, true);
+
+				expect(windowOf(model, 'a')).toMatchObject({ x: 103, y: 59 });
+			});
+
+			it('does not snap to its own edges', async () => {
+				const model = await modelWith(instance('a', { x: 100, y: 56 }));
+				model.viewport = { width: 1000, height: 600 };
+
+				model.moveBy('a', 3, 0, true);
+
+				expect(windowOf(model, 'a').x).toBe(104);
+			});
+
+			it('follows the pointer, not the snapped position, so the window lets go of the edge', async () => {
+				const model = await snappingModel();
+
+				model.moveBy('a', 97, 0, true);
+				model.moveBy('a', 4, 0, true);
+				expect(windowOf(model, 'a').x).toBe(200);
+
+				model.moveBy('a', 10, 0, true);
+				expect(windowOf(model, 'a').x).toBe(208);
+			});
+
+			it('goes to where the pointer is when the bypass key is pressed during the drag', async () => {
+				const model = await snappingModel();
+				model.moveBy('a', 97, 0, true);
+
+				model.moveBy('a', 4, 0, false);
+
+				expect(windowOf(model, 'a').x).toBe(201);
+			});
+
+			it('snaps again when the bypass key is released during the drag', async () => {
+				const model = await snappingModel();
+				model.moveBy('a', 94, 0, false);
+
+				model.moveBy('a', 3, 0, true);
+
+				expect(windowOf(model, 'a').x).toBe(200);
+			});
+
+			it('starts a new drag from where the window is shown', async () => {
+				const model = await snappingModel();
+				model.moveBy('a', 97, 0, true);
+				model.endGesture('a');
+
+				model.moveBy('a', 10, 0);
+
+				expect(windowOf(model, 'a').x).toBe(210);
+			});
+
+			it('shows a guide along the edge it snapped to, until the drag ends', async () => {
+				const model = await snappingModel();
+
+				model.moveBy('a', 97, 0, true);
+				expect(model.guides).toContainEqual({ orientation: 'vertical', position: 500 });
+
+				model.endGesture('a');
+				expect(model.guides).toEqual([]);
+			});
+
+			it('shows no guide while the bypass key is held', async () => {
+				const model = await snappingModel();
+				model.moveBy('a', 97, 0, true);
+
+				model.moveBy('a', 1, 0, false);
+
+				expect(model.guides).toEqual([]);
+			});
+
+			it('stays inside the viewport', async () => {
+				const model = await snappingModel();
+
+				model.moveBy('a', 5000, 5000, true);
+
+				expect(windowOf(model, 'a')).toMatchObject({ x: 700, y: 400 });
+			});
+		});
+
+		describe('while resizing', () => {
+			it('snaps the right edge to the edge of another window', async () => {
+				const model = await snappingModel();
+
+				model.resizeBy('a', { x: 0, y: 0, width: 97, height: 0 }, rightEdge);
+
+				expect(windowOf(model, 'a')).toMatchObject({ x: 100, width: 400 });
+			});
+
+			it('snaps the left edge to the edge of the workspace and keeps the right edge', async () => {
+				const model = await snappingModel();
+
+				model.resizeBy('a', { x: -96, y: 0, width: 96, height: 0 }, leftEdge);
+
+				expect(windowOf(model, 'a')).toMatchObject({ x: 0, width: 400 });
+			});
+
+			it('snaps the bottom edge to the grid', async () => {
+				const model = await snappingModel();
+
+				model.resizeBy('a', { x: 0, y: 0, width: 0, height: 3 }, bottomEdge);
+
+				expect(windowOf(model, 'a')).toMatchObject({ y: 56, height: 200 });
+			});
+
+			it('leaves the edges that are not dragged alone', async () => {
+				const model = await modelWith(instance('a', { x: 101, y: 57, width: 301, height: 201 }));
+				model.viewport = { width: 1000, height: 600 };
+
+				model.resizeBy('a', { x: 0, y: 0, width: 0, height: 0 }, rightEdge);
+
+				expect(windowOf(model, 'a')).toMatchObject({ x: 101, y: 57, height: 201 });
+			});
+
+			it('does not snap without the edges being dragged', async () => {
+				const model = await snappingModel();
+
+				model.resizeBy('a', { x: 0, y: 0, width: 97, height: 0 });
+
+				expect(windowOf(model, 'a').width).toBe(397);
+			});
+
+			it('follows the pointer, not the snapped size, so the edge lets go', async () => {
+				const model = await snappingModel();
+
+				model.resizeBy('a', { x: 0, y: 0, width: 97, height: 0 }, rightEdge);
+				model.resizeBy('a', { x: 0, y: 0, width: 4, height: 0 }, rightEdge);
+				expect(windowOf(model, 'a').width).toBe(400);
+
+				model.resizeBy('a', { x: 0, y: 0, width: 16, height: 0 }, rightEdge);
+				expect(windowOf(model, 'a').width).toBe(420);
+			});
+
+			it('does not snap before the viewport is measured', async () => {
+				const model = await modelWith(instance('a', { x: 100, y: 56 }));
+
+				model.resizeBy('a', { x: 0, y: 0, width: 3, height: 0 }, rightEdge);
+
+				expect(windowOf(model, 'a').width).toBe(303);
+			});
+
+			it('keeps the minimum size', async () => {
+				const model = await modelWith(instance('a', { x: 3, y: 56, width: 200, height: 150 }));
+				model.viewport = { width: 1000, height: 600 };
+
+				model.resizeBy('a', { x: 0, y: 0, width: 0, height: 0 }, rightEdge);
+
+				expect(windowOf(model, 'a').width).toBe(205);
+			});
+
+			it('shows a guide along the edge it snapped to, until the resize ends', async () => {
+				const model = await snappingModel();
+
+				model.resizeBy('a', { x: 0, y: 0, width: 97, height: 0 }, rightEdge);
+				expect(model.guides).toContainEqual({ orientation: 'vertical', position: 500 });
+
+				model.endGesture('a');
+				expect(model.guides).toEqual([]);
+			});
+		});
+	});
+
+	describe('endGesture', () => {
+		it('saves where the window is', async () => {
+			const model = await modelWith(instance('a'));
+			model.moveBy('a', 25, 25);
+
+			model.endGesture('a');
+
+			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('a', {
+				x: 125,
+				y: 75,
+				width: 300,
+				height: 200
+			});
+		});
+	});
+
 	describe('saveGeometry', () => {
 		it('saves where the window is, as plain numbers', async () => {
 			const model = await modelWith(instance('a'));

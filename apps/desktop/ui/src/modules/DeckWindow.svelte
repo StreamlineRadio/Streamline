@@ -17,6 +17,7 @@
 	let { store }: { store: HostStore } = $props();
 
 	let loadError = $state<string | null>(null);
+	let loadFailures = $state(0);
 
 	const deck = $derived(readDeckState(store.state(DECK_INSTANCE, DECK_INTERFACE)));
 	const deckMeter = $derived(store.state(DECK_METER, 'streamline:meters@1'));
@@ -40,6 +41,7 @@
 		store.onEvent(DECK_INSTANCE, DECK_INTERFACE, 'loadFailed', (payload) => {
 			const { reason, file } = readLoadFailed(payload);
 			loadError = translate(`deck_load_failed_${reason}`, { file });
+			loadFailures += 1;
 		})
 	);
 
@@ -74,6 +76,7 @@
 	<Deck
 		{deck}
 		{loadError}
+		{loadFailures}
 		onplay={() => warnIfRefused(commands.deckPlay())}
 		onpause={() => warnIfRefused(commands.deckPause())}
 		onseek={seek}

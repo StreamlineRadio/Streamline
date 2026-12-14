@@ -139,6 +139,30 @@ describe('Deck', () => {
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:02.0');
 	});
 
+	it('stops waiting for a seek when a load failed, which drops the seek', async () => {
+		const { rerender } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+
+		await rerender({ loadFailures: 1 });
+
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4');
+		expect(remaining()).toHaveTextContent('-1:54.6');
+	});
+
+	it('keeps showing a drag that a load that failed did not ask for', async () => {
+		const { rerender } = renderDeck(loaded);
+		await rerender({ loadFailures: 1 });
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await rerender({ loadFailures: 1 });
+
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+	});
+
 	it('draws the labels of the times in a tone that reads on the panel', () => {
 		renderDeck(loaded);
 

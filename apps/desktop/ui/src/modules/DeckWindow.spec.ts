@@ -131,6 +131,27 @@ describe('DeckWindow', () => {
 		warn.mockRestore();
 	});
 
+	it('shows the position of the deck again when a load fails that a seek was queued behind', async () => {
+		render(DeckWindow, { store: await connectedStore() });
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '1.5' } });
+		await fireEvent.change(slider, { target: { value: '1.5' } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:01.5');
+
+		hostSends([
+			sequenced({
+				kind: 'event',
+				instance: 'deck',
+				interface: DECK,
+				event: 'loadFailed',
+				payload: { reason: 'empty', file: 'empty.mp3' }
+			})
+		]);
+		await tick();
+
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+	});
+
 	it('pauses and fades out a playing song over 3 seconds', async () => {
 		render(DeckWindow, {
 			store: await connectedStore([

@@ -1,7 +1,4 @@
 use std::io;
-use std::path::Path;
-
-use streamline_core::toasts::Toast;
 
 /// Why a file can't be played.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +21,8 @@ pub enum LoadError {
 
 impl LoadError {
     /// The reason as a code for other modules and the webview: `missing`, `unreadable`, `empty`,
-    /// `truncated`, `unsupported`, `unsupported_codec`, `no_audio` or `corrupt`.
+    /// `truncated`, `unsupported`, `unsupported_codec`, `no_audio` or `corrupt`. The webview shows
+    /// the message `deck_load_failed_<code>`.
     pub fn reason(&self) -> &'static str {
         match self {
             LoadError::Io(io::ErrorKind::NotFound) => "missing",
@@ -37,18 +35,12 @@ impl LoadError {
             LoadError::Corrupt => "corrupt",
         }
     }
-
-    /// The toast that tells the user why `path` didn't load. It names the file, not the folder.
-    pub fn toast(&self, path: &Path) -> Toast {
-        let file = path.file_name().unwrap_or(path.as_os_str());
-        Toast::error(format!("deck_load_failed_{}", self.reason()))
-            .param("file", file.to_string_lossy())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use super::*;
 
@@ -73,17 +65,7 @@ mod tests {
     ];
 
     #[test]
-    fn a_failed_load_toasts_an_error_that_names_the_file() {
-        for (reason, message_key) in REASONS {
-            let toast = reason.toast(Path::new("/music/shows/jingle.mp3"));
-
-            let expected = Toast::error(message_key).param("file", "jingle.mp3");
-            assert_eq!(toast, expected, "{reason:?}");
-        }
-    }
-
-    #[test]
-    fn each_reason_has_a_code_that_its_toast_is_named_after() {
+    fn each_reason_has_a_code_that_its_message_is_named_after() {
         for (reason, message_key) in REASONS {
             assert_eq!(
                 format!("deck_load_failed_{}", reason.reason()),
@@ -94,17 +76,7 @@ mod tests {
     }
 
     #[test]
-    fn a_path_without_a_file_name_is_named_in_full() {
-        let toast = LoadError::Corrupt.toast(Path::new("/"));
-
-        assert_eq!(
-            toast,
-            Toast::error("deck_load_failed_corrupt").param("file", "/")
-        );
-    }
-
-    #[test]
-    fn every_toast_has_a_message_in_both_languages() {
+    fn every_reason_has_a_message_in_both_languages() {
         let messages_dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/ui/messages");
         for language in ["en", "nl"] {

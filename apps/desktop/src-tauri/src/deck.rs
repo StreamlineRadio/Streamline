@@ -14,7 +14,6 @@ use specta::Type;
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::playhead::DECK_INTERFACE;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
-use streamline_core::toasts::Toasts;
 use streamline_db::{Connection, songs};
 use streamline_media::{Deck, DeckEvent, ReadGate, SeekMode, SeekPoints};
 use tauri::State;
@@ -204,7 +203,6 @@ struct LoadedSong {
 
 pub struct DeckControl {
     store: Arc<Store>,
-    toasts: Arc<Toasts>,
     player: Arc<PlayerHandle>,
     library: Mutex<Connection>,
     cache_dir: PathBuf,
@@ -251,7 +249,6 @@ impl DeckControl {
     /// `cache_dir` holds the seek points of the analysed songs. The engine plays `player()`.
     pub fn new(
         store: Arc<Store>,
-        toasts: Arc<Toasts>,
         library: Connection,
         cache_dir: PathBuf,
         read_gate: Arc<ReadGate>,
@@ -259,7 +256,6 @@ impl DeckControl {
         let (deck, output) = Deck::new(read_gate)?;
         Ok(Self {
             store,
-            toasts,
             player: Arc::new(PlayerHandle::new(output)),
             library: Mutex::new(library),
             cache_dir,
@@ -471,7 +467,6 @@ impl DeckControl {
                 if inner.loads.is_empty() {
                     inner.play_when_loaded = false;
                 }
-                self.toasts.raise(reason.toast(&path));
                 self.emit(
                     "loadFailed",
                     json!({"reason": reason.reason(), "file": file_name(&path)}),
@@ -580,7 +575,7 @@ mod tests {
     use streamline_audio::backend::Backend;
     use streamline_core::health::Health;
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage, Subscription};
-    use streamline_core::toasts;
+    use streamline_core::toasts::{self, Toasts};
 
     use super::*;
     use crate::audio::{self, AudioEngine};
@@ -629,7 +624,6 @@ mod tests {
             let deck = Arc::new(
                 DeckControl::new(
                     Arc::clone(&store),
-                    Arc::clone(&toasts),
                     streamline_db::open(&directory.path().join("streamline.db")).unwrap(),
                     directory.path().join("cache"),
                     Arc::new(ReadGate::new()),
@@ -1101,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_load_keeps_the_song_says_why_and_raises_a_toast() {
+    fn a_failed_load_keeps_the_song_and_says_why_in_the_deck_without_a_toast() {
         let rig = Rig::new();
         rig.deck.load_file(&fixture("wav.wav")).unwrap();
         rig.wait_until_loaded("wav");
@@ -1115,14 +1109,21 @@ mod tests {
         let state = rig.state();
         assert_eq!(state["currentSong"]["title"], "wav");
         assert_eq!(state["isReady"], true);
-        let toast = rig
+        let open_toasts = rig
             .entries()
             .into_iter()
             .find(|entry| entry.interface == toasts::INTERFACE)
-            .map(|entry| entry.state["open"][0].clone())
-            .unwrap();
-        assert_eq!(toast["messageKey"], "deck_load_failed_unsupported");
-        assert_eq!(toast["params"], json!({"file": "not-audio.mp3"}));
+            .map(|entry| entry.state["open"].clone());
+        assert_eq!(open_toasts, Some(json!([])));
+    }
+
+    #[test]
+    fn a_file_is_named_without_its_folder_and_a_path_without_a_name_in_full() {
+        assert_eq!(
+            file_name(Path::new("/music/shows/jingle.mp3")),
+            "jingle.mp3"
+        );
+        assert_eq!(file_name(Path::new("/")), "/");
     }
 
     #[test]

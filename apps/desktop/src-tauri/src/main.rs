@@ -130,7 +130,6 @@ fn main() {
     let read_gate = Arc::new(ReadGate::new());
     let deck = DeckControl::new(
         Arc::clone(&store),
-        Arc::clone(&toasts),
         streamline_db::open(&paths.db()).expect("the database opens"),
         paths.cache(),
         read_gate,

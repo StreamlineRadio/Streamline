@@ -1,42 +1,22 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
-import { after, before, describe, it } from 'node:test';
+import { after, before, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
+import { describeWithIcecast, mountIsLive } from './icecast.ts';
+import { uniqueMount } from './stream.ts';
 import { waitUntil } from './wait.ts';
 
-const ENV_FILE = path.resolve(import.meta.dirname, '../../../../dev/.test-servers.env');
 const SHELL_TIMEOUT_MS = 30_000;
 const STREAM_TIMEOUT_MS = 20_000;
-const MOUNT = `/e2e-encoders-${process.pid}`;
+/**
+ * The test server takes 2 sources, and the other streaming suites run next to this one. A full
+ * server is retried with a backoff of up to 30 s, so an answer can wait for one of them to end.
+ */
+const ANSWER_TIMEOUT_MS = 120_000;
+const MOUNT = uniqueMount('encoders');
 const CARD = 'li[data-encoder-id]';
 
-/** The Icecast port from `pnpm test-servers:up`, or undefined when the servers are down. */
-const icecastPort = (): number | undefined => {
-	const port = existsSync(ENV_FILE)
-		? Number(/^ICECAST_PORT=(\d+)$/m.exec(readFileSync(ENV_FILE, 'utf8'))?.[1])
-		: NaN;
-	if (Number.isInteger(port)) return port;
-	assert.notEqual(
-		process.env.STREAMLINE_TEST_SERVERS,
-		'required',
-		'the Icecast test server is not up; start it with `pnpm test-servers:up`'
-	);
-	return undefined;
-};
-
-/** The mounts the Icecast test server lists with a live source. */
-const liveMounts = async (port: number): Promise<string[]> => {
-	const response = await fetch(`http://127.0.0.1:${port}/status-json.xsl`);
-	const { icestats } = (await response.json()) as { icestats: { source?: unknown } };
-	const sources = [icestats.source ?? []].flat() as Array<{ listenurl?: string }>;
-	return sources.map((source) => new URL(source.listenurl ?? 'http://x/').pathname);
-};
-
-const port = icecastPort();
-
-describe('the encoders module', { skip: port === undefined && 'the test servers are down' }, () => {
+await describeWithIcecast('the encoders module', (icecast) => {
 	let app: RunningApp;
 
 	// Clicks the button whose text or title is `label`, in the top-most dialog when one is open.
@@ -139,53 +119,61 @@ describe('the encoders module', { skip: port === undefined && 'the test servers 
 		await app?.stop();
 	});
 
-	it('adds an Icecast MP3 encoder and streams to the test server', async () => {
-		await waitUntil('the add button', () => press('Add encoder'), SHELL_TIMEOUT_MS);
-		await fill('Name', 'E2E stream');
-		await fill('Host', '127.0.0.1');
-		await fill('Port', String(port));
-		await fill('Mount', MOUNT);
-		await saveWithPassword('hackme');
-		await waitUntil('the encoder in the list', async () => (await cardState()) === 'off');
+	it(
+		'adds an Icecast MP3 encoder and streams to the test server',
+		{ timeout: ANSWER_TIMEOUT_MS + 60_000 },
+		async () => {
+			await waitUntil('the add button', () => press('Add encoder'), SHELL_TIMEOUT_MS);
+			await fill('Name', 'E2E stream');
+			await fill('Host', icecast.host);
+			await fill('Port', String(icecast.port));
+			await fill('Mount', MOUNT);
+			await saveWithPassword(icecast.sourcePassword);
+			await waitUntil('the encoder in the list', async () => (await cardState()) === 'off');
 
-		assert.ok(await press('Start'));
-		await waitUntil(
-			'the encoder to go live',
-			async () => (await cardState()) === 'live',
-			STREAM_TIMEOUT_MS
-		);
-		await waitUntil(
-			'the mount on the server',
-			async () => (await liveMounts(port!)).includes(MOUNT),
-			STREAM_TIMEOUT_MS
-		);
-		assert.match(await app.ui.text(CARD), /Time\s*00:00:\d\d/);
+			assert.ok(await press('Start'));
+			await waitUntil(
+				'the encoder to go live',
+				async () => (await cardState()) === 'live',
+				ANSWER_TIMEOUT_MS
+			);
+			await waitUntil(
+				'the mount on the server',
+				() => mountIsLive(icecast, MOUNT),
+				STREAM_TIMEOUT_MS
+			);
+			assert.match(await app.ui.text(CARD), /Time\s*\d\d:\d\d:\d\d\s+Data\s*[\d.]+ kB/i);
 
-		assert.ok(await press('Stop'));
-		await waitUntil('the encoder to stop', async () => (await cardState()) === 'stopped');
-		await waitUntil(
-			'the mount to go away',
-			async () => !(await liveMounts(port!)).includes(MOUNT),
-			STREAM_TIMEOUT_MS
-		);
-	});
+			assert.ok(await press('Stop'));
+			await waitUntil('the encoder to stop', async () => (await cardState()) === 'stopped');
+			await waitUntil(
+				'the mount to go away',
+				async () => !(await mountIsLive(icecast, MOUNT)),
+				STREAM_TIMEOUT_MS
+			);
+		}
+	);
 
-	it('shows the auth error for a wrong password and stops retrying', async () => {
-		assert.ok(await press('Edit'));
-		await saveWithPassword('wrong');
+	it(
+		'shows the auth error for a wrong password and stops retrying',
+		{ timeout: ANSWER_TIMEOUT_MS + 60_000 },
+		async () => {
+			assert.ok(await press('Edit'));
+			await saveWithPassword('wrong');
 
-		assert.ok(await press('Start'));
-		await waitUntil(
-			'the encoder to fail',
-			async () => (await cardState()) === 'failed',
-			STREAM_TIMEOUT_MS
-		);
-		assert.match(await app.ui.text(CARD), /The server refused the user name or password\./);
-		await sleep(3_000);
+			assert.ok(await press('Start'));
+			await waitUntil(
+				'the encoder to fail',
+				async () => (await cardState()) === 'failed',
+				ANSWER_TIMEOUT_MS
+			);
+			assert.match(await app.ui.text(CARD), /The server refused the user name or password\./);
+			await sleep(3_000);
 
-		assert.equal(await cardState(), 'failed');
-		assert.ok(!(await liveMounts(port!)).includes(MOUNT));
-	});
+			assert.equal(await cardState(), 'failed');
+			assert.ok(!(await mountIsLive(icecast, MOUNT)));
+		}
+	);
 
 	it('deletes the encoder after asking', async () => {
 		assert.ok(await press('Delete'));

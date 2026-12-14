@@ -144,6 +144,28 @@ fn real_device_list_has_ids_names_and_one_default() {
     );
 }
 
+/// SPK-02: bind to a device, never to an alias or plugin PCM that follows the default.
+#[test]
+#[ignore = "needs an audio device: run with --ignored --nocapture"]
+fn real_device_without_a_stored_id_opens_the_listed_default() {
+    let mut setup = start_engine();
+    let mut sink = setup
+        .engine
+        .output_sink(Backend::Device, setup.clock.clone())
+        .unwrap();
+
+    sink.open(chosen_host(), None).unwrap();
+
+    let open_id = sink.device_id().unwrap().to_owned();
+    let devices = list_output_devices(Backend::Device, chosen_host()).unwrap();
+    let default_id = devices
+        .iter()
+        .find(|device| device.is_default)
+        .map(|device| device.id.as_str());
+    println!("open {open_id}, listed default {default_id:?}");
+    assert_eq!(default_id, Some(open_id.as_str()));
+}
+
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_opens_with_256_frames_and_is_the_engine_clock() {

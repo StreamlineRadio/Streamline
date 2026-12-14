@@ -25,6 +25,8 @@ tracing = "0.1"
 # client that also works against PipeWire's pulse server.
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18.2", features = ["pipewire", "pulseaudio"] }
+# The bindings cpal uses, to read the default sink from PipeWire's metadata (SPK-02).
+pipewire = { version = "0.10.1", features = ["v0_3_53"] }
 
 [dev-dependencies]
 # Tests count allocations on real-time paths instead of aborting.

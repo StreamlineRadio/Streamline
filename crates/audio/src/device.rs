@@ -131,8 +131,7 @@ fn fallback(chosen: AudioHost, in_use: HostId) -> Option<HostFallback> {
 /// The output devices of the chosen host, or of the next one in cpal's order when it isn't
 /// available. Call it again to refresh: cpal has no device-added or device-removed event, and a
 /// host can hand out a snapshot, so every call starts a new host. The null backend has no
-/// devices, and never asks the host. On PipeWire no listed device is the default: cpal's default
-/// there is the `output_default` alias, which `is_listed` leaves out.
+/// devices, and never asks the host. The default is the device `prepare` opens without an id.
 pub fn list_output_devices(
     backend: Backend,
     host: AudioHost,
@@ -141,9 +140,7 @@ pub fn list_output_devices(
         return Ok(Vec::new());
     }
     let (host, _fallback) = open_host(host);
-    let default_id = host
-        .default_output_device()
-        .and_then(|device| device.id().ok());
+    let default_id = default_device(&host).and_then(|device| device.id().ok());
     let devices = host.output_devices().map_err(DeviceError::Host)?;
     Ok(devices
         .filter_map(|device| {
@@ -196,6 +193,43 @@ fn is_listed(_device_id: &DeviceId, _direction: DeviceDirection) -> bool {
     true
 }
 
+/// The device to open when none is stored. SPK-02 binds to a device, never to an alias or plugin
+/// PCM that follows the default: on PipeWire that is the node of the default sink, on ALSA the
+/// first `plughw:` card. PulseAudio's default already is the default sink itself.
+#[cfg(target_os = "linux")]
+fn default_device(host: &cpal::Host) -> Option<cpal::Device> {
+    match host.id() {
+        HostId::PipeWire => {
+            host.device_by_id(&default_sink_id(&crate::pipewire_default::default_sink()?)?)
+        }
+        HostId::Alsa => host.output_devices().ok()?.find(|device| {
+            device
+                .id()
+                .is_ok_and(|device_id| is_default_card(&device_id))
+        }),
+        _ => host.default_output_device(),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_device(host: &cpal::Host) -> Option<cpal::Device> {
+    host.default_output_device()
+}
+
+/// The node that the value of PipeWire's `default.audio.sink` names: `{"name":"<node name>"}`.
+#[cfg(target_os = "linux")]
+fn default_sink_id(metadata_value: &str) -> Option<DeviceId> {
+    let value: serde_json::Value = serde_json::from_str(metadata_value).ok()?;
+    let node_name = value["name"].as_str().filter(|name| !name.is_empty())?;
+    Some(DeviceId::new(HostId::PipeWire, node_name))
+}
+
+/// `plughw:` converts the engine's f32 and resamples, so it opens a card that `hw:` refuses.
+#[cfg(target_os = "linux")]
+fn is_default_card(device_id: &DeviceId) -> bool {
+    device_id.id().starts_with("plughw:")
+}
+
 /// The device with this id, which names its own host, or the default device of the chosen host.
 fn find_device(
     host: AudioHost,
@@ -203,7 +237,7 @@ fn find_device(
 ) -> Result<(cpal::Device, Option<HostFallback>), DeviceError> {
     let Some(text) = device_id else {
         let (host, fallback) = open_host(host);
-        let device = host.default_output_device().ok_or(DeviceError::NoDefault)?;
+        let device = default_device(&host).ok_or(DeviceError::NoDefault)?;
         return Ok((device, fallback));
     };
     let id = DeviceId::from_str(text).map_err(|_| DeviceError::InvalidId(text.to_owned()))?;
@@ -898,6 +932,46 @@ mod tests {
         assert!(!pipewire("output_default", Output));
         assert!(!pipewire("sink_default", Duplex));
         assert!(!pipewire("unknown-node", Unknown));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_opens_the_node_that_the_default_metadata_names() {
+        let device_id = default_sink_id(r#"{"name":"alsa_output.usb-headset.analog-stereo"}"#);
+
+        assert_eq!(
+            device_id.map(|device_id| device_id.to_string()),
+            Some("pipewire:alsa_output.usb-headset.analog-stereo".to_owned())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn metadata_that_names_no_node_has_no_default_sink() {
+        for value in [
+            "",
+            "alsa_output.usb-headset.analog-stereo",
+            "{}",
+            r#"{"name":""}"#,
+            r#"{"name":3}"#,
+        ] {
+            assert_eq!(default_sink_id(value), None, "{value}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_opens_a_card_with_conversions_by_default_and_never_a_plugin_pcm() {
+        let alsa = |name: &str| is_default_card(&DeviceId::new(cpal::HostId::Alsa, name));
+
+        assert!(alsa("plughw:CARD=PCH,DEV=0"));
+        assert!(alsa("plughw:CARD=1,DEV=3"));
+        assert!(!alsa("hw:CARD=PCH,DEV=0"));
+        assert!(!alsa("default"));
+        assert!(!alsa("pulse"));
+        assert!(!alsa("pipewire"));
+        assert!(!alsa("sysdefault:CARD=PCH"));
+        assert!(!alsa("front:CARD=PCH,DEV=0"));
     }
 
     #[cfg(target_os = "linux")]

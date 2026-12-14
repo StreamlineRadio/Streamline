@@ -4908,6 +4908,7 @@ dependencies = [
  "audio_thread_priority",
  "cpal",
  "crossbeam-utils",
+ "pipewire",
  "rtrb",
  "serde_json",
  "streamline-core",

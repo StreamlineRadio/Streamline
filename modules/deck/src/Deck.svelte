@@ -1,8 +1,16 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import { faArrowTrendDown, faPause, faPlay, faXmark } from '@fortawesome/free-solid-svg-icons';
+	import {
+		faArrowTrendDown,
+		faPause,
+		faPlay,
+		faRotateLeft,
+		faXmark
+	} from '@fortawesome/free-solid-svg-icons';
 	import { IconButton } from '@streamline/components';
 	import { m } from './paraglide/messages.js';
+	import { getLocale } from './paraglide/runtime.js';
+	import { gainToDecibels, gainToPosition, positionToGain } from './fader';
 	import { formatTime } from './time';
 	import type { DeckState } from './deck-state';
 
@@ -73,6 +81,21 @@
 			: isPlaying && remaining >= 10 && remaining < 30
 				? 'text-secondary-400'
 				: 'text-primary-200'
+	);
+
+	/** Linear gain 1 is 0 dB. */
+	const UNITY_GAIN = 1;
+	const volume = $derived(deck?.volume ?? UNITY_GAIN);
+	const volumeLabel = $derived(
+		volume === 0
+			? m.deck_volume_silent()
+			: m.deck_volume_db({
+					decibels: new Intl.NumberFormat(getLocale(), {
+						minimumFractionDigits: 1,
+						maximumFractionDigits: 1,
+						signDisplay: 'exceptZero'
+					}).format(gainToDecibels(volume))
+				})
 	);
 
 	const sideLabel = 'text-[0.5rem] leading-none tracking-widest text-primary-400 uppercase';
@@ -224,8 +247,14 @@
 		</div>
 
 		<div class="flex gap-1.5 py-1 pr-1">
-			<div class="flex w-5 flex-col items-center gap-1">
+			<div class="flex w-10 flex-col items-center gap-1">
 				<span class={sideLabel}>{m.deck_volume_short()}</span>
+				<span
+					data-testid="deck-volume"
+					class="font-mono text-[0.5rem] leading-none whitespace-nowrap text-primary-200 tabular-nums"
+				>
+					{volumeLabel}
+				</span>
 				<div class="relative min-h-0 w-5 flex-1" bind:clientHeight={volumeTrackHeight}>
 					<!-- Turned upright by hand: WebKitGTK ignores writing-mode on a range input. -->
 					<input
@@ -233,13 +262,21 @@
 						min="0"
 						max="1"
 						step="0.01"
-						value={deck.volume}
+						value={gainToPosition(volume)}
 						aria-label={m.deck_volume()}
+						aria-valuetext={volumeLabel}
 						class="absolute bottom-0 left-full h-5 origin-bottom-left -rotate-90 cursor-pointer accent-secondary-500"
 						style:width="{volumeTrackHeight}px"
-						oninput={(event) => onvolume(sliderValue(event))}
+						oninput={(event) => onvolume(positionToGain(sliderValue(event)))}
+						ondblclick={() => onvolume(UNITY_GAIN)}
 					/>
 				</div>
+				<IconButton
+					icon={faRotateLeft}
+					title={m.deck_volume_reset()}
+					size="xs"
+					onclick={() => onvolume(UNITY_GAIN)}
+				/>
 			</div>
 			{#if meter}
 				<div class="flex w-3 flex-col gap-1">

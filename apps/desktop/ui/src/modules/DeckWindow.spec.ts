@@ -109,12 +109,12 @@ describe('DeckWindow', () => {
 			target: { value: '1.5' }
 		});
 		await fireEvent.input(screen.getByRole('slider', { name: 'Volume' }), {
-			target: { value: '0.5' }
+			target: { value: '1' }
 		});
 
 		expect(commands.deckPlay).toHaveBeenCalledOnce();
 		expect(commands.deckSeek).toHaveBeenCalledExactlyOnceWith(1.5);
-		expect(commands.deckSetVolume).toHaveBeenCalledExactlyOnceWith(0.5);
+		expect(commands.deckSetVolume).toHaveBeenCalledExactlyOnceWith(10 ** (3 / 20));
 	});
 
 	it('shows the position of the deck again when the host refuses a seek', async () => {

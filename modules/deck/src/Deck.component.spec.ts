@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import Deck from './Deck.svelte';
 import type { DeckState } from './deck-state';
+import { MAX_GAIN } from './fader';
 
 const loaded: DeckState = {
 	song: { title: 'Song Title', artist: 'The Artist' },
@@ -11,7 +12,7 @@ const loaded: DeckState = {
 	isReady: true,
 	isPlaying: false,
 	isBuffering: false,
-	volume: 0.8
+	volume: 1
 };
 
 const empty: DeckState = { ...loaded, song: null, duration: 0, position: 0, isReady: false };
@@ -250,14 +251,83 @@ describe('Deck', () => {
 		}
 	});
 
-	it('sets the volume from its slider', async () => {
-		const { onvolume } = renderDeck(loaded);
-		const slider = screen.getByRole('slider', { name: 'Volume' });
-		expect(slider).toHaveValue('0.8');
+	describe('the volume fader', () => {
+		const fader = () => screen.getByRole('slider', { name: 'Volume' });
+		const label = () => screen.getByTestId('deck-volume');
 
-		await fireEvent.input(slider, { target: { value: '0.5' } });
+		it('shows the volume in dB, and no percent', async () => {
+			const { container, rerender } = renderDeck(loaded);
+			expect(label()).toHaveTextContent('0.0 dB');
 
-		expect(onvolume).toHaveBeenCalledExactlyOnceWith(0.5);
+			await rerender({ deck: { ...loaded, volume: 0.5 } });
+			expect(label()).toHaveTextContent('-6.0 dB');
+			await rerender({ deck: { ...loaded, volume: 1.2 } });
+			expect(label()).toHaveTextContent('+1.6 dB');
+			await rerender({ deck: { ...loaded, volume: MAX_GAIN } });
+			expect(label()).toHaveTextContent('+3.0 dB');
+			await rerender({ deck: { ...loaded, volume: 0 } });
+			expect(label()).toHaveTextContent('-inf');
+			expect(container.textContent).not.toContain('%');
+		});
+
+		it('writes the dB the way the language does', () => {
+			const languages = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['nl-NL']);
+			try {
+				renderDeck({ ...loaded, volume: 0.5 });
+
+				expect(label()).toHaveTextContent('-6,0 dB');
+				expect(screen.getByRole('button', { name: 'Volume terugzetten op 0 dB' })).toBeVisible();
+			} finally {
+				languages.mockRestore();
+			}
+		});
+
+		it('tells a screen reader the volume in dB', async () => {
+			const { rerender } = renderDeck({ ...loaded, volume: 0.5 });
+
+			expect(fader()).toHaveAttribute('aria-valuetext', '-6.0 dB');
+			await rerender({ deck: { ...loaded, volume: 0 } });
+			expect(fader()).toHaveAttribute('aria-valuetext', '-inf');
+		});
+
+		it('puts the fader where the dB curve has the volume: 0 dB three quarters up', async () => {
+			const { rerender } = renderDeck(loaded);
+			expect(fader()).toHaveValue('0.75');
+
+			await rerender({ deck: { ...loaded, volume: 0 } });
+			expect(fader()).toHaveValue('0');
+			await rerender({ deck: { ...loaded, volume: MAX_GAIN } });
+			expect(fader()).toHaveValue('1');
+		});
+
+		it('sets the gain the dB curve has for the position of the fader', async () => {
+			const { onvolume } = renderDeck(loaded);
+
+			await fireEvent.input(fader(), { target: { value: '0.4' } });
+			await fireEvent.input(fader(), { target: { value: '1' } });
+			await fireEvent.input(fader(), { target: { value: '0' } });
+
+			expect(onvolume).toHaveBeenCalledTimes(3);
+			expect(onvolume.mock.calls[0][0]).toBeCloseTo(10 ** (-30 / 20), 10);
+			expect(onvolume).toHaveBeenNthCalledWith(2, MAX_GAIN);
+			expect(onvolume).toHaveBeenNthCalledWith(3, 0);
+		});
+
+		it('goes back to 0 dB with the reset button', async () => {
+			const { onvolume } = renderDeck({ ...loaded, volume: 0.3 });
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Reset volume to 0 dB' }));
+
+			expect(onvolume).toHaveBeenCalledExactlyOnceWith(1);
+		});
+
+		it('goes back to 0 dB with a double-click on the fader', async () => {
+			const { onvolume } = renderDeck({ ...loaded, volume: 0.3 });
+
+			await fireEvent.dblClick(fader());
+
+			expect(onvolume).toHaveBeenCalledExactlyOnceWith(1);
+		});
 	});
 
 	it('warns while a playing song nears its end', async () => {

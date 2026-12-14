@@ -72,6 +72,7 @@ export const startStream = (
 			channels: 2,
 			host: icecast.host,
 			port: icecast.port,
+			tls: false,
 			mount,
 			passwordRef: secretRef,
 			publicListing: false

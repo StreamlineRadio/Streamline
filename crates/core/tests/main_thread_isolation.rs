@@ -164,12 +164,13 @@ fn an_open_quit_dialog_does_not_disturb_the_stream() {
     let [dialog_id] = open_dialog_ids(&store)[..] else {
         panic!("one dialog is still open");
     };
+    assert_eq!(report.late_ticks, 0, "no tick was late");
+    let fewest_ticks = DIALOG_OPEN.as_millis() / LATE.as_millis();
     assert!(
-        report.ticks > 100,
-        "the producer ran: {} ticks",
+        u128::from(report.ticks) >= fewest_ticks,
+        "the producer ran: {} ticks, at least {fewest_ticks} when none is late",
         report.ticks
     );
-    assert_eq!(report.late_ticks, 0, "no tick was late");
     assert!(!report.went_off_air, "the stream stayed on air and running");
     assert!(dialogs.shown(dialog_id));
     assert!(dialogs.answer(dialog_id, "quit".into()));

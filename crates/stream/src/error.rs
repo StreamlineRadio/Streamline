@@ -23,8 +23,7 @@ pub enum StreamError {
     /// The connection failed, timed out or dropped.
     #[error("network error: {0}")]
     Network(String),
-    /// The TLS handshake or certificate check failed. Nothing returns this yet: the Icecast
-    /// client speaks plain HTTP.
+    /// The TLS handshake or certificate check failed, or the server doesn't speak TLS.
     #[error("TLS error: {0}")]
     Tls(String),
     /// The server answered with something this client doesn't expect.

@@ -8,9 +8,9 @@ const {
 	layoutActive,
 	dialogAnswer,
 	dialogShown,
-	settingsSet,
 	storeSubscribe,
 	storeAck,
+	settingsSet,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
@@ -18,9 +18,9 @@ const {
 	layoutActive: vi.fn(),
 	dialogAnswer: vi.fn(),
 	dialogShown: vi.fn(),
-	settingsSet: vi.fn(),
 	storeSubscribe: vi.fn(),
 	storeAck: vi.fn(),
+	settingsSet: vi.fn(),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -31,9 +31,9 @@ vi.mock('./lib/bindings', () => ({
 		layoutActive,
 		dialogAnswer,
 		dialogShown,
-		settingsSet,
 		storeSubscribe,
-		storeAck
+		storeAck,
+		settingsSet
 	}
 }));
 vi.mock('@tauri-apps/api/core', () => ({
@@ -46,11 +46,11 @@ describe('App', () => {
 	beforeEach(() => {
 		appVersion.mockResolvedValue('1.2.3');
 		audioHosts.mockResolvedValue(['auto', 'pipewire', 'pulseaudio', 'alsa']);
-		settingsSet.mockResolvedValue(null);
 		layoutActive.mockResolvedValue(null);
 		dialogAnswer.mockResolvedValue(true);
 		dialogShown.mockResolvedValue(true);
 		storeAck.mockResolvedValue(undefined);
+		settingsSet.mockResolvedValue(null);
 		subscriptions.length = 0;
 		storeSubscribe.mockImplementation(async (onMessage, onLive) => {
 			subscriptions.push([onMessage, onLive]);
@@ -144,6 +144,80 @@ describe('App', () => {
 			render(App);
 
 			expect(await screen.findByRole('combobox', { name: 'Audio host' })).toHaveValue('auto');
+		});
+	});
+
+	describe('the snap windows switch', () => {
+		const hostSends = async (messages: unknown[]) => {
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage(messages);
+		};
+
+		const settingsSnapshot = (snapWindows: boolean) => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq: 1,
+			entries: [
+				{
+					instance: 'host',
+					interface: 'streamline:settings@1',
+					state: { 'ui.snapWindows': snapWindows }
+				}
+			]
+		});
+
+		it('is on until the host says otherwise', () => {
+			render(App);
+
+			expect(screen.getByRole('switch', { name: 'Snap windows' })).toBeChecked();
+		});
+
+		it('shows the setting the host has', async () => {
+			render(App);
+
+			await hostSends([settingsSnapshot(false)]);
+
+			await vi.waitFor(() =>
+				expect(screen.getByRole('switch', { name: 'Snap windows' })).not.toBeChecked()
+			);
+		});
+
+		it('switches the setting off and on in the host', async () => {
+			render(App);
+			await hostSends([settingsSnapshot(true)]);
+			const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
+
+			await fireEvent.click(snapSwitch);
+			expect(settingsSet).toHaveBeenLastCalledWith('ui.snapWindows', false);
+
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'patch',
+					epoch: 1,
+					seq: 2,
+					instance: 'host',
+					interface: 'streamline:settings@1',
+					changes: { 'ui.snapWindows': false }
+				}
+			]);
+			await vi.waitFor(() => expect(snapSwitch).not.toBeChecked());
+
+			await fireEvent.click(snapSwitch);
+			expect(settingsSet).toHaveBeenLastCalledWith('ui.snapWindows', true);
+		});
+
+		it('warns in the console and goes back to the setting when the host does not take the change', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			settingsSet.mockRejectedValue(new Error('no IPC'));
+			render(App);
+			const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
+
+			await fireEvent.click(snapSwitch);
+
+			await vi.waitFor(() =>
+				expect(warn).toHaveBeenCalledWith('cannot save the snap setting', new Error('no IPC'))
+			);
+			expect(snapSwitch).toBeChecked();
 		});
 	});
 

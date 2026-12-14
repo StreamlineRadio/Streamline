@@ -49,6 +49,10 @@ pub enum SettingKey {
     SecretsFileFallback,
     #[serde(rename = "updates.autoCheck")]
     UpdatesAutoCheck,
+    /// Whether module windows snap to each other, the workspace edges and the grid while they
+    /// are dragged or resized.
+    #[serde(rename = "ui.snapWindows")]
+    UiSnapWindows,
 }
 
 /// The values of `audio.host`. Auto is cpal's order: PipeWire when its daemon runs, then
@@ -129,12 +133,13 @@ impl From<streamline_db::Error> for SettingsError {
 }
 
 impl SettingKey {
-    const ALL: [SettingKey; 5] = [
+    const ALL: [SettingKey; 6] = [
         SettingKey::AudioClock,
         SettingKey::AudioBufferFrames,
         SettingKey::AudioHost,
         SettingKey::SecretsFileFallback,
         SettingKey::UpdatesAutoCheck,
+        SettingKey::UiSnapWindows,
     ];
 
     /// The name the key has in the database, the store and the UI.
@@ -145,6 +150,7 @@ impl SettingKey {
             SettingKey::AudioHost => "audio.host",
             SettingKey::SecretsFileFallback => "secrets.fileFallback",
             SettingKey::UpdatesAutoCheck => "updates.autoCheck",
+            SettingKey::UiSnapWindows => "ui.snapWindows",
         }
     }
 
@@ -152,7 +158,9 @@ impl SettingKey {
         match self {
             SettingKey::AudioClock | SettingKey::AudioHost => FieldType::String,
             SettingKey::AudioBufferFrames => FieldType::Number,
-            SettingKey::SecretsFileFallback | SettingKey::UpdatesAutoCheck => FieldType::Bool,
+            SettingKey::SecretsFileFallback
+            | SettingKey::UpdatesAutoCheck
+            | SettingKey::UiSnapWindows => FieldType::Bool,
         }
     }
 
@@ -165,7 +173,9 @@ impl SettingKey {
                 Some(SettingValue::Text(AudioHost::default().as_str().to_owned()))
             }
             SettingKey::SecretsFileFallback => None,
-            SettingKey::UpdatesAutoCheck => Some(SettingValue::Bool(true)),
+            SettingKey::UpdatesAutoCheck | SettingKey::UiSnapWindows => {
+                Some(SettingValue::Bool(true))
+            }
         }
     }
 
@@ -203,12 +213,17 @@ impl SettingKey {
             }
             (SettingKey::AudioHost, _) => invalid("auto, pipewire, pulseaudio or alsa"),
             (
-                SettingKey::SecretsFileFallback | SettingKey::UpdatesAutoCheck,
+                SettingKey::SecretsFileFallback
+                | SettingKey::UpdatesAutoCheck
+                | SettingKey::UiSnapWindows,
                 SettingValue::Bool(_),
             ) => Ok(()),
-            (SettingKey::SecretsFileFallback | SettingKey::UpdatesAutoCheck, _) => {
-                invalid("true or false")
-            }
+            (
+                SettingKey::SecretsFileFallback
+                | SettingKey::UpdatesAutoCheck
+                | SettingKey::UiSnapWindows,
+                _,
+            ) => invalid("true or false"),
         }
     }
 
@@ -217,9 +232,9 @@ impl SettingKey {
         let value = match self {
             SettingKey::AudioClock | SettingKey::AudioHost => SettingValue::Text(stored.to_owned()),
             SettingKey::AudioBufferFrames => SettingValue::Integer(stored.parse().ok()?),
-            SettingKey::SecretsFileFallback | SettingKey::UpdatesAutoCheck => {
-                SettingValue::Bool(stored.parse().ok()?)
-            }
+            SettingKey::SecretsFileFallback
+            | SettingKey::UpdatesAutoCheck
+            | SettingKey::UiSnapWindows => SettingValue::Bool(stored.parse().ok()?),
         };
         self.check(&value).ok()?;
         Some(value)
@@ -464,7 +479,8 @@ mod tests {
                 "audio.bufferFrames": 256,
                 "audio.host": "auto",
                 "secrets.fileFallback": null,
-                "updates.autoCheck": true
+                "updates.autoCheck": true,
+                "ui.snapWindows": true
             })
             .as_object()
             .unwrap()
@@ -480,6 +496,10 @@ mod tests {
         );
         assert_eq!(
             settings.get(SettingKey::UpdatesAutoCheck).unwrap(),
+            Some(SettingValue::Bool(true))
+        );
+        assert_eq!(
+            settings.get(SettingKey::UiSnapWindows).unwrap(),
             Some(SettingValue::Bool(true))
         );
         assert_eq!(settings.get(SettingKey::SecretsFileFallback).unwrap(), None);
@@ -529,6 +549,10 @@ mod tests {
             .settings
             .set(SettingKey::AudioClock, text("alsa:usb-0"))
             .unwrap();
+        fixture
+            .settings
+            .set(SettingKey::UiSnapWindows, SettingValue::Bool(false))
+            .unwrap();
 
         let (store, settings) = fixture.restart();
 
@@ -537,6 +561,10 @@ mod tests {
             Some(SettingValue::Bool(false))
         );
         assert_eq!(published(&store)["audio.clock"], json!("alsa:usb-0"));
+        assert_eq!(
+            settings.get(SettingKey::UiSnapWindows).unwrap(),
+            Some(SettingValue::Bool(false))
+        );
         assert_eq!(
             fixture.stored("updates.autoCheck").as_deref(),
             Some("false")
@@ -565,6 +593,8 @@ mod tests {
             (SettingKey::AudioHost, text("PipeWire")),
             (SettingKey::AudioHost, text("")),
             (SettingKey::AudioHost, SettingValue::Integer(1)),
+            (SettingKey::UiSnapWindows, text("true")),
+            (SettingKey::UiSnapWindows, SettingValue::Integer(1)),
         ];
 
         for (key, value) in refused {
@@ -679,6 +709,7 @@ mod tests {
         let fixture = Fixture::new();
         fixture.write_row("audio.bufferFrames", "5000");
         fixture.write_row("updates.autoCheck", "maybe");
+        fixture.write_row("ui.snapWindows", "2");
         fixture.write_row("audio.clock", "");
         fixture.write_row("audio.host", "jack");
         fixture.write_row("secrets.fileFallback", "perhaps");
@@ -693,7 +724,8 @@ mod tests {
                 "audio.bufferFrames": 256,
                 "audio.host": "auto",
                 "secrets.fileFallback": null,
-                "updates.autoCheck": true
+                "updates.autoCheck": true,
+                "ui.snapWindows": true
             })
             .as_object()
             .unwrap()

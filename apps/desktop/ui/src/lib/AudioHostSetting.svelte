@@ -26,7 +26,7 @@
 </script>
 
 {#if hosts.length > 1}
-	<div class="flex items-end gap-3 px-4 pt-2">
+	<div class="flex items-end gap-3">
 		<p class="pb-2 text-xs text-primary-400">{m.settings_audio_host_hint()}</p>
 		<div class="w-40">
 			<SelectField label={m.settings_audio_host()} bind:value={() => current, choose}>

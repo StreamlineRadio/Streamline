@@ -157,6 +157,7 @@ mod tests {
             genre: None,
             url: None,
             public_listing: false,
+            tls: false,
             bitrate_kbps: 128,
             sample_rate: 48_000,
             channels: 2,

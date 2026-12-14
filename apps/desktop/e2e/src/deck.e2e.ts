@@ -112,7 +112,7 @@ describe('the deck in the app', () => {
 		await app?.stop();
 	});
 
-	it('sets the volume when the volume slider is dragged with the mouse', async () => {
+	const volumeTrack = async () => {
 		const track = await app.ui.executeScript<{
 			x: number;
 			y: number;
@@ -122,11 +122,13 @@ describe('the deck in the app', () => {
 			`const { x, y, width, height } = document.querySelector('input[aria-label="Volume"]').getBoundingClientRect();
 			return { x, y, width, height };`
 		);
-		const middle = { x: track.x + track.width / 2, y: track.y + track.height / 2 };
+		return { ...track, middle: { x: track.x + track.width / 2, y: track.y + track.height / 2 } };
+	};
 
-		await app.ui.drag({ x: middle.x, y: track.y + 8 }, middle);
-
-		const volume = await waitUntil(
+	const dragVolumeDown = async () => {
+		const track = await volumeTrack();
+		await app.ui.drag({ x: track.middle.x, y: track.y + 8 }, track.middle);
+		return waitUntil(
 			'the volume to change',
 			async () => {
 				const { volume } = await deckState();
@@ -134,7 +136,31 @@ describe('the deck in the app', () => {
 			},
 			STATE_TIMEOUT_MS
 		);
-		assert.ok(volume > 0.35 && volume < 0.65, `the volume is ${volume}, not about half`);
+	};
+
+	it('sets the volume when the volume slider is dragged with the mouse, in dB', async () => {
+		const volume = await dragVolumeDown();
+
+		const decibels = 20 * Math.log10(volume);
+		assert.ok(decibels > -35 && decibels < -8, `the volume is ${decibels} dB, not about halfway`);
+		assert.match(await text('deck-volume'), /^\s*-\d+\.\d dB\s*$/);
+		assert.ok(!(await text('deck-volume')).includes('%'));
+	});
+
+	it('goes back to 0 dB with the reset button', async () => {
+		await app.ui.click('button[title="Reset volume to 0 dB"]');
+
+		await waitUntil('the volume to be 0 dB', async () => (await deckState()).volume === 1);
+		assert.equal((await text('deck-volume')).trim(), '0.0 dB');
+	});
+
+	it('goes back to 0 dB with a double-click on the fader', async () => {
+		await dragVolumeDown();
+
+		await app.ui.doubleClick((await volumeTrack()).middle);
+
+		await waitUntil('the volume to be 0 dB', async () => (await deckState()).volume === 1);
+		assert.equal((await text('deck-volume')).trim(), '0.0 dB');
 	});
 
 	it('counts the remaining time down to the end of the fade while it fades out', async () => {

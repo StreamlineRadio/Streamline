@@ -82,6 +82,28 @@ export class Session {
 		});
 	}
 
+	/** Presses and releases the left mouse button twice at `at`, in viewport pixels. */
+	async doubleClick(at: { x: number; y: number }): Promise<void> {
+		const click = [
+			{ type: 'pointerDown', button: 0 },
+			{ type: 'pointerUp', button: 0 }
+		];
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'pointer',
+					id: 'mouse',
+					parameters: { pointerType: 'mouse' },
+					actions: [
+						{ type: 'pointerMove', duration: 0, x: Math.round(at.x), y: Math.round(at.y) },
+						...click,
+						...click
+					]
+				}
+			]
+		});
+	}
+
 	executeScript<T>(script: string, ...args: unknown[]): Promise<T> {
 		return send('POST', `${this.#url}/execute/sync`, { script, args });
 	}

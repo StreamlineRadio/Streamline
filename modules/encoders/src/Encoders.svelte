@@ -49,18 +49,28 @@
 
 	onMount(reload);
 
-	async function toggle(encoder: SavedEncoder) {
+	async function start(encoder: SavedEncoder) {
 		startErrors.delete(encoder.encoderId);
-		if (isActive(host.status(encoder.encoderId))) {
-			await host.stop(encoder.encoderId).catch((err) => console.warn('cannot stop', err));
-			return;
-		}
 		try {
 			await host.start($state.snapshot(encoder));
 		} catch (err) {
 			const text = isEncoderError(err) ? startErrorText(err) : m.encoders_start_failed();
 			startErrors.set(encoder.encoderId, text);
 		}
+	}
+
+	async function toggle(encoder: SavedEncoder) {
+		if (isActive(host.status(encoder.encoderId))) {
+			startErrors.delete(encoder.encoderId);
+			await host.stop(encoder.encoderId).catch((err) => console.warn('cannot stop', err));
+			return;
+		}
+		await start(encoder);
+	}
+
+	/** Starting an id that runs replaces its stream, so a saved edit takes effect right away. */
+	async function restartIfActive(encoder: SavedEncoder) {
+		if (isActive(host.status(encoder.encoderId))) await start(encoder);
 	}
 
 	async function confirmDelete(encoder: SavedEncoder) {
@@ -237,6 +247,7 @@
 		{host}
 		encoder={editing ?? undefined}
 		running={editing !== null && isActive(host.status(editing.encoderId))}
+		onSaved={restartIfActive}
 		onClose={closeModal}
 	/>
 {/if}

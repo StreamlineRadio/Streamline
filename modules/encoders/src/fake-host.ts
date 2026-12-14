@@ -1,3 +1,4 @@
+import { within } from '@testing-library/svelte';
 import { vi } from 'vitest';
 import { SvelteMap } from 'svelte/reactivity';
 import type { EncoderStatus, EncodersHost, SavedEncoder } from './types';
@@ -53,4 +54,10 @@ export function liveStatus(overrides: Partial<EncoderStatus> = {}): EncoderStatu
 		bufferedSeconds: 0.2,
 		...overrides
 	};
+}
+
+export function fieldInput(container: HTMLElement, label: string): HTMLInputElement {
+	const element = within(container).getByText(label).closest('label')?.querySelector('input');
+	if (!element) throw new Error(`no input labelled ${label}`);
+	return element;
 }

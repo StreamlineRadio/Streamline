@@ -62,6 +62,44 @@ describe('EncoderModal', () => {
 		expect(input(baseElement, 'Password').value).toBe('');
 	});
 
+	it('hands the saved encoder to onSaved once its password is stored, before it closes', async () => {
+		const { host } = fakeHost();
+		const onSaved = vi.fn();
+		const onClose = vi.fn();
+		const encoder = savedEncoder({ username: 'source' });
+		const { getByText, baseElement } = render(EncoderModal, { host, encoder, onSaved, onClose });
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() => expect(onClose).toHaveBeenCalled());
+		expect(onSaved).toHaveBeenCalledExactlyOnceWith(encoder);
+		expect(host.storePassword.mock.invocationCallOrder[0]).toBeLessThan(
+			onSaved.mock.invocationCallOrder[0]
+		);
+		expect(onSaved.mock.invocationCallOrder[0]).toBeLessThan(onClose.mock.invocationCallOrder[0]);
+	});
+
+	it('does not call onSaved when the password is not stored', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockRejectedValueOnce(new Error('keychain failed'));
+		const onSaved = vi.fn();
+		const { getByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onSaved,
+			onClose: vi.fn()
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() =>
+			expect(getByText("Streamline couldn't store the password.")).toBeInTheDocument()
+		);
+		expect(onSaved).not.toHaveBeenCalled();
+	});
+
 	it('saves with TLS on once the checkbox is checked', async () => {
 		const { host } = fakeHost();
 		const { getByText, getByRole } = render(EncoderModal, {

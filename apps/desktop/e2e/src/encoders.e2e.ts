@@ -14,6 +14,7 @@ const STREAM_TIMEOUT_MS = 20_000;
  */
 const ANSWER_TIMEOUT_MS = 120_000;
 const MOUNT = uniqueMount('encoders');
+const EDITED_MOUNT = uniqueMount('encoders-edited');
 const CARD = 'li[data-encoder-id]';
 /** The time and a size that is not zero, in any unit and with a thousands separator: 512 B, 1,000 KB, 1 MB. */
 const DATA_SHOWN = /Time\s*\d\d:\d\d:\d\d\s+Data\s*[1-9][\d.,]*\s(?:B|KB|MB|GB)\b/;
@@ -157,6 +158,47 @@ await describeWithIcecast('the encoders module', (icecast) => {
 	);
 
 	it(
+		'restarts a running encoder on the edited mount when it is saved',
+		{ timeout: 2 * ANSWER_TIMEOUT_MS + 60_000 },
+		async () => {
+			assert.ok(await press('Start'));
+			await waitUntil(
+				'the encoder to go live',
+				async () => (await cardState()) === 'live',
+				ANSWER_TIMEOUT_MS
+			);
+			await waitUntil(
+				'the first mount on the server',
+				() => mountIsLive(icecast, MOUNT),
+				STREAM_TIMEOUT_MS
+			);
+
+			assert.ok(await press('Edit'));
+			await fill('Mount', EDITED_MOUNT);
+			assert.ok(await press('Save'));
+
+			await waitUntil(
+				'the edited mount on the server',
+				() => mountIsLive(icecast, EDITED_MOUNT),
+				ANSWER_TIMEOUT_MS
+			);
+			await waitUntil(
+				'the first mount to go away',
+				async () => !(await mountIsLive(icecast, MOUNT)),
+				STREAM_TIMEOUT_MS
+			);
+			await waitUntil(
+				'the encoder to be live again',
+				async () => (await cardState()) === 'live',
+				STREAM_TIMEOUT_MS
+			);
+
+			assert.ok(await press('Stop'));
+			await waitUntil('the encoder to stop', async () => (await cardState()) === 'stopped');
+		}
+	);
+
+	it(
 		'shows the auth error for a wrong password and stops retrying',
 		{ timeout: ANSWER_TIMEOUT_MS + 60_000 },
 		async () => {
@@ -173,7 +215,7 @@ await describeWithIcecast('the encoders module', (icecast) => {
 			await sleep(3_000);
 
 			assert.equal(await cardState(), 'failed');
-			assert.ok(!(await mountIsLive(icecast, MOUNT)));
+			assert.ok(!(await mountIsLive(icecast, EDITED_MOUNT)));
 		}
 	);
 

@@ -5,7 +5,7 @@ import { flushSync } from 'svelte';
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
 
 import Encoders from './Encoders.svelte';
-import { fakeHost, liveStatus, savedEncoder } from './fake-host';
+import { fakeHost, fieldInput, liveStatus, savedEncoder } from './fake-host';
 
 async function renderWith(...saved: ReturnType<typeof savedEncoder>[]) {
 	const fake = fakeHost(saved);
@@ -147,7 +147,116 @@ describe('Encoders', () => {
 		await fireEvent.click(await findByTitle('Edit'));
 
 		expect(
-			getByText('This encoder is running. The changes apply the next time it starts.')
+			getByText('This encoder is running. Saving restarts it with the changes.')
+		).toBeInTheDocument();
+	});
+
+	it('restarts a running encoder with the saved config once its new password is stored', async () => {
+		const { findByTitle, host, statuses, getByText, getByRole } = await renderWith(
+			savedEncoder({ username: 'source' })
+		);
+		statuses.set('main', liveStatus());
+		flushSync();
+		await fireEvent.click(await findByTitle('Edit'));
+
+		await fireEvent.input(fieldInput(getByRole('dialog'), 'Mount'), {
+			target: { value: '/changed' }
+		});
+		await fireEvent.input(fieldInput(getByRole('dialog'), 'Password'), {
+			target: { value: 'hackme' }
+		});
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() =>
+			expect(host.start).toHaveBeenCalledExactlyOnceWith(
+				savedEncoder({ username: 'source', mount: '/changed' })
+			)
+		);
+		expect(host.save).toHaveBeenCalledExactlyOnceWith(
+			savedEncoder({ username: 'source', mount: '/changed' })
+		);
+		expect(host.storePassword).toHaveBeenCalledWith('encoder:main', 'hackme');
+		expect(host.save.mock.invocationCallOrder[0]).toBeLessThan(
+			host.storePassword.mock.invocationCallOrder[0]
+		);
+		expect(host.storePassword.mock.invocationCallOrder[0]).toBeLessThan(
+			host.start.mock.invocationCallOrder[0]
+		);
+		expect(host.stop).not.toHaveBeenCalled();
+	});
+
+	it('restarts an encoder that is still reconnecting', async () => {
+		const { findByTitle, host, statuses, getByText } = await renderWith(
+			savedEncoder({ username: 'source' })
+		);
+		statuses.set('main', liveStatus({ state: 'reconnecting', lastError: 'auth' }));
+		flushSync();
+		await fireEvent.click(await findByTitle('Edit'));
+
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() =>
+			expect(host.start).toHaveBeenCalledExactlyOnceWith(savedEncoder({ username: 'source' }))
+		);
+	});
+
+	it.each(['stopped', 'failed'] as const)(
+		'does not start a %s encoder when it is saved',
+		async (state) => {
+			const { findByTitle, host, statuses, getByText } = await renderWith(savedEncoder());
+			statuses.set('main', liveStatus({ state }));
+			flushSync();
+			await fireEvent.click(await findByTitle('Edit'));
+
+			await fireEvent.click(getByText('Save'));
+
+			await waitFor(() => expect(host.list).toHaveBeenCalledTimes(2));
+			expect(host.save).toHaveBeenCalledOnce();
+			expect(host.start).not.toHaveBeenCalled();
+		}
+	);
+
+	it('does not start an encoder that is added', async () => {
+		const { findByTitle, host, getByText, getByRole } = await renderWith();
+		await fireEvent.click(await findByTitle('Add encoder'));
+
+		await fireEvent.input(fieldInput(getByRole('dialog'), 'Name'), { target: { value: 'New' } });
+		await fireEvent.input(fieldInput(getByRole('dialog'), 'Host'), {
+			target: { value: 'radio.example' }
+		});
+		await fireEvent.input(fieldInput(getByRole('dialog'), 'Password'), {
+			target: { value: 'hackme' }
+		});
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() => expect(host.list).toHaveBeenCalledTimes(2));
+		expect(host.start).not.toHaveBeenCalled();
+	});
+
+	it('does not restart an encoder when the save is refused', async () => {
+		const { findByTitle, host, statuses, getByText, findByText } = await renderWith(savedEncoder());
+		statuses.set('main', liveStatus());
+		flushSync();
+		host.save.mockRejectedValueOnce({ kind: 'failed', message: 'disk full' });
+		await fireEvent.click(await findByTitle('Edit'));
+
+		await fireEvent.click(getByText('Save'));
+
+		expect(await findByText("Streamline couldn't save the encoder.")).toBeInTheDocument();
+		expect(host.start).not.toHaveBeenCalled();
+	});
+
+	it('says on the card why the restart did not start', async () => {
+		const { findByTitle, host, statuses, getByText, findByText } = await renderWith(savedEncoder());
+		statuses.set('main', liveStatus());
+		flushSync();
+		host.start.mockRejectedValueOnce({ kind: 'noEngine' });
+		await fireEvent.click(await findByTitle('Edit'));
+
+		await fireEvent.click(getByText('Save'));
+
+		expect(
+			await findByText('Streamline runs without audio, so no encoder can start.')
 		).toBeInTheDocument();
 	});
 });

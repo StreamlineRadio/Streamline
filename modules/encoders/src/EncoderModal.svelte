@@ -24,9 +24,11 @@
 		/** Leave it out to add a new encoder. */
 		encoder?: SavedEncoder;
 		running?: boolean;
+		/** Called once the config and its new password, if any, are stored. */
+		onSaved?: (encoder: SavedEncoder) => void;
 		onClose: () => void;
 	}
-	const { host, encoder, running = false, onClose }: Props = $props();
+	const { host, encoder, running = false, onSaved, onClose }: Props = $props();
 
 	const FORM_FIELDS = new Set([
 		'name',
@@ -136,17 +138,22 @@
 		}
 	}
 
+	function finish() {
+		onSaved?.(draft());
+		onClose();
+	}
+
 	// The password goes to the host and is then dropped: the module never reads one back.
 	async function storePassword() {
 		if (password === '') {
-			onClose();
+			finish();
 			return;
 		}
 		try {
 			await host.storePassword(passwordRef, password);
 			hasPassword = true;
 			password = '';
-			onClose();
+			finish();
 		} catch (err) {
 			if (hasKind(err) && err.kind === 'noKeychain') isAskingFallback = true;
 			else fieldErrors = { password: m.encoders_error_password_not_saved() };

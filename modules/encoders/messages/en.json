@@ -45,7 +45,7 @@
 	"encoders_modal_new": "New encoder",
 	"encoders_modal_edit": "Edit encoder",
 	"encoders_modal_untitled": "Untitled encoder",
-	"encoders_modal_running_note": "This encoder is running. The changes apply the next time it starts.",
+	"encoders_modal_running_note": "This encoder is running. Saving restarts it with the changes.",
 	"encoders_section_server": "Server",
 	"encoders_section_audio": "Audio",
 	"encoders_section_station": "Station",

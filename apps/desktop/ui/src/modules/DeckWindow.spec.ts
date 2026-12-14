@@ -221,7 +221,7 @@ describe('DeckWindow', () => {
 		drop(['/music/a.wav', '/music/b.wav'], 40, 30);
 
 		expect(document.elementFromPoint).toHaveBeenCalledWith(40, 30);
-		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav');
+		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', false);
 	});
 
 	it('says in the deck why a file dropped on a playing deck did not load', async () => {

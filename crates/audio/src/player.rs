@@ -98,6 +98,11 @@ impl PlayerHandle {
 
     pub fn pause(&self) {
         self.state.play.store(false, Ordering::Relaxed);
+        self.cancel_fade();
+    }
+
+    /// Drops a fade-out that runs or is asked for, and the song plays on at full volume.
+    pub fn cancel_fade(&self) {
         self.state.fade_request.store(0, Ordering::Relaxed);
         self.state.pauses.fetch_add(1, Ordering::Relaxed);
     }
@@ -592,6 +597,22 @@ mod tests {
         graph.render();
 
         assert_eq!(*graph.output(), ramp_block(BLOCK_FRAMES as u64));
+        assert_eq!(player.faded(), 0);
+    }
+
+    #[test]
+    fn cancelling_a_fade_lets_the_song_play_on_at_full_volume_without_a_pause() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
+        player.play();
+        player.fade_out(Duration::from_secs(1));
+        graph.render();
+
+        player.cancel_fade();
+        graph.render();
+
+        assert_eq!(*graph.output(), ramp_block(BLOCK_FRAMES as u64));
+        assert!(player.is_playing());
         assert_eq!(player.faded(), 0);
     }
 

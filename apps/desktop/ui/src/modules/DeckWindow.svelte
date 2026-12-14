@@ -51,7 +51,7 @@
 	/** Whatever the deck said about an earlier load is not about this one. */
 	function loadDroppedFile(path: string) {
 		loadError = null;
-		commands.deckLoadFile(path).catch((err) => {
+		commands.deckLoadFile(path, false).catch((err) => {
 			if (isPlayingRefusal(err)) {
 				loadError = m.deck_load_refused_playing();
 			} else {

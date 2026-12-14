@@ -54,6 +54,27 @@ describe('the deck in the app', () => {
 		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
 	};
 
+	/** Writes a silent song the way a drop on the window hands it over, and returns its path. */
+	const dropSong = async (name: string, songSeconds: number): Promise<string> => {
+		const song = path.join(app.dataDir, name);
+		await writeFile(song, silentWav(songSeconds));
+		await app.inspect.call('drop_files', { paths: [song] });
+		return song;
+	};
+
+	const loadFile = (song: string, replace: boolean) =>
+		app.inspect.call('rpc', { command: 'deck_load_file', args: { path: song, replace } });
+
+	const currentTitle = async () => {
+		const { currentSong } = await deckState();
+		return isRecord(currentSong) ? currentSong.title : null;
+	};
+
+	const alertText = () =>
+		app.ui.executeScript<string>(
+			`return document.querySelector('[role="alert"]')?.textContent ?? ''`
+		);
+
 	const text = (testId: string) =>
 		app.ui.executeScript<string>(
 			`return document.querySelector('[data-testid="${testId}"]')?.textContent ?? ''`
@@ -99,10 +120,7 @@ describe('the deck in the app', () => {
 				async () => (await text('deck-duration')) !== '',
 				SHELL_TIMEOUT_MS
 			);
-			const song = path.join(app.dataDir, 'thirty-seconds.wav');
-			await writeFile(song, silentWav(SONG_SECONDS));
-			await app.inspect.call('drop_files', { paths: [song] });
-			await app.inspect.call('rpc', { command: 'deck_load_file', args: { path: song } });
+			await loadFile(await dropSong('thirty-seconds.wav', SONG_SECONDS), false);
 			await waitUntil('the song in the deck', async () => (await deckState()).isReady === true);
 		},
 		{ timeout: 120_000 }
@@ -181,5 +199,44 @@ describe('the deck in the app', () => {
 		assert.ok(remaining > 0, 'the remaining time is already at the end of the fade');
 		await waitUntil('the deck to empty', async () => (await deckState()).currentSong === null);
 		assert.equal(await text('deck-remaining'), '-0:00.0');
+	});
+	it('refuses a load onto a playing deck, and replaces the song when asked to', async () => {
+		await loadFile(await dropSong('first.wav', SONG_SECONDS), false);
+		await waitUntil('the first song', async () => (await currentTitle()) === 'first');
+		await app.ui.click('button[title="Play"]');
+		await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);
+		const second = await dropSong('second.wav', SONG_SECONDS);
+
+		await assert.rejects(loadFile(second, false), /playing/);
+		assert.equal(await currentTitle(), 'first');
+
+		await loadFile(second, true);
+
+		await waitUntil('the second song', async () => (await currentTitle()) === 'second');
+		await waitUntil('the second song to play', async () => {
+			const { isPlaying, position } = await deckState();
+			return isPlaying === true && typeof position === 'number' && position > 0;
+		});
+	});
+
+	it('keeps the playing song when the song that should replace it fails to load', async () => {
+		const empty = path.join(app.dataDir, 'empty.mp3');
+		await writeFile(empty, '');
+		await app.inspect.call('drop_files', { paths: [empty] });
+
+		await loadFile(empty, true);
+
+		await waitUntil(
+			'the failure in the deck',
+			async () => (await alertText()).includes('empty.mp3'),
+			STATE_TIMEOUT_MS
+		);
+		assert.equal(await currentTitle(), 'second');
+		const before = (await deckState()).position;
+		assert.equal((await deckState()).isPlaying, true);
+		await waitUntil('the song to play on', async () => {
+			const { position } = await deckState();
+			return typeof before === 'number' && typeof position === 'number' && position > before;
+		});
 	});
 });

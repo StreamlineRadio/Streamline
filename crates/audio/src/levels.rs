@@ -1,6 +1,6 @@
-//! What the render thread measures of every node's output, block by block, and the ring that
-//! takes it to the fan-out thread. The render thread only reduces a block to four numbers:
-//! the fan-out thread does the rest.
+//! What the render thread measures of the output of the output node and of every metered node,
+//! block by block, and the ring that takes it to the fan-out thread. The render thread only
+//! reduces a block to four numbers: the fan-out thread does the rest.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -41,8 +41,8 @@ impl BlockLevel {
     }
 }
 
-/// The level of one node's output for one block. `node` is the index `GraphBuilder::add` gave
-/// the node, or `MASTER_NODE` for the graph's output node.
+/// The level of one node's output for one block. `node` is the stable id the node got from
+/// `GraphBuilder::add_metered`, or `MASTER_NODE` for the graph's output node.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LevelEntry {
     pub node: u32,

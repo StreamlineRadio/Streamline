@@ -22,6 +22,8 @@ export function encodersHost(store: HostStore): EncodersHost {
 		stop: (encoderId) => commands.encoderStop(encoderId),
 		storePassword: (passwordRef, password) => commands.secretStore(passwordRef, password),
 		chooseFallback: (fallback) => commands.secretChooseFallback(fallback),
+		keepPasswordInMemory: (passwordRef, password) =>
+			commands.secretKeepInMemory(passwordRef, password),
 		status: (encoderId) => store.state(encoderId, STATUS_INTERFACE) as StoredStatus | undefined
 	};
 }

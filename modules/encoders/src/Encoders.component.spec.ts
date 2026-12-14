@@ -185,6 +185,54 @@ describe('Encoders', () => {
 		expect(host.stop).not.toHaveBeenCalled();
 	});
 
+	it('restarts a running encoder with a new password that is only kept in memory when the keychain refuses it', async () => {
+		const { findByTitle, host, statuses, getByText, getByRole } = await renderWith(
+			savedEncoder({ username: 'source' })
+		);
+		statuses.set('main', liveStatus());
+		flushSync();
+		host.storePassword.mockRejectedValueOnce({ kind: 'keychain', message: 'denied' });
+		await fireEvent.click(await findByTitle('Edit'));
+
+		await fireEvent.input(fieldInput(getByRole('dialog'), 'Password'), {
+			target: { value: 'hackme' }
+		});
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() =>
+			expect(host.start).toHaveBeenCalledExactlyOnceWith(savedEncoder({ username: 'source' }))
+		);
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+		expect(host.save.mock.invocationCallOrder[0]).toBeLessThan(
+			host.keepPasswordInMemory.mock.invocationCallOrder[0]
+		);
+		expect(host.keepPasswordInMemory.mock.invocationCallOrder[0]).toBeLessThan(
+			host.start.mock.invocationCallOrder[0]
+		);
+	});
+
+	it('restarts a running encoder with its new password in memory when the keychain question is cancelled', async () => {
+		const { findByTitle, host, statuses, getByText, getByRole, findByText, getAllByText } =
+			await renderWith(savedEncoder({ username: 'source' }));
+		statuses.set('main', liveStatus());
+		flushSync();
+		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		await fireEvent.click(await findByTitle('Edit'));
+
+		await fireEvent.input(fieldInput(getByRole('dialog'), 'Password'), {
+			target: { value: 'hackme' }
+		});
+		await fireEvent.click(getByText('Save'));
+		await findByText('There is no keychain');
+		await fireEvent.click(getAllByText('Cancel')[1]);
+
+		await waitFor(() => expect(host.start).toHaveBeenCalledOnce());
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+		expect(host.keepPasswordInMemory.mock.invocationCallOrder[0]).toBeLessThan(
+			host.start.mock.invocationCallOrder[0]
+		);
+	});
+
 	it('restarts an encoder that is still reconnecting', async () => {
 		const { findByTitle, host, statuses, getByText } = await renderWith(
 			savedEncoder({ username: 'source' })

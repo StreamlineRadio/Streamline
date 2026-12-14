@@ -85,6 +85,11 @@ export interface EncodersHost {
 	/** Rejects with `{ kind: 'noKeychain' }` when the user has to pick a fallback first. */
 	storePassword(passwordRef: string, password: string): Promise<unknown>;
 	chooseFallback(fallback: SecretFallback): Promise<unknown>;
+	/**
+	 * For a password that couldn't be stored: the host keeps it in memory until quit, removes the
+	 * older copies of the password and tells the user. Rejects when it can't keep it either.
+	 */
+	keepPasswordInMemory(passwordRef: string, password: string): Promise<unknown>;
 	/** Reactive: reading it in a template or `$derived` follows the store. */
 	status(encoderId: string): EncoderStatus | undefined;
 }

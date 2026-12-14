@@ -80,26 +80,6 @@ describe('EncoderModal', () => {
 		expect(onSaved.mock.invocationCallOrder[0]).toBeLessThan(onClose.mock.invocationCallOrder[0]);
 	});
 
-	it('does not call onSaved when the password is not stored', async () => {
-		const { host } = fakeHost();
-		host.storePassword.mockRejectedValueOnce(new Error('keychain failed'));
-		const onSaved = vi.fn();
-		const { getByText, baseElement } = render(EncoderModal, {
-			host,
-			encoder: savedEncoder(),
-			onSaved,
-			onClose: vi.fn()
-		});
-
-		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
-		await fireEvent.click(getByText('Save'));
-
-		await waitFor(() =>
-			expect(getByText("Streamline couldn't store the password.")).toBeInTheDocument()
-		);
-		expect(onSaved).not.toHaveBeenCalled();
-	});
-
 	it('saves with TLS on once the checkbox is checked', async () => {
 		const { host } = fakeHost();
 		const { getByText, getByRole } = render(EncoderModal, {
@@ -256,13 +236,16 @@ describe('EncoderModal', () => {
 		expect(onSaved).toHaveBeenCalledOnce();
 	});
 
-	it('keeps the modal open, says the password is not stored and drops it when the choice is cancelled', async () => {
+	it('keeps the password in memory, saves and closes when the keychain question is cancelled', async () => {
 		const { host } = fakeHost();
 		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		const onSaved = vi.fn();
 		const onClose = vi.fn();
+		const encoder = savedEncoder({ username: 'source' });
 		const { getByText, findByText, getAllByText, baseElement } = render(EncoderModal, {
 			host,
-			encoder: savedEncoder(),
+			encoder,
+			onSaved,
 			onClose
 		});
 
@@ -271,19 +254,24 @@ describe('EncoderModal', () => {
 		await findByText('There is no keychain');
 		await fireEvent.click(getAllByText('Cancel')[1]);
 
+		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
 		expect(host.chooseFallback).not.toHaveBeenCalled();
-		expect(onClose).not.toHaveBeenCalled();
-		expect(getByText('Edit encoder')).toBeInTheDocument();
-		expect(getByText("Streamline couldn't store the password.")).toBeInTheDocument();
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+		expect(onSaved).toHaveBeenCalledExactlyOnceWith(encoder);
+		expect(host.keepPasswordInMemory.mock.invocationCallOrder[0]).toBeLessThan(
+			onSaved.mock.invocationCallOrder[0]
+		);
 		expect(input(baseElement, 'Password').value).toBe('');
 	});
 
-	it('keeps asking for a password after a cancelled keychain question on a new encoder', async () => {
+	it('keeps the password of a new encoder in memory when the keychain question is cancelled', async () => {
 		const { host } = fakeHost();
 		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		const onSaved = vi.fn();
 		const onClose = vi.fn();
 		const { getByText, findByText, getAllByText, baseElement } = render(EncoderModal, {
 			host,
+			onSaved,
 			onClose
 		});
 
@@ -292,21 +280,21 @@ describe('EncoderModal', () => {
 		await fireEvent.click(getByText('Save'));
 		await findByText('There is no keychain');
 		await fireEvent.click(getAllByText('Cancel')[1]);
-		expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', '');
-		await fireEvent.click(getByText('Save'));
 
-		expect(getByText('Enter the source password.')).toBeInTheDocument();
-		expect(host.save).toHaveBeenCalledTimes(1);
-		expect(onClose).not.toHaveBeenCalled();
+		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+		const saved = host.save.mock.calls[0][0];
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith(saved.passwordRef, 'hackme');
+		expect(onSaved).toHaveBeenCalledExactlyOnceWith(saved);
 	});
 
-	it('drops the password when the keychain question is closed instead of answered', async () => {
+	it('keeps the password in memory when the keychain question is closed instead of answered', async () => {
 		const { host } = fakeHost();
 		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		const onClose = vi.fn();
 		const { getByText, findByText, baseElement } = render(EncoderModal, {
 			host,
 			encoder: savedEncoder(),
-			onClose: vi.fn()
+			onClose
 		});
 
 		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
@@ -314,22 +302,90 @@ describe('EncoderModal', () => {
 		await findByText('There is no keychain');
 		await fireEvent.keyDown(window, { key: 'Escape' });
 
-		expect(getByText("Streamline couldn't store the password.")).toBeInTheDocument();
-		expect(input(baseElement, 'Password').value).toBe('');
+		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
 	});
 
-	it('says when the host could not store the password', async () => {
+	it('keeps the password in memory when the host could not store it', async () => {
 		const { host } = fakeHost();
 		host.storePassword.mockRejectedValueOnce({ kind: 'keychain', message: 'denied' });
+		const onSaved = vi.fn();
+		const onClose = vi.fn();
+		const encoder = savedEncoder({ username: 'source' });
+		const { getByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder,
+			onSaved,
+			onClose
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+		expect(host.storePassword).toHaveBeenCalledOnce();
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+		expect(onSaved).toHaveBeenCalledExactlyOnceWith(encoder);
+	});
+
+	it('keeps the password in memory when it can not be stored after the keychain answer either', async () => {
+		const { host } = fakeHost();
+		host.storePassword
+			.mockRejectedValueOnce({ kind: 'noKeychain' })
+			.mockRejectedValueOnce({ kind: 'db', message: 'full' });
+		const onClose = vi.fn();
 		const { getByText, findByText, baseElement } = render(EncoderModal, {
 			host,
 			encoder: savedEncoder(),
-			onClose: vi.fn()
+			onClose
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+		await fireEvent.click(await findByText("Don't save"));
+
+		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+	});
+
+	it('keeps the password in memory when the keychain answer could not be saved', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		host.chooseFallback.mockRejectedValueOnce({ kind: 'db', message: 'full' });
+		const onClose = vi.fn();
+		const { getByText, findByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+		await fireEvent.click(await findByText("Don't save"));
+
+		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+	});
+
+	it('says the password was not stored, and stays open, when it can not be kept in memory either', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockRejectedValueOnce({ kind: 'keychain', message: 'denied' });
+		host.keepPasswordInMemory.mockRejectedValueOnce({ kind: 'invalid', message: 'too long' });
+		const onSaved = vi.fn();
+		const onClose = vi.fn();
+		const { getByText, findByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onSaved,
+			onClose
 		});
 
 		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
 		await fireEvent.click(getByText('Save'));
 
 		expect(await findByText("Streamline couldn't store the password.")).toBeInTheDocument();
+		expect(input(baseElement, 'Password').value).toBe('');
+		expect(onSaved).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
 	});
 });

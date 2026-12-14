@@ -14,6 +14,7 @@ export function fakeHost(saved: SavedEncoder[] = []) {
 		stop: vi.fn<EncodersHost['stop']>(async () => undefined),
 		storePassword: vi.fn<EncodersHost['storePassword']>(async () => 'keychain'),
 		chooseFallback: vi.fn<EncodersHost['chooseFallback']>(async () => null),
+		keepPasswordInMemory: vi.fn<EncodersHost['keepPasswordInMemory']>(async () => null),
 		status: (encoderId: string) => statuses.get(encoderId)
 	} satisfies EncodersHost;
 	return { host, statuses };

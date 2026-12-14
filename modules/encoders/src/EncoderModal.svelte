@@ -163,14 +163,33 @@
 			finish(saved);
 		} catch (err) {
 			if (hasKind(err) && err.kind === 'noKeychain') fallbackFor = saved;
-			else fieldErrors = { password: m.encoders_error_password_not_saved() };
+			else await keepInMemory(saved);
 		}
 	}
 
-	function cancelFallback() {
-		fallbackFor = undefined;
+	// The settings are saved, so the stream goes on with the new password from memory, and the host
+	// tells the user it has to be entered again after a restart.
+	async function keepInMemory(saved: SavedEncoder) {
+		try {
+			await host.keepPasswordInMemory(passwordRef, password);
+		} catch {
+			password = '';
+			fieldErrors = { password: m.encoders_error_password_not_saved() };
+			return;
+		}
+		hasPassword = true;
 		password = '';
-		fieldErrors = { password: m.encoders_error_password_not_saved() };
+		finish(saved);
+	}
+
+	async function cancelFallback(saved: SavedEncoder) {
+		fallbackFor = undefined;
+		isBusy = true;
+		try {
+			await keepInMemory(saved);
+		} finally {
+			isBusy = false;
+		}
 	}
 
 	async function chooseFallback(saved: SavedEncoder, fallback: SecretFallback) {
@@ -180,7 +199,7 @@
 			await host.chooseFallback(fallback);
 			await storePassword(saved);
 		} catch {
-			fieldErrors = { password: m.encoders_error_password_not_saved() };
+			await keepInMemory(saved);
 		} finally {
 			isBusy = false;
 		}
@@ -317,7 +336,8 @@
 
 {#if fallbackFor}
 	{@const saved = fallbackFor}
-	<Modal title={m.encoders_no_keychain_title()} onClose={cancelFallback}>
+	{@const cancel = () => cancelFallback(saved)}
+	<Modal title={m.encoders_no_keychain_title()} onClose={cancel}>
 		<p class="text-primary-200">{m.encoders_no_keychain_message()}</p>
 		{#each fallbackChoices as choice (choice.fallback)}
 			<button
@@ -332,7 +352,7 @@
 		{#snippet actions()}
 			<button
 				type="button"
-				onclick={cancelFallback}
+				onclick={cancel}
 				class="rounded border border-primary-700 bg-primary-800 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-100 uppercase transition-colors hover:border-primary-600 hover:bg-primary-700"
 			>
 				{m.encoders_cancel()}

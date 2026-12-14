@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
 use streamline_audio::clock::ClockState;
-use streamline_audio::device::{DeviceError, HostFallback};
+use streamline_audio::device::{DeviceError, HostFallback, find_output};
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
@@ -34,13 +34,13 @@ const REOPEN_FAILED: &str = "audio_host_reopen_failed";
 const GRAPH_WAIT: Duration = Duration::from_millis(250);
 
 pub struct AudioEngine {
+    backend: Backend,
     stats: StatsHandle,
     toasts: Arc<Toasts>,
     parts: Mutex<Option<Parts>>,
 }
 
 struct Parts {
-    backend: Backend,
     /// The host the output was last asked to play on.
     host: AudioHost,
     sink: OutputSink,
@@ -195,10 +195,10 @@ impl AudioEngine {
         };
         tracing::info!(?backend, device = ?sink.device_id(), "the audio engine runs");
         let audio_engine = Self {
+            backend,
             stats: engine.stats_handle(),
             toasts,
             parts: Mutex::new(Some(Parts {
-                backend,
                 host,
                 sink,
                 engine,
@@ -216,15 +216,23 @@ impl AudioEngine {
     /// chosen host. The null backend has nothing to reopen. Returns false when the engine has
     /// stopped.
     fn set_host(&self, host: AudioHost) -> bool {
+        // Finding the device can wait seconds on a sound server that doesn't answer. It happens
+        // before the lock, so a new tap doesn't wait for it.
+        let found = match self.backend {
+            Backend::Device => Some(find_output(self.backend, host, None)),
+            Backend::Null => None,
+        };
         let mut parts = self.lock();
         let Some(parts) = parts.as_mut() else {
             return false;
         };
         let previous = mem::replace(&mut parts.host, host);
-        if parts.backend == Backend::Null {
+        let Some(found) = found else {
             return true;
-        }
-        let reopened = parts.sink.open(host, None);
+        };
+        let reopened = found
+            .map_err(SinkError::from)
+            .and_then(|found| parts.sink.open_found(found));
         if reopened.is_ok() {
             tracing::info!(from = ?previous, to = ?host, device = ?parts.sink.device_id(), "the output moved to a new audio host");
         }

@@ -13,7 +13,9 @@ use streamline_core::settings::AudioHost;
 use crate::Block;
 use crate::backend::Backend;
 use crate::clock::{ClockSource, ClockState};
-use crate::device::{DeviceError, DeviceOutput, DeviceWriter, HostFallback};
+use crate::device::{
+    DeviceError, DeviceOutput, DeviceWriter, FoundOutput, HostFallback, find_output,
+};
 use crate::xruns::XrunCounters;
 
 /// Writers waiting for the render thread. The way back holds one more: a swap between `ready`'s
@@ -177,18 +179,26 @@ impl OutputSink {
     }
 
     /// Plays the engine's out on the device with this id, from `list_output_devices`, or on the
-    /// default device of the chosen host for `None`. Returns the fallback when the chosen host
-    /// wasn't available and the device opened on another one. The device that was open before is
-    /// closed once the new one plays, and the clock moves to the new one. When this fails, the
-    /// device that was open keeps playing. On the null backend this always fails with
-    /// `DeviceError::NullBackend`: nothing opens, and the engine stays on the timer.
+    /// default device of the chosen host for `None`. On the null backend this always fails with
+    /// `DeviceError::NullBackend`: nothing opens, and the engine stays on the timer. See
+    /// `open_found`.
     pub fn open(
         &mut self,
         host: AudioHost,
         device_id: Option<&str>,
     ) -> Result<Option<HostFallback>, SinkError> {
+        // A sink whose engine stopped never asks the host.
         self.control.ready()?;
-        let (prepared, writer) = self.device.prepare(host, device_id)?;
+        self.open_found(find_output(self.device.backend(), host, device_id)?)
+    }
+
+    /// Plays the engine's out on a device that `find_output` found. Returns the fallback when the
+    /// chosen host wasn't available and the device is on another one. The device that was open
+    /// before is closed once the new one plays, and the clock moves to the new one. When this
+    /// fails, the device that was open keeps playing.
+    pub fn open_found(&mut self, found: FoundOutput) -> Result<Option<HostFallback>, SinkError> {
+        self.control.ready()?;
+        let (prepared, writer) = self.device.prepare(found)?;
         let host_fallback = prepared.host_fallback();
         // The engine must have the new ring before the new device is its clock: a block it
         // rendered for the new device before that would go to the old, dead ring.

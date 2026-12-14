@@ -230,6 +230,31 @@ fn is_default_card(device_id: &DeviceId) -> bool {
     device_id.id().starts_with("plughw:")
 }
 
+/// An output device to open. Finding one can wait on the sound server, so it is apart from
+/// `DeviceOutput::prepare`: a caller can find it before it locks what owns the output.
+pub struct FoundOutput {
+    device: cpal::Device,
+    host_fallback: Option<HostFallback>,
+}
+
+/// The device with this id, from `list_output_devices`, or the default device of the chosen host
+/// for `None`. The null backend has no devices: it fails with `NullBackend` before it asks the
+/// host for one.
+pub fn find_output(
+    backend: Backend,
+    host: AudioHost,
+    device_id: Option<&str>,
+) -> Result<FoundOutput, DeviceError> {
+    if backend == Backend::Null {
+        return Err(DeviceError::NullBackend);
+    }
+    let (device, host_fallback) = find_device(host, device_id)?;
+    Ok(FoundOutput {
+        device,
+        host_fallback,
+    })
+}
+
 /// The device with this id, which names its own host, or the default device of the chosen host.
 fn find_device(
     host: AudioHost,
@@ -521,21 +546,17 @@ impl DeviceOutput {
         }
     }
 
-    /// Builds the stream on the device with this id, from `list_output_devices`, or the default
-    /// device of the chosen host for `None`, and plays it silent. Returns the writer for its ring,
-    /// and the stream to pass to `start`. The device that is open keeps playing, and stays the
-    /// clock until `start`: when this fails, nothing changed. The null backend has no devices: it
-    /// fails with `NullBackend` before it asks the host for one, so nothing opens and `start` has
-    /// nothing to attach to the clock.
+    /// Builds the stream on the device that `find_output` found, and plays it silent. Returns the
+    /// writer for its ring, and the stream to pass to `start`. The device that is open keeps
+    /// playing, and stays the clock until `start`: when this fails, nothing changed.
     pub fn prepare(
         &mut self,
-        host: AudioHost,
-        device_id: Option<&str>,
+        found: FoundOutput,
     ) -> Result<(PreparedOutput, DeviceWriter), DeviceError> {
-        if self.backend == Backend::Null {
-            return Err(DeviceError::NullBackend);
-        }
-        let (device, host_fallback) = find_device(host, device_id)?;
+        let FoundOutput {
+            device,
+            host_fallback,
+        } = found;
         let range = choose_config(
             device
                 .supported_output_configs()
@@ -599,6 +620,10 @@ impl DeviceOutput {
         self.buffer_frames
     }
 
+    pub(crate) fn backend(&self) -> Backend {
+        self.backend
+    }
+
     /// The id of the open device, as `list_output_devices` has it.
     pub fn device_id(&self) -> Option<&str> {
         self.stream.as_ref().map(|_| self.device_id.as_str())
@@ -640,7 +665,6 @@ mod tests {
     use cpal::ChannelCount;
 
     use super::*;
-    use crate::clock::ClockSource;
 
     const STEREO: ChannelCount = 2;
 
@@ -750,22 +774,15 @@ mod tests {
     }
 
     #[test]
-    fn the_null_backend_opens_no_device_and_leaves_the_clock_alone() {
-        let state = ClockState::new();
-        let mut output = DeviceOutput::new(Backend::Null, state.clone(), XrunCounters::default());
-
+    fn the_null_backend_finds_no_device() {
         // An id that is no device id would be `InvalidId` if the host were asked, and `None`
-        // would open the default device on a machine with sound.
+        // would find the default device on a machine with sound.
         for device_id in [None, Some("not a device id")] {
             assert!(matches!(
-                output.prepare(AudioHost::Auto, device_id),
+                find_output(Backend::Null, AudioHost::Auto, device_id),
                 Err(DeviceError::NullBackend)
             ));
         }
-
-        assert_eq!(state.source(), ClockSource::Timer);
-        assert!(!state.is_lost());
-        assert_eq!(output.buffer_frames(), None);
     }
 
     #[test]

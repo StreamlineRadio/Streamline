@@ -392,6 +392,11 @@ export type StreamConfig_Deserialize = {
 	channels: number,
 	host: string,
 	port: number,
+	/**
+	 *  Whether the server speaks TLS (`https`). The server's certificate has to verify against
+	 *  the operating system's trusted roots, and the stream fails when it doesn't.
+	 */
+	tls: boolean,
 	/**  Starts with `/`. */
 	mount: string,
 	/**  `source` when there is none. */
@@ -414,6 +419,11 @@ export type StreamConfig_Serialize = {
 	channels: number,
 	host: string,
 	port: number,
+	/**
+	 *  Whether the server speaks TLS (`https`). The server's certificate has to verify against
+	 *  the operating system's trusted roots, and the stream fails when it doesn't.
+	 */
+	tls: boolean,
 	/**  Starts with `/`. */
 	mount: string,
 	/**  `source` when there is none. */

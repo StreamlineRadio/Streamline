@@ -203,6 +203,7 @@ async fn the_server_shows_the_station_details() {
         genre: Some("Jazz".to_owned()),
         url: Some("https://radio.example/".to_owned()),
         public_listing: true,
+        tls: false,
         bitrate_kbps: 128,
         sample_rate: 44_100,
         channels: 2,

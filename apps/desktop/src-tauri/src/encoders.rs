@@ -50,6 +50,9 @@ pub struct StreamConfig {
     pub channels: u16,
     pub host: String,
     pub port: u16,
+    /// Whether the server speaks TLS (`https`). The server's certificate has to verify against
+    /// the operating system's trusted roots, and the stream fails when it doesn't.
+    pub tls: bool,
     /// Starts with `/`.
     pub mount: String,
     /// `source` when there is none.
@@ -455,6 +458,7 @@ fn icecast_config(config: &StreamConfig, password: SecretString) -> IcecastConfi
     IcecastConfig {
         host: config.host.clone(),
         port: config.port,
+        tls: config.tls,
         mount: config.mount.clone(),
         username: config
             .username
@@ -701,6 +705,7 @@ mod tests {
             channels: 2,
             host: "127.0.0.1".to_owned(),
             port,
+            tls: false,
             mount: mount.to_owned(),
             username: None,
             password_ref: PASSWORD_REF.to_owned(),
@@ -765,6 +770,18 @@ mod tests {
     }
 
     const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn the_tls_flag_reaches_the_icecast_client() {
+        let password = || SecretString::from("hackme");
+        let secure = StreamConfig {
+            tls: true,
+            ..config(8000, "/live")
+        };
+
+        assert!(icecast_config(&secure, password()).tls);
+        assert!(!icecast_config(&config(8000, "/live"), password()).tls);
+    }
 
     #[test]
     fn the_config_is_checked_per_field_before_anything_starts() {
@@ -1253,6 +1270,7 @@ mod tests {
             "channels": 2,
             "host": "127.0.0.1",
             "port": port,
+            "tls": false,
             "mount": "no-slash",
             "passwordRef": PASSWORD_REF,
             "publicListing": false

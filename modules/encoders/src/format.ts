@@ -31,8 +31,8 @@ export function formatBytes(bytes: number, locale: Locale): string {
 /** The audio both rings dropped, as seconds: the PCM ring counts frames, the byte ring bytes. */
 export function droppedSeconds(status: EncoderStatus): number {
 	const bytesPerSecond = (status.bitrateKbps * 1000) / 8;
-	const netSeconds = bytesPerSecond > 0 ? status.dropoutsNet / bytesPerSecond : 0;
-	return status.dropoutsPcm / ENGINE_SAMPLE_RATE + netSeconds;
+	const netSeconds = bytesPerSecond > 0 ? (status.dropoutsNet ?? 0) / bytesPerSecond : 0;
+	return (status.dropoutsPcm ?? 0) / ENGINE_SAMPLE_RATE + netSeconds;
 }
 
 export function formatSeconds(seconds: number, locale: Locale): string {

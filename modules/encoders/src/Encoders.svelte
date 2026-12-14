@@ -172,11 +172,11 @@
 						>
 							<div class="flex gap-1">
 								<dt>{m.encoders_stat_time()}</dt>
-								<dd class="text-primary-100">{formatDuration(status.secondsEncoded)}</dd>
+								<dd class="text-primary-100">{formatDuration(status.secondsEncoded ?? 0)}</dd>
 							</div>
 							<div class="flex gap-1">
 								<dt>{m.encoders_stat_data()}</dt>
-								<dd class="text-primary-100">{formatBytes(status.bytes, locale)}</dd>
+								<dd class="text-primary-100">{formatBytes(status.bytes ?? 0, locale)}</dd>
 							</div>
 							<div class="flex gap-1">
 								<dt>{m.encoders_stat_listeners()}</dt>

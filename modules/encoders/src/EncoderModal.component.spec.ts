@@ -62,23 +62,23 @@ describe('EncoderModal', () => {
 		expect(input(baseElement, 'Password').value).toBe('');
 	});
 
-	it('saves with TLS on once the switch is turned on', async () => {
+	it('saves with TLS on once the checkbox is checked', async () => {
 		const { host } = fakeHost();
 		const { getByText, getByRole } = render(EncoderModal, {
 			host,
 			encoder: savedEncoder(),
 			onClose: vi.fn()
 		});
-		expect(getByRole('switch', { name: 'Use TLS (https)' })).not.toBeChecked();
+		expect(getByRole('checkbox', { name: 'Use TLS (https)' })).not.toBeChecked();
 
-		await fireEvent.click(getByRole('switch', { name: 'Use TLS (https)' }));
+		await fireEvent.click(getByRole('checkbox', { name: 'Use TLS (https)' }));
 		await fireEvent.click(getByText('Save'));
 
 		await waitFor(() => expect(host.save).toHaveBeenCalled());
 		expect(host.save.mock.calls[0][0]).toMatchObject({ tls: true });
 	});
 
-	it('shows the switch on for an encoder that streams over TLS', () => {
+	it('shows the checkbox checked for an encoder that streams over TLS', () => {
 		const { host } = fakeHost();
 		const { getByRole } = render(EncoderModal, {
 			host,
@@ -86,7 +86,7 @@ describe('EncoderModal', () => {
 			onClose: vi.fn()
 		});
 
-		expect(getByRole('switch', { name: 'Use TLS (https)' })).toBeChecked();
+		expect(getByRole('checkbox', { name: 'Use TLS (https)' })).toBeChecked();
 	});
 
 	it('shows each error the host found next to its field', async () => {
@@ -189,6 +189,28 @@ describe('EncoderModal', () => {
 		expect(getByText('Edit encoder')).toBeInTheDocument();
 		expect(getByText("Streamline couldn't store the password.")).toBeInTheDocument();
 		expect(input(baseElement, 'Password').value).toBe('');
+	});
+
+	it('keeps asking for a password after a cancelled keychain question on a new encoder', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		const onClose = vi.fn();
+		const { getByText, findByText, getAllByText, baseElement } = render(EncoderModal, {
+			host,
+			onClose
+		});
+
+		await fireEvent.input(input(baseElement, 'Name'), { target: { value: 'Main' } });
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+		await findByText('There is no keychain');
+		await fireEvent.click(getAllByText('Cancel')[1]);
+		expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', '');
+		await fireEvent.click(getByText('Save'));
+
+		expect(getByText('Enter the source password.')).toBeInTheDocument();
+		expect(host.save).toHaveBeenCalledTimes(1);
+		expect(onClose).not.toHaveBeenCalled();
 	});
 
 	it('drops the password when the keychain question is closed instead of answered', async () => {

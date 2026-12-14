@@ -47,6 +47,20 @@ describe('Encoders', () => {
 		expect(getByTitle('Stop')).toBeInTheDocument();
 	});
 
+	it('shows zeros until the first live counts of a run arrive', async () => {
+		const { findByText, statuses, getByText, queryByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set('main', { state: 'connecting', lastError: null, bitrateKbps: 128 });
+		flushSync();
+
+		expect(getByText('Connecting')).toBeInTheDocument();
+		expect(getByText('00:00:00')).toBeInTheDocument();
+		expect(getByText('0 B')).toBeInTheDocument();
+		expect(getByText('0.0 s')).toBeInTheDocument();
+		expect(queryByText(/NaN/)).not.toBeInTheDocument();
+	});
+
 	it('shows why a failed encoder stopped, like a refused password', async () => {
 		const { findByText, statuses, getByText, getByTitle } = await renderWith(savedEncoder());
 		await findByText('Main stream');

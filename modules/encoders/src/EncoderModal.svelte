@@ -76,7 +76,7 @@
 	let url = $state(initial?.url ?? '');
 	let publicListing = $state(initial?.publicListing ?? false);
 
-	let isSaved = $state(initial !== undefined);
+	let hasPassword = $state(initial !== undefined);
 	let isBusy = $state(false);
 	let isAskingFallback = $state(false);
 	let fieldErrors = $state<Record<string, string>>({});
@@ -121,14 +121,13 @@
 	async function save() {
 		fieldErrors = {};
 		formError = '';
-		if (!isSaved && password === '') {
+		if (!hasPassword && password === '') {
 			fieldErrors = { password: m.encoders_error_missing_password() };
 			return;
 		}
 		isBusy = true;
 		try {
 			await host.save(draft());
-			isSaved = true;
 			await storePassword();
 		} catch (err) {
 			showSaveError(err);
@@ -145,6 +144,7 @@
 		}
 		try {
 			await host.storePassword(passwordRef, password);
+			hasPassword = true;
 			password = '';
 			onClose();
 		} catch (err) {
@@ -204,9 +204,8 @@
 		<label class="flex items-center gap-2 text-xs text-primary-200">
 			<input
 				type="checkbox"
-				role="switch"
 				bind:checked={tls}
-				class="rounded border-primary-600 bg-primary-900 text-secondary-600 focus:ring-secondary-500"
+				class="rounded border-primary-400 bg-primary-900 text-secondary-600 focus:ring-secondary-500"
 			/>
 			{m.encoders_field_tls()}
 		</label>
@@ -221,7 +220,7 @@
 				label={m.encoders_field_password()}
 				type="password"
 				bind:value={password}
-				placeholder={isSaved ? m.encoders_field_password_unchanged() : ''}
+				placeholder={hasPassword ? m.encoders_field_password_unchanged() : ''}
 				error={fieldErrors.password}
 			/>
 		</div>
@@ -272,7 +271,7 @@
 			<input
 				type="checkbox"
 				bind:checked={publicListing}
-				class="rounded border-primary-600 bg-primary-900 text-secondary-600 focus:ring-secondary-500"
+				class="rounded border-primary-400 bg-primary-900 text-secondary-600 focus:ring-secondary-500"
 			/>
 			{m.encoders_field_public_listing()}
 		</label>

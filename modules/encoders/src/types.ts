@@ -16,18 +16,19 @@ export type EncoderFailure =
 	| 'noPassword'
 	| 'codec';
 
+/** The counts are live values: they are missing until the first live batch of a run. */
 export interface EncoderStatus {
 	state: EncoderRunState;
 	lastError: EncoderFailure | null;
-	bytes: number;
-	secondsEncoded: number;
 	bitrateKbps: number;
-	listeners: number | null;
+	bytes?: number;
+	secondsEncoded?: number;
+	listeners?: number | null;
 	/** Input frames at 48 kHz. */
-	dropoutsPcm: number;
+	dropoutsPcm?: number;
 	/** Encoded bytes. */
-	dropoutsNet: number;
-	bufferedSeconds: number;
+	dropoutsNet?: number;
+	bufferedSeconds?: number;
 }
 
 export interface StreamConfig {

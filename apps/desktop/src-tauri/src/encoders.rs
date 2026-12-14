@@ -420,6 +420,7 @@ impl Encoders {
         let tap = audio_engine.add_tap(run).map_err(failed)?;
 
         let status = EncoderStatusView::starting(bitrate_kbps);
+        self.forget(&encoder_id);
         self.publish_status(&encoder_id, None, &status);
         lock(&self.runs).insert(encoder_id.clone(), CurrentRun { run, status });
         let pump = self.runtime.spawn(pump(tap, pcm, tap_dropped_blocks));
@@ -817,7 +818,7 @@ pub(crate) mod tests {
     use streamline_audio::backend::Backend;
     use streamline_core::lifecycle::Lifecycle;
     use streamline_core::secrets::{Keychain, KeychainError};
-    use streamline_core::store::{Store, StoreMessage};
+    use streamline_core::store::{Store, StoreMessage, Subscription};
     use streamline_db::Writer;
     use streamline_encode::CodecError;
     use tempfile::TempDir;
@@ -1458,6 +1459,45 @@ pub(crate) mod tests {
         assert_eq!(
             Value::Object(changes.clone()),
             json!({"state": "failed", "lastError": "network"})
+        );
+    }
+
+    #[test]
+    fn a_new_run_starts_with_a_fresh_status_without_the_counts_of_the_last_one() {
+        let host = host();
+        host.store_password("hackme");
+        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent_server.local_addr().unwrap().port();
+        host.start(config(port, "/live")).unwrap();
+        host.encoders.report("main", 0, |view| view.bytes = 4096);
+        host.encoders.stop("main");
+        let subscription = host.store.subscribe(256);
+        let next_messages = |subscription: &Subscription| {
+            host.runtime.block_on(async {
+                tokio::time::timeout(SOURCE_TIMEOUT, subscription.messages())
+                    .await
+                    .unwrap()
+            })
+        };
+        assert_eq!(status(&host.store, "main")["bytes"], 4096);
+        assert!(matches!(
+            next_messages(&subscription).as_slice(),
+            [StoreMessage::Snapshot { .. }]
+        ));
+
+        host.start(config(port, "/live")).unwrap();
+
+        let messages = next_messages(&subscription);
+        let [
+            StoreMessage::Removed { .. },
+            StoreMessage::Patch { changes, .. },
+        ] = messages.as_slice()
+        else {
+            panic!("expected the old status to go and a new one to come, got {messages:?}");
+        };
+        assert_eq!(
+            Value::Object(changes.clone()),
+            json!({"state": "connecting", "lastError": null, "bitrateKbps": 128})
         );
     }
 

@@ -58,6 +58,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::layouts::layout_import,
             crate::secrets::secret_store,
             crate::secrets::secret_choose_fallback,
+            crate::secrets::secret_keep_in_memory,
             crate::secrets::secret_delete,
             crate::settings::settings_get,
             crate::settings::settings_set,

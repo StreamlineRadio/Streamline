@@ -80,7 +80,12 @@ fn popout_window_cannot_call_system_commands() {
 
 #[test]
 fn popout_window_cannot_reach_the_secrets() {
-    for command in ["secret_store", "secret_choose_fallback", "secret_delete"] {
+    for command in [
+        "secret_store",
+        "secret_choose_fallback",
+        "secret_keep_in_memory",
+        "secret_delete",
+    ] {
         let denied = invoke_from("module-deck-1", command).expect_err(command);
         assert!(
             denied.to_string().contains("not allowed"),

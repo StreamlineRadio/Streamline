@@ -6,6 +6,7 @@ use std::sync::Arc;
 use secrecy::SecretString;
 use streamline_core::secrets::{SecretError, SecretFallback, SecretStorage, Secrets};
 use streamline_core::settings::{SettingKey, Settings};
+use streamline_core::toasts::{Toast, Toasts};
 use tauri::State;
 
 /// Stores a stream password under `secret_ref`, the key the encoder config refers to. On
@@ -41,6 +42,23 @@ pub async fn secret_choose_fallback(
     .await
 }
 
+/// For a password that couldn't be stored: keeps it in memory until the app quits, so the stream
+/// that starts with it can connect, removes the older copies of the password, and raises a toast
+/// that says what happened. Nothing is stored, so the user has to enter it again after a restart.
+#[tauri::command]
+pub async fn secret_keep_in_memory(
+    secrets: State<'_, Arc<Secrets>>,
+    toasts: State<'_, Arc<Toasts>>,
+    secret_ref: String,
+    password: String,
+) -> Result<(), SecretError> {
+    let secrets = Arc::clone(&secrets);
+    let password = SecretString::from(password);
+    blocking(move || secrets.keep_in_memory_only(&secret_ref, password)).await?;
+    toasts.raise(Toast::warning("secret_not_stored"));
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn secret_delete(
     secrets: State<'_, Arc<Secrets>>,
@@ -65,6 +83,7 @@ mod tests {
     use streamline_core::secrets::{Keychain, KeychainError, Secrets};
     use streamline_core::settings::Settings;
     use streamline_core::store::Store;
+    use streamline_core::toasts::Toasts;
     use streamline_db::Writer;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -72,6 +91,7 @@ mod tests {
     use tauri::{WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
 
+    use crate::encoders::tests::open_toasts;
     use crate::ipc::WEBVIEW_ORIGIN;
 
     struct NoKeychain;
@@ -90,12 +110,13 @@ mod tests {
         }
     }
 
-    fn main_window(dir: &TempDir) -> (Arc<Secrets>, WebviewWindow<MockRuntime>) {
+    fn main_window(dir: &TempDir) -> (Arc<Secrets>, WebviewWindow<MockRuntime>, Arc<Store>) {
         let db_path = dir.path().join("streamline.db");
         let db_writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
+        let store = Arc::new(Store::new(1));
         let settings = Arc::new(
             Settings::open(
-                Arc::new(Store::new(1)),
+                Arc::clone(&store),
                 Arc::clone(&db_writer),
                 streamline_db::open(&db_path).unwrap(),
             )
@@ -112,13 +133,14 @@ mod tests {
         let app = mock_builder()
             .manage(Arc::clone(&secrets))
             .manage(settings)
+            .manage(Arc::new(Toasts::new(Arc::clone(&store))))
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
         let window = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .expect("mock webview builds");
-        (secrets, window)
+        (secrets, window, store)
     }
 
     /// The reply as the webview gets it, success or error.
@@ -148,7 +170,7 @@ mod tests {
     #[test]
     fn the_webview_stores_a_password_but_never_gets_it_back() {
         let dir = tempfile::tempdir().unwrap();
-        let (secrets, window) = main_window(&dir);
+        let (secrets, window, _store) = main_window(&dir);
         let store = serde_json::json!({"secretRef": "encoder:1", "password": "hackme"});
 
         let no_keychain = invoke(&window, "secret_store", store.clone());
@@ -175,7 +197,7 @@ mod tests {
     #[test]
     fn the_settings_show_the_fallback_answer_once_the_user_gave_it() {
         let dir = tempfile::tempdir().unwrap();
-        let (_secrets, window) = main_window(&dir);
+        let (_secrets, window, _store) = main_window(&dir);
         let key = serde_json::json!({"key": "secrets.fileFallback"});
 
         let before = invoke(&window, "settings_get", key.clone());
@@ -198,9 +220,57 @@ mod tests {
     }
 
     #[test]
+    fn a_password_that_could_not_be_stored_is_kept_in_memory_and_the_user_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let (secrets, window, store) = main_window(&dir);
+
+        let kept = invoke(
+            &window,
+            "secret_keep_in_memory",
+            serde_json::json!({"secretRef": "encoder:1", "password": "hackme"}),
+        );
+
+        assert_eq!(kept, serde_json::Value::Null);
+        assert!(secrets.resolve("encoder:1").is_some());
+        let open = open_toasts(&store);
+        assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
+        assert_eq!(open[0]["kind"], "warning");
+        assert_eq!(open[0]["messageKey"], "secret_not_stored");
+        assert!(!open.to_string().contains("hackme"));
+    }
+
+    #[test]
+    fn a_refused_password_is_neither_kept_nor_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (secrets, window, store) = main_window(&dir);
+
+        let refused = invoke(
+            &window,
+            "secret_keep_in_memory",
+            serde_json::json!({"secretRef": "../hackme", "password": "hackme"}),
+        );
+
+        assert_eq!(refused["kind"], "invalid");
+        assert!(secrets.resolve("hackme").is_none());
+        assert_eq!(open_toasts(&store).as_array().unwrap().len(), 0);
+        assert!(!refused.to_string().contains("hackme"));
+    }
+
+    #[test]
+    fn the_not_stored_toast_has_its_text_in_every_language() {
+        for messages in [
+            include_str!("../../ui/messages/en.json"),
+            include_str!("../../ui/messages/nl.json"),
+        ] {
+            let messages: serde_json::Value = serde_json::from_str(messages).unwrap();
+            assert!(messages["secret_not_stored"].as_str().unwrap().len() > 20);
+        }
+    }
+
+    #[test]
     fn a_refused_password_is_not_echoed_back() {
         let dir = tempfile::tempdir().unwrap();
-        let (_secrets, window) = main_window(&dir);
+        let (_secrets, window, _store) = main_window(&dir);
 
         let refused = invoke(
             &window,

@@ -1134,7 +1134,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn open_toasts(store: &Store) -> Value {
+    pub(crate) fn open_toasts(store: &Store) -> Value {
         snapshot_entry(
             store,
             streamline_core::toasts::INSTANCE,

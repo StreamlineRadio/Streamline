@@ -27,6 +27,7 @@ const APP_COMMANDS: &[&str] = &[
     "pick_folders",
     "secret_store",
     "secret_choose_fallback",
+    "secret_keep_in_memory",
     "secret_delete",
     "settings_get",
     "settings_set",

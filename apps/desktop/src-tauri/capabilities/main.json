@@ -30,6 +30,7 @@
 		"allow-pick-folders",
 		"allow-secret-store",
 		"allow-secret-choose-fallback",
+		"allow-secret-keep-in-memory",
 		"allow-secret-delete",
 		"allow-settings-get",
 		"allow-settings-set"

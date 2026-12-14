@@ -22,7 +22,7 @@ export const commands = {
 	encoderList: (options?: InvokeOptions) => __TAURI_INVOKE<SavedEncoder_Serialize[]>("encoder_list", undefined, options),
 	/**
 	 * Checks the encoder like `encoder_start` does, and that it has a name, then saves it in place
-	 * of the one with the same id. A running encoder keeps streaming with the config it started with.
+	 * of the one with the same id. A running encoder isn't touched: the webview starts it again.
 	 */
 	encoderSave: (encoder: SavedEncoder_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_save", { encoder }, options),
 	/**
@@ -65,6 +65,12 @@ export const commands = {
 	secretStore: (secretRef: string, password: string, options?: InvokeOptions) => __TAURI_INVOKE<SecretStorage>("secret_store", { secretRef, password }, options),
 	/** The user's answer when there's no keychain. The settings show it as `secrets.fileFallback`. */
 	secretChooseFallback: (fallback: SecretFallback, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_choose_fallback", { fallback }, options),
+	/**
+	 * For a password that couldn't be stored: keeps it in memory until the app quits, so the stream
+	 * that starts with it can connect, removes the older copies of the password, and raises a toast
+	 * that says what happened. Nothing is stored, so the user has to enter it again after a restart.
+	 */
+	secretKeepInMemory: (secretRef: string, password: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_keep_in_memory", { secretRef, password }, options),
 	secretDelete: (secretRef: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_delete", { secretRef }, options),
 	/** The value of `key`, or its default. `null` for `secrets.fileFallback` until the user answered. */
 	settingsGet: (key: SettingKey, options?: InvokeOptions) => __TAURI_INVOKE<SettingValue | null>("settings_get", { key }, options),

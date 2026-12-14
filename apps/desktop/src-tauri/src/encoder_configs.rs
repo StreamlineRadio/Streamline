@@ -33,7 +33,7 @@ pub async fn encoder_list(
 }
 
 /// Checks the encoder like `encoder_start` does, and that it has a name, then saves it in place
-/// of the one with the same id. A running encoder keeps streaming with the config it started with.
+/// of the one with the same id. A running encoder isn't touched: the webview starts it again.
 #[tauri::command]
 pub async fn encoder_save(
     configs: State<'_, Arc<EncoderConfigs>>,

@@ -1,4 +1,4 @@
-import type { StoreMessage } from './bindings';
+import type { LiveValue, StoreMessage } from './bindings';
 
 export type StoreState = Record<string, unknown>;
 
@@ -33,6 +33,15 @@ export class StoreMirror {
 			this.#entries.delete(entryKey);
 		}
 		return true;
+	}
+
+	/** Live values only land in entries the sequenced messages created. */
+	applyLive(values: LiveValue[]) {
+		for (const live of values) {
+			const entryKey = key(live.instance, live.interface);
+			const entry = this.#entries.get(entryKey);
+			if (entry) this.#entries.set(entryKey, { ...entry, [live.field]: live.value });
+		}
 	}
 
 	state(instance: string, storeInterface: string): StoreState | undefined {

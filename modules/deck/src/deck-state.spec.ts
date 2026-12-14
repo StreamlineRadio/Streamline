@@ -1,0 +1,65 @@
+import { describe, expect, it } from 'vitest';
+import { readDeckState, readLoadFailed } from './deck-state';
+
+const published = {
+	currentSong: { id: 'abc', title: 'Song', artist: 'Artist', album: null },
+	duration: 180.5,
+	isReady: true,
+	isPlaying: false,
+	isBuffering: false,
+	volume: 0.8,
+	acceptsFromQueue: false,
+	lastStartedAt: null,
+	position: 12.3
+};
+
+describe('readDeckState', () => {
+	it('reads the deck the host published', () => {
+		expect(readDeckState(published)).toEqual({
+			song: { title: 'Song', artist: 'Artist' },
+			duration: 180.5,
+			position: 12.3,
+			isReady: true,
+			isPlaying: false,
+			isBuffering: false,
+			volume: 0.8
+		});
+	});
+
+	it('knows of no deck before the host published one', () => {
+		expect(readDeckState(undefined)).toBeUndefined();
+	});
+
+	it('reads an empty deck', () => {
+		expect(
+			readDeckState({ ...published, currentSong: null, duration: null, position: undefined })
+		).toMatchObject({ song: null, duration: 0, position: 0 });
+	});
+
+	it('takes what it cannot read as an empty, paused deck at full volume', () => {
+		expect(
+			readDeckState({ currentSong: { title: 7 }, isPlaying: 'yes', volume: '1', position: -1 })
+		).toEqual({
+			song: null,
+			duration: 0,
+			position: 0,
+			isReady: false,
+			isPlaying: false,
+			isBuffering: false,
+			volume: 1
+		});
+	});
+});
+
+describe('readLoadFailed', () => {
+	it('reads the reason and the file', () => {
+		expect(readLoadFailed({ reason: 'corrupt', file: 'a.mp3' })).toEqual({
+			reason: 'corrupt',
+			file: 'a.mp3'
+		});
+	});
+
+	it('reads anything else as an unknown reason', () => {
+		expect(readLoadFailed(null)).toEqual({ reason: 'unknown', file: '' });
+	});
+});

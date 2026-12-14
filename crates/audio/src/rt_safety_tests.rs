@@ -158,6 +158,31 @@ fn rendering_a_player_does_not_allocate_across_play_pause_volume_and_the_end_of_
 }
 
 #[test]
+fn fading_a_player_out_does_not_allocate() {
+    let directory = tempfile::tempdir().unwrap();
+    let (deck, output) = new_deck();
+    let player = PlayerHandle::new(output);
+    let mut builder = GraphBuilder::new();
+    let node = builder.add(player.node());
+    let mut graph = builder.compile(node).unwrap();
+    deck.load(ramp_song(directory.path(), 4_000));
+    render_until_loaded(&deck, &mut graph);
+    player.play();
+
+    assert_eq!(
+        allocations_in(|| {
+            graph.render();
+            player.fade_out(Duration::from_millis(10));
+            for _ in 0..4 {
+                graph.render();
+            }
+        }),
+        0
+    );
+    assert_eq!(player.faded(), 1);
+}
+
+#[test]
 fn handing_the_deck_to_a_new_graph_does_not_allocate() {
     let directory = tempfile::tempdir().unwrap();
     let (deck, output) = new_deck();

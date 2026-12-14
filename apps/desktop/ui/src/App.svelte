@@ -4,6 +4,7 @@
 	import { commands, type OpenDialog } from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
 	import { HostStore } from './lib/store.svelte';
+	import DeckWindow from './modules/DeckWindow.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 
 	const store = new HostStore();
@@ -26,7 +27,13 @@
 <div class="flex h-screen w-screen flex-col overflow-hidden bg-primary-950 text-primary-100">
 	<main class="relative isolate flex-1 p-4">
 		<h1 class="text-lg font-semibold" translate="no">Streamline</h1>
-		<WindowManager />
+		<WindowManager>
+			{#snippet content(moduleInstance)}
+				{#if moduleInstance.moduleId === 'deck'}
+					<DeckWindow {store} />
+				{/if}
+			{/snippet}
+		</WindowManager>
 	</main>
 	<StatusBar {version} />
 </div>

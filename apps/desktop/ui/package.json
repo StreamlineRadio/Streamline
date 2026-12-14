@@ -41,6 +41,7 @@
 	},
 	"dependencies": {
 		"@streamline/components": "workspace:*",
+		"@streamline/module-deck": "workspace:*",
 		"@tauri-apps/api": "^2.13.0",
 		"interactjs": "^1.10.29"
 	}

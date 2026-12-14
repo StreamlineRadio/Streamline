@@ -625,6 +625,7 @@ mod tests {
                     &store,
                     &Toasts::new(Arc::clone(&store)),
                     &health,
+                    crate::audio::silent_player(),
                 )
             })
             .flatten();
@@ -1126,8 +1127,14 @@ mod tests {
         let lifecycle = Lifecycle::new();
         let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
         let health = Arc::new(Health::new(Arc::clone(&store)));
-        let audio_engine =
-            crate::start_audio(Ok(Backend::Null), &lifecycle, &store, &toasts, &health);
+        let audio_engine = crate::start_audio(
+            Ok(Backend::Null),
+            &lifecycle,
+            &store,
+            &toasts,
+            &health,
+            crate::audio::silent_player(),
+        );
         let encoders = crate::start_encoders(
             &lifecycle,
             Encoders::new(

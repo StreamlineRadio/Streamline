@@ -124,4 +124,22 @@ describe('StoreMirror', () => {
 		expect(mirror.apply(snapshot(90, 8))).toBe(true);
 		expect(mirror.apply(patch(91, { open: [3] }, 8))).toBe(true);
 	});
+
+	it('takes the latest live value into the entry it belongs to', () => {
+		const mirror = new StoreMirror();
+		mirror.apply(snapshot(4));
+
+		mirror.applyLive([{ instance: 'host', interface: DIALOGS, field: 'position', value: 1.5 }]);
+
+		expect(mirror.state('host', DIALOGS)).toEqual({ open: [], position: 1.5 });
+	});
+
+	it('drops a live value of an instance it does not hold, so a late one cannot bring it back', () => {
+		const mirror = new StoreMirror();
+		mirror.apply(snapshot(4));
+
+		mirror.applyLive([{ instance: 'gone', interface: DIALOGS, field: 'position', value: 1 }]);
+
+		expect(mirror.state('gone', DIALOGS)).toBeUndefined();
+	});
 });

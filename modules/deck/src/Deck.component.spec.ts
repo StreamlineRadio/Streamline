@@ -1,0 +1,148 @@
+import { describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import Deck from './Deck.svelte';
+import type { DeckState } from './deck-state';
+
+const loaded: DeckState = {
+	song: { title: 'Song Title', artist: 'The Artist' },
+	duration: 180,
+	position: 65.4,
+	isReady: true,
+	isPlaying: false,
+	isBuffering: false,
+	volume: 0.8
+};
+
+const empty: DeckState = { ...loaded, song: null, duration: 0, position: 0, isReady: false };
+
+function renderDeck(deck: DeckState | undefined, extra: Record<string, unknown> = {}) {
+	const actions = {
+		onplay: vi.fn(),
+		onpause: vi.fn(),
+		onseek: vi.fn(),
+		onvolume: vi.fn(),
+		onfadeout: vi.fn(),
+		ondismisserror: vi.fn()
+	};
+	const rendered = render(Deck, { deck, ...actions, ...extra });
+	return { ...rendered, ...actions };
+}
+
+const remaining = () => screen.getByTestId('deck-remaining');
+
+describe('Deck', () => {
+	it('asks for a song while it is empty, and has nothing to play, fade or seek', () => {
+		renderDeck(empty);
+
+		expect(screen.getByText('Drop a song here')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Play' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+		expect(screen.getByRole('slider', { name: 'Position in the song' })).toBeDisabled();
+	});
+
+	it('shows the song, its position, its length and the time left', () => {
+		renderDeck(loaded);
+
+		expect(screen.getByText('Song Title')).toBeInTheDocument();
+		expect(screen.getByText('The Artist')).toBeInTheDocument();
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4');
+		expect(screen.getByTestId('deck-duration')).toHaveTextContent('3:00.0');
+		expect(remaining()).toHaveTextContent('-1:54.6');
+	});
+
+	it('plays a paused song', async () => {
+		const { onplay } = renderDeck(loaded);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Play' }));
+
+		expect(onplay).toHaveBeenCalledOnce();
+	});
+
+	it('pauses a playing song', async () => {
+		const { onpause, onplay } = renderDeck({ ...loaded, isPlaying: true });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+
+		expect(onpause).toHaveBeenCalledOnce();
+		expect(onplay).not.toHaveBeenCalled();
+	});
+
+	it('fades out a playing song, and only a playing one', async () => {
+		const { onfadeout, rerender } = renderDeck({ ...loaded, isPlaying: true });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+		expect(onfadeout).toHaveBeenCalledOnce();
+
+		await rerender({ deck: loaded });
+		expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+	});
+
+	it('shows where a drag of the position would go, and seeks once it is let go', async () => {
+		const { onseek } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+
+		await fireEvent.input(slider, { target: { value: '30' } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+		expect(onseek).not.toHaveBeenCalled();
+
+		await fireEvent.change(slider, { target: { value: '31' } });
+		expect(onseek).toHaveBeenCalledExactlyOnceWith(31);
+	});
+
+	it('follows the deck again once a seek is let go', async () => {
+		const { rerender } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await rerender({ deck: { ...loaded, position: 30.2 } });
+
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.2');
+	});
+
+	it('sets the volume from its slider', async () => {
+		const { onvolume } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Volume' });
+		expect(slider).toHaveValue('0.8');
+
+		await fireEvent.input(slider, { target: { value: '0.5' } });
+
+		expect(onvolume).toHaveBeenCalledExactlyOnceWith(0.5);
+	});
+
+	it('warns while a playing song nears its end', async () => {
+		const { rerender } = renderDeck({ ...loaded, isPlaying: true, position: 155 });
+		expect(remaining()).toHaveClass('text-secondary-400');
+
+		await rerender({ deck: { ...loaded, isPlaying: true, position: 175 } });
+		expect(remaining()).toHaveClass('text-danger-400');
+
+		await rerender({ deck: { ...loaded, position: 175 } });
+		expect(remaining()).not.toHaveClass('text-danger-400');
+		expect(remaining()).not.toHaveClass('text-secondary-400');
+	});
+
+	it('says it is buffering', () => {
+		renderDeck({ ...loaded, isPlaying: true, isBuffering: true });
+
+		expect(screen.getByText('Buffering')).toBeInTheDocument();
+	});
+
+	it('shows why a load failed until it is dismissed, and keeps the song it has', async () => {
+		const { ondismisserror } = renderDeck(loaded, { loadError: "Couldn't load a.mp3" });
+
+		expect(screen.getByRole('alert')).toHaveTextContent("Couldn't load a.mp3");
+		expect(screen.getByText('Song Title')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Play' })).toBeEnabled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+		expect(ondismisserror).toHaveBeenCalledOnce();
+	});
+
+	it('says so when the app has no audio engine', () => {
+		renderDeck(undefined);
+
+		expect(screen.getByText("No audio engine, so the deck can't play")).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Play' })).toBeNull();
+	});
+});

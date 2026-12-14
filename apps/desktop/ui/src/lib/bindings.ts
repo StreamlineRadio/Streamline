@@ -19,6 +19,22 @@ export const commands = {
 	 */
 	dialogShown: (dialogId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("dialog_shown", { dialogId }, options),
 	/**
+	 * Loads the library song with this id. A song that is playing plays on until the new one is
+	 * ready, and the new one then plays from its start. On a paused deck it waits at its start.
+	 */
+	deckLoad: (songId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load", { songId }, options),
+	/** Loads a file the user dropped on a window, like `deck_load` does a library song. */
+	deckLoadFile: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load_file", { path }, options),
+	/** Plays the song. While a song loads, it plays once it is ready. */
+	deckPlay: (options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_play", undefined, options),
+	deckPause: (options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_pause", undefined, options),
+	/** Moves to `seconds` into the song, exactly. Past the end, the song ends. */
+	deckSeek: (seconds: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_seek", { seconds }, options),
+	/** Linear gain, from 0 to 1. */
+	deckSetVolume: (volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_set_volume", { volume }, options),
+	/** Fades the playing song out over `duration_ms`, then empties the deck. */
+	deckFadeOut: (durationMs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_fade_out", { durationMs }, options),
+	/**
 	 * Starts the stream of `config`, in place of a running one with the same encoder id. A stream
 	 * that the server refuses for good (a wrong password, a forbidden source, no such mount), or
 	 * that has no stored password, stops its encoder and is gone.
@@ -120,6 +136,14 @@ export const tauriEvents = {
 };
 
 /* Types */
+export type DeckError = 
+/**  The app runs without an audio engine, so it has no deck. */
+{ kind: "noEngine" } | 
+/**  No song in the library has this id. */
+{ kind: "unknownSong" } | 
+/**  The path is not one of the files the user last dropped on a window. */
+{ kind: "notDropped" } | { kind: "invalid"; message: string } | { kind: "db"; message: string };
+
 export type DialogButton = {
 	/**  What the answer carries when the user picks this button. */
 	choice: string,

@@ -2,4 +2,5 @@ packages:
   - 'apps/desktop/ui'
   - 'apps/desktop/e2e'
   - 'sdk/js/*'
+  - 'modules/*'
   - 'scripts'

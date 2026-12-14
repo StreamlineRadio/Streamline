@@ -30,7 +30,11 @@ export default defineConfig([
 		}
 	},
 	{
-		files: ['apps/desktop/ui/src/**/*.svelte', 'sdk/js/components/src/**/*.svelte'],
+		files: [
+			'apps/desktop/ui/src/**/*.svelte',
+			'sdk/js/components/src/**/*.svelte',
+			'modules/*/src/**/*.svelte'
+		],
 		plugins: { streamline: { rules: { 'no-hardcoded-text': noHardcodedText } } },
 		rules: { 'streamline/no-hardcoded-text': 'error' }
 	},

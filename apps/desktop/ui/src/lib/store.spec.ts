@@ -36,6 +36,18 @@ const patch = (seq: number, open: unknown[]): StoreMessage => ({
 	changes: { open }
 });
 
+const DECK = 'streamline:deck@1';
+
+const event = (seq: number, instance: string, name: string, payload: unknown): StoreMessage => ({
+	kind: 'event',
+	epoch: 1,
+	seq,
+	instance,
+	interface: DECK,
+	event: name,
+	payload
+});
+
 const lastSubscription = () => {
 	const [onMessage, onLive] = storeSubscribe.mock.calls.at(-1) as [
 		{ onmessage: (messages: StoreMessage[]) => void },
@@ -84,11 +96,46 @@ describe('HostStore', () => {
 		expect(store.state('host', DIALOGS)).toEqual({ open: [] });
 	});
 
-	it('acknowledges the live values it has no use for yet', async () => {
-		await new HostStore().connect();
+	it('holds the live values and acknowledges each batch of them', async () => {
+		const store = new HostStore();
+		await store.connect();
+		lastSubscription().onMessage.onmessage([snapshot(1)]);
 
-		lastSubscription().onLive.onmessage([]);
+		lastSubscription().onLive.onmessage([
+			{ instance: 'host', interface: DIALOGS, field: 'position', value: 2 }
+		]);
 
-		expect(storeAck).toHaveBeenCalledExactlyOnceWith('live');
+		expect(store.state('host', DIALOGS)).toEqual({ open: [], position: 2 });
+		expect(storeAck).toHaveBeenLastCalledWith('live');
+	});
+
+	it('hands the events of an instance to its listeners until they stop listening', async () => {
+		const store = new HostStore();
+		await store.connect();
+		const heard = vi.fn();
+		const stopListening = store.onEvent('deck', DECK, 'loadFailed', heard);
+		lastSubscription().onMessage.onmessage([
+			snapshot(1),
+			event(2, 'deck', 'loadFailed', { reason: 'empty' }),
+			event(3, 'other', 'loadFailed', { reason: 'corrupt' }),
+			event(4, 'deck', 'ended', null)
+		]);
+
+		stopListening();
+		lastSubscription().onMessage.onmessage([event(5, 'deck', 'loadFailed', { reason: 'missing' })]);
+
+		expect(heard).toHaveBeenCalledExactlyOnceWith({ reason: 'empty' });
+	});
+
+	it('drops the events after a gap, since it subscribes again', async () => {
+		const store = new HostStore();
+		await store.connect();
+		const heard = vi.fn();
+		store.onEvent('deck', DECK, 'ended', heard);
+		lastSubscription().onMessage.onmessage([snapshot(1)]);
+
+		lastSubscription().onMessage.onmessage([event(5, 'deck', 'ended', null)]);
+
+		expect(heard).not.toHaveBeenCalled();
 	});
 });

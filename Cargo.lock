@@ -4518,6 +4518,7 @@ dependencies = [
  "streamline-db",
  "streamline-dev-inspect",
  "streamline-encode",
+ "streamline-media",
  "streamline-stream",
  "streamline-test-servers",
  "sys-locale",

@@ -363,7 +363,12 @@ export type SettingKey =
  *  `true` once the user opted in to the local file for stream passwords, `false` once they
  *  picked "Don't save". Unset until they're asked. Read-only here.
  */
-"secrets.fileFallback" | "updates.autoCheck";
+"secrets.fileFallback" | "updates.autoCheck" | 
+/**
+ *  Whether module windows snap to each other, the workspace edges and the grid while they
+ *  are dragged or resized.
+ */
+"ui.snapWindows";
 
 export type SettingValue = boolean | number | string;
 

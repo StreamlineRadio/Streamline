@@ -19,8 +19,8 @@ export const commands = {
 	 */
 	dialogShown: (dialogId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("dialog_shown", { dialogId }, options),
 	/**
-	 * Loads the library song with this id. A song that is playing plays on until the new one is
-	 * ready, and the new one then plays from its start. On a paused deck it waits at its start.
+	 * Loads the library song with this id. It waits at its start. A deck that is playing refuses the
+	 * load with `Playing`, so a song that is on air is never cut by accident.
 	 */
 	deckLoad: (songId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load", { songId }, options),
 	/** Loads a file the user dropped on a window, like `deck_load` does a library song. */
@@ -142,7 +142,9 @@ export type DeckError =
 /**  No song in the library has this id. */
 { kind: "unknownSong" } | 
 /**  The path is not one of the files the user last dropped on a window. */
-{ kind: "notDropped" } | { kind: "invalid"; message: string } | { kind: "db"; message: string } | 
+{ kind: "notDropped" } | 
+/**  The deck is playing, and a load would cut the song that is on air. */
+{ kind: "playing" } | { kind: "invalid"; message: string } | { kind: "db"; message: string } | 
 /**  The work stopped on a bug, such as a decoder that panicked. */
 { kind: "failed"; message: string };
 

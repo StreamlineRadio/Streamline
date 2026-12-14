@@ -6,6 +6,7 @@
 	import { FILE_DROP_INTERFACE, readDropped } from '../lib/file-drop';
 	import { translate } from '../lib/messages';
 	import type { HostStore } from '../lib/store.svelte';
+	import { m } from '../paraglide/messages.js';
 
 	/** Inc 1 has one deck, which every deck window shows. */
 	const DECK_INSTANCE = 'deck';
@@ -42,6 +43,21 @@
 		})
 	);
 
+	const isPlayingRefusal = (err: unknown) =>
+		typeof err === 'object' && err !== null && 'kind' in err && err.kind === 'playing';
+
+	/** Whatever the deck said about an earlier load is not about this one. */
+	function loadDroppedFile(path: string) {
+		loadError = null;
+		commands.deckLoadFile(path).catch((err) => {
+			if (isPlayingRefusal(err)) {
+				loadError = m.deck_load_refused_playing();
+			} else {
+				console.warn('the deck refused', err);
+			}
+		});
+	}
+
 	/** A file the user drops on the deck window loads into the deck. */
 	const loadDroppedFiles = (deckElement: HTMLElement) =>
 		store.onEvent('host', FILE_DROP_INTERFACE, 'dropped', (payload) => {
@@ -49,7 +65,7 @@
 			if (!dropped || dropped.paths.length === 0) return;
 			const target = document.elementFromPoint(dropped.x, dropped.y);
 			if (target && deckElement.contains(target)) {
-				warnIfRefused(commands.deckLoadFile(dropped.paths[0]));
+				loadDroppedFile(dropped.paths[0]);
 			}
 		});
 </script>

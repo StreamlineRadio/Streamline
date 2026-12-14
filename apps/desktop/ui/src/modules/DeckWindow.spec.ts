@@ -203,6 +203,59 @@ describe('DeckWindow', () => {
 		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav');
 	});
 
+	it('says in the deck why a file dropped on a playing deck did not load', async () => {
+		commands.deckLoadFile.mockRejectedValue({ kind: 'playing' });
+		const { container } = render(DeckWindow, {
+			store: await connectedStore([
+				{ instance: 'deck', interface: DECK, state: { ...deckState, isPlaying: true } }
+			])
+		});
+		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+
+		drop(['/music/a.wav'], 40, 30);
+
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			"The deck is playing, so it won't load another song. Pause the song or fade it out first."
+		);
+		expect(screen.getByText('Fixture')).toBeInTheDocument();
+	});
+
+	it('warns in the console, not in the deck, when the host refuses a drop for another reason', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		commands.deckLoadFile.mockRejectedValue({ kind: 'notDropped' });
+		const { container } = render(DeckWindow, { store: await connectedStore() });
+		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+
+		drop(['/music/a.wav'], 40, 30);
+
+		await vi.waitFor(() =>
+			expect(warn).toHaveBeenCalledWith('the deck refused', { kind: 'notDropped' })
+		);
+		expect(screen.queryByRole('alert')).toBeNull();
+		warn.mockRestore();
+	});
+
+	it('drops the message of an earlier load when another file is dropped', async () => {
+		const { container } = render(DeckWindow, { store: await connectedStore() });
+		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+		hostSends([
+			sequenced({
+				kind: 'event',
+				instance: 'deck',
+				interface: DECK,
+				event: 'loadFailed',
+				payload: { reason: 'empty', file: 'empty.mp3' }
+			})
+		]);
+		await tick();
+		expect(screen.getByRole('alert')).toBeInTheDocument();
+
+		drop(['/music/a.wav'], 40, 30);
+		await tick();
+
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
 	it('leaves a drop alone when its payload is not what the host sends', async () => {
 		render(DeckWindow, { store: await connectedStore() });
 		document.elementFromPoint = vi.fn(() => document.body);

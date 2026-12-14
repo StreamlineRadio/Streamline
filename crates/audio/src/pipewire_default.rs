@@ -3,7 +3,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
 
 use pipewire::context::ContextRc;
 use pipewire::core::PW_ID_CORE;
@@ -11,14 +10,14 @@ use pipewire::main_loop::MainLoopRc;
 use pipewire::metadata::{Metadata, MetadataListener};
 use pipewire::types::ObjectType;
 
+use crate::device::OPEN_TIMEOUT;
+
 const METADATA_NAME: &str = "metadata.name";
 const DEFAULT_METADATA: &str = "default";
 const DEFAULT_SINK: &str = "default.audio.sink";
-/// The same bound as `OPEN_TIMEOUT`: a daemon that doesn't answer doesn't hold up the open.
-const READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The value of `default.audio.sink`, JSON such as `{"name":"<node name>"}`. `None` without a
-/// default sink, or when PipeWire doesn't answer within the timeout. Call it while a cpal PipeWire
+/// default sink, or when PipeWire doesn't answer within `OPEN_TIMEOUT`. Call it while a cpal PipeWire
 /// host is alive: cpal deinitialises PipeWire once its last host is gone.
 pub(crate) fn default_sink() -> Option<String> {
     pipewire::init();
@@ -88,7 +87,7 @@ pub(crate) fn default_sink() -> Option<String> {
         move |_expirations| main_loop.quit()
     });
     timeout
-        .update_timer(Some(READ_TIMEOUT), None)
+        .update_timer(Some(OPEN_TIMEOUT), None)
         .into_result()
         .ok()?;
     main_loop.run();

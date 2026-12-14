@@ -29,6 +29,8 @@ const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
 const STOPPED: &str = "the audio engine has stopped";
 /// The toast when the output doesn't open on a new host, and the old device keeps playing.
 const REOPEN_FAILED: &str = "audio_host_reopen_failed";
+/// The toast when a new host is stored while no engine runs.
+const HOST_AT_NEXT_START: &str = "audio_host_next_start";
 /// The engine takes one pending graph per block of 5.3 ms, and holds at most 4. Taps that change
 /// faster than that wait for a free slot.
 const GRAPH_WAIT: Duration = Duration::from_millis(250);
@@ -148,9 +150,6 @@ fn report_reopen(toasts: &Toasts, reopened: Result<Option<HostFallback>, SinkErr
         }
     }
 }
-
-/// The toast when a new host is stored while no engine runs.
-const HOST_AT_NEXT_START: &str = "audio_host_next_start";
 
 /// Moves the output to `host`, for a new `audio.host` setting. When the app runs without an
 /// engine, or the engine has stopped, the stored host waits for the next start, and a toast says

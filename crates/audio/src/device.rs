@@ -32,7 +32,7 @@ const RING_FRAMES: usize = 8192;
 const PRIMED_FRAMES: usize = 4 * BLOCK_FRAMES;
 /// On ALSA this is the poll timeout, and `None` would wait forever on a device that stops
 /// answering. On PulseAudio it bounds creating the stream.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Preferred first: the engine is f32, and raw ALSA devices only offer the integer formats.
 const SAMPLE_FORMATS: [SampleFormat; 3] = [SampleFormat::F32, SampleFormat::I32, SampleFormat::I16];
 

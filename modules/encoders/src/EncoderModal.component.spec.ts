@@ -328,6 +328,28 @@ describe('EncoderModal', () => {
 		expect(onSaved).toHaveBeenCalledExactlyOnceWith(encoder);
 	});
 
+	it('closes without keeping the password again when a locked keychain made the host keep it in memory', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockResolvedValueOnce('keychainLocked');
+		const onSaved = vi.fn();
+		const onClose = vi.fn();
+		const encoder = savedEncoder({ username: 'source' });
+		const { getByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder,
+			onSaved,
+			onClose
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+		expect(host.keepPasswordInMemory).not.toHaveBeenCalled();
+		expect(onSaved).toHaveBeenCalledExactlyOnceWith(encoder);
+		expect(input(baseElement, 'Password').value).toBe('');
+	});
+
 	it('keeps the password in memory when it can not be stored after the keychain answer either', async () => {
 		const { host } = fakeHost();
 		host.storePassword

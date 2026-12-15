@@ -200,12 +200,9 @@ pub(crate) async fn open(
     Ok(Box::new(stream))
 }
 
-/// The `ring` provider, so the build needs no cmake or NASM, which `aws-lc-rs` does. rustls
-/// deprecates it because it has no post-quantum key exchange, which a source client can do
-/// without.
-#[expect(deprecated, reason = "ring is the provider chosen in #517")]
+/// The `aws-lc-rs` provider, the one rustls recommends.
 fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Trusts the roots of the operating system, checked by its own verifier, and the extra roots.

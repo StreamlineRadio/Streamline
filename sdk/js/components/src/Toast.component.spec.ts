@@ -39,6 +39,17 @@ describe('Toast', () => {
 		expect(container.querySelector('.bg-success-950')).toBeTruthy();
 	});
 
+	it('has the wrap-anywhere class on the message column (class check only, jsdom has no layout)', () => {
+		const fileName = 'Evening_Show_Opening_Jingle_Final_Master_2026-12-15_v22.flac';
+		const { getByText } = render(Toast, {
+			message: `Cannot open ${fileName}`,
+			type: 'error',
+			onClose: vi.fn()
+		});
+
+		expect(getByText(`Cannot open ${fileName}`).parentElement).toHaveClass('wrap-anywhere');
+	});
+
 	describe('the countdown', () => {
 		beforeEach(() => {
 			vi.useFakeTimers();

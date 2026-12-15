@@ -86,7 +86,7 @@
 	<span class="shrink-0 leading-5 {style.glyph}" aria-hidden="true">
 		<FontAwesomeIcon icon={style.icon} />
 	</span>
-	<div class="flex flex-1 flex-col items-start gap-2">
+	<div class="flex flex-1 flex-col items-start gap-2 wrap-anywhere">
 		<span class="leading-5">{message}</span>
 		{#if actionLabel}
 			<button

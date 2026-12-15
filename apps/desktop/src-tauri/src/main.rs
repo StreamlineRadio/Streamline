@@ -163,6 +163,9 @@ fn main() {
     #[cfg(target_os = "macos")]
     let builder =
         builder.on_web_content_process_terminate(lifecycle::on_web_content_process_terminate);
+    let in_background = lifecycle::starts_in_background();
+    #[cfg(target_os = "macos")]
+    let builder = builder.activate_ignoring_other_apps(!in_background);
     let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
@@ -183,7 +186,7 @@ fn main() {
         .setup(move |app| {
             #[cfg(debug_assertions)]
             app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
-            lifecycle::start(app)?;
+            lifecycle::start(app, in_background)?;
             #[cfg(debug_assertions)]
             {
                 let dev_inspect = streamline_dev_inspect::start(

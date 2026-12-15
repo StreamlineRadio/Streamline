@@ -165,7 +165,9 @@ export type EncoderError =
 
 export type EncoderFailure = 
 /**  The server refused the user name or password. */
-"auth" | "forbidden" | "mountNotFound" | "mountInUse" | "serverFull" | "network" | "tls" | "protocol" | 
+"auth" | "forbidden" | "mountNotFound" | "mountInUse" | "serverFull" | "network" | 
+/**  The server's certificate could not be verified. */
+"certificate" | "tls" | "protocol" | 
 /**  No password is stored for the stream. */
 "noPassword" | 
 /**  The MP3 encoder failed. */

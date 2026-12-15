@@ -175,6 +175,8 @@ pub enum EncoderFailure {
     MountInUse,
     ServerFull,
     Network,
+    /// The server's certificate could not be verified.
+    Certificate,
     Tls,
     Protocol,
     /// No password is stored for the stream.
@@ -203,6 +205,7 @@ impl From<&StreamError> for EncoderFailure {
             StreamError::MountInUse => Self::MountInUse,
             StreamError::ServerFull => Self::ServerFull,
             StreamError::Network(_) => Self::Network,
+            StreamError::Certificate(_) => Self::Certificate,
             StreamError::Tls(_) => Self::Tls,
             StreamError::Protocol(_) => Self::Protocol,
         }
@@ -1513,6 +1516,20 @@ pub(crate) mod tests {
         let status = status(&host.store, "main");
         assert_eq!(status["state"], "failed");
         assert_eq!(status["lastError"], "auth");
+    }
+
+    #[test]
+    fn a_refused_certificate_is_its_own_failure_and_not_the_tls_one() {
+        let shown = |error: StreamError| serde_json::to_value(EncoderFailure::from(&error));
+
+        assert_eq!(
+            shown(StreamError::Certificate("expired".to_owned())).unwrap(),
+            "certificate"
+        );
+        assert_eq!(
+            shown(StreamError::Tls("handshake failure".to_owned())).unwrap(),
+            "tls"
+        );
     }
 
     #[test]

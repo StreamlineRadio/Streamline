@@ -33,6 +33,7 @@
 	"encoders_failure_mount_in_use": "Another source is already on this mount.",
 	"encoders_failure_server_full": "The server has no room for another source.",
 	"encoders_failure_network": "Can't reach the server.",
+	"encoders_failure_certificate": "The server's certificate couldn't be verified. The encoder has stopped.",
 	"encoders_failure_tls": "The secure connection to the server failed.",
 	"encoders_failure_protocol": "The server answered in a way Streamline doesn't understand.",
 	"encoders_failure_no_password": "No password is stored for this encoder. Edit it to enter one.",

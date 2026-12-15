@@ -33,6 +33,7 @@
 	"encoders_failure_mount_in_use": "Er zit al een andere bron op dit mountpoint.",
 	"encoders_failure_server_full": "De server heeft geen plaats voor nog een bron.",
 	"encoders_failure_network": "De server is niet bereikbaar.",
+	"encoders_failure_certificate": "Het certificaat van de server kon niet worden geverifieerd. De encoder is gestopt.",
 	"encoders_failure_tls": "De beveiligde verbinding met de server is mislukt.",
 	"encoders_failure_protocol": "De server geeft een antwoord dat Streamline niet begrijpt.",
 	"encoders_failure_no_password": "Er is geen wachtwoord opgeslagen voor deze encoder. Bewerk hem om er een in te vullen.",

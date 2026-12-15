@@ -73,6 +73,22 @@ describe('Encoders', () => {
 		expect(getByTitle('Start')).toBeInTheDocument();
 	});
 
+	it('says the certificate stopped the encoder, and not just that the secure connection failed', async () => {
+		const { findByText, statuses, getByText, queryByText } = await renderWith(
+			savedEncoder({ tls: true })
+		);
+		await findByText('Main stream');
+
+		statuses.set('main', liveStatus({ state: 'failed', lastError: 'certificate' }));
+		flushSync();
+
+		expect(getByText('Failed')).toBeInTheDocument();
+		expect(
+			getByText("The server's certificate couldn't be verified. The encoder has stopped.")
+		).toBeInTheDocument();
+		expect(queryByText('The secure connection to the server failed.')).not.toBeInTheDocument();
+	});
+
 	it('shows the error a reconnect is waiting on, and not the one a live stream got past', async () => {
 		const { findByText, statuses, queryByText } = await renderWith(savedEncoder());
 		await findByText('Main stream');

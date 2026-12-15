@@ -11,6 +11,7 @@ export type EncoderFailure =
 	| 'mountInUse'
 	| 'serverFull'
 	| 'network'
+	| 'certificate'
 	| 'tls'
 	| 'protocol'
 	| 'noPassword'

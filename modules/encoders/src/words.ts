@@ -32,6 +32,8 @@ export function failureText(failure: EncoderFailure): string {
 			return m.encoders_failure_server_full();
 		case 'network':
 			return m.encoders_failure_network();
+		case 'certificate':
+			return m.encoders_failure_certificate();
 		case 'tls':
 			return m.encoders_failure_tls();
 		case 'protocol':

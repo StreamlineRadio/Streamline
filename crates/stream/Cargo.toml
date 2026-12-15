@@ -15,17 +15,17 @@ test-roots = []
 
 [dependencies]
 base64 = "0.23"
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 secrecy = "0.10"
 streamline-encode = { path = "../encode" }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tracing = "0.1"
 
 [dev-dependencies]
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 serde_json = "1"
 streamline-stream = { path = ".", features = ["test-roots"] }
 streamline-test-servers = { path = "../../dev/test-servers" }

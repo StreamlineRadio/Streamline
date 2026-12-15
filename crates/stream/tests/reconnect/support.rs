@@ -8,7 +8,7 @@ use streamline_encode::{
     BitrateMode, ByteReader, Codec, CodecError, Encoder, EncoderState, EncoderStatus,
     INPUT_CHANNELS, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat, PcmWriter,
 };
-use streamline_stream::{IcecastConfig, StreamError, StreamStatus, stream_with_reconnect};
+use streamline_stream::{IcecastConfig, StreamError, StreamStatus, stream_with_reconnect_trusting};
 use tokio::task::JoinHandle;
 
 pub const PASSWORD: &str = "s3cret-pass-1234";
@@ -239,18 +239,27 @@ pub type Recorded = Arc<Mutex<Vec<(tokio::time::Instant, StreamStatus)>>>;
 /// Runs the reconnecting stream, and records every status with the time it came.
 pub fn spawn_stream(
     icecast_config: IcecastConfig,
+    reader: ByteReader,
+) -> (JoinHandle<StreamError>, Recorded) {
+    spawn_stream_trusting(icecast_config, reader, Vec::new())
+}
+
+/// [`spawn_stream`] that also trusts the DER-encoded root certificates.
+pub fn spawn_stream_trusting(
+    icecast_config: IcecastConfig,
     mut reader: ByteReader,
+    extra_roots: Vec<Vec<u8>>,
 ) -> (JoinHandle<StreamError>, Recorded) {
     let recorded = Recorded::default();
     let record = Arc::clone(&recorded);
     let handle = tokio::spawn(async move {
-        stream_with_reconnect(&icecast_config, &mut reader, move |status| {
+        let on_status = move |status| {
             record
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((tokio::time::Instant::now(), status));
-        })
-        .await
+        };
+        stream_with_reconnect_trusting(&icecast_config, &mut reader, on_status, &extra_roots).await
     });
     (handle, recorded)
 }

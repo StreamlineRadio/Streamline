@@ -23,7 +23,11 @@ pub enum StreamError {
     /// The connection failed, timed out or dropped.
     #[error("network error: {0}")]
     Network(String),
-    /// The TLS handshake or certificate check failed, or the server doesn't speak TLS.
+    /// The server's certificate failed the check: it is expired, for another name, or from an
+    /// authority the operating system doesn't trust. Retrying doesn't change that.
+    #[error("TLS certificate error: {0}")]
+    Certificate(String),
+    /// The TLS handshake failed for another reason, or the server doesn't speak TLS.
     #[error("TLS error: {0}")]
     Tls(String),
     /// The server answered with something this client doesn't expect.

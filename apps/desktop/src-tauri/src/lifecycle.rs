@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use crate::native_quit;
@@ -11,9 +12,28 @@ use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WebviewWindowBuilder, Wi
 
 const MAIN_WINDOW: &str = "main";
 
+/// Set to `1` and debug builds open the main window behind the active window, without focus, so
+/// an agent that starts the app doesn't take the keyboard from the user. Only debug builds read
+/// it, release builds ignore it. The window is deliberately not minimized: WebKitGTK throttles the
+/// timers of a minimized page, stops `requestAnimationFrame` and doesn't answer a WebDriver
+/// screenshot.
+const START_IN_BACKGROUND_ENV: &str = "STREAMLINE_START_IN_BACKGROUND";
+
+/// True when a debug build has `START_IN_BACKGROUND_ENV` set to `1`. Always false in release builds.
+pub fn starts_in_background() -> bool {
+    switch_is_on(
+        cfg!(debug_assertions),
+        std::env::var_os(START_IN_BACKGROUND_ENV),
+    )
+}
+
+fn switch_is_on(allow_override: bool, switch_value: Option<OsString>) -> bool {
+    allow_override && switch_value.is_some_and(|text| text == "1")
+}
+
 /// Opens the main window with its webview storage under the app paths, so a dev data dir
 /// override isolates WebKit too. A page that starts loading has lost its dialogs, so they close.
-pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
+pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Box<dyn Error>> {
     let window_config = app
         .config()
         .app
@@ -21,19 +41,45 @@ pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
         .iter()
         .find(|window| window.label == MAIN_WINDOW)
         .ok_or("tauri.conf.json has no main window")?;
-    WebviewWindowBuilder::from_config(app, window_config)?
+    let builder = WebviewWindowBuilder::from_config(app, window_config)?
         .data_directory(app.state::<AppPaths>().webview())
-        .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()))
-        .build()?;
-    #[cfg(target_os = "linux")]
+        .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()));
+    if in_background {
+        open_in_background(builder)?;
+    } else {
+        builder.build()?;
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     close_dialogs_when_the_web_process_ends(app)?;
     Ok(())
 }
 
+/// KWin, and other X11 window managers, activate a new window that has no user time, whatever its
+/// input hint says. Focus-on-map off maps it with user time 0, which they open behind the active
+/// window. It has to be set before the window maps.
+#[cfg(target_os = "linux")]
+fn open_in_background<R: Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'_, R, M>,
+) -> tauri::Result<()> {
+    use gtk::prelude::GtkWindowExt;
+
+    let window = builder.focused(false).visible(false).build()?;
+    window.gtk_window()?.set_focus_on_map(false);
+    window.show()
+}
+
+/// Showing a hidden window takes focus on macOS, so the window opens shown, just not focused. On
+/// macOS `main` also keeps the app from activating at launch.
+#[cfg(not(target_os = "linux"))]
+fn open_in_background<R: Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'_, R, M>,
+) -> tauri::Result<()> {
+    builder.focused(false).build().map(drop)
+}
+
 /// A web process that crashes takes its page, and the dialog on it, with it, and starts no page
 /// load, so the page load event doesn't close the dialog. A crash counts as Cancel, like a
-/// reload. WebKitGTK is hooked here and macOS in `on_web_content_process_terminate`. Windows
-/// has no hook yet: it needs WebView2's `ProcessFailed` event.
+/// reload. WebKitGTK is hooked here, WebView2 below and macOS in `on_web_content_process_terminate`.
 #[cfg(target_os = "linux")]
 fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn Error>> {
     use webkit2gtk::WebViewExt;
@@ -50,6 +96,83 @@ fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(
                 });
         })?;
     Ok(())
+}
+
+/// The WebView2 side of the same Cancel on a crash, see `watch_process_failures` for which
+/// failures count.
+#[cfg(target_os = "windows")]
+fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn Error>> {
+    let dialogs = Arc::clone(&app.state::<Arc<Dialogs>>());
+    app.get_webview_window(MAIN_WINDOW)
+        .ok_or("the main window is gone")?
+        .with_webview(move |platform_webview| {
+            if let Err(err) = watch_process_failures(&platform_webview, dialogs) {
+                tracing::error!(%err, "cannot watch the web process, a crash leaves the dialogs open");
+            }
+        })?;
+    Ok(())
+}
+
+/// WebView2 reports every process it runs, so only the failures that take the main page with
+/// them close the dialogs: a crashed GPU or utility process leaves the page standing.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn watch_process_failures(
+    platform_webview: &tauri::webview::PlatformWebview,
+    dialogs: Arc<Dialogs>,
+) -> webview2_com::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
+    use webview2_com::ProcessFailedEventHandler;
+
+    let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut failed_kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+        // SAFETY: `args` is the live event argument WebView2 passes in, and `failed_kind` is a
+        // local that outlives the call.
+        unsafe { args.ProcessFailedKind(&mut failed_kind) }?;
+        if webview2_failure::takes_the_page_with_it(failed_kind.0) {
+            tracing::warn!(?failed_kind, "the web process ended, closing the dialogs");
+            dialogs.close_all();
+        }
+        Ok(())
+    }));
+    let mut registration_token = 0;
+    // SAFETY: the controller is live, WebView2 keeps its own reference to the handler, and the
+    // token is a local that outlives the call. The registration lasts as long as the webview.
+    unsafe {
+        platform_webview
+            .controller()
+            .CoreWebView2()?
+            .add_ProcessFailed(&handler, &mut registration_token)
+    }?;
+    Ok(())
+}
+
+/// The `COREWEBVIEW2_PROCESS_FAILED_KIND` values that take the main page with them: the browser
+/// process exiting and the render process exiting. A frame-only render process exiting leaves the
+/// main frame standing. A render process that hangs is no failure here: WebView2 reports it every
+/// few seconds for as long as the page hangs, which would cancel the quit dialog before the
+/// native fallback can ask.
+#[cfg(any(target_os = "windows", test))]
+mod webview2_failure {
+    const BROWSER_PROCESS_EXITED: i32 = 0;
+    const RENDER_PROCESS_EXITED: i32 = 1;
+
+    #[cfg(target_os = "windows")]
+    const _: () = {
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+
+        assert!(
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED.0 == BROWSER_PROCESS_EXITED
+        );
+        assert!(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0 == RENDER_PROCESS_EXITED);
+    };
+
+    pub fn takes_the_page_with_it(failed_kind: i32) -> bool {
+        matches!(failed_kind, BROWSER_PROCESS_EXITED | RENDER_PROCESS_EXITED)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -390,5 +513,41 @@ mod tests {
 
         assert!(!quitting.dialogs.answer(dialog_id, "quit".into()));
         assert!(answer.blocking_recv().is_err());
+    }
+
+    #[test]
+    fn only_a_debug_build_with_the_switch_at_1_starts_in_the_background() {
+        let set_to = |text: &str| Some(OsString::from(text));
+
+        assert!(switch_is_on(true, set_to("1")));
+        assert!(!switch_is_on(true, set_to("0")));
+        assert!(!switch_is_on(true, set_to("")));
+        assert!(!switch_is_on(true, set_to("yes")));
+        assert!(!switch_is_on(true, None));
+        assert!(!switch_is_on(false, set_to("1")));
+    }
+
+    #[test]
+    fn only_a_webview2_failure_that_takes_the_main_page_closes_the_dialogs() {
+        let kinds = [
+            ("browser process exited", 0, true),
+            ("render process exited", 1, true),
+            ("render process unresponsive", 2, false),
+            ("frame render process exited", 3, false),
+            ("utility process exited", 4, false),
+            ("sandbox helper process exited", 5, false),
+            ("GPU process exited", 6, false),
+            ("PPAPI plugin process exited", 7, false),
+            ("PPAPI broker process exited", 8, false),
+            ("unknown process exited", 9, false),
+        ];
+        for (name, failed_kind, takes_the_page) in kinds {
+            assert_eq!(
+                webview2_failure::takes_the_page_with_it(failed_kind),
+                takes_the_page,
+                "{name}"
+            );
+        }
+        assert!(!webview2_failure::takes_the_page_with_it(10));
     }
 }

@@ -99,6 +99,10 @@ pub struct ClockState {
     /// The watchdog gave up on a device that stopped calling back. Its next callback ends this.
     stalled: AtomicBool,
     on_device: AtomicBool,
+    /// The generation the engine clock had seen when it moved onto the device, 0 on the timer.
+    /// It reads the generation before the device's frames, so this is never newer than the
+    /// device's own, and a sink ring installed for a later device gets nothing early.
+    followed_generation: AtomicU64,
     frames: AtomicU64,
     output_latency_nanos: AtomicU64,
     queued_frames: AtomicU64,
@@ -118,6 +122,7 @@ impl ClockState {
             lost: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
             on_device: AtomicBool::new(false),
+            followed_generation: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             output_latency_nanos: AtomicU64::new(0),
             queued_frames: AtomicU64::new(0),
@@ -152,7 +157,8 @@ impl ClockState {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
-    /// The clock device closed on purpose. The timer takes over without counting a loss.
+    /// The clock device closed on purpose. The timer takes over without counting a loss, and the
+    /// engine doesn't replace what the device took.
     pub fn detach(&self) {
         self.attached.store(false, Ordering::Release);
     }
@@ -230,6 +236,17 @@ impl ClockState {
         self.lost.load(Ordering::Acquire) || self.stalled.load(Ordering::Acquire)
     }
 
+    /// A sink ring installed now belongs to the device that attaches next: the first generation
+    /// after this one. Generations start at 0, and the first attach makes it 1.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Whether the engine follows a device that attached after `generation`.
+    pub(crate) fn follows_device_attached_after(&self, generation: u64) -> bool {
+        self.followed_generation.load(Ordering::Acquire) > generation
+    }
+
     pub fn source(&self) -> ClockSource {
         if self.on_device.load(Ordering::Acquire) {
             ClockSource::Device
@@ -300,6 +317,10 @@ impl EngineClock {
 
     fn set_on_device(&mut self, on_device: bool) {
         self.on_device = on_device;
+        let followed_generation = if on_device { self.generation } else { 0 };
+        self.state
+            .followed_generation
+            .store(followed_generation, Ordering::Release);
         self.state.on_device.store(on_device, Ordering::Release);
     }
 
@@ -310,6 +331,10 @@ impl EngineClock {
     fn wait_on_device(&mut self) -> Option<u32> {
         let started = Instant::now();
         loop {
+            // A closed device plays nothing more, so what it took is not replaced.
+            if !self.state.attached.load(Ordering::Acquire) {
+                return None;
+            }
             if self.device_blocks_consumed() > self.device_blocks {
                 self.device_blocks += 1;
                 return Some(1);
@@ -668,6 +693,20 @@ mod tests {
 
         assert!(!state.is_lost());
         drop(engine);
+    }
+
+    #[test]
+    fn the_engine_does_not_replace_what_a_detached_device_took() {
+        let state = ClockState::manual();
+        let mut clock = clock_on_device(&state);
+        // The device takes a block, and closes before the engine replaced it.
+        state.advance(BLOCK_FRAMES as u32);
+        state.detach();
+
+        clock.wait();
+
+        assert_eq!(state.source(), ClockSource::Timer);
+        assert!(!state.is_lost());
     }
 
     #[test]

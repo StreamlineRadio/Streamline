@@ -13,7 +13,7 @@
 	}
 </script>
 
-<div class="fixed right-4 bottom-12 z-50 flex max-w-md flex-col gap-2 text-primary-100">
+<div class="fixed top-14 right-4 z-50 flex max-w-md flex-col gap-2 text-primary-100">
 	{#each toasts as toast (toast.id)}
 		<div in:fly={{ x: 24, duration: 200 }}>
 			<Toast

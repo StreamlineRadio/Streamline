@@ -160,6 +160,43 @@ describe('App', () => {
 			expect(toastClose).toHaveBeenCalledExactlyOnceWith(5, false);
 		});
 
+		it('shows the toast above an open dialog', async () => {
+			render(App);
+
+			await hostSends([
+				{
+					kind: 'snapshot',
+					epoch: 1,
+					seq: 1,
+					entries: [
+						{
+							instance: 'host',
+							interface: 'streamline:dialogs@1',
+							state: {
+								open: [
+									{
+										id: 0,
+										titleKey: 'quit_on_air_title',
+										messageKey: 'quit_on_air_message',
+										buttons: [{ choice: 'quit', labelKey: 'quit_on_air_quit' }],
+										cancelChoice: 'quit'
+									}
+								]
+							}
+						},
+						{ instance: 'host', interface: 'streamline:toasts@1', state: { open: [loadFailed] } }
+					]
+				}
+			]);
+
+			const dialog = await screen.findByRole('dialog');
+			const toast = await screen.findByRole('alert');
+			expect(
+				dialog.parentElement!.compareDocumentPosition(toast.closest('.fixed')!) &
+					Node.DOCUMENT_POSITION_FOLLOWING
+			).toBeTruthy();
+		});
+
 		it('takes the toast off the screen when the host closes it', async () => {
 			render(App);
 			await hostSends([toastsSnapshot(1, [loadFailed])]);

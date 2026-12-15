@@ -53,6 +53,13 @@ describe('ToastHost', () => {
 		expect(container.firstElementChild).toHaveClass('text-primary-100');
 	});
 
+	it('sits at the top right, below the header, so it never covers the buttons of a dialog', () => {
+		const { container } = render(ToastHost, { toasts: [toast()] });
+
+		expect(container.firstElementChild).toHaveClass('fixed', 'top-14', 'right-4');
+		expect(container.firstElementChild).not.toHaveClass('bottom-12');
+	});
+
 	it.each<[ToastKind, string]>([
 		['success', 'bg-success-950'],
 		['info', 'bg-info-950'],

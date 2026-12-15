@@ -19,7 +19,7 @@ need pnpm "run 'npm install -g pnpm'"
 need cmake "install CMake with your package manager, the Opus decoder builds libopus with it"
 
 if [ "$(uname -s)" = "Linux" ]; then
-	need clang "install it with your package manager, the PipeWire bindings are generated with libclang"
+	need clang "install the clang package. The PipeWire bindings come from bindgen, which needs clang's headers (stdbool.h), and libclang1 alone doesn't ship them. Fallback: BINDGEN_EXTRA_CLANG_ARGS=-I<gcc include dir>"
 	need pkg-config "install it with your package manager"
 	if command -v pkg-config >/dev/null 2>&1; then
 		pkg-config --exists webkit2gtk-4.1 ||

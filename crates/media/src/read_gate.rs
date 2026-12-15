@@ -116,8 +116,8 @@ mod tests {
                 gate.read(|| {
                     entered_sender.send(()).unwrap();
                     let _ = released.recv();
-                    done.send(()).unwrap();
-                })
+                });
+                done.send(()).unwrap();
             }
         });
         entered.recv_timeout(WAIT).unwrap();

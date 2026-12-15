@@ -356,13 +356,13 @@ mod tests {
 
     impl ClockState {
         /// A state whose time stands still until `tick`, so no test depends on the scheduler.
-        fn manual() -> Arc<Self> {
+        pub(crate) fn manual() -> Arc<Self> {
             let state = Self::new();
             state.manual_nanos.set(AtomicU64::new(0)).unwrap();
             state
         }
 
-        fn tick(&self, duration: Duration) {
+        pub(crate) fn tick(&self, duration: Duration) {
             let manual_nanos = self.manual_nanos.get().unwrap();
             manual_nanos.fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
         }

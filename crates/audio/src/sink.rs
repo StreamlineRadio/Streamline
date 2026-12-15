@@ -517,6 +517,9 @@ mod tests {
 
     /// A device that takes a block whenever its ring has one, so what it hears doesn't depend
     /// on how the scheduler treats the render thread. Gives back what it heard and the ring.
+    /// Run it on a `ClockState::manual()`: on wall-clock time, a runner that leaves this thread
+    /// waiting 100 ms makes the watchdog give up on the device, and the timer renders a block
+    /// the device never hears.
     fn run_device(
         state: &Arc<ClockState>,
         mut ring: Consumer<f32>,
@@ -570,7 +573,7 @@ mod tests {
 
     #[test]
     fn the_engines_out_reaches_the_device_whole_and_in_order() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine
             .output_sink(Backend::Device, Arc::clone(&state))
@@ -589,7 +592,7 @@ mod tests {
 
     #[test]
     fn another_device_takes_over_the_sink_and_the_clock() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine
             .output_sink(Backend::Device, Arc::clone(&state))
@@ -632,7 +635,7 @@ mod tests {
         let bus = add_master_bus(&mut builder, &MasterHandle::default());
         let node = builder.add(player.node());
         builder.connect(node, bus.input);
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let playhead = player.playhead(Arc::clone(&state));
         let (mut engine, _encoder_side) = engine_for(
             builder.compile(bus.output).unwrap(),
@@ -728,7 +731,7 @@ mod tests {
 
     #[test]
     fn the_stats_handle_counts_the_blocks_a_ring_with_no_room_dropped() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let handle = engine.stats_handle();
         let mut sink = engine
@@ -753,7 +756,7 @@ mod tests {
 
     #[test]
     fn a_device_that_stalls_and_calls_back_again_is_fed_again() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine
             .output_sink(Backend::Device, Arc::clone(&state))
@@ -762,7 +765,9 @@ mod tests {
         sink.install(writer);
         let (heard, ring) = start_device(&state, ring, 20).join().unwrap();
         let (_, last_heard_before) = counted_frames(&heard);
-        // The device calls back no more: after the watchdog's 100 ms the timer is the clock.
+        // The device calls back no more, for longer than the watchdog's 100 ms: the timer is the
+        // clock.
+        state.tick(Duration::from_secs(1));
         wait_until(
             || state.is_lost() && state.source() == ClockSource::Timer,
             "the stall went unnoticed",

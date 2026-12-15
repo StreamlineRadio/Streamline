@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use crate::native_quit;
@@ -11,6 +12,12 @@ use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WebviewWindowBuilder, Wi
 
 const MAIN_WINDOW: &str = "main";
 
+/// Set to `1` and debug builds open the main window behind the active window, without focus, so
+/// an agent that starts the app doesn't take the keyboard from the user. Release builds ignore it.
+/// Not minimized: WebKitGTK throttles the timers of a minimized page to one a second, stops
+/// `requestAnimationFrame` and doesn't answer a WebDriver screenshot.
+const START_IN_BACKGROUND_ENV: &str = "STREAMLINE_START_IN_BACKGROUND";
+
 /// Opens the main window with its webview storage under the app paths, so a dev data dir
 /// override isolates WebKit too. A page that starts loading has lost its dialogs, so they close.
 pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
@@ -21,13 +28,46 @@ pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
         .iter()
         .find(|window| window.label == MAIN_WINDOW)
         .ok_or("tauri.conf.json has no main window")?;
-    WebviewWindowBuilder::from_config(app, window_config)?
+    let builder = WebviewWindowBuilder::from_config(app, window_config)?
         .data_directory(app.state::<AppPaths>().webview())
-        .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()))
-        .build()?;
+        .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()));
+    if starts_in_background(
+        cfg!(debug_assertions),
+        std::env::var_os(START_IN_BACKGROUND_ENV),
+    ) {
+        open_in_background(builder)?;
+    } else {
+        builder.build()?;
+    }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     close_dialogs_when_the_web_process_ends(app)?;
     Ok(())
+}
+
+fn starts_in_background(allow_override: bool, value: Option<OsString>) -> bool {
+    allow_override && value.is_some_and(|value| value == "1")
+}
+
+/// KWin, and other X11 window managers, activate a new window that has no user time, whatever its
+/// input hint says. Focus-on-map off maps it with user time 0, which they open behind the active
+/// window. It has to be set before the window maps.
+#[cfg(target_os = "linux")]
+fn open_in_background<R: Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'_, R, M>,
+) -> tauri::Result<()> {
+    use gtk::prelude::GtkWindowExt;
+
+    let window = builder.focused(false).visible(false).build()?;
+    window.gtk_window()?.set_focus_on_map(false);
+    window.show()
+}
+
+/// Showing a hidden window takes focus on macOS, so the window opens shown, just not focused.
+#[cfg(not(target_os = "linux"))]
+fn open_in_background<R: Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'_, R, M>,
+) -> tauri::Result<()> {
+    builder.focused(false).build().map(drop)
 }
 
 /// A web process that crashes takes its page, and the dialog on it, with it, and starts no page
@@ -466,6 +506,18 @@ mod tests {
 
         assert!(!quitting.dialogs.answer(dialog_id, "quit".into()));
         assert!(answer.blocking_recv().is_err());
+    }
+
+    #[test]
+    fn only_a_debug_build_with_the_switch_at_1_starts_in_the_background() {
+        let value = |text: &str| Some(OsString::from(text));
+
+        assert!(starts_in_background(true, value("1")));
+        assert!(!starts_in_background(true, value("0")));
+        assert!(!starts_in_background(true, value("")));
+        assert!(!starts_in_background(true, value("yes")));
+        assert!(!starts_in_background(true, None));
+        assert!(!starts_in_background(false, value("1")));
     }
 
     #[test]

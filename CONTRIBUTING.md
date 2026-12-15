@@ -122,6 +122,8 @@ That writes `.mcp.json` in the repo root. Git ignores the file, so it stays on y
 
 Then start the app with `pnpm dev` and ask the agent to connect (the `driver_session` tool, action `start`). The plugin listens on 127.0.0.1, from port 9223 up. It has no authentication: any process or user on the machine can connect and run JS in the main window. Web pages can't, because the plugin refuses browser origins. Don't forward the port, and don't run debug builds with a real stream password on a shared machine.
 
+When an agent starts the app on your screen, it sets `STREAMLINE_START_IN_BACKGROUND=1` (`STREAMLINE_START_IN_BACKGROUND=1 pnpm dev`). Click-throughs always do. A debug build then opens its window behind the active window and leaves the focus where it is, so what you type doesn't end up in the app. Release builds ignore it. On KWin the taskbar entry asks for attention until you click it. The window isn't minimized on purpose: WebKitGTK runs the timers of a minimized page once a second, stops `requestAnimationFrame`, so the meters stop, and doesn't answer WebDriver screenshots. This is tested on Linux with X11 and KWin.
+
 The plugin only drives the webview. For what is specific to Streamline (the store dump, fixtures and fault injection), use the dev-inspect bridge in `crates/dev-inspect`.
 
 ### WebDriver tests
@@ -139,7 +141,7 @@ const version = await app.inspect.call('rpc', { command: 'app_version' });
 await app.stop();
 ```
 
-`startApp({ environment })` adds environment variables for the app, on top of the ones of the test process. `STREAMLINE_DATA_DIR` always stays the run's own folder.
+`startApp({ environment })` adds environment variables for the app, on top of the ones of the test process. `STREAMLINE_DATA_DIR` always stays the run's own folder. `startApp()` also sets `STREAMLINE_START_IN_BACKGROUND=1`, unless the test process or `environment` sets it.
 
 `smoke.e2e.ts` is the smoke test. It starts the app with `STREAMLINE_AUDIO_BACKEND=null` (no audio device; the app reads it once the engine is wired in) and checks that the shell shows, a fixture lands in the test library, a setting changed over IPC reaches the store and the store keeps getting health frames without a warning. It runs in the `E2E (Linux)` job with the other WebDriver tests.
 

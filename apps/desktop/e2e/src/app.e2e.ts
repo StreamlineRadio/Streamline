@@ -78,6 +78,24 @@ describe('the environment of the app', () => {
 		assert.equal(environment.STREAMLINE_E2E_INHERITED, 'yes');
 	});
 
+	it('starts the app in the background unless the process or the variables say otherwise', (testContext) => {
+		const inherited = process.env.STREAMLINE_START_IN_BACKGROUND;
+		testContext.after(() => {
+			if (inherited === undefined) delete process.env.STREAMLINE_START_IN_BACKGROUND;
+			else process.env.STREAMLINE_START_IN_BACKGROUND = inherited;
+		});
+		delete process.env.STREAMLINE_START_IN_BACKGROUND;
+
+		assert.equal(appEnvironment('/run/data').STREAMLINE_START_IN_BACKGROUND, '1');
+		assert.equal(
+			appEnvironment('/run/data', { STREAMLINE_START_IN_BACKGROUND: '0' })
+				.STREAMLINE_START_IN_BACKGROUND,
+			'0'
+		);
+		process.env.STREAMLINE_START_IN_BACKGROUND = '0';
+		assert.equal(appEnvironment('/run/data').STREAMLINE_START_IN_BACKGROUND, '0');
+	});
+
 	it('keeps the data folder of the run, whatever the variables say', () => {
 		const environment = appEnvironment('/run/data', { STREAMLINE_DATA_DIR: '/somewhere/else' });
 

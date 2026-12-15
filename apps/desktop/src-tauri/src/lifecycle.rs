@@ -32,7 +32,7 @@ pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
 
 /// A web process that crashes takes its page, and the dialog on it, with it, and starts no page
 /// load, so the page load event doesn't close the dialog. A crash counts as Cancel, like a
-/// reload. WebKitGTK and WebView2 are hooked here and macOS in `on_web_content_process_terminate`.
+/// reload. WebKitGTK is hooked here, WebView2 below and macOS in `on_web_content_process_terminate`.
 #[cfg(target_os = "linux")]
 fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn Error>> {
     use webkit2gtk::WebViewExt;
@@ -51,6 +51,8 @@ fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(
     Ok(())
 }
 
+/// The WebView2 side of the same Cancel on a crash, see `watch_process_failures` for which
+/// failures count.
 #[cfg(target_os = "windows")]
 fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn Error>> {
     let dialogs = Arc::clone(&app.state::<Arc<Dialogs>>());
@@ -102,13 +104,14 @@ fn watch_process_failures(
 }
 
 /// The `COREWEBVIEW2_PROCESS_FAILED_KIND` values that take the main page with them: the browser
-/// process exiting, and the render process exiting or hanging. A frame-only render process
-/// exiting leaves the main frame standing.
+/// process exiting and the render process exiting. A frame-only render process exiting leaves the
+/// main frame standing. A render process that hangs is no failure here: WebView2 reports it every
+/// few seconds for as long as the page hangs, which would cancel the quit dialog before the
+/// native fallback can ask.
 #[cfg(any(target_os = "windows", test))]
 mod webview2_failure {
     const BROWSER_PROCESS_EXITED: i32 = 0;
     const RENDER_PROCESS_EXITED: i32 = 1;
-    const RENDER_PROCESS_UNRESPONSIVE: i32 = 2;
 
     #[cfg(target_os = "windows")]
     const _: () = {
@@ -118,17 +121,10 @@ mod webview2_failure {
             COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED.0 == BROWSER_PROCESS_EXITED
         );
         assert!(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0 == RENDER_PROCESS_EXITED);
-        assert!(
-            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE.0
-                == RENDER_PROCESS_UNRESPONSIVE
-        );
     };
 
     pub fn takes_the_page_with_it(failed_kind: i32) -> bool {
-        matches!(
-            failed_kind,
-            BROWSER_PROCESS_EXITED | RENDER_PROCESS_EXITED | RENDER_PROCESS_UNRESPONSIVE
-        )
+        matches!(failed_kind, BROWSER_PROCESS_EXITED | RENDER_PROCESS_EXITED)
     }
 }
 
@@ -474,11 +470,10 @@ mod tests {
 
     #[test]
     fn only_a_webview2_failure_that_takes_the_main_page_closes_the_dialogs() {
-        // COREWEBVIEW2_PROCESS_FAILED_KIND, in the order of its documentation.
         let kinds = [
             ("browser process exited", 0, true),
             ("render process exited", 1, true),
-            ("render process unresponsive", 2, true),
+            ("render process unresponsive", 2, false),
             ("frame render process exited", 3, false),
             ("utility process exited", 4, false),
             ("sandbox helper process exited", 5, false),

@@ -11,26 +11,31 @@
 //! | `stats` | | `{health, engine, storeSeq}`: the health frame, what the engine hook reports, and the sequence number of the store, which goes up with every change it publishes |
 //! | `load_timings` | | `{pageLoadMs}`: the last page load of the main webview |
 //! | `test_servers` | | the `*_URL` lines of the test servers' env file |
-//! | `rpc` | `{command, args}` | what the app command answers, run on the main thread like the main webview's calls |
+//! | `rpc` | `{command, args}` | what the app command answers, run on the main thread like the main webview's calls. An error after `RPC_TIMEOUT` |
 //! | `wait_for` | `{instance, interface, field, equals, timeoutMs}` | `{waitedMs}` |
 //! | `load_fixtures` | `{names}` | `{folder, files}`: copies in `FIXTURES_FOLDER` |
 //! | `eval` | `{script}` | null: runs in the main webview, no result |
-//! | `stall_main_thread` | `{ms}` | null, at once. At most `MAX_STALL_MS` |
-//! | `stall_db_writer` | `{ms}` | null, at once. At most `MAX_STALL_MS` |
+//! | `stall_main_thread` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the main thread together |
+//! | `stall_db_writer` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the DB writer together |
 //! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
 //! | `slow_sink` | `{kbps}` | null: needs `Hooks::slow_sink`. `null` lifts the limit |
 //! | `set_on_air` | `{encoderId, onAir}` | null: reports the encoder as streaming or not, as a real encoder would |
 //! | `close_main_window` | | null: asks the main window to close, as its close button does |
+//!
+//! The bridge serves `MAX_CONNECTIONS` connections at once and reads `MAX_REQUEST_BYTES` per
+//! request at most. Past either limit it answers `{"id": null, "error"}` and closes the
+//! connection.
 
 #![cfg(debug_assertions)]
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::de::{DeserializeOwned, Error as _};
@@ -40,6 +45,7 @@ use streamline_core::health;
 use streamline_core::onair::OnAir;
 use streamline_core::store::{Store, StoreEntry, StoreMessage};
 use streamline_db::Writer;
+use subtle::ConstantTimeEq;
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody};
 use tauri::webview::{InvokeRequest, PageLoadEvent, PageLoadPayload};
 use tauri::{AppHandle, Manager, Runtime, Webview};
@@ -57,9 +63,22 @@ const TEST_SERVERS_ENV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../dev/.
 const WAIT_FOR_POLL: Duration = Duration::from_millis(20);
 const MAIN_WEBVIEW: &str = "main";
 
-/// The longest a stall may last. A longer one would hang the quit, which waits for the DB writer,
-/// or freeze the UI for good.
+/// The longest a stall may last, and the most the stalls queued on one thread may add up to. More
+/// would hang the quit, which waits for the DB writer, or freeze the UI for good.
 pub const MAX_STALL_MS: u64 = 60_000;
+
+/// Longer than the stalls the main thread may have queued, so a stall holds an `rpc` up without
+/// failing it.
+const RPC_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(90)
+};
+
+const MAX_CONNECTIONS: u64 = 16;
+
+/// The longest request line, not counting its newline.
+const MAX_REQUEST_BYTES: usize = 1 << 20;
 
 type EngineStatsHook = Box<dyn Fn() -> Value + Send + Sync>;
 type DropDeviceHook = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
@@ -131,9 +150,10 @@ pub fn start<R: Runtime>(
     data_dir: &Path,
     db_writer: Arc<Writer>,
     hooks: Hooks,
-) -> io::Result<()> {
+) -> io::Result<Server> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let port = listener.local_addr()?.port();
+    let address = listener.local_addr()?;
+    let port = address.port();
     let mut token_bytes = [0u8; 16];
     getrandom::fill(&mut token_bytes).map_err(|err| io::Error::other(err.to_string()))?;
     let token: String = token_bytes
@@ -144,22 +164,44 @@ pub fn start<R: Runtime>(
     write_discovery_file(data_dir, &json!({"port": port, "token": token}).to_string())?;
     tracing::info!(port, "dev-inspect listening");
 
+    let stopped = Arc::new(AtomicBool::new(false));
     let bridge = Arc::new(Bridge {
         app,
         token,
         data_dir: data_dir.to_owned(),
         db_writer,
         hooks,
+        stopped: Arc::clone(&stopped),
+        main_thread_stalls: Arc::default(),
+        db_writer_stalls: Arc::default(),
     });
-    thread::Builder::new()
+    let accepting = thread::Builder::new()
         .name("dev-inspect".into())
-        .spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let bridge = Arc::clone(&bridge);
-                thread::spawn(move || bridge.serve(stream));
-            }
-        })?;
-    Ok(())
+        .spawn(move || bridge.accept(listener))?;
+    Ok(Server {
+        address,
+        stopped,
+        accepting,
+    })
+}
+
+/// The running bridge. Dropping it leaves the bridge running.
+pub struct Server {
+    address: SocketAddr,
+    stopped: Arc<AtomicBool>,
+    accepting: JoinHandle<()>,
+}
+
+impl Server {
+    /// Closes the port. A request that still comes in on an open connection gets an error, and a
+    /// call that is already running still gets its answer.
+    pub fn stop(self) {
+        self.stopped.store(true, Ordering::Release);
+        // The accept loop only looks at the flag when a connection comes in.
+        if TcpStream::connect(self.address).is_ok() {
+            let _ = self.accepting.join();
+        }
+    }
 }
 
 /// The token is the only gate, so the file is owner-only. It is renamed into place, so a client
@@ -183,6 +225,9 @@ struct Bridge<R: Runtime> {
     data_dir: PathBuf,
     db_writer: Arc<Writer>,
     hooks: Hooks,
+    stopped: Arc<AtomicBool>,
+    main_thread_stalls: Arc<AtomicU64>,
+    db_writer_stalls: Arc<AtomicU64>,
 }
 
 #[derive(Deserialize)]
@@ -237,6 +282,56 @@ fn stall_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error>
     Ok(ms)
 }
 
+/// A stall with its share of the time queued on its thread, which it gives back once it has run,
+/// or when it is dropped without running.
+struct QueuedStall {
+    duration: Duration,
+    _share: Reservation,
+}
+
+impl QueuedStall {
+    fn queue(queued_ms: &Arc<AtomicU64>, Stall { ms }: Stall) -> Result<Self, String> {
+        let share = Reservation::take(queued_ms, ms, MAX_STALL_MS).map_err(|queued| {
+            format!("{queued} ms of stalls are queued already, at most {MAX_STALL_MS} ms in all")
+        })?;
+        Ok(Self {
+            duration: Duration::from_millis(ms),
+            _share: share,
+        })
+    }
+
+    fn run(self) {
+        thread::sleep(self.duration);
+    }
+}
+
+/// A share of a limited total, given back when it is dropped.
+struct Reservation {
+    held: Arc<AtomicU64>,
+    amount: u64,
+}
+
+impl Reservation {
+    /// Fails with what is held already when `amount` doesn't fit under `limit`.
+    fn take(held: &Arc<AtomicU64>, amount: u64, limit: u64) -> Result<Self, u64> {
+        held.try_update(Ordering::AcqRel, Ordering::Acquire, |total| {
+            total
+                .checked_add(amount)
+                .filter(|new_total| *new_total <= limit)
+        })?;
+        Ok(Self {
+            held: Arc::clone(held),
+            amount,
+        })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.amount, Ordering::AcqRel);
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SetOnAir {
@@ -257,13 +352,54 @@ struct SlowSink {
 }
 
 impl<R: Runtime> Bridge<R> {
+    fn accept(self: Arc<Self>, listener: TcpListener) {
+        let open_connections = Arc::new(AtomicU64::new(0));
+        for mut stream in listener.incoming().flatten() {
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(connection) = Reservation::take(&open_connections, 1, MAX_CONNECTIONS) else {
+                let _ = refuse(
+                    &mut stream,
+                    &format!("too many connections: at most {MAX_CONNECTIONS}"),
+                );
+                continue;
+            };
+            let bridge = Arc::clone(&self);
+            thread::spawn(move || {
+                bridge.serve(stream);
+                drop(connection);
+            });
+        }
+    }
+
     fn serve(&self, stream: TcpStream) {
         let Ok(mut writer) = stream.try_clone() else {
             return;
         };
-        for line in BufReader::new(stream).lines() {
-            let Ok(line) = line else { return };
-            if writeln!(writer, "{}", self.respond(&line)).is_err() {
+        let mut reader = BufReader::new(stream);
+        let mut buffer = Vec::new();
+        loop {
+            buffer.clear();
+            let read = reader
+                .by_ref()
+                .take(MAX_REQUEST_BYTES as u64 + 1)
+                .read_until(b'\n', &mut buffer);
+            if !matches!(read, Ok(1..)) {
+                return;
+            }
+            // The rest of the line can't be told apart from the next request.
+            if buffer.len() > MAX_REQUEST_BYTES && buffer.last() != Some(&b'\n') {
+                let _ = refuse(
+                    &mut writer,
+                    &format!("request too long: at most {MAX_REQUEST_BYTES} bytes"),
+                );
+                return;
+            }
+            let Ok(line) = std::str::from_utf8(&buffer) else {
+                return;
+            };
+            if writeln!(writer, "{}", self.respond(line)).is_err() {
                 return;
             }
         }
@@ -274,8 +410,11 @@ impl<R: Runtime> Bridge<R> {
             Ok(request) => request,
             Err(err) => return json!({"id": null, "error": format!("bad request: {err}")}),
         };
-        if request.token != self.token {
+        if !bool::from(request.token.as_bytes().ct_eq(self.token.as_bytes())) {
             return json!({"id": request.id, "error": "wrong token"});
+        }
+        if self.stopped.load(Ordering::Acquire) {
+            return json!({"id": request.id, "error": "dev-inspect has stopped: the app is quitting"});
         }
         match self.call(&request.method, request.params) {
             Ok(result) => json!({"id": request.id, "result": result}),
@@ -304,17 +443,17 @@ impl<R: Runtime> Bridge<R> {
                 Ok(Value::Null)
             }
             "stall_main_thread" => {
-                let Stall { ms } = parse(params)?;
+                let stall = QueuedStall::queue(&self.main_thread_stalls, parse(params)?)?;
                 self.app
-                    .run_on_main_thread(move || thread::sleep(Duration::from_millis(ms)))
+                    .run_on_main_thread(move || stall.run())
                     .map_err(|err| err.to_string())?;
                 Ok(Value::Null)
             }
             "stall_db_writer" => {
-                let Stall { ms } = parse(params)?;
+                let stall = QueuedStall::queue(&self.db_writer_stalls, parse(params)?)?;
                 self.db_writer
                     .write(move |_| {
-                        thread::sleep(Duration::from_millis(ms));
+                        stall.run();
                         Ok(())
                     })
                     .map_err(|err| err.to_string())?;
@@ -371,7 +510,7 @@ impl<R: Runtime> Bridge<R> {
 
     /// Calls an app command the way the main webview does, through Tauri's own IPC path on the
     /// main thread, so the capability of the main window decides what is allowed and a stalled
-    /// main thread holds the call up. Waits for the answer.
+    /// main thread holds the call up. Waits `RPC_TIMEOUT` for the answer at most.
     fn rpc(&self, Rpc { command, args }: Rpc) -> Result<Value, String> {
         let window = self
             .app
@@ -399,7 +538,16 @@ impl<R: Runtime> Bridge<R> {
                 );
             })
             .map_err(|err| err.to_string())?;
-        match answered.recv().map_err(|_| "the command did not answer")? {
+        let response = answered
+            .recv_timeout(RPC_TIMEOUT)
+            .map_err(|err| match err {
+                RecvTimeoutError::Timeout => format!(
+                    "the command did not answer within {} ms",
+                    RPC_TIMEOUT.as_millis()
+                ),
+                RecvTimeoutError::Disconnected => "the command did not answer".to_owned(),
+            })?;
+        match response {
             InvokeResponse::Ok(InvokeResponseBody::Json(body)) => {
                 serde_json::from_str(&body).map_err(|err| err.to_string())
             }
@@ -423,6 +571,11 @@ impl<R: Runtime> Bridge<R> {
             "files": files.iter().map(|file| file.to_string_lossy()).collect::<Vec<_>>(),
         }))
     }
+}
+
+/// Tells the client why the bridge closes its connection.
+fn refuse(stream: &mut TcpStream, error: &str) -> io::Result<()> {
+    writeln!(stream, "{}", json!({"id": null, "error": error}))
 }
 
 fn missing_hook(method: &str) -> String {
@@ -504,6 +657,9 @@ mod tests {
 
     const DECK: &str = "streamline:deck@1";
 
+    /// A bridge that hangs fails the test instead of blocking it.
+    const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
     fn deck_store() -> Arc<Store> {
         let store = Store::new(7);
         store.register_interface(
@@ -535,8 +691,10 @@ mod tests {
             .unwrap();
             let port = discovery["port"].as_u64().unwrap() as u16;
             let writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let reader = writer.try_clone().unwrap();
+            reader.set_read_timeout(Some(ANSWER_TIMEOUT)).unwrap();
             Self {
-                reader: BufReader::new(writer.try_clone().unwrap()),
+                reader: BufReader::new(reader),
                 writer,
                 token: discovery["token"].as_str().unwrap().to_owned(),
             }
@@ -553,6 +711,42 @@ mod tests {
             let token = self.token.clone();
             self.send(json!({"token": token, "id": 1, "method": method, "params": params}))
         }
+
+        /// The next line the bridge sends, unasked.
+        fn read(&mut self) -> Value {
+            let mut line = String::new();
+            self.reader.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        fn is_closed(&mut self) -> bool {
+            self.reader.read_line(&mut String::new()).unwrap() == 0
+        }
+    }
+
+    /// Connects until the bridge takes the connection instead of refusing it: a closed one only
+    /// frees its place once the bridge has seen it go.
+    fn accepted_client(data_dir: &Path) -> Client {
+        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        loop {
+            let mut client = Client::connect(data_dir);
+            let socket = client.reader.get_ref();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            if client.reader.read_line(&mut String::new()).is_err() {
+                client
+                    .reader
+                    .get_ref()
+                    .set_read_timeout(Some(ANSWER_TIMEOUT))
+                    .unwrap();
+                return client;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the bridge never took a connection again"
+            );
+        }
     }
 
     #[tauri::command]
@@ -565,7 +759,13 @@ mod tests {
         Err("no thanks".into())
     }
 
+    #[tauri::command]
+    async fn hang() {
+        std::future::pending::<()>().await
+    }
+
     struct Running {
+        server: Server,
         on_air: Arc<OnAir>,
         _app: tauri::App<MockRuntime>,
         _main_window: Option<WebviewWindow<MockRuntime>>,
@@ -588,7 +788,7 @@ mod tests {
     fn start_bridge_with(store: Arc<Store>, extras: Extras) -> Running {
         let on_air = Arc::new(OnAir::default());
         let app = mock_builder()
-            .invoke_handler(tauri::generate_handler![add, refuse])
+            .invoke_handler(tauri::generate_handler![add, refuse, hang])
             .manage(store)
             .manage(Arc::clone(&on_air))
             .build(mock_context(noop_assets()))
@@ -600,7 +800,7 @@ mod tests {
         });
         let (db_dir, db_writer) = db_writer();
         let data_dir = tempfile::tempdir().unwrap();
-        start(
+        let server = start(
             app.handle().clone(),
             data_dir.path(),
             Arc::clone(&db_writer),
@@ -608,6 +808,7 @@ mod tests {
         )
         .unwrap();
         Running {
+            server,
             on_air,
             _app: app,
             _main_window: main_window,
@@ -656,6 +857,102 @@ mod tests {
             client.send(json!({"token": "wrong", "id": 3, "method": "store_dump", "params": {}}));
 
         assert_eq!(response, json!({"id": 3, "error": "wrong token"}));
+    }
+
+    #[test]
+    fn refuses_a_token_that_only_starts_like_the_right_one() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+        let token = client.token.clone();
+
+        for wrong in [token[..31].to_owned(), format!("{token}0")] {
+            let response =
+                client.send(json!({"token": wrong, "id": 3, "method": "store_dump", "params": {}}));
+
+            assert_eq!(
+                response,
+                json!({"id": 3, "error": "wrong token"}),
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_connection_over_the_cap_is_told_so_and_closed() {
+        let running = start_bridge(deck_store());
+        let _open: Vec<Client> = (0..MAX_CONNECTIONS)
+            .map(|_| Client::connect(running.data_dir.path()))
+            .collect();
+
+        let mut over = Client::connect(running.data_dir.path());
+
+        assert_eq!(
+            over.read(),
+            json!({"id": null, "error": "too many connections: at most 16"})
+        );
+        assert!(over.is_closed());
+    }
+
+    #[test]
+    fn a_closed_connection_frees_its_place() {
+        let running = start_bridge(deck_store());
+        let mut open: Vec<Client> = (0..MAX_CONNECTIONS)
+            .map(|_| Client::connect(running.data_dir.path()))
+            .collect();
+
+        drop(open.pop());
+        let mut client = accepted_client(running.data_dir.path());
+
+        assert_eq!(
+            client.call("stats", json!({}))["result"]["engine"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn stop_closes_the_port_and_refuses_requests_on_open_connections() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+        let port = client.writer.peer_addr().unwrap().port();
+        assert_eq!(client.call("stats", json!({}))["error"], Value::Null);
+
+        running.server.stop();
+
+        assert_eq!(
+            client.call("stats", json!({})),
+            json!({"id": 1, "error": "dev-inspect has stopped: the app is quitting"})
+        );
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    #[test]
+    fn a_request_over_the_length_cap_is_refused_and_its_connection_closed() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        client
+            .writer
+            .write_all(&vec![b'x'; MAX_REQUEST_BYTES + 1])
+            .unwrap();
+
+        assert_eq!(
+            client.read(),
+            json!({"id": null, "error": "request too long: at most 1048576 bytes"})
+        );
+        assert!(client.is_closed());
+    }
+
+    #[test]
+    fn a_request_right_at_the_length_cap_is_answered() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+        let token = client.token.clone();
+        let request = |script: &str| json!({"token": token, "id": 1, "method": "eval", "params": {"script": script}});
+        let padding = MAX_REQUEST_BYTES - request("").to_string().len();
+
+        let response = client.send(request(&"x".repeat(padding)));
+
+        assert_eq!(response["error"], "no main window");
     }
 
     #[test]
@@ -943,6 +1240,19 @@ mod tests {
     }
 
     #[test]
+    fn rpc_gives_up_on_a_command_that_never_answers() {
+        let running = start_bridge_with(deck_store(), with_main_window());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("rpc", json!({"command": "hang"}));
+
+        assert_eq!(
+            response,
+            json!({"id": 1, "error": "the command did not answer within 500 ms"})
+        );
+    }
+
+    #[test]
     fn load_fixtures_copies_them_into_the_test_library_folder() {
         let running = start_bridge(deck_store());
         let mut client = Client::connect(running.data_dir.path());
@@ -1059,6 +1369,50 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[test]
+    fn the_stalls_queued_on_one_thread_add_up_to_a_minute_at_most() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+        let (release, held) = mpsc::channel::<()>();
+        let (running_write, started) = mpsc::channel::<()>();
+        let _held_write = running
+            .db_writer
+            .write(move |_| {
+                running_write.send(()).unwrap();
+                let _ = held.recv();
+                Ok(())
+            })
+            .unwrap();
+        started.recv().unwrap();
+
+        let first = client.call("stall_db_writer", json!({"ms": MAX_STALL_MS - 1}));
+        let over = client.call("stall_db_writer", json!({"ms": 2}));
+        let last = client.call("stall_db_writer", json!({"ms": 1}));
+        let other_thread = client.call("stall_main_thread", json!({"ms": 1}));
+
+        release.send(()).unwrap();
+        assert_eq!(first["result"], Value::Null);
+        assert_eq!(
+            over["error"],
+            "59999 ms of stalls are queued already, at most 60000 ms in all"
+        );
+        assert_eq!(last["result"], Value::Null);
+        assert_eq!(other_thread["result"], Value::Null);
+    }
+
+    #[test]
+    fn a_reservation_gives_its_share_back_when_it_goes() {
+        let held = Arc::new(AtomicU64::new(0));
+
+        let first = Reservation::take(&held, 40, 60).unwrap();
+        let over = Reservation::take(&held, 21, 60);
+        drop(first);
+        let all = Reservation::take(&held, 60, 60);
+
+        assert_eq!(over.err(), Some(40));
+        assert!(all.is_ok());
     }
 
     #[test]

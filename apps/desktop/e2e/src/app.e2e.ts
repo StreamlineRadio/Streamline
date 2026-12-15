@@ -33,6 +33,22 @@ describe('the real app', () => {
 		await waitUntil('the heading', async () => (await app.ui.text('h1')) === 'Streamline');
 	});
 
+	it('sizes an icon under the release CSP, which refuses injected styles', async () => {
+		const icon = await app.ui.executeScript<{ height: string; fontSize: string }>(`
+			document.body.insertAdjacentHTML('beforeend', '<svg id="e2e-icon" class="svg-inline--fa" viewBox="0 0 512 512"></svg>');
+			const iconElement = document.getElementById('e2e-icon');
+			const { height, fontSize } = getComputedStyle(iconElement);
+			iconElement.remove();
+			return { height, fontSize };
+		`);
+
+		assert.equal(
+			icon.height,
+			icon.fontSize,
+			'the .svg-inline--fa rule gives an icon a height of 1em'
+		);
+	});
+
 	it('shows the version that the app answers to an rpc call', async () => {
 		const version = await app.inspect.call<string>('rpc', { command: 'app_version' });
 

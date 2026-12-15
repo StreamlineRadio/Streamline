@@ -49,9 +49,9 @@
 		typeof err === 'object' && err !== null && 'kind' in err && err.kind === 'playing';
 
 	/** Whatever the deck said about an earlier load is not about this one. */
-	function loadDroppedFile(path: string, replace: boolean) {
+	function loadDroppedFile(path: string, playNow: boolean) {
 		loadError = null;
-		commands.deckLoadFile(path, replace).catch((err) => {
+		commands.deckLoadFile(path, playNow).catch((err) => {
 			if (isPlayingRefusal(err)) {
 				loadError = m.deck_load_refused_playing();
 			} else {
@@ -60,7 +60,7 @@
 		});
 	}
 
-	/** A file the user drops on the deck window loads into the deck. */
+	/** A file the user drops on the deck window loads into the deck, and with Shift held plays at once. */
 	const loadDroppedFiles = (deckElement: HTMLElement) =>
 		store.onEvent('host', FILE_DROP_INTERFACE, 'dropped', (payload) => {
 			const dropped = readDropped(payload);

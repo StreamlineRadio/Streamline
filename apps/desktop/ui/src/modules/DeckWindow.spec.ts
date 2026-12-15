@@ -238,6 +238,17 @@ describe('DeckWindow', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
+	it('asks a paused deck to play a file dropped with Shift held at once', async () => {
+		const { container } = render(DeckWindow, {
+			store: await connectedStore([{ instance: 'deck', interface: DECK, state: deckState }])
+		});
+		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+
+		drop(['/music/a.wav'], 40, 30, true);
+
+		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', true);
+	});
+
 	it('keeps the song and says in the deck why a replacement failed to load', async () => {
 		const { container } = render(DeckWindow, {
 			store: await connectedStore([

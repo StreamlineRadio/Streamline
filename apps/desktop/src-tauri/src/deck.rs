@@ -74,21 +74,20 @@ pub async fn deck_load(
 }
 
 /// Loads a file the user dropped on a window, like `deck_load` does a library song. With
-/// `replace`, a deck that is playing doesn't refuse: the song plays until the new one is ready,
-/// and then the new one takes its place and plays at once. If the new one fails to load, the song
-/// plays on.
+/// `play_now`, the new song plays as soon as it is ready, and a deck that is playing doesn't
+/// refuse: its song plays until then. If the new one fails to load, the deck keeps what it had.
 #[tauri::command]
 pub async fn deck_load_file(
     deck: State<'_, Option<Arc<DeckControl>>>,
     dropped: State<'_, Arc<DroppedFiles>>,
     path: PathBuf,
-    replace: bool,
+    play_now: bool,
 ) -> Result<(), DeckError> {
     let deck = engine_deck(&deck)?;
     if !dropped.contains(&path) {
         return Err(DeckError::NotDropped);
     }
-    blocking(move || deck.load_file(&path, replace)).await
+    blocking(move || deck.load_file(&path, play_now)).await
 }
 
 /// Plays the song. While a song loads, it plays once it is ready.
@@ -319,13 +318,13 @@ impl DeckControl {
     }
 
     /// A dropped file that is in the library loads as that song, with its tags and seek points.
-    fn load_file(&self, path: &Path, replace: bool) -> Result<(), DeckError> {
+    fn load_file(&self, path: &Path, play_now: bool) -> Result<(), DeckError> {
         let library_song = match path.to_str() {
             Some(path) => songs::get_by_path(&self.library(), path).map_err(db_error)?,
             None => None,
         };
         if let Some(song) = library_song {
-            return self.load_library_song(song, replace);
+            return self.load_library_song(song, play_now);
         }
         let metadata = streamline_media::read_metadata(path);
         let load = Load {
@@ -338,10 +337,10 @@ impl DeckControl {
             },
             duration_sec: metadata.duration_sec,
         };
-        self.load(load, None, replace)
+        self.load(load, None, play_now)
     }
 
-    fn load_library_song(&self, song: songs::Song, replace: bool) -> Result<(), DeckError> {
+    fn load_library_song(&self, song: songs::Song, play_now: bool) -> Result<(), DeckError> {
         let path = PathBuf::from(&song.path);
         let seek_points = streamline_media::read_seek_points(&self.cache_dir, &song.id);
         let title = song.title.unwrap_or_else(|| file_name(&path));
@@ -355,23 +354,22 @@ impl DeckControl {
             path,
             duration_sec: song.duration_sec,
         };
-        self.load(load, seek_points, replace)
+        self.load(load, seek_points, play_now)
     }
 
-    /// A deck that is playing refuses the load, unless it `replace`s: then the song plays on until
-    /// the new one is ready, and the new one plays as soon as it is.
+    /// A deck that is playing refuses the load, unless it is to `play_now`: then the song plays on
+    /// until the new one is ready. A load to `play_now` plays as soon as it is ready.
     fn load(
         &self,
         load: Load,
         seek_points: Option<SeekPoints>,
-        replace: bool,
+        play_now: bool,
     ) -> Result<(), DeckError> {
         let mut inner = self.lock();
         let deck = inner.deck.as_ref().ok_or(DeckError::NoEngine)?;
         // Under the lock that starts a song too, so a load never slips in between its start and
         // this check.
-        let playing = self.player.is_playing();
-        if playing && !replace {
+        if self.player.is_playing() && !play_now {
             return Err(DeckError::Playing);
         }
         let load_id = match seek_points {
@@ -379,7 +377,7 @@ impl DeckControl {
             None => deck.load(&load.path),
         };
         inner.loads.push_back((load_id, load));
-        inner.play_when_loaded |= playing;
+        inner.play_when_loaded |= play_now;
         Ok(())
     }
 
@@ -1128,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    fn a_load_that_replaces_onto_a_paused_deck_loads_like_any_load_and_waits() {
+    fn a_load_to_play_now_onto_a_paused_deck_plays_the_new_song_from_its_start_at_once() {
         let rig = Rig::new();
         rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
         rig.deck.play();
@@ -1138,11 +1136,46 @@ mod tests {
 
         rig.deck.load_file(&fixture("opus.opus"), true).unwrap();
 
-        let state = rig.wait_until_loaded("opus");
+        rig.wait_for("the new song to play", |state| {
+            state["isPlaying"] == true && state["currentSong"]["title"] == "opus"
+        });
+        rig.wait_for("the new song to play from its start", |state| {
+            state["position"]
+                .as_f64()
+                .is_some_and(|position| position > 0.15 && position < 1.0)
+        });
+    }
+
+    #[test]
+    fn a_load_to_play_now_onto_an_empty_deck_plays_the_song_at_once() {
+        let rig = Rig::new();
+        rig.wait_for("the deck", |state| !state.is_empty());
+
+        rig.deck.load_file(&fixture("opus.opus"), true).unwrap();
+
+        let state = rig.wait_for("the song to play", |state| {
+            state["isPlaying"] == true && state["currentSong"]["title"] == "opus"
+        });
+        assert!(state["lastStartedAt"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn a_load_to_play_now_that_fails_leaves_the_song_of_a_paused_deck_paused_and_says_why() {
+        let rig = Rig::new();
+        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.wait_until_loaded("wav");
+
+        rig.deck.load_file(&fixture("bad/empty.mp3"), true).unwrap();
+
+        assert_eq!(
+            rig.wait_for_event("loadFailed"),
+            json!({"reason": "empty", "file": "empty.mp3"})
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        let state = rig.state();
+        assert_eq!(state["currentSong"]["title"], "wav");
         assert_eq!(state["isPlaying"], false);
-        rig.wait_past_the_next_position_publish();
-        assert_eq!(rig.position(), 0.0);
-        assert_eq!(rig.state()["isPlaying"], false);
+        assert!(!rig.deck.lock().play_when_loaded);
     }
 
     #[test]

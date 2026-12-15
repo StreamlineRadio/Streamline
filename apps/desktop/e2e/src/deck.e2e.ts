@@ -62,13 +62,17 @@ describe('the deck in the app', () => {
 		return song;
 	};
 
-	const loadFile = (song: string, replace: boolean) =>
-		app.inspect.call('rpc', { command: 'deck_load_file', args: { path: song, replace } });
+	/** `playNow` is what a drop with Shift held asks for. */
+	const loadFile = (song: string, playNow: boolean) =>
+		app.inspect.call('rpc', { command: 'deck_load_file', args: { path: song, playNow } });
 
 	const currentTitle = async () => {
 		const { currentSong } = await deckState();
 		return isRecord(currentSong) ? currentSong.title : null;
 	};
+
+	const isPlayingSong = async (title: string) =>
+		(await deckState()).isPlaying === true && (await currentTitle()) === title;
 
 	const alertText = () =>
 		app.ui.executeScript<string>(
@@ -238,5 +242,27 @@ describe('the deck in the app', () => {
 			const { position } = await deckState();
 			return typeof before === 'number' && typeof position === 'number' && position > before;
 		});
+	});
+
+	it('plays a song loaded to play now onto a paused deck at once', async () => {
+		await app.ui.click('button[title="Pause"]');
+		await waitUntil('the deck to pause', async () => (await deckState()).isPlaying === false);
+
+		await loadFile(await dropSong('third.wav', SONG_SECONDS), true);
+
+		await waitUntil('the third song to play', () => isPlayingSong('third'));
+	});
+
+	it('plays a song loaded to play now onto an empty deck at once', async () => {
+		await app.ui.click('button[title="Fade out"]');
+		await waitUntil(
+			'the deck to empty',
+			async () => (await deckState()).currentSong === null,
+			STATE_TIMEOUT_MS
+		);
+
+		await loadFile(await dropSong('fourth.wav', SONG_SECONDS), true);
+
+		await waitUntil('the fourth song to play', () => isPlayingSong('fourth'));
 	});
 });

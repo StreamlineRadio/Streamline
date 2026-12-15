@@ -72,6 +72,10 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
 
 /// Whether Shift is down right now. The drop event doesn't say, and the webview hears of no key
 /// while the program the files come from holds the drag, so the keyboard is asked.
+///
+/// On Wayland, GDK only hears of modifier keys while the window has the keyboard focus, and during
+/// a drag from another program that program has it. Shift then reads as it was when the window
+/// lost the focus, which is nearly always up, so a drop with Shift held acts like a plain drop.
 #[cfg(target_os = "linux")]
 fn shift_held() -> bool {
     use gtk::gdk::{Display, Keymap, ModifierType};
@@ -82,11 +86,18 @@ fn shift_held() -> bool {
             .is_some_and(|keymap| keymap.modifier_state() & ModifierType::SHIFT_MASK.bits() != 0)
 }
 
-/// Only Linux can ask: reading a key outside the webview takes `unsafe` code on Windows and macOS,
-/// which this crate denies. A drop there never has Shift held.
-#[cfg(not(target_os = "linux"))]
+/// The key as it is now, not as the messages to this window last had it: during the drag they go
+/// to the program the files come from.
+#[cfg(target_os = "windows")]
 fn shift_held() -> bool {
-    false
+    winsafe::GetAsyncKeyState(winsafe::co::VK::SHIFT)
+}
+
+#[cfg(target_os = "macos")]
+fn shift_held() -> bool {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags};
+
+    NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Shift)
 }
 
 #[cfg(test)]

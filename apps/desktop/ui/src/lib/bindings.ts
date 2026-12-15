@@ -25,11 +25,10 @@ export const commands = {
 	deckLoad: (songId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load", { songId }, options),
 	/**
 	 * Loads a file the user dropped on a window, like `deck_load` does a library song. With
-	 * `replace`, a deck that is playing doesn't refuse: the song plays until the new one is ready,
-	 * and then the new one takes its place and plays at once. If the new one fails to load, the song
-	 * plays on.
+	 * `play_now`, the new song plays as soon as it is ready, and a deck that is playing doesn't
+	 * refuse: its song plays until then. If the new one fails to load, the deck keeps what it had.
 	 */
-	deckLoadFile: (path: string, replace: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load_file", { path, replace }, options),
+	deckLoadFile: (path: string, playNow: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load_file", { path, playNow }, options),
 	/** Plays the song. While a song loads, it plays once it is ready. */
 	deckPlay: (options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_play", undefined, options),
 	deckPause: (options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_pause", undefined, options),

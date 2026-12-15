@@ -84,6 +84,18 @@ describe('the deck in the app', () => {
 			`return document.querySelector('[data-testid="${testId}"]')?.textContent ?? ''`
 		);
 
+	/** The deck window follows the store a moment later. */
+	const waitForText = (testId: string, expected: RegExp) =>
+		waitUntil(`${testId} to show ${expected}`, async () => expected.test(await text(testId)));
+
+	const clickButton = async (title: string) => {
+		const button = `button[title="${title}"]:enabled`;
+		await waitUntil(`the ${title} button`, () =>
+			app.ui.executeScript<boolean>('return document.querySelector(arguments[0]) !== null', button)
+		);
+		await app.ui.click(button);
+	};
+
 	before(
 		async () => {
 			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null' } });
@@ -165,15 +177,14 @@ describe('the deck in the app', () => {
 
 		const decibels = 20 * Math.log10(volume);
 		assert.ok(decibels > -16 && decibels < -4, `the volume is ${decibels} dB, not about -10 dB`);
-		assert.match(await text('deck-volume'), /^\s*-\d+\.\d dB\s*$/);
-		assert.ok(!(await text('deck-volume')).includes('%'));
+		await waitForText('deck-volume', /^\s*-\d+\.\d dB\s*$/);
 	});
 
 	it('goes back to 0 dB with the reset button', async () => {
-		await app.ui.click('button[title="Reset volume to 0 dB"]');
+		await clickButton('Reset volume to 0 dB');
 
 		await waitUntil('the volume to be 0 dB', async () => (await deckState()).volume === 1);
-		assert.equal((await text('deck-volume')).trim(), '0.0 dB');
+		await waitForText('deck-volume', /^\s*0\.0 dB\s*$/);
 	});
 
 	it('goes back to 0 dB with a double-click on the fader', async () => {
@@ -182,15 +193,15 @@ describe('the deck in the app', () => {
 		await app.ui.doubleClick((await volumeTrack()).middle);
 
 		await waitUntil('the volume to be 0 dB', async () => (await deckState()).volume === 1);
-		assert.equal((await text('deck-volume')).trim(), '0.0 dB');
+		await waitForText('deck-volume', /^\s*0\.0 dB\s*$/);
 	});
 
 	it('counts the remaining time down to the end of the fade while it fades out', async () => {
-		await app.ui.click('button[title="Play"]');
+		await clickButton('Play');
 		await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);
 		assert.ok(seconds(await text('deck-remaining')) > SONG_SECONDS - 5);
 
-		await app.ui.click('button[title="Fade out"]');
+		await clickButton('Fade out');
 
 		const remaining = await waitUntil(
 			'the remaining time to show the fade',
@@ -202,12 +213,13 @@ describe('the deck in the app', () => {
 		);
 		assert.ok(remaining > 0, 'the remaining time is already at the end of the fade');
 		await waitUntil('the deck to empty', async () => (await deckState()).currentSong === null);
-		assert.equal(await text('deck-remaining'), '-0:00.0');
+		await waitForText('deck-remaining', /^-0:00\.0$/);
 	});
+
 	it('refuses a load onto a playing deck, and replaces the song when asked to', async () => {
 		await loadFile(await dropSong('first.wav', SONG_SECONDS), false);
 		await waitUntil('the first song', async () => (await currentTitle()) === 'first');
-		await app.ui.click('button[title="Play"]');
+		await clickButton('Play');
 		await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);
 		const second = await dropSong('second.wav', SONG_SECONDS);
 
@@ -223,6 +235,23 @@ describe('the deck in the app', () => {
 		});
 	});
 
+	it('shows the time left in a song that replaces a fading one, not that of the fade', async () => {
+		await clickButton('Fade out');
+		await waitUntil(
+			'the remaining time to show the fade',
+			async () => seconds(await text('deck-remaining')) <= FADE_OUT_SECONDS
+		);
+
+		await loadFile(await dropSong('replacement.wav', SONG_SECONDS), true);
+
+		await waitUntil(
+			'the remaining time of the new song',
+			async () => seconds(await text('deck-remaining')) > SONG_SECONDS - 5,
+			2_000
+		);
+		assert.ok(await isPlayingSong('replacement'));
+	});
+
 	it('keeps the playing song when the song that should replace it fails to load', async () => {
 		const empty = path.join(app.dataDir, 'empty.mp3');
 		await writeFile(empty, '');
@@ -235,7 +264,7 @@ describe('the deck in the app', () => {
 			async () => (await alertText()).includes('empty.mp3'),
 			STATE_TIMEOUT_MS
 		);
-		assert.equal(await currentTitle(), 'second');
+		assert.equal(await currentTitle(), 'replacement');
 		const before = (await deckState()).position;
 		assert.equal((await deckState()).isPlaying, true);
 		await waitUntil('the song to play on', async () => {
@@ -245,7 +274,7 @@ describe('the deck in the app', () => {
 	});
 
 	it('plays a song loaded to play now onto a paused deck at once', async () => {
-		await app.ui.click('button[title="Pause"]');
+		await clickButton('Pause');
 		await waitUntil('the deck to pause', async () => (await deckState()).isPlaying === false);
 
 		await loadFile(await dropSong('third.wav', SONG_SECONDS), true);
@@ -254,7 +283,7 @@ describe('the deck in the app', () => {
 	});
 
 	it('plays a song loaded to play now onto an empty deck at once', async () => {
-		await app.ui.click('button[title="Fade out"]');
+		await clickButton('Fade out');
 		await waitUntil(
 			'the deck to empty',
 			async () => (await deckState()).currentSong === null,

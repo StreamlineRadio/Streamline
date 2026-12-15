@@ -10,7 +10,7 @@ use streamline_media::DeckOutput;
 
 use crate::clock::ClockState;
 use crate::graph::Node;
-use crate::parameter::{Parameter, ParameterHandle};
+use crate::parameter::{Parameter, ParameterHandle, parameter};
 use crate::playhead::Playhead;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 
@@ -88,6 +88,7 @@ impl PlayerHandle {
         Player {
             state: Arc::clone(&self.state),
             volume: self.volume.attach(),
+            fade_return: parameter(1.0).1,
             scratch: [0.0; CHANNELS * BLOCK_FRAMES],
         }
     }
@@ -101,7 +102,8 @@ impl PlayerHandle {
         self.cancel_fade();
     }
 
-    /// Drops a fade-out that runs or is asked for, and the song plays on at full volume.
+    /// Drops a fade-out that runs or is asked for, and the song plays on. Its gain ramps back to
+    /// full over 10 ms.
     pub fn cancel_fade(&self) {
         self.state.fade_request.store(0, Ordering::Relaxed);
         self.state.pauses.fetch_add(1, Ordering::Relaxed);
@@ -121,7 +123,7 @@ impl PlayerHandle {
     /// Fades the song out over `length`, then pauses. The gain falls with the square of the
     /// time left, so most of the drop comes early. Does nothing while paused or fading, and a
     /// pause drops a fade that runs or is asked for, even when the play that follows comes in
-    /// the same block: the song then plays on at full volume.
+    /// the same block: the song then plays on like after `cancel_fade`.
     pub fn fade_out(&self, length: Duration) {
         let frames = (length.as_secs_f64() * f64::from(SAMPLE_RATE)).round();
         self.state.fade_request.store(
@@ -156,6 +158,8 @@ impl PlayerHandle {
 pub struct Player {
     state: Arc<PlayerState>,
     volume: Parameter,
+    /// The gain on its way back to full after a fade-out that was dropped while the song plays on.
+    fade_return: Parameter,
     scratch: [f32; CHANNELS * BLOCK_FRAMES],
 }
 
@@ -235,26 +239,28 @@ impl Player {
     /// The fade-out's gain for each frame of the block, and whether the fade ended in it. A fade
     /// asked for while the player is paused or already fading is dropped, and so is one that
     /// runs when a pause came in since the last block.
-    fn fade_gains(&self, playing: bool) -> ([f32; BLOCK_FRAMES], bool) {
+    fn fade_gains(&mut self, playing: bool) -> ([f32; BLOCK_FRAMES], bool) {
         let request = self.state.fade_request.swap(0, Ordering::Relaxed);
         let pauses = self.state.pauses.load(Ordering::Relaxed);
         let paused = self.state.pauses_seen.swap(pauses, Ordering::Relaxed) != pauses;
         let mut length = self.state.fade_length.load(Ordering::Relaxed);
         let mut left = self.state.fade_left.load(Ordering::Relaxed);
         if !playing || paused {
+            if playing && length > 0 {
+                self.fade_return.ramp_from(fade_gain(left, length));
+            }
             length = 0;
         }
         if playing && length == 0 && request > 0 {
             length = request;
             left = request;
         }
-        let mut gains = [1.0; BLOCK_FRAMES];
+        let mut gains = self.fade_return.next_block();
         let mut ended = false;
         if length > 0 {
             for gain in &mut gains {
                 left = left.saturating_sub(1);
-                let share_left = left as f32 / length as f32;
-                *gain = share_left * share_left;
+                *gain *= fade_gain(left, length);
             }
             if left == 0 {
                 ended = true;
@@ -265,6 +271,12 @@ impl Player {
         self.state.fade_left.store(left, Ordering::Relaxed);
         (gains, ended)
     }
+}
+
+/// The gain of a fade-out of `length` frames with `left` of them to go.
+fn fade_gain(left: u32, length: u32) -> f32 {
+    let share_left = left as f32 / length as f32;
+    share_left * share_left
 }
 
 #[cfg(test)]
@@ -515,7 +527,7 @@ mod tests {
     }
 
     /// The fade-out gain of the frame `index` frames into a fade of `length` frames.
-    fn fade_gain(index: usize, length: usize) -> f32 {
+    fn expected_fade_gain(index: usize, length: usize) -> f32 {
         let left = (length - index - 1) as f32 / length as f32;
         left * left
     }
@@ -537,7 +549,8 @@ mod tests {
         }
 
         for (index, sample) in faded.iter().enumerate() {
-            let expected = ramp_sample((BLOCK_FRAMES + index) as u64) * fade_gain(index, 1_024);
+            let expected =
+                ramp_sample((BLOCK_FRAMES + index) as u64) * expected_fade_gain(index, 1_024);
             assert!((sample - expected).abs() < 1e-6, "frame {index}: {sample}");
         }
         assert_eq!(*faded.last().unwrap(), 0.0);
@@ -579,7 +592,7 @@ mod tests {
         receiver.swap_in(&mut graph);
         graph.render();
 
-        let expected = ramp_sample(BLOCK_FRAMES as u64) * fade_gain(BLOCK_FRAMES, 1_024);
+        let expected = ramp_sample(BLOCK_FRAMES as u64) * expected_fade_gain(BLOCK_FRAMES, 1_024);
         assert!((graph.output()[0][0] - expected).abs() < 1e-6);
     }
 
@@ -600,36 +613,44 @@ mod tests {
         assert_eq!(player.faded(), 0);
     }
 
-    #[test]
-    fn cancelling_a_fade_lets_the_song_play_on_at_full_volume_without_a_pause() {
+    /// Fades for half a fade of 4 blocks, which leaves a quarter of the gain, then calls `cancel`
+    /// and checks that the gain ramps back to full over 10 ms.
+    fn assert_the_gain_ramps_back(cancel: impl FnOnce(&PlayerHandle)) {
         let directory = tempfile::tempdir().unwrap();
         let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
         player.play();
-        player.fade_out(Duration::from_secs(1));
-        graph.render();
+        player.fade_out(Duration::from_secs_f64(
+            4.0 * BLOCK_FRAMES as f64 / f64::from(crate::SAMPLE_RATE),
+        ));
+        render(&mut graph, 2);
 
-        player.cancel_fade();
-        graph.render();
+        cancel(&player);
+        let mut samples = Vec::new();
+        for _ in 0..3 {
+            graph.render();
+            samples.extend_from_slice(&graph.output()[0]);
+        }
 
-        assert_eq!(*graph.output(), ramp_block(BLOCK_FRAMES as u64));
+        for (index, sample) in samples.iter().enumerate() {
+            let gain = (0.25 + 0.75 * (index + 1) as f32 / 480.0).min(1.0);
+            let expected = ramp_sample((2 * BLOCK_FRAMES + index) as u64) * gain;
+            assert!((sample - expected).abs() < 1e-5, "frame {index}: {sample}");
+        }
         assert!(player.is_playing());
         assert_eq!(player.faded(), 0);
     }
 
     #[test]
+    fn cancelling_a_fade_ramps_the_song_back_to_full_volume_without_a_pause() {
+        assert_the_gain_ramps_back(PlayerHandle::cancel_fade);
+    }
+
+    #[test]
     fn a_pause_and_a_play_inside_one_block_drop_the_fade_that_runs() {
-        let directory = tempfile::tempdir().unwrap();
-        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
-        player.play();
-        player.fade_out(Duration::from_secs(1));
-        graph.render();
-
-        player.pause();
-        player.play();
-        graph.render();
-
-        assert_eq!(*graph.output(), ramp_block(BLOCK_FRAMES as u64));
-        assert_eq!(player.faded(), 0);
+        assert_the_gain_ramps_back(|player| {
+            player.pause();
+            player.play();
+        });
     }
 
     #[test]

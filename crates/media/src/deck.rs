@@ -93,6 +93,8 @@ struct Shared {
     /// song is loaded.
     at_end: AtomicBool,
     starved: AtomicBool,
+    /// Set by the control side: a load that is ready waits with the switch to its song.
+    loads_held: AtomicBool,
 }
 
 /// The control side of a deck: loads files on its own decode thread and reports what happened.
@@ -194,6 +196,12 @@ impl Deck {
     /// song, and so does a read error. Does nothing when no song is loaded.
     pub fn seek(&self, position: Duration, mode: SeekMode) {
         let _ = self.commands.send(Command::Seek(position, mode));
+    }
+
+    /// While loads are held, a load that is ready waits with taking the place of the song, which
+    /// plays on. A newer load cancels one that waits.
+    pub fn hold_loads(&self, held: bool) {
+        self.shared.loads_held.store(held, Ordering::Release);
     }
 
     pub fn events(&self) -> &Receiver<DeckEvent> {
@@ -497,6 +505,18 @@ impl DecodeThread {
             }
         };
 
+        let deck_busy = if self.shared.loads_held.load(Ordering::Acquire) {
+            // The hold can last for seconds, and the wait reads nothing but the song that plays.
+            drop(deck_busy);
+            if !self.wait_while_held() {
+                self.shared.ready.store(was_ready, Ordering::Release);
+                return;
+            }
+            read_gate.deck_busy()
+        } else {
+            deck_busy
+        };
+
         let duration = next.source.duration;
         self.playing = Some(next);
         if self.switch_to(first, Duration::ZERO, deck_busy) {
@@ -538,6 +558,29 @@ impl DecodeThread {
             return Err(playing.read_error.unwrap_or(LoadError::NoAudio));
         }
         Ok(Some((playing, first)))
+    }
+
+    /// Keeps the song that plays going until the loads aren't held any more. False when a newer
+    /// load or a stop cancelled the load that waits.
+    fn wait_while_held(&mut self) -> bool {
+        loop {
+            // Read before the commands: a newer load that ends the hold is sent before it ends.
+            let held = self.shared.loads_held.load(Ordering::Acquire);
+            while let Ok(command) = self.commands.try_recv() {
+                self.queued.add(command);
+            }
+            if self.queued.load.is_some() || self.queued.stop {
+                return false;
+            }
+            if !held {
+                return true;
+            }
+            if self.wants_data() {
+                self.read_ahead();
+            } else {
+                thread::sleep(SYNC_WAIT);
+            }
+        }
     }
 
     fn seek(&mut self, position: Duration, mode: SeekMode) {

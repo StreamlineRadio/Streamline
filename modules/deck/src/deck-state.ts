@@ -14,6 +14,8 @@ export type DeckState = {
 	isBuffering: boolean;
 	/** Linear gain, from 0 to 1. */
 	volume: number;
+	/** When the last song started, in milliseconds since the Unix epoch. `null` before the first. */
+	startedAt: number | null;
 };
 
 export type LoadFailed = { reason: string; file: string };
@@ -39,7 +41,8 @@ export function readDeckState(state: Fields | undefined): DeckState | undefined 
 		isReady: state.isReady === true,
 		isPlaying: state.isPlaying === true,
 		isBuffering: state.isBuffering === true,
-		volume: typeof state.volume === 'number' ? state.volume : 1
+		volume: typeof state.volume === 'number' ? state.volume : 1,
+		startedAt: typeof state.lastStartedAt === 'number' ? state.lastStartedAt : null
 	};
 }
 

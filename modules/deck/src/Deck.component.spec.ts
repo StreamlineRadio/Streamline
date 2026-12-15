@@ -12,7 +12,8 @@ const loaded: DeckState = {
 	isReady: true,
 	isPlaying: false,
 	isBuffering: false,
-	volume: 1
+	volume: 1,
+	startedAt: 1000
 };
 
 const empty: DeckState = { ...loaded, song: null, duration: 0, position: 0, isReady: false };
@@ -223,6 +224,30 @@ describe('Deck', () => {
 			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
 		});
 
+		it('shows the time left in the song that replaces the fading one, which can fade out too', async () => {
+			const { onfadeout, rerender } = await startFade();
+			await pass(1000);
+
+			await rerender({
+				deck: { ...playing, song: { title: 'Next', artist: null }, position: 0, startedAt: 2000 }
+			});
+
+			expect(remaining()).toHaveTextContent('-3:00.0');
+			await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+			expect(onfadeout).toHaveBeenCalledTimes(2);
+			expect(remaining()).toHaveTextContent('-0:03.0');
+		});
+
+		it('shows the time left in the song when the fading song is replaced by itself', async () => {
+			const { rerender } = await startFade();
+			await pass(1000);
+
+			await rerender({ deck: { ...playing, position: 0, startedAt: 2000 } });
+
+			expect(remaining()).toHaveTextContent('-3:00.0');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
+		});
+
 		it('shows an empty deck once the fade has emptied it', async () => {
 			const { rerender } = await startFade();
 			await pass(3000);
@@ -288,6 +313,12 @@ describe('Deck', () => {
 			expect(fader()).toHaveAttribute('aria-valuetext', '-6.0 dB');
 			await rerender({ deck: { ...loaded, volume: 0 } });
 			expect(fader()).toHaveAttribute('aria-valuetext', '-inf');
+		});
+
+		it('tells a screen reader that the fader is upright', () => {
+			renderDeck(loaded);
+
+			expect(fader()).toHaveAttribute('aria-orientation', 'vertical');
 		});
 
 		it('puts the fader where its law has the volume: 0 dB three quarters up', async () => {

@@ -64,6 +64,8 @@
 	let volumeTrackHeight = $state(0);
 	/** When the fade-out that was asked for ends, as `Date.now()`. `null` while none runs. */
 	let fadeEndsAt = $state<number | null>(null);
+	/** The `startedAt` of the song that fades out. */
+	let fadingStartedAt: number | null = null;
 	let now = $state(Date.now());
 
 	const song = $derived(deck?.song ?? null);
@@ -119,7 +121,9 @@
 	});
 
 	$effect(() => {
-		if (fadeEndsAt !== null && (song === null || !isPlaying)) fadeEndsAt = null;
+		if (fadeEndsAt === null) return;
+		const isReplaced = deck?.startedAt !== fadingStartedAt;
+		if (song === null || !isPlaying || isReplaced) fadeEndsAt = null;
 	});
 
 	$effect(() => {
@@ -134,6 +138,7 @@
 	function fadeOut() {
 		now = Date.now();
 		fadeEndsAt = now + fadeOutMs;
+		fadingStartedAt = deck?.startedAt ?? null;
 		onfadeout();
 	}
 
@@ -264,6 +269,7 @@
 						step="0.01"
 						value={gainToPosition(volume)}
 						aria-label={m.deck_volume()}
+						aria-orientation="vertical"
 						aria-valuetext={volumeLabel}
 						class="absolute bottom-0 left-full h-5 origin-bottom-left -rotate-90 cursor-pointer accent-secondary-500"
 						style:width="{volumeTrackHeight}px"

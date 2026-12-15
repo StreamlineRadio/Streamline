@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -70,7 +71,8 @@ pub async fn deck_load(
     if song_id.len() > MAX_SONG_ID_LENGTH {
         return Err(DeckError::UnknownSong);
     }
-    blocking(move || deck.load_song(&song_id)).await
+    let request = deck.ask(false)?;
+    blocking(move || request.load_song(&song_id)).await
 }
 
 /// Loads a file the user dropped on a window, like `deck_load` does a library song. With
@@ -87,7 +89,8 @@ pub async fn deck_load_file(
     if !dropped.contains(&path) {
         return Err(DeckError::NotDropped);
     }
-    blocking(move || deck.load_file(&path, play_now)).await
+    let request = deck.ask(play_now)?;
+    blocking(move || request.load_file(&path)).await
 }
 
 /// Plays the song. While a song loads, it plays once it is ready.
@@ -199,9 +202,20 @@ struct Load {
     duration_sec: Option<f64>,
 }
 
+/// A load the user asked for and the deck has not answered yet.
+struct PendingLoad {
+    request_id: u64,
+    /// Whether the song plays as soon as it is ready.
+    plays: bool,
+    /// What the deck loads, with the id `Deck::load` gave it. `None` while the tags are read.
+    sent: Option<(u64, Load)>,
+}
+
 struct LoadedSong {
     song: CurrentSong,
     duration_sec: Option<f64>,
+    /// The song is to play, but newer loads come first: it plays when they all fail.
+    plays_if_loads_fail: bool,
 }
 
 pub struct DeckControl {
@@ -216,13 +230,13 @@ pub struct DeckControl {
 struct Inner {
     /// `None` once the deck has stopped.
     deck: Option<Deck>,
-    /// The loads the deck has not answered yet, with the id `Deck::load` gave them, oldest first.
-    /// A newer load cancels an older one that is still reading its file, and a cancelled load is
-    /// never answered: the answer to a newer load drops it.
-    loads: VecDeque<(u64, Load)>,
+    /// The loads that are on their way, oldest first. A newer load cancels an older one that is
+    /// still reading its file, and a cancelled load is never answered: the answer to a newer load
+    /// drops it.
+    loads: VecDeque<PendingLoad>,
+    loads_asked: u64,
     /// `None` while the deck is empty: before the first load, and after a song ended.
     song: Option<LoadedSong>,
-    play_when_loaded: bool,
     volume: f32,
     /// Milliseconds since the Unix epoch.
     last_started_at: Option<u64>,
@@ -230,6 +244,93 @@ struct Inner {
     endings_seen: u64,
     /// The fields as last published, so only changes go out.
     published: Map<String, Value>,
+}
+
+/// The deck's place for a load, taken when the user asks for it. Looking the song up and reading
+/// its tags can take a while on a slow disk, and what the user does meanwhile counts for the load
+/// like it does for one that the deck has. Dropping the request gives the place up.
+struct LoadRequest {
+    control: Arc<DeckControl>,
+    id: u64,
+}
+
+impl LoadRequest {
+    fn load_song(self, song_id: &str) -> Result<(), DeckError> {
+        let song = songs::get(&self.control.library(), song_id)
+            .map_err(db_error)?
+            .ok_or(DeckError::UnknownSong)?;
+        self.load_library_song(song)
+    }
+
+    /// A dropped file that is in the library loads as that song, with its tags and seek points.
+    fn load_file(self, path: &Path) -> Result<(), DeckError> {
+        let library_song = match path.to_str() {
+            Some(path) => songs::get_by_path(&self.control.library(), path).map_err(db_error)?,
+            None => None,
+        };
+        if let Some(song) = library_song {
+            return self.load_library_song(song);
+        }
+        let metadata = streamline_media::read_metadata(path);
+        let load = Load {
+            path: path.to_path_buf(),
+            song: CurrentSong {
+                id: None,
+                title: metadata.title,
+                artist: metadata.artist,
+                album: metadata.album,
+            },
+            duration_sec: metadata.duration_sec,
+        };
+        self.send(load, None)
+    }
+
+    fn load_library_song(self, song: songs::Song) -> Result<(), DeckError> {
+        let path = PathBuf::from(&song.path);
+        let seek_points = streamline_media::read_seek_points(&self.control.cache_dir, &song.id);
+        let title = song.title.unwrap_or_else(|| file_name(&path));
+        let load = Load {
+            song: CurrentSong {
+                id: Some(song.id),
+                title,
+                artist: song.artist,
+                album: song.album,
+            },
+            path,
+            duration_sec: song.duration_sec,
+        };
+        self.send(load, seek_points)
+    }
+
+    /// Hands the load to the deck, unless a newer one was faster: then this one is cancelled.
+    fn send(self, load: Load, seek_points: Option<SeekPoints>) -> Result<(), DeckError> {
+        let mut inner = self.control.lock();
+        let Inner { deck, loads, .. } = &mut *inner;
+        let deck = deck.as_ref().ok_or(DeckError::NoEngine)?;
+        let Some(pending) = loads.iter_mut().find(|load| load.request_id == self.id) else {
+            return Ok(());
+        };
+        let load_id = match seek_points {
+            Some(seek_points) => deck.load_with_seek_points(&load.path, Arc::new(seek_points)),
+            None => deck.load(&load.path),
+        };
+        pending.sent = Some((load_id, load));
+        if pending.plays {
+            deck.hold_loads(false);
+        }
+        loads.retain(|load| load.sent.is_some() || load.request_id > self.id);
+        Ok(())
+    }
+}
+
+impl Drop for LoadRequest {
+    fn drop(&mut self) {
+        let mut inner = self.control.lock();
+        inner
+            .loads
+            .retain(|load| load.sent.is_some() || load.request_id != self.id);
+        self.control.play_if_loads_failed(&mut inner);
+    }
 }
 
 fn schema() -> InterfaceSchema {
@@ -265,8 +366,8 @@ impl DeckControl {
             inner: Mutex::new(Inner {
                 deck: Some(deck),
                 loads: VecDeque::new(),
+                loads_asked: 0,
                 song: None,
-                play_when_loaded: false,
                 volume: 1.0,
                 last_started_at: None,
                 endings_seen: 0,
@@ -310,90 +411,51 @@ impl DeckControl {
         self.lock().deck = None;
     }
 
-    fn load_song(&self, song_id: &str) -> Result<(), DeckError> {
-        let song = songs::get(&self.library(), song_id)
-            .map_err(db_error)?
-            .ok_or(DeckError::UnknownSong)?;
-        self.load_library_song(song, false)
-    }
-
-    /// A dropped file that is in the library loads as that song, with its tags and seek points.
-    fn load_file(&self, path: &Path, play_now: bool) -> Result<(), DeckError> {
-        let library_song = match path.to_str() {
-            Some(path) => songs::get_by_path(&self.library(), path).map_err(db_error)?,
-            None => None,
-        };
-        if let Some(song) = library_song {
-            return self.load_library_song(song, play_now);
-        }
-        let metadata = streamline_media::read_metadata(path);
-        let load = Load {
-            path: path.to_path_buf(),
-            song: CurrentSong {
-                id: None,
-                title: metadata.title,
-                artist: metadata.artist,
-                album: metadata.album,
-            },
-            duration_sec: metadata.duration_sec,
-        };
-        self.load(load, None, play_now)
-    }
-
-    fn load_library_song(&self, song: songs::Song, play_now: bool) -> Result<(), DeckError> {
-        let path = PathBuf::from(&song.path);
-        let seek_points = streamline_media::read_seek_points(&self.cache_dir, &song.id);
-        let title = song.title.unwrap_or_else(|| file_name(&path));
-        let load = Load {
-            song: CurrentSong {
-                id: Some(song.id),
-                title,
-                artist: song.artist,
-                album: song.album,
-            },
-            path,
-            duration_sec: song.duration_sec,
-        };
-        self.load(load, seek_points, play_now)
-    }
-
-    /// A deck that is playing refuses the load, unless it is to `play_now`: then the song plays on
-    /// until the new one is ready. A load to `play_now` plays as soon as it is ready.
-    fn load(
-        &self,
-        load: Load,
-        seek_points: Option<SeekPoints>,
-        play_now: bool,
-    ) -> Result<(), DeckError> {
+    /// Takes a place for a load. A deck that is playing refuses it, unless it is to `play_now`:
+    /// then the song plays on until the new one is ready. A load to `play_now` plays as soon as it
+    /// is ready, and so does one that comes while the song before it was still to do so.
+    fn ask(self: &Arc<Self>, play_now: bool) -> Result<LoadRequest, DeckError> {
         let mut inner = self.lock();
-        let deck = inner.deck.as_ref().ok_or(DeckError::NoEngine)?;
-        // Under the lock that starts a song too, so a load never slips in between its start and
-        // this check.
+        if inner.deck.is_none() {
+            return Err(DeckError::NoEngine);
+        }
         if self.player.is_playing() && !play_now {
             return Err(DeckError::Playing);
         }
-        let load_id = match seek_points {
-            Some(seek_points) => deck.load_with_seek_points(&load.path, Arc::new(seek_points)),
-            None => deck.load(&load.path),
-        };
-        inner.loads.push_back((load_id, load));
-        inner.play_when_loaded |= play_now;
-        Ok(())
+        inner.loads_asked += 1;
+        let id = inner.loads_asked;
+        let plays = play_now || inner.loads.iter().any(|load| load.plays);
+        inner.loads.push_back(PendingLoad {
+            request_id: id,
+            plays,
+            sent: None,
+        });
+        Ok(LoadRequest {
+            control: Arc::clone(self),
+            id,
+        })
     }
 
+    /// Plays the song. While loads are on their way the newest one plays once it is ready, and the
+    /// song the deck has only when they all fail.
     fn play(&self) {
         let mut inner = self.lock();
-        if !inner.loads.is_empty() {
-            inner.play_when_loaded = true;
-        } else if inner.song.is_some() {
-            self.start_playing(&mut inner);
+        for load in &mut inner.loads {
+            load.plays = true;
         }
+        if let Some(song) = &mut inner.song {
+            song.plays_if_loads_fail = true;
+        }
+        if let Some(deck) = &inner.deck {
+            deck.hold_loads(false);
+        }
+        self.play_if_loads_failed(&mut inner);
         self.publish_changes(&mut inner);
     }
 
     fn pause(&self) {
         let mut inner = self.lock();
-        inner.play_when_loaded = false;
+        cancel_starts(&mut inner);
         self.player.pause();
         self.publish_changes(&mut inner);
     }
@@ -414,17 +476,33 @@ impl DeckControl {
         self.publish_changes(&mut inner);
     }
 
+    /// Fades the song out. A song on its way waits at its start, once the fade is over: the deck has
+    /// the audio of one song, so the new one would cut the fade off.
     fn fade_out(&self, length: Duration) {
-        let inner = self.lock();
+        let mut inner = self.lock();
         if inner.song.is_some() && self.player.is_playing() {
+            cancel_starts(&mut inner);
+            if let Some(deck) = &inner.deck {
+                deck.hold_loads(true);
+            }
             self.player.fade_out(length);
         }
     }
 
     fn start_playing(&self, inner: &mut Inner) {
-        if !self.player.is_playing() {
-            self.player.play();
-            inner.last_started_at = Some(now_ms());
+        self.player.cancel_fade();
+        self.player.play();
+        inner.last_started_at = Some(now_ms());
+    }
+
+    /// Starts the song that waited for loads, once none is left.
+    fn play_if_loads_failed(&self, inner: &mut Inner) {
+        if inner.loads.is_empty()
+            && let Some(song) = &mut inner.song
+            && mem::take(&mut song.plays_if_loads_fail)
+            && !self.player.is_playing()
+        {
+            self.start_playing(inner);
         }
     }
 
@@ -446,6 +524,11 @@ impl DeckControl {
         for event in events {
             self.take_in(&mut inner, event);
         }
+        if !self.player.is_playing()
+            && let Some(deck) = &inner.deck
+        {
+            deck.hold_loads(false);
+        }
         self.publish_changes(&mut inner);
     }
 
@@ -454,7 +537,7 @@ impl DeckControl {
             DeckEvent::Loaded {
                 load_id, duration, ..
             } => {
-                let Some(load) = answered(&mut inner.loads, load_id) else {
+                let Some((plays, load)) = answered(&mut inner.loads, load_id) else {
                     return;
                 };
                 inner.song = Some(LoadedSong {
@@ -462,11 +545,13 @@ impl DeckControl {
                     duration_sec: duration
                         .map(|duration| duration.as_secs_f64())
                         .or(load.duration_sec),
+                    plays_if_loads_fail: plays,
                 });
                 self.publish_position(0.0);
-                if inner.play_when_loaded && inner.loads.is_empty() {
-                    inner.play_when_loaded = false;
-                    self.player.cancel_fade();
+                if !plays {
+                    // Only a fade-out that came in as the songs switched leaves it playing.
+                    self.player.pause();
+                } else if inner.loads.is_empty() || self.player.is_playing() {
                     self.start_playing(inner);
                 }
             }
@@ -476,9 +561,7 @@ impl DeckControl {
                 reason,
             } => {
                 answered(&mut inner.loads, load_id);
-                if inner.loads.is_empty() {
-                    inner.play_when_loaded = false;
-                }
+                self.play_if_loads_failed(inner);
                 self.emit(
                     "loadFailed",
                     json!({"reason": reason.reason(), "file": file_name(&path)}),
@@ -553,11 +636,24 @@ impl DeckControl {
     }
 }
 
-/// Takes the load the deck answered, and drops the older ones a newer load cancelled before it.
-/// The path can't tell them apart: the same file can be loaded twice.
-fn answered(loads: &mut VecDeque<(u64, Load)>, load_id: u64) -> Option<Load> {
-    let index = loads.iter().position(|(id, _)| *id == load_id)?;
-    loads.drain(..=index).next_back().map(|(_, load)| load)
+/// The user stopped the deck: what is on its way loads, but waits at its start.
+fn cancel_starts(inner: &mut Inner) {
+    for load in &mut inner.loads {
+        load.plays = false;
+    }
+    if let Some(song) = &mut inner.song {
+        song.plays_if_loads_fail = false;
+    }
+}
+
+/// Takes the load the deck answered and whether it plays, and drops the older ones a newer load
+/// cancelled before it. The path can't tell them apart: the same file can be loaded twice.
+fn answered(loads: &mut VecDeque<PendingLoad>, load_id: u64) -> Option<(bool, Load)> {
+    let index = loads
+        .iter()
+        .position(|load| matches!(&load.sent, Some((id, _)) if *id == load_id))?;
+    let answered = loads.drain(..=index).next_back()?;
+    answered.sent.map(|(_, load)| (answered.plays, load))
 }
 
 fn file_name(path: &Path) -> String {
@@ -746,7 +842,64 @@ mod tests {
         /// Loads the file without reading its tags first, so that two loads follow each other
         /// closer than the deck needs to read the start of a file.
         fn load_without_tags(&self, path: &Path) {
-            self.deck.load(load_of(path), None, false).unwrap();
+            let request = self.deck.ask(false).unwrap();
+            request.send(load_of(path), None).unwrap();
+        }
+
+        /// Drops the file on the deck, with Shift held to `play_now`.
+        fn drop_file(&self, path: &Path, play_now: bool) -> Result<(), DeckError> {
+            self.deck.ask(play_now)?.load_file(path)
+        }
+
+        fn load_song(&self, song_id: &str) -> Result<(), DeckError> {
+            self.deck.ask(false)?.load_song(song_id)
+        }
+
+        /// Loads the 3 s WAV fixture and plays it from 2 s, further than a song that starts after
+        /// it gets in the tests.
+        fn play_wav_from_two_seconds(&self) {
+            self.drop_file(&fixture("wav.wav"), false).unwrap();
+            self.wait_until_loaded("wav");
+            self.deck.seek(Duration::from_secs(2));
+            self.wait_for("the seek", |state| state["position"] == 2.0);
+            self.deck.play();
+            self.wait_for("play", |state| state["position"].as_f64() > Some(2.05));
+        }
+
+        /// Stops taking in what the deck answers, until the test calls `tick_until`.
+        fn stop_the_pump(&self) {
+            let pump = self.deck.pump.lock().unwrap().take().unwrap();
+            pump.abort();
+            let _ = self.runtime.block_on(pump);
+        }
+
+        fn tick_until(&self, what: &str, condition: impl Fn() -> bool) {
+            let deadline = Instant::now() + WAIT;
+            while !condition() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(5));
+                self.deck.tick();
+            }
+        }
+
+        fn assert_plays_from_its_start(&self, title: &str) {
+            self.wait_for(title, |state| {
+                state["isPlaying"] == true
+                    && state["currentSong"]["title"] == title
+                    && state["position"]
+                        .as_f64()
+                        .is_some_and(|position| position > 0.15 && position < 1.0)
+            });
+            assert!(self.deck.lock().loads.is_empty());
+        }
+
+        fn assert_waits_at_its_start(&self, title: &str) {
+            self.wait_until_loaded(title);
+            self.wait_past_the_next_position_publish();
+            let state = self.state();
+            assert_eq!(state["currentSong"]["title"], title);
+            assert_eq!(state["isPlaying"], false);
+            assert_eq!(state["position"], 0.0);
         }
 
         /// Waits until the deck has answered the loads it was asked for. A load that never ends
@@ -842,7 +995,7 @@ mod tests {
         let rig = Rig::new();
         let song_id = rig.add_song(&fixture("wav.wav"), "Fixture");
 
-        rig.deck.load_song(&song_id).unwrap();
+        rig.load_song(&song_id).unwrap();
 
         let state = rig.wait_until_loaded("Fixture");
         assert_eq!(
@@ -859,17 +1012,14 @@ mod tests {
     fn an_unknown_song_id_loads_nothing() {
         let rig = Rig::new();
 
-        assert_eq!(
-            rig.deck.load_song("no-such-song"),
-            Err(DeckError::UnknownSong)
-        );
+        assert_eq!(rig.load_song("no-such-song"), Err(DeckError::UnknownSong));
     }
 
     #[test]
     fn a_file_that_is_not_in_the_library_loads_with_the_title_from_its_name() {
         let rig = Rig::new();
 
-        rig.deck.load_file(&fixture("opus.opus"), false).unwrap();
+        rig.drop_file(&fixture("opus.opus"), false).unwrap();
 
         let state = rig.wait_until_loaded("opus");
         assert_eq!(state["currentSong"]["id"], Value::Null);
@@ -880,7 +1030,7 @@ mod tests {
         let rig = Rig::new();
         let song_id = rig.add_song(&fixture("wav.wav"), "Fixture");
 
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
 
         let state = rig.wait_until_loaded("Fixture");
         assert_eq!(state["currentSong"]["id"], song_id);
@@ -889,7 +1039,7 @@ mod tests {
     #[test]
     fn play_starts_the_song_and_moves_the_position_and_pause_holds_it() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.wait_until_loaded("wav");
 
         rig.deck.play();
@@ -911,7 +1061,7 @@ mod tests {
     fn play_while_a_song_loads_plays_it_once_it_is_ready() {
         let rig = Rig::new();
 
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.deck.play();
 
         rig.wait_for("the song to play", |state| {
@@ -939,14 +1089,19 @@ mod tests {
     #[test]
     fn an_answer_drops_the_older_loads_it_cancelled_even_of_the_same_file() {
         let path = Path::new("/music/a.wav");
-        let mut loads = VecDeque::from([
-            (1, load_of(path)),
-            (2, load_of(path)),
-            (3, load_of(Path::new("/music/b.wav"))),
-        ]);
+        let mut loads: VecDeque<PendingLoad> = [path, path, Path::new("/music/b.wav")]
+            .into_iter()
+            .zip(1..)
+            .map(|(path, id)| PendingLoad {
+                request_id: id,
+                plays: id == 2,
+                sent: Some((id, load_of(path))),
+            })
+            .collect();
 
-        let answered_load = answered(&mut loads, 2).unwrap();
+        let (plays, answered_load) = answered(&mut loads, 2).unwrap();
 
+        assert!(plays);
         assert_eq!(answered_load.path, path);
         assert_eq!(loads.len(), 1);
         assert!(answered(&mut loads, 2).is_none());
@@ -967,7 +1122,7 @@ mod tests {
     #[test]
     fn a_seek_while_paused_moves_the_position_there() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.wait_until_loaded("wav");
 
         rig.deck.seek(Duration::from_millis(1_500));
@@ -989,7 +1144,7 @@ mod tests {
     #[test]
     fn the_end_of_the_song_empties_the_deck_and_sends_ended() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.wait_until_loaded("wav");
         rig.deck.seek(Duration::from_millis(2_800));
         rig.wait_for("the seek", |state| state["position"] == 2.8);
@@ -1013,7 +1168,7 @@ mod tests {
     #[test]
     fn a_fade_out_empties_the_deck_and_sends_ended() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.deck.play();
         rig.wait_for("play", |state| state["isPlaying"] == true);
 
@@ -1030,7 +1185,7 @@ mod tests {
     #[test]
     fn a_fade_out_while_paused_does_nothing() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.wait_until_loaded("wav");
 
         rig.deck.fade_out(Duration::from_millis(1));
@@ -1043,15 +1198,15 @@ mod tests {
     fn a_load_onto_a_playing_deck_is_refused_and_the_song_plays_on() {
         let rig = Rig::new();
         let song_id = rig.add_song(&fixture("opus.opus"), "Other");
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.deck.play();
         rig.wait_for("play", |state| state["isPlaying"] == true);
 
         assert_eq!(
-            rig.deck.load_file(&fixture("opus.opus"), false),
+            rig.drop_file(&fixture("opus.opus"), false),
             Err(DeckError::Playing)
         );
-        assert_eq!(rig.deck.load_song(&song_id), Err(DeckError::Playing));
+        assert_eq!(rig.load_song(&song_id), Err(DeckError::Playing));
 
         assert!(rig.deck.lock().loads.is_empty());
         std::thread::sleep(Duration::from_millis(300));
@@ -1064,31 +1219,27 @@ mod tests {
     #[test]
     fn a_load_that_replaces_swaps_the_song_of_a_playing_deck_and_plays_the_new_one_at_once() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
-        rig.deck.play();
-        rig.wait_for("play", |state| state["position"].as_f64() > Some(0.3));
+        rig.play_wav_from_two_seconds();
+        let started_at = rig.state()["lastStartedAt"].as_u64().unwrap();
 
-        rig.deck.load_file(&fixture("opus.opus"), true).unwrap();
+        rig.drop_file(&fixture("opus.opus"), true).unwrap();
 
         let state = rig.wait_until_loaded("opus");
         assert_eq!(state["isPlaying"], true);
-        rig.wait_for("the new song to play from its start", |state| {
-            state["position"]
-                .as_f64()
-                .is_some_and(|position| position > 0.15 && position < 1.0)
-        });
-        assert_eq!(rig.state()["isPlaying"], true);
-        assert!(rig.deck.lock().loads.is_empty());
+        assert!(state["lastStartedAt"].as_u64().unwrap() > started_at);
+        rig.assert_plays_from_its_start("opus");
     }
 
     #[test]
     fn a_load_that_replaces_and_fails_leaves_the_playing_song_alone_and_says_why() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.deck.play();
-        rig.wait_for("play", |state| state["position"].as_f64() > Some(0.3));
+        let started_at =
+            rig.wait_for("play", |state| state["position"].as_f64() > Some(0.3))["lastStartedAt"]
+                .clone();
 
-        rig.deck.load_file(&fixture("bad/empty.mp3"), true).unwrap();
+        rig.drop_file(&fixture("bad/empty.mp3"), true).unwrap();
 
         assert_eq!(
             rig.wait_for_event("loadFailed"),
@@ -1103,19 +1254,19 @@ mod tests {
         let state = rig.state();
         assert_eq!(state["currentSong"]["title"], "wav");
         assert_eq!(state["isPlaying"], true);
-        assert!(!rig.deck.lock().play_when_loaded);
+        assert_eq!(state["lastStartedAt"], started_at);
         assert!(rig.deck.lock().loads.is_empty());
     }
 
     #[test]
     fn a_load_that_replaces_ends_the_fade_of_a_fading_deck_and_the_new_song_plays_on() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.deck.play();
         rig.wait_for("play", |state| state["isPlaying"] == true);
         rig.deck.fade_out(Duration::from_millis(800));
 
-        rig.deck.load_file(&fixture("opus.opus"), true).unwrap();
+        rig.drop_file(&fixture("opus.opus"), true).unwrap();
 
         rig.wait_until_loaded("opus");
         std::thread::sleep(Duration::from_millis(1_000));
@@ -1128,22 +1279,209 @@ mod tests {
     #[test]
     fn a_load_to_play_now_onto_a_paused_deck_plays_the_new_song_from_its_start_at_once() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
-        rig.deck.play();
-        rig.wait_for("play", |state| state["position"].as_f64() > Some(0.2));
+        rig.play_wav_from_two_seconds();
         rig.deck.pause();
         rig.wait_for("pause", |state| state["isPlaying"] == false);
 
-        rig.deck.load_file(&fixture("opus.opus"), true).unwrap();
+        rig.drop_file(&fixture("opus.opus"), true).unwrap();
 
-        rig.wait_for("the new song to play", |state| {
-            state["isPlaying"] == true && state["currentSong"]["title"] == "opus"
-        });
-        rig.wait_for("the new song to play from its start", |state| {
-            state["position"]
-                .as_f64()
-                .is_some_and(|position| position > 0.15 && position < 1.0)
-        });
+        rig.assert_plays_from_its_start("opus");
+    }
+
+    #[test]
+    fn a_pause_while_the_tags_of_a_song_to_play_now_are_read_makes_it_wait() {
+        let rig = Rig::new();
+        rig.play_wav_from_two_seconds();
+
+        let request = rig.deck.ask(true).unwrap();
+        rig.deck.pause();
+        request.load_file(&fixture("opus.opus")).unwrap();
+
+        rig.assert_waits_at_its_start("opus");
+        rig.deck.play();
+        rig.assert_plays_from_its_start("opus");
+    }
+
+    #[test]
+    fn a_play_while_the_tags_of_a_song_are_read_plays_that_song() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.wait_until_loaded("wav");
+
+        let request = rig.deck.ask(false).unwrap();
+        rig.deck.play();
+        request.load_file(&fixture("opus.opus")).unwrap();
+
+        rig.assert_plays_from_its_start("opus");
+    }
+
+    #[test]
+    fn a_song_whose_tags_are_read_slower_than_those_of_a_newer_one_never_takes_its_place() {
+        let rig = Rig::new();
+
+        let slow = rig.deck.ask(true).unwrap();
+        rig.drop_file(&fixture("opus.opus"), true).unwrap();
+        rig.assert_plays_from_its_start("opus");
+        slow.load_file(&fixture("wav.wav")).unwrap();
+
+        std::thread::sleep(Duration::from_millis(300));
+        let state = rig.state();
+        assert_eq!(state["currentSong"]["title"], "opus");
+        assert_eq!(state["isPlaying"], true);
+        assert!(rig.deck.lock().loads.is_empty());
+    }
+
+    #[test]
+    fn a_plain_load_while_the_tags_of_a_song_to_play_now_are_read_plays_at_once_too() {
+        let rig = Rig::new();
+
+        let _slow = rig.deck.ask(true).unwrap();
+        rig.drop_file(&fixture("opus.opus"), false).unwrap();
+
+        rig.assert_plays_from_its_start("opus");
+    }
+
+    #[test]
+    fn a_refused_load_leaves_the_song_to_play_now_that_is_on_its_way_alone() {
+        let rig = Rig::new();
+        rig.play_wav_from_two_seconds();
+
+        let request = rig.deck.ask(true).unwrap();
+        assert_eq!(
+            rig.drop_file(&fixture("vorbis.ogg"), false),
+            Err(DeckError::Playing)
+        );
+        request.load_file(&fixture("opus.opus")).unwrap();
+
+        rig.assert_plays_from_its_start("opus");
+    }
+
+    #[test]
+    fn a_song_to_play_now_that_got_ready_plays_when_the_newer_load_it_waited_for_fails() {
+        let rig = Rig::new();
+        rig.stop_the_pump();
+        rig.drop_file(&fixture("opus.opus"), true).unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !rig.deck.lock().deck.as_ref().unwrap().is_ready() {
+            assert!(Instant::now() < deadline, "the song never got ready");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        rig.drop_file(&fixture("bad/empty.mp3"), true).unwrap();
+        rig.tick_until("the answers", || rig.deck.lock().loads.is_empty());
+
+        let state = rig.state();
+        assert_eq!(state["currentSong"]["title"], "opus");
+        assert_eq!(state["isPlaying"], true);
+        assert!(state["lastStartedAt"].as_u64().is_some());
+    }
+
+    #[test]
+    fn a_play_while_a_song_loads_plays_the_old_song_when_that_load_fails() {
+        let rig = Rig::new();
+        rig.play_wav_from_two_seconds();
+        rig.stop_the_pump();
+
+        rig.drop_file(&fixture("bad/empty.mp3"), true).unwrap();
+        rig.deck.pause();
+        rig.deck.play();
+        rig.tick_until("the answer", || rig.deck.lock().loads.is_empty());
+
+        let state = rig.state();
+        assert_eq!(state["currentSong"]["title"], "wav");
+        assert_eq!(state["isPlaying"], true);
+    }
+
+    #[test]
+    fn a_play_while_the_tags_of_a_song_are_read_plays_the_old_song_when_they_cant_be() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.wait_until_loaded("wav");
+
+        let request = rig.deck.ask(false).unwrap();
+        rig.deck.play();
+        assert_eq!(
+            request.load_song("no-such-song"),
+            Err(DeckError::UnknownSong)
+        );
+
+        rig.assert_plays_from_its_start("wav");
+    }
+
+    #[test]
+    fn a_fade_out_cancels_the_start_of_a_song_on_its_way_which_waits_until_the_old_one_has_faded() {
+        let rig = Rig::new();
+        rig.play_wav_from_two_seconds();
+
+        let request = rig.deck.ask(true).unwrap();
+        rig.deck.fade_out(Duration::from_millis(600));
+        request.load_file(&fixture("opus.opus")).unwrap();
+
+        std::thread::sleep(Duration::from_millis(300));
+        let fading = rig.state();
+        assert_eq!(fading["currentSong"]["title"], "wav");
+        assert_eq!(fading["isPlaying"], true);
+        rig.assert_waits_at_its_start("opus");
+        assert_eq!(rig.deck.player().faded(), 1);
+        rig.deck.play();
+        rig.assert_plays_from_its_start("opus");
+    }
+
+    #[test]
+    fn a_fade_out_right_after_a_song_to_play_now_was_sent_to_the_deck_cancels_its_start() {
+        let rig = Rig::new();
+        rig.play_wav_from_two_seconds();
+
+        rig.drop_file(&fixture("opus.opus"), true).unwrap();
+        rig.deck.fade_out(Duration::from_millis(200));
+
+        rig.assert_waits_at_its_start("opus");
+    }
+
+    #[test]
+    fn a_fade_out_as_the_songs_switch_makes_the_new_song_wait() {
+        let rig = Rig::new();
+        rig.play_wav_from_two_seconds();
+        rig.stop_the_pump();
+        rig.drop_file(&fixture("opus.opus"), true).unwrap();
+        rig.wait_for("the switch", |state| state["position"].as_f64() < Some(1.0));
+
+        rig.deck.fade_out(Duration::from_secs(3));
+        rig.tick_until("the answer", || rig.deck.lock().loads.is_empty());
+
+        let state = rig.state();
+        assert_eq!(state["currentSong"]["title"], "opus");
+        assert_eq!(state["isPlaying"], false);
+    }
+
+    #[test]
+    fn a_play_during_the_fade_plays_the_song_that_waited_for_it_at_once() {
+        let rig = Rig::new();
+        rig.play_wav_from_two_seconds();
+        let request = rig.deck.ask(true).unwrap();
+        rig.deck.fade_out(Duration::from_millis(800));
+        request.load_file(&fixture("opus.opus")).unwrap();
+
+        rig.deck.play();
+
+        rig.assert_plays_from_its_start("opus");
+        assert_eq!(rig.deck.player().faded(), 0);
+    }
+
+    #[test]
+    fn a_song_to_play_now_plays_over_a_fade_and_the_song_that_waited_for_it() {
+        let rig = Rig::new();
+        rig.play_wav_from_two_seconds();
+        let request = rig.deck.ask(true).unwrap();
+        rig.deck.fade_out(Duration::from_millis(800));
+        request.load_file(&fixture("vorbis.ogg")).unwrap();
+
+        rig.drop_file(&fixture("opus.opus"), true).unwrap();
+
+        rig.assert_plays_from_its_start("opus");
+        assert_eq!(rig.deck.player().faded(), 0);
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(rig.state()["currentSong"]["title"], "opus");
     }
 
     #[test]
@@ -1151,7 +1489,7 @@ mod tests {
         let rig = Rig::new();
         rig.wait_for("the deck", |state| !state.is_empty());
 
-        rig.deck.load_file(&fixture("opus.opus"), true).unwrap();
+        rig.drop_file(&fixture("opus.opus"), true).unwrap();
 
         let state = rig.wait_for("the song to play", |state| {
             state["isPlaying"] == true && state["currentSong"]["title"] == "opus"
@@ -1162,10 +1500,10 @@ mod tests {
     #[test]
     fn a_load_to_play_now_that_fails_leaves_the_song_of_a_paused_deck_paused_and_says_why() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.wait_until_loaded("wav");
 
-        rig.deck.load_file(&fixture("bad/empty.mp3"), true).unwrap();
+        rig.drop_file(&fixture("bad/empty.mp3"), true).unwrap();
 
         assert_eq!(
             rig.wait_for_event("loadFailed"),
@@ -1175,20 +1513,19 @@ mod tests {
         let state = rig.state();
         assert_eq!(state["currentSong"]["title"], "wav");
         assert_eq!(state["isPlaying"], false);
-        assert!(!rig.deck.lock().play_when_loaded);
     }
 
     #[test]
     fn a_load_onto_a_fading_deck_is_refused() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.deck.play();
         rig.wait_for("play", |state| state["isPlaying"] == true);
 
         rig.deck.fade_out(Duration::from_millis(1_000));
 
         assert_eq!(
-            rig.deck.load_file(&fixture("opus.opus"), false),
+            rig.drop_file(&fixture("opus.opus"), false),
             Err(DeckError::Playing)
         );
     }
@@ -1196,13 +1533,13 @@ mod tests {
     #[test]
     fn a_paused_deck_still_loads_and_the_new_song_waits_at_its_start() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.deck.play();
         rig.wait_for("play", |state| state["position"].as_f64() > Some(0.2));
         rig.deck.pause();
         rig.wait_for("pause", |state| state["isPlaying"] == false);
 
-        rig.deck.load_file(&fixture("opus.opus"), false).unwrap();
+        rig.drop_file(&fixture("opus.opus"), false).unwrap();
 
         let state = rig.wait_until_loaded("opus");
         assert_eq!(state["isPlaying"], false);
@@ -1213,14 +1550,14 @@ mod tests {
     #[test]
     fn a_deck_whose_song_ended_loads_again() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.wait_until_loaded("wav");
         rig.deck.seek(Duration::from_millis(2_800));
         rig.wait_for("the seek", |state| state["position"] == 2.8);
         rig.deck.play();
         rig.wait_for_event("ended");
 
-        rig.deck.load_file(&fixture("opus.opus"), false).unwrap();
+        rig.drop_file(&fixture("opus.opus"), false).unwrap();
 
         rig.wait_until_loaded("opus");
     }
@@ -1228,12 +1565,10 @@ mod tests {
     #[test]
     fn a_failed_load_keeps_the_song_and_says_why_in_the_deck_without_a_toast() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.wait_until_loaded("wav");
 
-        rig.deck
-            .load_file(&fixture("bad/not-audio.mp3"), false)
-            .unwrap();
+        rig.drop_file(&fixture("bad/not-audio.mp3"), false).unwrap();
 
         assert_eq!(
             rig.wait_for_event("loadFailed"),
@@ -1260,19 +1595,16 @@ mod tests {
     }
 
     #[test]
-    fn play_waiting_for_a_load_that_fails_is_dropped() {
+    fn a_play_on_an_empty_deck_waiting_for_a_load_that_fails_is_dropped() {
         let rig = Rig::new();
-        rig.deck.load_file(&fixture("wav.wav"), false).unwrap();
-        rig.wait_until_loaded("wav");
 
-        rig.deck
-            .load_file(&fixture("bad/empty.mp3"), false)
-            .unwrap();
+        let request = rig.deck.ask(false).unwrap();
         rig.deck.play();
+        request.load_file(&fixture("bad/empty.mp3")).unwrap();
 
         rig.wait_for_event("loadFailed");
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(rig.state()["isPlaying"], false);
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.assert_waits_at_its_start("wav");
     }
 
     #[test]

@@ -9,7 +9,7 @@ const published = {
 	isBuffering: false,
 	volume: 0.8,
 	acceptsFromQueue: false,
-	lastStartedAt: null,
+	lastStartedAt: 1000,
 	position: 12.3
 };
 
@@ -22,7 +22,8 @@ describe('readDeckState', () => {
 			isReady: true,
 			isPlaying: false,
 			isBuffering: false,
-			volume: 0.8
+			volume: 0.8,
+			startedAt: 1000
 		});
 	});
 
@@ -46,7 +47,8 @@ describe('readDeckState', () => {
 			isReady: false,
 			isPlaying: false,
 			isBuffering: false,
-			volume: 1
+			volume: 1,
+			startedAt: null
 		});
 	});
 });

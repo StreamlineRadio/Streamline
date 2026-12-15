@@ -4860,6 +4860,7 @@ dependencies = [
  "serde_json",
  "streamline-core",
  "streamline-db",
+ "subtle",
  "symphonia",
  "tauri",
  "tempfile",

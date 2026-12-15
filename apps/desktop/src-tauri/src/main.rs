@@ -185,12 +185,19 @@ fn main() {
             app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
             lifecycle::start(app)?;
             #[cfg(debug_assertions)]
-            streamline_dev_inspect::start(
-                app.handle().clone(),
-                app.state::<AppPaths>().root(),
-                bridge_db_writer,
-                dev_inspect_hooks,
-            )?;
+            {
+                let dev_inspect = streamline_dev_inspect::start(
+                    app.handle().clone(),
+                    app.state::<AppPaths>().root(),
+                    bridge_db_writer,
+                    dev_inspect_hooks,
+                )?;
+                app.state::<Lifecycle>().on_shutdown(
+                    ShutdownStage::Jobs,
+                    "dev-inspect",
+                    move || dev_inspect.stop(),
+                );
+            }
             Ok(())
         })
         .build(context)

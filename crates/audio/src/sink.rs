@@ -600,7 +600,13 @@ mod tests {
         let (first_writer, first_ring) = device_ring(PRIMED_FRAMES);
         sink.install(first_writer);
         let first_device = start_device(&state, first_ring, 40);
-        let (_, last_heard_on_first) = counted_frames(&first_device.join().unwrap().0);
+        let (heard_on_first, first_ring) = first_device.join().unwrap();
+        let (_, last_heard_on_first) = counted_frames(&heard_on_first);
+        // Blocks the engine still owes the first device would reach the second one's ring (#611).
+        wait_until(
+            || first_ring.slots() >= PRIMED_FRAMES * CHANNELS,
+            "the engine never caught up with the first device",
+        );
 
         let (second_writer, second_ring) = device_ring(PRIMED_FRAMES);
         sink.install(second_writer);

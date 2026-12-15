@@ -18,12 +18,12 @@ fn tls_config(port: u16) -> IcecastConfig {
     }
 }
 
-/// The wording of a TLS error differs per platform, because Windows and macOS verify the
+/// The wording of a certificate error differs per platform, because Windows and macOS verify the
 /// certificate themselves. So the tests check the kind of error and what the server saw.
-fn assert_tls_error(outcome: Result<IcecastClient, StreamError>) {
+fn assert_certificate_error(outcome: Result<IcecastClient, StreamError>) {
     assert!(
-        matches!(outcome, Err(StreamError::Tls(_))),
-        "expected a TLS error, got {:?}",
+        matches!(outcome, Err(StreamError::Certificate(_))),
+        "expected a certificate error, got {:?}",
         outcome.err()
     );
 }
@@ -61,47 +61,64 @@ async fn connects_over_tls_and_the_audio_reaches_the_server() {
 }
 
 #[tokio::test]
-async fn a_certificate_from_an_authority_the_client_does_not_trust_is_a_tls_error() {
+async fn a_certificate_from_an_authority_the_client_does_not_trust_is_a_certificate_error() {
     let (server, _root) =
         FakeServer::start_tls(Answer::Reply(CONTINUE.to_vec()), Certificate::Valid).await;
 
-    assert_tls_error(IcecastClient::connect(&tls_config(server.port)).await);
+    assert_certificate_error(IcecastClient::connect(&tls_config(server.port)).await);
 
     assert_no_request_went_out(&server).await;
 }
 
 #[tokio::test]
-async fn an_expired_certificate_is_a_tls_error() {
+async fn an_expired_certificate_is_a_certificate_error() {
     let (server, root) =
         FakeServer::start_tls(Answer::Reply(CONTINUE.to_vec()), Certificate::Expired).await;
 
-    // The client trusts the authority, as it does in the first test, so the certificate itself
-    // is what it refuses.
-    assert_tls_error(IcecastClient::connect_trusting(&tls_config(server.port), &[root]).await);
+    // The client trusts the authority, so the certificate itself is what it refuses.
+    assert_certificate_error(
+        IcecastClient::connect_trusting(&tls_config(server.port), &[root]).await,
+    );
 
     assert_no_request_went_out(&server).await;
 }
 
 #[tokio::test]
-async fn a_certificate_for_another_name_is_a_tls_error() {
+async fn a_certificate_for_another_name_is_a_certificate_error() {
     let (server, root) = FakeServer::start_tls(
         Answer::Reply(CONTINUE.to_vec()),
         Certificate::ForAnotherName,
     )
     .await;
 
-    assert_tls_error(IcecastClient::connect_trusting(&tls_config(server.port), &[root]).await);
+    assert_certificate_error(
+        IcecastClient::connect_trusting(&tls_config(server.port), &[root]).await,
+    );
 
     assert_no_request_went_out(&server).await;
 }
 
-/// A server that takes the connection and writes `bytes` at once, without reading anything.
+/// A server that takes the connection and writes `bytes` at once, without a handshake. It reads
+/// until the client hangs up: closing with the client's bytes unread resets the connection, and
+/// Windows then drops what the client hadn't read yet.
 async fn answer_at_once(bytes: &'static [u8]) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let _ = socket.write_all(bytes).await;
+        let mut buffer = [0; 1024];
+        while socket.read(&mut buffer).await.is_ok_and(|count| count > 0) {}
+    });
+    port
+}
+
+/// A server that hangs up as soon as the client's first bytes are in.
+async fn hang_up_at_once() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
         let _ = socket.read(&mut [0; 1024]).await;
     });
     port
@@ -111,12 +128,18 @@ async fn answer_at_once(bytes: &'static [u8]) -> u16 {
 async fn a_server_that_answers_the_handshake_with_plain_http_is_a_tls_error() {
     let port = answer_at_once(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
 
-    assert_tls_error(IcecastClient::connect(&tls_config(port)).await);
+    let outcome = IcecastClient::connect(&tls_config(port)).await;
+
+    assert!(
+        matches!(outcome, Err(StreamError::Tls(_))),
+        "{:?}",
+        outcome.err()
+    );
 }
 
 #[tokio::test]
 async fn a_server_that_hangs_up_during_the_handshake_is_a_network_error() {
-    let port = answer_at_once(b"").await;
+    let port = hang_up_at_once().await;
 
     let outcome = IcecastClient::connect(&tls_config(port)).await;
 
@@ -193,6 +216,9 @@ async fn a_title_is_not_sent_to_a_server_that_fails_the_certificate_check() {
 
     let outcome = send_titles_trusting(&tls_config(server.port), &mut receiver, &[]).await;
 
-    assert!(matches!(outcome, Err(StreamError::Tls(_))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(StreamError::Certificate(_))),
+        "{outcome:?}"
+    );
     assert_no_request_went_out(&server).await;
 }

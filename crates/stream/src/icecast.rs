@@ -84,8 +84,8 @@ impl IcecastClient {
     /// the source on. Every refusal is final: there's no retry here.
     ///
     /// With [`IcecastConfig::tls`], the TLS handshake comes first and the request only goes out
-    /// once it has succeeded. A certificate the client can't verify, or a server that doesn't
-    /// speak TLS, is a [`StreamError::Tls`].
+    /// once it has succeeded. A certificate the client can't verify is a
+    /// [`StreamError::Certificate`], and a server that doesn't speak TLS is a [`StreamError::Tls`].
     pub async fn connect(icecast_config: &IcecastConfig) -> Result<Self, StreamError> {
         Self::connect_trusting_roots(icecast_config, &[]).await
     }
@@ -100,7 +100,7 @@ impl IcecastClient {
         Self::connect_trusting_roots(icecast_config, extra_roots).await
     }
 
-    async fn connect_trusting_roots(
+    pub(crate) async fn connect_trusting_roots(
         icecast_config: &IcecastConfig,
         extra_roots: &[Vec<u8>],
     ) -> Result<Self, StreamError> {
@@ -200,12 +200,9 @@ pub(crate) async fn open(
     Ok(Box::new(stream))
 }
 
-/// The `ring` provider, so the build needs no cmake or NASM, which `aws-lc-rs` does. rustls
-/// deprecates it because it has no post-quantum key exchange, which a source client can do
-/// without.
-#[expect(deprecated, reason = "ring is the provider chosen in #517")]
+/// The `aws-lc-rs` provider, the one rustls recommends.
 fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Trusts the roots of the operating system, checked by its own verifier, and the extra roots.
@@ -228,17 +225,17 @@ fn tls_config(extra_roots: &[Vec<u8>]) -> Result<ClientConfig, StreamError> {
         .with_no_client_auth())
 }
 
-/// A failure of the handshake itself: rustls rejected the certificate or the server's messages.
-/// A connection that drops during the handshake is the network's, like any other drop, and is
-/// retried as one.
+/// A failure of the handshake itself: the verifier refused the certificate, or rustls rejected the
+/// server's messages. A connection that drops during the handshake is the network's, like any
+/// other drop, and is retried as one.
 fn tls_error(err: io::Error) -> StreamError {
-    let from_rustls = err
+    match err
         .get_ref()
-        .is_some_and(|inner| inner.is::<rustls::Error>());
-    if from_rustls {
-        StreamError::Tls(err.to_string())
-    } else {
-        StreamError::Network(err.to_string())
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(rustls::Error::InvalidCertificate(_)) => StreamError::Certificate(err.to_string()),
+        Some(_) => StreamError::Tls(err.to_string()),
+        None => StreamError::Network(err.to_string()),
     }
 }
 

@@ -206,6 +206,12 @@ export type HealthFrame = {
 	 *  machine, not a thing that went wrong in the last minute.
 	 */
 	realtimeFallbacks: number,
+	/**
+	 *  Background jobs the pool refused because the queue of their lane was full. It only goes
+	 *  up, and it does not raise the warning: a refused caller retries or reports it, and no
+	 *  audio is lost.
+	 */
+	refusedJobs: number,
 	/**  Something went wrong in the last 60 seconds. */
 	warning: boolean,
 };

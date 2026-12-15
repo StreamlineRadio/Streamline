@@ -134,10 +134,9 @@ mod tests {
 
         drop(fan_out);
 
-        assert!(
-            received
-                .recv_timeout(WAIT)
-                .is_err_and(|err| err == mpsc::RecvTimeoutError::Disconnected)
-        );
+        // Frames sent before the thread saw the drop may still be queued. The drop joins the
+        // thread, so its sender is gone by now.
+        while received.try_recv().is_ok() {}
+        assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 }

@@ -40,10 +40,14 @@ fn spin_until_cancelled(token: &CancelToken) -> u64 {
 fn saturated_pool() -> BackgroundPool {
     let pool = BackgroundPool::new();
     for _ in 0..pool.thread_count(Lane::Bulk) * 4 {
-        let _ = pool.submit(Lane::Bulk, "scan", spin_until_cancelled);
+        let _ = pool
+            .submit(Lane::Bulk, "scan", spin_until_cancelled)
+            .unwrap();
     }
     for _ in 0..pool.thread_count(Lane::Interactive) {
-        let _ = pool.submit(Lane::Interactive, "analysis", spin_until_cancelled);
+        let _ = pool
+            .submit(Lane::Interactive, "analysis", spin_until_cancelled)
+            .unwrap();
     }
     pool
 }

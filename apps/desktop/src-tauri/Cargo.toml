@@ -44,6 +44,7 @@ webkit2gtk = "3"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
 winsafe = { version = "0.0.29", features = ["user"] }
 
 [dev-dependencies]

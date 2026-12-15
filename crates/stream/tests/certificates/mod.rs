@@ -74,7 +74,6 @@ fn common_name(name: &str) -> DistinguishedName {
     distinguished_name
 }
 
-#[expect(deprecated, reason = "the client under test uses the same provider")]
 fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }

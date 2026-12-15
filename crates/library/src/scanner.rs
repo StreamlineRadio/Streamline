@@ -445,7 +445,7 @@ mod tests {
         }
         let subscription = test.subscribe();
 
-        test.library.scan(test.folder());
+        test.library.scan(test.folder()).unwrap();
         let patches = test.wait_for_scan(&subscription);
 
         assert_eq!(
@@ -586,7 +586,7 @@ mod tests {
         while test.writer.write(|_| Ok(())).is_ok() {}
         let subscription = test.subscribe();
 
-        test.library.scan(test.folder());
+        test.library.scan(test.folder()).unwrap();
         thread::sleep(Duration::from_millis(100));
         drop(release);
         test.wait_for_scan(&subscription);
@@ -602,7 +602,7 @@ mod tests {
         let release = test.stall_writer();
         let subscription = test.subscribe();
 
-        test.library.scan(test.folder());
+        test.library.scan(test.folder()).unwrap();
         test.wait_for_scanning(&subscription, true);
         thread::sleep(Duration::from_millis(200));
 
@@ -616,6 +616,7 @@ mod tests {
         let test = TestLibrary::new();
         let cancel = BackgroundPool::new()
             .submit(Lane::Bulk, "folder", |cancel| cancel.clone())
+            .unwrap()
             .join();
         let cancel = block_on(cancel).unwrap();
         let release = test.stall_writer();
@@ -684,7 +685,7 @@ mod tests {
         let busy = test.read_gate.deck_busy();
         let subscription = test.subscribe();
 
-        test.library.scan(test.folder());
+        test.library.scan(test.folder()).unwrap();
         test.wait_for_scanning(&subscription, true);
         thread::sleep(Duration::from_millis(200));
 

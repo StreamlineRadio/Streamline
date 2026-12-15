@@ -1,6 +1,6 @@
 //! Xrun counters: blocks the render thread was late for, device callbacks that ran dry, and the
-//! backend errors the device reports. Counts only go up and are never reset: whoever reads them takes the difference between two
-//! reads.
+//! backend errors the device reports. Counts only go up and are never reset: whoever reads them
+//! takes the difference between two reads.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

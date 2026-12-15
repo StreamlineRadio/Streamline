@@ -52,8 +52,9 @@ pub struct StatsSnapshot {
     /// Device callbacks that played silence because the output ring had no block for them, and
     /// xruns the device reported.
     pub device_underruns: u64,
-    /// `BackendError`s the output device reported. The ALSA plugins send dozens right after the
-    /// stream starts, so this is not an underrun count.
+    /// `BackendError`s the output device reported while its stream was live. The ALSA plugins send
+    /// dozens of them, so this is not an underrun count. Errors from a stream that isn't live yet
+    /// are dropped.
     pub device_backend_errors: u64,
     /// Oldest blocks the output ring dropped because the consumer fell behind.
     pub dropped_blocks: u64,

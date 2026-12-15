@@ -1111,7 +1111,7 @@ mod tests {
     }
 
     #[test]
-    fn an_xrun_the_device_reports_counts_and_other_errors_do_not() {
+    fn only_an_xrun_counts_as_a_device_underrun() {
         let live = AtomicBool::new(true);
         let clock = ClockState::new();
         let xruns = XrunCounters::default();

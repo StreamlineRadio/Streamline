@@ -126,7 +126,7 @@ async fn logs_never_hold_the_password() {
         .unwrap();
     for (port, root) in [(expired, expired_root), (another_name, another_name_root)] {
         let refused = IcecastClient::connect_trusting(&tls_config(port), &[root]).await;
-        assert!(matches!(refused, Err(StreamError::Tls(_))));
+        assert!(matches!(refused, Err(StreamError::Certificate(_))));
     }
     assert!(
         IcecastClient::connect(&icecast_config(refusing))
@@ -159,7 +159,7 @@ async fn logs_never_hold_the_password() {
     assert!(logs.contains("updating the title"), "{logs}");
     assert!(logs.contains("refused the title"), "{logs}");
     assert!(logs.contains("tls=true"), "{logs}");
-    assert!(logs.contains("TLS error"), "{logs}");
+    assert!(logs.contains("TLS certificate error"), "{logs}");
     assert!(!logs.contains(PASSWORD), "{logs}");
     assert!(!logs.contains(BASIC_AUTH), "{logs}");
 }

@@ -181,9 +181,10 @@ impl Secrets {
 
     /// Stores the password in the keychain. Without one, it goes where the user's fallback
     /// choice says, and before they chose, nothing is stored. A locked keychain keeps it in
-    /// memory and removes the older copies, like [`Secrets::keep_in_memory_only`], so the user is
-    /// asked again at the next start. The caller tells them, as [`SecretStorage::KeychainLocked`]
-    /// says.
+    /// memory and removes the older local file copy, so the user is asked again at the next
+    /// start. The keychain's own copy stays: deleting from a locked keychain would show its
+    /// unlock prompt again, right after the user dismissed it. The caller tells the user, as
+    /// [`SecretStorage::KeychainLocked`] says.
     pub fn store(
         &self,
         secret_ref: &str,
@@ -195,9 +196,7 @@ impl Secrets {
         match self.keychain.set(secret_ref, &password) {
             Ok(()) => {
                 lock(&self.in_memory).remove(secret_ref);
-                if let Err(err) = self.delete_from_file(secret_ref) {
-                    tracing::warn!(secret_ref, %err, "cannot remove the old local file copy");
-                }
+                self.remove_old_file_copy(secret_ref);
                 Ok(SecretStorage::Keychain)
             }
             Err(KeychainError::Locked) => {
@@ -206,7 +205,7 @@ impl Secrets {
                     "the keychain is locked, keeping the password in memory"
                 );
                 self.keep_in_memory(secret_ref, password);
-                self.remove_older_copies(secret_ref);
+                self.remove_old_file_copy(secret_ref);
                 Ok(SecretStorage::KeychainLocked)
             }
             Err(KeychainError::Unavailable) => match self.fallback() {
@@ -230,7 +229,11 @@ impl Secrets {
         validate_password(&password)?;
         logging::register_secret(&password);
         self.keep_in_memory(secret_ref, password);
-        self.remove_older_copies(secret_ref);
+        match self.keychain.delete(secret_ref) {
+            Ok(()) | Err(KeychainError::NoEntry | KeychainError::Unavailable) => {}
+            Err(err) => tracing::warn!(secret_ref, %err, "cannot remove the old keychain copy"),
+        }
+        self.remove_old_file_copy(secret_ref);
         Ok(())
     }
 
@@ -254,9 +257,10 @@ impl Secrets {
     /// start: nothing is stored, the keychain is locked, or there's no keychain and no local
     /// file. Only the stream task calls this.
     ///
-    /// A password kept in memory removes the older keychain and file copies, but a copy that
-    /// can't be removed stays, and after a restart it comes back: when it's wrong, the server
-    /// refuses it and the user is asked.
+    /// A password kept in memory doesn't replace an older copy by itself. A password kept by
+    /// [`Secrets::keep_in_memory_only`] removes the older keychain and file copies, and one kept
+    /// because the keychain is locked removes the older file copy only. A copy that stays comes
+    /// back after a restart: when it's wrong, the server refuses it and the user is asked.
     pub fn resolve(&self, secret_ref: &str) -> Option<SecretString> {
         let in_memory = lock(&self.in_memory).get(secret_ref).cloned();
         let password = match in_memory {
@@ -290,11 +294,7 @@ impl Secrets {
         *lock(&self.fallback)
     }
 
-    fn remove_older_copies(&self, secret_ref: &str) {
-        match self.keychain.delete(secret_ref) {
-            Ok(()) | Err(KeychainError::NoEntry | KeychainError::Unavailable) => {}
-            Err(err) => tracing::warn!(secret_ref, %err, "cannot remove the old keychain copy"),
-        }
+    fn remove_old_file_copy(&self, secret_ref: &str) {
         if let Err(err) = self.delete_from_file(secret_ref) {
             tracing::warn!(secret_ref, %err, "cannot remove the old local file copy");
         }
@@ -433,6 +433,7 @@ mod tests {
     struct TestKeychain {
         state: Arc<Mutex<KeychainState>>,
         entries: Arc<Mutex<HashMap<String, SecretString>>>,
+        deletes: Arc<Mutex<u32>>,
     }
 
     impl TestKeychain {
@@ -440,6 +441,7 @@ mod tests {
             Self {
                 state: Arc::new(Mutex::new(state)),
                 entries: Arc::default(),
+                deletes: Arc::default(),
             }
         }
 
@@ -451,6 +453,11 @@ mod tests {
             lock(&self.entries)
                 .get(secret_ref)
                 .map(|password| password.expose_secret().to_owned())
+        }
+
+        /// How often the keychain was asked to delete an entry, which may show an unlock prompt.
+        fn delete_calls(&self) -> u32 {
+            *lock(&self.deletes)
         }
 
         fn usable(&self) -> Result<(), KeychainError> {
@@ -481,6 +488,7 @@ mod tests {
         }
 
         fn delete(&self, secret_ref: &str) -> Result<(), KeychainError> {
+            *lock(&self.deletes) += 1;
             self.usable()?;
             lock(&self.entries)
                 .remove(secret_ref)
@@ -644,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_keychain_removes_the_old_copies_that_can_be_removed() {
+    fn a_locked_keychain_removes_only_the_old_file_copy_and_never_asks_the_keychain_to_delete() {
         let app = TestApp::new(KeychainState::Working);
         let secrets = app.start();
         secrets.store("encoder:1", password("hackme-old")).unwrap();
@@ -655,10 +663,12 @@ mod tests {
         let stored = secrets.store("encoder:1", password("hackme-new"));
 
         assert_eq!(stored, Ok(SecretStorage::KeychainLocked));
-        assert_eq!(app.keychain.stored("encoder:1"), None);
         assert_eq!(app.file_blob("encoder:1"), None);
-        app.keychain.set_state(KeychainState::Working);
-        assert_eq!(revealed(app.start().resolve("encoder:1")), None);
+        assert_eq!(
+            app.keychain.stored("encoder:1").as_deref(),
+            Some("hackme-old")
+        );
+        assert_eq!(app.keychain.delete_calls(), 0);
         assert_eq!(
             revealed(secrets.resolve("encoder:1")).as_deref(),
             Some("hackme-new")
@@ -683,6 +693,7 @@ mod tests {
             app.keychain.stored("encoder:1").as_deref(),
             Some("hackme-old")
         );
+        assert_eq!(app.keychain.delete_calls(), 0);
     }
 
     #[test]

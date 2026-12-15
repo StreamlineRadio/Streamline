@@ -84,8 +84,8 @@ export interface EncodersHost {
 	stop(encoderId: string): Promise<unknown>;
 	/**
 	 * Rejects with `{ kind: 'noKeychain' }` when the user has to pick a fallback first. When a
-	 * locked keychain made the host keep the password in memory, it removes the older copies and
-	 * tells the user itself, and the promise resolves.
+	 * locked keychain made the host keep the password in memory, it tells the user itself, and the
+	 * promise resolves.
 	 */
 	storePassword(passwordRef: string, password: string): Promise<unknown>;
 	chooseFallback(fallback: SecretFallback): Promise<unknown>;

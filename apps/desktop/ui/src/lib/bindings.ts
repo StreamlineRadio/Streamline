@@ -61,7 +61,8 @@ export const commands = {
 	 * Stores a stream password under `secret_ref`, the key the encoder config refers to. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
 	 * then store again. On `keychainLocked` the password is in memory only, like after
-	 * `secret_keep_in_memory`, and the same toast says so.
+	 * `secret_keep_in_memory`, and the same toast says so. The keychain's own older copy stays, so
+	 * a locked keychain isn't asked to unlock again.
 	 */
 	secretStore: (secretRef: string, password: string, options?: InvokeOptions) => __TAURI_INVOKE<SecretStorage>("secret_store", { secretRef, password }, options),
 	/** The user's answer when there's no keychain. The settings show it as `secrets.fileFallback`. */

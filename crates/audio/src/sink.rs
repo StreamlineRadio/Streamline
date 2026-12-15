@@ -771,6 +771,11 @@ mod tests {
         sink.install(writer);
         let (heard, ring) = start_device(&state, ring, 20).join().unwrap();
         let (_, last_heard_before) = counted_frames(&heard);
+        // A stall before the engine replaced every block the device took would leave a gap.
+        wait_until(
+            || ring.slots() >= PRIMED_FRAMES * CHANNELS,
+            "the engine never caught up with the device",
+        );
         // The device calls back no more, for longer than the watchdog's 100 ms: the timer is the
         // clock.
         state.tick(Duration::from_secs(1));

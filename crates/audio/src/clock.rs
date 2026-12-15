@@ -262,6 +262,21 @@ impl ClockState {
     }
 }
 
+#[cfg(test)]
+impl ClockState {
+    /// A state whose time stands still until `tick`, so no test depends on the scheduler.
+    pub(crate) fn manual() -> Arc<Self> {
+        let state = Self::new();
+        state.manual_nanos.set(AtomicU64::new(0)).unwrap();
+        state
+    }
+
+    pub(crate) fn tick(&self, duration: Duration) {
+        let manual_nanos = self.manual_nanos.get().unwrap();
+        manual_nanos.fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
 /// The engine's clock: follows the clock device in `state`, and falls back to the timer at
 /// the next block boundary when there is none or it is lost.
 pub struct EngineClock {
@@ -353,20 +368,6 @@ mod tests {
     use std::time::Duration;
 
     const BLOCK: Duration = Duration::from_nanos(5_333_333);
-
-    impl ClockState {
-        /// A state whose time stands still until `tick`, so no test depends on the scheduler.
-        pub(crate) fn manual() -> Arc<Self> {
-            let state = Self::new();
-            state.manual_nanos.set(AtomicU64::new(0)).unwrap();
-            state
-        }
-
-        pub(crate) fn tick(&self, duration: Duration) {
-            let manual_nanos = self.manual_nanos.get().unwrap();
-            manual_nanos.fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
-        }
-    }
 
     fn wait_until(failure_message: &str, mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);

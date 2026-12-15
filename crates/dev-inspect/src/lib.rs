@@ -68,7 +68,8 @@ const MAIN_WEBVIEW: &str = "main";
 pub const MAX_STALL_MS: u64 = 60_000;
 
 /// Longer than the stalls the main thread may have queued, so a stall holds an `rpc` up without
-/// failing it.
+/// failing it. A command that also waits for the DB writer can still time out when both budgets
+/// are full, since it may then wait for both.
 const RPC_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_millis(500)
 } else {
@@ -359,7 +360,7 @@ impl<R: Runtime> Bridge<R> {
                 return;
             }
             let Ok(connection) = Reservation::take(&open_connections, 1, MAX_CONNECTIONS) else {
-                let _ = refuse(
+                let _ = send_refusal(
                     &mut stream,
                     &format!("too many connections: at most {MAX_CONNECTIONS}"),
                 );
@@ -390,7 +391,7 @@ impl<R: Runtime> Bridge<R> {
             }
             // The rest of the line can't be told apart from the next request.
             if buffer.len() > MAX_REQUEST_BYTES && buffer.last() != Some(&b'\n') {
-                let _ = refuse(
+                let _ = send_refusal(
                     &mut writer,
                     &format!("request too long: at most {MAX_REQUEST_BYTES} bytes"),
                 );
@@ -574,7 +575,7 @@ impl<R: Runtime> Bridge<R> {
 }
 
 /// Tells the client why the bridge closes its connection.
-fn refuse(stream: &mut TcpStream, error: &str) -> io::Result<()> {
+fn send_refusal(stream: &mut TcpStream, error: &str) -> io::Result<()> {
     writeln!(stream, "{}", json!({"id": null, "error": error}))
 }
 
@@ -902,11 +903,10 @@ mod tests {
 
         drop(open.pop());
         let mut client = accepted_client(running.data_dir.path());
+        let response = client.call("stats", json!({}));
 
-        assert_eq!(
-            client.call("stats", json!({}))["result"]["engine"],
-            Value::Null
-        );
+        assert_eq!(response["error"], Value::Null);
+        assert!(response["result"]["storeSeq"].is_u64(), "{response}");
     }
 
     #[test]
@@ -1400,6 +1400,51 @@ mod tests {
         );
         assert_eq!(last["result"], Value::Null);
         assert_eq!(other_thread["result"], Value::Null);
+    }
+
+    #[test]
+    fn a_stall_gives_its_time_back_once_it_has_run() {
+        let queued_ms = Arc::new(AtomicU64::new(0));
+        let full_length = QueuedStall {
+            duration: Duration::ZERO,
+            _share: Reservation::take(&queued_ms, MAX_STALL_MS, MAX_STALL_MS).unwrap(),
+        };
+
+        full_length.run();
+
+        assert!(QueuedStall::queue(&queued_ms, Stall { ms: MAX_STALL_MS }).is_ok());
+    }
+
+    #[test]
+    fn a_stall_refused_by_a_full_writer_queue_gives_its_time_back() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+        let (release, held) = mpsc::channel::<()>();
+        let (running_write, started) = mpsc::channel::<()>();
+        let _held_write = running
+            .db_writer
+            .write(move |_| {
+                running_write.send(()).unwrap();
+                let _ = held.recv();
+                Ok(())
+            })
+            .unwrap();
+        started.recv().unwrap();
+        while running.db_writer.write(|_| Ok(())).is_ok() {}
+
+        let refused = client.call("stall_db_writer", json!({"ms": MAX_STALL_MS}));
+        release.send(()).unwrap();
+        let drained = loop {
+            if let Ok(committed) = running.db_writer.write(|_| Ok(())) {
+                break committed;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        drained.blocking_recv().unwrap().unwrap();
+        let accepted = client.call("stall_db_writer", json!({"ms": MAX_STALL_MS}));
+
+        assert_eq!(refused["error"], "the DB writer queue is full");
+        assert_eq!(accepted, json!({"id": 1, "result": null}));
     }
 
     #[test]

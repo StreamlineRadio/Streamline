@@ -1,6 +1,6 @@
-//! Xrun counters: blocks the render thread was late for, and device callbacks that ran dry.
-//! Counts only go up and are never reset: whoever reads them takes the difference between two
-//! reads.
+//! Xrun counters: blocks the render thread was late for, device callbacks that ran dry, and the
+//! backend errors the device reports. Counts only go up and are never reset: whoever reads them
+//! takes the difference between two reads.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 struct Counts {
     late_blocks: AtomicU64,
     device_underruns: AtomicU64,
+    device_backend_errors: AtomicU64,
 }
 
 /// A handle on the counters. Clones share the counts. The record methods are safe to call from a
@@ -30,12 +31,24 @@ impl XrunCounters {
         self.counts.device_underruns.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// From a device's error callback, once for each `BackendError` the host reports. Some hosts
+    /// send dozens of them at start, so they are kept apart from the underruns.
+    pub fn record_device_backend_error(&self) {
+        self.counts
+            .device_backend_errors
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn late_blocks(&self) -> u64 {
         self.counts.late_blocks.load(Ordering::Relaxed)
     }
 
     pub fn device_underruns(&self) -> u64 {
         self.counts.device_underruns.load(Ordering::Relaxed)
+    }
+
+    pub fn device_backend_errors(&self) -> u64 {
+        self.counts.device_backend_errors.load(Ordering::Relaxed)
     }
 }
 
@@ -50,6 +63,7 @@ mod tests {
 
         assert_eq!(xruns.late_blocks(), 0);
         assert_eq!(xruns.device_underruns(), 0);
+        assert_eq!(xruns.device_backend_errors(), 0);
     }
 
     #[test]
@@ -61,6 +75,18 @@ mod tests {
         xruns.record_device_underrun();
 
         assert_eq!(xruns.late_blocks(), 2);
+        assert_eq!(xruns.device_underruns(), 1);
+    }
+
+    #[test]
+    fn backend_errors_are_counted_apart_from_underruns() {
+        let xruns = XrunCounters::default();
+
+        xruns.record_device_backend_error();
+        xruns.record_device_backend_error();
+        xruns.record_device_underrun();
+
+        assert_eq!(xruns.device_backend_errors(), 2);
         assert_eq!(xruns.device_underruns(), 1);
     }
 
@@ -84,6 +110,7 @@ mod tests {
                     for _ in 0..1000 {
                         xruns.record_late_block();
                         xruns.record_device_underrun();
+                        xruns.record_device_backend_error();
                     }
                 })
             })
@@ -94,5 +121,6 @@ mod tests {
 
         assert_eq!(xruns.late_blocks(), 4000);
         assert_eq!(xruns.device_underruns(), 4000);
+        assert_eq!(xruns.device_backend_errors(), 4000);
     }
 }

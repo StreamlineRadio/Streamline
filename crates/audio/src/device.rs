@@ -282,9 +282,10 @@ impl OutputCallback {
 }
 
 /// Only a device that is gone ends the clock. SPK-02: `Xrun` and `BackendError` come in floods on
-/// some hosts and don't mean the stream stopped, so an `Xrun` is counted and nothing else. A stream
-/// that isn't live reports nothing: PipeWire reports `DeviceNotAvailable` on every drop of a
-/// healthy stream. The error callback can run on the audio thread, so this stays atomic stores.
+/// some hosts and don't mean the stream stopped, so each is counted in its own counter and nothing
+/// else happens. A stream that isn't live reports nothing: PipeWire reports `DeviceNotAvailable`
+/// on every drop of a healthy stream. The error callback can run on the audio thread, so this
+/// stays atomic adds and stores.
 fn report_stream_error(
     live: &AtomicBool,
     clock: &ClockState,
@@ -297,6 +298,7 @@ fn report_stream_error(
     match err.kind() {
         ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => clock.lose(),
         ErrorKind::Xrun => xruns.record_device_underrun(),
+        ErrorKind::BackendError => xruns.record_device_backend_error(),
         _ => {}
     }
 }
@@ -1122,6 +1124,40 @@ mod tests {
     }
 
     #[test]
+    fn a_backend_error_counts_on_its_own_and_is_not_an_underrun() {
+        let live = AtomicBool::new(true);
+        let clock = ClockState::new();
+        clock.attach();
+        let xruns = XrunCounters::default();
+
+        for _ in 0..3 {
+            report_stream_error(&live, &clock, &xruns, &ErrorKind::BackendError.into());
+        }
+
+        assert_eq!(xruns.device_backend_errors(), 3);
+        assert_eq!(xruns.device_underruns(), 0);
+        assert!(!clock.is_lost());
+    }
+
+    #[test]
+    fn an_xrun_and_the_errors_that_end_the_clock_are_not_backend_errors() {
+        let live = AtomicBool::new(true);
+        let clock = ClockState::new();
+        let xruns = XrunCounters::default();
+
+        for kind in [
+            ErrorKind::Xrun,
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::StreamInvalidated,
+            ErrorKind::DeviceChanged,
+        ] {
+            report_stream_error(&live, &clock, &xruns, &kind.into());
+        }
+
+        assert_eq!(xruns.device_backend_errors(), 0);
+    }
+
+    #[test]
     fn a_stream_that_is_not_live_reports_nothing() {
         // PipeWire reports DeviceNotAvailable on every drop of a healthy stream.
         let live = AtomicBool::new(false);
@@ -1133,12 +1169,14 @@ mod tests {
             ErrorKind::DeviceNotAvailable,
             ErrorKind::StreamInvalidated,
             ErrorKind::Xrun,
+            ErrorKind::BackendError,
         ] {
             report_stream_error(&live, &clock, &xruns, &kind.into());
         }
 
         assert!(!clock.is_lost());
         assert_eq!(xruns.device_underruns(), 0);
+        assert_eq!(xruns.device_backend_errors(), 0);
     }
 
     #[test]

@@ -193,6 +193,7 @@ impl AudioEngine {
             "blocks": stats.blocks,
             "lateBlocks": stats.late_blocks,
             "deviceUnderruns": stats.device_underruns,
+            "deviceBackendErrors": stats.device_backend_errors,
             "sinkDroppedBlocks": stats.sink_dropped_blocks,
             "fanOutDroppedLevels": stats.fan_out_dropped_levels,
             "renderNanos": stats.render_nanos,

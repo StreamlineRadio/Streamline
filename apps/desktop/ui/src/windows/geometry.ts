@@ -8,6 +8,8 @@ export interface Rect extends Size {
 	y: number;
 }
 
+export const MINIMUM_WINDOW_SIZE: Size = { width: 200, height: 150 };
+
 export function fitInside(rect: Rect, viewport: Size): Rect {
 	const width = Math.min(rect.width, viewport.width);
 	const height = Math.min(rect.height, viewport.height);

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { interactWindow } from './interact-window';
 
 const { interactable, interact } = vi.hoisted(() => {
@@ -24,7 +24,7 @@ const { interactable, interact } = vi.hoisted(() => {
 
 vi.mock('interactjs', () => ({ default: interact }));
 
-function gestures() {
+function gestures(): { onMove: Mock; onResize: Mock; onEnd: Mock } {
 	return { onMove: vi.fn(), onResize: vi.fn(), onEnd: vi.fn() };
 }
 
@@ -75,9 +75,17 @@ describe('interactWindow', () => {
 	it('reports how far the window was dragged', () => {
 		const { handlers } = attach();
 
-		dragOptions().listeners.move({ dx: 12, dy: -4 });
+		dragOptions().listeners.move({ dx: 12, dy: -4, ctrlKey: false, metaKey: false });
 
-		expect(handlers.onMove).toHaveBeenCalledExactlyOnceWith(12, -4);
+		expect(handlers.onMove).toHaveBeenCalledExactlyOnceWith(12, -4, false);
+	});
+
+	it.each(['ctrlKey', 'metaKey'])('reports that %s is held while dragging', (key) => {
+		const { handlers } = attach();
+
+		dragOptions().listeners.move({ dx: 12, dy: -4, ctrlKey: false, metaKey: false, [key]: true });
+
+		expect(handlers.onMove).toHaveBeenCalledExactlyOnceWith(12, -4, true);
 	});
 
 	it('reports the end of a drag', () => {
@@ -115,17 +123,52 @@ describe('interactWindow', () => {
 		]);
 	});
 
-	it('reports how the window changed when it is resized', () => {
+	it('reports how the window changed when it is resized, and by which edges', () => {
 		const { handlers } = attach();
 
-		resizeOptions().listeners.move({ deltaRect: { left: -8, top: 0, width: 8, height: 5 } });
-
-		expect(handlers.onResize).toHaveBeenCalledExactlyOnceWith({
-			x: -8,
-			y: 0,
-			width: 8,
-			height: 5
+		resizeOptions().listeners.move({
+			deltaRect: { left: -8, top: 0, width: 8, height: 5 },
+			edges: { left: true, right: false, top: false, bottom: true },
+			ctrlKey: false,
+			metaKey: false
 		});
+
+		expect(handlers.onResize).toHaveBeenCalledExactlyOnceWith(
+			{ x: -8, y: 0, width: 8, height: 5 },
+			{ left: true, right: false, bottom: true },
+			false
+		);
+	});
+
+	it('reports edges that interact.js leaves out as not dragged', () => {
+		const { handlers } = attach();
+
+		resizeOptions().listeners.move({
+			deltaRect: { left: 0, top: 0, width: 8, height: 0 },
+			edges: { right: true },
+			ctrlKey: false,
+			metaKey: false
+		});
+
+		expect(handlers.onResize).toHaveBeenCalledExactlyOnceWith(
+			{ x: 0, y: 0, width: 8, height: 0 },
+			{ left: false, right: true, bottom: false },
+			false
+		);
+	});
+
+	it.each(['ctrlKey', 'metaKey'])('reports that %s is held while resizing', (key) => {
+		const { handlers } = attach();
+
+		resizeOptions().listeners.move({
+			deltaRect: { left: 0, top: 0, width: 8, height: 0 },
+			edges: { right: true },
+			ctrlKey: false,
+			metaKey: false,
+			[key]: true
+		});
+
+		expect(handlers.onResize.mock.calls[0][2]).toBe(true);
 	});
 
 	it('reports the end of a resize', () => {

@@ -7,6 +7,8 @@ const APP_COMMANDS: &[&str] = &[
     "toast_close",
     "dialog_answer",
     "dialog_shown",
+    "encoder_start",
+    "encoder_stop",
     "layout_list",
     "layout_load",
     "layout_active",

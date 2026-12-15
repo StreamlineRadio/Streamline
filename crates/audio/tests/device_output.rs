@@ -239,6 +239,37 @@ fn real_device_reopening_moves_the_sink_and_the_clock_to_the_new_stream() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
+#[ignore = "needs an audio device: run with --ignored --nocapture"]
+fn real_device_that_fails_like_an_unplugged_one_hands_the_clock_to_the_timer() {
+    let mut setup = start_engine();
+    let mut sink = setup
+        .engine
+        .output_sink(Backend::Device, setup.clock.clone())
+        .unwrap();
+    sink.open(chosen_device().as_deref()).unwrap();
+    wait_for_device_clock(&setup.clock);
+    let open_id = sink.device_id().unwrap().to_owned();
+
+    let wrong_id = sink.fail(&format!("{open_id}-other")).err();
+    thread::sleep(Duration::from_millis(100));
+    assert!(wrong_id.is_some());
+    assert_eq!(setup.clock.source(), ClockSource::Device);
+
+    sink.fail(&open_id).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let before = setup.engine.stats();
+    thread::sleep(Duration::from_millis(300));
+    let after = setup.engine.stats();
+
+    assert!(setup.clock.is_lost());
+    assert_eq!(setup.clock.source(), ClockSource::Timer);
+    assert!(after.blocks > before.blocks + 30, "the engine stopped");
+    // Its callbacks stop counting, as a device that is gone would.
+    assert_eq!(after.device_underruns, before.device_underruns);
+}
+
+#[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_closing_hands_the_clock_back_to_the_timer() {
     let mut setup = start_engine();

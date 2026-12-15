@@ -21,6 +21,7 @@ fn start_scan(pool: &BackgroundPool) -> Vec<streamline_core::pool::JobHandle<u64
                 }
                 checksum
             })
+            .unwrap()
         })
         .collect()
 }
@@ -29,9 +30,11 @@ fn start_scan(pool: &BackgroundPool) -> Vec<streamline_core::pool::JobHandle<u64
 fn start_latency(pool: &BackgroundPool, lane: Lane, limit: Duration) -> Option<Duration> {
     let (started_sender, started) = mpsc::channel();
     let submitted = Instant::now();
-    let _ = pool.submit(lane, "next song", move |_| {
-        let _ = started_sender.send(submitted.elapsed());
-    });
+    let _ = pool
+        .submit(lane, "next song", move |_| {
+            let _ = started_sender.send(submitted.elapsed());
+        })
+        .unwrap();
     started.recv_timeout(limit).ok()
 }
 

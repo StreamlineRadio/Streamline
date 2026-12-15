@@ -339,7 +339,8 @@ fn obfuscate(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
     )
 }
 
-fn validate_ref(secret_ref: &str) -> Result<(), SecretError> {
+/// Whether `secret_ref` can name a secret.
+pub fn validate_ref(secret_ref: &str) -> Result<(), SecretError> {
     let valid = (1..=MAX_REF_LENGTH).contains(&secret_ref.len())
         && secret_ref
             .chars()

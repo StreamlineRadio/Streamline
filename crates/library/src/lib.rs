@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use streamline_core::pool::{BackgroundPool, JobHandle, Lane};
+use streamline_core::pool::{BackgroundPool, JobHandle, Lane, QueueFull};
 use streamline_core::store::Store;
 use streamline_db::song_search::{self, SearchPage, SearchQuery};
 use streamline_db::{Connection, Error, Writer, library_folders};
@@ -16,6 +16,16 @@ mod scanner;
 pub use analyzer::{AnalyzeError, Analyzer};
 pub use scanner::SCAN_INTERFACE;
 pub use streamline_media::ReadGate;
+
+/// Why [`Library::add_folder`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum AddFolderError {
+    #[error(transparent)]
+    Database(#[from] Error),
+    /// The folder is saved. Its scan can be started with [`Library::scan`].
+    #[error("the folder is saved, but its scan cannot start: {0}")]
+    ScanRefused(#[from] QueueFull),
+}
 
 /// The library folders and their scans.
 pub struct Library {
@@ -62,7 +72,7 @@ impl Library {
     }
 
     /// Saves the folder, and once that is committed, starts scanning it.
-    pub async fn add_folder(&self, folder: &str) -> Result<(), Error> {
+    pub async fn add_folder(&self, folder: &str) -> Result<(), AddFolderError> {
         let path = folder.to_owned();
         let added_at = now_millis();
         let saved = self
@@ -70,24 +80,27 @@ impl Library {
             .writer
             .write(move |conn| library_folders::add(conn, &path, added_at))?;
         committed(saved).await?;
-        self.scan(folder);
+        self.scan(folder)?;
         Ok(())
     }
 
     /// Scans the folder on the background pool, with its progress in the store under
     /// [`SCAN_INTERFACE`] and the folder as the instance. A running scan of the same folder
-    /// is cancelled.
-    pub fn scan(&self, folder: &str) {
+    /// is cancelled once the new one has a place in the queue. When the queue is full the scan
+    /// is refused with [`QueueFull`], and the running scan carries on.
+    pub fn scan(&self, folder: &str) -> Result<(), QueueFull> {
         let mut scans = self.shared.scans();
+        let place = self.pool.reserve(Lane::Bulk)?;
         if let Some(running) = scans.remove(folder) {
             running.cancel();
         }
         let shared = Arc::clone(&self.shared);
         let job_folder = folder.to_owned();
-        let job = self.pool.submit(Lane::Bulk, folder, move |cancel| {
+        let job = place.submit(folder, move |cancel| {
             scanner::scan(&shared, &job_folder, cancel)
         });
         scans.insert(folder.to_owned(), job);
+        Ok(())
     }
 
     /// Cancels the folder's scan and forgets the folder. Its songs stay in the library.
@@ -173,6 +186,7 @@ mod testing {
 
     pub struct TestLibrary {
         pub library: Library,
+        pub pool: BackgroundPool,
         pub writer: Arc<Writer>,
         pub store: Arc<Store>,
         pub read_gate: Arc<ReadGate>,
@@ -195,17 +209,19 @@ mod testing {
             let writer = Arc::new(Writer::spawn(writer_connection));
             let store = Arc::new(Store::new(1));
             let read_gate = Arc::new(ReadGate::new());
+            let pool = BackgroundPool::new();
             let library = Library::new(
                 streamline_db::open(&db_path).unwrap(),
                 Arc::clone(&writer),
                 Arc::clone(&store),
-                BackgroundPool::new(),
+                pool.clone(),
                 Arc::clone(&read_gate),
             );
             let music = dir.path().join("music");
             fs::create_dir(&music).unwrap();
             Self {
                 library,
+                pool,
                 writer,
                 store,
                 read_gate,
@@ -234,7 +250,7 @@ mod testing {
         /// Scans the music folder and returns once the scan is done.
         pub fn scan(&self) {
             let subscription = self.subscribe();
-            self.library.scan(self.folder());
+            self.library.scan(self.folder()).unwrap();
             self.wait_for_scan(&subscription);
         }
 
@@ -362,11 +378,12 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::Value;
+    use streamline_core::pool::{Lane, QueueFull};
     use streamline_db::library_folders;
     use streamline_db::song_search::{SearchPage, SearchQuery, SortDirection, SortField};
 
-    use crate::MAX_SEARCH_TERMS;
     use crate::testing::{TestLibrary, block_on, wait};
+    use crate::{AddFolderError, MAX_SEARCH_TERMS};
 
     fn search_all() -> SearchQuery {
         SearchQuery {
@@ -399,6 +416,49 @@ mod tests {
             [test.folder()]
         );
         assert!(test.song(&song).is_some());
+    }
+
+    #[test]
+    fn a_full_queue_refuses_a_scan_and_the_running_scan_of_the_folder_carries_on() {
+        let test = TestLibrary::new();
+        let song = test.create("a.mp3", b"audio");
+        // The scan waits for the deck before it reads the folder.
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        test.library.scan(test.folder()).unwrap();
+        test.wait_for_scanning(&subscription, true);
+        let places: Vec<_> = (0..Lane::Bulk.queue_limit())
+            .map(|_| test.pool.reserve(Lane::Bulk).unwrap())
+            .collect();
+
+        let refused = test.library.scan(test.folder());
+
+        assert_eq!(refused, Err(QueueFull));
+        drop(places);
+        drop(busy);
+        test.wait_for_scan(&subscription);
+        assert!(test.song(&song).is_some());
+    }
+
+    #[test]
+    fn a_folder_is_saved_when_its_scan_is_refused() {
+        let test = TestLibrary::new();
+        let places: Vec<_> = (0..Lane::Bulk.queue_limit())
+            .map(|_| test.pool.reserve(Lane::Bulk).unwrap())
+            .collect();
+
+        let added = block_on(test.library.add_folder(test.folder()));
+
+        assert!(matches!(added, Err(AddFolderError::ScanRefused(QueueFull))));
+        assert_eq!(
+            library_folders::list(&test.reader).unwrap(),
+            [test.folder()]
+        );
+        assert_eq!(test.scan_state(), None);
+        drop(places);
+        let subscription = test.subscribe();
+        test.library.scan(test.folder()).unwrap();
+        test.wait_for_scan(&subscription);
     }
 
     #[test]

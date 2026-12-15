@@ -113,11 +113,31 @@ pub struct Engine {
 
 impl Engine {
     /// Starts the render thread. Each rendered block of the graph's output goes into `output`,
-    /// and what was measured of every node's output into `levels` for the meters.
+    /// and what was measured of the output node and of every metered node into `levels` for the
+    /// meters.
     pub fn start(
         graph: Graph,
         clock: impl Clock,
         output: BlockWriter,
+        levels: LevelWriter,
+    ) -> io::Result<Self> {
+        Self::spawn(graph, clock, Some(output), levels)
+    }
+
+    /// Like `start`, without an output ring: the graph's output only goes to its taps and the
+    /// output sink, and `dropped_blocks` stays 0.
+    pub fn start_without_output_ring(
+        graph: Graph,
+        clock: impl Clock,
+        levels: LevelWriter,
+    ) -> io::Result<Self> {
+        Self::spawn(graph, clock, None, levels)
+    }
+
+    fn spawn(
+        graph: Graph,
+        clock: impl Clock,
+        output: Option<BlockWriter>,
         levels: LevelWriter,
     ) -> io::Result<Self> {
         let (graphs, receiver) = swap_channel();
@@ -213,7 +233,7 @@ impl Drop for Engine {
 struct RenderThread {
     graph: Box<Graph>,
     graphs: GraphReceiver,
-    output: BlockWriter,
+    output: Option<BlockWriter>,
     sink: SinkFeed,
     levels: LevelWriter,
     stats: Arc<EngineStats>,
@@ -252,7 +272,11 @@ impl RenderThread {
     }
 
     fn deliver(&mut self, block: Block) {
-        if self.output.push(&block) {
+        if self
+            .output
+            .as_mut()
+            .is_some_and(|output| output.push(&block))
+        {
             self.stats.dropped_blocks.fetch_add(1, Ordering::Relaxed);
         }
         self.sink.push(&block);
@@ -562,6 +586,29 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(output.pop(), Some(filled(0.5)));
         }
+    }
+
+    #[test]
+    fn an_engine_without_an_output_ring_feeds_its_taps_and_drops_no_blocks() {
+        let (tap, mut reader) = tap_ring(8);
+        let (ticks, receiver) = mpsc::channel();
+        let (fan_out_writer, _fan_out_reader) = level_ring(8);
+        let engine = Engine::start_without_output_ring(
+            constant_graph_with_tap(0.5, &tap),
+            TestClock(receiver),
+            fan_out_writer,
+        )
+        .unwrap();
+
+        for _ in 0..3 {
+            ticks.send(1).unwrap();
+        }
+        wait_for_blocks(&engine, 3);
+
+        for _ in 0..3 {
+            assert_eq!(reader.pop(), Some(filled(0.5)));
+        }
+        assert_eq!(engine.stats().dropped_blocks, 0);
     }
 
     #[test]

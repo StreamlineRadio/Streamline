@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
+mod encoders;
 mod ipc;
 mod layouts;
 mod lifecycle;
@@ -9,6 +11,8 @@ mod secrets;
 #[cfg(test)]
 mod security_tests;
 mod settings;
+#[cfg(debug_assertions)]
+mod slow_sink;
 mod state;
 mod system;
 
@@ -19,6 +23,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use streamline_audio::backend::{Backend, UnknownBackend};
 use streamline_core::dialogs::Dialogs;
 use streamline_core::health::Health;
 use streamline_core::layouts::{Layouts, SAVE_DEBOUNCE};
@@ -36,6 +41,16 @@ use streamline_core::toasts::Toasts;
 use streamline_db::Writer;
 #[cfg(debug_assertions)]
 use tauri::Manager;
+
+use crate::audio::AudioEngine;
+use crate::encoders::Encoders;
+#[cfg(debug_assertions)]
+use crate::slow_sink::SlowSink;
+
+/// Debug builds count every allocation inside a real-time section, and warn when they find one.
+#[cfg(debug_assertions)]
+#[global_allocator]
+static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 fn main() {
     let context = tauri::generate_context!();
@@ -101,10 +116,24 @@ fn main() {
     let on_air = Arc::new(OnAir::default());
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));
+    health.set_pool(&background_pool);
     let health_task = health.spawn(runtime.handle());
     lifecycle.on_shutdown(ShutdownStage::BackgroundWork, "health sampler", move || {
         health_task.abort()
     });
+
+    let audio_engine = start_audio(Backend::from_env(), &lifecycle, &store, &toasts, &health);
+    let encoders = start_encoders(
+        &lifecycle,
+        Encoders::new(
+            audio_engine,
+            Arc::clone(&secrets),
+            Arc::clone(&health),
+            Arc::clone(&toasts),
+            Arc::clone(&on_air),
+            runtime.handle().clone(),
+        ),
+    );
 
     let cache_dir = paths.cache();
     let media_origins = app_origins(context.config().build.dev_url.as_ref());
@@ -128,7 +157,7 @@ fn main() {
     #[cfg(debug_assertions)]
     let builder = builder.plugin(plugins::mcp_bridge());
     #[cfg(debug_assertions)]
-    let dev_inspect_hooks = streamline_dev_inspect::Hooks::default();
+    let dev_inspect_hooks = dev_inspect_hooks(encoders.audio_engine(), encoders.slow_sink());
     #[cfg(debug_assertions)]
     let builder = builder.on_page_load(dev_inspect_hooks.load_timings.on_page_load());
     #[cfg(target_os = "macos")]
@@ -145,6 +174,7 @@ fn main() {
         .manage(quit_confirmation)
         .manage(health)
         .manage(secrets)
+        .manage(encoders)
         .manage(settings)
         .manage(layouts)
         .manage(state::StoreSubscriptions::default())
@@ -169,6 +199,63 @@ fn main() {
 
     drop(log_guard);
     std::process::exit(exit_code);
+}
+
+/// Starts the engine, and stops it at quit, after the encoders.
+fn start_audio(
+    backend: Result<Backend, UnknownBackend>,
+    lifecycle: &Lifecycle,
+    store: &Arc<Store>,
+    toasts: &Toasts,
+    health: &Health,
+) -> Option<Arc<AudioEngine>> {
+    let audio_engine = audio::start(backend, None, store, toasts, health);
+    lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", {
+        let audio_engine = audio_engine.clone();
+        move || {
+            if let Some(audio_engine) = audio_engine {
+                audio_engine.stop();
+            }
+        }
+    });
+    audio_engine
+}
+
+/// Stops the encoders at quit, before the engine.
+fn start_encoders(lifecycle: &Lifecycle, encoders: Encoders) -> Arc<Encoders> {
+    let encoders = Arc::new(encoders);
+    lifecycle.on_shutdown(ShutdownStage::Encoders, "encoders", {
+        let encoders = Arc::clone(&encoders);
+        move || encoders.stop_all()
+    });
+    encoders
+}
+
+/// What dev-inspect reads and breaks of the engine and the streams.
+#[cfg(debug_assertions)]
+fn dev_inspect_hooks(
+    audio_engine: Option<Arc<AudioEngine>>,
+    slow_sink: SlowSink,
+) -> streamline_dev_inspect::Hooks {
+    let stats_engine = audio_engine.clone();
+    streamline_dev_inspect::Hooks {
+        engine_stats: Some(Box::new(move || {
+            stats_engine
+                .as_ref()
+                .map_or(serde_json::Value::Null, |audio_engine| audio_engine.stats())
+        })),
+        drop_device: Some(Box::new(move |device_id| {
+            audio_engine
+                .as_ref()
+                .ok_or("the app runs without an audio engine")?
+                .drop_device(device_id)
+        })),
+        slow_sink: Some(Box::new(move |kbps| {
+            slow_sink.set(kbps);
+            Ok(())
+        })),
+        ..streamline_dev_inspect::Hooks::default()
+    }
 }
 
 /// The origins of the app's own pages: `tauri://localhost` on Linux and macOS,
@@ -254,6 +341,61 @@ mod tests {
             cfg!(dev)
         );
         assert_eq!(app_origins(None).len(), 2);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn an_allocation_in_a_real_time_section_is_counted_instead_of_aborting() {
+        let before = assert_no_alloc::violation_count();
+
+        assert_no_alloc::assert_no_alloc(|| drop(std::hint::black_box(Box::new(1))));
+
+        assert!(assert_no_alloc::violation_count() > before);
+    }
+
+    #[cfg(debug_assertions)]
+    fn null_engine() -> Option<Arc<AudioEngine>> {
+        use streamline_core::toasts::Toasts;
+
+        let store = Arc::new(Store::new(1));
+        audio::start(
+            Ok(Backend::Null),
+            None,
+            &store,
+            &Toasts::new(Arc::clone(&store)),
+            &Health::new(Arc::clone(&store)),
+        )
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn dev_inspect_reads_the_engine_and_breaks_its_device_and_the_stream_sinks() {
+        let slow_sink = SlowSink::default();
+        let hooks = dev_inspect_hooks(null_engine(), slow_sink);
+
+        let stats = hooks.engine_stats.unwrap()();
+        let dropped = hooks.drop_device.unwrap()("alsa:hw:0,0");
+        let slowed = hooks.slow_sink.unwrap()(Some(32));
+
+        assert!(stats["blocks"].is_u64(), "{stats}");
+        assert!(stats["lateBlocks"].is_u64(), "{stats}");
+        assert_eq!(
+            dropped.unwrap_err(),
+            "the null backend has no output devices"
+        );
+        assert_eq!(slowed, Ok(()));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn without_an_engine_dev_inspect_has_no_stats_and_no_device_to_drop() {
+        let hooks = dev_inspect_hooks(None, SlowSink::default());
+
+        assert_eq!(hooks.engine_stats.unwrap()(), serde_json::Value::Null);
+        assert_eq!(
+            hooks.drop_device.unwrap()("alsa:hw:0,0").unwrap_err(),
+            "the app runs without an audio engine"
+        );
     }
 
     #[test]

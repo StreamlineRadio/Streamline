@@ -13,14 +13,27 @@ use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WebviewWindowBuilder, Wi
 const MAIN_WINDOW: &str = "main";
 
 /// Set to `1` and debug builds open the main window behind the active window, without focus, so
-/// an agent that starts the app doesn't take the keyboard from the user. Release builds ignore it.
-/// Not minimized: WebKitGTK throttles the timers of a minimized page to one a second, stops
-/// `requestAnimationFrame` and doesn't answer a WebDriver screenshot.
+/// an agent that starts the app doesn't take the keyboard from the user. Only debug builds read
+/// it, release builds ignore it. The window is deliberately not minimized: WebKitGTK throttles the
+/// timers of a minimized page, stops `requestAnimationFrame` and doesn't answer a WebDriver
+/// screenshot.
 const START_IN_BACKGROUND_ENV: &str = "STREAMLINE_START_IN_BACKGROUND";
+
+/// True when a debug build has `START_IN_BACKGROUND_ENV` set to `1`. Always false in release builds.
+pub fn starts_in_background() -> bool {
+    switch_is_on(
+        cfg!(debug_assertions),
+        std::env::var_os(START_IN_BACKGROUND_ENV),
+    )
+}
+
+fn switch_is_on(allow_override: bool, switch_value: Option<OsString>) -> bool {
+    allow_override && switch_value.is_some_and(|text| text == "1")
+}
 
 /// Opens the main window with its webview storage under the app paths, so a dev data dir
 /// override isolates WebKit too. A page that starts loading has lost its dialogs, so they close.
-pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
+pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Box<dyn Error>> {
     let window_config = app
         .config()
         .app
@@ -31,10 +44,7 @@ pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
     let builder = WebviewWindowBuilder::from_config(app, window_config)?
         .data_directory(app.state::<AppPaths>().webview())
         .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()));
-    if starts_in_background(
-        cfg!(debug_assertions),
-        std::env::var_os(START_IN_BACKGROUND_ENV),
-    ) {
+    if in_background {
         open_in_background(builder)?;
     } else {
         builder.build()?;
@@ -42,10 +52,6 @@ pub fn start<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn Error>> {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     close_dialogs_when_the_web_process_ends(app)?;
     Ok(())
-}
-
-fn starts_in_background(allow_override: bool, value: Option<OsString>) -> bool {
-    allow_override && value.is_some_and(|value| value == "1")
 }
 
 /// KWin, and other X11 window managers, activate a new window that has no user time, whatever its
@@ -62,7 +68,8 @@ fn open_in_background<R: Runtime, M: Manager<R>>(
     window.show()
 }
 
-/// Showing a hidden window takes focus on macOS, so the window opens shown, just not focused.
+/// Showing a hidden window takes focus on macOS, so the window opens shown, just not focused. On
+/// macOS `main` also keeps the app from activating at launch.
 #[cfg(not(target_os = "linux"))]
 fn open_in_background<R: Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'_, R, M>,
@@ -510,14 +517,14 @@ mod tests {
 
     #[test]
     fn only_a_debug_build_with_the_switch_at_1_starts_in_the_background() {
-        let value = |text: &str| Some(OsString::from(text));
+        let set_to = |text: &str| Some(OsString::from(text));
 
-        assert!(starts_in_background(true, value("1")));
-        assert!(!starts_in_background(true, value("0")));
-        assert!(!starts_in_background(true, value("")));
-        assert!(!starts_in_background(true, value("yes")));
-        assert!(!starts_in_background(true, None));
-        assert!(!starts_in_background(false, value("1")));
+        assert!(switch_is_on(true, set_to("1")));
+        assert!(!switch_is_on(true, set_to("0")));
+        assert!(!switch_is_on(true, set_to("")));
+        assert!(!switch_is_on(true, set_to("yes")));
+        assert!(!switch_is_on(true, None));
+        assert!(!switch_is_on(false, set_to("1")));
     }
 
     #[test]

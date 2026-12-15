@@ -739,8 +739,8 @@ mod tests {
             .output_sink(Backend::Null, Arc::clone(&state))
             .unwrap();
         let (writer, mut ring) = device_ring(0);
-        state.attach();
         sink.install(writer);
+        state.attach();
 
         state.advance(2 * BLOCK_FRAMES as u32);
         let blocks = engine.stats().blocks;
@@ -813,8 +813,13 @@ mod tests {
         sink.install(writer);
         let (heard, ring) = start_device(&state, ring, 20).join().unwrap();
         let (_, last_heard_before) = counted_frames(&heard);
+        // A stall before the engine replaced every block the device took would leave a gap.
+        wait_until(
+            || ring.slots() >= PRIMED_FRAMES * CHANNELS,
+            "the engine never caught up with the device",
+        );
         // The device calls back no more, for longer than the watchdog's 100 ms: the timer is the
-        // clock. The engine replaces every block the device took before it notices.
+        // clock.
         state.tick(Duration::from_secs(1));
         wait_until(
             || state.is_lost() && state.source() == ClockSource::Timer,

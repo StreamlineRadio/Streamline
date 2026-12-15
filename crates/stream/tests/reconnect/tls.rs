@@ -30,8 +30,12 @@ fn tls_config(port: u16) -> IcecastConfig {
 enum Answer {
     /// Starts the TLS handshake with this certificate.
     Handshake(Certificate),
-    /// Writes these bytes at once instead of a handshake, then hangs up once the client has written.
+    /// Writes these bytes at once instead of a handshake, and reads until the client hangs up.
+    /// Closing with the client's bytes unread resets the connection, and Windows then drops what
+    /// the client hadn't read yet.
     Plain(&'static [u8]),
+    /// Hangs up as soon as the client's first bytes are in.
+    HangUp,
 }
 
 /// Counts the connections, and answers each one the same way. It goes away when dropped.
@@ -46,7 +50,7 @@ impl Server {
     async fn start(answer: Answer) -> Self {
         let certificate = match answer {
             Answer::Handshake(certificate) => certificate,
-            Answer::Plain(_) => Certificate::Valid,
+            Answer::Plain(_) | Answer::HangUp => Certificate::Valid,
         };
         let TlsServer { acceptor, root } = TlsServer::new(certificate);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -64,6 +68,10 @@ impl Server {
                         }
                         Answer::Plain(bytes) => {
                             let _ = socket.write_all(bytes).await;
+                            let mut buffer = [0; 1024];
+                            while socket.read(&mut buffer).await.is_ok_and(|count| count > 0) {}
+                        }
+                        Answer::HangUp => {
                             let _ = socket.read(&mut [0; 1024]).await;
                         }
                     }
@@ -155,7 +163,7 @@ async fn a_server_that_does_not_speak_tls_is_retried() {
 
 #[tokio::test(start_paused = true)]
 async fn a_server_that_hangs_up_during_the_handshake_is_retried() {
-    let failure = assert_retried(Answer::Plain(b"")).await;
+    let failure = assert_retried(Answer::HangUp).await;
 
     assert!(matches!(failure, StreamError::Network(_)), "{failure:?}");
 }

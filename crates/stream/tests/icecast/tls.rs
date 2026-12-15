@@ -98,13 +98,27 @@ async fn a_certificate_for_another_name_is_a_certificate_error() {
     assert_no_request_went_out(&server).await;
 }
 
-/// A server that takes the connection and writes `bytes` at once, without reading anything.
+/// A server that takes the connection and writes `bytes` at once, without a handshake. It reads
+/// until the client hangs up: closing with the client's bytes unread resets the connection, and
+/// Windows then drops what the client hadn't read yet.
 async fn answer_at_once(bytes: &'static [u8]) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let _ = socket.write_all(bytes).await;
+        let mut buffer = [0; 1024];
+        while socket.read(&mut buffer).await.is_ok_and(|count| count > 0) {}
+    });
+    port
+}
+
+/// A server that hangs up as soon as the client's first bytes are in.
+async fn hang_up_at_once() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
         let _ = socket.read(&mut [0; 1024]).await;
     });
     port
@@ -125,7 +139,7 @@ async fn a_server_that_answers_the_handshake_with_plain_http_is_a_tls_error() {
 
 #[tokio::test]
 async fn a_server_that_hangs_up_during_the_handshake_is_a_network_error() {
-    let port = answer_at_once(b"").await;
+    let port = hang_up_at_once().await;
 
     let outcome = IcecastClient::connect(&tls_config(port)).await;
 

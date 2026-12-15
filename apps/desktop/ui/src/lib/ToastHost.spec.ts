@@ -53,11 +53,11 @@ describe('ToastHost', () => {
 		expect(container.firstElementChild).toHaveClass('text-primary-100');
 	});
 
-	it('sits at the top right, below the header, so it never covers the buttons of a dialog', () => {
+	it('is pinned to the top right, below the header, and at most 24rem wide', () => {
 		const { container } = render(ToastHost, { toasts: [toast()] });
 
-		expect(container.firstElementChild).toHaveClass('fixed', 'top-14', 'right-4');
-		expect(container.firstElementChild).not.toHaveClass('bottom-12');
+		expect(container.firstElementChild).toHaveClass('fixed', 'top-14', 'right-4', 'max-w-sm');
+		expect(container.firstElementChild).not.toHaveClass('bottom-12', 'max-w-md');
 	});
 
 	it.each<[ToastKind, string]>([
@@ -71,7 +71,7 @@ describe('ToastHost', () => {
 		expect(screen.getByRole('alert')).toHaveClass(surfaceClass);
 	});
 
-	it('stacks the toasts in the order the host raised them', () => {
+	it('puts the newest toast on top and the older ones below it', () => {
 		render(ToastHost, {
 			toasts: [
 				toast({ id: 1, messageKey: 'first', params: {} }),
@@ -81,9 +81,21 @@ describe('ToastHost', () => {
 		});
 
 		expect(screen.getAllByRole('alert').map((alert) => alert.textContent?.trim())).toEqual([
-			'first',
+			'third',
 			'second',
-			'third'
+			'first'
+		]);
+	});
+
+	it('puts a toast that opens later on top of the ones already open', async () => {
+		const first = toast({ id: 1, messageKey: 'first', params: {} });
+		const { rerender } = render(ToastHost, { toasts: [first] });
+
+		await rerender({ toasts: [first, toast({ id: 2, messageKey: 'second', params: {} })] });
+
+		expect(screen.getAllByRole('alert').map((alert) => alert.textContent?.trim())).toEqual([
+			'second',
+			'first'
 		]);
 	});
 

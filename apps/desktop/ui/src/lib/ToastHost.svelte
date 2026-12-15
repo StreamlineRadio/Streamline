@@ -6,6 +6,9 @@
 
 	let { toasts }: { toasts: OpenToast[] } = $props();
 
+	// A stack taller than the window runs off the bottom and clips the oldest toasts, not the newest.
+	const newestFirst = $derived([...toasts].reverse());
+
 	function close(toast: OpenToast, actionClicked: boolean) {
 		commands
 			.toastClose(toast.id, actionClicked)
@@ -13,8 +16,8 @@
 	}
 </script>
 
-<div class="fixed top-14 right-4 z-50 flex max-w-md flex-col gap-2 text-primary-100">
-	{#each toasts as toast (toast.id)}
+<div class="fixed top-14 right-4 z-50 flex max-w-sm flex-col gap-2 text-primary-100">
+	{#each newestFirst as toast (toast.id)}
 		<div in:fly={{ x: 24, duration: 200 }}>
 			<Toast
 				message={translate(toast.messageKey, toast.params)}

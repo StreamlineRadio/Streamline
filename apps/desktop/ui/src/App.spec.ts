@@ -189,12 +189,16 @@ describe('App', () => {
 				}
 			]);
 
-			const dialog = await screen.findByRole('dialog');
-			const toast = await screen.findByRole('alert');
+			const dialogLayer = (await screen.findByRole('dialog')).closest('[data-modal]')!;
+			const toastLayer = (await screen.findByRole('alert')).closest('.fixed')!;
+			const zIndex = (layer: Element) => Number(/\bz-\[?(\d+)/.exec(layer.className)?.[1] ?? 0);
+			const comesLater = Boolean(
+				dialogLayer.compareDocumentPosition(toastLayer) & Node.DOCUMENT_POSITION_FOLLOWING
+			);
 			expect(
-				dialog.parentElement!.compareDocumentPosition(toast.closest('.fixed')!) &
-					Node.DOCUMENT_POSITION_FOLLOWING
-			).toBeTruthy();
+				zIndex(toastLayer) > zIndex(dialogLayer) ||
+					(zIndex(toastLayer) === zIndex(dialogLayer) && comesLater)
+			).toBe(true);
 		});
 
 		it('takes the toast off the screen when the host closes it', async () => {

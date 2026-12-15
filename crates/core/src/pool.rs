@@ -170,6 +170,13 @@ impl BackgroundPool {
         })
     }
 
+    /// Whether the lane has a place left in its queue, without taking it and without counting a
+    /// refusal. It is a snapshot: a [`BackgroundPool::reserve`] that follows can still be refused,
+    /// and counts then. A caller that waits for room asks this, so waiting counts nothing.
+    pub fn has_room(&self, lane: Lane) -> bool {
+        self.queue.waiting[lane as usize].load(Ordering::Acquire) < lane.queue_limit()
+    }
+
     /// How many jobs [`QueueFull`] refused since the pool started.
     pub fn refused_jobs(&self) -> u64 {
         self.queue.refused.load(Ordering::Relaxed)
@@ -490,6 +497,22 @@ mod tests {
         places.pop();
 
         assert!(pool.reserve(Lane::Bulk).is_ok());
+    }
+
+    #[test]
+    fn a_lane_has_room_until_its_queue_is_full_and_asking_counts_no_refusal() {
+        let pool = BackgroundPool::new();
+        let mut places: Vec<_> = (0..Lane::Bulk.queue_limit())
+            .map(|_| pool.reserve(Lane::Bulk).unwrap())
+            .collect();
+
+        assert!(!pool.has_room(Lane::Bulk));
+        assert!(!pool.has_room(Lane::Bulk));
+        assert!(pool.has_room(Lane::Interactive));
+        assert_eq!(pool.refused_jobs(), 0);
+        places.pop();
+
+        assert!(pool.has_room(Lane::Bulk));
     }
 
     #[test]

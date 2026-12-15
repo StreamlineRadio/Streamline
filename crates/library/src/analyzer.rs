@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use streamline_core::pool::{BackgroundPool, CancelToken, JobHandle, Lane, QueueFull};
+use streamline_core::priority::lower_to_lowest;
 use streamline_db::songs::{self, Song};
 use streamline_db::{Error, Writer, song_id};
 use streamline_media::{AnalysisError, LoadError, ReadGate};
@@ -18,9 +19,10 @@ use crate::{millis, now_millis};
 const FIRST_RETRY: Duration = Duration::from_millis(10);
 const LAST_RETRY: Duration = Duration::from_secs(1);
 
-/// How long the waiting songs wait before they ask the pool for a place again, when its bulk
-/// queue was full.
+/// How long the thread that waits for room in the pool's bulk queue sleeps between its checks.
 const QUEUE_FULL_PAUSE: Duration = Duration::from_millis(250);
+
+const RETRY_THREAD: &str = "streamline-analyzer-retry";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AnalyzeError {
@@ -60,7 +62,7 @@ struct Pending {
     claimed: HashSet<String>,
     /// The jobs that are queued or running.
     jobs: usize,
-    /// A thread is waiting to start the songs again after the pool's queue was full.
+    /// A thread is waiting for room in the pool's queue to start the songs again.
     retrying: bool,
 }
 
@@ -162,8 +164,8 @@ impl Analyzer {
     /// key. Only as many jobs are queued or running as the lane has threads, however many calls
     /// there are: each job starts the next song when it ends, so a whole library never sits in
     /// the pool's queue. A song that is already waiting or running from an earlier call is left
-    /// out. While the pool's bulk queue is full of other jobs, the songs wait and are offered to
-    /// the pool again after a pause.
+    /// out. While the pool's bulk queue is full of other jobs, the songs wait, and start once the
+    /// queue has room.
     pub fn analyze_pending(&self, songs: Vec<Song>) {
         {
             let mut pending = self.pending();
@@ -217,8 +219,10 @@ impl Analyzer {
         pending.waiting.push_front(song);
     }
 
-    /// The waiting songs start again after a pause. Jobs of other callers fill the pool's queue,
-    /// so no job of ours may end to start them.
+    /// The waiting songs start again once the pool's bulk queue has room. Jobs of other callers
+    /// fill it, so no job of ours may end to start them. One thread at the lowest priority checks
+    /// after every pause without asking for a place, so the wait adds nothing to the pool's
+    /// refused jobs.
     fn start_again_later(&self) {
         {
             let mut pending = self.pending();
@@ -228,11 +232,26 @@ impl Analyzer {
             pending.retrying = true;
         }
         let analyzer = self.clone();
-        thread::spawn(move || {
+        thread::Builder::new()
+            .name(RETRY_THREAD.to_owned())
+            .spawn(move || {
+                lower_to_lowest(RETRY_THREAD);
+                analyzer.wait_for_room();
+                analyzer.pending().retrying = false;
+                analyzer.start_jobs();
+            })
+            .expect("the retry thread starts");
+    }
+
+    /// Returns when the bulk queue has a place, or the pool is shutting down and `start_jobs`
+    /// lets the waiting songs go.
+    fn wait_for_room(&self) {
+        loop {
             thread::sleep(QUEUE_FULL_PAUSE);
-            analyzer.pending().retrying = false;
-            analyzer.start_jobs();
-        });
+            if self.pool.is_shutting_down() || self.pool.has_room(Lane::Bulk) {
+                return;
+            }
+        }
     }
 
     /// Takes the song out of the waiting ones. False when it wasn't waiting.
@@ -771,6 +790,23 @@ mod tests {
 
         assert_eq!(setup.pending_counts(), (0, 3));
         assert!(setup.pool.refused_jobs() > 0);
+        drop(places);
+        setup.wait_until(
+            || songs.iter().all(|song| setup.analyzed(song)),
+            "the waiting songs were not analysed once the queue had room",
+        );
+    }
+
+    #[test]
+    fn a_bulk_queue_that_stays_full_counts_one_refusal_however_long_it_lasts() {
+        let setup = Setup::new();
+        let songs = setup.add_songs(3);
+        let places = setup.fill_queue(Lane::Bulk);
+
+        setup.analyzer.analyze_pending(songs.clone());
+        thread::sleep(QUEUE_FULL_PAUSE * 3 + Duration::from_millis(100));
+
+        assert_eq!(setup.pool.refused_jobs(), 1);
         drop(places);
         setup.wait_until(
             || songs.iter().all(|song| setup.analyzed(song)),

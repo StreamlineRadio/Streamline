@@ -46,7 +46,7 @@ pub(crate) fn schema() -> InterfaceSchema {
 
 pub(crate) fn scan(shared: &Shared, folder: &str, cancel: &CancelToken) {
     if let Err(err) = run(shared, folder, cancel) {
-        tracing::warn!(%err, folder, "library scan stopped");
+        tracing::warn!(%err, "library scan stopped");
     }
     // Before `scanning` is false, so whoever sees that the scan is done also knows of its songs.
     if !cancel.is_cancelled() {
@@ -149,7 +149,7 @@ fn walk(folder: &Path, read_gate: &ReadGate, cancel: &CancelToken) -> Walk {
             // The scanned folder comes first, and the others are only known from reading it.
             Ok(()) => walk.is_folder_read = true,
             Err(err) => {
-                tracing::warn!(%err, ?folder, "library scan skipped a folder it can't read");
+                tracing::warn!(%err, "library scan skipped a folder it can't read");
                 walk.complete = false;
             }
         }
@@ -192,7 +192,7 @@ fn add_entry(
     } else if file_type.is_file() && is_supported(&path) {
         let metadata = entry.metadata()?;
         let Ok(path) = path.into_os_string().into_string() else {
-            tracing::warn!(?entry, "library scan skipped a path that isn't UTF-8");
+            tracing::warn!("library scan skipped a path that isn't UTF-8");
             return Ok(());
         };
         files.push(FoundFile {
@@ -315,13 +315,8 @@ impl Batches<'_> {
     fn wait_for(&mut self, committed: Committed) {
         match committed.blocking_recv() {
             Ok(Ok(())) => return,
-            Ok(Err(err)) => {
-                tracing::warn!(%err, folder = self.folder, "a library scan batch failed")
-            }
-            Err(_) => tracing::warn!(
-                folder = self.folder,
-                "the DB writer dropped a library scan batch"
-            ),
+            Ok(Err(err)) => tracing::warn!(%err, "a library scan batch failed"),
+            Err(_) => tracing::warn!("the DB writer dropped a library scan batch"),
         }
         self.all_committed = false;
     }

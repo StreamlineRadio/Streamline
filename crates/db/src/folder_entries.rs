@@ -85,7 +85,8 @@ pub fn insert(
 }
 
 /// Removes the entries with these ids from the folder, and returns how many were removed. An
-/// id that is not an entry of this folder is skipped. The songs stay.
+/// id that is not an entry of this folder is skipped. The songs stay, and so do their entries
+/// in other folders: use [`remove_songs`] to take a song out of the library.
 pub fn remove(conn: &Connection, folder_id: &str, entry_ids: &[i64]) -> Result<usize, Error> {
     let mut delete = conn.prepare("DELETE FROM folder_entries WHERE id = ?1 AND folder_id = ?2")?;
     let mut removed = 0;

@@ -54,6 +54,12 @@ static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisable
 
 fn main() {
     let context = tauri::generate_context!();
+    #[cfg(debug_assertions)]
+    let context = {
+        let mut context = context;
+        plugins::allow_mcp_helper_scripts(context.config_mut());
+        context
+    };
     let paths =
         AppPaths::resolve(&context.config().identifier).expect("no app data folder for this user");
     let log_guard = logging::init(&paths.logs())

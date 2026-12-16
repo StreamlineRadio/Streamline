@@ -244,6 +244,50 @@ fn csp_allows_no_remote_code_and_no_eval() {
 }
 
 #[test]
+fn the_release_csp_is_exactly_the_shipped_policy() {
+    let shipped: [(&str, &[&str]); 9] = [
+        ("default-src", &["'self'"]),
+        ("script-src", &["'self'"]),
+        ("style-src", &["'self'"]),
+        ("img-src", &["'self'", "data:", MEDIA_SCHEME, MEDIA_ORIGIN]),
+        ("font-src", &["'self'", "data:"]),
+        (
+            "connect-src",
+            &["ipc:", "http://ipc.localhost", MEDIA_SCHEME, MEDIA_ORIGIN],
+        ),
+        ("object-src", &["'none'"]),
+        ("base-uri", &["'none'"]),
+        ("form-action", &["'none'"]),
+    ];
+    let release = directives(config().app.security.csp);
+
+    assert_eq!(release.len(), shipped.len(), "{release:?}");
+    for (directive, sources) in shipped {
+        assert_eq!(release[directive], sources, "{directive}");
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn debug_builds_run_the_mcp_helper_scripts_by_hash_and_no_other_inline_script() {
+    let mut debug_config = config();
+    crate::plugins::allow_mcp_helper_scripts(&mut debug_config);
+    let mut debug = directives(debug_config.app.security.csp);
+    let mut release = directives(config().app.security.csp);
+
+    assert_eq!(
+        debug.remove("script-src").expect("script-src is set"),
+        [
+            "'self'",
+            "'sha256-I2KxjlB5CwmlQpAHy3zK6NyrHfAaPWmXq7urP+/ohLg='",
+            "'sha256-vXUd8s5GSSlU84IcKr7S7vffIvy5O4IE9H8gAMNa4mc='"
+        ]
+    );
+    release.remove("script-src");
+    assert_eq!(debug, release);
+}
+
+#[test]
 fn only_images_and_fetch_may_load_media() {
     for csp in [config().app.security.csp, config().app.security.dev_csp] {
         for (directive, sources) in directives(csp) {

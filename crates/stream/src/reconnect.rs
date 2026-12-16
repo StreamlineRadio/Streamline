@@ -367,6 +367,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_connect_whose_check_panics_is_retried() {
+        let server = Server::start().await;
+        let stream = CheckedStream::start(&server);
+        until("the check", || stream.checks.started() == 1).await;
+
+        stream.checks.panic();
+
+        until("the connect to fail", || stream.failures() == 1).await;
+        let last_error = stream.last_status().last_error;
+        assert!(
+            matches!(last_error, Some(StreamError::Tls(_))),
+            "{last_error:?}"
+        );
+        advance(BACKOFF_BASE).await;
+        until("the next check", || stream.checks.started() == 2).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_stream_stops_at_once_while_a_retry_waits_for_a_stuck_check() {
         let server = Server::start().await;
         let mut stream = CheckedStream::start(&server);

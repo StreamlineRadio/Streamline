@@ -25,13 +25,19 @@ use crate::icecast::crypto_provider;
 #[derive(Debug)]
 pub struct WaitingVerifier {
     checks: Arc<AtomicUsize>,
-    answers: Mutex<mpsc::Receiver<()>>,
+    answers: Mutex<mpsc::Receiver<Answer>>,
+}
+
+#[derive(Debug)]
+enum Answer {
+    Refuse,
+    Panic,
 }
 
 /// The test's end of a [`WaitingVerifier`].
 pub struct Checks {
     started: Arc<AtomicUsize>,
-    answer: mpsc::Sender<()>,
+    answer: mpsc::Sender<Answer>,
 }
 
 impl WaitingVerifier {
@@ -58,7 +64,16 @@ impl Checks {
 
     /// Lets one check refuse its certificate. Fails when the verifier is gone.
     pub fn answer(&self) {
-        self.answer.send(()).expect("a check is still waiting");
+        self.answer
+            .send(Answer::Refuse)
+            .expect("a check is still waiting");
+    }
+
+    /// Lets one check panic.
+    pub fn panic(&self) {
+        self.answer
+            .send(Answer::Panic)
+            .expect("a check is still waiting");
     }
 }
 
@@ -72,11 +87,14 @@ impl ServerCertVerifier for WaitingVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         self.checks.fetch_add(1, Ordering::AcqRel);
-        let _ = self
+        let answer = self
             .answers
             .lock()
             .unwrap()
             .recv_timeout(Duration::from_secs(30));
+        if let Ok(Answer::Panic) = answer {
+            panic!("the test lets this check panic");
+        }
         Err(rustls::CertificateError::Revoked.into())
     }
 

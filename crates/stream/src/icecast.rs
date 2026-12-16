@@ -324,7 +324,8 @@ async fn start_tls(
     });
     let stream = handshake
         .await
-        .expect("the TLS handshake does not panic")
+        // Only a panic, like one in the verifier, ends the thread without an outcome.
+        .map_err(|err| StreamError::Tls(err.to_string()))?
         .map_err(tls_error)?;
     Ok(Box::new(stream))
 }

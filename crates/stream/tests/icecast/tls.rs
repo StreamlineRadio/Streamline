@@ -98,6 +98,60 @@ async fn a_certificate_for_another_name_is_a_certificate_error() {
     assert_no_request_went_out(&server).await;
 }
 
+/// The stream of dev-inspect's `slow_sink` relay: it connects to another address than the one of
+/// its server and still goes by the host name it was configured with.
+#[cfg(debug_assertions)]
+mod connect_address {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use super::*;
+
+    /// The name that a `Certificate::ForAnotherName` certificate is valid for.
+    const CERTIFICATE_NAME: &str = "radio.example";
+
+    /// Port 1 is the server's, as configured, and nothing listens there: the stream has to dial
+    /// the address that the test server is on.
+    fn config_for(server: &FakeServer) -> IcecastConfig {
+        IcecastConfig {
+            host: CERTIFICATE_NAME.to_owned(),
+            connect_address: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, server.port))),
+            ..tls_config(1)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_dials_its_connect_address_and_checks_the_certificate_against_its_host() {
+        let (server, root) = FakeServer::start_tls(
+            Answer::Reply(CONTINUE.to_vec()),
+            Certificate::ForAnotherName,
+        )
+        .await;
+
+        let mut client = IcecastClient::connect_trusting(&config_for(&server), &[root])
+            .await
+            .unwrap();
+        client.send(b"abc").await.unwrap();
+
+        eventually("the audio", || server.recorded().body == b"abc").await;
+        let head = server.recorded().head.clone();
+        assert!(head.contains("Host: radio.example:1\r\n"), "{head}");
+    }
+
+    /// The certificate is valid for the address the stream dials, which is the name a stream that
+    /// checked the wrong one would accept.
+    #[tokio::test]
+    async fn a_certificate_for_the_connect_address_and_not_for_the_host_is_refused() {
+        let (server, root) =
+            FakeServer::start_tls(Answer::Reply(CONTINUE.to_vec()), Certificate::Valid).await;
+
+        assert_certificate_error(
+            IcecastClient::connect_trusting(&config_for(&server), &[root]).await,
+        );
+
+        assert_no_request_went_out(&server).await;
+    }
+}
+
 /// A server that takes the connection and writes `bytes` at once, without a handshake. It reads
 /// until the client hangs up: closing with the client's bytes unread resets the connection, and
 /// Windows then drops what the client hadn't read yet.

@@ -139,13 +139,8 @@ impl SlowSink {
 mod tests {
     use std::time::Instant;
 
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
-    use rustls::ServerConfig;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use secrecy::SecretString;
-    use streamline_stream::{IcecastClient, StreamError};
     use tokio::sync::mpsc;
-    use tokio_rustls::TlsAcceptor;
 
     use super::*;
 
@@ -166,7 +161,6 @@ mod tests {
             bitrate_kbps: 128,
             sample_rate: 48_000,
             channels: 2,
-            #[cfg(debug_assertions)]
             connect_address: None,
         }
     }
@@ -188,74 +182,6 @@ mod tests {
         assert_ne!(relay_address.port(), server_port);
         let client = TcpStream::connect(relay_address).await.unwrap();
         (client, arrivals, relay.unwrap())
-    }
-
-    /// The host of the TLS streams below. The test server runs on 127.0.0.1, and its certificate
-    /// names this host or another, never the relay's address unless a test says so.
-    const SERVER_HOST: &str = "localhost";
-
-    fn tls_config_for(port: u16) -> IcecastConfig {
-        IcecastConfig {
-            host: SERVER_HOST.to_owned(),
-            tls: true,
-            ..config_for(port)
-        }
-    }
-
-    /// An Icecast-like server on 127.0.0.1 that speaks TLS with a certificate that is valid for
-    /// `certificate_name` only. It answers the request of a source with `100 Continue` and counts
-    /// the audio after it. Returns its port, and the root that makes a client trust the certificate.
-    async fn tls_server(certificate_name: &str) -> (u16, Vec<u8>, mpsc::UnboundedReceiver<usize>) {
-        let mut authority_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        authority_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        authority_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let authority_key = KeyPair::generate().unwrap();
-        let authority = authority_params.self_signed(&authority_key).unwrap();
-        let server_key = KeyPair::generate().unwrap();
-        let server_certificate = CertificateParams::new(vec![certificate_name.to_owned()])
-            .unwrap()
-            .signed_by(
-                &server_key,
-                &Issuer::from_params(&authority_params, &authority_key),
-            )
-            .unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls_config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(server_certificate.der().to_vec())],
-                PrivateKeyDer::from(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
-            )
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(tls_config));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (arrived, arrivals) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                let Ok(mut connection) = acceptor.accept(socket).await else {
-                    continue;
-                };
-                let mut head = Vec::new();
-                let mut buffer = [0; 4096];
-                while !head.ends_with(b"\r\n\r\n") {
-                    let Ok(count @ 1..) = connection.read(&mut buffer).await else {
-                        return;
-                    };
-                    head.extend_from_slice(&buffer[..count]);
-                }
-                connection
-                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                    .await
-                    .unwrap();
-                while let Ok(count @ 1..) = connection.read(&mut buffer).await {
-                    let _ = arrived.send(count);
-                }
-            }
-        });
-        (port, authority.der().to_vec(), arrivals)
     }
 
     /// The bytes that arrive within `within`, stopping once `expected` are in.
@@ -361,38 +287,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tls_stream_through_the_relay_checks_the_certificate_against_its_server() {
-        let (server_port, root, mut audio) = tls_server(SERVER_HOST).await;
+    async fn the_stream_keeps_its_host_and_port_and_connects_to_the_relay() {
         let slow_sink = SlowSink::default();
         slow_sink.set(None);
-        let (routed, _relay) = slow_sink.route(tls_config_for(server_port)).await.unwrap();
+        let config = IcecastConfig {
+            host: "radio.example".to_owned(),
+            tls: true,
+            ..config_for(8_443)
+        };
 
-        let mut client = IcecastClient::connect_trusting(&routed, &[root])
-            .await
-            .unwrap();
-        client.send(&[7; 1_000]).await.unwrap();
+        let (routed, relay) = slow_sink.route(config).await.unwrap();
 
         assert_eq!(
-            arrived(&mut audio, 1_000, Duration::from_secs(2)).await,
-            1_000
+            (routed.host.as_str(), routed.port),
+            ("radio.example", 8_443)
         );
-    }
-
-    /// The certificate is valid for the address the relay listens on, which is where a stream
-    /// that checked the wrong name would be looking.
-    #[tokio::test]
-    async fn a_certificate_for_another_name_is_still_refused_through_the_relay() {
-        let (server_port, root, _audio) = tls_server("127.0.0.1").await;
-        let slow_sink = SlowSink::default();
-        slow_sink.set(None);
-        let (routed, _relay) = slow_sink.route(tls_config_for(server_port)).await.unwrap();
-
-        let outcome = IcecastClient::connect_trusting(&routed, &[root]).await;
-
-        assert!(
-            matches!(outcome, Err(StreamError::Certificate(_))),
-            "expected a certificate error, got {:?}",
-            outcome.err()
-        );
+        assert!(routed.tls);
+        let relay_address = routed.connect_address.unwrap();
+        assert_eq!(relay_address.ip(), Ipv4Addr::LOCALHOST);
+        assert_ne!(relay_address.port(), 8_443);
+        assert!(relay.is_some());
     }
 }

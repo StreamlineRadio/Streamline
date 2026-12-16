@@ -84,11 +84,17 @@ describe('HostStore', () => {
 		expect(store.state('host', DIALOGS)).toEqual({ open: [] });
 	});
 
-	it('acknowledges the live values it has no use for yet', async () => {
-		await new HostStore().connect();
+	it('holds the live values on top of the state and acknowledges each batch', async () => {
+		const store = new HostStore();
+		await store.connect();
+		lastSubscription().onMessage.onmessage([snapshot(1, [{ id: 0 }])]);
+		storeAck.mockClear();
 
-		lastSubscription().onLive.onmessage([]);
+		lastSubscription().onLive.onmessage([
+			{ instance: 'host', interface: DIALOGS, field: 'position', value: 12 }
+		]);
 
+		expect(store.state('host', DIALOGS)).toEqual({ open: [{ id: 0 }], position: 12 });
 		expect(storeAck).toHaveBeenCalledExactlyOnceWith('live');
 	});
 });

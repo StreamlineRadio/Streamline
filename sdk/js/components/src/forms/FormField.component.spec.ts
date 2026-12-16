@@ -15,4 +15,13 @@ describe('FormField', () => {
 		const { container } = render(FormField, { label: 'L', children: childrenSnippet });
 		expect(container.querySelector('input')).toBeTruthy();
 	});
+
+	it('shows the error under the input', () => {
+		const { getByText } = render(FormField, {
+			label: 'L',
+			error: 'The port is missing',
+			children: childrenSnippet
+		});
+		expect(getByText('The port is missing')).toBeTruthy();
+	});
 });

@@ -1,14 +1,17 @@
 <script lang="ts">
 	import { StatusBar } from '@streamline/components';
+	import { Encoders } from '@streamline/module-encoders';
 	import { onMount } from 'svelte';
 	import { commands, type OpenDialog, type OpenToast } from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
 	import { HostStore } from './lib/store.svelte';
+	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
 	import ToastHost from './lib/ToastHost.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
 
 	const store = new HostStore();
+	const encoders = encodersHost(store);
 	const openDialogs = $derived(
 		(store.state('host', 'streamline:dialogs@1')?.open ?? []) as OpenDialog[]
 	);
@@ -58,7 +61,13 @@
 		</label>
 	</header>
 	<main class="relative isolate flex-1">
-		<WindowManager {snapWindows} />
+		<WindowManager {snapWindows}>
+			{#snippet content(moduleWindow)}
+				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
+					<Encoders host={encoders} />
+				{/if}
+			{/snippet}
+		</WindowManager>
 	</main>
 	<StatusBar {version} />
 </div>

@@ -33,4 +33,19 @@ describe('TextField', () => {
 		});
 		expect(container.querySelector('input[type="password"]')!.className).toContain('font-mono');
 	});
+
+	it('marks the input invalid and shows the error', () => {
+		const { getByText, container } = render(TextField, {
+			label: 'Host',
+			value: '',
+			error: 'The host is missing'
+		});
+		expect(getByText('The host is missing')).toBeTruthy();
+		expect(container.querySelector('input')).toHaveAttribute('aria-invalid', 'true');
+	});
+
+	it('leaves the input valid without an error', () => {
+		const { container } = render(TextField, { label: 'Host', value: '' });
+		expect(container.querySelector('input')).not.toHaveAttribute('aria-invalid');
+	});
 });

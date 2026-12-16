@@ -1,10 +1,11 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 
 const {
 	appVersion,
 	layoutActive,
+	encoderList,
 	dialogAnswer,
 	dialogShown,
 	toastClose,
@@ -15,6 +16,7 @@ const {
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
 	layoutActive: vi.fn(),
+	encoderList: vi.fn(),
 	dialogAnswer: vi.fn(),
 	dialogShown: vi.fn(),
 	toastClose: vi.fn(),
@@ -28,6 +30,7 @@ vi.mock('./lib/bindings', () => ({
 	commands: {
 		appVersion,
 		layoutActive,
+		encoderList,
 		dialogAnswer,
 		dialogShown,
 		toastClose,
@@ -36,6 +39,7 @@ vi.mock('./lib/bindings', () => ({
 		settingsSet
 	}
 }));
+vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({
 	Channel: class {
 		onmessage: (payload: unknown) => void = () => {};
@@ -110,6 +114,82 @@ describe('App', () => {
 
 		const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
 		expect(screen.getByRole('main')).toContainElement(moduleWindow);
+	});
+
+	it('shows the encoders module in its window, with the status from the host store', async () => {
+		encoderList.mockResolvedValue([
+			{
+				name: 'Main stream',
+				encoderId: 'main',
+				bitrateKbps: 128,
+				sampleRate: 44100,
+				channels: 2,
+				host: 'radio.example',
+				port: 8000,
+				mount: '/live',
+				username: null,
+				passwordRef: 'encoder:main',
+				publicListing: false,
+				streamName: null,
+				description: null,
+				genre: null,
+				url: null
+			}
+		]);
+		layoutActive.mockResolvedValue({
+			id: 'main',
+			name: 'Main',
+			isActive: true,
+			createdAt: 0,
+			updatedAt: 0,
+			instances: [
+				{
+					id: 'encoders-1',
+					moduleId: 'streamline.encoders',
+					title: 'Encoders',
+					x: 10,
+					y: 10,
+					width: 400,
+					height: 300,
+					zIndex: 1,
+					minimized: false,
+					settingsJson: '{}'
+				}
+			]
+		});
+		render(App);
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+
+		subscriptions[0][0].onmessage([
+			{
+				kind: 'snapshot',
+				epoch: 1,
+				seq: 1,
+				entries: [
+					{
+						instance: 'main',
+						interface: 'streamline:encoder@1',
+						state: {
+							state: 'failed',
+							lastError: 'auth',
+							bytes: 0,
+							secondsEncoded: 0,
+							bitrateKbps: 128,
+							listeners: null,
+							dropoutsPcm: 0,
+							dropoutsNet: 0,
+							bufferedSeconds: 0
+						}
+					}
+				]
+			}
+		]);
+
+		const moduleWindow = await screen.findByRole('region', { name: 'Encoders' });
+		expect(await within(moduleWindow).findByText('Main stream')).toBeInTheDocument();
+		expect(
+			await within(moduleWindow).findByText('The server refused the user name or password.')
+		).toBeInTheDocument();
 	});
 
 	it('fills the window with the theme background', () => {

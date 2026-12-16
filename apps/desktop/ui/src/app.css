@@ -1,6 +1,8 @@
 @import 'tailwindcss';
+@import '@fortawesome/fontawesome-svg-core/styles.css';
 @plugin '@tailwindcss/forms';
 @source '../../../../sdk/js/components/src';
+@source '../../../../modules/encoders/src';
 
 @layer base {
 	* {

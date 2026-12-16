@@ -1,0 +1,45 @@
+{
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"library_search": "Search songs",
+	"library_search_placeholder": "Title, artist, album or path",
+	"library_add_folder": "Add a folder",
+	"library_folders": "Folders",
+	"library_scan_again": "Scan again",
+	"library_scan_counting": "Looking for songs",
+	"library_scan_progress": "Scanning {scanned} of {total}",
+	"library_remove": "Remove",
+	"library_remove_title": "Remove {name} from the library?",
+	"library_remove_message": "Its songs no longer show up here. The files in {path} stay where they are.",
+	"library_cancel": "Cancel",
+	"library_songs": "Songs",
+	"library_song_count": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} song",
+				"countPlural=*": "{total} songs"
+			}
+		}
+	],
+	"library_song_count_capped": "First {shown} of {total} songs. Search to find the others.",
+	"library_empty_title": "No songs yet",
+	"library_empty_hint": "Add a folder with music to fill the library.",
+	"library_empty_scanning": "The songs show up here once the scan is done.",
+	"library_empty_folders": "There are no songs in these folders.",
+	"library_no_matches": "No songs match this search.",
+	"library_search_failed": "The search didn't work. Change the text to try again.",
+	"library_dismiss": "Dismiss",
+	"library_pick_failed": "The folder picker didn't open.",
+	"library_not_a_folder": "There is no folder at {path}.",
+	"library_network_path": "{path} is on the network. Give it a drive letter first, then add that drive.",
+	"library_unknown_folder": "{path} is no longer in the library.",
+	"library_scan_refused": "{path} can't be scanned right now. Scan it again in a moment.",
+	"library_add_failed": "Couldn't add {path} to the library.",
+	"library_scan_failed": "Couldn't scan {path}.",
+	"library_remove_failed": "Couldn't remove {path} from the library.",
+	"library_load_playing": "The deck is playing, so it won't load another song. Pause the song or fade it out first.",
+	"library_load_no_engine": "There is no audio engine, so the deck can't load a song.",
+	"library_load_unknown_song": "{title} is no longer in the library.",
+	"library_load_failed": "Couldn't load {title}."
+}

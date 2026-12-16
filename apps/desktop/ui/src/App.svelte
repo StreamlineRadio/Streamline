@@ -5,6 +5,7 @@
 	import DialogHost from './lib/DialogHost.svelte';
 	import { HostStore } from './lib/store.svelte';
 	import DeckWindow from './modules/DeckWindow.svelte';
+	import LibraryWindow from './modules/LibraryWindow.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
 
@@ -59,6 +60,8 @@
 			{#snippet content(moduleInstance)}
 				{#if moduleInstance.moduleId === 'deck'}
 					<DeckWindow {store} />
+				{:else if moduleInstance.moduleId === 'library'}
+					<LibraryWindow {store} />
 				{/if}
 			{/snippet}
 		</WindowManager>

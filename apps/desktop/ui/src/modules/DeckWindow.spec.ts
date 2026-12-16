@@ -214,6 +214,39 @@ describe('DeckWindow', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
+	it('drops the message of an earlier load once another song is in the deck', async () => {
+		render(DeckWindow, { store: await connectedStore() });
+		const patchSong = (currentSong: unknown) =>
+			sequenced({ kind: 'patch', instance: 'deck', interface: DECK, changes: { currentSong } });
+		const loadFailed = sequenced({
+			kind: 'event',
+			instance: 'deck',
+			interface: DECK,
+			event: 'loadFailed',
+			payload: { reason: 'empty', file: 'empty.mp3' }
+		});
+		hostSends([loadFailed, patchSong(null)]);
+		await tick();
+		expect(screen.getByRole('alert')).toBeInTheDocument();
+
+		hostSends([patchSong({ id: 'a1', title: 'From the library', artist: null, album: null })]);
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+
+		hostSends([
+			patchSong({ id: 'b2', title: 'The next one', artist: null, album: null }),
+			sequenced({
+				kind: 'event',
+				instance: 'deck',
+				interface: DECK,
+				event: 'loadFailed',
+				payload: { reason: 'missing', file: 'gone.mp3' }
+			})
+		]);
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent(/gone\.mp3/);
+	});
+
 	it('loads the first file dropped on it', async () => {
 		const { container } = render(DeckWindow, { store: await connectedStore() });
 		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));

@@ -1,0 +1,45 @@
+{
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"library_search": "Nummers zoeken",
+	"library_search_placeholder": "Titel, artiest, album of pad",
+	"library_add_folder": "Map toevoegen",
+	"library_folders": "Mappen",
+	"library_scan_again": "Opnieuw scannen",
+	"library_scan_counting": "Nummers zoeken",
+	"library_scan_progress": "{scanned} van {total} gescand",
+	"library_remove": "Verwijderen",
+	"library_remove_title": "{name} uit de bibliotheek verwijderen?",
+	"library_remove_message": "De nummers staan dan niet meer in deze lijst. De bestanden in {path} blijven staan.",
+	"library_cancel": "Annuleren",
+	"library_songs": "Nummers",
+	"library_song_count": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} nummer",
+				"countPlural=*": "{total} nummers"
+			}
+		}
+	],
+	"library_song_count_capped": "Eerste {shown} van {total} nummers. Zoek om de andere te vinden.",
+	"library_empty_title": "Nog geen nummers",
+	"library_empty_hint": "Voeg een map met muziek toe om de bibliotheek te vullen.",
+	"library_empty_scanning": "De nummers verschijnen hier zodra de scan klaar is.",
+	"library_empty_folders": "Er staan geen nummers in deze mappen.",
+	"library_no_matches": "Geen nummers gevonden.",
+	"library_search_failed": "Het zoeken is mislukt. Pas de tekst aan om het opnieuw te proberen.",
+	"library_dismiss": "Sluiten",
+	"library_pick_failed": "Het venster om een map te kiezen ging niet open.",
+	"library_not_a_folder": "Er is geen map op {path}.",
+	"library_network_path": "{path} staat op het netwerk. Geef de map eerst een stationsletter en voeg dan dat station toe.",
+	"library_unknown_folder": "{path} staat niet meer in de bibliotheek.",
+	"library_scan_refused": "{path} kan nu niet worden gescand. Scan de map straks opnieuw.",
+	"library_add_failed": "Kan {path} niet aan de bibliotheek toevoegen.",
+	"library_scan_failed": "Kan {path} niet scannen.",
+	"library_remove_failed": "Kan {path} niet uit de bibliotheek verwijderen.",
+	"library_load_playing": "Het deck speelt, dus er wordt geen ander nummer geladen. Pauzeer het nummer of fade het eerst uit.",
+	"library_load_no_engine": "Er is geen audio-engine, dus het deck kan geen nummer laden.",
+	"library_load_unknown_song": "{title} staat niet meer in de bibliotheek.",
+	"library_load_failed": "Kan {title} niet laden."
+}

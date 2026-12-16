@@ -22,4 +22,26 @@ describe('OnAirIndicator', () => {
 		const { container } = render(OnAirIndicator, { active: false });
 		expect(container.querySelector('.animate-pulse')).toBeNull();
 	});
+
+	it('stops the pulse for people who prefer reduced motion', () => {
+		const { container } = render(OnAirIndicator, { active: true });
+		expect(container.querySelector('.animate-pulse')).toHaveClass('motion-reduce:animate-none');
+	});
+
+	it('announces the change politely, without interrupting', async () => {
+		const { getByRole, queryByRole, rerender } = render(OnAirIndicator, { active: false });
+		const indicator = getByRole('status');
+		expect(indicator).toHaveTextContent('OFF AIR');
+
+		await rerender({ active: true });
+
+		expect(getByRole('status')).toBe(indicator);
+		expect(indicator).toHaveTextContent('ON AIR');
+		expect(queryByRole('alert')).toBeNull();
+	});
+
+	it('keeps the lamp out of the announcement, since the text says it', () => {
+		const { container } = render(OnAirIndicator, { active: true });
+		expect(container.querySelector('.rounded-full')).toHaveAttribute('aria-hidden', 'true');
+	});
 });

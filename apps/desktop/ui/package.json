@@ -40,7 +40,9 @@
 		"vitest": "^5.1.2"
 	},
 	"dependencies": {
+		"@fortawesome/fontawesome-svg-core": "^7.3.1",
 		"@streamline/components": "workspace:*",
+		"@streamline/module-encoders": "workspace:*",
 		"@streamline/module-deck": "workspace:*",
 		"@tauri-apps/api": "^2.13.0",
 		"interactjs": "^1.10.29"

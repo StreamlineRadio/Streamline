@@ -96,17 +96,18 @@ describe('HostStore', () => {
 		expect(store.state('host', DIALOGS)).toEqual({ open: [] });
 	});
 
-	it('holds the live values and acknowledges each batch of them', async () => {
+	it('holds the live values on top of the state and acknowledges each batch', async () => {
 		const store = new HostStore();
 		await store.connect();
-		lastSubscription().onMessage.onmessage([snapshot(1)]);
+		lastSubscription().onMessage.onmessage([snapshot(1, [{ id: 0 }])]);
+		storeAck.mockClear();
 
 		lastSubscription().onLive.onmessage([
-			{ instance: 'host', interface: DIALOGS, field: 'position', value: 2 }
+			{ instance: 'host', interface: DIALOGS, field: 'position', value: 12 }
 		]);
 
-		expect(store.state('host', DIALOGS)).toEqual({ open: [], position: 2 });
-		expect(storeAck).toHaveBeenLastCalledWith('live');
+		expect(store.state('host', DIALOGS)).toEqual({ open: [{ id: 0 }], position: 12 });
+		expect(storeAck).toHaveBeenCalledExactlyOnceWith('live');
 	});
 
 	it('hands the events of an instance to its listeners until they stop listening', async () => {

@@ -682,6 +682,7 @@ mod tests {
 
     use streamline_audio::backend::Backend;
     use streamline_core::health::Health;
+    use streamline_core::settings::AudioHost;
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
 
@@ -740,6 +741,7 @@ mod tests {
             );
             let engine = audio::start(
                 Ok(Backend::Null),
+                AudioHost::Auto,
                 None,
                 &store,
                 &toasts,

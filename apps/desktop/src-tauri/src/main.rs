@@ -2,6 +2,7 @@
 
 mod audio;
 mod deck;
+mod encoder_configs;
 mod encoders;
 mod file_drop;
 mod ipc;
@@ -37,7 +38,7 @@ use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::quit::QuitConfirmation;
 use streamline_core::secrets::{OsKeychain, Secrets};
-use streamline_core::settings::Settings;
+use streamline_core::settings::{AudioHost, Settings};
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_db::Writer;
@@ -47,6 +48,7 @@ use tauri::Manager;
 
 use crate::audio::AudioEngine;
 use crate::deck::DeckControl;
+use crate::encoder_configs::EncoderConfigs;
 use crate::encoders::Encoders;
 use crate::file_drop::DroppedFiles;
 #[cfg(debug_assertions)]
@@ -59,6 +61,12 @@ static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisable
 
 fn main() {
     let context = tauri::generate_context!();
+    #[cfg(debug_assertions)]
+    let context = {
+        let mut context = context;
+        plugins::allow_mcp_helper_scripts(context.config_mut());
+        context
+    };
     let paths =
         AppPaths::resolve(&context.config().identifier).expect("no app data folder for this user");
     let log_guard = logging::init(&paths.logs())
@@ -107,6 +115,11 @@ fn main() {
         .expect("the secrets setting loads"),
     );
 
+    let encoder_configs = Arc::new(EncoderConfigs::new(
+        Arc::clone(&db_writer),
+        streamline_db::open(&paths.db()).expect("the database opens"),
+    ));
+
     let store = Arc::new(Store::new(store_epoch()));
     let settings = Arc::new(
         Settings::open(
@@ -118,7 +131,7 @@ fn main() {
     );
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
     let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
-    let on_air = Arc::new(OnAir::default());
+    let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));
     health.set_pool(&background_pool);
@@ -141,6 +154,7 @@ fn main() {
     let audio_engine = deck.as_ref().and_then(|deck| {
         start_audio(
             Backend::from_env(),
+            settings.audio_host().expect("the settings load"),
             &lifecycle,
             &store,
             &toasts,
@@ -154,11 +168,12 @@ fn main() {
     let encoders = start_encoders(
         &lifecycle,
         Encoders::new(
-            audio_engine,
+            audio_engine.clone(),
             Arc::clone(&secrets),
             Arc::clone(&health),
             Arc::clone(&toasts),
             Arc::clone(&on_air),
+            Arc::clone(&store),
             runtime.handle().clone(),
         ),
     );
@@ -211,6 +226,8 @@ fn main() {
         .manage(health)
         .manage(secrets)
         .manage(encoders)
+        .manage(audio_engine)
+        .manage(encoder_configs)
         .manage(deck)
         .manage(dropped_files)
         .manage(settings)
@@ -249,16 +266,17 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-/// Starts the engine, and stops it at quit, after the encoders.
+/// Starts the engine on the chosen audio host, and stops it at quit, after the encoders.
 fn start_audio(
     backend: Result<Backend, UnknownBackend>,
+    host: AudioHost,
     lifecycle: &Lifecycle,
     store: &Arc<Store>,
-    toasts: &Toasts,
+    toasts: &Arc<Toasts>,
     health: &Health,
     player: Arc<streamline_audio::player::PlayerHandle>,
 ) -> Option<Arc<AudioEngine>> {
-    let audio_engine = audio::start(backend, None, store, toasts, health, player);
+    let audio_engine = audio::start(backend, host, None, store, toasts, health, player);
     lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", {
         let audio_engine = audio_engine.clone();
         move || {
@@ -425,9 +443,10 @@ mod tests {
         let store = Arc::new(Store::new(1));
         audio::start(
             Ok(Backend::Null),
+            AudioHost::Auto,
             None,
             &store,
-            &Toasts::new(Arc::clone(&store)),
+            &Arc::new(Toasts::new(Arc::clone(&store))),
             &Health::new(Arc::clone(&store)),
             audio::silent_player(),
         )

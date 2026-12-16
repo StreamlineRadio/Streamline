@@ -65,6 +65,28 @@ describe('StatusBar', () => {
 		expect(getByText('2 encoders active')).toBeTruthy();
 	});
 
+	it('shows OFF AIR until the host says the app is on air', () => {
+		const { getByText } = render(StatusBar, { version: '1.2.3' });
+		expect(getByText('OFF AIR')).toBeTruthy();
+	});
+
+	it('shows ON AIR when the host says so, whatever the encoder statuses say', () => {
+		const { getByText } = render(StatusBar, {
+			version: '1.2.3',
+			onAir: true,
+			encoderStatuses: [{ status: 'error' }]
+		});
+		expect(getByText('ON AIR')).toBeTruthy();
+	});
+
+	it('stays off air for an encoder that is only connecting', () => {
+		const { getByText } = render(StatusBar, {
+			version: '1.2.3',
+			encoderStatuses: [{ status: 'connecting' }]
+		});
+		expect(getByText('OFF AIR')).toBeTruthy();
+	});
+
 	it('shows CPU usage rounded to a whole percent', () => {
 		const { getByText } = render(StatusBar, { version: '1.2.3', cpuUsage: 41.6 });
 		expect(getByText('CPU: 42%')).toBeTruthy();

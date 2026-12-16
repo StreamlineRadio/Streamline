@@ -11,12 +11,14 @@ use std::process::Command;
 /// and the check on the debug binary catches a rename), and the name of one of its fault injection
 /// methods. The MCP bridge's permission names stay in release builds, because tauri-build reads
 /// the permissions of every dependency. Its code is what must not: the log line is from its
-/// setup, the other from the script it injects into every webview.
-const DEBUG_ONLY_MARKERS: [&str; 4] = [
+/// setup, the other from the script it injects into every webview. The last is one of the two script
+/// hashes that debug builds add to the CSP, so the release CSP can't carry them.
+const DEBUG_ONLY_MARKERS: [&str; 5] = [
     "dev-inspect.json",
     "stall_db_writer",
     "MCP Bridge plugin initialized",
     "__MCP_BRIDGE_READY__",
+    "sha256-I2KxjlB5CwmlQpAHy3zK6NyrHfAaPWmXq7urP+/ohLg=",
 ];
 
 fn contains(binary: &[u8], needle: &str) -> bool {

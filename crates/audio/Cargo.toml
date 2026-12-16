@@ -20,10 +20,13 @@ streamline-media = { path = "../media" }
 thiserror = "2"
 tracing = "0.1"
 
-# PulseAudio is a pure Rust client and works against PipeWire's pulse server. The `pipewire` feature
-# links libpipewire and waits for the SPK-02 packaging check.
+# cpal tries PipeWire, then PulseAudio, then ALSA (SPK-02). The `pipewire` feature links
+# libpipewire-0.3.so.0 at load time, so the packages depend on it (#542). PulseAudio is a pure Rust
+# client that also works against PipeWire's pulse server.
 [target.'cfg(target_os = "linux")'.dependencies]
-cpal = { version = "0.18.2", features = ["pulseaudio"] }
+cpal = { version = "0.18.2", features = ["pipewire", "pulseaudio"] }
+# The bindings cpal uses, to read the default sink from PipeWire's metadata (SPK-02).
+pipewire = { version = "0.10.1", features = ["v0_3_53"] }
 
 [dev-dependencies]
 # Tests count allocations on real-time paths instead of aborting.

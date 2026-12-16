@@ -81,6 +81,8 @@ fn icecast_config(port: u16) -> IcecastConfig {
         bitrate_kbps: 128,
         sample_rate: 48_000,
         channels: 2,
+        #[cfg(debug_assertions)]
+        connect_address: None,
     }
 }
 

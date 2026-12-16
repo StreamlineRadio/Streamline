@@ -51,5 +51,8 @@
 				: 'border-primary-700 bg-primary-800 text-primary-200 hover:border-primary-600 hover:bg-primary-700 hover:text-primary-50'
 	]}
 >
-	<FontAwesomeIcon {icon} />
+	<!-- svelte-fontawesome reads `icon` once, so a new icon needs a new component. -->
+	{#key icon}
+		<FontAwesomeIcon {icon} />
+	{/key}
 </button>

@@ -35,12 +35,15 @@ export class StoreMirror {
 		return true;
 	}
 
-	/** Live values only land in entries the sequenced messages created. */
+	/**
+	 * Sets the latest value of each live field. Live values carry no seq, so one for an entry the
+	 * mirror doesn't have (not announced yet, or removed since) is dropped.
+	 */
 	applyLive(values: LiveValue[]) {
-		for (const live of values) {
-			const entryKey = key(live.instance, live.interface);
+		for (const { instance, interface: storeInterface, field, value } of values) {
+			const entryKey = key(instance, storeInterface);
 			const entry = this.#entries.get(entryKey);
-			if (entry) this.#entries.set(entryKey, { ...entry, [live.field]: live.value });
+			if (entry) this.#entries.set(entryKey, { ...entry, [field]: value });
 		}
 	}
 

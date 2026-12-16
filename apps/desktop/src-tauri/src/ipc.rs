@@ -44,6 +44,9 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             app_version,
             dialog_answer::<R>,
             dialog_shown::<R>,
+            crate::encoder_configs::encoder_list,
+            crate::encoder_configs::encoder_save,
+            crate::encoder_configs::encoder_delete,
             crate::deck::deck_load,
             crate::deck::deck_load_file,
             crate::deck::deck_play,
@@ -62,7 +65,9 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::layouts::layout_import,
             crate::secrets::secret_store,
             crate::secrets::secret_choose_fallback,
+            crate::secrets::secret_keep_in_memory,
             crate::secrets::secret_delete,
+            crate::settings::audio_hosts,
             crate::settings::settings_get,
             crate::settings::settings_set,
             crate::state::store_ack::<R>,
@@ -75,6 +80,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::system::pick_folders::<R>,
             toast_close::<R>
         ])
+        .typ::<crate::encoders::EncoderStatusView>()
         .typ::<HealthFrame>()
         .typ::<OpenDialog>()
         .typ::<OpenToast>()

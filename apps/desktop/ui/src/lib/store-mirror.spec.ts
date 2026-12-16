@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { StoreMessage } from './bindings';
+import type { LiveValue, StoreMessage } from './bindings';
 import { StoreMirror } from './store-mirror';
 
 const DIALOGS = 'streamline:dialogs@1';
@@ -89,6 +89,31 @@ describe('StoreMirror', () => {
 		};
 		expect(mirror.apply(event)).toBe(true);
 		expect(mirror.apply(patch(6, { open: [2] }))).toBe(true);
+	});
+
+	it('sets the live values on the entry they name, next to the sequenced fields', () => {
+		const mirror = new StoreMirror();
+		mirror.apply(snapshot(4));
+		const live = (field: string, value: unknown): LiveValue => ({
+			instance: 'host',
+			interface: DIALOGS,
+			field,
+			value
+		});
+
+		mirror.applyLive([live('position', 1.5), live('open', [9])]);
+		mirror.applyLive([live('position', 2)]);
+
+		expect(mirror.state('host', DIALOGS)).toEqual({ open: [9], position: 2 });
+	});
+
+	it('drops a live value for an entry it does not have', () => {
+		const mirror = new StoreMirror();
+		mirror.apply(snapshot(4));
+
+		mirror.applyLive([{ instance: 'gone', interface: DIALOGS, field: 'position', value: 1 }]);
+
+		expect(mirror.state('gone', DIALOGS)).toBeUndefined();
 	});
 
 	it('needs a resync after a gap', () => {

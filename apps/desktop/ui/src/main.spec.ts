@@ -2,7 +2,10 @@ import { screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./lib/bindings', () => ({
-	commands: { appVersion: () => Promise.resolve('1.2.3') }
+	commands: {
+		appVersion: () => Promise.resolve('1.2.3'),
+		audioHosts: () => Promise.resolve(['auto'])
+	}
 }));
 
 function launchWithSystemLanguages(languages: string[]) {

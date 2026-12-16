@@ -2,10 +2,11 @@
 	import { StatusBar } from '@streamline/components';
 	import { Encoders } from '@streamline/module-encoders';
 	import { onMount } from 'svelte';
-	import { commands, type OpenDialog } from './lib/bindings';
+	import { commands, type OpenDialog, type OpenToast } from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
 	import { HostStore } from './lib/store.svelte';
 	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
+	import ToastHost from './lib/ToastHost.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
 
@@ -15,6 +16,9 @@
 		(store.state('host', 'streamline:dialogs@1')?.open ?? []) as OpenDialog[]
 	);
 
+	const openToasts = $derived(
+		(store.state('host', 'streamline:toasts@1')?.open ?? []) as OpenToast[]
+	);
 	const snapWindows = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.snapWindows'] !== false
 	);
@@ -68,3 +72,4 @@
 	<StatusBar {version} />
 </div>
 <DialogHost dialogs={openDialogs} />
+<ToastHost toasts={openToasts} />

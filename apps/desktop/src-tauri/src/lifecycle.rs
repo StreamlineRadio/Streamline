@@ -19,7 +19,8 @@ const MAIN_WINDOW: &str = "main";
 /// screenshot.
 const START_IN_BACKGROUND_ENV: &str = "STREAMLINE_START_IN_BACKGROUND";
 
-/// True when a debug build has `START_IN_BACKGROUND_ENV` set to `1`. Always false in release builds.
+/// True when a debug build has `START_IN_BACKGROUND_ENV` set to `1`. Always false in release
+/// builds.
 pub fn starts_in_background() -> bool {
     switch_is_on(
         cfg!(debug_assertions),
@@ -69,7 +70,8 @@ fn open_in_background<R: Runtime, M: Manager<R>>(
 }
 
 /// Showing a hidden window takes focus on macOS, so the window opens shown, just not focused. On
-/// macOS `main` also keeps the app from activating at launch.
+/// macOS `main` also passes `activate_ignoring_other_apps(false)`, so at launch the app activates
+/// only if no other app is active. A later focus request still activates it.
 #[cfg(not(target_os = "linux"))]
 fn open_in_background<R: Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'_, R, M>,
@@ -79,7 +81,8 @@ fn open_in_background<R: Runtime, M: Manager<R>>(
 
 /// A web process that crashes takes its page, and the dialog on it, with it, and starts no page
 /// load, so the page load event doesn't close the dialog. A crash counts as Cancel, like a
-/// reload. WebKitGTK is hooked here, WebView2 below and macOS in `on_web_content_process_terminate`.
+/// reload. WebKitGTK is hooked here, WebView2 below and macOS in
+/// `on_web_content_process_terminate`.
 #[cfg(target_os = "linux")]
 fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn Error>> {
     use webkit2gtk::WebViewExt;
@@ -250,7 +253,7 @@ fn ask<R: Runtime>(app: AppHandle<R>, question: Question) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::panic::resume_unwind;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -318,8 +321,9 @@ mod tests {
         }
 
         /// Runs the event loop until the app exits, while `driver` plays the user. The mock loop
-        /// handles one window message a second. A driver that fails still ends the loop, so the
-        /// test fails instead of hanging.
+        /// handles one window message a second. It can't be told to exit, and on air the app holds
+        /// a quit back, so a driver that fails panics the loop: the test then fails instead of
+        /// hanging.
         fn run(self, driver: impl FnOnce(&Driver) + Send + 'static) -> Phase {
             let exited = Arc::new(AtomicBool::new(false));
             let driver_side = Driver {
@@ -331,23 +335,48 @@ mod tests {
                 exited: Arc::clone(&exited),
             };
             let handle = self.app.handle().clone();
-            let driver = thread::spawn(move || {
-                let outcome = catch_unwind(AssertUnwindSafe(|| driver(&driver_side)));
-                let _ = driver_side.popout.destroy();
-                let _ = driver_side.main.destroy();
-                outcome
-            });
+            let driver = Arc::new(thread::spawn(move || {
+                // The mock runtime sends no event for a window that closes before its loop runs,
+                // and then never exits.
+                driver_side.wait_until("the loop running", || {
+                    driver_side.main.state::<Lifecycle>().phase() == Phase::Running
+                });
+                driver(&driver_side);
+            }));
+            let running_driver = Arc::clone(&driver);
             self.app.run_return(move |app, event| {
-                if matches!(event, RunEvent::Exit) {
-                    exited.store(true, Ordering::SeqCst);
+                match event {
+                    RunEvent::MainEventsCleared => assert!(
+                        !running_driver.is_finished(),
+                        "the driver ended before the app did"
+                    ),
+                    RunEvent::Exit => exited.store(true, Ordering::SeqCst),
+                    _ => {}
                 }
                 on_run_event(app, event);
             });
-            if let Err(failure) = driver.join().unwrap() {
+            let driver = Arc::into_inner(driver).expect("the loop dropped its handle");
+            if let Err(failure) = driver.join() {
                 resume_unwind(failure);
             }
             handle.state::<Lifecycle>().phase()
         }
+    }
+
+    fn open_dialog_ids(store: &Store) -> Vec<u32> {
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let messages = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(subscription.messages());
+        let StoreMessage::Snapshot { entries, .. } = &messages[0] else {
+            panic!("a subscription starts with a snapshot");
+        };
+        entries
+            .iter()
+            .flat_map(|entry| entry.state["open"].as_array().unwrap())
+            .map(|dialog| dialog["id"].as_u64().unwrap() as u32)
+            .collect()
     }
 
     struct Driver {
@@ -361,19 +390,7 @@ mod tests {
 
     impl Driver {
         fn open_dialog_ids(&self) -> Vec<u32> {
-            let subscription = self.store.subscribe(QUEUE_CAPACITY);
-            let messages = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap()
-                .block_on(subscription.messages());
-            let StoreMessage::Snapshot { entries, .. } = &messages[0] else {
-                panic!("a subscription starts with a snapshot");
-            };
-            entries
-                .iter()
-                .flat_map(|entry| entry.state["open"].as_array().unwrap())
-                .map(|dialog| dialog["id"].as_u64().unwrap() as u32)
-                .collect()
+            open_dialog_ids(&self.store)
         }
 
         fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
@@ -400,6 +417,15 @@ mod tests {
         fn let_the_loop_run(&self) {
             thread::sleep(Duration::from_millis(2500));
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "the driver ended before the app did")]
+    fn a_driver_that_fails_on_air_fails_its_test() {
+        QuittingApp::new().run(|driver| {
+            driver.on_air.set("main", true);
+            panic!("the driver fails");
+        });
     }
 
     #[test]
@@ -480,8 +506,29 @@ mod tests {
         );
 
         on_main_page_load(quitting.app.handle(), PageLoadEvent::Started);
-        assert!(answer.blocking_recv().is_err());
         assert!(!quitting.dialogs.answer(dialog_id, "quit".into()));
+        assert!(answer.blocking_recv().is_err());
+    }
+
+    #[test]
+    fn asking_to_quit_opens_the_dialog_and_returns_without_waiting_for_it() {
+        let quitting = QuittingApp::new();
+        quitting.on_air.set("main", true);
+        let handle = quitting.app.handle().clone();
+
+        let asking = thread::spawn(move || hold_back(&handle));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !asking.is_finished() {
+            assert!(Instant::now() < deadline, "asking to quit did not return");
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        assert!(asking.join().unwrap());
+        let [dialog_id] = open_dialog_ids(&quitting.store)[..] else {
+            panic!("one dialog is open");
+        };
+        assert!(quitting.dialogs.shown(dialog_id));
+        assert!(quitting.dialogs.answer(dialog_id, "cancel".into()));
     }
 
     #[test]

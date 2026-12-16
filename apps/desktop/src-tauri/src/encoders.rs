@@ -719,6 +719,8 @@ fn icecast_config(config: &StreamConfig, password: SecretString) -> IcecastConfi
         bitrate_kbps: config.bitrate_kbps,
         sample_rate: config.sample_rate,
         channels: config.channels,
+        #[cfg(debug_assertions)]
+        connect_address: None,
     }
 }
 
@@ -987,10 +989,14 @@ pub(crate) mod tests {
             bytes
         }
 
-        /// Whether the source hung up within the read timeout.
+        /// Whether the source hung up within the read timeout. A source that closes before it read
+        /// the response resets the connection.
         fn hung_up(mut self) -> bool {
             let mut rest = Vec::new();
-            self.reader.read_to_end(&mut rest).is_ok()
+            match self.reader.read_to_end(&mut rest) {
+                Ok(_) => true,
+                Err(err) => err.kind() == std::io::ErrorKind::ConnectionReset,
+            }
         }
     }
 
@@ -1313,7 +1319,8 @@ pub(crate) mod tests {
         }
 
         wait_until("the encoder to stop", || !host.encoders.is_running("main"));
-        assert_eq!(host.tap_ids(), Vec::<u64>::new());
+        // The tap goes after the encoder is out of the running ones.
+        wait_until("the tap to go", || host.tap_ids().is_empty());
         assert!(!host.on_air.is_on_air());
         if let Ok(source) = sources.recv_timeout(Duration::from_secs(1)) {
             assert!(source.hung_up());

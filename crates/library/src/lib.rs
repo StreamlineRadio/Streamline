@@ -23,12 +23,13 @@ pub use streamline_media::ReadGate;
 /// added, and `revision` changes whenever a search may find other songs than before.
 pub const LIBRARY_INTERFACE: &str = "streamline:library@1";
 
-/// Why [`Library::add_folder`] failed.
+/// Why [`Library::add_folder`] or [`Library::rescan`] failed.
 #[derive(Debug, thiserror::Error)]
-pub enum AddFolderError {
+pub enum FolderError {
     #[error(transparent)]
     Database(#[from] Error),
-    /// The folder is saved. Its scan can be started with [`Library::scan`].
+    /// The folder is saved. Its scan can be started with [`Library::scan`], and starts by itself
+    /// the next time the library opens.
     #[error("the folder is saved, but its scan cannot start: {0}")]
     ScanRefused(#[from] QueueFull),
 }
@@ -76,8 +77,9 @@ impl Shared {
 }
 
 impl Library {
-    /// Publishes the saved folders. `reader` is a connection of its own to the database the writer
-    /// writes to.
+    /// Publishes the saved folders, and scans the ones whose last scan didn't get to its end, such
+    /// as when the app quit. `reader` is a connection of its own to the database the writer writes
+    /// to.
     pub fn new(
         reader: Connection,
         writer: Arc<Writer>,
@@ -93,6 +95,7 @@ impl Library {
                 .field("revision", FieldType::Number),
         );
         let folders = library_folders::list(&reader)?;
+        let unfinished = library_folders::list_unfinished(&reader)?;
         let shared = Arc::new(Shared {
             reader: Mutex::new(reader),
             writer,
@@ -103,16 +106,22 @@ impl Library {
         });
         shared.publish("folders", json!(folders));
         shared.publish("revision", json!(0));
-        Ok(Self {
+        let library = Self {
             shared,
             pool,
             folders: tokio::sync::Mutex::new(folders),
-        })
+        };
+        for folder in unfinished {
+            if let Err(err) = library.scan(&folder) {
+                tracing::warn!(%err, "an unfinished library scan cannot start");
+            }
+        }
+        Ok(library)
     }
 
     /// Saves the folder, and once that is committed, starts scanning it. A folder that is already
     /// there is only scanned again.
-    pub async fn add_folder(&self, folder: &str) -> Result<(), AddFolderError> {
+    pub async fn add_folder(&self, folder: &str) -> Result<(), FolderError> {
         let mut folders = self.folders.lock().await;
         let path = folder.to_owned();
         let added_at = now_millis();
@@ -150,11 +159,17 @@ impl Library {
 
     /// Scans a folder of the library again, see [`Library::scan`]. False when it isn't one, which
     /// it no longer is while it is being removed.
-    pub async fn rescan(&self, folder: &str) -> Result<bool, QueueFull> {
+    pub async fn rescan(&self, folder: &str) -> Result<bool, FolderError> {
         let folders = self.folders.lock().await;
         if !folders.iter().any(|known| known == folder) {
             return Ok(false);
         }
+        let path = folder.to_owned();
+        let saved = self
+            .shared
+            .writer
+            .write(move |conn| library_folders::set_scan_finished(conn, &path, false))?;
+        committed(saved).await?;
         self.scan(folder)?;
         Ok(true)
     }
@@ -254,7 +269,7 @@ mod testing {
         pub read_gate: Arc<ReadGate>,
         pub reader: Connection,
         pub music: PathBuf,
-        _dir: TempDir,
+        dir: TempDir,
     }
 
     impl TestLibrary {
@@ -290,8 +305,26 @@ mod testing {
                 read_gate,
                 reader: streamline_db::open(&db_path).unwrap(),
                 music,
-                _dir: dir,
+                dir,
             }
+        }
+
+        /// Quits and starts the app again, on the same database. The subscription is from before
+        /// the library opened.
+        pub fn restart(&mut self) -> Subscription {
+            self.pool.shutdown();
+            self.pool = BackgroundPool::new();
+            self.store = Arc::new(Store::new(1));
+            let subscription = self.subscribe();
+            self.library = Library::new(
+                streamline_db::open(&self.dir.path().join("streamline.db")).unwrap(),
+                Arc::clone(&self.writer),
+                Arc::clone(&self.store),
+                self.pool.clone(),
+                Arc::clone(&self.read_gate),
+            )
+            .unwrap();
+            subscription
         }
 
         pub fn folder(&self) -> &str {
@@ -447,6 +480,7 @@ mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::Path;
     use std::thread;
     use std::time::Duration;
@@ -458,7 +492,7 @@ mod tests {
     use streamline_db::song_search::{SearchPage, SearchQuery, SortDirection, SortField};
 
     use crate::testing::{TestLibrary, block_on, wait};
-    use crate::{AddFolderError, LIBRARY_INTERFACE, MAX_SEARCH_TERMS};
+    use crate::{FolderError, LIBRARY_INTERFACE, MAX_SEARCH_TERMS};
 
     fn search_all() -> SearchQuery {
         SearchQuery {
@@ -524,7 +558,7 @@ mod tests {
 
         let added = block_on(test.library.add_folder(test.folder()));
 
-        assert!(matches!(added, Err(AddFolderError::ScanRefused(QueueFull))));
+        assert!(matches!(added, Err(FolderError::ScanRefused(QueueFull))));
         assert_eq!(
             library_folders::list(&test.reader).unwrap(),
             [test.folder()]
@@ -613,14 +647,108 @@ mod tests {
         let song = test.create("new.mp3", b"audio");
 
         let subscription = test.subscribe();
-        assert_eq!(block_on(test.library.rescan(test.folder())), Ok(true));
+        assert!(block_on(test.library.rescan(test.folder())).unwrap());
         test.wait_for_scan(&subscription);
         assert!(test.song(&song).is_some());
 
-        assert_eq!(block_on(test.library.rescan("/elsewhere")), Ok(false));
+        assert!(!block_on(test.library.rescan("/elsewhere")).unwrap());
         block_on(test.library.remove_folder(test.folder())).unwrap();
-        assert_eq!(block_on(test.library.rescan(test.folder())), Ok(false));
+        assert!(!block_on(test.library.rescan(test.folder())).unwrap());
         assert_eq!(test.scan_state(), None);
+    }
+
+    #[test]
+    fn a_scan_the_app_quits_on_finishes_at_the_next_start() {
+        let mut test = TestLibrary::new();
+        let song = test.create("a.mp3", b"audio");
+        // The scan waits for the deck before it reads the folder.
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        block_on(test.library.add_folder(test.folder())).unwrap();
+        test.wait_for_scanning(&subscription, true);
+        thread::scope(|scope| {
+            scope.spawn(|| test.pool.shutdown());
+            while !test.pool.is_shutting_down() {
+                thread::yield_now();
+            }
+            drop(busy);
+        });
+        assert!(test.song(&song).is_none());
+
+        let subscription = test.restart();
+
+        test.wait_for_scan(&subscription);
+        assert!(test.song(&song).is_some());
+    }
+
+    #[test]
+    fn a_folder_that_waits_to_be_scanned_again_when_the_app_quits_is_scanned_at_the_next_start() {
+        let mut test = TestLibrary::new();
+        let subscription = test.subscribe();
+        block_on(test.library.add_folder(test.folder())).unwrap();
+        test.wait_for_scan(&subscription);
+        let song = test.create("new.mp3", b"audio");
+        test.pool.shutdown();
+        assert!(block_on(test.library.rescan(test.folder())).unwrap());
+
+        let subscription = test.restart();
+
+        test.wait_for_scan(&subscription);
+        assert!(test.song(&song).is_some());
+    }
+
+    #[test]
+    fn a_folder_whose_scan_finished_is_left_alone_at_the_next_start() {
+        let mut test = TestLibrary::new();
+        let subscription = test.subscribe();
+        block_on(test.library.add_folder(test.folder())).unwrap();
+        test.wait_for_scan(&subscription);
+        let song = test.create("new.mp3", b"audio");
+
+        test.restart();
+        // Long enough for a scan that was started anyway to add the song.
+        thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(test.scan_state(), None);
+        assert!(test.song(&song).is_none());
+        assert_eq!(test.library_state()["folders"], json!([test.folder()]));
+    }
+
+    #[test]
+    fn a_folder_that_could_not_be_read_is_scanned_at_the_next_start() {
+        let mut test = TestLibrary::new();
+        fs::remove_dir(&test.music).unwrap();
+        let subscription = test.subscribe();
+        block_on(test.library.add_folder(test.folder())).unwrap();
+        test.wait_for_scan(&subscription);
+        let song = test.create("a.mp3", b"audio");
+
+        let subscription = test.restart();
+
+        test.wait_for_scan(&subscription);
+        assert!(test.song(&song).is_some());
+    }
+
+    #[test]
+    fn songs_that_could_not_be_saved_are_scanned_at_the_next_start() {
+        let mut test = TestLibrary::with_writer_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER no_songs BEFORE INSERT ON songs
+                 BEGIN SELECT RAISE(ABORT, 'no songs'); END",
+            )
+            .unwrap();
+        });
+        let song = test.create("a.mp3", b"audio");
+        let subscription = test.subscribe();
+        block_on(test.library.add_folder(test.folder())).unwrap();
+        test.wait_for_scan(&subscription);
+        test.write(|conn| Ok(conn.execute_batch("DROP TRIGGER no_songs")?));
+        assert!(test.song(&song).is_none());
+
+        let subscription = test.restart();
+
+        test.wait_for_scan(&subscription);
+        assert!(test.song(&song).is_some());
     }
 
     #[test]

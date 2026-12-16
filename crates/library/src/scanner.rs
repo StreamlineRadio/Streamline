@@ -14,7 +14,7 @@ use serde_json::Value;
 use streamline_core::pool::CancelToken;
 use streamline_core::store::{FieldType, InterfaceSchema};
 use streamline_db::songs::{self, Song};
-use streamline_db::{Connection, Error, Writer, song_id};
+use streamline_db::{Connection, Error, Writer, library_folders, song_id};
 use streamline_media::read_metadata;
 use tokio::sync::oneshot;
 
@@ -74,6 +74,7 @@ fn run(shared: &Shared, folder: &str, cancel: &CancelToken) -> Result<(), Error>
         cancel,
         folder,
         in_flight: VecDeque::new(),
+        all_committed: true,
     };
     // The writes of a scan that was cancelled for this one must be committed before reading.
     batches.flush()?;
@@ -111,6 +112,11 @@ fn run(shared: &Shared, folder: &str, cancel: &CancelToken) -> Result<(), Error>
         }
     }
     batches.wait_for_commits();
+    // A folder that isn't there, such as one on a disk that isn't plugged in, or songs that
+    // couldn't be saved are for the next start to try again.
+    if walk.is_folder_read && batches.all_committed {
+        batches.finish()?;
+    }
     Ok(())
 }
 
@@ -122,6 +128,8 @@ struct FoundFile {
 
 struct Walk {
     files: Vec<FoundFile>,
+    /// False when the scanned folder itself couldn't be read.
+    is_folder_read: bool,
     /// False when a folder couldn't be read.
     complete: bool,
 }
@@ -129,6 +137,7 @@ struct Walk {
 fn walk(folder: &Path, read_gate: &ReadGate, cancel: &CancelToken) -> Walk {
     let mut walk = Walk {
         files: Vec::new(),
+        is_folder_read: false,
         complete: true,
     };
     let mut folders = vec![folder.to_path_buf()];
@@ -136,9 +145,13 @@ fn walk(folder: &Path, read_gate: &ReadGate, cancel: &CancelToken) -> Walk {
         if cancel.is_cancelled() {
             break;
         }
-        if let Err(err) = read_gate.read(|| list(&folder, &mut folders, &mut walk)) {
-            tracing::warn!(%err, ?folder, "library scan skipped a folder it can't read");
-            walk.complete = false;
+        match read_gate.read(|| list(&folder, &mut folders, &mut walk)) {
+            // The scanned folder comes first, and the others are only known from reading it.
+            Ok(()) => walk.is_folder_read = true,
+            Err(err) => {
+                tracing::warn!(%err, ?folder, "library scan skipped a folder it can't read");
+                walk.complete = false;
+            }
         }
     }
     walk
@@ -251,6 +264,8 @@ struct Batches<'a> {
     cancel: &'a CancelToken,
     folder: &'a str,
     in_flight: VecDeque<Committed>,
+    /// False once a write failed.
+    all_committed: bool,
 }
 
 impl Batches<'_> {
@@ -273,6 +288,17 @@ impl Batches<'_> {
         })
     }
 
+    /// Saves that the scan got to its end.
+    fn finish(&mut self) -> Result<(), Error> {
+        let folder = self.folder;
+        self.queue(|| {
+            let folder = folder.to_owned();
+            move |conn: &Connection| library_folders::set_scan_finished(conn, &folder, true)
+        })?;
+        self.wait_for_commits();
+        Ok(())
+    }
+
     /// Returns once every write queued before this call is committed.
     fn flush(&mut self) -> Result<(), Error> {
         self.queue(|| |_: &Connection| Ok(()))?;
@@ -286,9 +312,9 @@ impl Batches<'_> {
         }
     }
 
-    fn wait_for(&self, committed: Committed) {
+    fn wait_for(&mut self, committed: Committed) {
         match committed.blocking_recv() {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => return,
             Ok(Err(err)) => {
                 tracing::warn!(%err, folder = self.folder, "a library scan batch failed")
             }
@@ -297,6 +323,7 @@ impl Batches<'_> {
                 "the DB writer dropped a library scan batch"
             ),
         }
+        self.all_committed = false;
     }
 
     /// Queues a write once fewer than [`BATCHES_IN_FLIGHT`] are waiting. While the writer
@@ -589,7 +616,8 @@ mod tests {
         test.scan();
 
         assert_eq!(test.song_count(), files);
-        assert!(commits.load(Ordering::SeqCst) <= 3);
+        // Three batches, and one to save that the scan finished.
+        assert!(commits.load(Ordering::SeqCst) <= 4);
     }
 
     #[test]
@@ -642,6 +670,7 @@ mod tests {
                 cancel: &cancel,
                 folder: "",
                 in_flight: VecDeque::new(),
+                all_committed: true,
             };
             for _ in 0..3 {
                 batches.mark_missing(Vec::new().into()).unwrap();
@@ -682,6 +711,7 @@ mod tests {
             cancel: &cancel,
             folder: "",
             in_flight: VecDeque::new(),
+            all_committed: true,
         };
         let file = FoundFile {
             path: path.clone(),
@@ -715,6 +745,7 @@ mod tests {
         fs::remove_file(first.path()).unwrap();
         let mut walk = Walk {
             files: Vec::new(),
+            is_folder_read: true,
             complete: true,
         };
 

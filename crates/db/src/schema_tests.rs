@@ -60,6 +60,23 @@ fn v2_adds_the_analysis_columns_to_songs() {
 }
 
 #[test]
+fn v4_gives_every_library_folder_a_scan_to_finish() {
+    let (_dir, conn) = test_db();
+    conn.execute(
+        "INSERT INTO library_folders (path, added_at) VALUES ('/music', 0)",
+        [],
+    )
+    .unwrap();
+
+    let scan_finished: bool = conn
+        .query_row("SELECT scan_finished FROM library_folders", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(!scan_finished);
+}
+
+#[test]
 fn can_insert_and_retrieve_a_song() {
     let (_dir, conn) = test_db();
     let id = song_id("/music/test.mp3", 1024, 1_700_000_000_000);

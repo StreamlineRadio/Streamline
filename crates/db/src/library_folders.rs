@@ -6,12 +6,22 @@ use rusqlite::{Connection, params};
 
 use crate::Error;
 
-/// Adds a folder. Adding a folder that is already there changes nothing. `added_at` is in
-/// milliseconds.
+/// Adds a folder, with a scan to finish. Of a folder that is already there only the scan is to
+/// finish again. `added_at` is in milliseconds.
 pub fn add(conn: &Connection, path: &str, added_at: i64) -> Result<(), Error> {
     conn.execute(
-        "INSERT INTO library_folders (path, added_at) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+        "INSERT INTO library_folders (path, added_at) VALUES (?1, ?2)
+         ON CONFLICT (path) DO UPDATE SET scan_finished = 0",
         params![path, added_at],
+    )?;
+    Ok(())
+}
+
+/// Saves whether a scan of the folder got to its end since the last one was asked for.
+pub fn set_scan_finished(conn: &Connection, path: &str, is_finished: bool) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE library_folders SET scan_finished = ?2 WHERE path = ?1",
+        params![path, is_finished],
     )?;
     Ok(())
 }
@@ -39,7 +49,19 @@ pub fn remove(conn: &Connection, path: &str) -> Result<(), Error> {
 
 /// The folder paths, in the order they were added.
 pub fn list(conn: &Connection) -> Result<Vec<String>, Error> {
-    let mut statement = conn.prepare("SELECT path FROM library_folders ORDER BY rowid")?;
+    paths(conn, "SELECT path FROM library_folders ORDER BY rowid")
+}
+
+/// The paths of the folders whose scan is still to finish, in the order they were added.
+pub fn list_unfinished(conn: &Connection) -> Result<Vec<String>, Error> {
+    paths(
+        conn,
+        "SELECT path FROM library_folders WHERE scan_finished = 0 ORDER BY rowid",
+    )
+}
+
+fn paths(conn: &Connection, query: &str) -> Result<Vec<String>, Error> {
+    let mut statement = conn.prepare(query)?;
     let paths = statement
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
@@ -171,5 +193,19 @@ mod tests {
         add(&conn, "/music", 2).unwrap();
 
         assert_eq!(list(&conn).unwrap(), ["/music"]);
+    }
+
+    #[test]
+    fn a_folder_has_a_scan_to_finish_until_one_did_and_again_when_it_is_added_again() {
+        let (_dir, conn) = test_db();
+        add(&conn, "/music", 1).unwrap();
+        add(&conn, "/jingles", 2).unwrap();
+        assert_eq!(list_unfinished(&conn).unwrap(), ["/music", "/jingles"]);
+
+        set_scan_finished(&conn, "/music", true).unwrap();
+        assert_eq!(list_unfinished(&conn).unwrap(), ["/jingles"]);
+
+        add(&conn, "/music", 3).unwrap();
+        assert_eq!(list_unfinished(&conn).unwrap(), ["/music", "/jingles"]);
     }
 }

@@ -9,7 +9,7 @@ use serde::Serialize;
 use specta::Type;
 use streamline_db::song_search::{SearchQuery, SortDirection, SortField};
 use streamline_db::songs::Song;
-use streamline_library::{AddFolderError, Library};
+use streamline_library::{FolderError, Library};
 use tauri::State;
 
 use crate::deck::file_name;
@@ -92,10 +92,10 @@ pub async fn library_scan_folder(
     path: PathBuf,
 ) -> Result<(), LibraryError> {
     let folder = blocking(move || checked_folder(&path)).await?;
-    match library.rescan(&folder).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(LibraryError::UnknownFolder),
-        Err(_) => Err(LibraryError::ScanRefused),
+    if library.rescan(&folder).await? {
+        Ok(())
+    } else {
+        Err(LibraryError::UnknownFolder)
     }
 }
 
@@ -141,11 +141,11 @@ impl From<Song> for LibrarySong {
     }
 }
 
-impl From<AddFolderError> for LibraryError {
-    fn from(err: AddFolderError) -> Self {
+impl From<FolderError> for LibraryError {
+    fn from(err: FolderError) -> Self {
         match err {
-            AddFolderError::Database(err) => db_error(err),
-            AddFolderError::ScanRefused(_) => Self::ScanRefused,
+            FolderError::Database(err) => db_error(err),
+            FolderError::ScanRefused(_) => Self::ScanRefused,
         }
     }
 }

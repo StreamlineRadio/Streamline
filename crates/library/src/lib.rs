@@ -1,11 +1,13 @@
 //! Music library: folders, scanning and search.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde_json::{Map, Value, json};
 use streamline_core::pool::{BackgroundPool, JobHandle, Lane, QueueFull};
-use streamline_core::store::Store;
+use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_db::song_search::{self, SearchPage, SearchQuery};
 use streamline_db::{Connection, Error, Writer, library_folders};
 use tokio::sync::oneshot;
@@ -16,6 +18,10 @@ mod scanner;
 pub use analyzer::{AnalyzeError, Analyzer};
 pub use scanner::SCAN_INTERFACE;
 pub use streamline_media::ReadGate;
+
+/// The library of the `host` instance: `folders` has the paths it scans, in the order they were
+/// added, and `revision` changes whenever a search may find other songs than before.
+pub const LIBRARY_INTERFACE: &str = "streamline:library@1";
 
 /// Why [`Library::add_folder`] failed.
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +37,10 @@ pub enum AddFolderError {
 pub struct Library {
     shared: Arc<Shared>,
     pool: BackgroundPool,
+    /// The `library_folders` table. Locked while a folder is added, scanned again or removed, so
+    /// the list that is published last is the one the table has, and no scan starts for a folder
+    /// that is on its way out.
+    folders: tokio::sync::Mutex<Vec<String>>,
 }
 
 struct Shared {
@@ -41,38 +51,69 @@ struct Shared {
     /// The scan of each folder. Scans publish their progress while holding this lock, so a
     /// cancelled scan never publishes after the cancel.
     scans: Mutex<HashMap<String, JobHandle<()>>>,
+    revision: AtomicU64,
 }
 
 impl Shared {
+    fn publish(&self, field: &str, value: Value) {
+        self.store
+            .publish(
+                "host",
+                LIBRARY_INTERFACE,
+                Map::from_iter([(field.to_owned(), value)]),
+            )
+            .expect("the fields match the library interface");
+    }
+
+    fn songs_changed(&self) {
+        let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        self.publish("revision", revision.into());
+    }
+
     fn scans(&self) -> MutexGuard<'_, HashMap<String, JobHandle<()>>> {
         self.scans.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Library {
-    /// `reader` is a connection of its own to the database the writer writes to.
+    /// Publishes the saved folders. `reader` is a connection of its own to the database the writer
+    /// writes to.
     pub fn new(
         reader: Connection,
         writer: Arc<Writer>,
         store: Arc<Store>,
         pool: BackgroundPool,
         read_gate: Arc<ReadGate>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         store.register_interface(SCAN_INTERFACE, scanner::schema());
-        Self {
-            shared: Arc::new(Shared {
-                reader: Mutex::new(reader),
-                writer,
-                store,
-                read_gate,
-                scans: Mutex::new(HashMap::new()),
-            }),
+        store.register_interface(
+            LIBRARY_INTERFACE,
+            InterfaceSchema::new()
+                .field("folders", FieldType::Json)
+                .field("revision", FieldType::Number),
+        );
+        let folders = library_folders::list(&reader)?;
+        let shared = Arc::new(Shared {
+            reader: Mutex::new(reader),
+            writer,
+            store,
+            read_gate,
+            scans: Mutex::new(HashMap::new()),
+            revision: AtomicU64::new(0),
+        });
+        shared.publish("folders", json!(folders));
+        shared.publish("revision", json!(0));
+        Ok(Self {
+            shared,
             pool,
-        }
+            folders: tokio::sync::Mutex::new(folders),
+        })
     }
 
-    /// Saves the folder, and once that is committed, starts scanning it.
+    /// Saves the folder, and once that is committed, starts scanning it. A folder that is already
+    /// there is only scanned again.
     pub async fn add_folder(&self, folder: &str) -> Result<(), AddFolderError> {
+        let mut folders = self.folders.lock().await;
         let path = folder.to_owned();
         let added_at = now_millis();
         let saved = self
@@ -80,6 +121,10 @@ impl Library {
             .writer
             .write(move |conn| library_folders::add(conn, &path, added_at))?;
         committed(saved).await?;
+        if !folders.iter().any(|known| known == folder) {
+            folders.push(folder.to_owned());
+            self.shared.publish("folders", json!(*folders));
+        }
         self.scan(folder)?;
         Ok(())
     }
@@ -103,8 +148,21 @@ impl Library {
         Ok(())
     }
 
-    /// Cancels the folder's scan and forgets the folder. Its songs stay in the library.
+    /// Scans a folder of the library again, see [`Library::scan`]. False when it isn't one, which
+    /// it no longer is while it is being removed.
+    pub async fn rescan(&self, folder: &str) -> Result<bool, QueueFull> {
+        let folders = self.folders.lock().await;
+        if !folders.iter().any(|known| known == folder) {
+            return Ok(false);
+        }
+        self.scan(folder)?;
+        Ok(true)
+    }
+
+    /// Cancels the folder's scan and forgets the folder. Search no longer finds its songs, see
+    /// [`library_folders::remove`].
     pub async fn remove_folder(&self, folder: &str) -> Result<(), Error> {
+        let mut folders = self.folders.lock().await;
         {
             let mut scans = self.shared.scans();
             if let Some(running) = scans.remove(folder) {
@@ -113,11 +171,15 @@ impl Library {
             self.shared.store.remove(folder, SCAN_INTERFACE);
         }
         let path = folder.to_owned();
-        let removed = self.shared.writer.write(move |conn| {
-            conn.execute("DELETE FROM library_folders WHERE path = ?1", [path])?;
-            Ok(())
-        })?;
-        committed(removed).await
+        let removed = self
+            .shared
+            .writer
+            .write(move |conn| library_folders::remove(conn, &path))?;
+        committed(removed).await?;
+        folders.retain(|known| known != folder);
+        self.shared.publish("folders", json!(*folders));
+        self.shared.songs_changed();
+        Ok(())
     }
 
     /// The songs that match the query, as [`song_search::search`] finds them. It reads on the
@@ -180,7 +242,7 @@ mod testing {
     use tempfile::TempDir;
     use tokio::sync::oneshot;
 
-    use crate::{Library, ReadGate, SCAN_INTERFACE};
+    use crate::{LIBRARY_INTERFACE, Library, ReadGate, SCAN_INTERFACE};
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -216,7 +278,8 @@ mod testing {
                 Arc::clone(&store),
                 pool.clone(),
                 Arc::clone(&read_gate),
-            );
+            )
+            .unwrap();
             let music = dir.path().join("music");
             fs::create_dir(&music).unwrap();
             Self {
@@ -306,6 +369,15 @@ mod testing {
 
         /// The scan state of the music folder in the store.
         pub fn scan_state(&self) -> Option<Map<String, Value>> {
+            self.state(self.folder(), SCAN_INTERFACE)
+        }
+
+        /// The state of the library in the store: its folders and the revision of its songs.
+        pub fn library_state(&self) -> Map<String, Value> {
+            self.state("host", LIBRARY_INTERFACE).unwrap()
+        }
+
+        fn state(&self, instance: &str, interface: &str) -> Option<Map<String, Value>> {
             let subscription = self.subscribe();
             let mut messages = block_on(subscription.messages());
             let Some(StoreMessage::Snapshot { entries, .. }) = messages.pop() else {
@@ -313,7 +385,7 @@ mod testing {
             };
             entries
                 .into_iter()
-                .find(|entry| entry.instance == self.folder() && entry.interface == SCAN_INTERFACE)
+                .find(|entry| entry.instance == instance && entry.interface == interface)
                 .map(|entry| entry.state)
         }
 
@@ -374,10 +446,11 @@ mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::thread;
     use std::time::Duration;
 
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use streamline_core::pool::{Lane, QueueFull};
     use streamline_db::library_folders;
     use streamline_db::song_search::{SearchPage, SearchQuery, SortDirection, SortField};
@@ -499,6 +572,87 @@ mod tests {
         assert_eq!(test.song_count(), 0);
         assert!(library_folders::list(&test.reader).unwrap().is_empty());
         assert_eq!(test.scan_state(), None);
+    }
+
+    #[test]
+    fn the_store_lists_the_folders_in_the_order_they_were_added() {
+        let test = TestLibrary::new();
+        let other = test.music.join("other");
+        let other = other.to_str().unwrap();
+        assert_eq!(test.library_state()["folders"], json!([]));
+
+        block_on(test.library.add_folder(test.folder())).unwrap();
+        block_on(test.library.add_folder(other)).unwrap();
+        block_on(test.library.add_folder(test.folder())).unwrap();
+        assert_eq!(
+            test.library_state()["folders"],
+            json!([test.folder(), other])
+        );
+
+        block_on(test.library.remove_folder(test.folder())).unwrap();
+        assert_eq!(test.library_state()["folders"], json!([other]));
+    }
+
+    #[test]
+    fn the_library_opens_with_the_folders_of_last_time() {
+        let test = TestLibrary::with_writer_connection(|conn| {
+            library_folders::add(conn, "/music", 1).unwrap();
+        });
+
+        assert_eq!(test.library_state()["folders"], json!(["/music"]));
+    }
+
+    #[test]
+    fn only_a_folder_of_the_library_is_scanned_again() {
+        let test = TestLibrary::new();
+        let subscription = test.subscribe();
+        block_on(test.library.add_folder(test.folder())).unwrap();
+        test.wait_for_scan(&subscription);
+        let song = test.create("new.mp3", b"audio");
+
+        let subscription = test.subscribe();
+        assert_eq!(block_on(test.library.rescan(test.folder())), Ok(true));
+        test.wait_for_scan(&subscription);
+        assert!(test.song(&song).is_some());
+
+        assert_eq!(block_on(test.library.rescan("/elsewhere")), Ok(false));
+        block_on(test.library.remove_folder(test.folder())).unwrap();
+        assert_eq!(block_on(test.library.rescan(test.folder())), Ok(false));
+        assert_eq!(test.scan_state(), None);
+    }
+
+    #[test]
+    fn the_revision_changes_after_a_scan_and_after_a_removal() {
+        let test = TestLibrary::new();
+        let revision = || test.library_state()["revision"].clone();
+        let at_start = revision();
+
+        test.scan();
+        let after_a_scan = revision();
+        block_on(test.library.remove_folder(test.folder())).unwrap();
+
+        assert_ne!(after_a_scan, at_start);
+        assert_ne!(revision(), after_a_scan);
+    }
+
+    #[test]
+    fn the_songs_of_a_removed_folder_are_gone_from_search_until_the_folder_is_back() {
+        let test = TestLibrary::new();
+        let song = test.create("a.mp3", b"audio");
+        let subscription = test.subscribe();
+        block_on(test.library.add_folder(test.folder())).unwrap();
+        test.wait_for_scan(&subscription);
+        assert_eq!(test.library.search(&search_all()).unwrap().total, 1);
+
+        block_on(test.library.remove_folder(test.folder())).unwrap();
+
+        assert_eq!(test.library.search(&search_all()).unwrap().total, 0);
+        assert!(Path::new(&song).exists());
+
+        let subscription = test.subscribe();
+        block_on(test.library.add_folder(test.folder())).unwrap();
+        test.wait_for_scan(&subscription);
+        assert_eq!(test.library.search(&search_all()).unwrap().total, 1);
     }
 
     #[test]

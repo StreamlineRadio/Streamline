@@ -49,6 +49,9 @@ pub(crate) fn scan(shared: &Shared, folder: &str, cancel: &CancelToken) {
         tracing::warn!(%err, folder, "library scan stopped");
     }
     publish(shared, folder, cancel, [("scanning", false.into())]);
+    if !cancel.is_cancelled() {
+        shared.songs_changed();
+    }
 }
 
 /// Returns early once cancelled. Publishing is a no-op from then on.
@@ -296,7 +299,9 @@ impl Batches<'_> {
     }
 
     /// Queues a write once fewer than [`BATCHES_IN_FLIGHT`] are waiting. While the writer
-    /// queue is full, tries again with a growing pause. Does nothing once cancelled.
+    /// queue is full, tries again with a growing pause. Does nothing once cancelled, also when the
+    /// cancel comes while the write waits in the queue: removing a folder hides its songs, and a
+    /// batch that came after that would bring them back.
     fn queue<W>(&mut self, write: impl Fn() -> W) -> Result<(), Error>
     where
         W: FnOnce(&Connection) -> Result<(), Error> + Send + 'static,
@@ -308,7 +313,15 @@ impl Batches<'_> {
         }
         let mut pause = FIRST_RETRY;
         while !self.cancel.is_cancelled() {
-            match self.writer.write(write()) {
+            let write = write();
+            let cancel = self.cancel.clone();
+            let unless_cancelled = move |conn: &Connection| {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                write(conn)
+            };
+            match self.writer.write(unless_cancelled) {
                 Ok(committed) => {
                     self.in_flight.push_back(committed);
                     break;
@@ -363,7 +376,7 @@ mod tests {
     use streamline_db::song_id;
     use streamline_db::songs::{self, Song};
 
-    use super::{BATCH_SIZE, Batches};
+    use super::{BATCH_SIZE, Batches, FoundFile};
     use crate::millis;
     use crate::testing::{TestLibrary, block_on};
 
@@ -649,6 +662,42 @@ mod tests {
         wait_for_queued
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
+    }
+
+    #[test]
+    fn a_batch_that_waits_for_the_writer_is_dropped_once_the_scan_is_cancelled() {
+        let test = TestLibrary::new();
+        let path = test.create("a.mp3", b"audio");
+        let (send_token, token) = mpsc::channel();
+        let scan = test
+            .pool
+            .submit(Lane::Bulk, "folder", move |cancel| {
+                send_token.send(cancel.clone()).unwrap();
+            })
+            .unwrap();
+        let cancel = token.recv().unwrap();
+        let mut batches = Batches {
+            writer: &test.writer,
+            cancel: &cancel,
+            folder: "",
+            in_flight: VecDeque::new(),
+        };
+        let file = FoundFile {
+            path: path.clone(),
+            size: 5,
+            mtime: 1,
+        };
+        let release = test.stall_writer();
+        batches
+            .upsert(vec![super::song(file, 1, &test.read_gate)])
+            .unwrap();
+
+        // A removal hides the songs of its folder in a write that comes after this batch.
+        scan.cancel();
+        drop(release);
+        test.write(|_| Ok(()));
+
+        assert!(test.song(&path).is_none());
     }
 
     #[cfg(unix)]

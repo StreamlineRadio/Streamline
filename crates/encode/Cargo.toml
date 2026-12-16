@@ -13,10 +13,13 @@ audioadapter-buffers = "5.2.0"
 mp3lame-encoder = "0.3"
 mp3lame-sys = "0.2"
 rubato = "5.1"
+serde = { version = "1", features = ["derive"] }
+specta = { version = "=2.0.0-rc.29", features = ["derive"] }
 streamline-db = { path = "../db" }
 thiserror = "2"
 
 [dev-dependencies]
+serde_json = "1"
 streamline-core = { path = "../core" }
 symphonia = { version = "0.6", default-features = false, features = ["mp3"] }
 

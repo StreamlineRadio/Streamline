@@ -134,7 +134,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let store = Arc::new(Store::new(1));
-        let on_air = Arc::new(OnAir::default());
+        let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
         let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
         let quit = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
         Fixture {

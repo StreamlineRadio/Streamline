@@ -73,10 +73,11 @@ pub struct StreamStatus {
 /// connect, a send and a wait for a retry alike, and hangs up. The reader keeps what it hasn't
 /// handed out.
 ///
-/// Every error except [`StreamError::Auth`], [`StreamError::Forbidden`] and
-/// [`StreamError::MountNotFound`] is retried, after 1, 2, 4 ... 30 seconds. The delays start over
-/// once a connection has lasted 30 seconds. Those three errors never go away by retrying, so the
-/// function sends a [`StreamState::Failed`] status and returns the error.
+/// Every error except [`StreamError::Auth`], [`StreamError::Forbidden`],
+/// [`StreamError::MountNotFound`] and [`StreamError::Certificate`] is retried, after 1, 2, 4 ... 30
+/// seconds. The delays start over once a connection has lasted 30 seconds. Those four errors never
+/// go away by retrying, so the function sends a [`StreamState::Failed`] status and returns the
+/// error.
 ///
 /// The audio the encoder wrote while there was no connection waits in its byte ring. A new
 /// connection sends the newest 2 seconds of it at once, and skips the rest. The 2 seconds are
@@ -86,7 +87,28 @@ pub struct StreamStatus {
 pub async fn stream_with_reconnect(
     icecast_config: &IcecastConfig,
     reader: &mut ByteReader,
+    on_status: impl FnMut(StreamStatus),
+) -> StreamError {
+    stream_trusting_roots(icecast_config, reader, on_status, &[]).await
+}
+
+/// [`stream_with_reconnect`] that also trusts the DER-encoded root certificates, so a test server
+/// can use a certificate from its own authority.
+#[cfg(feature = "test-roots")]
+pub async fn stream_with_reconnect_trusting(
+    icecast_config: &IcecastConfig,
+    reader: &mut ByteReader,
+    on_status: impl FnMut(StreamStatus),
+    extra_roots: &[Vec<u8>],
+) -> StreamError {
+    stream_trusting_roots(icecast_config, reader, on_status, extra_roots).await
+}
+
+async fn stream_trusting_roots(
+    icecast_config: &IcecastConfig,
+    reader: &mut ByteReader,
     mut on_status: impl FnMut(StreamStatus),
+    extra_roots: &[Vec<u8>],
 ) -> StreamError {
     let burst_bytes = reader.bytes_per_second() * BURST.as_secs() as usize;
     let mut backoff = ExponentialBackoff::new(BACKOFF_BASE, BACKOFF_MAX);
@@ -100,7 +122,8 @@ pub async fn stream_with_reconnect(
     let mut dropped_while_up = 0;
     on_status(status.clone());
     loop {
-        let (failure, was_live) = match IcecastClient::connect(icecast_config).await {
+        let connected = IcecastClient::connect_trusting_roots(icecast_config, extra_roots).await;
+        let (failure, was_live) = match connected {
             Ok(mut client) => {
                 let gap_before = status.gap_bytes;
                 // Trimming first, so a drop between the two calls is still in the count.
@@ -123,7 +146,10 @@ pub async fn stream_with_reconnect(
         };
         if matches!(
             failure,
-            StreamError::Auth | StreamError::Forbidden | StreamError::MountNotFound
+            StreamError::Auth
+                | StreamError::Forbidden
+                | StreamError::MountNotFound
+                | StreamError::Certificate(_)
         ) {
             status.state = StreamState::Failed;
             status.last_error = Some(failure.clone());

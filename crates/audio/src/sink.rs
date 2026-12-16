@@ -12,7 +12,7 @@ use streamline_core::settings::AudioHost;
 
 use crate::Block;
 use crate::backend::Backend;
-use crate::clock::{ClockSource, ClockState};
+use crate::clock::ClockState;
 use crate::device::{
     DeviceError, DeviceOutput, DeviceWriter, FoundOutput, HostFallback, find_output,
 };
@@ -36,6 +36,32 @@ pub enum SinkError {
 pub(crate) struct SinkWriter {
     writer: DeviceWriter,
     clock: Arc<ClockState>,
+    /// The clock generation when the ring was installed: it belongs to the device that attaches
+    /// after that.
+    installed_generation: u64,
+}
+
+impl SinkWriter {
+    /// A writer for the ring of the device that attaches next.
+    fn new(writer: DeviceWriter, clock: &Arc<ClockState>) -> Self {
+        Self {
+            writer,
+            clock: Arc::clone(clock),
+            installed_generation: clock.generation(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl SinkWriter {
+    /// A writer for the ring of the first device the clock attached, as if installed before it.
+    fn for_first_device(writer: DeviceWriter, clock: &Arc<ClockState>) -> Self {
+        Self {
+            writer,
+            clock: Arc::clone(clock),
+            installed_generation: 0,
+        }
+    }
 }
 
 /// What the render thread counts for health. Readable from any thread.
@@ -85,14 +111,18 @@ pub(crate) fn sink_link() -> (SinkControl, SinkFeed) {
 }
 
 impl SinkFeed {
-    /// Plays a block on the open device, if there is one and it is the clock. The engine only
-    /// gets ahead of the device while the clock is the timer, and blocks pushed then would only
-    /// pile up as latency. A block the ring has no room for is dropped and counted. The clock
-    /// gets the frames the ring holds, for the playhead.
+    /// Plays a block on the open device, if there is one and the engine follows it as the clock:
+    /// it attached after its ring was installed. So a block the engine still owed the device
+    /// before never reaches the ring of the next one. The engine only gets ahead of the device
+    /// while the clock is the timer, and blocks pushed then would only pile up as latency. A block
+    /// the ring has no room for is dropped and counted. The clock gets the frames the ring holds,
+    /// for the playhead.
     pub(crate) fn push(&mut self, block: &Block) {
         self.adopt_pending();
         if let Some(sink) = &mut self.current
-            && sink.clock.source() == ClockSource::Device
+            && sink
+                .clock
+                .follows_device_attached_after(sink.installed_generation)
         {
             if sink.writer.push(block) {
                 self.counters.dropped_blocks.fetch_add(1, Ordering::Relaxed);
@@ -122,10 +152,7 @@ impl SinkFeed {
 pub(crate) fn feed_with_ring(clock: &Arc<ClockState>) -> (SinkControl, SinkFeed, Consumer<f32>) {
     let (mut control, mut feed) = sink_link();
     let (writer, ring) = crate::device::device_ring(0);
-    control.send(Some(SinkWriter {
-        writer,
-        clock: Arc::clone(clock),
-    }));
+    control.send(Some(SinkWriter::for_first_device(writer, clock)));
     feed.adopt_pending();
     (control, feed, ring)
 }
@@ -200,8 +227,8 @@ impl OutputSink {
         self.control.ready()?;
         let (prepared, writer) = self.device.prepare(found)?;
         let host_fallback = prepared.host_fallback();
-        // The engine must have the new ring before the new device is its clock: a block it
-        // rendered for the new device before that would go to the old, dead ring.
+        // The engine gets the ring before the new device attaches: a ring only gets blocks for a
+        // device that attached after it was installed.
         self.device.close();
         self.install(writer);
         self.device.start(prepared);
@@ -209,10 +236,8 @@ impl OutputSink {
     }
 
     fn install(&mut self, writer: DeviceWriter) {
-        self.control.send(Some(SinkWriter {
-            writer,
-            clock: Arc::clone(&self.clock),
-        }));
+        self.control
+            .send(Some(SinkWriter::new(writer, &self.clock)));
     }
 
     /// Closes the device. The engine goes on with the timer as its clock.
@@ -249,7 +274,7 @@ mod tests {
     use super::*;
     use crate::backend::Backend;
     use crate::block_ring::{BlockReader, block_ring};
-    use crate::clock::EngineClock;
+    use crate::clock::{ClockSource, EngineClock};
     use crate::device::device_ring;
     use crate::engine::{Clock, Engine};
     use crate::graph::{Graph, GraphBuilder, Node};
@@ -266,11 +291,7 @@ mod tests {
 
     fn writer_for(clock: &Arc<ClockState>, primed_frames: usize) -> (SinkWriter, Consumer<f32>) {
         let (writer, ring) = device_ring(primed_frames);
-        let sink_writer = SinkWriter {
-            writer,
-            clock: Arc::clone(clock),
-        };
-        (sink_writer, ring)
+        (SinkWriter::for_first_device(writer, clock), ring)
     }
 
     /// A clock that has moved onto the device, with no render thread behind it.
@@ -424,6 +445,31 @@ mod tests {
     }
 
     #[test]
+    fn a_block_owed_to_the_old_device_never_reaches_the_ring_of_the_new_one() {
+        let state = ClockState::manual();
+        let mut clock = EngineClock::new(Arc::clone(&state));
+        let (mut control, mut feed) = sink_link();
+        let (first, _first_ring) = writer_for(&state, 0);
+        control.send(Some(first));
+        state.attach();
+        state.advance(BLOCK_FRAMES as u32);
+        assert_eq!(clock.wait(), 1);
+        feed.push(&filled(1.0));
+        // The device takes another block, and the engine sees it owes one...
+        state.advance(BLOCK_FRAMES as u32);
+        assert_eq!(clock.wait(), 1);
+
+        // ...but before it pushes that block, the sink moves to another device, as `open` does.
+        state.detach();
+        let (second_writer, mut second_ring) = device_ring(0);
+        control.send(Some(SinkWriter::new(second_writer, &state)));
+        state.attach();
+        feed.push(&filled(2.0));
+
+        assert!(take_all(&mut second_ring).is_empty());
+    }
+
+    #[test]
     fn closing_stops_the_feed() {
         let state = state_on_device();
         let (mut control, mut feed) = sink_link();
@@ -534,6 +580,9 @@ mod tests {
 
     /// A device that takes a block whenever its ring has one, so what it hears doesn't depend
     /// on how the scheduler treats the render thread. Gives back what it heard and the ring.
+    /// Run it on a `ClockState::manual()`: on wall-clock time, a runner that leaves this thread
+    /// waiting 100 ms makes the watchdog give up on the device, and the timer renders a block
+    /// the device never hears.
     fn run_device(
         state: &Arc<ClockState>,
         mut ring: Consumer<f32>,
@@ -587,7 +636,7 @@ mod tests {
 
     #[test]
     fn the_engines_out_reaches_the_device_whole_and_in_order() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine
             .output_sink(Backend::Device, Arc::clone(&state))
@@ -606,7 +655,7 @@ mod tests {
 
     #[test]
     fn another_device_takes_over_the_sink_and_the_clock() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine
             .output_sink(Backend::Device, Arc::clone(&state))
@@ -616,6 +665,8 @@ mod tests {
         let first_device = start_device(&state, first_ring, 40);
         let (_, last_heard_on_first) = counted_frames(&first_device.join().unwrap().0);
 
+        // As `open` does: the first device closes, then the second gets its ring and attaches.
+        state.detach();
         let (second_writer, second_ring) = device_ring(PRIMED_FRAMES);
         sink.install(second_writer);
         let second_device = start_device(&state, second_ring, 40);
@@ -649,7 +700,7 @@ mod tests {
         let bus = add_master_bus(&mut builder, &MasterHandle::default());
         let node = builder.add(player.node());
         builder.connect(node, bus.input);
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let playhead = player.playhead(Arc::clone(&state));
         let (mut engine, _encoder_side) = engine_for(
             builder.compile(bus.output).unwrap(),
@@ -705,8 +756,8 @@ mod tests {
             .output_sink(Backend::Null, Arc::clone(&state))
             .unwrap();
         let (writer, mut ring) = device_ring(0);
-        state.attach();
         sink.install(writer);
+        state.attach();
 
         state.advance(2 * BLOCK_FRAMES as u32);
         let blocks = engine.stats().blocks;
@@ -745,7 +796,7 @@ mod tests {
 
     #[test]
     fn the_stats_handle_counts_the_blocks_a_ring_with_no_room_dropped() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let handle = engine.stats_handle();
         let mut sink = engine
@@ -770,7 +821,7 @@ mod tests {
 
     #[test]
     fn a_device_that_stalls_and_calls_back_again_is_fed_again() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine
             .output_sink(Backend::Device, Arc::clone(&state))
@@ -779,7 +830,14 @@ mod tests {
         sink.install(writer);
         let (heard, ring) = start_device(&state, ring, 20).join().unwrap();
         let (_, last_heard_before) = counted_frames(&heard);
-        // The device calls back no more: after the watchdog's 100 ms the timer is the clock.
+        // A stall before the engine replaced every block the device took would leave a gap.
+        wait_until(
+            || ring.slots() >= PRIMED_FRAMES * CHANNELS,
+            "the engine never caught up with the device",
+        );
+        // The device calls back no more, for longer than the watchdog's 100 ms: the timer is the
+        // clock.
+        state.tick(Duration::from_secs(1));
         wait_until(
             || state.is_lost() && state.source() == ClockSource::Timer,
             "the stall went unnoticed",

@@ -33,6 +33,22 @@ describe('the real app', () => {
 		await waitUntil('the heading', async () => (await app.ui.text('h1')) === 'Streamline');
 	});
 
+	it('sizes an icon under the release CSP, which refuses injected styles', async () => {
+		const icon = await app.ui.executeScript<{ height: string; fontSize: string }>(`
+			document.body.insertAdjacentHTML('beforeend', '<svg id="e2e-icon" class="svg-inline--fa" viewBox="0 0 512 512"></svg>');
+			const iconElement = document.getElementById('e2e-icon');
+			const { height, fontSize } = getComputedStyle(iconElement);
+			iconElement.remove();
+			return { height, fontSize };
+		`);
+
+		assert.equal(
+			icon.height,
+			icon.fontSize,
+			'the .svg-inline--fa rule gives an icon a height of 1em'
+		);
+	});
+
 	it('shows the version that the app answers to an rpc call', async () => {
 		const version = await app.inspect.call<string>('rpc', { command: 'app_version' });
 
@@ -76,6 +92,24 @@ describe('the environment of the app', () => {
 
 		assert.equal(environment.STREAMLINE_AUDIO_BACKEND, 'null');
 		assert.equal(environment.STREAMLINE_E2E_INHERITED, 'yes');
+	});
+
+	it('starts the app in the background unless the process or the variables say otherwise', (testContext) => {
+		const inherited = process.env.STREAMLINE_START_IN_BACKGROUND;
+		testContext.after(() => {
+			if (inherited === undefined) delete process.env.STREAMLINE_START_IN_BACKGROUND;
+			else process.env.STREAMLINE_START_IN_BACKGROUND = inherited;
+		});
+		delete process.env.STREAMLINE_START_IN_BACKGROUND;
+
+		assert.equal(appEnvironment('/run/data').STREAMLINE_START_IN_BACKGROUND, '1');
+		assert.equal(
+			appEnvironment('/run/data', { STREAMLINE_START_IN_BACKGROUND: '0' })
+				.STREAMLINE_START_IN_BACKGROUND,
+			'0'
+		);
+		process.env.STREAMLINE_START_IN_BACKGROUND = '0';
+		assert.equal(appEnvironment('/run/data').STREAMLINE_START_IN_BACKGROUND, '0');
 	});
 
 	it('keeps the data folder of the run, whatever the variables say', () => {

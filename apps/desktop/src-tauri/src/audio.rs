@@ -289,6 +289,7 @@ impl AudioEngine {
             "blocks": stats.blocks,
             "lateBlocks": stats.late_blocks,
             "deviceUnderruns": stats.device_underruns,
+            "deviceBackendErrors": stats.device_backend_errors,
             "sinkDroppedBlocks": stats.sink_dropped_blocks,
             "fanOutDroppedLevels": stats.fan_out_dropped_levels,
             "renderNanos": stats.render_nanos,
@@ -429,6 +430,12 @@ mod tests {
 
     fn blocks(audio_engine: &AudioEngine) -> u64 {
         audio_engine.stats.snapshot().blocks
+    }
+
+    /// Without the late blocks: the render thread takes no graph for those.
+    fn rendered_blocks(audio_engine: &AudioEngine) -> u64 {
+        let stats = audio_engine.stats.snapshot();
+        stats.blocks.saturating_sub(stats.late_blocks)
     }
 
     #[test]
@@ -701,9 +708,9 @@ mod tests {
         let mut other_tap = audio_engine.add_tap(1).unwrap();
         wait_until("a block on the tap", || tap.pop().is_some());
         audio_engine.remove_tap(0);
-        let after_removal = blocks(&audio_engine);
+        let after_removal = rendered_blocks(&audio_engine);
         wait_until("the next graph", || {
-            blocks(&audio_engine) > after_removal + 2
+            rendered_blocks(&audio_engine) > after_removal + 2
         });
         while tap.pop().is_some() {}
         let later = blocks(&audio_engine);
@@ -719,8 +726,20 @@ mod tests {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
 
-        let mut taps: Vec<_> = (0..20)
-            .map(|tap_id| audio_engine.add_tap(tap_id).unwrap())
+        // Well over the 4 graphs the engine holds. With many more taps, a render thread short of CPU
+        // time never catches up in a debug build: every late block costs a copy into each tap.
+        let mut taps: Vec<_> = (0..10)
+            .map(|tap_id| {
+                let mut tap = None;
+                wait_until("a free graph slot", || {
+                    let asked_at = Instant::now();
+                    tap = audio_engine.add_tap(tap_id).ok();
+                    // Only a render thread that gets no CPU time lets the whole wait run out.
+                    assert!(tap.is_some() || asked_at.elapsed() >= GRAPH_WAIT);
+                    tap.is_some()
+                });
+                tap.unwrap()
+            })
             .collect();
 
         for tap in &mut taps {

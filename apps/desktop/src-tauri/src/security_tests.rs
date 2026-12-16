@@ -80,7 +80,12 @@ fn popout_window_cannot_call_system_commands() {
 
 #[test]
 fn popout_window_cannot_reach_the_secrets() {
-    for command in ["secret_store", "secret_choose_fallback", "secret_delete"] {
+    for command in [
+        "secret_store",
+        "secret_choose_fallback",
+        "secret_keep_in_memory",
+        "secret_delete",
+    ] {
         let denied = invoke_from("module-deck-1", command).expect_err(command);
         assert!(
             denied.to_string().contains("not allowed"),
@@ -90,8 +95,14 @@ fn popout_window_cannot_reach_the_secrets() {
 }
 
 #[test]
-fn popout_window_cannot_start_or_stop_an_encoder() {
-    for command in ["encoder_start", "encoder_stop"] {
+fn popout_window_cannot_reach_the_encoders() {
+    for command in [
+        "encoder_list",
+        "encoder_save",
+        "encoder_delete",
+        "encoder_start",
+        "encoder_stop",
+    ] {
         let denied = invoke_from("module-deck-1", command).expect_err(command);
         assert!(
             denied.to_string().contains("not allowed"),
@@ -226,21 +237,47 @@ fn assert_only_local_sources(directives: &HashMap<String, Vec<String>>, extra_al
 }
 
 #[test]
-fn csp_allows_no_remote_code_and_no_eval() {
-    let csp = directives(config().app.security.csp);
+fn the_release_csp_is_exactly_the_shipped_policy() {
+    let shipped: [(&str, &[&str]); 9] = [
+        ("default-src", &["'self'"]),
+        ("script-src", &["'self'"]),
+        ("style-src", &["'self'"]),
+        ("img-src", &["'self'", "data:", MEDIA_SCHEME, MEDIA_ORIGIN]),
+        ("font-src", &["'self'", "data:"]),
+        (
+            "connect-src",
+            &["ipc:", "http://ipc.localhost", MEDIA_SCHEME, MEDIA_ORIGIN],
+        ),
+        ("object-src", &["'none'"]),
+        ("base-uri", &["'none'"]),
+        ("form-action", &["'none'"]),
+    ];
+    let release = directives(config().app.security.csp);
 
-    assert_eq!(csp["default-src"], ["'self'"]);
-    assert_eq!(csp["script-src"], ["'self'"]);
-    assert_eq!(csp["object-src"], ["'none'"]);
+    assert_eq!(release.len(), shipped.len(), "{release:?}");
+    for (directive, sources) in shipped {
+        assert_eq!(release[directive], sources, "{directive}");
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn debug_builds_run_the_mcp_helper_scripts_by_hash_and_no_other_inline_script() {
+    let mut debug_config = config();
+    crate::plugins::allow_mcp_helper_scripts(&mut debug_config);
+    let mut debug = directives(debug_config.app.security.csp);
+    let mut release = directives(config().app.security.csp);
+
     assert_eq!(
-        csp["img-src"],
-        ["'self'", "data:", MEDIA_SCHEME, MEDIA_ORIGIN]
+        debug.remove("script-src").expect("script-src is set"),
+        [
+            "'self'",
+            "'sha256-I2KxjlB5CwmlQpAHy3zK6NyrHfAaPWmXq7urP+/ohLg='",
+            "'sha256-vXUd8s5GSSlU84IcKr7S7vffIvy5O4IE9H8gAMNa4mc='"
+        ]
     );
-    assert_eq!(
-        csp["connect-src"],
-        ["ipc:", "http://ipc.localhost", MEDIA_SCHEME, MEDIA_ORIGIN]
-    );
-    assert_only_local_sources(&csp, &[]);
+    release.remove("script-src");
+    assert_eq!(debug, release);
 }
 
 #[test]

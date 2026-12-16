@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 
@@ -6,8 +6,10 @@ const {
 	appVersion,
 	audioHosts,
 	layoutActive,
+	encoderList,
 	dialogAnswer,
 	dialogShown,
+	toastClose,
 	storeSubscribe,
 	storeAck,
 	settingsSet,
@@ -16,8 +18,10 @@ const {
 	appVersion: vi.fn(),
 	audioHosts: vi.fn(),
 	layoutActive: vi.fn(),
+	encoderList: vi.fn(),
 	dialogAnswer: vi.fn(),
 	dialogShown: vi.fn(),
+	toastClose: vi.fn(),
 	storeSubscribe: vi.fn(),
 	storeAck: vi.fn(),
 	settingsSet: vi.fn(),
@@ -29,13 +33,16 @@ vi.mock('./lib/bindings', () => ({
 		appVersion,
 		audioHosts,
 		layoutActive,
+		encoderList,
 		dialogAnswer,
 		dialogShown,
+		toastClose,
 		storeSubscribe,
 		storeAck,
 		settingsSet
 	}
 }));
+vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({
 	Channel: class {
 		onmessage: (payload: unknown) => void = () => {};
@@ -49,6 +56,7 @@ describe('App', () => {
 		layoutActive.mockResolvedValue(null);
 		dialogAnswer.mockResolvedValue(true);
 		dialogShown.mockResolvedValue(true);
+		toastClose.mockResolvedValue(undefined);
 		storeAck.mockResolvedValue(undefined);
 		settingsSet.mockReset().mockResolvedValue(null);
 		subscriptions.length = 0;
@@ -112,10 +120,194 @@ describe('App', () => {
 		expect(screen.getByRole('main')).toContainElement(moduleWindow);
 	});
 
+	it('shows the encoders module in its window, with the status from the host store', async () => {
+		encoderList.mockResolvedValue([
+			{
+				name: 'Main stream',
+				encoderId: 'main',
+				bitrateKbps: 128,
+				sampleRate: 44100,
+				channels: 2,
+				host: 'radio.example',
+				port: 8000,
+				mount: '/live',
+				username: null,
+				passwordRef: 'encoder:main',
+				publicListing: false,
+				streamName: null,
+				description: null,
+				genre: null,
+				url: null
+			}
+		]);
+		layoutActive.mockResolvedValue({
+			id: 'main',
+			name: 'Main',
+			isActive: true,
+			createdAt: 0,
+			updatedAt: 0,
+			instances: [
+				{
+					id: 'encoders-1',
+					moduleId: 'streamline.encoders',
+					title: 'Encoders',
+					x: 10,
+					y: 10,
+					width: 400,
+					height: 300,
+					zIndex: 1,
+					minimized: false,
+					settingsJson: '{}'
+				}
+			]
+		});
+		render(App);
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+
+		subscriptions[0][0].onmessage([
+			{
+				kind: 'snapshot',
+				epoch: 1,
+				seq: 1,
+				entries: [
+					{
+						instance: 'main',
+						interface: 'streamline:encoder@1',
+						state: {
+							state: 'failed',
+							lastError: 'auth',
+							bytes: 0,
+							secondsEncoded: 0,
+							bitrateKbps: 128,
+							listeners: null,
+							dropoutsPcm: 0,
+							dropoutsNet: 0,
+							bufferedSeconds: 0
+						}
+					}
+				]
+			}
+		]);
+
+		const moduleWindow = await screen.findByRole('region', { name: 'Encoders' });
+		expect(await within(moduleWindow).findByText('Main stream')).toBeInTheDocument();
+		expect(
+			await within(moduleWindow).findByText('The server refused the user name or password.')
+		).toBeInTheDocument();
+	});
+
 	it('fills the window with the theme background', () => {
 		const { container } = render(App);
 
 		expect(container.firstElementChild).toHaveClass('h-screen', 'w-screen', 'bg-primary-950');
+	});
+
+	const hostSends = async (messages: unknown[]) => {
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+		subscriptions[0][0].onmessage(messages);
+	};
+
+	describe('the toasts', () => {
+		const loadFailed = {
+			id: 5,
+			kind: 'error',
+			messageKey: 'deck_load_failed_missing',
+			params: { file: 'jingle.mp3' },
+			countdownMs: null,
+			actionKey: null
+		};
+
+		const hostSends = async (messages: unknown[]) => {
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage(messages);
+		};
+
+		const toastsSnapshot = (seq: number, open: unknown[]) => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq,
+			entries: [{ instance: 'host', interface: 'streamline:toasts@1', state: { open } }]
+		});
+
+		it('shows no toast while the host has none open', async () => {
+			render(App);
+
+			await hostSends([toastsSnapshot(1, [])]);
+
+			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		});
+
+		it('shows the toast the host raised, and tells the host when it is dismissed', async () => {
+			render(App);
+
+			await hostSends([toastsSnapshot(1, [loadFailed])]);
+
+			expect(await screen.findByRole('alert')).toHaveTextContent(
+				"Couldn't load jingle.mp3: the file is missing."
+			);
+			await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+			expect(toastClose).toHaveBeenCalledExactlyOnceWith(5, false);
+		});
+
+		it('shows the toast above an open dialog', async () => {
+			render(App);
+
+			await hostSends([
+				{
+					kind: 'snapshot',
+					epoch: 1,
+					seq: 1,
+					entries: [
+						{
+							instance: 'host',
+							interface: 'streamline:dialogs@1',
+							state: {
+								open: [
+									{
+										id: 0,
+										titleKey: 'quit_on_air_title',
+										messageKey: 'quit_on_air_message',
+										buttons: [{ choice: 'quit', labelKey: 'quit_on_air_quit' }],
+										cancelChoice: 'quit'
+									}
+								]
+							}
+						},
+						{ instance: 'host', interface: 'streamline:toasts@1', state: { open: [loadFailed] } }
+					]
+				}
+			]);
+
+			const dialogLayer = (await screen.findByRole('dialog')).closest('[data-modal]')!;
+			const toastLayer = (await screen.findByRole('alert')).closest('.fixed')!;
+			const zIndex = (layer: Element) => Number(/\bz-\[?(\d+)/.exec(layer.className)?.[1] ?? 0);
+			const comesLater = Boolean(
+				dialogLayer.compareDocumentPosition(toastLayer) & Node.DOCUMENT_POSITION_FOLLOWING
+			);
+			expect(
+				zIndex(toastLayer) > zIndex(dialogLayer) ||
+					(zIndex(toastLayer) === zIndex(dialogLayer) && comesLater)
+			).toBe(true);
+		});
+
+		it('takes the toast off the screen when the host closes it', async () => {
+			render(App);
+			await hostSends([toastsSnapshot(1, [loadFailed])]);
+			await screen.findByRole('alert');
+
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'patch',
+					epoch: 1,
+					seq: 2,
+					instance: 'host',
+					interface: 'streamline:toasts@1',
+					changes: { open: [] }
+				}
+			]);
+
+			await vi.waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		});
 	});
 
 	describe('the audio host', () => {
@@ -221,6 +413,56 @@ describe('App', () => {
 		});
 	});
 
+	describe('the on-air indicator', () => {
+		const onAirSnapshot = (seq: number, active: boolean) => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq,
+			entries: [{ instance: 'host', interface: 'streamline:on-air@1', state: { active } }]
+		});
+
+		it('says off air before the host has said anything', () => {
+			render(App);
+
+			expect(screen.getByText('OFF AIR')).toBeInTheDocument();
+		});
+
+		it('says off air while the host says nothing is on air', async () => {
+			render(App);
+
+			await hostSends([onAirSnapshot(1, false)]);
+
+			expect(screen.getByText('OFF AIR')).toBeInTheDocument();
+		});
+
+		it('says on air while the host says the app is on air', async () => {
+			render(App);
+
+			await hostSends([onAirSnapshot(1, true)]);
+
+			await screen.findByText('ON AIR');
+		});
+
+		it('follows the host on and off air', async () => {
+			render(App);
+			await hostSends([onAirSnapshot(1, false)]);
+			const patch = (seq: number, active: boolean) => ({
+				kind: 'patch',
+				epoch: 1,
+				seq,
+				instance: 'host',
+				interface: 'streamline:on-air@1',
+				changes: { active }
+			});
+
+			subscriptions[0][0].onmessage([patch(2, true)]);
+			await screen.findByText('ON AIR');
+
+			subscriptions[0][0].onmessage([patch(3, false)]);
+			await screen.findByText('OFF AIR');
+		});
+	});
+
 	describe('the quit dialog', () => {
 		const quitDialog = {
 			id: 0,
@@ -231,11 +473,6 @@ describe('App', () => {
 				{ choice: 'cancel', labelKey: 'quit_on_air_cancel' }
 			],
 			cancelChoice: 'cancel'
-		};
-
-		const hostSends = async (messages: unknown[]) => {
-			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
-			subscriptions[0][0].onmessage(messages);
 		};
 
 		const dialogsSnapshot = (seq: number, open: unknown[]) => ({

@@ -1,27 +1,31 @@
 //! The encoders the app runs. Each reads a tap on the engine's out, encodes MP3 on its own
 //! thread and streams it to an Icecast server. `encoder_start` carries the whole config: the app
-//! starts no encoder by itself.
+//! starts no encoder by itself. The status of each encoder is in the store, under
+//! [`STATUS_INTERFACE`] with the encoder id as the instance.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use specta::Type;
+use specta_typescript::Number;
 use streamline_audio::tap::TapReader;
 use streamline_audio::{BLOCK_FRAMES, CHANNELS};
 use streamline_core::health::{EncoderCounters, Health};
 use streamline_core::onair::OnAir;
 use streamline_core::secrets::{Secrets, validate_ref};
+use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::encoder_configs::EncoderConfig;
 use streamline_encode::{
-    BitrateMode, ByteReader, Codec, ConfigField, Encoder, EncoderState, EncoderStatus, Mp3Codec,
-    PcmFormat, PcmWriter, validate_config,
+    BitrateMode, ByteReader, Codec, ConfigError, ConfigField, Encoder, EncoderState, EncoderStatus,
+    Mp3Codec, PcmFormat, PcmWriter, validate_config,
 };
-use streamline_stream::{IcecastConfig, StreamState, stream_with_reconnect};
+use streamline_stream::{IcecastConfig, StreamError, StreamState, stream_with_reconnect};
 use tauri::{AppHandle, Manager, Runtime, State};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -39,8 +43,10 @@ const DEFAULT_USERNAME: &str = "source";
 const MAX_ENCODERS: u32 = 16;
 const MAX_ENCODER_ID_LENGTH: usize = 64;
 
+pub const STATUS_INTERFACE: &str = "streamline:encoder@1";
+
 /// An MP3 stream to an Icecast server.
-#[derive(Debug, Clone, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamConfig {
     pub encoder_id: String,
@@ -93,9 +99,166 @@ pub enum EncoderError {
 #[derive(Debug, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct InvalidField {
-    /// The `StreamConfig` field, in camel case.
+    /// The `StreamConfig` or `SavedEncoder` field, in camel case.
     pub field: String,
-    pub message: String,
+    pub error: FieldError,
+}
+
+/// The UI words it by its `kind`.
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(untagged)]
+pub enum FieldError {
+    Config(ConfigError),
+    Encoder(EncoderFieldError),
+}
+
+/// What the app checks on top of `validate_config`.
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum EncoderFieldError {
+    /// 1 to 64 letters, digits, `:`, `.`, `_` or `-`: it names the encoder in the log and in health.
+    InvalidEncoderId,
+    /// See `secrets::validate_ref`.
+    InvalidPasswordRef,
+    MissingName,
+}
+
+/// The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
+/// instance. The encoder sends its counts twice a second, as live values. The stream sends its
+/// state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EncoderStatusView {
+    pub state: EncoderRunState,
+    /// Why the last connection failed or ended, or why the encoder stopped. It stays once the
+    /// stream is live again.
+    pub last_error: Option<EncoderFailure>,
+    /// Encoded bytes, including any that were dropped later.
+    #[specta(type = Number)]
+    pub bytes: u64,
+    #[specta(type = Number)]
+    pub seconds_encoded: f64,
+    pub bitrate_kbps: u32,
+    /// None until the stream reports a count.
+    pub listeners: Option<u32>,
+    /// Input frames at 48 kHz that never reached the encoder.
+    #[specta(type = Number)]
+    pub dropouts_pcm: u64,
+    /// Encoded bytes the stream fell too far behind to send.
+    #[specta(type = Number)]
+    pub dropouts_net: u64,
+    #[specta(type = Number)]
+    pub buffered_seconds: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum EncoderRunState {
+    /// The first connection is being made.
+    Connecting,
+    Live,
+    /// The connection was refused or dropped, and a new one is waiting or being made.
+    Reconnecting,
+    /// Stopped by an error that a retry can't fix.
+    Failed,
+    /// Stopped by the user.
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum EncoderFailure {
+    /// The server refused the user name or password.
+    Auth,
+    Forbidden,
+    MountNotFound,
+    MountInUse,
+    ServerFull,
+    Network,
+    /// The server's certificate could not be verified.
+    Certificate,
+    Tls,
+    Protocol,
+    /// No password is stored for the stream.
+    NoPassword,
+    /// The MP3 encoder failed.
+    Codec,
+}
+
+impl From<StreamState> for EncoderRunState {
+    fn from(state: StreamState) -> Self {
+        match state {
+            StreamState::Connecting => Self::Connecting,
+            StreamState::Live => Self::Live,
+            StreamState::Reconnecting => Self::Reconnecting,
+            StreamState::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<&StreamError> for EncoderFailure {
+    fn from(error: &StreamError) -> Self {
+        match error {
+            StreamError::Auth => Self::Auth,
+            StreamError::Forbidden => Self::Forbidden,
+            StreamError::MountNotFound => Self::MountNotFound,
+            StreamError::MountInUse => Self::MountInUse,
+            StreamError::ServerFull => Self::ServerFull,
+            StreamError::Network(_) => Self::Network,
+            StreamError::Certificate(_) => Self::Certificate,
+            StreamError::Tls(_) => Self::Tls,
+            StreamError::Protocol(_) => Self::Protocol,
+        }
+    }
+}
+
+impl EncoderStatusView {
+    fn starting(bitrate_kbps: u32) -> Self {
+        Self {
+            state: EncoderRunState::Connecting,
+            last_error: None,
+            bytes: 0,
+            seconds_encoded: 0.0,
+            bitrate_kbps,
+            listeners: None,
+            dropouts_pcm: 0,
+            dropouts_net: 0,
+            buffered_seconds: 0.0,
+        }
+    }
+
+    fn record(&mut self, status: &EncoderStatus, tap_dropped_blocks: u64) {
+        self.bytes = status.bytes;
+        self.seconds_encoded = status.seconds_encoded;
+        self.bitrate_kbps = status.bitrate_kbps;
+        self.listeners = status.listeners;
+        self.dropouts_pcm = status.dropouts.pcm + tap_dropped_blocks * BLOCK_FRAMES as u64;
+        self.dropouts_net = status.dropouts.net;
+        self.buffered_seconds = status.buffered_seconds;
+        if status.state == EncoderState::Failed {
+            self.fail(EncoderFailure::Codec);
+        }
+    }
+
+    fn fail(&mut self, failure: EncoderFailure) {
+        self.state = EncoderRunState::Failed;
+        self.last_error = Some(failure);
+    }
+}
+
+/// The counts change twice a second, so only their latest value matters. The state, the last error
+/// and the bitrate change now and then, and every change has to arrive.
+fn status_schema() -> InterfaceSchema {
+    InterfaceSchema::new()
+        .field("state", FieldType::String)
+        .field("lastError", FieldType::String)
+        .field("bitrateKbps", FieldType::Number)
+        .live_field("bytes", FieldType::Number)
+        .live_field("secondsEncoded", FieldType::Number)
+        .live_field("listeners", FieldType::Number)
+        .live_field("dropoutsPcm", FieldType::Number)
+        .live_field("dropoutsNet", FieldType::Number)
+        .live_field("bufferedSeconds", FieldType::Number)
 }
 
 /// Starts the stream of `config`, in place of a running one with the same encoder id. A stream
@@ -118,7 +281,7 @@ pub async fn encoder_stop<R: Runtime>(app: AppHandle<R>, encoder_id: String) {
 }
 
 /// Stopping an encoder waits for its thread to flush.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tauri::async_runtime::spawn_blocking(work)
         .await
         .expect("the encoder work does not panic")
@@ -130,13 +293,19 @@ pub struct Encoders {
     health: Arc<Health>,
     toasts: Arc<Toasts>,
     on_air: Arc<OnAir>,
+    store: Arc<Store>,
     runtime: Handle,
     #[cfg(debug_assertions)]
     slow_sink: SlowSink,
     running: Mutex<Running>,
-    /// The run of each running encoder id, for the on-air reports. Never held across a wait, so a
-    /// stream's status report doesn't wait on a start or a stop.
-    on_air_runs: Mutex<HashMap<String, u64>>,
+    /// The run of each running encoder id and its status, for the on-air and status reports.
+    /// Never held across a wait, so a status report doesn't wait on a start or a stop.
+    runs: Mutex<HashMap<String, CurrentRun>>,
+}
+
+struct CurrentRun {
+    run: u64,
+    status: EncoderStatusView,
 }
 
 #[derive(Default)]
@@ -169,19 +338,22 @@ impl Encoders {
         health: Arc<Health>,
         toasts: Arc<Toasts>,
         on_air: Arc<OnAir>,
+        store: Arc<Store>,
         runtime: Handle,
     ) -> Self {
+        store.register_interface(STATUS_INTERFACE, status_schema());
         Self {
             audio_engine,
             secrets,
             health,
             toasts,
             on_air,
+            store,
             runtime,
             #[cfg(debug_assertions)]
             slow_sink: SlowSink::default(),
             running: Mutex::default(),
-            on_air_runs: Mutex::default(),
+            runs: Mutex::default(),
         }
     }
 
@@ -233,9 +405,16 @@ impl Encoders {
         let status_tap_dropped_blocks = Arc::clone(&tap_dropped_blocks);
         let encoders = Arc::downgrade(self);
         let status_encoder_id = encoder_id.clone();
+        let bitrate_kbps = codec.bitrate_kbps();
         let (encoder, pcm, bytes) = Encoder::start(codec, move |status| {
             let tap_dropped_blocks = status_tap_dropped_blocks.load(Ordering::Relaxed);
             record_status(&counters, &status, tap_dropped_blocks);
+            let Some(encoders) = encoders.upgrade() else {
+                return;
+            };
+            encoders.report(&status_encoder_id, run, |view| {
+                view.record(&status, tap_dropped_blocks);
+            });
             if status.state == EncoderState::Failed {
                 stop_failed(&encoders, &status_encoder_id, run, &status);
             }
@@ -243,7 +422,10 @@ impl Encoders {
         .map_err(failed)?;
         let tap = audio_engine.add_tap(run).map_err(failed)?;
 
-        lock(&self.on_air_runs).insert(encoder_id.clone(), run);
+        let status = EncoderStatusView::starting(bitrate_kbps);
+        self.forget(&encoder_id);
+        self.publish_status(&encoder_id, None, &status);
+        lock(&self.runs).insert(encoder_id.clone(), CurrentRun { run, status });
         let pump = self.runtime.spawn(pump(tap, pcm, tap_dropped_blocks));
         let stream = self
             .runtime
@@ -300,22 +482,71 @@ impl Encoders {
         }
     }
 
-    /// Takes the encoder out of the running ones, which takes it off air. Only the current run of
-    /// an id reports to `OnAir`, so a stream that is being stopped can't put it back on.
+    /// Takes the encoder out of the running ones, which takes it off air and shows it stopped,
+    /// unless it failed. Only the current run of an id reports to `OnAir` and to the store, so a
+    /// stream that is being stopped can't put it back on air or change its status.
     fn take(&self, running: &mut Running, encoder_id: &str) -> Option<RunningEncoder> {
         let taken = running.encoders.remove(encoder_id)?;
-        let mut on_air_runs = lock(&self.on_air_runs);
-        on_air_runs.remove(encoder_id);
+        let mut runs = lock(&self.runs);
+        if let Some(CurrentRun { status, .. }) = runs.remove(encoder_id)
+            && status.state != EncoderRunState::Failed
+        {
+            let stopped = EncoderStatusView {
+                state: EncoderRunState::Stopped,
+                ..status.clone()
+            };
+            self.publish_status(encoder_id, Some(&status), &stopped);
+        }
         self.on_air.set(encoder_id, false);
-        drop(on_air_runs);
+        drop(runs);
         Some(taken)
     }
 
     fn report_on_air(&self, encoder_id: &str, run: u64, on_air: bool) {
-        let on_air_runs = lock(&self.on_air_runs);
-        if on_air_runs.get(encoder_id) == Some(&run) {
+        let runs = lock(&self.runs);
+        if runs
+            .get(encoder_id)
+            .is_some_and(|current| current.run == run)
+        {
             self.on_air.set(encoder_id, on_air);
         }
+    }
+
+    fn report(&self, encoder_id: &str, run: u64, update: impl FnOnce(&mut EncoderStatusView)) {
+        let mut runs = lock(&self.runs);
+        if let Some(current) = runs.get_mut(encoder_id)
+            && current.run == run
+        {
+            let previous = current.status.clone();
+            update(&mut current.status);
+            self.publish_status(encoder_id, Some(&previous), &current.status);
+        }
+    }
+
+    /// Publishes the fields that differ from `previous`, or every field when there is none. A
+    /// field that didn't change would make a patch on the sequenced stream all the same.
+    fn publish_status(
+        &self,
+        encoder_id: &str,
+        previous: Option<&EncoderStatusView>,
+        status: &EncoderStatusView,
+    ) {
+        let mut changes = status_fields(status);
+        if let Some(previous) = previous {
+            let previous = status_fields(previous);
+            changes.retain(|field, value| previous.get(field) != Some(value));
+            if changes.is_empty() {
+                return;
+            }
+        }
+        if let Err(err) = self.store.publish(encoder_id, STATUS_INTERFACE, changes) {
+            tracing::warn!(encoder_id, ?err, "cannot publish the encoder status");
+        }
+    }
+
+    /// Takes the status of an encoder that is gone out of the store.
+    pub fn forget(&self, encoder_id: &str) {
+        self.store.remove(encoder_id, STATUS_INTERFACE);
     }
 
     fn retire(&self, encoder_id: &str, encoder: RunningEncoder) {
@@ -334,7 +565,12 @@ impl Encoders {
                 self.stream_until_refused(&encoder_id, run, icecast_config, &mut bytes)
                     .await
             }
-            None => "no password is stored for the stream".to_owned(),
+            None => {
+                self.report(&encoder_id, run, |view| {
+                    view.fail(EncoderFailure::NoPassword);
+                });
+                "no password is stored for the stream".to_owned()
+            }
         };
         tracing::error!(encoder_id, %failure, "the stream ended, so its encoder stops");
         let encoders = Arc::clone(&self);
@@ -368,6 +604,10 @@ impl Encoders {
         stream_with_reconnect(&icecast_config, bytes, |status| {
             has_been_live |= status.state == StreamState::Live;
             self.report_on_air(encoder_id, run, is_on_air(status.state, has_been_live));
+            self.report(encoder_id, run, |view| {
+                view.state = status.state.into();
+                view.last_error = status.last_error.as_ref().map(EncoderFailure::from);
+            });
         })
         .await
         .to_string()
@@ -378,7 +618,7 @@ impl Encoders {
     }
 
     #[cfg(test)]
-    fn is_running(&self, encoder_id: &str) -> bool {
+    pub(crate) fn is_running(&self, encoder_id: &str) -> bool {
         self.lock().encoders.contains_key(encoder_id)
     }
 }
@@ -414,17 +654,22 @@ fn record_status(counters: &EncoderCounters, status: &EncoderStatus, tap_dropped
 }
 
 /// Runs on the encoder thread, which stopping the encoder waits for, so it stops it elsewhere.
-fn stop_failed(encoders: &Weak<Encoders>, encoder_id: &str, run: u64, status: &EncoderStatus) {
+fn stop_failed(encoders: &Arc<Encoders>, encoder_id: &str, run: u64, status: &EncoderStatus) {
     tracing::error!(encoder_id, error = ?status.last_error, "the encoder failed, so it stops");
-    let Some(encoders) = encoders.upgrade() else {
-        return;
-    };
+    let encoders = Arc::clone(encoders);
     let encoder_id = encoder_id.to_owned();
     let runtime = encoders.runtime.clone();
     runtime.spawn_blocking(move || encoders.stop_run(&encoder_id, run));
 }
 
-fn failed(err: impl ToString) -> EncoderError {
+fn status_fields(status: &EncoderStatusView) -> Map<String, Value> {
+    let Ok(Value::Object(fields)) = serde_json::to_value(status) else {
+        unreachable!("a status serializes as an object");
+    };
+    fields
+}
+
+pub(crate) fn failed(err: impl ToString) -> EncoderError {
     EncoderError::Failed {
         message: err.to_string(),
     }
@@ -474,13 +719,25 @@ fn icecast_config(config: &StreamConfig, password: SecretString) -> IcecastConfi
         bitrate_kbps: config.bitrate_kbps,
         sample_rate: config.sample_rate,
         channels: config.channels,
+        #[cfg(debug_assertions)]
+        connect_address: None,
     }
 }
 
 fn check(config: &StreamConfig) -> Result<(), EncoderError> {
-    let encoder_config = EncoderConfig {
+    let fields = invalid_fields(config);
+    if fields.is_empty() {
+        Ok(())
+    } else {
+        Err(EncoderError::Invalid { fields })
+    }
+}
+
+/// The row of `config` in the `encoder_configs` table.
+pub(crate) fn encoder_config(config: &StreamConfig, name: String) -> EncoderConfig {
+    EncoderConfig {
         id: config.encoder_id.clone(),
-        name: String::new(),
+        name,
         kind: "icecast".to_owned(),
         format: "mp3".to_owned(),
         bitrate_kbps: config.bitrate_kbps,
@@ -488,6 +745,7 @@ fn check(config: &StreamConfig) -> Result<(), EncoderError> {
         channels: config.channels,
         host: Some(config.host.clone()),
         port: Some(config.port),
+        tls: config.tls,
         mount: Some(config.mount.clone()),
         username: config.username.clone(),
         password_ref: Some(config.password_ref.clone()),
@@ -500,32 +758,41 @@ fn check(config: &StreamConfig) -> Result<(), EncoderError> {
         rotate_every_minutes: None,
         auto_start: false,
         last_started_at: None,
-    };
+    }
+}
+
+pub(crate) fn invalid_fields(config: &StreamConfig) -> Vec<InvalidField> {
     let mut fields = Vec::new();
     if !valid_encoder_id(&config.encoder_id) {
-        fields.push(InvalidField {
-            field: "encoderId".to_owned(),
-            message: format!(
-                "an encoder id is 1 to {MAX_ENCODER_ID_LENGTH} letters, digits, `:`, `.`, `_` or `-`"
-            ),
-        });
+        fields.push(encoder_field(
+            "encoderId",
+            EncoderFieldError::InvalidEncoderId,
+        ));
     }
-    if let Err(errors) = validate_config(&encoder_config) {
-        fields.extend(errors.iter().map(|error| InvalidField {
-            field: field_name(error.field()).to_owned(),
-            message: error.to_string(),
+    if let Err(errors) = validate_config(&encoder_config(config, String::new())) {
+        tracing::info!(
+            encoder_id = config.encoder_id,
+            ?errors,
+            "the encoder config is invalid"
+        );
+        fields.extend(errors.into_iter().map(|error| InvalidField {
+            field: field_name(error.field()),
+            error: FieldError::Config(error),
         }));
     }
-    if let Err(err) = validate_ref(&config.password_ref) {
-        fields.push(InvalidField {
-            field: "passwordRef".to_owned(),
-            message: err.to_string(),
-        });
+    if validate_ref(&config.password_ref).is_err() {
+        fields.push(encoder_field(
+            "passwordRef",
+            EncoderFieldError::InvalidPasswordRef,
+        ));
     }
-    if fields.is_empty() {
-        Ok(())
-    } else {
-        Err(EncoderError::Invalid { fields })
+    fields
+}
+
+pub(crate) fn encoder_field(field: &str, error: EncoderFieldError) -> InvalidField {
+    InvalidField {
+        field: field.to_owned(),
+        error: FieldError::Encoder(error),
     }
 }
 
@@ -537,28 +804,15 @@ fn valid_encoder_id(encoder_id: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || ":._-".contains(character))
 }
 
-/// Only the fields `StreamConfig` has come up: it is always MP3 to Icecast.
-fn field_name(field: ConfigField) -> &'static str {
-    match field {
-        ConfigField::Kind => "kind",
-        ConfigField::Format => "format",
-        ConfigField::Bitrate => "bitrateKbps",
-        ConfigField::SampleRate => "sampleRate",
-        ConfigField::Channels => "channels",
-        ConfigField::Host => "host",
-        ConfigField::Port => "port",
-        ConfigField::Mount => "mount",
-        ConfigField::StreamName => "streamName",
-        ConfigField::Description => "description",
-        ConfigField::Genre => "genre",
-        ConfigField::Url => "url",
-        ConfigField::PathTemplate => "pathTemplate",
-        ConfigField::RotateEveryMinutes => "rotateEveryMinutes",
+fn field_name(field: ConfigField) -> String {
+    match serde_json::to_value(field) {
+        Ok(Value::String(name)) => name,
+        _ => unreachable!("a config field serializes as its camel case name"),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
@@ -570,14 +824,14 @@ mod tests {
     use streamline_core::lifecycle::Lifecycle;
     use streamline_core::secrets::{Keychain, KeychainError};
     use streamline_core::settings::AudioHost;
-    use streamline_core::store::{Store, StoreMessage};
+    use streamline_core::store::{Store, StoreMessage, Subscription};
     use streamline_db::Writer;
     use streamline_encode::CodecError;
     use tempfile::TempDir;
 
     use super::*;
 
-    const PASSWORD_REF: &str = "encoder:main";
+    pub(crate) const PASSWORD_REF: &str = "encoder:main";
 
     /// A keychain that is always locked, so a stored password stays in memory.
     struct LockedKeychain;
@@ -596,26 +850,29 @@ mod tests {
         }
     }
 
-    struct Host {
-        encoders: Arc<Encoders>,
-        secrets: Arc<Secrets>,
-        store: Arc<Store>,
+    pub(crate) struct Host {
+        pub(crate) encoders: Arc<Encoders>,
+        pub(crate) secrets: Arc<Secrets>,
+        pub(crate) store: Arc<Store>,
         on_air: Arc<OnAir>,
-        runtime: tokio::runtime::Runtime,
+        pub(crate) runtime: tokio::runtime::Runtime,
+        pub(crate) db_writer: Arc<Writer>,
+        pub(crate) db_path: std::path::PathBuf,
         _dir: TempDir,
     }
 
-    fn host() -> Host {
+    pub(crate) fn host() -> Host {
         host_with(true)
     }
 
     fn host_with(with_engine: bool) -> Host {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("streamline.db");
+        let db_writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
         let secrets = Arc::new(
             Secrets::open(
                 Box::new(LockedKeychain),
-                Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap())),
+                Arc::clone(&db_writer),
                 streamline_db::open(&db_path).unwrap(),
             )
             .unwrap(),
@@ -638,13 +895,14 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let on_air = Arc::new(OnAir::default());
+        let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
         let encoders = Arc::new(Encoders::new(
             audio_engine,
             Arc::clone(&secrets),
             health,
             Arc::new(Toasts::new(Arc::clone(&store))),
             Arc::clone(&on_air),
+            Arc::clone(&store),
             runtime.handle().clone(),
         ));
         Host {
@@ -653,18 +911,20 @@ mod tests {
             store,
             on_air,
             runtime,
+            db_writer,
+            db_path,
             _dir: dir,
         }
     }
 
     impl Host {
-        fn store_password(&self, password: &str) {
+        pub(crate) fn store_password(&self, password: &str) {
             self.secrets
                 .store(PASSWORD_REF, SecretString::from(password))
                 .unwrap();
         }
 
-        fn start(&self, config: StreamConfig) -> Result<(), EncoderError> {
+        pub(crate) fn start(&self, config: StreamConfig) -> Result<(), EncoderError> {
             let _entered = self.runtime.enter();
             self.encoders.start(config)
         }
@@ -698,7 +958,7 @@ mod tests {
         }
     }
 
-    fn config(port: u16, mount: &str) -> StreamConfig {
+    pub(crate) fn config(port: u16, mount: &str) -> StreamConfig {
         StreamConfig {
             encoder_id: "main".to_owned(),
             bitrate_kbps: 128,
@@ -731,10 +991,14 @@ mod tests {
             bytes
         }
 
-        /// Whether the source hung up within the read timeout.
+        /// Whether the source hung up within the read timeout. A source that closes before it read
+        /// the response resets the connection.
         fn hung_up(mut self) -> bool {
             let mut rest = Vec::new();
-            self.reader.read_to_end(&mut rest).is_ok()
+            match self.reader.read_to_end(&mut rest) {
+                Ok(_) => true,
+                Err(err) => err.kind() == std::io::ErrorKind::ConnectionReset,
+            }
         }
     }
 
@@ -796,9 +1060,9 @@ mod tests {
         assert_eq!(
             serde_json::to_value(refused.unwrap_err()).unwrap(),
             json!({"kind": "invalid", "fields": [
-                {"field": "sampleRate", "message": "8000 Hz is not a supported sample rate"},
-                {"field": "port", "message": "the port must be between 1 and 65535"},
-                {"field": "mount", "message": "the mount must start with / and have a name"}
+                {"field": "sampleRate", "error": {"kind": "unsupportedSampleRate", "value": 8000}},
+                {"field": "port", "error": {"kind": "invalidPort"}},
+                {"field": "mount", "error": {"kind": "invalidMount"}}
             ]})
         );
         assert!(!host.encoders.is_running("main"));
@@ -820,8 +1084,8 @@ mod tests {
             .collect();
 
         let expected = json!({"kind": "invalid", "fields": [
-            {"field": "encoderId", "message": "an encoder id is 1 to 64 letters, digits, `:`, `.`, `_` or `-`"},
-            {"field": "passwordRef", "message": "a secret ref is 1 to 128 letters, digits, `:`, `.`, `_` or `-`"}
+            {"field": "encoderId", "error": {"kind": "invalidEncoderId"}},
+            {"field": "passwordRef", "error": {"kind": "invalidPasswordRef"}}
         ]});
         for refused in refused {
             assert_eq!(
@@ -881,19 +1145,13 @@ mod tests {
         }
     }
 
-    fn open_toasts(store: &Store) -> Value {
-        let messages = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(store.subscribe(1).messages());
-        match messages.into_iter().next() {
-            Some(StoreMessage::Snapshot { entries, .. }) => entries
-                .into_iter()
-                .find(|entry| entry.interface == streamline_core::toasts::INTERFACE)
-                .map(|entry| entry.state["open"].clone())
-                .unwrap_or_default(),
-            other => panic!("expected a snapshot, got {other:?}"),
-        }
+    pub(crate) fn open_toasts(store: &Store) -> Value {
+        snapshot_entry(
+            store,
+            streamline_core::toasts::INSTANCE,
+            streamline_core::toasts::INTERFACE,
+        )["open"]
+            .clone()
     }
 
     #[test]
@@ -1063,7 +1321,8 @@ mod tests {
         }
 
         wait_until("the encoder to stop", || !host.encoders.is_running("main"));
-        assert_eq!(host.tap_ids(), Vec::<u64>::new());
+        // The tap goes after the encoder is out of the running ones.
+        wait_until("the tap to go", || host.tap_ids().is_empty());
         assert!(!host.on_air.is_on_air());
         if let Ok(source) = sources.recv_timeout(Duration::from_secs(1)) {
             assert!(source.hung_up());
@@ -1114,6 +1373,217 @@ mod tests {
         host.start(config(port, "/live")).unwrap();
 
         wait_until("the encoder to stop", || !host.encoders.is_running("main"));
+        let status = status(&host.store, "main");
+        assert_eq!(status["state"], "failed");
+        assert_eq!(status["lastError"], "noPassword");
+    }
+
+    /// The `streamline:encoder@1` state of an encoder, from a new subscriber's snapshot.
+    pub(crate) fn status(store: &Store, encoder_id: &str) -> Value {
+        snapshot_entry(store, encoder_id, STATUS_INTERFACE)
+    }
+
+    fn snapshot_entry(store: &Store, instance: &str, interface: &str) -> Value {
+        let messages = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(store.subscribe(1).messages());
+        match messages.into_iter().next() {
+            Some(StoreMessage::Snapshot { entries, .. }) => entries
+                .into_iter()
+                .find(|entry| entry.instance == instance && entry.interface == interface)
+                .map(|entry| Value::Object(entry.state))
+                .unwrap_or_default(),
+            other => panic!("expected a snapshot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_live_stream_shows_its_state_and_what_the_encoder_made() {
+        let host = host();
+        host.store_password("hackme");
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+
+        host.start(config(port, "/live")).unwrap();
+        let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        source.read(4);
+        wait_until("a status with bytes", || {
+            let status = status(&host.store, "main");
+            status["state"] == "live" && status["bytes"].as_u64().unwrap_or(0) > 0
+        });
+
+        let status = status(&host.store, "main");
+        assert_eq!(status["lastError"], Value::Null);
+        assert_eq!(status["bitrateKbps"], 128);
+        assert_eq!(status["listeners"], Value::Null);
+        assert!(status["secondsEncoded"].as_f64().unwrap() > 0.0, "{status}");
+        for counter in ["dropoutsPcm", "dropoutsNet", "bufferedSeconds"] {
+            assert!(status[counter].is_number(), "{counter}: {status}");
+        }
+    }
+
+    #[test]
+    fn the_counts_are_live_values_and_a_report_without_a_change_in_state_makes_no_patch() {
+        let host = host();
+        host.store_password("hackme");
+        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent_server.local_addr().unwrap().port();
+        host.start(config(port, "/live")).unwrap();
+        let subscription = host.store.subscribe(256);
+        let wait = |wait_for: Duration| {
+            let subscription = &subscription;
+            host.runtime.block_on(async move {
+                tokio::time::timeout(wait_for, subscription.messages())
+                    .await
+                    .ok()
+            })
+        };
+        assert!(matches!(
+            wait(SOURCE_TIMEOUT).as_deref(),
+            Some([StoreMessage::Snapshot { .. }])
+        ));
+
+        host.encoders.report("main", 0, |view| {
+            view.bytes = 4096;
+            view.seconds_encoded = 2.0;
+        });
+
+        assert_eq!(wait(Duration::from_millis(200)), None);
+        let live = host
+            .runtime
+            .block_on(async {
+                tokio::time::timeout(SOURCE_TIMEOUT, subscription.live_values()).await
+            })
+            .unwrap();
+        let fields: Vec<_> = live.iter().map(|value| value.field.as_str()).collect();
+        assert!(fields.contains(&"bytes"), "{fields:?}");
+        assert!(fields.contains(&"secondsEncoded"), "{fields:?}");
+
+        host.encoders
+            .report("main", 0, |view| view.fail(EncoderFailure::Network));
+
+        let Some(messages) = wait(SOURCE_TIMEOUT) else {
+            panic!("the failure made no patch");
+        };
+        let [StoreMessage::Patch { changes, .. }] = messages.as_slice() else {
+            panic!("expected one patch, got {messages:?}");
+        };
+        assert_eq!(
+            Value::Object(changes.clone()),
+            json!({"state": "failed", "lastError": "network"})
+        );
+    }
+
+    #[test]
+    fn a_new_run_starts_with_a_fresh_status_without_the_counts_of_the_last_one() {
+        let host = host();
+        host.store_password("hackme");
+        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent_server.local_addr().unwrap().port();
+        host.start(config(port, "/live")).unwrap();
+        host.encoders.report("main", 0, |view| view.bytes = 4096);
+        host.encoders.stop("main");
+        let subscription = host.store.subscribe(256);
+        let next_messages = |subscription: &Subscription| {
+            host.runtime.block_on(async {
+                tokio::time::timeout(SOURCE_TIMEOUT, subscription.messages())
+                    .await
+                    .unwrap()
+            })
+        };
+        assert_eq!(status(&host.store, "main")["bytes"], 4096);
+        assert!(matches!(
+            next_messages(&subscription).as_slice(),
+            [StoreMessage::Snapshot { .. }]
+        ));
+
+        host.start(config(port, "/live")).unwrap();
+
+        let messages = next_messages(&subscription);
+        let [
+            StoreMessage::Removed { .. },
+            StoreMessage::Patch { changes, .. },
+        ] = messages.as_slice()
+        else {
+            panic!("expected the old status to go and a new one to come, got {messages:?}");
+        };
+        assert_eq!(
+            Value::Object(changes.clone()),
+            json!({"state": "connecting", "lastError": null, "bitrateKbps": 128})
+        );
+    }
+
+    #[test]
+    fn a_refused_password_shows_the_auth_error_and_stays_failed() {
+        let host = host();
+        host.store_password("wrong");
+        let (port, _sources) = fake_icecast("HTTP/1.1 401 Unauthorized");
+
+        host.start(config(port, "/live")).unwrap();
+        wait_until("the encoder to stop", || !host.encoders.is_running("main"));
+
+        let status = status(&host.store, "main");
+        assert_eq!(status["state"], "failed");
+        assert_eq!(status["lastError"], "auth");
+    }
+
+    #[test]
+    fn a_refused_certificate_is_its_own_failure_and_not_the_tls_one() {
+        let shown = |error: StreamError| serde_json::to_value(EncoderFailure::from(&error));
+
+        assert_eq!(
+            shown(StreamError::Certificate("expired".to_owned())).unwrap(),
+            "certificate"
+        );
+        assert_eq!(
+            shown(StreamError::Tls("handshake failure".to_owned())).unwrap(),
+            "tls"
+        );
+    }
+
+    #[test]
+    fn a_stop_shows_stopped_and_forgetting_the_encoder_removes_its_status() {
+        let host = host();
+        host.store_password("hackme");
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.start(config(port, "/live")).unwrap();
+        sources.recv_timeout(SOURCE_TIMEOUT).unwrap().read(4);
+
+        host.encoders.stop("main");
+        let stopped = status(&host.store, "main");
+        host.encoders.forget("main");
+
+        assert_eq!(stopped["state"], "stopped");
+        assert_eq!(status(&host.store, "main"), Value::Null);
+    }
+
+    #[test]
+    fn a_start_shows_connecting_until_the_server_answers() {
+        let host = host();
+        host.store_password("hackme");
+        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent_server.local_addr().unwrap().port();
+
+        host.start(config(port, "/live")).unwrap();
+
+        let status = status(&host.store, "main");
+        assert_eq!(status["state"], "connecting");
+        assert_eq!(status["bytes"], 0);
+    }
+
+    #[test]
+    fn a_run_that_was_replaced_cannot_change_the_status_of_its_id() {
+        let host = host();
+        host.store_password("hackme");
+        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent_server.local_addr().unwrap().port();
+        host.start(config(port, "/live")).unwrap();
+        host.start(config(port, "/live")).unwrap();
+
+        host.encoders
+            .report("main", 0, |view| view.fail(EncoderFailure::Auth));
+
+        assert_eq!(status(&host.store, "main")["state"], "connecting");
     }
 
     #[test]
@@ -1160,7 +1630,8 @@ mod tests {
                 Arc::clone(&host.secrets),
                 health,
                 toasts,
-                Arc::new(OnAir::default()),
+                Arc::new(OnAir::new(Arc::clone(&store))),
+                store,
                 host.runtime.handle().clone(),
             ),
         );
@@ -1286,7 +1757,7 @@ mod tests {
         assert_eq!(
             refused.unwrap_err(),
             json!({"kind": "invalid", "fields": [
-                {"field": "mount", "message": "the mount must start with / and have a name"}
+                {"field": "mount", "error": {"kind": "invalidMount"}}
             ]})
         );
         assert_eq!(started, Ok(Value::Null));

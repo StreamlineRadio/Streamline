@@ -37,4 +37,14 @@ describe('SampleRateField', () => {
 		const { container } = render(SampleRateField, { label: 'L', value: 48000 });
 		expect((container.querySelector('input') as HTMLInputElement).value).toBe('48.0');
 	});
+
+	it('marks the input invalid and shows the error', () => {
+		const { getByText, container } = render(SampleRateField, {
+			label: 'Sample rate',
+			value: 8000,
+			error: 'Not a sample rate MP3 has'
+		});
+		expect(getByText('Not a sample rate MP3 has')).toBeTruthy();
+		expect(container.querySelector('input')).toHaveAttribute('aria-invalid', 'true');
+	});
 });

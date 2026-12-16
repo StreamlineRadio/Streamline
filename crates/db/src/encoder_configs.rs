@@ -19,6 +19,8 @@ pub struct EncoderConfig {
     pub channels: u16,
     pub host: Option<String>,
     pub port: Option<u16>,
+    /// Whether the server speaks TLS (`https`). Off for the configs saved before the column existed.
+    pub tls: bool,
     pub mount: Option<String>,
     pub username: Option<String>,
     pub password_ref: Option<String>,
@@ -58,12 +60,12 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<EncoderConfig>, Error> 
 pub fn save(conn: &Connection, config: &EncoderConfig) -> Result<(), Error> {
     conn.execute(
         "INSERT INTO encoder_configs (
-             id, name, type, format, bitrate_kbps, sample_rate, channels, host, port, mount,
+             id, name, type, format, bitrate_kbps, sample_rate, channels, host, port, tls, mount,
              username, password_ref, public_listing, stream_name, description, genre, url,
              path_template, rotate_every_minutes, auto_start, last_started_at
          ) VALUES (
              :id, :name, :type, :format, :bitrate_kbps, :sample_rate, :channels, :host, :port,
-             :mount, :username, :password_ref, :public_listing, :stream_name, :description,
+             :tls, :mount, :username, :password_ref, :public_listing, :stream_name, :description,
              :genre, :url, :path_template, :rotate_every_minutes, :auto_start, :last_started_at
          )
          ON CONFLICT (id) DO UPDATE SET
@@ -75,6 +77,7 @@ pub fn save(conn: &Connection, config: &EncoderConfig) -> Result<(), Error> {
              channels = excluded.channels,
              host = excluded.host,
              port = excluded.port,
+             tls = excluded.tls,
              mount = excluded.mount,
              username = excluded.username,
              password_ref = excluded.password_ref,
@@ -97,6 +100,7 @@ pub fn save(conn: &Connection, config: &EncoderConfig) -> Result<(), Error> {
             ":channels": config.channels,
             ":host": config.host,
             ":port": config.port,
+            ":tls": config.tls,
             ":mount": config.mount,
             ":username": config.username,
             ":password_ref": config.password_ref,
@@ -131,6 +135,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<EncoderConfig> {
         channels: row.get("channels")?,
         host: row.get("host")?,
         port: row.get("port")?,
+        tls: row.get("tls")?,
         mount: row.get("mount")?,
         username: row.get("username")?,
         password_ref: row.get("password_ref")?,
@@ -162,6 +167,7 @@ mod tests {
             channels: 2,
             host: Some("localhost".to_string()),
             port: Some(8100),
+            tls: true,
             mount: Some("/live".to_string()),
             username: Some("source".to_string()),
             password_ref: Some(format!("encoder:{id}")),
@@ -188,6 +194,7 @@ mod tests {
             channels: 2,
             host: None,
             port: None,
+            tls: false,
             mount: None,
             username: None,
             password_ref: None,

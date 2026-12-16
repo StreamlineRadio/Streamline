@@ -13,6 +13,7 @@
 		decimal?: boolean;
 		format?: (value: number) => string;
 		parse?: (text: string) => number | null;
+		error?: string;
 	}
 
 	const defaultFormat = (value: number) => String(value);
@@ -30,7 +31,8 @@
 		suffix,
 		decimal = false,
 		format = defaultFormat,
-		parse = defaultParse
+		parse = defaultParse,
+		error
 	}: Props = $props();
 
 	let text = $state(untrack(() => format(value)));
@@ -103,7 +105,7 @@
 -->
 <svelte:window onmousedown={handleWindowMousedown} />
 
-<FormField {label}>
+<FormField {label} {error}>
 	<div bind:this={wrapperElement} class="relative">
 		<input
 			bind:this={inputElement}
@@ -115,7 +117,8 @@
 			onfocus={() => (isOpen = true)}
 			onblur={handleBlur}
 			onkeydown={handleKeydown}
-			class={['form-input', suffix ? 'pr-16' : 'pr-9']}
+			aria-invalid={error ? true : undefined}
+			class={['form-input aria-invalid:border-danger-400', suffix ? 'pr-16' : 'pr-9']}
 		/>
 		{#if suffix}
 			<span

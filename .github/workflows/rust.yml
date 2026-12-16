@@ -51,6 +51,9 @@ jobs:
 
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Tests that use debug-only items must be gated, or they don't compile in release. Linux only, to save CI time.
+      - run: cargo clippy --release --workspace --all-targets --locked -- -D warnings
+
       - run: pnpm run test-servers:up
 
       - run: cargo test --workspace --locked

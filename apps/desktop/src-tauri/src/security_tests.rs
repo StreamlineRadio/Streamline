@@ -113,7 +113,7 @@ fn popout_window_cannot_reach_the_encoders() {
 
 #[test]
 fn popout_window_cannot_reach_the_settings() {
-    for command in ["settings_get", "settings_set"] {
+    for command in ["settings_get", "settings_set", "audio_hosts"] {
         let denied = invoke_from("module-deck-1", command).expect_err(command);
         assert!(
             denied.to_string().contains("not allowed"),

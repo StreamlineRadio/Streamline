@@ -30,9 +30,12 @@ allow = [
 ]
 confidence-threshold = 0.93
 # LAME and its bindings are LGPL, which an AGPL-3.0-only app may link. Only these crates get it.
+# libloading is ISC, a permissive license. bindgen loads libclang with it to build the PipeWire
+# bindings, so it only runs at build time.
 exceptions = [
 	{ crate = "mp3lame-encoder", allow = ["LGPL-3.0"] },
 	{ crate = "mp3lame-sys", allow = ["LGPL-3.0"] },
+	{ crate = "libloading", allow = ["ISC"] },
 ]
 
 [licenses.private]

@@ -32,6 +32,7 @@
 		"allow-secret-choose-fallback",
 		"allow-secret-keep-in-memory",
 		"allow-secret-delete",
+		"allow-audio-hosts",
 		"allow-settings-get",
 		"allow-settings-set"
 	]

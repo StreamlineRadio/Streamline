@@ -19,5 +19,14 @@
 	"audio_output_failed": "Streamline runs without audio: the audio output didn't start.",
 	"encoders_too_many": "Streamline runs at most {max} encoders. Stop one to start another.",
 	"secret_not_stored": "Streamline couldn't store the password. The stream uses it from memory for this session. Enter it again after a restart.",
+	"audio_host_fallback": "{chosen} isn't available, so Streamline plays through {inUse}. It tries {chosen} again the next time the audio starts.",
+	"audio_host_reopen_failed": "The audio output didn't open on the new audio host, so it stays on the device it was playing on.",
+	"audio_host_next_start": "The audio isn't running. Streamline uses the new audio host the next time the audio starts.",
+	"settings_audio_host": "Audio host",
+	"settings_audio_host_auto": "Auto",
+	"settings_audio_host_pipewire": "PipeWire",
+	"settings_audio_host_pulseaudio": "PulseAudio",
+	"settings_audio_host_alsa": "ALSA",
+	"settings_audio_host_hint": "Auto uses PipeWire, then PulseAudio, then ALSA.",
 	"snap_windows": "Snap windows"
 }

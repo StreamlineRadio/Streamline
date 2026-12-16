@@ -2,10 +2,13 @@
 //! or a value of the wrong type is refused while the arguments are read, before the settings see
 //! it. The store carries every change to the webviews.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use streamline_core::settings::{SettingKey, SettingValue, Settings, SettingsError};
+use streamline_core::settings::{AudioHost, SettingKey, SettingValue, Settings, SettingsError};
+use streamline_core::toasts::Toasts;
 use tauri::State;
+
+use crate::audio::{self, AudioEngine};
 
 /// The value of `key`, or its default. `null` for `secrets.fileFallback` until the user answered.
 #[tauri::command]
@@ -18,15 +21,55 @@ pub async fn settings_get(
 }
 
 /// Stores the value and publishes it to the store. A value outside the key's range is refused,
-/// and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes.
+/// and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes. A new
+/// `audio.host` reopens the output on that host once it is stored.
 #[tauri::command]
 pub async fn settings_set(
     settings: State<'_, Arc<Settings>>,
+    audio_engine: State<'_, Option<Arc<AudioEngine>>>,
+    toasts: State<'_, Arc<Toasts>>,
     key: SettingKey,
     value: SettingValue,
 ) -> Result<(), SettingsError> {
     let settings = Arc::clone(&settings);
-    blocking(move || settings.set(key, value)).await
+    let audio_engine = audio_engine.inner().clone();
+    let toasts = Arc::clone(&toasts);
+    blocking(move || {
+        if key != SettingKey::AudioHost {
+            return settings.set(key, value);
+        }
+        change_audio_host(&settings, value, |host| {
+            audio::change_host(audio_engine.as_deref(), &toasts, host);
+        })
+    })
+    .await
+}
+
+/// Held from storing a new `audio.host` until the output has moved to it. Two quick picks would
+/// otherwise move the output in another order than they were stored.
+static AUDIO_HOST_CHANGE: Mutex<()> = Mutex::new(());
+
+fn change_audio_host(
+    settings: &Settings,
+    value: SettingValue,
+    move_output: impl FnOnce(AudioHost),
+) -> Result<(), SettingsError> {
+    let _change = AUDIO_HOST_CHANGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    settings.set(SettingKey::AudioHost, value)?;
+    move_output(settings.audio_host()?);
+    Ok(())
+}
+
+/// The values `audio.host` can take here. Only Linux has more than one host to pick from.
+#[tauri::command]
+pub async fn audio_hosts() -> Vec<AudioHost> {
+    if cfg!(target_os = "linux") {
+        AudioHost::ALL.to_vec()
+    } else {
+        vec![AudioHost::Auto]
+    }
 }
 
 /// The database reads wait for the reader connection, and a change waits for the DB writer.
@@ -38,30 +81,61 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
     use serde_json::{Value, json};
-    use streamline_core::store::Store;
+    use streamline_audio::backend::Backend;
+    use streamline_core::health::Health;
+    use streamline_core::settings::AudioHost;
+    use streamline_core::store::{Store, StoreMessage};
+    use streamline_core::toasts::{self, Toasts};
     use streamline_db::Writer;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
     use tauri::webview::InvokeRequest;
-    use tauri::{WebviewWindow, WebviewWindowBuilder};
+    use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
 
     use super::*;
     use crate::ipc::WEBVIEW_ORIGIN;
 
-    fn main_window(dir: &TempDir) -> WebviewWindow<MockRuntime> {
+    fn open_settings(dir: &TempDir) -> Arc<Settings> {
         let path = dir.path().join("streamline.db");
-        let settings = Arc::new(
+        Arc::new(
             Settings::open(
                 Arc::new(Store::new(1)),
                 Arc::new(Writer::spawn(streamline_db::open(&path).unwrap())),
                 streamline_db::open(&path).unwrap(),
             )
             .unwrap(),
+        )
+    }
+
+    fn main_window(dir: &TempDir) -> WebviewWindow<MockRuntime> {
+        let store = Arc::new(Store::new(1));
+        let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+        let audio_engine = crate::audio::start(
+            Ok(Backend::Null),
+            AudioHost::Auto,
+            None,
+            &store,
+            &toasts,
+            &Health::new(Arc::clone(&store)),
         );
+        window_with(dir, audio_engine, toasts)
+    }
+
+    fn window_with(
+        dir: &TempDir,
+        audio_engine: Option<Arc<AudioEngine>>,
+        toasts: Arc<Toasts>,
+    ) -> WebviewWindow<MockRuntime> {
         let app = mock_builder()
-            .manage(settings)
+            .manage(open_settings(dir))
+            .manage(audio_engine)
+            .manage(toasts)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
@@ -116,6 +190,122 @@ mod tests {
         assert_eq!(answer, Value::Null);
         assert_eq!(set, Value::Null);
         assert_eq!(frames, json!(128));
+    }
+
+    #[test]
+    fn only_linux_offers_a_choice_of_audio_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let window = main_window(&dir);
+
+        let hosts = invoke(&window, "audio_hosts", json!({}));
+
+        if cfg!(target_os = "linux") {
+            assert_eq!(hosts, json!(["auto", "pipewire", "pulseaudio", "alsa"]));
+        } else {
+            assert_eq!(hosts, json!(["auto"]));
+        }
+    }
+
+    #[test]
+    fn the_webview_picks_an_audio_host_and_reads_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let window = main_window(&dir);
+
+        let default = invoke(&window, "settings_get", json!({"key": "audio.host"}));
+        let set = invoke(
+            &window,
+            "settings_set",
+            json!({"key": "audio.host", "value": "pulseaudio"}),
+        );
+        let unknown = invoke(
+            &window,
+            "settings_set",
+            json!({"key": "audio.host", "value": "jack"}),
+        );
+        let host = invoke(&window, "settings_get", json!({"key": "audio.host"}));
+
+        assert_eq!(default, json!("auto"));
+        assert_eq!(set, Value::Null);
+        assert_eq!(unknown["kind"], "invalid");
+        assert_eq!(host, json!("pulseaudio"));
+        let audio_engine = window.state::<Option<Arc<AudioEngine>>>();
+        assert_eq!(
+            audio_engine.as_ref().unwrap().host(),
+            Some(AudioHost::PulseAudio)
+        );
+    }
+
+    #[test]
+    fn a_host_picked_while_the_app_runs_without_an_engine_is_stored_and_a_toast_says_when_it_applies()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::new(1));
+        let window = window_with(&dir, None, Arc::new(Toasts::new(Arc::clone(&store))));
+
+        let set = invoke(
+            &window,
+            "settings_set",
+            json!({"key": "audio.host", "value": "alsa"}),
+        );
+        let host = invoke(&window, "settings_get", json!({"key": "audio.host"}));
+
+        assert_eq!(set, Value::Null);
+        assert_eq!(host, json!("alsa"));
+        assert_eq!(
+            open_toasts(&store)[0]["messageKey"],
+            "audio_host_next_start"
+        );
+    }
+
+    fn open_toasts(store: &Store) -> Value {
+        let messages = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(store.subscribe(1).messages());
+        let Some(StoreMessage::Snapshot { entries, .. }) = messages.into_iter().next() else {
+            panic!("expected a snapshot");
+        };
+        entries
+            .into_iter()
+            .find(|entry| entry.interface == toasts::INTERFACE)
+            .map(|entry| entry.state["open"].clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn two_quick_host_picks_move_the_output_in_the_order_they_were_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = open_settings(&dir);
+        let moves = Arc::new(Mutex::new(Vec::new()));
+        let (first_moving, first_is_moving) = mpsc::channel();
+
+        let first = thread::spawn({
+            let settings = Arc::clone(&settings);
+            let moves = Arc::clone(&moves);
+            move || {
+                change_audio_host(&settings, text("pulseaudio"), |host| {
+                    first_moving.send(()).unwrap();
+                    thread::sleep(Duration::from_millis(200));
+                    moves.lock().unwrap().push(host);
+                })
+            }
+        });
+        first_is_moving.recv().unwrap();
+        change_audio_host(&settings, text("alsa"), |host| {
+            moves.lock().unwrap().push(host);
+        })
+        .unwrap();
+        first.join().unwrap().unwrap();
+
+        assert_eq!(settings.audio_host().unwrap(), AudioHost::Alsa);
+        assert_eq!(
+            *moves.lock().unwrap(),
+            [AudioHost::PulseAudio, AudioHost::Alsa]
+        );
+    }
+
+    fn text(value: &str) -> SettingValue {
+        SettingValue::Text(value.to_owned())
     }
 
     #[test]

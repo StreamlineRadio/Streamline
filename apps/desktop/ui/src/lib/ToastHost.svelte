@@ -16,7 +16,7 @@
 	}
 </script>
 
-<div class="fixed top-14 right-4 z-50 flex max-w-sm flex-col gap-2 text-primary-100">
+<div class="fixed top-[4.5rem] right-4 z-50 flex max-w-sm flex-col gap-2 text-primary-100">
 	{#each newestFirst as toast (toast.id)}
 		<div in:fly={{ x: 24, duration: 200 }}>
 			<Toast

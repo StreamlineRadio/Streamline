@@ -29,6 +29,7 @@ const APP_COMMANDS: &[&str] = &[
     "secret_choose_fallback",
     "secret_keep_in_memory",
     "secret_delete",
+    "audio_hosts",
     "settings_get",
     "settings_set",
 ];

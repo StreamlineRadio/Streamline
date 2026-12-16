@@ -36,7 +36,7 @@ use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::quit::QuitConfirmation;
 use streamline_core::secrets::{OsKeychain, Secrets};
-use streamline_core::settings::Settings;
+use streamline_core::settings::{AudioHost, Settings};
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_db::Writer;
@@ -135,11 +135,18 @@ fn main() {
         health_task.abort()
     });
 
-    let audio_engine = start_audio(Backend::from_env(), &lifecycle, &store, &toasts, &health);
+    let audio_engine = start_audio(
+        Backend::from_env(),
+        settings.audio_host().expect("the settings load"),
+        &lifecycle,
+        &store,
+        &toasts,
+        &health,
+    );
     let encoders = start_encoders(
         &lifecycle,
         Encoders::new(
-            audio_engine,
+            audio_engine.clone(),
             Arc::clone(&secrets),
             Arc::clone(&health),
             Arc::clone(&toasts),
@@ -192,6 +199,7 @@ fn main() {
         .manage(health)
         .manage(secrets)
         .manage(encoders)
+        .manage(audio_engine)
         .manage(encoder_configs)
         .manage(settings)
         .manage(layouts)
@@ -226,15 +234,16 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-/// Starts the engine, and stops it at quit, after the encoders.
+/// Starts the engine on the chosen audio host, and stops it at quit, after the encoders.
 fn start_audio(
     backend: Result<Backend, UnknownBackend>,
+    host: AudioHost,
     lifecycle: &Lifecycle,
     store: &Arc<Store>,
-    toasts: &Toasts,
+    toasts: &Arc<Toasts>,
     health: &Health,
 ) -> Option<Arc<AudioEngine>> {
-    let audio_engine = audio::start(backend, None, store, toasts, health);
+    let audio_engine = audio::start(backend, host, None, store, toasts, health);
     lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", {
         let audio_engine = audio_engine.clone();
         move || {
@@ -385,9 +394,10 @@ mod tests {
         let store = Arc::new(Store::new(1));
         audio::start(
             Ok(Backend::Null),
+            AudioHost::Auto,
             None,
             &store,
-            &Toasts::new(Arc::clone(&store)),
+            &Arc::new(Toasts::new(Arc::clone(&store))),
             &Health::new(Arc::clone(&store)),
         )
     }

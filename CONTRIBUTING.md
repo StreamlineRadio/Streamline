@@ -120,6 +120,15 @@ claude mcp add --scope project tauri -- npx -y @hypothesi/tauri-mcp-server@0.13.
 
 That writes `.mcp.json` in the repo root. Git ignores the file, so it stays on your machine. Keep the exact version in the entry: `npx -y` runs whatever a range resolves to, with your user rights. Bump it together with `tauri-plugin-mcp-bridge` in `apps/desktop/src-tauri/Cargo.toml`.
 
+The server puts two helper scripts into the page as inline `<script>` elements, and the app's CSP blocks inline scripts. Under `pnpm dev` the page comes from the Vite dev server, which has no CSP. A debug build with its UI built in (`tauri build --debug`, what the e2e tests use) serves it under the release CSP, so debug builds add the SHA-256 hashes of those two scripts to `script-src` (`MCP_HELPER_SCRIPT_HASHES` in `apps/desktop/src-tauri/src/plugins.rs`). The release CSP in `tauri.conf.json` doesn't change, and release builds don't have the hashes. When you bump the server version, the hashes change too, and the tools fail with "Resolve-ref helper was not available" until you update them. Print the new ones and put them in the constant, in the test in `security_tests.rs`, and the first one in `release_has_no_debug_bridges.rs`:
+
+```bash
+dir=$(mktemp -d) && npm pack @hypothesi/tauri-mcp-server@<version> --pack-destination "$dir"
+for file in resolve-ref.js aria-api.bundle.js; do
+  tar -xzOf "$dir"/*.tgz "package/dist/driver/scripts/$file" | openssl dgst -sha256 -binary | base64
+done
+```
+
 Then start the app with `pnpm dev` and ask the agent to connect (the `driver_session` tool, action `start`). The plugin listens on 127.0.0.1, from port 9223 up. It has no authentication: any process or user on the machine can connect and run JS in the main window. Web pages can't, because the plugin refuses browser origins. Don't forward the port, and don't run debug builds with a real stream password on a shared machine.
 
 When an agent starts the app on your screen, it sets `STREAMLINE_START_IN_BACKGROUND=1` (`STREAMLINE_START_IN_BACKGROUND=1 pnpm dev`). Click-throughs always set it. An agent that starts the app for you to test by hand doesn't. Only debug builds read the variable, release builds ignore it. With it, the window opens behind the active window and the focus stays where it is, so what you type doesn't end up in the app. On KWin the taskbar entry asks for attention until you click it. The window is deliberately not minimized: WebKitGTK throttles the timers of a minimized page, stops `requestAnimationFrame`, so the meters stop, and doesn't answer WebDriver screenshots. This is tested on Linux with X11 and KWin.

@@ -320,6 +320,28 @@ mod tests {
         assert_eq!(stream.last_status().state, StreamState::Failed);
     }
 
+    /// The first check takes 20 s and the next one 10 s. The retry waits 6 s for the first.
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_a_stuck_check_leaves_the_next_check_its_full_time() {
+        let server = Server::start().await;
+        let stream = CheckedStream::start(&server);
+        until("the check", || stream.checks.started() == 1).await;
+        advance(HANDSHAKE_TIMEOUT).await;
+        until("the connect to time out", || stream.failures() == 1).await;
+        advance(BACKOFF_BASE).await;
+        settle().await;
+        advance(Duration::from_secs(6)).await;
+        stream.checks.answer();
+        until("the next check", || stream.checks.started() == 2).await;
+
+        advance(Duration::from_secs(10)).await;
+        stream.checks.answer();
+
+        until("the stream to end", || stream.task.is_finished()).await;
+        assert_eq!(stream.last_status().state, StreamState::Failed);
+        assert_eq!(stream.failures(), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stream_stops_at_once_while_a_retry_waits_for_a_stuck_check() {
         let server = Server::start().await;

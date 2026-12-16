@@ -23,10 +23,10 @@ use tokio_rustls::TlsConnector;
 
 use crate::StreamError;
 
-/// How long the connect, the TLS handshake and the server's go-ahead may take together. That is
-/// more than the 10 seconds Windows may spend on a certificate's revocation data, so a slow check
-/// still gives its verdict, and less than the 15 seconds Icecast gives a client to send its request
-/// head.
+/// How long the connect, the TLS handshake and the server's answer may take together, for a source
+/// and for a title update. That is more than the 10 seconds Windows may spend on a certificate's
+/// revocation data, so a slow check still gives its verdict, and less than the 15 seconds Icecast
+/// gives a client to send its request head.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(13);
 /// How long one write may block before the server counts as gone. A server that keeps the
 /// connection open but stops reading would otherwise block it forever.
@@ -114,14 +114,7 @@ impl IcecastClient {
         tls_handshakes: &TlsHandshakes<'_>,
     ) -> Result<Self, StreamError> {
         tracing::debug!(host = %icecast_config.host, port = icecast_config.port, tls = icecast_config.tls, mount = %icecast_config.mount, "connecting to Icecast");
-        let outcome =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(icecast_config, tls_handshakes))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(StreamError::Network(
-                        "timed out waiting for the server".to_owned(),
-                    ))
-                });
+        let outcome = handshake(icecast_config, tls_handshakes).await;
         match &outcome {
             Ok(_) => tracing::info!(mount = %icecast_config.mount, "Icecast accepted the source"),
             Err(err) => {
@@ -177,18 +170,38 @@ pub(crate) async fn write_and_flush(
     socket.flush().await
 }
 
+/// Gives an exchange with the server [`HANDSHAKE_TIMEOUT`] to finish.
+pub(crate) async fn in_time<T>(
+    exchange: impl Future<Output = Result<T, StreamError>>,
+) -> Result<T, StreamError> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, exchange)
+        .await
+        .unwrap_or_else(|_| {
+            Err(StreamError::Network(
+                "timed out waiting for the server".to_owned(),
+            ))
+        })
+}
+
 async fn handshake(
     icecast_config: &IcecastConfig,
     tls_handshakes: &TlsHandshakes<'_>,
 ) -> Result<Socket, StreamError> {
-    let mut socket = open(icecast_config, tls_handshakes).await?;
-    write_and_flush(&mut socket, request_head(icecast_config).as_bytes()).await?;
-    match read_status(&mut socket).await? {
-        // A server or proxy that ignores `Expect` answers with the final status at once.
-        100 | 200..=299 => Ok(socket),
-        status => Err(StreamError::from_status(status)),
-    }
+    let turn = tls_handshakes.turn().await?;
+    in_time(async {
+        let mut socket = open(icecast_config, tls_handshakes, turn).await?;
+        write_and_flush(&mut socket, request_head(icecast_config).as_bytes()).await?;
+        match read_status(&mut socket).await? {
+            // A server or proxy that ignores `Expect` answers with the final status at once.
+            100 | 200..=299 => Ok(socket),
+            status => Err(StreamError::from_status(status)),
+        }
+    })
+    .await
 }
+
+/// The right to do a TLS handshake. Dropping it lets the next one start.
+pub(crate) type Turn = OwnedMutexGuard<()>;
 
 /// The TLS handshakes of one stream, or of one run of title updates.
 pub(crate) struct TlsHandshakes<'a> {
@@ -223,6 +236,12 @@ impl<'a> TlsHandshakes<'a> {
         }
     }
 
+    /// Waits for the handshake that runs. Take the turn before the time of the connect starts: a
+    /// check gets all of that time, and the server doesn't get a connection that only waits.
+    pub(crate) async fn turn(&self) -> Result<Turn, StreamError> {
+        in_time(async { Ok(Arc::clone(&self.in_flight).lock_owned().await) }).await
+    }
+
     fn client_config(&self) -> Result<ClientConfig, StreamError> {
         let client_config = tls_config(self.extra_roots)?;
         #[cfg(test)]
@@ -241,13 +260,12 @@ impl<'a> TlsHandshakes<'a> {
 pub(crate) async fn open(
     icecast_config: &IcecastConfig,
     tls_handshakes: &TlsHandshakes<'_>,
+    turn: Turn,
 ) -> Result<Socket, StreamError> {
-    if !icecast_config.tls {
-        return Ok(Box::new(open_socket(icecast_config).await?));
-    }
-    // Before the connect, so the server doesn't get a connection that only waits.
-    let turn = Arc::clone(&tls_handshakes.in_flight).lock_owned().await;
     let socket = open_socket(icecast_config).await?;
+    if !icecast_config.tls {
+        return Ok(Box::new(socket));
+    }
     let server_name = ServerName::try_from(icecast_config.host.clone())
         .map_err(|err| StreamError::Tls(format!("the host is not a valid server name: {err}")))?;
     start_tls(tls_handshakes.client_config()?, server_name, socket, turn).await
@@ -261,7 +279,7 @@ async fn start_tls(
     client_config: ClientConfig,
     server_name: ServerName<'static>,
     socket: impl Transport + 'static,
-    turn: OwnedMutexGuard<()>,
+    turn: Turn,
 ) -> Result<Socket, StreamError> {
     let connector = TlsConnector::from(Arc::new(client_config));
     let runtime = Handle::current();

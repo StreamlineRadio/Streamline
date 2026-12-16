@@ -126,7 +126,7 @@ fn main() {
     );
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
     let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
-    let on_air = Arc::new(OnAir::default());
+    let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));
     health.set_pool(&background_pool);

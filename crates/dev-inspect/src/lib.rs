@@ -787,7 +787,7 @@ mod tests {
     }
 
     fn start_bridge_with(store: Arc<Store>, extras: Extras) -> Running {
-        let on_air = Arc::new(OnAir::default());
+        let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
         let app = mock_builder()
             .invoke_handler(tauri::generate_handler![add, refuse, hang])
             .manage(store)
@@ -966,11 +966,18 @@ mod tests {
 
         assert_eq!(
             response["result"],
-            json!([{
-                "instance": "deck-a",
-                "interface": DECK,
-                "state": {"isPlaying": true, "position": 1.5}
-            }])
+            json!([
+                {
+                    "instance": "deck-a",
+                    "interface": DECK,
+                    "state": {"isPlaying": true, "position": 1.5}
+                },
+                {
+                    "instance": "host",
+                    "interface": "streamline:on-air@1",
+                    "state": {"active": false}
+                }
+            ])
         );
     }
 
@@ -1471,6 +1478,26 @@ mod tests {
 
         client.call("set_on_air", json!({"encoderId": "main", "onAir": false}));
         assert!(!running.on_air.is_on_air());
+    }
+
+    #[test]
+    fn set_on_air_shows_up_in_the_store_the_bridge_serves() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        client.call("set_on_air", json!({"encoderId": "main", "onAir": true}));
+
+        let response = client.call(
+            "wait_for",
+            json!({
+                "instance": "host",
+                "interface": "streamline:on-air@1",
+                "field": "active",
+                "equals": true,
+                "timeoutMs": 5000
+            }),
+        );
+        assert!(response["result"]["waitedMs"].is_u64(), "{response}");
     }
 
     #[test]

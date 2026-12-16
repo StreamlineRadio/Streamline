@@ -15,6 +15,7 @@
 	const openDialogs = $derived(
 		(store.state('host', 'streamline:dialogs@1')?.open ?? []) as OpenDialog[]
 	);
+	const onAir = $derived(store.state('host', 'streamline:on-air@1')?.active === true);
 
 	const openToasts = $derived(
 		(store.state('host', 'streamline:toasts@1')?.open ?? []) as OpenToast[]
@@ -69,7 +70,7 @@
 			{/snippet}
 		</WindowManager>
 	</main>
-	<StatusBar {version} />
+	<StatusBar {version} {onAir} />
 </div>
 <DialogHost dialogs={openDialogs} />
 <ToastHost toasts={openToasts} />

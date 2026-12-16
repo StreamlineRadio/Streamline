@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use streamline_core::dialogs::{Dialog, Dialogs};
+use streamline_core::dialogs::{self, Dialog, Dialogs};
 use streamline_core::lifecycle::{Lifecycle, Phase, ShutdownStage};
 use streamline_core::onair::OnAir;
 use streamline_core::quit::{QuitConfirmation, QuitRequest, SHOWN_WITHIN};
@@ -170,6 +170,7 @@ fn open_dialog_ids(store: &Store) -> Vec<u32> {
     };
     entries
         .iter()
+        .filter(|entry| entry.interface == dialogs::INTERFACE)
         .flat_map(|entry| entry.state["open"].as_array().unwrap())
         .map(|dialog| dialog["id"].as_u64().unwrap() as u32)
         .collect()
@@ -178,7 +179,7 @@ fn open_dialog_ids(store: &Store) -> Vec<u32> {
 #[test]
 fn an_open_quit_dialog_does_not_disturb_the_stream() {
     let store = Arc::new(Store::new(1));
-    let on_air = Arc::new(OnAir::default());
+    let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
     let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
     let lifecycle = Arc::new(Lifecycle::new());
     lifecycle.mark_ready();

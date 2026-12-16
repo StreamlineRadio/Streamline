@@ -250,7 +250,7 @@ fn ask<R: Runtime>(app: AppHandle<R>, question: Question) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::panic::resume_unwind;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -318,8 +318,9 @@ mod tests {
         }
 
         /// Runs the event loop until the app exits, while `driver` plays the user. The mock loop
-        /// handles one window message a second. A driver that fails still ends the loop, so the
-        /// test fails instead of hanging.
+        /// handles one window message a second. It can't be told to exit, and on air the app holds
+        /// a quit back, so a driver that fails panics the loop: the test then fails instead of
+        /// hanging.
         fn run(self, driver: impl FnOnce(&Driver) + Send + 'static) -> Phase {
             let exited = Arc::new(AtomicBool::new(false));
             let driver_side = Driver {
@@ -331,19 +332,28 @@ mod tests {
                 exited: Arc::clone(&exited),
             };
             let handle = self.app.handle().clone();
-            let driver = thread::spawn(move || {
-                let outcome = catch_unwind(AssertUnwindSafe(|| driver(&driver_side)));
-                let _ = driver_side.popout.destroy();
-                let _ = driver_side.main.destroy();
-                outcome
-            });
+            let driver = Arc::new(thread::spawn(move || {
+                // The mock runtime sends no event for a window that closes before its loop runs,
+                // and then never exits.
+                driver_side.wait_until("the loop running", || {
+                    driver_side.main.state::<Lifecycle>().phase() == Phase::Running
+                });
+                driver(&driver_side);
+            }));
+            let running_driver = Arc::clone(&driver);
             self.app.run_return(move |app, event| {
-                if matches!(event, RunEvent::Exit) {
-                    exited.store(true, Ordering::SeqCst);
+                match event {
+                    RunEvent::MainEventsCleared => assert!(
+                        !running_driver.is_finished(),
+                        "the driver ended before the app did"
+                    ),
+                    RunEvent::Exit => exited.store(true, Ordering::SeqCst),
+                    _ => {}
                 }
                 on_run_event(app, event);
             });
-            if let Err(failure) = driver.join().unwrap() {
+            let driver = Arc::into_inner(driver).expect("the loop dropped its handle");
+            if let Err(failure) = driver.join() {
                 resume_unwind(failure);
             }
             handle.state::<Lifecycle>().phase()
@@ -400,6 +410,15 @@ mod tests {
         fn let_the_loop_run(&self) {
             thread::sleep(Duration::from_millis(2500));
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "the driver ended before the app did")]
+    fn a_driver_that_fails_on_air_fails_its_test() {
+        QuittingApp::new().run(|driver| {
+            driver.on_air.set("main", true);
+            panic!("the driver fails");
+        });
     }
 
     #[test]

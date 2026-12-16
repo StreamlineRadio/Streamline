@@ -8,6 +8,7 @@ pub mod folders;
 pub mod layouts;
 mod migrate;
 pub mod module_instances;
+pub mod pending_imports;
 #[cfg(test)]
 mod schema_tests;
 pub mod secrets;

@@ -3,7 +3,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -19,6 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
 use crate::StreamError;
@@ -28,6 +29,10 @@ use crate::StreamError;
 /// revocation data, so a slow check still gives its verdict, and less than the 15 seconds Icecast
 /// gives a client to send its request head.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(13);
+/// How long a certificate check may hold up the next connects. macOS sets a check no limit, so one
+/// that never returns would keep the stream down although the server is fine. Each check that is
+/// given up on keeps its thread until it returns.
+const STUCK_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How long one write may block before the server counts as gone. A server that keeps the
 /// connection open but stops reading would otherwise block it forever.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -203,13 +208,18 @@ async fn handshake(
 /// The right to do a TLS handshake. Dropping it lets the next one start.
 pub(crate) type Turn = OwnedMutexGuard<()>;
 
+/// The handshake that started last. It may be over.
+struct LastHandshake {
+    started: Instant,
+    /// Held until the handshake's thread is done. A certificate check that outlasts its connect
+    /// keeps holding it, so the next connects wait instead of each leaving another thread behind.
+    in_flight: Arc<Mutex<()>>,
+}
+
 /// The TLS handshakes of one stream, or of one run of title updates.
 pub(crate) struct TlsHandshakes<'a> {
     extra_roots: &'a [Vec<u8>],
-    /// Held by the handshake that runs, until its thread is done. A certificate check that
-    /// outlasts its connect keeps holding it, so the next connects wait instead of each leaving
-    /// another thread behind.
-    in_flight: Arc<Mutex<()>>,
+    last: std::sync::Mutex<LastHandshake>,
     /// Checks the certificates instead of the operating system.
     #[cfg(test)]
     verifier: Option<Arc<dyn rustls::client::danger::ServerCertVerifier>>,
@@ -220,7 +230,10 @@ impl<'a> TlsHandshakes<'a> {
     pub(crate) fn trusting(extra_roots: &'a [Vec<u8>]) -> Self {
         Self {
             extra_roots,
-            in_flight: Arc::default(),
+            last: std::sync::Mutex::new(LastHandshake {
+                started: Instant::now(),
+                in_flight: Arc::default(),
+            }),
             #[cfg(test)]
             verifier: None,
         }
@@ -236,10 +249,24 @@ impl<'a> TlsHandshakes<'a> {
         }
     }
 
-    /// Waits for the handshake that runs. Take the turn before the time of the connect starts: a
-    /// check gets all of that time, and the server doesn't get a connection that only waits.
+    /// Waits for the handshake that runs, unless it's stuck. Take the turn before the time of the
+    /// connect starts: a check gets all of that time, and the server doesn't get a connection that
+    /// only waits.
     pub(crate) async fn turn(&self) -> Result<Turn, StreamError> {
-        in_time(async { Ok(Arc::clone(&self.in_flight).lock_owned().await) }).await
+        let in_flight = {
+            let mut last = self.last();
+            if last.started.elapsed() >= STUCK_AFTER {
+                last.in_flight = Arc::default();
+            }
+            Arc::clone(&last.in_flight)
+        };
+        let turn = in_time(async { Ok(in_flight.lock_owned().await) }).await?;
+        self.last().started = Instant::now();
+        Ok(turn)
+    }
+
+    fn last(&self) -> MutexGuard<'_, LastHandshake> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn client_config(&self) -> Result<ClientConfig, StreamError> {

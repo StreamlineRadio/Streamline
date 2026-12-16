@@ -85,7 +85,8 @@ pub struct StreamStatus {
 /// counted at the encoder's bitrate.
 ///
 /// Only one TLS handshake runs at a time. On Windows and macOS a certificate check can outlast its
-/// connect, and then the next connects wait for it, each for as long as a connect may take.
+/// connect, and then the next connects wait for it, each for as long as a connect may take. Once
+/// the check is 5 minutes old, the next connect starts another one.
 ///
 /// `on_status` runs on every change, inside this future, so it mustn't block.
 pub async fn stream_with_reconnect(
@@ -276,6 +277,15 @@ mod tests {
                 .filter(|status| status.state == StreamState::Reconnecting)
                 .count()
         }
+
+        /// Lets the connect that runs time out, and the next one start. Takes 43 seconds.
+        async fn time_out_and_retry(&self) {
+            let failures = self.failures();
+            advance(HANDSHAKE_TIMEOUT).await;
+            until("the connect to time out", || self.failures() > failures).await;
+            advance(BACKOFF_MAX).await;
+            settle().await;
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -303,11 +313,8 @@ mod tests {
         let stream = CheckedStream::start(&server);
         until("the check", || stream.checks.started() == 1).await;
 
-        for failures in 1..=5 {
-            advance(HANDSHAKE_TIMEOUT).await;
-            until("the connect to time out", || stream.failures() == failures).await;
-            advance(BACKOFF_MAX).await;
-            settle().await;
+        for _ in 0..5 {
+            stream.time_out_and_retry().await;
         }
 
         assert_eq!(stream.checks.started(), 1);
@@ -318,6 +325,23 @@ mod tests {
         stream.checks.answer();
         until("the stream to end", || stream.task.is_finished()).await;
         assert_eq!(stream.last_status().state, StreamState::Failed);
+    }
+
+    /// The retries come every 43 seconds, so the seventh is the first one after 5 minutes.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_starts_another_check_once_the_last_one_is_stuck_for_five_minutes() {
+        let server = Server::start().await;
+        let stream = CheckedStream::start(&server);
+
+        for checks in 1..=3 {
+            until("the check", || stream.checks.started() == checks).await;
+            for _ in 0..6 {
+                stream.time_out_and_retry().await;
+            }
+            assert_eq!(stream.checks.started(), checks);
+            assert_eq!(server.connections(), checks);
+            stream.time_out_and_retry().await;
+        }
     }
 
     /// The first check takes 20 s and the next one 10 s. The retry waits 6 s for the first.

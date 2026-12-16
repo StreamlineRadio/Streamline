@@ -2,6 +2,8 @@
 //! throwaway authority. The client trusts that authority through `connect_trusting`, and a client
 //! that doesn't add a root has to refuse the server.
 
+use std::time::Duration;
+
 use streamline_stream::{IcecastClient, IcecastConfig, StreamError, send_titles_trusting};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -220,7 +222,8 @@ async fn a_refused_connection_stays_a_network_error() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+/// On the real clock, because a paused one never moves while the handshake is on its thread.
+#[tokio::test]
 async fn the_timeout_covers_the_handshake() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -237,6 +240,23 @@ async fn the_timeout_covers_the_handshake() {
             "timed out waiting for the server".into()
         ))
     );
+}
+
+#[tokio::test]
+async fn dropping_a_connect_during_the_handshake_hangs_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = tls_config(listener.local_addr().unwrap().port());
+    let connecting = tokio::spawn(async move { IcecastClient::connect(&config).await });
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut buffer = [0; 1024];
+    assert_ne!(socket.read(&mut buffer).await.unwrap(), 0);
+
+    connecting.abort();
+
+    let hung_up = async { while socket.read(&mut buffer).await.is_ok_and(|count| count > 0) {} };
+    tokio::time::timeout(Duration::from_secs(5), hung_up)
+        .await
+        .expect("the client hangs up before its handshake timeout");
 }
 
 #[tokio::test]

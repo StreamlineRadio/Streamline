@@ -2,7 +2,7 @@
 //! pickers. They never run on the main thread. The calls that can block (the file manager, the
 //! OS lookups) go to the blocking pool, so they never hold up a worker of the shared runtime.
 
-use std::path::{Component, PathBuf, Prefix};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -179,15 +179,22 @@ fn absolute(path: PathBuf) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err(format!("not an absolute path: {}", path.display()));
     }
-    if let Some(Component::Prefix(prefix)) = path.components().next()
-        && matches!(
-            prefix.kind(),
-            Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(_)
-        )
-    {
+    if is_network_path(&path) {
         return Err(format!("not a local path: {}", path.display()));
     }
     Ok(path)
+}
+
+/// A network share or a device on Windows, by its path. Opening one the webview names would send
+/// the user's Windows credentials to whatever server it points at.
+pub fn is_network_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(
+            prefix.kind(),
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(_)
+        )
+    )
 }
 
 #[cfg(test)]

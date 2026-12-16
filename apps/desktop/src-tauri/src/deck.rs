@@ -656,7 +656,7 @@ fn answered(loads: &mut VecDeque<PendingLoad>, load_id: u64) -> Option<(bool, Lo
     answered.sent.map(|(_, load)| (answered.plays, load))
 }
 
-fn file_name(path: &Path) -> String {
+pub fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()

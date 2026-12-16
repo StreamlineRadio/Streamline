@@ -66,6 +66,20 @@ export const commands = {
 	/** Reads an exported layout. The copy has new ids and is not saved yet. */
 	layoutImport: (json: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout>("layout_import", { json }, options),
 	/**
+	 * Adds a folder to the library and starts to scan it. A folder that is already there is scanned
+	 * again.
+	 */
+	libraryAddFolder: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_add_folder", { path }, options),
+	/** Takes a folder out of the library, and its songs out of search. The files stay as they are. */
+	libraryRemoveFolder: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_remove_folder", { path }, options),
+	/** Scans a folder of the library again, for files that are new, changed or gone. */
+	libraryScanFolder: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_scan_folder", { path }, options),
+	/**
+	 * The first songs that have every word of `text` in their title, artist, album or path, by title.
+	 * Blank text matches every song.
+	 */
+	librarySearch: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<LibrarySongs_Serialize>("library_search", { text }, options),
+	/**
 	 * Stores a stream password under `secret_ref`, the key the encoder config refers to. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
 	 * then store again.
@@ -273,6 +287,52 @@ export type LayoutSummary = {
 	isActive: boolean,
 	createdAt: number,
 	updatedAt: number,
+};
+
+export type LibraryError = 
+/**  The path is not an absolute path to a folder that is there. */
+{ kind: "notAFolder" } | 
+/**  The folder is on a Windows network share, and not through a drive letter. */
+{ kind: "networkPath" } | 
+/**  The library has no such folder. */
+{ kind: "unknownFolder" } | 
+/**  Too much background work is waiting to scan the folder now. It is in the library. */
+{ kind: "scanRefused" } | { kind: "db"; message: string } | 
+/**  The work stopped on a bug. */
+{ kind: "failed"; message: string };
+
+export type LibrarySong = LibrarySong_Serialize | LibrarySong_Deserialize;
+
+export type LibrarySong_Deserialize = {
+	id: string,
+	title: string,
+	artist?: string | null,
+	album?: string | null,
+	durationSec?: number | null,
+	path: string,
+};
+
+export type LibrarySong_Serialize = {
+	id: string,
+	title: string,
+	artist: string | null,
+	album: string | null,
+	durationSec: number | null,
+	path: string,
+};
+
+export type LibrarySongs = LibrarySongs_Serialize | LibrarySongs_Deserialize;
+
+export type LibrarySongs_Deserialize = {
+	songs: LibrarySong_Deserialize[],
+	/**  How many songs match, also when the list holds fewer. */
+	total: number,
+};
+
+export type LibrarySongs_Serialize = {
+	songs: LibrarySong_Serialize[],
+	/**  How many songs match, also when the list holds fewer. */
+	total: number,
 };
 
 export type LiveValue = {

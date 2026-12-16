@@ -20,8 +20,11 @@
 	const { folders, revision, host }: Props = $props();
 
 	const search = new SongSearch((text) => host.search(text));
-	/** Why the last thing the user asked for didn't happen, until it is dismissed. */
-	let error = $state<string | null>(null);
+	/**
+	 * Why the last thing the user asked for didn't happen, until it is dismissed. Adding folders can
+	 * fail for more than one.
+	 */
+	let errors = $state<string[]>([]);
 	let isPicking = $state(false);
 
 	const numbers = new Intl.NumberFormat(getLocale());
@@ -42,13 +45,13 @@
 	});
 
 	async function addFolders() {
-		error = null;
+		errors = [];
 		isPicking = true;
 		try {
 			for (const path of await host.pickFolders()) await addFolder(path);
 		} catch (err) {
 			console.warn('cannot pick a folder', err);
-			error = m.library_pick_failed();
+			errors.push(m.library_pick_failed());
 		} finally {
 			isPicking = false;
 		}
@@ -56,27 +59,27 @@
 
 	const addFolder = (path: string) =>
 		host.addFolder(path).catch((err) => {
-			error = folderErrorText(err, path, m.library_add_failed({ path }));
+			errors.push(folderErrorText(err, path, m.library_add_failed({ path })));
 		});
 
 	async function scanFolder(path: string) {
-		error = null;
+		errors = [];
 		await host.scanFolder(path).catch((err) => {
-			error = folderErrorText(err, path, m.library_scan_failed({ path }));
+			errors.push(folderErrorText(err, path, m.library_scan_failed({ path })));
 		});
 	}
 
 	async function removeFolder(path: string) {
-		error = null;
+		errors = [];
 		await host.removeFolder(path).catch((err) => {
-			error = folderErrorText(err, path, m.library_remove_failed({ path }));
+			errors.push(folderErrorText(err, path, m.library_remove_failed({ path })));
 		});
 	}
 
 	async function load(song: Song) {
-		error = null;
+		errors = [];
 		await host.loadSong(song.id).catch((err) => {
-			error = loadErrorText(err, song.title);
+			errors.push(loadErrorText(err, song.title));
 		});
 	}
 </script>
@@ -108,17 +111,21 @@
 		</div>
 	{/if}
 
-	{#if error}
+	{#if errors.length > 0}
 		<div
 			role="alert"
 			class="flex shrink-0 items-center gap-1 rounded border border-danger-800 bg-danger-950 py-0.5 pl-1.5 text-xs leading-tight text-danger-200"
 		>
-			<span class="min-w-0 flex-1 wrap-anywhere">{error}</span>
+			<div class="max-h-24 min-w-0 flex-1 overflow-y-auto wrap-anywhere">
+				{#each errors as error, index (index)}
+					<p>{error}</p>
+				{/each}
+			</div>
 			<IconButton
 				icon={faXmark}
 				title={m.library_dismiss()}
 				size="xs"
-				onclick={() => (error = null)}
+				onclick={() => (errors = [])}
 			/>
 		</div>
 	{/if}

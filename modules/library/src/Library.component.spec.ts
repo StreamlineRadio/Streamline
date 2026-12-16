@@ -240,6 +240,28 @@ describe('Library', () => {
 			expect(await screen.findByRole('alert')).toHaveTextContent(expected);
 		});
 
+		it('says of every picked folder that was not added why, and adds the others', async () => {
+			const { host } = renderLibrary({
+				pickFolders: vi.fn<LibraryHost['pickFolders']>(async () => ['/a', '/b', '/c']),
+				addFolder: vi
+					.fn<LibraryHost['addFolder']>()
+					.mockRejectedValueOnce({ kind: 'unreadableFolder' })
+					.mockResolvedValueOnce(null)
+					.mockRejectedValueOnce({ kind: 'notAFolder' })
+			});
+
+			await fireEvent.click(button('Add a folder'));
+
+			await vi.waitFor(() => expect(host.addFolder).toHaveBeenCalledTimes(3));
+			const alert = await screen.findByRole('alert');
+			expect(alert).toHaveTextContent("/a can't be read.");
+			expect(alert).toHaveTextContent('There is no folder at /c.');
+			expect(alert).not.toHaveTextContent('/b');
+
+			await fireEvent.click(button('Dismiss'));
+			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		});
+
 		it('says when the folder picker does not open', async () => {
 			renderLibrary({
 				pickFolders: vi.fn<LibraryHost['pickFolders']>().mockRejectedValue('no portal')

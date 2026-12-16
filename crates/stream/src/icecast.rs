@@ -337,9 +337,15 @@ pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
 /// Trusts the roots of the operating system, checked by its own verifier, and the extra roots.
 fn tls_config(extra_roots: &[Vec<u8>]) -> Result<ClientConfig, StreamError> {
     let provider = crypto_provider();
-    let roots = extra_roots.iter().cloned().map(CertificateDer::from);
-    let verifier = Verifier::new_with_extra_roots(roots, Arc::clone(&provider))
-        .map_err(|err| StreamError::Tls(err.to_string()))?;
+    // With a list of extra roots, even an empty one, Windows builds the chain of a certificate it
+    // doesn't trust a second time, and each time may take 10 seconds.
+    let verifier = if extra_roots.is_empty() {
+        Verifier::new(Arc::clone(&provider))
+    } else {
+        let roots = extra_roots.iter().cloned().map(CertificateDer::from);
+        Verifier::new_with_extra_roots(roots, Arc::clone(&provider))
+    }
+    .map_err(|err| StreamError::Tls(err.to_string()))?;
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| StreamError::Tls(err.to_string()))?;

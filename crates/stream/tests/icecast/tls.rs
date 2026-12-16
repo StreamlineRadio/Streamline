@@ -2,7 +2,7 @@
 //! throwaway authority. The client trusts that authority through `connect_trusting`, and a client
 //! that doesn't add a root has to refuse the server.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use streamline_stream::{IcecastClient, IcecastConfig, StreamError, send_titles_trusting};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -223,7 +223,8 @@ async fn a_refused_connection_stays_a_network_error() {
 }
 
 /// The clock only pauses once the handshake runs: a paused one jumps ahead while the connect waits
-/// for its socket.
+/// for its socket. It doesn't move by itself during the handshake, so a connect with a longer
+/// timeout would never end.
 #[tokio::test]
 async fn the_timeout_covers_the_handshake() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -234,6 +235,14 @@ async fn the_timeout_covers_the_handshake() {
 
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(13)).await;
+    let advanced = Instant::now();
+    while !connecting.is_finished() {
+        assert!(
+            advanced.elapsed() < Duration::from_secs(5),
+            "the connect did not time out after 13 seconds"
+        );
+        tokio::task::yield_now().await;
+    }
 
     assert_eq!(
         connecting.await.unwrap().err(),

@@ -1,7 +1,8 @@
 //! Debug builds only: the limit behind dev-inspect's `slow_sink`. Once it is set, every stream that
 //! connects after goes through a local relay to its server, and the relay passes the stream's
 //! bytes on at most at the limit. Until then streams go straight to their server. The stream
-//! crate stays as it ships.
+//! keeps its own `host` and `port`: it only connects to the relay instead, so a TLS stream still
+//! checks the certificate against the name of its server.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -67,7 +68,7 @@ impl SlowSink {
     }
 
     /// Once `set` was called, starts a relay to the server of `icecast_config` and returns the
-    /// config pointed at it. Until then it returns `icecast_config` as it is.
+    /// config that connects to the relay. Until then it returns `icecast_config` as it is.
     pub async fn route(
         &self,
         icecast_config: IcecastConfig,
@@ -79,15 +80,14 @@ impl SlowSink {
         socket.set_recv_buffer_size(RECEIVE_BUFFER_BYTES)?;
         socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let listener = socket.listen(16)?;
-        let port = listener.local_addr()?.port();
+        let relay_address = listener.local_addr()?;
         let task = tokio::spawn(self.clone().serve(
             listener,
             icecast_config.host.clone(),
             icecast_config.port,
         ));
         let routed = IcecastConfig {
-            host: Ipv4Addr::LOCALHOST.to_string(),
-            port,
+            connect_address: Some(relay_address),
             ..icecast_config
         };
         Ok((routed, Some(Relay { task })))
@@ -157,9 +157,11 @@ mod tests {
             genre: None,
             url: None,
             public_listing: false,
+            tls: false,
             bitrate_kbps: 128,
             sample_rate: 48_000,
             channels: 2,
+            connect_address: None,
         }
     }
 
@@ -176,11 +178,9 @@ mod tests {
             }
         });
         let (routed, relay) = slow_sink.route(config_for(server_port)).await.unwrap();
-        assert_eq!(routed.host, "127.0.0.1");
-        assert_ne!(routed.port, server_port);
-        let client = TcpStream::connect((routed.host.as_str(), routed.port))
-            .await
-            .unwrap();
+        let relay_address = routed.connect_address.unwrap();
+        assert_ne!(relay_address.port(), server_port);
+        let client = TcpStream::connect(relay_address).await.unwrap();
         (client, arrivals, relay.unwrap())
     }
 
@@ -206,6 +206,7 @@ mod tests {
         let (routed, relay) = SlowSink::default().route(config_for(1)).await.unwrap();
 
         assert_eq!((routed.host.as_str(), routed.port), ("127.0.0.1", 1));
+        assert_eq!(routed.connect_address, None);
         assert!(relay.is_none());
     }
 
@@ -275,7 +276,7 @@ mod tests {
         let slow_sink = SlowSink::default();
         slow_sink.set(None);
         let (routed, _relay) = slow_sink.route(config_for(server_port)).await.unwrap();
-        let mut client = TcpStream::connect((routed.host.as_str(), routed.port))
+        let mut client = TcpStream::connect(routed.connect_address.unwrap())
             .await
             .unwrap();
 
@@ -283,5 +284,28 @@ mod tests {
         client.read_exact(&mut answer).await.unwrap();
 
         assert_eq!(answer, b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn the_stream_keeps_its_host_and_port_and_connects_to_the_relay() {
+        let slow_sink = SlowSink::default();
+        slow_sink.set(None);
+        let config = IcecastConfig {
+            host: "radio.example".to_owned(),
+            tls: true,
+            ..config_for(8_443)
+        };
+
+        let (routed, relay) = slow_sink.route(config).await.unwrap();
+
+        assert_eq!(
+            (routed.host.as_str(), routed.port),
+            ("radio.example", 8_443)
+        );
+        assert!(routed.tls);
+        let relay_address = routed.connect_address.unwrap();
+        assert_eq!(relay_address.ip(), Ipv4Addr::LOCALHOST);
+        assert_ne!(relay_address.port(), 8_443);
+        assert!(relay.is_some());
     }
 }

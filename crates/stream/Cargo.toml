@@ -8,18 +8,28 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Adds `connect_trusting` and `send_titles_trusting`, which let a test trust its own certificate
+# authority. The tests turn it on through the dev-dependency on this crate, and the app never does.
+test-roots = []
+
 [dependencies]
 base64 = "0.23"
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 secrecy = "0.10"
 streamline-encode = { path = "../encode" }
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tracing = "0.1"
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 serde_json = "1"
+streamline-stream = { path = ".", features = ["test-roots"] }
 streamline-test-servers = { path = "../../dev/test-servers" }
-tokio = { version = "1", features = ["macros", "rt", "sync", "test-util"] }
+tokio = { version = "1", features = ["test-util"] }
 tracing-subscriber = "0.3"
 
 [lints]

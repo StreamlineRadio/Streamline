@@ -3,15 +3,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use streamline_stream::{IcecastClient, IcecastConfig, StreamError};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio_rustls::TlsAcceptor;
 
+use crate::certificates::{Certificate, TlsServer};
 use crate::support::{PASSWORD, eventually, icecast_config, mp3_source};
 
-const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n";
+pub const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n";
 
-enum Answer {
+pub enum Answer {
     Reply(Vec<u8>),
     /// Reads the request and never answers.
     Hang,
@@ -20,23 +22,38 @@ enum Answer {
 }
 
 #[derive(Default)]
-struct Recorded {
-    connections: usize,
-    head: String,
-    body: Vec<u8>,
+pub struct Recorded {
+    pub connections: usize,
+    pub head: String,
+    pub body: Vec<u8>,
     /// The client closed its side.
-    eof: bool,
+    pub eof: bool,
+    /// A TLS handshake with the client failed.
+    pub handshake_failed: bool,
 }
 
 /// An Icecast stand-in that answers every connection the same way and records what the client
 /// sent.
-struct FakeServer {
-    port: u16,
+pub struct FakeServer {
+    pub port: u16,
     recorded: Arc<Mutex<Recorded>>,
 }
 
 impl FakeServer {
-    async fn start(answer: Answer) -> Self {
+    pub async fn start(answer: Answer) -> Self {
+        Self::listen(answer, None).await
+    }
+
+    /// Speaks TLS with the certificate. Returns the root that makes a client trust it.
+    pub async fn start_tls(answer: Answer, certificate: Certificate) -> (Self, Vec<u8>) {
+        let tls_server = TlsServer::new(certificate);
+        (
+            Self::listen(answer, Some(tls_server.acceptor)).await,
+            tls_server.root,
+        )
+    }
+
+    async fn listen(answer: Answer, acceptor: Option<TlsAcceptor>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let recorded = Arc::new(Mutex::new(Recorded::default()));
@@ -45,13 +62,23 @@ impl FakeServer {
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 lock(&accepted).connections += 1;
-                tokio::spawn(serve(socket, Arc::clone(&answer), Arc::clone(&accepted)));
+                let (answer, recorded) = (Arc::clone(&answer), Arc::clone(&accepted));
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    match acceptor {
+                        None => serve(socket, answer, recorded).await,
+                        Some(acceptor) => match acceptor.accept(socket).await {
+                            Ok(socket) => serve(socket, answer, recorded).await,
+                            Err(_) => lock(&recorded).handshake_failed = true,
+                        },
+                    }
+                });
             }
         });
         Self { port, recorded }
     }
 
-    fn recorded(&self) -> MutexGuard<'_, Recorded> {
+    pub fn recorded(&self) -> MutexGuard<'_, Recorded> {
         lock(&self.recorded)
     }
 }
@@ -60,7 +87,11 @@ fn lock(recorded: &Mutex<Recorded>) -> MutexGuard<'_, Recorded> {
     recorded.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn serve(mut socket: TcpStream, answer: Arc<Answer>, recorded: Arc<Mutex<Recorded>>) {
+async fn serve(
+    mut socket: impl AsyncRead + AsyncWrite + Unpin,
+    answer: Arc<Answer>,
+    recorded: Arc<Mutex<Recorded>>,
+) {
     let mut received = Vec::new();
     let head_end = loop {
         if let Some(position) = received.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -126,6 +157,7 @@ fn station(port: u16) -> IcecastConfig {
         genre: Some("Jazz".to_owned()),
         url: Some("https://radio.example/".to_owned()),
         public_listing: true,
+        tls: false,
         bitrate_kbps: 128,
         sample_rate: 44_100,
         channels: 2,
@@ -372,19 +404,20 @@ struct StalledServer {
 // These tests must stay off `start_paused`: macOS delivers loopback data late, so a paused clock
 // jumps ahead of the server.
 async fn stalled_server() -> StalledServer {
+    stalled_server_behind(None).await
+}
+
+async fn stalled_server_behind(acceptor: Option<TlsAcceptor>) -> StalledServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (drain, drained) = oneshot::channel();
     let received = Arc::new(AtomicU64::new(0));
     let counted = Arc::clone(&received);
     tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let _ = socket.read(&mut [0; 1024]).await;
-        let _ = socket.write_all(CONTINUE).await;
-        let _ = drained.await;
-        let mut buffer = vec![0; CHUNK];
-        while let Ok(count @ 1..) = socket.read(&mut buffer).await {
-            counted.fetch_add(count as u64, Ordering::Relaxed);
+        let (socket, _) = listener.accept().await.unwrap();
+        match acceptor {
+            None => stall(socket, drained, counted).await,
+            Some(acceptor) => stall(acceptor.accept(socket).await.unwrap(), drained, counted).await,
         }
     });
     StalledServer {
@@ -394,12 +427,28 @@ async fn stalled_server() -> StalledServer {
     }
 }
 
-/// Sends chunks until the write timeout fires. Returns how many chunks went through.
-async fn send_until_the_send_times_out(client: &mut IcecastClient) -> usize {
+async fn stall(
+    mut socket: impl AsyncRead + AsyncWrite + Unpin,
+    drained: oneshot::Receiver<()>,
+    counted: Arc<AtomicU64>,
+) {
+    let _ = socket.read(&mut [0; 1024]).await;
+    let _ = socket.write_all(CONTINUE).await;
+    let _ = drained.await;
+    let mut buffer = vec![0; CHUNK];
+    while let Ok(count @ 1..) = socket.read(&mut buffer).await {
+        counted.fetch_add(count as u64, Ordering::Relaxed);
+    }
+}
+
+/// Sends chunks of `chunk_bytes` until the write timeout fires. Returns how many chunks went
+/// through.
+async fn send_until_the_send_times_out(client: &mut IcecastClient, chunk_bytes: usize) -> usize {
+    let chunk = vec![0; chunk_bytes];
     let (failure, sent) = tokio::time::timeout(Duration::from_secs(60), async {
         let mut sent = 0;
         loop {
-            match client.send(&[0; CHUNK]).await {
+            match client.send(&chunk).await {
                 Ok(()) => sent += 1,
                 Err(err) => return (err, sent),
             }
@@ -447,10 +496,34 @@ async fn a_server_that_stopped_reading_times_out_a_send_before_much_audio_is_buf
         .await
         .unwrap();
 
-    let sent = send_until_the_send_times_out(&mut client).await;
+    let sent = send_until_the_send_times_out(&mut client, CHUNK).await;
 
     // Audio in the kernel's buffers when the server stops reading is lost on a reconnect.
     assert!(sent * CHUNK < 1024 * 1024, "{sent} chunks went through");
+}
+
+/// The TLS layer keeps what it encrypts in a buffer of up to 64 KiB until it is flushed. A send
+/// that returned has to be past that buffer, or the write timeout would start 64 KiB late, and
+/// those bytes would stay in the buffer for as long as the server doesn't read.
+#[tokio::test]
+async fn every_byte_a_send_over_tls_reported_as_sent_has_reached_the_server() {
+    const SMALL_CHUNK: usize = 4 * 1024;
+    let tls_server = TlsServer::new(Certificate::Valid);
+    let server = stalled_server_behind(Some(tls_server.acceptor)).await;
+    let config = IcecastConfig {
+        tls: true,
+        ..icecast_config(server.port, "/live", PASSWORD)
+    };
+    let mut client = IcecastClient::connect_trusting(&config, &[tls_server.root])
+        .await
+        .unwrap();
+    let sent = send_until_the_send_times_out(&mut client, SMALL_CHUNK).await;
+    server.drain.send(()).unwrap();
+
+    eventually("the server to read every byte that was sent", || {
+        server.received.load(Ordering::Relaxed) >= (sent * SMALL_CHUNK) as u64
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -459,7 +532,7 @@ async fn a_send_that_timed_out_leaves_the_client_unusable() {
     let mut client = IcecastClient::connect(&icecast_config(server.port, "/live", PASSWORD))
         .await
         .unwrap();
-    send_until_the_send_times_out(&mut client).await;
+    send_until_the_send_times_out(&mut client, CHUNK).await;
 
     assert_the_client_stays_unusable(&mut client, server).await;
 }

@@ -5,13 +5,12 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use secrecy::zeroize::Zeroizing;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::icecast::{
-    find, head_with_authorization, host_header, open_socket, parse_status, single_line,
+    find, head_with_authorization, host_header, open, parse_status, single_line, write_and_flush,
 };
 use crate::{IcecastConfig, StreamError};
 
@@ -49,8 +48,27 @@ pub async fn send_titles(
     icecast_config: &IcecastConfig,
     titles: &mut watch::Receiver<String>,
 ) -> Result<(), StreamError> {
+    send_titles_trusting_roots(icecast_config, titles, &[]).await
+}
+
+/// [`send_titles`] that also trusts the DER-encoded root certificates, so a test server can use a
+/// certificate from its own authority.
+#[cfg(feature = "test-roots")]
+pub async fn send_titles_trusting(
+    icecast_config: &IcecastConfig,
+    titles: &mut watch::Receiver<String>,
+    extra_roots: &[Vec<u8>],
+) -> Result<(), StreamError> {
+    send_titles_trusting_roots(icecast_config, titles, extra_roots).await
+}
+
+async fn send_titles_trusting_roots(
+    icecast_config: &IcecastConfig,
+    titles: &mut watch::Receiver<String>,
+    extra_roots: &[Vec<u8>],
+) -> Result<(), StreamError> {
     keep_updated(&icecast_config.mount, titles, |title| async move {
-        update(icecast_config, &title).await
+        update(icecast_config, &title, extra_roots).await
     })
     .await
 }
@@ -113,15 +131,19 @@ where
     }
 }
 
-async fn update(icecast_config: &IcecastConfig, title: &str) -> Result<(), StreamError> {
+async fn update(
+    icecast_config: &IcecastConfig,
+    title: &str,
+    extra_roots: &[Vec<u8>],
+) -> Result<(), StreamError> {
     let head = request_head(icecast_config, title);
     if head.len() >= MAX_HEAD_BYTES {
         return Err(StreamError::Protocol(
             "the request is too long for Icecast".to_owned(),
         ));
     }
-    let mut socket = open_socket(&icecast_config.host, icecast_config.port).await?;
-    socket.write_all(head.as_bytes()).await?;
+    let mut socket = open(icecast_config, extra_roots).await?;
+    write_and_flush(&mut socket, head.as_bytes()).await?;
     match read_response(&mut socket).await? {
         (200..=299, body) if body.contains(URL_UPDATES_REFUSED) => Err(StreamError::Protocol(
             "the mount does not take title updates".to_owned(),
@@ -133,7 +155,9 @@ async fn update(icecast_config: &IcecastConfig, title: &str) -> Result<(), Strea
 
 /// The status of the response and its body, read as far as the `Content-Length` says. A status
 /// line that isn't HTTP fails as soon as it is in.
-async fn read_response(socket: &mut TcpStream) -> Result<(u16, String), StreamError> {
+async fn read_response(
+    socket: &mut (impl AsyncRead + Unpin),
+) -> Result<(u16, String), StreamError> {
     let mut received = Vec::new();
     loop {
         let status = find(&received, b"\r\n")
@@ -259,9 +283,12 @@ mod tests {
             genre: None,
             url: None,
             public_listing: false,
+            tls: false,
             bitrate_kbps: 128,
             sample_rate: 44_100,
             channels: 2,
+            #[cfg(debug_assertions)]
+            connect_address: None,
         }
     }
 
@@ -560,7 +587,7 @@ mod tests {
             ..icecast_config(&format!("/{}", "m".repeat(5_000)), "password")
         };
 
-        let outcome = update(&icecast_config, "Title").await;
+        let outcome = update(&icecast_config, "Title", &[]).await;
 
         assert_eq!(
             outcome,
@@ -595,6 +622,7 @@ mod tests {
                 ..icecast_config(&one_too_long, "password")
             },
             title,
+            &[],
         )
         .await;
         let allowed = update(
@@ -603,6 +631,7 @@ mod tests {
                 ..icecast_config(&longest_allowed, "password")
             },
             title,
+            &[],
         )
         .await;
 
@@ -623,7 +652,7 @@ mod tests {
     async fn a_long_password_makes_the_request_too_long_for_icecast() {
         let icecast_config = icecast_config("/live", &"p".repeat(5_000));
 
-        let outcome = update(&icecast_config, "Title").await;
+        let outcome = update(&icecast_config, "Title", &[]).await;
 
         assert!(
             matches!(outcome, Err(StreamError::Protocol(_))),

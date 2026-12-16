@@ -1,0 +1,362 @@
+<script lang="ts">
+	import { untrack } from 'svelte';
+	import { faTowerBroadcast } from '@fortawesome/free-solid-svg-icons';
+	import {
+		BitrateField,
+		Modal,
+		NumberField,
+		SampleRateField,
+		SelectField,
+		TextField
+	} from '@streamline/components';
+	import { m } from './paraglide/messages.js';
+	import {
+		hasKind,
+		isEncoderError,
+		type EncodersHost,
+		type SavedEncoder,
+		type SecretFallback
+	} from './types';
+	import { fieldErrorText } from './words';
+
+	interface Props {
+		host: EncodersHost;
+		/** Leave it out to add a new encoder. */
+		encoder?: SavedEncoder;
+		running?: boolean;
+		/** Called once the config and its new password, if any, are stored. */
+		onSaved?: (encoder: SavedEncoder) => void;
+		onClose: () => void;
+	}
+	const { host, encoder, running = false, onSaved, onClose }: Props = $props();
+
+	const FORM_FIELDS = new Set([
+		'name',
+		'host',
+		'port',
+		'mount',
+		'username',
+		'bitrateKbps',
+		'sampleRate',
+		'channels',
+		'streamName',
+		'description',
+		'genre',
+		'url'
+	]);
+	const MP3_SAMPLE_RATES = [22050, 32000, 44100, 48000];
+	const fallbackChoices: { fallback: SecretFallback; label: string; hint: string }[] = [
+		{
+			fallback: 'askAtStart',
+			label: m.encoders_no_keychain_dont_save(),
+			hint: m.encoders_no_keychain_dont_save_hint()
+		},
+		{
+			fallback: 'localFile',
+			label: m.encoders_no_keychain_local_file(),
+			hint: m.encoders_no_keychain_local_file_hint()
+		}
+	];
+
+	const initial = untrack(() => encoder);
+	const encoderId = initial?.encoderId ?? crypto.randomUUID();
+	const passwordRef = initial?.passwordRef ?? `encoder:${encoderId}`;
+
+	let name = $state(initial?.name ?? '');
+	let serverHost = $state(initial?.host ?? '');
+	let port = $state(initial?.port ?? 8000);
+	let tls = $state(initial?.tls ?? false);
+	let mount = $state(initial?.mount ?? '/stream');
+	let username = $state(initial?.username ?? 'source');
+	let password = $state('');
+	let bitrateKbps = $state(initial?.bitrateKbps ?? 128);
+	let sampleRate = $state(initial?.sampleRate ?? 44100);
+	let channels = $state(initial?.channels ?? 2);
+	let streamName = $state(initial?.streamName ?? '');
+	let description = $state(initial?.description ?? '');
+	let genre = $state(initial?.genre ?? '');
+	let url = $state(initial?.url ?? '');
+	let publicListing = $state(initial?.publicListing ?? false);
+
+	let hasPassword = $state(initial !== undefined);
+	let isBusy = $state(false);
+	/** The encoder that is saved while the keychain question is open. */
+	let fallbackFor = $state.raw<SavedEncoder | undefined>(undefined);
+	let fieldErrors = $state<Record<string, string>>({});
+	let formError = $state('');
+
+	const optional = (text: string) => (text.trim() === '' ? null : text.trim());
+
+	function draft(): SavedEncoder {
+		return {
+			name: name.trim(),
+			encoderId,
+			bitrateKbps,
+			sampleRate,
+			channels,
+			host: serverHost.trim(),
+			port,
+			tls,
+			mount: mount.trim(),
+			username: optional(username),
+			passwordRef,
+			publicListing,
+			streamName: optional(streamName),
+			description: optional(description),
+			genre: optional(genre),
+			url: optional(url)
+		};
+	}
+
+	function showSaveError(err: unknown) {
+		if (!isEncoderError(err) || err.kind !== 'invalid') {
+			formError = m.encoders_error_not_saved();
+			return;
+		}
+		const shown: Record<string, string> = {};
+		for (const { field, error } of err.fields) {
+			if (FORM_FIELDS.has(field)) shown[field] ??= fieldErrorText(error);
+			else formError = m.encoders_error_not_saved();
+		}
+		fieldErrors = shown;
+	}
+
+	async function save() {
+		fieldErrors = {};
+		formError = '';
+		if (!hasPassword && password === '') {
+			fieldErrors = { password: m.encoders_error_missing_password() };
+			return;
+		}
+		isBusy = true;
+		try {
+			const saved = draft();
+			await host.save(saved);
+			await storePassword(saved);
+		} catch (err) {
+			showSaveError(err);
+		} finally {
+			isBusy = false;
+		}
+	}
+
+	// A save that is under way can't be undone, so the modal stays until it is done.
+	function close() {
+		if (!isBusy) onClose();
+	}
+
+	function finish(saved: SavedEncoder) {
+		onSaved?.(saved);
+		onClose();
+	}
+
+	// The password goes to the host and is then dropped: the module never reads one back.
+	async function storePassword(saved: SavedEncoder) {
+		if (password === '') {
+			finish(saved);
+			return;
+		}
+		try {
+			await host.storePassword(passwordRef, password);
+			hasPassword = true;
+			password = '';
+			finish(saved);
+		} catch (err) {
+			if (hasKind(err) && err.kind === 'noKeychain') fallbackFor = saved;
+			else await keepInMemory(saved);
+		}
+	}
+
+	// The settings are saved, so the stream goes on with the new password from memory, and the host
+	// tells the user it has to be entered again after a restart.
+	async function keepInMemory(saved: SavedEncoder) {
+		try {
+			await host.keepPasswordInMemory(passwordRef, password);
+		} catch {
+			password = '';
+			fieldErrors = { password: m.encoders_error_password_not_saved() };
+			return;
+		}
+		hasPassword = true;
+		password = '';
+		finish(saved);
+	}
+
+	async function cancelFallback(saved: SavedEncoder) {
+		fallbackFor = undefined;
+		isBusy = true;
+		try {
+			await keepInMemory(saved);
+		} finally {
+			isBusy = false;
+		}
+	}
+
+	async function chooseFallback(saved: SavedEncoder, fallback: SecretFallback) {
+		fallbackFor = undefined;
+		isBusy = true;
+		try {
+			await host.chooseFallback(fallback);
+			await storePassword(saved);
+		} catch {
+			await keepInMemory(saved);
+		} finally {
+			isBusy = false;
+		}
+	}
+</script>
+
+<Modal
+	title={name.trim() || m.encoders_modal_untitled()}
+	eyebrow={initial ? m.encoders_modal_edit() : m.encoders_modal_new()}
+	icon={faTowerBroadcast}
+	width="30rem"
+	onClose={close}
+>
+	{#if running}
+		<p
+			class="rounded border border-warning-700 bg-warning-950 px-2 py-1.5 text-xs text-warning-200"
+		>
+			{m.encoders_modal_running_note()}
+		</p>
+	{/if}
+
+	<TextField
+		label={m.encoders_field_name()}
+		bind:value={name}
+		placeholder={m.encoders_field_name_placeholder()}
+		error={fieldErrors.name}
+	/>
+
+	<section class="flex flex-col gap-2">
+		<span class="form-section-label">{m.encoders_section_server()}</span>
+		<div class="grid grid-cols-[1fr_5.5rem] gap-2">
+			<TextField label={m.encoders_field_host()} bind:value={serverHost} error={fieldErrors.host} />
+			<NumberField label={m.encoders_field_port()} bind:value={port} error={fieldErrors.port} />
+		</div>
+		<label class="flex items-center gap-2 text-xs text-primary-200">
+			<input
+				type="checkbox"
+				bind:checked={tls}
+				class="rounded border-primary-400 bg-primary-900 text-secondary-600 focus:ring-secondary-500"
+			/>
+			{m.encoders_field_tls()}
+		</label>
+		<TextField label={m.encoders_field_mount()} bind:value={mount} mono error={fieldErrors.mount} />
+		<div class="grid grid-cols-2 gap-2">
+			<TextField
+				label={m.encoders_field_username()}
+				bind:value={username}
+				error={fieldErrors.username}
+			/>
+			<TextField
+				label={m.encoders_field_password()}
+				type="password"
+				bind:value={password}
+				placeholder={hasPassword ? m.encoders_field_password_unchanged() : ''}
+				error={fieldErrors.password}
+			/>
+		</div>
+	</section>
+
+	<section class="flex flex-col gap-2">
+		<span class="form-section-label">{m.encoders_section_audio()}</span>
+		<div class="grid grid-cols-3 gap-2">
+			<BitrateField
+				label={m.encoders_field_bitrate()}
+				bind:value={bitrateKbps}
+				error={fieldErrors.bitrateKbps}
+			/>
+			<SampleRateField
+				label={m.encoders_field_sample_rate()}
+				bind:value={sampleRate}
+				options={MP3_SAMPLE_RATES}
+				error={fieldErrors.sampleRate}
+			/>
+			<SelectField
+				label={m.encoders_field_channels()}
+				bind:value={channels}
+				error={fieldErrors.channels}
+			>
+				<option value={1}>{m.encoders_mono()}</option>
+				<option value={2}>{m.encoders_stereo()}</option>
+			</SelectField>
+		</div>
+	</section>
+
+	<section class="flex flex-col gap-2">
+		<span class="form-section-label">{m.encoders_section_station()}</span>
+		<div class="grid grid-cols-2 gap-2">
+			<TextField
+				label={m.encoders_field_stream_name()}
+				bind:value={streamName}
+				error={fieldErrors.streamName}
+			/>
+			<TextField label={m.encoders_field_genre()} bind:value={genre} error={fieldErrors.genre} />
+		</div>
+		<TextField
+			label={m.encoders_field_description()}
+			bind:value={description}
+			error={fieldErrors.description}
+		/>
+		<TextField label={m.encoders_field_url()} bind:value={url} error={fieldErrors.url} />
+		<label class="flex items-center gap-2 text-xs text-primary-200">
+			<input
+				type="checkbox"
+				bind:checked={publicListing}
+				class="rounded border-primary-400 bg-primary-900 text-secondary-600 focus:ring-secondary-500"
+			/>
+			{m.encoders_field_public_listing()}
+		</label>
+	</section>
+
+	{#if formError}
+		<p class="text-xs text-danger-300" role="alert">{formError}</p>
+	{/if}
+
+	{#snippet actions()}
+		<button
+			type="button"
+			onclick={close}
+			disabled={isBusy}
+			class="rounded border border-primary-700 bg-primary-800 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-100 uppercase transition-colors hover:border-primary-600 hover:bg-primary-700 disabled:opacity-50"
+		>
+			{m.encoders_cancel()}
+		</button>
+		<button
+			type="button"
+			onclick={save}
+			disabled={isBusy}
+			class="rounded border border-secondary-600 bg-secondary-700 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-50 uppercase transition-colors hover:border-secondary-500 hover:bg-secondary-600 disabled:opacity-50"
+		>
+			{m.encoders_save()}
+		</button>
+	{/snippet}
+</Modal>
+
+{#if fallbackFor}
+	{@const saved = fallbackFor}
+	{@const cancel = () => cancelFallback(saved)}
+	<Modal title={m.encoders_no_keychain_title()} onClose={cancel}>
+		<p class="text-primary-200">{m.encoders_no_keychain_message()}</p>
+		{#each fallbackChoices as choice (choice.fallback)}
+			<button
+				type="button"
+				onclick={() => chooseFallback(saved, choice.fallback)}
+				class="flex flex-col gap-0.5 rounded border border-primary-700 bg-primary-900 px-3 py-2 text-left transition-colors hover:border-secondary-600"
+			>
+				<span class="text-sm font-semibold text-primary-100">{choice.label}</span>
+				<span class="text-xs text-primary-300">{choice.hint}</span>
+			</button>
+		{/each}
+		{#snippet actions()}
+			<button
+				type="button"
+				onclick={cancel}
+				class="rounded border border-primary-700 bg-primary-800 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-100 uppercase transition-colors hover:border-primary-600 hover:bg-primary-700"
+			>
+				{m.encoders_cancel()}
+			</button>
+		{/snippet}
+	</Modal>
+{/if}

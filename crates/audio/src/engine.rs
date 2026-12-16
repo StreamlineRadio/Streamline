@@ -52,6 +52,10 @@ pub struct StatsSnapshot {
     /// Device callbacks that played silence because the output ring had no block for them, and
     /// xruns the device reported.
     pub device_underruns: u64,
+    /// `BackendError`s the output device reported while its stream was live. The ALSA plugins send
+    /// dozens of them, so this is not an underrun count. Errors from a stream that isn't live yet
+    /// are dropped.
+    pub device_backend_errors: u64,
     /// Oldest blocks the output ring dropped because the consumer fell behind.
     pub dropped_blocks: u64,
     /// Newest blocks the output device's ring dropped because it had no room: the device
@@ -91,6 +95,7 @@ impl StatsHandle {
             blocks: self.stats.blocks.load(Ordering::Relaxed),
             late_blocks: self.xruns.late_blocks(),
             device_underruns: self.xruns.device_underruns(),
+            device_backend_errors: self.xruns.device_backend_errors(),
             dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
             sink_dropped_blocks: self.sink.dropped_blocks(),
             fan_out_dropped_levels: self.stats.fan_out_dropped_levels.load(Ordering::Relaxed),
@@ -113,7 +118,8 @@ pub struct Engine {
 
 impl Engine {
     /// Starts the render thread. Each rendered block of the graph's output goes into `output`,
-    /// and what was measured of every node's output into `levels` for the meters.
+    /// and what was measured of the output node and of every metered node into `levels` for the
+    /// meters.
     pub fn start(
         graph: Graph,
         clock: impl Clock,
@@ -423,6 +429,18 @@ mod tests {
         assert_eq!(output.pop(), Some(filled(0.25)));
         assert_eq!(output.pop(), None);
         assert_eq!(engine.stats().dropped_blocks, 1);
+    }
+
+    #[test]
+    fn backend_errors_recorded_through_the_handle_show_in_the_stats() {
+        let (engine, _ticks, _output) = start(constant_graph(0.5), 8);
+
+        engine.xruns().record_device_backend_error();
+        engine.xruns().record_device_backend_error();
+
+        assert_eq!(engine.stats().device_backend_errors, 2);
+        assert_eq!(engine.stats().device_underruns, 0);
+        assert_eq!(engine.stats_handle().snapshot().device_backend_errors, 2);
     }
 
     #[test]

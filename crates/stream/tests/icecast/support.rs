@@ -21,9 +21,12 @@ pub fn icecast_config(port: u16, mount: &str, password: &str) -> IcecastConfig {
         genre: None,
         url: None,
         public_listing: false,
+        tls: false,
         bitrate_kbps: 128,
         sample_rate: INPUT_SAMPLE_RATE,
         channels: 2,
+        #[cfg(debug_assertions)]
+        connect_address: None,
     }
 }
 

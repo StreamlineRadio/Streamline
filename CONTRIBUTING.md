@@ -120,7 +120,20 @@ claude mcp add --scope project tauri -- npx -y @hypothesi/tauri-mcp-server@0.13.
 
 That writes `.mcp.json` in the repo root. Git ignores the file, so it stays on your machine. Keep the exact version in the entry: `npx -y` runs whatever a range resolves to, with your user rights. Bump it together with `tauri-plugin-mcp-bridge` in `apps/desktop/src-tauri/Cargo.toml`.
 
+The server puts two helper scripts into the page as inline `<script>` elements, and the app's CSP blocks inline scripts. Under `pnpm dev` the page comes from the Vite dev server, which has no CSP. A debug build with its UI built in (`tauri build --debug`, what the e2e tests use) serves it under the release CSP, so debug builds add the SHA-256 hashes of those two scripts to `script-src` (`MCP_HELPER_SCRIPT_HASHES` in `apps/desktop/src-tauri/src/plugins.rs`). The release CSP in `tauri.conf.json` doesn't change, and release builds don't have the hashes. When you bump the server version, the hashes change too, and the tools fail with "Resolve-ref helper was not available" until you update them. Print the new ones and put them in the constant, in the test in `security_tests.rs`, and the first one in `release_has_no_debug_bridges.rs`:
+
+```bash
+dir=$(mktemp -d) && npm pack @hypothesi/tauri-mcp-server@<version> --pack-destination "$dir"
+for file in resolve-ref.js aria-api.bundle.js; do
+  tar -xzOf "$dir"/*.tgz "package/dist/driver/scripts/$file" | openssl dgst -sha256 -binary | base64
+done
+```
+
 Then start the app with `pnpm dev` and ask the agent to connect (the `driver_session` tool, action `start`). The plugin listens on 127.0.0.1, from port 9223 up. It has no authentication: any process or user on the machine can connect and run JS in the main window. Web pages can't, because the plugin refuses browser origins. Don't forward the port, and don't run debug builds with a real stream password on a shared machine.
+
+When an agent starts the app on your screen, it sets `STREAMLINE_START_IN_BACKGROUND=1` (`STREAMLINE_START_IN_BACKGROUND=1 pnpm dev`). Click-throughs always set it. An agent that starts the app for you to test by hand doesn't. Only debug builds read the variable, release builds ignore it. With it, the window opens behind the active window and the focus stays where it is, so what you type doesn't end up in the app. On KWin the taskbar entry asks for attention until you click it. The window is deliberately not minimized: WebKitGTK throttles the timers of a minimized page, stops `requestAnimationFrame`, so the meters stop, and doesn't answer WebDriver screenshots. This is tested on Linux with X11 and KWin.
+
+Native dialogs still take the focus when they open, also with the variable set: the file picker (`pick_files`) and the quit dialog the app shows itself when the webview can't show its own.
 
 The plugin only drives the webview. For what is specific to Streamline (the store dump, fixtures and fault injection), use the dev-inspect bridge in `crates/dev-inspect`.
 
@@ -139,9 +152,11 @@ const version = await app.inspect.call('rpc', { command: 'app_version' });
 await app.stop();
 ```
 
-`startApp({ environment })` adds environment variables for the app, on top of the ones of the test process. `STREAMLINE_DATA_DIR` always stays the run's own folder.
+`startApp({ environment })` adds environment variables for the app, on top of the ones of the test process. `STREAMLINE_DATA_DIR` always stays the run's own folder. `startApp()` also sets `STREAMLINE_START_IN_BACKGROUND=1`, unless the test process or `environment` sets it.
 
 `smoke.e2e.ts` is the smoke test. It starts the app with `STREAMLINE_AUDIO_BACKEND=null` (no audio device; the app reads it once the engine is wired in) and checks that the shell shows, a fixture lands in the test library, a setting changed over IPC reaches the store and the store keeps getting health frames without a warning. It runs in the `E2E (Linux)` job with the other WebDriver tests.
+
+`stream.e2e.ts` and `onair-hold.e2e.ts` run a real encoder in the app and stream it to the Icecast test server. While a listener hears the mount, they stall the main thread and the DB writer for 10 s, slow the sink down, and keep the quit dialog open for 60 s while the app is on air. They need `pnpm test-servers:up`. Without the servers they skip. With `STREAMLINE_TEST_SERVERS=required`, as in CI, they fail. The two files run side by side and the server takes two sources at a time, so a third file that streams would be refused, and so would the Rust streaming tests if you run them at the same moment. A suite stores the stream password the way the window does and deletes it again, from the OS keychain too, as soon as the stream is live.
 
 ---
 

@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use streamline_core::pool::{BackgroundPool, CancelToken, JobHandle, Lane};
+use streamline_core::pool::{BackgroundPool, CancelToken, JobHandle, Lane, QueueFull};
+use streamline_core::priority::lower_to_lowest;
 use streamline_db::songs::{self, Song};
 use streamline_db::{Error, Writer, song_id};
 use streamline_media::{AnalysisError, LoadError, ReadGate};
@@ -17,6 +18,11 @@ use crate::{millis, now_millis};
 
 const FIRST_RETRY: Duration = Duration::from_millis(10);
 const LAST_RETRY: Duration = Duration::from_secs(1);
+
+/// How long the thread that waits for room in the pool's bulk queue sleeps between its checks.
+const QUEUE_FULL_PAUSE: Duration = Duration::from_millis(250);
+
+const RETRY_THREAD: &str = "streamline-analyzer-retry";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AnalyzeError {
@@ -56,6 +62,8 @@ struct Pending {
     claimed: HashSet<String>,
     /// The jobs that are queued or running.
     jobs: usize,
+    /// A thread is waiting for room in the pool's queue to start the songs again.
+    retrying: bool,
 }
 
 /// Held by the job of a pending song. Whatever ends the job (it ran, it was cancelled before it
@@ -126,7 +134,15 @@ impl Analyzer {
     /// now. The job's key is the song id, so `BackgroundPool::cancel_key` stops it. A song that
     /// still waits in [`Analyzer::analyze_pending`] leaves it, so it isn't analysed twice, and
     /// goes back to waiting when this job is cancelled.
-    pub fn analyze(&self, song: &Song, lane: Lane) -> JobHandle<Result<(), AnalyzeError>> {
+    ///
+    /// A full queue on the lane refuses the job with [`QueueFull`]. Nothing changes then, so the
+    /// caller can ask again later.
+    pub fn analyze(
+        &self,
+        song: &Song,
+        lane: Lane,
+    ) -> Result<JobHandle<Result<(), AnalyzeError>>, QueueFull> {
+        let place = self.pool.reserve(lane)?;
         let was_waiting = self.take_from_waiting(&song.id);
         let analyzer = self.clone();
         let mut requeue = Requeue {
@@ -135,20 +151,21 @@ impl Analyzer {
         };
         let song = song.clone();
         let key = song.id.clone();
-        self.pool.submit(lane, &key, move |cancel| {
+        Ok(place.submit(&key, move |cancel| {
             let outcome = analyzer.run(&song, cancel);
             if !matches!(outcome, Err(AnalyzeError::Cancelled)) {
                 requeue.ended_without_a_cancel();
             }
             outcome
-        })
+        }))
     }
 
     /// Analyses the songs that need it on the bulk lane, one job per song with the song id as its
     /// key. Only as many jobs are queued or running as the lane has threads, however many calls
     /// there are: each job starts the next song when it ends, so a whole library never sits in
     /// the pool's queue. A song that is already waiting or running from an earlier call is left
-    /// out.
+    /// out. While the pool's bulk queue is full of other jobs, the songs wait, and start once the
+    /// queue has room.
     pub fn analyze_pending(&self, songs: Vec<Song>) {
         {
             let mut pending = self.pending();
@@ -172,6 +189,11 @@ impl Analyzer {
         }
         let limit = self.pool.thread_count(Lane::Bulk);
         while let Some(song) = self.take_waiting(limit) {
+            let Ok(place) = self.pool.reserve(Lane::Bulk) else {
+                self.put_back(song);
+                self.start_again_later();
+                return;
+            };
             let analyzer = self.clone();
             let done = JobDone {
                 analyzer: self.clone(),
@@ -180,13 +202,55 @@ impl Analyzer {
             let key = song.id.clone();
             // Dropping the handle only drops the result: the job runs, and the pool still
             // cancels it.
-            drop(self.pool.submit(Lane::Bulk, &key, move |cancel| {
+            drop(place.submit(&key, move |cancel| {
                 let _done = done;
                 match analyzer.run(&song, cancel) {
                     Ok(()) | Err(AnalyzeError::Cancelled) => {}
                     Err(err) => tracing::warn!(%err, path = song.path, "cannot analyse a song"),
                 }
             }));
+        }
+    }
+
+    /// Puts a song the pool had no place for back at the front of the waiting ones.
+    fn put_back(&self, song: Song) {
+        let mut pending = self.pending();
+        pending.jobs -= 1;
+        pending.waiting.push_front(song);
+    }
+
+    /// The waiting songs start again once the pool's bulk queue has room. Jobs of other callers
+    /// fill it, so no job of ours may end to start them. One thread at the lowest priority checks
+    /// after every pause without asking for a place, so the wait adds nothing to the pool's
+    /// refused jobs.
+    fn start_again_later(&self) {
+        {
+            let mut pending = self.pending();
+            if pending.retrying {
+                return;
+            }
+            pending.retrying = true;
+        }
+        let analyzer = self.clone();
+        thread::Builder::new()
+            .name(RETRY_THREAD.to_owned())
+            .spawn(move || {
+                lower_to_lowest(RETRY_THREAD);
+                analyzer.wait_for_room();
+                analyzer.pending().retrying = false;
+                analyzer.start_jobs();
+            })
+            .expect("the retry thread starts");
+    }
+
+    /// Returns when the bulk queue has a place, or the pool is shutting down and `start_jobs`
+    /// lets the waiting songs go.
+    fn wait_for_room(&self) {
+        loop {
+            thread::sleep(QUEUE_FULL_PAUSE);
+            if self.pool.is_shutting_down() || self.pool.has_room(Lane::Bulk) {
+                return;
+            }
         }
     }
 
@@ -288,7 +352,7 @@ mod tests {
     use std::time::SystemTime;
 
     use streamline_core::media_protocol::peaks_path;
-    use streamline_core::pool::JobError;
+    use streamline_core::pool::{JobError, QueuePlace};
     use streamline_db::Connection;
     use streamline_media::{PEAK_LEVELS, read_seek_points};
     use tempfile::TempDir;
@@ -428,13 +492,21 @@ mod tests {
                         .submit(Lane::Bulk, &format!("occupied-{index}"), move |_| {
                             started_sender.send(()).unwrap();
                             let _ = released.lock().unwrap().recv();
-                        }),
+                        })
+                        .unwrap(),
                 );
             }
             for _ in 0..threads {
                 started.recv_timeout(WAIT).expect("a bulk thread started");
             }
             release
+        }
+
+        /// Takes every place in the lane's queue, so the pool refuses the next job.
+        fn fill_queue(&self, lane: Lane) -> Vec<QueuePlace<'_>> {
+            (0..lane.queue_limit())
+                .map(|_| self.pool.reserve(lane).unwrap())
+                .collect()
         }
 
         fn wait_until(&self, condition: impl Fn() -> bool, failure: &str) {
@@ -452,7 +524,7 @@ mod tests {
         let song = setup.add_song("mp3-cbr.mp3", "a.mp3");
         assert!(song.needs_analysis());
 
-        let outcome = block_on(setup.analyzer.analyze(&song, Lane::Bulk).join());
+        let outcome = block_on(setup.analyzer.analyze(&song, Lane::Bulk).unwrap().join());
 
         assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
         let analyzed = setup.song(&song.path);
@@ -474,14 +546,20 @@ mod tests {
     fn a_song_that_is_analysed_is_not_decoded_again() {
         let setup = Setup::new();
         let song = setup.add_song("flac.flac", "a.flac");
-        block_on(setup.analyzer.analyze(&song, Lane::Bulk).join())
+        block_on(setup.analyzer.analyze(&song, Lane::Bulk).unwrap().join())
             .unwrap()
             .unwrap();
         let analyzed = setup.song(&song.path);
         // A second pass would fail on the missing file.
         fs::remove_file(&song.path).unwrap();
 
-        let outcome = block_on(setup.analyzer.analyze(&analyzed, Lane::Bulk).join());
+        let outcome = block_on(
+            setup
+                .analyzer
+                .analyze(&analyzed, Lane::Bulk)
+                .unwrap()
+                .join(),
+        );
 
         assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
     }
@@ -490,7 +568,7 @@ mod tests {
     fn a_changed_modification_time_invalidates_the_analysis() {
         let setup = Setup::new();
         let song = setup.add_song("flac.flac", "a.flac");
-        block_on(setup.analyzer.analyze(&song, Lane::Bulk).join())
+        block_on(setup.analyzer.analyze(&song, Lane::Bulk).unwrap().join())
             .unwrap()
             .unwrap();
         assert!(setup.analyzed(&song));
@@ -503,9 +581,15 @@ mod tests {
 
         assert_ne!(rescanned.id, song.id);
         assert!(rescanned.needs_analysis());
-        block_on(setup.analyzer.analyze(&rescanned, Lane::Bulk).join())
-            .unwrap()
-            .unwrap();
+        block_on(
+            setup
+                .analyzer
+                .analyze(&rescanned, Lane::Bulk)
+                .unwrap()
+                .join(),
+        )
+        .unwrap()
+        .unwrap();
         let analyzed = setup.song(&song.path);
         assert!(!analyzed.needs_analysis());
         assert_eq!(analyzed.peaks_key.as_deref(), Some(rescanned.id.as_str()));
@@ -521,7 +605,7 @@ mod tests {
             .set_modified(SystemTime::now() + Duration::from_secs(60))
             .unwrap();
 
-        let outcome = block_on(setup.analyzer.analyze(&song, Lane::Bulk).join());
+        let outcome = block_on(setup.analyzer.analyze(&song, Lane::Bulk).unwrap().join());
 
         assert!(
             matches!(outcome, Ok(Err(AnalyzeError::Changed))),
@@ -538,7 +622,7 @@ mod tests {
         fs::write(&path, b"this is not audio").unwrap();
         let song = setup.scan(&path);
 
-        let outcome = block_on(setup.analyzer.analyze(&song, Lane::Bulk).join());
+        let outcome = block_on(setup.analyzer.analyze(&song, Lane::Bulk).unwrap().join());
 
         assert!(
             matches!(outcome, Ok(Err(AnalyzeError::Decode(_)))),
@@ -553,7 +637,13 @@ mod tests {
         let song = setup.add_song("vorbis.ogg", "next.ogg");
         let release = setup.occupy_bulk_lane();
 
-        let outcome = block_on(setup.analyzer.analyze(&song, Lane::Interactive).join());
+        let outcome = block_on(
+            setup
+                .analyzer
+                .analyze(&song, Lane::Interactive)
+                .unwrap()
+                .join(),
+        );
 
         assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
         assert!(setup.analyzed(&song));
@@ -566,7 +656,7 @@ mod tests {
         let song = setup.add_song("flac.flac", "a.flac");
         let deck_busy = setup.read_gate.deck_busy();
 
-        let handle = setup.analyzer.analyze(&song, Lane::Bulk);
+        let handle = setup.analyzer.analyze(&song, Lane::Bulk).unwrap();
         thread::sleep(Duration::from_millis(300));
         assert!(!setup.analyzed(&song));
         drop(deck_busy);
@@ -581,7 +671,7 @@ mod tests {
         let song = setup.add_song("flac.flac", "a.flac");
         let deck_busy = setup.read_gate.deck_busy();
 
-        let handle = setup.analyzer.analyze(&song, Lane::Bulk);
+        let handle = setup.analyzer.analyze(&song, Lane::Bulk).unwrap();
         thread::sleep(Duration::from_millis(100));
         setup.pool.cancel_key(&song.id);
         drop(deck_busy);
@@ -641,7 +731,13 @@ mod tests {
         setup.analyzer.analyze_pending(songs.clone());
         let next = songs.last().unwrap();
 
-        let outcome = block_on(setup.analyzer.analyze(next, Lane::Interactive).join());
+        let outcome = block_on(
+            setup
+                .analyzer
+                .analyze(next, Lane::Interactive)
+                .unwrap()
+                .join(),
+        );
 
         assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
         assert!(setup.analyzed(next));
@@ -650,6 +746,71 @@ mod tests {
         setup.wait_until(
             || songs.iter().all(|song| setup.analyzed(song)),
             "not every song was analysed",
+        );
+    }
+
+    #[test]
+    fn a_full_queue_refuses_an_analysis_and_changes_nothing() {
+        let setup = Setup::new();
+        let threads = setup.pool.thread_count(Lane::Bulk);
+        let songs = setup.add_songs(threads + 3);
+        let release = setup.occupy_bulk_lane();
+        setup.analyzer.analyze_pending(songs.clone());
+        let next = songs.last().unwrap();
+        let places = setup.fill_queue(Lane::Interactive);
+
+        let refused = setup.analyzer.analyze(next, Lane::Interactive);
+
+        assert_eq!(refused.err(), Some(QueueFull));
+        assert_eq!(setup.pending_counts(), (threads, 3));
+        drop(places);
+        let outcome = block_on(
+            setup
+                .analyzer
+                .analyze(next, Lane::Interactive)
+                .unwrap()
+                .join(),
+        );
+        assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+        drop(release);
+        setup.wait_until(
+            || songs.iter().all(|song| setup.analyzed(song)),
+            "not every song was analysed",
+        );
+    }
+
+    #[test]
+    fn pending_songs_wait_while_the_bulk_queue_is_full_and_start_once_it_has_room() {
+        let setup = Setup::new();
+        let songs = setup.add_songs(3);
+        let places = setup.fill_queue(Lane::Bulk);
+
+        setup.analyzer.analyze_pending(songs.clone());
+        setup.analyzer.analyze_pending(songs.clone());
+
+        assert_eq!(setup.pending_counts(), (0, 3));
+        assert!(setup.pool.refused_jobs() > 0);
+        drop(places);
+        setup.wait_until(
+            || songs.iter().all(|song| setup.analyzed(song)),
+            "the waiting songs were not analysed once the queue had room",
+        );
+    }
+
+    #[test]
+    fn a_bulk_queue_that_stays_full_counts_one_refusal_however_long_it_lasts() {
+        let setup = Setup::new();
+        let songs = setup.add_songs(3);
+        let places = setup.fill_queue(Lane::Bulk);
+
+        setup.analyzer.analyze_pending(songs.clone());
+        thread::sleep(QUEUE_FULL_PAUSE * 3 + Duration::from_millis(100));
+
+        assert_eq!(setup.pool.refused_jobs(), 1);
+        drop(places);
+        setup.wait_until(
+            || songs.iter().all(|song| setup.analyzed(song)),
+            "the waiting songs were not analysed once the queue had room",
         );
     }
 
@@ -683,7 +844,7 @@ mod tests {
         let next = songs.last().unwrap();
         let deck_busy = setup.read_gate.deck_busy();
 
-        let handle = setup.analyzer.analyze(next, Lane::Interactive);
+        let handle = setup.analyzer.analyze(next, Lane::Interactive).unwrap();
         assert_eq!(setup.pending_counts(), (threads, 2));
         handle.cancel();
         drop(deck_busy);
@@ -714,6 +875,7 @@ mod tests {
             setup
                 .analyzer
                 .analyze(songs.last().unwrap(), Lane::Interactive)
+                .unwrap()
                 .join(),
         );
 
@@ -763,7 +925,7 @@ mod tests {
     fn songs_that_are_analysed_are_left_out_of_the_pending_ones() {
         let setup = Setup::new();
         let done = setup.add_song("flac.flac", "done.flac");
-        block_on(setup.analyzer.analyze(&done, Lane::Bulk).join())
+        block_on(setup.analyzer.analyze(&done, Lane::Bulk).unwrap().join())
             .unwrap()
             .unwrap();
         let done = setup.song(&done.path);

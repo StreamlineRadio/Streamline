@@ -46,11 +46,20 @@ const freePort = (): Promise<number> =>
 		});
 	});
 
-/** The data folder is the run's own: `variables` can't point a run at another one. */
+/**
+ * The data folder is the run's own: `variables` can't point a run at another one. The window opens
+ * behind the active window, without focus, unless this process or `variables` set
+ * `STREAMLINE_START_IN_BACKGROUND`.
+ */
 export const appEnvironment = (
 	dataDir: string,
 	variables: Record<string, string> = {}
-): NodeJS.ProcessEnv => ({ ...process.env, ...variables, STREAMLINE_DATA_DIR: dataDir });
+): NodeJS.ProcessEnv => ({
+	STREAMLINE_START_IN_BACKGROUND: '1',
+	...process.env,
+	...variables,
+	STREAMLINE_DATA_DIR: dataDir
+});
 
 interface Driver {
 	url: string;

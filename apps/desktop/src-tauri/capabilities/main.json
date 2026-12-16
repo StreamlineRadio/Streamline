@@ -10,6 +10,9 @@
 		"allow-toast-close",
 		"allow-dialog-answer",
 		"allow-dialog-shown",
+		"allow-encoder-list",
+		"allow-encoder-save",
+		"allow-encoder-delete",
 		"allow-encoder-start",
 		"allow-encoder-stop",
 		"allow-layout-list",
@@ -27,6 +30,7 @@
 		"allow-pick-folders",
 		"allow-secret-store",
 		"allow-secret-choose-fallback",
+		"allow-secret-keep-in-memory",
 		"allow-secret-delete",
 		"allow-settings-get",
 		"allow-settings-set"

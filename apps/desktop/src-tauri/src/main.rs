@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod encoder_configs;
 mod encoders;
 mod ipc;
 mod layouts;
@@ -43,6 +44,7 @@ use streamline_db::Writer;
 use tauri::Manager;
 
 use crate::audio::AudioEngine;
+use crate::encoder_configs::EncoderConfigs;
 use crate::encoders::Encoders;
 #[cfg(debug_assertions)]
 use crate::slow_sink::SlowSink;
@@ -54,6 +56,12 @@ static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisable
 
 fn main() {
     let context = tauri::generate_context!();
+    #[cfg(debug_assertions)]
+    let context = {
+        let mut context = context;
+        plugins::allow_mcp_helper_scripts(context.config_mut());
+        context
+    };
     let paths =
         AppPaths::resolve(&context.config().identifier).expect("no app data folder for this user");
     let log_guard = logging::init(&paths.logs())
@@ -102,6 +110,11 @@ fn main() {
         .expect("the secrets setting loads"),
     );
 
+    let encoder_configs = Arc::new(EncoderConfigs::new(
+        Arc::clone(&db_writer),
+        streamline_db::open(&paths.db()).expect("the database opens"),
+    ));
+
     let store = Arc::new(Store::new(store_epoch()));
     let settings = Arc::new(
         Settings::open(
@@ -116,6 +129,7 @@ fn main() {
     let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));
+    health.set_pool(&background_pool);
     let health_task = health.spawn(runtime.handle());
     lifecycle.on_shutdown(ShutdownStage::BackgroundWork, "health sampler", move || {
         health_task.abort()
@@ -130,6 +144,7 @@ fn main() {
             Arc::clone(&health),
             Arc::clone(&toasts),
             Arc::clone(&on_air),
+            Arc::clone(&store),
             runtime.handle().clone(),
         ),
     );
@@ -162,6 +177,9 @@ fn main() {
     #[cfg(target_os = "macos")]
     let builder =
         builder.on_web_content_process_terminate(lifecycle::on_web_content_process_terminate);
+    let in_background = lifecycle::starts_in_background();
+    #[cfg(target_os = "macos")]
+    let builder = builder.activate_ignoring_other_apps(!in_background);
     let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
@@ -174,6 +192,7 @@ fn main() {
         .manage(health)
         .manage(secrets)
         .manage(encoders)
+        .manage(encoder_configs)
         .manage(settings)
         .manage(layouts)
         .manage(state::StoreSubscriptions::default())
@@ -182,14 +201,21 @@ fn main() {
         .setup(move |app| {
             #[cfg(debug_assertions)]
             app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
-            lifecycle::start(app)?;
+            lifecycle::start(app, in_background)?;
             #[cfg(debug_assertions)]
-            streamline_dev_inspect::start(
-                app.handle().clone(),
-                app.state::<AppPaths>().root(),
-                bridge_db_writer,
-                dev_inspect_hooks,
-            )?;
+            {
+                let dev_inspect = streamline_dev_inspect::start(
+                    app.handle().clone(),
+                    app.state::<AppPaths>().root(),
+                    bridge_db_writer,
+                    dev_inspect_hooks,
+                )?;
+                app.state::<Lifecycle>().on_shutdown(
+                    ShutdownStage::Jobs,
+                    "dev-inspect",
+                    move || dev_inspect.stop(),
+                );
+            }
             Ok(())
         })
         .build(context)
@@ -378,6 +404,7 @@ mod tests {
 
         assert!(stats["blocks"].is_u64(), "{stats}");
         assert!(stats["lateBlocks"].is_u64(), "{stats}");
+        assert!(stats["deviceBackendErrors"].is_u64(), "{stats}");
         assert_eq!(
             dropped.unwrap_err(),
             "the null backend has no output devices"

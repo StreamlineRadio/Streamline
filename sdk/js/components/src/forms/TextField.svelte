@@ -7,30 +7,34 @@
 		placeholder?: string;
 		type?: 'text' | 'password';
 		mono?: boolean;
+		error?: string;
 	}
 	let {
 		label,
 		value = $bindable(),
 		placeholder = '',
 		type = 'text',
-		mono = false
+		mono = false,
+		error
 	}: Props = $props();
 </script>
 
-<FormField {label}>
+<FormField {label} {error}>
 	{#if type === 'password'}
 		<input
 			type="password"
 			bind:value
 			{placeholder}
-			class={['form-input', mono && 'font-mono text-xs']}
+			aria-invalid={error ? true : undefined}
+			class={['form-input aria-invalid:border-danger-400', mono && 'font-mono text-xs']}
 		/>
 	{:else}
 		<input
 			type="text"
 			bind:value
 			{placeholder}
-			class={['form-input', mono && 'font-mono text-xs']}
+			aria-invalid={error ? true : undefined}
+			class={['form-input aria-invalid:border-danger-400', mono && 'font-mono text-xs']}
 		/>
 	{/if}
 </FormField>

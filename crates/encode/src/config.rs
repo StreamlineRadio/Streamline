@@ -4,13 +4,17 @@
 use std::net::Ipv6Addr;
 use std::ops::RangeInclusive;
 
+use serde::Serialize;
+use specta::Type;
 use streamline_db::encoder_configs::EncoderConfig;
 
-/// The config field a [`ConfigError`] belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The config field a [`ConfigError`] belongs to. It serializes as the field's camel case name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub enum ConfigField {
     Kind,
     Format,
+    #[serde(rename = "bitrateKbps")]
     Bitrate,
     SampleRate,
     Channels,
@@ -25,7 +29,9 @@ pub enum ConfigField {
     RotateEveryMinutes,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// The UI words it by its `kind`. The text is for the log.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Type)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum ConfigError {
     #[error("unknown target type \"{0}\"")]
     UnknownKind(String),
@@ -254,6 +260,8 @@ fn check_file(encoder_config: &EncoderConfig, errors: &mut Vec<ConfigError>) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::{BitrateMode, Mp3Codec, PcmFormat};
 
@@ -269,6 +277,7 @@ mod tests {
             channels: 2,
             host: Some("localhost".to_string()),
             port: Some(8000),
+            tls: false,
             mount: Some("/stream".to_string()),
             username: None,
             password_ref: Some("ref-1".to_string()),
@@ -779,5 +788,50 @@ mod tests {
 
         assert_eq!(validate_config(&file_with_junk), Ok(()));
         assert_eq!(validate_config(&icecast_with_junk), Ok(()));
+    }
+
+    #[test]
+    fn the_ui_gets_each_error_as_its_kind_and_its_value_without_the_text() {
+        let cases = [
+            (
+                ConfigError::UnknownKind("rtmp".to_string()),
+                json!({"kind": "unknownKind", "value": "rtmp"}),
+            ),
+            (
+                ConfigError::UnsupportedBitrate(33),
+                json!({"kind": "unsupportedBitrate", "value": 33}),
+            ),
+            (ConfigError::InvalidHost, json!({"kind": "invalidHost"})),
+            (
+                ConfigError::ControlCharacter(ConfigField::StreamName),
+                json!({"kind": "controlCharacter", "value": "streamName"}),
+            ),
+            (
+                ConfigError::ControlCharacter(ConfigField::Bitrate),
+                json!({"kind": "controlCharacter", "value": "bitrateKbps"}),
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(serde_json::to_value(&error).unwrap(), expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_field_is_named_like_the_config_field_it_belongs_to() {
+        let names: Vec<_> = [
+            ConfigField::Kind,
+            ConfigField::Bitrate,
+            ConfigField::SampleRate,
+            ConfigField::RotateEveryMinutes,
+        ]
+        .iter()
+        .map(|field| serde_json::to_value(field).unwrap())
+        .collect();
+
+        assert_eq!(
+            names,
+            ["kind", "bitrateKbps", "sampleRate", "rotateEveryMinutes"]
+        );
     }
 }

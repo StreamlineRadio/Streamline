@@ -25,4 +25,15 @@ describe('SelectField', () => {
 		});
 		expect(container.querySelector('select')).toBeTruthy();
 	});
+
+	it('marks the select invalid and shows the error', () => {
+		const { getByText, container } = render(SelectField, {
+			label: 'Channels',
+			value: 'mp3',
+			error: 'Use mono or stereo',
+			children: optionsSnippet
+		});
+		expect(getByText('Use mono or stereo')).toBeTruthy();
+		expect(container.querySelector('select')).toHaveAttribute('aria-invalid', 'true');
+	});
 });

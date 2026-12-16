@@ -9,8 +9,9 @@
 		min?: number;
 		max?: number;
 		decimal?: boolean;
+		error?: string;
 	}
-	let { label, value = $bindable(), unit, min, max, decimal = false }: Props = $props();
+	let { label, value = $bindable(), unit, min, max, decimal = false, error }: Props = $props();
 
 	let text = $state(untrack(() => String(value)));
 	// Tracks which value the displayed text reflects so an externally re-bound
@@ -42,7 +43,7 @@
 	}
 </script>
 
-<FormField {label}>
+<FormField {label} {error}>
 	<div class="relative">
 		<input
 			type="text"
@@ -51,7 +52,8 @@
 			value={text}
 			oninput={(event) => commit((event.target as HTMLInputElement).value)}
 			onblur={handleBlur}
-			class={['form-input', unit && 'pr-12']}
+			aria-invalid={error ? true : undefined}
+			class={['form-input aria-invalid:border-danger-400', unit && 'pr-12']}
 		/>
 		{#if unit}
 			<span class="form-input-suffix">{unit}</span>

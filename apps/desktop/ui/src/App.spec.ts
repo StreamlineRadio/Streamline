@@ -1,28 +1,45 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 
 const {
 	appVersion,
 	layoutActive,
+	encoderList,
 	dialogAnswer,
 	dialogShown,
+	toastClose,
 	storeSubscribe,
 	storeAck,
+	settingsSet,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
 	layoutActive: vi.fn(),
+	encoderList: vi.fn(),
 	dialogAnswer: vi.fn(),
 	dialogShown: vi.fn(),
+	toastClose: vi.fn(),
 	storeSubscribe: vi.fn(),
 	storeAck: vi.fn(),
+	settingsSet: vi.fn(),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
 vi.mock('./lib/bindings', () => ({
-	commands: { appVersion, layoutActive, dialogAnswer, dialogShown, storeSubscribe, storeAck }
+	commands: {
+		appVersion,
+		layoutActive,
+		encoderList,
+		dialogAnswer,
+		dialogShown,
+		toastClose,
+		storeSubscribe,
+		storeAck,
+		settingsSet
+	}
 }));
+vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({
 	Channel: class {
 		onmessage: (payload: unknown) => void = () => {};
@@ -35,7 +52,9 @@ describe('App', () => {
 		layoutActive.mockResolvedValue(null);
 		dialogAnswer.mockResolvedValue(true);
 		dialogShown.mockResolvedValue(true);
+		toastClose.mockResolvedValue(undefined);
 		storeAck.mockResolvedValue(undefined);
+		settingsSet.mockResolvedValue(null);
 		subscriptions.length = 0;
 		storeSubscribe.mockImplementation(async (onMessage, onLive) => {
 			subscriptions.push([onMessage, onLive]);
@@ -97,6 +116,82 @@ describe('App', () => {
 		expect(screen.getByRole('main')).toContainElement(moduleWindow);
 	});
 
+	it('shows the encoders module in its window, with the status from the host store', async () => {
+		encoderList.mockResolvedValue([
+			{
+				name: 'Main stream',
+				encoderId: 'main',
+				bitrateKbps: 128,
+				sampleRate: 44100,
+				channels: 2,
+				host: 'radio.example',
+				port: 8000,
+				mount: '/live',
+				username: null,
+				passwordRef: 'encoder:main',
+				publicListing: false,
+				streamName: null,
+				description: null,
+				genre: null,
+				url: null
+			}
+		]);
+		layoutActive.mockResolvedValue({
+			id: 'main',
+			name: 'Main',
+			isActive: true,
+			createdAt: 0,
+			updatedAt: 0,
+			instances: [
+				{
+					id: 'encoders-1',
+					moduleId: 'streamline.encoders',
+					title: 'Encoders',
+					x: 10,
+					y: 10,
+					width: 400,
+					height: 300,
+					zIndex: 1,
+					minimized: false,
+					settingsJson: '{}'
+				}
+			]
+		});
+		render(App);
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+
+		subscriptions[0][0].onmessage([
+			{
+				kind: 'snapshot',
+				epoch: 1,
+				seq: 1,
+				entries: [
+					{
+						instance: 'main',
+						interface: 'streamline:encoder@1',
+						state: {
+							state: 'failed',
+							lastError: 'auth',
+							bytes: 0,
+							secondsEncoded: 0,
+							bitrateKbps: 128,
+							listeners: null,
+							dropoutsPcm: 0,
+							dropoutsNet: 0,
+							bufferedSeconds: 0
+						}
+					}
+				]
+			}
+		]);
+
+		const moduleWindow = await screen.findByRole('region', { name: 'Encoders' });
+		expect(await within(moduleWindow).findByText('Main stream')).toBeInTheDocument();
+		expect(
+			await within(moduleWindow).findByText('The server refused the user name or password.')
+		).toBeInTheDocument();
+	});
+
 	it('fills the window with the theme background', () => {
 		const { container } = render(App);
 
@@ -107,6 +202,183 @@ describe('App', () => {
 		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
 		subscriptions[0][0].onmessage(messages);
 	};
+
+	describe('the toasts', () => {
+		const loadFailed = {
+			id: 5,
+			kind: 'error',
+			messageKey: 'deck_load_failed_missing',
+			params: { file: 'jingle.mp3' },
+			countdownMs: null,
+			actionKey: null
+		};
+
+		const hostSends = async (messages: unknown[]) => {
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage(messages);
+		};
+
+		const toastsSnapshot = (seq: number, open: unknown[]) => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq,
+			entries: [{ instance: 'host', interface: 'streamline:toasts@1', state: { open } }]
+		});
+
+		it('shows no toast while the host has none open', async () => {
+			render(App);
+
+			await hostSends([toastsSnapshot(1, [])]);
+
+			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		});
+
+		it('shows the toast the host raised, and tells the host when it is dismissed', async () => {
+			render(App);
+
+			await hostSends([toastsSnapshot(1, [loadFailed])]);
+
+			expect(await screen.findByRole('alert')).toHaveTextContent(
+				"Couldn't load jingle.mp3: the file is missing."
+			);
+			await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+			expect(toastClose).toHaveBeenCalledExactlyOnceWith(5, false);
+		});
+
+		it('shows the toast above an open dialog', async () => {
+			render(App);
+
+			await hostSends([
+				{
+					kind: 'snapshot',
+					epoch: 1,
+					seq: 1,
+					entries: [
+						{
+							instance: 'host',
+							interface: 'streamline:dialogs@1',
+							state: {
+								open: [
+									{
+										id: 0,
+										titleKey: 'quit_on_air_title',
+										messageKey: 'quit_on_air_message',
+										buttons: [{ choice: 'quit', labelKey: 'quit_on_air_quit' }],
+										cancelChoice: 'quit'
+									}
+								]
+							}
+						},
+						{ instance: 'host', interface: 'streamline:toasts@1', state: { open: [loadFailed] } }
+					]
+				}
+			]);
+
+			const dialogLayer = (await screen.findByRole('dialog')).closest('[data-modal]')!;
+			const toastLayer = (await screen.findByRole('alert')).closest('.fixed')!;
+			const zIndex = (layer: Element) => Number(/\bz-\[?(\d+)/.exec(layer.className)?.[1] ?? 0);
+			const comesLater = Boolean(
+				dialogLayer.compareDocumentPosition(toastLayer) & Node.DOCUMENT_POSITION_FOLLOWING
+			);
+			expect(
+				zIndex(toastLayer) > zIndex(dialogLayer) ||
+					(zIndex(toastLayer) === zIndex(dialogLayer) && comesLater)
+			).toBe(true);
+		});
+
+		it('takes the toast off the screen when the host closes it', async () => {
+			render(App);
+			await hostSends([toastsSnapshot(1, [loadFailed])]);
+			await screen.findByRole('alert');
+
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'patch',
+					epoch: 1,
+					seq: 2,
+					instance: 'host',
+					interface: 'streamline:toasts@1',
+					changes: { open: [] }
+				}
+			]);
+
+			await vi.waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		});
+	});
+
+	describe('the snap windows switch', () => {
+		const hostSends = async (messages: unknown[]) => {
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage(messages);
+		};
+
+		const settingsSnapshot = (snapWindows: boolean) => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq: 1,
+			entries: [
+				{
+					instance: 'host',
+					interface: 'streamline:settings@1',
+					state: { 'ui.snapWindows': snapWindows }
+				}
+			]
+		});
+
+		it('is on until the host says otherwise', () => {
+			render(App);
+
+			expect(screen.getByRole('switch', { name: 'Snap windows' })).toBeChecked();
+		});
+
+		it('shows the setting the host has', async () => {
+			render(App);
+
+			await hostSends([settingsSnapshot(false)]);
+
+			await vi.waitFor(() =>
+				expect(screen.getByRole('switch', { name: 'Snap windows' })).not.toBeChecked()
+			);
+		});
+
+		it('switches the setting off and on in the host', async () => {
+			render(App);
+			await hostSends([settingsSnapshot(true)]);
+			const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
+
+			await fireEvent.click(snapSwitch);
+			expect(settingsSet).toHaveBeenLastCalledWith('ui.snapWindows', false);
+
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'patch',
+					epoch: 1,
+					seq: 2,
+					instance: 'host',
+					interface: 'streamline:settings@1',
+					changes: { 'ui.snapWindows': false }
+				}
+			]);
+			await vi.waitFor(() => expect(snapSwitch).not.toBeChecked());
+
+			await fireEvent.click(snapSwitch);
+			expect(settingsSet).toHaveBeenLastCalledWith('ui.snapWindows', true);
+		});
+
+		it('warns in the console and goes back to the setting when the host does not take the change', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			settingsSet.mockRejectedValue(new Error('no IPC'));
+			render(App);
+			const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
+
+			await fireEvent.click(snapSwitch);
+
+			await vi.waitFor(() =>
+				expect(warn).toHaveBeenCalledWith('cannot save the snap setting', new Error('no IPC'))
+			);
+			expect(snapSwitch).toBeChecked();
+		});
+	});
 
 	describe('the on-air indicator', () => {
 		const onAirSnapshot = (seq: number, active: boolean) => ({

@@ -7,6 +7,7 @@ const {
 	layoutActive,
 	dialogAnswer,
 	dialogShown,
+	toastClose,
 	storeSubscribe,
 	storeAck,
 	settingsSet,
@@ -16,6 +17,7 @@ const {
 	layoutActive: vi.fn(),
 	dialogAnswer: vi.fn(),
 	dialogShown: vi.fn(),
+	toastClose: vi.fn(),
 	storeSubscribe: vi.fn(),
 	storeAck: vi.fn(),
 	settingsSet: vi.fn(),
@@ -28,6 +30,7 @@ vi.mock('./lib/bindings', () => ({
 		layoutActive,
 		dialogAnswer,
 		dialogShown,
+		toastClose,
 		storeSubscribe,
 		storeAck,
 		settingsSet
@@ -45,6 +48,7 @@ describe('App', () => {
 		layoutActive.mockResolvedValue(null);
 		dialogAnswer.mockResolvedValue(true);
 		dialogShown.mockResolvedValue(true);
+		toastClose.mockResolvedValue(undefined);
 		storeAck.mockResolvedValue(undefined);
 		settingsSet.mockResolvedValue(null);
 		subscriptions.length = 0;
@@ -112,6 +116,109 @@ describe('App', () => {
 		const { container } = render(App);
 
 		expect(container.firstElementChild).toHaveClass('h-screen', 'w-screen', 'bg-primary-950');
+	});
+
+	describe('the toasts', () => {
+		const loadFailed = {
+			id: 5,
+			kind: 'error',
+			messageKey: 'deck_load_failed_missing',
+			params: { file: 'jingle.mp3' },
+			countdownMs: null,
+			actionKey: null
+		};
+
+		const hostSends = async (messages: unknown[]) => {
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage(messages);
+		};
+
+		const toastsSnapshot = (seq: number, open: unknown[]) => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq,
+			entries: [{ instance: 'host', interface: 'streamline:toasts@1', state: { open } }]
+		});
+
+		it('shows no toast while the host has none open', async () => {
+			render(App);
+
+			await hostSends([toastsSnapshot(1, [])]);
+
+			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		});
+
+		it('shows the toast the host raised, and tells the host when it is dismissed', async () => {
+			render(App);
+
+			await hostSends([toastsSnapshot(1, [loadFailed])]);
+
+			expect(await screen.findByRole('alert')).toHaveTextContent(
+				"Couldn't load jingle.mp3: the file is missing."
+			);
+			await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+			expect(toastClose).toHaveBeenCalledExactlyOnceWith(5, false);
+		});
+
+		it('shows the toast above an open dialog', async () => {
+			render(App);
+
+			await hostSends([
+				{
+					kind: 'snapshot',
+					epoch: 1,
+					seq: 1,
+					entries: [
+						{
+							instance: 'host',
+							interface: 'streamline:dialogs@1',
+							state: {
+								open: [
+									{
+										id: 0,
+										titleKey: 'quit_on_air_title',
+										messageKey: 'quit_on_air_message',
+										buttons: [{ choice: 'quit', labelKey: 'quit_on_air_quit' }],
+										cancelChoice: 'quit'
+									}
+								]
+							}
+						},
+						{ instance: 'host', interface: 'streamline:toasts@1', state: { open: [loadFailed] } }
+					]
+				}
+			]);
+
+			const dialogLayer = (await screen.findByRole('dialog')).closest('[data-modal]')!;
+			const toastLayer = (await screen.findByRole('alert')).closest('.fixed')!;
+			const zIndex = (layer: Element) => Number(/\bz-\[?(\d+)/.exec(layer.className)?.[1] ?? 0);
+			const comesLater = Boolean(
+				dialogLayer.compareDocumentPosition(toastLayer) & Node.DOCUMENT_POSITION_FOLLOWING
+			);
+			expect(
+				zIndex(toastLayer) > zIndex(dialogLayer) ||
+					(zIndex(toastLayer) === zIndex(dialogLayer) && comesLater)
+			).toBe(true);
+		});
+
+		it('takes the toast off the screen when the host closes it', async () => {
+			render(App);
+			await hostSends([toastsSnapshot(1, [loadFailed])]);
+			await screen.findByRole('alert');
+
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'patch',
+					epoch: 1,
+					seq: 2,
+					instance: 'host',
+					interface: 'streamline:toasts@1',
+					changes: { open: [] }
+				}
+			]);
+
+			await vi.waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		});
 	});
 
 	describe('the snap windows switch', () => {

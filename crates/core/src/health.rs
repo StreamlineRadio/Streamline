@@ -11,9 +11,9 @@
 //! all its logical cores could have done.
 //!
 //! The warning flag is up while the last 60 seconds hold a late block, a device underrun, a
-//! dropout or a stream outage that skipped audio. A busy CPU alone does not raise it: when load costs audio, one of those
-//! counters says so. A refused background job does not raise it either: its caller retries
-//! or reports it, and no audio is lost.
+//! dropout or a stream outage that skipped audio. A busy CPU alone does not raise it: when load
+//! costs audio, one of those counters says so. A refused background job does not raise it either:
+//! its caller retries or reports it, and no audio is lost.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

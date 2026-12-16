@@ -226,24 +226,6 @@ fn assert_only_local_sources(directives: &HashMap<String, Vec<String>>, extra_al
 }
 
 #[test]
-fn csp_allows_no_remote_code_and_no_eval() {
-    let csp = directives(config().app.security.csp);
-
-    assert_eq!(csp["default-src"], ["'self'"]);
-    assert_eq!(csp["script-src"], ["'self'"]);
-    assert_eq!(csp["object-src"], ["'none'"]);
-    assert_eq!(
-        csp["img-src"],
-        ["'self'", "data:", MEDIA_SCHEME, MEDIA_ORIGIN]
-    );
-    assert_eq!(
-        csp["connect-src"],
-        ["ipc:", "http://ipc.localhost", MEDIA_SCHEME, MEDIA_ORIGIN]
-    );
-    assert_only_local_sources(&csp, &[]);
-}
-
-#[test]
 fn the_release_csp_is_exactly_the_shipped_policy() {
     let shipped: [(&str, &[&str]); 9] = [
         ("default-src", &["'self'"]),

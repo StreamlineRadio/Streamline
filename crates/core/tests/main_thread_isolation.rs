@@ -114,8 +114,9 @@ impl Producer {
         }
     }
 
-    /// Waits for `count` ticks made after this call. Each has `BLOCKED` to come: a producer that
-    /// waits on something never ticks again, while a runner that wakes it late only delays it.
+    /// Waits for `count` ticks made after this call. Each has `BLOCKED` to come: a producer that is
+    /// stuck for good misses one, but a wait shorter than `BLOCKED`, like a runner that wakes the
+    /// producer late, only delays the tick.
     fn wait_for_ticks(&self, count: u32) {
         while self.ticks.try_recv().is_ok() {}
         for _ in 0..count {
@@ -138,6 +139,24 @@ impl Producer {
         }
         self.thread.join().unwrap()
     }
+}
+
+/// Runs `work` on its own thread, so one that waits on a lock that stays held fails the test after
+/// `BLOCKED` instead of hanging it.
+fn within_time_limit<T: Send + 'static>(
+    what: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let thread = thread::spawn(work);
+    let deadline = Instant::now() + BLOCKED;
+    while !thread.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "{what} did not finish in {BLOCKED:?}: it is blocked"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread.join().unwrap()
 }
 
 fn open_dialog_ids(store: &Store) -> Vec<u32> {
@@ -177,15 +196,14 @@ fn an_open_quit_dialog_does_not_disturb_the_stream() {
         panic!("one dialog is still open");
     };
     assert!(!went_off_air, "the stream stayed on air and running");
-    assert!(dialogs.shown(dialog_id));
-    assert!(dialogs.answer(dialog_id, "quit".into()));
-    assert!(
+    let confirmed = within_time_limit("answering the open dialog", move || {
+        assert!(dialogs.shown(dialog_id));
+        assert!(dialogs.answer(dialog_id, "quit".into()));
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap()
-            .block_on(
-                question.confirmed(SHOWN_WITHIN, || { panic!("the webview shows the dialog") })
-            )
-    );
+            .block_on(question.confirmed(SHOWN_WITHIN, || panic!("the webview shows the dialog")))
+    });
+    assert!(confirmed);
 }

@@ -234,7 +234,9 @@ async fn the_timeout_covers_the_handshake() {
     assert_ne!(socket.read(&mut [0; 1024]).await.unwrap(), 0);
 
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(13)).await;
+    // A bit over 13 s: tokio rounds a deadline up to a whole millisecond, and the connect can have
+    // started less than that before the pause.
+    tokio::time::advance(Duration::from_millis(13_100)).await;
     let advanced = Instant::now();
     while !connecting.is_finished() {
         assert!(

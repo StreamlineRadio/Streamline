@@ -62,6 +62,11 @@ pub struct IcecastConfig {
     pub bitrate_kbps: u32,
     pub sample_rate: u32,
     pub channels: u16,
+    /// Debug builds only, for dev-inspect's `slow_sink`: the address to connect to, where `host`
+    /// and `port` would resolve to the server's. Everything else still goes by `host`: the
+    /// certificate is checked against it, and the request names it.
+    #[cfg(debug_assertions)]
+    pub connect_address: Option<SocketAddr>,
 }
 
 /// A connection to the server, with TLS over it or without.
@@ -186,7 +191,7 @@ pub(crate) async fn open(
     icecast_config: &IcecastConfig,
     extra_roots: &[Vec<u8>],
 ) -> Result<Socket, StreamError> {
-    let socket = open_socket(&icecast_config.host, icecast_config.port).await?;
+    let socket = open_socket(icecast_config).await?;
     if !icecast_config.tls {
         return Ok(Box::new(socket));
     }
@@ -240,9 +245,14 @@ fn tls_error(err: io::Error) -> StreamError {
 }
 
 /// Connects to the first address of the host that answers, with a capped send buffer.
-async fn open_socket(host: &str, port: u16) -> io::Result<TcpStream> {
+async fn open_socket(icecast_config: &IcecastConfig) -> io::Result<TcpStream> {
+    #[cfg(debug_assertions)]
+    if let Some(address) = icecast_config.connect_address {
+        return connect_to(address).await;
+    }
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
-    for address in tokio::net::lookup_host((host, port)).await? {
+    let host = (icecast_config.host.as_str(), icecast_config.port);
+    for address in tokio::net::lookup_host(host).await? {
         match connect_to(address).await {
             Ok(socket) => return Ok(socket),
             Err(err) => last_error = err,
@@ -426,6 +436,8 @@ mod tests {
             bitrate_kbps: 128,
             sample_rate: 44_100,
             channels: 2,
+            #[cfg(debug_assertions)]
+            connect_address: None,
         };
 
         let head = request_head(&icecast_config);

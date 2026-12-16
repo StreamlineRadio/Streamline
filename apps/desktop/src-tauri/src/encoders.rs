@@ -474,6 +474,8 @@ fn icecast_config(config: &StreamConfig, password: SecretString) -> IcecastConfi
         bitrate_kbps: config.bitrate_kbps,
         sample_rate: config.sample_rate,
         channels: config.channels,
+        #[cfg(debug_assertions)]
+        connect_address: None,
     }
 }
 

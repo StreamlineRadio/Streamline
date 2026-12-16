@@ -287,6 +287,8 @@ mod tests {
             bitrate_kbps: 128,
             sample_rate: 44_100,
             channels: 2,
+            #[cfg(debug_assertions)]
+            connect_address: None,
         }
     }
 

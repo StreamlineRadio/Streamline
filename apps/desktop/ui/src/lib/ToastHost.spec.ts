@@ -56,7 +56,7 @@ describe('ToastHost', () => {
 	it('is pinned to the top right, below the header, and at most 24rem wide', () => {
 		const { container } = render(ToastHost, { toasts: [toast()] });
 
-		expect(container.firstElementChild).toHaveClass('fixed', 'top-14', 'right-4', 'max-w-sm');
+		expect(container.firstElementChild).toHaveClass('fixed', 'top-[4.5rem]', 'right-4', 'max-w-sm');
 		expect(container.firstElementChild).not.toHaveClass('bottom-12', 'max-w-md');
 	});
 

@@ -24,8 +24,11 @@
 	const deck = $derived(readDeckState(store.state(DECK_INSTANCE, DECK_INTERFACE)));
 	const deckMeter = $derived(store.state(DECK_METER, 'streamline:meters@1'));
 	const currentSong = $derived(store.state(DECK_INSTANCE, DECK_INTERFACE)?.currentSong);
-	/** The error is about an earlier load once another song, such as one of the library, is in. */
-	const isErrorOutdated = $derived(Boolean(currentSong) && currentSong !== songAtError);
+
+	// The error is about an earlier load once another song, such as one of the library, is in.
+	$effect(() => {
+		if (currentSong && currentSong !== songAtError) loadError = null;
+	});
 
 	const levels = (value: unknown): [number, number] =>
 		Array.isArray(value) && value.length === 2 && value.every((level) => typeof level === 'number')
@@ -85,7 +88,7 @@
 <div class="h-full w-full" data-deck-window {@attach loadDroppedFiles}>
 	<Deck
 		{deck}
-		loadError={isErrorOutdated ? null : loadError}
+		{loadError}
 		{loadFailures}
 		fadeOutMs={FADE_OUT_MS}
 		onplay={() => warnIfRefused(commands.deckPlay())}

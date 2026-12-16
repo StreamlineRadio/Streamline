@@ -380,7 +380,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_network_share_is_refused() {
-        for path in [r"\\host\music", r"\\?\UNC\host\music", r"\\.\pipe\music"] {
+        for path in [
+            r"\\host\music",
+            r"\\?\UNC\host\music",
+            r"\\.\pipe\music",
+            r"\\?\GLOBALROOT\Device\Mup\host\music",
+        ] {
             assert_eq!(
                 checked_folder(Path::new(path)),
                 Err(LibraryError::NetworkPath),

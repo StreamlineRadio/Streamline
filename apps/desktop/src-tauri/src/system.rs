@@ -185,15 +185,14 @@ fn absolute(path: PathBuf) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// A network share or a device on Windows, by its path. Opening one the webview names would send
-/// the user's Windows credentials to whatever server it points at.
+/// Any path on Windows that isn't on a drive letter: a network share, a device, or another `\\?\`
+/// path, since `\\?\GLOBALROOT\Device\Mup` also leads to the network. Opening one the webview names
+/// would send the user's Windows credentials to whatever server it points at.
 pub fn is_network_path(path: &Path) -> bool {
     matches!(
         path.components().next(),
-        Some(Component::Prefix(prefix)) if matches!(
-            prefix.kind(),
-            Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(_)
-        )
+        Some(Component::Prefix(prefix))
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
     )
 }
 
@@ -239,6 +238,7 @@ mod tests {
             r"\\host\share\song.mp3",
             r"\\?\UNC\host\share\song.mp3",
             r"\\.\pipe\song",
+            r"\\?\GLOBALROOT\Device\Mup\host\share\song.mp3",
             "//host/share/song.mp3",
         ] {
             assert!(
@@ -246,7 +246,9 @@ mod tests {
                 "{path} was accepted"
             );
         }
-        assert!(absolute(PathBuf::from(r"C:\Music\song.mp3")).is_ok());
+        for path in [r"C:\Music\song.mp3", r"\\?\C:\Music\song.mp3"] {
+            assert!(absolute(PathBuf::from(path)).is_ok(), "{path} was refused");
+        }
     }
 
     fn filter(extensions: &[&str]) -> FileFilter {

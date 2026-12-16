@@ -320,8 +320,13 @@ impl Layouts {
             match result {
                 Ok(()) => state.saved_revision = state.saved_revision.max(replaced.revision),
                 Err(_) if state.revision == replaced.revision => {
+                    // The revision never counts back: a flush may have marked the number saved.
+                    let was_saved = state.saved_revision == replaced.previous_revision;
                     state.active = replaced.previous;
-                    state.revision = replaced.previous_revision;
+                    state.revision += 1;
+                    if was_saved {
+                        state.saved_revision = state.revision;
+                    }
                 }
                 Err(_) => {}
             }
@@ -1306,6 +1311,84 @@ mod tests {
             fixture.stored_instance("main", "main-deck").unwrap().x,
             10.0
         );
+
+        layouts.flush();
+
+        assert_eq!(
+            fixture.stored_instance("main", "main-deck").unwrap().x,
+            99.0
+        );
+    }
+
+    const REFUSE_INSTANCES: &str = "CREATE TRIGGER refuse BEFORE INSERT ON module_instances
+         BEGIN SELECT RAISE(ABORT, 'refused'); END";
+
+    #[test]
+    fn a_change_after_a_failed_save_is_not_taken_for_one_a_flush_already_wrote() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(layout("main", true)).unwrap();
+        fixture.run_sql(REFUSE_INSTANCES);
+        let release = fixture.stall_writer();
+        let saving = {
+            let layouts = layouts.clone();
+            std::thread::spawn(move || {
+                let mut renamed = layout("main", true);
+                renamed.name = "Renamed".to_string();
+                layouts.save(renamed)
+            })
+        };
+        wait_until(|| {
+            layouts
+                .active()
+                .is_some_and(|active| active.name == "Renamed")
+        });
+        let allowed = fixture
+            .db_writer
+            .write(|conn| Ok(conn.execute_batch("DROP TRIGGER refuse")?))
+            .unwrap();
+        let flushing = {
+            let layouts = layouts.clone();
+            std::thread::spawn(move || layouts.flush())
+        };
+        std::thread::sleep(Duration::from_millis(100));
+
+        release.send(()).unwrap();
+        assert!(saving.join().unwrap().is_err());
+        flushing.join().unwrap();
+        allowed.blocking_recv().unwrap().unwrap();
+        layouts.update_instance("main-deck", move_to(99.0));
+        layouts.flush();
+
+        assert_eq!(
+            fixture.stored_instance("main", "main-deck").unwrap().x,
+            99.0
+        );
+    }
+
+    #[test]
+    fn a_failed_save_leaves_a_saved_layout_saved() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(layout("main", true)).unwrap();
+        fixture.run_sql(REFUSE_INSTANCES);
+        assert!(layouts.save(layout("main", true)).is_err());
+        fixture.run_sql("DROP TRIGGER refuse; DELETE FROM layouts");
+
+        layouts.flush();
+
+        assert_eq!(fixture.stored("main"), None);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_a_waiting_change_waiting() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(layout("main", true)).unwrap();
+        layouts.update_instance("main-deck", move_to(99.0));
+        fixture.run_sql(REFUSE_INSTANCES);
+        assert!(layouts.save(layout("main", true)).is_err());
+        fixture.run_sql("DROP TRIGGER refuse");
 
         layouts.flush();
 

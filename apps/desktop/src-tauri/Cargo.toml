@@ -43,10 +43,14 @@ webkit2gtk = "3"
 webview2-com = "0.39"
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+streamline-stream = { path = "../../../crates/stream", features = ["test-roots"] }
 streamline-test-servers = { path = "../../../dev/test-servers" }
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [lints]
 workspace = true

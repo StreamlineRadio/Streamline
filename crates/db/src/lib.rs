@@ -4,7 +4,6 @@ use std::path::Path;
 
 pub mod encoder_configs;
 pub mod layouts;
-pub mod library_folders;
 mod migrate;
 pub mod module_instances;
 #[cfg(test)]

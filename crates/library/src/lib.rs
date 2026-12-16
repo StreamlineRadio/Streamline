@@ -7,8 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use streamline_core::pool::{BackgroundPool, JobHandle, Lane, QueueFull};
 use streamline_core::store::Store;
 use streamline_db::song_search::{self, SearchPage, SearchQuery};
-use streamline_db::{Connection, Error, Writer, library_folders};
-use tokio::sync::oneshot;
+use streamline_db::{Connection, Error, Writer};
 
 mod analyzer;
 mod scanner;
@@ -16,16 +15,6 @@ mod scanner;
 pub use analyzer::{AnalyzeError, Analyzer};
 pub use scanner::SCAN_INTERFACE;
 pub use streamline_media::ReadGate;
-
-/// Why [`Library::add_folder`] failed.
-#[derive(Debug, thiserror::Error)]
-pub enum AddFolderError {
-    #[error(transparent)]
-    Database(#[from] Error),
-    /// The folder is saved. Its scan can be started with [`Library::scan`].
-    #[error("the folder is saved, but its scan cannot start: {0}")]
-    ScanRefused(#[from] QueueFull),
-}
 
 /// The library folders and their scans.
 pub struct Library {
@@ -71,19 +60,6 @@ impl Library {
         }
     }
 
-    /// Saves the folder, and once that is committed, starts scanning it.
-    pub async fn add_folder(&self, folder: &str) -> Result<(), AddFolderError> {
-        let path = folder.to_owned();
-        let added_at = now_millis();
-        let saved = self
-            .shared
-            .writer
-            .write(move |conn| library_folders::add(conn, &path, added_at))?;
-        committed(saved).await?;
-        self.scan(folder)?;
-        Ok(())
-    }
-
     /// Scans the folder on the background pool, with its progress in the store under
     /// [`SCAN_INTERFACE`] and the folder as the instance. A running scan of the same folder
     /// is cancelled once the new one has a place in the queue. When the queue is full the scan
@@ -101,23 +77,6 @@ impl Library {
         });
         scans.insert(folder.to_owned(), job);
         Ok(())
-    }
-
-    /// Cancels the folder's scan and forgets the folder. Its songs stay in the library.
-    pub async fn remove_folder(&self, folder: &str) -> Result<(), Error> {
-        {
-            let mut scans = self.shared.scans();
-            if let Some(running) = scans.remove(folder) {
-                running.cancel();
-            }
-            self.shared.store.remove(folder, SCAN_INTERFACE);
-        }
-        let path = folder.to_owned();
-        let removed = self.shared.writer.write(move |conn| {
-            conn.execute("DELETE FROM library_folders WHERE path = ?1", [path])?;
-            Ok(())
-        })?;
-        committed(removed).await
     }
 
     /// The songs that match the query, as [`song_search::search`] finds them. It reads on the
@@ -151,10 +110,6 @@ const MAX_SEARCH_TERMS: usize = 20;
 
 /// Search terms are cut to this many characters.
 const MAX_SEARCH_TERM_CHARS: usize = 100;
-
-async fn committed(write: oneshot::Receiver<Result<(), Error>>) -> Result<(), Error> {
-    write.await.map_err(|_| Error::WriterStopped)?
-}
 
 fn now_millis() -> i64 {
     millis(SystemTime::now())
@@ -374,16 +329,12 @@ mod testing {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
-    use std::time::Duration;
-
     use serde_json::Value;
     use streamline_core::pool::{Lane, QueueFull};
-    use streamline_db::library_folders;
     use streamline_db::song_search::{SearchPage, SearchQuery, SortDirection, SortField};
 
-    use crate::testing::{TestLibrary, block_on, wait};
-    use crate::{AddFolderError, MAX_SEARCH_TERMS};
+    use crate::MAX_SEARCH_TERMS;
+    use crate::testing::TestLibrary;
 
     fn search_all() -> SearchQuery {
         SearchQuery {
@@ -403,18 +354,14 @@ mod tests {
     }
 
     #[test]
-    fn adding_a_folder_saves_it_and_scans_it() {
+    fn scanning_a_folder_adds_its_songs() {
         let test = TestLibrary::new();
         let song = test.create("a.mp3", b"not really audio");
         let subscription = test.subscribe();
 
-        block_on(test.library.add_folder(test.folder())).unwrap();
+        test.library.scan(test.folder()).unwrap();
         test.wait_for_scan(&subscription);
 
-        assert_eq!(
-            library_folders::list(&test.reader).unwrap(),
-            [test.folder()]
-        );
         assert!(test.song(&song).is_some());
     }
 
@@ -441,67 +388,6 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_is_saved_when_its_scan_is_refused() {
-        let test = TestLibrary::new();
-        let places: Vec<_> = (0..Lane::Bulk.queue_limit())
-            .map(|_| test.pool.reserve(Lane::Bulk).unwrap())
-            .collect();
-
-        let added = block_on(test.library.add_folder(test.folder()));
-
-        assert!(matches!(added, Err(AddFolderError::ScanRefused(QueueFull))));
-        assert_eq!(
-            library_folders::list(&test.reader).unwrap(),
-            [test.folder()]
-        );
-        assert_eq!(test.scan_state(), None);
-        drop(places);
-        let subscription = test.subscribe();
-        test.library.scan(test.folder()).unwrap();
-        test.wait_for_scan(&subscription);
-    }
-
-    #[test]
-    fn a_folder_that_fails_to_save_is_reported_and_not_scanned() {
-        let test = TestLibrary::with_writer_connection(|conn| {
-            conn.execute_batch(
-                "CREATE TRIGGER no_folders BEFORE INSERT ON library_folders
-                 BEGIN SELECT RAISE(ABORT, 'no folders'); END",
-            )
-            .unwrap();
-        });
-        test.create("a.mp3", b"audio");
-
-        let added = block_on(test.library.add_folder(test.folder()));
-        // Long enough for a scan that was started anyway to publish its state.
-        thread::sleep(Duration::from_millis(200));
-
-        assert!(added.is_err());
-        assert_eq!(test.scan_state(), None);
-        assert_eq!(test.song_count(), 0);
-    }
-
-    #[test]
-    fn removing_a_folder_mid_scan_cancels_the_scan() {
-        let test = TestLibrary::new();
-        test.create("a.mp3", b"a");
-        test.create("rock/b.flac", b"b");
-        // The scan waits for the deck before it reads the folder.
-        let busy = test.read_gate.deck_busy();
-        block_on(test.library.add_folder(test.folder())).unwrap();
-
-        block_on(test.library.remove_folder(test.folder())).unwrap();
-        drop(busy);
-        wait(test.writer.write(|_| Ok(())).unwrap()).unwrap();
-        // Long enough for a scan of two files that was not cancelled to finish.
-        thread::sleep(Duration::from_millis(300));
-
-        assert_eq!(test.song_count(), 0);
-        assert!(library_folders::list(&test.reader).unwrap().is_empty());
-        assert_eq!(test.scan_state(), None);
-    }
-
-    #[test]
     fn search_works_while_a_scan_is_running_and_the_writer_is_busy() {
         let test = TestLibrary::new();
         test.add_song("/old/a.mp3", "Old Song");
@@ -509,7 +395,7 @@ mod tests {
         // The scan waits for the deck before it reads the folder.
         let busy = test.read_gate.deck_busy();
         let subscription = test.subscribe();
-        block_on(test.library.add_folder(test.folder())).unwrap();
+        test.library.scan(test.folder()).unwrap();
         test.wait_for_scanning(&subscription, true);
         let stalled = test.stall_writer();
 

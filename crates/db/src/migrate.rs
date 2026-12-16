@@ -154,6 +154,27 @@ mod tests {
     );
     const ORPHAN_CHILDREN: (&str, &str) = ("V2__orphan_children", "DELETE FROM parents;");
 
+    const SCHEMA: (&str, &str) = ("V1__schema", include_str!("../migrations/V1__schema.sql"));
+    const ANALYSIS: (&str, &str) = (
+        "V2__analysis",
+        include_str!("../migrations/V2__analysis.sql"),
+    );
+    const FOLDERS: (&str, &str) = ("V4__folders", include_str!("../migrations/V4__folders.sql"));
+    // V3 belongs to another branch. This stands in for it.
+    const STAND_IN_V3: (&str, &str) = (
+        "V3__stand_in",
+        "ALTER TABLE encoder_configs ADD COLUMN stand_in TEXT;",
+    );
+
+    fn versions(conn: &Connection) -> Vec<i32> {
+        conn.prepare("SELECT version FROM refinery_schema_history ORDER BY version")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     fn foreign_keys_on(conn: &Connection) -> bool {
         conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))
             .unwrap()
@@ -318,5 +339,67 @@ mod tests {
         assert!(matches!(result, Err(Error::BackupPathNotUtf8)));
         assert!(table_exists(&conn, "tracks"));
         assert_eq!(schema_version(&conn), 1);
+    }
+
+    #[test]
+    fn v4_runs_on_a_db_that_has_songs_and_library_folders() {
+        let (_dir, path) = temp_db();
+        let mut conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run(&mut conn, runner(&[SCHEMA, ANALYSIS])).unwrap();
+        conn.execute_batch(
+            "INSERT INTO songs (id, path, file_size, file_mtime, added_at, play_count)
+             VALUES ('a', '/music/a.mp3', 1, 1, 0, 7);
+             INSERT INTO library_folders (path, added_at) VALUES ('/music', 0);",
+        )
+        .unwrap();
+
+        let backup_path = run(&mut conn, runner(&[SCHEMA, ANALYSIS, FOLDERS])).unwrap();
+
+        assert!(backup_path.is_some());
+        let play_count: i64 = conn
+            .query_row("SELECT play_count FROM songs WHERE id = 'a'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(play_count, 7);
+        assert!(!table_exists(&conn, "library_folders"));
+        let folders: i64 = conn
+            .query_row("SELECT COUNT(*) FROM folders", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(folders, 1);
+    }
+
+    #[test]
+    fn v4_runs_without_a_v3() {
+        let (_dir, path) = temp_db();
+        let mut conn = Connection::open(&path).unwrap();
+
+        run(&mut conn, runner(&[SCHEMA, ANALYSIS, FOLDERS])).unwrap();
+
+        assert_eq!(versions(&conn), [1, 2, 4]);
+        assert!(table_exists(&conn, "folder_entries"));
+    }
+
+    #[test]
+    fn v4_runs_after_a_v3() {
+        let (_dir, path) = temp_db();
+        let mut conn = Connection::open(&path).unwrap();
+        run(&mut conn, runner(&[SCHEMA, ANALYSIS, STAND_IN_V3])).unwrap();
+
+        run(&mut conn, runner(&[SCHEMA, ANALYSIS, STAND_IN_V3, FOLDERS])).unwrap();
+
+        assert_eq!(versions(&conn), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_db_that_has_v4_refuses_a_v3_that_shows_up_later() {
+        let (_dir, path) = temp_db();
+        let mut conn = Connection::open(&path).unwrap();
+        run(&mut conn, runner(&[SCHEMA, ANALYSIS, FOLDERS])).unwrap();
+
+        let result = run(&mut conn, runner(&[SCHEMA, ANALYSIS, STAND_IN_V3, FOLDERS]));
+
+        assert!(matches!(result, Err(Error::Migration(_))));
     }
 }

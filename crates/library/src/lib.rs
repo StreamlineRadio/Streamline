@@ -379,8 +379,9 @@ mod testing {
 
         fn state(&self, instance: &str, interface: &str) -> Option<Map<String, Value>> {
             let subscription = self.subscribe();
-            let mut messages = block_on(subscription.messages());
-            let Some(StoreMessage::Snapshot { entries, .. }) = messages.pop() else {
+            // A scan that runs may have sent more messages since.
+            let first = block_on(subscription.messages()).into_iter().next();
+            let Some(StoreMessage::Snapshot { entries, .. }) = first else {
                 panic!("a new subscription starts with a snapshot");
             };
             entries
@@ -452,11 +453,12 @@ mod tests {
 
     use serde_json::{Value, json};
     use streamline_core::pool::{Lane, QueueFull};
+    use streamline_core::store::StoreMessage;
     use streamline_db::library_folders;
     use streamline_db::song_search::{SearchPage, SearchQuery, SortDirection, SortField};
 
     use crate::testing::{TestLibrary, block_on, wait};
-    use crate::{AddFolderError, MAX_SEARCH_TERMS};
+    use crate::{AddFolderError, LIBRARY_INTERFACE, MAX_SEARCH_TERMS};
 
     fn search_all() -> SearchQuery {
         SearchQuery {
@@ -633,6 +635,33 @@ mod tests {
 
         assert_ne!(after_a_scan, at_start);
         assert_ne!(revision(), after_a_scan);
+    }
+
+    #[test]
+    fn a_scan_that_says_it_is_done_has_already_said_that_the_songs_changed() {
+        let test = TestLibrary::new();
+        let subscription = test.subscribe();
+
+        test.library.scan(test.folder()).unwrap();
+
+        let has_new_revision = block_on(async {
+            let mut has_new_revision = false;
+            loop {
+                for message in subscription.messages().await {
+                    let StoreMessage::Patch {
+                        interface, changes, ..
+                    } = message
+                    else {
+                        continue;
+                    };
+                    has_new_revision |= interface == LIBRARY_INTERFACE;
+                    if changes.get("scanning") == Some(&Value::Bool(false)) {
+                        return has_new_revision;
+                    }
+                }
+            }
+        });
+        assert!(has_new_revision);
     }
 
     #[test]

@@ -48,10 +48,11 @@ pub(crate) fn scan(shared: &Shared, folder: &str, cancel: &CancelToken) {
     if let Err(err) = run(shared, folder, cancel) {
         tracing::warn!(%err, folder, "library scan stopped");
     }
-    publish(shared, folder, cancel, [("scanning", false.into())]);
+    // Before `scanning` is false, so whoever sees that the scan is done also knows of its songs.
     if !cancel.is_cancelled() {
         shared.songs_changed();
     }
+    publish(shared, folder, cancel, [("scanning", false.into())]);
 }
 
 /// Returns early once cancelled. Publishing is a no-op from then on.

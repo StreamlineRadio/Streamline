@@ -18,14 +18,16 @@ use streamline_encode::ByteReader;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use tokio_rustls::TlsConnector;
 
 use crate::StreamError;
 
-/// How long the connect, the TLS handshake and the server's go-ahead may take together. Icecast
-/// gives a client 15 seconds to send its request head.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the connect, the TLS handshake and the server's go-ahead may take together. That is
+/// more than the 10 seconds Windows may spend on a certificate's revocation data, so a slow check
+/// still gives its verdict, and less than the 15 seconds Icecast gives a client to send its request
+/// head.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(13);
 /// How long one write may block before the server counts as gone. A server that keeps the
 /// connection open but stops reading would otherwise block it forever.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -94,7 +96,7 @@ impl IcecastClient {
     /// once it has succeeded. A certificate the client can't verify is a
     /// [`StreamError::Certificate`], and a server that doesn't speak TLS is a [`StreamError::Tls`].
     pub async fn connect(icecast_config: &IcecastConfig) -> Result<Self, StreamError> {
-        Self::connect_trusting_roots(icecast_config, &[]).await
+        Self::connect_with(icecast_config, &TlsHandshakes::trusting(&[])).await
     }
 
     /// [`IcecastClient::connect`] that also trusts the DER-encoded root certificates, so a test
@@ -104,16 +106,16 @@ impl IcecastClient {
         icecast_config: &IcecastConfig,
         extra_roots: &[Vec<u8>],
     ) -> Result<Self, StreamError> {
-        Self::connect_trusting_roots(icecast_config, extra_roots).await
+        Self::connect_with(icecast_config, &TlsHandshakes::trusting(extra_roots)).await
     }
 
-    pub(crate) async fn connect_trusting_roots(
+    pub(crate) async fn connect_with(
         icecast_config: &IcecastConfig,
-        extra_roots: &[Vec<u8>],
+        tls_handshakes: &TlsHandshakes<'_>,
     ) -> Result<Self, StreamError> {
         tracing::debug!(host = %icecast_config.host, port = icecast_config.port, tls = icecast_config.tls, mount = %icecast_config.mount, "connecting to Icecast");
         let outcome =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(icecast_config, extra_roots))
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(icecast_config, tls_handshakes))
                 .await
                 .unwrap_or_else(|_| {
                     Err(StreamError::Network(
@@ -177,9 +179,9 @@ pub(crate) async fn write_and_flush(
 
 async fn handshake(
     icecast_config: &IcecastConfig,
-    extra_roots: &[Vec<u8>],
+    tls_handshakes: &TlsHandshakes<'_>,
 ) -> Result<Socket, StreamError> {
-    let mut socket = open(icecast_config, extra_roots).await?;
+    let mut socket = open(icecast_config, tls_handshakes).await?;
     write_and_flush(&mut socket, request_head(icecast_config).as_bytes()).await?;
     match read_status(&mut socket).await? {
         // A server or proxy that ignores `Expect` answers with the final status at once.
@@ -188,18 +190,67 @@ async fn handshake(
     }
 }
 
+/// The TLS handshakes of one stream, or of one run of title updates.
+pub(crate) struct TlsHandshakes<'a> {
+    extra_roots: &'a [Vec<u8>],
+    /// Held by the handshake that runs, until its thread is done. A certificate check that
+    /// outlasts its connect keeps holding it, so the next connects wait instead of each leaving
+    /// another thread behind.
+    in_flight: Arc<Mutex<()>>,
+    /// Checks the certificates instead of the operating system.
+    #[cfg(test)]
+    verifier: Option<Arc<dyn rustls::client::danger::ServerCertVerifier>>,
+}
+
+impl<'a> TlsHandshakes<'a> {
+    /// Trusts the DER-encoded root certificates besides those of the operating system.
+    pub(crate) fn trusting(extra_roots: &'a [Vec<u8>]) -> Self {
+        Self {
+            extra_roots,
+            in_flight: Arc::default(),
+            #[cfg(test)]
+            verifier: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checked_by(
+        verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    ) -> Self {
+        Self {
+            verifier: Some(verifier),
+            ..Self::trusting(&[])
+        }
+    }
+
+    fn client_config(&self) -> Result<ClientConfig, StreamError> {
+        let client_config = tls_config(self.extra_roots)?;
+        #[cfg(test)]
+        if let Some(verifier) = &self.verifier {
+            let mut client_config = client_config;
+            client_config
+                .dangerous()
+                .set_certificate_verifier(Arc::clone(verifier));
+            return Ok(client_config);
+        }
+        Ok(client_config)
+    }
+}
+
 /// Connects to the server, and starts TLS over the connection when the config asks for it.
 pub(crate) async fn open(
     icecast_config: &IcecastConfig,
-    extra_roots: &[Vec<u8>],
+    tls_handshakes: &TlsHandshakes<'_>,
 ) -> Result<Socket, StreamError> {
-    let socket = open_socket(icecast_config).await?;
     if !icecast_config.tls {
-        return Ok(Box::new(socket));
+        return Ok(Box::new(open_socket(icecast_config).await?));
     }
+    // Before the connect, so the server doesn't get a connection that only waits.
+    let turn = Arc::clone(&tls_handshakes.in_flight).lock_owned().await;
+    let socket = open_socket(icecast_config).await?;
     let server_name = ServerName::try_from(icecast_config.host.clone())
         .map_err(|err| StreamError::Tls(format!("the host is not a valid server name: {err}")))?;
-    start_tls(tls_config(extra_roots)?, server_name, socket).await
+    start_tls(tls_handshakes.client_config()?, server_name, socket, turn).await
 }
 
 /// Does the TLS handshake on a blocking thread. rustls calls the certificate verifier inside the
@@ -210,6 +261,7 @@ async fn start_tls(
     client_config: ClientConfig,
     server_name: ServerName<'static>,
     socket: impl Transport + 'static,
+    turn: OwnedMutexGuard<()>,
 ) -> Result<Socket, StreamError> {
     let connector = TlsConnector::from(Arc::new(client_config));
     let runtime = Handle::current();
@@ -217,6 +269,7 @@ async fn start_tls(
     // and hangs up, once a check that is still running returns.
     let (_wanted, unwanted) = oneshot::channel::<()>();
     let handshake = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
         runtime.block_on(async {
             tokio::select! {
                 outcome = connector.connect(server_name, socket) => outcome,
@@ -232,7 +285,7 @@ async fn start_tls(
 }
 
 /// The `aws-lc-rs` provider, the one rustls recommends.
-fn crypto_provider() -> Arc<CryptoProvider> {
+pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
@@ -438,101 +491,25 @@ pub(crate) fn parse_status(status_line: &[u8]) -> Result<u16, StreamError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, mpsc};
-
-    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
-    use rustls::{DigitallySignedStruct, ServerConfig, SignatureScheme};
-    use tokio::sync::mpsc as tokio_mpsc;
-    use tokio_rustls::TlsAcceptor;
-
     use super::*;
-
-    /// Stands in for a platform verifier that waits for revocation data: it blocks its thread until
-    /// the test answers, or for 5 s of real time.
-    #[derive(Debug)]
-    struct WaitingVerifier {
-        started: tokio_mpsc::UnboundedSender<()>,
-        answer: Mutex<mpsc::Receiver<()>>,
-    }
-
-    impl ServerCertVerifier for WaitingVerifier {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            let _ = self.started.send(());
-            let _ = self
-                .answer
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5));
-            Err(rustls::CertificateError::Revoked.into())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _certificate: &CertificateDer<'_>,
-            _signature: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            unreachable!("the certificate is refused first")
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _certificate: &CertificateDer<'_>,
-            _signature: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            unreachable!("the certificate is refused first")
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            crypto_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-
-    /// The other end of a connection, where a server presents a certificate of its own making.
-    fn tls_server() -> impl Transport + 'static {
-        let certified = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
-        let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
-        let server_config = ServerConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![certified.cert.der().clone()], PrivateKeyDer::from(key))
-            .unwrap();
-        let (client_end, server_end) = tokio::io::duplex(16 * 1024);
-        tokio::spawn(TlsAcceptor::from(Arc::new(server_config)).accept(server_end));
-        client_end
-    }
+    use crate::test_tls::{WaitingVerifier, acceptor, until};
 
     /// The runtime has one thread, so the test itself only goes on if the check doesn't hold it.
     #[tokio::test(start_paused = true)]
     async fn a_certificate_check_that_blocks_holds_up_neither_other_tasks_nor_the_timeout() {
-        let (started, mut check_started) = tokio_mpsc::unbounded_channel();
-        let (answer, answers) = mpsc::channel();
+        let (verifier, checks) = WaitingVerifier::new();
         let mut client_config = tls_config(&[]).unwrap();
-        client_config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(WaitingVerifier {
-                started,
-                answer: Mutex::new(answers),
-            }));
+        client_config.dangerous().set_certificate_verifier(verifier);
         let server_name = ServerName::try_from("127.0.0.1").unwrap();
+        let (client_end, server_end) = tokio::io::duplex(16 * 1024);
+        let turn = Arc::new(Mutex::new(())).lock_owned().await;
+        tokio::spawn(acceptor().accept(server_end));
 
         let connecting = tokio::spawn(tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            start_tls(client_config, server_name, tls_server()),
+            start_tls(client_config, server_name, client_end, turn),
         ));
-        check_started.recv().await.unwrap();
+        until("the check to start", || checks.started() == 1).await;
         tokio::time::advance(HANDSHAKE_TIMEOUT).await;
 
         let outcome = connecting.await.unwrap();
@@ -541,7 +518,7 @@ mod tests {
             "the handshake ended before the timeout: {:?}",
             outcome.map(Result::err)
         );
-        answer.send(()).expect("the check is still waiting");
+        checks.answer();
     }
 
     #[test]

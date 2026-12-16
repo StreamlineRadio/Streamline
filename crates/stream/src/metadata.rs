@@ -10,14 +10,16 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::icecast::{
-    find, head_with_authorization, host_header, open, parse_status, single_line, write_and_flush,
+    HANDSHAKE_TIMEOUT, TlsHandshakes, find, head_with_authorization, host_header, open,
+    parse_status, single_line, write_and_flush,
 };
 use crate::{IcecastConfig, StreamError};
 
 /// The least time between the starts of two requests.
 const MIN_INTERVAL: Duration = Duration::from_secs(3);
-/// How long connecting, sending the request and the server's answer may take together.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long connecting, sending the request and the server's answer may take together. The
+/// certificate check is the same as the source's, so it gets the same time.
+const REQUEST_TIMEOUT: Duration = HANDSHAKE_TIMEOUT;
 /// Icecast drops a request whose head is 4096 bytes or more, without an answer.
 const MAX_HEAD_BYTES: usize = 4096;
 /// A character takes at most 12 bytes once percent-encoded, so the longest title leaves room for
@@ -48,7 +50,7 @@ pub async fn send_titles(
     icecast_config: &IcecastConfig,
     titles: &mut watch::Receiver<String>,
 ) -> Result<(), StreamError> {
-    send_titles_trusting_roots(icecast_config, titles, &[]).await
+    send_titles_with(icecast_config, titles, &TlsHandshakes::trusting(&[])).await
 }
 
 /// [`send_titles`] that also trusts the DER-encoded root certificates, so a test server can use a
@@ -59,16 +61,21 @@ pub async fn send_titles_trusting(
     titles: &mut watch::Receiver<String>,
     extra_roots: &[Vec<u8>],
 ) -> Result<(), StreamError> {
-    send_titles_trusting_roots(icecast_config, titles, extra_roots).await
+    send_titles_with(
+        icecast_config,
+        titles,
+        &TlsHandshakes::trusting(extra_roots),
+    )
+    .await
 }
 
-async fn send_titles_trusting_roots(
+async fn send_titles_with(
     icecast_config: &IcecastConfig,
     titles: &mut watch::Receiver<String>,
-    extra_roots: &[Vec<u8>],
+    tls_handshakes: &TlsHandshakes<'_>,
 ) -> Result<(), StreamError> {
     keep_updated(&icecast_config.mount, titles, |title| async move {
-        update(icecast_config, &title, extra_roots).await
+        update(icecast_config, &title, tls_handshakes).await
     })
     .await
 }
@@ -134,7 +141,7 @@ where
 async fn update(
     icecast_config: &IcecastConfig,
     title: &str,
-    extra_roots: &[Vec<u8>],
+    tls_handshakes: &TlsHandshakes<'_>,
 ) -> Result<(), StreamError> {
     let head = request_head(icecast_config, title);
     if head.len() >= MAX_HEAD_BYTES {
@@ -142,7 +149,7 @@ async fn update(
             "the request is too long for Icecast".to_owned(),
         ));
     }
-    let mut socket = open(icecast_config, extra_roots).await?;
+    let mut socket = open(icecast_config, tls_handshakes).await?;
     write_and_flush(&mut socket, head.as_bytes()).await?;
     match read_response(&mut socket).await? {
         (200..=299, body) if body.contains(URL_UPDATES_REFUSED) => Err(StreamError::Protocol(
@@ -246,8 +253,10 @@ mod tests {
 
     use secrecy::SecretString;
     use tokio::task::JoinHandle;
+    use tokio::time::advance;
 
     use super::*;
+    use crate::test_tls::{Checks, Server, WaitingVerifier, settle, until};
 
     #[test]
     fn keeps_the_unreserved_characters_and_encodes_the_rest_per_byte() {
@@ -499,7 +508,7 @@ mod tests {
     async fn a_request_that_never_ends_times_out_and_is_tried_again() {
         let (_titles, requests, running) = run("Title", vec![Reply::Hang]);
 
-        wait(9.0).await;
+        wait(12.0).await;
         assert_eq!(titles_in(&requests), ["Title"]);
         wait(2.0).await;
 
@@ -587,7 +596,7 @@ mod tests {
             ..icecast_config(&format!("/{}", "m".repeat(5_000)), "password")
         };
 
-        let outcome = update(&icecast_config, "Title", &[]).await;
+        let outcome = update(&icecast_config, "Title", &TlsHandshakes::trusting(&[])).await;
 
         assert_eq!(
             outcome,
@@ -622,7 +631,7 @@ mod tests {
                 ..icecast_config(&one_too_long, "password")
             },
             title,
-            &[],
+            &TlsHandshakes::trusting(&[]),
         )
         .await;
         let allowed = update(
@@ -631,7 +640,7 @@ mod tests {
                 ..icecast_config(&longest_allowed, "password")
             },
             title,
-            &[],
+            &TlsHandshakes::trusting(&[]),
         )
         .await;
 
@@ -652,7 +661,7 @@ mod tests {
     async fn a_long_password_makes_the_request_too_long_for_icecast() {
         let icecast_config = icecast_config("/live", &"p".repeat(5_000));
 
-        let outcome = update(&icecast_config, "Title", &[]).await;
+        let outcome = update(&icecast_config, "Title", &TlsHandshakes::trusting(&[])).await;
 
         assert!(
             matches!(outcome, Err(StreamError::Protocol(_))),
@@ -675,5 +684,62 @@ mod tests {
             content_length(b"HTTP/1.1 200 OK\r\nContent-Length: many"),
             0
         );
+    }
+
+    /// Runs the title updates against the server, with certificate checks that wait for the test.
+    fn run_checked(
+        server: &Server,
+    ) -> (
+        watch::Sender<String>,
+        Checks,
+        JoinHandle<Result<(), StreamError>>,
+    ) {
+        let (titles, mut receiver) = watch::channel("Title".to_owned());
+        let (verifier, checks) = WaitingVerifier::new();
+        let icecast_config = server.icecast_config.clone();
+        let running = tokio::spawn(async move {
+            let tls_handshakes = TlsHandshakes::checked_by(verifier);
+            send_titles_with(&icecast_config, &mut receiver, &tls_handshakes).await
+        });
+        (titles, checks, running)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bad_certificate_whose_check_takes_ten_seconds_ends_the_run() {
+        let server = Server::start().await;
+        let (_titles, checks, running) = run_checked(&server);
+        until("the check", || checks.started() == 1).await;
+
+        advance(Duration::from_secs(10)).await;
+        checks.answer();
+
+        until("the run to end", || running.is_finished()).await;
+        let outcome = running.await.unwrap();
+        assert!(
+            matches!(outcome, Err(StreamError::Certificate(_))),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_wait_for_a_stuck_check_instead_of_starting_another() {
+        let server = Server::start().await;
+        let (titles, checks, running) = run_checked(&server);
+        until("the check", || checks.started() == 1).await;
+
+        for _ in 0..5 {
+            advance(REQUEST_TIMEOUT).await;
+            settle().await;
+        }
+
+        assert_eq!(checks.started(), 1);
+        assert_eq!(server.connections(), 1);
+
+        drop(titles);
+        advance(REQUEST_TIMEOUT).await;
+        until("the run to end", || running.is_finished()).await;
+        assert_eq!(running.await.unwrap(), Ok(()));
+        // Fails when the check is over.
+        checks.answer();
     }
 }

@@ -222,20 +222,21 @@ async fn a_refused_connection_stays_a_network_error() {
     );
 }
 
-/// On the real clock, because a paused one never moves while the handshake is on its thread.
+/// The clock only pauses once the handshake runs: a paused one jumps ahead while the connect waits
+/// for its socket.
 #[tokio::test]
 async fn the_timeout_covers_the_handshake() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let (_socket, _) = listener.accept().await.unwrap();
-        std::future::pending::<()>().await;
-    });
+    let config = tls_config(listener.local_addr().unwrap().port());
+    let connecting = tokio::spawn(async move { IcecastClient::connect(&config).await });
+    let (mut socket, _) = listener.accept().await.unwrap();
+    assert_ne!(socket.read(&mut [0; 1024]).await.unwrap(), 0);
 
-    let outcome = IcecastClient::connect(&tls_config(port)).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(13)).await;
 
     assert_eq!(
-        outcome.err(),
+        connecting.await.unwrap().err(),
         Some(StreamError::Network(
             "timed out waiting for the server".into()
         ))

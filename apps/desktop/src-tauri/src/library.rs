@@ -31,6 +31,8 @@ const SORT: (SortField, SortDirection) = (SortField::Title, SortDirection::Ascen
 pub enum LibraryError {
     /// The path is not an absolute path to a folder that is there.
     NotAFolder,
+    /// The system doesn't let the app list what is in the folder.
+    UnreadableFolder,
     /// The folder is on a Windows network share, and not through a drive letter.
     NetworkPath,
     /// The library has no such folder.
@@ -160,6 +162,9 @@ fn checked_folder(path: &Path) -> Result<String, LibraryError> {
         .any(|component| component == Component::ParentDir);
     if !path.is_absolute() || goes_up || !path.is_dir() {
         return Err(LibraryError::NotAFolder);
+    }
+    if path.read_dir().is_err() {
+        return Err(LibraryError::UnreadableFolder);
     }
     path.components()
         .collect::<PathBuf>()
@@ -341,6 +346,23 @@ mod tests {
             assert_eq!(refused, json!({"kind": "notAFolder"}), "{path:?}");
         }
         assert_eq!(app.search("")["total"], 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cant_be_read_is_not_added() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let app = TestApp::new();
+        let music = app.music(&["Help"]);
+        fs::set_permissions(&music, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let refused = app.invoke("library_add_folder", json!({"path": music}));
+
+        assert_eq!(refused, json!({"kind": "unreadableFolder"}));
+        fs::set_permissions(&music, fs::Permissions::from_mode(0o755)).unwrap();
+        app.invoke("library_add_folder", json!({"path": music}));
+        app.wait_for_total(1);
     }
 
     #[test]

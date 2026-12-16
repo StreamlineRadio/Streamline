@@ -8,6 +8,8 @@ export function folderErrorText(err: unknown, path: string, fallback: string): s
 	switch (kindOf(err)) {
 		case 'notAFolder':
 			return m.library_not_a_folder({ path });
+		case 'unreadableFolder':
+			return m.library_unreadable_folder({ path });
 		case 'networkPath':
 			return m.library_network_path({ path });
 		case 'unknownFolder':

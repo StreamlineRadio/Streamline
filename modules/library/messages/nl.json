@@ -32,6 +32,7 @@
 	"library_dismiss": "Sluiten",
 	"library_pick_failed": "Het venster om een map te kiezen ging niet open.",
 	"library_not_a_folder": "Er is geen map op {path}.",
+	"library_unreadable_folder": "{path} is niet te lezen. Kijk of je de map mag openen.",
 	"library_network_path": "{path} staat op het netwerk. Geef de map eerst een stationsletter en voeg dan dat station toe.",
 	"library_unknown_folder": "{path} staat niet meer in de bibliotheek.",
 	"library_scan_refused": "{path} kan nu niet worden gescand. Scan de map straks opnieuw.",

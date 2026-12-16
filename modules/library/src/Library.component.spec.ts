@@ -225,6 +225,7 @@ describe('Library', () => {
 
 		it.each([
 			[{ kind: 'notAFolder' }, 'There is no folder at /music/a.'],
+			[{ kind: 'unreadableFolder' }, "/music/a can't be read."],
 			[{ kind: 'networkPath' }, '/music/a is on the network.'],
 			[{ kind: 'scanRefused' }, "/music/a can't be scanned right now."],
 			[{ kind: 'db', message: 'disk error' }, "Couldn't add /music/a to the library."]

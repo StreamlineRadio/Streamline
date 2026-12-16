@@ -292,6 +292,8 @@ export type LayoutSummary = {
 export type LibraryError = 
 /**  The path is not an absolute path to a folder that is there. */
 { kind: "notAFolder" } | 
+/**  The system doesn't let the app list what is in the folder. */
+{ kind: "unreadableFolder" } | 
 /**  The folder is on a Windows network share, and not through a drive letter. */
 { kind: "networkPath" } | 
 /**  The library has no such folder. */

@@ -32,6 +32,7 @@
 	"library_dismiss": "Dismiss",
 	"library_pick_failed": "The folder picker didn't open.",
 	"library_not_a_folder": "There is no folder at {path}.",
+	"library_unreadable_folder": "{path} can't be read. Check that you are allowed to open it.",
 	"library_network_path": "{path} is on the network. Give it a drive letter first, then add that drive.",
 	"library_unknown_folder": "{path} is no longer in the library.",
 	"library_scan_refused": "{path} can't be scanned right now. Scan it again in a moment.",

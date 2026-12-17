@@ -157,8 +157,8 @@ pub fn list(conn: &Connection) -> Result<Vec<Folder>, Error> {
 /// ignores capitals, takes the numbers in a name by value, so "Hour 2" comes before "Hour 10",
 /// and puts an accented letter with its base letter, just after it: "Electro", "Électro",
 /// "Zouk". A letter that has no accent mark to drop sorts as the letters it is written as,
-/// just after them too: ø as o, ł as l, đ as d, ß as ss, æ as ae, œ as oe and þ as th. This is
-/// the only place that order is made.
+/// just after them too: ø as o, ł as l, đ as d, ı as i, ß as ss, æ as ae, œ as oe and þ as th.
+/// This is the only place that order is made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameSortKey {
     /// The name without its accents, in lower case, with the letters above written out.
@@ -170,17 +170,19 @@ pub struct NameSortKey {
 impl NameSortKey {
     pub fn new(name: &str) -> Self {
         let combining_classes = CanonicalCombiningClassMapBorrowed::new();
-        let mut base = String::with_capacity(name.len());
-        for character in DecomposingNormalizerBorrowed::new_nfd()
+        let without_accents: String = DecomposingNormalizerBorrowed::new_nfd()
             .normalize(name)
             .chars()
             .filter(|character| combining_classes.get_u8(*character) == 0)
-            .flat_map(char::to_lowercase)
-        {
+            .collect();
+        // The whole string, not each letter, so a Σ that ends a word becomes ς as in name_key.
+        let mut base = String::with_capacity(name.len());
+        for character in without_accents.to_lowercase().chars() {
             match character {
                 'ø' => base.push('o'),
                 'ł' => base.push('l'),
                 'đ' => base.push('d'),
+                'ı' => base.push('i'),
                 'ß' => base.push_str("ss"),
                 'æ' => base.push_str("ae"),
                 'œ' => base.push_str("oe"),
@@ -408,6 +410,11 @@ mod tests {
             "Dura",
             "\u{de}orn",
             "Thorn",
+            "K\u{131}l\u{131}\u{e7}",
+            "Kilic",
+            "Kim",
+            "\u{f0}orn",
+            "Zulu",
         ];
         for (index, name) in names.iter().enumerate() {
             create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
@@ -428,6 +435,9 @@ mod tests {
                 "Afro",
                 "Dura",
                 "\u{110}ura",
+                "Kilic",
+                "K\u{131}l\u{131}\u{e7}",
+                "Kim",
                 "Lodz",
                 "\u{141}odz",
                 "Oeuvre",
@@ -442,6 +452,37 @@ mod tests {
                 "Strato",
                 "Thorn",
                 "\u{de}orn",
+                "Zulu",
+                "\u{f0}orn",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_capital_sigma_at_the_end_of_a_word_sorts_as_the_final_sigma() {
+        let (_dir, conn) = test_db();
+        create(
+            &conn,
+            &folder("f0", None, "\u{3bf}\u{3b4}\u{3bf}\u{3c2} \u{3b2}"),
+        )
+        .unwrap();
+        create(
+            &conn,
+            &folder("f1", None, "\u{39f}\u{394}\u{39f}\u{3a3} \u{391}"),
+        )
+        .unwrap();
+
+        let listed: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "\u{39f}\u{394}\u{39f}\u{3a3} \u{391}",
+                "\u{3bf}\u{3b4}\u{3bf}\u{3c2} \u{3b2}"
             ]
         );
     }

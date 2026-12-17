@@ -188,6 +188,7 @@ impl Library {
         let mut first_names: HashMap<String, String> = HashMap::new();
         let mut clashes = Vec::new();
         for (path, name) in picked_folders {
+            new_names.insert(folders::name_key(&name));
             let earlier_name = match first_names.entry(folders::name_key(&name)) {
                 Entry::Occupied(first) => Some(first.get().clone()),
                 Entry::Vacant(slot) => {
@@ -1732,6 +1733,27 @@ mod tests {
         assert_eq!(
             clashes,
             [clash(&paths[1], "pop (1)"), clash(&paths[2], "Pop (2)")]
+        );
+    }
+
+    #[test]
+    fn a_suggested_name_is_never_the_name_another_pick_takes() {
+        let test = TestLibrary::new();
+        for name in ["z/Pop (1)/a.mp3", "a/Pop/b.mp3", "b/Pop/c.mp3"] {
+            test.create(name, b"audio");
+        }
+        let paths = ["z/Pop (1)", "a/Pop", "b/Pop"].map(|name| test.path(name));
+
+        let clashes = test.library.folder_clashes(ALL_MEDIA, &paths).unwrap();
+
+        assert_eq!(
+            clashes,
+            [FolderClash {
+                path: paths[2].clone(),
+                name: "Pop".to_owned(),
+                new_name: "Pop (2)".to_owned(),
+                can_merge: true,
+            }]
         );
     }
 

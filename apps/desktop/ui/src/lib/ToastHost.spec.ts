@@ -146,6 +146,30 @@ describe('ToastHost', () => {
 			expect(toastClose).toHaveBeenCalledExactlyOnceWith(4, false);
 		});
 
+		it('starts the countdown over from the full time when the pointer enters the toast', async () => {
+			render(ToastHost, { toasts: [toast({ id: 4, kind: 'warning', countdownMs: 15_000 })] });
+
+			vi.advanceTimersByTime(14_000);
+			await fireEvent.mouseEnter(screen.getByRole('alert'));
+			vi.advanceTimersByTime(14_999);
+			expect(toastClose).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+
+			expect(toastClose).toHaveBeenCalledExactlyOnceWith(4, false);
+		});
+
+		it('keeps a toast with an action until the user answers, even when the pointer enters it', async () => {
+			render(ToastHost, {
+				toasts: [toast({ kind: 'info', countdownMs: null, actionKey: 'quit_on_air_quit' })]
+			});
+
+			await fireEvent.mouseEnter(screen.getByRole('alert'));
+			vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+
+			expect(toastClose).not.toHaveBeenCalled();
+			expect(screen.getByRole('button', { name: 'Quit' })).toBeInTheDocument();
+		});
+
 		it('keeps a toast without a countdown until the user closes it', () => {
 			render(ToastHost, { toasts: [toast({ countdownMs: null })] });
 

@@ -1,14 +1,14 @@
 //! Toasts: short notices that any thread except a real-time one can raise. The open toasts are
 //! state on the `streamline:toasts@1` store interface, so a webview that subscribes late, or
 //! reloads, still shows them. The webview closes a toast when its countdown ends or the user
-//! dismisses it or clicks its action.
+//! dismisses it or clicks its action. The countdown follows from the kind of the toast, so no
+//! caller sets it.
 //!
 //! A toast carries a Paraglide message key and its params, never display text: the webview
 //! resolves the key in the user's language, and so does the action label's key.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -25,6 +25,12 @@ const FIELD: &str = "open";
 
 /// Toasts kept open at most. Raising one more drops the oldest.
 pub const MAX_OPEN: usize = 20;
+
+/// Information and success toasts count down from this.
+const SHORT_COUNTDOWN_MS: u32 = 8_000;
+
+/// Warnings and errors take longer to read, and to act on.
+const LONG_COUNTDOWN_MS: u32 = 15_000;
 
 pub type ToastId = u32;
 
@@ -49,12 +55,20 @@ pub enum ToastKind {
     Error,
 }
 
+impl ToastKind {
+    fn countdown_ms(self) -> u32 {
+        match self {
+            Self::Success | Self::Info => SHORT_COUNTDOWN_MS,
+            Self::Warning | Self::Error => LONG_COUNTDOWN_MS,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
     kind: ToastKind,
     message_key: String,
     params: Map<String, Value>,
-    countdown: Option<Duration>,
 }
 
 impl Toast {
@@ -64,7 +78,6 @@ impl Toast {
             kind,
             message_key: message_key.into(),
             params: Map::new(),
-            countdown: None,
         }
     }
 
@@ -89,13 +102,6 @@ impl Toast {
         self.params.insert(name.into(), value.into());
         self
     }
-
-    /// The webview closes the toast once it has shown it this long. Without it, the toast stays
-    /// until the user closes it.
-    pub fn countdown(mut self, countdown: Duration) -> Self {
-        self.countdown = Some(countdown);
-        self
-    }
 }
 
 /// A toast as the webview gets it, in the `open` list of the toasts interface.
@@ -110,6 +116,8 @@ pub struct OpenToast {
     /// The values the message takes.
     #[specta(type = BTreeMap<String, Unknown>)]
     pub params: Map<String, Value>,
+    /// How long the webview shows the toast before it closes it. Without one, the toast stays
+    /// until the user closes it or clicks its action.
     pub countdown_ms: Option<u32>,
     /// The Paraglide message key of the action button's label, if the toast has one.
     pub action_key: Option<String>,
@@ -188,9 +196,7 @@ impl Toasts {
             kind: toast.kind,
             message_key: toast.message_key,
             params: toast.params,
-            countdown_ms: toast
-                .countdown
-                .map(|countdown| countdown.as_millis().try_into().unwrap_or(u32::MAX)),
+            countdown_ms: action_key.is_none().then(|| toast.kind.countdown_ms()),
             action_key,
         });
         if let Some(outcome) = outcome {
@@ -265,8 +271,7 @@ mod tests {
         let toast_id = toasts.raise(
             Toast::error("stream_lost")
                 .param("server", "Main")
-                .param("attempt", 3)
-                .countdown(Duration::from_secs(8)),
+                .param("attempt", 3),
         );
 
         assert_eq!(
@@ -279,10 +284,57 @@ mod tests {
                     .as_object()
                     .cloned()
                     .unwrap(),
-                countdown_ms: Some(8000),
+                countdown_ms: Some(15_000),
                 action_key: None,
             }]
         );
+    }
+
+    #[test]
+    fn information_and_success_toasts_count_down_from_8_seconds() {
+        let (store, toasts) = toasts();
+        let (subscription, mut mirror) = mirrored(&store);
+
+        toasts.raise(Toast::info("one"));
+        toasts.raise(Toast::success("two"));
+
+        let countdowns: Vec<_> = open_in(&subscription, &mut mirror)
+            .iter()
+            .map(|toast| toast.countdown_ms)
+            .collect();
+        assert_eq!(countdowns, [Some(8000), Some(8000)]);
+    }
+
+    #[test]
+    fn warning_and_error_toasts_count_down_from_15_seconds() {
+        let (store, toasts) = toasts();
+        let (subscription, mut mirror) = mirrored(&store);
+
+        toasts.raise(Toast::warning("one"));
+        toasts.raise(Toast::error("two"));
+
+        let countdowns: Vec<_> = open_in(&subscription, &mut mirror)
+            .iter()
+            .map(|toast| toast.countdown_ms)
+            .collect();
+        assert_eq!(countdowns, [Some(15_000), Some(15_000)]);
+    }
+
+    #[test]
+    fn a_toast_with_an_action_has_no_countdown_whatever_its_kind() {
+        let (store, toasts) = toasts();
+        let (subscription, mut mirror) = mirrored(&store);
+
+        toasts.raise_with_action(Toast::info("one"), "open");
+        toasts.raise_with_action(Toast::success("two"), "open");
+        toasts.raise_with_action(Toast::warning("three"), "open");
+        toasts.raise_with_action(Toast::error("four"), "open");
+
+        let countdowns: Vec<_> = open_in(&subscription, &mut mirror)
+            .iter()
+            .map(|toast| toast.countdown_ms)
+            .collect();
+        assert_eq!(countdowns, [None, None, None, None]);
     }
 
     #[test]
@@ -313,7 +365,7 @@ mod tests {
         };
         assert_eq!(
             changes[FIELD],
-            json!([{"id": 0, "kind": "success", "messageKey": "saved", "params": {"count": 2}, "countdownMs": null, "actionKey": null}])
+            json!([{"id": 0, "kind": "success", "messageKey": "saved", "params": {"count": 2}, "countdownMs": 8000, "actionKey": null}])
         );
     }
 

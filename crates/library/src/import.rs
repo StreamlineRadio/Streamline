@@ -47,6 +47,9 @@ const LAST_RETRY: Duration = Duration::from_secs(1);
 /// The pool key of the job that runs the adds.
 const RUNNER_KEY: &str = "library-imports";
 
+/// The most adds that run or wait. A new add past it is refused with [`QueueFull`].
+const QUEUED_IMPORTS_LIMIT: usize = 256;
+
 type Committed = oneshot::Receiver<Result<(), Error>>;
 
 /// An add by the user: the files and folders they picked, and where they land.
@@ -201,8 +204,8 @@ impl Library {
     /// A picked path that can't be read refuses the whole add with
     /// [`ImportError::Unreadable`], and merging into All media is refused with
     /// [`Error::FolderNameOfAllMedia`]. A full writer queue refuses it with
-    /// [`Error::WriterFull`] and a full background queue with [`QueueFull`]; then nothing is
-    /// saved.
+    /// [`Error::WriterFull`], and a full background queue or 256 adds that run or wait with
+    /// [`QueueFull`]; then nothing is saved.
     pub fn import(&self, request: ImportRequest) -> Result<i64, ImportError> {
         let is_folder = request
             .paths
@@ -214,6 +217,9 @@ impl Library {
                 })
             })
             .collect::<Result<Vec<bool>, _>>()?;
+        if self.shared.imports().queue.len() >= QUEUED_IMPORTS_LIMIT {
+            return Err(QueueFull.into());
+        }
         let place = self.pool.reserve(Lane::Bulk)?;
         let import_id = self.change(move |conn| {
             let ImportRequest {
@@ -1126,7 +1132,10 @@ mod tests {
     use streamline_db::pending_imports::{self, FolderChoice, PendingImport, PickedPath};
     use streamline_db::{Error, song_id};
 
-    use super::{BATCH_SIZE, BatchFile, Batches, FoundFile, Halt, ImportError, ImportRequest};
+    use super::{
+        BATCH_SIZE, BatchFile, Batches, FoundFile, Halt, ImportError, ImportRequest,
+        QUEUED_IMPORTS_LIMIT,
+    };
     use crate::testing::{TestLibrary, block_on, wait};
     use crate::{FolderClash, LIBRARY_INSTANCE, OnNameClash, SortDirection, SortField, millis};
 
@@ -2059,6 +2068,29 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn past_256_adds_that_run_or_wait_a_new_add_is_refused_and_saves_nothing() {
+        let test = TestLibrary::new();
+        test.create("a.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        let import_ids: Vec<i64> = (0..QUEUED_IMPORTS_LIMIT)
+            .map(|_| test.library.import(test.request(ALL_MEDIA, &[""])).unwrap())
+            .collect();
+
+        let refused = test.library.import(test.request(ALL_MEDIA, &[""]));
+
+        assert!(
+            matches!(refused, Err(ImportError::QueueFull(QueueFull))),
+            "{refused:?}"
+        );
+        assert_eq!(pending(&test).len(), QUEUED_IMPORTS_LIMIT);
+        test.library.stop_import(import_ids[1]).unwrap();
+        test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
+        let subscription = test.subscribe();
+        drop(busy);
+        test.wait_until_imports_done(&subscription);
     }
 
     #[test]

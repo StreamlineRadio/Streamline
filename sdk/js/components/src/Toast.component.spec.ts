@@ -122,20 +122,77 @@ describe('Toast', () => {
 			expect(ring()).toHaveStyle({ animationPlayState: 'running' });
 		});
 
-		it('starts the countdown over when the keyboard focus enters', () => {
+		it('holds the countdown while the keyboard focus is inside the toast', () => {
 			const onClose = vi.fn();
 			const { getByRole } = render(Toast, {
 				message: 'Test',
-				type: 'info',
+				type: 'warning',
 				onClose,
-				durationMs: 5000
+				durationMs: 15_000
 			});
 
-			vi.advanceTimersByTime(4000);
+			vi.advanceTimersByTime(14_000);
 			getByRole('button').focus();
-			vi.advanceTimersByTime(4999);
+			vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+
+			expect(onClose).not.toHaveBeenCalled();
+		});
+
+		it('starts the countdown over from the full time when the keyboard focus leaves', () => {
+			const onClose = vi.fn();
+			const { getByRole } = render(Toast, {
+				message: 'Test',
+				type: 'warning',
+				onClose,
+				durationMs: 15_000
+			});
+			getByRole('button').focus();
+			vi.advanceTimersByTime(60_000);
+
+			getByRole('button').blur();
+			vi.advanceTimersByTime(14_999);
 			expect(onClose).not.toHaveBeenCalled();
 			vi.advanceTimersByTime(1);
+
+			expect(onClose).toHaveBeenCalledOnce();
+		});
+
+		it('keeps holding the countdown when the keyboard focus moves between the buttons of the toast', () => {
+			const onClose = vi.fn();
+			const { getAllByRole } = render(Toast, {
+				message: 'Test',
+				type: 'warning',
+				onClose,
+				durationMs: 15_000,
+				actionLabel: 'Open',
+				onAction: vi.fn()
+			});
+			const [actionButton, closeButton] = getAllByRole('button');
+
+			actionButton.focus();
+			closeButton.focus();
+			vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+
+			expect(onClose).not.toHaveBeenCalled();
+		});
+
+		it('holds the countdown while either the pointer is over the toast or the keyboard focus is inside it', async () => {
+			const onClose = vi.fn();
+			const { getByRole } = render(Toast, {
+				message: 'Test',
+				type: 'warning',
+				onClose,
+				durationMs: 15_000
+			});
+			await fireEvent.mouseEnter(getByRole('alert'));
+			getByRole('button').focus();
+
+			await fireEvent.mouseLeave(getByRole('alert'));
+			vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+			expect(onClose).not.toHaveBeenCalled();
+
+			getByRole('button').blur();
+			vi.advanceTimersByTime(15_000);
 			expect(onClose).toHaveBeenCalledOnce();
 		});
 

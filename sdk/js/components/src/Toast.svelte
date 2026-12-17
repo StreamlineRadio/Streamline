@@ -61,14 +61,16 @@
 	let cycle = $state(0);
 	let timer: ReturnType<typeof setTimeout>;
 	let pointerOver = $state(false);
-	const ringPlayState = $derived(pointerOver ? 'paused' : 'running');
+	let focusInside = $state(false);
+	const held = $derived(pointerOver || focusInside);
+	const ringPlayState = $derived(held ? 'paused' : 'running');
 
 	// A toast that expires in a hidden window would go unseen, so it counts down only while shown.
-	// While the pointer is over it, it must not close under the pointer, so it holds, and starts
-	// over from the full time once the pointer leaves.
+	// While the pointer is over it or the keyboard focus is inside it, it must not close under the
+	// user, so it holds, and starts over from the full time once both have left.
 	function startTimer() {
 		clearTimeout(timer);
-		if (durationMs !== null && document.visibilityState === 'visible' && !pointerOver) {
+		if (durationMs !== null && document.visibilityState === 'visible' && !held) {
 			timer = setTimeout(onClose, durationMs);
 		}
 	}
@@ -97,7 +99,14 @@
 		pointerOver = false;
 		resetTimer();
 	}}
-	onfocusin={resetTimer}
+	onfocusin={() => {
+		focusInside = true;
+		resetTimer();
+	}}
+	onfocusout={() => {
+		focusInside = false;
+		resetTimer();
+	}}
 >
 	<span class="absolute inset-y-0 left-0 w-1 {style.accent}" aria-hidden="true"></span>
 	<span class="shrink-0 leading-5 {style.glyph}" aria-hidden="true">

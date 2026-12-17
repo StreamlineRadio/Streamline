@@ -1,22 +1,41 @@
-//! Music library: folders, scanning and search.
+//! Music library: folders and their lists, adding files, and search.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde_json::{Map, Value, json};
 use streamline_core::pool::{BackgroundPool, JobHandle, Lane, QueueFull};
-use streamline_core::store::Store;
-use streamline_db::song_search::{self, SearchPage, SearchQuery};
+use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_db::folder_entries::Sorted;
+use streamline_db::folders::{ALL_MEDIA, Folder};
 use streamline_db::{Connection, Error, Writer};
+use tokio::sync::oneshot;
 
 mod analyzer;
+mod entries;
+mod folders;
 mod scanner;
 
 pub use analyzer::{AnalyzeError, Analyzer};
+pub use folders::OnNameClash;
 pub use scanner::SCAN_INTERFACE;
+pub use streamline_db::folder_entries::{SortDirection, SortField};
+pub use streamline_db::song_search::{Item, PAGE_SIZE, SearchPage, SearchQuery};
 pub use streamline_media::ReadGate;
 
-/// The library folders and their scans.
+/// The library in the store: `folders`, the tree without All media, as a list of
+/// `{ id, name, children }` in name order; `revision`, which goes up on every change of a folder
+/// or a list; and `undoSortFolderId`, the list whose sort can be undone, if any. The items of the
+/// lists are never in the store: read them per page with [`Library::page`].
+pub const LIBRARY_INTERFACE: &str = "streamline:library@1";
+
+/// The one instance of [`LIBRARY_INTERFACE`].
+pub const LIBRARY_INSTANCE: &str = "library";
+
+/// The folders, their lists and the scans.
+///
+/// Every change blocks until it is committed, so call it off the async runtime.
 pub struct Library {
     shared: Arc<Shared>,
     pool: BackgroundPool,
@@ -30,34 +49,185 @@ struct Shared {
     /// The scan of each folder. Scans publish their progress while holding this lock, so a
     /// cancelled scan never publishes after the cancel.
     scans: Mutex<HashMap<String, JobHandle<()>>>,
+    /// Held from queueing a change until it is published, so changes are counted and published
+    /// in the order they commit.
+    changes: Mutex<Changes>,
 }
 
 impl Shared {
     fn scans(&self) -> MutexGuard<'_, HashMap<String, JobHandle<()>>> {
         self.scans.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn changes(&self) -> MutexGuard<'_, Changes> {
+        self.changes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    revision: u64,
+    sort_undo: Option<SortUndo>,
+}
+
+/// The order of the last sorted list before and after the sort.
+struct SortUndo {
+    folder_id: String,
+    sorted: Arc<Sorted>,
+}
+
+/// What a change did, next to its result.
+struct Changed<T> {
+    value: T,
+    /// The folders whose lists changed.
+    lists: Vec<String>,
+    /// The folder tree after the change, when the change made a new one.
+    tree: Option<Vec<Folder>>,
+    undo: UndoChange,
+}
+
+enum UndoChange {
+    Keep,
+    Set(SortUndo),
+    /// Forgets this sort, unless another sort came after it.
+    Clear(Arc<Sorted>),
+}
+
+impl<T> Changed<T> {
+    fn lists(value: T, lists: Vec<String>) -> Self {
+        Self {
+            value,
+            lists,
+            tree: None,
+            undo: UndoChange::Keep,
+        }
+    }
+
+    /// Reads the tree after the change, on the writer's connection.
+    fn tree(conn: &Connection, value: T, lists: Vec<String>) -> Result<Self, Error> {
+        Ok(Self {
+            tree: Some(streamline_db::folders::list(conn)?),
+            ..Self::lists(value, lists)
+        })
+    }
+}
+
+impl Changes {
+    /// Counts a committed change, and returns the store fields it changed.
+    fn record(
+        &mut self,
+        undo: UndoChange,
+        lists: &[String],
+        tree: Option<&[Folder]>,
+    ) -> Map<String, Value> {
+        let undo_before = self.undo_folder_id();
+        if let Some(undo) = &self.sort_undo {
+            let list_changed = lists.contains(&undo.folder_id);
+            let folder_gone = tree.is_some_and(|tree| {
+                undo.folder_id != ALL_MEDIA
+                    && !tree.iter().any(|folder| folder.id == undo.folder_id)
+            });
+            if list_changed || folder_gone {
+                self.sort_undo = None;
+            }
+        }
+        match undo {
+            UndoChange::Keep => {}
+            UndoChange::Set(undo) => self.sort_undo = Some(undo),
+            UndoChange::Clear(sorted) => {
+                if self
+                    .sort_undo
+                    .as_ref()
+                    .is_some_and(|undo| Arc::ptr_eq(&undo.sorted, &sorted))
+                {
+                    self.sort_undo = None;
+                }
+            }
+        }
+        let mut fields = Map::new();
+        if !lists.is_empty() || tree.is_some() {
+            self.revision += 1;
+            fields.insert("revision".to_owned(), self.revision.into());
+        }
+        if let Some(tree) = tree {
+            fields.insert("folders".to_owned(), tree_json(tree));
+        }
+        let undo_after = self.undo_folder_id();
+        if undo_after != undo_before {
+            fields.insert("undoSortFolderId".to_owned(), undo_after.into());
+        }
+        fields
+    }
+
+    fn undo_folder_id(&self) -> Option<String> {
+        self.sort_undo.as_ref().map(|undo| undo.folder_id.clone())
+    }
+}
+
+/// The folders as nested `{ id, name, children }`, each level in the order of `folders`.
+fn tree_json(folders: &[Folder]) -> Value {
+    let mut children: HashMap<Option<&str>, Vec<&Folder>> = HashMap::new();
+    for folder in folders {
+        children
+            .entry(folder.parent_id.as_deref())
+            .or_default()
+            .push(folder);
+    }
+    fn nodes(children: &HashMap<Option<&str>, Vec<&Folder>>, parent_id: Option<&str>) -> Value {
+        children
+            .get(&parent_id)
+            .into_iter()
+            .flatten()
+            .map(|folder| {
+                json!({
+                    "id": folder.id,
+                    "name": folder.name,
+                    "children": nodes(children, Some(&folder.id)),
+                })
+            })
+            .collect()
+    }
+    nodes(&children, None)
+}
+
+fn schema() -> InterfaceSchema {
+    InterfaceSchema::new()
+        .field("folders", FieldType::Json)
+        .field("revision", FieldType::Number)
+        .field("undoSortFolderId", FieldType::String)
 }
 
 impl Library {
-    /// `reader` is a connection of its own to the database the writer writes to.
+    /// `reader` is a connection of its own to the database the writer writes to. Publishes the
+    /// folder tree.
     pub fn new(
         reader: Connection,
         writer: Arc<Writer>,
         store: Arc<Store>,
         pool: BackgroundPool,
         read_gate: Arc<ReadGate>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         store.register_interface(SCAN_INTERFACE, scanner::schema());
-        Self {
+        store.register_interface(LIBRARY_INTERFACE, schema());
+        let tree = streamline_db::folders::list(&reader)?;
+        let mut fields = Map::new();
+        fields.insert("folders".to_owned(), tree_json(&tree));
+        fields.insert("revision".to_owned(), 0.into());
+        fields.insert("undoSortFolderId".to_owned(), Value::Null);
+        store
+            .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
+            .expect("the library fields match the library interface");
+        Ok(Self {
             shared: Arc::new(Shared {
                 reader: Mutex::new(reader),
                 writer,
                 store,
                 read_gate,
                 scans: Mutex::new(HashMap::new()),
+                changes: Mutex::new(Changes::default()),
             }),
             pool,
-        }
+        })
     }
 
     /// Scans the folder on the background pool, with its progress in the store under
@@ -79,29 +249,43 @@ impl Library {
         Ok(())
     }
 
-    /// The songs that match the query, as [`song_search::search`] finds them. It reads on the
-    /// library's read connection, never the writer's, so it works while a scan runs and while
-    /// the writer is busy.
-    ///
-    /// Text past [`MAX_SEARCH_TERMS`] terms of [`MAX_SEARCH_TERM_CHARS`] characters is left out.
-    pub fn search(&self, query: &SearchQuery) -> Result<SearchPage, Error> {
-        let text = query
-            .text
-            .split_whitespace()
-            .take(MAX_SEARCH_TERMS)
-            .map(|term| term.chars().take(MAX_SEARCH_TERM_CHARS).collect::<String>())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let query = SearchQuery {
-            text,
-            ..query.clone()
-        };
-        let reader = self
-            .shared
+    /// Runs one write on the writer and waits until it is committed. Then counts the change in
+    /// the revision, forgets the sort its list had, and publishes it. A full writer queue
+    /// refuses it with [`Error::WriterFull`], and a failed write changes nothing.
+    fn change<T: Send + 'static>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<Changed<T>, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let mut changes = self.shared.changes();
+        let (sender, written) = oneshot::channel();
+        let committed = self.shared.writer.write(move |conn| {
+            let _ = sender.send(write(conn)?);
+            Ok(())
+        })?;
+        committed
+            .blocking_recv()
+            .map_err(|_| Error::WriterStopped)??;
+        let Changed {
+            value,
+            lists,
+            tree,
+            undo,
+        } = written.blocking_recv().map_err(|_| Error::WriterStopped)?;
+        let fields = changes.record(undo, &lists, tree.as_deref());
+        if !fields.is_empty() {
+            self.shared
+                .store
+                .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
+                .expect("the library fields match the library interface");
+        }
+        Ok(value)
+    }
+
+    fn reader(&self) -> MutexGuard<'_, Connection> {
+        self.shared
             .reader
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        song_search::search(&reader, &query)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -131,11 +315,12 @@ mod testing {
     use serde_json::{Map, Value};
     use streamline_core::pool::BackgroundPool;
     use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
-    use streamline_db::{Connection, Error, Writer, songs};
+    use streamline_db::folders::ALL_MEDIA;
+    use streamline_db::{Connection, Error, Writer, folder_entries, songs};
     use tempfile::TempDir;
     use tokio::sync::oneshot;
 
-    use crate::{Library, ReadGate, SCAN_INTERFACE};
+    use crate::{LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, ReadGate, SCAN_INTERFACE};
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -171,7 +356,8 @@ mod testing {
                 Arc::clone(&store),
                 pool.clone(),
                 Arc::clone(&read_gate),
-            );
+            )
+            .unwrap();
             let music = dir.path().join("music");
             fs::create_dir(&music).unwrap();
             Self {
@@ -259,8 +445,21 @@ mod testing {
             release
         }
 
-        /// The scan state of the music folder in the store.
-        pub fn scan_state(&self) -> Option<Map<String, Value>> {
+        /// Fills the writer queue behind a stalled writer, until [`FullQueue::release`].
+        pub fn fill_writer_queue(&self) -> FullQueue {
+            let stall = self.stall_writer();
+            let mut last = None;
+            while let Ok(committed) = self.writer.write(|_| Ok(())) {
+                last = Some(committed);
+            }
+            FullQueue {
+                stall,
+                last: last.expect("the queue has room for a write"),
+            }
+        }
+
+        /// The state of `interface` for `instance` in the store.
+        pub fn state(&self, instance: &str, interface: &str) -> Option<Map<String, Value>> {
             let subscription = self.subscribe();
             let mut messages = block_on(subscription.messages());
             let Some(StoreMessage::Snapshot { entries, .. }) = messages.pop() else {
@@ -268,8 +467,61 @@ mod testing {
             };
             entries
                 .into_iter()
-                .find(|entry| entry.instance == self.folder() && entry.interface == SCAN_INTERFACE)
+                .find(|entry| entry.instance == instance && entry.interface == interface)
                 .map(|entry| entry.state)
+        }
+
+        /// The scan state of the music folder in the store.
+        pub fn scan_state(&self) -> Option<Map<String, Value>> {
+            self.state(self.folder(), SCAN_INTERFACE)
+        }
+
+        /// The library state in the store.
+        pub fn library_state(&self) -> Map<String, Value> {
+            self.state(LIBRARY_INSTANCE, LIBRARY_INTERFACE)
+                .expect("the library publishes its state")
+        }
+
+        /// Adds a song for each path, titled after its file name, to the bottom of All media,
+        /// and returns their ids.
+        pub fn add_to_library(&self, paths: &[&str]) -> Vec<String> {
+            let song_ids: Vec<String> = paths
+                .iter()
+                .map(|path| {
+                    let title = path.rsplit('/').next().unwrap();
+                    self.add_song(path, title);
+                    streamline_db::song_id(path, 1, 1)
+                })
+                .collect();
+            let added = song_ids.clone();
+            self.write(move |conn| {
+                let length = folder_entries::count(conn, ALL_MEDIA)?;
+                folder_entries::insert(conn, ALL_MEDIA, length, &added).map(drop)
+            });
+            song_ids
+        }
+
+        /// The paths of the songs in the folder's list, in order.
+        pub fn paths_of(&self, folder_id: &str) -> Vec<String> {
+            self.reader
+                .prepare(
+                    "SELECT songs.path FROM folder_entries JOIN songs ON songs.id = song_id
+                     WHERE folder_id = ?1 ORDER BY position",
+                )
+                .unwrap()
+                .query_map([folder_id], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+
+        /// The entry ids of the folder's list, in order.
+        pub fn entry_ids_of(&self, folder_id: &str) -> Vec<i64> {
+            folder_entries::list(&self.reader, folder_id, 0, u32::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect()
         }
 
         /// Adds a song with a title and no other tags, as a scan of a tagged file would.
@@ -313,6 +565,19 @@ mod testing {
         }
     }
 
+    pub struct FullQueue {
+        stall: mpsc::Sender<()>,
+        last: oneshot::Receiver<Result<(), Error>>,
+    }
+
+    impl FullQueue {
+        /// Lets the writer go on, and waits until the queue is empty.
+        pub fn release(self) {
+            drop(self.stall);
+            wait(self.last).unwrap();
+        }
+    }
+
     pub fn wait(receiver: oneshot::Receiver<Result<(), Error>>) -> Result<(), Error> {
         receiver.blocking_recv().unwrap()
     }
@@ -329,29 +594,10 @@ mod testing {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use streamline_core::pool::{Lane, QueueFull};
-    use streamline_db::song_search::{SearchPage, SearchQuery, SortDirection, SortField};
 
-    use crate::MAX_SEARCH_TERMS;
     use crate::testing::TestLibrary;
-
-    fn search_all() -> SearchQuery {
-        SearchQuery {
-            text: String::new(),
-            sort: SortField::Title,
-            direction: SortDirection::Ascending,
-            offset: 0,
-            limit: 100,
-        }
-    }
-
-    fn titles(page: &SearchPage) -> Vec<&str> {
-        page.songs
-            .iter()
-            .map(|song| song.title.as_deref().unwrap())
-            .collect()
-    }
 
     #[test]
     fn scanning_a_folder_adds_its_songs() {
@@ -388,49 +634,57 @@ mod tests {
     }
 
     #[test]
-    fn search_works_while_a_scan_is_running_and_the_writer_is_busy() {
+    fn a_new_library_publishes_its_tree_at_revision_0() {
         let test = TestLibrary::new();
-        test.add_song("/old/a.mp3", "Old Song");
-        test.create("new.mp3", b"audio");
-        // The scan waits for the deck before it reads the folder.
-        let busy = test.read_gate.deck_busy();
-        let subscription = test.subscribe();
-        test.library.scan(test.folder()).unwrap();
-        test.wait_for_scanning(&subscription, true);
-        let stalled = test.stall_writer();
 
-        let during = test.library.search(&search_all()).unwrap();
+        let state = test.library_state();
 
-        assert_eq!(test.scan_state().unwrap()["scanning"], Value::Bool(true));
-        assert_eq!(titles(&during), ["Old Song"]);
-        drop(stalled);
-        drop(busy);
-        test.wait_for_scan(&subscription);
-        let after = test.library.search(&search_all()).unwrap();
-        assert_eq!(after.total, 2);
-        assert_eq!(titles(&after), ["new", "Old Song"]);
+        assert_eq!(state["folders"], json!([]));
+        assert_eq!(state["revision"], json!(0));
+        assert_eq!(state["undoSortFolderId"], Value::Null);
     }
 
     #[test]
-    fn search_text_that_is_too_long_is_cut_instead_of_refused() {
+    fn the_tree_is_nested_and_each_level_is_in_name_order() {
         let test = TestLibrary::new();
-        test.add_song("/a.mp3", "Song");
-        let many_terms = SearchQuery {
-            text: "song ".repeat(2_000),
-            ..search_all()
-        };
-        let long_term = SearchQuery {
-            text: "x".repeat(100_000),
-            ..search_all()
-        };
-        let late_term = SearchQuery {
-            text: format!("{} nothing", "song ".repeat(MAX_SEARCH_TERMS)),
-            ..search_all()
-        };
+        let shows = test.library.create_folder(None, "Shows").unwrap();
+        let hour_10 = test.library.create_folder(Some(&shows), "Hour 10").unwrap();
+        let hour_2 = test.library.create_folder(Some(&shows), "Hour 2").unwrap();
+        let jingles = test
+            .library
+            .create_folder(Some(&hour_2), "Jingles")
+            .unwrap();
+        let ads = test.library.create_folder(None, "Ads").unwrap();
 
-        assert_eq!(test.library.search(&many_terms).unwrap().total, 1);
-        assert_eq!(test.library.search(&long_term).unwrap().total, 0);
-        // The terms past the limit are left out.
-        assert_eq!(test.library.search(&late_term).unwrap().total, 1);
+        let state = test.library_state();
+
+        assert_eq!(
+            state["folders"],
+            json!([
+                { "id": ads, "name": "Ads", "children": [] },
+                { "id": shows, "name": "Shows", "children": [
+                    { "id": hour_2, "name": "Hour 2", "children": [
+                        { "id": jingles, "name": "Jingles", "children": [] },
+                    ] },
+                    { "id": hour_10, "name": "Hour 10", "children": [] },
+                ] },
+            ])
+        );
+    }
+
+    #[test]
+    fn the_revision_goes_up_on_every_change_and_not_on_a_refused_one() {
+        let test = TestLibrary::new();
+        let songs = test.add_to_library(&["/m/a.mp3"]);
+        let revision = || test.library_state()["revision"].as_u64().unwrap();
+
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        assert_eq!(revision(), 1);
+        test.library.add_entries(&pop, 0, &songs).unwrap();
+        assert_eq!(revision(), 2);
+        assert!(test.library.create_folder(None, "pop").is_err());
+        assert_eq!(revision(), 2);
+        test.library.delete_folder(&pop).unwrap();
+        assert_eq!(revision(), 3);
     }
 }

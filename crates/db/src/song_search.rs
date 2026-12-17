@@ -1,93 +1,101 @@
-//! Text search over the `songs` table.
+//! Pages of a list, with or without search text.
 
 use rusqlite::{Connection, ToSql};
 
 use crate::Error;
 use crate::songs::{self, Song};
 
-/// The most songs one page holds.
-pub const MAX_PAGE_SIZE: u32 = 500;
-
-/// What the results are sorted by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortField {
-    Title,
-    Artist,
-    Album,
-    Path,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortDirection {
-    Ascending,
-    Descending,
-}
+/// The most items one page holds.
+pub const PAGE_SIZE: u32 = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQuery {
+    /// The list: a folder, or [`ALL_MEDIA`](crate::folders::ALL_MEDIA) to search the whole
+    /// library.
+    pub folder_id: String,
     pub text: String,
-    pub sort: SortField,
-    pub direction: SortDirection,
     pub offset: u32,
     pub limit: u32,
 }
 
+/// An entry of the list, with its song.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub entry_id: i64,
+    pub position: i64,
+    pub song: Song,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchPage {
-    pub songs: Vec<Song>,
-    /// How many songs match, over all pages.
+    pub items: Vec<Item>,
+    /// How many items match, over all pages.
     pub total: u32,
 }
 
-/// The songs that contain every whitespace-separated term of the query text in their title,
-/// artist, album or path, without the missing ones. Blank text matches every song.
+/// A page of the list's items that contain every whitespace-separated term of the query text in
+/// their title, artist, album or path, in the order of the list. Missing items are in it too.
+/// Blank text matches every item, and then the page is a range lookup on the position.
 ///
-/// Matching ignores case for ASCII only, which is as far as SQLite's `LIKE` goes. Songs
-/// without the sort field come last, and ties sort by path so pages don't overlap. The total
-/// and the page come from one snapshot, so they agree while a scan writes. It can't run inside
+/// Matching ignores case for ASCII only, which is as far as SQLite's `LIKE` goes. The total and
+/// the page come from one snapshot, so they agree while the writer writes. It can't run inside
 /// a transaction.
 pub fn search(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Error> {
+    let limit = query.limit.min(PAGE_SIZE);
     let patterns: Vec<String> = query.text.split_whitespace().map(like_pattern).collect();
-    let mut conditions = vec!["missing = 0".to_owned()];
-    for number in 1..=patterns.len() {
-        let in_any_field = ["title", "artist", "album", "path"]
-            .map(|column| format!("{column} LIKE ?{number} ESCAPE '\\'"))
-            .join(" OR ");
-        conditions.push(format!("({in_any_field})"));
-    }
-    let filter = conditions.join(" AND ");
     let _snapshot = conn.unchecked_transaction()?;
-    let mut parameters: Vec<&dyn ToSql> = patterns.iter().map(|pattern| pattern as _).collect();
+    if patterns.is_empty() {
+        let total = conn.query_row(
+            "SELECT COUNT(*) FROM folder_entries WHERE folder_id = ?1",
+            [&query.folder_id],
+            |row| row.get(0),
+        )?;
+        let items = conn
+            .prepare(LIST_PAGE)?
+            .query_map(
+                rusqlite::params![query.folder_id, query.offset, limit],
+                item_from_row,
+            )?
+            .collect::<Result<_, _>>()?;
+        return Ok(SearchPage { items, total });
+    }
 
+    // ?1 is the folder, and each pattern has the number after it.
+    let filter = (2..patterns.len() + 2)
+        .map(|number| {
+            let in_any_field = ["title", "artist", "album", "path"]
+                .map(|column| format!("songs.{column} LIKE ?{number} ESCAPE '\\'"))
+                .join(" OR ");
+            format!("({in_any_field})")
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let matches = format!(
+        "FROM folder_entries JOIN songs ON songs.id = folder_entries.song_id
+         WHERE folder_entries.folder_id = ?1 AND {filter}"
+    );
+    let mut parameters: Vec<&dyn ToSql> = vec![&query.folder_id];
+    parameters.extend(patterns.iter().map(|pattern| pattern as &dyn ToSql));
     let total = conn.query_row(
-        &format!("SELECT COUNT(*) FROM songs WHERE {filter}"),
+        &format!("SELECT COUNT(*) {matches}"),
         parameters.as_slice(),
         |row| row.get(0),
     )?;
 
-    let column = match query.sort {
-        SortField::Title => "title",
-        SortField::Artist => "artist",
-        SortField::Album => "album",
-        SortField::Path => "path",
-    };
-    let direction = match query.direction {
-        SortDirection::Ascending => "ASC",
-        SortDirection::Descending => "DESC",
-    };
-    let limit_number = patterns.len() + 1;
-    let offset_number = patterns.len() + 2;
-    let limit = query.limit.min(MAX_PAGE_SIZE);
+    let limit_number = patterns.len() + 2;
+    let offset_number = patterns.len() + 3;
     parameters.extend([&limit as &dyn ToSql, &query.offset]);
-    let songs = conn
+    let items = conn
         .prepare(&format!(
-            "SELECT * FROM songs WHERE {filter}
-             ORDER BY {column} COLLATE NOCASE {direction} NULLS LAST, path
+            "SELECT folder_entries.id AS entry_id, folder_entries.position AS entry_position,
+                 songs.*
+             {matches}
+             ORDER BY folder_entries.position
              LIMIT ?{limit_number} OFFSET ?{offset_number}"
         ))?
-        .query_map(parameters.as_slice(), songs::from_row)?
+        .query_map(parameters.as_slice(), item_from_row)?
         .collect::<Result<_, _>>()?;
-    Ok(SearchPage { songs, total })
+    Ok(SearchPage { items, total })
 }
 
 /// Matches `term` anywhere, with the characters `LIKE` treats as wildcards taken literally.
@@ -103,123 +111,178 @@ fn like_pattern(term: &str) -> String {
     pattern
 }
 
+fn item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
+    Ok(Item {
+        entry_id: row.get("entry_id")?,
+        position: row.get("entry_position")?,
+        song: songs::from_row(row)?,
+    })
+}
+
+/// The entries of folder `?1` at positions `?2` up to `?2 + ?3`, with their songs.
+const LIST_PAGE: &str =
+    "SELECT folder_entries.id AS entry_id, folder_entries.position AS entry_position, songs.*
+     FROM folder_entries JOIN songs ON songs.id = folder_entries.song_id
+     WHERE folder_entries.folder_id = ?1
+         AND folder_entries.position >= ?2 AND folder_entries.position < ?2 + ?3
+     ORDER BY folder_entries.position";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder_entries;
+    use crate::folders::{self, ALL_MEDIA, Folder};
     use crate::songs::mark_missing;
     use crate::test_db;
 
-    fn insert(
+    fn add_song(
         conn: &Connection,
         path: &str,
         title: Option<&str>,
         artist: Option<&str>,
-        album: Option<&str>,
-    ) {
-        songs::upsert(
+    ) -> String {
+        let song = Song {
+            id: crate::song_id(path, 1, 1),
+            path: path.to_string(),
+            file_size: 1,
+            file_mtime: 1,
+            title: title.map(str::to_string),
+            artist: artist.map(str::to_string),
+            album: None,
+            duration_sec: None,
+            sample_rate: None,
+            channels: None,
+            bitrate_kbps: None,
+            codec: None,
+            added_at: 1,
+            last_played_at: None,
+            play_count: 0,
+            missing: false,
+            peaks_key: None,
+            analyzed_at: None,
+        };
+        songs::upsert(conn, &song).unwrap();
+        song.id
+    }
+
+    /// Adds the songs to the bottom of All media, and of the folder when it isn't All media.
+    fn enter(conn: &Connection, folder_id: &str, song_ids: &[String]) {
+        if folder_id != ALL_MEDIA {
+            let length = folder_entries::count(conn, folder_id).unwrap();
+            folder_entries::insert(conn, folder_id, length, song_ids).unwrap();
+        }
+        let length = folder_entries::count(conn, ALL_MEDIA).unwrap();
+        folder_entries::insert(conn, ALL_MEDIA, length, song_ids).unwrap();
+    }
+
+    fn add_folder(conn: &Connection, id: &str) {
+        folders::create(
             conn,
-            &Song {
-                id: crate::song_id(path, 1, 1),
-                path: path.to_string(),
-                file_size: 1,
-                file_mtime: 1,
-                title: title.map(str::to_string),
-                artist: artist.map(str::to_string),
-                album: album.map(str::to_string),
-                duration_sec: None,
-                sample_rate: None,
-                channels: None,
-                bitrate_kbps: None,
-                codec: None,
-                added_at: 1,
-                last_played_at: None,
-                play_count: 0,
-                missing: false,
-                peaks_key: None,
-                analyzed_at: None,
+            &Folder {
+                id: id.to_string(),
+                parent_id: None,
+                name: id.to_string(),
+                created_at: 0,
             },
         )
         .unwrap();
     }
 
-    fn query(text: &str) -> SearchQuery {
+    fn query(folder_id: &str, text: &str) -> SearchQuery {
         SearchQuery {
+            folder_id: folder_id.to_string(),
             text: text.to_string(),
-            sort: SortField::Title,
-            direction: SortDirection::Ascending,
             offset: 0,
-            limit: 100,
-        }
-    }
-
-    fn sorted(sort: SortField, direction: SortDirection) -> SearchQuery {
-        SearchQuery {
-            sort,
-            direction,
-            ..query("")
+            limit: PAGE_SIZE,
         }
     }
 
     fn paths(page: &SearchPage) -> Vec<&str> {
-        page.songs.iter().map(|song| song.path.as_str()).collect()
+        page.items
+            .iter()
+            .map(|item| item.song.path.as_str())
+            .collect()
     }
 
-    fn search_paths(conn: &Connection, text: &str) -> Vec<String> {
-        let page = search(conn, &query(text)).unwrap();
+    fn search_paths(conn: &Connection, folder_id: &str, text: &str) -> Vec<String> {
+        let page = search(conn, &query(folder_id, text)).unwrap();
         paths(&page).into_iter().map(str::to_string).collect()
     }
 
+    /// Yesterday, Help! and So What, in that order, in All media.
     fn seed_beatles_and_miles(conn: &Connection) {
-        insert(
-            conn,
-            "/music/rock/help.mp3",
-            Some("Help!"),
-            Some("The Beatles"),
-            Some("Help!"),
-        );
-        insert(
+        let yesterday = add_song(
             conn,
             "/music/rock/yesterday.mp3",
             Some("Yesterday"),
             Some("The Beatles"),
-            Some("Help!"),
         );
-        insert(
+        let help = add_song(
+            conn,
+            "/music/rock/help.mp3",
+            Some("Help!"),
+            Some("The Beatles"),
+        );
+        let so_what = add_song(
             conn,
             "/music/jazz/so-what.flac",
             Some("So What"),
             Some("Miles Davis"),
-            Some("Kind of Blue"),
         );
+        conn.execute(
+            "UPDATE songs SET album = 'Help!' WHERE artist = 'The Beatles'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE songs SET album = 'Kind of Blue' WHERE artist = 'Miles Davis'",
+            [],
+        )
+        .unwrap();
+        enter(conn, ALL_MEDIA, &[yesterday, help, so_what]);
     }
 
     #[test]
-    fn empty_text_lists_every_song_sorted_by_title() {
+    fn blank_text_lists_the_list_in_its_order() {
         let (_dir, conn) = test_db();
         seed_beatles_and_miles(&conn);
 
-        let page = search(&conn, &query("")).unwrap();
+        let page = search(&conn, &query(ALL_MEDIA, "")).unwrap();
 
         assert_eq!(
             paths(&page),
             [
+                "/music/rock/yesterday.mp3",
                 "/music/rock/help.mp3",
-                "/music/jazz/so-what.flac",
-                "/music/rock/yesterday.mp3"
+                "/music/jazz/so-what.flac"
             ]
         );
         assert_eq!(page.total, 3);
+        let positions: Vec<i64> = page.items.iter().map(|item| item.position).collect();
+        assert_eq!(positions, [0, 1, 2]);
+        assert_eq!(search(&conn, &query(ALL_MEDIA, " \t ")).unwrap(), page);
     }
 
     #[test]
-    fn blank_text_is_the_same_as_empty_text() {
+    fn a_page_holds_the_entry_ids_of_the_list() {
         let (_dir, conn) = test_db();
-        seed_beatles_and_miles(&conn);
+        let song = add_song(&conn, "/m/a.mp3", Some("A"), None);
+        add_folder(&conn, "pop");
+        let all_media_ids = folder_entries::insert(&conn, ALL_MEDIA, 0, &[&song]).unwrap();
+        let pop_ids = folder_entries::insert(&conn, "pop", 0, &[&song, &song]).unwrap();
 
-        assert_eq!(
-            search(&conn, &query(" \t ")).unwrap(),
-            search(&conn, &query("")).unwrap()
-        );
+        let entry_ids = |folder_id, text| -> Vec<i64> {
+            search(&conn, &query(folder_id, text))
+                .unwrap()
+                .items
+                .iter()
+                .map(|item| item.entry_id)
+                .collect()
+        };
+
+        assert_eq!(entry_ids(ALL_MEDIA, ""), all_media_ids);
+        assert_eq!(entry_ids("pop", ""), pop_ids);
+        assert_eq!(entry_ids("pop", "a"), pop_ids);
     }
 
     #[test]
@@ -228,16 +291,22 @@ mod tests {
         seed_beatles_and_miles(&conn);
 
         assert_eq!(
-            search_paths(&conn, "yesterday"),
+            search_paths(&conn, ALL_MEDIA, "yesterday"),
             ["/music/rock/yesterday.mp3"]
         );
-        assert_eq!(search_paths(&conn, "davis"), ["/music/jazz/so-what.flac"]);
-        assert_eq!(search_paths(&conn, "kind of"), ["/music/jazz/so-what.flac"]);
         assert_eq!(
-            search_paths(&conn, "so-what.fl"),
+            search_paths(&conn, ALL_MEDIA, "davis"),
             ["/music/jazz/so-what.flac"]
         );
-        assert_eq!(search_paths(&conn, "ssic"), Vec::<String>::new());
+        assert_eq!(
+            search_paths(&conn, ALL_MEDIA, "kind of"),
+            ["/music/jazz/so-what.flac"]
+        );
+        assert_eq!(
+            search_paths(&conn, ALL_MEDIA, "so-what.fl"),
+            ["/music/jazz/so-what.flac"]
+        );
+        assert_eq!(search_paths(&conn, ALL_MEDIA, "ssic"), Vec::<String>::new());
     }
 
     #[test]
@@ -246,8 +315,8 @@ mod tests {
         seed_beatles_and_miles(&conn);
 
         assert_eq!(
-            search_paths(&conn, "BEATLES"),
-            ["/music/rock/help.mp3", "/music/rock/yesterday.mp3"]
+            search_paths(&conn, ALL_MEDIA, "BEATLES"),
+            ["/music/rock/yesterday.mp3", "/music/rock/help.mp3"]
         );
     }
 
@@ -257,159 +326,188 @@ mod tests {
         seed_beatles_and_miles(&conn);
 
         assert_eq!(
-            search_paths(&conn, "beatles yesterday"),
+            search_paths(&conn, ALL_MEDIA, "beatles yesterday"),
             ["/music/rock/yesterday.mp3"]
         );
         assert_eq!(
-            search_paths(&conn, "  beatles   yesterday  "),
+            search_paths(&conn, ALL_MEDIA, "  beatles   yesterday  "),
             ["/music/rock/yesterday.mp3"]
         );
         // "Help!" is the title of one song and the album of both.
         assert_eq!(
-            search_paths(&conn, "help beatles"),
-            ["/music/rock/help.mp3", "/music/rock/yesterday.mp3"]
+            search_paths(&conn, ALL_MEDIA, "help beatles"),
+            ["/music/rock/yesterday.mp3", "/music/rock/help.mp3"]
         );
-        assert!(search_paths(&conn, "beatles davis").is_empty());
+        assert!(search_paths(&conn, ALL_MEDIA, "beatles davis").is_empty());
     }
 
     #[test]
     fn wildcards_and_escapes_in_the_text_match_literally() {
         let (_dir, conn) = test_db();
-        insert(&conn, "/m/1.mp3", Some("100% Pure"), None, None);
-        insert(&conn, "/m/2.mp3", Some("100 Pure"), None, None);
-        insert(&conn, "/m/3.mp3", Some("a_b"), None, None);
-        insert(&conn, "/m/4.mp3", Some("axb"), None, None);
-        insert(&conn, "/m/5.mp3", Some(r"back\slash"), None, None);
-        insert(&conn, "/m/6.mp3", Some("backslash"), None, None);
+        let titles = [
+            "100% Pure",
+            "100 Pure",
+            "a_b",
+            "axb",
+            r"back\slash",
+            "backslash",
+        ];
+        let song_ids: Vec<String> = titles
+            .iter()
+            .enumerate()
+            .map(|(index, title)| add_song(&conn, &format!("/m/{index}.mp3"), Some(title), None))
+            .collect();
+        enter(&conn, ALL_MEDIA, &song_ids);
 
-        assert_eq!(search_paths(&conn, "100%"), ["/m/1.mp3"]);
-        assert_eq!(search_paths(&conn, "a_b"), ["/m/3.mp3"]);
-        assert_eq!(search_paths(&conn, r"k\s"), ["/m/5.mp3"]);
+        assert_eq!(search_paths(&conn, ALL_MEDIA, "100%"), ["/m/0.mp3"]);
+        assert_eq!(search_paths(&conn, ALL_MEDIA, "a_b"), ["/m/2.mp3"]);
+        assert_eq!(search_paths(&conn, ALL_MEDIA, r"k\s"), ["/m/4.mp3"]);
     }
 
     #[test]
-    fn missing_songs_are_not_found() {
+    fn search_in_a_folder_finds_its_items_in_its_order() {
+        let (_dir, conn) = test_db();
+        add_folder(&conn, "pop");
+        let first = add_song(&conn, "/m/first.mp3", Some("Song B"), None);
+        let second = add_song(&conn, "/m/second.mp3", Some("Song A"), None);
+        let elsewhere = add_song(&conn, "/m/elsewhere.mp3", Some("Song C"), None);
+        enter(&conn, ALL_MEDIA, std::slice::from_ref(&elsewhere));
+        enter(&conn, "pop", &[first.clone(), second.clone()]);
+        folder_entries::insert(&conn, "pop", 1, &[&first]).unwrap();
+
+        assert_eq!(
+            search_paths(&conn, "pop", "song"),
+            ["/m/first.mp3", "/m/first.mp3", "/m/second.mp3"]
+        );
+        assert_eq!(
+            search_paths(&conn, "pop", ""),
+            ["/m/first.mp3", "/m/first.mp3", "/m/second.mp3"]
+        );
+        assert_eq!(search(&conn, &query("pop", "song")).unwrap().total, 3);
+    }
+
+    #[test]
+    fn search_in_the_whole_library_follows_the_order_of_all_media() {
+        let (_dir, conn) = test_db();
+        add_folder(&conn, "pop");
+        add_folder(&conn, "rock");
+        let rock = add_song(&conn, "/m/rock.mp3", Some("Song rock"), None);
+        let pop = add_song(&conn, "/m/pop.mp3", Some("Song pop"), None);
+        enter(&conn, "rock", std::slice::from_ref(&rock));
+        enter(&conn, "pop", std::slice::from_ref(&pop));
+        folder_entries::insert(&conn, "pop", 0, &[&rock]).unwrap();
+
+        assert_eq!(
+            search_paths(&conn, ALL_MEDIA, "song"),
+            ["/m/rock.mp3", "/m/pop.mp3"]
+        );
+        assert_eq!(
+            search_paths(&conn, "pop", "song"),
+            ["/m/rock.mp3", "/m/pop.mp3"]
+        );
+    }
+
+    #[test]
+    fn removed_songs_and_songs_without_an_entry_are_not_in_the_library() {
+        let (_dir, conn) = test_db();
+        seed_beatles_and_miles(&conn);
+        add_song(&conn, "/music/never-added.mp3", Some("Beatles demo"), None);
+        let help = crate::song_id("/music/rock/help.mp3", 1, 1);
+        folder_entries::remove_songs(&conn, &[help]).unwrap();
+
+        let page = search(&conn, &query(ALL_MEDIA, "beatles")).unwrap();
+
+        assert_eq!(paths(&page), ["/music/rock/yesterday.mp3"]);
+        assert_eq!(page.total, 1);
+        assert_eq!(search(&conn, &query(ALL_MEDIA, "")).unwrap().total, 2);
+    }
+
+    #[test]
+    fn missing_songs_are_found_and_say_they_are_missing() {
         let (_dir, conn) = test_db();
         seed_beatles_and_miles(&conn);
         mark_missing(&conn, "/music/rock/help.mp3").unwrap();
 
-        let page = search(&conn, &query("beatles")).unwrap();
+        let page = search(&conn, &query(ALL_MEDIA, "beatles")).unwrap();
 
-        assert_eq!(paths(&page), ["/music/rock/yesterday.mp3"]);
-        assert_eq!(page.total, 1);
-        assert_eq!(search(&conn, &query("")).unwrap().total, 2);
+        assert_eq!(
+            paths(&page),
+            ["/music/rock/yesterday.mp3", "/music/rock/help.mp3"]
+        );
+        let missing: Vec<bool> = page.items.iter().map(|item| item.song.missing).collect();
+        assert_eq!(missing, [false, true]);
+        assert_eq!(search(&conn, &query(ALL_MEDIA, "")).unwrap().total, 3);
     }
 
     #[test]
-    fn results_sort_by_each_field_in_both_directions() {
+    fn pages_follow_each_other_without_overlap_with_and_without_text() {
         let (_dir, conn) = test_db();
-        insert(&conn, "/m/c.mp3", Some("A"), Some("Z"), Some("M"));
-        insert(&conn, "/m/a.mp3", Some("B"), Some("Y"), Some("X"));
-        insert(&conn, "/m/b.mp3", Some("C"), Some("X"), Some("N"));
-        let order = |sort, direction| {
-            let page = search(&conn, &sorted(sort, direction)).unwrap();
-            paths(&page)
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        };
-
-        use SortDirection::{Ascending, Descending};
-        use SortField::{Album, Artist, Path, Title};
-        assert_eq!(
-            order(Title, Ascending),
-            ["/m/c.mp3", "/m/a.mp3", "/m/b.mp3"]
-        );
-        assert_eq!(
-            order(Title, Descending),
-            ["/m/b.mp3", "/m/a.mp3", "/m/c.mp3"]
-        );
-        assert_eq!(
-            order(Artist, Ascending),
-            ["/m/b.mp3", "/m/a.mp3", "/m/c.mp3"]
-        );
-        assert_eq!(
-            order(Artist, Descending),
-            ["/m/c.mp3", "/m/a.mp3", "/m/b.mp3"]
-        );
-        assert_eq!(
-            order(Album, Ascending),
-            ["/m/c.mp3", "/m/b.mp3", "/m/a.mp3"]
-        );
-        assert_eq!(
-            order(Album, Descending),
-            ["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]
-        );
-        assert_eq!(order(Path, Ascending), ["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
-        assert_eq!(
-            order(Path, Descending),
-            ["/m/c.mp3", "/m/b.mp3", "/m/a.mp3"]
-        );
-    }
-
-    #[test]
-    fn sorting_ignores_case_and_puts_songs_without_the_field_last() {
-        let (_dir, conn) = test_db();
-        insert(&conn, "/m/1.mp3", Some("banana"), None, None);
-        insert(&conn, "/m/2.mp3", Some("Apple"), None, None);
-        insert(&conn, "/m/3.mp3", None, None, None);
-        insert(&conn, "/m/4.mp3", Some("cherry"), None, None);
-
-        let ascending = search(&conn, &sorted(SortField::Title, SortDirection::Ascending)).unwrap();
-        let descending =
-            search(&conn, &sorted(SortField::Title, SortDirection::Descending)).unwrap();
-
-        assert_eq!(
-            paths(&ascending),
-            ["/m/2.mp3", "/m/1.mp3", "/m/4.mp3", "/m/3.mp3"]
-        );
-        assert_eq!(
-            paths(&descending),
-            ["/m/4.mp3", "/m/1.mp3", "/m/2.mp3", "/m/3.mp3"]
-        );
-    }
-
-    #[test]
-    fn songs_with_equal_values_sort_by_path_in_both_directions() {
-        let (_dir, conn) = test_db();
-        insert(&conn, "/m/b.mp3", None, Some("Same"), None);
-        insert(&conn, "/m/c.mp3", None, Some("Same"), None);
-        insert(&conn, "/m/a.mp3", None, Some("Same"), None);
-
-        for direction in [SortDirection::Ascending, SortDirection::Descending] {
-            let page = search(&conn, &sorted(SortField::Artist, direction)).unwrap();
-            assert_eq!(paths(&page), ["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
-        }
-    }
-
-    #[test]
-    fn a_page_is_a_slice_of_the_matches_and_the_total_counts_all_of_them() {
-        let (_dir, conn) = test_db();
-        for number in 1..=5 {
-            insert(&conn, &format!("/m/{number}.mp3"), Some("Song"), None, None);
-        }
-        insert(&conn, "/m/other.mp3", Some("Other"), None, None);
-        let page = |offset, limit| {
+        let song_ids: Vec<String> = (0..10)
+            .map(|number| {
+                let title = if number % 2 == 0 { "Even" } else { "Odd" };
+                add_song(&conn, &format!("/m/{number}.mp3"), Some(title), None)
+            })
+            .collect();
+        enter(&conn, ALL_MEDIA, &song_ids);
+        let page = |text: &str, offset, limit| {
             search(
                 &conn,
                 &SearchQuery {
                     offset,
                     limit,
-                    ..query("song")
+                    ..query(ALL_MEDIA, text)
                 },
             )
             .unwrap()
         };
 
-        let middle = page(1, 2);
-        assert_eq!(paths(&middle), ["/m/2.mp3", "/m/3.mp3"]);
-        assert_eq!(middle.total, 5);
-        let last = page(4, 2);
-        assert_eq!(paths(&last), ["/m/5.mp3"]);
-        let past_the_end = page(10, 2);
-        assert!(past_the_end.songs.is_empty());
-        assert_eq!(past_the_end.total, 5);
-        assert!(page(0, 0).songs.is_empty());
+        let all: Vec<String> = (0..4)
+            .flat_map(|index| page("", index * 3, 3).items)
+            .map(|item| item.song.path)
+            .collect();
+        let even: Vec<String> = (0..3)
+            .flat_map(|index| page("even", index * 2, 2).items)
+            .map(|item| item.song.path)
+            .collect();
+
+        let expected_all: Vec<String> = (0..10).map(|number| format!("/m/{number}.mp3")).collect();
+        let expected_even: Vec<String> = (0..10)
+            .step_by(2)
+            .map(|number| format!("/m/{number}.mp3"))
+            .collect();
+        assert_eq!(all, expected_all);
+        assert_eq!(even, expected_even);
+        assert_eq!(page("even", 4, 2).total, 5);
+        assert!(page("even", 10, 2).items.is_empty());
+        assert!(page("", 10, 2).items.is_empty());
+        assert!(page("", 0, 0).items.is_empty());
+        assert_eq!(page("", 10, 2).total, 10);
+    }
+
+    #[test]
+    fn a_page_without_text_is_a_range_lookup_on_the_position() {
+        let (_dir, conn) = test_db();
+
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LIST_PAGE}"))
+            .unwrap()
+            .query_map(rusqlite::params![ALL_MEDIA, 100_000, PAGE_SIZE], |row| {
+                row.get(3)
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        assert!(
+            plan.iter().any(|step| step.contains(
+                "USING INDEX folder_entries_folder_position (folder_id=? AND position>? AND position<?)"
+            )),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
     }
 
     #[test]
@@ -418,49 +516,58 @@ mod tests {
         seed_beatles_and_miles(&conn);
         let writer = crate::open(&dir.path().join("streamline.db")).unwrap();
         let mut written = false;
-        // A write that commits while the search runs, as a scan's batch does.
+        // A write that commits while the search runs, as a batch of adding files does.
         conn.progress_handler(
             1,
             Some(move || {
                 if !written {
                     written = true;
-                    insert(&writer, "/music/late.mp3", Some("Late"), None, None);
+                    let late = add_song(&writer, "/music/late.mp3", Some("Late"), None);
+                    enter(&writer, ALL_MEDIA, &[late]);
                 }
                 false
             }),
         )
         .unwrap();
 
-        let page = search(&conn, &query("")).unwrap();
+        let page = search(&conn, &query(ALL_MEDIA, "")).unwrap();
 
         conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-        assert_eq!(search(&conn, &query("")).unwrap().total, 4);
-        assert_eq!(page.songs.len(), page.total as usize);
+        assert_eq!(search(&conn, &query(ALL_MEDIA, "")).unwrap().total, 4);
+        assert_eq!(page.items.len(), page.total as usize);
     }
 
     #[test]
-    fn a_page_holds_at_most_the_max_page_size() {
+    fn a_page_holds_at_most_the_page_size() {
         let (_dir, conn) = test_db();
         conn.execute(
             "WITH RECURSIVE numbers(number) AS (
-                 SELECT 1 UNION ALL SELECT number + 1 FROM numbers WHERE number < ?1
+                 SELECT 0 UNION ALL SELECT number + 1 FROM numbers WHERE number < ?1 - 1
              )
              INSERT INTO songs (id, path, file_size, file_mtime, added_at)
              SELECT CAST(number AS TEXT), '/m/' || number, 1, 1, 1 FROM numbers",
-            [MAX_PAGE_SIZE + 5],
+            [PAGE_SIZE + 5],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folder_entries (folder_id, song_id, position)
+             SELECT 'all-media', id, CAST(id AS INTEGER) FROM songs",
+            [],
         )
         .unwrap();
 
-        let page = search(
-            &conn,
-            &SearchQuery {
-                limit: MAX_PAGE_SIZE + 5,
-                ..query("")
-            },
-        )
-        .unwrap();
+        for text in ["", "m"] {
+            let page = search(
+                &conn,
+                &SearchQuery {
+                    limit: PAGE_SIZE + 5,
+                    ..query(ALL_MEDIA, text)
+                },
+            )
+            .unwrap();
 
-        assert_eq!(page.songs.len(), MAX_PAGE_SIZE as usize);
-        assert_eq!(page.total, MAX_PAGE_SIZE + 5);
+            assert_eq!(page.items.len(), PAGE_SIZE as usize, "text {text:?}");
+            assert_eq!(page.total, PAGE_SIZE + 5, "text {text:?}");
+        }
     }
 }

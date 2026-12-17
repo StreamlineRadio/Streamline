@@ -142,6 +142,24 @@ pub fn clear_spots(conn: &Connection, target_folder_id: &str) -> Result<usize, E
     )?)
 }
 
+/// Points the imports into `from_folder_id`, and the folders on disk that became it, at
+/// `to_folder_id`, for a merge that is about to delete `from_folder_id`.
+pub fn follow_merge(
+    conn: &Connection,
+    from_folder_id: &str,
+    to_folder_id: &str,
+) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE pending_imports SET target_folder_id = ?2 WHERE target_folder_id = ?1",
+        params![from_folder_id, to_folder_id],
+    )?;
+    conn.execute(
+        "UPDATE pending_import_folders SET folder_id = ?2 WHERE folder_id = ?1",
+        params![from_folder_id, to_folder_id],
+    )?;
+    Ok(())
+}
+
 /// Saves that the folder on disk became this folder. A folder on disk becomes one folder per
 /// import.
 pub fn set_imported_folder(
@@ -460,6 +478,38 @@ mod tests {
             Some(ImportedFolder::Gone)
         );
         assert!(get(&conn, id).unwrap().is_some());
+    }
+
+    #[test]
+    fn imports_and_their_folders_follow_a_merge_and_others_stay() {
+        let (_dir, conn) = test_db();
+        for id in ["old", "merged", "other"] {
+            add_folder(&conn, id);
+        }
+        let into_old = create(&conn, "old", true, None, &[]).unwrap();
+        let into_other = create(&conn, "other", true, None, &[]).unwrap();
+        set_imported_folder(&conn, into_other, "/disk/old", "old").unwrap();
+        set_imported_folder(&conn, into_other, "/disk/other", "other").unwrap();
+
+        follow_merge(&conn, "old", "merged").unwrap();
+        crate::folders::delete(&conn, "old").unwrap();
+
+        assert_eq!(
+            get(&conn, into_old).unwrap().unwrap().target_folder_id,
+            "merged"
+        );
+        assert_eq!(
+            get(&conn, into_other).unwrap().unwrap().target_folder_id,
+            "other"
+        );
+        assert_eq!(
+            imported_folder(&conn, into_other, "/disk/old").unwrap(),
+            Some(ImportedFolder::Folder("merged".to_string()))
+        );
+        assert_eq!(
+            imported_folder(&conn, into_other, "/disk/other").unwrap(),
+            Some(ImportedFolder::Folder("other".to_string()))
+        );
     }
 
     #[test]

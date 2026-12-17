@@ -18,15 +18,14 @@ pub enum OnNameClash {
 }
 
 impl Library {
-    /// Creates a folder in `parent_id`, or at the top level for `None`, and returns its id. A
-    /// name a folder there has already, ignoring capitals, is refused with
-    /// [`Error::FolderNameTaken`].
+    /// Creates a folder in `parent_id`, or at the top level for `None`, and returns its id. The
+    /// name is saved without spaces at its ends. A name a folder there has already, ignoring
+    /// capitals, is refused with [`Error::FolderNameTaken`].
     pub fn create_folder(&self, parent_id: Option<&str>, name: &str) -> Result<String, Error> {
-        check_name(name)?;
         let folder = Folder {
             id: Uuid::new_v4().to_string(),
             parent_id: parent_id.map(str::to_owned),
-            name: name.to_owned(),
+            name: trimmed_name(name)?,
             created_at: now_millis(),
         };
         self.change(move |conn| {
@@ -40,15 +39,14 @@ impl Library {
     }
 
     /// Renames a folder, and returns the id of the folder that holds its items now: its own, or
-    /// that of the folder it merged into.
+    /// that of the folder it merged into. The name is saved without spaces at its ends.
     pub fn rename_folder(
         &self,
         folder_id: &str,
         name: &str,
         on_clash: OnNameClash,
     ) -> Result<String, Error> {
-        check_name(name)?;
-        let (folder_id, name) = (folder_id.to_owned(), name.to_owned());
+        let (folder_id, name) = (folder_id.to_owned(), trimmed_name(name)?);
         self.change(move |conn| {
             if folder_id == ALL_MEDIA {
                 return Err(Error::AllMediaFixed);
@@ -119,11 +117,11 @@ impl Library {
     }
 }
 
-fn check_name(name: &str) -> Result<(), Error> {
-    if name.trim().is_empty() {
-        return Err(Error::FolderNameEmpty);
+fn trimmed_name(name: &str) -> Result<String, Error> {
+    match name.trim() {
+        "" => Err(Error::FolderNameEmpty),
+        name => Ok(name.to_owned()),
     }
-    Ok(())
 }
 
 fn existing(conn: &Connection, folder_id: &str) -> Result<Folder, Error> {
@@ -298,6 +296,31 @@ mod tests {
             ));
         }
         assert_eq!(tree(&test), folders([(None, "Pop")]));
+    }
+
+    #[test]
+    fn a_name_is_saved_without_spaces_at_its_ends_and_clashes_without_them() {
+        let test = TestLibrary::new();
+        let pop = test.library.create_folder(None, " Pop\t").unwrap();
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+
+        assert!(matches!(
+            test.library.create_folder(None, "Pop "),
+            Err(Error::FolderNameTaken)
+        ));
+        assert!(matches!(
+            test.library.rename_folder(&rock, "  pop", Refuse),
+            Err(Error::FolderNameTaken)
+        ));
+        assert!(matches!(
+            test.library.create_folder(None, "All media "),
+            Err(Error::FolderNameOfAllMedia)
+        ));
+        test.library
+            .rename_folder(&rock, " Hard  rock ", Refuse)
+            .unwrap();
+        assert_eq!(tree(&test), folders([(None, "Pop"), (None, "Hard  rock")]));
+        assert_eq!(folder(&test, &pop).unwrap().name, "Pop");
     }
 
     #[test]

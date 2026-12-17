@@ -6,6 +6,7 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -275,12 +276,14 @@ fn assert_time_to_first_audio(read_gate: &Arc<ReadGate>) {
     let mut times = Vec::new();
     for name in FORMATS {
         let (deck, mut output) = Deck::new(Arc::clone(read_gate)).unwrap();
-        for _ in 0..5 {
-            let started = Instant::now();
-            deck.load(fixture(name));
-            assert_loaded(next_event(&deck, &mut output), &fixture(name));
-            times.push(started.elapsed());
-        }
+        with_engine(&mut output, || {
+            for _ in 0..5 {
+                let started = Instant::now();
+                deck.load(fixture(name));
+                assert_loaded(wait_for_event(&deck), &fixture(name));
+                times.push(started.elapsed());
+            }
+        });
     }
     if !cfg!(debug_assertions) {
         times.sort();
@@ -297,6 +300,28 @@ fn time_to_first_audio_meets_the_spk_06_target() {
 #[test]
 fn time_to_first_audio_meets_the_spk_06_target_during_a_scan() {
     during_a_scan(assert_time_to_first_audio);
+}
+
+/// Runs `measure` while a thread of its own syncs the output every millisecond, the way the engine
+/// does every block. `next_event` does both on one thread, and on Windows its 1 ms recv_timeout
+/// lasts until the next timer tick, up to 15.6 ms.
+fn with_engine(output: &mut DeckOutput, measure: impl FnOnce()) {
+    thread::scope(|scope| {
+        let (_running, stopped) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            while stopped.try_recv() == Err(TryRecvError::Empty) {
+                output.sync();
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        measure();
+    });
+}
+
+fn wait_for_event(deck: &Deck) -> DeckEvent {
+    deck.events()
+        .recv_timeout(Duration::from_secs(10))
+        .expect("no deck event within 10 s")
 }
 
 /// Runs `check` while a library scan reads tags through the read gate it gets.
@@ -691,16 +716,18 @@ fn assert_seek_time(read_gate: &Arc<ReadGate>) {
             let (deck, mut output) = Deck::new(Arc::clone(read_gate)).unwrap();
             deck.load(fixture(name));
             assert_loaded(next_event(&deck, &mut output), &fixture(name));
-            for seconds in [2.5, 0.5, 1.5, 0.2, 2.8] {
-                let started = Instant::now();
-                deck.seek(Duration::from_secs_f64(seconds), mode);
-                let event = next_event(&deck, &mut output);
-                assert!(
-                    matches!(event, DeckEvent::Seeked { .. }),
-                    "{name}: {event:?}"
-                );
-                times.push(started.elapsed());
-            }
+            with_engine(&mut output, || {
+                for seconds in [2.5, 0.5, 1.5, 0.2, 2.8] {
+                    let started = Instant::now();
+                    deck.seek(Duration::from_secs_f64(seconds), mode);
+                    let event = wait_for_event(&deck);
+                    assert!(
+                        matches!(event, DeckEvent::Seeked { .. }),
+                        "{name}: {event:?}"
+                    );
+                    times.push(started.elapsed());
+                }
+            });
         }
         if !cfg!(debug_assertions) {
             times.sort();

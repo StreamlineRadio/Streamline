@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_media::{Deck, DeckEvent, DeckOutput, ReadGate};
@@ -36,12 +35,9 @@ pub fn next_event(deck: &Deck, output: &mut DeckOutput) -> DeckEvent {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         output.sync();
-        if let Ok(event) = deck.events().try_recv() {
+        if let Ok(event) = deck.events().recv_timeout(Duration::from_millis(1)) {
             return event;
         }
         assert!(Instant::now() < deadline, "no deck event within 10 s");
-        // A 1 ms recv_timeout lasts until the next timer tick on Windows, up to 15.6 ms, so the
-        // output would sync less often than the engine does. A sleep doesn't.
-        thread::sleep(Duration::from_millis(1));
     }
 }

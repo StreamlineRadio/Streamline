@@ -108,12 +108,12 @@ pub fn all_in_library(conn: &Connection, song_ids: &[impl AsRef<str>]) -> Result
 }
 
 /// Moves the entries with these ids to `position` of the same folder, and returns the ids of
-/// the entries that moved, in their new order. `position` is a line in the list as it is before the move, from 0 (the top) to
-/// the number of entries (the bottom). The moved entries keep their order among themselves,
-/// whatever the order of `entry_ids`, and the others keep theirs. The entries keep their ids.
-/// An id that is not an entry of this folder is skipped. A position outside the list is
-/// refused with [`Error::PositionOutOfRange`]. To move entries to another folder, use
-/// [`move_to_folder`].
+/// the entries that moved, in their new order. `position` is a line in the list as it is before
+/// the move, from 0 (the top) to the number of entries (the bottom). The moved entries keep
+/// their order among themselves, whatever the order of `entry_ids`, and the others keep theirs.
+/// The entries keep their ids. An id that is not an entry of this folder is skipped. A position
+/// outside the list is refused with [`Error::PositionOutOfRange`]. To move entries to another
+/// folder, use [`move_to_folder`].
 pub fn move_to(
     conn: &Connection,
     folder_id: &str,
@@ -131,10 +131,37 @@ pub fn move_to(
             Ok((row.get("id")?, row.get("position")?))
         })?
         .collect::<Result<_, _>>()?;
-    if let (Some((_, first)), Some((_, last))) = (moved.first().copied(), moved.last().copied()) {
-        // Only the entries between the moved ones and the line change place.
-        let top = position.min(first);
-        let bottom = (position - 1).max(last);
+    let (Some((_, first)), Some((_, last))) = (moved.first().copied(), moved.last().copied())
+    else {
+        return Ok(Vec::new());
+    };
+    // Only the entries between the moved ones and the line change place.
+    let top = position.min(first);
+    let bottom = (position - 1).max(last);
+    let moved_count = moved.len() as i64;
+    if last - first + 1 == moved_count {
+        // A block, such as one entry: it shifts to the line, and the entries it passes shift
+        // the other way by its size.
+        let (block_shift, others_shift) = if position < first {
+            (position - first, moved_count)
+        } else {
+            (position.max(last + 1) - 1 - last, -moved_count)
+        };
+        conn.execute(
+            "UPDATE folder_entries
+             SET position = position + CASE WHEN position BETWEEN ?2 AND ?3 THEN ?4 ELSE ?5 END
+             WHERE folder_id = ?1 AND position BETWEEN ?6 AND ?7",
+            params![
+                folder_id,
+                first,
+                last,
+                block_shift,
+                others_shift,
+                top,
+                bottom
+            ],
+        )?;
+    } else {
         // The moved entries sort between the entries above the line and those below it.
         conn.execute(
             "UPDATE folder_entries SET position = ranked.new_position
@@ -937,6 +964,55 @@ mod tests {
             );
             assert_no_gaps(&conn, ALL_MEDIA);
         }
+    }
+
+    // Entries next to each other move with one shift, and the others are ranked.
+    #[test]
+    fn a_block_and_scattered_entries_move_up_and_down_without_gaps() {
+        let cases: [(&[usize], i64, &[&str]); 10] = [
+            (&[1, 2], 0, &["b", "c", "a", "d", "e"]),
+            (&[3, 4], 1, &["a", "d", "e", "b", "c"]),
+            (&[0, 1], 5, &["c", "d", "e", "a", "b"]),
+            (&[1, 2], 4, &["a", "d", "b", "c", "e"]),
+            (&[1, 2, 3], 1, &["a", "b", "c", "d", "e"]),
+            (&[1, 2, 3], 4, &["a", "b", "c", "d", "e"]),
+            (&[2, 3], 2, &["a", "b", "c", "d", "e"]),
+            (&[0, 2], 5, &["b", "d", "e", "a", "c"]),
+            (&[2, 4], 0, &["c", "e", "a", "b", "d"]),
+            (&[0, 3, 4], 2, &["b", "a", "d", "e", "c"]),
+        ];
+        for (moved, position, expected) in cases {
+            let (_dir, conn) = test_db();
+            let ids = five_songs(&conn);
+            let moved_ids: Vec<i64> = moved.iter().rev().map(|index| ids[*index]).collect();
+
+            let in_order = move_to(&conn, ALL_MEDIA, &moved_ids, position).unwrap();
+
+            let order: Vec<i64> = moved.iter().map(|index| ids[*index]).collect();
+            assert_eq!(in_order, order, "{moved:?} to {position}");
+            assert_eq!(
+                songs_of(&conn, ALL_MEDIA),
+                expected,
+                "{moved:?} to {position}"
+            );
+            assert_no_gaps(&conn, ALL_MEDIA);
+        }
+    }
+
+    #[test]
+    fn a_block_move_only_touches_the_entries_between_the_old_and_the_new_place() {
+        let (_dir, conn) = test_db();
+        let ids = five_songs(&conn);
+        conn.execute(
+            "UPDATE folder_entries SET position = position + 100 WHERE id = ?1",
+            [ids[4]],
+        )
+        .unwrap();
+
+        move_to(&conn, ALL_MEDIA, &[ids[2], ids[3]], 1).unwrap();
+
+        let after: Vec<i64> = ids.iter().map(|id| position_of(&conn, *id)).collect();
+        assert_eq!(after, [0, 3, 1, 2, 104]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Folder changes: create, rename, move, delete, and merging folders whose names clash.
 
 use streamline_db::folders::{self, ALL_MEDIA, Folder};
-use streamline_db::{Connection, Error, folder_entries};
+use streamline_db::{Connection, Error, folder_entries, pending_imports};
 use uuid::Uuid;
 
 use crate::{Changed, Library, now_millis};
@@ -177,8 +177,9 @@ fn is_inside(conn: &Connection, folder_id: &str, outer_id: &str) -> Result<bool,
 }
 
 /// Puts the items of `source_id` at the bottom of `target_id`, merges each subfolder into the
-/// subfolder of the target with its name or moves it there, and deletes `source_id`. Adds the
-/// lists it changed to `lists`. The two folders must not be inside each other.
+/// subfolder of the target with its name or moves it there, and deletes `source_id`. Imports
+/// into `source_id` go on in `target_id`. Adds the lists it changed to `lists`. The two folders
+/// must not be inside each other.
 fn merge(
     conn: &Connection,
     source_id: &str,
@@ -206,6 +207,7 @@ fn merge(
             }
         }
     }
+    pending_imports::follow_merge(conn, source_id, target_id)?;
     folders::delete(conn, source_id)?;
     lists.push(source_id.to_owned());
     Ok(())
@@ -217,6 +219,7 @@ mod tests {
 
     use streamline_db::Error;
     use streamline_db::folders::{self, ALL_MEDIA, Folder};
+    use streamline_db::pending_imports::{self, ImportedFolder};
 
     use super::OnNameClash::{Merge, Refuse};
     use crate::testing::TestLibrary;
@@ -542,6 +545,44 @@ mod tests {
         assert_eq!(merged_into, shows.show);
         assert_merged(&test, &shows);
         assert_eq!(folder(&test, &shows.old).unwrap().name, "Old");
+    }
+
+    #[test]
+    fn an_import_into_a_merged_folder_goes_on_in_the_folder_it_merged_into() {
+        let test = TestLibrary::new();
+        let shows = shows(&test);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (old_show, old_jingles) = (shows.old_show.clone(), shows.old_jingles.clone());
+        test.write(move |conn| {
+            let import_id = pending_imports::create(conn, &old_show, true, None, &[])?;
+            pending_imports::set_imported_folder(conn, import_id, "/disk/show", &old_show)?;
+            pending_imports::set_imported_folder(conn, import_id, "/disk/jingles", &old_jingles)?;
+            sender.send(import_id).unwrap();
+            Ok(())
+        });
+        let import_id = receiver.recv().unwrap();
+
+        test.library
+            .move_folder(&shows.old_show, None, Merge)
+            .unwrap();
+
+        let import = pending_imports::get(&test.reader, import_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(import.target_folder_id, shows.show);
+        let imported = |disk_path| {
+            pending_imports::imported_folder(&test.reader, import_id, disk_path)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            imported("/disk/show"),
+            ImportedFolder::Folder(shows.show.clone())
+        );
+        assert_eq!(
+            imported("/disk/jingles"),
+            ImportedFolder::Folder(shows.jingles.clone())
+        );
     }
 
     #[test]

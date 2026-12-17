@@ -84,6 +84,57 @@ pub fn insert(
     Ok(ids)
 }
 
+/// Moves the entries with these ids to `position` of the same folder, and returns how many
+/// were moved. `position` is a line in the list as it is before the move, from 0 (the top) to
+/// the number of entries (the bottom). The moved entries keep their order among themselves,
+/// whatever the order of `entry_ids`, and the others keep theirs. The entries keep their ids.
+/// An id that is not an entry of this folder is skipped. A position outside the list is
+/// refused with [`Error::PositionOutOfRange`]. To move entries to another folder, remove them
+/// and insert their songs there.
+pub fn move_to(
+    conn: &Connection,
+    folder_id: &str,
+    entry_ids: &[i64],
+    position: i64,
+) -> Result<usize, Error> {
+    let length = count(conn, folder_id)?;
+    if position < 0 || position > length {
+        return Err(Error::PositionOutOfRange { position, length });
+    }
+    let entry_ids_json = format!(
+        "[{}]",
+        entry_ids
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let moved: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM folder_entries
+         WHERE folder_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
+        params![folder_id, entry_ids_json],
+        |row| row.get(0),
+    )?;
+    if moved > 0 {
+        // The moved entries sort between the entries above the line and those below it.
+        conn.execute(
+            "UPDATE folder_entries SET position = ranked.new_position
+             FROM (
+                 SELECT id, ROW_NUMBER() OVER (
+                     ORDER BY
+                         CASE WHEN id IN (SELECT value FROM json_each(?2)) THEN ?3 - 0.5
+                              ELSE position END,
+                         position
+                 ) - 1 AS new_position
+                 FROM folder_entries WHERE folder_id = ?1
+             ) AS ranked
+             WHERE folder_entries.id = ranked.id AND folder_entries.position != ranked.new_position",
+            params![folder_id, entry_ids_json, position],
+        )?;
+    }
+    Ok(moved as usize)
+}
+
 /// Removes the entries with these ids from the folder, and returns how many were removed. An
 /// id that is not an entry of this folder is skipped. The songs stay, and so do their entries
 /// in other folders: use [`remove_songs`] to take a song out of the library.
@@ -313,6 +364,126 @@ mod tests {
         assert_no_gaps(&reader, ALL_MEDIA);
     }
 
+    fn entry_ids_of(conn: &Connection, folder_id: &str) -> Vec<i64> {
+        list(conn, folder_id, 0, 1_000_000)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    fn five_songs(conn: &Connection) -> Vec<i64> {
+        add_songs(conn, &["a", "b", "c", "d", "e"]);
+        insert(conn, ALL_MEDIA, 0, &["a", "b", "c", "d", "e"]).unwrap()
+    }
+
+    #[test]
+    fn entries_move_to_the_top_the_middle_and_the_bottom_without_gaps() {
+        let cases: [(&[usize], i64, &[&str]); 8] = [
+            (&[4], 0, &["e", "a", "b", "c", "d"]),
+            (&[0], 3, &["b", "c", "a", "d", "e"]),
+            (&[0], 5, &["b", "c", "d", "e", "a"]),
+            (&[3], 1, &["a", "d", "b", "c", "e"]),
+            (&[1, 3], 0, &["b", "d", "a", "c", "e"]),
+            (&[1, 3], 5, &["a", "c", "e", "b", "d"]),
+            (&[0, 4], 2, &["b", "a", "e", "c", "d"]),
+            (&[0, 1, 2, 3, 4], 2, &["a", "b", "c", "d", "e"]),
+        ];
+        for (moved, position, expected) in cases {
+            let (_dir, conn) = test_db();
+            let ids = five_songs(&conn);
+            let moved_ids: Vec<i64> = moved.iter().map(|index| ids[*index]).collect();
+
+            let count = move_to(&conn, ALL_MEDIA, &moved_ids, position).unwrap();
+
+            assert_eq!(count, moved.len(), "{moved:?} to {position}");
+            assert_eq!(
+                songs_of(&conn, ALL_MEDIA),
+                expected,
+                "{moved:?} to {position}"
+            );
+            assert_no_gaps(&conn, ALL_MEDIA);
+        }
+    }
+
+    #[test]
+    fn a_move_next_to_the_entry_changes_nothing() {
+        let (_dir, conn) = test_db();
+        let ids = five_songs(&conn);
+
+        for position in [2, 3] {
+            move_to(&conn, ALL_MEDIA, &[ids[2]], position).unwrap();
+
+            assert_eq!(songs_of(&conn, ALL_MEDIA), ["a", "b", "c", "d", "e"]);
+        }
+    }
+
+    #[test]
+    fn moved_entries_keep_their_ids_and_their_order_among_themselves() {
+        let (_dir, conn) = test_db();
+        let ids = five_songs(&conn);
+
+        move_to(&conn, ALL_MEDIA, &[ids[3], ids[1], ids[3]], 0).unwrap();
+
+        assert_eq!(songs_of(&conn, ALL_MEDIA), ["b", "d", "a", "c", "e"]);
+        assert_eq!(
+            entry_ids_of(&conn, ALL_MEDIA),
+            [ids[1], ids[3], ids[0], ids[2], ids[4]]
+        );
+    }
+
+    #[test]
+    fn moving_skips_entries_of_other_folders_and_unknown_ids_and_leaves_other_folders_alone() {
+        let (_dir, conn) = test_db();
+        let all = five_songs(&conn);
+        add_folder(&conn, "pop");
+        let pop = insert(&conn, "pop", 0, &["a", "b", "c"]).unwrap();
+
+        let moved = move_to(&conn, "pop", &[pop[2], all[0], 9_999], 0).unwrap();
+
+        assert_eq!(moved, 1);
+        assert_eq!(songs_of(&conn, "pop"), ["c", "a", "b"]);
+        assert_eq!(songs_of(&conn, ALL_MEDIA), ["a", "b", "c", "d", "e"]);
+        assert_eq!(move_to(&conn, "pop", &[], 1).unwrap(), 0);
+        assert_eq!(move_to(&conn, "pop", &[9_999], 1).unwrap(), 0);
+        assert_eq!(songs_of(&conn, "pop"), ["c", "a", "b"]);
+        assert_no_gaps(&conn, "pop");
+    }
+
+    #[test]
+    fn a_move_to_a_position_outside_the_list_is_refused_and_changes_nothing() {
+        let (_dir, conn) = test_db();
+        let ids = five_songs(&conn);
+
+        for position in [-1, 6, 100] {
+            let refused = move_to(&conn, ALL_MEDIA, &[ids[0]], position);
+            assert!(
+                matches!(
+                    refused,
+                    Err(Error::PositionOutOfRange {
+                        position: refused_position,
+                        length: 5
+                    }) if refused_position == position
+                ),
+                "position {position}"
+            );
+        }
+        assert_eq!(songs_of(&conn, ALL_MEDIA), ["a", "b", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn a_song_that_is_in_a_folder_twice_moves_one_entry() {
+        let (_dir, conn) = test_db();
+        add_songs(&conn, &["a", "b"]);
+        add_folder(&conn, "pop");
+        let ids = insert(&conn, "pop", 0, &["a", "b", "a"]).unwrap();
+
+        move_to(&conn, "pop", &[ids[2]], 0).unwrap();
+
+        assert_eq!(songs_of(&conn, "pop"), ["a", "a", "b"]);
+        assert_eq!(entry_ids_of(&conn, "pop"), [ids[2], ids[0], ids[1]]);
+    }
+
     #[test]
     fn a_folder_that_is_not_there_is_refused() {
         let (_dir, conn) = test_db();
@@ -537,6 +708,23 @@ mod tests {
         let gone = ["s0", "s70000", "s99999", "s100150"];
         remove_songs(&conn, &gone).unwrap();
         expected.retain(|id| !gone.contains(&id.as_str()));
+        assert_eq!(songs_of(&conn, ALL_MEDIA), expected);
+        assert_no_gaps(&conn, ALL_MEDIA);
+
+        let entries = list(&conn, ALL_MEDIA, 0, 200_000).unwrap();
+        let moved = [entries[60_000].id, entries[entries.len() - 1].id];
+        assert_eq!(move_to(&conn, ALL_MEDIA, &moved, 0).unwrap(), 2);
+        let last_song = expected.pop().unwrap();
+        let middle_song = expected.remove(60_000);
+        expected.splice(0..0, [middle_song, last_song]);
+        assert_eq!(songs_of(&conn, ALL_MEDIA), expected);
+        assert_no_gaps(&conn, ALL_MEDIA);
+
+        let entries = list(&conn, ALL_MEDIA, 0, 2).unwrap();
+        let moved = [entries[0].id, entries[1].id];
+        assert_eq!(move_to(&conn, ALL_MEDIA, &moved, 50_000).unwrap(), 2);
+        let first_songs: Vec<String> = expected.drain(..2).collect();
+        expected.splice(49_998..49_998, first_songs);
         assert_eq!(songs_of(&conn, ALL_MEDIA), expected);
         assert_no_gaps(&conn, ALL_MEDIA);
     }

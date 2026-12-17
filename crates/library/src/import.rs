@@ -505,22 +505,11 @@ fn add(shared: &Shared, import_id: i64, halt: &Halt<'_>) -> Result<Outcome, Erro
         progress.total = Some(files.len());
         progress.done = done;
     });
-    let remaining = &files[done..];
-    // The last batch also forgets the add, so there is one when nothing is left.
-    let count = remaining.len().div_ceil(BATCH_SIZE).max(1);
-    let added_at = now_millis();
     let mut batches = Batches::new(shared, import_id, halt, import.done_through.clone());
-    for index in 0..count {
-        if halt.is_set() || !batches.going() {
-            break;
-        }
-        let chunk = &remaining[index * BATCH_SIZE..remaining.len().min((index + 1) * BATCH_SIZE)];
-        let Some(files) = read(shared, chunk, added_at, halt)? else {
-            break;
-        };
-        batches.add(files, index + 1 == count)?;
-    }
+    let queued = batches.queue_all(&files[done..]);
+    // The batches in the queue commit also when a later one fails, so their progress counts.
     batches.wait_for_commits();
+    queued?;
     Ok(batches.outcome())
 }
 
@@ -1013,6 +1002,25 @@ impl<'a> Batches<'a> {
         }
     }
 
+    /// Reads the files and queues them in batches, until the add halts or a batch was not
+    /// written.
+    fn queue_all(&mut self, files: &[FoundFile]) -> Result<(), Error> {
+        // The last batch also forgets the add, so there is one when nothing is left.
+        let count = files.len().div_ceil(BATCH_SIZE).max(1);
+        let added_at = now_millis();
+        for index in 0..count {
+            if self.halt.is_set() || !self.going() {
+                break;
+            }
+            let chunk = &files[index * BATCH_SIZE..files.len().min((index + 1) * BATCH_SIZE)];
+            let Some(batch_files) = read(self.shared, chunk, added_at, self.halt)? else {
+                break;
+            };
+            self.add(batch_files, index + 1 == count)?;
+        }
+        Ok(())
+    }
+
     /// Queues a batch of files. The last one also forgets the add.
     fn add(&mut self, files: Vec<BatchFile>, last: bool) -> Result<(), Error> {
         let after = self.done_through.clone();
@@ -1116,6 +1124,7 @@ mod tests {
 
     use lofty::config::WriteOptions;
     use lofty::tag::{Accessor, Tag, TagExt, TagType};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use serde_json::{Value, json};
     use streamline_core::pool::{BackgroundPool, CancelToken, Lane, QueueFull};
     use streamline_core::store::StoreMessage;
@@ -2178,6 +2187,32 @@ mod tests {
             test.paths_of(ALL_MEDIA),
             ["/m/y.mp3".to_owned(), "/m/x.mp3".to_owned(), f0, f1, f2]
         );
+    }
+
+    #[test]
+    fn a_read_that_fails_after_a_batch_was_queued_still_publishes_that_batch() {
+        let test = TestLibrary::new();
+        let files = numbered_files(&test, BATCH_SIZE + 1);
+        let reads = AtomicUsize::new(0);
+        // The look-up of the songs of the second batch fails.
+        test.library
+            .shared
+            .reader()
+            .authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "songs",
+                    column_name: "file_mtime",
+                } if reads.fetch_add(1, Ordering::SeqCst) == 1 => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+        let subscription = test.subscribe();
+
+        test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
+        let imports = test.wait_for_imports(&subscription, |imports| in_state(imports, "failed"));
+
+        assert_eq!(imports[0]["done"], BATCH_SIZE);
+        assert_eq!(test.paths_of(ALL_MEDIA), files[..BATCH_SIZE]);
     }
 
     #[test]

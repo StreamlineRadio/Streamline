@@ -1,5 +1,9 @@
 //! The `folders` table: the virtual folder tree.
 
+use std::cmp::Ordering;
+use std::iter::Peekable;
+use std::str::Chars;
+
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 
 use crate::Error;
@@ -128,14 +132,65 @@ pub fn find_child(
         .optional()?)
 }
 
-/// Every folder of the tree, which is every folder but [`ALL_MEDIA`], ordered by name.
+/// Every folder of the tree, which is every folder but [`ALL_MEDIA`], ordered by name ignoring
+/// capitals, with the numbers in it by value: "Hour 2" comes before "Hour 10".
 pub fn list(conn: &Connection) -> Result<Vec<Folder>, Error> {
-    let mut statement =
-        conn.prepare("SELECT * FROM folders WHERE id != ?1 ORDER BY name_key, id")?;
-    let folders = statement
-        .query_map([ALL_MEDIA], from_row)?
+    let mut statement = conn.prepare("SELECT *, name_key FROM folders WHERE id != ?1")?;
+    let mut keyed: Vec<(String, Folder)> = statement
+        .query_map([ALL_MEDIA], |row| {
+            Ok((row.get("name_key")?, from_row(row)?))
+        })?
         .collect::<Result<_, _>>()?;
-    Ok(folders)
+    keyed.sort_by(|(key, folder), (other_key, other_folder)| {
+        natural_cmp(key, other_key)
+            .then_with(|| key.cmp(other_key))
+            .then_with(|| folder.id.cmp(&other_folder.id))
+    });
+    Ok(keyed.into_iter().map(|(_, folder)| folder).collect())
+}
+
+/// Compares text, with each run of ASCII digits taken as a number of any size.
+fn natural_cmp(left: &str, right: &str) -> Ordering {
+    let mut left = left.chars().peekable();
+    let mut right = right.chars().peekable();
+    loop {
+        match (left.peek().copied(), right.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(left_char), Some(right_char))
+                if left_char.is_ascii_digit() && right_char.is_ascii_digit() =>
+            {
+                let left_number = take_number(&mut left);
+                let right_number = take_number(&mut right);
+                let order = left_number
+                    .len()
+                    .cmp(&right_number.len())
+                    .then_with(|| left_number.cmp(&right_number));
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+            (Some(left_char), Some(right_char)) => {
+                if left_char != right_char {
+                    return left_char.cmp(&right_char);
+                }
+                left.next();
+                right.next();
+            }
+        }
+    }
+}
+
+/// Takes the digits at the front, without the zeros that lead them.
+fn take_number(characters: &mut Peekable<Chars<'_>>) -> String {
+    let mut number = String::new();
+    while let Some(digit) = characters.next_if(char::is_ascii_digit) {
+        if digit != '0' || !number.is_empty() {
+            number.push(digit);
+        }
+    }
+    number
 }
 
 fn name_taken(err: rusqlite::Error) -> Error {
@@ -207,6 +262,44 @@ mod tests {
 
         assert_eq!(ids(list(&conn).unwrap()), ["a", "b"]);
         assert!(get(&conn, ALL_MEDIA).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_tree_is_listed_by_name_with_numbers_by_value() {
+        let (_dir, conn) = test_db();
+        let names = [
+            "Hour 10", "hour 2", "Hour", "Hour 1", "Hour 02", "Hour 100", "Hour 9", "Jingles",
+            "Hour 1 b", "Hour 1 a",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
+        }
+
+        let listed: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "Hour", "Hour 1", "Hour 1 a", "Hour 1 b", "Hour 02", "hour 2", "Hour 9", "Hour 10",
+                "Hour 100", "Jingles"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_number_of_any_size_is_compared_by_value() {
+        let (_dir, conn) = test_db();
+        let big = "9".repeat(40);
+        let bigger = format!("1{}", "0".repeat(40));
+        create(&conn, &folder("big", None, &format!("Show {bigger}"))).unwrap();
+        create(&conn, &folder("small", None, &format!("Show {big}"))).unwrap();
+        create(&conn, &folder("none", None, "Show")).unwrap();
+
+        assert_eq!(ids(list(&conn).unwrap()), ["none", "small", "big"]);
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! The `songs` table: the music library.
+//! The `songs` table: every item that was ever added. An item is in the library while it has an
+//! entry in `all-media`. One without entries was removed, and keeps its play count.
 
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use sha2::{Digest, Sha256};
@@ -24,6 +25,7 @@ pub struct Song {
     pub added_at: i64,
     pub last_played_at: Option<i64>,
     pub play_count: u32,
+    /// The last check could not open the file.
     pub missing: bool,
     /// The song id the cached peaks were made for, once the analysis pass has run. A file that
     /// changed has a new id, so its old key no longer matches.

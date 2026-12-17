@@ -1,4 +1,5 @@
-//! Schema v1, ported from the Electron `schema.spec.ts`.
+//! The schema as the migrations leave it. The v1 tests are ported from the Electron
+//! `schema.spec.ts`.
 
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -24,7 +25,6 @@ fn v1_creates_the_inc_1_tables() {
 
     for table in [
         "songs",
-        "library_folders",
         "layouts",
         "module_instances",
         "encoder_configs",
@@ -188,4 +188,309 @@ fn runs_migration_twice_without_error() {
     let (_dir, mut conn) = test_db();
 
     assert_eq!(migrate(&mut conn).unwrap(), None);
+}
+
+fn insert_song(conn: &Connection, id: &str) {
+    conn.execute(
+        "INSERT INTO songs (id, path, file_size, file_mtime, added_at) VALUES (?1, ?2, 1, 1, 0)",
+        rusqlite::params![id, format!("/music/{id}.mp3")],
+    )
+    .unwrap();
+}
+
+fn insert_folder(conn: &Connection, id: &str, parent_id: Option<&str>, name_key: &str) {
+    insert_folder_checked(conn, id, parent_id, name_key).unwrap();
+}
+
+fn insert_folder_checked(
+    conn: &Connection,
+    id: &str,
+    parent_id: Option<&str>,
+    name_key: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO folders (id, parent_id, name, name_key, created_at) VALUES (?1, ?2, ?3, ?3, 0)",
+        rusqlite::params![id, parent_id, name_key],
+    )
+}
+
+fn insert_entry(conn: &Connection, folder_id: &str, song_id: &str, position: i64) -> i64 {
+    insert_entry_checked(conn, folder_id, song_id, position).unwrap();
+    conn.last_insert_rowid()
+}
+
+fn insert_entry_checked(
+    conn: &Connection,
+    folder_id: &str,
+    song_id: &str,
+    position: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO folder_entries (folder_id, song_id, position) VALUES (?1, ?2, ?3)",
+        rusqlite::params![folder_id, song_id, position],
+    )
+}
+
+fn count(conn: &Connection, table: &str) -> i64 {
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn v4_replaces_library_folders_with_the_folder_tables() {
+    let (_dir, conn) = test_db();
+
+    assert!(!conn.table_exists(Some("main"), "library_folders").unwrap());
+    for table in [
+        "folders",
+        "folder_entries",
+        "pending_imports",
+        "pending_import_paths",
+        "pending_import_folders",
+    ] {
+        assert!(
+            conn.table_exists(Some("main"), table).unwrap(),
+            "{table} is missing"
+        );
+    }
+}
+
+#[test]
+fn v4_adds_the_fixed_all_media_folder_and_nothing_else() {
+    let (_dir, conn) = test_db();
+
+    let (id, parent_id): (String, Option<String>) = conn
+        .query_row("SELECT id, parent_id FROM folders", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((id.as_str(), parent_id), ("all-media", None));
+    assert_eq!(count(&conn, "folder_entries"), 0);
+}
+
+#[test]
+fn folder_names_are_unique_per_parent_at_the_top_level_too() {
+    let (_dir, conn) = test_db();
+    insert_folder(&conn, "pop", None, "pop");
+    insert_folder(&conn, "rock", None, "rock");
+
+    assert!(insert_folder_checked(&conn, "pop-2", None, "pop").is_err());
+    insert_folder(&conn, "pop-sub", Some("pop"), "live");
+    assert!(insert_folder_checked(&conn, "pop-sub-2", Some("pop"), "live").is_err());
+    insert_folder(&conn, "rock-sub", Some("rock"), "live");
+}
+
+#[test]
+fn a_folder_needs_an_existing_parent() {
+    let (_dir, conn) = test_db();
+
+    assert!(insert_folder_checked(&conn, "pop", Some("nope"), "pop").is_err());
+}
+
+#[test]
+fn deleting_a_folder_removes_its_subtree_and_entries_and_keeps_the_songs() {
+    let (_dir, conn) = test_db();
+    insert_song(&conn, "a");
+    insert_song(&conn, "b");
+    insert_folder(&conn, "pop", None, "pop");
+    insert_folder(&conn, "live", Some("pop"), "live");
+    insert_folder(&conn, "rock", None, "rock");
+    insert_entry(&conn, "all-media", "a", 0);
+    insert_entry(&conn, "pop", "a", 0);
+    insert_entry(&conn, "live", "b", 0);
+    insert_entry(&conn, "rock", "b", 0);
+
+    conn.execute("DELETE FROM folders WHERE id = 'pop'", [])
+        .unwrap();
+
+    let folders: Vec<String> = conn
+        .prepare("SELECT id FROM folders ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(folders, ["all-media", "rock"]);
+    assert_eq!(count(&conn, "folder_entries"), 2);
+    assert_eq!(count(&conn, "songs"), 2);
+}
+
+#[test]
+fn entries_need_an_existing_folder_and_song() {
+    let (_dir, conn) = test_db();
+    insert_song(&conn, "a");
+
+    assert!(insert_entry_checked(&conn, "nope", "a", 0).is_err());
+    assert!(insert_entry_checked(&conn, "all-media", "nope", 0).is_err());
+}
+
+#[test]
+fn a_song_that_gets_a_new_id_keeps_its_entries() {
+    let (_dir, conn) = test_db();
+    insert_song(&conn, "old");
+    insert_folder(&conn, "pop", None, "pop");
+    insert_entry(&conn, "all-media", "old", 0);
+    insert_entry(&conn, "pop", "old", 0);
+
+    conn.execute("UPDATE songs SET id = 'new' WHERE id = 'old'", [])
+        .unwrap();
+
+    let moved: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM folder_entries WHERE song_id = 'new'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(moved, 2);
+}
+
+#[test]
+fn all_media_holds_a_song_once_and_other_folders_allow_doubles() {
+    let (_dir, conn) = test_db();
+    insert_song(&conn, "a");
+    insert_folder(&conn, "pop", None, "pop");
+
+    insert_entry(&conn, "all-media", "a", 0);
+    assert!(insert_entry_checked(&conn, "all-media", "a", 1).is_err());
+    insert_entry(&conn, "pop", "a", 0);
+    insert_entry(&conn, "pop", "a", 1);
+}
+
+#[test]
+fn entry_ids_are_never_reused() {
+    let (_dir, conn) = test_db();
+    insert_song(&conn, "a");
+    let first = insert_entry(&conn, "all-media", "a", 0);
+    conn.execute("DELETE FROM folder_entries", []).unwrap();
+
+    let second = insert_entry(&conn, "all-media", "a", 0);
+
+    assert!(second > first);
+}
+
+fn insert_pending_import(
+    conn: &Connection,
+    target_folder_id: &str,
+    before_entry_id: Option<i64>,
+    last_entry_id: Option<i64>,
+) -> i64 {
+    conn.execute(
+        "INSERT INTO pending_imports (target_folder_id, before_entry_id, last_entry_id)
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![target_folder_id, before_entry_id, last_entry_id],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+fn spot(conn: &Connection, import_id: i64) -> (Option<i64>, Option<i64>) {
+    conn.query_row(
+        "SELECT before_entry_id, last_entry_id FROM pending_imports WHERE id = ?1",
+        [import_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_spot_of_a_pending_import_becomes_empty_when_its_item_goes() {
+    let (_dir, conn) = test_db();
+    insert_song(&conn, "a");
+    insert_song(&conn, "b");
+    let below = insert_entry(&conn, "all-media", "a", 0);
+    let last = insert_entry(&conn, "all-media", "b", 1);
+    let import_id = insert_pending_import(&conn, "all-media", Some(below), Some(last));
+
+    conn.execute("DELETE FROM folder_entries WHERE id = ?1", [below])
+        .unwrap();
+    assert_eq!(spot(&conn, import_id), (None, Some(last)));
+
+    conn.execute("DELETE FROM folder_entries WHERE id = ?1", [last])
+        .unwrap();
+    assert_eq!(spot(&conn, import_id), (None, None));
+}
+
+#[test]
+fn the_spot_becomes_empty_when_the_folder_of_its_item_is_deleted() {
+    let (_dir, conn) = test_db();
+    insert_song(&conn, "a");
+    insert_folder(&conn, "pop", None, "pop");
+    let entry = insert_entry(&conn, "pop", "a", 0);
+    let import_id = insert_pending_import(&conn, "all-media", Some(entry), None);
+
+    conn.execute("DELETE FROM folders WHERE id = 'pop'", [])
+        .unwrap();
+
+    assert_eq!(spot(&conn, import_id), (None, None));
+}
+
+#[test]
+fn deleting_the_target_folder_removes_the_pending_import_with_its_paths_and_folders() {
+    let (_dir, conn) = test_db();
+    insert_folder(&conn, "pop", None, "pop");
+    insert_folder(&conn, "made", Some("pop"), "made");
+    let import_id = insert_pending_import(&conn, "pop", None, None);
+    conn.execute(
+        "INSERT INTO pending_import_paths (import_id, path) VALUES (?1, '/music')",
+        [import_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pending_import_folders (import_id, disk_path, folder_id)
+         VALUES (?1, '/music', 'made')",
+        [import_id],
+    )
+    .unwrap();
+
+    conn.execute("DELETE FROM folders WHERE id = 'pop'", [])
+        .unwrap();
+
+    assert_eq!(count(&conn, "pending_imports"), 0);
+    assert_eq!(count(&conn, "pending_import_paths"), 0);
+    assert_eq!(count(&conn, "pending_import_folders"), 0);
+}
+
+#[test]
+fn a_folder_the_import_made_is_remembered_as_gone_when_it_is_deleted() {
+    let (_dir, conn) = test_db();
+    insert_folder(&conn, "made", None, "made");
+    let import_id = insert_pending_import(&conn, "all-media", None, None);
+    conn.execute(
+        "INSERT INTO pending_import_folders (import_id, disk_path, folder_id)
+         VALUES (?1, '/music', 'made')",
+        [import_id],
+    )
+    .unwrap();
+
+    conn.execute("DELETE FROM folders WHERE id = 'made'", [])
+        .unwrap();
+
+    let folder_id: Option<String> = conn
+        .query_row(
+            "SELECT folder_id FROM pending_import_folders WHERE disk_path = '/music'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(folder_id, None);
+}
+
+#[test]
+fn a_picked_path_names_a_folder_or_merges_not_both() {
+    let (_dir, conn) = test_db();
+    let import_id = insert_pending_import(&conn, "all-media", None, None);
+    let insert = "INSERT INTO pending_import_paths (import_id, path, folder_name, merge)
+                  VALUES (?1, '/music', ?2, ?3)";
+
+    conn.execute(insert, rusqlite::params![import_id, "Pop (1)", false])
+        .unwrap();
+    conn.execute(insert, rusqlite::params![import_id, None::<String>, true])
+        .unwrap();
+    assert!(
+        conn.execute(insert, rusqlite::params![import_id, "Pop (1)", true])
+            .is_err()
+    );
 }

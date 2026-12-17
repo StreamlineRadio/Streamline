@@ -109,13 +109,17 @@ pub fn move_to(
             .collect::<Vec<_>>()
             .join(",")
     );
-    let moved: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM folder_entries
-         WHERE folder_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
+    // The unary plus keeps SQLite from scanning the whole folder: it looks the ids up instead.
+    let (moved, first, last): (i64, Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT COUNT(*), MIN(position), MAX(position) FROM folder_entries
+         WHERE id IN (SELECT value FROM json_each(?2)) AND +folder_id = ?1",
         params![folder_id, entry_ids_json],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    if moved > 0 {
+    if let (Some(first), Some(last)) = (first, last) {
+        // Only the entries between the moved ones and the line change place.
+        let top = position.min(first);
+        let bottom = (position - 1).max(last);
         // The moved entries sort between the entries above the line and those below it.
         conn.execute(
             "UPDATE folder_entries SET position = ranked.new_position
@@ -125,11 +129,12 @@ pub fn move_to(
                          CASE WHEN id IN (SELECT value FROM json_each(?2)) THEN ?3 - 0.5
                               ELSE position END,
                          position
-                 ) - 1 AS new_position
-                 FROM folder_entries WHERE folder_id = ?1
+                 ) - 1 + ?4 AS new_position
+                 FROM folder_entries
+                 WHERE folder_id = ?1 AND position BETWEEN ?4 AND ?5
              ) AS ranked
              WHERE folder_entries.id = ranked.id AND folder_entries.position != ranked.new_position",
-            params![folder_id, entry_ids_json, position],
+            params![folder_id, entry_ids_json, position, top, bottom],
         )?;
     }
     Ok(moved as usize)
@@ -372,6 +377,15 @@ mod tests {
             .collect()
     }
 
+    fn position_of(conn: &Connection, entry_id: i64) -> i64 {
+        conn.query_row(
+            "SELECT position FROM folder_entries WHERE id = ?1",
+            [entry_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
     fn five_songs(conn: &Connection) -> Vec<i64> {
         add_songs(conn, &["a", "b", "c", "d", "e"]);
         insert(conn, ALL_MEDIA, 0, &["a", "b", "c", "d", "e"]).unwrap()
@@ -404,6 +418,23 @@ mod tests {
             );
             assert_no_gaps(&conn, ALL_MEDIA);
         }
+    }
+
+    #[test]
+    fn a_small_move_only_touches_the_entries_between_the_old_and_the_new_place() {
+        let (_dir, conn) = test_db();
+        let ids = five_songs(&conn);
+        conn.execute(
+            "UPDATE folder_entries SET position = position + 100 WHERE id IN (?1, ?2)",
+            [ids[0], ids[4]],
+        )
+        .unwrap();
+        let before: Vec<i64> = ids.iter().map(|id| position_of(&conn, *id)).collect();
+
+        move_to(&conn, ALL_MEDIA, &[ids[1]], 3).unwrap();
+
+        let after: Vec<i64> = ids.iter().map(|id| position_of(&conn, *id)).collect();
+        assert_eq!(after, [before[0], 2, 1, before[3], before[4]]);
     }
 
     #[test]

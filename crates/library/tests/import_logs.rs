@@ -93,16 +93,15 @@ fn warnings_have_no_path_of_the_user() {
         .unwrap();
     wait_for_state(&subscription, "failed");
     let gone = music.join("usb");
-    let (sender, created) = std::sync::mpsc::channel();
     writer
         .write(move |conn| {
-            let paths = [picked(&gone)];
-            pending_imports::create(conn, ALL_MEDIA, false, None, &paths)?;
-            sender.send(()).unwrap();
+            pending_imports::create(conn, ALL_MEDIA, false, None, &[picked(&gone)])?;
             Ok(())
         })
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
         .unwrap();
-    created.recv().unwrap();
     let subscription = store.subscribe(QUEUE_CAPACITY);
     library.continue_imports().unwrap();
     let not_there = library.import(ImportRequest {

@@ -156,10 +156,12 @@ pub fn list(conn: &Connection) -> Result<Vec<Folder>, Error> {
 /// The order names are listed in: folder names, and the text fields "Sort all" sorts by. It
 /// ignores capitals, takes the numbers in a name by value, so "Hour 2" comes before "Hour 10",
 /// and puts an accented letter with its base letter, just after it: "Electro", "Électro",
-/// "Zouk". This is the only place that order is made.
+/// "Zouk". A letter that has no accent mark to drop sorts as the letters it is written as,
+/// just after them too: ø as o, ł as l, đ as d, ß as ss, æ as ae, œ as oe and þ as th. This is
+/// the only place that order is made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameSortKey {
-    /// The name without its accents, in lower case.
+    /// The name without its accents, in lower case, with the letters above written out.
     base: String,
     /// [`name_key`]: breaks a tie between names that only differ in their accents.
     key: String,
@@ -168,13 +170,26 @@ pub struct NameSortKey {
 impl NameSortKey {
     pub fn new(name: &str) -> Self {
         let combining_classes = CanonicalCombiningClassMapBorrowed::new();
-        let base: String = DecomposingNormalizerBorrowed::new_nfd()
+        let mut base = String::with_capacity(name.len());
+        for character in DecomposingNormalizerBorrowed::new_nfd()
             .normalize(name)
             .chars()
             .filter(|character| combining_classes.get_u8(*character) == 0)
-            .collect();
+            .flat_map(char::to_lowercase)
+        {
+            match character {
+                'ø' => base.push('o'),
+                'ł' => base.push('l'),
+                'đ' => base.push('d'),
+                'ß' => base.push_str("ss"),
+                'æ' => base.push_str("ae"),
+                'œ' => base.push_str("oe"),
+                'þ' => base.push_str("th"),
+                other => base.push(other),
+            }
+        }
         Self {
-            base: base.to_lowercase(),
+            base,
             key: name_key(name),
         }
     }
@@ -365,6 +380,68 @@ mod tests {
                 "Ete",
                 "\u{e9}t\u{e9}",
                 "Zouk"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_letter_without_an_accent_mark_sorts_as_the_letters_it_is_written_as() {
+        let (_dir, conn) = test_db();
+        let names = [
+            "Sigur",
+            "R\u{f8}yksopp",
+            "Royksopp",
+            "Rozen",
+            "Royal",
+            "Stra\u{df}e",
+            "Strasse",
+            "Strato",
+            "\u{c6}on",
+            "Aeon",
+            "Afro",
+            "Adam",
+            "\u{141}odz",
+            "Lodz",
+            "\u{152}uvre",
+            "Oeuvre",
+            "\u{110}ura",
+            "Dura",
+            "\u{de}orn",
+            "Thorn",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
+        }
+
+        let listed: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "Adam",
+                "Aeon",
+                "\u{c6}on",
+                "Afro",
+                "Dura",
+                "\u{110}ura",
+                "Lodz",
+                "\u{141}odz",
+                "Oeuvre",
+                "\u{152}uvre",
+                "Royal",
+                "Royksopp",
+                "R\u{f8}yksopp",
+                "Rozen",
+                "Sigur",
+                "Strasse",
+                "Stra\u{df}e",
+                "Strato",
+                "Thorn",
+                "\u{de}orn",
             ]
         );
     }

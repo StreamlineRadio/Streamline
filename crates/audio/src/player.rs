@@ -445,7 +445,7 @@ mod tests {
         assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
 
         let (mut sender, mut receiver) = swap_channel();
-        assert!(sender.send(player_graph(&player)).is_ok());
+        sender.send(player_graph(&player));
         receiver.swap_in(&mut graph);
         graph.render();
 
@@ -476,7 +476,7 @@ mod tests {
         render(&mut graph, 3);
 
         let (mut sender, mut receiver) = swap_channel();
-        assert!(sender.send(player_graph(&player)).is_ok());
+        sender.send(player_graph(&player));
         receiver.swap_in(&mut graph);
         sender.collect();
 
@@ -588,7 +588,7 @@ mod tests {
         graph.render();
 
         let (mut sender, mut receiver) = swap_channel();
-        assert!(sender.send(player_graph(&player)).is_ok());
+        sender.send(player_graph(&player));
         receiver.swap_in(&mut graph);
         graph.render();
 

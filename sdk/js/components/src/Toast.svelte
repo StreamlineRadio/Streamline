@@ -61,9 +61,12 @@
 	let cycle = $state(0);
 	let timer: ReturnType<typeof setTimeout>;
 
+	// A toast that expires in a hidden window would go unseen, so it counts down only while shown.
 	function startTimer() {
 		clearTimeout(timer);
-		if (durationMs !== null) timer = setTimeout(onClose, durationMs);
+		if (durationMs !== null && document.visibilityState === 'visible') {
+			timer = setTimeout(onClose, durationMs);
+		}
 	}
 
 	function resetTimer() {
@@ -76,6 +79,8 @@
 		return () => clearTimeout(timer);
 	});
 </script>
+
+<svelte:document onvisibilitychange={resetTimer} />
 
 <div
 	class="relative flex items-start gap-3 overflow-hidden rounded-lg border py-3 pr-3 pl-4 text-sm shadow-xl {style.surface}"

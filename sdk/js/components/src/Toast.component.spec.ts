@@ -86,6 +86,46 @@ describe('Toast', () => {
 			expect(onClose).toHaveBeenCalledOnce();
 		});
 
+		describe('while the window is not visible', () => {
+			const showWindow = (visibilityState: DocumentVisibilityState) => {
+				vi.spyOn(document, 'visibilityState', 'get').mockReturnValue(visibilityState);
+				document.dispatchEvent(new Event('visibilitychange'));
+			};
+
+			afterEach(() => {
+				vi.restoreAllMocks();
+			});
+
+			it('stops counting down when the window is hidden, and counts from the full time when it is shown again', () => {
+				const onClose = vi.fn();
+				render(Toast, { message: 'Test', type: 'info', onClose, durationMs: 5000 });
+
+				vi.advanceTimersByTime(4000);
+				showWindow('hidden');
+				vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+				expect(onClose).not.toHaveBeenCalled();
+
+				showWindow('visible');
+				vi.advanceTimersByTime(4999);
+				expect(onClose).not.toHaveBeenCalled();
+				vi.advanceTimersByTime(1);
+				expect(onClose).toHaveBeenCalledOnce();
+			});
+
+			it('does not start counting down when it opens in a hidden window', () => {
+				vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+				const onClose = vi.fn();
+				render(Toast, { message: 'Test', type: 'error', onClose, durationMs: 5000 });
+
+				vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+				expect(onClose).not.toHaveBeenCalled();
+
+				showWindow('visible');
+				vi.advanceTimersByTime(5000);
+				expect(onClose).toHaveBeenCalledOnce();
+			});
+		});
+
 		it('stays open without a countdown, even when the pointer enters', async () => {
 			const onClose = vi.fn();
 			const { getByRole } = render(Toast, {

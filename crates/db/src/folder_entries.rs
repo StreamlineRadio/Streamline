@@ -6,11 +6,16 @@
 //! 0 without gaps, so a page of a list is a range lookup. Every function that writes keeps
 //! them that way, so run them inside a transaction, as the writer does.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::path::Path;
 
+use rusqlite::types::FromSql;
 use rusqlite::{Connection, Row, params};
 
 use crate::Error;
+use crate::folders::NameSortKey;
 
 /// A row of the `folder_entries` table. The id is never used again after the entry is gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +56,8 @@ pub fn list(
 /// Adds an entry for each song at `position` of the folder, in the order given, and returns
 /// their ids. The entries from `position` on move down. `position` is from 0 to the number of
 /// entries, which is the bottom; any other position is refused with
-/// [`Error::PositionOutOfRange`]. `all-media` refuses a song that it already holds.
+/// [`Error::PositionOutOfRange`]. `all-media` refuses a song that it already holds with
+/// [`Error::AlreadyInLibrary`].
 pub fn insert(
     conn: &Connection,
     folder_id: &str,
@@ -74,49 +80,58 @@ pub fn insert(
         .prepare("INSERT INTO folder_entries (folder_id, song_id, position) VALUES (?1, ?2, ?3)")?;
     let mut ids = Vec::with_capacity(song_ids.len());
     for (index, song_id) in song_ids.iter().enumerate() {
-        insert.execute(params![
-            folder_id,
-            song_id.as_ref(),
-            position + index as i64
-        ])?;
+        insert
+            .execute(params![
+                folder_id,
+                song_id.as_ref(),
+                position + index as i64
+            ])
+            .map_err(already_in_library)?;
         ids.push(conn.last_insert_rowid());
     }
     Ok(ids)
 }
 
-/// Moves the entries with these ids to `position` of the same folder, and returns how many
-/// were moved. `position` is a line in the list as it is before the move, from 0 (the top) to
+/// Whether every one of the songs has an entry in `all-media`.
+pub fn all_in_library(conn: &Connection, song_ids: &[impl AsRef<str>]) -> Result<bool, Error> {
+    let mut in_library = conn.prepare(
+        "SELECT EXISTS (
+             SELECT 1 FROM folder_entries WHERE song_id = ?1 AND folder_id = 'all-media'
+         )",
+    )?;
+    for song_id in song_ids {
+        if !in_library.query_row([song_id.as_ref()], |row| row.get::<_, bool>(0))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Moves the entries with these ids to `position` of the same folder, and returns the ids of
+/// the entries that moved, in their new order. `position` is a line in the list as it is before the move, from 0 (the top) to
 /// the number of entries (the bottom). The moved entries keep their order among themselves,
 /// whatever the order of `entry_ids`, and the others keep theirs. The entries keep their ids.
 /// An id that is not an entry of this folder is skipped. A position outside the list is
-/// refused with [`Error::PositionOutOfRange`]. To move entries to another folder, remove them
-/// and insert their songs there.
+/// refused with [`Error::PositionOutOfRange`]. To move entries to another folder, use
+/// [`move_to_folder`].
 pub fn move_to(
     conn: &Connection,
     folder_id: &str,
     entry_ids: &[i64],
     position: i64,
-) -> Result<usize, Error> {
+) -> Result<Vec<i64>, Error> {
     let length = count(conn, folder_id)?;
     if position < 0 || position > length {
         return Err(Error::PositionOutOfRange { position, length });
     }
-    let entry_ids_json = format!(
-        "[{}]",
-        entry_ids
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    // The unary plus keeps SQLite from scanning the whole folder: it looks the ids up instead.
-    let (moved, first, last): (i64, Option<i64>, Option<i64>) = conn.query_row(
-        "SELECT COUNT(*), MIN(position), MAX(position) FROM folder_entries
-         WHERE id IN (SELECT value FROM json_each(?2)) AND +folder_id = ?1",
-        params![folder_id, entry_ids_json],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    if let (Some(first), Some(last)) = (first, last) {
+    let entry_ids_json = ids_json(entry_ids);
+    let moved: Vec<(i64, i64)> = conn
+        .prepare(ENTRIES_IN_ORDER)?
+        .query_map(params![folder_id, entry_ids_json], |row| {
+            Ok((row.get("id")?, row.get("position")?))
+        })?
+        .collect::<Result<_, _>>()?;
+    if let (Some((_, first)), Some((_, last))) = (moved.first().copied(), moved.last().copied()) {
         // Only the entries between the moved ones and the line change place.
         let top = position.min(first);
         let bottom = (position - 1).max(last);
@@ -137,7 +152,51 @@ pub fn move_to(
             params![folder_id, entry_ids_json, position, top, bottom],
         )?;
     }
-    Ok(moved as usize)
+    Ok(moved.into_iter().map(|(entry_id, _)| entry_id).collect())
+}
+
+/// The entries of folder `?1` whose ids are in the JSON list `?2`, in the order of the folder.
+/// The unary plus keeps SQLite from scanning the whole folder: it looks the ids up instead.
+const ENTRIES_IN_ORDER: &str = "SELECT id, song_id, position FROM folder_entries
+     WHERE id IN (SELECT value FROM json_each(?2)) AND +folder_id = ?1
+     ORDER BY position";
+
+/// The songs of the folder's entries with these ids, in the order of the folder. An id that is
+/// not an entry of this folder is skipped.
+pub fn song_ids_of(
+    conn: &Connection,
+    folder_id: &str,
+    entry_ids: &[i64],
+) -> Result<Vec<String>, Error> {
+    let song_ids = conn
+        .prepare(ENTRIES_IN_ORDER)?
+        .query_map(params![folder_id, ids_json(entry_ids)], |row| {
+            row.get("song_id")
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(song_ids)
+}
+
+/// Moves the entries with these ids from `from_folder_id` to `position` of another folder, and
+/// returns their new ids. They keep their order among themselves, whatever the order of
+/// `entry_ids`. `position` is from 0 to the number of entries in the other folder. An id that is
+/// not an entry of `from_folder_id` is skipped. A position outside the other folder is refused
+/// with [`Error::PositionOutOfRange`]. Run it inside a transaction, as the writer does, so the
+/// entries never end up in neither or both.
+pub fn move_to_folder(
+    conn: &Connection,
+    from_folder_id: &str,
+    entry_ids: &[i64],
+    to_folder_id: &str,
+    position: i64,
+) -> Result<Vec<i64>, Error> {
+    let length = count(conn, to_folder_id)?;
+    if position < 0 || position > length {
+        return Err(Error::PositionOutOfRange { position, length });
+    }
+    let song_ids = song_ids_of(conn, from_folder_id, entry_ids)?;
+    remove(conn, from_folder_id, entry_ids)?;
+    insert(conn, to_folder_id, position, &song_ids)
 }
 
 /// Removes the entries with these ids from the folder, and returns how many were removed. An
@@ -155,24 +214,194 @@ pub fn remove(conn: &Connection, folder_id: &str, entry_ids: &[i64]) -> Result<u
     Ok(removed)
 }
 
-/// Removes the songs from the library: all their entries, in every folder. Returns how many
-/// entries were removed. The `songs` rows stay, with their play counts.
-pub fn remove_songs(conn: &Connection, song_ids: &[impl AsRef<str>]) -> Result<usize, Error> {
+/// Removes the songs from the library: all their entries, in every folder. Returns the folders
+/// that had an entry, in id order. The `songs` rows stay, with their play counts.
+pub fn remove_songs(conn: &Connection, song_ids: &[impl AsRef<str>]) -> Result<Vec<String>, Error> {
     let mut folders_of =
         conn.prepare("SELECT DISTINCT folder_id FROM folder_entries WHERE song_id = ?1")?;
     let mut delete = conn.prepare("DELETE FROM folder_entries WHERE song_id = ?1")?;
     let mut changed_folders = BTreeSet::new();
-    let mut removed = 0;
     for song_id in song_ids {
         for folder_id in folders_of.query_map([song_id.as_ref()], |row| row.get::<_, String>(0))? {
             changed_folders.insert(folder_id?);
         }
-        removed += delete.execute([song_id.as_ref()])?;
+        delete.execute([song_id.as_ref()])?;
     }
-    for folder_id in changed_folders {
-        renumber(conn, &folder_id)?;
+    for folder_id in &changed_folders {
+        renumber(conn, folder_id)?;
     }
-    Ok(removed)
+    Ok(changed_folders.into_iter().collect())
+}
+
+/// What "Sort all" sorts a list by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortField {
+    Title,
+    Artist,
+    Album,
+    Length,
+    /// The last part of the path.
+    FileName,
+    /// When the song first came into the library.
+    DateAdded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+/// The entry ids of a sorted list, in their order before and after the sort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sorted {
+    pub before: Vec<i64>,
+    pub after: Vec<i64>,
+}
+
+/// Sorts every entry of the folder, and returns the order before and after. Text is compared in
+/// [`NameSortKey`] order. Entries without a value come last in both directions: text that is
+/// empty or only spaces, or no length. Entries with equal values keep their order, and every
+/// entry keeps its id.
+pub fn sort(
+    conn: &Connection,
+    folder_id: &str,
+    field: SortField,
+    direction: SortDirection,
+) -> Result<Sorted, Error> {
+    let text = |text: Option<String>| {
+        text.filter(|text| !text.trim().is_empty())
+            .map(|text| NameSortKey::new(&text))
+    };
+    let (before, after) = match field {
+        SortField::Title => {
+            sorted_ids(conn, folder_id, "title", text, NameSortKey::cmp, direction)?
+        }
+        SortField::Artist => {
+            sorted_ids(conn, folder_id, "artist", text, NameSortKey::cmp, direction)?
+        }
+        SortField::Album => {
+            sorted_ids(conn, folder_id, "album", text, NameSortKey::cmp, direction)?
+        }
+        SortField::FileName => sorted_ids(
+            conn,
+            folder_id,
+            "path",
+            |path: String| Some(NameSortKey::new(file_name(&path))),
+            NameSortKey::cmp,
+            direction,
+        )?,
+        SortField::Length => sorted_ids(
+            conn,
+            folder_id,
+            "duration_sec",
+            |length: Option<f64>| length,
+            f64::total_cmp,
+            direction,
+        )?,
+        SortField::DateAdded => sorted_ids(
+            conn,
+            folder_id,
+            "added_at",
+            |added_at: i64| Some(added_at),
+            i64::cmp,
+            direction,
+        )?,
+    };
+    set_order(conn, folder_id, &after)?;
+    Ok(Sorted { before, after })
+}
+
+/// Puts the folder's entries back in the order `before`, if they are still in the order
+/// `sorted` that a sort left them in. Returns false and changes nothing once the list changed.
+pub fn restore_order(
+    conn: &Connection,
+    folder_id: &str,
+    sorted: &[i64],
+    before: &[i64],
+) -> Result<bool, Error> {
+    let current: Vec<i64> = conn
+        .prepare("SELECT id FROM folder_entries WHERE folder_id = ?1 ORDER BY position")?
+        .query_map([folder_id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    if current != sorted {
+        return Ok(false);
+    }
+    set_order(conn, folder_id, before)?;
+    Ok(true)
+}
+
+/// The entry ids of the folder in their current order, and sorted by the values that `key`
+/// makes of `column`.
+fn sorted_ids<V: FromSql, K>(
+    conn: &Connection,
+    folder_id: &str,
+    column: &str,
+    key: impl Fn(V) -> Option<K>,
+    compare: impl Fn(&K, &K) -> Ordering,
+    direction: SortDirection,
+) -> Result<(Vec<i64>, Vec<i64>), Error> {
+    let mut keyed: Vec<(i64, Option<K>)> = conn
+        .prepare(&format!(
+            "SELECT folder_entries.id, songs.{column}
+             FROM folder_entries JOIN songs ON songs.id = folder_entries.song_id
+             WHERE folder_entries.folder_id = ?1
+             ORDER BY folder_entries.position"
+        ))?
+        .query_map([folder_id], |row| Ok((row.get(0)?, key(row.get(1)?))))?
+        .collect::<Result<_, _>>()?;
+    let before = keyed.iter().map(|(entry_id, _)| *entry_id).collect();
+    keyed.sort_by(|(_, left), (_, right)| match (left, right) {
+        (Some(left), Some(right)) => match direction {
+            SortDirection::Ascending => compare(left, right),
+            SortDirection::Descending => compare(right, left),
+        },
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    });
+    let after = keyed.into_iter().map(|(entry_id, _)| entry_id).collect();
+    Ok((before, after))
+}
+
+fn file_name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(path)
+}
+
+/// Gives the entries with these ids, which are all the folder's entries, the positions 0 up in
+/// this order. Only writes the entries that move.
+fn set_order(conn: &Connection, folder_id: &str, entry_ids: &[i64]) -> Result<(), Error> {
+    conn.execute(SET_ORDER, params![folder_id, ids_json(entry_ids)])?;
+    Ok(())
+}
+
+/// Gives the entries of folder `?1` with the ids in the JSON list `?2` their place in that list
+/// as their position. The unary plus makes SQLite look each id up, instead of reading the whole
+/// list for each entry of the folder.
+const SET_ORDER: &str = "UPDATE folder_entries SET position = wanted.key
+     FROM json_each(?2) AS wanted
+     WHERE folder_entries.id = wanted.value AND +folder_entries.folder_id = ?1
+         AND folder_entries.position != wanted.key";
+
+fn ids_json(ids: &[i64]) -> String {
+    format!(
+        "[{}]",
+        ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+    )
+}
+
+fn already_in_library(err: rusqlite::Error) -> Error {
+    match err {
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        {
+            Error::AlreadyInLibrary
+        }
+        err => err.into(),
+    }
 }
 
 /// Closes the gaps in the folder's positions, and only writes the entries that move.
@@ -337,8 +566,298 @@ mod tests {
         let double = insert(&conn, ALL_MEDIA, 1, &["b", "a"]);
 
         assert_eq!(songs_of(&conn, "pop"), ["a", "a", "b", "a"]);
-        assert!(matches!(double, Err(Error::Sqlite(_))));
+        assert!(matches!(double, Err(Error::AlreadyInLibrary)));
         assert_no_gaps(&conn, "pop");
+    }
+
+    #[test]
+    fn songs_of_entries_come_in_the_order_of_the_list_without_other_folders_entries() {
+        let (_dir, conn) = test_db();
+        add_songs(&conn, &["a", "b", "c"]);
+        add_folder(&conn, "pop");
+        let all = insert(&conn, ALL_MEDIA, 0, &["a", "b", "c"]).unwrap();
+        let pop = insert(&conn, "pop", 0, &["c", "a", "c"]).unwrap();
+
+        assert_eq!(
+            song_ids_of(&conn, "pop", &[pop[2], all[1], pop[1], 9_999, pop[1]]).unwrap(),
+            ["a", "c"]
+        );
+        assert_eq!(
+            song_ids_of(&conn, ALL_MEDIA, &[all[2], all[0]]).unwrap(),
+            ["a", "c"]
+        );
+        assert_eq!(
+            song_ids_of(&conn, ALL_MEDIA, &[]).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn removing_songs_that_are_in_no_folder_changes_no_folder() {
+        let (_dir, conn) = test_db();
+        add_song(&conn, "a");
+
+        assert_eq!(
+            remove_songs(&conn, &["a", "nope"]).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn songs_are_in_the_library_while_they_have_an_entry_in_all_media() {
+        let (_dir, conn) = test_db();
+        add_songs(&conn, &["a", "b"]);
+        add_folder(&conn, "pop");
+        insert(&conn, ALL_MEDIA, 0, &["a"]).unwrap();
+        insert(&conn, "pop", 0, &["b"]).unwrap();
+
+        assert!(all_in_library(&conn, &["a"]).unwrap());
+        assert!(!all_in_library(&conn, &["a", "b"]).unwrap());
+        assert!(!all_in_library(&conn, &["nope"]).unwrap());
+        assert!(all_in_library(&conn, &[] as &[&str]).unwrap());
+    }
+
+    fn pop_and_rock(conn: &Connection) -> (Vec<i64>, Vec<i64>) {
+        add_songs(conn, &["a", "b", "c", "d", "x", "y", "z"]);
+        add_folder(conn, "pop");
+        add_folder(conn, "rock");
+        let pop = insert(conn, "pop", 0, &["a", "b", "c", "d"]).unwrap();
+        let rock = insert(conn, "rock", 0, &["x", "y", "z"]).unwrap();
+        (pop, rock)
+    }
+
+    #[test]
+    fn entries_move_to_the_top_the_middle_and_the_bottom_of_another_folder() {
+        let cases: [(i64, &[&str]); 3] = [
+            (0, &["b", "d", "x", "y", "z"]),
+            (2, &["x", "y", "b", "d", "z"]),
+            (3, &["x", "y", "z", "b", "d"]),
+        ];
+        for (position, expected) in cases {
+            let (_dir, conn) = test_db();
+            let (pop, _) = pop_and_rock(&conn);
+
+            let moved = move_to_folder(&conn, "pop", &[pop[3], pop[1]], "rock", position).unwrap();
+
+            assert_eq!(songs_of(&conn, "rock"), expected, "to {position}");
+            assert_eq!(songs_of(&conn, "pop"), ["a", "c"], "to {position}");
+            let rock_ids = entry_ids_of(&conn, "rock");
+            let start = position as usize;
+            assert_eq!(moved, rock_ids[start..start + 2], "to {position}");
+            for folder_id in ["pop", "rock"] {
+                assert_no_gaps(&conn, folder_id);
+            }
+        }
+    }
+
+    #[test]
+    fn entries_moved_to_another_folder_get_new_ids_and_skip_ids_of_other_folders() {
+        let (_dir, conn) = test_db();
+        let (pop, rock) = pop_and_rock(&conn);
+
+        let moved =
+            move_to_folder(&conn, "pop", &[pop[0], rock[0], 9_999, pop[0]], "rock", 0).unwrap();
+
+        assert_eq!(moved.len(), 1);
+        assert!(!pop.contains(&moved[0]) && !rock.contains(&moved[0]));
+        assert_eq!(songs_of(&conn, "rock"), ["a", "x", "y", "z"]);
+        assert_eq!(songs_of(&conn, "pop"), ["b", "c", "d"]);
+        assert_eq!(move_to_folder(&conn, "pop", &[], "rock", 0).unwrap(), []);
+    }
+
+    #[test]
+    fn a_move_to_a_position_outside_the_other_folder_is_refused_and_changes_nothing() {
+        let (_dir, conn) = test_db();
+        let (pop, _) = pop_and_rock(&conn);
+
+        let refused = move_to_folder(&conn, "pop", &[pop[0]], "rock", 4);
+
+        assert!(matches!(
+            refused,
+            Err(Error::PositionOutOfRange {
+                position: 4,
+                length: 3
+            })
+        ));
+        assert_eq!(songs_of(&conn, "pop"), ["a", "b", "c", "d"]);
+        assert_eq!(songs_of(&conn, "rock"), ["x", "y", "z"]);
+    }
+
+    fn add_tagged_song(
+        conn: &Connection,
+        id: &str,
+        text: Option<&str>,
+        duration_sec: Option<f64>,
+        added_at: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO songs (id, path, file_size, file_mtime, title, artist, album, duration_sec,
+                 added_at)
+             VALUES (?1, '/music/' || ifnull(?2, 'none') || '/' || ifnull(?2, '') || '.mp3', 1, 1,
+                 ?2, ?2, ?2, ?3, ?4)",
+            rusqlite::params![id, text, duration_sec, added_at],
+        )
+        .unwrap();
+    }
+
+    /// Songs `a` to `e` in All media, with the same text in their title, artist, album and file
+    /// name. `d` and `e` have no text and no length.
+    fn songs_to_sort(conn: &Connection) {
+        add_tagged_song(conn, "a", Some("Hour 10"), Some(30.0), 3);
+        add_tagged_song(conn, "b", Some("\u{c9}lectro"), Some(10.5), 1);
+        add_tagged_song(conn, "c", Some("hour 2"), Some(10.0), 2);
+        add_tagged_song(conn, "d", None, None, 5);
+        add_tagged_song(conn, "e", Some(" "), None, 4);
+        add_tagged_song(conn, "f", Some("Electro"), Some(20.0), 0);
+        insert(conn, ALL_MEDIA, 0, &["d", "a", "e", "b", "c", "f"]).unwrap();
+    }
+
+    #[test]
+    fn each_sort_works_in_both_directions_with_empty_values_last() {
+        use SortDirection::{Ascending, Descending};
+        use SortField::{Album, Artist, DateAdded, FileName, Length, Title};
+        let text_ascending = ["f", "b", "c", "a", "d", "e"];
+        let text_descending = ["a", "c", "b", "f", "d", "e"];
+        let cases: [(SortField, SortDirection, [&str; 6]); 12] = [
+            (Title, Ascending, text_ascending),
+            (Title, Descending, text_descending),
+            (Artist, Ascending, text_ascending),
+            (Artist, Descending, text_descending),
+            (Album, Ascending, text_ascending),
+            (Album, Descending, text_descending),
+            // The file names of d and e are ".mp3" and " .mp3": they are not empty.
+            (FileName, Ascending, ["e", "d", "f", "b", "c", "a"]),
+            (FileName, Descending, ["a", "c", "b", "f", "d", "e"]),
+            (Length, Ascending, ["c", "b", "f", "a", "d", "e"]),
+            (Length, Descending, ["a", "f", "b", "c", "d", "e"]),
+            (DateAdded, Ascending, ["f", "b", "c", "a", "e", "d"]),
+            (DateAdded, Descending, ["d", "e", "a", "c", "b", "f"]),
+        ];
+        for (field, direction, expected) in cases {
+            let (_dir, conn) = test_db();
+            songs_to_sort(&conn);
+
+            sort(&conn, ALL_MEDIA, field, direction).unwrap();
+
+            assert_eq!(
+                songs_of(&conn, ALL_MEDIA),
+                expected,
+                "{field:?} {direction:?}"
+            );
+            assert_no_gaps(&conn, ALL_MEDIA);
+        }
+    }
+
+    #[test]
+    fn a_sort_keeps_the_order_of_equal_values_and_the_entry_ids() {
+        let (_dir, conn) = test_db();
+        add_songs(&conn, &["a", "b", "c", "d"]);
+        add_folder(&conn, "pop");
+        let ids = insert(&conn, "pop", 0, &["c", "a", "b", "a", "d"]).unwrap();
+        conn.execute("UPDATE songs SET title = 'Same' WHERE id IN ('c', 'b')", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE songs SET title = 'Other' WHERE id IN ('a', 'd')",
+            [],
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            sort(&conn, "pop", SortField::Title, SortDirection::Ascending).unwrap();
+            assert_eq!(
+                entry_ids_of(&conn, "pop"),
+                [ids[1], ids[3], ids[4], ids[0], ids[2]]
+            );
+        }
+        sort(&conn, "pop", SortField::Title, SortDirection::Descending).unwrap();
+        assert_eq!(
+            entry_ids_of(&conn, "pop"),
+            [ids[0], ids[2], ids[1], ids[3], ids[4]]
+        );
+    }
+
+    #[test]
+    fn a_sort_returns_the_order_before_and_after_and_leaves_other_folders_alone() {
+        let (_dir, conn) = test_db();
+        let (pop, rock) = pop_and_rock(&conn);
+
+        let sorted = sort(&conn, "pop", SortField::FileName, SortDirection::Descending).unwrap();
+
+        assert_eq!(sorted.before, pop);
+        assert_eq!(sorted.after, entry_ids_of(&conn, "pop"));
+        assert_eq!(sorted.after, [pop[3], pop[2], pop[1], pop[0]]);
+        assert_eq!(entry_ids_of(&conn, "rock"), rock);
+    }
+
+    #[test]
+    fn setting_the_order_looks_each_entry_up_by_its_id() {
+        let (_dir, conn) = test_db();
+
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SET_ORDER}"))
+            .unwrap()
+            .query_map(params![ALL_MEDIA, "[1, 2]"], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        assert_eq!(plan.len(), 2, "{plan:?}");
+        assert!(plan[0].starts_with("SCAN wanted"), "{plan:?}");
+        assert!(
+            plan[1].starts_with("SEARCH folder_entries USING INTEGER PRIMARY KEY"),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn restoring_an_order_puts_the_entries_back_while_the_list_is_as_the_sort_left_it() {
+        let (_dir, conn) = test_db();
+        let (pop, _) = pop_and_rock(&conn);
+        let sorted = sort(&conn, "pop", SortField::FileName, SortDirection::Descending).unwrap();
+
+        assert!(restore_order(&conn, "pop", &sorted.after, &sorted.before).unwrap());
+
+        assert_eq!(entry_ids_of(&conn, "pop"), pop);
+        assert_no_gaps(&conn, "pop");
+    }
+
+    #[test]
+    fn an_order_is_not_restored_once_the_list_changed() {
+        let changes: [fn(&Connection, &[i64]); 3] = [
+            |conn, ids| {
+                move_to(conn, "pop", &[ids[0]], 4).unwrap();
+            },
+            |conn, ids| {
+                remove(conn, "pop", &[ids[0]]).unwrap();
+            },
+            |conn, _| {
+                insert(conn, "pop", 0, &["x"]).unwrap();
+            },
+        ];
+        for change in changes {
+            let (_dir, conn) = test_db();
+            let (pop, _) = pop_and_rock(&conn);
+            let sorted =
+                sort(&conn, "pop", SortField::FileName, SortDirection::Descending).unwrap();
+            change(&conn, &sorted.after);
+            let changed = entry_ids_of(&conn, "pop");
+
+            assert!(!restore_order(&conn, "pop", &sorted.after, &sorted.before).unwrap());
+
+            assert_eq!(entry_ids_of(&conn, "pop"), changed);
+            assert_ne!(changed, pop);
+        }
+    }
+
+    #[test]
+    fn an_order_is_only_restored_in_its_own_list() {
+        let (_dir, conn) = test_db();
+        let (_, rock) = pop_and_rock(&conn);
+        let sorted = sort(&conn, "pop", SortField::FileName, SortDirection::Descending).unwrap();
+
+        assert!(!restore_order(&conn, "rock", &sorted.after, &sorted.before).unwrap());
+
+        assert_eq!(entry_ids_of(&conn, "rock"), rock);
     }
 
     #[test]
@@ -408,9 +927,9 @@ mod tests {
             let ids = five_songs(&conn);
             let moved_ids: Vec<i64> = moved.iter().map(|index| ids[*index]).collect();
 
-            let count = move_to(&conn, ALL_MEDIA, &moved_ids, position).unwrap();
+            let moved_in_order = move_to(&conn, ALL_MEDIA, &moved_ids, position).unwrap();
 
-            assert_eq!(count, moved.len(), "{moved:?} to {position}");
+            assert_eq!(moved_in_order, moved_ids, "{moved:?} to {position}");
             assert_eq!(
                 songs_of(&conn, ALL_MEDIA),
                 expected,
@@ -454,7 +973,9 @@ mod tests {
         let (_dir, conn) = test_db();
         let ids = five_songs(&conn);
 
-        move_to(&conn, ALL_MEDIA, &[ids[3], ids[1], ids[3]], 0).unwrap();
+        let moved = move_to(&conn, ALL_MEDIA, &[ids[3], ids[1], ids[3]], 0).unwrap();
+
+        assert_eq!(moved, [ids[1], ids[3]]);
 
         assert_eq!(songs_of(&conn, ALL_MEDIA), ["b", "d", "a", "c", "e"]);
         assert_eq!(
@@ -472,11 +993,11 @@ mod tests {
 
         let moved = move_to(&conn, "pop", &[pop[2], all[0], 9_999], 0).unwrap();
 
-        assert_eq!(moved, 1);
+        assert_eq!(moved, [pop[2]]);
         assert_eq!(songs_of(&conn, "pop"), ["c", "a", "b"]);
         assert_eq!(songs_of(&conn, ALL_MEDIA), ["a", "b", "c", "d", "e"]);
-        assert_eq!(move_to(&conn, "pop", &[], 1).unwrap(), 0);
-        assert_eq!(move_to(&conn, "pop", &[9_999], 1).unwrap(), 0);
+        assert_eq!(move_to(&conn, "pop", &[], 1).unwrap(), []);
+        assert_eq!(move_to(&conn, "pop", &[9_999], 1).unwrap(), []);
         assert_eq!(songs_of(&conn, "pop"), ["c", "a", "b"]);
         assert_no_gaps(&conn, "pop");
     }
@@ -570,9 +1091,9 @@ mod tests {
         insert(&conn, "pop", 0, &["b", "a", "b"]).unwrap();
         insert(&conn, "rock", 0, &["c", "b"]).unwrap();
 
-        let removed = remove_songs(&conn, &["b"]).unwrap();
+        let changed_folders = remove_songs(&conn, &["b"]).unwrap();
 
-        assert_eq!(removed, 4);
+        assert_eq!(changed_folders, [ALL_MEDIA, "pop", "rock"]);
         assert_eq!(songs_of(&conn, ALL_MEDIA), ["a", "c"]);
         assert_eq!(songs_of(&conn, "pop"), ["a"]);
         assert_eq!(songs_of(&conn, "rock"), ["c"]);
@@ -744,7 +1265,7 @@ mod tests {
 
         let entries = list(&conn, ALL_MEDIA, 0, 200_000).unwrap();
         let moved = [entries[60_000].id, entries[entries.len() - 1].id];
-        assert_eq!(move_to(&conn, ALL_MEDIA, &moved, 0).unwrap(), 2);
+        assert_eq!(move_to(&conn, ALL_MEDIA, &moved, 0).unwrap().len(), 2);
         let last_song = expected.pop().unwrap();
         let middle_song = expected.remove(60_000);
         expected.splice(0..0, [middle_song, last_song]);
@@ -753,7 +1274,7 @@ mod tests {
 
         let entries = list(&conn, ALL_MEDIA, 0, 2).unwrap();
         let moved = [entries[0].id, entries[1].id];
-        assert_eq!(move_to(&conn, ALL_MEDIA, &moved, 50_000).unwrap(), 2);
+        assert_eq!(move_to(&conn, ALL_MEDIA, &moved, 50_000).unwrap().len(), 2);
         let first_songs: Vec<String> = expected.drain(..2).collect();
         expected.splice(49_998..49_998, first_songs);
         assert_eq!(songs_of(&conn, ALL_MEDIA), expected);

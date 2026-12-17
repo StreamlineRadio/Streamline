@@ -1,0 +1,710 @@
+//! The lists: adding, moving and removing entries at a spot, pages with search, and "Sort all"
+//! with its undo.
+
+use std::sync::Arc;
+
+use streamline_db::folder_entries::{self, SortDirection, SortField};
+use streamline_db::folders::{self, ALL_MEDIA};
+use streamline_db::song_search::{self, SearchPage, SearchQuery};
+use streamline_db::{Connection, Error, pending_imports};
+
+use crate::{Changed, Library, MAX_SEARCH_TERM_CHARS, MAX_SEARCH_TERMS, SortUndo, UndoChange};
+
+impl Library {
+    /// Adds an entry for each song at `position` of the list, in the order given, and returns
+    /// their ids. `position` is a line in the list, from 0 (the top) to the number of entries
+    /// (the bottom). A folder may hold an item more than once. All media refuses an item it
+    /// holds with [`Error::AlreadyInLibrary`], and another folder refuses one that is not in
+    /// the library with [`Error::NotInLibrary`].
+    pub fn add_entries(
+        &self,
+        folder_id: &str,
+        position: i64,
+        song_ids: &[String],
+    ) -> Result<Vec<i64>, Error> {
+        let (folder_id, song_ids) = (folder_id.to_owned(), song_ids.to_vec());
+        self.change(move |conn| {
+            existing_list(conn, &folder_id)?;
+            if folder_id != ALL_MEDIA && !folder_entries::all_in_library(conn, &song_ids)? {
+                return Err(Error::NotInLibrary);
+            }
+            let entry_ids = folder_entries::insert(conn, &folder_id, position, &song_ids)?;
+            let lists = changed_if(!entry_ids.is_empty(), [folder_id]);
+            Ok(Changed::lists(entry_ids, lists))
+        })
+    }
+
+    /// Moves entries to `position` of a list, and returns their ids in their new place, in the
+    /// order they keep among themselves. `position` is a line in the target list as it is
+    /// before the move, from 0 to the number of entries. Inside one list the entries keep their
+    /// ids. To another list a move removes them and inserts their items, in one transaction, so
+    /// they get new ids. Out of All media a move adds, since the items stay in the library. An
+    /// id that is not an entry of `from_folder_id` is skipped.
+    pub fn move_entries(
+        &self,
+        from_folder_id: &str,
+        entry_ids: &[i64],
+        to_folder_id: &str,
+        position: i64,
+    ) -> Result<Vec<i64>, Error> {
+        let (from, to) = (from_folder_id.to_owned(), to_folder_id.to_owned());
+        let entry_ids = entry_ids.to_vec();
+        self.change(move |conn| {
+            existing_list(conn, &from)?;
+            existing_list(conn, &to)?;
+            let (moved, lists) = if from == to {
+                let moved = folder_entries::move_to(conn, &from, &entry_ids, position)?;
+                (moved, vec![from])
+            } else if from == ALL_MEDIA {
+                let song_ids = folder_entries::song_ids_of(conn, ALL_MEDIA, &entry_ids)?;
+                let moved = folder_entries::insert(conn, &to, position, &song_ids)?;
+                (moved, vec![to])
+            } else {
+                let moved = folder_entries::move_to_folder(conn, &from, &entry_ids, &to, position)?;
+                (moved, vec![from, to])
+            };
+            let lists = changed_if(!moved.is_empty(), lists);
+            Ok(Changed::lists(moved, lists))
+        })
+    }
+
+    /// Removes entries from a list, and returns how many were removed. The items stay in the
+    /// library, except when the list is All media: then this removes them from the library, as
+    /// [`Library::remove_from_library`] does. An id that is not an entry of the list is skipped.
+    pub fn remove_entries(&self, folder_id: &str, entry_ids: &[i64]) -> Result<usize, Error> {
+        let (folder_id, entry_ids) = (folder_id.to_owned(), entry_ids.to_vec());
+        self.change(move |conn| {
+            if folder_id == ALL_MEDIA {
+                let song_ids = folder_entries::song_ids_of(conn, ALL_MEDIA, &entry_ids)?;
+                let lists = folder_entries::remove_songs(conn, &song_ids)?;
+                return Ok(Changed::lists(song_ids.len(), lists));
+            }
+            let removed = folder_entries::remove(conn, &folder_id, &entry_ids)?;
+            Ok(Changed::lists(
+                removed,
+                changed_if(removed > 0, [folder_id]),
+            ))
+        })
+    }
+
+    /// Removes the items from the library: all their entries, in every list. Their rows stay,
+    /// so they come back with their play counts when they are added again. Files stay on disk.
+    pub fn remove_from_library(&self, song_ids: &[String]) -> Result<(), Error> {
+        let song_ids = song_ids.to_vec();
+        self.change(move |conn| {
+            let lists = folder_entries::remove_songs(conn, &song_ids)?;
+            Ok(Changed::lists((), lists))
+        })
+    }
+
+    /// A page of a list, as [`song_search::search`] finds it: All media for the whole library.
+    /// It reads on the library's read connection, never the writer's, so it works while the
+    /// writer is busy.
+    ///
+    /// Text past [`MAX_SEARCH_TERMS`] terms of [`MAX_SEARCH_TERM_CHARS`] characters is left out.
+    pub fn page(&self, query: &SearchQuery) -> Result<SearchPage, Error> {
+        let text = query
+            .text
+            .split_whitespace()
+            .take(MAX_SEARCH_TERMS)
+            .map(|term| term.chars().take(MAX_SEARCH_TERM_CHARS).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let query = SearchQuery {
+            text,
+            ..query.clone()
+        };
+        song_search::search(&self.reader(), &query)
+    }
+
+    /// "Sort all": sorts every entry of the list in one write, as
+    /// [`folder_entries::sort`] does, and keeps the order it had for [`Library::undo_sort`].
+    /// Imports into this list lose their spot, so the rest of their items go to the bottom.
+    pub fn sort(
+        &self,
+        folder_id: &str,
+        field: SortField,
+        direction: SortDirection,
+    ) -> Result<(), Error> {
+        let folder_id = folder_id.to_owned();
+        self.change(move |conn| {
+            existing_list(conn, &folder_id)?;
+            let sorted = Arc::new(folder_entries::sort(conn, &folder_id, field, direction)?);
+            pending_imports::clear_spots(conn, &folder_id)?;
+            Ok(Changed {
+                undo: UndoChange::Set(SortUndo {
+                    folder_id: folder_id.clone(),
+                    sorted,
+                }),
+                ..Changed::lists((), vec![folder_id])
+            })
+        })
+    }
+
+    /// Puts the list back in the order it had before the last sort. Only the last sorted list
+    /// can be undone, and only until it changes again: otherwise this is refused with
+    /// [`Error::NothingToUndo`].
+    pub fn undo_sort(&self, folder_id: &str) -> Result<(), Error> {
+        let sorted = match &self.shared.changes().sort_undo {
+            Some(undo) if undo.folder_id == folder_id => Arc::clone(&undo.sorted),
+            _ => return Err(Error::NothingToUndo),
+        };
+        let folder_id = folder_id.to_owned();
+        let restored = self.change(move |conn| {
+            let restored =
+                folder_entries::restore_order(conn, &folder_id, &sorted.after, &sorted.before)?;
+            Ok(Changed {
+                undo: UndoChange::Clear(sorted),
+                ..Changed::lists(restored, changed_if(restored, [folder_id]))
+            })
+        })?;
+        if !restored {
+            return Err(Error::NothingToUndo);
+        }
+        Ok(())
+    }
+}
+
+fn existing_list(conn: &Connection, folder_id: &str) -> Result<(), Error> {
+    folders::get(conn, folder_id)?.ok_or(Error::FolderNotFound)?;
+    Ok(())
+}
+
+fn changed_if(changed: bool, lists: impl IntoIterator<Item = String>) -> Vec<String> {
+    if changed {
+        lists.into_iter().collect()
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use streamline_db::folder_entries::{SortDirection, SortField};
+    use streamline_db::folders::ALL_MEDIA;
+    use streamline_db::song_search::{PAGE_SIZE, SearchPage, SearchQuery};
+    use streamline_db::{Error, folder_entries, pending_imports, songs};
+
+    use crate::MAX_SEARCH_TERMS;
+    use crate::testing::{TestLibrary, wait};
+
+    fn assert_no_gaps(test: &TestLibrary, folder_id: &str) {
+        let positions: Vec<i64> = folder_entries::list(&test.reader, folder_id, 0, u32::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.position)
+            .collect();
+        let expected: Vec<i64> = (0..positions.len() as i64).collect();
+        assert_eq!(positions, expected, "{folder_id} has gaps");
+    }
+
+    fn query(folder_id: &str, text: &str) -> SearchQuery {
+        SearchQuery {
+            folder_id: folder_id.to_owned(),
+            text: text.to_owned(),
+            offset: 0,
+            limit: PAGE_SIZE,
+        }
+    }
+
+    fn page_paths(page: &SearchPage) -> Vec<&str> {
+        page.items
+            .iter()
+            .map(|item| item.song.path.as_str())
+            .collect()
+    }
+
+    /// a.mp3 to e.mp3 in All media, and in Pop in that order.
+    fn pop_with_five(test: &TestLibrary) -> (String, Vec<String>, Vec<i64>) {
+        let songs =
+            test.add_to_library(&["/m/a.mp3", "/m/b.mp3", "/m/c.mp3", "/m/d.mp3", "/m/e.mp3"]);
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let entry_ids = test.library.add_entries(&pop, 0, &songs).unwrap();
+        (pop, songs, entry_ids)
+    }
+
+    #[test]
+    fn entries_are_added_at_the_top_the_middle_and_the_bottom_without_gaps() {
+        let test = TestLibrary::new();
+        let songs = test.add_to_library(&["/m/a.mp3", "/m/b.mp3", "/m/c.mp3", "/m/d.mp3"]);
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+
+        test.library.add_entries(&pop, 0, &songs[0..1]).unwrap();
+        test.library.add_entries(&pop, 0, &songs[1..2]).unwrap();
+        test.library.add_entries(&pop, 1, &songs[2..3]).unwrap();
+        let added = test.library.add_entries(&pop, 3, &songs[3..4]).unwrap();
+
+        assert_eq!(
+            test.paths_of(&pop),
+            ["/m/b.mp3", "/m/c.mp3", "/m/a.mp3", "/m/d.mp3"]
+        );
+        assert_eq!(added, test.entry_ids_of(&pop)[3..]);
+        assert_no_gaps(&test, &pop);
+    }
+
+    #[test]
+    fn an_item_can_be_in_a_folder_twice_but_all_media_refuses_one_it_holds() {
+        let test = TestLibrary::new();
+        let (pop, songs, _) = pop_with_five(&test);
+
+        test.library.add_entries(&pop, 5, &songs[0..1]).unwrap();
+        let refused = test.library.add_entries(ALL_MEDIA, 0, &songs[0..1]);
+
+        assert!(matches!(refused, Err(Error::AlreadyInLibrary)));
+        assert_eq!(test.paths_of(&pop).len(), 6);
+        assert_eq!(test.paths_of(ALL_MEDIA).len(), 5);
+    }
+
+    #[test]
+    fn an_item_that_is_not_in_the_library_is_not_added_to_a_folder() {
+        let test = TestLibrary::new();
+        let (pop, songs, _) = pop_with_five(&test);
+        test.library.remove_from_library(&songs[0..1]).unwrap();
+
+        let refused = test.library.add_entries(&pop, 0, &songs[0..2]);
+
+        assert!(matches!(refused, Err(Error::NotInLibrary)));
+        assert_eq!(test.paths_of(&pop).len(), 4);
+    }
+
+    #[test]
+    fn entries_of_a_folder_that_is_not_there_are_refused() {
+        let test = TestLibrary::new();
+        let (pop, songs, entry_ids) = pop_with_five(&test);
+
+        assert!(matches!(
+            test.library.add_entries("nope", 0, &songs),
+            Err(Error::FolderNotFound)
+        ));
+        assert!(matches!(
+            test.library.move_entries(&pop, &entry_ids, "nope", 0),
+            Err(Error::FolderNotFound)
+        ));
+        assert!(matches!(
+            test.library
+                .sort("nope", SortField::Title, SortDirection::Ascending),
+            Err(Error::FolderNotFound)
+        ));
+    }
+
+    #[test]
+    fn moving_inside_a_list_keeps_the_ids_and_leaves_no_gaps() {
+        let test = TestLibrary::new();
+        let (pop, _, ids) = pop_with_five(&test);
+
+        let moved = test
+            .library
+            .move_entries(&pop, &[ids[4], ids[1]], &pop, 1)
+            .unwrap();
+
+        assert_eq!(moved, [ids[1], ids[4]]);
+        assert_eq!(
+            test.entry_ids_of(&pop),
+            [ids[0], ids[1], ids[4], ids[2], ids[3]]
+        );
+        assert_no_gaps(&test, &pop);
+        let to_the_bottom = test.library.move_entries(&pop, &[ids[0]], &pop, 5).unwrap();
+        assert_eq!(to_the_bottom, [ids[0]]);
+        assert_eq!(
+            test.entry_ids_of(&pop),
+            [ids[1], ids[4], ids[2], ids[3], ids[0]]
+        );
+    }
+
+    #[test]
+    fn moving_to_another_folder_removes_and_inserts_at_the_spot() {
+        let test = TestLibrary::new();
+        let (pop, songs, ids) = pop_with_five(&test);
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        test.library.add_entries(&rock, 0, &songs[0..2]).unwrap();
+
+        let moved = test
+            .library
+            .move_entries(&pop, &[ids[4], ids[2]], &rock, 1)
+            .unwrap();
+
+        assert_eq!(test.paths_of(&pop), ["/m/a.mp3", "/m/b.mp3", "/m/d.mp3"]);
+        assert_eq!(
+            test.paths_of(&rock),
+            ["/m/a.mp3", "/m/c.mp3", "/m/e.mp3", "/m/b.mp3"]
+        );
+        assert_eq!(moved, test.entry_ids_of(&rock)[1..3]);
+        assert_no_gaps(&test, &pop);
+        assert_no_gaps(&test, &rock);
+        assert_eq!(test.paths_of(ALL_MEDIA).len(), 5);
+    }
+
+    #[test]
+    fn a_refused_move_to_another_folder_changes_neither_folder() {
+        let test = TestLibrary::new();
+        let (pop, _, ids) = pop_with_five(&test);
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+
+        let outside = test.library.move_entries(&pop, &ids[0..1], &rock, 1);
+        let into_all_media = test.library.move_entries(&pop, &ids[0..1], ALL_MEDIA, 0);
+
+        assert!(matches!(
+            outside,
+            Err(Error::PositionOutOfRange {
+                position: 1,
+                length: 0
+            })
+        ));
+        assert!(matches!(into_all_media, Err(Error::AlreadyInLibrary)));
+        assert_eq!(test.entry_ids_of(&pop), ids);
+        assert!(test.paths_of(&rock).is_empty());
+        assert_eq!(test.paths_of(ALL_MEDIA).len(), 5);
+    }
+
+    #[test]
+    fn moving_out_of_all_media_adds_to_the_folder_and_keeps_all_media() {
+        let test = TestLibrary::new();
+        let test_songs = test.add_to_library(&["/m/a.mp3", "/m/b.mp3"]);
+        let all_media = test.entry_ids_of(ALL_MEDIA);
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+
+        let moved = test
+            .library
+            .move_entries(ALL_MEDIA, &all_media, &pop, 0)
+            .unwrap();
+
+        assert_eq!(test.paths_of(&pop), ["/m/a.mp3", "/m/b.mp3"]);
+        assert_eq!(moved, test.entry_ids_of(&pop));
+        assert_eq!(test.entry_ids_of(ALL_MEDIA), all_media);
+        assert_eq!(test_songs.len(), 2);
+    }
+
+    #[test]
+    fn removing_from_a_folder_leaves_no_gaps_and_keeps_the_item_in_the_library() {
+        let test = TestLibrary::new();
+        let (pop, _, ids) = pop_with_five(&test);
+
+        let removed = test
+            .library
+            .remove_entries(&pop, &[ids[0], ids[2], 9_999])
+            .unwrap();
+
+        assert_eq!(removed, 2);
+        assert_eq!(test.paths_of(&pop), ["/m/b.mp3", "/m/d.mp3", "/m/e.mp3"]);
+        assert_no_gaps(&test, &pop);
+        assert_eq!(test.paths_of(ALL_MEDIA).len(), 5);
+    }
+
+    #[test]
+    fn removing_from_all_media_removes_from_the_library() {
+        let test = TestLibrary::new();
+        let (pop, _, _) = pop_with_five(&test);
+        let all_media = test.entry_ids_of(ALL_MEDIA);
+
+        let removed = test
+            .library
+            .remove_entries(ALL_MEDIA, &all_media[1..3])
+            .unwrap();
+
+        assert_eq!(removed, 2);
+        assert_eq!(
+            test.paths_of(ALL_MEDIA),
+            ["/m/a.mp3", "/m/d.mp3", "/m/e.mp3"]
+        );
+        assert_eq!(test.paths_of(&pop), ["/m/a.mp3", "/m/d.mp3", "/m/e.mp3"]);
+        assert_no_gaps(&test, ALL_MEDIA);
+        assert_no_gaps(&test, &pop);
+    }
+
+    #[test]
+    fn removing_from_the_library_keeps_the_row_and_its_play_count() {
+        let test = TestLibrary::new();
+        let (pop, songs, _) = pop_with_five(&test);
+        let played = songs[1].clone();
+        test.write(move |conn| {
+            conn.execute("UPDATE songs SET play_count = 7 WHERE id = ?1", [played])?;
+            Ok(())
+        });
+
+        test.library.remove_from_library(&songs[1..2]).unwrap();
+
+        assert_eq!(test.paths_of(ALL_MEDIA).len(), 4);
+        assert_eq!(test.paths_of(&pop).len(), 4);
+        let song = songs::get(&test.reader, &songs[1]).unwrap().unwrap();
+        assert_eq!(song.play_count, 7);
+        assert_eq!(test.song_count(), 5);
+
+        test.library
+            .add_entries(ALL_MEDIA, 0, &songs[1..2])
+            .unwrap();
+
+        let page = test.library.page(&query(ALL_MEDIA, "b.mp3")).unwrap();
+        assert_eq!(page.items[0].song.play_count, 7);
+        assert_eq!(page.items[0].position, 0);
+    }
+
+    #[test]
+    fn search_in_one_list_and_in_the_whole_library_keeps_the_order_of_the_list() {
+        let test = TestLibrary::new();
+        let (pop, _, ids) = pop_with_five(&test);
+        test.library.move_entries(&pop, &[ids[3]], &pop, 0).unwrap();
+        test.library
+            .move_entries(ALL_MEDIA, &test.entry_ids_of(ALL_MEDIA)[1..2], ALL_MEDIA, 5)
+            .unwrap();
+
+        let in_pop = test.library.page(&query(&pop, "mp3")).unwrap();
+        let in_library = test.library.page(&query(ALL_MEDIA, "mp3")).unwrap();
+
+        assert_eq!(
+            page_paths(&in_pop),
+            ["/m/d.mp3", "/m/a.mp3", "/m/b.mp3", "/m/c.mp3", "/m/e.mp3"]
+        );
+        assert_eq!(
+            page_paths(&in_library),
+            ["/m/a.mp3", "/m/c.mp3", "/m/d.mp3", "/m/e.mp3", "/m/b.mp3"]
+        );
+    }
+
+    #[test]
+    fn a_page_reads_while_the_writer_is_busy() {
+        let test = TestLibrary::new();
+        test.add_to_library(&["/m/a.mp3"]);
+        let stalled = test.stall_writer();
+
+        let page = test.library.page(&query(ALL_MEDIA, "")).unwrap();
+
+        assert_eq!(page_paths(&page), ["/m/a.mp3"]);
+        drop(stalled);
+    }
+
+    #[test]
+    fn search_text_that_is_too_long_is_cut_instead_of_refused() {
+        let test = TestLibrary::new();
+        test.add_to_library(&["/m/song.mp3"]);
+        let total = |text: String| test.library.page(&query(ALL_MEDIA, &text)).unwrap().total;
+
+        assert_eq!(total("song ".repeat(2_000)), 1);
+        assert_eq!(total("x".repeat(100_000)), 0);
+        // The terms past the limit are left out.
+        assert_eq!(
+            total(format!("{} nothing", "song ".repeat(MAX_SEARCH_TERMS))),
+            1
+        );
+    }
+
+    #[test]
+    fn a_sort_orders_the_whole_list_and_undo_brings_the_order_back() {
+        let test = TestLibrary::new();
+        let (pop, _, ids) = pop_with_five(&test);
+        test.library.move_entries(&pop, &[ids[0]], &pop, 5).unwrap();
+        let before = test.entry_ids_of(&pop);
+
+        test.library
+            .sort(&pop, SortField::Title, SortDirection::Descending)
+            .unwrap();
+
+        assert_eq!(
+            test.paths_of(&pop),
+            ["/m/e.mp3", "/m/d.mp3", "/m/c.mp3", "/m/b.mp3", "/m/a.mp3"]
+        );
+        assert_eq!(test.library_state()["undoSortFolderId"], json!(pop));
+        test.library.undo_sort(&pop).unwrap();
+        assert_eq!(test.entry_ids_of(&pop), before);
+        assert_eq!(test.library_state()["undoSortFolderId"], Value::Null);
+        assert!(matches!(
+            test.library.undo_sort(&pop),
+            Err(Error::NothingToUndo)
+        ));
+    }
+
+    #[test]
+    fn there_is_nothing_to_undo_without_a_sort_of_that_list() {
+        let test = TestLibrary::new();
+        let (pop, _, _) = pop_with_five(&test);
+        test.library
+            .sort(&pop, SortField::Title, SortDirection::Descending)
+            .unwrap();
+
+        assert!(matches!(
+            test.library.undo_sort(ALL_MEDIA),
+            Err(Error::NothingToUndo)
+        ));
+        test.library.undo_sort(&pop).unwrap();
+    }
+
+    #[test]
+    fn undo_is_gone_after_another_change_to_that_list() {
+        // A change gets the library, Pop, the songs and Pop's entry ids.
+        type Change = fn(&TestLibrary, &str, &[String], &[i64]);
+        let changes: [Change; 5] = [
+            |test, pop, songs, _| {
+                test.library.add_entries(pop, 0, &songs[0..1]).unwrap();
+            },
+            |test, pop, _, ids| {
+                test.library.move_entries(pop, &ids[0..1], pop, 5).unwrap();
+            },
+            |test, pop, _, ids| {
+                test.library.remove_entries(pop, &ids[0..1]).unwrap();
+            },
+            |test, _, songs, _| {
+                test.library.remove_from_library(&songs[0..1]).unwrap();
+            },
+            |test, pop, _, _| {
+                test.library.delete_folder(pop).unwrap();
+            },
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            let test = TestLibrary::new();
+            let (pop, songs, ids) = pop_with_five(&test);
+            test.library
+                .sort(&pop, SortField::Title, SortDirection::Descending)
+                .unwrap();
+
+            change(&test, &pop, &songs, &ids);
+
+            assert_eq!(
+                test.library_state()["undoSortFolderId"],
+                Value::Null,
+                "change {index}"
+            );
+            assert!(
+                matches!(test.library.undo_sort(&pop), Err(Error::NothingToUndo)),
+                "change {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn undo_stays_after_a_change_to_another_list_or_a_rename() {
+        let test = TestLibrary::new();
+        let (pop, songs, _) = pop_with_five(&test);
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        test.library
+            .sort(&pop, SortField::Title, SortDirection::Descending)
+            .unwrap();
+
+        test.library.add_entries(&rock, 0, &songs).unwrap();
+        test.library
+            .rename_folder(&pop, "Pop hits", crate::OnNameClash::Refuse)
+            .unwrap();
+
+        assert_eq!(test.library_state()["undoSortFolderId"], json!(pop));
+        test.library.undo_sort(&pop).unwrap();
+        assert_eq!(test.paths_of(&pop)[0], "/m/a.mp3");
+    }
+
+    #[test]
+    fn only_the_last_sorted_list_can_be_undone() {
+        let test = TestLibrary::new();
+        let (pop, songs, _) = pop_with_five(&test);
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        test.library.add_entries(&rock, 0, &songs).unwrap();
+        test.library
+            .sort(&pop, SortField::Title, SortDirection::Descending)
+            .unwrap();
+
+        test.library
+            .sort(&rock, SortField::Title, SortDirection::Descending)
+            .unwrap();
+
+        assert!(matches!(
+            test.library.undo_sort(&pop),
+            Err(Error::NothingToUndo)
+        ));
+        assert_eq!(test.library_state()["undoSortFolderId"], json!(rock));
+        test.library.undo_sort(&rock).unwrap();
+    }
+
+    #[test]
+    fn a_sort_clears_the_spot_of_an_import_into_that_list_only() {
+        let test = TestLibrary::new();
+        let (pop, songs, ids) = pop_with_five(&test);
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        let rock_ids = test.library.add_entries(&rock, 0, &songs).unwrap();
+        let (pop_spot, rock_spot) = (ids[2], rock_ids[2]);
+        let (pop_import, rock_import) = {
+            let (pop, rock) = (pop.clone(), rock.clone());
+            let (sender, receiver) = std::sync::mpsc::channel();
+            wait(
+                test.writer
+                    .write(move |conn| {
+                        let pop_import =
+                            pending_imports::create(conn, &pop, false, Some(pop_spot), &[])?;
+                        let rock_import =
+                            pending_imports::create(conn, &rock, false, Some(rock_spot), &[])?;
+                        sender.send((pop_import, rock_import)).unwrap();
+                        Ok(())
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            receiver.recv().unwrap()
+        };
+
+        test.library
+            .sort(&pop, SortField::Title, SortDirection::Descending)
+            .unwrap();
+
+        let spot = |import_id| {
+            pending_imports::get(&test.reader, import_id)
+                .unwrap()
+                .unwrap()
+                .before_entry_id
+        };
+        assert_eq!(spot(pop_import), None);
+        assert_eq!(spot(rock_import), Some(rock_spot));
+    }
+
+    #[test]
+    fn every_change_to_a_list_counts_in_the_revision() {
+        let test = TestLibrary::new();
+        let (pop, songs, ids) = pop_with_five(&test);
+        let revision = || test.library_state()["revision"].as_u64().unwrap();
+        let start = revision();
+
+        test.library.add_entries(&pop, 0, &songs[0..1]).unwrap();
+        test.library
+            .move_entries(&pop, &ids[0..1], &pop, 0)
+            .unwrap();
+        test.library.remove_entries(&pop, &ids[0..1]).unwrap();
+        test.library
+            .sort(&pop, SortField::Title, SortDirection::Ascending)
+            .unwrap();
+        test.library.undo_sort(&pop).unwrap();
+        test.library.remove_from_library(&songs[0..1]).unwrap();
+
+        assert_eq!(revision(), start + 6);
+    }
+
+    #[test]
+    fn a_full_writer_queue_refuses_list_changes_with_a_typed_error() {
+        let test = TestLibrary::new();
+        let (pop, songs, ids) = pop_with_five(&test);
+        test.library
+            .sort(&pop, SortField::Title, SortDirection::Descending)
+            .unwrap();
+        let full = test.fill_writer_queue();
+        let library = &test.library;
+
+        assert!(matches!(
+            library.add_entries(&pop, 0, &songs),
+            Err(Error::WriterFull)
+        ));
+        assert!(matches!(
+            library.move_entries(&pop, &ids, &pop, 0),
+            Err(Error::WriterFull)
+        ));
+        assert!(matches!(
+            library.remove_entries(&pop, &ids),
+            Err(Error::WriterFull)
+        ));
+        assert!(matches!(
+            library.remove_from_library(&songs),
+            Err(Error::WriterFull)
+        ));
+        assert!(matches!(
+            library.sort(&pop, SortField::Title, SortDirection::Ascending),
+            Err(Error::WriterFull)
+        ));
+        assert!(matches!(library.undo_sort(&pop), Err(Error::WriterFull)));
+        full.release();
+        library.undo_sort(&pop).unwrap();
+        assert_eq!(test.entry_ids_of(&pop), ids);
+    }
+}

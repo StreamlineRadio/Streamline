@@ -4,7 +4,8 @@ use std::cmp::Ordering;
 use std::iter::Peekable;
 use std::str::Chars;
 
-use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_normalizer::properties::CanonicalCombiningClassMapBorrowed;
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 
 use crate::Error;
@@ -136,21 +137,61 @@ pub fn find_child(
         .optional()?)
 }
 
-/// Every folder of the tree, which is every folder but [`ALL_MEDIA`], ordered by name ignoring
-/// capitals, with the numbers in it by value: "Hour 2" comes before "Hour 10".
+/// Every folder of the tree, which is every folder but [`ALL_MEDIA`], in [`NameSortKey`] order.
 pub fn list(conn: &Connection) -> Result<Vec<Folder>, Error> {
     let mut statement = conn.prepare("SELECT * FROM folders WHERE id != ?1")?;
-    let mut keyed: Vec<(String, Folder)> = statement
+    let mut keyed: Vec<(NameSortKey, Folder)> = statement
         .query_map([ALL_MEDIA], |row| {
-            Ok((row.get("name_key")?, from_row(row)?))
+            let folder = from_row(row)?;
+            Ok((NameSortKey::new(&folder.name), folder))
         })?
         .collect::<Result<_, _>>()?;
     keyed.sort_by(|(key, folder), (other_key, other_folder)| {
-        natural_cmp(key, other_key)
-            .then_with(|| key.cmp(other_key))
+        key.cmp(other_key)
             .then_with(|| folder.id.cmp(&other_folder.id))
     });
     Ok(keyed.into_iter().map(|(_, folder)| folder).collect())
+}
+
+/// The order names are listed in: folder names, and the text fields "Sort all" sorts by. It
+/// ignores capitals, takes the numbers in a name by value, so "Hour 2" comes before "Hour 10",
+/// and puts an accented letter with its base letter, just after it: "Electro", "Électro",
+/// "Zouk". This is the only place that order is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameSortKey {
+    /// The name without its accents, in lower case.
+    base: String,
+    /// [`name_key`]: breaks a tie between names that only differ in their accents.
+    key: String,
+}
+
+impl NameSortKey {
+    pub fn new(name: &str) -> Self {
+        let combining_classes = CanonicalCombiningClassMapBorrowed::new();
+        let base: String = DecomposingNormalizerBorrowed::new_nfd()
+            .normalize(name)
+            .chars()
+            .filter(|character| combining_classes.get_u8(*character) == 0)
+            .collect();
+        Self {
+            base: base.to_lowercase(),
+            key: name_key(name),
+        }
+    }
+}
+
+impl Ord for NameSortKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        natural_cmp(&self.base, &other.base)
+            .then_with(|| natural_cmp(&self.key, &other.key))
+            .then_with(|| self.key.cmp(&other.key))
+    }
+}
+
+impl PartialOrd for NameSortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Compares text, with each run of ASCII digits taken as a number of any size.
@@ -291,6 +332,56 @@ mod tests {
                 "Hour", "Hour 1", "Hour 1 a", "Hour 1 b", "Hour 02", "hour 2", "Hour 9", "Hour 10",
                 "Hour 100", "Jingles"
             ]
+        );
+    }
+
+    #[test]
+    fn an_accented_letter_sorts_with_its_base_letter_and_just_after_it() {
+        let (_dir, conn) = test_db();
+        let names = [
+            "Zouk",
+            "\u{c9}lectro",
+            "Electro",
+            "Eclair",
+            "\u{e9}t\u{e9}",
+            "Ete",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
+        }
+
+        let listed: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "Eclair",
+                "Electro",
+                "\u{c9}lectro",
+                "Ete",
+                "\u{e9}t\u{e9}",
+                "Zouk"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_decomposed_accent_sorts_as_the_composed_one() {
+        assert_eq!(
+            NameSortKey::new("E\u{301}lectro").cmp(&NameSortKey::new("\u{c9}lectro")),
+            Ordering::Equal
+        );
+        assert_eq!(
+            NameSortKey::new("E\u{301}lectro").cmp(&NameSortKey::new("Electro")),
+            Ordering::Greater
+        );
+        assert_eq!(
+            NameSortKey::new("E\u{301}lectro").cmp(&NameSortKey::new("Elf")),
+            Ordering::Less
         );
     }
 

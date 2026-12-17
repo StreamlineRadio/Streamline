@@ -86,6 +86,38 @@ describe('Toast', () => {
 			expect(onClose).toHaveBeenCalledOnce();
 		});
 
+		it('starts the countdown over when the keyboard focus enters', () => {
+			const onClose = vi.fn();
+			const { getByRole } = render(Toast, {
+				message: 'Test',
+				type: 'info',
+				onClose,
+				durationMs: 5000
+			});
+
+			vi.advanceTimersByTime(4000);
+			getByRole('button').focus();
+			vi.advanceTimersByTime(4999);
+			expect(onClose).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			expect(onClose).toHaveBeenCalledOnce();
+		});
+
+		it('stays open without a countdown, even when the keyboard focus enters', () => {
+			const onClose = vi.fn();
+			const { getByRole } = render(Toast, {
+				message: 'Test',
+				type: 'info',
+				onClose,
+				durationMs: null
+			});
+
+			getByRole('button').focus();
+			vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+
+			expect(onClose).not.toHaveBeenCalled();
+		});
+
 		describe('while the window is not visible', () => {
 			const showWindow = (visibilityState: DocumentVisibilityState) => {
 				vi.spyOn(document, 'visibilityState', 'get').mockReturnValue(visibilityState);

@@ -86,6 +86,7 @@
 	class="relative flex items-start gap-3 overflow-hidden rounded-lg border py-3 pr-3 pl-4 text-sm shadow-xl {style.surface}"
 	role="alert"
 	onmouseenter={resetTimer}
+	onfocusin={resetTimer}
 >
 	<span class="absolute inset-y-0 left-0 w-1 {style.accent}" aria-hidden="true"></span>
 	<span class="shrink-0 leading-5 {style.glyph}" aria-hidden="true">

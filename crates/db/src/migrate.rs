@@ -160,10 +160,9 @@ mod tests {
         include_str!("../migrations/V2__analysis.sql"),
     );
     const FOLDERS: (&str, &str) = ("V4__folders", include_str!("../migrations/V4__folders.sql"));
-    // V3 belongs to another branch. This stands in for it.
-    const STAND_IN_V3: (&str, &str) = (
-        "V3__stand_in",
-        "ALTER TABLE encoder_configs ADD COLUMN stand_in TEXT;",
+    const ENCODER_TLS: (&str, &str) = (
+        "V3__encoder_tls",
+        include_str!("../migrations/V3__encoder_tls.sql"),
     );
 
     fn versions(conn: &Connection) -> Vec<i32> {
@@ -385,9 +384,9 @@ mod tests {
     fn v4_runs_after_a_v3() {
         let (_dir, path) = temp_db();
         let mut conn = Connection::open(&path).unwrap();
-        run(&mut conn, runner(&[SCHEMA, ANALYSIS, STAND_IN_V3])).unwrap();
+        run(&mut conn, runner(&[SCHEMA, ANALYSIS, ENCODER_TLS])).unwrap();
 
-        run(&mut conn, runner(&[SCHEMA, ANALYSIS, STAND_IN_V3, FOLDERS])).unwrap();
+        run(&mut conn, runner(&[SCHEMA, ANALYSIS, ENCODER_TLS, FOLDERS])).unwrap();
 
         assert_eq!(versions(&conn), [1, 2, 3, 4]);
     }
@@ -398,7 +397,7 @@ mod tests {
         let mut conn = Connection::open(&path).unwrap();
         run(&mut conn, runner(&[SCHEMA, ANALYSIS, FOLDERS])).unwrap();
 
-        let result = run(&mut conn, runner(&[SCHEMA, ANALYSIS, STAND_IN_V3, FOLDERS]));
+        let result = run(&mut conn, runner(&[SCHEMA, ANALYSIS, ENCODER_TLS, FOLDERS]));
 
         assert!(matches!(result, Err(Error::Migration(_))));
     }

@@ -10,7 +10,7 @@ use streamline_core::quit::{Question, QuitConfirmation, QuitRequest, SHOWN_WITHI
 use tauri::webview::PageLoadEvent;
 use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WebviewWindowBuilder, WindowEvent};
 
-const MAIN_WINDOW: &str = "main";
+pub(crate) const MAIN_WINDOW: &str = "main";
 
 /// Set to `1` and debug builds open the main window behind the active window, without focus, so
 /// an agent that starts the app doesn't take the keyboard from the user. Only debug builds read

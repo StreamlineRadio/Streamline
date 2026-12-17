@@ -1,7 +1,4 @@
 use std::io;
-use std::path::Path;
-
-use streamline_core::toasts::Toast;
 
 /// Why a file can't be played.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,26 +20,27 @@ pub enum LoadError {
 }
 
 impl LoadError {
-    /// The toast that tells the user why `path` didn't load. It names the file, not the folder.
-    pub fn toast(&self, path: &Path) -> Toast {
-        let message_key = match self {
-            LoadError::Io(io::ErrorKind::NotFound) => "deck_load_failed_missing",
-            LoadError::Io(_) => "deck_load_failed_unreadable",
-            LoadError::Empty => "deck_load_failed_empty",
-            LoadError::Truncated => "deck_load_failed_truncated",
-            LoadError::Unsupported => "deck_load_failed_unsupported",
-            LoadError::UnsupportedCodec => "deck_load_failed_unsupported_codec",
-            LoadError::NoAudio => "deck_load_failed_no_audio",
-            LoadError::Corrupt => "deck_load_failed_corrupt",
-        };
-        let file = path.file_name().unwrap_or(path.as_os_str());
-        Toast::error(message_key).param("file", file.to_string_lossy())
+    /// The reason as a code for other modules and the webview: `missing`, `unreadable`, `empty`,
+    /// `truncated`, `unsupported`, `unsupported_codec`, `no_audio` or `corrupt`. The webview shows
+    /// the message `deck_load_failed_<code>`.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            LoadError::Io(io::ErrorKind::NotFound) => "missing",
+            LoadError::Io(_) => "unreadable",
+            LoadError::Empty => "empty",
+            LoadError::Truncated => "truncated",
+            LoadError::Unsupported => "unsupported",
+            LoadError::UnsupportedCodec => "unsupported_codec",
+            LoadError::NoAudio => "no_audio",
+            LoadError::Corrupt => "corrupt",
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use super::*;
 
@@ -67,27 +65,18 @@ mod tests {
     ];
 
     #[test]
-    fn a_failed_load_toasts_an_error_that_names_the_file() {
+    fn each_reason_has_a_code_that_its_message_is_named_after() {
         for (reason, message_key) in REASONS {
-            let toast = reason.toast(Path::new("/music/shows/jingle.mp3"));
-
-            let expected = Toast::error(message_key).param("file", "jingle.mp3");
-            assert_eq!(toast, expected, "{reason:?}");
+            assert_eq!(
+                format!("deck_load_failed_{}", reason.reason()),
+                message_key,
+                "{reason:?}"
+            );
         }
     }
 
     #[test]
-    fn a_path_without_a_file_name_is_named_in_full() {
-        let toast = LoadError::Corrupt.toast(Path::new("/"));
-
-        assert_eq!(
-            toast,
-            Toast::error("deck_load_failed_corrupt").param("file", "/")
-        );
-    }
-
-    #[test]
-    fn every_toast_has_a_message_in_both_languages() {
+    fn every_reason_has_a_message_in_both_languages() {
         let messages_dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/ui/messages");
         for language in ["en", "nl"] {

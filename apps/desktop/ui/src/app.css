@@ -3,6 +3,7 @@
 @plugin '@tailwindcss/forms';
 @source '../../../../sdk/js/components/src';
 @source '../../../../modules/encoders/src';
+@source '../../../../modules/deck/src';
 
 @layer base {
 	* {

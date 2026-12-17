@@ -8,6 +8,7 @@
 	import { HostStore } from './lib/store.svelte';
 	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
 	import ToastHost from './lib/ToastHost.svelte';
+	import DeckWindow from './modules/DeckWindow.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
 
@@ -74,6 +75,8 @@
 			{#snippet content(moduleWindow)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders host={encoders} />
+				{:else if moduleWindow.moduleId === 'deck'}
+					<DeckWindow {store} />
 				{/if}
 			{/snippet}
 		</WindowManager>

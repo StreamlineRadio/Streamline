@@ -49,6 +49,28 @@ vi.mock('@tauri-apps/api/core', () => ({
 	}
 }));
 
+const deckLayout = {
+	id: 'main',
+	name: 'Main',
+	isActive: true,
+	createdAt: 0,
+	updatedAt: 0,
+	instances: [
+		{
+			id: 'deck-a',
+			moduleId: 'deck',
+			title: 'Deck A',
+			x: 10,
+			y: 10,
+			width: 300,
+			height: 200,
+			zIndex: 1,
+			minimized: false,
+			settingsJson: '{}'
+		}
+	]
+};
+
 describe('App', () => {
 	beforeEach(() => {
 		appVersion.mockResolvedValue('1.2.3');
@@ -92,27 +114,7 @@ describe('App', () => {
 	});
 
 	it('shows the module windows of the active layout above the status bar', async () => {
-		layoutActive.mockResolvedValue({
-			id: 'main',
-			name: 'Main',
-			isActive: true,
-			createdAt: 0,
-			updatedAt: 0,
-			instances: [
-				{
-					id: 'deck-a',
-					moduleId: 'deck',
-					title: 'Deck A',
-					x: 10,
-					y: 10,
-					width: 300,
-					height: 200,
-					zIndex: 1,
-					minimized: false,
-					settingsJson: '{}'
-				}
-			]
-		});
+		layoutActive.mockResolvedValue(deckLayout);
 
 		render(App);
 
@@ -194,6 +196,16 @@ describe('App', () => {
 		expect(
 			await within(moduleWindow).findByText('The server refused the user name or password.')
 		).toBeInTheDocument();
+	});
+
+	it('shows the deck in a deck window', async () => {
+		layoutActive.mockResolvedValue(deckLayout);
+
+		render(App);
+
+		const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
+		// The host published no deck, as it does without an audio engine.
+		expect(within(moduleWindow).getByText(/No audio engine/)).toBeInTheDocument();
 	});
 
 	it('fills the window with the theme background', () => {

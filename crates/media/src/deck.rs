@@ -38,6 +38,8 @@ const FADE_FRAMES: usize = 240;
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeckEvent {
     Loaded {
+        /// What `Deck::load` returned for this load.
+        load_id: u64,
         path: PathBuf,
         /// `None` when the file doesn't say, such as an MP3 without a LAME or Xing tag.
         duration: Option<Duration>,
@@ -45,7 +47,12 @@ pub enum DeckEvent {
     /// The file didn't load, and the deck is as it was: a song that was playing plays on. A file
     /// that goes bad after it loaded isn't reported: a damaged packet is skipped, and a file that
     /// can't be read on ends the song like its end does.
-    LoadFailed { path: PathBuf, reason: LoadError },
+    LoadFailed {
+        /// What `Deck::load` returned for this load.
+        load_id: u64,
+        path: PathBuf,
+        reason: LoadError,
+    },
     /// The audio at the new position is ready.
     Seeked {
         /// Where playback goes on: the asked position for an exact seek, near it for a coarse one.
@@ -67,7 +74,7 @@ pub enum SeekMode {
 type Opener = Box<dyn Fn(&Path) -> io::Result<Box<dyn MediaSource>> + Send>;
 
 enum Command {
-    Load(PathBuf, Option<Arc<SeekPoints>>),
+    Load(u64, PathBuf, Option<Arc<SeekPoints>>),
     Seek(Duration, SeekMode),
     Stop,
 }
@@ -86,11 +93,14 @@ struct Shared {
     /// song is loaded.
     at_end: AtomicBool,
     starved: AtomicBool,
+    /// Set by the control side: a load that is ready waits with the switch to its song.
+    loads_held: AtomicBool,
 }
 
 /// The control side of a deck: loads files on its own decode thread and reports what happened.
 pub struct Deck {
     commands: Sender<Command>,
+    loads_started: AtomicU64,
     events: Receiver<DeckEvent>,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -138,6 +148,7 @@ impl Deck {
             .spawn(move || decode_thread.run())?;
         let deck = Deck {
             commands: command_sender,
+            loads_started: AtomicU64::new(0),
             events,
             shared: Arc::clone(&shared),
             thread: Some(thread),
@@ -152,20 +163,31 @@ impl Deck {
         Ok((deck, output))
     }
 
-    /// Starts loading a file. A load that is still reading its file is cancelled. The deck plays
+    /// Starts loading a file, and returns the id of the load, which its event carries. A load that
+    /// is still reading its file is cancelled, and a cancelled load has no event. The deck plays
     /// the song it has until the new one is ready, and keeps it when the load fails.
-    pub fn load(&self, path: impl Into<PathBuf>) {
-        let _ = self.commands.send(Command::Load(path.into(), None));
+    pub fn load(&self, path: impl Into<PathBuf>) -> u64 {
+        self.send_load(path.into(), None)
     }
 
     /// Like [`Deck::load`], and exact seeks in the song start from the seek points that the
     /// analysis pass found, which makes them fast in a long MP3. The points have to be those of
     /// this file as it is now. Ones that don't fit it are not used, and the seek is as slow as
     /// without them.
-    pub fn load_with_seek_points(&self, path: impl Into<PathBuf>, seek_points: Arc<SeekPoints>) {
+    pub fn load_with_seek_points(
+        &self,
+        path: impl Into<PathBuf>,
+        seek_points: Arc<SeekPoints>,
+    ) -> u64 {
+        self.send_load(path.into(), Some(seek_points))
+    }
+
+    fn send_load(&self, path: PathBuf, seek_points: Option<Arc<SeekPoints>>) -> u64 {
+        let load_id = self.loads_started.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self
             .commands
-            .send(Command::Load(path.into(), Some(seek_points)));
+            .send(Command::Load(load_id, path, seek_points));
+        load_id
     }
 
     /// Moves playback to `position`, and sends `DeckEvent::Seeked` once the audio there is ready.
@@ -174,6 +196,12 @@ impl Deck {
     /// song, and so does a read error. Does nothing when no song is loaded.
     pub fn seek(&self, position: Duration, mode: SeekMode) {
         let _ = self.commands.send(Command::Seek(position, mode));
+    }
+
+    /// While loads are held, a load that is ready waits with taking the place of the song, which
+    /// plays on. A newer load cancels one that waits.
+    pub fn hold_loads(&self, held: bool) {
+        self.shared.loads_held.store(held, Ordering::Release);
     }
 
     pub fn events(&self) -> &Receiver<DeckEvent> {
@@ -401,7 +429,7 @@ struct DecodeThread {
 /// The commands still to run: the latest load, and the latest seek after it.
 #[derive(Default)]
 struct Queued {
-    load: Option<(PathBuf, Option<Arc<SeekPoints>>)>,
+    load: Option<(u64, PathBuf, Option<Arc<SeekPoints>>)>,
     seek: Option<(Duration, SeekMode)>,
     stop: bool,
 }
@@ -409,8 +437,8 @@ struct Queued {
 impl Queued {
     fn add(&mut self, command: Command) {
         match command {
-            Command::Load(path, seek_points) => {
-                self.load = Some((path, seek_points));
+            Command::Load(load_id, path, seek_points) => {
+                self.load = Some((load_id, path, seek_points));
                 // A seek sent before the load was for the old song.
                 self.seek = None;
             }
@@ -427,8 +455,8 @@ impl DecodeThread {
             if self.queued.stop {
                 return;
             }
-            if let Some((path, seek_points)) = self.queued.load.take() {
-                self.load(path, seek_points);
+            if let Some((load_id, path, seek_points)) = self.queued.load.take() {
+                self.load(load_id, path, seek_points);
                 continue;
             }
             if let Some((position, mode)) = self.queued.seek.take() {
@@ -452,7 +480,7 @@ impl DecodeThread {
         }
     }
 
-    fn load(&mut self, path: PathBuf, seek_points: Option<Arc<SeekPoints>>) {
+    fn load(&mut self, load_id: u64, path: PathBuf, seek_points: Option<Arc<SeekPoints>>) {
         let read_gate = Arc::clone(&self.read_gate);
         let deck_busy = read_gate.deck_busy();
         let was_ready = self.shared.ready.swap(false, Ordering::AcqRel);
@@ -468,15 +496,35 @@ impl DecodeThread {
                 self.shared.ready.store(was_ready, Ordering::Release);
                 // A seek sent after the load was for the song that failed.
                 self.queued.seek = None;
-                let _ = self.events.send(DeckEvent::LoadFailed { path, reason });
+                let _ = self.events.send(DeckEvent::LoadFailed {
+                    load_id,
+                    path,
+                    reason,
+                });
                 return;
             }
+        };
+
+        let deck_busy = if self.shared.loads_held.load(Ordering::Acquire) {
+            // The hold can last for seconds, and the wait reads nothing but the song that plays.
+            drop(deck_busy);
+            if !self.wait_while_held() {
+                self.shared.ready.store(was_ready, Ordering::Release);
+                return;
+            }
+            read_gate.deck_busy()
+        } else {
+            deck_busy
         };
 
         let duration = next.source.duration;
         self.playing = Some(next);
         if self.switch_to(first, Duration::ZERO, deck_busy) {
-            let _ = self.events.send(DeckEvent::Loaded { path, duration });
+            let _ = self.events.send(DeckEvent::Loaded {
+                load_id,
+                path,
+                duration,
+            });
         }
     }
 
@@ -510,6 +558,29 @@ impl DecodeThread {
             return Err(playing.read_error.unwrap_or(LoadError::NoAudio));
         }
         Ok(Some((playing, first)))
+    }
+
+    /// Keeps the song that plays going until the loads aren't held any more. False when a newer
+    /// load or a stop cancelled the load that waits.
+    fn wait_while_held(&mut self) -> bool {
+        loop {
+            // Read before the commands: a newer load that ends the hold is sent before it ends.
+            let held = self.shared.loads_held.load(Ordering::Acquire);
+            while let Ok(command) = self.commands.try_recv() {
+                self.queued.add(command);
+            }
+            if self.queued.load.is_some() || self.queued.stop {
+                return false;
+            }
+            if !held {
+                return true;
+            }
+            if self.wants_data() {
+                self.read_ahead();
+            } else {
+                thread::sleep(SYNC_WAIT);
+            }
+        }
     }
 
     fn seek(&mut self, position: Duration, mode: SeekMode) {
@@ -860,8 +931,12 @@ mod tests {
             Ok(Box::new(CountingFile { file, bytes_read }))
         });
         match seek_points {
-            Some(seek_points) => deck.load_with_seek_points(song, seek_points),
-            None => deck.load(song),
+            Some(seek_points) => {
+                deck.load_with_seek_points(song, seek_points);
+            }
+            None => {
+                deck.load(song);
+            }
         }
         assert!(matches!(
             next_event(&deck, &mut output),
@@ -917,6 +992,26 @@ mod tests {
             "{event:?}"
         );
         assert!(started.elapsed() < Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(200));
+        output.sync();
+        assert!(deck.events().try_recv().is_err());
+    }
+
+    #[test]
+    fn a_load_event_carries_the_id_of_the_load_when_the_same_file_loads_twice() {
+        let directory = tempfile::tempdir().unwrap();
+        let slow = fixture_copy(directory.path(), "mp3-cbr.mp3", "slow.mp3");
+        let (deck, mut output) = deck_with_slow_files(Duration::from_millis(20));
+
+        let cancelled = deck.load(&slow);
+        thread::sleep(Duration::from_millis(30));
+        let answered = deck.load(&slow);
+
+        assert_ne!(cancelled, answered);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { load_id, .. } if load_id == answered
+        ));
         thread::sleep(Duration::from_millis(200));
         output.sync();
         assert!(deck.events().try_recv().is_err());
@@ -1121,10 +1216,11 @@ mod tests {
         let fine = fixture_copy(directory.path(), "wav.wav", "fine.wav");
         let (deck, mut output) = deck_with_broken_files(0);
 
-        deck.load(&broken);
+        let load_id = deck.load(&broken);
         assert_eq!(
             next_event(&deck, &mut output),
             DeckEvent::LoadFailed {
+                load_id,
                 path: broken,
                 reason: LoadError::Corrupt,
             }
@@ -1209,10 +1305,11 @@ mod tests {
         // The probe reads less than 4 KB of the fixture, so it succeeds and the first packet fails.
         let (deck, mut output) = deck_with_broken_files(4_000);
 
-        deck.load(&failing);
+        let load_id = deck.load(&failing);
         assert_eq!(
             next_event(&deck, &mut output),
             DeckEvent::LoadFailed {
+                load_id,
                 path: failing,
                 reason: LoadError::Io(io::ErrorKind::ConnectionReset),
             }

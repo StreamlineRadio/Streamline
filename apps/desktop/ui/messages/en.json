@@ -8,6 +8,7 @@
 	"deck_load_failed_unsupported_codec": "Couldn't load {file}: Streamline can't decode the audio in it.",
 	"deck_load_failed_no_audio": "Couldn't load {file}: there is no audio in the file.",
 	"deck_load_failed_corrupt": "Couldn't load {file}: the file is damaged.",
+	"deck_load_refused_playing": "The deck is playing, so it won't load another song. Pause the song or fade it out first, or hold Shift while you drop a song to replace it.",
 	"quit_on_air_title": "On air",
 	"quit_on_air_message": "You are on air. Quit anyway?",
 	"quit_on_air_quit": "Quit",

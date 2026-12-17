@@ -4911,6 +4911,7 @@ version = "0.0.1"
 dependencies = [
  "assert_no_alloc",
  "gtk",
+ "objc2-app-kit 0.3.2",
  "os_info",
  "secrecy",
  "serde",
@@ -4922,6 +4923,7 @@ dependencies = [
  "streamline-db",
  "streamline-dev-inspect",
  "streamline-encode",
+ "streamline-media",
  "streamline-stream",
  "streamline-test-servers",
  "sys-locale",
@@ -4936,6 +4938,7 @@ dependencies = [
  "tracing",
  "webkit2gtk",
  "webview2-com",
+ "winsafe",
 ]
 
 [[package]]
@@ -5834,7 +5837,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -7001,6 +7004,12 @@ dependencies = [
  "cfg-if",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "winsafe"
+version = "0.0.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ef0ffc427f045c0cc9ebffd6f4f91153dcd2a1547b5c3c29ee3f541e16e95c6"
 
 [[package]]
 name = "wit-bindgen"

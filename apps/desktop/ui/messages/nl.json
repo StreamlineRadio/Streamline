@@ -8,6 +8,7 @@
 	"deck_load_failed_unsupported_codec": "Kan {file} niet laden: Streamline kan de audio in dit bestand niet decoderen.",
 	"deck_load_failed_no_audio": "Kan {file} niet laden: er zit geen audio in het bestand.",
 	"deck_load_failed_corrupt": "Kan {file} niet laden: het bestand is beschadigd.",
+	"deck_load_refused_playing": "Het deck speelt, dus er wordt geen ander nummer geladen. Pauzeer het nummer of fade het eerst uit, of houd Shift ingedrukt terwijl je een nummer loslaat om het te vervangen.",
 	"quit_on_air_title": "On air",
 	"quit_on_air_message": "Er wordt uitgezonden. Toch afsluiten?",
 	"quit_on_air_quit": "Afsluiten",

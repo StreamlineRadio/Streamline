@@ -888,6 +888,7 @@ pub(crate) mod tests {
                     &store,
                     &Arc::new(Toasts::new(Arc::clone(&store))),
                     &health,
+                    crate::audio::silent_player(),
                 )
             })
             .flatten();
@@ -1035,6 +1036,23 @@ pub(crate) mod tests {
     }
 
     const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// The next messages that are not the meters of the deck, which the engine publishes on its own.
+    async fn encoder_messages(subscription: &Subscription) -> Vec<StoreMessage> {
+        loop {
+            let messages: Vec<StoreMessage> = subscription
+                .messages()
+                .await
+                .into_iter()
+                .filter(|message| {
+                    !matches!(message, StoreMessage::Patch { interface, .. } if interface == "streamline:meters@1")
+                })
+                .collect();
+            if !messages.is_empty() {
+                return messages;
+            }
+        }
+    }
 
     #[test]
     fn the_tls_flag_reaches_the_icecast_client() {
@@ -1433,7 +1451,7 @@ pub(crate) mod tests {
         let wait = |wait_for: Duration| {
             let subscription = &subscription;
             host.runtime.block_on(async move {
-                tokio::time::timeout(wait_for, subscription.messages())
+                tokio::time::timeout(wait_for, encoder_messages(subscription))
                     .await
                     .ok()
             })
@@ -1486,7 +1504,7 @@ pub(crate) mod tests {
         let subscription = host.store.subscribe(256);
         let next_messages = |subscription: &Subscription| {
             host.runtime.block_on(async {
-                tokio::time::timeout(SOURCE_TIMEOUT, subscription.messages())
+                tokio::time::timeout(SOURCE_TIMEOUT, encoder_messages(subscription))
                     .await
                     .unwrap()
             })
@@ -1622,6 +1640,7 @@ pub(crate) mod tests {
             &store,
             &toasts,
             &health,
+            crate::audio::silent_player(),
         );
         let encoders = crate::start_encoders(
             &lifecycle,

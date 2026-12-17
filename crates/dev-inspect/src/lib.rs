@@ -19,6 +19,7 @@
 //! | `stall_db_writer` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the DB writer together |
 //! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
 //! | `slow_sink` | `{kbps}` | null: needs `Hooks::slow_sink`. `null` lifts the limit |
+//! | `drop_files` | `{paths}` | null: needs `Hooks::drop_files`. The app takes the paths as files the user dropped on a window; the webview hears of no drop |
 //! | `set_on_air` | `{encoderId, onAir}` | null: reports the encoder as streaming or not, as a real encoder would |
 //! | `close_main_window` | | null: asks the main window to close, as its close button does |
 //!
@@ -84,6 +85,7 @@ const MAX_REQUEST_BYTES: usize = 1 << 20;
 type EngineStatsHook = Box<dyn Fn() -> Value + Send + Sync>;
 type DropDeviceHook = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 type SlowSinkHook = Box<dyn Fn(Option<u32>) -> Result<(), String> + Send + Sync>;
+type DropFilesHook = Box<dyn Fn(Vec<PathBuf>) + Send + Sync>;
 
 /// What the app plugs into the bridge: the parts it inspects or breaks that this crate can't
 /// reach itself, because they live in crates it doesn't depend on. A method whose hook is `None`
@@ -98,6 +100,9 @@ pub struct Hooks {
     pub drop_device: Option<DropDeviceHook>,
     /// Limits the stream sinks to `kbps`, or lifts the limit on `None`. `Some(0)` stops them.
     pub slow_sink: Option<SlowSinkHook>,
+    /// Takes the paths as the files the user last dropped on a window, which the app's commands
+    /// then open.
+    pub drop_files: Option<DropFilesHook>,
 }
 
 /// How long the main webview took to load its page the last time, from the page load events of
@@ -346,6 +351,11 @@ struct DropDevice {
 }
 
 #[derive(Deserialize)]
+struct DropFiles {
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Deserialize)]
 struct SlowSink {
     /// Required, so a misspelled key can't lift the limit by accident. `null` lifts it.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -478,6 +488,16 @@ impl<R: Runtime> Bridge<R> {
                     .as_ref()
                     .ok_or_else(|| missing_hook(method))?;
                 slow_sink(kbps)?;
+                Ok(Value::Null)
+            }
+            "drop_files" => {
+                let DropFiles { paths } = parse(params)?;
+                let drop_files = self
+                    .hooks
+                    .drop_files
+                    .as_ref()
+                    .ok_or_else(|| missing_hook(method))?;
+                drop_files(paths);
                 Ok(Value::Null)
             }
             "set_on_air" => {
@@ -1628,6 +1648,37 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("bad params: missing field `kbps`")
+        );
+    }
+
+    #[test]
+    fn drop_files_hands_the_paths_to_its_hook_as_if_the_user_dropped_them() {
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let hook_drops = Arc::clone(&drops);
+        let drop_files: DropFilesHook = Box::new(move |paths| {
+            hook_drops.lock().unwrap().push(paths);
+        });
+        let running = start_bridge_with(
+            deck_store(),
+            with_hooks(Hooks {
+                drop_files: Some(drop_files),
+                ..Hooks::default()
+            }),
+        );
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("drop_files", json!({"paths": ["/music/a.wav"]}));
+
+        assert_eq!(response, json!({"id": 1, "result": null}));
+        assert_eq!(
+            *drops.lock().unwrap(),
+            [vec![PathBuf::from("/music/a.wav")]]
+        );
+        assert_eq!(
+            Client::connect(running.data_dir.path()).call("drop_files", json!({}))["error"]
+                .as_str()
+                .map(|error| error.starts_with("bad params: missing field `paths`")),
+            Some(true)
         );
     }
 

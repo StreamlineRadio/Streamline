@@ -132,7 +132,6 @@ describe('the message keys Rust raises as toasts', () => {
 	const raised = [...new Set(Object.values(rustSources).flatMap(toastKeysIn))].sort();
 
 	it('include the keys the code raises today', () => {
-		expect(raised).toContain('deck_load_failed_missing');
 		expect(raised).toContain('audio_output_not_found');
 	});
 

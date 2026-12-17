@@ -31,6 +31,26 @@ export const commands = {
 	 */
 	encoderDelete: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_delete", { encoderId }, options),
 	/**
+	 * Loads the library song with this id. It waits at its start. A deck that is playing refuses the
+	 * load with `Playing`, so a song that is on air is never cut by accident.
+	 */
+	deckLoad: (songId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load", { songId }, options),
+	/**
+	 * Loads a file the user dropped on a window, like `deck_load` does a library song. With
+	 * `play_now`, the new song plays as soon as it is ready, and a deck that is playing doesn't
+	 * refuse: its song plays until then. If the new one fails to load, the deck keeps what it had.
+	 */
+	deckLoadFile: (path: string, playNow: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load_file", { path, playNow }, options),
+	/** Plays the song. While a song loads, it plays once it is ready. */
+	deckPlay: (options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_play", undefined, options),
+	deckPause: (options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_pause", undefined, options),
+	/** Moves to `seconds` into the song, exactly. Past the end, the song ends. */
+	deckSeek: (seconds: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_seek", { seconds }, options),
+	/** Linear gain, from 0 to 1.4125 (+3 dB). 1 is 0 dB. */
+	deckSetVolume: (volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_set_volume", { volume }, options),
+	/** Fades the playing song out over `duration_ms`, then empties the deck. */
+	deckFadeOut: (durationMs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_fade_out", { durationMs }, options),
+	/**
 	 * Starts the stream of `config`, in place of a running one with the same encoder id. A stream
 	 * that the server refuses for good (a wrong password, a forbidden source, no such mount), or
 	 * that has no stored password, stops its encoder and is gone.
@@ -155,6 +175,18 @@ export type ConfigError = { kind: "unknownKind"; value: string } | { kind: "unkn
 
 /**  The config field a [`ConfigError`] belongs to. It serializes as the field's camel case name. */
 export type ConfigField = "kind" | "format" | "bitrateKbps" | "sampleRate" | "channels" | "host" | "port" | "mount" | "streamName" | "description" | "genre" | "url" | "pathTemplate" | "rotateEveryMinutes";
+
+export type DeckError = 
+/**  The app runs without an audio engine, so it has no deck. */
+{ kind: "noEngine" } | 
+/**  No song in the library has this id. */
+{ kind: "unknownSong" } | 
+/**  The path is not one of the files the user last dropped on a window. */
+{ kind: "notDropped" } | 
+/**  The deck is playing, and a load would cut the song that is on air. */
+{ kind: "playing" } | { kind: "invalid"; message: string } | { kind: "db"; message: string } | 
+/**  The work stopped on a bug, such as a decoder that panicked. */
+{ kind: "failed"; message: string };
 
 export type DialogButton = {
 	/**  What the answer carries when the user picks this button. */

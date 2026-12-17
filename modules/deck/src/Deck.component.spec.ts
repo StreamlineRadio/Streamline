@@ -1,0 +1,399 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { tick } from 'svelte';
+import Deck from './Deck.svelte';
+import type { DeckState } from './deck-state';
+import { MAX_GAIN } from './fader';
+
+const loaded: DeckState = {
+	song: { title: 'Song Title', artist: 'The Artist' },
+	duration: 180,
+	position: 65.4,
+	isReady: true,
+	isPlaying: false,
+	isBuffering: false,
+	volume: 1,
+	startedAt: 1000
+};
+
+const empty: DeckState = { ...loaded, song: null, duration: 0, position: 0, isReady: false };
+
+function renderDeck(deck: DeckState | undefined, extra: Record<string, unknown> = {}) {
+	const actions = {
+		onplay: vi.fn(),
+		onpause: vi.fn(),
+		onseek: vi.fn(),
+		onvolume: vi.fn(),
+		onfadeout: vi.fn(),
+		ondismisserror: vi.fn()
+	};
+	const rendered = render(Deck, { deck, fadeOutMs: 3000, ...actions, ...extra });
+	return { ...rendered, ...actions };
+}
+
+const remaining = () => screen.getByTestId('deck-remaining');
+
+describe('Deck', () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it('asks for a song while it is empty, and has nothing to play, fade or seek', () => {
+		renderDeck(empty);
+
+		expect(screen.getByText('Drop a song here')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Play' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+		expect(screen.getByRole('slider', { name: 'Position in the song' })).toBeDisabled();
+	});
+
+	it('shows the song, its position, its length and the time left', () => {
+		renderDeck(loaded);
+
+		expect(screen.getByText('Song Title')).toBeInTheDocument();
+		expect(screen.getByText('The Artist')).toBeInTheDocument();
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4');
+		expect(screen.getByTestId('deck-duration')).toHaveTextContent('3:00.0');
+		expect(remaining()).toHaveTextContent('-1:54.6');
+	});
+
+	it('plays a paused song', async () => {
+		const { onplay } = renderDeck(loaded);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Play' }));
+
+		expect(onplay).toHaveBeenCalledOnce();
+	});
+
+	it('pauses a playing song', async () => {
+		const { onpause, onplay } = renderDeck({ ...loaded, isPlaying: true });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+
+		expect(onpause).toHaveBeenCalledOnce();
+		expect(onplay).not.toHaveBeenCalled();
+	});
+
+	it('fades out a playing song, and only a playing one', async () => {
+		const { onfadeout, rerender } = renderDeck({ ...loaded, isPlaying: true });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+		expect(onfadeout).toHaveBeenCalledOnce();
+
+		await rerender({ deck: loaded });
+		expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+	});
+
+	it('shows where a drag of the position would go, and seeks once it is let go', async () => {
+		const { onseek } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+
+		await fireEvent.input(slider, { target: { value: '30' } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+		expect(onseek).not.toHaveBeenCalled();
+
+		await fireEvent.change(slider, { target: { value: '31' } });
+		expect(onseek).toHaveBeenCalledExactlyOnceWith(31);
+	});
+
+	it('follows the deck again once a seek is let go', async () => {
+		const { rerender } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await rerender({ deck: { ...loaded, position: 30.2 } });
+
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.2');
+	});
+
+	it('keeps showing where a seek was asked until the deck has gone there', async () => {
+		const { rerender } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+
+		await rerender({ deck: { ...loaded, isPlaying: true, position: 66 } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+
+		await rerender({ deck: { ...loaded, isPlaying: true, position: 30.2 } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.2');
+
+		await rerender({ deck: { ...loaded, isPlaying: true, position: 66 } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('1:06.0');
+	});
+
+	it('shows the deck again when the seek failed', async () => {
+		renderDeck(loaded, { onseek: vi.fn().mockRejectedValue(new Error('refused')) });
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+
+		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await vi.waitFor(() => expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4'));
+	});
+
+	it('stops waiting for a seek when the song is gone', async () => {
+		const { rerender } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await rerender({ deck: empty });
+		await rerender({ deck: { ...loaded, position: 2 } });
+
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:02.0');
+	});
+
+	it('stops waiting for a seek when a load failed, which drops the seek', async () => {
+		const { rerender } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+
+		await rerender({ loadFailures: 1 });
+
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4');
+		expect(remaining()).toHaveTextContent('-1:54.6');
+	});
+
+	it('keeps showing a drag that a load that failed did not ask for', async () => {
+		const { rerender } = renderDeck(loaded);
+		await rerender({ loadFailures: 1 });
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await rerender({ loadFailures: 1 });
+
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+	});
+
+	describe('while it fades out', () => {
+		const playing: DeckState = { ...loaded, isPlaying: true };
+
+		async function pass(milliseconds: number) {
+			await vi.advanceTimersByTimeAsync(milliseconds);
+			await tick();
+		}
+
+		async function startFade(extra: Record<string, unknown> = {}) {
+			vi.useFakeTimers();
+			const rendered = renderDeck(playing, extra);
+			await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+			return rendered;
+		}
+
+		it('counts the time left down to the end of the fade, not to the end of the song', async () => {
+			await startFade();
+
+			expect(remaining()).toHaveTextContent('-0:03.0');
+			await pass(1000);
+			expect(remaining()).toHaveTextContent('-0:02.0');
+			await pass(2000);
+			expect(remaining()).toHaveTextContent('-0:00.0');
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4');
+			expect(screen.getByTestId('deck-duration')).toHaveTextContent('3:00.0');
+		});
+
+		it('counts the fade the host was asked for', async () => {
+			await startFade({ fadeOutMs: 1500 });
+
+			expect(remaining()).toHaveTextContent('-0:01.5');
+		});
+
+		it('asks the host once, and no second fade starts over it', async () => {
+			const { onfadeout } = await startFade();
+
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+			await pass(1000);
+			expect(onfadeout).toHaveBeenCalledOnce();
+			expect(remaining()).toHaveTextContent('-0:02.0');
+		});
+
+		it('shows the time left in the song again when a pause drops the fade', async () => {
+			const { rerender } = await startFade();
+			await pass(1000);
+
+			await rerender({ deck: loaded });
+
+			expect(remaining()).toHaveTextContent('-1:54.6');
+			await rerender({ deck: playing });
+			expect(remaining()).toHaveTextContent('-1:54.6');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
+		});
+
+		it('shows the time left in the song that replaces the fading one, which can fade out too', async () => {
+			const { onfadeout, rerender } = await startFade();
+			await pass(1000);
+
+			await rerender({
+				deck: { ...playing, song: { title: 'Next', artist: null }, position: 0, startedAt: 2000 }
+			});
+
+			expect(remaining()).toHaveTextContent('-3:00.0');
+			await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+			expect(onfadeout).toHaveBeenCalledTimes(2);
+			expect(remaining()).toHaveTextContent('-0:03.0');
+		});
+
+		it('shows the time left in the song when the fading song is replaced by itself', async () => {
+			const { rerender } = await startFade();
+			await pass(1000);
+
+			await rerender({ deck: { ...playing, position: 0, startedAt: 2000 } });
+
+			expect(remaining()).toHaveTextContent('-3:00.0');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
+		});
+
+		it('shows an empty deck once the fade has emptied it', async () => {
+			const { rerender } = await startFade();
+			await pass(3000);
+
+			await rerender({ deck: empty });
+
+			expect(remaining()).toHaveTextContent('-0:00.0');
+		});
+
+		it('gives the song back its time left when the deck still plays a second after the fade', async () => {
+			await startFade();
+
+			await pass(3000);
+			expect(remaining()).toHaveTextContent('-0:00.0');
+			await pass(1000);
+
+			expect(remaining()).toHaveTextContent('-1:54.6');
+		});
+	});
+
+	it('draws the labels of the times in a tone that reads on the panel', () => {
+		renderDeck(loaded);
+
+		for (const label of ['Pos', 'Dur', 'Rem']) {
+			expect(screen.getByText(label)).toHaveClass('text-primary-300');
+		}
+	});
+
+	describe('the volume fader', () => {
+		const fader = () => screen.getByRole('slider', { name: 'Volume' });
+		const label = () => screen.getByTestId('deck-volume');
+
+		it('shows the volume in dB, and no percent', async () => {
+			const { container, rerender } = renderDeck(loaded);
+			expect(label()).toHaveTextContent('0.0 dB');
+
+			await rerender({ deck: { ...loaded, volume: 0.5 } });
+			expect(label()).toHaveTextContent('-6.0 dB');
+			await rerender({ deck: { ...loaded, volume: 1.2 } });
+			expect(label()).toHaveTextContent('+1.6 dB');
+			await rerender({ deck: { ...loaded, volume: MAX_GAIN } });
+			expect(label()).toHaveTextContent('+3.0 dB');
+			await rerender({ deck: { ...loaded, volume: 0 } });
+			expect(label()).toHaveTextContent('-inf');
+			expect(container.textContent).not.toContain('%');
+		});
+
+		it('writes the dB the way the language does', () => {
+			const languages = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['nl-NL']);
+			try {
+				renderDeck({ ...loaded, volume: 0.5 });
+
+				expect(label()).toHaveTextContent('-6,0 dB');
+				expect(screen.getByRole('button', { name: 'Volume terugzetten op 0 dB' })).toBeVisible();
+			} finally {
+				languages.mockRestore();
+			}
+		});
+
+		it('tells a screen reader the volume in dB', async () => {
+			const { rerender } = renderDeck({ ...loaded, volume: 0.5 });
+
+			expect(fader()).toHaveAttribute('aria-valuetext', '-6.0 dB');
+			await rerender({ deck: { ...loaded, volume: 0 } });
+			expect(fader()).toHaveAttribute('aria-valuetext', '-inf');
+		});
+
+		it('tells a screen reader that the fader is upright', () => {
+			renderDeck(loaded);
+
+			expect(fader()).toHaveAttribute('aria-orientation', 'vertical');
+		});
+
+		it('puts the fader where its law has the volume: 0 dB three quarters up', async () => {
+			const { rerender } = renderDeck(loaded);
+			expect(fader()).toHaveValue('0.75');
+
+			await rerender({ deck: { ...loaded, volume: 0 } });
+			expect(fader()).toHaveValue('0');
+			await rerender({ deck: { ...loaded, volume: MAX_GAIN } });
+			expect(fader()).toHaveValue('1');
+		});
+
+		it('sets the gain the fader law has for the position of the fader', async () => {
+			const { onvolume } = renderDeck(loaded);
+
+			await fireEvent.input(fader(), { target: { value: '0.4' } });
+			await fireEvent.input(fader(), { target: { value: '1' } });
+			await fireEvent.input(fader(), { target: { value: '0' } });
+
+			expect(onvolume).toHaveBeenCalledTimes(3);
+			expect(onvolume.mock.calls[0][0]).toBeCloseTo(10 ** (-15 / 20), 10);
+			expect(onvolume).toHaveBeenNthCalledWith(2, MAX_GAIN);
+			expect(onvolume).toHaveBeenNthCalledWith(3, 0);
+		});
+
+		it('goes back to 0 dB with the reset button', async () => {
+			const { onvolume } = renderDeck({ ...loaded, volume: 0.3 });
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Reset volume to 0 dB' }));
+
+			expect(onvolume).toHaveBeenCalledExactlyOnceWith(1);
+		});
+
+		it('goes back to 0 dB with a double-click on the fader', async () => {
+			const { onvolume } = renderDeck({ ...loaded, volume: 0.3 });
+
+			await fireEvent.dblClick(fader());
+
+			expect(onvolume).toHaveBeenCalledExactlyOnceWith(1);
+		});
+	});
+
+	it('warns while a playing song nears its end', async () => {
+		const { rerender } = renderDeck({ ...loaded, isPlaying: true, position: 155 });
+		expect(remaining()).toHaveClass('text-secondary-400');
+
+		await rerender({ deck: { ...loaded, isPlaying: true, position: 175 } });
+		expect(remaining()).toHaveClass('text-danger-400');
+
+		await rerender({ deck: { ...loaded, position: 175 } });
+		expect(remaining()).not.toHaveClass('text-danger-400');
+		expect(remaining()).not.toHaveClass('text-secondary-400');
+	});
+
+	it('says it is buffering', () => {
+		renderDeck({ ...loaded, isPlaying: true, isBuffering: true });
+
+		expect(screen.getByText('Buffering')).toBeInTheDocument();
+	});
+
+	it('shows why a load failed until it is dismissed, and keeps the song it has', async () => {
+		const { ondismisserror } = renderDeck(loaded, { loadError: "Couldn't load a.mp3" });
+
+		expect(screen.getByRole('alert')).toHaveTextContent("Couldn't load a.mp3");
+		expect(screen.getByText('Song Title')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Play' })).toBeEnabled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+		expect(ondismisserror).toHaveBeenCalledOnce();
+	});
+
+	it('says so when the app has no audio engine', () => {
+		renderDeck(undefined);
+
+		expect(screen.getByText("No audio engine, so the deck can't play")).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Play' })).toBeNull();
+	});
+});

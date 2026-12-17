@@ -99,6 +99,49 @@ describe('ToastHost', () => {
 		]);
 	});
 
+	describe('while the pointer is over the stack', () => {
+		const first = toast({ id: 1, messageKey: 'first', params: {} });
+		const second = toast({ id: 2, messageKey: 'second', params: {} });
+		const third = toast({ id: 3, messageKey: 'third', params: {} });
+		const shownTexts = () => screen.getAllByRole('alert').map((alert) => alert.textContent?.trim());
+
+		it('keeps the place of a toast that closes, and hides it', async () => {
+			const { container, rerender } = render(ToastHost, { toasts: [first, second] });
+			await fireEvent.mouseEnter(container.firstElementChild!);
+
+			await rerender({ toasts: [first] });
+
+			expect(shownTexts()).toEqual(['second', 'first']);
+			const gone = screen.getByText('second').closest('[role=alert]')!.parentElement!;
+			expect(gone).toHaveClass('invisible');
+			expect(gone).toHaveProperty('inert', true);
+			const stays = screen.getByText('first').closest('[role=alert]')!.parentElement!;
+			expect(stays).not.toHaveClass('invisible');
+			expect(stays).toHaveProperty('inert', false);
+		});
+
+		it('closes the stack up when the pointer leaves', async () => {
+			const { container, rerender } = render(ToastHost, { toasts: [first, second] });
+			await fireEvent.mouseEnter(container.firstElementChild!);
+			await rerender({ toasts: [first] });
+
+			await fireEvent.mouseLeave(container.firstElementChild!);
+
+			expect(shownTexts()).toEqual(['first']);
+		});
+
+		it('holds a toast that opens until the pointer leaves', async () => {
+			const { container, rerender } = render(ToastHost, { toasts: [first, second] });
+			await fireEvent.mouseEnter(container.firstElementChild!);
+
+			await rerender({ toasts: [first, second, third] });
+			expect(shownTexts()).toEqual(['second', 'first']);
+
+			await fireEvent.mouseLeave(container.firstElementChild!);
+			expect(shownTexts()).toEqual(['third', 'second', 'first']);
+		});
+	});
+
 	describe('closing', () => {
 		it('tells the host the toast is dismissed when its close button is clicked', async () => {
 			render(ToastHost, { toasts: [toast({ id: 7 })] });

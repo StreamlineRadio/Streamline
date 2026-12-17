@@ -5,6 +5,7 @@
 //! first.
 
 use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, DirEntry, Metadata};
 use std::io;
@@ -68,11 +69,12 @@ pub struct ImportRequest {
     pub paths: Vec<PickedPath>,
 }
 
-/// A picked folder whose name a folder in the target already has, ignoring capitals.
+/// A picked folder whose name a folder in the target already has, or an earlier picked folder
+/// gets, ignoring capitals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderClash {
     pub path: String,
-    /// The name of the folder that is there.
+    /// The name of the folder that is there, or of the earlier picked folder.
     pub name: String,
     /// The first free numbered name, such as `Pop (1)`.
     pub new_name: String,
@@ -165,9 +167,10 @@ fn publish(shared: &Shared, imports: &Imports, mut fields: Map<String, Value>) {
 }
 
 impl Library {
-    /// The picked folders whose name a folder in the target has already, for the question
-    /// "Merge" or a new numbered name. Folders from the target All media land at the top of
-    /// the tree, where All media itself has its name. Paths that are not folders are left out.
+    /// The picked folders whose name a folder in the target has already, or an earlier picked
+    /// folder has, for the question "Merge" or a new numbered name. Folders from the target All
+    /// media land at the top of the tree, where All media itself has its name. Paths that are
+    /// not folders are left out.
     pub fn folder_clashes(
         &self,
         target_folder_id: &str,
@@ -182,16 +185,29 @@ impl Library {
         let reader = self.reader();
         let parent_id = parent_of(target_folder_id);
         let mut new_names = HashSet::new();
+        let mut first_names: HashMap<String, String> = HashMap::new();
         let mut clashes = Vec::new();
         for (path, name) in picked_folders {
-            let Some(existing) = folders::find_child(&reader, parent_id, &name)? else {
-                continue;
+            let earlier_name = match first_names.entry(folders::name_key(&name)) {
+                Entry::Occupied(first) => Some(first.get().clone()),
+                Entry::Vacant(slot) => {
+                    slot.insert(name.clone());
+                    None
+                }
+            };
+            let (name_there, can_merge) = match (
+                folders::find_child(&reader, parent_id, &name)?,
+                earlier_name,
+            ) {
+                (Some(existing), _) => (existing.name, existing.id != ALL_MEDIA),
+                (None, Some(earlier_name)) => (earlier_name, true),
+                (None, None) => continue,
             };
             clashes.push(FolderClash {
                 path: path.clone(),
                 new_name: free_name(&reader, parent_id, &name, &mut new_names)?,
-                can_merge: existing.id != ALL_MEDIA,
-                name: existing.name,
+                can_merge,
+                name: name_there,
             });
         }
         Ok(clashes)
@@ -199,8 +215,9 @@ impl Library {
 
     /// Adds the picked files and folders on the background pool, and returns the id of the
     /// add. Its progress is in the store under `imports`. With the checkbox, each picked folder
-    /// becomes a folder, as do its subfolders with audio; a clash without a choice gets the
-    /// first free numbered name. The choices are saved with the add, so it never asks again.
+    /// becomes a folder, as do its subfolders with audio; a clash (a folder in the target with
+    /// its name, or an earlier pick of it) without a choice gets the first free numbered name.
+    /// The choices are saved with the add, so it never asks again.
     ///
     /// A picked path that can't be read refuses the whole add with
     /// [`ImportError::Unreadable`], and merging into All media is refused with
@@ -231,11 +248,11 @@ impl Library {
             } = request;
             folders::get(conn, &target_folder_id)?.ok_or(Error::FolderNotFound)?;
             let parent_id = parent_of(&target_folder_id);
-            let mut new_names = HashSet::new();
+            let mut taken_names = HashSet::new();
             let mut saved = Vec::with_capacity(paths.len());
             for (picked, is_folder) in paths.into_iter().zip(is_folder) {
                 let choice = if keep_subfolders && is_folder {
-                    saved_choice(conn, parent_id, &picked, &mut new_names)?
+                    saved_choice(conn, parent_id, &picked, &mut taken_names)?
                 } else {
                     None
                 };
@@ -244,6 +261,7 @@ impl Library {
                     choice,
                 });
             }
+            merge_into_earlier_picks(&mut saved);
             let before_entry_id = match before_entry_id {
                 Some(entry_id) if is_entry_of(conn, &target_folder_id, entry_id)? => Some(entry_id),
                 _ => None,
@@ -361,17 +379,19 @@ fn free_name(
 }
 
 /// The choice saved for a picked folder: the one given, or for a clash without one the first
-/// free numbered name. Merging into All media is refused.
+/// free numbered name. A clash is a folder in the parent with its name, or an earlier pick that
+/// takes it, as `taken_names` lists. Merging into All media is refused.
 fn saved_choice(
     conn: &Connection,
     parent_id: Option<&str>,
     picked: &PickedPath,
-    new_names: &mut HashSet<String>,
+    taken_names: &mut HashSet<String>,
 ) -> Result<Option<FolderChoice>, Error> {
     let Some(name) = folder_name(Path::new(&picked.path)) else {
         return Ok(None);
     };
     let existing = folders::find_child(conn, parent_id, &name)?;
+    let taken = taken_names.contains(&folders::name_key(&name));
     let choice = match &picked.choice {
         Some(FolderChoice::Merge)
             if existing
@@ -380,17 +400,39 @@ fn saved_choice(
         {
             return Err(Error::FolderNameOfAllMedia);
         }
-        Some(FolderChoice::Merge) => FolderChoice::Merge,
-        Some(FolderChoice::Name(chosen)) => FolderChoice::Name(trimmed_name(chosen)?),
-        None if existing.is_some() => {
-            FolderChoice::Name(free_name(conn, parent_id, &name, new_names)?)
-        }
-        None => return Ok(None),
+        Some(FolderChoice::Merge) => Some(FolderChoice::Merge),
+        Some(FolderChoice::Name(chosen)) => Some(FolderChoice::Name(trimmed_name(chosen)?)),
+        None if existing.is_some() || taken => Some(FolderChoice::Name(free_name(
+            conn,
+            parent_id,
+            &name,
+            taken_names,
+        )?)),
+        None => None,
     };
-    if let FolderChoice::Name(name) = &choice {
-        new_names.insert(folders::name_key(name));
+    let takes = match &choice {
+        Some(FolderChoice::Name(chosen)) => chosen,
+        _ => &name,
+    };
+    taken_names.insert(folders::name_key(takes));
+    Ok(choice)
+}
+
+/// A pick without a choice merges when a later pick of its name merges into it, so the two end
+/// up in one folder whichever of them gets its folder first.
+fn merge_into_earlier_picks(saved: &mut [PickedPath]) {
+    let merged: HashSet<String> = saved
+        .iter()
+        .filter(|picked| picked.choice == Some(FolderChoice::Merge))
+        .filter_map(|picked| folder_name(Path::new(&picked.path)))
+        .map(|name| folders::name_key(&name))
+        .collect();
+    for picked in saved.iter_mut().filter(|picked| picked.choice.is_none()) {
+        let name = folder_name(Path::new(&picked.path)).map(|name| folders::name_key(&name));
+        if name.is_some_and(|name| merged.contains(&name)) {
+            picked.choice = Some(FolderChoice::Merge);
+        }
     }
-    Ok(Some(choice))
 }
 
 /// Whether the picked path is a folder. A path that can't be read fails with the reason.
@@ -1660,7 +1702,37 @@ mod tests {
             ]
         );
         let show = test.library.create_folder(None, "Show").unwrap();
-        assert_eq!(test.library.folder_clashes(&show, &paths).unwrap(), []);
+        assert_eq!(
+            test.library.folder_clashes(&show, &paths).unwrap(),
+            [clash(&paths[1], "Pop", "pop (1)", true)]
+        );
+    }
+
+    #[test]
+    fn a_picked_folder_with_the_name_of_an_earlier_pick_is_listed_when_the_target_has_none() {
+        let test = TestLibrary::new();
+        for name in [
+            "one/Pop/a.mp3",
+            "two/pop/b.mp3",
+            "three/Pop/c.mp3",
+            "Rock/d.mp3",
+        ] {
+            test.create(name, b"audio");
+        }
+        let paths = ["one/Pop", "two/pop", "three/Pop", "Rock"].map(|name| test.path(name));
+
+        let clashes = test.library.folder_clashes(ALL_MEDIA, &paths).unwrap();
+
+        let clash = |path: &String, new_name: &str| FolderClash {
+            path: path.clone(),
+            name: "Pop".to_owned(),
+            new_name: new_name.to_owned(),
+            can_merge: true,
+        };
+        assert_eq!(
+            clashes,
+            [clash(&paths[1], "pop (1)"), clash(&paths[2], "Pop (2)")]
+        );
     }
 
     #[test]
@@ -1761,6 +1833,57 @@ mod tests {
             ]
         );
         assert_eq!(tree(&test), ["Pop", "Pop (1)"]);
+    }
+
+    #[test]
+    fn a_second_pick_with_the_same_name_saves_the_first_free_number_without_a_choice() {
+        let test = TestLibrary::new();
+        test.create("one/Pop/a.mp3", b"audio");
+        test.create("two/Pop/b.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+
+        test.library
+            .import(ImportRequest {
+                keep_subfolders: true,
+                ..test.request(ALL_MEDIA, &["one/Pop", "two/Pop"])
+            })
+            .unwrap();
+        let mut saved = pending(&test);
+        drop(busy);
+        test.wait_until_imports_done(&subscription);
+
+        assert_eq!(
+            saved.remove(0).paths,
+            [
+                picked(test.path("one/Pop"), None),
+                picked(
+                    test.path("two/Pop"),
+                    Some(FolderChoice::Name("Pop (1)".to_owned()))
+                ),
+            ]
+        );
+        assert_eq!(tree(&test), ["Pop", "Pop (1)"]);
+    }
+
+    #[test]
+    fn a_second_pick_that_merges_joins_the_first_whichever_gets_its_folder_first() {
+        let test = TestLibrary::new();
+        let first = test.create("z/Pop/a.mp3", b"audio");
+        let second = test.create("a/Pop/b.mp3", b"audio");
+        let mut request = ImportRequest {
+            keep_subfolders: true,
+            ..test.request(ALL_MEDIA, &["z/Pop", "a/Pop"])
+        };
+        request.paths[1].choice = Some(FolderChoice::Merge);
+
+        test.import(request);
+
+        assert_eq!(tree(&test), ["Pop"]);
+        assert_eq!(
+            test.paths_of(&folder_named(&test, None, "Pop").id),
+            [second, first]
+        );
     }
 
     #[test]

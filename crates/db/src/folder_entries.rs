@@ -269,8 +269,12 @@ pub enum SortField {
     Length,
     /// The last part of the path.
     FileName,
-    /// When the song first came into the library.
-    DateAdded,
+    /// When the song first came into the library. A song that was removed and added again
+    /// keeps its first date.
+    DateAddedToLibrary,
+    /// When the entry came into this list. An entry moved here from another list counts from
+    /// the move.
+    DateAddedToList,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,11 +330,20 @@ pub fn sort(
             f64::total_cmp,
             direction,
         )?,
-        SortField::DateAdded => sorted_ids(
+        SortField::DateAddedToLibrary => sorted_ids(
             conn,
             folder_id,
             "added_at",
             |added_at: i64| Some(added_at),
+            i64::cmp,
+            direction,
+        )?,
+        // Entry ids are never used again, so they count up in the order entries came in.
+        SortField::DateAddedToList => sorted_ids(
+            conn,
+            folder_id,
+            "folder_entries.id",
+            |entry_id: i64| Some(entry_id),
             i64::cmp,
             direction,
         )?,
@@ -370,7 +383,7 @@ fn sorted_ids<V: FromSql, K>(
 ) -> Result<(Vec<i64>, Vec<i64>), Error> {
     let mut keyed: Vec<(i64, Option<K>)> = conn
         .prepare(&format!(
-            "SELECT folder_entries.id, songs.{column}
+            "SELECT folder_entries.id, {column}
              FROM folder_entries JOIN songs ON songs.id = folder_entries.song_id
              WHERE folder_entries.folder_id = ?1
              ORDER BY folder_entries.position"
@@ -742,7 +755,7 @@ mod tests {
     #[test]
     fn each_sort_works_in_both_directions_with_empty_values_last() {
         use SortDirection::{Ascending, Descending};
-        use SortField::{Album, Artist, DateAdded, FileName, Length, Title};
+        use SortField::{Album, Artist, DateAddedToLibrary, FileName, Length, Title};
         let text_ascending = ["f", "b", "c", "a", "d", "e"];
         let text_descending = ["a", "c", "b", "f", "d", "e"];
         let cases: [(SortField, SortDirection, [&str; 6]); 12] = [
@@ -757,8 +770,16 @@ mod tests {
             (FileName, Descending, ["a", "c", "b", "f", "d", "e"]),
             (Length, Ascending, ["c", "b", "f", "a", "d", "e"]),
             (Length, Descending, ["a", "f", "b", "c", "d", "e"]),
-            (DateAdded, Ascending, ["f", "b", "c", "a", "e", "d"]),
-            (DateAdded, Descending, ["d", "e", "a", "c", "b", "f"]),
+            (
+                DateAddedToLibrary,
+                Ascending,
+                ["f", "b", "c", "a", "e", "d"],
+            ),
+            (
+                DateAddedToLibrary,
+                Descending,
+                ["d", "e", "a", "c", "b", "f"],
+            ),
         ];
         for (field, direction, expected) in cases {
             let (_dir, conn) = test_db();
@@ -773,6 +794,46 @@ mod tests {
             );
             assert_no_gaps(&conn, ALL_MEDIA);
         }
+    }
+
+    #[test]
+    fn date_added_to_this_list_sorts_by_when_each_entry_came_into_the_list() {
+        let (_dir, conn) = test_db();
+        add_songs(&conn, &["a", "b", "c", "d"]);
+        add_folder(&conn, "pop");
+        // Added to the library d first, to Pop a first.
+        conn.execute("UPDATE songs SET added_at = 10 - rowid", [])
+            .unwrap();
+        let first = insert(&conn, "pop", 0, &["a", "b"]).unwrap();
+        insert(&conn, "pop", 0, &["c"]).unwrap();
+        insert(&conn, "pop", 1, &["d"]).unwrap();
+        move_to(&conn, "pop", &first, 0).unwrap();
+        assert_eq!(songs_of(&conn, "pop"), ["a", "b", "c", "d"]);
+
+        sort(
+            &conn,
+            "pop",
+            SortField::DateAddedToList,
+            SortDirection::Descending,
+        )
+        .unwrap();
+        assert_eq!(songs_of(&conn, "pop"), ["d", "c", "b", "a"]);
+        sort(
+            &conn,
+            "pop",
+            SortField::DateAddedToList,
+            SortDirection::Ascending,
+        )
+        .unwrap();
+        assert_eq!(songs_of(&conn, "pop"), ["a", "b", "c", "d"]);
+        sort(
+            &conn,
+            "pop",
+            SortField::DateAddedToLibrary,
+            SortDirection::Ascending,
+        )
+        .unwrap();
+        assert_eq!(songs_of(&conn, "pop"), ["d", "c", "b", "a"]);
     }
 
     #[test]

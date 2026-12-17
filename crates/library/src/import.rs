@@ -4,19 +4,20 @@
 //! an add that a quit cut off goes on at the next start. Adds run one at a time, the oldest
 //! first.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, DirEntry, Metadata};
 use std::io;
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{self, AtomicBool};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use streamline_core::pool::{CancelToken, Lane, QueueFull, QueuePlace};
-use streamline_db::folders::{self, ALL_MEDIA, Folder};
+use streamline_db::folders::{self, ALL_MEDIA, Folder, NameSortKey};
 use streamline_db::pending_imports::{
     self, FolderChoice, ImportedFolder, PendingImport, PickedPath,
 };
@@ -284,7 +285,7 @@ impl Library {
         if let Some((running_id, stop)) = &imports.running
             && *running_id == import_id
         {
-            stop.store(true, Ordering::Release);
+            stop.store(true, atomic::Ordering::Release);
         }
         imports
             .queue
@@ -428,7 +429,7 @@ struct Halt<'a> {
 
 impl Halt<'_> {
     fn is_set(&self) -> bool {
-        self.cancel.is_cancelled() || self.stop.load(Ordering::Acquire)
+        self.cancel.is_cancelled() || self.stop.load(atomic::Ordering::Acquire)
     }
 }
 
@@ -507,7 +508,8 @@ fn add(shared: &Shared, import_id: i64, halt: &Halt<'_>) -> Result<Outcome, Erro
     };
     let done_through = import.done_through.as_deref().map(Path::new);
     let done = files.partition_point(|file| {
-        done_through.is_some_and(|done_through| Path::new(&file.path) <= done_through)
+        done_through
+            .is_some_and(|done_through| path_order(Path::new(&file.path), done_through).is_le())
     });
     update(shared, import_id, |progress| {
         progress.total = Some(files.len());
@@ -557,9 +559,28 @@ fn collect(
             }
         }
     }
-    files.sort_by(|file, other| Path::new(&file.path).cmp(Path::new(&other.path)));
+    files.sort_by(|file, other| path_order(Path::new(&file.path), Path::new(&other.path)));
     files.dedup_by(|file, kept| file.path == kept.path);
     Ok(files)
+}
+
+/// The order files are added in: part by part, each part in [`NameSortKey`] order as the tree
+/// lists names, so "Track 2" comes before "Track 10". Parts that only differ in capitals or
+/// accent forms go by their bytes.
+fn path_order(path: &Path, other: &Path) -> Ordering {
+    let mut parts = path.components();
+    let mut other_parts = other.components();
+    loop {
+        match (parts.next(), other_parts.next()) {
+            (Some(part), Some(other_part)) if part == other_part => {}
+            (Some(part), Some(other_part)) => {
+                let key = NameSortKey::new(&part.as_os_str().to_string_lossy());
+                let other_key = NameSortKey::new(&other_part.as_os_str().to_string_lossy());
+                return key.cmp(&other_key).then_with(|| part.cmp(&other_part));
+            }
+            (part, other_part) => return part.is_some().cmp(&other_part.is_some()),
+        }
+    }
 }
 
 /// Adds the picked path: a folder to list, or a supported file.
@@ -993,7 +1014,7 @@ impl<'a> Batches<'a> {
     }
 
     fn outcome(&self) -> Outcome {
-        if self.finished || self.gone || self.halt.stop.load(Ordering::Acquire) {
+        if self.finished || self.gone || self.halt.stop.load(atomic::Ordering::Acquire) {
             Outcome::Done
         } else if self.halt.cancel.is_cancelled() {
             Outcome::Interrupted
@@ -1134,7 +1155,7 @@ mod tests {
 
     use super::{
         BATCH_SIZE, BatchFile, Batches, FoundFile, Halt, ImportError, ImportRequest,
-        QUEUED_IMPORTS_LIMIT,
+        QUEUED_IMPORTS_LIMIT, path_order,
     };
     use crate::testing::{TestLibrary, block_on, wait};
     use crate::{FolderClash, LIBRARY_INSTANCE, OnNameClash, SortDirection, SortField, millis};
@@ -1345,6 +1366,65 @@ mod tests {
     }
 
     #[test]
+    fn files_land_in_the_order_the_tree_lists_names() {
+        let test = TestLibrary::new();
+        for name in [
+            "Track 10.mp3",
+            "Track 2.mp3",
+            "c.mp3",
+            "B.mp3",
+            "Live/x.mp3",
+            "a.mp3",
+        ] {
+            test.create(name, b"audio");
+        }
+
+        test.import_music();
+
+        let expected = [
+            "a.mp3",
+            "B.mp3",
+            "c.mp3",
+            "Live/x.mp3",
+            "Track 2.mp3",
+            "Track 10.mp3",
+        ]
+        .map(|name| test.path(name));
+        assert_eq!(test.paths_of(ALL_MEDIA), expected);
+    }
+
+    #[test]
+    fn parts_that_only_differ_in_capitals_are_ordered_by_their_bytes() {
+        assert_eq!(
+            path_order(Path::new("/m/Pop/b.mp3"), Path::new("/m/pop/a.mp3")),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            path_order(Path::new("/m/pop/a.mp3"), Path::new("/m/Pop/b.mp3")),
+            std::cmp::Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn an_add_cut_off_after_track_2_goes_on_with_track_10() {
+        let test = TestLibrary::new();
+        test.create("Track 1.mp3", b"audio");
+        let two = test.create("Track 2.mp3", b"audio");
+        let ten = test.create("Track 10.mp3", b"audio");
+        save_pending(
+            &test,
+            PendingImport {
+                done_through: Some(two),
+                ..pending_import(ALL_MEDIA, vec![picked(test.path(""), None)])
+            },
+        );
+
+        test.continue_imports();
+
+        assert_eq!(test.paths_of(ALL_MEDIA), [ten]);
+    }
+
+    #[test]
     fn adding_again_reads_only_a_changed_file_and_it_keeps_its_place() {
         let test = TestLibrary::new();
         let unchanged = test.create("unchanged.mp3", b"audio");
@@ -1543,7 +1623,7 @@ mod tests {
             test.paths_of(&folder_named(&test, Some(&deep), "Deeper").id),
             slice::from_ref(&c)
         );
-        assert_eq!(test.paths_of(ALL_MEDIA), [c, b, a, loose]);
+        assert_eq!(test.paths_of(ALL_MEDIA), [loose, a, c, b]);
     }
 
     #[test]
@@ -1746,7 +1826,7 @@ mod tests {
 
         assert_eq!(tree(&test), ["Show", "Show/Mine"]);
         assert_eq!(test.paths_of(&pop), slice::from_ref(&b));
-        assert_eq!(test.paths_of(ALL_MEDIA), [b, d, c]);
+        assert_eq!(test.paths_of(ALL_MEDIA), [b, c, d]);
     }
 
     #[test]

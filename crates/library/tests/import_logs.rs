@@ -114,6 +114,7 @@ fn warnings_have_no_path_of_the_user() {
 
     let log = fs::read_to_string(log.path()).unwrap();
     assert!(log.contains("a batch of added files failed"), "{log}");
+    #[cfg(all(unix, not(target_os = "macos")))]
     assert!(log.contains("a path that isn't UTF-8"), "{log}");
     assert!(
         log.contains("a disk with files to add isn't there"),

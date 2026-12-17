@@ -830,15 +830,15 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
 struct Destinations<'a> {
     conn: &'a Connection,
     import: &'a PendingImport,
-    /// By folder on disk. `None` when the user deleted the folder it became.
-    known: HashMap<String, Option<String>>,
+    /// What the folders on disk became, by folder on disk.
+    known: HashMap<String, ImportedFolder>,
     made: bool,
 }
 
 impl Destinations<'_> {
     /// The list the file lands in next to All media: the target, or with the checkbox the
-    /// folder its folder on disk became. `None` when the user deleted that folder or one it is
-    /// in, so the file only goes to All media.
+    /// folder its folder on disk became. `None` when the user deleted that folder, so the file
+    /// only goes to All media.
     fn list_for(&mut self, file: &BatchFile) -> Result<Option<String>, Error> {
         let picked = &self.import.paths[file.root];
         let root = Path::new(&picked.path);
@@ -850,7 +850,9 @@ impl Destinations<'_> {
             .parent()
             .and_then(|folder| folder.strip_prefix(root).ok())
             .unwrap_or(Path::new(""));
-        let mut parent_id = parent_of(target).map(str::to_owned);
+        // The folders on disk from the picked one down to the file's, with their depth. A
+        // folder on disk without a name keeps its files in the folder above it.
+        let mut levels = Vec::new();
         let mut disk_folder = root.to_path_buf();
         for (depth, part) in iter::once(None)
             .chain(relative.components().map(Some))
@@ -859,56 +861,46 @@ impl Destinations<'_> {
             if let Some(part) = part {
                 disk_folder.push(part);
             }
-            // A folder on disk without a name keeps its files in the folder above it.
-            let Some(name) = folder_name(&disk_folder) else {
-                continue;
-            };
-            let choice = picked.choice.as_ref().filter(|_| depth == 0);
-            match self.folder(
-                &disk_folder,
-                parent_id.as_deref(),
-                &name,
-                choice,
-                depth == 0,
-            )? {
-                Some(folder_id) => parent_id = Some(folder_id),
-                None => return Ok(None),
+            if let Some(name) = folder_name(&disk_folder) {
+                levels.push((depth, disk_folder.to_string_lossy().into_owned(), name));
             }
+        }
+        // The deepest one that became a folder decides, so a made folder that the user moved
+        // out of a deleted one keeps getting its files.
+        let mut parent_id = parent_of(target).map(str::to_owned);
+        let mut first_to_make = 0;
+        for (index, (_, disk_path, _)) in levels.iter().enumerate().rev() {
+            match self.made_folder(disk_path)? {
+                Some(ImportedFolder::Folder(folder_id)) => {
+                    parent_id = Some(folder_id);
+                    first_to_make = index + 1;
+                    break;
+                }
+                Some(ImportedFolder::Gone) => return Ok(None),
+                None => {}
+            }
+        }
+        for (depth, disk_path, name) in &levels[first_to_make..] {
+            let choice = picked.choice.as_ref().filter(|_| *depth == 0);
+            let folder_id = self.make(parent_id.as_deref(), name, choice, *depth == 0)?;
+            pending_imports::set_imported_folder(self.conn, self.import.id, disk_path, &folder_id)?;
+            self.known
+                .insert(disk_path.clone(), ImportedFolder::Folder(folder_id.clone()));
+            parent_id = Some(folder_id);
         }
         Ok(Some(parent_id.unwrap_or_else(|| ALL_MEDIA.to_owned())))
     }
 
-    /// The folder that the folder on disk became, made now when it has not been. `None` when
-    /// the user deleted it.
-    fn folder(
-        &mut self,
-        disk_folder: &Path,
-        parent_id: Option<&str>,
-        name: &str,
-        choice: Option<&FolderChoice>,
-        is_picked: bool,
-    ) -> Result<Option<String>, Error> {
-        let disk_path = disk_folder.to_string_lossy().into_owned();
-        if let Some(known) = self.known.get(&disk_path) {
-            return Ok(known.clone());
+    /// What the folder on disk became, or `None` when it has not become a folder yet.
+    fn made_folder(&mut self, disk_path: &str) -> Result<Option<ImportedFolder>, Error> {
+        if let Some(known) = self.known.get(disk_path) {
+            return Ok(Some(known.clone()));
         }
-        let folder_id =
-            match pending_imports::imported_folder(self.conn, self.import.id, &disk_path)? {
-                Some(ImportedFolder::Folder(folder_id)) => Some(folder_id),
-                Some(ImportedFolder::Gone) => None,
-                None => {
-                    let folder_id = self.make(parent_id, name, choice, is_picked)?;
-                    pending_imports::set_imported_folder(
-                        self.conn,
-                        self.import.id,
-                        &disk_path,
-                        &folder_id,
-                    )?;
-                    Some(folder_id)
-                }
-            };
-        self.known.insert(disk_path, folder_id.clone());
-        Ok(folder_id)
+        let made = pending_imports::imported_folder(self.conn, self.import.id, disk_path)?;
+        if let Some(made) = &made {
+            self.known.insert(disk_path.to_owned(), made.clone());
+        }
+        Ok(made)
     }
 
     /// The folder that `name` becomes in `parent_id`. A subfolder, or a picked folder the user
@@ -1744,6 +1736,40 @@ mod tests {
         assert_eq!(tree(&test), ["Show", "Show/Mine"]);
         assert_eq!(test.paths_of(&pop), slice::from_ref(&b));
         assert_eq!(test.paths_of(ALL_MEDIA), [b, d, c]);
+    }
+
+    #[test]
+    fn a_made_subfolder_moved_out_keeps_getting_files_after_its_made_parent_is_deleted() {
+        let test = TestLibrary::new();
+        let a = test.create("Pop/Live/a.mp3", b"audio");
+        let b = test.create("Pop/Live/b.mp3", b"audio");
+        let c = test.create("Pop/Live/deep/c.mp3", b"audio");
+        test.create("Pop/d.mp3", b"audio");
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let live = test.library.create_folder(Some(&pop), "Live").unwrap();
+        let import_id = save_pending(
+            &test,
+            PendingImport {
+                keep_subfolders: true,
+                done_through: Some(a),
+                ..pending_import(ALL_MEDIA, vec![picked(test.path("Pop"), None)])
+            },
+        );
+        save_made_folder(&test, import_id, test.path("Pop"), &pop);
+        save_made_folder(&test, import_id, test.path("Pop/Live"), &live);
+        test.library
+            .move_folder(&live, None, OnNameClash::Refuse)
+            .unwrap();
+        test.library.delete_folder(&pop).unwrap();
+
+        test.continue_imports();
+
+        assert_eq!(tree(&test), ["Live", "Live/deep"]);
+        assert_eq!(test.paths_of(&live), slice::from_ref(&b));
+        assert_eq!(
+            test.paths_of(&folder_named(&test, Some(&live), "deep").id),
+            slice::from_ref(&c)
+        );
     }
 
     #[test]

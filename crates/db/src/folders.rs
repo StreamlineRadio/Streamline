@@ -139,7 +139,7 @@ pub fn find_child(
 /// Every folder of the tree, which is every folder but [`ALL_MEDIA`], ordered by name ignoring
 /// capitals, with the numbers in it by value: "Hour 2" comes before "Hour 10".
 pub fn list(conn: &Connection) -> Result<Vec<Folder>, Error> {
-    let mut statement = conn.prepare("SELECT *, name_key FROM folders WHERE id != ?1")?;
+    let mut statement = conn.prepare("SELECT * FROM folders WHERE id != ?1")?;
     let mut keyed: Vec<(String, Folder)> = statement
         .query_map([ALL_MEDIA], |row| {
             Ok((row.get("name_key")?, from_row(row)?))

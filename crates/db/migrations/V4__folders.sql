@@ -4,7 +4,7 @@ CREATE TABLE folders (
     id TEXT PRIMARY KEY NOT NULL,
     parent_id TEXT REFERENCES folders (id) ON DELETE CASCADE,
     name TEXT NOT NULL,
-    -- The name in lower case, made in Rust: SQLite only lower-cases ASCII.
+    -- The name composed (NFC) and in lower case, made in Rust: SQLite only lower-cases ASCII.
     name_key TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );

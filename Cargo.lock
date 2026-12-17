@@ -4993,6 +4993,7 @@ dependencies = [
 name = "streamline-db"
 version = "0.0.1"
 dependencies = [
+ "icu_normalizer",
  "refinery",
  "rusqlite",
  "serde",

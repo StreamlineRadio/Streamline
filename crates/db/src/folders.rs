@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::iter::Peekable;
 use std::str::Chars;
 
+use icu_normalizer::ComposingNormalizerBorrowed;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 
 use crate::Error;
@@ -21,10 +22,13 @@ pub struct Folder {
     pub created_at: i64,
 }
 
-/// The lower-case form of a name, which sibling names are compared by. SQLite only lower-cases
-/// ASCII, so this is made here.
+/// The form of a name that sibling names are compared by: composed (NFC), so that a name typed
+/// on one system and the same name read from a disk that stores it decomposed clash, and then
+/// lower-cased. SQLite only lower-cases ASCII, so this is made here.
 pub fn name_key(name: &str) -> String {
-    name.to_lowercase()
+    ComposingNormalizerBorrowed::new_nfc()
+        .normalize(name)
+        .to_lowercase()
 }
 
 /// Inserts a folder. A name that a sibling has already, ignoring capitals, is refused with
@@ -328,6 +332,27 @@ mod tests {
         let clash = create(&conn, &folder("b", None, "\u{e9}lectro"));
 
         assert!(matches!(clash, Err(Error::FolderNameTaken)));
+    }
+
+    #[test]
+    fn a_decomposed_name_clashes_with_the_composed_one() {
+        let (_dir, conn) = test_db();
+        let composed = "\u{c9}lectro";
+        let decomposed = "E\u{301}lectro";
+        create(&conn, &folder("a", None, composed)).unwrap();
+        create(&conn, &folder("b", None, "Rock")).unwrap();
+
+        let created = create(&conn, &folder("c", None, decomposed));
+        let renamed = rename(&conn, "b", &decomposed.to_lowercase());
+
+        assert!(matches!(created, Err(Error::FolderNameTaken)));
+        assert!(matches!(renamed, Err(Error::FolderNameTaken)));
+        assert_eq!(
+            find_child(&conn, None, decomposed).unwrap().unwrap().id,
+            "a"
+        );
+        assert_eq!(name_key(decomposed), name_key(composed));
+        assert_eq!(get(&conn, "a").unwrap().unwrap().name, composed);
     }
 
     #[test]

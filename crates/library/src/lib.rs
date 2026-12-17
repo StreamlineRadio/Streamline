@@ -394,10 +394,12 @@ mod testing {
             self.read_gate = started.read_gate;
         }
 
-        /// The path of `relative_path` under the music folder.
+        /// The path of `relative_path`, parts split by `/`, under the music folder. Joined part
+        /// by part, so on Windows it has no `/` in it, as the paths from listing a folder.
         pub fn path(&self, relative_path: &str) -> String {
-            self.music
-                .join(relative_path)
+            relative_path
+                .split('/')
+                .fold(self.music.clone(), |path, part| path.join(part))
                 .into_os_string()
                 .into_string()
                 .unwrap()
@@ -405,10 +407,10 @@ mod testing {
 
         /// Creates a file under the music folder, with any folders it is in.
         pub fn create(&self, relative_path: &str, contents: &[u8]) -> String {
-            let path = self.music.join(relative_path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let path = self.path(relative_path);
+            fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
             fs::write(&path, contents).unwrap();
-            path.into_os_string().into_string().unwrap()
+            path
         }
 
         pub fn subscribe(&self) -> Subscription {

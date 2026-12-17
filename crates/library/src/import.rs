@@ -169,15 +169,17 @@ impl Library {
         target_folder_id: &str,
         paths: &[String],
     ) -> Result<Vec<FolderClash>, Error> {
+        // Before the reader is taken, so a slow disk doesn't hold up pages and searches.
+        let picked_folders: Vec<(&String, String)> = paths
+            .iter()
+            .filter(|path| Path::new(path).is_dir())
+            .filter_map(|path| Some((path, folder_name(Path::new(path))?)))
+            .collect();
         let reader = self.reader();
         let parent_id = parent_of(target_folder_id);
         let mut new_names = HashSet::new();
         let mut clashes = Vec::new();
-        for path in paths {
-            let Some(name) = folder_name(Path::new(path)).filter(|_| Path::new(path).is_dir())
-            else {
-                continue;
-            };
+        for (path, name) in picked_folders {
             let Some(existing) = folders::find_child(&reader, parent_id, &name)? else {
                 continue;
             };

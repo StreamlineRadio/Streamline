@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
-use streamline_core::pool::{BackgroundPool, JobHandle, Lane, QueueFull};
+use streamline_core::pool::BackgroundPool;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_db::folder_entries::Sorted;
 use streamline_db::folders::{ALL_MEDIA, Folder};
@@ -15,25 +15,30 @@ use tokio::sync::oneshot;
 mod analyzer;
 mod entries;
 mod folders;
-mod scanner;
+mod import;
 
 pub use analyzer::{AnalyzeError, Analyzer};
 pub use folders::OnNameClash;
-pub use scanner::SCAN_INTERFACE;
+pub use import::{FolderClash, ImportError, ImportRequest};
 pub use streamline_db::folder_entries::{SortDirection, SortField};
+pub use streamline_db::pending_imports::{FolderChoice, PickedPath};
 pub use streamline_db::song_search::{Item, PAGE_SIZE, SearchPage, SearchQuery};
 pub use streamline_media::ReadGate;
 
 /// The library in the store: `folders`, the tree without All media, as a list of
 /// `{ id, name, children }` in name order; `revision`, which goes up on every change of a folder
-/// or a list; and `undoSortFolderId`, the list whose sort can be undone, if any. The items of the
-/// lists are never in the store: read them per page with [`Library::page`].
+/// or a list; `undoSortFolderId`, the list whose sort can be undone, if any; and `imports`, the
+/// adds that run or wait, in the order they run, as `{ id, state, total, done, alreadyThere }`.
+/// `state` is `waiting`, `adding`, `diskMissing` (tried again at the next start) or `failed`
+/// (also tried again at the next start). `total` is null until the files are counted, and
+/// `alreadyThere` counts the files that were in their list already. The items of the lists are
+/// never in the store: read them per page with [`Library::page`].
 pub const LIBRARY_INTERFACE: &str = "streamline:library@1";
 
 /// The one instance of [`LIBRARY_INTERFACE`].
 pub const LIBRARY_INSTANCE: &str = "library";
 
-/// The folders, their lists and the scans.
+/// The folders, their lists, and adding files.
 ///
 /// Every change blocks until it is committed, so call it off the async runtime.
 pub struct Library {
@@ -46,17 +51,21 @@ struct Shared {
     writer: Arc<Writer>,
     store: Arc<Store>,
     read_gate: Arc<ReadGate>,
-    /// The scan of each folder. Scans publish their progress while holding this lock, so a
-    /// cancelled scan never publishes after the cancel.
-    scans: Mutex<HashMap<String, JobHandle<()>>>,
     /// Held from queueing a change until it is published, so changes are counted and published
-    /// in the order they commit.
+    /// in the order they commit. Taken before `imports` when both are held.
     changes: Mutex<Changes>,
+    /// The adds that run or wait. Their progress is published while holding this lock, so it
+    /// reaches the store in order.
+    imports: Mutex<import::Imports>,
 }
 
 impl Shared {
-    fn scans(&self) -> MutexGuard<'_, HashMap<String, JobHandle<()>>> {
-        self.scans.lock().unwrap_or_else(PoisonError::into_inner)
+    fn imports(&self) -> MutexGuard<'_, import::Imports> {
+        self.imports.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn reader(&self) -> MutexGuard<'_, Connection> {
+        self.reader.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn changes(&self) -> MutexGuard<'_, Changes> {
@@ -195,11 +204,12 @@ fn schema() -> InterfaceSchema {
         .field("folders", FieldType::Json)
         .field("revision", FieldType::Number)
         .field("undoSortFolderId", FieldType::String)
+        .field("imports", FieldType::Json)
 }
 
 impl Library {
     /// `reader` is a connection of its own to the database the writer writes to. Publishes the
-    /// folder tree.
+    /// folder tree. Adds that a quit cut off wait for [`Library::continue_imports`].
     pub fn new(
         reader: Connection,
         writer: Arc<Writer>,
@@ -207,13 +217,13 @@ impl Library {
         pool: BackgroundPool,
         read_gate: Arc<ReadGate>,
     ) -> Result<Self, Error> {
-        store.register_interface(SCAN_INTERFACE, scanner::schema());
         store.register_interface(LIBRARY_INTERFACE, schema());
         let tree = streamline_db::folders::list(&reader)?;
         let mut fields = Map::new();
         fields.insert("folders".to_owned(), tree_json(&tree));
         fields.insert("revision".to_owned(), 0.into());
         fields.insert("undoSortFolderId".to_owned(), Value::Null);
+        fields.insert("imports".to_owned(), json!([]));
         store
             .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
             .expect("the library fields match the library interface");
@@ -223,30 +233,11 @@ impl Library {
                 writer,
                 store,
                 read_gate,
-                scans: Mutex::new(HashMap::new()),
                 changes: Mutex::new(Changes::default()),
+                imports: Mutex::new(import::Imports::default()),
             }),
             pool,
         })
-    }
-
-    /// Scans the folder on the background pool, with its progress in the store under
-    /// [`SCAN_INTERFACE`] and the folder as the instance. A running scan of the same folder
-    /// is cancelled once the new one has a place in the queue. When the queue is full the scan
-    /// is refused with [`QueueFull`], and the running scan carries on.
-    pub fn scan(&self, folder: &str) -> Result<(), QueueFull> {
-        let mut scans = self.shared.scans();
-        let place = self.pool.reserve(Lane::Bulk)?;
-        if let Some(running) = scans.remove(folder) {
-            running.cancel();
-        }
-        let shared = Arc::clone(&self.shared);
-        let job_folder = folder.to_owned();
-        let job = place.submit(folder, move |cancel| {
-            scanner::scan(&shared, &job_folder, cancel)
-        });
-        scans.insert(folder.to_owned(), job);
-        Ok(())
     }
 
     /// Runs one write on the writer and waits until it is committed. Then counts the change in
@@ -282,10 +273,7 @@ impl Library {
     }
 
     fn reader(&self) -> MutexGuard<'_, Connection> {
-        self.shared
-            .reader
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.shared.reader()
     }
 }
 
@@ -307,7 +295,7 @@ fn millis(time: SystemTime) -> i64 {
 #[cfg(test)]
 mod testing {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -320,7 +308,9 @@ mod testing {
     use tempfile::TempDir;
     use tokio::sync::oneshot;
 
-    use crate::{LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, ReadGate, SCAN_INTERFACE};
+    use crate::{
+        ImportRequest, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, PickedPath, ReadGate,
+    };
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -332,7 +322,40 @@ mod testing {
         pub read_gate: Arc<ReadGate>,
         pub reader: Connection,
         pub music: PathBuf,
-        _dir: TempDir,
+        dir: TempDir,
+    }
+
+    struct Started {
+        library: Library,
+        pool: BackgroundPool,
+        writer: Arc<Writer>,
+        store: Arc<Store>,
+        read_gate: Arc<ReadGate>,
+    }
+
+    /// `prepare` gets the writer's connection before the writer starts.
+    fn start(db_path: &Path, prepare: impl FnOnce(&mut Connection)) -> Started {
+        let mut writer_connection = streamline_db::open(db_path).unwrap();
+        prepare(&mut writer_connection);
+        let writer = Arc::new(Writer::spawn(writer_connection));
+        let store = Arc::new(Store::new(1));
+        let read_gate = Arc::new(ReadGate::new());
+        let pool = BackgroundPool::new();
+        let library = Library::new(
+            streamline_db::open(db_path).unwrap(),
+            Arc::clone(&writer),
+            Arc::clone(&store),
+            pool.clone(),
+            Arc::clone(&read_gate),
+        )
+        .unwrap();
+        Started {
+            library,
+            pool,
+            writer,
+            store,
+            read_gate,
+        }
     }
 
     impl TestLibrary {
@@ -344,36 +367,40 @@ mod testing {
         pub fn with_writer_connection(prepare: impl FnOnce(&mut Connection)) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("streamline.db");
-            let mut writer_connection = streamline_db::open(&db_path).unwrap();
-            prepare(&mut writer_connection);
-            let writer = Arc::new(Writer::spawn(writer_connection));
-            let store = Arc::new(Store::new(1));
-            let read_gate = Arc::new(ReadGate::new());
-            let pool = BackgroundPool::new();
-            let library = Library::new(
-                streamline_db::open(&db_path).unwrap(),
-                Arc::clone(&writer),
-                Arc::clone(&store),
-                pool.clone(),
-                Arc::clone(&read_gate),
-            )
-            .unwrap();
+            let started = start(&db_path, prepare);
             let music = dir.path().join("music");
             fs::create_dir(&music).unwrap();
             Self {
-                library,
-                pool,
-                writer,
-                store,
-                read_gate,
+                library: started.library,
+                pool: started.pool,
+                writer: started.writer,
+                store: started.store,
+                read_gate: started.read_gate,
                 reader: streamline_db::open(&db_path).unwrap(),
                 music,
-                _dir: dir,
+                dir,
             }
         }
 
-        pub fn folder(&self) -> &str {
-            self.music.to_str().unwrap()
+        /// Quits as the app does, with its background jobs first, and starts again on the same
+        /// database.
+        pub fn restart(&mut self) {
+            self.pool.shutdown();
+            let started = start(&self.dir.path().join("streamline.db"), |_| {});
+            self.library = started.library;
+            self.pool = started.pool;
+            self.writer = started.writer;
+            self.store = started.store;
+            self.read_gate = started.read_gate;
+        }
+
+        /// The path of `relative_path` under the music folder.
+        pub fn path(&self, relative_path: &str) -> String {
+            self.music
+                .join(relative_path)
+                .into_os_string()
+                .into_string()
+                .unwrap()
         }
 
         /// Creates a file under the music folder, with any folders it is in.
@@ -388,46 +415,93 @@ mod testing {
             self.store.subscribe(QUEUE_CAPACITY)
         }
 
-        /// Scans the music folder and returns once the scan is done.
-        pub fn scan(&self) {
+        /// An add of these paths under the music folder to the bottom of the list, without
+        /// the checkbox and without choices.
+        pub fn request(&self, target_folder_id: &str, relative_paths: &[&str]) -> ImportRequest {
+            ImportRequest {
+                target_folder_id: target_folder_id.to_owned(),
+                before_entry_id: None,
+                keep_subfolders: false,
+                paths: relative_paths
+                    .iter()
+                    .map(|relative_path| PickedPath {
+                        path: self.path(relative_path),
+                        choice: None,
+                    })
+                    .collect(),
+            }
+        }
+
+        /// Adds the files and returns once every add is done, with the last progress the add
+        /// published.
+        pub fn import(&self, request: ImportRequest) -> Value {
             let subscription = self.subscribe();
-            self.library.scan(self.folder()).unwrap();
-            self.wait_for_scan(&subscription);
+            let import_id = self.library.import(request).unwrap();
+            self.wait_until_imports_done(&subscription)
+                .into_iter()
+                .find(|progress| progress["id"] == import_id)
+                .expect("the add published its progress")
         }
 
-        /// Waits until the scan of the music folder publishes that it is done, and returns
-        /// the patches it published.
-        pub fn wait_for_scan(&self, subscription: &Subscription) -> Vec<Map<String, Value>> {
-            self.wait_for_scanning(subscription, false)
+        /// Adds the whole music folder to the bottom of All media, and returns once it is done.
+        pub fn import_music(&self) -> Value {
+            self.import(self.request(ALL_MEDIA, &[""]))
         }
 
-        /// Waits until the scan of the music folder publishes `scanning`, and returns the
-        /// patches it published.
-        pub fn wait_for_scanning(
+        /// Goes on with the adds a quit cut off, and returns once every add is done.
+        pub fn continue_imports(&self) {
+            let subscription = self.subscribe();
+            self.library.continue_imports().unwrap();
+            self.wait_until_imports_done(&subscription);
+        }
+
+        /// Waits until the list of adds in the store was not empty and then is, and returns the
+        /// last progress of each add.
+        pub fn wait_until_imports_done(&self, subscription: &Subscription) -> Vec<Value> {
+            let mut last: Vec<Value> = Vec::new();
+            self.wait_for_imports(subscription, |imports| {
+                if imports.is_empty() {
+                    return !last.is_empty();
+                }
+                for progress in imports {
+                    last.retain(|seen| seen["id"] != progress["id"]);
+                    last.push(progress.clone());
+                }
+                false
+            });
+            last
+        }
+
+        /// Waits until the library publishes a list of adds for which `reached` holds, and
+        /// returns that list. The snapshot a subscription starts with counts too.
+        pub fn wait_for_imports(
             &self,
             subscription: &Subscription,
-            scanning: bool,
-        ) -> Vec<Map<String, Value>> {
-            let folder = self.folder();
-            let mut patches = Vec::new();
+            mut reached: impl FnMut(&[Value]) -> bool,
+        ) -> Vec<Value> {
             block_on(async {
                 loop {
                     for message in subscription.messages().await {
-                        if let StoreMessage::Patch {
-                            instance, changes, ..
-                        } = message
-                            && instance == folder
+                        let imports = match message {
+                            StoreMessage::Patch {
+                                instance,
+                                mut changes,
+                                ..
+                            } if instance == LIBRARY_INSTANCE => changes.remove("imports"),
+                            StoreMessage::Snapshot { entries, .. } => entries
+                                .into_iter()
+                                .find(|entry| entry.instance == LIBRARY_INSTANCE)
+                                .and_then(|mut entry| entry.state.remove("imports")),
+                            _ => None,
+                        };
+                        if let Some(Value::Array(imports)) = imports
+                            && reached(&imports)
                         {
-                            let reached = changes.get("scanning") == Some(&Value::Bool(scanning));
-                            patches.push(changes);
-                            if reached {
-                                return;
-                            }
+                            return imports;
                         }
                     }
                 }
-            });
-            patches
+            })
         }
 
         /// Stalls the writer until the returned sender is dropped.
@@ -469,11 +543,6 @@ mod testing {
                 .into_iter()
                 .find(|entry| entry.instance == instance && entry.interface == interface)
                 .map(|entry| entry.state)
-        }
-
-        /// The scan state of the music folder in the store.
-        pub fn scan_state(&self) -> Option<Map<String, Value>> {
-            self.state(self.folder(), SCAN_INTERFACE)
         }
 
         /// The library state in the store.
@@ -524,7 +593,7 @@ mod testing {
                 .collect()
         }
 
-        /// Adds a song with a title and no other tags, as a scan of a tagged file would.
+        /// Adds a song with a title and no other tags, as adding a tagged file would.
         pub fn add_song(&self, path: &str, title: &str) {
             let song = songs::Song {
                 id: streamline_db::song_id(path, 1, 1),
@@ -595,43 +664,8 @@ mod testing {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use streamline_core::pool::{Lane, QueueFull};
 
     use crate::testing::TestLibrary;
-
-    #[test]
-    fn scanning_a_folder_adds_its_songs() {
-        let test = TestLibrary::new();
-        let song = test.create("a.mp3", b"not really audio");
-        let subscription = test.subscribe();
-
-        test.library.scan(test.folder()).unwrap();
-        test.wait_for_scan(&subscription);
-
-        assert!(test.song(&song).is_some());
-    }
-
-    #[test]
-    fn a_full_queue_refuses_a_scan_and_the_running_scan_of_the_folder_carries_on() {
-        let test = TestLibrary::new();
-        let song = test.create("a.mp3", b"audio");
-        // The scan waits for the deck before it reads the folder.
-        let busy = test.read_gate.deck_busy();
-        let subscription = test.subscribe();
-        test.library.scan(test.folder()).unwrap();
-        test.wait_for_scanning(&subscription, true);
-        let places: Vec<_> = (0..Lane::Bulk.queue_limit())
-            .map(|_| test.pool.reserve(Lane::Bulk).unwrap())
-            .collect();
-
-        let refused = test.library.scan(test.folder());
-
-        assert_eq!(refused, Err(QueueFull));
-        drop(places);
-        drop(busy);
-        test.wait_for_scan(&subscription);
-        assert!(test.song(&song).is_some());
-    }
 
     #[test]
     fn a_new_library_publishes_its_tree_at_revision_0() {
@@ -642,6 +676,7 @@ mod tests {
         assert_eq!(state["folders"], json!([]));
         assert_eq!(state["revision"], json!(0));
         assert_eq!(state["undoSortFolderId"], Value::Null);
+        assert_eq!(state["imports"], json!([]));
     }
 
     #[test]

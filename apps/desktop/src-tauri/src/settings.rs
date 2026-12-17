@@ -123,6 +123,7 @@ mod tests {
             &store,
             &toasts,
             &Health::new(Arc::clone(&store)),
+            crate::audio::silent_player(),
         );
         window_with(dir, audio_engine, toasts)
     }

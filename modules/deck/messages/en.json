@@ -1,0 +1,20 @@
+{
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"deck_empty": "Drop a song here",
+	"deck_no_engine": "No audio engine, so the deck can't play",
+	"deck_buffering": "Buffering",
+	"deck_play": "Play",
+	"deck_pause": "Pause",
+	"deck_fade_out": "Fade out",
+	"deck_position": "Pos",
+	"deck_duration": "Dur",
+	"deck_remaining": "Rem",
+	"deck_seek": "Position in the song",
+	"deck_volume": "Volume",
+	"deck_volume_db": "{decibels} dB",
+	"deck_volume_silent": "-inf",
+	"deck_volume_reset": "Reset volume to 0 dB",
+	"deck_volume_short": "Vol",
+	"deck_level_short": "dB",
+	"deck_dismiss_error": "Dismiss"
+}

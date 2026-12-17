@@ -1,21 +1,30 @@
 <script lang="ts">
 	import { StatusBar } from '@streamline/components';
+	import { Encoders } from '@streamline/module-encoders';
 	import { onMount } from 'svelte';
 	import AudioHostSetting from './lib/AudioHostSetting.svelte';
-	import { commands, type AudioHost, type OpenDialog } from './lib/bindings';
+	import { commands, type AudioHost, type OpenDialog, type OpenToast } from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
 	import { HostStore } from './lib/store.svelte';
+	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
+	import ToastHost from './lib/ToastHost.svelte';
+	import DeckWindow from './modules/DeckWindow.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
 
 	const store = new HostStore();
+	const encoders = encodersHost(store);
 	const openDialogs = $derived(
 		(store.state('host', 'streamline:dialogs@1')?.open ?? []) as OpenDialog[]
 	);
+	const onAir = $derived(store.state('host', 'streamline:on-air@1')?.active === true);
 	const audioHost = $derived(
 		(store.state('host', 'streamline:settings@1')?.['audio.host'] ?? 'auto') as AudioHost
 	);
 
+	const openToasts = $derived(
+		(store.state('host', 'streamline:toasts@1')?.open ?? []) as OpenToast[]
+	);
 	const snapWindows = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.snapWindows'] !== false
 	);
@@ -62,8 +71,17 @@
 		</div>
 	</header>
 	<main class="relative isolate flex-1">
-		<WindowManager {snapWindows} />
+		<WindowManager {snapWindows}>
+			{#snippet content(moduleWindow)}
+				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
+					<Encoders host={encoders} />
+				{:else if moduleWindow.moduleId === 'deck'}
+					<DeckWindow {store} />
+				{/if}
+			{/snippet}
+		</WindowManager>
 	</main>
-	<StatusBar {version} />
+	<StatusBar {version} {onAir} />
 </div>
 <DialogHost dialogs={openDialogs} />
+<ToastHost toasts={openToasts} />

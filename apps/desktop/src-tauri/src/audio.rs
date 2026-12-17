@@ -1,5 +1,5 @@
-//! The app's audio engine: the master bus on the render thread, played on the output device,
-//! which is the engine's clock. Encoders read taps on the master bus's out.
+//! The app's audio engine: the deck into the master bus on the render thread, played on the
+//! output device, which is the engine's clock. Encoders read taps on the master bus's out.
 
 use std::io;
 use std::mem;
@@ -15,6 +15,8 @@ use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::meters::meter_publisher;
+use streamline_audio::player::PlayerHandle;
+use streamline_audio::playhead::playhead_publisher;
 use streamline_audio::sink::{OutputSink, SinkError};
 use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
@@ -22,6 +24,11 @@ use streamline_core::health::Health;
 use streamline_core::settings::AudioHost;
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
+
+use crate::deck::DECK_INSTANCE;
+
+/// The stable id of the deck's node: its meter is `node-1` of `streamline:meters@1`.
+pub const DECK_NODE: u32 = 1;
 
 /// About 2 seconds, like the PCM ring of the encoder it feeds (ENC-01).
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
@@ -49,6 +56,7 @@ struct Parts {
     engine: Engine,
     _fan_out: FanOut,
     master: MasterHandle,
+    player: Arc<PlayerHandle>,
     taps: Vec<(u64, TapHandle)>,
 }
 
@@ -95,11 +103,11 @@ impl From<SinkError> for StartFailure {
     }
 }
 
-/// Starts the engine on `backend`. On the device backend it plays on `output_device`, or on the
-/// default device of `host` for `None`, and the null backend opens no device. When `host` isn't
-/// available, the device opens on the next host in cpal's order and a toast says so. When the
-/// engine can't start, the app runs without one: this logs why, raises a toast and returns
-/// `None`.
+/// Starts the engine on `backend`, playing the deck's `player`. On the device backend it plays on
+/// `output_device`, or on the default device of `host` for `None`, and the null backend opens no
+/// device. When `host` isn't available, the device opens on the next host in cpal's order and a
+/// toast says so. When the engine can't start, the app runs without one: this logs why, raises a
+/// toast and returns `None`.
 pub fn start(
     backend: Result<Backend, UnknownBackend>,
     host: AudioHost,
@@ -107,9 +115,17 @@ pub fn start(
     store: &Arc<Store>,
     toasts: &Arc<Toasts>,
     health: &Health,
+    player: Arc<PlayerHandle>,
 ) -> Option<Arc<AudioEngine>> {
     let started = backend.map_err(StartFailure::from).and_then(|backend| {
-        AudioEngine::start(backend, host, output_device, store, Arc::clone(toasts))
+        AudioEngine::start(
+            backend,
+            host,
+            output_device,
+            store,
+            Arc::clone(toasts),
+            player,
+        )
     });
     report_start(started, toasts, health)
 }
@@ -176,12 +192,22 @@ impl AudioEngine {
         output_device: Option<&str>,
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
+        player: Arc<PlayerHandle>,
     ) -> Result<(Self, Option<HostFallback>), StartFailure> {
         let master = MasterHandle::default();
         let clock = ClockState::new();
-        let (fan_out, levels) = FanOut::start(meter_publisher(Arc::clone(store)))?;
+        let mut meters = meter_publisher(Arc::clone(store));
+        let mut position = playhead_publisher(
+            Arc::clone(store),
+            DECK_INSTANCE,
+            player.playhead(Arc::clone(&clock)),
+        );
+        let (fan_out, levels) = FanOut::start(move |entries| {
+            meters(entries);
+            position(entries);
+        })?;
         let mut engine = Engine::start_without_output_ring(
-            graph(&master, &[]),
+            graph(&master, &player, &[]),
             backend.clock(Arc::clone(&clock)),
             levels,
         )?;
@@ -203,6 +229,7 @@ impl AudioEngine {
                 engine,
                 _fan_out: fan_out,
                 master,
+                player,
                 taps: Vec::new(),
             })),
         };
@@ -289,6 +316,7 @@ impl AudioEngine {
             "blocks": stats.blocks,
             "lateBlocks": stats.late_blocks,
             "deviceUnderruns": stats.device_underruns,
+            "deviceBackendErrors": stats.device_backend_errors,
             "sinkDroppedBlocks": stats.sink_dropped_blocks,
             "fanOutDroppedLevels": stats.fan_out_dropped_levels,
             "renderNanos": stats.render_nanos,
@@ -321,7 +349,7 @@ impl AudioEngine {
 
 impl Parts {
     fn send_graph(&mut self) -> Result<(), Box<Graph>> {
-        let mut pending = Box::new(graph(&self.master, &self.taps));
+        let mut pending = Box::new(graph(&self.master, &self.player, &self.taps));
         let deadline = Instant::now() + GRAPH_WAIT;
         loop {
             match self.engine.send_graph(*pending) {
@@ -336,15 +364,25 @@ impl Parts {
     }
 }
 
-fn graph(master: &MasterHandle, taps: &[(u64, TapHandle)]) -> Graph {
+fn graph(master: &MasterHandle, player: &PlayerHandle, taps: &[(u64, TapHandle)]) -> Graph {
     let mut builder = GraphBuilder::new();
     let bus = add_master_bus(&mut builder, master);
+    let deck = builder.add_metered(DECK_NODE, player.node());
+    builder.connect(deck, bus.input);
     for (_, tap) in taps {
         builder.tap(bus.output, tap);
     }
     builder
         .compile(bus.output)
-        .expect("the master bus has no cycle and every tap is its own")
+        .expect("the graph has no cycle, every tap is its own and the deck is the one metered node")
+}
+
+/// A player without a song: its deck has stopped, so it plays silence.
+#[cfg(test)]
+pub(crate) fn silent_player() -> Arc<PlayerHandle> {
+    let (_deck, output) =
+        streamline_media::Deck::new(Arc::new(streamline_media::ReadGate::new())).unwrap();
+    Arc::new(PlayerHandle::new(output))
 }
 
 #[cfg(test)]
@@ -381,6 +419,7 @@ mod tests {
             &host.store,
             &host.toasts,
             &host.health,
+            silent_player(),
         )
     }
 
@@ -431,6 +470,12 @@ mod tests {
         audio_engine.stats.snapshot().blocks
     }
 
+    /// Without the late blocks: the render thread takes no graph for those.
+    fn rendered_blocks(audio_engine: &AudioEngine) -> u64 {
+        let stats = audio_engine.stats.snapshot();
+        stats.blocks.saturating_sub(stats.late_blocks)
+    }
+
     #[test]
     fn the_null_backend_runs_the_engine_without_opening_a_device() {
         let host = host();
@@ -450,6 +495,14 @@ mod tests {
         wait_until("blocks", || blocks(&audio_engine) > 10);
 
         assert_eq!(audio_engine.stats.snapshot().dropped_blocks, 0);
+    }
+
+    #[test]
+    fn the_deck_meter_is_the_one_the_deck_window_reads() {
+        assert_eq!(
+            streamline_audio::meters::meter_instance(DECK_NODE),
+            "node-1"
+        );
     }
 
     #[test]
@@ -474,6 +527,7 @@ mod tests {
             &host.store,
             &host.toasts,
             &host.health,
+            silent_player(),
         );
 
         assert!(audio_engine.is_none());
@@ -523,6 +577,7 @@ mod tests {
             None,
             &host.store,
             Arc::clone(&host.toasts),
+            silent_player(),
         ) else {
             panic!("the null backend starts");
         };
@@ -648,6 +703,7 @@ mod tests {
             &host.store,
             &host.toasts,
             &host.health,
+            silent_player(),
         )
         .unwrap();
         let mut tap = audio_engine.add_tap(0).unwrap();
@@ -701,9 +757,9 @@ mod tests {
         let mut other_tap = audio_engine.add_tap(1).unwrap();
         wait_until("a block on the tap", || tap.pop().is_some());
         audio_engine.remove_tap(0);
-        let after_removal = blocks(&audio_engine);
+        let after_removal = rendered_blocks(&audio_engine);
         wait_until("the next graph", || {
-            blocks(&audio_engine) > after_removal + 2
+            rendered_blocks(&audio_engine) > after_removal + 2
         });
         while tap.pop().is_some() {}
         let later = blocks(&audio_engine);
@@ -719,8 +775,20 @@ mod tests {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
 
-        let mut taps: Vec<_> = (0..20)
-            .map(|tap_id| audio_engine.add_tap(tap_id).unwrap())
+        // Well over the 4 graphs the engine holds. With many more taps, a render thread short of CPU
+        // time never catches up in a debug build: every late block costs a copy into each tap.
+        let mut taps: Vec<_> = (0..10)
+            .map(|tap_id| {
+                let mut tap = None;
+                wait_until("a free graph slot", || {
+                    let asked_at = Instant::now();
+                    tap = audio_engine.add_tap(tap_id).ok();
+                    // Only a render thread that gets no CPU time lets the whole wait run out.
+                    assert!(tap.is_some() || asked_at.elapsed() >= GRAPH_WAIT);
+                    tap.is_some()
+                });
+                tap.unwrap()
+            })
             .collect();
 
         for tap in &mut taps {

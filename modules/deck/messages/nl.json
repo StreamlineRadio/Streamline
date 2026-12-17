@@ -1,0 +1,20 @@
+{
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"deck_empty": "Sleep hier een nummer heen",
+	"deck_no_engine": "Geen audio-engine, dus het deck kan niet spelen",
+	"deck_buffering": "Bufferen",
+	"deck_play": "Afspelen",
+	"deck_pause": "Pauzeren",
+	"deck_fade_out": "Uitfaden",
+	"deck_position": "Pos",
+	"deck_duration": "Duur",
+	"deck_remaining": "Rest",
+	"deck_seek": "Positie in het nummer",
+	"deck_volume": "Volume",
+	"deck_volume_db": "{decibels} dB",
+	"deck_volume_silent": "-inf",
+	"deck_volume_reset": "Volume terugzetten op 0 dB",
+	"deck_volume_short": "Vol",
+	"deck_level_short": "dB",
+	"deck_dismiss_error": "Sluiten"
+}

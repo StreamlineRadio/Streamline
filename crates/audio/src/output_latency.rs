@@ -56,7 +56,6 @@ impl LatencyFilter {
 mod tests {
     use super::*;
     use crate::BLOCK_FRAMES;
-    use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
 
     const CALLBACK: u64 = BLOCK_FRAMES as u64;
 
@@ -133,8 +132,11 @@ mod tests {
         assert_eq!(smoothed, Some(ms(20)));
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn recording_does_not_allocate() {
+        use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
+
         let mut filter = LatencyFilter::new();
         feed(&mut filter, 30 * CALLBACK, &[ms(10)]);
         reset_violation_count();

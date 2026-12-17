@@ -4,10 +4,10 @@
 //!
 //! They use real sockets, and that is only safe while the test never waits for I/O or for a timer
 //! on its own. A paused clock jumps to the next timer whenever every task is idle, and a task that
-//! waits for a socket is idle: the client's 10 s handshake timeout would fire while the server is
-//! still answering. So a test waits with `until` and `settle`, which keep a task runnable, and
-//! moves the clock with `advance`. Never `sleep`, never `timeout`, never a plain `.await` on I/O
-//! in the test body. (This is what broke on macOS and Windows with `sleep`.)
+//! waits for a socket is idle: the client's handshake timeout would fire while the server is still
+//! answering. So a test waits with `until` and `settle`, which keep a task runnable, and moves the
+//! clock with `advance`. Never `sleep`, never `timeout`, never a plain `.await` on I/O in the test
+//! body. (This is what broke on macOS and Windows with `sleep`.)
 
 use std::sync::Arc;
 use std::time::Duration;

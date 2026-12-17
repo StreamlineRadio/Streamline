@@ -1,0 +1,311 @@
+<script lang="ts">
+	import type { Snippet } from 'svelte';
+	import {
+		faArrowTrendDown,
+		faPause,
+		faPlay,
+		faRotateLeft,
+		faXmark
+	} from '@fortawesome/free-solid-svg-icons';
+	import { IconButton } from '@streamline/components';
+	import { m } from './paraglide/messages.js';
+	import { getLocale } from './paraglide/runtime.js';
+	import { gainToDecibels, gainToPosition, positionToGain } from './fader';
+	import { formatTime } from './time';
+	import type { DeckState } from './deck-state';
+
+	interface Props {
+		/** `undefined` while the app has no audio engine. */
+		deck: DeckState | undefined;
+		/** Why the last load failed, until it is dismissed. */
+		loadError?: string | null;
+		/**
+		 * How many loads have failed. A load that fails takes the seek that was queued behind it
+		 * with it, so the deck stops showing where that seek was to go.
+		 */
+		loadFailures?: number;
+		/** How long the fade-out lasts, which `onfadeout` asks the host for. */
+		fadeOutMs: number;
+		/** The level meter of the deck. */
+		meter?: Snippet;
+		onplay: () => void;
+		onpause: () => void;
+		/** A promise that rejects tells the deck the seek failed. */
+		onseek: (seconds: number) => void | Promise<unknown>;
+		onvolume: (volume: number) => void;
+		onfadeout: () => void;
+		ondismisserror?: () => void;
+	}
+
+	const {
+		deck,
+		loadError = null,
+		loadFailures = 0,
+		fadeOutMs,
+		meter,
+		onplay,
+		onpause,
+		onseek,
+		onvolume,
+		onfadeout,
+		ondismisserror
+	}: Props = $props();
+
+	/** How close the deck has to come to where a seek was asked for, in seconds, to have landed. */
+	const SEEK_LANDED_WITHIN = 0.25;
+	const FADE_TICK_MS = 50;
+	/** How long after the end of a fade the deck may keep playing before it is shown playing on. */
+	const FADE_GRACE_MS = 1000;
+
+	/** Where the position slider was dragged to, until the deck has gone there. */
+	let seekPreview = $state<number | null>(null);
+	/** Whether the slider was let go, so the host was asked to seek to `seekPreview`. */
+	let seekAsked = $state(false);
+	let volumeTrackHeight = $state(0);
+	/** When the fade-out that was asked for ends, as `Date.now()`. `null` while none runs. */
+	let fadeEndsAt = $state<number | null>(null);
+	/** The `startedAt` of the song that fades out. */
+	let fadingStartedAt: number | null = null;
+	let now = $state(Date.now());
+
+	const song = $derived(deck?.song ?? null);
+	const position = $derived(seekPreview ?? deck?.position ?? 0);
+	const duration = $derived(deck?.duration ?? 0);
+	const isPlaying = $derived(deck?.isPlaying === true);
+	const isFading = $derived(fadeEndsAt !== null);
+	/** While the song fades out, the time left is the time left of the fade. */
+	const remaining = $derived(
+		fadeEndsAt === null ? Math.max(0, duration - position) : Math.max(0, fadeEndsAt - now) / 1000
+	);
+	const remainingClass = $derived(
+		isPlaying && remaining > 0 && remaining < 10
+			? 'text-danger-400'
+			: isPlaying && remaining >= 10 && remaining < 30
+				? 'text-secondary-400'
+				: 'text-primary-200'
+	);
+
+	/** Linear gain 1 is 0 dB. */
+	const UNITY_GAIN = 1;
+	const volume = $derived(deck?.volume ?? UNITY_GAIN);
+	const volumeLabel = $derived(
+		volume === 0
+			? m.deck_volume_silent()
+			: m.deck_volume_db({
+					decibels: new Intl.NumberFormat(getLocale(), {
+						minimumFractionDigits: 1,
+						maximumFractionDigits: 1,
+						signDisplay: 'exceptZero'
+					}).format(gainToDecibels(volume))
+				})
+	);
+
+	const sideLabel = 'text-[0.5rem] leading-none tracking-widest text-primary-400 uppercase';
+
+	const sliderValue = (event: Event) => Number((event.currentTarget as HTMLInputElement).value);
+
+	$effect(() => {
+		if (seekPreview === null || !seekAsked) return;
+		if (song === null || Math.abs((deck?.position ?? 0) - seekPreview) <= SEEK_LANDED_WITHIN) {
+			seekPreview = null;
+			seekAsked = false;
+		}
+	});
+
+	let loadFailuresSeen = 0;
+	$effect(() => {
+		if (loadFailures === loadFailuresSeen) return;
+		loadFailuresSeen = loadFailures;
+		seekPreview = null;
+		seekAsked = false;
+	});
+
+	$effect(() => {
+		if (fadeEndsAt === null) return;
+		const isReplaced = deck?.startedAt !== fadingStartedAt;
+		if (song === null || !isPlaying || isReplaced) fadeEndsAt = null;
+	});
+
+	$effect(() => {
+		if (fadeEndsAt === null) return;
+		const timer = setInterval(() => {
+			now = Date.now();
+			if (fadeEndsAt !== null && now >= fadeEndsAt + FADE_GRACE_MS) fadeEndsAt = null;
+		}, FADE_TICK_MS);
+		return () => clearInterval(timer);
+	});
+
+	function fadeOut() {
+		now = Date.now();
+		fadeEndsAt = now + fadeOutMs;
+		fadingStartedAt = deck?.startedAt ?? null;
+		onfadeout();
+	}
+
+	function seek(seconds: number) {
+		seekPreview = seconds;
+		seekAsked = true;
+		Promise.resolve(onseek(seconds)).catch(() => {
+			if (seekPreview === seconds) {
+				seekPreview = null;
+				seekAsked = false;
+			}
+		});
+	}
+
+	function preview(seconds: number) {
+		seekPreview = seconds;
+		seekAsked = false;
+	}
+</script>
+
+{#if deck === undefined}
+	<div
+		class="flex h-full w-full items-center justify-center bg-primary-950 p-3 text-center text-sm text-primary-300"
+	>
+		{m.deck_no_engine()}
+	</div>
+{:else}
+	<div
+		class="relative flex h-full min-h-0 w-full min-w-0 overflow-hidden bg-primary-950 text-primary-100 select-none"
+	>
+		<div
+			class={[
+				'absolute inset-x-0 top-0 h-0.5 origin-left bg-secondary-500 transition-transform duration-300',
+				isPlaying ? 'scale-x-100' : 'scale-x-0'
+			]}
+		></div>
+
+		<div class="flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-y-auto py-1 pr-1 pl-1.5">
+			<div class="flex min-w-0 items-start gap-2">
+				<div class="min-w-0 flex-1">
+					<div class="truncate text-sm leading-tight font-semibold">
+						{song?.title ?? m.deck_empty()}
+					</div>
+					<div class="truncate text-xs leading-tight text-primary-300">
+						{song?.artist ?? ' '}
+					</div>
+				</div>
+				{#if song && deck.isBuffering}
+					<span class="shrink-0 text-xs text-warning-400">{m.deck_buffering()}</span>
+				{/if}
+			</div>
+
+			{#if loadError}
+				<div
+					role="alert"
+					class="flex items-center gap-1 rounded border border-danger-800 bg-danger-950 py-0.5 pl-1.5 text-xs leading-tight text-danger-200"
+				>
+					<span class="min-w-0 flex-1">{loadError}</span>
+					<IconButton
+						icon={faXmark}
+						title={m.deck_dismiss_error()}
+						size="xs"
+						onclick={ondismisserror}
+					/>
+				</div>
+			{/if}
+
+			<div
+				class="flex flex-wrap justify-between gap-x-0.5 rounded border border-primary-800 bg-primary-900 px-0.5 py-0.5"
+			>
+				{@render time(m.deck_position(), formatTime(position), 'deck-position', 'text-primary-200')}
+				{@render time(m.deck_duration(), formatTime(duration), 'deck-duration', 'text-primary-200')}
+				{@render time(
+					m.deck_remaining(),
+					`-${formatTime(remaining)}`,
+					'deck-remaining',
+					remainingClass
+				)}
+			</div>
+
+			<div class="flex items-center gap-1">
+				<IconButton
+					icon={isPlaying ? faPause : faPlay}
+					title={isPlaying ? m.deck_pause() : m.deck_play()}
+					size="xs"
+					disabled={song === null}
+					active={isPlaying}
+					activeVariant="success"
+					onclick={isPlaying ? onpause : onplay}
+				/>
+				<IconButton
+					icon={faArrowTrendDown}
+					title={m.deck_fade_out()}
+					size="xs"
+					disabled={song === null || !isPlaying || isFading}
+					onclick={fadeOut}
+				/>
+				<input
+					type="range"
+					min="0"
+					max={duration}
+					step="0.1"
+					value={position}
+					disabled={song === null || duration === 0}
+					aria-label={m.deck_seek()}
+					class="min-w-0 flex-1 accent-secondary-500 disabled:opacity-40"
+					oninput={(event) => preview(sliderValue(event))}
+					onchange={(event) => seek(sliderValue(event))}
+				/>
+			</div>
+		</div>
+
+		<div class="flex gap-1.5 py-1 pr-1">
+			<div class="flex w-10 flex-col items-center gap-1">
+				<span class={sideLabel}>{m.deck_volume_short()}</span>
+				<span
+					data-testid="deck-volume"
+					class="font-mono text-[0.5rem] leading-none whitespace-nowrap text-primary-200 tabular-nums"
+				>
+					{volumeLabel}
+				</span>
+				<div class="relative min-h-0 w-5 flex-1" bind:clientHeight={volumeTrackHeight}>
+					<!-- Turned upright by hand: WebKitGTK ignores writing-mode on a range input. -->
+					<input
+						type="range"
+						min="0"
+						max="1"
+						step="0.01"
+						value={gainToPosition(volume)}
+						aria-label={m.deck_volume()}
+						aria-orientation="vertical"
+						aria-valuetext={volumeLabel}
+						class="absolute bottom-0 left-full h-5 origin-bottom-left -rotate-90 cursor-pointer accent-secondary-500"
+						style:width="{volumeTrackHeight}px"
+						oninput={(event) => onvolume(positionToGain(sliderValue(event)))}
+						ondblclick={() => onvolume(UNITY_GAIN)}
+					/>
+				</div>
+				<IconButton
+					icon={faRotateLeft}
+					title={m.deck_volume_reset()}
+					size="xs"
+					onclick={() => onvolume(UNITY_GAIN)}
+				/>
+			</div>
+			{#if meter}
+				<div class="flex w-3 flex-col gap-1">
+					<span class={sideLabel}>{m.deck_level_short()}</span>
+					<div class="min-h-0 flex-1">
+						{@render meter()}
+					</div>
+				</div>
+			{/if}
+		</div>
+	</div>
+{/if}
+
+{#snippet time(label: string, value: string, testId: string, valueClass: string)}
+	<div class="flex flex-col items-center">
+		<span class="text-[0.55rem] leading-none tracking-widest text-primary-300 uppercase">
+			{label}
+		</span>
+		<span
+			data-testid={testId}
+			class={['font-mono text-[0.7rem] leading-tight tabular-nums', valueClass]}
+		>
+			{value}
+		</span>
+	</div>
+{/snippet}

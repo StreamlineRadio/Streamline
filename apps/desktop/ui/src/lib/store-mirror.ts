@@ -1,4 +1,4 @@
-import type { StoreMessage } from './bindings';
+import type { LiveValue, StoreMessage } from './bindings';
 
 export type StoreState = Record<string, unknown>;
 
@@ -33,6 +33,18 @@ export class StoreMirror {
 			this.#entries.delete(entryKey);
 		}
 		return true;
+	}
+
+	/**
+	 * Sets the latest value of each live field. Live values carry no seq, so one for an entry the
+	 * mirror doesn't have (not announced yet, or removed since) is dropped.
+	 */
+	applyLive(values: LiveValue[]) {
+		for (const { instance, interface: storeInterface, field, value } of values) {
+			const entryKey = key(instance, storeInterface);
+			const entry = this.#entries.get(entryKey);
+			if (entry) this.#entries.set(entryKey, { ...entry, [field]: value });
+		}
 	}
 
 	state(instance: string, storeInterface: string): StoreState | undefined {

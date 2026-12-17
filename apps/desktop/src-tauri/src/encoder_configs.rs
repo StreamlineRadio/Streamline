@@ -1,0 +1,347 @@
+//! The encoders the user saved, in the `encoder_configs` table. For now each one is MP3 to
+//! Icecast. A config holds the ref its password is stored under, never the password.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use streamline_core::secrets::Secrets;
+use streamline_db::encoder_configs::{self, EncoderConfig};
+use streamline_db::{Connection, Writer};
+use tauri::State;
+
+use crate::encoders::{
+    EncoderError, EncoderFieldError, Encoders, StreamConfig, blocking, encoder_config,
+    encoder_field, failed, invalid_fields,
+};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedEncoder {
+    pub name: String,
+    #[serde(flatten)]
+    pub config: StreamConfig,
+}
+
+/// The saved encoders, in the order they were first saved.
+#[tauri::command]
+pub async fn encoder_list(
+    configs: State<'_, Arc<EncoderConfigs>>,
+) -> Result<Vec<SavedEncoder>, EncoderError> {
+    let configs = Arc::clone(&configs);
+    blocking(move || configs.list()).await
+}
+
+/// Checks the encoder like `encoder_start` does, and that it has a name, then saves it in place
+/// of the one with the same id. A running encoder isn't touched: the webview starts it again.
+#[tauri::command]
+pub async fn encoder_save(
+    configs: State<'_, Arc<EncoderConfigs>>,
+    encoder: SavedEncoder,
+) -> Result<(), EncoderError> {
+    let configs = Arc::clone(&configs);
+    blocking(move || configs.save(encoder)).await
+}
+
+/// Stops the encoder, then removes its password, its config and its status. An id that isn't
+/// saved is left alone.
+#[tauri::command]
+pub async fn encoder_delete(
+    configs: State<'_, Arc<EncoderConfigs>>,
+    encoders: State<'_, Arc<Encoders>>,
+    secrets: State<'_, Arc<Secrets>>,
+    encoder_id: String,
+) -> Result<(), EncoderError> {
+    let configs = Arc::clone(&configs);
+    let encoders = Arc::clone(&encoders);
+    let secrets = Arc::clone(&secrets);
+    blocking(move || {
+        encoders.stop(&encoder_id);
+        if let Some(password_ref) = configs.password_ref(&encoder_id)? {
+            secrets.delete(&password_ref).map_err(failed)?;
+        }
+        configs.delete(&encoder_id)?;
+        encoders.forget(&encoder_id);
+        Ok(())
+    })
+    .await
+}
+
+pub struct EncoderConfigs {
+    db_writer: Arc<Writer>,
+    db: Mutex<Connection>,
+}
+
+impl EncoderConfigs {
+    pub fn new(db_writer: Arc<Writer>, db: Connection) -> Self {
+        Self {
+            db_writer,
+            db: Mutex::new(db),
+        }
+    }
+
+    fn list(&self) -> Result<Vec<SavedEncoder>, EncoderError> {
+        let rows = encoder_configs::list(&self.db()).map_err(failed)?;
+        Ok(rows.into_iter().filter_map(saved_encoder).collect())
+    }
+
+    fn save(&self, encoder: SavedEncoder) -> Result<(), EncoderError> {
+        let mut fields = Vec::new();
+        if encoder.name.trim().is_empty() {
+            fields.push(encoder_field("name", EncoderFieldError::MissingName));
+        }
+        fields.extend(invalid_fields(&encoder.config));
+        if !fields.is_empty() {
+            return Err(EncoderError::Invalid { fields });
+        }
+        let row = encoder_config(&encoder.config, encoder.name);
+        self.write(move |conn| encoder_configs::save(conn, &row))
+    }
+
+    fn password_ref(&self, encoder_id: &str) -> Result<Option<String>, EncoderError> {
+        let row = encoder_configs::get(&self.db(), encoder_id).map_err(failed)?;
+        Ok(row.and_then(|row| row.password_ref))
+    }
+
+    fn delete(&self, encoder_id: &str) -> Result<(), EncoderError> {
+        let encoder_id = encoder_id.to_owned();
+        self.write(move |conn| encoder_configs::delete(conn, &encoder_id))
+    }
+
+    fn write(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<(), streamline_db::Error> + Send + 'static,
+    ) -> Result<(), EncoderError> {
+        let committed = self.db_writer.write(write).map_err(failed)?;
+        committed
+            .blocking_recv()
+            .map_err(|_| failed(streamline_db::Error::WriterStopped))?
+            .map_err(failed)
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// None for a row that isn't MP3 to Icecast: the encoders can't run one yet.
+fn saved_encoder(row: EncoderConfig) -> Option<SavedEncoder> {
+    if row.kind != "icecast" || row.format != "mp3" {
+        return None;
+    }
+    Some(SavedEncoder {
+        name: row.name,
+        config: StreamConfig {
+            encoder_id: row.id,
+            bitrate_kbps: row.bitrate_kbps,
+            sample_rate: row.sample_rate,
+            channels: row.channels,
+            host: row.host?,
+            port: row.port?,
+            tls: row.tls,
+            mount: row.mount?,
+            username: row.username,
+            password_ref: row.password_ref?,
+            public_listing: row.public_listing,
+            stream_name: row.stream_name,
+            description: row.description,
+            genre: row.genre,
+            url: row.url,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use serde_json::{Value, json};
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
+    use tauri::webview::InvokeRequest;
+
+    use super::*;
+    use crate::encoders::tests::{Host, PASSWORD_REF, config, host, status};
+
+    fn configs(host: &Host) -> EncoderConfigs {
+        EncoderConfigs::new(
+            Arc::clone(&host.db_writer),
+            streamline_db::open(&host.db_path).unwrap(),
+        )
+    }
+
+    fn saved(name: &str, config: StreamConfig) -> SavedEncoder {
+        SavedEncoder {
+            name: name.to_owned(),
+            config,
+        }
+    }
+
+    #[test]
+    fn a_saved_encoder_is_listed_with_every_field() {
+        let host = host();
+        let configs = configs(&host);
+        let encoder = saved(
+            "Main stream",
+            StreamConfig {
+                tls: true,
+                username: Some("dj".to_owned()),
+                public_listing: true,
+                description: Some("Live".to_owned()),
+                genre: Some("Jazz".to_owned()),
+                url: Some("https://radio.example".to_owned()),
+                ..config(8000, "/live")
+            },
+        );
+
+        configs.save(encoder.clone()).unwrap();
+
+        assert_eq!(configs.list(), Ok(vec![encoder]));
+    }
+
+    #[test]
+    fn saving_the_same_id_again_replaces_the_encoder() {
+        let host = host();
+        let configs = configs(&host);
+        configs.save(saved("Old", config(8000, "/live"))).unwrap();
+        configs
+            .save(saved(
+                "Other",
+                StreamConfig {
+                    encoder_id: "other".to_owned(),
+                    password_ref: "encoder:other".to_owned(),
+                    ..config(8000, "/other")
+                },
+            ))
+            .unwrap();
+
+        configs.save(saved("New", config(8010, "/new"))).unwrap();
+
+        let names: Vec<_> = configs
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|encoder| (encoder.name, encoder.config.mount))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("New".to_owned(), "/new".to_owned()),
+                ("Other".to_owned(), "/other".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn saving_checks_the_name_and_every_field_and_stores_nothing_when_one_is_wrong() {
+        let host = host();
+        let configs = configs(&host);
+
+        let refused = configs.save(saved(
+            " ",
+            StreamConfig {
+                bitrate_kbps: 33,
+                ..config(8000, "live")
+            },
+        ));
+
+        assert_eq!(
+            serde_json::to_value(refused.unwrap_err()).unwrap(),
+            json!({"kind": "invalid", "fields": [
+                {"field": "name", "error": {"kind": "missingName"}},
+                {"field": "bitrateKbps", "error": {"kind": "unsupportedBitrate", "value": 33}},
+                {"field": "mount", "error": {"kind": "invalidMount"}}
+            ]})
+        );
+        assert_eq!(configs.list(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn the_list_leaves_out_configs_that_are_not_mp3_to_icecast() {
+        let host = host();
+        let configs = configs(&host);
+        configs.save(saved("Main", config(8000, "/live"))).unwrap();
+        let recording = EncoderConfig {
+            id: "recording".to_owned(),
+            kind: "file".to_owned(),
+            path_template: Some("/recordings/{date}.mp3".to_owned()),
+            ..encoder_config(&config(8000, "/live"), "Recording".to_owned())
+        };
+        configs
+            .write(move |conn| encoder_configs::save(conn, &recording))
+            .unwrap();
+
+        let ids: Vec<_> = configs
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|encoder| encoder.config.encoder_id)
+            .collect();
+
+        assert_eq!(ids, ["main"]);
+    }
+
+    #[test]
+    fn the_webview_saves_lists_and_deletes_an_encoder_with_its_password_and_status() {
+        let host = host();
+        host.store_password("hackme");
+        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent_server.local_addr().unwrap().port();
+        let app = mock_builder()
+            .manage(Arc::new(configs(&host)))
+            .manage(Arc::clone(&host.encoders))
+            .manage(Arc::clone(&host.secrets))
+            .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
+            .build(mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview builds");
+        let invoke = |command: &str, args: Value| {
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: command.into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: crate::ipc::WEBVIEW_ORIGIN.parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .map(|body| body.deserialize::<Value>().unwrap())
+        };
+        let encoder = json!({
+            "name": "Main stream",
+            "encoderId": "main",
+            "bitrateKbps": 128,
+            "sampleRate": 44100,
+            "channels": 2,
+            "host": "127.0.0.1",
+            "port": port,
+            "tls": true,
+            "mount": "/live",
+            "username": null,
+            "passwordRef": PASSWORD_REF,
+            "publicListing": false,
+            "streamName": null,
+            "description": null,
+            "genre": null,
+            "url": null
+        });
+
+        let saved = invoke("encoder_save", json!({ "encoder": encoder }));
+        let listed = invoke("encoder_list", json!({}));
+        host.start(config(port, "/live")).unwrap();
+        let deleted = invoke("encoder_delete", json!({ "encoderId": "main" }));
+
+        assert_eq!(saved, Ok(Value::Null));
+        assert_eq!(listed, Ok(json!([encoder])));
+        assert_eq!(deleted, Ok(Value::Null));
+        assert_eq!(invoke("encoder_list", json!({})), Ok(json!([])));
+        assert!(!host.encoders.is_running("main"));
+        assert!(host.secrets.resolve(PASSWORD_REF).is_none());
+        assert_eq!(status(&host.store, "main"), Value::Null);
+    }
+}

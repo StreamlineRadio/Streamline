@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-encoder-list"
+description = "Enables the encoder_list command without any pre-configured scope."
+commands.allow = ["encoder_list"]
+
+[[permission]]
+identifier = "deny-encoder-list"
+description = "Denies the encoder_list command without any pre-configured scope."
+commands.deny = ["encoder_list"]

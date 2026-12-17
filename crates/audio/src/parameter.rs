@@ -75,6 +75,12 @@ impl Parameter {
         values
     }
 
+    /// Starts the ramp to the target over from `value`.
+    pub fn ramp_from(&mut self, value: f32) {
+        self.ramp_step = (self.ramp_end - value) / RAMP_FRAMES as f32;
+        self.frames_left = RAMP_FRAMES;
+    }
+
     fn value(&self) -> f32 {
         self.ramp_end - self.ramp_step * self.frames_left as f32
     }

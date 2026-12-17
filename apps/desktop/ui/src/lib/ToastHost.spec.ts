@@ -220,11 +220,15 @@ describe('ToastHost', () => {
 			expect(toastClose).toHaveBeenCalledExactlyOnceWith(4, false);
 		});
 
-		it('starts the countdown over from the full time when the pointer enters the toast', async () => {
+		it('keeps a toast open while the pointer is over it, and counts from the full time once it leaves', async () => {
 			render(ToastHost, { toasts: [toast({ id: 4, kind: 'warning', countdownMs: 15_000 })] });
 
 			vi.advanceTimersByTime(14_000);
 			await fireEvent.mouseEnter(screen.getByRole('alert'));
+			vi.advanceTimersByTime(60_000);
+			expect(toastClose).not.toHaveBeenCalled();
+
+			await fireEvent.mouseLeave(screen.getByRole('alert'));
 			vi.advanceTimersByTime(14_999);
 			expect(toastClose).not.toHaveBeenCalled();
 			vi.advanceTimersByTime(1);

@@ -60,11 +60,15 @@
 	// `cycle` re-keys the countdown ring so its CSS animation restarts from full.
 	let cycle = $state(0);
 	let timer: ReturnType<typeof setTimeout>;
+	let pointerOver = $state(false);
+	const ringPlayState = $derived(pointerOver ? 'paused' : 'running');
 
 	// A toast that expires in a hidden window would go unseen, so it counts down only while shown.
+	// While the pointer is over it, it must not close under the pointer, so it holds, and starts
+	// over from the full time once the pointer leaves.
 	function startTimer() {
 		clearTimeout(timer);
-		if (durationMs !== null && document.visibilityState === 'visible') {
+		if (durationMs !== null && document.visibilityState === 'visible' && !pointerOver) {
 			timer = setTimeout(onClose, durationMs);
 		}
 	}
@@ -85,7 +89,14 @@
 <div
 	class="relative flex items-start gap-3 overflow-hidden rounded-lg border py-3 pr-3 pl-4 text-sm shadow-xl {style.surface}"
 	role="alert"
-	onmouseenter={resetTimer}
+	onmouseenter={() => {
+		pointerOver = true;
+		resetTimer();
+	}}
+	onmouseleave={() => {
+		pointerOver = false;
+		resetTimer();
+	}}
 	onfocusin={resetTimer}
 >
 	<span class="absolute inset-y-0 left-0 w-1 {style.accent}" aria-hidden="true"></span>
@@ -125,7 +136,7 @@
 						fill="none"
 						stroke="currentColor"
 						stroke-width="1.5"
-						style="animation-duration: {durationMs}ms"
+						style="animation-duration: {durationMs}ms; animation-play-state: {ringPlayState}"
 					/>
 				</svg>
 			{/key}

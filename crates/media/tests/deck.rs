@@ -136,10 +136,11 @@ fn a_new_load_replaces_the_audio_of_the_old_one() {
 fn a_missing_file_fails_to_load_and_the_deck_stays_usable() {
     let (deck, mut output) = new_deck();
     let missing = fixture("missing.mp3");
-    deck.load(&missing);
+    let load_id = deck.load(&missing);
     assert_eq!(
         next_event(&deck, &mut output),
         DeckEvent::LoadFailed {
+            load_id,
             path: missing,
             reason: LoadError::Io(ErrorKind::NotFound),
         }
@@ -242,10 +243,11 @@ fn a_file_without_audio_fails_to_load() {
     let empty = directory.path().join("empty.wav");
     write_wav(&empty, ENGINE_SAMPLE_RATE, 0, |_| 0.0);
     let (deck, mut output) = new_deck();
-    deck.load(&empty);
+    let load_id = deck.load(&empty);
     assert_eq!(
         next_event(&deck, &mut output),
         DeckEvent::LoadFailed {
+            load_id,
             path: empty,
             reason: LoadError::NoAudio,
         }
@@ -352,6 +354,58 @@ fn read_frames(output: &mut DeckOutput, frames: usize) -> Vec<f32> {
     }
     samples.truncate(2 * frames);
     samples
+}
+
+#[test]
+fn a_held_load_waits_while_the_song_plays_on_past_its_read_ahead_and_takes_over_once_let_go() {
+    let directory = tempfile::tempdir().unwrap();
+    let playing = directory.path().join("playing.wav");
+    write_counting_wav(&playing, 20);
+    let next = fixture("wav.wav");
+    let (deck, mut output) = new_deck();
+    deck.load(&playing);
+    assert_loaded(next_event(&deck, &mut output), &playing);
+
+    deck.hold_loads(true);
+    deck.load(&next);
+    // The read-ahead is 10 s, so this plays only when the deck goes on reading the song.
+    let played = read_frames(&mut output, engine_frames(15.0) as usize);
+    for (index, frame) in played.as_chunks::<2>().0.iter().enumerate() {
+        assert_eq!(counted(frame[0]), index as u64 % 16_384, "frame {index}");
+    }
+    assert!(deck.events().try_recv().is_err());
+
+    deck.hold_loads(false);
+    assert_loaded(next_event(&deck, &mut output), &next);
+    assert_eq!(output.position(), 0);
+}
+
+#[test]
+fn a_newer_load_cancels_a_held_one() {
+    let (deck, mut output) = new_deck();
+    let held = fixture("flac.flac");
+    let newer = fixture("wav.wav");
+
+    deck.hold_loads(true);
+    deck.load(&held);
+    thread::sleep(Duration::from_millis(100));
+    assert!(deck.events().try_recv().is_err());
+    deck.load(&newer);
+    deck.hold_loads(false);
+
+    assert_loaded(next_event(&deck, &mut output), &newer);
+    thread::sleep(Duration::from_millis(100));
+    assert!(deck.events().try_recv().is_err());
+}
+
+#[test]
+fn a_deck_stops_while_it_holds_a_load() {
+    let (deck, _output) = new_deck();
+    deck.hold_loads(true);
+    deck.load(fixture("wav.wav"));
+    thread::sleep(Duration::from_millis(100));
+
+    drop(deck);
 }
 
 /// How many frames `audio` sits from frame `at` of `reference`: the shift within `range` at which
@@ -736,8 +790,12 @@ fn seek_points_of(path: &Path) -> Arc<SeekPoints> {
 fn load_with(path: &Path, seek_points: Option<&Arc<SeekPoints>>) -> (Deck, DeckOutput) {
     let (deck, mut output) = new_deck();
     match seek_points {
-        Some(seek_points) => deck.load_with_seek_points(path, Arc::clone(seek_points)),
-        None => deck.load(path),
+        Some(seek_points) => {
+            deck.load_with_seek_points(path, Arc::clone(seek_points));
+        }
+        None => {
+            deck.load(path);
+        }
     }
     assert_loaded(next_event(&deck, &mut output), path);
     (deck, output)

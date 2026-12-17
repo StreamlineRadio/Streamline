@@ -8,7 +8,8 @@
 //!
 //! They play a quiet 440 Hz tone on the default output device. To use another one, copy its id
 //! from the first test's output into `STREAMLINE_TEST_OUTPUT_DEVICE`. A null sink works too
-//! (`pactl load-module module-null-sink`), and plays nothing.
+//! (`pactl load-module module-null-sink`), and plays nothing. They run on the host cpal picks
+//! first, and `STREAMLINE_TEST_AUDIO_HOST` picks another: `pipewire`, `pulseaudio` or `alsa`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -26,9 +27,11 @@ use streamline_audio::limiter::LOOKAHEAD_FRAMES;
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::{BLOCK_FRAMES, Block, SAMPLE_RATE};
+use streamline_core::settings::AudioHost;
 use streamline_media::{Deck, DeckEvent, ReadGate};
 
 const DEVICE_ENV: &str = "STREAMLINE_TEST_OUTPUT_DEVICE";
+const HOST_ENV: &str = "STREAMLINE_TEST_AUDIO_HOST";
 const TONE_HZ: f32 = 440.0;
 const TONE_AMPLITUDE: f32 = 0.05;
 
@@ -51,6 +54,13 @@ impl Node for Tone {
 
 fn chosen_device() -> Option<String> {
     std::env::var(DEVICE_ENV).ok().filter(|id| !id.is_empty())
+}
+
+fn chosen_host() -> AudioHost {
+    std::env::var(HOST_ENV)
+        .ok()
+        .filter(|host| !host.is_empty())
+        .map_or(AudioHost::Auto, |host| host.parse().unwrap())
 }
 
 struct Setup {
@@ -92,10 +102,21 @@ fn wait_for_device_clock(clock: &ClockState) {
     }
 }
 
+/// The frames the device has played, and `read`, with no device callback in between.
+fn between_callbacks<T>(clock: &ClockState, mut read: impl FnMut() -> T) -> (u64, T) {
+    loop {
+        let consumed = clock.frames_consumed();
+        let value = read();
+        if clock.frames_consumed() == consumed {
+            return (consumed, value);
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_list_has_ids_names_and_one_default() {
-    let devices = list_output_devices(Backend::Device).unwrap();
+    let devices = list_output_devices(Backend::Device, chosen_host()).unwrap();
     for device in &devices {
         println!(
             "{}  {:?}{}",
@@ -112,7 +133,7 @@ fn real_device_list_has_ids_names_and_one_default() {
     ids.dedup();
     assert_eq!(ids.len(), devices.len(), "duplicate device ids");
 
-    let refreshed: Vec<_> = list_output_devices(Backend::Device)
+    let refreshed: Vec<_> = list_output_devices(Backend::Device, chosen_host())
         .unwrap()
         .into_iter()
         .map(|device| device.id)
@@ -123,6 +144,28 @@ fn real_device_list_has_ids_names_and_one_default() {
     );
 }
 
+/// SPK-02: bind to a device, never to an alias or plugin PCM that follows the default.
+#[test]
+#[ignore = "needs an audio device: run with --ignored --nocapture"]
+fn real_device_without_a_stored_id_opens_the_listed_default() {
+    let mut setup = start_engine();
+    let mut sink = setup
+        .engine
+        .output_sink(Backend::Device, setup.clock.clone())
+        .unwrap();
+
+    sink.open(chosen_host(), None).unwrap();
+
+    let open_id = sink.device_id().unwrap().to_owned();
+    let devices = list_output_devices(Backend::Device, chosen_host()).unwrap();
+    let default_id = devices
+        .iter()
+        .find(|device| device.is_default)
+        .map(|device| device.id.as_str());
+    println!("open {open_id}, listed default {default_id:?}");
+    assert_eq!(default_id, Some(open_id.as_str()));
+}
+
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
@@ -131,7 +174,8 @@ fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
         .engine
         .output_sink(Backend::Device, setup.clock.clone())
         .unwrap();
-    sink.open(chosen_device().as_deref()).unwrap();
+    sink.open(chosen_host(), chosen_device().as_deref())
+        .unwrap();
 
     wait_for_device_clock(&setup.clock);
     let started = Instant::now();
@@ -187,12 +231,15 @@ fn real_device_missing_id_fails_and_leaves_the_open_one_playing() {
         .engine
         .output_sink(Backend::Device, setup.clock.clone())
         .unwrap();
-    sink.open(chosen_device().as_deref()).unwrap();
+    sink.open(chosen_host(), chosen_device().as_deref())
+        .unwrap();
     wait_for_device_clock(&setup.clock);
     let blocks_before = setup.engine.stats().blocks;
 
-    let listed_id = &list_output_devices(Backend::Device).unwrap()[0].id;
-    let error = sink.open(Some(&format!("{listed_id}-missing"))).err();
+    let listed_id = &list_output_devices(Backend::Device, chosen_host()).unwrap()[0].id;
+    let error = sink
+        .open(chosen_host(), Some(&format!("{listed_id}-missing")))
+        .err();
     println!("{error:?}");
     thread::sleep(Duration::from_millis(300));
 
@@ -212,12 +259,12 @@ fn real_device_reopening_moves_the_sink_and_the_clock_to_the_new_stream() {
         .output_sink(Backend::Device, setup.clock.clone())
         .unwrap();
     let device_id = chosen_device();
-    sink.open(device_id.as_deref()).unwrap();
+    sink.open(chosen_host(), device_id.as_deref()).unwrap();
     wait_for_device_clock(&setup.clock);
     thread::sleep(Duration::from_millis(500));
     let before = setup.engine.stats();
 
-    sink.open(device_id.as_deref()).unwrap();
+    sink.open(chosen_host(), device_id.as_deref()).unwrap();
     wait_for_device_clock(&setup.clock);
     thread::sleep(Duration::from_millis(500));
     let after = setup.engine.stats();
@@ -247,7 +294,8 @@ fn real_device_that_fails_like_an_unplugged_one_hands_the_clock_to_the_timer() {
         .engine
         .output_sink(Backend::Device, setup.clock.clone())
         .unwrap();
-    sink.open(chosen_device().as_deref()).unwrap();
+    sink.open(chosen_host(), chosen_device().as_deref())
+        .unwrap();
     wait_for_device_clock(&setup.clock);
     let open_id = sink.device_id().unwrap().to_owned();
 
@@ -277,7 +325,8 @@ fn real_device_closing_hands_the_clock_back_to_the_timer() {
         .engine
         .output_sink(Backend::Device, setup.clock.clone())
         .unwrap();
-    sink.open(chosen_device().as_deref()).unwrap();
+    sink.open(chosen_host(), chosen_device().as_deref())
+        .unwrap();
     wait_for_device_clock(&setup.clock);
 
     sink.close();
@@ -330,20 +379,20 @@ fn real_device_playhead_is_the_song_the_device_has_played_less_what_is_queued_an
         thread::sleep(Duration::from_millis(1));
     }
     let mut sink = engine.output_sink(Backend::Device, clock.clone()).unwrap();
-    sink.open(chosen_device().as_deref()).unwrap();
+    sink.open(chosen_host(), chosen_device().as_deref())
+        .unwrap();
     wait_for_device_clock(&clock);
     thread::sleep(Duration::from_millis(300));
 
     // What the engine keeps ahead of the device when the song starts is what the device plays
     // first, so the song is heard that many frames after the start, less the lookahead the
     // limiter holds back at the start of the song.
-    let consumed_at_play = clock.frames_consumed();
-    let queued_at_play = clock.queued_frames();
+    let underruns_at_play = engine.stats().device_underruns;
+    let (consumed_at_play, queued_at_play) = between_callbacks(&clock, || clock.queued_frames());
     player.play();
     thread::sleep(Duration::from_secs(1));
 
-    let consumed = clock.frames_consumed();
-    let reading = playhead.reading();
+    let (consumed, reading) = between_callbacks(&clock, || playhead.reading());
     let latency_frames = clock.output_latency().as_secs_f64() * f64::from(SAMPLE_RATE);
     let heard_by_the_device = (consumed - consumed_at_play)
         .saturating_sub(queued_at_play)
@@ -359,8 +408,15 @@ fn real_device_playhead_is_the_song_the_device_has_played_less_what_is_queued_an
     );
 
     assert!(reading.playing);
+    // The clock counts the silence of an underrun as played, and the song doesn't move on.
+    assert_eq!(
+        engine.stats().device_underruns,
+        underruns_at_play,
+        "the device played silence while the song played"
+    );
+    // Under load `play()` can take effect a block before or after the queued snapshot.
     assert!(
-        (reading.frames as f64 - expected).abs() <= 2.0 * BLOCK_FRAMES as f64,
+        (reading.frames as f64 - expected).abs() <= 3.0 * BLOCK_FRAMES as f64,
         "the position is {} frames, the device played {expected:.0}",
         reading.frames
     );

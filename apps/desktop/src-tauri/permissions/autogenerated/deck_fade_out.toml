@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-deck-fade-out"
+description = "Enables the deck_fade_out command without any pre-configured scope."
+commands.allow = ["deck_fade_out"]
+
+[[permission]]
+identifier = "deny-deck-fade-out"
+description = "Denies the deck_fade_out command without any pre-configured scope."
+commands.deny = ["deck_fade_out"]

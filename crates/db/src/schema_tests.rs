@@ -60,6 +60,25 @@ fn v2_adds_the_analysis_columns_to_songs() {
 }
 
 #[test]
+fn v3_adds_the_tls_flag_to_encoder_configs_and_it_starts_off() {
+    let (_dir, conn) = test_db();
+    conn.execute(
+        "INSERT INTO encoder_configs (id, name, type, format) VALUES ('main', 'Main', 'icecast', 'mp3')",
+        [],
+    )
+    .unwrap();
+
+    let tls: bool = conn
+        .query_row(
+            "SELECT tls FROM encoder_configs WHERE id = 'main'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!tls);
+}
+
+#[test]
 fn can_insert_and_retrieve_a_song() {
     let (_dir, conn) = test_db();
     let id = song_id("/music/test.mp3", 1024, 1_700_000_000_000);

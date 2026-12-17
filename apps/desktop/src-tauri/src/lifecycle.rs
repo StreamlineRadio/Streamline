@@ -10,7 +10,7 @@ use streamline_core::quit::{Question, QuitConfirmation, QuitRequest, SHOWN_WITHI
 use tauri::webview::PageLoadEvent;
 use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WebviewWindowBuilder, WindowEvent};
 
-const MAIN_WINDOW: &str = "main";
+pub(crate) const MAIN_WINDOW: &str = "main";
 
 /// Set to `1` and debug builds open the main window behind the active window, without focus, so
 /// an agent that starts the app doesn't take the keyboard from the user. Only debug builds read
@@ -257,7 +257,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
-    use streamline_core::dialogs::Dialog;
+    use streamline_core::dialogs::{self, Dialog};
     use streamline_core::lifecycle::{Phase, ShutdownStage};
     use streamline_core::onair::OnAir;
     use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage};
@@ -296,7 +296,7 @@ mod tests {
     impl QuittingApp {
         fn new() -> Self {
             let store = Arc::new(Store::new(1));
-            let on_air = Arc::new(OnAir::default());
+            let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
             let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
             let app = tauri::test::mock_builder()
                 .manage(Lifecycle::new())
@@ -374,6 +374,7 @@ mod tests {
         };
         entries
             .iter()
+            .filter(|entry| entry.interface == dialogs::INTERFACE)
             .flat_map(|entry| entry.state["open"].as_array().unwrap())
             .map(|dialog| dialog["id"].as_u64().unwrap() as u32)
             .collect()

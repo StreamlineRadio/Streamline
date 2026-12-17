@@ -18,6 +18,38 @@ export const commands = {
 	 * Returns false when no such dialog is open.
 	 */
 	dialogShown: (dialogId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("dialog_shown", { dialogId }, options),
+	/** The saved encoders, in the order they were first saved. */
+	encoderList: (options?: InvokeOptions) => __TAURI_INVOKE<SavedEncoder_Serialize[]>("encoder_list", undefined, options),
+	/**
+	 * Checks the encoder like `encoder_start` does, and that it has a name, then saves it in place
+	 * of the one with the same id. A running encoder isn't touched: the webview starts it again.
+	 */
+	encoderSave: (encoder: SavedEncoder_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_save", { encoder }, options),
+	/**
+	 * Stops the encoder, then removes its password, its config and its status. An id that isn't
+	 * saved is left alone.
+	 */
+	encoderDelete: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_delete", { encoderId }, options),
+	/**
+	 * Loads the library song with this id. It waits at its start. A deck that is playing refuses the
+	 * load with `Playing`, so a song that is on air is never cut by accident.
+	 */
+	deckLoad: (songId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load", { songId }, options),
+	/**
+	 * Loads a file the user dropped on a window, like `deck_load` does a library song. With
+	 * `play_now`, the new song plays as soon as it is ready, and a deck that is playing doesn't
+	 * refuse: its song plays until then. If the new one fails to load, the deck keeps what it had.
+	 */
+	deckLoadFile: (path: string, playNow: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load_file", { path, playNow }, options),
+	/** Plays the song. While a song loads, it plays once it is ready. */
+	deckPlay: (options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_play", undefined, options),
+	deckPause: (options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_pause", undefined, options),
+	/** Moves to `seconds` into the song, exactly. Past the end, the song ends. */
+	deckSeek: (seconds: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_seek", { seconds }, options),
+	/** Linear gain, from 0 to 1.4125 (+3 dB). 1 is 0 dB. */
+	deckSetVolume: (volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_set_volume", { volume }, options),
+	/** Fades the playing song out over `duration_ms`, then empties the deck. */
+	deckFadeOut: (durationMs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_fade_out", { durationMs }, options),
 	/**
 	 * Starts the stream of `config`, in place of a running one with the same encoder id. A stream
 	 * that the server refuses for good (a wrong password, a forbidden source, no such mount), or
@@ -48,17 +80,28 @@ export const commands = {
 	/**
 	 * Stores a stream password under `secret_ref`, the key the encoder config refers to. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
-	 * then store again.
+	 * then store again. On `keychainLocked` the password is in memory only, like after
+	 * `secret_keep_in_memory`, and the same toast says so. The keychain's own older copy stays, so
+	 * a locked keychain isn't asked to unlock again.
 	 */
 	secretStore: (secretRef: string, password: string, options?: InvokeOptions) => __TAURI_INVOKE<SecretStorage>("secret_store", { secretRef, password }, options),
 	/** The user's answer when there's no keychain. The settings show it as `secrets.fileFallback`. */
 	secretChooseFallback: (fallback: SecretFallback, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_choose_fallback", { fallback }, options),
+	/**
+	 * For a password that couldn't be stored: keeps it in memory until the app quits, so the stream
+	 * that starts with it can connect, removes the older copies of the password, and raises a toast
+	 * that says what happened. Nothing is stored, so the user has to enter it again after a restart.
+	 */
+	secretKeepInMemory: (secretRef: string, password: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_keep_in_memory", { secretRef, password }, options),
 	secretDelete: (secretRef: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_delete", { secretRef }, options),
+	/** The values `audio.host` can take here. Only Linux has more than one host to pick from. */
+	audioHosts: (options?: InvokeOptions) => __TAURI_INVOKE<AudioHost[]>("audio_hosts", undefined, options),
 	/** The value of `key`, or its default. `null` for `secrets.fileFallback` until the user answered. */
 	settingsGet: (key: SettingKey, options?: InvokeOptions) => __TAURI_INVOKE<SettingValue | null>("settings_get", { key }, options),
 	/**
 	 * Stores the value and publishes it to the store. A value outside the key's range is refused,
-	 * and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes.
+	 * and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes. A new
+	 * `audio.host` reopens the output on that host once it is stored.
 	 */
 	settingsSet: (key: SettingKey, value: SettingValue, options?: InvokeOptions) => __TAURI_INVOKE<null>("settings_set", { key, value }, options),
 	/** Tells the store the webview applied the last batch it got on `stream`. */
@@ -120,6 +163,31 @@ export const tauriEvents = {
 };
 
 /* Types */
+/**
+ *  The values of `audio.host`. Auto is cpal's order: PipeWire when its daemon runs, then
+ *  PulseAudio, then ALSA. A host that isn't available gives way to the next one in that order,
+ *  and the setting stays as chosen.
+ */
+export type AudioHost = "auto" | "pipewire" | "pulseaudio" | "alsa";
+
+/**  The UI words it by its `kind`. The text is for the log. */
+export type ConfigError = { kind: "unknownKind"; value: string } | { kind: "unknownFormat"; value: string } | { kind: "flacNeedsFile" } | { kind: "unsupportedBitrate"; value: number } | { kind: "unsupportedSampleRate"; value: number } | { kind: "unsupportedChannels"; value: number } | { kind: "invalidHost" } | { kind: "invalidPort" } | { kind: "invalidMount" } | { kind: "controlCharacter"; value: ConfigField } | { kind: "missingPathTemplate" } | { kind: "invalidRotation" };
+
+/**  The config field a [`ConfigError`] belongs to. It serializes as the field's camel case name. */
+export type ConfigField = "kind" | "format" | "bitrateKbps" | "sampleRate" | "channels" | "host" | "port" | "mount" | "streamName" | "description" | "genre" | "url" | "pathTemplate" | "rotateEveryMinutes";
+
+export type DeckError = 
+/**  The app runs without an audio engine, so it has no deck. */
+{ kind: "noEngine" } | 
+/**  No song in the library has this id. */
+{ kind: "unknownSong" } | 
+/**  The path is not one of the files the user last dropped on a window. */
+{ kind: "notDropped" } | 
+/**  The deck is playing, and a load would cut the song that is on air. */
+{ kind: "playing" } | { kind: "invalid"; message: string } | { kind: "db"; message: string } | 
+/**  The work stopped on a bug, such as a decoder that panicked. */
+{ kind: "failed"; message: string };
+
 export type DialogButton = {
 	/**  What the answer carries when the user picks this button. */
 	choice: string,
@@ -136,6 +204,93 @@ export type EncoderError =
 { kind: "quitting" } | 
 /**  `max` encoders already run, and the config starts another. */
 { kind: "tooMany"; max: number } | { kind: "failed"; message: string };
+
+export type EncoderFailure = 
+/**  The server refused the user name or password. */
+"auth" | "forbidden" | "mountNotFound" | "mountInUse" | "serverFull" | "network" | 
+/**  The server's certificate could not be verified. */
+"certificate" | "tls" | "protocol" | 
+/**  No password is stored for the stream. */
+"noPassword" | 
+/**  The MP3 encoder failed. */
+"codec";
+
+/**  What the app checks on top of `validate_config`. */
+export type EncoderFieldError = 
+/**  1 to 64 letters, digits, `:`, `.`, `_` or `-`: it names the encoder in the log and in health. */
+{ kind: "invalidEncoderId" } | 
+/**  See `secrets::validate_ref`. */
+{ kind: "invalidPasswordRef" } | { kind: "missingName" };
+
+export type EncoderRunState = 
+/**  The first connection is being made. */
+"connecting" | "live" | 
+/**  The connection was refused or dropped, and a new one is waiting or being made. */
+"reconnecting" | 
+/**  Stopped by an error that a retry can't fix. */
+"failed" | 
+/**  Stopped by the user. */
+"stopped";
+
+/**
+ *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
+ *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
+ *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
+ */
+export type EncoderStatusView = EncoderStatusView_Serialize | EncoderStatusView_Deserialize;
+
+/**
+ *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
+ *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
+ *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
+ */
+export type EncoderStatusView_Deserialize = {
+	state: EncoderRunState,
+	/**
+	 *  Why the last connection failed or ended, or why the encoder stopped. It stays once the
+	 *  stream is live again.
+	 */
+	lastError?: EncoderFailure | null,
+	/**  Encoded bytes, including any that were dropped later. */
+	bytes: number,
+	secondsEncoded: number,
+	bitrateKbps: number,
+	/**  None until the stream reports a count. */
+	listeners?: number | null,
+	/**  Input frames at 48 kHz that never reached the encoder. */
+	dropoutsPcm: number,
+	/**  Encoded bytes the stream fell too far behind to send. */
+	dropoutsNet: number,
+	bufferedSeconds: number,
+};
+
+/**
+ *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
+ *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
+ *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
+ */
+export type EncoderStatusView_Serialize = {
+	state: EncoderRunState,
+	/**
+	 *  Why the last connection failed or ended, or why the encoder stopped. It stays once the
+	 *  stream is live again.
+	 */
+	lastError: EncoderFailure | null,
+	/**  Encoded bytes, including any that were dropped later. */
+	bytes: number,
+	secondsEncoded: number,
+	bitrateKbps: number,
+	/**  None until the stream reports a count. */
+	listeners: number | null,
+	/**  Input frames at 48 kHz that never reached the encoder. */
+	dropoutsPcm: number,
+	/**  Encoded bytes the stream fell too far behind to send. */
+	dropoutsNet: number,
+	bufferedSeconds: number,
+};
+
+/**  The UI words it by its `kind`. */
+export type FieldError = ConfigError | EncoderFieldError;
 
 export type FileFilter = {
 	name: string,
@@ -212,9 +367,9 @@ export type InstancePatch_Serialize = {
 };
 
 export type InvalidField = {
-	/**  The `StreamConfig` field, in camel case. */
+	/**  The `StreamConfig` or `SavedEncoder` field, in camel case. */
 	field: string,
-	message: string,
+	error: FieldError,
 };
 
 /**
@@ -311,6 +466,16 @@ export type OsInfo = {
 	arch: string,
 };
 
+export type SavedEncoder = SavedEncoder_Serialize | SavedEncoder_Deserialize;
+
+export type SavedEncoder_Deserialize = {
+	name: string,
+} & StreamConfig_Deserialize;
+
+export type SavedEncoder_Serialize = {
+	name: string,
+} & StreamConfig_Serialize;
+
 /**  Never holds a password. */
 export type SecretError = 
 /**
@@ -332,13 +497,20 @@ export type SecretFallback =
 /**  Where [`Secrets::store`] put the password. */
 export type SecretStorage = "keychain" | "localFile" | 
 /**  Until the app quits. After that, the user is asked again at encoder start. */
-"memory";
+"memory" | 
+/**
+ *  The keychain is locked or refused access. The password is kept in memory until the app
+ *  quits, which the user did not choose, so the user is told.
+ */
+"keychainLocked";
 
 export type SettingKey = 
 /**  `"auto"`, `"timer"`, or the id of the device that paces the engine. */
 "audio.clock" | 
 /**  Frames per engine block, 64 to 1024. */
 "audio.bufferFrames" | 
+/**  The audio host on Linux, one of the [`AudioHost`] values. */
+"audio.host" | 
 /**
  *  `true` once the user opted in to the local file for stream passwords, `false` once they
  *  picked "Don't save". Unset until they're asked. Read-only here.

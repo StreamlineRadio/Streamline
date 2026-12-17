@@ -62,6 +62,12 @@ impl Playhead {
         PlayheadReading { playing, frames }
     }
 
+    /// Whether the player stopped because its song ended or faded out, and has not played since.
+    /// Read after `reading`, which says whether it stopped.
+    fn song_over(&self) -> bool {
+        self.state.song_over.load(Ordering::Relaxed)
+    }
+
     fn frames_before_the_speakers(&self) -> u64 {
         let queued = self.clock.queued_frames() + LOOKAHEAD_FRAMES as u64;
         let latency = self.clock.output_latency().as_nanos() * u128::from(SAMPLE_RATE);
@@ -71,8 +77,9 @@ impl Playhead {
 
 /// A consumer for `FanOut::start`, which runs it at 30 Hz. Publishes the player's position in
 /// seconds as the live field `position` of `instance`, on `DECK_INTERFACE`, while the player
-/// plays. When it stops, for a pause or the end of the song, it publishes the position it rests
-/// at once more. A seek or a load while stopped doesn't publish: the deck reports those.
+/// plays. When it stops for a pause, it publishes the position it rests at once more. When the
+/// song ended or faded out, the deck is empty, and it publishes 0 once more. A seek or a load while
+/// stopped doesn't publish: the deck reports those.
 pub fn playhead_publisher(
     store: Arc<Store>,
     instance: impl Into<String>,
@@ -88,6 +95,11 @@ pub fn playhead_publisher(
         if !publish {
             return;
         }
+        let frames = if !playing && playhead.song_over() {
+            0
+        } else {
+            frames
+        };
         let mut changes = Map::new();
         changes.insert(
             "position".into(),
@@ -499,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_position_of_a_song_is_its_length() {
+    fn the_position_of_a_deck_that_the_song_ended_in_is_zero() {
         let directory = tempfile::tempdir().unwrap();
         let mut rig = Rig::new(&ramp_song(directory.path(), 3_000));
         let store = store_with_position();
@@ -513,7 +525,55 @@ mod tests {
         rig.render(6);
         publish(&[]);
 
-        assert_eq!(published_position(&subscription), Some(3_000.0 / 48_000.0));
+        assert_eq!(published_position(&subscription), Some(0.0));
+        publish(&[]);
+        assert_eq!(published_position(&subscription), None);
+    }
+
+    #[test]
+    fn the_position_of_a_deck_that_a_fade_out_emptied_is_zero() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
+        let store = store_with_position();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        rig.player.play();
+        rig.render(2);
+        publish(&[]);
+        assert!(published_position(&subscription).is_some());
+
+        rig.player.fade_out(Duration::from_millis(1));
+        rig.render(2);
+        publish(&[]);
+
+        assert_eq!(published_position(&subscription), Some(0.0));
+    }
+
+    #[test]
+    fn a_pause_after_an_end_rests_at_the_frames_read_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(&ramp_song(directory.path(), 3_000));
+        let store = store_with_position();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        rig.player.play();
+        rig.render(6);
+        publish(&[]);
+        rig.render(6);
+        publish(&[]);
+        assert_eq!(published_position(&subscription), Some(0.0));
+
+        rig.deck.seek(Duration::from_millis(10), SeekMode::Exact);
+        render_until_event(&rig.deck, &mut rig.graph);
+        rig.player.play();
+        rig.render(2);
+        publish(&[]);
+        assert!(published_position(&subscription).is_some_and(|position| position > 0.0));
+        rig.player.pause();
+        rig.render(1);
+        publish(&[]);
+
+        assert!(published_position(&subscription).is_some_and(|position| position > 0.0));
     }
 
     #[test]

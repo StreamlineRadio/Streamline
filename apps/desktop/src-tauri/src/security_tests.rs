@@ -80,7 +80,12 @@ fn popout_window_cannot_call_system_commands() {
 
 #[test]
 fn popout_window_cannot_reach_the_secrets() {
-    for command in ["secret_store", "secret_choose_fallback", "secret_delete"] {
+    for command in [
+        "secret_store",
+        "secret_choose_fallback",
+        "secret_keep_in_memory",
+        "secret_delete",
+    ] {
         let denied = invoke_from("module-deck-1", command).expect_err(command);
         assert!(
             denied.to_string().contains("not allowed"),
@@ -90,8 +95,14 @@ fn popout_window_cannot_reach_the_secrets() {
 }
 
 #[test]
-fn popout_window_cannot_start_or_stop_an_encoder() {
-    for command in ["encoder_start", "encoder_stop"] {
+fn popout_window_cannot_reach_the_encoders() {
+    for command in [
+        "encoder_list",
+        "encoder_save",
+        "encoder_delete",
+        "encoder_start",
+        "encoder_stop",
+    ] {
         let denied = invoke_from("module-deck-1", command).expect_err(command);
         assert!(
             denied.to_string().contains("not allowed"),
@@ -102,7 +113,7 @@ fn popout_window_cannot_start_or_stop_an_encoder() {
 
 #[test]
 fn popout_window_cannot_reach_the_settings() {
-    for command in ["settings_get", "settings_set"] {
+    for command in ["settings_get", "settings_set", "audio_hosts"] {
         let denied = invoke_from("module-deck-1", command).expect_err(command);
         assert!(
             denied.to_string().contains("not allowed"),
@@ -122,6 +133,36 @@ fn popout_window_cannot_reach_the_layouts() {
         "layout_export",
         "layout_import",
     ] {
+        let denied = invoke_from("module-deck-1", command).expect_err(command);
+        assert!(
+            denied.to_string().contains("not allowed"),
+            "{command}: {denied}"
+        );
+    }
+}
+
+const DECK_COMMANDS: [&str; 7] = [
+    "deck_load",
+    "deck_load_file",
+    "deck_play",
+    "deck_pause",
+    "deck_seek",
+    "deck_set_volume",
+    "deck_fade_out",
+];
+
+#[test]
+fn main_window_drives_the_deck() {
+    for command in DECK_COMMANDS {
+        // The mock app has no deck state, so the command itself fails, but the ACL lets it in.
+        let refused = invoke_from("main", command).expect_err(command);
+        assert!(!refused.to_string().contains("not allowed"), "{refused}");
+    }
+}
+
+#[test]
+fn popout_window_cannot_drive_the_deck_yet() {
+    for command in DECK_COMMANDS {
         let denied = invoke_from("module-deck-1", command).expect_err(command);
         assert!(
             denied.to_string().contains("not allowed"),

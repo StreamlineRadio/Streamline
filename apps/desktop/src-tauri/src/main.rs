@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod deck;
+mod encoder_configs;
 mod encoders;
+mod file_drop;
 mod ipc;
 mod layouts;
 mod lifecycle;
@@ -35,15 +38,19 @@ use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::quit::QuitConfirmation;
 use streamline_core::secrets::{OsKeychain, Secrets};
-use streamline_core::settings::Settings;
+use streamline_core::settings::{AudioHost, Settings};
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_db::Writer;
+use streamline_media::ReadGate;
 #[cfg(debug_assertions)]
 use tauri::Manager;
 
 use crate::audio::AudioEngine;
+use crate::deck::DeckControl;
+use crate::encoder_configs::EncoderConfigs;
 use crate::encoders::Encoders;
+use crate::file_drop::DroppedFiles;
 #[cfg(debug_assertions)]
 use crate::slow_sink::SlowSink;
 
@@ -108,6 +115,11 @@ fn main() {
         .expect("the secrets setting loads"),
     );
 
+    let encoder_configs = Arc::new(EncoderConfigs::new(
+        Arc::clone(&db_writer),
+        streamline_db::open(&paths.db()).expect("the database opens"),
+    ));
+
     let store = Arc::new(Store::new(store_epoch()));
     let settings = Arc::new(
         Settings::open(
@@ -119,7 +131,7 @@ fn main() {
     );
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
     let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
-    let on_air = Arc::new(OnAir::default());
+    let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));
     health.set_pool(&background_pool);
@@ -128,19 +140,45 @@ fn main() {
         health_task.abort()
     });
 
-    let audio_engine = start_audio(Backend::from_env(), &lifecycle, &store, &toasts, &health);
+    // The library shares the gate once it is in the app (LIB-05): scans then yield to the deck.
+    let read_gate = Arc::new(ReadGate::new());
+    let deck = DeckControl::new(
+        Arc::clone(&store),
+        streamline_db::open(&paths.db()).expect("the database opens"),
+        paths.cache(),
+        read_gate,
+    )
+    .map(Arc::new)
+    .inspect_err(|err| tracing::error!(?err, "the deck did not start"))
+    .ok();
+    let audio_engine = deck.as_ref().and_then(|deck| {
+        start_audio(
+            Backend::from_env(),
+            settings.audio_host().expect("the settings load"),
+            &lifecycle,
+            &store,
+            &toasts,
+            &health,
+            deck.player(),
+        )
+    });
+    let deck = deck
+        .filter(|_| audio_engine.is_some())
+        .map(|deck| start_deck(&lifecycle, deck, runtime.handle()));
     let encoders = start_encoders(
         &lifecycle,
         Encoders::new(
-            audio_engine,
+            audio_engine.clone(),
             Arc::clone(&secrets),
             Arc::clone(&health),
             Arc::clone(&toasts),
             Arc::clone(&on_air),
+            Arc::clone(&store),
             runtime.handle().clone(),
         ),
     );
 
+    let dropped_files = Arc::new(DroppedFiles::new(Arc::clone(&store)));
     let cache_dir = paths.cache();
     let media_origins = app_origins(context.config().build.dev_url.as_ref());
     let builder = tauri::Builder::default()
@@ -163,7 +201,11 @@ fn main() {
     #[cfg(debug_assertions)]
     let builder = builder.plugin(plugins::mcp_bridge());
     #[cfg(debug_assertions)]
-    let dev_inspect_hooks = dev_inspect_hooks(encoders.audio_engine(), encoders.slow_sink());
+    let dev_inspect_hooks = dev_inspect_hooks(
+        encoders.audio_engine(),
+        encoders.slow_sink(),
+        Arc::clone(&dropped_files),
+    );
     #[cfg(debug_assertions)]
     let builder = builder.on_page_load(dev_inspect_hooks.load_timings.on_page_load());
     #[cfg(target_os = "macos")]
@@ -184,11 +226,18 @@ fn main() {
         .manage(health)
         .manage(secrets)
         .manage(encoders)
+        .manage(audio_engine)
+        .manage(encoder_configs)
+        .manage(deck)
+        .manage(dropped_files)
         .manage(settings)
         .manage(layouts)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
-        .on_window_event(state::on_window_event)
+        .on_window_event(|window, event| {
+            state::on_window_event(window, event);
+            file_drop::on_window_event(window, event);
+        })
         .setup(move |app| {
             #[cfg(debug_assertions)]
             app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
@@ -217,15 +266,17 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-/// Starts the engine, and stops it at quit, after the encoders.
+/// Starts the engine on the chosen audio host, and stops it at quit, after the encoders.
 fn start_audio(
     backend: Result<Backend, UnknownBackend>,
+    host: AudioHost,
     lifecycle: &Lifecycle,
     store: &Arc<Store>,
-    toasts: &Toasts,
+    toasts: &Arc<Toasts>,
     health: &Health,
+    player: Arc<streamline_audio::player::PlayerHandle>,
 ) -> Option<Arc<AudioEngine>> {
-    let audio_engine = audio::start(backend, None, store, toasts, health);
+    let audio_engine = audio::start(backend, host, None, store, toasts, health, player);
     lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", {
         let audio_engine = audio_engine.clone();
         move || {
@@ -235,6 +286,20 @@ fn start_audio(
         }
     });
     audio_engine
+}
+
+/// Starts the deck, and stops it at quit with the modules, after the engine.
+fn start_deck(
+    lifecycle: &Lifecycle,
+    deck: Arc<DeckControl>,
+    runtime: &tokio::runtime::Handle,
+) -> Arc<DeckControl> {
+    deck.start(runtime);
+    lifecycle.on_shutdown(ShutdownStage::Modules, "deck", {
+        let deck = Arc::clone(&deck);
+        move || deck.stop()
+    });
+    deck
 }
 
 /// Stops the encoders at quit, before the engine.
@@ -252,6 +317,7 @@ fn start_encoders(lifecycle: &Lifecycle, encoders: Encoders) -> Arc<Encoders> {
 fn dev_inspect_hooks(
     audio_engine: Option<Arc<AudioEngine>>,
     slow_sink: SlowSink,
+    dropped_files: Arc<DroppedFiles>,
 ) -> streamline_dev_inspect::Hooks {
     let stats_engine = audio_engine.clone();
     streamline_dev_inspect::Hooks {
@@ -270,6 +336,7 @@ fn dev_inspect_hooks(
             slow_sink.set(kbps);
             Ok(())
         })),
+        drop_files: Some(Box::new(move |paths| dropped_files.set(paths))),
         ..streamline_dev_inspect::Hooks::default()
     }
 }
@@ -376,10 +443,12 @@ mod tests {
         let store = Arc::new(Store::new(1));
         audio::start(
             Ok(Backend::Null),
+            AudioHost::Auto,
             None,
             &store,
-            &Toasts::new(Arc::clone(&store)),
+            &Arc::new(Toasts::new(Arc::clone(&store))),
             &Health::new(Arc::clone(&store)),
+            audio::silent_player(),
         )
     }
 
@@ -387,7 +456,7 @@ mod tests {
     #[cfg(debug_assertions)]
     fn dev_inspect_reads_the_engine_and_breaks_its_device_and_the_stream_sinks() {
         let slow_sink = SlowSink::default();
-        let hooks = dev_inspect_hooks(null_engine(), slow_sink);
+        let hooks = dev_inspect_hooks(null_engine(), slow_sink, dropped_files());
 
         let stats = hooks.engine_stats.unwrap()();
         let dropped = hooks.drop_device.unwrap()("alsa:hw:0,0");
@@ -406,13 +475,29 @@ mod tests {
     #[test]
     #[cfg(debug_assertions)]
     fn without_an_engine_dev_inspect_has_no_stats_and_no_device_to_drop() {
-        let hooks = dev_inspect_hooks(None, SlowSink::default());
+        let hooks = dev_inspect_hooks(None, SlowSink::default(), dropped_files());
 
         assert_eq!(hooks.engine_stats.unwrap()(), serde_json::Value::Null);
         assert_eq!(
             hooks.drop_device.unwrap()("alsa:hw:0,0").unwrap_err(),
             "the app runs without an audio engine"
         );
+    }
+
+    #[cfg(debug_assertions)]
+    fn dropped_files() -> Arc<DroppedFiles> {
+        Arc::new(DroppedFiles::new(Arc::new(Store::new(1))))
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn dev_inspect_drops_files_as_the_user_would() {
+        let dropped_files = dropped_files();
+        let hooks = dev_inspect_hooks(None, SlowSink::default(), Arc::clone(&dropped_files));
+
+        hooks.drop_files.unwrap()(vec!["/music/a.wav".into()]);
+
+        assert!(dropped_files.contains(std::path::Path::new("/music/a.wav")));
     }
 
     #[test]

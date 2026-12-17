@@ -2,7 +2,7 @@
 //! throwaway authority. The client trusts that authority through `connect_trusting`, and a client
 //! that doesn't add a root has to refuse the server.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use streamline_stream::{IcecastClient, IcecastConfig, StreamError, send_titles_trusting};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -222,20 +222,32 @@ async fn a_refused_connection_stays_a_network_error() {
     );
 }
 
-/// On the real clock, because a paused one never moves while the handshake is on its thread.
+/// The clock only pauses once the handshake runs: a paused one jumps ahead while the connect waits
+/// for its socket. It doesn't move by itself during the handshake, so a connect with a longer
+/// timeout would never end.
 #[tokio::test]
 async fn the_timeout_covers_the_handshake() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let (_socket, _) = listener.accept().await.unwrap();
-        std::future::pending::<()>().await;
-    });
+    let config = tls_config(listener.local_addr().unwrap().port());
+    let connecting = tokio::spawn(async move { IcecastClient::connect(&config).await });
+    let (mut socket, _) = listener.accept().await.unwrap();
+    assert_ne!(socket.read(&mut [0; 1024]).await.unwrap(), 0);
 
-    let outcome = IcecastClient::connect(&tls_config(port)).await;
+    tokio::time::pause();
+    // A bit over 13 s: tokio rounds a deadline up to a whole millisecond, and the connect can have
+    // started less than that before the pause.
+    tokio::time::advance(Duration::from_millis(13_100)).await;
+    let advanced = Instant::now();
+    while !connecting.is_finished() {
+        assert!(
+            advanced.elapsed() < Duration::from_secs(5),
+            "the connect did not time out after 13 seconds"
+        );
+        tokio::task::yield_now().await;
+    }
 
     assert_eq!(
-        outcome.err(),
+        connecting.await.unwrap().err(),
         Some(StreamError::Network(
             "timed out waiting for the server".into()
         ))

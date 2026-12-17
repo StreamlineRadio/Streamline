@@ -1,15 +1,52 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
+
 	const FLOOR_DB = -60;
 	const CLIPPING_DB = -0.1;
+	const PEAK_HOLD_MS = 2000;
+	const PEAK_DECAY_DB_PER_SECOND = 10;
 
 	type Levels = readonly [left: number, right: number];
 
 	let { peak, rmsLevels }: { peak: Levels; rmsLevels: Levels } = $props();
 
+	/** The marker of each channel: the highest level of its bar, held, then falling. In dB. */
+	let heldDb = $state([FLOOR_DB, FLOOR_DB]);
+	let isClipping = $state([false, false]);
+
 	const toDb = (linear: number) =>
 		linear > 0 ? Math.max(FLOOR_DB, 20 * Math.log10(linear)) : FLOOR_DB;
-	const toPercent = (linear: number) =>
-		Math.min(100, ((toDb(linear) - FLOOR_DB) / -FLOOR_DB) * 100);
+	const dbToPercent = (db: number) => Math.min(100, ((db - FLOOR_DB) / -FLOOR_DB) * 100);
+	const toPercent = (linear: number) => dbToPercent(toDb(linear));
+
+	onMount(() => {
+		const heldAt = [0, 0];
+		const clippedAt = [-Infinity, -Infinity];
+		let previousFrame: number | null = null;
+		let animationFrameId = 0;
+
+		const frame = (now: number) => {
+			const elapsedSeconds = previousFrame === null ? 0 : (now - previousFrame) / 1000;
+			previousFrame = now;
+			for (const channel of [0, 1]) {
+				const barDb = toDb(rmsLevels[channel]);
+				if (barDb >= heldDb[channel]) {
+					heldDb[channel] = barDb;
+					heldAt[channel] = now;
+				} else if (now - heldAt[channel] > PEAK_HOLD_MS) {
+					heldDb[channel] = Math.max(
+						FLOOR_DB,
+						heldDb[channel] - PEAK_DECAY_DB_PER_SECOND * elapsedSeconds
+					);
+				}
+				if (toDb(peak[channel]) >= CLIPPING_DB) clippedAt[channel] = now;
+				isClipping[channel] = now - clippedAt[channel] <= PEAK_HOLD_MS;
+			}
+			animationFrameId = requestAnimationFrame(frame);
+		};
+		animationFrameId = requestAnimationFrame(frame);
+		return () => cancelAnimationFrame(animationFrameId);
+	});
 </script>
 
 <div class="flex h-full w-full gap-px">
@@ -24,9 +61,9 @@
 			<div
 				class={[
 					'meter-peak absolute right-0 left-0 h-0.5 rounded-sm',
-					toDb(peak[channel]) < CLIPPING_DB ? 'bg-primary-300' : 'peak-clipping'
+					isClipping[channel] ? 'peak-clipping' : 'bg-primary-300'
 				]}
-				style="bottom: calc({toPercent(peak[channel])}% - 1px)"
+				style="bottom: calc({dbToPercent(heldDb[channel])}% - 1px)"
 			></div>
 		</div>
 	{/each}

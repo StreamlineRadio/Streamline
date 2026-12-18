@@ -251,6 +251,16 @@ describe('the library in the app', () => {
 			}
 		});
 
+	/** A check right after `location.reload()` can still see the old page, which the reload has not replaced yet. */
+	const reloadPage = async () => {
+		await app.ui.executeScript('window.beforeReload = true; location.reload(); return null;');
+		await waitUntil(
+			'the page to load again',
+			() => app.ui.executeScript<boolean>('return window.beforeReload === undefined'),
+			SHELL_TIMEOUT_MS
+		);
+	};
+
 	const writeSongs = async (folder: string, count: number) => {
 		await mkdir(folder);
 		const song = silentWav(SHORT_SONG_SECONDS);
@@ -428,7 +438,7 @@ describe('the library in the app', () => {
 
 	it('keeps the search, the buttons and the status row in view in a small window, and the list takes what is left', async () => {
 		await saveLayout({ ...moduleWindow('library', 20, 1), width: 240, height: 224 });
-		await app.ui.executeScript('location.reload(); return null;');
+		await reloadPage();
 		await waitUntil('the library', async () => (await texts(SONGS)).length > 0, SHELL_TIMEOUT_MS);
 
 		const { window, parts } = await app.ui.executeScript<{
@@ -470,7 +480,7 @@ describe('the library in the app', () => {
 
 	it('selects songs with Ctrl and Shift, and with "Select all", and says how many', async () => {
 		await saveLayout({ ...moduleWindow('library', 20, 1), height: 520 });
-		await app.ui.executeScript('location.reload(); return null;');
+		await reloadPage();
 		await waitForFirstSongs('Help', 'Zebra', 'Yesterday', 'file-0000', 'file-0001');
 
 		await app.ui.clickAt(await rowMiddle('Zebra'));
@@ -577,7 +587,7 @@ describe('the library in the app', () => {
 				const line = await lineAt();
 				return line && (await listPlace()).scrollTop > 0 ? line : null;
 			});
-			assert.ok(firstLine.y >= list.y && firstLine.y <= list.y + list.height);
+			assert.ok(Math.abs(firstLine.y - to.y) <= ROW_HEIGHT / 2, `the line is at ${firstLine.y}`);
 			const scrolled = (await listPlace()).scrollTop;
 			await waitUntil(
 				'the line to move on with the list',

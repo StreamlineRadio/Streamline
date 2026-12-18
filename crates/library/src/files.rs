@@ -322,10 +322,16 @@ pub enum DeleteFailure {
 /// What [`Library::delete_from_device`] did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeleteReport {
-    /// The items whose file is deleted. They are no longer in the library.
+    /// The items whose file is deleted. They are no longer in the library, unless
+    /// `removal_failed`.
     pub deleted: Vec<String>,
     /// The items whose file stays, each with its reason. They are still in the library.
     pub failed: Vec<(String, DeleteFailure)>,
+    /// The files in `deleted` are gone, but taking their items out of the library failed, because
+    /// the writer queue stayed full or the database failed. The items are still in the library
+    /// with a file that is not there. [`Library::remove_from_library`] takes them out, and a
+    /// check marks them missing.
+    pub removal_failed: bool,
 }
 
 /// What [`Library::locate`] did.
@@ -450,8 +456,9 @@ impl Library {
     /// library can't know: they are refused. It does not check that a deck still has the item
     /// when the file goes, so a deck that starts to load it just now fails to load.
     ///
-    /// It reads and deletes on the caller's thread: call it off the async runtime. A full writer
-    /// queue is waited for, because the files are gone by then.
+    /// It reads and deletes on the caller's thread: call it off the async runtime. Once a file is
+    /// deleted this always returns the report. A full writer queue is waited for, about 3 seconds,
+    /// and if it stays full or the write fails, the report says `removal_failed`.
     pub fn delete_from_device(
         &self,
         song_ids: &[String],
@@ -487,8 +494,11 @@ impl Library {
                 Err(failure) => report.failed.push((item.id, failure)),
             }
         }
-        if !report.deleted.is_empty() {
-            self.remove_deleted(&report.deleted)?;
+        if !report.deleted.is_empty()
+            && let Err(err) = self.remove_deleted(&report.deleted)
+        {
+            tracing::warn!(%err, "deleted files were not taken out of the library");
+            report.removal_failed = true;
         }
         Ok(report)
     }
@@ -1405,7 +1415,8 @@ mod tests {
             report,
             DeleteReport {
                 deleted: vec![a.clone()],
-                failed: vec![]
+                failed: vec![],
+                removal_failed: false
             }
         );
         assert!(!Path::new(&test.path("a.mp3")).exists());
@@ -1513,6 +1524,39 @@ mod tests {
     }
 
     #[test]
+    fn files_that_are_deleted_are_reported_when_the_writer_stays_full() {
+        let test = with_files(&["a.mp3", "b.mp3"]);
+        let a = item(&test, "a.mp3");
+        let full = test.fill_writer_queue();
+
+        let report = delete(
+            &test,
+            &["a.mp3"],
+            DeleteMode::Permanent,
+            &[],
+            &no_trash_call,
+        );
+
+        assert_eq!(
+            report,
+            DeleteReport {
+                deleted: vec![a.clone()],
+                failed: vec![],
+                removal_failed: true
+            }
+        );
+        assert!(!Path::new(&test.path("a.mp3")).exists());
+        full.release();
+        // The items stay until something takes them out.
+        assert_eq!(
+            test.paths_of(ALL_MEDIA),
+            [test.path("a.mp3"), test.path("b.mp3")]
+        );
+        test.library.remove_from_library(&[a]).unwrap();
+        assert_eq!(test.paths_of(ALL_MEDIA), [test.path("b.mp3")]);
+    }
+
+    #[test]
     fn permanent_deletion_removes_the_files_without_using_the_trash() {
         let test = with_files(&["a.mp3", "b.mp3"]);
         let a = item(&test, "a.mp3");
@@ -1578,7 +1622,8 @@ mod tests {
             report,
             DeleteReport {
                 deleted: vec![a],
-                failed: vec![]
+                failed: vec![],
+                removal_failed: false
             }
         );
     }

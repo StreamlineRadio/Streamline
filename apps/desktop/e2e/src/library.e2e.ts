@@ -214,19 +214,20 @@ describe('the library in the app', () => {
 	 * close, the mouse moves the pointer of a drag that is held for a while.
 	 */
 	const dragTo = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
-		const dispatch = (type: string, at: { x: number; y: number }) =>
+		const dispatch = (type: string, at: { x: number; y: number }, ctrlKey = false) =>
 			app.ui.executeScript(
-				`const [type, x, y] = arguments;
+				`const [type, x, y, ctrlKey] = arguments;
 				const target = document.elementFromPoint(x, y) ?? document;
 				target.dispatchEvent(new PointerEvent(type, {
 					bubbles: true, cancelable: true, composed: true, view: window,
-					pointerId: 7, pointerType: 'mouse', isPrimary: true,
+					pointerId: 7, pointerType: 'mouse', isPrimary: true, ctrlKey,
 					button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y
 				}));
 				return null;`,
 				type,
 				at.x,
-				at.y
+				at.y,
+				ctrlKey
 			);
 		const STEPS = 10;
 		await dispatch('pointerdown', from);
@@ -236,7 +237,7 @@ describe('the library in the app', () => {
 				y: from.y + ((to.y - from.y) * step) / STEPS
 			});
 		}
-		return () => dispatch('pointerup', to);
+		return ({ ctrlKey = false }: { ctrlKey?: boolean } = {}) => dispatch('pointerup', to, ctrlKey);
 	};
 
 	const listPlace = () =>
@@ -504,6 +505,9 @@ describe('the library in the app', () => {
 					search: part('input[type="search"]'),
 					addFiles: part('button[title="Add files"]'),
 					addFolder: part('button[title="Add a folder"]'),
+					scope: part('select'),
+					tree: part('nav[aria-label="Folders"]'),
+					newFolder: part('nav[aria-label="Folders"] > button'),
 					list: part('[data-library-list]'),
 					messages: part('[role="status"]'),
 					status: part('[data-library-status]')
@@ -755,6 +759,7 @@ describe('the library in the app', () => {
 			async () => (await texts('[role="menuitem"]')).length > 0
 		);
 		assert.deepEqual(await texts('[role="menuitem"]'), [
+			'Add to folder',
 			'Remove from the library',
 			'Select all',
 			'Sort all'
@@ -782,5 +787,469 @@ describe('the library in the app', () => {
 		assert.ok((await stat(zebra)).isFile(), 'the file is still on disk');
 		assert.deepEqual((await places()).search, before.search);
 		assert.deepEqual((await places()).menu, before.menu);
+	});
+
+	describe('folders', () => {
+		const LIBRARY_B = '[aria-label="library b"]';
+		const SONGS_B = `${LIBRARY_B} ul[aria-label="Songs"] li`;
+		const DIALOG = '[role="dialog"]';
+		/** The key code of Escape for WebDriver. */
+		const ESCAPE = '\uE00C';
+		const tree = (libraryWindow: string) => `${libraryWindow} nav[aria-label="Folders"]`;
+
+		const libraryFolders = async () => {
+			const { folders } = await storeState('library', 'streamline:library@1');
+			return Array.isArray(folders) ? folders : [];
+		};
+
+		/** The id of the folder at this path of names, as the host has it. */
+		const folderId = async (...names: string[]) => {
+			let level: unknown[] = await libraryFolders();
+			let found: unknown;
+			for (const name of names) {
+				found = level.find((folder) => isRecord(folder) && folder.name === name);
+				level = isRecord(found) && Array.isArray(found.children) ? found.children : [];
+			}
+			assert.ok(isRecord(found) && typeof found.id === 'string', `no folder ${names.join(' / ')}`);
+			return found.id as string;
+		};
+
+		const songsOf = async (folder: string) =>
+			(
+				await app.inspect.call<Page>('rpc', {
+					command: 'library_page',
+					args: { folderId: folder, text: '', offset: 0 }
+				})
+			).items.map((item) => item.title);
+
+		const entryIdOf = async (title: string) => {
+			const found = (await page('', 0)).items.find((item) => item.title === title);
+			assert.ok(found, `no song ${title}`);
+			return found.entryId;
+		};
+
+		const addTo = async (folder: string, ...titles: string[]) =>
+			app.inspect.call('rpc', {
+				command: 'library_add_to',
+				args: {
+					fromFolderId: ALL_MEDIA,
+					entryIds: await Promise.all(titles.map(entryIdOf)),
+					toFolderId: folder,
+					line: null
+				}
+			});
+
+		const treeNames = (libraryWindow: string) => texts(`${tree(libraryWindow)} li`);
+		const openFolderName = (libraryWindow: string) =>
+			app.ui.executeScript<string | null>(
+				`return document.querySelector(arguments[0])?.textContent.trim() ?? null;`,
+				`${tree(libraryWindow)} [aria-current="true"]`
+			);
+		const waitForTree = (libraryWindow: string, ...names: string[]) =>
+			waitUntil(`the folders ${names.join(', ')} in ${libraryWindow}`, async () => {
+				const shown = await treeNames(libraryWindow);
+				return shown.length === names.length && shown.every((name, i) => name === names[i]);
+			});
+		const waitForRows = (rows: string, ...titles: string[]) =>
+			waitUntil(`the songs ${titles.join(', ')} in ${rows}`, async () => {
+				const shown = await texts(rows);
+				return shown.length === titles.length && shown.every((row, i) => row.startsWith(titles[i]));
+			});
+
+		const openFolder = async (libraryWindow: string, name: string) => {
+			await clickText(`${tree(libraryWindow)} button`, name);
+			await waitUntil(
+				`${name} to open`,
+				async () => (await openFolderName(libraryWindow)) === name
+			);
+		};
+
+		/** The middle of the row of the song with this title, and its top, in viewport pixels. */
+		const rowIn = (rows: string, title: string) =>
+			waitUntil(`the row of ${title}`, () =>
+				app.ui.executeScript<{ x: number; y: number; top: number } | null>(
+					`const row = [...document.querySelectorAll(arguments[0])]
+						.find((element) => element.textContent.trim().startsWith(arguments[1]));
+					if (!row) return null;
+					const { x, y, width, height } = row.getBoundingClientRect();
+					return { x: x + width / 2, y: y + height / 2, top: y };`,
+					rows,
+					title
+				)
+			);
+
+		/**
+		 * A right click by an event the page dispatches. WebKitGTK's driver never lets go of its right
+		 * button, so a right click through it would end the pointer drags of the later tests.
+		 */
+		const rightClick = async (selector: string, text: string) => {
+			const clicked = await waitUntil(`${text} in ${selector}`, () =>
+				app.ui.executeScript<boolean>(
+					`const found = [...document.querySelectorAll(arguments[0])]
+						.find((element) => element.textContent.trim().startsWith(arguments[1]));
+					if (!found) return false;
+					const { x, y, width, height } = found.getBoundingClientRect();
+					found.dispatchEvent(new MouseEvent('contextmenu', {
+						bubbles: true, cancelable: true, view: window, button: 2,
+						clientX: x + width / 2, clientY: y + height / 2
+					}));
+					return true;`,
+					selector,
+					text
+				)
+			);
+			assert.ok(clicked);
+		};
+
+		const folderMenu = async (libraryWindow: string, name: string, ...items: string[]) => {
+			await rightClick(`${tree(libraryWindow)} [data-folder-row]`, name);
+			for (const item of items) await clickText('[role="menuitem"]', item);
+		};
+
+		const songMenu = async (rows: string, title: string, ...items: string[]) => {
+			await rightClick(`${rows} button`, title);
+			for (const item of items) await clickText('[role="menuitem"]', item);
+		};
+
+		/** Sets the name in the box through the page: WebKitGTK's driver types capitals in lower case. */
+		const typeName = async (name: string) => {
+			const input = `${DIALOG} input[type="text"]`;
+			await waitUntil('the name box', async () => (await texts(input)).length > 0);
+			await app.ui.executeScript(
+				`const input = document.querySelector(arguments[0]);
+				input.value = arguments[1];
+				input.dispatchEvent(new Event('input', { bubbles: true }));
+				return null;`,
+				input,
+				name
+			);
+		};
+
+		const answer = (label: string) => clickText(`${DIALOG} button`, label);
+		const dialogText = async () => (await texts(DIALOG))[0] ?? '';
+		const waitForNoDialog = () =>
+			waitUntil('the dialog to close', async () => (await texts(DIALOG)).length === 0);
+
+		const createFolder = async (name: string) => {
+			await typeName(name);
+			await answer('Create');
+			await waitForNoDialog();
+		};
+
+		/** Where the name box and the buttons of the dialog are: the error under the name must not move them. */
+		const dialogPlaces = () =>
+			app.ui.executeScript<Record<string, Place>>(
+				`const place = (element) => {
+					const { x, y, width, height } = element.getBoundingClientRect();
+					return { x, y, width, height };
+				};
+				const dialog = document.querySelector(arguments[0]);
+				const button = (text) =>
+					[...dialog.querySelectorAll('button')].find((element) => element.textContent.trim() === text);
+				return {
+					dialog: place(dialog),
+					name: place(dialog.querySelector('input')),
+					cancel: place(button('Cancel')),
+					create: place(button('Create'))
+				};`,
+				DIALOG
+			);
+
+		const isHighlighted = (libraryWindow: string, name: string) =>
+			app.ui.executeScript<boolean>(
+				`const row = [...document.querySelectorAll(arguments[0])]
+					.find((element) => element.textContent.trim() === arguments[1]);
+				return row?.closest('li')?.hasAttribute('data-highlighted') ?? false;`,
+				`${tree(libraryWindow)} button`,
+				name
+			);
+
+		const treeButton = (libraryWindow: string, name: string) =>
+			waitUntil(`${name} in the tree`, () => middleOfText(`${tree(libraryWindow)} button`, name));
+
+		/** The app writes the layout half a second after its last change, and the test kills the app. */
+		const LAYOUT_SAVED_MS = 1_500;
+
+		const restart = async () => {
+			await sleep(LAYOUT_SAVED_MS);
+			await app.stop({ keepData: true });
+			app = await startApp({ environment: ENVIRONMENT, dataDir: app.dataDir });
+			await waitUntil(
+				'both windows',
+				async () =>
+					(await treeNames(LIBRARY_B)).length > 0 && (await treeNames(LIBRARY)).length > 0,
+				SHELL_TIMEOUT_MS
+			);
+		};
+
+		before(async () => {
+			await saveLayout(
+				{ ...moduleWindow('library', 20, 1), width: 600, height: 560 },
+				{
+					...moduleWindow('library', 640, 2),
+					id: 'library-b',
+					title: 'library b',
+					width: 600,
+					height: 560
+				}
+			);
+			await reloadPage();
+			await waitForTree(LIBRARY, 'All media');
+			await waitForTree(LIBRARY_B, 'All media');
+		});
+
+		it('creates, renames, moves, merges and deletes folders, and the other window follows', async () => {
+			await clickText(`${tree(LIBRARY)} button`, 'New folder');
+			await createFolder('Show');
+			await clickText(`${tree(LIBRARY)} button`, 'New folder');
+			await createFolder('Pop');
+			await waitForTree(LIBRARY, 'All media', 'Pop', 'Show');
+			await waitForTree(LIBRARY_B, 'All media', 'Pop', 'Show');
+
+			await clickText(`${tree(LIBRARY)} button`, 'New folder');
+			await typeName('show');
+			const beforeError = await dialogPlaces();
+			await answer('Create');
+			await waitUntil('the error', async () =>
+				(await dialogText()).includes('A folder named "Show" is already there.')
+			);
+			assert.deepEqual(await dialogPlaces(), beforeError);
+			// The numbered name keeps the spelling the user typed.
+			await answer('Use "show (1)"');
+			await waitForNoDialog();
+
+			await folderMenu(LIBRARY, 'Pop', 'New folder');
+			await createFolder('Jingles');
+			await waitForTree(LIBRARY, 'All media', 'Pop', 'Jingles', 'Show', 'show (1)');
+			await waitForTree(LIBRARY_B, 'All media', 'Pop', 'Show', 'show (1)');
+
+			await folderMenu(LIBRARY, 'show (1)', 'Rename');
+			await typeName('Rock');
+			await answer('Rename');
+			await waitForTree(LIBRARY, 'All media', 'Pop', 'Jingles', 'Rock', 'Show');
+
+			await folderMenu(LIBRARY, 'Rock', 'Move to', 'Show');
+			await waitForTree(LIBRARY, 'All media', 'Pop', 'Jingles', 'Show', 'Rock');
+
+			await folderMenu(LIBRARY, 'Pop', 'Rename');
+			await typeName('Show');
+			await answer('Rename');
+			await waitUntil('the question', async () =>
+				(await dialogText()).includes('A folder named "Show" is already there.')
+			);
+			assert.match(await dialogText(), /Merging can't be undone\./);
+			await answer('Merge');
+			await waitForNoDialog();
+			await waitForTree(LIBRARY, 'All media', 'Show', 'Jingles', 'Rock');
+			await waitForTree(LIBRARY_B, 'All media', 'Show');
+
+			await folderMenu(LIBRARY, 'Rock', 'Delete');
+			await waitUntil('the question', async () =>
+				(await dialogText()).includes('Delete "Rock" and its subfolders?')
+			);
+			await answer('Delete');
+			await waitForTree(LIBRARY, 'All media', 'Show', 'Jingles');
+		});
+
+		it('moves a song to a folder it is dropped on, which lights up with nothing moving, and adds it with Ctrl', async () => {
+			const show = await folderId('Show');
+			const jingles = await folderId('Show', 'Jingles');
+			await openFolder(LIBRARY, 'All media');
+			const before = await places();
+
+			const drop = await dragTo(await rowIn(SONGS, 'Help'), await treeButton(LIBRARY, 'Show'));
+			try {
+				await waitUntil('Show to light up', () => isHighlighted(LIBRARY, 'Show'));
+				assert.deepEqual(await places(), before);
+			} finally {
+				await drop();
+			}
+			await waitUntil('Help in Show', async () => (await songsOf(show)).includes('Help'));
+			assert.ok((await page('', 0)).items.some((item) => item.title === 'Help'));
+			assert.equal(await isHighlighted(LIBRARY, 'Show'), false);
+
+			await openFolder(LIBRARY, 'Show');
+			await waitForRows(SONGS, 'Help');
+			const intoJingles = await dragTo(
+				await rowIn(SONGS, 'Help'),
+				await treeButton(LIBRARY, 'Jingles')
+			);
+			await intoJingles();
+			await waitUntil('Help moved to Jingles', async () =>
+				(await songsOf(jingles)).includes('Help')
+			);
+			assert.deepEqual(await songsOf(show), []);
+			await waitUntil('the empty state', async () =>
+				(await texts(LIBRARY))[0]?.includes('This folder is empty')
+			);
+
+			await openFolder(LIBRARY, 'Jingles');
+			await waitForRows(SONGS, 'Help');
+			const backToShow = await dragTo(
+				await rowIn(SONGS, 'Help'),
+				await treeButton(LIBRARY, 'Show')
+			);
+			await backToShow({ ctrlKey: true });
+			await waitUntil('Help in Show too', async () => (await songsOf(show)).includes('Help'));
+			assert.deepEqual(await songsOf(jingles), ['Help']);
+		});
+
+		it('moves a song to the line in a second Library window, and both windows follow', async () => {
+			const show = await folderId('Show');
+			const jingles = await folderId('Show', 'Jingles');
+			await addTo(jingles, 'Yesterday');
+			await waitForRows(SONGS, 'Help', 'Yesterday');
+			await openFolder(LIBRARY_B, 'Show');
+			await waitForRows(SONGS_B, 'Help');
+			const target = await rowIn(SONGS_B, 'Help');
+			const to = { x: target.x, y: target.top + 4 };
+
+			const drop = await dragTo(await rowIn(SONGS, 'Yesterday'), to);
+			try {
+				await waitUntil('the line in the other window', async () =>
+					app.ui.executeScript<boolean>(
+						`return document.querySelector(arguments[0])?.style.top === '0px';`,
+						`${LIBRARY_B} [data-drop-line]`
+					)
+				);
+				assert.equal(await lineAt(), null);
+			} finally {
+				await drop();
+			}
+
+			await waitForRows(SONGS_B, 'Yesterday', 'Help');
+			await waitForRows(SONGS, 'Help');
+			assert.deepEqual(await songsOf(show), ['Yesterday', 'Help']);
+			assert.deepEqual(await songsOf(jingles), ['Help']);
+		});
+
+		it('searches the open folder or the whole library, and the switch hides in All media with nothing moving', async () => {
+			const scopeShown = () =>
+				app.ui.executeScript<boolean>(
+					`return getComputedStyle(document.querySelector(arguments[0])).visibility === 'visible';`,
+					`${LIBRARY} select`
+				);
+			const setScope = (value: string) =>
+				app.ui.executeScript(
+					`const select = document.querySelector(arguments[0]);
+					select.value = arguments[1];
+					select.dispatchEvent(new Event('change', { bubbles: true }));
+					return null;`,
+					`${LIBRARY} select`,
+					value
+				);
+			const search = (text: string) =>
+				app.ui.executeScript(
+					`const input = document.querySelector(arguments[0]);
+					input.value = arguments[1];
+					input.dispatchEvent(new Event('input', { bubbles: true }));
+					return null;`,
+					`${LIBRARY} input[type="search"]`,
+					text
+				);
+			await openFolder(LIBRARY, 'All media');
+			assert.equal(await scopeShown(), false);
+			const inAllMedia = await places();
+
+			await openFolder(LIBRARY_B, 'All media');
+			await openFolder(LIBRARY, 'Show');
+			await waitForRows(SONGS, 'Yesterday', 'Help');
+			assert.equal(await scopeShown(), true);
+			assert.deepEqual(await places(), inAllMedia);
+
+			await search('file-0001');
+			await waitUntil('no match in Show', async () =>
+				(await texts(LIBRARY))[0]?.includes('No songs match')
+			);
+			await setScope('library');
+			await waitUntil('matches in the whole library', async () => (await texts(SONGS)).length > 0);
+			assert.ok((await texts(SONGS)).every((row) => row.startsWith('file-0001')));
+
+			await setScope('list');
+			await search('');
+			await waitForRows(SONGS, 'Yesterday', 'Help');
+			await openFolder(LIBRARY_B, 'Show');
+		});
+
+		it('asks before removing from a folder, stops asking with "Don\'t ask again", and the setting of either window asks again', async () => {
+			const show = await folderId('Show');
+			const askSetting = async () =>
+				(await storeState('host', 'streamline:settings@1'))['library.askBeforeRemovingFromFolder'];
+
+			await songMenu(SONGS, 'Yesterday', 'Remove from this folder');
+			await waitUntil('the question', async () =>
+				(await dialogText()).includes('Remove 1 song from "Show"?')
+			);
+			await clickText(`${DIALOG} label`, "Don't ask again");
+			await answer('Remove from this folder');
+			await waitForNoDialog();
+			await waitForRows(SONGS, 'Help');
+			await waitUntil('the setting off', async () => (await askSetting()) === false);
+
+			await songMenu(SONGS, 'Help', 'Remove from this folder');
+			await waitUntil('Show to be empty', async () => (await songsOf(show)).length === 0);
+			assert.deepEqual(await texts(DIALOG), []);
+
+			await app.ui.click(`${LIBRARY_B} button[title="Settings"]`);
+			const setting = `${DIALOG} [role="switch"]`;
+			await waitUntil('the setting', async () =>
+				(await dialogText()).includes('Ask before removing from a folder')
+			);
+			assert.equal(
+				await app.ui.executeScript<boolean>(
+					'return document.querySelector(arguments[0]).checked;',
+					setting
+				),
+				false
+			);
+			await clickText(`${DIALOG} label`, 'Ask before removing from a folder');
+			await waitUntil('the setting on', async () => (await askSetting()) === true);
+			await app.ui.press(ESCAPE);
+			await waitForNoDialog();
+
+			await addTo(show, 'Help');
+			await waitForRows(SONGS_B, 'Help');
+			await songMenu(SONGS_B, 'Help', 'Remove from this folder');
+			await waitUntil('the question again', async () =>
+				(await dialogText()).includes('Remove 1 song from "Show"?')
+			);
+			await answer('Cancel');
+			await waitForNoDialog();
+			assert.deepEqual(await songsOf(show), ['Help']);
+		});
+
+		it('opens each window on its own folder after a restart, and All media when that folder was deleted', async () => {
+			const jingles = await folderId('Show', 'Jingles');
+			const show = await folderId('Show');
+			await openFolder(LIBRARY, 'Jingles');
+			await waitUntil('the open folders to be kept', async () => {
+				const layout = await app.inspect.call<{
+					instances: { id: string; settingsJson: string }[];
+				}>('rpc', { command: 'layout_active', args: {} });
+				const kept = (instanceId: string) =>
+					JSON.parse(layout.instances.find(({ id }) => id === instanceId)?.settingsJson ?? '{}')
+						.folderId;
+				return kept('library-a') === jingles && kept('library-b') === show;
+			});
+
+			await restart();
+			await waitUntil('Jingles open', async () => (await openFolderName(LIBRARY)) === 'Jingles');
+			await waitUntil('Show open', async () => (await openFolderName(LIBRARY_B)) === 'Show');
+
+			await folderMenu(LIBRARY, 'Jingles', 'Delete');
+			await answer('Delete');
+			await waitUntil(
+				'All media in the window that had Jingles',
+				async () => (await openFolderName(LIBRARY)) === 'All media'
+			);
+			assert.equal(await openFolderName(LIBRARY_B), 'Show');
+
+			await restart();
+			await waitUntil(
+				'All media open',
+				async () => (await openFolderName(LIBRARY)) === 'All media'
+			);
+			await waitUntil('Show open', async () => (await openFolderName(LIBRARY_B)) === 'Show');
+		});
 	});
 });

@@ -226,6 +226,7 @@ fn main() {
     let in_background = lifecycle::starts_in_background();
     #[cfg(target_os = "macos")]
     let builder = builder.activate_ignoring_other_apps(!in_background);
+    let library_at_start = Arc::clone(&library);
     let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
@@ -255,6 +256,9 @@ fn main() {
             #[cfg(debug_assertions)]
             app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
             lifecycle::start(app, in_background)?;
+            tauri::async_runtime::spawn_blocking(move || {
+                library::resume_adding(&library_at_start);
+            });
             #[cfg(debug_assertions)]
             {
                 let dev_inspect = streamline_dev_inspect::start(

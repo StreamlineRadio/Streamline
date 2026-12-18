@@ -78,19 +78,18 @@ export const commands = {
 	/** Reads an exported layout. The copy has new ids and is not saved yet. */
 	layoutImport: (json: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout>("layout_import", { json }, options),
 	/**
-	 * Adds a folder to the library and starts to scan it. A folder that is already there is scanned
-	 * again.
+	 * A page of All media, `PAGE_SIZE` items from `offset` on. With search text, the items that
+	 * have every word of it in their title, artist, album or path, in the order of the list.
 	 */
-	libraryAddFolder: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_add_folder", { path }, options),
-	/** Takes a folder out of the library, and its songs out of search. The files stay as they are. */
-	libraryRemoveFolder: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_remove_folder", { path }, options),
-	/** Scans a folder of the library again, for files that are new, changed or gone. */
-	libraryScanFolder: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_scan_folder", { path }, options),
+	libraryPage: (text: string, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<LibraryPage_Serialize>("library_page", { text, offset }, options),
 	/**
-	 * The first songs that have every word of `text` in their title, artist, album or path, by title.
-	 * Blank text matches every song.
+	 * Adds the songs of the files and folders to All media, in path order: at the line above the
+	 * entry `before_entry_id`, or at the bottom without it. The add runs on the background pool, and
+	 * its progress is in the store. Refuses the whole add when one of the paths can't be added.
 	 */
-	librarySearch: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<LibrarySongs_Serialize>("library_search", { text }, options),
+	libraryAdd: (paths: string[], beforeEntryId: LibraryId | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_add", { paths, beforeEntryId }, options),
+	/** "Stop": ends the add, also one that waits for its disk. What it already added stays. */
+	libraryStopImport: (importId: LibraryId, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_stop_import", { importId }, options),
 	/**
 	 * Stores a stream password under `secret_ref`, the key the encoder config refers to. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
@@ -413,50 +412,56 @@ export type LayoutSummary = {
 };
 
 export type LibraryError = 
-/**  The path is not an absolute path to a folder that is there. */
-{ kind: "notAFolder" } | 
-/**  The system doesn't let the app list what is in the folder. */
-{ kind: "unreadableFolder" } | 
-/**  The folder is on a Windows network share, and not through a drive letter. */
-{ kind: "networkPath" } | 
-/**  The library has no such folder. */
-{ kind: "unknownFolder" } | 
-/**  Too much background work is waiting to scan the folder now. It is in the library. */
-{ kind: "scanRefused" } | { kind: "db"; message: string } | 
+/**  Nothing was added, because these paths can't be: each says why. */
+{ kind: "pathsRefused"; paths: RefusedPath[] } | 
+/**  The database or the background work has no room right now. Nothing changed: try again. */
+{ kind: "busy" } | { kind: "db"; message: string } | 
 /**  The work stopped on a bug. */
 { kind: "failed"; message: string };
 
-export type LibrarySong = LibrarySong_Serialize | LibrarySong_Deserialize;
+/**
+ *  A row id of the library: an entry of a list, or an add. Ids count up from 1, far below what a
+ *  JavaScript number holds exactly.
+ */
+export type LibraryId = number;
 
-export type LibrarySong_Deserialize = {
-	id: string,
+export type LibraryItem = LibraryItem_Serialize | LibraryItem_Deserialize;
+
+export type LibraryItem_Deserialize = {
+	entryId: LibraryId,
+	songId: string,
 	title: string,
 	artist?: string | null,
 	album?: string | null,
 	durationSec?: number | null,
 	path: string,
+	/**  The last check of the file could not open it. */
+	missing: boolean,
 };
 
-export type LibrarySong_Serialize = {
-	id: string,
+export type LibraryItem_Serialize = {
+	entryId: LibraryId,
+	songId: string,
 	title: string,
 	artist: string | null,
 	album: string | null,
 	durationSec: number | null,
 	path: string,
+	/**  The last check of the file could not open it. */
+	missing: boolean,
 };
 
-export type LibrarySongs = LibrarySongs_Serialize | LibrarySongs_Deserialize;
+export type LibraryPage = LibraryPage_Serialize | LibraryPage_Deserialize;
 
-export type LibrarySongs_Deserialize = {
-	songs: LibrarySong_Deserialize[],
-	/**  How many songs match, also when the list holds fewer. */
+export type LibraryPage_Deserialize = {
+	items: LibraryItem_Deserialize[],
+	/**  How many items match, over all pages. */
 	total: number,
 };
 
-export type LibrarySongs_Serialize = {
-	songs: LibrarySong_Serialize[],
-	/**  How many songs match, also when the list holds fewer. */
+export type LibraryPage_Serialize = {
+	items: LibraryItem_Serialize[],
+	/**  How many items match, over all pages. */
 	total: number,
 };
 
@@ -526,6 +531,19 @@ export type OsInfo = {
 	name: string,
 	version: string,
 	arch: string,
+};
+
+export type PathProblem = 
+/**  A relative path, or one that goes up with `..`. */
+"notAbsolute" | 
+/**  On a Windows network share, and not through a drive letter. */
+"networkPath" | "notFound" | 
+/**  The system doesn't let the app open it. */
+"unreadable";
+
+export type RefusedPath = {
+	path: string,
+	reason: PathProblem,
 };
 
 export type SavedEncoder = SavedEncoder_Serialize | SavedEncoder_Deserialize;

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { on } from 'svelte/events';
 	import {
 		faCircleExclamation,
@@ -86,6 +86,8 @@
 	let dragging = $state<{ at: Position }>();
 	/** The click that ends a drag is not a click on a row. */
 	let ignoreClick = false;
+	/** A move with the keys is on its way. A key held down must not start the next from rows that have not moved yet. */
+	let isMovingWithKeys = false;
 
 	const total = $derived(pages.total ?? 0);
 	const hasSearchText = $derived(searchText.trim() !== '');
@@ -367,7 +369,13 @@
 		} else if (event.key === 'Escape') {
 			selection.clear();
 		} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-			moveFocus(event, event.key === 'ArrowDown' ? 1 : -1);
+			const step = event.key === 'ArrowDown' ? 1 : -1;
+			if (event.altKey) {
+				event.preventDefault();
+				void moveSelectionByOne(step);
+			} else {
+				moveFocus(event, step);
+			}
 		}
 	}
 
@@ -452,12 +460,64 @@
 		giveBackFocus();
 	}
 
-	async function moveSelected(entryIds: number[], line: number) {
+	async function moveSelected(entryIds: number[], line: number): Promise<boolean> {
 		messages = [];
 		selection.forgetAnchor();
-		await host.move(entryIds, line).catch((err) => {
+		try {
+			await host.move(entryIds, line);
+			return true;
+		} catch (err) {
 			messages = [{ text: changeErrorText(err, m.library_move_failed()), isError: true }];
-		});
+			return false;
+		}
+	}
+
+	/** The first and last row of these entries, from the pages when they hold them all, else from the host. */
+	async function boundsOf(
+		entryIds: number[]
+	): Promise<{ first: number; last: number } | undefined> {
+		if (entryIds.length <= PAGE_SIZE) {
+			const places = entryIds
+				.map((entryId) => pages.indexOf(entryId))
+				.filter((index) => index !== undefined);
+			if (places.length === entryIds.length) {
+				return { first: Math.min(...places), last: Math.max(...places) };
+			}
+		}
+		const everyEntry = await entryIdsBetween(0, total - 1);
+		const wanted = new Set(entryIds);
+		const places = everyEntry?.flatMap((entryId, index) => (wanted.has(entryId) ? [index] : []));
+		return places?.length ? { first: places[0], last: places[places.length - 1] } : undefined;
+	}
+
+	function revealRow(index: number) {
+		if (!listElement) return;
+		const top = index * ROW_HEIGHT;
+		const bottom = top + ROW_HEIGHT;
+		if (top < listElement.scrollTop) scrollTop = listElement.scrollTop = top;
+		else if (bottom > listElement.scrollTop + listHeight) {
+			scrollTop = listElement.scrollTop = bottom - listHeight;
+		}
+	}
+
+	/** Alt+Up or Down moves the selected songs one place, as a drag to the line beside that place does. */
+	async function moveSelectionByOne(step: 1 | -1) {
+		if (hasSearchText || selection.size === 0 || isMovingWithKeys) return;
+		isMovingWithKeys = true;
+		try {
+			const entryIds = selection.ids;
+			const bounds = await boundsOf(entryIds);
+			if (!bounds) return;
+			const line = step === -1 ? bounds.first - 1 : bounds.last + 2;
+			if (line < 0 || line > total) return;
+			if (!(await moveSelected(entryIds, line))) return;
+			const movedTo = step === -1 ? bounds.first - 1 : bounds.last + 1;
+			revealRow(movedTo);
+			await tick();
+			listElement?.querySelector<HTMLElement>(`li[data-index="${movedTo}"] button`)?.focus();
+		} finally {
+			isMovingWithKeys = false;
+		}
 	}
 
 	/** The click that follows the end of a drag is not meant for a row. */

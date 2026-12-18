@@ -524,8 +524,8 @@ impl DecodeThread {
             }
             Err(reason) => {
                 self.shared.ready.store(was_ready, Ordering::Release);
-                // A seek sent after the load was for the song that failed.
-                self.queued.seek = None;
+                // A seek for the newest load sent after this one was for the song that failed.
+                self.queued.seek = self.queued.seek.filter(|seek| seek.load_id.is_some());
                 let _ = self.events.send(DeckEvent::LoadFailed {
                     load_id,
                     path,

@@ -455,6 +455,37 @@ fn a_seek_for_a_song_that_a_newer_load_took_the_place_of_does_nothing() {
 }
 
 #[test]
+fn a_seek_for_the_song_that_plays_still_runs_after_a_load_that_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let song = directory.path().join("counting.wav");
+    write_counting_wav(&song, 20);
+    let (deck, mut output) = new_deck();
+    let song_load = deck.load(&song);
+    assert_loaded(next_event(&deck, &mut output), &song);
+
+    // The first seek waits for the engine to sync, so the load and the second seek queue up.
+    let first = Duration::from_secs(4);
+    deck.seek_song(song_load, first, SeekMode::Exact);
+    deck.load(directory.path().join("missing.wav"));
+    let second = Duration::from_secs(1);
+    deck.seek_song(song_load, second, SeekMode::Exact);
+
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked { position: first }
+    );
+    assert!(matches!(
+        next_event(&deck, &mut output),
+        DeckEvent::LoadFailed { .. }
+    ));
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked { position: second }
+    );
+    assert_eq!(output.position(), engine_frames(1.0));
+}
+
+#[test]
 fn a_newer_load_cancels_a_held_one() {
     let (deck, mut output) = new_deck();
     let held = fixture("flac.flac");

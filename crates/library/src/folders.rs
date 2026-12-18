@@ -1,5 +1,7 @@
 //! Folder changes: create, rename, move, delete, and merging folders whose names clash.
 
+use std::collections::HashSet;
+
 use streamline_db::folders::{self, ALL_MEDIA, Folder};
 use streamline_db::{Connection, Error, folder_entries, pending_imports};
 use uuid::Uuid;
@@ -15,6 +17,19 @@ pub enum OnNameClash {
     /// folder, its subfolders merge the same way or move along, and it goes. This can't be
     /// undone.
     Merge,
+    /// Give the folder the first free numbered name there, such as `Pop (1)`.
+    Number,
+}
+
+/// A name that a folder in a parent has already, ignoring capitals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameClash {
+    /// The name of the folder that is there.
+    pub name: String,
+    /// The first free numbered name, such as `Pop (1)`.
+    pub new_name: String,
+    /// False when the folder that is there is All media, which is never merged into.
+    pub can_merge: bool,
 }
 
 impl Library {
@@ -54,6 +69,12 @@ impl Library {
             let folder = existing(conn, &folder_id)?;
             match folders::rename(conn, &folder_id, &name) {
                 Ok(_) => Changed::tree(conn, folder_id, Vec::new()),
+                Err(err) if is_clash(&err) && on_clash == OnNameClash::Number => {
+                    let parent_id = folder.parent_id.as_deref();
+                    let numbered = free_name(conn, parent_id, &name, &mut HashSet::new())?;
+                    folders::rename(conn, &folder_id, &numbered)?;
+                    Changed::tree(conn, folder_id, Vec::new())
+                }
                 Err(err) => {
                     let clash = clash_error(conn, folder.parent_id.as_deref(), &name, err);
                     merge_on_clash(
@@ -89,6 +110,12 @@ impl Library {
             }
             match folders::move_to(conn, &folder_id, parent_id.as_deref()) {
                 Ok(_) => Changed::tree(conn, folder_id, Vec::new()),
+                Err(err) if is_clash(&err) && on_clash == OnNameClash::Number => {
+                    let parent_id = parent_id.as_deref();
+                    let numbered = free_name(conn, parent_id, &folder.name, &mut HashSet::new())?;
+                    folders::move_with_name(conn, &folder_id, parent_id, &numbered)?;
+                    Changed::tree(conn, folder_id, Vec::new())
+                }
                 Err(err) => {
                     let clash = clash_error(conn, parent_id.as_deref(), &folder.name, err);
                     merge_on_clash(
@@ -115,6 +142,31 @@ impl Library {
             Changed::tree(conn, (), Vec::new())
         })
     }
+
+    /// What a create, rename or move of a folder to `name` in `parent_id` (the top level for
+    /// `None`) runs into, if a folder there has that name already. It reads on the library's
+    /// read connection.
+    pub fn name_clash(
+        &self,
+        parent_id: Option<&str>,
+        name: &str,
+    ) -> Result<Option<NameClash>, Error> {
+        let name = trimmed_name(name)?;
+        let reader = self.reader();
+        let Some(there) = folders::find_child(&reader, parent_id, &name)? else {
+            return Ok(None);
+        };
+        Ok(Some(NameClash {
+            new_name: free_name(&reader, parent_id, &name, &mut HashSet::new())?,
+            can_merge: there.id != ALL_MEDIA,
+            name: there.name,
+        }))
+    }
+
+    /// The folder with this id, if there is one.
+    pub fn folder(&self, folder_id: &str) -> Result<Option<Folder>, Error> {
+        folders::get(&self.reader(), folder_id)
+    }
 }
 
 pub(crate) fn trimmed_name(name: &str) -> Result<String, Error> {
@@ -126,6 +178,30 @@ pub(crate) fn trimmed_name(name: &str) -> Result<String, Error> {
 
 fn existing(conn: &Connection, folder_id: &str) -> Result<Folder, Error> {
     folders::get(conn, folder_id)?.ok_or(Error::FolderNotFound)
+}
+
+fn is_clash(err: &Error) -> bool {
+    matches!(err, Error::FolderNameTaken)
+}
+
+/// The first of `base (1)`, `base (2)` and on that no folder in `parent_id` has and that is
+/// not in `taken`, which gets its key.
+pub(crate) fn free_name(
+    conn: &Connection,
+    parent_id: Option<&str>,
+    base: &str,
+    taken: &mut HashSet<String>,
+) -> Result<String, Error> {
+    let mut number = 1;
+    loop {
+        let name = format!("{base} ({number})");
+        let key = folders::name_key(&name);
+        if !taken.contains(&key) && folders::find_child(conn, parent_id, &name)?.is_none() {
+            taken.insert(key);
+            return Ok(name);
+        }
+        number += 1;
+    }
 }
 
 /// A taken name that is All media's says so, because All media is never offered to merge into.
@@ -219,7 +295,8 @@ mod tests {
     use streamline_db::folders::{self, ALL_MEDIA, Folder};
     use streamline_db::pending_imports::{self, ImportedFolder};
 
-    use super::OnNameClash::{Merge, Refuse};
+    use super::NameClash;
+    use super::OnNameClash::{Merge, Number, Refuse};
     use crate::testing::TestLibrary;
 
     fn folder(test: &TestLibrary, folder_id: &str) -> Option<Folder> {
@@ -658,6 +735,85 @@ mod tests {
         assert_eq!(folder(&test, &inner).unwrap().parent_id, Some(pop));
         assert_eq!(test.paths_of(&inner), ["/m/a.mp3"]);
         assert!(test.paths_of(&music).is_empty());
+    }
+
+    #[test]
+    fn a_rename_or_move_to_a_taken_name_can_take_the_first_free_numbered_name() {
+        let test = TestLibrary::new();
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        test.library.create_folder(None, "Pop (1)").unwrap();
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        test.library.create_folder(None, "Live").unwrap();
+        let live = test.library.create_folder(Some(&pop), "Live").unwrap();
+        test.library.create_folder(Some(&pop), "Live (1)").unwrap();
+        let jazz = test.library.create_folder(None, "Jazz").unwrap();
+
+        let renamed = test.library.rename_folder(&rock, " pop ", Number).unwrap();
+        let moved = test.library.move_folder(&live, None, Number).unwrap();
+        let not_all_media = test.library.rename_folder(&jazz, "all media", Number);
+
+        assert_eq!(renamed, rock);
+        assert_eq!(folder(&test, &rock).unwrap().name, "pop (2)");
+        assert_eq!(moved, live);
+        let live = folder(&test, &live).unwrap();
+        assert_eq!((live.parent_id, live.name.as_str()), (None, "Live (1)"));
+        assert_eq!(not_all_media.unwrap(), jazz);
+        assert_eq!(folder(&test, &jazz).unwrap().name, "all media (1)");
+        assert_eq!(
+            test.library.rename_folder(&jazz, "Jazz", Number).unwrap(),
+            jazz
+        );
+        assert_eq!(folder(&test, &jazz).unwrap().name, "Jazz");
+    }
+
+    #[test]
+    fn a_name_clash_names_the_folder_there_and_the_first_free_numbered_name() {
+        let test = TestLibrary::new();
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        test.library.create_folder(None, "pop (1)").unwrap();
+        test.library.create_folder(Some(&pop), "Live").unwrap();
+
+        assert_eq!(
+            test.library.name_clash(None, " POP ").unwrap(),
+            Some(NameClash {
+                name: "Pop".to_owned(),
+                new_name: "POP (2)".to_owned(),
+                can_merge: true,
+            })
+        );
+        assert_eq!(
+            test.library.name_clash(Some(&pop), "live").unwrap(),
+            Some(NameClash {
+                name: "Live".to_owned(),
+                new_name: "live (1)".to_owned(),
+                can_merge: true,
+            })
+        );
+        assert_eq!(
+            test.library.name_clash(None, "All Media").unwrap(),
+            Some(NameClash {
+                name: "All media".to_owned(),
+                new_name: "All Media (1)".to_owned(),
+                can_merge: false,
+            })
+        );
+        assert_eq!(test.library.name_clash(None, "Live").unwrap(), None);
+        assert_eq!(test.library.name_clash(Some(&pop), "Pop").unwrap(), None);
+    }
+
+    #[test]
+    fn a_folder_is_read_by_its_id() {
+        let test = TestLibrary::new();
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let live = test.library.create_folder(Some(&pop), "Live").unwrap();
+
+        let found = test.library.folder(&live).unwrap().unwrap();
+
+        assert_eq!(
+            (found.parent_id, found.name),
+            (Some(pop), "Live".to_owned())
+        );
+        assert_eq!(test.library.folder("nope").unwrap(), None);
     }
 
     #[test]

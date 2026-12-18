@@ -20,8 +20,9 @@ mod folders;
 mod import;
 
 pub use analyzer::{AnalyzeError, Analyzer};
+pub use entries::{Spot, Transfer};
 pub use files::{DeleteFailure, DeleteMode, DeleteReport, LocateError, Located};
-pub use folders::OnNameClash;
+pub use folders::{NameClash, OnNameClash};
 pub use import::{FolderClash, ImportError, ImportRequest};
 pub use streamline_db::folder_entries::{SortDirection, SortField};
 pub use streamline_db::pending_imports::{FolderChoice, PickedPath};

@@ -34,6 +34,12 @@ export interface ImportProgress {
 }
 
 /** Where files from the file manager are, in CSS pixels of the window. */
+/** What the window says after something the user did. It closes by itself. */
+export interface Notice {
+	text: string;
+	isError: boolean;
+}
+
 export interface Position {
 	x: number;
 	y: number;

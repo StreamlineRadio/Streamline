@@ -3,8 +3,7 @@
 	import {
 		faCircleExclamation,
 		faFileCirclePlus,
-		faFolderPlus,
-		faXmark
+		faFolderPlus
 	} from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import { IconButton, SongRow } from '@streamline/components';
@@ -12,9 +11,17 @@
 	import { formatDuration } from './duration';
 	import { ImportTracker, type FinishedImport } from './import-tracker';
 	import { ItemPages } from './item-pages.svelte';
+	import Messages from './Messages.svelte';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
-	import type { Dropped, ImportProgress, LibraryHost, LibraryItem, Position } from './types';
+	import type {
+		Dropped,
+		ImportProgress,
+		LibraryHost,
+		LibraryItem,
+		Notice,
+		Position
+	} from './types';
 	import { addErrorTexts, loadErrorText } from './words';
 
 	interface Props {
@@ -32,7 +39,6 @@
 	/** Rows drawn above and below the ones in view, so a scroll shows no gaps before the rows fill in. */
 	const OVERSCAN = 5;
 
-	type Message = { text: string; isError: boolean };
 	/** Where files dropped now would land: at a line of the list, or at the bottom of it. */
 	type Target = { kind: 'line'; line: number; beforeEntryId: number | null } | { kind: 'outline' };
 
@@ -42,7 +48,7 @@
 
 	let searchText = $state('');
 	/** What the last thing the user did said, until they dismiss it or do the next thing. */
-	let messages = $state<Message[]>([]);
+	let messages = $state<Notice[]>([]);
 	let isPicking = $state(false);
 	let root = $state<HTMLElement>();
 	let listElement = $state<HTMLElement>();
@@ -73,11 +79,10 @@
 					: []
 		)
 	);
-	const problemMessages = $derived<Message[]>(
-		[...(pages.failed ? [m.library_list_failed()] : []), ...new Set(importProblems)].map(
-			(text) => ({ text, isError: true })
-		)
-	);
+	const problems = $derived([
+		...(pages.failed ? [m.library_list_failed()] : []),
+		...new Set(importProblems)
+	]);
 	const statusText = $derived.by(() => {
 		if (!importShown) {
 			return pages.total === undefined
@@ -332,26 +337,7 @@
 		{/if}
 	</div>
 
-	<div class="flex shrink-0 items-start gap-1">
-		<div
-			role="status"
-			class="h-8 min-w-0 flex-1 overflow-y-auto rounded border border-primary-800 bg-primary-900 px-1.5 py-0.5 text-xs leading-tight wrap-anywhere"
-		>
-			{#each [...problemMessages, ...messages] as message, index (index)}
-				<p class={message.isError ? 'text-danger-300' : 'text-primary-200'}>{message.text}</p>
-			{/each}
-		</div>
-		<div class="h-6 w-6 shrink-0">
-			{#if messages.length > 0}
-				<IconButton
-					icon={faXmark}
-					title={m.library_dismiss()}
-					size="xs"
-					onclick={() => (messages = [])}
-				/>
-			{/if}
-		</div>
-	</div>
+	<Messages persistent={problems} notices={messages} onclose={() => (messages = [])} />
 
 	<div data-library-status class="flex h-6 shrink-0 items-center gap-1.5 text-xs text-primary-300">
 		<p class="min-w-0 flex-1 truncate" title={statusText}>{statusText}</p>

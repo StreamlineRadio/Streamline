@@ -12,17 +12,24 @@ export interface RowDragHandlers {
 	 */
 	begin(origin: Position): boolean;
 	move(at: Position): void;
-	/** The pointer was let go at `at`. */
-	drop(at: Position): void;
+	/**
+	 * The pointer was let go at `at`. `add` is set when Ctrl, or Option on a Mac, was held: the songs
+	 * are then added where they land instead of moved.
+	 */
+	drop(at: Position, keys: { add: boolean }): void;
 	/** The user pressed Escape. */
 	cancel(): void;
 }
 
 /**
- * Lets the user drag the song rows inside the element with the pointer. This is a pointer drag
- * in one window, not the webview's own drag and drop, which the app turns off for file drops.
+ * Lets the user drag the rows inside the element that match `allowFrom` with the pointer. This is
+ * a pointer drag in the page, not the webview's own drag and drop, which the app turns off for
+ * file drops.
  */
-export function dragRows(handlers: RowDragHandlers): Attachment<HTMLElement> {
+export function dragRows(
+	handlers: RowDragHandlers,
+	allowFrom = '[data-song-row]'
+): Attachment<HTMLElement> {
 	return (element) => {
 		let origin: Position | undefined;
 		let dragging = false;
@@ -46,7 +53,7 @@ export function dragRows(handlers: RowDragHandlers): Attachment<HTMLElement> {
 		const interactable = interact(element)
 			.styleCursor(false)
 			.draggable({
-				allowFrom: '[data-song-row]',
+				allowFrom,
 				listeners: {
 					start(event) {
 						origin = { x: event.clientX0, y: event.clientY0 };
@@ -71,7 +78,9 @@ export function dragRows(handlers: RowDragHandlers): Attachment<HTMLElement> {
 					end(event) {
 						const wasDragging = dragging;
 						finish();
-						if (wasDragging) handlers.drop({ x: event.client.x, y: event.client.y });
+						if (!wasDragging) return;
+						const add = Boolean(event.ctrlKey || event.altKey);
+						handlers.drop({ x: event.client.x, y: event.client.y }, { add });
 					}
 				}
 			});

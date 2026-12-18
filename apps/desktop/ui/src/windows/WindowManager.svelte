@@ -6,7 +6,11 @@
 	import { m } from '../paraglide/messages.js';
 	import { interactWindow } from './interact-window';
 	import { WindowModel } from './window-model.svelte';
-	import { currentSettings, type WindowSettings as WindowSettingsList } from './window-settings';
+	import {
+		currentSettings,
+		type WindowSaves,
+		type WindowSettings as WindowSettingsList
+	} from './window-settings';
 	import WindowSettings from './WindowSettings.svelte';
 
 	let {
@@ -14,7 +18,7 @@
 		windowSettings,
 		snapWindows = true
 	}: {
-		content?: Snippet<[ModuleInstance]>;
+		content?: Snippet<[ModuleInstance, WindowSaves]>;
 		/** The settings of the module of a window. A window without any gets no gear. */
 		windowSettings?: (moduleWindow: ModuleInstance) => WindowSettingsList | undefined;
 		snapWindows?: boolean;
@@ -58,6 +62,13 @@
 		return declared.singleton
 			? model.saveSingletonSetting(key as SettingKey, value)
 			: model.saveSettings([moduleWindow.id], { [key]: value });
+	}
+
+	function savesOf(moduleWindow: ModuleInstance): WindowSaves {
+		return {
+			saveSettings: (changes) => model.saveSettings([moduleWindow.id], changes),
+			saveSingletonSetting: (key, value) => model.saveSingletonSetting(key, value)
+		};
 	}
 
 	function applySettings(source: ModuleInstance, declared: WindowSettingsList, keys: string[]) {
@@ -121,7 +132,7 @@
 				{/if}
 			</div>
 			<div class="min-h-0 flex-1 overflow-hidden">
-				{@render content?.(moduleWindow)}
+				{@render content?.(moduleWindow, savesOf(moduleWindow))}
 			</div>
 		</section>
 	{/each}

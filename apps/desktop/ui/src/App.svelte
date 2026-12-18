@@ -3,7 +3,13 @@
 	import { Encoders } from '@streamline/module-encoders';
 	import { onMount } from 'svelte';
 	import AudioHostSetting from './lib/AudioHostSetting.svelte';
-	import { commands, type AudioHost, type OpenDialog, type OpenToast } from './lib/bindings';
+	import {
+		commands,
+		type AudioHost,
+		type ModuleInstance,
+		type OpenDialog,
+		type OpenToast
+	} from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
 	import { HostStore } from './lib/store.svelte';
 	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
@@ -12,6 +18,7 @@
 	import LibraryWindow from './modules/LibraryWindow.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
+	import type { WindowSettings } from './windows/window-settings';
 
 	const store = new HostStore();
 	const encoders = encodersHost(store);
@@ -29,6 +36,24 @@
 	const snapWindows = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.snapWindows'] !== false
 	);
+	const askBeforeRemovingFromFolder = $derived(
+		store.state('host', 'streamline:settings@1')?.['library.askBeforeRemovingFromFolder'] !== false
+	);
+
+	/** The Library is a singleton: its windows share one set of settings, which the app keeps. */
+	function windowSettings({ moduleId }: ModuleInstance): WindowSettings | undefined {
+		if (moduleId !== 'library') return undefined;
+		return {
+			singleton: true,
+			settings: [
+				{
+					key: 'library.askBeforeRemovingFromFolder',
+					label: m.library_ask_before_removing_from_folder(),
+					value: askBeforeRemovingFromFolder
+				}
+			]
+		};
+	}
 
 	onMount(() => {
 		store.connect().catch((err) => console.warn('cannot reach the host store', err));
@@ -72,14 +97,14 @@
 		</div>
 	</header>
 	<main class="relative isolate flex-1">
-		<WindowManager {snapWindows}>
-			{#snippet content(moduleWindow)}
+		<WindowManager {snapWindows} {windowSettings}>
+			{#snippet content(moduleWindow, saves)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders host={encoders} />
 				{:else if moduleWindow.moduleId === 'deck'}
 					<DeckWindow {store} />
 				{:else if moduleWindow.moduleId === 'library'}
-					<LibraryWindow {store} />
+					<LibraryWindow {store} {moduleWindow} {saves} />
 				{/if}
 			{/snippet}
 		</WindowManager>

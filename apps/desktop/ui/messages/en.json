@@ -34,5 +34,6 @@
 	"window_settings": "Settings",
 	"window_settings_apply": "Apply to all windows of this type",
 	"window_settings_apply_all": "Apply all settings to all windows of this type",
-	"window_settings_save_failed": "Couldn't save the setting. Try again."
+	"window_settings_save_failed": "Couldn't save the setting. Try again.",
+	"library_ask_before_removing_from_folder": "Ask before removing from a folder"
 }

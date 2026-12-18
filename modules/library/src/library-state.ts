@@ -1,3 +1,4 @@
+import type { FolderNode } from './folder-tree';
 import type { ImportProgress, ImportState } from './types';
 
 /** The store interface the host publishes the library in. */
@@ -11,6 +12,8 @@ export type LibraryState = {
 	imports: ImportProgress[];
 	/** The list whose last sort can be undone, if there is one. */
 	undoSortFolderId: string | null;
+	/** The folder tree without All media. `undefined` until the host has published the library. */
+	folders: FolderNode[] | undefined;
 };
 
 type Fields = Record<string, unknown>;
@@ -42,11 +45,21 @@ function readImport(value: unknown): ImportProgress | undefined {
 	};
 }
 
+function readFolders(value: unknown): FolderNode[] {
+	if (!Array.isArray(value)) return [];
+	return value.flatMap((folder) =>
+		isRecord(folder) && typeof folder.id === 'string' && typeof folder.name === 'string'
+			? [{ id: folder.id, name: folder.name, children: readFolders(folder.children) }]
+			: []
+	);
+}
+
 export function readLibrary(state: Fields | undefined): LibraryState {
 	const imports = Array.isArray(state?.imports) ? state.imports : [];
 	return {
 		revision: count(state?.revision),
 		undoSortFolderId: typeof state?.undoSortFolderId === 'string' ? state.undoSortFolderId : null,
+		folders: state ? readFolders(state.folders) : undefined,
 		imports: imports.map(readImport).filter((progress) => progress !== undefined)
 	};
 }

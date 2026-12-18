@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
@@ -302,6 +302,28 @@ describe('the library in the app', () => {
 			(await texts(MESSAGES))[0]?.includes('already in the list')
 		);
 		await waitUntil('the message to close', async () => (await texts(MESSAGES))[0] === '', 12_000);
+	});
+
+	it('names a folder under an added folder that cannot be read, and goes on with the rest', async () => {
+		const locked = path.join(music, 'locked');
+		await mkdir(locked);
+		await writeFile(path.join(locked, 'Hidden.wav'), silentWav(SHORT_SONG_SECONDS));
+		await chmod(locked, 0o000);
+
+		try {
+			await add([music]);
+
+			await waitUntil('the folder to be named', async () =>
+				(await texts(MESSAGES))[0]?.includes(`${locked} can't be read`)
+			);
+			await waitUntil('the note about the songs', async () =>
+				(await texts(MESSAGES))[0]?.includes('already in the list')
+			);
+		} finally {
+			await chmod(locked, 0o755);
+			await rm(locked, { recursive: true });
+		}
+		assert.equal((await page('', 0)).total, 3);
 	});
 
 	it('pages through a long list, drawing only the rows in view', async () => {

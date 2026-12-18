@@ -43,7 +43,7 @@
 	type Target = { kind: 'line'; line: number; beforeEntryId: number | null } | { kind: 'outline' };
 
 	const pages = new ItemPages((text, offset) => host.page(text, offset));
-	const tracker = new ImportTracker(showFinished);
+	const tracker = new ImportTracker(showFinished, showUnreadable);
 	const numbers = new Intl.NumberFormat(getLocale());
 
 	let searchText = $state('');
@@ -211,6 +211,13 @@
 			tracker.notStopped(importId);
 			say(addErrorTexts(err), true);
 		});
+	}
+
+	function showUnreadable(folders: string[]) {
+		say(
+			folders.map((path) => m.library_unreadable({ path })),
+			true
+		);
 	}
 
 	function showFinished({ total: added, alreadyThere }: FinishedImport) {

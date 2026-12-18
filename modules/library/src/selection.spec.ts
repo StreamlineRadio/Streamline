@@ -83,13 +83,4 @@ describe('Selection', () => {
 		expect(selection.ids).toEqual([10]);
 		expect(selection.anchor).toBeNull();
 	});
-
-	it('takes rows out of the selection', () => {
-		const selection = new Selection();
-		selection.selectAll([1, 2, 3, 4]);
-
-		selection.drop([2, 4, 99]);
-
-		expect(selection.ids).toEqual([1, 3]);
-	});
 });

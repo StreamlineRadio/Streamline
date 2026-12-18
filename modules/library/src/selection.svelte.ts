@@ -46,11 +46,6 @@ export class Selection {
 		this.anchor = 0;
 	}
 
-	/** Takes these rows out of the selection. */
-	drop(entryIds: number[]) {
-		for (const entryId of entryIds) this.#ids.delete(entryId);
-	}
-
 	clear() {
 		this.#ids.clear();
 		this.anchor = null;

@@ -614,8 +614,8 @@ mod tests {
     use streamline_db::song_id;
 
     use super::{
-        DeleteFailure, DeleteMode, DeleteReport, LocateError, Located, delete_failure,
-        is_network_path,
+        Checks, DeleteFailure, DeleteMode, DeleteReport, LocateError, Located, Work,
+        delete_failure, is_network_path,
     };
     use crate::SearchQuery;
     use crate::testing::TestLibrary;
@@ -919,6 +919,8 @@ mod tests {
         let test = with_files(&["a.mp3", "b.mp3"]);
         fs::remove_file(test.path("b.mp3")).unwrap();
         let deck = test.read_gate.deck_busy();
+        test.library.check_files(&[item(&test, "a.mp3")]).unwrap();
+        wait_until_taken(&test);
         test.library.check_all_files().unwrap();
         let asked = [item(&test, "b.mp3")];
 
@@ -941,6 +943,7 @@ mod tests {
         // A deck that loads holds every read, as a slow disk does.
         let deck = test.read_gate.deck_busy();
         test.library.check_files(&[item(&test, "a.mp3")]).unwrap();
+        wait_until_taken(&test);
         test.library.check_files(&[item(&test, "b.mp3")]).unwrap();
 
         let page = test
@@ -958,7 +961,7 @@ mod tests {
             let checks = test.library.shared.checks();
             assert!(checks.runner);
             // The first check waits for the disk, and the second waits behind it.
-            assert!(checks.waiting.len() <= 1);
+            assert_eq!(checks.waiting.len(), 1);
         }
         drop(deck);
         test.wait_until_checks_done();
@@ -1003,6 +1006,18 @@ mod tests {
         assert_eq!(test.library.shared.checks().waiting.len(), 1);
         drop(deck);
         test.wait_until_checks_done();
+    }
+
+    #[test]
+    fn items_asked_for_come_before_check_all() {
+        let mut checks = Checks {
+            waiting: ["b".to_owned()].into(),
+            all: true,
+            ..Checks::default()
+        };
+
+        assert!(matches!(checks.next(), Some(Work::Items(ids)) if ids == ["b"]));
+        assert!(matches!(checks.next(), Some(Work::All { after: None })));
     }
 
     /// Waits until the runner took the waiting item and blocks on the busy deck.
@@ -1185,14 +1200,15 @@ mod tests {
         test.library
             .add_entries(&rock, 0, &[new.clone(), new.clone()])
             .unwrap();
-        test.write(|conn| {
+        let (old_id, new_id) = (old.clone(), new.clone());
+        test.write(move |conn| {
             conn.execute(
-                "UPDATE songs SET play_count = 2 WHERE path LIKE '%old/a.mp3'",
-                [],
+                "UPDATE songs SET play_count = 2 WHERE id = ?1",
+                [old_id.as_str()],
             )?;
             conn.execute(
-                "UPDATE songs SET play_count = 3 WHERE path LIKE '%new/a.mp3'",
-                [],
+                "UPDATE songs SET play_count = 3 WHERE id = ?1",
+                [new_id.as_str()],
             )?;
             Ok(())
         });

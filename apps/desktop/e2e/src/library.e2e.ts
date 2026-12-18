@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
@@ -9,6 +9,10 @@ import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const SONG_SECONDS = 30;
+const SHORT_SONG_SECONDS = 0.05;
+const ROW_HEIGHT = 44;
+const PAGE_SIZE = 200;
+const STALL_MS = 8_000;
 
 const moduleWindow = (moduleId: string, x: number, zIndex: number) => ({
 	id: `${moduleId}-a`,
@@ -17,15 +21,30 @@ const moduleWindow = (moduleId: string, x: number, zIndex: number) => ({
 	x,
 	y: 20,
 	width: 380,
-	height: 320,
+	height: 420,
 	zIndex,
 	minimized: false,
 	settingsJson: '{}'
 });
 
+interface Item {
+	entryId: number;
+	songId: string;
+	title: string;
+}
+
+interface Page {
+	items: Item[];
+	total: number;
+}
+
+type Place = { x: number; y: number; width: number; height: number };
+
 describe('the library in the app', () => {
 	let app: RunningApp;
 	let music: string;
+	let bulk: string;
+	let many: string;
 
 	const storeState = async (instance: string, storeInterface: string) => {
 		const entries = await app.inspect.call<unknown>('store_dump');
@@ -41,11 +60,21 @@ describe('the library in the app', () => {
 	};
 
 	const deckState = () => storeState('deck', 'streamline:deck@1');
+	const imports = async () => {
+		const { imports: running } = await storeState('library', 'streamline:library@1');
+		return Array.isArray(running) ? running : [];
+	};
 
 	const deckTitle = async () => {
 		const { currentSong } = await deckState();
 		return isRecord(currentSong) ? currentSong.title : null;
 	};
+
+	const page = (text: string, offset: number) =>
+		app.inspect.call<Page>('rpc', { command: 'library_page', args: { text, offset } });
+
+	const add = (paths: string[], beforeEntryId: number | null = null) =>
+		app.inspect.call('rpc', { command: 'library_add', args: { paths, beforeEntryId } });
 
 	/** The text of every element that matches, such as of every row in the list of songs. */
 	const texts = (selector: string) =>
@@ -54,7 +83,11 @@ describe('the library in the app', () => {
 			selector
 		);
 
-	const SONGS = 'ul[aria-label="Songs"] li';
+	const LIBRARY = '[aria-label="library"]';
+	const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
+	const MESSAGES = `${LIBRARY} [role="status"]`;
+	const STATUS = `${LIBRARY} [data-library-status]`;
+	const STATUS_TEXT = `${STATUS} p`;
 
 	const waitForSongs = (...titles: string[]) =>
 		waitUntil(`the songs ${titles.join(', ')}`, async () => {
@@ -63,6 +96,17 @@ describe('the library in the app', () => {
 				rows.length === titles.length && rows.every((row, index) => row.startsWith(titles[index]))
 			);
 		});
+
+	const waitForFirstSongs = (...titles: string[]) =>
+		waitUntil(`the songs ${titles.join(', ')} at the top`, async () => {
+			const rows = await texts(SONGS);
+			return titles.every((title, index) => rows[index]?.startsWith(title));
+		});
+
+	const waitForStatus = (expected: RegExp) =>
+		waitUntil(`the status ${expected}`, async () =>
+			expected.test((await texts(STATUS_TEXT))[0] ?? '')
+		);
 
 	const doubleClickSong = async (title: string) => {
 		const middle = await app.ui.executeScript<{ x: number; y: number }>(
@@ -76,16 +120,51 @@ describe('the library in the app', () => {
 		await app.ui.doubleClick(middle);
 	};
 
-	const addSong = (title: string) =>
-		writeFile(path.join(music, `${title}.wav`), silentWav(SONG_SECONDS));
+	const scrollListTo = (scrollTop: number) =>
+		app.ui.executeScript(
+			`document.querySelector(arguments[0]).scrollTop = arguments[1]; return null;`,
+			`${LIBRARY} [data-library-list]`,
+			scrollTop
+		);
+
+	/** Where the controls of the window are: they must not move when a message or the progress comes and goes. */
+	const places = () =>
+		app.ui.executeScript<Record<string, Place>>(
+			`const place = (selector) => {
+				const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+				return { x, y, width, height };
+			};
+			return {
+				search: place(arguments[0] + ' input[type="search"]'),
+				addFiles: place(arguments[0] + ' button[title="Add files"]'),
+				addFolder: place(arguments[0] + ' button[title="Add a folder"]'),
+				list: place(arguments[0] + ' [data-library-list]'),
+				firstRow: place(arguments[0] + ' ul[aria-label="Songs"] li'),
+				messages: place(arguments[0] + ' [role="status"]'),
+				status: place(arguments[0] + ' [data-library-status]')
+			};`,
+			LIBRARY
+		);
+
+	const writeSongs = async (folder: string, count: number) => {
+		await mkdir(folder);
+		const song = silentWav(SHORT_SONG_SECONDS);
+		for (let index = 0; index < count; index++) {
+			await writeFile(path.join(folder, `file-${String(index).padStart(4, '0')}.wav`), song);
+		}
+	};
 
 	before(
 		async () => {
 			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null' } });
 			music = path.join(app.dataDir, 'music');
+			bulk = path.join(app.dataDir, 'bulk');
+			many = path.join(app.dataDir, 'many');
 			await mkdir(music);
-			await addSong('Help');
-			await addSong('Yesterday');
+			await writeFile(path.join(music, 'Help.wav'), silentWav(SONG_SECONDS));
+			await writeFile(path.join(music, 'Yesterday.wav'), silentWav(SONG_SECONDS));
+			await writeSongs(many, PAGE_SIZE + 50);
+			await writeSongs(bulk, 1_000);
 			await waitUntil(
 				'the heading',
 				async () => (await app.ui.text('h1')) === 'Streamline',
@@ -107,41 +186,47 @@ describe('the library in the app', () => {
 			await app.ui.executeScript('location.reload(); return null;');
 			await waitUntil(
 				'the empty library',
-				async () => (await texts('[aria-label="library"]'))[0]?.includes('No songs yet'),
+				async () => (await texts(LIBRARY))[0]?.includes('No songs yet'),
 				SHELL_TIMEOUT_MS
 			);
 		},
-		{ timeout: 120_000 }
+		{ timeout: 180_000 }
 	);
 
 	after(async () => {
 		await app?.stop();
 	});
 
-	it('refuses a folder that is not there', async () => {
-		await assert.rejects(
-			app.inspect.call('rpc', {
-				command: 'library_add_folder',
-				args: { path: path.join(music, 'nowhere') }
-			}),
-			/notAFolder/
-		);
+	it('refuses a path that is not there, and adds nothing', async () => {
+		await assert.rejects(add([path.join(music, 'nowhere')]), /notFound/);
+
+		assert.equal((await page('', 0)).total, 0);
 	});
 
-	it('scans a folder that is added, and lists its songs', async () => {
-		// The button opens a native folder dialog, which WebDriver can't reach.
-		await app.inspect.call('rpc', { command: 'library_add_folder', args: { path: music } });
+	it('lists the songs of a folder that is added, in path order', async () => {
+		// The buttons open a native dialog, which WebDriver can't reach.
+		await add([music]);
 
 		await waitForSongs('Help', 'Yesterday');
-		const scan = await storeState(music, 'streamline:library-scan@1');
-		assert.deepEqual(scan, { scanning: false, total: 2, scanned: 2 });
-		assert.deepEqual(await texts('ul[aria-label="Folders"] li'), [`music ${music}`]);
+		await waitForStatus(/^2 songs$/);
+		assert.deepEqual(await imports(), []);
+	});
+
+	it('adds files at the line above an item', async () => {
+		const zebra = path.join(app.dataDir, 'Zebra.wav');
+		await writeFile(zebra, silentWav(SONG_SECONDS));
+		const { items } = await page('', 0);
+
+		await add([zebra], items[1].entryId);
+
+		await waitForSongs('Help', 'Zebra', 'Yesterday');
 	});
 
 	it('finds songs while the user types', async () => {
-		await app.ui.type('input[type="search"]', 'yester');
+		await app.ui.type(`${LIBRARY} input[type="search"]`, 'yester');
 
 		await waitForSongs('Yesterday');
+		await waitForStatus(/^1 song$/);
 	});
 
 	it('loads a double-clicked song into the deck, which waits at its start', async () => {
@@ -152,35 +237,75 @@ describe('the library in the app', () => {
 		assert.equal((await deckState()).isPlaying, false);
 	});
 
-	it('says in the library that a playing deck does not load another song', async () => {
+	it('keeps the controls in place when the deck refuses a song and the library says so', async () => {
 		await app.ui.click('button[title="Play"]:enabled');
 		await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);
+		const before = await places();
 
 		await doubleClickSong('Yesterday');
 
 		await waitUntil('the refusal', async () =>
-			(await texts('[aria-label="library"] [role="alert"]'))[0]?.includes('The deck is playing')
+			(await texts(MESSAGES))[0]?.includes('The deck is playing')
 		);
+		assert.deepEqual(await places(), before);
 		assert.equal((await deckState()).isPlaying, true);
+
+		await app.ui.click(`${LIBRARY} button[title="Dismiss"]`);
+		await waitUntil('the message to go', async () => (await texts(MESSAGES))[0] === '');
+		assert.deepEqual(await places(), before);
 	});
 
-	it('finds a new song once the folder is scanned again', async () => {
-		await addSong('Yesterday Once More');
-
-		await app.ui.click('button[title="Scan again"]');
-
-		await waitForSongs('Yesterday', 'Yesterday Once More');
-	});
-
-	it('takes a removed folder and its songs out of the library, and leaves the files', async () => {
-		await app.ui.click('button[title="Remove"]');
-		await app.ui.click('[role="dialog"] button.bg-danger-700');
-
-		await waitUntil('the folder to go', async () =>
-			(await texts('[aria-label="library"]'))[0]?.includes('No songs match')
+	it('pages through a long list, drawing only the rows in view', async () => {
+		await app.ui.executeScript(
+			`const search = document.querySelector(arguments[0] + ' input[type="search"]');
+			search.value = ''; search.dispatchEvent(new Event('input', { bubbles: true })); return null;`,
+			LIBRARY
 		);
-		assert.deepEqual(await texts('ul[aria-label="Folders"] li'), []);
-		await access(path.join(music, 'Help.wav'));
-		assert.equal(await deckTitle(), 'Yesterday');
+		await waitForSongs('Help', 'Zebra', 'Yesterday');
+		await add([many]);
+		await waitForStatus(/^253 songs$/);
+
+		await scrollListTo(PAGE_SIZE * ROW_HEIGHT);
+
+		await waitUntil('the rows of the second page', async () => {
+			const rows = await texts(SONGS);
+			return rows.some((row) => row.startsWith(`file-${String(PAGE_SIZE - 3).padStart(4, '0')}`));
+		});
+		assert.ok((await texts(SONGS)).length <= 20, 'only the rows in view are in the page');
+
+		await scrollListTo(1_000_000);
+
+		await waitUntil('the last row', async () => {
+			const rows = await texts(SONGS);
+			return rows.at(-1)?.startsWith(`file-${String(PAGE_SIZE + 49).padStart(4, '0')}`);
+		});
+		assert.deepEqual(await imports(), []);
+	});
+
+	it('shows how far an add is and keeps everything in place, until "Stop" ends it', async () => {
+		await scrollListTo(0);
+		await waitForFirstSongs('Help', 'Zebra', 'Yesterday', 'file-0000', 'file-0001');
+		const idle = await places();
+
+		await add([bulk]);
+		await app.inspect.call('stall_db_writer', { ms: STALL_MS });
+
+		await waitUntil(
+			'the progress',
+			async () => /^Adding [\d,]+ of 1,000$/.test((await texts(STATUS_TEXT))[0] ?? ''),
+			SHELL_TIMEOUT_MS
+		);
+		assert.deepEqual(await places(), idle);
+
+		await app.ui.click(`${STATUS} button`);
+
+		await waitUntil('the add to end', async () => (await imports()).length === 0, STALL_MS * 3);
+		await waitUntil('the status without progress', async () => {
+			const [status] = await texts(STATUS_TEXT);
+			return /^\d[\d,]* songs$/.test(status ?? '');
+		});
+		const { total } = await page('', 0);
+		assert.ok(total >= 253 && total < 253 + 1_000, `${total} songs: the add stopped part way`);
+		assert.deepEqual(await places(), idle);
 	});
 });

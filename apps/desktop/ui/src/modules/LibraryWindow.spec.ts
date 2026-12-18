@@ -107,7 +107,7 @@ describe('LibraryWindow', () => {
 		commands.storeSubscribe.mockImplementation(async (onMessage, onLive) => {
 			subscriptions.push({ onMessage, onLive });
 		});
-		commands.libraryPage.mockImplementation(async (_text: string, offset: number) => ({
+		commands.libraryPage.mockImplementation(async (_folderId: string, _text: string, offset: number) => ({
 			items: [entry(offset), entry(offset + 1, { title: 'So What', artist: 'Miles Davis' })],
 			total: 2
 		}));
@@ -145,7 +145,7 @@ describe('LibraryWindow', () => {
 
 		expect(await screen.findByRole('button', { name: /So What/ })).toHaveTextContent('Miles Davis');
 
-		expect(commands.libraryPage).toHaveBeenCalledExactlyOnceWith('', 0);
+		expect(commands.libraryPage).toHaveBeenCalledExactlyOnceWith('all-media', '', 0);
 	});
 
 	it('lists again when the host says the library changed, and not for every store message', async () => {
@@ -186,7 +186,13 @@ describe('LibraryWindow', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Add files' }));
 
 		await vi.waitFor(() =>
-			expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith(['/music/a.mp3'], null)
+			expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith({
+				paths: ['/music/a.mp3'],
+				folderId: 'all-media',
+				beforeEntryId: null,
+				keepSubfolders: false,
+				choices: []
+			})
 		);
 		const [filters, multiple] = commands.pickFiles.mock.calls[0];
 		expect(multiple).toBe(true);
@@ -214,7 +220,13 @@ describe('LibraryWindow', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
 
 		await vi.waitFor(() =>
-			expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith(['/music/a', '/music/b'], null)
+			expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith({
+				paths: ['/music/a', '/music/b'],
+				folderId: 'all-media',
+				beforeEntryId: null,
+				keepSubfolders: false,
+				choices: []
+			})
 		);
 		expect(commands.pickFolders).toHaveBeenCalledExactlyOnceWith(true);
 	});
@@ -275,7 +287,13 @@ describe('LibraryWindow', () => {
 			payload: { paths: ['/music/a.mp3'], x: 20, y: LIST_TOP + ROW_HEIGHT + 3, shift: false }
 		});
 
-		expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith(['/music/a.mp3'], 2);
+		expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith({
+				paths: ['/music/a.mp3'],
+				folderId: 'all-media',
+				beforeEntryId: 2,
+				keepSubfolders: false,
+				choices: []
+			});
 	});
 
 	it('shows the line where the host says the files are dragged', async () => {
@@ -320,7 +338,7 @@ describe('LibraryWindow', () => {
 		send(libraryPatch({ undoSortFolderId: 'all-media' }));
 		expect(await screen.findByRole('button', { name: 'Undo' })).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
-		expect(commands.libraryUndoSort).toHaveBeenCalledOnce();
+		expect(commands.libraryUndoSort).toHaveBeenCalledExactlyOnceWith('all-media');
 		send(libraryPatch({ undoSortFolderId: null }));
 
 		await vi.waitFor(() =>
@@ -345,7 +363,7 @@ describe('LibraryWindow', () => {
 		await fireEvent.click(screen.getByRole('menuitem', { name: 'File name' }));
 		await fireEvent.click(screen.getByRole('menuitem', { name: 'Descending' }));
 
-		expect(commands.librarySort).toHaveBeenCalledExactlyOnceWith('fileName', 'descending');
+		expect(commands.librarySort).toHaveBeenCalledExactlyOnceWith('all-media', 'fileName', 'descending');
 	});
 
 	it('removes the selected entries from the library after asking', async () => {
@@ -362,6 +380,6 @@ describe('LibraryWindow', () => {
 			within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove from the library' })
 		);
 
-		await vi.waitFor(() => expect(commands.libraryRemove).toHaveBeenCalledExactlyOnceWith([1, 2]));
+		await vi.waitFor(() => expect(commands.libraryRemove).toHaveBeenCalledExactlyOnceWith('all-media', [1, 2]));
 	});
 });

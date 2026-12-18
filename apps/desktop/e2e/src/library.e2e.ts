@@ -18,6 +18,7 @@ const STALL_MS = 8_000;
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null' };
 /** The key code of Enter for WebDriver. */
 const ENTER = '\uE007';
+const ALL_MEDIA = 'all-media';
 
 const moduleWindow = (moduleId: string, x: number, zIndex: number) => ({
 	id: `${moduleId}-a`,
@@ -76,10 +77,18 @@ describe('the library in the app', () => {
 	};
 
 	const page = (text: string, offset: number) =>
-		app.inspect.call<Page>('rpc', { command: 'library_page', args: { text, offset } });
+		app.inspect.call<Page>('rpc', {
+			command: 'library_page',
+			args: { folderId: ALL_MEDIA, text, offset }
+		});
 
 	const addUnhanded = (paths: string[], beforeEntryId: number | null = null) =>
-		app.inspect.call('rpc', { command: 'library_add', args: { paths, beforeEntryId } });
+		app.inspect.call('rpc', {
+			command: 'library_add',
+			args: {
+				request: { paths, folderId: ALL_MEDIA, beforeEntryId, keepSubfolders: false, choices: [] }
+			}
+		});
 
 	/** The buttons open a native dialog, which WebDriver can't reach, so the paths come as a drop. */
 	const add = async (paths: string[], beforeEntryId: number | null = null) => {

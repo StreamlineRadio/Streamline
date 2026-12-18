@@ -22,14 +22,23 @@
 		pickFiles: () =>
 			commands.pickFiles([{ name: m.library_song_files(), extensions: SONG_EXTENSIONS }], true),
 		pickFolders: () => commands.pickFolders(true),
-		page: (text, offset) => commands.libraryPage(text, offset),
-		add: async (paths, beforeEntryId) => (await commands.libraryAdd(paths, beforeEntryId)).skipped,
+		page: (text, offset) => commands.libraryPage(ALL_MEDIA, text, offset),
+		add: async (paths, beforeEntryId) =>
+			(
+				await commands.libraryAdd({
+					paths,
+					folderId: ALL_MEDIA,
+					beforeEntryId,
+					keepSubfolders: false,
+					choices: []
+				})
+			).skipped,
 		stopImport: (importId) => commands.libraryStopImport(importId),
-		entryIds: (text, offset, count) => commands.libraryEntryIds(text, offset, count),
-		move: (entryIds, line) => commands.libraryMove(entryIds, line),
-		sort: (field, direction) => commands.librarySort(field, direction),
-		undoSort: () => commands.libraryUndoSort(),
-		remove: (entryIds) => commands.libraryRemove(entryIds),
+		entryIds: (text, offset, count) => commands.libraryEntryIds(ALL_MEDIA, text, offset, count),
+		move: (entryIds, line) => commands.libraryMove(ALL_MEDIA, entryIds, ALL_MEDIA, line),
+		sort: (field, direction) => commands.librarySort(ALL_MEDIA, field, direction),
+		undoSort: () => commands.libraryUndoSort(ALL_MEDIA),
+		remove: (entryIds) => commands.libraryRemove(ALL_MEDIA, entryIds),
 		loadSong: (songId) => commands.deckLoad(songId),
 		onImports: (listener) =>
 			store.onState(LIBRARY_INSTANCE, LIBRARY_INTERFACE, (state) =>

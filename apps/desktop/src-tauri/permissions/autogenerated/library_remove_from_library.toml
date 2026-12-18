@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-remove-from-library"
+description = "Enables the library_remove_from_library command without any pre-configured scope."
+commands.allow = ["library_remove_from_library"]
+
+[[permission]]
+identifier = "deny-library-remove-from-library"
+description = "Denies the library_remove_from_library command without any pre-configured scope."
+commands.deny = ["library_remove_from_library"]

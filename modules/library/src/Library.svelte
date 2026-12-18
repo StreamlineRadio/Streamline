@@ -56,6 +56,9 @@
 		{ field: 'fileName', label: () => m.library_sort_file_name() },
 		{ field: 'dateAddedToLibrary', label: () => m.library_sort_date_added() }
 	];
+	/** A selected song and the row it is in. */
+	type SelectedRow = { index: number; entryId: number };
+
 	/** Where files dropped now would land: at a line of the list, or at the bottom of it. */
 	type Target = { kind: 'line'; line: number; beforeEntryId: number | null } | { kind: 'outline' };
 
@@ -475,22 +478,32 @@
 		}
 	}
 
-	/** The first and last row of these entries, from the pages when they hold them all, else from the host. */
-	async function boundsOf(
-		entryIds: number[]
-	): Promise<{ first: number; last: number } | undefined> {
+	/** The rows of the selected entries from the top down, from the pages when they hold them all, else from the host. */
+	async function rowsOfSelection(): Promise<SelectedRow[] | undefined> {
+		const entryIds = selection.ids;
 		if (entryIds.length <= PAGE_SIZE) {
-			const places = entryIds
-				.map((entryId) => pages.indexOf(entryId))
-				.filter((index) => index !== undefined);
-			if (places.length === entryIds.length) {
-				return { first: Math.min(...places), last: Math.max(...places) };
-			}
+			const rows = entryIds.flatMap((entryId) => {
+				const index = pages.indexOf(entryId);
+				return index === undefined ? [] : [{ index, entryId }];
+			});
+			if (rows.length === entryIds.length) return rows.sort((a, b) => a.index - b.index);
 		}
 		const everyEntry = await entryIdsBetween(0, total - 1);
 		const wanted = new Set(entryIds);
-		const places = everyEntry?.flatMap((entryId, index) => (wanted.has(entryId) ? [index] : []));
-		return places?.length ? { first: places[0], last: places[places.length - 1] } : undefined;
+		return everyEntry?.flatMap((entryId, index) =>
+			wanted.has(entryId) ? [{ index, entryId }] : []
+		);
+	}
+
+	/** The rows that sit next to each other, as one group each. */
+	function groupsOf(rows: SelectedRow[]): SelectedRow[][] {
+		const groups: SelectedRow[][] = [];
+		for (const row of rows) {
+			const group = groups[groups.length - 1];
+			if (group && group[group.length - 1].index === row.index - 1) group.push(row);
+			else groups.push([row]);
+		}
+		return groups;
 	}
 
 	function revealRow(index: number) {
@@ -503,21 +516,38 @@
 		}
 	}
 
-	/** Alt+Up or Down moves the selected songs one place, as a drag to the line beside that place does. */
+	/**
+	 * Alt+Up or Down moves every selected song one place, so the gaps between them stay. Songs that
+	 * sit next to each other move together, and the songs against the top or bottom stay where they are.
+	 */
 	async function moveSelectionByOne(step: 1 | -1) {
 		if (hasSearchText || selection.size === 0 || isMovingWithKeys) return;
 		isMovingWithKeys = true;
 		try {
-			const entryIds = selection.ids;
-			const bounds = await boundsOf(entryIds);
-			if (!bounds) return;
-			const line = step === -1 ? bounds.first - 1 : bounds.last + 2;
-			if (line < 0 || line > total) return;
-			if (!(await moveSelected(entryIds, line))) return;
-			const movedTo = step === -1 ? bounds.first - 1 : bounds.last + 1;
-			revealRow(movedTo);
+			const version = selection.version;
+			const rows = await rowsOfSelection();
+			if (!rows || selection.version !== version) return;
+			const groups = groupsOf(rows).filter((group) =>
+				step === -1 ? group[0].index > 0 : group[group.length - 1].index < total - 1
+			);
+			for (const group of groups) {
+				const line = step === -1 ? group[0].index - 1 : group[group.length - 1].index + 2;
+				if (
+					!(await moveSelected(
+						group.map((row) => row.entryId),
+						line
+					))
+				)
+					return;
+			}
+			if (groups.length === 0) return;
+			const lastGroup = groups[groups.length - 1];
+			const lead = step === -1 ? groups[0][0] : lastGroup[lastGroup.length - 1];
+			revealRow(lead.index + step);
 			await tick();
-			listElement?.querySelector<HTMLElement>(`li[data-index="${movedTo}"] button`)?.focus();
+			listElement
+				?.querySelector<HTMLElement>(`li[data-index="${lead.index + step}"] button`)
+				?.focus();
 		} finally {
 			isMovingWithKeys = false;
 		}

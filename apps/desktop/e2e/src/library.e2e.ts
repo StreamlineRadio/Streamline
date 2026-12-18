@@ -194,6 +194,38 @@ describe('the library in the app', () => {
 			LINE
 		);
 
+	/**
+	 * Presses a pointer at `from` and moves it to `to`, with pointer events that the page dispatches
+	 * itself, and gives back what lets go of it. The mouse of the display is not used: the apps of
+	 * the other test files run at the same time on the same display, and when their windows open or
+	 * close, the mouse moves the pointer of a drag that is held for a while.
+	 */
+	const dragTo = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
+		const dispatch = (type: string, at: { x: number; y: number }) =>
+			app.ui.executeScript(
+				`const [type, x, y] = arguments;
+				const target = document.elementFromPoint(x, y) ?? document;
+				target.dispatchEvent(new PointerEvent(type, {
+					bubbles: true, cancelable: true, composed: true, view: window,
+					pointerId: 7, pointerType: 'mouse', isPrimary: true,
+					button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y
+				}));
+				return null;`,
+				type,
+				at.x,
+				at.y
+			);
+		const STEPS = 10;
+		await dispatch('pointerdown', from);
+		for (let step = 1; step <= STEPS; step++) {
+			await dispatch('pointermove', {
+				x: from.x + ((to.x - from.x) * step) / STEPS,
+				y: from.y + ((to.y - from.y) * step) / STEPS
+			});
+		}
+		return () => dispatch('pointerup', to);
+	};
+
 	const listPlace = () =>
 		app.ui.executeScript<Place & { scrollTop: number }>(
 			`const list = document.querySelector(arguments[0]);
@@ -462,7 +494,7 @@ describe('the library in the app', () => {
 		const below = await rowMiddle('file-0001');
 		const to = { x: below.x, y: below.y + ROW_HEIGHT / 2 };
 
-		const dragging = app.ui.drag(from, to, 2_000);
+		const drop = await dragTo(from, to);
 		try {
 			const line = await waitUntil('the line', lineAt);
 			assert.ok(Math.abs(line.y - to.y) <= 3, `the line is at ${line.y}, not at ${to.y}`);
@@ -473,7 +505,7 @@ describe('the library in the app', () => {
 			assert.deepEqual(during.firstRow, before.firstRow);
 			assert.deepEqual(during.status, before.status);
 		} finally {
-			await dragging;
+			await drop();
 		}
 
 		const moved = ['Zebra', 'Yesterday', 'file-0000', 'file-0001', 'Help', 'file-0002'];
@@ -488,7 +520,11 @@ describe('the library in the app', () => {
 		await waitForSelected('Zebra', 'file-0000');
 		const below = await rowMiddle('Help');
 
-		await app.ui.drag(await rowMiddle('file-0000'), { x: below.x, y: below.y + ROW_HEIGHT / 2 });
+		const drop = await dragTo(await rowMiddle('file-0000'), {
+			x: below.x,
+			y: below.y + ROW_HEIGHT / 2
+		});
+		await drop();
 
 		const moved = ['Yesterday', 'file-0001', 'Help', 'Zebra', 'file-0000', 'file-0002'];
 		await waitForFirstSongs(...moved);
@@ -515,7 +551,7 @@ describe('the library in the app', () => {
 		const first = (await firstTitles(1))[0];
 		const to = { x: list.x + list.width / 2, y: list.y + list.height - 6 };
 
-		const dragging = app.ui.drag(await rowMiddle(first), to, 3_000);
+		const drop = await dragTo(await rowMiddle(first), to);
 		try {
 			const firstLine = await waitUntil('the line at the bottom', async () => {
 				const line = await lineAt();
@@ -530,7 +566,7 @@ describe('the library in the app', () => {
 			);
 			assert.ok((await listPlace()).scrollTop > scrolled);
 		} finally {
-			await dragging;
+			await drop();
 		}
 
 		await waitUntil('the song to be moved down', async () => (await firstTitles(1))[0] !== first);

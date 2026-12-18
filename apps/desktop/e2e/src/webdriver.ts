@@ -63,16 +63,8 @@ export class Session {
 		await send('POST', `${this.#url}/element/${await this.#find(selector)}/value`, { text });
 	}
 
-	/**
-	 * Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. With
-	 * `holdMs` the pointer rests at `to` for that long before it lets go. Not awaiting the answer
-	 * leaves time to look at the page while the button is down.
-	 */
-	async drag(
-		from: { x: number; y: number },
-		to: { x: number; y: number },
-		holdMs = 0
-	): Promise<void> {
+	/** Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. */
+	async drag(from: { x: number; y: number }, to: { x: number; y: number }): Promise<void> {
 		await send('POST', `${this.#url}/actions`, {
 			actions: [
 				{
@@ -84,7 +76,6 @@ export class Session {
 						{ type: 'pointerDown', button: 0 },
 						{ type: 'pause', duration: 100 },
 						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) },
-						{ type: 'pause', duration: holdMs },
 						{ type: 'pointerUp', button: 0 }
 					]
 				}

@@ -1,4 +1,5 @@
 const ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
+const MODIFIER_KEYS = { ctrl: '\uE009', shift: '\uE008' };
 const REQUEST_TIMEOUT_MS = 60_000;
 
 interface ErrorValue {
@@ -62,8 +63,16 @@ export class Session {
 		await send('POST', `${this.#url}/element/${await this.#find(selector)}/value`, { text });
 	}
 
-	/** Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. */
-	async drag(from: { x: number; y: number }, to: { x: number; y: number }): Promise<void> {
+	/**
+	 * Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. With
+	 * `holdMs` the pointer rests at `to` for that long before it lets go. Not awaiting the answer
+	 * leaves time to look at the page while the button is down.
+	 */
+	async drag(
+		from: { x: number; y: number },
+		to: { x: number; y: number },
+		holdMs = 0
+	): Promise<void> {
 		await send('POST', `${this.#url}/actions`, {
 			actions: [
 				{
@@ -75,9 +84,50 @@ export class Session {
 						{ type: 'pointerDown', button: 0 },
 						{ type: 'pause', duration: 100 },
 						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) },
+						{ type: 'pause', duration: holdMs },
 						{ type: 'pointerUp', button: 0 }
 					]
 				}
+			]
+		});
+	}
+
+	/**
+	 * Presses and releases a mouse button once at `at`, in viewport pixels, with the keys held that
+	 * `modifiers` names. `button` 2 is the right one. WebKitGTK's driver never lets go of the right
+	 * button: after a right click, the page gets no pointer events for the left button any more, so
+	 * only click and keyboard events work.
+	 */
+	async clickAt(
+		at: { x: number; y: number },
+		{
+			button = 0,
+			modifiers = []
+		}: { button?: number; modifiers?: (keyof typeof MODIFIER_KEYS)[] } = {}
+	): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'pointer',
+					id: 'mouse',
+					parameters: { pointerType: 'mouse' },
+					actions: [
+						{ type: 'pointerMove', duration: 0, x: Math.round(at.x), y: Math.round(at.y) },
+						{ type: 'pointerDown', button },
+						{ type: 'pointerUp', button },
+						{ type: 'pause', duration: 0 }
+					]
+				},
+				...modifiers.map((modifier) => ({
+					type: 'key',
+					id: `key-${modifier}`,
+					actions: [
+						{ type: 'keyDown', value: MODIFIER_KEYS[modifier] },
+						{ type: 'pause', duration: 0 },
+						{ type: 'pause', duration: 0 },
+						{ type: 'keyUp', value: MODIFIER_KEYS[modifier] }
+					]
+				}))
 			]
 		});
 	}

@@ -113,6 +113,27 @@ describe('WindowSettings', () => {
 			expect(saveFailure()).toHaveTextContent("Couldn't save the setting. Try again.");
 		});
 
+		it('shows what the window says after two saves in a row fail, not what the setting was at a click', async () => {
+			const failures: Array<(error: Error) => void> = [];
+			onchange.mockImplementation(
+				() => new Promise<void>((_resolve, reject) => failures.push(reject))
+			);
+			vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const showTips = (value: boolean) => ({ settings: [settings[0], { ...settings[1], value }] });
+			const { rerender } = open();
+
+			await fireEvent.click(switchOf('Show tips'));
+			await rerender(showTips(true));
+			await fireEvent.click(switchOf('Show tips'));
+			await rerender(showTips(false));
+			failures[0](new Error('no IPC'));
+			failures[1](new Error('no IPC'));
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			expect(switchOf('Show tips')).not.toBeChecked();
+			expect(saveFailureText()).not.toBe('');
+		});
+
 		it('takes the message away again after a save that works', async () => {
 			onchange.mockRejectedValueOnce(new Error('no IPC'));
 			vi.spyOn(console, 'warn').mockImplementation(() => {});

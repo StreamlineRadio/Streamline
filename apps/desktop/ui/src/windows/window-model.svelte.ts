@@ -4,6 +4,17 @@ import { fitInside, MINIMUM_WINDOW_SIZE, type Rect, type Size } from './geometry
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
 import { mergeSettings, parseSettings } from './window-settings';
 
+/**
+ * The saves of one window that have not answered yet. Each save sends all the settings of its
+ * window, so they go one at a time, and each sends what the last answered save left on disk plus
+ * its own change. A save that fails then never writes a change that an earlier one lost.
+ */
+interface SettingsSaves {
+	lastSave: Promise<unknown>;
+	savedJson: string;
+	changesInOrder: Record<string, unknown>[];
+}
+
 export class WindowModel {
 	windows = $state<ModuleInstance[]>([]);
 	viewport = $state<Size>({ width: 0, height: 0 });
@@ -11,9 +22,7 @@ export class WindowModel {
 	// Snapping shows the window somewhere else than the pointer took it. Following the pointer from
 	// the snapped position instead would never let the window go again.
 	#pointer?: { instanceId: string; rect: Rect };
-	// Each save sends all the settings of its window, so a save may only start once the one before
-	// it has answered and, if that failed, has put its change back. Otherwise it writes that change.
-	#settingsSaves = new SvelteMap<string, Promise<unknown>>();
+	#settingsSaves = new SvelteMap<string, SettingsSaves>();
 	frontId = $derived(
 		this.windows.reduce<ModuleInstance | undefined>(
 			(front, candidate) => (!front || candidate.zIndex >= front.zIndex ? candidate : front),
@@ -106,27 +115,49 @@ export class WindowModel {
 		this.#renumber([...others, moduleWindow]);
 	}
 
+	// The window shows a change at once. A failed save shows the value on disk again, unless a
+	// save that waits has asked for another value of the same setting.
 	#saveSettings(moduleWindow: ModuleInstance, changes: Record<string, unknown>) {
-		const earlierSave = this.#settingsSaves.get(moduleWindow.id) ?? Promise.resolve();
-		const save = earlierSave.then(() => this.#sendSettings(moduleWindow, changes));
-		this.#settingsSaves.set(
-			moduleWindow.id,
-			save.catch(() => {})
-		);
+		let saves = this.#settingsSaves.get(moduleWindow.id);
+		if (!saves) {
+			saves = {
+				lastSave: Promise.resolve(),
+				savedJson: moduleWindow.settingsJson,
+				changesInOrder: []
+			};
+			this.#settingsSaves.set(moduleWindow.id, saves);
+		}
+		const waiting = saves;
+		waiting.changesInOrder.push(changes);
+		moduleWindow.settingsJson = mergeSettings(moduleWindow.settingsJson, changes);
+		const save = waiting.lastSave.then(() => this.#sendSettings(moduleWindow, waiting, changes));
+		waiting.lastSave = save.catch(() => {});
 		return save;
 	}
 
-	async #sendSettings(moduleWindow: ModuleInstance, changes: Record<string, unknown>) {
-		const before = parseSettings(moduleWindow.settingsJson);
-		moduleWindow.settingsJson = mergeSettings(moduleWindow.settingsJson, changes);
+	async #sendSettings(
+		moduleWindow: ModuleInstance,
+		saves: SettingsSaves,
+		changes: Record<string, unknown>
+	) {
+		const settingsJson = mergeSettings(saves.savedJson, changes);
 		try {
-			await commands.layoutUpdateInstance(moduleWindow.id, {
-				settingsJson: moduleWindow.settingsJson
-			});
+			await commands.layoutUpdateInstance(moduleWindow.id, { settingsJson });
+			saves.savedJson = settingsJson;
 		} catch (err) {
-			const previous = Object.fromEntries(Object.keys(changes).map((key) => [key, before[key]]));
-			moduleWindow.settingsJson = mergeSettings(moduleWindow.settingsJson, previous);
+			const [, ...laterChanges] = saves.changesInOrder;
+			const onDisk = parseSettings(saves.savedJson);
+			const lost = Object.keys(changes).filter(
+				(key) => !laterChanges.some((later) => key in later)
+			);
+			moduleWindow.settingsJson = mergeSettings(
+				moduleWindow.settingsJson,
+				Object.fromEntries(lost.map((key) => [key, onDisk[key]]))
+			);
 			throw err;
+		} finally {
+			saves.changesInOrder.shift();
+			if (saves.changesInOrder.length === 0) this.#settingsSaves.delete(moduleWindow.id);
 		}
 	}
 

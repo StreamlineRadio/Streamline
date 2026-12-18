@@ -547,7 +547,6 @@ describe('WindowModel', () => {
 			layoutUpdateInstance.mockReturnValue(new Promise(() => {}));
 
 			void model.saveSettings(['a'], { askBeforeRemoving: false });
-			await Promise.resolve();
 
 			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: false });
 		});
@@ -716,6 +715,58 @@ describe('WindowModel', () => {
 
 				expect(JSON.parse(disk.b)).toEqual({ showTips: true });
 				expect(JSON.parse(windowOf(model, 'b').settingsJson)).toEqual({ showTips: true });
+			});
+
+			it('shows a change at once while the save before it waits for its answer', async () => {
+				const model = await modelWith(instance('a'));
+				unansweredSave();
+
+				void model.saveSettings(['a'], { askBeforeRemoving: false });
+				void model.saveSettings(['a'], { showTips: true });
+
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({
+					askBeforeRemoving: false,
+					showTips: true
+				});
+			});
+
+			it('keeps what a later save of the same setting asked for while the save before it fails', async () => {
+				const model = await modelWith(
+					instance('a', { settingsJson: '{"askBeforeRemoving":false}' })
+				);
+				const first = unansweredSave();
+				const second = unansweredSave();
+
+				const firstSave = model.saveSettings(['a'], { askBeforeRemoving: true });
+				const secondSave = model.saveSettings(['a'], { askBeforeRemoving: false });
+				const thirdSave = model.saveSettings(['a'], { askBeforeRemoving: true });
+				first.fail();
+				await expect(firstSave).rejects.toThrow('no IPC');
+
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: true });
+
+				second.succeed();
+				await Promise.all([secondSave, thirdSave]);
+
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: true });
+				expect(JSON.parse(disk.a)).toEqual({ askBeforeRemoving: true });
+			});
+
+			it('ends with the window and what was sent saying the same after two saves of one setting fail in a row', async () => {
+				const model = await modelWith(
+					instance('a', { settingsJson: '{"askBeforeRemoving":false}' })
+				);
+				const first = unansweredSave();
+				layoutUpdateInstance.mockRejectedValueOnce(new Error('no IPC'));
+
+				const firstSave = model.saveSettings(['a'], { askBeforeRemoving: true });
+				const secondSave = model.saveSettings(['a'], { askBeforeRemoving: false });
+				first.fail();
+				await expect(firstSave).rejects.toThrow('no IPC');
+				await expect(secondSave).rejects.toThrow('no IPC');
+
+				expect(sentSettings(1)).toEqual({ askBeforeRemoving: false });
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: false });
 			});
 
 			it('does not make a window wait for a save of another window', async () => {

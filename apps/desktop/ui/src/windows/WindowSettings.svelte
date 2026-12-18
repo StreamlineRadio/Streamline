@@ -22,13 +22,16 @@
 	const dialogId = $props.id();
 	let saveFailed = $state(false);
 
-	async function change(setting: WindowSetting, input: HTMLInputElement) {
+	// The switch shows the value the window has now, not the one it had when it was clicked: saves
+	// that overlap change that value while this one waits.
+	async function change(key: string, input: HTMLInputElement) {
 		try {
-			await onchange(setting.key, input.checked);
+			await onchange(key, input.checked);
 			saveFailed = false;
 		} catch (err) {
 			console.warn('cannot save the setting', err);
-			input.checked = setting.value;
+			const current = settings.find((candidate) => candidate.key === key);
+			if (current) input.checked = current.value;
 			saveFailed = true;
 		}
 	}
@@ -62,7 +65,7 @@
 						role="switch"
 						class="peer sr-only"
 						checked={setting.value}
-						onchange={(event) => change(setting, event.currentTarget)}
+						onchange={(event) => change(setting.key, event.currentTarget)}
 						{@attach index === 0 ? focusOnShow : undefined}
 					/>
 					<span

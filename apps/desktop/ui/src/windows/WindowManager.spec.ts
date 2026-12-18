@@ -717,6 +717,36 @@ describe('WindowManager', () => {
 				expect(savedSettings('a')).toEqual({ folderId: 'pop', showTips: true });
 			});
 
+			it('ends with the switch, the window and the disk saying the same after two saves in a row fail', async () => {
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				activeLayout(
+					instance('a', { moduleId: 'library', settingsJson: '{"askBeforeRemoving":false}' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+				let failFirstSave: () => void = () => {};
+				layoutUpdateInstance.mockImplementationOnce(
+					() =>
+						new Promise<void>(
+							(_resolve, reject) => (failFirstSave = () => reject(new Error('no IPC')))
+						)
+				);
+				layoutUpdateInstance.mockRejectedValueOnce(new Error('no IPC'));
+				const askSwitch = screen.getByRole('switch', { name: 'Ask before removing' });
+
+				await fireEvent.click(askSwitch);
+				await fireEvent.click(askSwitch);
+				failFirstSave();
+				await waitFor(() => expect(layoutUpdateInstance).toHaveBeenCalledTimes(2));
+				await new Promise((resolve) => setTimeout(resolve, 0));
+
+				expect(askSwitch).not.toBeChecked();
+				expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting");
+				expect(JSON.parse(layoutUpdateInstance.mock.calls[1][1].settingsJson)).toEqual({
+					askBeforeRemoving: false
+				});
+			});
+
 			it('puts the switch back and says so when the save fails', async () => {
 				vi.spyOn(console, 'warn').mockImplementation(() => {});
 				activeLayout(instance('a', { moduleId: 'library' }));
@@ -910,6 +940,32 @@ describe('WindowManager', () => {
 				);
 
 				expect(savedSettings('a')).toBeUndefined();
+			});
+
+			it('applies what the switch shows, also while an earlier save of it waits for its answer', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library' }),
+					instance('b', { moduleId: 'library' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+				let answerFirstSave: () => void = () => {};
+				layoutUpdateInstance.mockImplementationOnce(
+					() => new Promise<void>((resolve) => (answerFirstSave = resolve))
+				);
+				const askSwitch = screen.getByRole('switch', { name: 'Ask before removing' });
+
+				await fireEvent.click(askSwitch);
+				await fireEvent.click(askSwitch);
+				expect(askSwitch).toBeChecked();
+				const [applyAskBeforeRemoving] = screen.getAllByRole('button', {
+					name: 'Apply to all windows of this type'
+				});
+				await fireEvent.click(applyAskBeforeRemoving);
+				answerFirstSave();
+
+				await waitFor(() => expect(savedSettings('b')).toEqual({ askBeforeRemoving: true }));
+				await waitFor(() => expect(savedSettings('a')).toEqual({ askBeforeRemoving: true }));
 			});
 
 			it('says so when a window cannot be saved, and puts its settings back', async () => {

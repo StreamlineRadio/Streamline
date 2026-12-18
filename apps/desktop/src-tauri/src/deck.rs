@@ -1101,11 +1101,12 @@ mod tests {
         });
 
         rig.deck.pause();
-        rig.wait_for("pause", |state| state["isPlaying"] == false);
+        let paused = rig.wait_for("pause", |state| state["isPlaying"] == false);
+        let paused_at = paused["position"].as_f64().unwrap();
         let resting = rig.wait_for_the_position_to_rest();
         assert!(
-            resting > 0.2,
-            "the deck played on to the end of the song: {resting}"
+            (paused_at..=paused_at + 1.0).contains(&resting),
+            "the deck rests at {resting}, where it was at {paused_at} when it paused"
         );
     }
 

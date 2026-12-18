@@ -212,7 +212,8 @@ struct PendingLoad {
 }
 
 struct LoadedSong {
-    /// What `Deck::load` returned for it.
+    /// What `Deck::load` returned for it. The state has it as `loadId`: every load has its own,
+    /// also of the same song.
     load_id: u64,
     song: CurrentSong,
     duration_sec: Option<f64>,
@@ -345,6 +346,7 @@ fn schema() -> InterfaceSchema {
         .field("volume", FieldType::Number)
         .field("acceptsFromQueue", FieldType::Bool)
         .field("lastStartedAt", FieldType::Number)
+        .field("loadId", FieldType::Number)
         .live_field("position", FieldType::Number)
         .event("ended")
         .event("loadFailed")
@@ -603,6 +605,7 @@ impl DeckControl {
             ("volume", json!(inner.volume)),
             ("acceptsFromQueue", json!(false)),
             ("lastStartedAt", json!(inner.last_started_at)),
+            ("loadId", json!(loaded.map(|loaded| loaded.load_id))),
         ];
         let mut changes = Map::new();
         for (field, value) in state {
@@ -1049,7 +1052,24 @@ mod tests {
         assert_eq!(state["volume"], 1.0);
         assert_eq!(state["acceptsFromQueue"], false);
         assert_eq!(state["lastStartedAt"], Value::Null);
+        assert_eq!(state["loadId"], Value::Null);
         assert_eq!(state["position"], 0.0);
+    }
+
+    #[test]
+    fn every_load_has_a_load_id_of_its_own_also_of_the_same_song() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        let first = rig.wait_until_loaded("wav")["loadId"].clone();
+        assert!(first.as_u64().is_some(), "{first:?}");
+
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+
+        rig.wait_for("the second load", |state| {
+            state["currentSong"]["title"] == "wav"
+                && state["loadId"].as_u64().is_some()
+                && state["loadId"] != first
+        });
     }
 
     #[test]
@@ -1226,6 +1246,7 @@ mod tests {
         assert_eq!(state["isPlaying"], false);
         assert_eq!(state["isReady"], false);
         assert_eq!(state["duration"], Value::Null);
+        assert_eq!(state["loadId"], Value::Null);
         assert_eq!(state["position"], 0.0);
     }
 

@@ -13,10 +13,18 @@ const loaded: DeckState = {
 	isPlaying: false,
 	isBuffering: false,
 	volume: 1,
-	startedAt: 1000
+	startedAt: 1000,
+	loadId: 1
 };
 
-const empty: DeckState = { ...loaded, song: null, duration: 0, position: 0, isReady: false };
+const empty: DeckState = {
+	...loaded,
+	song: null,
+	duration: 0,
+	position: 0,
+	isReady: false,
+	loadId: null
+};
 
 function renderDeck(deck: DeckState | undefined, extra: Record<string, unknown> = {}) {
 	const actions = {
@@ -172,21 +180,38 @@ describe('Deck', () => {
 			const { rerender, slider } = await seekTo(30);
 
 			await rerender({
-				deck: { ...loaded, song: { title: 'Next', artist: null }, duration: 200, position: 0 }
+				deck: {
+					...loaded,
+					song: { title: 'Next', artist: null },
+					duration: 200,
+					position: 0,
+					loadId: 2
+				}
 			});
 
 			expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
 			expect(slider).toHaveValue('0');
 		});
 
-		it('the same song, started again', async () => {
+		it('the same song, loaded again', async () => {
 			const { rerender, slider } = await seekTo(30);
 
-			await rerender({ deck: { ...loaded, isPlaying: true, position: 0.5, startedAt: 2000 } });
+			await rerender({ deck: { ...loaded, position: 0, loadId: 2 } });
 
-			expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.5');
-			expect(slider).toHaveValue('0.5');
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+			expect(slider).toHaveValue('0');
 		});
+	});
+
+	it('keeps showing where a seek was asked when the song only starts to play', async () => {
+		const { rerender } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await rerender({ deck: { ...loaded, isPlaying: true, position: 65.5, startedAt: 2000 } });
+
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
 	});
 
 	it('keeps showing a drag that a load that failed did not ask for', async () => {

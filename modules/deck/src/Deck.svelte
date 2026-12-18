@@ -61,8 +61,8 @@
 	let seekPreview = $state<number | null>(null);
 	/** Whether the slider was let go, so the host was asked to seek to `seekPreview`. */
 	let seekAsked = $state(false);
-	/** The `songKey` the seek was asked in: a song that a load puts in its place drops the seek. */
-	let seekSongKey: string | null = null;
+	/** The `loadId` of the song the seek was asked in: a load that takes its place drops the seek. */
+	let seekLoadId: number | null = null;
 	let volumeTrackHeight = $state(0);
 	/** When the fade-out that was asked for ends, as `Date.now()`. `null` while none runs. */
 	let fadeEndsAt = $state<number | null>(null);
@@ -73,8 +73,6 @@
 	const song = $derived(deck?.song ?? null);
 	const position = $derived(seekPreview ?? deck?.position ?? 0);
 	const duration = $derived(deck?.duration ?? 0);
-	/** Tells a song from the one a load puts in its place, which can be the same song started again. */
-	const songKey = $derived(JSON.stringify([song?.title, song?.artist, duration, deck?.startedAt]));
 	const isPlaying = $derived(deck?.isPlaying === true);
 	const isFading = $derived(fadeEndsAt !== null);
 	/** While the song fades out, the time left is the time left of the fade. */
@@ -111,7 +109,7 @@
 	$effect(() => {
 		if (seekPreview === null || !seekAsked) return;
 		const hasLanded = Math.abs((deck?.position ?? 0) - seekPreview) <= SEEK_LANDED_WITHIN;
-		if (song === null || songKey !== seekSongKey || hasLanded) {
+		if (song === null || deck?.loadId !== seekLoadId || hasLanded) {
 			seekPreview = null;
 			seekAsked = false;
 		}
@@ -150,7 +148,7 @@
 	function seek(seconds: number) {
 		seekPreview = seconds;
 		seekAsked = true;
-		seekSongKey = songKey;
+		seekLoadId = deck?.loadId ?? null;
 		Promise.resolve(onseek(seconds)).catch(() => {
 			if (seekPreview === seconds) {
 				seekPreview = null;

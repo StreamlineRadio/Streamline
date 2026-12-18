@@ -46,15 +46,14 @@
 	/** Rows drawn above and below the ones in view, so a scroll shows no gaps before the rows fill in. */
 	const OVERSCAN = 5;
 
-	/** The fields "Sort all" sorts by, in the order of the menu. */
+	/** The fields "Sort all" sorts by, in the order of the menu. In All media both dates are one, so it has one "Date added". */
 	const SORT_FIELDS: { field: SortField; label: () => string }[] = [
 		{ field: 'title', label: () => m.library_sort_title() },
 		{ field: 'artist', label: () => m.library_sort_artist() },
 		{ field: 'album', label: () => m.library_sort_album() },
 		{ field: 'length', label: () => m.library_sort_length() },
 		{ field: 'fileName', label: () => m.library_sort_file_name() },
-		{ field: 'dateAddedToList', label: () => m.library_sort_date_added_to_list() },
-		{ field: 'dateAddedToLibrary', label: () => m.library_sort_date_added_to_library() }
+		{ field: 'dateAddedToLibrary', label: () => m.library_sort_date_added() }
 	];
 
 	type Message = { text: string; isError: boolean };

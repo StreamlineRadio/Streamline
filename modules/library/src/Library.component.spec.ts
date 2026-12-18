@@ -1295,15 +1295,7 @@ describe('Library', () => {
 				within(screen.getByRole('menu', { name: 'Sort all' }))
 					.getAllByRole('menuitem')
 					.map((entry) => entry.textContent!.trim())
-			).toEqual([
-				'Title',
-				'Artist',
-				'Album',
-				'Length',
-				'File name',
-				'Date added to this list',
-				'Date added to the library'
-			]);
+			).toEqual(['Title', 'Artist', 'Album', 'Length', 'File name', 'Date added']);
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Artist' }));
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Descending' }));
 
@@ -1317,8 +1309,7 @@ describe('Library', () => {
 			['Album', 'album'],
 			['Length', 'length'],
 			['File name', 'fileName'],
-			['Date added to this list', 'dateAddedToList'],
-			['Date added to the library', 'dateAddedToLibrary']
+			['Date added', 'dateAddedToLibrary']
 		])('knows %s', async (name, field) => {
 			const { host } = renderLibrary();
 			await row(/Help!/);

@@ -135,6 +135,9 @@ struct Changed<T> {
 
 enum UndoChange {
     Keep,
+    /// The lists hold the same items in the same order, and only what they show of an item
+    /// changed, so the undo of a sort stays.
+    Stay,
     Set(SortUndo),
     /// Forgets this sort, unless another sort came after it.
     Clear(Arc<Sorted>),
@@ -147,6 +150,14 @@ impl<T> Changed<T> {
             lists,
             tree: None,
             undo: UndoChange::Keep,
+        }
+    }
+
+    /// A change of what the lists show of their items: the items and their order stay.
+    fn details(value: T, lists: Vec<String>) -> Self {
+        Self {
+            undo: UndoChange::Stay,
+            ..Self::lists(value, lists)
         }
     }
 
@@ -163,13 +174,14 @@ impl Changes {
     /// Counts a committed change, and returns the store fields it changed.
     fn record(
         &mut self,
-        undo: UndoChange,
+        undo_change: UndoChange,
         lists: &[String],
         tree: Option<&[Folder]>,
     ) -> Map<String, Value> {
         let undo_before = self.undo_folder_id();
         if let Some(undo) = &self.sort_undo {
-            let list_changed = lists.contains(&undo.folder_id);
+            let list_changed =
+                !matches!(undo_change, UndoChange::Stay) && lists.contains(&undo.folder_id);
             let folder_gone = tree.is_some_and(|tree| {
                 undo.folder_id != ALL_MEDIA
                     && !tree.iter().any(|folder| folder.id == undo.folder_id)
@@ -178,8 +190,8 @@ impl Changes {
                 self.sort_undo = None;
             }
         }
-        match undo {
-            UndoChange::Keep => {}
+        match undo_change {
+            UndoChange::Keep | UndoChange::Stay => {}
             UndoChange::Set(undo) => self.sort_undo = Some(undo),
             UndoChange::Clear(sorted) => {
                 if self

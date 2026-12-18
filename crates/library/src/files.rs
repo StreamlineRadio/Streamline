@@ -265,6 +265,7 @@ fn open_file(path: &str) -> io::Result<(i64, i64)> {
 }
 
 /// Writes what the checks found, and counts it in the revision of the lists that hold the items.
+/// The items and their order stay, so the undo of a sort stays too.
 fn apply(shared: &Shared, updates: Vec<Update>) {
     if updates.is_empty() {
         return;
@@ -287,7 +288,7 @@ fn apply(shared: &Shared, updates: Vec<Update>) {
             }
         }
         let lists = folder_entries::folders_holding(conn, &song_ids)?;
-        Ok(Changed::lists((), lists))
+        Ok(Changed::details((), lists))
     });
     if let Err(err) = saved {
         tracing::warn!(%err, "what a file check found was not saved");
@@ -625,7 +626,9 @@ mod tests {
 
     use lofty::config::WriteOptions;
     use lofty::tag::{Accessor, Tag, TagExt, TagType};
+    use serde_json::json;
     use streamline_core::pool::{Lane, QueueFull};
+    use streamline_db::folder_entries::{SortDirection, SortField};
     use streamline_db::folders::ALL_MEDIA;
     use streamline_db::song_id;
 
@@ -840,6 +843,26 @@ mod tests {
         let song = test.song(&path).unwrap();
         assert!(!song.missing);
         assert_eq!(song.file_size, 11);
+    }
+
+    #[test]
+    fn a_check_keeps_the_undo_of_a_sort_of_the_list_it_found_something_in() {
+        let test = with_files(&["a.mp3", "b.mp3", "c.mp3"]);
+        let before = test.paths_of(ALL_MEDIA);
+        test.library
+            .sort(ALL_MEDIA, SortField::Title, SortDirection::Descending)
+            .unwrap();
+        let start = revision(&test);
+
+        fs::remove_file(test.path("b.mp3")).unwrap();
+        check(&test, &["b.mp3"]);
+        fs::write(test.path("b.mp3"), b"other audio").unwrap();
+        check(&test, &["b.mp3"]);
+
+        assert_eq!(revision(&test), start + 2);
+        assert_eq!(test.library_state()["undoSortFolderId"], json!(ALL_MEDIA));
+        test.library.undo_sort(ALL_MEDIA).unwrap();
+        assert_eq!(test.paths_of(ALL_MEDIA), before);
     }
 
     #[test]

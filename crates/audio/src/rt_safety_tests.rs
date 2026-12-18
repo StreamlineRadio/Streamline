@@ -195,7 +195,7 @@ fn handing_the_deck_to_a_new_graph_does_not_allocate() {
     let mut builder = GraphBuilder::new();
     let node = builder.add(player.node());
     let (mut sender, mut receiver) = swap_channel();
-    assert!(sender.send(builder.compile(node).unwrap()).is_ok());
+    sender.send(builder.compile(node).unwrap());
     player.play();
 
     assert_eq!(
@@ -211,7 +211,7 @@ fn handing_the_deck_to_a_new_graph_does_not_allocate() {
 fn swapping_in_a_graph_does_not_allocate() {
     let mut current = Box::new(constant_graph(0.5));
     let (mut sender, mut receiver) = swap_channel();
-    assert!(sender.send(constant_graph(0.25)).is_ok());
+    sender.send(constant_graph(0.25));
 
     assert_eq!(allocations_in(|| receiver.swap_in(&mut current)), 0);
 }
@@ -270,8 +270,11 @@ fn a_stalled_control_side_never_stalls_rendering() {
     // The thread asks for RT priority before its first block, which can take a while.
     wait_for_blocks(&engine, 1);
 
-    // The control side fills the queue, then stops: nothing collects the swapped-out graphs.
-    while engine.send_graph(constant_graph(0.25)).is_ok() {}
+    // The control side sends faster than the render thread takes graphs, then stops: nothing
+    // collects the last ones swapped out.
+    for _ in 0..10 {
+        engine.send_graph(constant_graph(0.25));
+    }
     let start = engine.stats().blocks;
 
     wait_for_blocks(&engine, start + 10);
@@ -361,7 +364,7 @@ fn the_render_loop_does_not_allocate() {
     )
     .unwrap();
 
-    assert!(engine.send_graph(constant_graph(0.25)).is_ok());
+    engine.send_graph(constant_graph(0.25));
     wait_for_blocks(&engine, 40);
 
     assert_eq!(allocations.load(Ordering::Relaxed), 0);
@@ -387,7 +390,7 @@ fn the_render_loop_does_not_allocate_with_a_tap_through_a_swap_and_late_blocks()
     )
     .unwrap();
 
-    assert!(engine.send_graph(tapped_graph(0.25)).is_ok());
+    engine.send_graph(tapped_graph(0.25));
     wait_for_blocks(&engine, 40);
 
     assert_eq!(allocations.load(Ordering::Relaxed), 0);

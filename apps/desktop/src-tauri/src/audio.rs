@@ -4,8 +4,6 @@
 use std::io;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
 use streamline_audio::clock::ClockState;
@@ -38,9 +36,6 @@ const STOPPED: &str = "the audio engine has stopped";
 const REOPEN_FAILED: &str = "audio_host_reopen_failed";
 /// The toast when a new host is stored while no engine runs.
 const HOST_AT_NEXT_START: &str = "audio_host_next_start";
-/// The engine takes one pending graph per block of 5.3 ms, and holds at most 4. Taps that change
-/// faster than that wait for a free slot.
-const GRAPH_WAIT: Duration = Duration::from_millis(250);
 
 pub struct AudioEngine {
     backend: Backend,
@@ -272,10 +267,7 @@ impl AudioEngine {
         let parts = parts.as_mut().ok_or(STOPPED)?;
         let (tap, reader) = tap_ring(ENCODER_TAP_BLOCKS);
         parts.taps.push((tap_id, tap));
-        if parts.send_graph().is_err() {
-            parts.taps.pop();
-            return Err("the engine has not taken the last graph yet".to_owned());
-        }
+        parts.send_graph();
         Ok(reader)
     }
 
@@ -283,12 +275,7 @@ impl AudioEngine {
         let mut parts = self.lock();
         let Some(parts) = parts.as_mut() else { return };
         parts.taps.retain(|(id, _)| *id != tap_id);
-        if parts.send_graph().is_err() {
-            tracing::warn!(
-                tap_id,
-                "the tap stays until the engine takes the next graph"
-            );
-        }
+        parts.send_graph();
     }
 
     #[cfg(test)]
@@ -348,19 +335,9 @@ impl AudioEngine {
 }
 
 impl Parts {
-    fn send_graph(&mut self) -> Result<(), Box<Graph>> {
-        let mut pending = Box::new(graph(&self.master, &self.player, &self.taps));
-        let deadline = Instant::now() + GRAPH_WAIT;
-        loop {
-            match self.engine.send_graph(*pending) {
-                Ok(()) => return Ok(()),
-                Err(returned) if Instant::now() < deadline => {
-                    pending = returned;
-                    thread::sleep(Duration::from_millis(1));
-                }
-                Err(returned) => return Err(returned),
-            }
-        }
+    fn send_graph(&mut self) {
+        self.engine
+            .send_graph(graph(&self.master, &self.player, &self.taps));
     }
 }
 
@@ -387,10 +364,13 @@ pub(crate) fn silent_player() -> Arc<PlayerHandle> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
+    use streamline_audio::clock::TimerClock;
+    use streamline_audio::engine::Clock;
     use streamline_core::store::{StoreEntry, StoreMessage};
     use streamline_core::toasts;
 
@@ -775,25 +755,84 @@ mod tests {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
 
-        // Well over the 4 graphs the engine holds. With many more taps, a render thread short of CPU
-        // time never catches up in a debug build: every late block costs a copy into each tap.
+        // With many more taps, a render thread short of CPU time never catches up in a debug build:
+        // every late block costs a copy into each tap.
         let mut taps: Vec<_> = (0..10)
-            .map(|tap_id| {
-                let mut tap = None;
-                wait_until("a free graph slot", || {
-                    let asked_at = Instant::now();
-                    tap = audio_engine.add_tap(tap_id).ok();
-                    // Only a render thread that gets no CPU time lets the whole wait run out.
-                    assert!(tap.is_some() || asked_at.elapsed() >= GRAPH_WAIT);
-                    tap.is_some()
-                });
-                tap.unwrap()
-            })
+            .map(|tap_id| audio_engine.add_tap(tap_id).unwrap())
             .collect();
 
         for tap in &mut taps {
             wait_until("a block on every tap", || tap.pop().is_some());
         }
+    }
+
+    /// The timer clock, with no block due while `stalled` is set: the render thread then takes no
+    /// graph, like one that gets no CPU time.
+    struct StallableClock {
+        timer: TimerClock,
+        stalled: Arc<AtomicBool>,
+    }
+
+    impl Clock for StallableClock {
+        fn wait(&mut self) -> u32 {
+            if self.stalled.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+                return 0;
+            }
+            self.timer.wait()
+        }
+    }
+
+    /// An engine like the null backend's, on a clock that stalls while `stalled` is set.
+    fn stallable_engine(host: &Host, stalled: &Arc<AtomicBool>) -> AudioEngine {
+        let master = MasterHandle::default();
+        let player = silent_player();
+        let (fan_out, levels) = FanOut::start(|_| {}).unwrap();
+        let clock = StallableClock {
+            timer: TimerClock::new(),
+            stalled: Arc::clone(stalled),
+        };
+        let mut engine =
+            Engine::start_without_output_ring(graph(&master, &player, &[]), clock, levels).unwrap();
+        let sink = engine
+            .output_sink(Backend::Null, ClockState::new())
+            .unwrap();
+        AudioEngine {
+            backend: Backend::Null,
+            stats: engine.stats_handle(),
+            toasts: Arc::clone(&host.toasts),
+            parts: Mutex::new(Some(Parts {
+                host: AudioHost::Auto,
+                sink,
+                engine,
+                _fan_out: fan_out,
+                master,
+                player,
+                taps: Vec::new(),
+            })),
+        }
+    }
+
+    #[test]
+    fn encoders_started_and_restarted_while_the_engine_stalls_get_the_out_once_it_runs_again() {
+        let host = host();
+        let stalled = Arc::new(AtomicBool::new(true));
+        let audio_engine = stallable_engine(&host, &stalled);
+
+        // Eight starts and a restart of the first encoder, all while the engine takes no graph.
+        let mut taps: Vec<_> = (0..8)
+            .map(|tap_id| audio_engine.add_tap(tap_id).unwrap())
+            .collect();
+        audio_engine.remove_tap(0);
+        let mut removed_tap = taps.remove(0);
+        taps.push(audio_engine.add_tap(8).unwrap());
+        stalled.store(false, Ordering::Relaxed);
+
+        for tap in &mut taps {
+            wait_until("a block on every tap", || tap.pop().is_some());
+        }
+        assert_eq!(removed_tap.pop(), None);
+        assert_eq!(audio_engine.tap_ids(), [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]

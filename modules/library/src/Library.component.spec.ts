@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Library from './Library.svelte';
 import type {
@@ -1100,6 +1101,86 @@ describe('Library', () => {
 			});
 
 			await vi.waitFor(() => expect(messages()).toHaveTextContent("Couldn't select the songs."));
+		});
+
+		describe('when the host answers late', () => {
+			const everyEntry = Array.from({ length: 1_000 }, (_, i) => i + 1);
+
+			function renderWithLateAnswer() {
+				let answer!: (entryIds: number[]) => void;
+				const entryIds = vi.fn<LibraryHost['entryIds']>(
+					() => new Promise<number[]>((resolve) => (answer = resolve))
+				);
+				const view = renderLibrary({ total: 1_000, first: [], entryIds });
+				return { ...view, answer: (ids: number[]) => answer(ids) };
+			}
+
+			async function settle() {
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				await tick();
+			}
+
+			async function askForAll(view: ReturnType<typeof renderWithLateAnswer>) {
+				await screen.findByText('Song 0');
+				await fireEvent.keyDown(screen.getByRole('button', { name: /Song 0/ }), {
+					key: 'a',
+					ctrlKey: true
+				});
+				await vi.waitFor(() => expect(view.host.entryIds).toHaveBeenCalledOnce());
+			}
+
+			it('selects nothing from the answer of "Select all" when the search text changed meanwhile', async () => {
+				const view = renderWithLateAnswer();
+				await askForAll(view);
+
+				await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'song 1' } });
+				view.answer(everyEntry);
+				await settle();
+
+				expect(selectedRows()).toHaveLength(0);
+				expect(screen.queryByText(/ selected/)).not.toBeInTheDocument();
+			});
+
+			it('selects nothing from the answer of "Select all" when Escape cleared the selection meanwhile', async () => {
+				const view = renderWithLateAnswer();
+				await askForAll(view);
+
+				await fireEvent.keyDown(screen.getByRole('button', { name: /Song 0/ }), { key: 'Escape' });
+				view.answer(everyEntry);
+				await settle();
+
+				expect(selectedRows()).toHaveLength(0);
+				expect(screen.queryByText(/ selected/)).not.toBeInTheDocument();
+			});
+
+			it('keeps the row the user clicked meanwhile, and not the range that comes late', async () => {
+				const view = renderWithLateAnswer();
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 0/ }));
+				await scrollTo(450 * ROW_HEIGHT);
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 450/ }), {
+					shiftKey: true
+				});
+				await vi.waitFor(() => expect(view.host.entryIds).toHaveBeenCalledOnce());
+
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 452/ }));
+				view.answer(everyEntry.slice(0, 451));
+				await settle();
+
+				expect(selectedRows()).toHaveLength(1);
+				expect(screen.getByRole('button', { name: /Song 452/ })).toHaveAttribute(
+					'aria-pressed',
+					'true'
+				);
+			});
+
+			it('selects the answer when nothing changed meanwhile', async () => {
+				const view = renderWithLateAnswer();
+				await askForAll(view);
+
+				view.answer(everyEntry);
+
+				expect(await screen.findByText(/^1,000 selected/)).toBeInTheDocument();
+			});
 		});
 	});
 

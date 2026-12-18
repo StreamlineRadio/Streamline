@@ -305,8 +305,10 @@
 			known.push(entryId);
 		}
 		if (known.length === last - first + 1) return known;
+		const version = selection.version;
 		try {
-			return await host.entryIds(searchText, first, last - first + 1);
+			const entryIds = await host.entryIds(searchText, first, last - first + 1);
+			return selection.version === version ? entryIds : undefined;
 		} catch (err) {
 			console.warn('cannot select the songs', err);
 			messages = [{ text: changeErrorText(err, m.library_select_failed()), isError: true }];

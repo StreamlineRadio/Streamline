@@ -83,4 +83,25 @@ describe('Selection', () => {
 		expect(selection.ids).toEqual([10]);
 		expect(selection.anchor).toBeNull();
 	});
+
+	it('counts every change of the selection, also a clear of an empty one', () => {
+		const selection = new Selection();
+		const counted: number[] = [];
+		const count = () => counted.push(selection.version);
+
+		selection.clear();
+		count();
+		selection.only(1, 0);
+		count();
+		selection.toggle(2, 1);
+		count();
+		selection.range([3, 4], true);
+		count();
+		selection.selectAll([1, 2, 3]);
+		count();
+		selection.forgetAnchor();
+		count();
+
+		expect(counted).toEqual([1, 2, 3, 4, 5, 5]);
+	});
 });

@@ -1,37 +1,50 @@
 import { describe, expect, it } from 'vitest';
-import { readLibrary, readScan } from './library-state';
+import { readLibrary } from './library-state';
 
 describe('readLibrary', () => {
 	it('is empty until the host has published the library', () => {
-		expect(readLibrary(undefined)).toEqual({ folders: [], revision: 0 });
+		expect(readLibrary(undefined)).toEqual({ revision: 0, imports: [] });
 	});
 
-	it('reads the folders and the revision', () => {
-		expect(readLibrary({ folders: ['/music', '/jingles'], revision: 3 })).toEqual({
-			folders: ['/music', '/jingles'],
-			revision: 3
+	it('reads the revision and the adds in the order they run', () => {
+		const state = readLibrary({
+			revision: 3,
+			imports: [
+				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1 },
+				{ id: 5, state: 'waiting', total: null, done: 0, alreadyThere: 0 }
+			]
+		});
+
+		expect(state).toEqual({
+			revision: 3,
+			imports: [
+				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1 },
+				{ id: 5, state: 'waiting', total: null, done: 0, alreadyThere: 0 }
+			]
 		});
 	});
 
-	it('leaves out what is no folder', () => {
-		expect(readLibrary({ folders: ['/music', 1, null] }).folders).toEqual(['/music']);
-	});
-});
+	it('knows every state an add can be in', () => {
+		const states = ['waiting', 'adding', 'diskMissing', 'failed'];
 
-describe('readScan', () => {
-	it('is null when no scan runs', () => {
-		expect(readScan(undefined)).toBeNull();
-		expect(readScan({ scanning: false, total: 2, scanned: 2 })).toBeNull();
-	});
-
-	it('has no total while the files are counted', () => {
-		expect(readScan({ scanning: true, total: null, scanned: 0 })).toEqual({
-			total: null,
-			scanned: 0
+		const { imports } = readLibrary({
+			imports: states.map((state, id) => ({ id, state, total: null, done: 0, alreadyThere: 0 }))
 		});
+
+		expect(imports.map((progress) => progress.state)).toEqual(states);
 	});
 
-	it('reads how far the scan is', () => {
-		expect(readScan({ scanning: true, total: 10, scanned: 4 })).toEqual({ total: 10, scanned: 4 });
+	it('leaves out what is no add', () => {
+		const { imports } = readLibrary({
+			imports: [null, 'adding', { id: 'x', state: 'adding' }, { id: 1, state: 'unknown' }]
+		});
+
+		expect(imports).toEqual([]);
+	});
+
+	it('counts what the host does not say as zero', () => {
+		expect(readLibrary({ imports: [{ id: 1, state: 'adding' }] }).imports).toEqual([
+			{ id: 1, state: 'adding', total: null, done: 0, alreadyThere: 0 }
+		]);
 	});
 });

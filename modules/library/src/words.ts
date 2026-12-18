@@ -3,22 +3,30 @@ import { m } from './paraglide/messages.js';
 const kindOf = (err: unknown) =>
 	typeof err === 'object' && err !== null && 'kind' in err ? err.kind : undefined;
 
-/** Why a folder was not added, scanned or removed. `fallback` is for what the user can't help. */
-export function folderErrorText(err: unknown, path: string, fallback: string): string {
-	switch (kindOf(err)) {
-		case 'notAFolder':
-			return m.library_not_a_folder({ path });
-		case 'unreadableFolder':
-			return m.library_unreadable_folder({ path });
+function refusedPathText(refused: unknown): string {
+	const { path, reason } = (typeof refused === 'object' && refused !== null ? refused : {}) as {
+		path?: unknown;
+		reason?: unknown;
+	};
+	const shown = typeof path === 'string' ? path : '';
+	switch (reason) {
+		case 'notAbsolute':
+			return m.library_not_absolute({ path: shown });
 		case 'networkPath':
-			return m.library_network_path({ path });
-		case 'unknownFolder':
-			return m.library_unknown_folder({ path });
-		case 'scanRefused':
-			return m.library_scan_refused({ path });
+			return m.library_network_path({ path: shown });
+		case 'notFound':
+			return m.library_not_found({ path: shown });
 		default:
-			return fallback;
+			return m.library_unreadable({ path: shown });
 	}
+}
+
+/** Why the files and folders were not added: one line for each path that can't be, else one. */
+export function addErrorTexts(err: unknown): string[] {
+	if (kindOf(err) === 'pathsRefused' && Array.isArray((err as { paths?: unknown }).paths)) {
+		return (err as { paths: unknown[] }).paths.map(refusedPathText);
+	}
+	return [kindOf(err) === 'busy' ? m.library_busy() : m.library_add_failed()];
 }
 
 /** Why the deck didn't take a song. A file that can't be played is for the deck to tell. */

@@ -13,7 +13,7 @@ const {
 	storeSubscribe,
 	storeAck,
 	settingsSet,
-	librarySearch,
+	libraryPage,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
@@ -26,7 +26,7 @@ const {
 	storeSubscribe: vi.fn(),
 	storeAck: vi.fn(),
 	settingsSet: vi.fn(),
-	librarySearch: vi.fn(),
+	libraryPage: vi.fn(),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -42,7 +42,7 @@ vi.mock('./lib/bindings', () => ({
 		storeSubscribe,
 		storeAck,
 		settingsSet,
-		librarySearch
+		libraryPage
 	}
 }));
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
@@ -212,7 +212,7 @@ describe('App', () => {
 	});
 
 	it('shows the library in a library window', async () => {
-		librarySearch.mockResolvedValue({ songs: [], total: 0 });
+		libraryPage.mockResolvedValue({ items: [], total: 0 });
 		layoutActive.mockResolvedValue({
 			...deckLayout,
 			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: 'Library' }]

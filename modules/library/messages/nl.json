@@ -2,15 +2,8 @@
 	"$schema": "https://inlang.com/schema/inlang-message-format",
 	"library_search": "Nummers zoeken",
 	"library_search_placeholder": "Titel, artiest, album of pad",
+	"library_add_files": "Bestanden toevoegen",
 	"library_add_folder": "Map toevoegen",
-	"library_folders": "Mappen",
-	"library_scan_again": "Opnieuw scannen",
-	"library_scan_counting": "Nummers zoeken",
-	"library_scan_progress": "{scanned} van {total} gescand",
-	"library_remove": "Verwijderen",
-	"library_remove_title": "{name} uit de bibliotheek verwijderen?",
-	"library_remove_message": "De nummers staan dan niet meer in deze lijst. De bestanden in {path} blijven staan.",
-	"library_cancel": "Annuleren",
 	"library_songs": "Nummers",
 	"library_song_count": [
 		{
@@ -22,25 +15,40 @@
 			}
 		}
 	],
-	"library_song_count_capped": "Eerste {shown} van {total} nummers. Zoek om de andere te vinden.",
 	"library_empty_title": "Nog geen nummers",
-	"library_empty_hint": "Voeg een map met muziek toe om de bibliotheek te vullen.",
-	"library_empty_scanning": "De nummers verschijnen hier zodra de scan klaar is.",
-	"library_empty_folders": "Er staan geen nummers in deze mappen.",
+	"library_empty_hint": "Voeg bestanden of een map met muziek toe om de bibliotheek te vullen, of sleep ze hierheen.",
 	"library_no_matches": "Geen nummers gevonden.",
-	"library_search_failed": "Het zoeken is mislukt. Pas de tekst aan om het opnieuw te proberen.",
+	"library_list_failed": "De nummers laadden niet. Scroll of pas het zoeken aan om het opnieuw te proberen.",
 	"library_dismiss": "Sluiten",
-	"library_pick_failed": "Het venster om een map te kiezen ging niet open.",
-	"library_not_a_folder": "Er is geen map op {path}.",
-	"library_unreadable_folder": "{path} is niet te lezen. Kijk of je de map mag openen.",
-	"library_network_path": "{path} staat op het netwerk. Geef de map eerst een stationsletter en voeg dan dat station toe.",
-	"library_unknown_folder": "{path} staat niet meer in de bibliotheek.",
-	"library_scan_refused": "{path} kan nu niet worden gescand. Scan de map straks opnieuw.",
-	"library_add_failed": "Kan {path} niet aan de bibliotheek toevoegen.",
-	"library_scan_failed": "Kan {path} niet scannen.",
-	"library_remove_failed": "Kan {path} niet uit de bibliotheek verwijderen.",
+	"library_missing": "Dit bestand is niet te vinden of te lezen.",
+	"library_pick_failed": "Het venster om bestanden te kiezen ging niet open.",
+	"library_not_absolute": "{path} is geen volledig pad.",
+	"library_network_path": "{path} staat op het netwerk. Geef het eerst een stationsletter en voeg dan dat toe.",
+	"library_not_found": "Op {path} is niets te vinden.",
+	"library_unreadable": "{path} is niet te lezen. Kijk of je het mag openen.",
+	"library_busy": "Probeer het zo meteen opnieuw.",
+	"library_add_failed": "Kan niet toevoegen wat je koos.",
+	"library_adding_counting": "Nummers zoeken",
+	"library_adding_progress": "{done} van {total} toegevoegd",
+	"library_adding_waiting": "Wacht om toe te voegen",
+	"library_disk_missing": "De schijf met deze bestanden is er niet. Streamline probeert het bij de volgende start opnieuw.",
+	"library_import_failed": "Het toevoegen stopte door een fout. Streamline probeert het bij de volgende start opnieuw.",
+	"library_more_adds": "nog {count} in de wacht",
+	"library_stop": "Stoppen",
+	"library_already_there": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} van de {total} nummers stond al in de lijst. Het blijft waar het staat.",
+				"countPlural=*": "{count} van de {total} nummers stonden al in de lijst. Ze blijven waar ze staan."
+			}
+		}
+	],
+	"library_nothing_found": "Er staan geen nummers in wat je toevoegde.",
 	"library_load_playing": "Het deck speelt, dus er wordt geen ander nummer geladen. Pauzeer het nummer of fade het eerst uit.",
 	"library_load_no_engine": "Er is geen audio-engine, dus het deck kan geen nummer laden.",
 	"library_load_unknown_song": "{title} staat niet meer in de bibliotheek.",
-	"library_load_failed": "Kan {title} niet laden."
+	"library_load_failed": "Kan {title} niet laden.",
+	"library_empty_adding": "De nummers verschijnen hier zodra ze zijn toegevoegd."
 }

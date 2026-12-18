@@ -1,31 +1,43 @@
 <script lang="ts">
 	import {
+		LIBRARY_INSTANCE,
 		LIBRARY_INTERFACE,
 		Library,
-		SCAN_INTERFACE,
 		readLibrary,
-		readScan,
 		type LibraryHost
 	} from '@streamline/module-library';
 	import { commands } from '../lib/bindings';
+	import { FILE_DROP_INTERFACE, readDropped, readOver } from '../lib/file-drop';
 	import type { HostStore } from '../lib/store.svelte';
+	import { m } from '../paraglide/messages.js';
+
+	/** The extensions the decoders play, as the host adds them. */
+	const SONG_EXTENSIONS = ['mp3', 'aac', 'm4a', 'flac', 'ogg', 'opus', 'wav'];
 
 	let { store }: { store: HostStore } = $props();
 
 	/** Inc 1 has one deck, so that is the one a song loads into. */
 	const host: LibraryHost = {
+		pickFiles: () =>
+			commands.pickFiles([{ name: m.library_song_files(), extensions: SONG_EXTENSIONS }], true),
 		pickFolders: () => commands.pickFolders(true),
-		addFolder: (path) => commands.libraryAddFolder(path),
-		removeFolder: (path) => commands.libraryRemoveFolder(path),
-		scanFolder: (path) => commands.libraryScanFolder(path),
-		search: (text) => commands.librarySearch(text),
-		loadSong: (songId) => commands.deckLoad(songId)
+		page: (text, offset) => commands.libraryPage(text, offset),
+		add: (paths, beforeEntryId) => commands.libraryAdd(paths, beforeEntryId),
+		stopImport: (importId) => commands.libraryStopImport(importId),
+		loadSong: (songId) => commands.deckLoad(songId),
+		onImports: (listener) =>
+			store.onState(LIBRARY_INSTANCE, LIBRARY_INTERFACE, (state) =>
+				listener(readLibrary(state).imports)
+			),
+		onDrop: (listener) =>
+			store.onEvent('host', FILE_DROP_INTERFACE, 'dropped', (payload) => {
+				const dropped = readDropped(payload);
+				if (dropped) listener(dropped);
+			})
 	};
 
-	const library = $derived(readLibrary(store.state('host', LIBRARY_INTERFACE)));
-	const folders = $derived(
-		library.folders.map((path) => ({ path, scan: readScan(store.state(path, SCAN_INTERFACE)) }))
-	);
+	const library = $derived(readLibrary(store.state(LIBRARY_INSTANCE, LIBRARY_INTERFACE)));
+	const dragOver = $derived(readOver(store.state('host', FILE_DROP_INTERFACE)));
 </script>
 
-<Library {folders} revision={library.revision} {host} />
+<Library revision={library.revision} imports={library.imports} {dragOver} {host} />

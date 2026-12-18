@@ -1,33 +1,46 @@
-import type { Scan } from './types';
+import type { ImportProgress, ImportState } from './types';
 
-/** The store interface the host publishes the folders in. */
+/** The store interface the host publishes the library in. */
 export const LIBRARY_INTERFACE = 'streamline:library@1';
-/** The store interface of the scan of a folder, with the folder as the instance. */
-export const SCAN_INTERFACE = 'streamline:library-scan@1';
+/** The store instance of the one library. */
+export const LIBRARY_INSTANCE = 'library';
 
 export type LibraryState = {
-	folders: string[];
-	/** Changes whenever a search may find other songs than before. */
+	/** Changes whenever a list may hold other items than before. */
 	revision: number;
+	imports: ImportProgress[];
 };
 
 type Fields = Record<string, unknown>;
 
+const STATES: readonly unknown[] = [
+	'waiting',
+	'adding',
+	'diskMissing',
+	'failed'
+] satisfies ImportState[];
+
 const count = (value: unknown) => (typeof value === 'number' ? value : 0);
 
-export function readLibrary(state: Fields | undefined): LibraryState {
-	const folders = Array.isArray(state?.folders) ? state.folders : [];
+const isRecord = (value: unknown): value is Fields => typeof value === 'object' && value !== null;
+
+function readImport(value: unknown): ImportProgress | undefined {
+	if (!isRecord(value) || typeof value.id !== 'number' || !STATES.includes(value.state)) {
+		return undefined;
+	}
 	return {
-		folders: folders.filter((folder) => typeof folder === 'string'),
-		revision: count(state?.revision)
+		id: value.id,
+		state: value.state as ImportState,
+		total: typeof value.total === 'number' ? value.total : null,
+		done: count(value.done),
+		alreadyThere: count(value.alreadyThere)
 	};
 }
 
-/** `null` when no scan runs. */
-export function readScan(state: Fields | undefined): Scan | null {
-	if (state?.scanning !== true) return null;
+export function readLibrary(state: Fields | undefined): LibraryState {
+	const imports = Array.isArray(state?.imports) ? state.imports : [];
 	return {
-		total: typeof state.total === 'number' ? state.total : null,
-		scanned: count(state.scanned)
+		revision: count(state?.revision),
+		imports: imports.map(readImport).filter((progress) => progress !== undefined)
 	};
 }

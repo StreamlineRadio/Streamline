@@ -22,7 +22,7 @@
 	"library_dismiss": "Dismiss",
 	"library_missing": "This file can't be found or read.",
 	"library_pick_failed": "The file picker didn't open.",
-	"library_not_absolute": "{path} is not a full path.",
+	"library_not_handed_over": "{path} wasn't picked or dropped, so it isn't added.",
 	"library_network_path": "{path} is on the network. Give it a drive letter first, then add that.",
 	"library_not_found": "There is nothing at {path}.",
 	"library_unreadable": "{path} can't be read. Check that you are allowed to open it.",

@@ -3,6 +3,7 @@
 //! OS lookups) go to the blocking pool, so they never hold up a worker of the shared runtime.
 
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -68,6 +69,27 @@ pub async fn os_info() -> OsInfo {
     .expect("the OS lookup does not panic")
 }
 
+/// What the last file or folder dialog returned. A command that opens a path the webview names
+/// takes one of these or of the last drop, so the webview can't open a path the user didn't hand
+/// it.
+#[derive(Default)]
+pub struct PickedPaths(Mutex<Vec<PathBuf>>);
+
+impl PickedPaths {
+    /// Takes the paths of a new pick in place of the last one's.
+    pub fn set(&self, paths: Vec<PathBuf>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = paths;
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|picked| picked == path)
+    }
+}
+
 #[derive(Debug, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct FileFilter {
@@ -81,6 +103,7 @@ pub struct FileFilter {
 pub async fn pick_files<R: Runtime>(
     app: AppHandle<R>,
     window: Window<R>,
+    picked_paths: State<'_, Arc<PickedPaths>>,
     filters: Vec<FileFilter>,
     multiple: bool,
 ) -> Result<Vec<PathBuf>, String> {
@@ -90,14 +113,16 @@ pub async fn pick_files<R: Runtime>(
         let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
         dialog = dialog.add_filter(&filter.name, &extensions);
     }
-    picked(dialog, |dialog, send| {
+    let files = picked(dialog, |dialog, send| {
         if multiple {
             dialog.pick_files(|files| send(files.unwrap_or_default()));
         } else {
             dialog.pick_file(|file| send(file.into_iter().collect()));
         }
     })
-    .await
+    .await?;
+    picked_paths.set(files.clone());
+    Ok(files)
 }
 
 /// Lets the user pick one folder, or several with `multiple`. Empty when they cancel.
@@ -105,17 +130,20 @@ pub async fn pick_files<R: Runtime>(
 pub async fn pick_folders<R: Runtime>(
     app: AppHandle<R>,
     window: Window<R>,
+    picked_paths: State<'_, Arc<PickedPaths>>,
     multiple: bool,
 ) -> Result<Vec<PathBuf>, String> {
     let dialog = app.dialog().file().set_parent(&window);
-    picked(dialog, |dialog, send| {
+    let folders = picked(dialog, |dialog, send| {
         if multiple {
             dialog.pick_folders(|folders| send(folders.unwrap_or_default()));
         } else {
             dialog.pick_folder(|folder| send(folder.into_iter().collect()));
         }
     })
-    .await
+    .await?;
+    picked_paths.set(folders.clone());
+    Ok(folders)
 }
 
 impl FileFilter {
@@ -249,6 +277,27 @@ mod tests {
         for path in [r"C:\Music\song.mp3", r"\\?\C:\Music\song.mp3"] {
             assert!(absolute(PathBuf::from(path)).is_ok(), "{path} was refused");
         }
+    }
+
+    #[test]
+    fn a_new_pick_takes_the_place_of_the_last_one() {
+        let picked = PickedPaths::default();
+        assert!(!picked.contains(Path::new("/music/a.mp3")));
+
+        picked.set(vec![
+            PathBuf::from("/music/a.mp3"),
+            PathBuf::from("/music/b"),
+        ]);
+        assert!(picked.contains(Path::new("/music/a.mp3")));
+        assert!(picked.contains(Path::new("/music/b")));
+        assert!(!picked.contains(Path::new("/music/c.mp3")));
+
+        picked.set(vec![PathBuf::from("/music/c.mp3")]);
+        assert!(!picked.contains(Path::new("/music/a.mp3")));
+        assert!(picked.contains(Path::new("/music/c.mp3")));
+
+        picked.set(Vec::new());
+        assert!(!picked.contains(Path::new("/music/c.mp3")));
     }
 
     fn filter(extensions: &[&str]) -> FileFilter {

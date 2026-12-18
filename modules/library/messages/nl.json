@@ -22,7 +22,7 @@
 	"library_dismiss": "Sluiten",
 	"library_missing": "Dit bestand is niet te vinden of te lezen.",
 	"library_pick_failed": "Het venster om bestanden te kiezen ging niet open.",
-	"library_not_absolute": "{path} is geen volledig pad.",
+	"library_not_handed_over": "{path} is niet gekozen of hierheen gesleept, dus het wordt niet toegevoegd.",
 	"library_network_path": "{path} staat op het netwerk. Geef het eerst een stationsletter en voeg dan dat toe.",
 	"library_not_found": "Op {path} is niets te vinden.",
 	"library_unreadable": "{path} is niet te lezen. Kijk of je het mag openen.",

@@ -73,8 +73,14 @@ describe('the library in the app', () => {
 	const page = (text: string, offset: number) =>
 		app.inspect.call<Page>('rpc', { command: 'library_page', args: { text, offset } });
 
-	const add = (paths: string[], beforeEntryId: number | null = null) =>
+	const addUnhanded = (paths: string[], beforeEntryId: number | null = null) =>
 		app.inspect.call('rpc', { command: 'library_add', args: { paths, beforeEntryId } });
+
+	/** The buttons open a native dialog, which WebDriver can't reach, so the paths come as a drop. */
+	const add = async (paths: string[], beforeEntryId: number | null = null) => {
+		await app.inspect.call('drop_files', { paths });
+		return addUnhanded(paths, beforeEntryId);
+	};
 
 	/** The text of every element that matches, such as of every row in the list of songs. */
 	const texts = (selector: string) =>
@@ -197,6 +203,13 @@ describe('the library in the app', () => {
 		await app?.stop();
 	});
 
+	it('refuses a path the user never handed over, whether it is there or not', async () => {
+		await assert.rejects(addUnhanded([music]), /notHandedOver/);
+		await assert.rejects(addUnhanded([path.join(music, 'nowhere')]), /notHandedOver/);
+
+		assert.equal((await page('', 0)).total, 0);
+	});
+
 	it('refuses a path that is not there, and adds nothing', async () => {
 		await assert.rejects(add([path.join(music, 'nowhere')]), /notFound/);
 
@@ -204,7 +217,6 @@ describe('the library in the app', () => {
 	});
 
 	it('lists the songs of a folder that is added, in path order', async () => {
-		// The buttons open a native dialog, which WebDriver can't reach.
 		await add([music]);
 
 		await waitForSongs('Help', 'Yesterday');

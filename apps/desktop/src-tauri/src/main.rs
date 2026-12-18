@@ -243,6 +243,7 @@ fn main() {
         .manage(encoder_configs)
         .manage(deck)
         .manage(dropped_files)
+        .manage(Arc::new(system::PickedPaths::default()))
         .manage(settings)
         .manage(layouts)
         .manage(library)

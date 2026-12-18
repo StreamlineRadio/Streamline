@@ -10,8 +10,8 @@ function refusedPathText(refused: unknown): string {
 	};
 	const shown = typeof path === 'string' ? path : '';
 	switch (reason) {
-		case 'notAbsolute':
-			return m.library_not_absolute({ path: shown });
+		case 'notHandedOver':
+			return m.library_not_handed_over({ path: shown });
 		case 'networkPath':
 			return m.library_network_path({ path: shown });
 		case 'notFound':

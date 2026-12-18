@@ -400,8 +400,8 @@ describe('Library', () => {
 				'There is nothing at /music/a.'
 			],
 			[
-				{ kind: 'pathsRefused', paths: [{ path: 'a', reason: 'notAbsolute' }] },
-				'a is not a full path.'
+				{ kind: 'pathsRefused', paths: [{ path: '/music/a', reason: 'notHandedOver' }] },
+				"/music/a wasn't picked or dropped, so it isn't added."
 			],
 			[
 				{ kind: 'pathsRefused', paths: [{ path: '/music/a', reason: 'unreadable' }] },

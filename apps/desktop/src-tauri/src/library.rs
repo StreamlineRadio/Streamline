@@ -1,10 +1,11 @@
 //! The library (LIB-05): the commands of the Library window. They page through All media with
 //! search, add the files and folders the user picked or dropped, at the bottom or at a spot, and
-//! stop an add. The folders and the progress of the adds reach the webview through the store, as
+//! stop an add. An add only takes the paths of the last pick or the last drop, so the webview
+//! can't have the library open a path the user didn't hand it. The folders and the progress of the adds reach the webview through the store, as
 //! `streamline:library@1`. Nothing here changes a music file.
 
 use std::fs::File;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,8 @@ use streamline_library::{
 use tauri::State;
 
 use crate::deck::file_name;
-use crate::system::is_network_path;
+use crate::file_drop::DroppedFiles;
+use crate::system::{PickedPaths, is_network_path};
 
 /// Search text is cut to this many characters: more than fits in a search box, and about what
 /// [`Library::page`] looks at.
@@ -59,12 +61,13 @@ pub struct RefusedPath {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum PathProblem {
-    /// A relative path, or one that goes up with `..`.
-    NotAbsolute,
+    /// Not one of the paths of the last pick or the last drop. It says nothing of whether the path
+    /// is there: the disk isn't asked.
+    NotHandedOver,
     /// On a Windows network share, and not through a drive letter.
     NetworkPath,
     NotFound,
-    /// The system doesn't let the app open it.
+    /// The system doesn't let the app open it, or it is neither a file nor a folder.
     Unreadable,
 }
 
@@ -118,13 +121,25 @@ pub async fn library_page(
 
 /// Adds the songs of the files and folders to All media, in path order: at the line above the
 /// entry `before_entry_id`, or at the bottom without it. The add runs on the background pool, and
-/// its progress is in the store. Refuses the whole add when one of the paths can't be added.
+/// its progress is in the store. Refuses the whole add when one of the paths can't be added,
+/// which is every path that the last pick and the last drop don't hold.
 #[tauri::command]
 pub async fn library_add(
     library: State<'_, Arc<Library>>,
+    picked_paths: State<'_, Arc<PickedPaths>>,
+    dropped_files: State<'_, Arc<DroppedFiles>>,
     paths: Vec<PathBuf>,
     before_entry_id: Option<LibraryId>,
 ) -> Result<(), LibraryError> {
+    let not_handed_over = refused_with(&paths, |path| {
+        (!picked_paths.contains(path) && !dropped_files.contains(path))
+            .then_some(PathProblem::NotHandedOver)
+    });
+    if !not_handed_over.is_empty() {
+        return Err(LibraryError::PathsRefused {
+            paths: not_handed_over,
+        });
+    }
     let library = Arc::clone(&library);
     blocking(move || {
         let paths = checked_paths(paths)?;
@@ -183,15 +198,7 @@ impl From<Item> for LibraryItem {
 /// The paths in the one spelling the library keeps, so a file can't be in there twice. Fails with
 /// every path that can't be added.
 fn checked_paths(paths: Vec<PathBuf>) -> Result<Vec<String>, LibraryError> {
-    let refused: Vec<RefusedPath> = paths
-        .iter()
-        .filter_map(|path| {
-            Some(RefusedPath {
-                path: path.display().to_string(),
-                reason: problem_with(path)?,
-            })
-        })
-        .collect();
+    let refused = refused_with(&paths, problem_with);
     if !refused.is_empty() {
         return Err(LibraryError::PathsRefused { paths: refused });
     }
@@ -206,27 +213,36 @@ fn checked_paths(paths: Vec<PathBuf>) -> Result<Vec<String>, LibraryError> {
         .collect())
 }
 
+fn refused_with(
+    paths: &[PathBuf],
+    problem_with: impl Fn(&Path) -> Option<PathProblem>,
+) -> Vec<RefusedPath> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            Some(RefusedPath {
+                path: path.display().to_string(),
+                reason: problem_with(path)?,
+            })
+        })
+        .collect()
+}
+
 /// Why the path can't be added, if it can't. A network path is refused before the disk is
-/// asked: opening one would send the user's Windows credentials to its server.
+/// asked: opening one would send the user's Windows credentials to its server. Only a file or a
+/// folder is opened: opening a pipe waits for a writer, and would hold up a thread for good.
 fn problem_with(path: &Path) -> Option<PathProblem> {
     if is_network_path(path) {
         return Some(PathProblem::NetworkPath);
     }
-    let goes_up = path
-        .components()
-        .any(|component| component == Component::ParentDir);
-    if !path.is_absolute() || goes_up {
-        return Some(PathProblem::NotAbsolute);
-    }
     match path.metadata() {
-        Ok(metadata) => {
-            let can_open = if metadata.is_dir() {
-                path.read_dir().is_ok()
-            } else {
-                File::open(path).is_ok()
-            };
-            (!can_open).then_some(PathProblem::Unreadable)
+        Ok(metadata) if metadata.is_dir() => {
+            path.read_dir().is_err().then_some(PathProblem::Unreadable)
         }
+        Ok(metadata) if metadata.is_file() => {
+            File::open(path).is_err().then_some(PathProblem::Unreadable)
+        }
+        Ok(_) => Some(PathProblem::Unreadable),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(PathProblem::NotFound),
         Err(_) => Some(PathProblem::Unreadable),
     }
@@ -293,6 +309,8 @@ mod tests {
     struct TestApp {
         window: WebviewWindow<MockRuntime>,
         library: Arc<Library>,
+        dropped: Arc<DroppedFiles>,
+        picked: Arc<PickedPaths>,
         pool: BackgroundPool,
         dir: TempDir,
     }
@@ -316,8 +334,12 @@ mod tests {
                 )
                 .unwrap(),
             );
+            let dropped = Arc::new(DroppedFiles::new(Arc::new(Store::new(1))));
+            let picked = Arc::new(PickedPaths::default());
             let app = mock_builder()
                 .manage(Arc::clone(&library))
+                .manage(Arc::clone(&dropped))
+                .manage(Arc::clone(&picked))
                 .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
                 .build(mock_context(tauri::test::noop_assets()))
                 .expect("mock app builds");
@@ -327,6 +349,8 @@ mod tests {
             Self {
                 window,
                 library,
+                dropped,
+                picked,
                 pool,
                 dir,
             }
@@ -366,7 +390,23 @@ mod tests {
             self.invoke("library_page", json!({"text": text, "offset": offset}))
         }
 
+        /// Adds what the user just dropped on the window.
         fn add(&self, paths: &[&Path]) -> Value {
+            self.drop_files(paths);
+            self.add_without_handing_over(paths)
+        }
+
+        fn drop_files(&self, paths: &[&Path]) {
+            self.dropped
+                .set(paths.iter().map(|path| path.to_path_buf()).collect());
+        }
+
+        fn pick(&self, paths: &[&Path]) {
+            self.picked
+                .set(paths.iter().map(|path| path.to_path_buf()).collect());
+        }
+
+        fn add_without_handing_over(&self, paths: &[&Path]) -> Value {
             self.invoke(
                 "library_add",
                 json!({"paths": paths, "beforeEntryId": null}),
@@ -438,6 +478,7 @@ mod tests {
         let all = app.wait_for_total(2);
         let entry_of_c = all["items"][1]["entryId"].clone();
         fs::write(music.join("b.mp3"), b"not really audio").unwrap();
+        app.drop_files(&[&music.join("b.mp3")]);
 
         let added = app.invoke(
             "library_add",
@@ -483,31 +524,119 @@ mod tests {
         let app = TestApp::new();
         let music = app.music(&["Help"]);
         let nowhere = app.dir.path().join("nowhere");
-        let goes_up = music.join("..").join("music");
 
-        let refused = app.add(&[&music, &nowhere, Path::new("music"), &goes_up]);
+        let refused = app.add(&[&music, &nowhere]);
+
+        assert_eq!(
+            refused,
+            json!({"kind": "pathsRefused", "paths": [{"path": nowhere, "reason": "notFound"}]})
+        );
+        assert_eq!(app.page("", 0)["total"], 0);
+    }
+
+    #[test]
+    fn a_path_the_user_never_handed_over_is_refused_without_saying_whether_it_is_there() {
+        let app = TestApp::new();
+        let music = app.music(&["Help"]);
+        let song = music.join("Help.mp3");
+        let nowhere = app.dir.path().join("nowhere");
+
+        let refused = app.add_without_handing_over(&[&music, &song, &nowhere, Path::new("")]);
 
         assert_eq!(
             refused,
             json!({"kind": "pathsRefused", "paths": [
-                {"path": nowhere, "reason": "notFound"},
-                {"path": "music", "reason": "notAbsolute"},
-                {"path": goes_up, "reason": "notAbsolute"},
+                {"path": music, "reason": "notHandedOver"},
+                {"path": song, "reason": "notHandedOver"},
+                {"path": nowhere, "reason": "notHandedOver"},
+                {"path": "", "reason": "notHandedOver"},
             ]})
         );
         assert_eq!(app.page("", 0)["total"], 0);
     }
 
     #[test]
-    fn an_empty_path_is_refused() {
+    fn one_path_that_was_not_handed_over_refuses_the_whole_add() {
         let app = TestApp::new();
+        let music = app.music(&["Help", "Yesterday"]);
+        let help = music.join("Help.mp3");
+        let yesterday = music.join("Yesterday.mp3");
+        app.drop_files(&[&help]);
 
-        let refused = app.add(&[Path::new("")]);
+        let refused = app.add_without_handing_over(&[&help, &yesterday]);
 
         assert_eq!(
             refused,
-            json!({"kind": "pathsRefused", "paths": [{"path": "", "reason": "notAbsolute"}]})
+            json!({"kind": "pathsRefused", "paths": [{"path": yesterday, "reason": "notHandedOver"}]})
         );
+        assert_eq!(app.page("", 0)["total"], 0);
+    }
+
+    #[test]
+    fn the_paths_a_dialog_returned_are_added() {
+        let app = TestApp::new();
+        let music = app.music(&["Help"]);
+        app.pick(&[&music]);
+
+        let added = app.add_without_handing_over(&[&music]);
+
+        assert_eq!(added, Value::Null);
+        app.wait_for_total(1);
+    }
+
+    #[test]
+    fn only_the_last_drop_and_the_last_pick_are_added() {
+        let app = TestApp::new();
+        let music = app.music(&["Help", "Yesterday", "Imagine", "Hey Jude"]);
+        let songs: Vec<PathBuf> = ["Help", "Yesterday", "Imagine", "Hey Jude"]
+            .iter()
+            .map(|title| music.join(format!("{title}.mp3")))
+            .collect();
+        app.drop_files(&[&songs[0]]);
+        app.drop_files(&[&songs[1]]);
+        app.pick(&[&songs[2]]);
+        app.pick(&[&songs[3]]);
+
+        let refused = app.add_without_handing_over(&[&songs[0], &songs[2]]);
+
+        assert_eq!(
+            refused,
+            json!({"kind": "pathsRefused", "paths": [
+                {"path": songs[0], "reason": "notHandedOver"},
+                {"path": songs[2], "reason": "notHandedOver"},
+            ]})
+        );
+        assert_eq!(
+            app.add_without_handing_over(&[&songs[1], &songs[3]]),
+            Value::Null
+        );
+        app.wait_for_total(2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_refused_without_being_opened() {
+        let app = TestApp::new();
+        let pipe = app.dir.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        app.drop_files(&[&pipe]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        // Opening a pipe waits for a writer, so a regression would hang here.
+        std::thread::spawn(move || {
+            let _ = sender.send(app.add_without_handing_over(&[&pipe]));
+        });
+
+        let refused = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the pipe was opened");
+        assert_eq!(refused["paths"][0]["reason"], "unreadable");
     }
 
     #[cfg(unix)]

@@ -85,7 +85,8 @@ export const commands = {
 	/**
 	 * Adds the songs of the files and folders to All media, in path order: at the line above the
 	 * entry `before_entry_id`, or at the bottom without it. The add runs on the background pool, and
-	 * its progress is in the store. Refuses the whole add when one of the paths can't be added.
+	 * its progress is in the store. Refuses the whole add when one of the paths can't be added,
+	 * which is every path that the last pick and the last drop don't hold.
 	 */
 	libraryAdd: (paths: string[], beforeEntryId: LibraryId | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_add", { paths, beforeEntryId }, options),
 	/** "Stop": ends the add, also one that waits for its disk. What it already added stays. */
@@ -534,11 +535,14 @@ export type OsInfo = {
 };
 
 export type PathProblem = 
-/**  A relative path, or one that goes up with `..`. */
-"notAbsolute" | 
+/**
+ *  Not one of the paths of the last pick or the last drop. It says nothing of whether the path
+ *  is there: the disk isn't asked.
+ */
+"notHandedOver" | 
 /**  On a Windows network share, and not through a drive letter. */
 "networkPath" | "notFound" | 
-/**  The system doesn't let the app open it. */
+/**  The system doesn't let the app open it, or it is neither a file nor a folder. */
 "unreadable";
 
 export type RefusedPath = {

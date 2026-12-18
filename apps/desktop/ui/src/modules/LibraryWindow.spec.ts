@@ -98,6 +98,7 @@ describe('LibraryWindow', () => {
 			command.mockReset();
 			command.mockResolvedValue(null);
 		}
+		commands.libraryAdd.mockResolvedValue({ skipped: [] });
 		commands.storeSubscribe.mockImplementation(async (onMessage, onLive) => {
 			subscriptions.push({ onMessage, onLive });
 		});
@@ -187,6 +188,18 @@ describe('LibraryWindow', () => {
 		expect(filters).toEqual([
 			{ name: 'Songs', extensions: ['mp3', 'aac', 'm4a', 'flac', 'ogg', 'opus', 'wav'] }
 		]);
+	});
+
+	it('says which of the picked paths the app left out, and why', async () => {
+		commands.pickFolders.mockResolvedValue(['/music/a', '/music/b']);
+		commands.libraryAdd.mockResolvedValue({
+			skipped: [{ path: '/music/b', reason: 'unreadable' }]
+		});
+		render(LibraryWindow, { store: (await connectedStore()).store });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
+
+		expect(await screen.findByText(/\/music\/b can't be read\./)).toBeInTheDocument();
 	});
 
 	it('adds the folders the user picks at the bottom', async () => {

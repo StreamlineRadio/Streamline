@@ -70,7 +70,7 @@ function renderLibrary({
 		pickFiles: vi.fn<LibraryHost['pickFiles']>(async () => []),
 		pickFolders: vi.fn<LibraryHost['pickFolders']>(async () => []),
 		page: vi.fn<LibraryHost['page']>(async (_text, offset) => pageAt(offset, total, first)),
-		add: vi.fn<LibraryHost['add']>(async () => null),
+		add: vi.fn<LibraryHost['add']>(async () => []),
 		stopImport: vi.fn<LibraryHost['stopImport']>(async () => null),
 		loadSong: vi.fn<LibraryHost['loadSong']>(async () => null),
 		onImports: vi.fn<LibraryHost['onImports']>((listener) => {
@@ -424,6 +424,40 @@ describe('Library', () => {
 			await vi.waitFor(() => expect(messages()).toHaveTextContent(expected));
 		});
 
+		it('names each path that was left out when the rest was added, and says why', async () => {
+			const add = vi.fn<LibraryHost['add']>().mockResolvedValue([
+				{ path: '/music/a', reason: 'unreadable' },
+				{ path: '/music/c', reason: 'notFound' }
+			]);
+			renderLibrary({
+				pickFolders: vi.fn<LibraryHost['pickFolders']>(async () => [
+					'/music/a',
+					'/music/b',
+					'/music/c'
+				]),
+				add
+			});
+
+			await fireEvent.click(button('Add a folder'));
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent("/music/a can't be read."));
+			expect(add).toHaveBeenCalledExactlyOnceWith(['/music/a', '/music/b', '/music/c'], null);
+			expect(messages()).toHaveTextContent('There is nothing at /music/c.');
+			expect(messages()).not.toHaveTextContent('/music/b');
+			expect(messages().querySelectorAll('.text-danger-300')).toHaveLength(2);
+		});
+
+		it('says nothing when every path was added', async () => {
+			renderLibrary({ pickFolders: vi.fn<LibraryHost['pickFolders']>(async () => ['/music/a']) });
+
+			await fireEvent.click(button('Add a folder'));
+
+			await vi.waitFor(() =>
+				expect(screen.getByRole('button', { name: 'Add a folder' })).toBeEnabled()
+			);
+			expect(messages()).toHaveTextContent(/^\s*$/);
+		});
+
 		it('says why for every path that was refused, until it is dismissed or the user adds again', async () => {
 			const add = vi.fn<LibraryHost['add']>().mockRejectedValueOnce({
 				kind: 'pathsRefused',
@@ -449,7 +483,7 @@ describe('Library', () => {
 			add.mockRejectedValueOnce({ kind: 'busy' });
 			await fireEvent.click(button('Add a folder'));
 			await vi.waitFor(() => expect(messages()).toHaveTextContent('Try again in a moment.'));
-			add.mockResolvedValueOnce(null);
+			add.mockResolvedValueOnce([]);
 			await fireEvent.click(button('Add a folder'));
 			await vi.waitFor(() => expect(messages()).toHaveTextContent(/^\s*$/));
 		});

@@ -34,6 +34,12 @@ export interface ImportProgress {
 }
 
 /** Where files from the file manager are, in CSS pixels of the window. */
+/** A path that an add left out. `reason` is why, as the host says it. */
+export interface SkippedPath {
+	path: string;
+	reason: string;
+}
+
 /** What the window says after something the user did. It closes by itself. */
 export interface Notice {
 	text: string;
@@ -57,8 +63,11 @@ export interface LibraryHost {
 	pickFolders(): Promise<string[]>;
 	/** The page of All media that starts at `offset`. Blank text matches every item. */
 	page(text: string, offset: number): Promise<ItemPage>;
-	/** Adds the songs of the paths at the line above the entry, or at the bottom without one. */
-	add(paths: string[], beforeEntryId: number | null): Promise<unknown>;
+	/**
+	 * Adds the songs of the paths at the line above the entry, or at the bottom without one. Answers
+	 * with the paths it left out because they can't be added, each with why: the rest went in.
+	 */
+	add(paths: string[], beforeEntryId: number | null): Promise<SkippedPath[]>;
 	/** Ends the add. What it already added stays. */
 	stopImport(importId: number): Promise<unknown>;
 	/** Loads the song into the deck. */

@@ -21,10 +21,13 @@ function refusedPathText(refused: unknown): string {
 	}
 }
 
+/** One line for each path that an add left out. */
+export const skippedTexts = (skipped: unknown[]): string[] => skipped.map(refusedPathText);
+
 /** Why the files and folders were not added: one line for each path that can't be, else one. */
 export function addErrorTexts(err: unknown): string[] {
 	if (kindOf(err) === 'pathsRefused' && Array.isArray((err as { paths?: unknown }).paths)) {
-		return (err as { paths: unknown[] }).paths.map(refusedPathText);
+		return skippedTexts((err as { paths: unknown[] }).paths);
 	}
 	return [kindOf(err) === 'busy' ? m.library_busy() : m.library_add_failed()];
 }

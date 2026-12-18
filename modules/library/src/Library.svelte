@@ -22,7 +22,7 @@
 		Notice,
 		Position
 	} from './types';
-	import { addErrorTexts, loadErrorText } from './words';
+	import { addErrorTexts, loadErrorText, skippedTexts } from './words';
 
 	interface Props {
 		/** Changes whenever the list may hold other items than before. */
@@ -195,9 +195,14 @@
 	}
 
 	const add = (paths: string[], beforeEntryId: number | null) =>
-		host.add(paths, beforeEntryId).catch((err) => {
-			messages = addErrorTexts(err).map((text) => ({ text, isError: true }));
-		});
+		host
+			.add(paths, beforeEntryId)
+			.then((skipped) => {
+				messages = skippedTexts(skipped).map((text) => ({ text, isError: true }));
+			})
+			.catch((err) => {
+				messages = addErrorTexts(err).map((text) => ({ text, isError: true }));
+			});
 
 	function stop(importId: number) {
 		tracker.stopped(importId);

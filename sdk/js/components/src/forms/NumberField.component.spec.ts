@@ -50,4 +50,14 @@ describe('NumberField', () => {
 		await fireEvent.blur(input);
 		expect(input.value).toBe('10');
 	});
+
+	it('marks the input invalid and shows the error', () => {
+		const { getByText, container } = render(NumberField, {
+			label: 'Port',
+			value: 0,
+			error: 'Use a port from 1 to 65535'
+		});
+		expect(getByText('Use a port from 1 to 65535')).toBeTruthy();
+		expect(container.querySelector('input')).toHaveAttribute('aria-invalid', 'true');
+	});
 });

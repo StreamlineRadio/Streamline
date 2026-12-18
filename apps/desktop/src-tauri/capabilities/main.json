@@ -10,6 +10,9 @@
 		"allow-toast-close",
 		"allow-dialog-answer",
 		"allow-dialog-shown",
+		"allow-encoder-list",
+		"allow-encoder-save",
+		"allow-encoder-delete",
 		"allow-deck-load",
 		"allow-deck-load-file",
 		"allow-deck-play",
@@ -38,7 +41,9 @@
 		"allow-pick-folders",
 		"allow-secret-store",
 		"allow-secret-choose-fallback",
+		"allow-secret-keep-in-memory",
 		"allow-secret-delete",
+		"allow-audio-hosts",
 		"allow-settings-get",
 		"allow-settings-set"
 	]

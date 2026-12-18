@@ -140,24 +140,27 @@ describe('the deck in the app', () => {
 		return { ...track, middle: { x: track.x + track.width / 2, y: track.y + track.height / 2 } };
 	};
 
-	const dragVolumeDown = async () => {
-		const track = await volumeTrack();
-		await app.ui.drag({ x: track.middle.x, y: track.y + 8 }, track.middle);
-		return waitUntil(
-			'the volume to change',
+	/**
+	 * Drags the fader to about -10 dB. When another window opens or closes, the app can get an event
+	 * of the real mouse pointer, which takes the slider along in the middle of the drag. So this drags
+	 * again until the volume is right.
+	 */
+	const dragVolumeDown = () =>
+		waitUntil(
+			'the volume to be about -10 dB',
 			async () => {
-				const { volume } = await deckState();
-				return typeof volume === 'number' && volume < 1 ? volume : false;
+				const track = await volumeTrack();
+				await app.ui.drag({ x: track.middle.x, y: track.y + 8 }, track.middle);
+				const decibels = 20 * Math.log10(Number((await deckState()).volume));
+				assert.ok(decibels > -16 && decibels < -4, `the volume is ${decibels} dB`);
+				return true;
 			},
 			STATE_TIMEOUT_MS
 		);
-	};
 
 	it('sets the volume when the volume slider is dragged with the mouse, in dB', async () => {
-		const volume = await dragVolumeDown();
+		await dragVolumeDown();
 
-		const decibels = 20 * Math.log10(volume);
-		assert.ok(decibels > -16 && decibels < -4, `the volume is ${decibels} dB, not about -10 dB`);
 		await waitForText('deck-volume', /^\s*-\d+\.\d dB\s*$/);
 	});
 

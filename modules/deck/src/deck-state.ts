@@ -12,7 +12,7 @@ export type DeckState = {
 	isReady: boolean;
 	isPlaying: boolean;
 	isBuffering: boolean;
-	/** Linear gain, from 0 to 1. */
+	/** Linear gain, from 0 to 1.4125 (+3 dB). 1 is 0 dB. */
 	volume: number;
 	/** When the last song started, in milliseconds since the Unix epoch. `null` before the first. */
 	startedAt: number | null;

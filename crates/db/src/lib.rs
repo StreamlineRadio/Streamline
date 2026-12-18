@@ -3,10 +3,12 @@
 use std::path::Path;
 
 pub mod encoder_configs;
+pub mod folder_entries;
+pub mod folders;
 pub mod layouts;
-pub mod library_folders;
 mod migrate;
 pub mod module_instances;
+pub mod pending_imports;
 #[cfg(test)]
 mod schema_tests;
 pub mod secrets;
@@ -37,6 +39,30 @@ pub enum Error {
     WriterStopped,
     #[error("the write batch failed: {0}")]
     Batch(String),
+    #[error("a folder with that name is already there")]
+    FolderNameTaken,
+    #[error("a folder cannot go into itself or one of its own subfolders")]
+    FolderIntoItself,
+    #[error(
+        "All media is a fixed list: it cannot be renamed, moved or deleted, and it holds no folders"
+    )]
+    AllMediaFixed,
+    #[error("position {position} is outside a list of {length} items")]
+    PositionOutOfRange { position: i64, length: i64 },
+    #[error("there is no folder with that id")]
+    FolderNotFound,
+    #[error("a folder needs a name")]
+    FolderNameEmpty,
+    #[error("\"All media\" is the name of the fixed list with every item")]
+    FolderNameOfAllMedia,
+    #[error("a folder cannot be merged into a folder it is in")]
+    MergeIntoOuterFolder,
+    #[error("the item is already in the library")]
+    AlreadyInLibrary,
+    #[error("the item is no longer in the library")]
+    NotInLibrary,
+    #[error("there is no sort to undo: the list was not the last one sorted, or changed since")]
+    NothingToUndo,
 }
 
 /// Opens (or creates) the database file with WAL and foreign keys on, and migrates it.

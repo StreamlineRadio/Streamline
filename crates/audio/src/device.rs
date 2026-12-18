@@ -12,10 +12,11 @@ use std::time::Duration;
 use assert_no_alloc::assert_no_alloc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, DeviceId, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, StreamConfig,
-    SupportedBufferSize, SupportedStreamConfigRange,
+    BufferSize, DeviceDirection, DeviceId, ErrorKind, FromSample, HostId, Sample, SampleFormat,
+    SizedSample, StreamConfig, SupportedBufferSize, SupportedStreamConfigRange,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
+use streamline_core::settings::AudioHost;
 
 use crate::backend::Backend;
 use crate::clock::ClockState;
@@ -31,7 +32,7 @@ const RING_FRAMES: usize = 8192;
 const PRIMED_FRAMES: usize = 4 * BLOCK_FRAMES;
 /// On ALSA this is the poll timeout, and `None` would wait forever on a device that stops
 /// answering. On PulseAudio it bounds creating the stream.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Preferred first: the engine is f32, and raw ALSA devices only offer the integer formats.
 const SAMPLE_FORMATS: [SampleFormat; 3] = [SampleFormat::F32, SampleFormat::I32, SampleFormat::I16];
 
@@ -65,26 +66,96 @@ pub enum DeviceError {
     Open(#[source] cpal::Error),
 }
 
-/// The output devices of the default host. Call it again to refresh: cpal has no device-added or
-/// device-removed event, and a host can hand out a snapshot, so every call starts a new host. The
-/// null backend has no devices, and never asks the host.
-pub fn list_output_devices(backend: Backend) -> Result<Vec<OutputDevice>, DeviceError> {
+/// The chosen host wasn't available, so the device opened on the next host in cpal's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostFallback {
+    /// The host's own name, such as `PipeWire`, which is the same in every language.
+    pub chosen: &'static str,
+    pub in_use: &'static str,
+}
+
+/// cpal's order (SPK-02): PipeWire when its daemon runs, then PulseAudio, then ALSA.
+#[cfg(target_os = "linux")]
+const HOST_ORDER: [HostId; 3] = [HostId::PipeWire, HostId::PulseAudio, HostId::Alsa];
+
+/// The chosen host and the ones after it in cpal's order. Auto is the whole order.
+#[cfg(target_os = "linux")]
+fn hosts_to_try(chosen: AudioHost) -> &'static [HostId] {
+    let first = match chosen {
+        AudioHost::Auto | AudioHost::PipeWire => 0,
+        AudioHost::PulseAudio => 1,
+        AudioHost::Alsa => 2,
+    };
+    &HOST_ORDER[first..]
+}
+
+/// Other platforms have a single host, and every choice gets it.
+#[cfg(not(target_os = "linux"))]
+fn hosts_to_try(_chosen: AudioHost) -> &'static [HostId] {
+    &[]
+}
+
+/// The first of `hosts_to_try` that is available, checked the way `cpal::default_host` does.
+/// ALSA always is.
+fn open_host(chosen: AudioHost) -> (cpal::Host, Option<HostFallback>) {
+    let available = cpal::available_hosts();
+    let host = hosts_to_try(chosen)
+        .iter()
+        .filter(|host_id| available.contains(host_id))
+        .find_map(|host_id| cpal::host_from_id(*host_id).ok())
+        .unwrap_or_else(cpal::default_host);
+    let fallback = fallback(chosen, host.id());
+    if let Some(fallback) = fallback {
+        tracing::warn!(
+            chosen = fallback.chosen,
+            in_use = fallback.in_use,
+            "the chosen audio host is not available"
+        );
+    }
+    (host, fallback)
+}
+
+fn fallback(chosen: AudioHost, in_use: HostId) -> Option<HostFallback> {
+    let chosen = match chosen {
+        AudioHost::Auto => return None,
+        AudioHost::PipeWire => "PipeWire",
+        AudioHost::PulseAudio => "PulseAudio",
+        AudioHost::Alsa => "ALSA",
+    };
+    (chosen != in_use.name()).then_some(HostFallback {
+        chosen,
+        in_use: in_use.name(),
+    })
+}
+
+/// The output devices of the chosen host, or of the next one in cpal's order when it isn't
+/// available. Call it again to refresh: cpal has no device-added or device-removed event, and a
+/// host can hand out a snapshot, so every call starts a new host. The null backend has no
+/// devices, and never asks the host. The default is the device `prepare` opens without an id.
+pub fn list_output_devices(
+    backend: Backend,
+    host: AudioHost,
+) -> Result<Vec<OutputDevice>, DeviceError> {
     if backend == Backend::Null {
         return Ok(Vec::new());
     }
-    let host = cpal::default_host();
-    let default_id = host
-        .default_output_device()
-        .and_then(|device| device.id().ok());
+    let (host, _fallback) = open_host(host);
+    let default_id = default_device(&host).and_then(|device| device.id().ok());
     let devices = host.output_devices().map_err(DeviceError::Host)?;
     Ok(devices
         .filter_map(|device| {
             let id = device.id().ok()?;
-            if !is_listed(&id) {
+            let description = device.description().ok();
+            let direction = description
+                .as_ref()
+                .map_or(DeviceDirection::Unknown, |description| {
+                    description.direction()
+                });
+            if !is_listed(&id, direction) {
                 return None;
             }
-            let name = device.description().map_or_else(
-                |_| id.id().to_owned(),
+            let name = description.map_or_else(
+                || id.id().to_owned(),
                 |description| description.name().to_owned(),
             );
             Some(OutputDevice {
@@ -99,30 +170,107 @@ pub fn list_output_devices(backend: Backend) -> Result<Vec<OutputDevice>, Device
 /// ALSA lists plugin PCMs next to the cards: `default`, `pulse`, `null` and more. SPK-02 measured
 /// the ones that go through a sound server as 170-frame bursts with an error flood at the start,
 /// so only the cards themselves are offered.
+///
+/// PipeWire lists every node: other apps' playback and record streams too, and the
+/// `output_default` and `sink_default` aliases that follow the default sink. Only the sinks are
+/// offered, which cpal lists as duplex so that their monitor can be recorded. SPK-02: bind to a
+/// device, not to an alias.
 #[cfg(target_os = "linux")]
-fn is_listed(device_id: &DeviceId) -> bool {
-    device_id.host() != cpal::HostId::Alsa
-        || ["hw:", "plughw:"]
+fn is_listed(device_id: &DeviceId, direction: DeviceDirection) -> bool {
+    match device_id.host() {
+        HostId::Alsa => ["hw:", "plughw:"]
             .iter()
-            .any(|prefix| device_id.id().starts_with(prefix))
+            .any(|prefix| device_id.id().starts_with(prefix)),
+        HostId::PipeWire => {
+            direction == DeviceDirection::Duplex && device_id.id() != "sink_default"
+        }
+        _ => true,
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn is_listed(_device_id: &DeviceId) -> bool {
+fn is_listed(_device_id: &DeviceId, _direction: DeviceDirection) -> bool {
     true
 }
 
-fn find_device(device_id: Option<&str>) -> Result<cpal::Device, DeviceError> {
+/// The device to open when none is stored. SPK-02 binds to a device, never to an alias or plugin
+/// PCM that follows the default: on PipeWire that is the node of the default sink, on ALSA the
+/// first `plughw:` card. PulseAudio's default already is the default sink itself.
+#[cfg(target_os = "linux")]
+fn default_device(host: &cpal::Host) -> Option<cpal::Device> {
+    match host.id() {
+        HostId::PipeWire => {
+            host.device_by_id(&default_sink_id(&crate::pipewire_default::default_sink()?)?)
+        }
+        HostId::Alsa => host.output_devices().ok()?.find(|device| {
+            device
+                .id()
+                .is_ok_and(|device_id| is_default_card(&device_id))
+        }),
+        _ => host.default_output_device(),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_device(host: &cpal::Host) -> Option<cpal::Device> {
+    host.default_output_device()
+}
+
+/// The node that the value of PipeWire's `default.audio.sink` names: `{"name":"<node name>"}`.
+#[cfg(target_os = "linux")]
+fn default_sink_id(metadata_value: &str) -> Option<DeviceId> {
+    let value: serde_json::Value = serde_json::from_str(metadata_value).ok()?;
+    let node_name = value["name"].as_str().filter(|name| !name.is_empty())?;
+    Some(DeviceId::new(HostId::PipeWire, node_name))
+}
+
+/// `plughw:` converts the engine's f32 and resamples, so it opens a card that `hw:` refuses.
+#[cfg(target_os = "linux")]
+fn is_default_card(device_id: &DeviceId) -> bool {
+    device_id.id().starts_with("plughw:")
+}
+
+/// An output device to open. Finding one can wait on the sound server, so it is apart from
+/// `DeviceOutput::prepare`: a caller can find it before it locks what owns the output.
+pub struct FoundOutput {
+    device: cpal::Device,
+    host_fallback: Option<HostFallback>,
+}
+
+/// The device with this id, from `list_output_devices`, or the default device of the chosen host
+/// for `None`. The null backend has no devices: it fails with `NullBackend` before it asks the
+/// host for one.
+pub fn find_output(
+    backend: Backend,
+    host: AudioHost,
+    device_id: Option<&str>,
+) -> Result<FoundOutput, DeviceError> {
+    if backend == Backend::Null {
+        return Err(DeviceError::NullBackend);
+    }
+    let (device, host_fallback) = find_device(host, device_id)?;
+    Ok(FoundOutput {
+        device,
+        host_fallback,
+    })
+}
+
+/// The device with this id, which names its own host, or the default device of the chosen host.
+fn find_device(
+    host: AudioHost,
+    device_id: Option<&str>,
+) -> Result<(cpal::Device, Option<HostFallback>), DeviceError> {
     let Some(text) = device_id else {
-        return cpal::default_host()
-            .default_output_device()
-            .ok_or(DeviceError::NoDefault);
+        let (host, fallback) = open_host(host);
+        let device = default_device(&host).ok_or(DeviceError::NoDefault)?;
+        return Ok((device, fallback));
     };
     let id = DeviceId::from_str(text).map_err(|_| DeviceError::InvalidId(text.to_owned()))?;
-    cpal::host_from_id(id.host())
+    let device = cpal::host_from_id(id.host())
         .map_err(DeviceError::Host)?
         .device_by_id(&id)
-        .ok_or_else(|| DeviceError::NotFound(text.to_owned()))
+        .ok_or_else(|| DeviceError::NotFound(text.to_owned()))?;
+    Ok((device, None))
 }
 
 /// The config closest to the engine's: two channels before more, then f32 before the integer
@@ -365,6 +513,14 @@ pub struct PreparedOutput {
     device: String,
     channels: cpal::ChannelCount,
     format: SampleFormat,
+    host_fallback: Option<HostFallback>,
+}
+
+impl PreparedOutput {
+    /// Set when the chosen host wasn't available and the device is on another one.
+    pub fn host_fallback(&self) -> Option<HostFallback> {
+        self.host_fallback
+    }
 }
 
 /// The open output device, and the engine clock while it is open. Dropping it closes the device
@@ -392,20 +548,17 @@ impl DeviceOutput {
         }
     }
 
-    /// Builds the stream on the device with this id, from `list_output_devices`, or the host's
-    /// default device for `None`, and plays it silent. Returns the writer for its ring, and the
-    /// stream to pass to `start`. The device that is open keeps playing, and stays the clock
-    /// until `start`: when this fails, nothing changed. The null backend has no devices: it fails
-    /// with `NullBackend` before it asks the host for one, so nothing opens and `start` has
-    /// nothing to attach to the clock.
+    /// Builds the stream on the device that `find_output` found, and plays it silent. Returns the
+    /// writer for its ring, and the stream to pass to `start`. The device that is open keeps
+    /// playing, and stays the clock until `start`: when this fails, nothing changed.
     pub fn prepare(
         &mut self,
-        device_id: Option<&str>,
+        found: FoundOutput,
     ) -> Result<(PreparedOutput, DeviceWriter), DeviceError> {
-        if self.backend == Backend::Null {
-            return Err(DeviceError::NullBackend);
-        }
-        let device = find_device(device_id)?;
+        let FoundOutput {
+            device,
+            host_fallback,
+        } = found;
         let range = choose_config(
             device
                 .supported_output_configs()
@@ -430,6 +583,7 @@ impl DeviceOutput {
                 .map_or_else(|_| String::new(), |id| id.to_string()),
             channels: range.channels(),
             format: range.sample_format(),
+            host_fallback,
         };
         Ok((prepared, writer))
     }
@@ -466,6 +620,10 @@ impl DeviceOutput {
     /// The buffer size the host accepted, or `None` when it runs on the host default.
     pub fn buffer_frames(&self) -> Option<u32> {
         self.buffer_frames
+    }
+
+    pub(crate) fn backend(&self) -> Backend {
+        self.backend
     }
 
     /// The id of the open device, as `list_output_devices` has it.
@@ -509,7 +667,6 @@ mod tests {
     use cpal::ChannelCount;
 
     use super::*;
-    use crate::clock::ClockSource;
 
     const STEREO: ChannelCount = 2;
 
@@ -612,26 +769,22 @@ mod tests {
 
     #[test]
     fn the_null_backend_lists_no_devices() {
-        assert_eq!(list_output_devices(Backend::Null).unwrap(), Vec::new());
+        assert_eq!(
+            list_output_devices(Backend::Null, AudioHost::Auto).unwrap(),
+            Vec::new()
+        );
     }
 
     #[test]
-    fn the_null_backend_opens_no_device_and_leaves_the_clock_alone() {
-        let state = ClockState::new();
-        let mut output = DeviceOutput::new(Backend::Null, state.clone(), XrunCounters::default());
-
+    fn the_null_backend_finds_no_device() {
         // An id that is no device id would be `InvalidId` if the host were asked, and `None`
-        // would open the default device on a machine with sound.
+        // would find the default device on a machine with sound.
         for device_id in [None, Some("not a device id")] {
             assert!(matches!(
-                output.prepare(device_id),
+                find_output(Backend::Null, AudioHost::Auto, device_id),
                 Err(DeviceError::NullBackend)
             ));
         }
-
-        assert_eq!(state.source(), ClockSource::Timer);
-        assert!(!state.is_lost());
-        assert_eq!(output.buffer_frames(), None);
     }
 
     #[test]
@@ -759,22 +912,123 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn alsa_lists_the_cards_and_not_the_plugin_pcms() {
-        let alsa = |name: &str| DeviceId::new(cpal::HostId::Alsa, name);
+        use cpal::DeviceDirection::Duplex;
 
-        assert!(is_listed(&alsa("hw:CARD=PCH,DEV=0")));
-        assert!(is_listed(&alsa("plughw:CARD=PCH,DEV=0")));
-        assert!(!is_listed(&alsa("default")));
-        assert!(!is_listed(&alsa("pulse")));
-        assert!(!is_listed(&alsa("null")));
-        assert!(!is_listed(&alsa("surround51:CARD=PCH,DEV=0")));
+        let alsa = |name: &str| is_listed(&DeviceId::new(cpal::HostId::Alsa, name), Duplex);
+
+        assert!(alsa("hw:CARD=PCH,DEV=0"));
+        assert!(alsa("plughw:CARD=PCH,DEV=0"));
+        assert!(!alsa("default"));
+        assert!(!alsa("pulse"));
+        assert!(!alsa("null"));
+        assert!(!alsa("surround51:CARD=PCH,DEV=0"));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_sound_servers_list_every_device() {
+    fn pulseaudio_lists_every_device() {
+        use cpal::DeviceDirection::Output;
+
         let sink = DeviceId::new(cpal::HostId::PulseAudio, "default");
 
-        assert!(is_listed(&sink));
+        assert!(is_listed(&sink, Output));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_lists_the_sinks_and_not_other_apps_streams_or_the_default_aliases() {
+        use cpal::DeviceDirection::{Duplex, Input, Output, Unknown};
+
+        let pipewire = |name: &str, direction: DeviceDirection| {
+            is_listed(&DeviceId::new(cpal::HostId::PipeWire, name), direction)
+        };
+
+        // cpal offers every sink as duplex, so that its monitor can be recorded too.
+        assert!(pipewire("alsa_output.usb-headset.analog-stereo", Duplex));
+        assert!(pipewire("null-sink", Duplex));
+        assert!(!pipewire("music-player", Output));
+        assert!(!pipewire("recorder", Input));
+        assert!(!pipewire("output_default", Output));
+        assert!(!pipewire("sink_default", Duplex));
+        assert!(!pipewire("unknown-node", Unknown));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_opens_the_node_that_the_default_metadata_names() {
+        let device_id = default_sink_id(r#"{"name":"alsa_output.usb-headset.analog-stereo"}"#);
+
+        assert_eq!(
+            device_id.map(|device_id| device_id.to_string()),
+            Some("pipewire:alsa_output.usb-headset.analog-stereo".to_owned())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn metadata_that_names_no_node_has_no_default_sink() {
+        for value in [
+            "",
+            "alsa_output.usb-headset.analog-stereo",
+            "{}",
+            r#"{"name":""}"#,
+            r#"{"name":3}"#,
+        ] {
+            assert_eq!(default_sink_id(value), None, "{value}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_opens_a_card_with_conversions_by_default_and_never_a_plugin_pcm() {
+        let alsa = |name: &str| is_default_card(&DeviceId::new(cpal::HostId::Alsa, name));
+
+        assert!(alsa("plughw:CARD=PCH,DEV=0"));
+        assert!(alsa("plughw:CARD=1,DEV=3"));
+        assert!(!alsa("hw:CARD=PCH,DEV=0"));
+        assert!(!alsa("default"));
+        assert!(!alsa("pulse"));
+        assert!(!alsa("pipewire"));
+        assert!(!alsa("sysdefault:CARD=PCH"));
+        assert!(!alsa("front:CARD=PCH,DEV=0"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_and_pipewire_try_every_host_in_cpals_order_and_the_others_the_hosts_after_them() {
+        use cpal::HostId::{Alsa, PipeWire, PulseAudio};
+
+        assert_eq!(hosts_to_try(AudioHost::Auto), [PipeWire, PulseAudio, Alsa]);
+        assert_eq!(
+            hosts_to_try(AudioHost::PipeWire),
+            [PipeWire, PulseAudio, Alsa]
+        );
+        assert_eq!(hosts_to_try(AudioHost::PulseAudio), [PulseAudio, Alsa]);
+        assert_eq!(hosts_to_try(AudioHost::Alsa), [Alsa]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chosen_host_that_is_not_the_one_in_use_names_both_and_auto_never_does() {
+        use cpal::HostId::{Alsa, PipeWire, PulseAudio};
+
+        assert_eq!(
+            fallback(AudioHost::PipeWire, PulseAudio),
+            Some(HostFallback {
+                chosen: "PipeWire",
+                in_use: "PulseAudio"
+            })
+        );
+        assert_eq!(
+            fallback(AudioHost::PulseAudio, Alsa),
+            Some(HostFallback {
+                chosen: "PulseAudio",
+                in_use: "ALSA"
+            })
+        );
+        assert_eq!(fallback(AudioHost::PipeWire, PipeWire), None);
+        assert_eq!(fallback(AudioHost::Alsa, Alsa), None);
+        assert_eq!(fallback(AudioHost::Auto, Alsa), None);
     }
 
     fn block_of(left: f32, right: f32) -> Block {

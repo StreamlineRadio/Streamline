@@ -178,6 +178,8 @@ struct State {
     revision: u64,
     /// The last revision a commit covers.
     saved_revision: u64,
+    /// The last revision a flush queued a write for, committed or not.
+    flushed_revision: u64,
     /// Counts the timers started and cancelled, so a timer that already woke can tell it was
     /// cancelled.
     timer_generation: u64,
@@ -320,8 +322,16 @@ impl Layouts {
             match result {
                 Ok(()) => state.saved_revision = state.saved_revision.max(replaced.revision),
                 Err(_) if state.revision == replaced.revision => {
+                    // The revision never counts back: a flush may have marked the number saved.
+                    // A flush may also still commit the failed layout, which leaves the
+                    // restored one pending.
+                    let was_saved = state.saved_revision == replaced.previous_revision
+                        && state.flushed_revision < replaced.revision;
                     state.active = replaced.previous;
-                    state.revision = replaced.previous_revision;
+                    state.revision += 1;
+                    if was_saved {
+                        state.saved_revision = state.revision;
+                    }
                 }
                 Err(_) => {}
             }
@@ -374,7 +384,7 @@ impl Layouts {
                 let mut state = lock(&self.inner.state);
                 state.cancel_timer();
                 let revision = state.revision;
-                state
+                let queued = state
                     .active
                     .as_ref()
                     .filter(|_| state.is_dirty())
@@ -382,7 +392,11 @@ impl Layouts {
                         self.inner
                             .queue_write(active)
                             .map(|queued| (queued, revision))
-                    })
+                    });
+                if matches!(queued, Some(Ok(_))) {
+                    state.flushed_revision = revision;
+                }
+                queued
             };
             match queued {
                 None => return,
@@ -582,17 +596,25 @@ mod tests {
 
         /// Holds the writer inside a write until the returned sender is dropped or sent to.
         fn stall_writer(&self) -> mpsc::Sender<()> {
+            let (started, release) = self.queue_stall("");
+            started.recv().unwrap();
+            release
+        }
+
+        /// Queues a write that runs `sql` and then holds the writer, like `stall_writer`, but
+        /// returns at once. The receiver gets a message when the writer is inside it.
+        fn queue_stall(&self, sql: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
             let (started, wait_for_start) = mpsc::channel();
             let (release, wait_for_release) = mpsc::channel::<()>();
             self.db_writer
-                .write(move |_| {
-                    started.send(()).unwrap();
+                .write(move |conn| {
+                    conn.execute_batch(sql)?;
+                    let _ = started.send(());
                     let _ = wait_for_release.recv();
                     Ok(())
                 })
                 .unwrap();
-            wait_for_start.recv().unwrap();
-            release
+            (wait_for_start, release)
         }
 
         /// Runs SQL on the writer, like a write of another part of the app would.
@@ -1306,6 +1328,88 @@ mod tests {
             fixture.stored_instance("main", "main-deck").unwrap().x,
             10.0
         );
+
+        layouts.flush();
+
+        assert_eq!(
+            fixture.stored_instance("main", "main-deck").unwrap().x,
+            99.0
+        );
+    }
+
+    const REFUSE_INSTANCES: &str = "CREATE TRIGGER refuse BEFORE INSERT ON module_instances
+         BEGIN SELECT RAISE(ABORT, 'refused'); END";
+
+    #[test]
+    fn a_restored_layout_is_written_over_what_a_flush_wrote_for_the_failed_save() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(layout("main", true)).unwrap();
+        fixture.run_sql(REFUSE_INSTANCES);
+        let release_first = fixture.stall_writer();
+        let saving = {
+            let layouts = layouts.clone();
+            std::thread::spawn(move || {
+                let mut renamed = layout("main", true);
+                renamed.instances[0].title = "Renamed".to_string();
+                layouts.save(renamed)
+            })
+        };
+        wait_until(|| {
+            layouts
+                .active()
+                .is_some_and(|active| active.instances[0].title == "Renamed")
+        });
+        let (holds_save, release_save) = fixture.queue_stall("DROP TRIGGER refuse");
+        release_first.send(()).unwrap();
+        holds_save.recv().unwrap();
+        let (_, release_flush) = fixture.queue_stall("");
+        let generation = lock(&layouts.inner.state).timer_generation;
+        let flushing = {
+            let layouts = layouts.clone();
+            std::thread::spawn(move || layouts.flush())
+        };
+        wait_until(|| lock(&layouts.inner.state).timer_generation != generation);
+
+        release_save.send(()).unwrap();
+        assert!(saving.join().unwrap().is_err());
+        release_flush.send(()).unwrap();
+        flushing.join().unwrap();
+        assert_eq!(
+            fixture.stored_instance("main", "main-deck").unwrap().title,
+            "Renamed"
+        );
+        layouts.flush();
+
+        assert_eq!(
+            fixture.stored_instance("main", "main-deck").unwrap().title,
+            "A"
+        );
+    }
+
+    #[test]
+    fn a_failed_save_leaves_a_saved_layout_saved() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(layout("main", true)).unwrap();
+        fixture.run_sql(REFUSE_INSTANCES);
+        assert!(layouts.save(layout("main", true)).is_err());
+        fixture.run_sql("DROP TRIGGER refuse; DELETE FROM layouts");
+
+        layouts.flush();
+
+        assert_eq!(fixture.stored("main"), None);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_a_waiting_change_waiting() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(layout("main", true)).unwrap();
+        layouts.update_instance("main-deck", move_to(99.0));
+        fixture.run_sql(REFUSE_INSTANCES);
+        assert!(layouts.save(layout("main", true)).is_err());
+        fixture.run_sql("DROP TRIGGER refuse");
 
         layouts.flush();
 

@@ -685,6 +685,7 @@ mod tests {
 
     use streamline_audio::backend::Backend;
     use streamline_core::health::Health;
+    use streamline_core::settings::AudioHost;
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
 
@@ -696,6 +697,29 @@ mod tests {
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(FIXTURES).join(name)
+    }
+
+    /// Writes 30 s of silence as a WAV file, for the tests in which the song must not end.
+    fn long_song(directory: &Path) -> PathBuf {
+        const RATE: u32 = 8_000;
+        const DATA_BYTES: u32 = 30 * RATE * 2;
+        let path = directory.join("long.wav");
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + DATA_BYTES).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend(1_u16.to_le_bytes());
+        wav.extend(1_u16.to_le_bytes());
+        wav.extend(RATE.to_le_bytes());
+        wav.extend((RATE * 2).to_le_bytes());
+        wav.extend(2_u16.to_le_bytes());
+        wav.extend(16_u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(DATA_BYTES.to_le_bytes());
+        wav.resize(wav.len() + DATA_BYTES as usize, 0);
+        std::fs::write(&path, wav).unwrap();
+        path
     }
 
     fn load_of(path: &Path) -> Load {
@@ -743,6 +767,7 @@ mod tests {
             );
             let engine = audio::start(
                 Ok(Backend::Null),
+                AudioHost::Auto,
                 None,
                 &store,
                 &toasts,
@@ -858,15 +883,15 @@ mod tests {
             self.deck.ask(false)?.load_song(song_id)
         }
 
-        /// Loads the 3 s WAV fixture and plays it from 2 s, further than a song that starts after
-        /// it gets in the tests.
-        fn play_wav_from_two_seconds(&self) {
-            self.drop_file(&fixture("wav.wav"), false).unwrap();
-            self.wait_until_loaded("wav");
-            self.deck.seek(Duration::from_secs(2));
-            self.wait_for("the seek", |state| state["position"] == 2.0);
+        /// Plays a 30 s song from 10 s, further than a fixture that starts after it can get.
+        fn play_long_song_from_ten_seconds(&self) {
+            self.drop_file(&long_song(self.directory.path()), false)
+                .unwrap();
+            self.wait_until_loaded("long");
+            self.deck.seek(Duration::from_secs(10));
+            self.wait_for("the seek", |state| state["position"] == 10.0);
             self.deck.play();
-            self.wait_for("play", |state| state["position"].as_f64() > Some(2.05));
+            self.wait_for("play", |state| state["position"].as_f64() > Some(10.05));
         }
 
         /// Stops taking in what the deck answers, until the test calls `tick_until`.
@@ -898,7 +923,7 @@ mod tests {
                     && state["currentSong"]["title"] == title
                     && state["position"]
                         .as_f64()
-                        .is_some_and(|position| position > 0.15 && position < 1.0)
+                        .is_some_and(|position| position > 0.15 && position < 5.0)
             });
             assert!(self.deck.lock().loads.is_empty());
         }
@@ -1229,7 +1254,7 @@ mod tests {
     #[test]
     fn a_load_that_replaces_swaps_the_song_of_a_playing_deck_and_plays_the_new_one_at_once() {
         let rig = Rig::new();
-        rig.play_wav_from_two_seconds();
+        rig.play_long_song_from_ten_seconds();
         let started_at = rig.state()["lastStartedAt"].as_u64().unwrap();
 
         rig.drop_file(&fixture("opus.opus"), true).unwrap();
@@ -1289,7 +1314,7 @@ mod tests {
     #[test]
     fn a_load_to_play_now_onto_a_paused_deck_plays_the_new_song_from_its_start_at_once() {
         let rig = Rig::new();
-        rig.play_wav_from_two_seconds();
+        rig.play_long_song_from_ten_seconds();
         rig.deck.pause();
         rig.wait_for("pause", |state| state["isPlaying"] == false);
 
@@ -1301,7 +1326,7 @@ mod tests {
     #[test]
     fn a_pause_while_the_tags_of_a_song_to_play_now_are_read_makes_it_wait() {
         let rig = Rig::new();
-        rig.play_wav_from_two_seconds();
+        rig.play_long_song_from_ten_seconds();
 
         let request = rig.deck.ask(true).unwrap();
         rig.deck.pause();
@@ -1354,7 +1379,7 @@ mod tests {
     #[test]
     fn a_refused_load_leaves_the_song_to_play_now_that_is_on_its_way_alone() {
         let rig = Rig::new();
-        rig.play_wav_from_two_seconds();
+        rig.play_long_song_from_ten_seconds();
 
         let request = rig.deck.ask(true).unwrap();
         assert_eq!(
@@ -1389,7 +1414,7 @@ mod tests {
     #[test]
     fn a_play_while_a_song_loads_plays_the_old_song_when_that_load_fails() {
         let rig = Rig::new();
-        rig.play_wav_from_two_seconds();
+        rig.play_long_song_from_ten_seconds();
         rig.stop_the_pump();
 
         rig.drop_file(&fixture("bad/empty.mp3"), true).unwrap();
@@ -1398,7 +1423,7 @@ mod tests {
         rig.tick_until("the answer", || rig.deck.lock().loads.is_empty());
 
         let state = rig.state();
-        assert_eq!(state["currentSong"]["title"], "wav");
+        assert_eq!(state["currentSong"]["title"], "long");
         assert_eq!(state["isPlaying"], true);
     }
 
@@ -1421,15 +1446,15 @@ mod tests {
     #[test]
     fn a_fade_out_cancels_the_start_of_a_song_on_its_way_which_waits_until_the_old_one_has_faded() {
         let rig = Rig::new();
-        rig.play_wav_from_two_seconds();
+        rig.play_long_song_from_ten_seconds();
 
         let request = rig.deck.ask(true).unwrap();
-        rig.deck.fade_out(Duration::from_millis(600));
+        rig.deck.fade_out(Duration::from_secs(2));
         request.load_file(&fixture("opus.opus")).unwrap();
 
         std::thread::sleep(Duration::from_millis(300));
         let fading = rig.state();
-        assert_eq!(fading["currentSong"]["title"], "wav");
+        assert_eq!(fading["currentSong"]["title"], "long");
         assert_eq!(fading["isPlaying"], true);
         rig.assert_waits_at_its_start("opus");
         assert_eq!(rig.deck.player().faded(), 1);
@@ -1440,7 +1465,7 @@ mod tests {
     #[test]
     fn a_fade_out_right_after_a_song_to_play_now_was_sent_to_the_deck_cancels_its_start() {
         let rig = Rig::new();
-        rig.play_wav_from_two_seconds();
+        rig.play_long_song_from_ten_seconds();
 
         rig.drop_file(&fixture("opus.opus"), true).unwrap();
         rig.deck.fade_out(Duration::from_millis(200));
@@ -1451,10 +1476,10 @@ mod tests {
     #[test]
     fn a_fade_out_as_the_songs_switch_makes_the_new_song_wait() {
         let rig = Rig::new();
-        rig.play_wav_from_two_seconds();
+        rig.play_long_song_from_ten_seconds();
         rig.stop_the_pump();
         rig.drop_file(&fixture("opus.opus"), true).unwrap();
-        rig.wait_for("the switch", |state| state["position"].as_f64() < Some(1.0));
+        rig.wait_for("the switch", |state| state["position"].as_f64() < Some(5.0));
 
         rig.deck.fade_out(Duration::from_secs(3));
         rig.tick_until("the answer", || rig.deck.lock().loads.is_empty());
@@ -1467,7 +1492,7 @@ mod tests {
     #[test]
     fn a_play_during_the_fade_plays_the_song_that_waited_for_it_at_once() {
         let rig = Rig::new();
-        rig.play_wav_from_two_seconds();
+        rig.play_long_song_from_ten_seconds();
         let request = rig.deck.ask(true).unwrap();
         rig.deck.fade_out(Duration::from_millis(800));
         request.load_file(&fixture("opus.opus")).unwrap();
@@ -1481,7 +1506,7 @@ mod tests {
     #[test]
     fn a_song_to_play_now_plays_over_a_fade_and_the_song_that_waited_for_it() {
         let rig = Rig::new();
-        rig.play_wav_from_two_seconds();
+        rig.play_long_song_from_ten_seconds();
         let request = rig.deck.ask(true).unwrap();
         rig.deck.fade_out(Duration::from_millis(800));
         request.load_file(&fixture("vorbis.ogg")).unwrap();

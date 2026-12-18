@@ -6,6 +6,7 @@ use std::time::Duration;
 use streamline_encode::ByteReader;
 use tokio::time::Instant;
 
+use crate::icecast::TlsHandshakes;
 use crate::{IcecastClient, IcecastConfig, StreamError};
 
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
@@ -83,13 +84,24 @@ pub struct StreamStatus {
 /// connection sends the newest 2 seconds of it at once, and skips the rest. The 2 seconds are
 /// counted at the encoder's bitrate.
 ///
+/// Only one TLS handshake runs at a time. On Windows and macOS a certificate check can outlast its
+/// connect, and then the next connects wait for it, each for as long as a connect may take. A check
+/// that never returns keeps the stream down. Dropping the future and calling this again starts a
+/// new check at once.
+///
 /// `on_status` runs on every change, inside this future, so it mustn't block.
 pub async fn stream_with_reconnect(
     icecast_config: &IcecastConfig,
     reader: &mut ByteReader,
     on_status: impl FnMut(StreamStatus),
 ) -> StreamError {
-    stream_trusting_roots(icecast_config, reader, on_status, &[]).await
+    stream_with(
+        icecast_config,
+        reader,
+        on_status,
+        &TlsHandshakes::trusting(&[]),
+    )
+    .await
 }
 
 /// [`stream_with_reconnect`] that also trusts the DER-encoded root certificates, so a test server
@@ -101,14 +113,20 @@ pub async fn stream_with_reconnect_trusting(
     on_status: impl FnMut(StreamStatus),
     extra_roots: &[Vec<u8>],
 ) -> StreamError {
-    stream_trusting_roots(icecast_config, reader, on_status, extra_roots).await
+    stream_with(
+        icecast_config,
+        reader,
+        on_status,
+        &TlsHandshakes::trusting(extra_roots),
+    )
+    .await
 }
 
-async fn stream_trusting_roots(
+async fn stream_with(
     icecast_config: &IcecastConfig,
     reader: &mut ByteReader,
     mut on_status: impl FnMut(StreamStatus),
-    extra_roots: &[Vec<u8>],
+    tls_handshakes: &TlsHandshakes<'_>,
 ) -> StreamError {
     let burst_bytes = reader.bytes_per_second() * BURST.as_secs() as usize;
     let mut backoff = ExponentialBackoff::new(BACKOFF_BASE, BACKOFF_MAX);
@@ -122,7 +140,7 @@ async fn stream_trusting_roots(
     let mut dropped_while_up = 0;
     on_status(status.clone());
     loop {
-        let connected = IcecastClient::connect_trusting_roots(icecast_config, extra_roots).await;
+        let connected = IcecastClient::connect_with(icecast_config, tls_handshakes).await;
         let (failure, was_live) = match connected {
             Ok(mut client) => {
                 let gap_before = status.gap_bytes;
@@ -171,7 +189,15 @@ async fn stream_trusting_roots(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use streamline_encode::{BitrateMode, Encoder, Mp3Codec, PcmFormat};
+    use tokio::task::JoinHandle;
+    use tokio::time::advance;
+
     use super::*;
+    use crate::icecast::HANDSHAKE_TIMEOUT;
+    use crate::test_tls::{Checks, Server, WaitingVerifier, settle, until};
 
     #[test]
     fn produces_correct_sequence() {
@@ -204,5 +230,170 @@ mod tests {
             backoff.next_delay();
         }
         assert_eq!(backoff.next_delay(), BACKOFF_MAX);
+    }
+
+    /// A stream whose certificate checks wait for the test. Dropping it stops the encoder.
+    struct CheckedStream {
+        _encoder: Encoder,
+        task: JoinHandle<StreamError>,
+        statuses: Arc<Mutex<Vec<StreamStatus>>>,
+        checks: Checks,
+    }
+
+    impl CheckedStream {
+        fn start(server: &Server) -> Self {
+            let format = PcmFormat {
+                sample_rate: 44_100,
+                channels: 2,
+            };
+            let codec = Mp3Codec::new(128, BitrateMode::Constant, format).unwrap();
+            let (encoder, _writer, mut reader) = Encoder::start(Box::new(codec), |_| {}).unwrap();
+            let (verifier, checks) = WaitingVerifier::new();
+            let statuses = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&statuses);
+            let icecast_config = server.icecast_config.clone();
+            let task = tokio::spawn(async move {
+                let on_status = |status| recorded.lock().unwrap().push(status);
+                let tls_handshakes = TlsHandshakes::checked_by(verifier);
+                stream_with(&icecast_config, &mut reader, on_status, &tls_handshakes).await
+            });
+            Self {
+                _encoder: encoder,
+                task,
+                statuses,
+                checks,
+            }
+        }
+
+        fn last_status(&self) -> StreamStatus {
+            self.statuses.lock().unwrap().last().unwrap().clone()
+        }
+
+        /// How many connects have failed.
+        fn failures(&self) -> usize {
+            self.statuses
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|status| status.state == StreamState::Reconnecting)
+                .count()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bad_certificate_whose_check_takes_ten_seconds_ends_the_stream() {
+        let server = Server::start().await;
+        let mut stream = CheckedStream::start(&server);
+        until("the check", || stream.checks.started() == 1).await;
+
+        advance(Duration::from_secs(10)).await;
+        stream.checks.answer();
+
+        until("the stream to end", || stream.task.is_finished()).await;
+        let failure = (&mut stream.task).await.unwrap();
+        assert!(
+            matches!(failure, StreamError::Certificate(_)),
+            "{failure:?}"
+        );
+        assert_eq!(stream.last_status().state, StreamState::Failed);
+        assert_eq!(stream.failures(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_wait_for_a_stuck_check_instead_of_starting_another() {
+        let server = Server::start().await;
+        let stream = CheckedStream::start(&server);
+        until("the check", || stream.checks.started() == 1).await;
+
+        for failures in 1..=10 {
+            advance(HANDSHAKE_TIMEOUT).await;
+            until("the connect to time out", || stream.failures() == failures).await;
+            advance(BACKOFF_MAX).await;
+            settle().await;
+        }
+
+        assert_eq!(stream.checks.started(), 1);
+        assert_eq!(server.connections(), 1);
+
+        stream.checks.answer();
+        until("the next check", || stream.checks.started() == 2).await;
+        stream.checks.answer();
+        until("the stream to end", || stream.task.is_finished()).await;
+        assert_eq!(stream.last_status().state, StreamState::Failed);
+    }
+
+    /// The first check takes 20 s and the next one 10 s. The retry waits 6 s for the first.
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_a_stuck_check_leaves_the_next_check_its_full_time() {
+        let server = Server::start().await;
+        let stream = CheckedStream::start(&server);
+        until("the check", || stream.checks.started() == 1).await;
+        advance(HANDSHAKE_TIMEOUT).await;
+        until("the connect to time out", || stream.failures() == 1).await;
+        advance(BACKOFF_BASE).await;
+        settle().await;
+        advance(Duration::from_secs(6)).await;
+        stream.checks.answer();
+        until("the next check", || stream.checks.started() == 2).await;
+
+        advance(Duration::from_secs(10)).await;
+        stream.checks.answer();
+
+        until("the stream to end", || stream.task.is_finished()).await;
+        assert_eq!(stream.last_status().state, StreamState::Failed);
+        assert_eq!(stream.failures(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_whose_check_panics_is_retried() {
+        let server = Server::start().await;
+        let stream = CheckedStream::start(&server);
+        until("the check", || stream.checks.started() == 1).await;
+
+        stream.checks.panic();
+
+        until("the connect to fail", || stream.failures() == 1).await;
+        let last_error = stream.last_status().last_error;
+        assert!(
+            matches!(last_error, Some(StreamError::Tls(_))),
+            "{last_error:?}"
+        );
+        advance(BACKOFF_BASE).await;
+        until("the next check", || stream.checks.started() == 2).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_stops_at_once_while_a_retry_waits_for_a_stuck_check() {
+        let server = Server::start().await;
+        let mut stream = CheckedStream::start(&server);
+        until("the check", || stream.checks.started() == 1).await;
+        advance(HANDSHAKE_TIMEOUT).await;
+        until("the connect to time out", || stream.failures() == 1).await;
+        advance(BACKOFF_BASE).await;
+        settle().await;
+
+        stream.task.abort();
+
+        assert!((&mut stream.task).await.unwrap_err().is_cancelled());
+        // Fails when the check is over.
+        stream.checks.answer();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restarted_stream_does_not_wait_for_the_stuck_check_of_the_last_one() {
+        let server = Server::start().await;
+        let stopped = CheckedStream::start(&server);
+        until("the check", || stopped.checks.started() == 1).await;
+        stopped.task.abort();
+
+        let restarted = CheckedStream::start(&server);
+
+        // The clock doesn't move, so a stream that waits first never gets here.
+        until("the check after the restart", || {
+            restarted.checks.started() == 1
+        })
+        .await;
+        // Fails when the check is over.
+        stopped.checks.answer();
     }
 }

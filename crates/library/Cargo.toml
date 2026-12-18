@@ -1,6 +1,6 @@
 [package]
 name = "streamline-library"
-description = "Music library: folders, scanning and search."
+description = "Music library: folders and their lists, adding files, checking, locating and deleting their files, and search."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,8 @@ streamline-media = { path = "../media" }
 thiserror = "2"
 tokio = { version = "1", features = ["sync"] }
 tracing = "0.1"
+trash = "5.4.2"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 lofty = "0.26"

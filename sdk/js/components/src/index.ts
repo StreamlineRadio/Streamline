@@ -1,3 +1,4 @@
+import './icon-styles';
 export { default as DbMeter } from './DbMeter.svelte';
 export { default as IconButton } from './IconButton.svelte';
 export { default as Modal } from './Modal.svelte';

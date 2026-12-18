@@ -13,7 +13,8 @@ The setup, project structure and checks below are for the Tauri workspace. It la
 You need:
 
 - [rustup](https://rustup.rs/). `rust-toolchain.toml` pins the Rust version (1.100.0, with rustfmt and clippy), and rustup installs it the first time you run `cargo` in the repo
-- The Tauri v2 system dependencies for your OS, see [Tauri's prerequisites](https://tauri.app/start/prerequisites/). On Linux you also need the ALSA headers: `libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora
+- The Tauri v2 system dependencies for your OS, see [Tauri's prerequisites](https://tauri.app/start/prerequisites/). On Linux you also need the ALSA and PipeWire headers: `libasound2-dev libpipewire-0.3-dev libspa-0.2-dev` on Debian/Ubuntu, `alsa-lib-devel pipewire-devel` on Fedora
+- On Linux, `clang` (the package of that name on Debian/Ubuntu and Fedora). The PipeWire bindings are generated with bindgen, which loads libclang and needs clang's own headers (`stdbool.h`, `stddef.h`). On Debian/Ubuntu those are in `libclang-common-NN-dev`, which `clang` pulls in. The `libclang1-NN` library that other packages pull in doesn't have them, so a machine can have libclang and still fail with `'stdbool.h' file not found`. If you can't install `clang`, set `BINDGEN_EXTRA_CLANG_ARGS=-I<gcc include dir>` as a fallback, for example `-I/usr/lib/gcc/x86_64-linux-gnu/15/include` on Ubuntu 26.04
 - On Windows: the Microsoft C++ Build Tools with the "Desktop development with C++" workload, and Rust's default MSVC toolchain (`x86_64-pc-windows-msvc`). The WebView2 runtime ships with Windows 10 (1803 and later) and Windows 11. On machines without it, Tauri's Windows installer downloads the WebView2 bootstrapper and runs it
 - CMake, which builds libopus for the Opus decoder: `cmake` on Debian/Ubuntu and Fedora, `brew install cmake` on macOS, and on Windows it comes with the C++ build tools workload (or install it from cmake.org)
 - The Node version in `.nvmrc`. With [nvm](https://github.com/nvm-sh/nvm), run `nvm use` in the repo root
@@ -28,7 +29,7 @@ scripts/setup-worktree.sh
 pnpm dev
 ```
 
-`scripts/setup-worktree.sh` checks for cargo and pnpm (and on Linux for the WebKitGTK and ALSA headers), installs the pnpm packages and fetches the Rust crates. Run it in every fresh clone or git worktree. It also runs husky, which sets `core.hooksPath` to the relative `.husky/_`, so every worktree runs the pre-commit hook from its own checkout.
+`scripts/setup-worktree.sh` checks for cargo and pnpm (and on Linux for clang and the WebKitGTK, ALSA and PipeWire headers), installs the pnpm packages and fetches the Rust crates. Run it in every fresh clone or git worktree. It also runs husky, which sets `core.hooksPath` to the relative `.husky/_`, so every worktree runs the pre-commit hook from its own checkout.
 
 `pnpm dev` starts the Tauri app with the Svelte UI.
 
@@ -119,6 +120,15 @@ claude mcp add --scope project tauri -- npx -y @hypothesi/tauri-mcp-server@0.13.
 ```
 
 That writes `.mcp.json` in the repo root. Git ignores the file, so it stays on your machine. Keep the exact version in the entry: `npx -y` runs whatever a range resolves to, with your user rights. Bump it together with `tauri-plugin-mcp-bridge` in `apps/desktop/src-tauri/Cargo.toml`.
+
+The server puts two helper scripts into the page as inline `<script>` elements, and the app's CSP blocks inline scripts. Under `pnpm dev` the page comes from the Vite dev server, which has no CSP. A debug build with its UI built in (`tauri build --debug`, what the e2e tests use) serves it under the release CSP, so debug builds add the SHA-256 hashes of those two scripts to `script-src` (`MCP_HELPER_SCRIPT_HASHES` in `apps/desktop/src-tauri/src/plugins.rs`). The release CSP in `tauri.conf.json` doesn't change, and release builds don't have the hashes. When you bump the server version, the hashes change too, and the tools fail with "Resolve-ref helper was not available" until you update them. Print the new ones and put them in the constant, in the test in `security_tests.rs`, and the first one in `release_has_no_debug_bridges.rs`:
+
+```bash
+dir=$(mktemp -d) && npm pack @hypothesi/tauri-mcp-server@<version> --pack-destination "$dir"
+for file in resolve-ref.js aria-api.bundle.js; do
+  tar -xzOf "$dir"/*.tgz "package/dist/driver/scripts/$file" | openssl dgst -sha256 -binary | base64
+done
+```
 
 Then start the app with `pnpm dev` and ask the agent to connect (the `driver_session` tool, action `start`). The plugin listens on 127.0.0.1, from port 9223 up. It has no authentication: any process or user on the machine can connect and run JS in the main window. Web pages can't, because the plugin refuses browser origins. Don't forward the port, and don't run debug builds with a real stream password on a shared machine.
 

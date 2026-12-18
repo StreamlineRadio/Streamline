@@ -19,12 +19,15 @@ need pnpm "run 'npm install -g pnpm'"
 need cmake "install CMake with your package manager, the Opus decoder builds libopus with it"
 
 if [ "$(uname -s)" = "Linux" ]; then
+	need clang "install the clang package. The PipeWire bindings come from bindgen, which needs clang's headers (stdbool.h), and libclang1 alone doesn't ship them. Fallback: BINDGEN_EXTRA_CLANG_ARGS=-I<gcc include dir>"
 	need pkg-config "install it with your package manager"
 	if command -v pkg-config >/dev/null 2>&1; then
 		pkg-config --exists webkit2gtk-4.1 ||
 			{ echo "Missing WebKitGTK 4.1: see https://tauri.app/start/prerequisites/" >&2; missing=1; }
 		pkg-config --exists alsa ||
 			{ echo "Missing ALSA headers: libasound2-dev (Debian/Ubuntu) or alsa-lib-devel (Fedora)" >&2; missing=1; }
+		pkg-config --exists libpipewire-0.3 libspa-0.2 ||
+			{ echo "Missing PipeWire headers: libpipewire-0.3-dev and libspa-0.2-dev (Debian/Ubuntu) or pipewire-devel (Fedora)" >&2; missing=1; }
 	fi
 fi
 

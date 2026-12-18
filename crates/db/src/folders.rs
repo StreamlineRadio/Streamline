@@ -1,0 +1,789 @@
+//! The `folders` table: the virtual folder tree.
+
+use std::cmp::Ordering;
+use std::iter::Peekable;
+use std::str::Chars;
+
+use icu_normalizer::properties::CanonicalCombiningClassMapBorrowed;
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
+use rusqlite::{Connection, OptionalExtension, Row, named_params};
+
+use crate::Error;
+
+/// The id of the fixed folder that holds every item in the library.
+pub const ALL_MEDIA: &str = "all-media";
+
+/// A row of the `folders` table. `created_at` is in milliseconds. A folder with no parent is
+/// at the top level.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Folder {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub created_at: i64,
+}
+
+/// The form of a name that sibling names are compared by: composed (NFC), so that a name typed
+/// on one system and the same name read from a disk that stores it decomposed clash, and then
+/// lower-cased. SQLite only lower-cases ASCII, so this is made here.
+pub fn name_key(name: &str) -> String {
+    ComposingNormalizerBorrowed::new_nfc()
+        .normalize(name)
+        .to_lowercase()
+}
+
+/// Inserts a folder. A name that a sibling has already, ignoring capitals, is refused with
+/// [`Error::FolderNameTaken`]. [`ALL_MEDIA`] holds no folders.
+pub fn create(conn: &Connection, folder: &Folder) -> Result<(), Error> {
+    if folder.parent_id.as_deref() == Some(ALL_MEDIA) {
+        return Err(Error::AllMediaFixed);
+    }
+    conn.execute(
+        "INSERT INTO folders (id, parent_id, name, name_key, created_at)
+         VALUES (:id, :parent_id, :name, :name_key, :created_at)",
+        named_params! {
+            ":id": folder.id,
+            ":parent_id": folder.parent_id,
+            ":name": folder.name,
+            ":name_key": name_key(&folder.name),
+            ":created_at": folder.created_at,
+        },
+    )
+    .map_err(name_taken)?;
+    Ok(())
+}
+
+/// Renames a folder. A name that a sibling has already, ignoring capitals, is refused with
+/// [`Error::FolderNameTaken`]. [`ALL_MEDIA`] can't be renamed. Returns false when there is no
+/// folder with this id.
+pub fn rename(conn: &Connection, id: &str, name: &str) -> Result<bool, Error> {
+    if id == ALL_MEDIA {
+        return Err(Error::AllMediaFixed);
+    }
+    let renamed = conn
+        .execute(
+            "UPDATE folders SET name = ?2, name_key = ?3 WHERE id = ?1",
+            rusqlite::params![id, name, name_key(name)],
+        )
+        .map_err(name_taken)?;
+    Ok(renamed > 0)
+}
+
+/// Moves a folder to another parent, or to the top level for `None`. A name that a folder
+/// there has already, ignoring capitals, is refused with [`Error::FolderNameTaken`], and a
+/// folder can't go into itself or its own subfolders ([`Error::FolderIntoItself`]).
+/// [`ALL_MEDIA`] can't be moved and holds no folders. Returns false when there is no folder
+/// with this id.
+pub fn move_to(conn: &Connection, id: &str, parent_id: Option<&str>) -> Result<bool, Error> {
+    if id == ALL_MEDIA || parent_id == Some(ALL_MEDIA) {
+        return Err(Error::AllMediaFixed);
+    }
+    if let Some(parent_id) = parent_id {
+        // The new parent and the folders above it: the folder must not be one of them.
+        let inside_itself: bool = conn.query_row(
+            "WITH RECURSIVE ancestors (id) AS (
+                 SELECT ?2
+                 UNION ALL
+                 SELECT folders.parent_id FROM folders JOIN ancestors ON folders.id = ancestors.id
+                 WHERE folders.parent_id IS NOT NULL
+             )
+             SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = ?1)",
+            rusqlite::params![id, parent_id],
+            |row| row.get(0),
+        )?;
+        if inside_itself {
+            return Err(Error::FolderIntoItself);
+        }
+    }
+    let moved = conn
+        .execute(
+            "UPDATE folders SET parent_id = ?2 WHERE id = ?1",
+            rusqlite::params![id, parent_id],
+        )
+        .map_err(name_taken)?;
+    Ok(moved > 0)
+}
+
+/// Deletes a folder with its subfolders and all their entries. The songs stay. [`ALL_MEDIA`]
+/// can't be deleted. Returns false when there is no folder with this id.
+pub fn delete(conn: &Connection, id: &str) -> Result<bool, Error> {
+    if id == ALL_MEDIA {
+        return Err(Error::AllMediaFixed);
+    }
+    let deleted = conn.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+    Ok(deleted > 0)
+}
+
+/// The folder with this id, if any.
+pub fn get(conn: &Connection, id: &str) -> Result<Option<Folder>, Error> {
+    Ok(conn
+        .query_row("SELECT * FROM folders WHERE id = ?1", [id], from_row)
+        .optional()?)
+}
+
+/// The folder in `parent_id` (the top level for `None`) whose name equals `name` ignoring
+/// capitals.
+pub fn find_child(
+    conn: &Connection,
+    parent_id: Option<&str>,
+    name: &str,
+) -> Result<Option<Folder>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT * FROM folders WHERE ifnull(parent_id, '') = ifnull(?1, '') AND name_key = ?2",
+            rusqlite::params![parent_id, name_key(name)],
+            from_row,
+        )
+        .optional()?)
+}
+
+/// Every folder of the tree, which is every folder but [`ALL_MEDIA`], in [`NameSortKey`] order.
+pub fn list(conn: &Connection) -> Result<Vec<Folder>, Error> {
+    let mut statement = conn.prepare("SELECT * FROM folders WHERE id != ?1")?;
+    let mut keyed: Vec<(NameSortKey, Folder)> = statement
+        .query_map([ALL_MEDIA], |row| {
+            let folder = from_row(row)?;
+            Ok((NameSortKey::new(&folder.name), folder))
+        })?
+        .collect::<Result<_, _>>()?;
+    keyed.sort_by(|(key, folder), (other_key, other_folder)| {
+        key.cmp(other_key)
+            .then_with(|| folder.id.cmp(&other_folder.id))
+    });
+    Ok(keyed.into_iter().map(|(_, folder)| folder).collect())
+}
+
+/// The order names are listed in: folder names, and the text fields "Sort all" sorts by. It
+/// ignores capitals, takes the numbers in a name by value, so "Hour 2" comes before "Hour 10",
+/// and puts an accented letter with its base letter, just after it: "Electro", "Électro",
+/// "Zouk". A letter that has no accent mark to drop sorts as the letters it is written as,
+/// just after them too: ø as o, ł as l, đ as d, ı as i, ß as ss, æ as ae, œ as oe and þ as th.
+/// This is the only place that order is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameSortKey {
+    /// The name without its accents, in lower case, with the letters above written out.
+    base: String,
+    /// [`name_key`]: breaks a tie between names that only differ in their accents.
+    key: String,
+}
+
+impl NameSortKey {
+    pub fn new(name: &str) -> Self {
+        let combining_classes = CanonicalCombiningClassMapBorrowed::new();
+        let without_accents: String = DecomposingNormalizerBorrowed::new_nfd()
+            .normalize(name)
+            .chars()
+            .filter(|character| combining_classes.get_u8(*character) == 0)
+            .collect();
+        // The whole string, not each letter, so a Σ that ends a word becomes ς as in name_key.
+        let mut base = String::with_capacity(name.len());
+        for character in without_accents.to_lowercase().chars() {
+            match character {
+                'ø' => base.push('o'),
+                'ł' => base.push('l'),
+                'đ' => base.push('d'),
+                'ı' => base.push('i'),
+                'ß' => base.push_str("ss"),
+                'æ' => base.push_str("ae"),
+                'œ' => base.push_str("oe"),
+                'þ' => base.push_str("th"),
+                other => base.push(other),
+            }
+        }
+        Self {
+            base,
+            key: name_key(name),
+        }
+    }
+}
+
+impl Ord for NameSortKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        natural_cmp(&self.base, &other.base)
+            .then_with(|| natural_cmp(&self.key, &other.key))
+            .then_with(|| self.key.cmp(&other.key))
+    }
+}
+
+impl PartialOrd for NameSortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Compares text, with each run of ASCII digits taken as a number of any size.
+fn natural_cmp(left: &str, right: &str) -> Ordering {
+    let mut left = left.chars().peekable();
+    let mut right = right.chars().peekable();
+    loop {
+        match (left.peek().copied(), right.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(left_char), Some(right_char))
+                if left_char.is_ascii_digit() && right_char.is_ascii_digit() =>
+            {
+                let left_number = take_number(&mut left);
+                let right_number = take_number(&mut right);
+                let order = left_number
+                    .len()
+                    .cmp(&right_number.len())
+                    .then_with(|| left_number.cmp(&right_number));
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+            (Some(left_char), Some(right_char)) => {
+                if left_char != right_char {
+                    return left_char.cmp(&right_char);
+                }
+                left.next();
+                right.next();
+            }
+        }
+    }
+}
+
+/// Takes the digits at the front, without the zeros that lead them.
+fn take_number(characters: &mut Peekable<Chars<'_>>) -> String {
+    let mut number = String::new();
+    while let Some(digit) = characters.next_if(char::is_ascii_digit) {
+        if digit != '0' || !number.is_empty() {
+            number.push(digit);
+        }
+    }
+    number
+}
+
+fn name_taken(err: rusqlite::Error) -> Error {
+    match err {
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        {
+            Error::FolderNameTaken
+        }
+        err => err.into(),
+    }
+}
+
+fn from_row(row: &Row<'_>) -> rusqlite::Result<Folder> {
+    Ok(Folder {
+        id: row.get("id")?,
+        parent_id: row.get("parent_id")?,
+        name: row.get("name")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_db;
+
+    fn folder(id: &str, parent_id: Option<&str>, name: &str) -> Folder {
+        Folder {
+            id: id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            name: name.to_string(),
+            created_at: 1_000,
+        }
+    }
+
+    fn create_all(conn: &Connection, folders: &[Folder]) {
+        for folder in folders {
+            create(conn, folder).unwrap();
+        }
+    }
+
+    fn ids(folders: Vec<Folder>) -> Vec<String> {
+        folders.into_iter().map(|folder| folder.id).collect()
+    }
+
+    #[test]
+    fn a_created_folder_is_read_back() {
+        let (_dir, conn) = test_db();
+        let pop = folder("pop", None, "Pop");
+        let live = folder("live", Some("pop"), "Live");
+
+        create_all(&conn, &[pop.clone(), live.clone()]);
+
+        assert_eq!(get(&conn, "pop").unwrap(), Some(pop));
+        assert_eq!(get(&conn, "live").unwrap(), Some(live));
+        assert_eq!(get(&conn, "nope").unwrap(), None);
+    }
+
+    #[test]
+    fn the_tree_lists_every_folder_but_all_media_ordered_by_name() {
+        let (_dir, conn) = test_db();
+        assert_eq!(list(&conn).unwrap(), []);
+
+        create_all(
+            &conn,
+            &[folder("b", None, "B"), folder("a", Some("b"), "A")],
+        );
+
+        assert_eq!(ids(list(&conn).unwrap()), ["a", "b"]);
+        assert!(get(&conn, ALL_MEDIA).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_tree_is_listed_by_name_with_numbers_by_value() {
+        let (_dir, conn) = test_db();
+        let names = [
+            "Hour 10", "hour 2", "Hour", "Hour 1", "Hour 02", "Hour 100", "Hour 9", "Jingles",
+            "Hour 1 b", "Hour 1 a",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
+        }
+
+        let listed: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "Hour", "Hour 1", "Hour 1 a", "Hour 1 b", "Hour 02", "hour 2", "Hour 9", "Hour 10",
+                "Hour 100", "Jingles"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_accented_letter_sorts_with_its_base_letter_and_just_after_it() {
+        let (_dir, conn) = test_db();
+        let names = [
+            "Zouk",
+            "\u{c9}lectro",
+            "Electro",
+            "Eclair",
+            "\u{e9}t\u{e9}",
+            "Ete",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
+        }
+
+        let listed: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "Eclair",
+                "Electro",
+                "\u{c9}lectro",
+                "Ete",
+                "\u{e9}t\u{e9}",
+                "Zouk"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_letter_without_an_accent_mark_sorts_as_the_letters_it_is_written_as() {
+        let (_dir, conn) = test_db();
+        let names = [
+            "Sigur",
+            "R\u{f8}yksopp",
+            "Royksopp",
+            "Rozen",
+            "Royal",
+            "Stra\u{df}e",
+            "Strasse",
+            "Strato",
+            "\u{c6}on",
+            "Aeon",
+            "Afro",
+            "Adam",
+            "\u{141}odz",
+            "Lodz",
+            "\u{152}uvre",
+            "Oeuvre",
+            "\u{110}ura",
+            "Dura",
+            "\u{de}orn",
+            "Thorn",
+            "K\u{131}l\u{131}\u{e7}",
+            "Kilic",
+            "Kim",
+            "\u{f0}orn",
+            "Zulu",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
+        }
+
+        let listed: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "Adam",
+                "Aeon",
+                "\u{c6}on",
+                "Afro",
+                "Dura",
+                "\u{110}ura",
+                "Kilic",
+                "K\u{131}l\u{131}\u{e7}",
+                "Kim",
+                "Lodz",
+                "\u{141}odz",
+                "Oeuvre",
+                "\u{152}uvre",
+                "Royal",
+                "Royksopp",
+                "R\u{f8}yksopp",
+                "Rozen",
+                "Sigur",
+                "Strasse",
+                "Stra\u{df}e",
+                "Strato",
+                "Thorn",
+                "\u{de}orn",
+                "Zulu",
+                "\u{f0}orn",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_capital_sigma_at_the_end_of_a_word_sorts_as_the_final_sigma() {
+        let (_dir, conn) = test_db();
+        create(
+            &conn,
+            &folder("f0", None, "\u{3bf}\u{3b4}\u{3bf}\u{3c2} \u{3b2}"),
+        )
+        .unwrap();
+        create(
+            &conn,
+            &folder("f1", None, "\u{39f}\u{394}\u{39f}\u{3a3} \u{391}"),
+        )
+        .unwrap();
+
+        let listed: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "\u{39f}\u{394}\u{39f}\u{3a3} \u{391}",
+                "\u{3bf}\u{3b4}\u{3bf}\u{3c2} \u{3b2}"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_decomposed_accent_sorts_as_the_composed_one() {
+        assert_eq!(
+            NameSortKey::new("E\u{301}lectro").cmp(&NameSortKey::new("\u{c9}lectro")),
+            Ordering::Equal
+        );
+        assert_eq!(
+            NameSortKey::new("E\u{301}lectro").cmp(&NameSortKey::new("Electro")),
+            Ordering::Greater
+        );
+        assert_eq!(
+            NameSortKey::new("E\u{301}lectro").cmp(&NameSortKey::new("Elf")),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn a_number_of_any_size_is_compared_by_value() {
+        let (_dir, conn) = test_db();
+        let big = "9".repeat(40);
+        let bigger = format!("1{}", "0".repeat(40));
+        create(&conn, &folder("big", None, &format!("Show {bigger}"))).unwrap();
+        create(&conn, &folder("small", None, &format!("Show {big}"))).unwrap();
+        create(&conn, &folder("none", None, "Show")).unwrap();
+
+        assert_eq!(ids(list(&conn).unwrap()), ["none", "small", "big"]);
+    }
+
+    #[test]
+    fn a_name_clashes_with_a_sibling_ignoring_capitals_also_at_the_top_level() {
+        let (_dir, conn) = test_db();
+        create_all(
+            &conn,
+            &[
+                folder("pop", None, "Pop"),
+                folder("live", Some("pop"), "Live"),
+            ],
+        );
+
+        let top = create(&conn, &folder("pop-2", None, "pOP"));
+        let below = create(&conn, &folder("live-2", Some("pop"), "LIVE"));
+
+        assert!(matches!(top, Err(Error::FolderNameTaken)));
+        assert!(matches!(below, Err(Error::FolderNameTaken)));
+    }
+
+    #[test]
+    fn capitals_outside_ascii_clash_too() {
+        let (_dir, conn) = test_db();
+        create_all(&conn, &[folder("a", None, "\u{c9}lectro")]);
+
+        let clash = create(&conn, &folder("b", None, "\u{e9}lectro"));
+
+        assert!(matches!(clash, Err(Error::FolderNameTaken)));
+    }
+
+    #[test]
+    fn a_decomposed_name_clashes_with_the_composed_one() {
+        let (_dir, conn) = test_db();
+        let composed = "\u{c9}lectro";
+        let decomposed = "E\u{301}lectro";
+        create(&conn, &folder("a", None, composed)).unwrap();
+        create(&conn, &folder("b", None, "Rock")).unwrap();
+
+        let created = create(&conn, &folder("c", None, decomposed));
+        let renamed = rename(&conn, "b", &decomposed.to_lowercase());
+
+        assert!(matches!(created, Err(Error::FolderNameTaken)));
+        assert!(matches!(renamed, Err(Error::FolderNameTaken)));
+        assert_eq!(
+            find_child(&conn, None, decomposed).unwrap().unwrap().id,
+            "a"
+        );
+        assert_eq!(name_key(decomposed), name_key(composed));
+        assert_eq!(get(&conn, "a").unwrap().unwrap().name, composed);
+    }
+
+    #[test]
+    fn the_same_name_works_under_different_parents_and_at_another_level() {
+        let (_dir, conn) = test_db();
+
+        create_all(
+            &conn,
+            &[
+                folder("pop", None, "Pop"),
+                folder("rock", None, "Rock"),
+                folder("pop-live", Some("pop"), "Live"),
+                folder("rock-live", Some("rock"), "Live"),
+                folder("inner-pop", Some("pop"), "Pop"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_top_level_folder_cannot_be_called_all_media() {
+        let (_dir, conn) = test_db();
+
+        let clash = create(&conn, &folder("mine", None, "All Media"));
+
+        assert!(matches!(clash, Err(Error::FolderNameTaken)));
+    }
+
+    #[test]
+    fn a_duplicate_id_is_not_reported_as_a_taken_name() {
+        let (_dir, conn) = test_db();
+        create_all(&conn, &[folder("pop", None, "Pop")]);
+
+        let duplicate = create(&conn, &folder("pop", None, "Rock"));
+
+        assert!(matches!(duplicate, Err(Error::Sqlite(_))));
+    }
+
+    #[test]
+    fn a_folder_needs_an_existing_parent() {
+        let (_dir, conn) = test_db();
+
+        let orphan = create(&conn, &folder("live", Some("nope"), "Live"));
+
+        assert!(matches!(orphan, Err(Error::Sqlite(_))));
+    }
+
+    #[test]
+    fn all_media_holds_no_folders() {
+        let (_dir, conn) = test_db();
+
+        let inside = create(&conn, &folder("mine", Some(ALL_MEDIA), "Mine"));
+
+        assert!(matches!(inside, Err(Error::AllMediaFixed)));
+        assert_eq!(list(&conn).unwrap(), []);
+    }
+
+    #[test]
+    fn renaming_changes_the_name_and_may_only_change_its_capitals() {
+        let (_dir, conn) = test_db();
+        create_all(&conn, &[folder("pop", None, "Pop")]);
+
+        assert!(rename(&conn, "pop", "POP").unwrap());
+        assert_eq!(get(&conn, "pop").unwrap().unwrap().name, "POP");
+        assert!(rename(&conn, "pop", "Rock").unwrap());
+        assert_eq!(get(&conn, "pop").unwrap().unwrap().name, "Rock");
+        assert!(!rename(&conn, "nope", "Rock").unwrap());
+    }
+
+    #[test]
+    fn renaming_to_a_name_a_sibling_has_is_refused_and_changes_nothing() {
+        let (_dir, conn) = test_db();
+        create_all(
+            &conn,
+            &[folder("pop", None, "Pop"), folder("rock", None, "Rock")],
+        );
+
+        let clash = rename(&conn, "rock", "pop");
+
+        assert!(matches!(clash, Err(Error::FolderNameTaken)));
+        assert_eq!(get(&conn, "rock").unwrap().unwrap().name, "Rock");
+    }
+
+    #[test]
+    fn all_media_cannot_be_renamed_moved_or_deleted() {
+        let (_dir, conn) = test_db();
+        create_all(&conn, &[folder("pop", None, "Pop")]);
+        let before = get(&conn, ALL_MEDIA).unwrap();
+
+        assert!(matches!(
+            rename(&conn, ALL_MEDIA, "Everything"),
+            Err(Error::AllMediaFixed)
+        ));
+        assert!(matches!(
+            move_to(&conn, ALL_MEDIA, Some("pop")),
+            Err(Error::AllMediaFixed)
+        ));
+        assert!(matches!(
+            delete(&conn, ALL_MEDIA),
+            Err(Error::AllMediaFixed)
+        ));
+        assert_eq!(get(&conn, ALL_MEDIA).unwrap(), before);
+    }
+
+    #[test]
+    fn a_folder_moves_to_another_parent_and_to_the_top_level() {
+        let (_dir, conn) = test_db();
+        create_all(
+            &conn,
+            &[
+                folder("pop", None, "Pop"),
+                folder("rock", None, "Rock"),
+                folder("live", Some("pop"), "Live"),
+            ],
+        );
+
+        assert!(move_to(&conn, "live", Some("rock")).unwrap());
+        assert_eq!(
+            get(&conn, "live").unwrap().unwrap().parent_id.as_deref(),
+            Some("rock")
+        );
+        assert!(move_to(&conn, "live", None).unwrap());
+        assert_eq!(get(&conn, "live").unwrap().unwrap().parent_id, None);
+        assert!(!move_to(&conn, "nope", None).unwrap());
+    }
+
+    #[test]
+    fn moving_to_a_place_with_the_same_name_is_refused_and_changes_nothing() {
+        let (_dir, conn) = test_db();
+        create_all(
+            &conn,
+            &[
+                folder("pop", None, "Pop"),
+                folder("live", None, "Live"),
+                folder("pop-live", Some("pop"), "live"),
+            ],
+        );
+
+        let clash = move_to(&conn, "pop-live", None);
+
+        assert!(matches!(clash, Err(Error::FolderNameTaken)));
+        assert_eq!(
+            get(&conn, "pop-live")
+                .unwrap()
+                .unwrap()
+                .parent_id
+                .as_deref(),
+            Some("pop")
+        );
+    }
+
+    #[test]
+    fn a_folder_cannot_go_into_itself_or_its_own_subfolders() {
+        let (_dir, conn) = test_db();
+        create_all(
+            &conn,
+            &[
+                folder("a", None, "A"),
+                folder("b", Some("a"), "B"),
+                folder("c", Some("b"), "C"),
+            ],
+        );
+
+        for target in ["a", "b", "c"] {
+            assert!(
+                matches!(
+                    move_to(&conn, "a", Some(target)),
+                    Err(Error::FolderIntoItself)
+                ),
+                "a into {target}"
+            );
+        }
+        assert!(matches!(
+            move_to(&conn, "b", Some("c")),
+            Err(Error::FolderIntoItself)
+        ));
+        assert_eq!(get(&conn, "a").unwrap().unwrap().parent_id, None);
+        assert!(move_to(&conn, "c", Some("a")).unwrap());
+    }
+
+    #[test]
+    fn find_child_ignores_capitals_and_looks_in_one_parent() {
+        let (_dir, conn) = test_db();
+        create_all(
+            &conn,
+            &[
+                folder("pop", None, "Pop"),
+                folder("live", Some("pop"), "Live"),
+            ],
+        );
+
+        assert_eq!(find_child(&conn, None, "POP").unwrap().unwrap().id, "pop");
+        assert_eq!(
+            find_child(&conn, Some("pop"), "live").unwrap().unwrap().id,
+            "live"
+        );
+        assert_eq!(find_child(&conn, None, "live").unwrap(), None);
+        assert_eq!(find_child(&conn, Some("pop"), "pop").unwrap(), None);
+        assert_eq!(
+            find_child(&conn, None, "all media").unwrap().unwrap().id,
+            ALL_MEDIA
+        );
+    }
+
+    #[test]
+    fn deleting_a_folder_removes_a_deep_subtree() {
+        let (_dir, conn) = test_db();
+        create_all(
+            &conn,
+            &[folder("keep", None, "Keep"), folder("d0", None, "d0")],
+        );
+        for depth in 1..=500 {
+            let parent = format!("d{}", depth - 1);
+            create(
+                &conn,
+                &folder(&format!("d{depth}"), Some(&parent), &format!("d{depth}")),
+            )
+            .unwrap();
+        }
+
+        assert!(delete(&conn, "d0").unwrap());
+
+        assert_eq!(ids(list(&conn).unwrap()), ["keep"]);
+        assert!(!delete(&conn, "d0").unwrap());
+    }
+}

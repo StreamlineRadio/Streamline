@@ -2,8 +2,10 @@
 //! render order with preallocated buffers, then swapped in on the render thread.
 
 use std::mem;
+use std::sync::Arc;
 
-use rtrb::{Consumer, Producer, PushError, RingBuffer};
+use crossbeam_utils::atomic::AtomicCell;
+use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
 use crate::tap::{TapHandle, TapWriter};
@@ -233,44 +235,48 @@ impl Graph {
     }
 }
 
-/// Graphs waiting to be swapped in. The way back holds one more: a swap between `send`'s
-/// collect and its push retires a graph that collect didn't see.
-const PENDING_GRAPHS: usize = 4;
+/// The graphs the render thread swapped out, on their way back to the sender. A send collects
+/// first and the slot holds one graph, so the render thread retires at most two between sends: the
+/// one that waited in the slot when the send collected, and the one the send put in.
+const RETIRED_GRAPHS: usize = 2;
+
+/// The graph the render thread takes at its next block. Every graph is complete, so a newer one
+/// replaces one it hasn't taken yet.
+type NextGraph = Arc<AtomicCell<Option<Box<Graph>>>>;
 
 /// The control side of the swap: sends compiled graphs and drops the ones swapped out.
 pub struct GraphSender {
-    incoming: Producer<Box<Graph>>,
+    next: NextGraph,
     retired: Consumer<Box<Graph>>,
 }
 
 /// The render thread's side of the swap.
 pub struct GraphReceiver {
-    incoming: Consumer<Box<Graph>>,
+    next: NextGraph,
     retired: Producer<Box<Graph>>,
 }
 
 pub fn swap_channel() -> (GraphSender, GraphReceiver) {
-    let (incoming_producer, incoming_consumer) = RingBuffer::new(PENDING_GRAPHS);
-    let (retired_producer, retired_consumer) = RingBuffer::new(PENDING_GRAPHS + 1);
+    let next = NextGraph::default();
+    let (retired_producer, retired_consumer) = RingBuffer::new(RETIRED_GRAPHS);
     (
         GraphSender {
-            incoming: incoming_producer,
+            next: Arc::clone(&next),
             retired: retired_consumer,
         },
         GraphReceiver {
-            incoming: incoming_consumer,
+            next,
             retired: retired_producer,
         },
     )
 }
 
 impl GraphSender {
-    /// Queues a graph for the render thread. Gives it back when too many are still pending.
-    pub fn send(&mut self, graph: Graph) -> Result<(), Box<Graph>> {
+    /// Hands a graph to the render thread for its next block, in place of one it hasn't taken
+    /// yet, which is dropped here. A stalled render thread never makes a send wait or fail.
+    pub fn send(&mut self, graph: Graph) {
         self.collect();
-        self.incoming
-            .push(Box::new(graph))
-            .map_err(|PushError::Full(graph)| graph)
+        self.next.store(Some(Box::new(graph)));
     }
 
     /// Drops the graphs the render thread has swapped out.
@@ -280,13 +286,13 @@ impl GraphSender {
 }
 
 impl GraphReceiver {
-    /// Swaps in the next pending graph, if any. Never frees memory: the old graph goes back
-    /// to the sender, and a pending graph waits while the way back is full.
+    /// Swaps in the graph sent last, if there is one it hasn't taken. Never frees memory: the old
+    /// graph goes back to the sender, and the new one waits while the way back is full.
     pub fn swap_in(&mut self, current: &mut Box<Graph>) {
         if self.retired.is_full() {
             return;
         }
-        if let Ok(mut next) = self.incoming.pop() {
+        if let Some(mut next) = self.next.take() {
             mem::swap(current, &mut next);
             // Can't fail: this is the only producer and the ring isn't full.
             let _ = self.retired.push(next);
@@ -665,7 +671,7 @@ mod tests {
         current.render();
         assert_eq!(*current.output(), SILENCE);
 
-        assert!(sender.send(constant_graph(0.5)).is_ok());
+        sender.send(constant_graph(0.5));
         receiver.swap_in(&mut current);
         current.render();
         assert_eq!(*current.output(), filled(0.5));
@@ -676,21 +682,59 @@ mod tests {
     }
 
     #[test]
-    fn a_swap_between_collect_and_push_leaves_no_graph_pending() {
+    fn a_graph_the_render_thread_has_not_taken_is_replaced_and_dropped_by_the_next_send() {
+        let skipped_dropped = Arc::new(AtomicBool::new(false));
         let mut current = Box::new(constant_graph(0.0));
         let (mut sender, mut receiver) = swap_channel();
-        for value in [1.0, 2.0, 3.0, 4.0] {
-            assert!(sender.send(constant_graph(value)).is_ok());
+
+        sender.send(drop_flag_graph(skipped_dropped.clone()));
+        sender.send(constant_graph(0.5));
+
+        assert!(skipped_dropped.load(Ordering::SeqCst));
+        receiver.swap_in(&mut current);
+        current.render();
+        assert_eq!(*current.output(), filled(0.5));
+    }
+
+    #[test]
+    fn a_swap_between_collect_and_store_leaves_no_graph_waiting() {
+        let mut current = Box::new(constant_graph(0.0));
+        let (mut sender, mut receiver) = swap_channel();
+        sender.send(constant_graph(1.0));
+
+        // The render thread swaps in the graph that waited, between the next send's collect and
+        // its store.
+        sender.collect();
+        receiver.swap_in(&mut current);
+        sender.next.store(Some(Box::new(constant_graph(2.0))));
+        receiver.swap_in(&mut current);
+        current.render();
+
+        assert_eq!(current.output()[0][0], 2.0);
+    }
+
+    #[test]
+    fn a_full_way_back_leaves_the_next_graph_in_the_slot_until_the_sender_collects() {
+        let mut current = Box::new(constant_graph(0.0));
+        let (mut sender, mut receiver) = swap_channel();
+        for value in [1.0, 2.0] {
+            sender.next.store(Some(Box::new(constant_graph(value))));
+            receiver.swap_in(&mut current);
         }
+        sender.next.store(Some(Box::new(constant_graph(3.0))));
+
+        receiver.swap_in(&mut current);
+        current.render();
+        assert_eq!(current.output()[0][0], 2.0);
 
         sender.collect();
         receiver.swap_in(&mut current);
-        assert!(sender.incoming.push(Box::new(constant_graph(5.0))).is_ok());
+        current.render();
+        assert_eq!(current.output()[0][0], 3.0);
+    }
 
-        for _ in 0..6 {
-            receiver.swap_in(&mut current);
-            current.render();
-        }
-        assert_eq!(current.output()[0][0], 5.0);
+    #[test]
+    fn the_graph_slot_is_lock_free() {
+        assert!(AtomicCell::<Option<Box<Graph>>>::is_lock_free());
     }
 }

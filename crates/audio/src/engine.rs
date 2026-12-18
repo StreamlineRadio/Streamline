@@ -195,9 +195,10 @@ impl Engine {
         Some(OutputSink::new(backend, clock, self.xruns(), control))
     }
 
-    /// Swaps in a new graph at the next block. Gives it back when too many are pending.
-    pub fn send_graph(&mut self, graph: Graph) -> Result<(), Box<Graph>> {
-        self.graphs.send(graph)
+    /// Swaps in a new graph at the next block. It replaces a graph sent before that the render
+    /// thread hasn't taken yet, so this never waits for the render thread.
+    pub fn send_graph(&mut self, graph: Graph) {
+        self.graphs.send(graph);
     }
 
     /// Drops the graphs the render thread has swapped out. Call it now and then from a thread
@@ -382,7 +383,7 @@ mod tests {
     fn a_sent_graph_renders_from_the_next_block() {
         let (mut engine, ticks, mut output) = start(constant_graph(0.5), 8);
 
-        assert!(engine.send_graph(constant_graph(0.25)).is_ok());
+        engine.send_graph(constant_graph(0.25));
         ticks.send(1).unwrap();
         wait_for_blocks(&engine, 1);
 
@@ -390,11 +391,28 @@ mod tests {
     }
 
     #[test]
+    fn of_the_graphs_sent_while_the_engine_stalls_the_newest_renders_and_the_sender_drops_the_rest()
+    {
+        let skipped_dropped = Arc::new(AtomicBool::new(false));
+        let (mut engine, ticks, mut output) = start(constant_graph(0.5), 8);
+
+        engine.send_graph(drop_flag_graph(skipped_dropped.clone()));
+        for value in 1..=10 {
+            engine.send_graph(constant_graph(value as f32 / 10.0));
+        }
+        assert!(skipped_dropped.load(Ordering::SeqCst));
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 1);
+
+        assert_eq!(output.pop(), Some(filled(1.0)));
+    }
+
+    #[test]
     fn a_swapped_out_graph_is_dropped_by_collect() {
         let old_dropped = Arc::new(AtomicBool::new(false));
         let (mut engine, ticks, _output) = start(drop_flag_graph(old_dropped.clone()), 8);
 
-        assert!(engine.send_graph(constant_graph(0.5)).is_ok());
+        engine.send_graph(constant_graph(0.5));
         ticks.send(1).unwrap();
         wait_for_blocks(&engine, 1);
         assert!(!old_dropped.load(Ordering::SeqCst));
@@ -422,7 +440,7 @@ mod tests {
 
         ticks.send(1).unwrap();
         wait_for_blocks(&engine, 1);
-        assert!(engine.send_graph(constant_graph(0.25)).is_ok());
+        engine.send_graph(constant_graph(0.25));
         ticks.send(1).unwrap();
         wait_for_blocks(&engine, 2);
 
@@ -502,7 +520,7 @@ mod tests {
 
         ticks.send(1).unwrap();
         wait_for_blocks(&engine, 1);
-        assert!(engine.send_graph(constant_graph(0.25)).is_ok());
+        engine.send_graph(constant_graph(0.25));
         ticks.send(2).unwrap();
         wait_for_blocks(&engine, 3);
 
@@ -558,11 +576,7 @@ mod tests {
 
         ticks.send(1).unwrap();
         wait_for_blocks(&engine, 1);
-        assert!(
-            engine
-                .send_graph(constant_graph_with_tap(0.25, &tap))
-                .is_ok()
-        );
+        engine.send_graph(constant_graph_with_tap(0.25, &tap));
         ticks.send(1).unwrap();
         wait_for_blocks(&engine, 2);
 
@@ -578,7 +592,7 @@ mod tests {
 
         ticks.send(1).unwrap();
         wait_for_blocks(&engine, 1);
-        assert!(engine.send_graph(constant_graph(0.25)).is_ok());
+        engine.send_graph(constant_graph(0.25));
         ticks.send(1).unwrap();
         ticks.send(1).unwrap();
         wait_for_blocks(&engine, 3);

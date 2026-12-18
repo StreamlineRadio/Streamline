@@ -5,6 +5,7 @@ vi.mock('@fortawesome/svelte-fontawesome', () => ({
 	FontAwesomeIcon: vi.fn()
 }));
 
+import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 import IconButton from './IconButton.svelte';
 
 const fakeIcon = {} as import('@fortawesome/fontawesome-svg-core').IconDefinition;
@@ -13,6 +14,20 @@ describe('IconButton', () => {
 	it('renders with aria-label from title', () => {
 		const { getByRole } = render(IconButton, { icon: fakeIcon, title: 'Play' });
 		expect(getByRole('button', { name: 'Play' })).toBeTruthy();
+	});
+
+	it('draws the new icon when the icon changes', async () => {
+		const stopIcon = { iconName: 'stop' } as typeof fakeIcon;
+		const { rerender } = render(IconButton, { icon: fakeIcon, title: 'Play' });
+		vi.mocked(FontAwesomeIcon).mockClear();
+
+		await rerender({ icon: stopIcon, title: 'Stop' });
+
+		expect(FontAwesomeIcon).toHaveBeenCalledOnce();
+		expect(FontAwesomeIcon).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.objectContaining({ icon: stopIcon })
+		);
 	});
 
 	it('calls onclick when clicked', async () => {

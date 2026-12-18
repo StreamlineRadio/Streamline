@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::json;
 use streamline_core::store::{InterfaceSchema, Store};
-use tauri::{DragDropEvent, Manager, Runtime, Window, WindowEvent};
+use tauri::{
+    DragDropEvent, LogicalPosition, Manager, PhysicalPosition, Runtime, Window, WindowEvent,
+};
 
 use crate::lifecycle::MAIN_WINDOW;
 
@@ -60,13 +62,24 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
         return;
     }
     if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) = event {
-        let position = position.to_logical::<f64>(window.scale_factor().unwrap_or(1.0));
+        let position = css_position(*position, window.scale_factor().unwrap_or(1.0));
         window.state::<Arc<DroppedFiles>>().dropped(
             paths.clone(),
             position.x,
             position.y,
             shift_held(),
         );
+    }
+}
+
+/// Where in the webview a drop landed, in CSS pixels. wry hands on the position as the system gives
+/// it, and tauri calls it physical everywhere. Only Windows gives screen pixels: GTK and AppKit
+/// have already taken the scale out.
+fn css_position(position: PhysicalPosition<f64>, scale_factor: f64) -> LogicalPosition<f64> {
+    if cfg!(target_os = "windows") {
+        position.to_logical(scale_factor)
+    } else {
+        LogicalPosition::new(position.x, position.y)
     }
 }
 
@@ -104,8 +117,8 @@ fn shift_held() -> bool {
 mod tests {
     use serde_json::Value;
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage};
+    use tauri::WebviewWindowBuilder;
     use tauri::test::{mock_builder, mock_context, noop_assets};
-    use tauri::{PhysicalPosition, WebviewWindowBuilder};
 
     use super::*;
 
@@ -164,6 +177,22 @@ mod tests {
         });
 
         assert_eq!(payload.unwrap()["shift"], true);
+    }
+
+    #[test]
+    fn the_screen_scale_is_taken_out_of_the_position_on_windows_only() {
+        let position = PhysicalPosition::new(120.0, 80.0);
+
+        assert_eq!(
+            css_position(position, 1.0),
+            LogicalPosition::new(120.0, 80.0)
+        );
+        let at_scale_2 = if cfg!(target_os = "windows") {
+            LogicalPosition::new(60.0, 40.0)
+        } else {
+            LogicalPosition::new(120.0, 80.0)
+        };
+        assert_eq!(css_position(position, 2.0), at_scale_2);
     }
 
     #[test]

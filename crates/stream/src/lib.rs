@@ -4,6 +4,8 @@ mod error;
 mod icecast;
 mod metadata;
 mod reconnect;
+#[cfg(test)]
+mod test_tls;
 
 pub use error::StreamError;
 pub use icecast::{IcecastClient, IcecastConfig};

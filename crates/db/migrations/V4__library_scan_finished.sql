@@ -1,1 +1,0 @@
-ALTER TABLE library_folders ADD COLUMN scan_finished INTEGER NOT NULL DEFAULT 0;

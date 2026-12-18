@@ -1,47 +1,52 @@
-//! Music library: folders, scanning and search.
+//! Music library: folders and their lists, adding files, checking, locating and deleting their
+//! files, and search.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
-use streamline_core::pool::{BackgroundPool, JobHandle, Lane, QueueFull};
+use streamline_core::pool::BackgroundPool;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
-use streamline_db::song_search::{self, SearchPage, SearchQuery};
-use streamline_db::{Connection, Error, Writer, library_folders};
+use streamline_db::folder_entries::Sorted;
+use streamline_db::folders::{ALL_MEDIA, Folder};
+use streamline_db::{Connection, Error, Writer};
 use tokio::sync::oneshot;
 
 mod analyzer;
-mod scanner;
+mod entries;
+mod files;
+mod folders;
+mod import;
 
 pub use analyzer::{AnalyzeError, Analyzer};
-pub use scanner::SCAN_INTERFACE;
+pub use files::{DeleteFailure, DeleteMode, DeleteReport, LocateError, Located};
+pub use folders::OnNameClash;
+pub use import::{FolderClash, ImportError, ImportRequest};
+pub use streamline_db::folder_entries::{SortDirection, SortField};
+pub use streamline_db::pending_imports::{FolderChoice, PickedPath};
+pub use streamline_db::song_search::{Item, PAGE_SIZE, SearchPage, SearchQuery};
 pub use streamline_media::ReadGate;
 
-/// The library of the `host` instance: `folders` has the paths it scans, in the order they were
-/// added, and `revision` changes whenever a search may find other songs than before.
+/// The library in the store: `folders`, the tree without All media, as a list of
+/// `{ id, name, children }` in name order; `revision`, which goes up on every change of a folder
+/// or a list; `undoSortFolderId`, the list whose sort can be undone, if any; and `imports`, the
+/// adds that run or wait, in the order they run, as `{ id, state, total, done, alreadyThere }`.
+/// `state` is `waiting`, `adding`, `diskMissing` (tried again at the next start) or `failed`
+/// (also tried again at the next start). `total` is null until the files are counted, and
+/// `alreadyThere` counts the files that were in their list already. The items of the lists are
+/// never in the store: read them per page with [`Library::page`].
 pub const LIBRARY_INTERFACE: &str = "streamline:library@1";
 
-/// Why [`Library::add_folder`] or [`Library::rescan`] failed.
-#[derive(Debug, thiserror::Error)]
-pub enum FolderError {
-    #[error(transparent)]
-    Database(#[from] Error),
-    /// The folder is saved. Its scan can be started with [`Library::scan`], and starts by itself
-    /// the next time the library opens.
-    #[error("the folder is saved, but its scan cannot start: {0}")]
-    ScanRefused(#[from] QueueFull),
-}
+/// The one instance of [`LIBRARY_INTERFACE`].
+pub const LIBRARY_INSTANCE: &str = "library";
 
-/// The library folders and their scans.
+/// The folders, their lists, and adding files.
+///
+/// Every change blocks until it is committed, so call it off the async runtime.
 pub struct Library {
     shared: Arc<Shared>,
     pool: BackgroundPool,
-    /// The `library_folders` table. Locked while a folder is added, scanned again or removed, so
-    /// the list that is published last is the one the table has, and no scan starts for a folder
-    /// that is on its way out.
-    folders: tokio::sync::Mutex<Vec<String>>,
 }
 
 struct Shared {
@@ -49,37 +54,212 @@ struct Shared {
     writer: Arc<Writer>,
     store: Arc<Store>,
     read_gate: Arc<ReadGate>,
-    /// The scan of each folder. Scans publish their progress while holding this lock, so a
-    /// cancelled scan never publishes after the cancel.
-    scans: Mutex<HashMap<String, JobHandle<()>>>,
-    revision: AtomicU64,
+    /// Held from queueing a change until it is published, so changes are counted and published
+    /// in the order they commit. Taken before `imports` when both are held.
+    changes: Mutex<Changes>,
+    /// The adds that run or wait. Their progress is published while holding this lock, so it
+    /// reaches the store in order.
+    imports: Mutex<import::Imports>,
+    /// The checks of files that wait. Never held while taking another lock.
+    checks: Mutex<files::Checks>,
 }
 
 impl Shared {
-    fn publish(&self, field: &str, value: Value) {
-        self.store
-            .publish(
-                "host",
-                LIBRARY_INTERFACE,
-                Map::from_iter([(field.to_owned(), value)]),
-            )
-            .expect("the fields match the library interface");
+    fn imports(&self) -> MutexGuard<'_, import::Imports> {
+        self.imports.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn songs_changed(&self) {
-        let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
-        self.publish("revision", revision.into());
+    fn checks(&self) -> MutexGuard<'_, files::Checks> {
+        self.checks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn scans(&self) -> MutexGuard<'_, HashMap<String, JobHandle<()>>> {
-        self.scans.lock().unwrap_or_else(PoisonError::into_inner)
+    fn reader(&self) -> MutexGuard<'_, Connection> {
+        self.reader.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn changes(&self) -> MutexGuard<'_, Changes> {
+        self.changes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`Library::change`].
+    fn change<T: Send + 'static>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<Changed<T>, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let mut changes = self.changes();
+        let (sender, written) = oneshot::channel();
+        let committed = self.writer.write(move |conn| {
+            let _ = sender.send(write(conn)?);
+            Ok(())
+        })?;
+        committed
+            .blocking_recv()
+            .map_err(|_| Error::WriterStopped)??;
+        let Changed {
+            value,
+            lists,
+            tree,
+            undo,
+        } = written.blocking_recv().map_err(|_| Error::WriterStopped)?;
+        let fields = changes.record(undo, &lists, tree.as_deref());
+        if !fields.is_empty() {
+            self.store
+                .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
+                .expect("the library fields match the library interface");
+        }
+        Ok(value)
     }
 }
 
+#[derive(Default)]
+struct Changes {
+    revision: u64,
+    sort_undo: Option<SortUndo>,
+}
+
+/// The order of the last sorted list before and after the sort.
+struct SortUndo {
+    folder_id: String,
+    sorted: Arc<Sorted>,
+}
+
+/// What a change did, next to its result.
+struct Changed<T> {
+    value: T,
+    /// The folders whose lists changed.
+    lists: Vec<String>,
+    /// The folder tree after the change, when the change made a new one.
+    tree: Option<Vec<Folder>>,
+    undo: UndoChange,
+}
+
+enum UndoChange {
+    Keep,
+    /// The lists hold the same items in the same order, and only what they show of an item
+    /// changed, so the undo of a sort stays.
+    Stay,
+    Set(SortUndo),
+    /// Forgets this sort, unless another sort came after it.
+    Clear(Arc<Sorted>),
+}
+
+impl<T> Changed<T> {
+    fn lists(value: T, lists: Vec<String>) -> Self {
+        Self {
+            value,
+            lists,
+            tree: None,
+            undo: UndoChange::Keep,
+        }
+    }
+
+    /// A change of what the lists show of their items: the items and their order stay.
+    fn details(value: T, lists: Vec<String>) -> Self {
+        Self {
+            undo: UndoChange::Stay,
+            ..Self::lists(value, lists)
+        }
+    }
+
+    /// Reads the tree after the change, on the writer's connection.
+    fn tree(conn: &Connection, value: T, lists: Vec<String>) -> Result<Self, Error> {
+        Ok(Self {
+            tree: Some(streamline_db::folders::list(conn)?),
+            ..Self::lists(value, lists)
+        })
+    }
+}
+
+impl Changes {
+    /// Counts a committed change, and returns the store fields it changed.
+    fn record(
+        &mut self,
+        undo_change: UndoChange,
+        lists: &[String],
+        tree: Option<&[Folder]>,
+    ) -> Map<String, Value> {
+        let undo_before = self.undo_folder_id();
+        if let Some(undo) = &self.sort_undo {
+            let list_changed =
+                !matches!(undo_change, UndoChange::Stay) && lists.contains(&undo.folder_id);
+            let folder_gone = tree.is_some_and(|tree| {
+                undo.folder_id != ALL_MEDIA
+                    && !tree.iter().any(|folder| folder.id == undo.folder_id)
+            });
+            if list_changed || folder_gone {
+                self.sort_undo = None;
+            }
+        }
+        match undo_change {
+            UndoChange::Keep | UndoChange::Stay => {}
+            UndoChange::Set(undo) => self.sort_undo = Some(undo),
+            UndoChange::Clear(sorted) => {
+                if self
+                    .sort_undo
+                    .as_ref()
+                    .is_some_and(|undo| Arc::ptr_eq(&undo.sorted, &sorted))
+                {
+                    self.sort_undo = None;
+                }
+            }
+        }
+        let mut fields = Map::new();
+        if !lists.is_empty() || tree.is_some() {
+            self.revision += 1;
+            fields.insert("revision".to_owned(), self.revision.into());
+        }
+        if let Some(tree) = tree {
+            fields.insert("folders".to_owned(), tree_json(tree));
+        }
+        let undo_after = self.undo_folder_id();
+        if undo_after != undo_before {
+            fields.insert("undoSortFolderId".to_owned(), undo_after.into());
+        }
+        fields
+    }
+
+    fn undo_folder_id(&self) -> Option<String> {
+        self.sort_undo.as_ref().map(|undo| undo.folder_id.clone())
+    }
+}
+
+/// The folders as nested `{ id, name, children }`, each level in the order of `folders`.
+fn tree_json(folders: &[Folder]) -> Value {
+    let mut children: HashMap<Option<&str>, Vec<&Folder>> = HashMap::new();
+    for folder in folders {
+        children
+            .entry(folder.parent_id.as_deref())
+            .or_default()
+            .push(folder);
+    }
+    fn nodes(children: &HashMap<Option<&str>, Vec<&Folder>>, parent_id: Option<&str>) -> Value {
+        children
+            .get(&parent_id)
+            .into_iter()
+            .flatten()
+            .map(|folder| {
+                json!({
+                    "id": folder.id,
+                    "name": folder.name,
+                    "children": nodes(children, Some(&folder.id)),
+                })
+            })
+            .collect()
+    }
+    nodes(&children, None)
+}
+
+fn schema() -> InterfaceSchema {
+    InterfaceSchema::new()
+        .field("folders", FieldType::Json)
+        .field("revision", FieldType::Number)
+        .field("undoSortFolderId", FieldType::String)
+        .field("imports", FieldType::Json)
+}
+
 impl Library {
-    /// Publishes the saved folders, and scans the ones whose last scan didn't get to its end, such
-    /// as when the app quit. `reader` is a connection of its own to the database the writer writes
-    /// to.
+    /// `reader` is a connection of its own to the database the writer writes to. Publishes the
+    /// folder tree. Adds that a quit cut off wait for [`Library::continue_imports`].
     pub fn new(
         reader: Connection,
         writer: Arc<Writer>,
@@ -87,139 +267,42 @@ impl Library {
         pool: BackgroundPool,
         read_gate: Arc<ReadGate>,
     ) -> Result<Self, Error> {
-        store.register_interface(SCAN_INTERFACE, scanner::schema());
-        store.register_interface(
-            LIBRARY_INTERFACE,
-            InterfaceSchema::new()
-                .field("folders", FieldType::Json)
-                .field("revision", FieldType::Number),
-        );
-        let folders = library_folders::list(&reader)?;
-        let unfinished = library_folders::list_unfinished(&reader)?;
-        let shared = Arc::new(Shared {
-            reader: Mutex::new(reader),
-            writer,
-            store,
-            read_gate,
-            scans: Mutex::new(HashMap::new()),
-            revision: AtomicU64::new(0),
-        });
-        shared.publish("folders", json!(folders));
-        shared.publish("revision", json!(0));
-        let library = Self {
-            shared,
+        store.register_interface(LIBRARY_INTERFACE, schema());
+        let tree = streamline_db::folders::list(&reader)?;
+        let mut fields = Map::new();
+        fields.insert("folders".to_owned(), tree_json(&tree));
+        fields.insert("revision".to_owned(), 0.into());
+        fields.insert("undoSortFolderId".to_owned(), Value::Null);
+        fields.insert("imports".to_owned(), json!([]));
+        store
+            .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
+            .expect("the library fields match the library interface");
+        Ok(Self {
+            shared: Arc::new(Shared {
+                reader: Mutex::new(reader),
+                writer,
+                store,
+                read_gate,
+                changes: Mutex::new(Changes::default()),
+                imports: Mutex::new(import::Imports::default()),
+                checks: Mutex::new(files::Checks::default()),
+            }),
             pool,
-            folders: tokio::sync::Mutex::new(folders),
-        };
-        for folder in unfinished {
-            if let Err(err) = library.scan(&folder) {
-                tracing::warn!(%err, "an unfinished library scan cannot start");
-            }
-        }
-        Ok(library)
+        })
     }
 
-    /// Saves the folder, and once that is committed, starts scanning it. A folder that is already
-    /// there is only scanned again.
-    pub async fn add_folder(&self, folder: &str) -> Result<(), FolderError> {
-        let mut folders = self.folders.lock().await;
-        let path = folder.to_owned();
-        let added_at = now_millis();
-        let saved = self
-            .shared
-            .writer
-            .write(move |conn| library_folders::add(conn, &path, added_at))?;
-        committed(saved).await?;
-        if !folders.iter().any(|known| known == folder) {
-            folders.push(folder.to_owned());
-            self.shared.publish("folders", json!(*folders));
-        }
-        self.scan(folder)?;
-        Ok(())
+    /// Runs one write on the writer and waits until it is committed. Then counts the change in
+    /// the revision, forgets the sort its list had, and publishes it. A full writer queue
+    /// refuses it with [`Error::WriterFull`], and a failed write changes nothing.
+    fn change<T: Send + 'static>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<Changed<T>, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        self.shared.change(write)
     }
 
-    /// Scans the folder on the background pool, with its progress in the store under
-    /// [`SCAN_INTERFACE`] and the folder as the instance. A running scan of the same folder
-    /// is cancelled once the new one has a place in the queue. When the queue is full the scan
-    /// is refused with [`QueueFull`], and the running scan carries on.
-    pub fn scan(&self, folder: &str) -> Result<(), QueueFull> {
-        let mut scans = self.shared.scans();
-        let place = self.pool.reserve(Lane::Bulk)?;
-        if let Some(running) = scans.remove(folder) {
-            running.cancel();
-        }
-        let shared = Arc::clone(&self.shared);
-        let job_folder = folder.to_owned();
-        let job = place.submit(folder, move |cancel| {
-            scanner::scan(&shared, &job_folder, cancel)
-        });
-        scans.insert(folder.to_owned(), job);
-        Ok(())
-    }
-
-    /// Scans a folder of the library again, see [`Library::scan`]. False when it isn't one, which
-    /// it no longer is while it is being removed.
-    pub async fn rescan(&self, folder: &str) -> Result<bool, FolderError> {
-        let folders = self.folders.lock().await;
-        if !folders.iter().any(|known| known == folder) {
-            return Ok(false);
-        }
-        let path = folder.to_owned();
-        let saved = self
-            .shared
-            .writer
-            .write(move |conn| library_folders::set_scan_finished(conn, &path, false))?;
-        committed(saved).await?;
-        self.scan(folder)?;
-        Ok(true)
-    }
-
-    /// Cancels the folder's scan and forgets the folder. Search no longer finds its songs, see
-    /// [`library_folders::remove`].
-    pub async fn remove_folder(&self, folder: &str) -> Result<(), Error> {
-        let mut folders = self.folders.lock().await;
-        {
-            let mut scans = self.shared.scans();
-            if let Some(running) = scans.remove(folder) {
-                running.cancel();
-            }
-            self.shared.store.remove(folder, SCAN_INTERFACE);
-        }
-        let path = folder.to_owned();
-        let removed = self
-            .shared
-            .writer
-            .write(move |conn| library_folders::remove(conn, &path))?;
-        committed(removed).await?;
-        folders.retain(|known| known != folder);
-        self.shared.publish("folders", json!(*folders));
-        self.shared.songs_changed();
-        Ok(())
-    }
-
-    /// The songs that match the query, as [`song_search::search`] finds them. It reads on the
-    /// library's read connection, never the writer's, so it works while a scan runs and while
-    /// the writer is busy.
-    ///
-    /// Text past [`MAX_SEARCH_TERMS`] terms of [`MAX_SEARCH_TERM_CHARS`] characters is left out.
-    pub fn search(&self, query: &SearchQuery) -> Result<SearchPage, Error> {
-        let text = query
-            .text
-            .split_whitespace()
-            .take(MAX_SEARCH_TERMS)
-            .map(|term| term.chars().take(MAX_SEARCH_TERM_CHARS).collect::<String>())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let query = SearchQuery {
-            text,
-            ..query.clone()
-        };
-        let reader = self
-            .shared
-            .reader
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        song_search::search(&reader, &query)
+    fn reader(&self) -> MutexGuard<'_, Connection> {
+        self.shared.reader()
     }
 }
 
@@ -228,10 +311,6 @@ const MAX_SEARCH_TERMS: usize = 20;
 
 /// Search terms are cut to this many characters.
 const MAX_SEARCH_TERM_CHARS: usize = 100;
-
-async fn committed(write: oneshot::Receiver<Result<(), Error>>) -> Result<(), Error> {
-    write.await.map_err(|_| Error::WriterStopped)?
-}
 
 fn now_millis() -> i64 {
     millis(SystemTime::now())
@@ -245,19 +324,23 @@ fn millis(time: SystemTime) -> i64 {
 #[cfg(test)]
 mod testing {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use serde_json::{Map, Value};
     use streamline_core::pool::BackgroundPool;
     use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
-    use streamline_db::{Connection, Error, Writer, songs};
+    use streamline_db::folders::ALL_MEDIA;
+    use streamline_db::{Connection, Error, Writer, folder_entries, songs};
     use tempfile::TempDir;
     use tokio::sync::oneshot;
 
-    use crate::{LIBRARY_INTERFACE, Library, ReadGate, SCAN_INTERFACE};
+    use crate::{
+        ImportRequest, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, PickedPath, ReadGate,
+    };
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -272,6 +355,39 @@ mod testing {
         dir: TempDir,
     }
 
+    struct Started {
+        library: Library,
+        pool: BackgroundPool,
+        writer: Arc<Writer>,
+        store: Arc<Store>,
+        read_gate: Arc<ReadGate>,
+    }
+
+    /// `prepare` gets the writer's connection before the writer starts.
+    fn start(db_path: &Path, prepare: impl FnOnce(&mut Connection)) -> Started {
+        let mut writer_connection = streamline_db::open(db_path).unwrap();
+        prepare(&mut writer_connection);
+        let writer = Arc::new(Writer::spawn(writer_connection));
+        let store = Arc::new(Store::new(1));
+        let read_gate = Arc::new(ReadGate::new());
+        let pool = BackgroundPool::new();
+        let library = Library::new(
+            streamline_db::open(db_path).unwrap(),
+            Arc::clone(&writer),
+            Arc::clone(&store),
+            pool.clone(),
+            Arc::clone(&read_gate),
+        )
+        .unwrap();
+        Started {
+            library,
+            pool,
+            writer,
+            store,
+            read_gate,
+        }
+    }
+
     impl TestLibrary {
         pub fn new() -> Self {
             Self::with_writer_connection(|_| {})
@@ -281,108 +397,152 @@ mod testing {
         pub fn with_writer_connection(prepare: impl FnOnce(&mut Connection)) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("streamline.db");
-            let mut writer_connection = streamline_db::open(&db_path).unwrap();
-            prepare(&mut writer_connection);
-            let writer = Arc::new(Writer::spawn(writer_connection));
-            let store = Arc::new(Store::new(1));
-            let read_gate = Arc::new(ReadGate::new());
-            let pool = BackgroundPool::new();
-            let library = Library::new(
-                streamline_db::open(&db_path).unwrap(),
-                Arc::clone(&writer),
-                Arc::clone(&store),
-                pool.clone(),
-                Arc::clone(&read_gate),
-            )
-            .unwrap();
+            let started = start(&db_path, prepare);
             let music = dir.path().join("music");
             fs::create_dir(&music).unwrap();
             Self {
-                library,
-                pool,
-                writer,
-                store,
-                read_gate,
+                library: started.library,
+                pool: started.pool,
+                writer: started.writer,
+                store: started.store,
+                read_gate: started.read_gate,
                 reader: streamline_db::open(&db_path).unwrap(),
                 music,
                 dir,
             }
         }
 
-        /// Quits and starts the app again, on the same database. The subscription is from before
-        /// the library opened.
-        pub fn restart(&mut self) -> Subscription {
+        /// Quits as the app does, with its background jobs first, and starts again on the same
+        /// database.
+        pub fn restart(&mut self) {
             self.pool.shutdown();
-            self.pool = BackgroundPool::new();
-            self.store = Arc::new(Store::new(1));
-            let subscription = self.subscribe();
-            self.library = Library::new(
-                streamline_db::open(&self.dir.path().join("streamline.db")).unwrap(),
-                Arc::clone(&self.writer),
-                Arc::clone(&self.store),
-                self.pool.clone(),
-                Arc::clone(&self.read_gate),
-            )
-            .unwrap();
-            subscription
+            let started = start(&self.dir.path().join("streamline.db"), |_| {});
+            self.library = started.library;
+            self.pool = started.pool;
+            self.writer = started.writer;
+            self.store = started.store;
+            self.read_gate = started.read_gate;
         }
 
-        pub fn folder(&self) -> &str {
-            self.music.to_str().unwrap()
+        /// The path of `relative_path`, parts split by `/`, under the music folder. Joined part
+        /// by part, so on Windows it has no `/` in it, as the paths from listing a folder.
+        pub fn path(&self, relative_path: &str) -> String {
+            relative_path
+                .split('/')
+                .fold(self.music.clone(), |path, part| path.join(part))
+                .into_os_string()
+                .into_string()
+                .unwrap()
         }
 
         /// Creates a file under the music folder, with any folders it is in.
         pub fn create(&self, relative_path: &str, contents: &[u8]) -> String {
-            let path = self.music.join(relative_path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let path = self.path(relative_path);
+            fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
             fs::write(&path, contents).unwrap();
-            path.into_os_string().into_string().unwrap()
+            path
+        }
+
+        /// Waits until no check of files runs or waits.
+        pub fn wait_until_checks_done(&self) {
+            let deadline = Instant::now() + WAIT;
+            while !self.library.shared.checks().is_idle() {
+                assert!(Instant::now() < deadline, "the checks did not finish");
+                thread::sleep(Duration::from_millis(2));
+            }
         }
 
         pub fn subscribe(&self) -> Subscription {
             self.store.subscribe(QUEUE_CAPACITY)
         }
 
-        /// Scans the music folder and returns once the scan is done.
-        pub fn scan(&self) {
+        /// An add of these paths under the music folder to the bottom of the list, without
+        /// the checkbox and without choices.
+        pub fn request(&self, target_folder_id: &str, relative_paths: &[&str]) -> ImportRequest {
+            ImportRequest {
+                target_folder_id: target_folder_id.to_owned(),
+                before_entry_id: None,
+                keep_subfolders: false,
+                paths: relative_paths
+                    .iter()
+                    .map(|relative_path| PickedPath {
+                        path: self.path(relative_path),
+                        choice: None,
+                    })
+                    .collect(),
+            }
+        }
+
+        /// Adds the files and returns once every add is done, with the last progress the add
+        /// published.
+        pub fn import(&self, request: ImportRequest) -> Value {
             let subscription = self.subscribe();
-            self.library.scan(self.folder()).unwrap();
-            self.wait_for_scan(&subscription);
+            let import_id = self.library.import(request).unwrap();
+            self.wait_until_imports_done(&subscription)
+                .into_iter()
+                .find(|progress| progress["id"] == import_id)
+                .expect("the add published its progress")
         }
 
-        /// Waits until the scan of the music folder publishes that it is done, and returns
-        /// the patches it published.
-        pub fn wait_for_scan(&self, subscription: &Subscription) -> Vec<Map<String, Value>> {
-            self.wait_for_scanning(subscription, false)
+        /// Adds the whole music folder to the bottom of All media, and returns once it is done.
+        pub fn import_music(&self) -> Value {
+            self.import(self.request(ALL_MEDIA, &[""]))
         }
 
-        /// Waits until the scan of the music folder publishes `scanning`, and returns the
-        /// patches it published.
-        pub fn wait_for_scanning(
+        /// Goes on with the adds a quit cut off, and returns once every add is done.
+        pub fn continue_imports(&self) {
+            let subscription = self.subscribe();
+            self.library.continue_imports().unwrap();
+            self.wait_until_imports_done(&subscription);
+        }
+
+        /// Waits until the list of adds in the store was not empty and then is, and returns the
+        /// last progress of each add.
+        pub fn wait_until_imports_done(&self, subscription: &Subscription) -> Vec<Value> {
+            let mut last: Vec<Value> = Vec::new();
+            self.wait_for_imports(subscription, |imports| {
+                if imports.is_empty() {
+                    return !last.is_empty();
+                }
+                for progress in imports {
+                    last.retain(|seen| seen["id"] != progress["id"]);
+                    last.push(progress.clone());
+                }
+                false
+            });
+            last
+        }
+
+        /// Waits until the library publishes a list of adds for which `reached` holds, and
+        /// returns that list. The snapshot a subscription starts with counts too.
+        pub fn wait_for_imports(
             &self,
             subscription: &Subscription,
-            scanning: bool,
-        ) -> Vec<Map<String, Value>> {
-            let folder = self.folder();
-            let mut patches = Vec::new();
+            mut reached: impl FnMut(&[Value]) -> bool,
+        ) -> Vec<Value> {
             block_on(async {
                 loop {
                     for message in subscription.messages().await {
-                        if let StoreMessage::Patch {
-                            instance, changes, ..
-                        } = message
-                            && instance == folder
+                        let imports = match message {
+                            StoreMessage::Patch {
+                                instance,
+                                mut changes,
+                                ..
+                            } if instance == LIBRARY_INSTANCE => changes.remove("imports"),
+                            StoreMessage::Snapshot { entries, .. } => entries
+                                .into_iter()
+                                .find(|entry| entry.instance == LIBRARY_INSTANCE)
+                                .and_then(|mut entry| entry.state.remove("imports")),
+                            _ => None,
+                        };
+                        if let Some(Value::Array(imports)) = imports
+                            && reached(&imports)
                         {
-                            let reached = changes.get("scanning") == Some(&Value::Bool(scanning));
-                            patches.push(changes);
-                            if reached {
-                                return;
-                            }
+                            return imports;
                         }
                     }
                 }
-            });
-            patches
+            })
         }
 
         /// Stalls the writer until the returned sender is dropped.
@@ -400,21 +560,24 @@ mod testing {
             release
         }
 
-        /// The scan state of the music folder in the store.
-        pub fn scan_state(&self) -> Option<Map<String, Value>> {
-            self.state(self.folder(), SCAN_INTERFACE)
+        /// Fills the writer queue behind a stalled writer, until [`FullQueue::release`].
+        pub fn fill_writer_queue(&self) -> FullQueue {
+            let stall = self.stall_writer();
+            let mut last = None;
+            while let Ok(committed) = self.writer.write(|_| Ok(())) {
+                last = Some(committed);
+            }
+            FullQueue {
+                stall,
+                last: last.expect("the queue has room for a write"),
+            }
         }
 
-        /// The state of the library in the store: its folders and the revision of its songs.
-        pub fn library_state(&self) -> Map<String, Value> {
-            self.state("host", LIBRARY_INTERFACE).unwrap()
-        }
-
-        fn state(&self, instance: &str, interface: &str) -> Option<Map<String, Value>> {
+        /// The state of `interface` for `instance` in the store.
+        pub fn state(&self, instance: &str, interface: &str) -> Option<Map<String, Value>> {
             let subscription = self.subscribe();
-            // A scan that runs may have sent more messages since.
-            let first = block_on(subscription.messages()).into_iter().next();
-            let Some(StoreMessage::Snapshot { entries, .. }) = first else {
+            let mut messages = block_on(subscription.messages());
+            let Some(StoreMessage::Snapshot { entries, .. }) = messages.pop() else {
                 panic!("a new subscription starts with a snapshot");
             };
             entries
@@ -423,7 +586,55 @@ mod testing {
                 .map(|entry| entry.state)
         }
 
-        /// Adds a song with a title and no other tags, as a scan of a tagged file would.
+        /// The library state in the store.
+        pub fn library_state(&self) -> Map<String, Value> {
+            self.state(LIBRARY_INSTANCE, LIBRARY_INTERFACE)
+                .expect("the library publishes its state")
+        }
+
+        /// Adds a song for each path, titled after its file name, to the bottom of All media,
+        /// and returns their ids.
+        pub fn add_to_library(&self, paths: &[&str]) -> Vec<String> {
+            let song_ids: Vec<String> = paths
+                .iter()
+                .map(|path| {
+                    let title = path.rsplit('/').next().unwrap();
+                    self.add_song(path, title);
+                    streamline_db::song_id(path, 1, 1)
+                })
+                .collect();
+            let added = song_ids.clone();
+            self.write(move |conn| {
+                let length = folder_entries::count(conn, ALL_MEDIA)?;
+                folder_entries::insert(conn, ALL_MEDIA, length, &added).map(drop)
+            });
+            song_ids
+        }
+
+        /// The paths of the songs in the folder's list, in order.
+        pub fn paths_of(&self, folder_id: &str) -> Vec<String> {
+            self.reader
+                .prepare(
+                    "SELECT songs.path FROM folder_entries JOIN songs ON songs.id = song_id
+                     WHERE folder_id = ?1 ORDER BY position",
+                )
+                .unwrap()
+                .query_map([folder_id], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+
+        /// The entry ids of the folder's list, in order.
+        pub fn entry_ids_of(&self, folder_id: &str) -> Vec<i64> {
+            folder_entries::list(&self.reader, folder_id, 0, u32::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect()
+        }
+
+        /// Adds a song with a title and no other tags, as adding a tagged file would.
         pub fn add_song(&self, path: &str, title: &str) {
             let song = songs::Song {
                 id: streamline_db::song_id(path, 1, 1),
@@ -464,6 +675,19 @@ mod testing {
         }
     }
 
+    pub struct FullQueue {
+        stall: mpsc::Sender<()>,
+        last: oneshot::Receiver<Result<(), Error>>,
+    }
+
+    impl FullQueue {
+        /// Lets the writer go on, and waits until the queue is empty.
+        pub fn release(self) {
+            drop(self.stall);
+            wait(self.last).unwrap();
+        }
+    }
+
     pub fn wait(receiver: oneshot::Receiver<Result<(), Error>>) -> Result<(), Error> {
         receiver.blocking_recv().unwrap()
     }
@@ -480,382 +704,63 @@ mod testing {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::Path;
-    use std::thread;
-    use std::time::Duration;
-
     use serde_json::{Value, json};
-    use streamline_core::pool::{Lane, QueueFull};
-    use streamline_core::store::StoreMessage;
-    use streamline_db::library_folders;
-    use streamline_db::song_search::{SearchPage, SearchQuery, SortDirection, SortField};
 
-    use crate::testing::{TestLibrary, block_on, wait};
-    use crate::{FolderError, LIBRARY_INTERFACE, MAX_SEARCH_TERMS};
-
-    fn search_all() -> SearchQuery {
-        SearchQuery {
-            text: String::new(),
-            sort: SortField::Title,
-            direction: SortDirection::Ascending,
-            offset: 0,
-            limit: 100,
-        }
-    }
-
-    fn titles(page: &SearchPage) -> Vec<&str> {
-        page.songs
-            .iter()
-            .map(|song| song.title.as_deref().unwrap())
-            .collect()
-    }
+    use crate::testing::TestLibrary;
 
     #[test]
-    fn adding_a_folder_saves_it_and_scans_it() {
+    fn a_new_library_publishes_its_tree_at_revision_0() {
         let test = TestLibrary::new();
-        let song = test.create("a.mp3", b"not really audio");
-        let subscription = test.subscribe();
 
-        block_on(test.library.add_folder(test.folder())).unwrap();
-        test.wait_for_scan(&subscription);
+        let state = test.library_state();
 
-        assert_eq!(
-            library_folders::list(&test.reader).unwrap(),
-            [test.folder()]
-        );
-        assert!(test.song(&song).is_some());
+        assert_eq!(state["folders"], json!([]));
+        assert_eq!(state["revision"], json!(0));
+        assert_eq!(state["undoSortFolderId"], Value::Null);
+        assert_eq!(state["imports"], json!([]));
     }
 
     #[test]
-    fn a_full_queue_refuses_a_scan_and_the_running_scan_of_the_folder_carries_on() {
+    fn the_tree_is_nested_and_each_level_is_in_name_order() {
         let test = TestLibrary::new();
-        let song = test.create("a.mp3", b"audio");
-        // The scan waits for the deck before it reads the folder.
-        let busy = test.read_gate.deck_busy();
-        let subscription = test.subscribe();
-        test.library.scan(test.folder()).unwrap();
-        test.wait_for_scanning(&subscription, true);
-        let places: Vec<_> = (0..Lane::Bulk.queue_limit())
-            .map(|_| test.pool.reserve(Lane::Bulk).unwrap())
-            .collect();
-
-        let refused = test.library.scan(test.folder());
-
-        assert_eq!(refused, Err(QueueFull));
-        drop(places);
-        drop(busy);
-        test.wait_for_scan(&subscription);
-        assert!(test.song(&song).is_some());
-    }
-
-    #[test]
-    fn a_folder_is_saved_when_its_scan_is_refused() {
-        let test = TestLibrary::new();
-        let places: Vec<_> = (0..Lane::Bulk.queue_limit())
-            .map(|_| test.pool.reserve(Lane::Bulk).unwrap())
-            .collect();
-
-        let added = block_on(test.library.add_folder(test.folder()));
-
-        assert!(matches!(added, Err(FolderError::ScanRefused(QueueFull))));
-        assert_eq!(
-            library_folders::list(&test.reader).unwrap(),
-            [test.folder()]
-        );
-        assert_eq!(test.scan_state(), None);
-        drop(places);
-        let subscription = test.subscribe();
-        test.library.scan(test.folder()).unwrap();
-        test.wait_for_scan(&subscription);
-    }
-
-    #[test]
-    fn a_folder_that_fails_to_save_is_reported_and_not_scanned() {
-        let test = TestLibrary::with_writer_connection(|conn| {
-            conn.execute_batch(
-                "CREATE TRIGGER no_folders BEFORE INSERT ON library_folders
-                 BEGIN SELECT RAISE(ABORT, 'no folders'); END",
-            )
+        let shows = test.library.create_folder(None, "Shows").unwrap();
+        let hour_10 = test.library.create_folder(Some(&shows), "Hour 10").unwrap();
+        let hour_2 = test.library.create_folder(Some(&shows), "Hour 2").unwrap();
+        let jingles = test
+            .library
+            .create_folder(Some(&hour_2), "Jingles")
             .unwrap();
-        });
-        test.create("a.mp3", b"audio");
+        let ads = test.library.create_folder(None, "Ads").unwrap();
 
-        let added = block_on(test.library.add_folder(test.folder()));
-        // Long enough for a scan that was started anyway to publish its state.
-        thread::sleep(Duration::from_millis(200));
+        let state = test.library_state();
 
-        assert!(added.is_err());
-        assert_eq!(test.scan_state(), None);
-        assert_eq!(test.song_count(), 0);
-    }
-
-    #[test]
-    fn removing_a_folder_mid_scan_cancels_the_scan() {
-        let test = TestLibrary::new();
-        test.create("a.mp3", b"a");
-        test.create("rock/b.flac", b"b");
-        // The scan waits for the deck before it reads the folder.
-        let busy = test.read_gate.deck_busy();
-        block_on(test.library.add_folder(test.folder())).unwrap();
-
-        block_on(test.library.remove_folder(test.folder())).unwrap();
-        drop(busy);
-        wait(test.writer.write(|_| Ok(())).unwrap()).unwrap();
-        // Long enough for a scan of two files that was not cancelled to finish.
-        thread::sleep(Duration::from_millis(300));
-
-        assert_eq!(test.song_count(), 0);
-        assert!(library_folders::list(&test.reader).unwrap().is_empty());
-        assert_eq!(test.scan_state(), None);
-    }
-
-    #[test]
-    fn the_store_lists_the_folders_in_the_order_they_were_added() {
-        let test = TestLibrary::new();
-        let other = test.music.join("other");
-        let other = other.to_str().unwrap();
-        assert_eq!(test.library_state()["folders"], json!([]));
-
-        block_on(test.library.add_folder(test.folder())).unwrap();
-        block_on(test.library.add_folder(other)).unwrap();
-        block_on(test.library.add_folder(test.folder())).unwrap();
         assert_eq!(
-            test.library_state()["folders"],
-            json!([test.folder(), other])
+            state["folders"],
+            json!([
+                { "id": ads, "name": "Ads", "children": [] },
+                { "id": shows, "name": "Shows", "children": [
+                    { "id": hour_2, "name": "Hour 2", "children": [
+                        { "id": jingles, "name": "Jingles", "children": [] },
+                    ] },
+                    { "id": hour_10, "name": "Hour 10", "children": [] },
+                ] },
+            ])
         );
-
-        block_on(test.library.remove_folder(test.folder())).unwrap();
-        assert_eq!(test.library_state()["folders"], json!([other]));
     }
 
     #[test]
-    fn the_library_opens_with_the_folders_of_last_time() {
-        let test = TestLibrary::with_writer_connection(|conn| {
-            library_folders::add(conn, "/music", 1).unwrap();
-        });
-
-        assert_eq!(test.library_state()["folders"], json!(["/music"]));
-    }
-
-    #[test]
-    fn only_a_folder_of_the_library_is_scanned_again() {
+    fn the_revision_goes_up_on_every_change_and_not_on_a_refused_one() {
         let test = TestLibrary::new();
-        let subscription = test.subscribe();
-        block_on(test.library.add_folder(test.folder())).unwrap();
-        test.wait_for_scan(&subscription);
-        let song = test.create("new.mp3", b"audio");
+        let songs = test.add_to_library(&["/m/a.mp3"]);
+        let revision = || test.library_state()["revision"].as_u64().unwrap();
 
-        let subscription = test.subscribe();
-        assert!(block_on(test.library.rescan(test.folder())).unwrap());
-        test.wait_for_scan(&subscription);
-        assert!(test.song(&song).is_some());
-
-        assert!(!block_on(test.library.rescan("/elsewhere")).unwrap());
-        block_on(test.library.remove_folder(test.folder())).unwrap();
-        assert!(!block_on(test.library.rescan(test.folder())).unwrap());
-        assert_eq!(test.scan_state(), None);
-    }
-
-    #[test]
-    fn a_scan_the_app_quits_on_finishes_at_the_next_start() {
-        let mut test = TestLibrary::new();
-        let song = test.create("a.mp3", b"audio");
-        // The scan waits for the deck before it reads the folder.
-        let busy = test.read_gate.deck_busy();
-        let subscription = test.subscribe();
-        block_on(test.library.add_folder(test.folder())).unwrap();
-        test.wait_for_scanning(&subscription, true);
-        thread::scope(|scope| {
-            scope.spawn(|| test.pool.shutdown());
-            while !test.pool.is_shutting_down() {
-                thread::yield_now();
-            }
-            drop(busy);
-        });
-        assert!(test.song(&song).is_none());
-
-        let subscription = test.restart();
-
-        test.wait_for_scan(&subscription);
-        assert!(test.song(&song).is_some());
-    }
-
-    #[test]
-    fn a_folder_that_waits_to_be_scanned_again_when_the_app_quits_is_scanned_at_the_next_start() {
-        let mut test = TestLibrary::new();
-        let subscription = test.subscribe();
-        block_on(test.library.add_folder(test.folder())).unwrap();
-        test.wait_for_scan(&subscription);
-        let song = test.create("new.mp3", b"audio");
-        test.pool.shutdown();
-        assert!(block_on(test.library.rescan(test.folder())).unwrap());
-
-        let subscription = test.restart();
-
-        test.wait_for_scan(&subscription);
-        assert!(test.song(&song).is_some());
-    }
-
-    #[test]
-    fn a_folder_whose_scan_finished_is_left_alone_at_the_next_start() {
-        let mut test = TestLibrary::new();
-        let subscription = test.subscribe();
-        block_on(test.library.add_folder(test.folder())).unwrap();
-        test.wait_for_scan(&subscription);
-        let song = test.create("new.mp3", b"audio");
-
-        test.restart();
-        // Long enough for a scan that was started anyway to add the song.
-        thread::sleep(Duration::from_millis(200));
-
-        assert_eq!(test.scan_state(), None);
-        assert!(test.song(&song).is_none());
-        assert_eq!(test.library_state()["folders"], json!([test.folder()]));
-    }
-
-    #[test]
-    fn a_folder_that_could_not_be_read_is_scanned_at_the_next_start() {
-        let mut test = TestLibrary::new();
-        fs::remove_dir(&test.music).unwrap();
-        let subscription = test.subscribe();
-        block_on(test.library.add_folder(test.folder())).unwrap();
-        test.wait_for_scan(&subscription);
-        let song = test.create("a.mp3", b"audio");
-
-        let subscription = test.restart();
-
-        test.wait_for_scan(&subscription);
-        assert!(test.song(&song).is_some());
-    }
-
-    #[test]
-    fn songs_that_could_not_be_saved_are_scanned_at_the_next_start() {
-        let mut test = TestLibrary::with_writer_connection(|conn| {
-            conn.execute_batch(
-                "CREATE TRIGGER no_songs BEFORE INSERT ON songs
-                 BEGIN SELECT RAISE(ABORT, 'no songs'); END",
-            )
-            .unwrap();
-        });
-        let song = test.create("a.mp3", b"audio");
-        let subscription = test.subscribe();
-        block_on(test.library.add_folder(test.folder())).unwrap();
-        test.wait_for_scan(&subscription);
-        test.write(|conn| Ok(conn.execute_batch("DROP TRIGGER no_songs")?));
-        assert!(test.song(&song).is_none());
-
-        let subscription = test.restart();
-
-        test.wait_for_scan(&subscription);
-        assert!(test.song(&song).is_some());
-    }
-
-    #[test]
-    fn the_revision_changes_after_a_scan_and_after_a_removal() {
-        let test = TestLibrary::new();
-        let revision = || test.library_state()["revision"].clone();
-        let at_start = revision();
-
-        test.scan();
-        let after_a_scan = revision();
-        block_on(test.library.remove_folder(test.folder())).unwrap();
-
-        assert_ne!(after_a_scan, at_start);
-        assert_ne!(revision(), after_a_scan);
-    }
-
-    #[test]
-    fn a_scan_that_says_it_is_done_has_already_said_that_the_songs_changed() {
-        let test = TestLibrary::new();
-        let subscription = test.subscribe();
-
-        test.library.scan(test.folder()).unwrap();
-
-        let has_new_revision = block_on(async {
-            let mut has_new_revision = false;
-            loop {
-                for message in subscription.messages().await {
-                    let StoreMessage::Patch {
-                        interface, changes, ..
-                    } = message
-                    else {
-                        continue;
-                    };
-                    has_new_revision |= interface == LIBRARY_INTERFACE;
-                    if changes.get("scanning") == Some(&Value::Bool(false)) {
-                        return has_new_revision;
-                    }
-                }
-            }
-        });
-        assert!(has_new_revision);
-    }
-
-    #[test]
-    fn the_songs_of_a_removed_folder_are_gone_from_search_until_the_folder_is_back() {
-        let test = TestLibrary::new();
-        let song = test.create("a.mp3", b"audio");
-        let subscription = test.subscribe();
-        block_on(test.library.add_folder(test.folder())).unwrap();
-        test.wait_for_scan(&subscription);
-        assert_eq!(test.library.search(&search_all()).unwrap().total, 1);
-
-        block_on(test.library.remove_folder(test.folder())).unwrap();
-
-        assert_eq!(test.library.search(&search_all()).unwrap().total, 0);
-        assert!(Path::new(&song).exists());
-
-        let subscription = test.subscribe();
-        block_on(test.library.add_folder(test.folder())).unwrap();
-        test.wait_for_scan(&subscription);
-        assert_eq!(test.library.search(&search_all()).unwrap().total, 1);
-    }
-
-    #[test]
-    fn search_works_while_a_scan_is_running_and_the_writer_is_busy() {
-        let test = TestLibrary::new();
-        test.add_song("/old/a.mp3", "Old Song");
-        test.create("new.mp3", b"audio");
-        // The scan waits for the deck before it reads the folder.
-        let busy = test.read_gate.deck_busy();
-        let subscription = test.subscribe();
-        block_on(test.library.add_folder(test.folder())).unwrap();
-        test.wait_for_scanning(&subscription, true);
-        let stalled = test.stall_writer();
-
-        let during = test.library.search(&search_all()).unwrap();
-
-        assert_eq!(test.scan_state().unwrap()["scanning"], Value::Bool(true));
-        assert_eq!(titles(&during), ["Old Song"]);
-        drop(stalled);
-        drop(busy);
-        test.wait_for_scan(&subscription);
-        let after = test.library.search(&search_all()).unwrap();
-        assert_eq!(after.total, 2);
-        assert_eq!(titles(&after), ["new", "Old Song"]);
-    }
-
-    #[test]
-    fn search_text_that_is_too_long_is_cut_instead_of_refused() {
-        let test = TestLibrary::new();
-        test.add_song("/a.mp3", "Song");
-        let many_terms = SearchQuery {
-            text: "song ".repeat(2_000),
-            ..search_all()
-        };
-        let long_term = SearchQuery {
-            text: "x".repeat(100_000),
-            ..search_all()
-        };
-        let late_term = SearchQuery {
-            text: format!("{} nothing", "song ".repeat(MAX_SEARCH_TERMS)),
-            ..search_all()
-        };
-
-        assert_eq!(test.library.search(&many_terms).unwrap().total, 1);
-        assert_eq!(test.library.search(&long_term).unwrap().total, 0);
-        // The terms past the limit are left out.
-        assert_eq!(test.library.search(&late_term).unwrap().total, 1);
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        assert_eq!(revision(), 1);
+        test.library.add_entries(&pop, 0, &songs).unwrap();
+        assert_eq!(revision(), 2);
+        assert!(test.library.create_folder(None, "pop").is_err());
+        assert_eq!(revision(), 2);
+        test.library.delete_folder(&pop).unwrap();
+        assert_eq!(revision(), 3);
     }
 }

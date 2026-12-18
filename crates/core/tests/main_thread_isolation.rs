@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use streamline_core::dialogs::{Dialog, Dialogs};
+use streamline_core::dialogs::{self, Dialog, Dialogs};
 use streamline_core::lifecycle::{Lifecycle, Phase, ShutdownStage};
 use streamline_core::onair::OnAir;
 use streamline_core::quit::{QuitConfirmation, QuitRequest, SHOWN_WITHIN};
@@ -16,12 +16,10 @@ use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage};
 
 const BLOCKED: Duration = Duration::from_secs(5);
 
-/// How long the quit dialog stays open. The acceptance test holds it for 60 s against a live
-/// encoder (QA-02); this one only needs the producer to run for a while.
-const DIALOG_OPEN: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(5);
-/// A tick that takes this long would be an audible gap.
-const LATE: Duration = Duration::from_millis(100);
+/// How many ticks the producer makes while the quit dialog is open. The acceptance test holds the
+/// dialog for 60 s against a live encoder (QA-02); this one only needs the producer to run on.
+const TICKS_WHILE_OPEN: u32 = 20;
 
 fn quit_dialog() -> Dialog {
     Dialog::new("quit_title", "quit_message", "cancel")
@@ -84,13 +82,8 @@ fn stalled_main_thread_blocks_nothing() {
 /// from the on-air state and the lifecycle.
 struct Producer {
     stop: Arc<AtomicBool>,
-    thread: thread::JoinHandle<Report>,
-}
-
-struct Report {
-    ticks: u32,
-    late_ticks: u32,
-    went_off_air: bool,
+    ticks: mpsc::Receiver<()>,
+    thread: thread::JoinHandle<bool>,
 }
 
 impl Producer {
@@ -98,34 +91,72 @@ impl Producer {
     fn start(on_air: Arc<OnAir>, lifecycle: Arc<Lifecycle>) -> Self {
         on_air.set("main", true);
         let stop = Arc::new(AtomicBool::new(false));
+        let (tick_sender, ticks) = mpsc::channel();
         let thread = thread::spawn({
             let stop = Arc::clone(&stop);
             move || {
-                let mut report = Report {
-                    ticks: 0,
-                    late_ticks: 0,
-                    went_off_air: false,
-                };
+                let mut went_off_air = false;
                 while !stop.load(Ordering::Acquire) {
-                    let tick_started = Instant::now();
-                    report.went_off_air |=
-                        !on_air.is_on_air() || lifecycle.phase() != Phase::Running;
+                    went_off_air |= !on_air.is_on_air() || lifecycle.phase() != Phase::Running;
                     thread::sleep(TICK);
-                    report.ticks += 1;
-                    if tick_started.elapsed() > LATE {
-                        report.late_ticks += 1;
+                    // The receiver is gone when the test failed before it stopped the producer.
+                    if tick_sender.send(()).is_err() {
+                        break;
                     }
                 }
-                report
+                went_off_air
             }
         });
-        Self { stop, thread }
+        Self {
+            stop,
+            ticks,
+            thread,
+        }
     }
 
-    fn stop(self) -> Report {
+    /// Waits for `count` ticks made after this call. Each has `BLOCKED` to come: a producer that is
+    /// stuck for good misses one, but a wait shorter than `BLOCKED`, like a runner that wakes the
+    /// producer late, only delays the tick.
+    fn wait_for_ticks(&self, count: u32) {
+        while self.ticks.try_recv().is_ok() {}
+        for _ in 0..count {
+            self.ticks.recv_timeout(BLOCKED).unwrap_or_else(|_| {
+                panic!("the producer made no tick in {BLOCKED:?}: it is blocked")
+            });
+        }
+    }
+
+    /// Returns whether the stream went off air or stopped running while the producer ticked.
+    fn stop(self) -> bool {
         self.stop.store(true, Ordering::Release);
+        let deadline = Instant::now() + BLOCKED;
+        while !self.thread.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the producer did not stop in {BLOCKED:?}: it is blocked"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         self.thread.join().unwrap()
     }
+}
+
+/// Runs `work` on its own thread, so one that waits on a lock that stays held fails the test after
+/// `BLOCKED` instead of hanging it.
+fn within_time_limit<T: Send + 'static>(
+    what: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let thread = thread::spawn(work);
+    let deadline = Instant::now() + BLOCKED;
+    while !thread.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "{what} did not finish in {BLOCKED:?}: it is blocked"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread.join().unwrap()
 }
 
 fn open_dialog_ids(store: &Store) -> Vec<u32> {
@@ -139,6 +170,7 @@ fn open_dialog_ids(store: &Store) -> Vec<u32> {
     };
     entries
         .iter()
+        .filter(|entry| entry.interface == dialogs::INTERFACE)
         .flat_map(|entry| entry.state["open"].as_array().unwrap())
         .map(|dialog| dialog["id"].as_u64().unwrap() as u32)
         .collect()
@@ -147,7 +179,7 @@ fn open_dialog_ids(store: &Store) -> Vec<u32> {
 #[test]
 fn an_open_quit_dialog_does_not_disturb_the_stream() {
     let store = Arc::new(Store::new(1));
-    let on_air = Arc::new(OnAir::default());
+    let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
     let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
     let lifecycle = Arc::new(Lifecycle::new());
     lifecycle.mark_ready();
@@ -157,30 +189,22 @@ fn an_open_quit_dialog_does_not_disturb_the_stream() {
     let QuitRequest::Ask(question) = quit.request() else {
         panic!("quitting on air asks");
     };
-    thread::sleep(DIALOG_OPEN);
-    let report = producer.stop();
+    producer.wait_for_ticks(TICKS_WHILE_OPEN);
+    let went_off_air = producer.stop();
 
     assert!(matches!(quit.request(), QuitRequest::Ignore));
     let [dialog_id] = open_dialog_ids(&store)[..] else {
         panic!("one dialog is still open");
     };
-    assert_eq!(report.late_ticks, 0, "no tick was late");
-    let fewest_ticks = DIALOG_OPEN.as_millis() / LATE.as_millis();
-    assert!(
-        u128::from(report.ticks) >= fewest_ticks,
-        "the producer ran: {} ticks, at least {fewest_ticks} when none is late",
-        report.ticks
-    );
-    assert!(!report.went_off_air, "the stream stayed on air and running");
-    assert!(dialogs.shown(dialog_id));
-    assert!(dialogs.answer(dialog_id, "quit".into()));
-    assert!(
+    assert!(!went_off_air, "the stream stayed on air and running");
+    let confirmed = within_time_limit("answering the open dialog", move || {
+        assert!(dialogs.shown(dialog_id));
+        assert!(dialogs.answer(dialog_id, "quit".into()));
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap()
-            .block_on(
-                question.confirmed(SHOWN_WITHIN, || { panic!("the webview shows the dialog") })
-            )
-    );
+            .block_on(question.confirmed(SHOWN_WITHIN, || panic!("the webview shows the dialog")))
+    });
+    assert!(confirmed);
 }

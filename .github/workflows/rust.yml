@@ -30,12 +30,13 @@ jobs:
 
       - run: cargo fmt --all --check
 
-      - name: Install Tauri, ALSA and CMake system packages
+      - name: Install Tauri, ALSA, PipeWire and CMake system packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev libasound2-dev cmake
+            libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
+            libpipewire-0.3-dev libspa-0.2-dev clang cmake
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -64,8 +65,9 @@ jobs:
       # tests need a sound card or server, which the runner doesn't have.
       - run: cargo test -p streamline-audio --locked -- --ignored --test-threads=1 --skip real_device
 
-      # The SPK-06 time-to-first-audio and seek targets are only measured in release builds. The debug suite skips them,
-      # and they run alone so other tests can't load the runner. The Windows and macOS jobs run the same step.
+      # The SPK-06 time-to-first-audio and seek targets are only measured in release builds. The debug suite only checks
+      # that every load and seek completes. They run alone so other tests can't load the runner. The Windows and macOS
+      # jobs run the same step.
       - run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio seek_time --test-threads=1
 
       - run: pnpm run bindings:check

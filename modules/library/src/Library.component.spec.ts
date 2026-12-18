@@ -1371,6 +1371,75 @@ describe('Library', () => {
 			expect(host.undoSort).toHaveBeenCalledOnce();
 		});
 
+		it.each([
+			['Ctrl+Z', { ctrlKey: true }],
+			['Cmd+Z', { metaKey: true }]
+		])('puts the old order back with %s', async (_name, modifier) => {
+			const { host } = renderLibrary({ canUndoSort: true });
+
+			const allowed = await fireEvent.keyDown(await row(/Help!/), { key: 'z', ...modifier });
+
+			expect(host.undoSort).toHaveBeenCalledOnce();
+			expect(allowed).toBe(false);
+		});
+
+		it('puts the old order back with Ctrl+Z from the menu button too, and with the caps lock on', async () => {
+			const { host } = renderLibrary({ canUndoSort: true });
+			await row(/Help!/);
+
+			await fireEvent.keyDown(screen.getByRole('button', { name: 'Menu' }), {
+				key: 'Z',
+				ctrlKey: true
+			});
+
+			expect(host.undoSort).toHaveBeenCalledOnce();
+		});
+
+		it('leaves Ctrl+Z alone while there is nothing to undo', async () => {
+			const { host } = renderLibrary({ canUndoSort: false });
+
+			const allowed = await fireEvent.keyDown(await row(/Help!/), { key: 'z', ctrlKey: true });
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+			expect(allowed).toBe(true);
+		});
+
+		it('leaves Ctrl+Z to the search box, which undoes its own text', async () => {
+			const { host } = renderLibrary({ canUndoSort: true });
+			await row(/Help!/);
+
+			const allowed = await fireEvent.keyDown(screen.getByRole('searchbox'), {
+				key: 'z',
+				ctrlKey: true
+			});
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+			expect(allowed).toBe(true);
+		});
+
+		it('leaves Ctrl+Z alone while the question about removing is open', async () => {
+			const { host } = renderLibrary({ canUndoSort: true });
+			await fireEvent.contextMenu(await row(/Help!/));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from the library' }));
+
+			await fireEvent.keyDown(screen.getByRole('button', { name: 'Cancel' }), {
+				key: 'z',
+				ctrlKey: true
+			});
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+		});
+
+		it('leaves Ctrl+Shift+Z and Alt+Ctrl+Z alone', async () => {
+			const { host } = renderLibrary({ canUndoSort: true });
+			const first = await row(/Help!/);
+
+			await fireEvent.keyDown(first, { key: 'z', ctrlKey: true, shiftKey: true });
+			await fireEvent.keyDown(first, { key: 'z', ctrlKey: true, altKey: true });
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+		});
+
 		it('says so when there was nothing to undo any more', async () => {
 			renderLibrary({
 				canUndoSort: true,

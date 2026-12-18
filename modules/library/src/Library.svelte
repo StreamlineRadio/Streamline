@@ -409,6 +409,19 @@
 		});
 	}
 
+	/** Ctrl or Cmd+Z undoes the sort while "Undo" is there. A text field keeps its own undo. */
+	function handleUndoKey(event: KeyboardEvent) {
+		const isUndo =
+			event.key.toLowerCase() === 'z' &&
+			(event.ctrlKey || event.metaKey) &&
+			!event.shiftKey &&
+			!event.altKey;
+		const isTyping = event.target instanceof Element && event.target.closest('input, textarea');
+		if (!isUndo || !canUndoSort || isTyping || removing) return;
+		event.preventDefault();
+		void undoSort();
+	}
+
 	async function undoSort() {
 		messages = [];
 		await host.undoSort().catch((err) => {
@@ -496,6 +509,7 @@
 <div
 	bind:this={root}
 	class="flex h-full min-h-0 w-full flex-col gap-1.5 overflow-y-auto bg-primary-950 p-1.5 text-primary-100"
+	onkeydown={handleUndoKey}
 >
 	<div class="flex shrink-0 items-center gap-1.5">
 		<input

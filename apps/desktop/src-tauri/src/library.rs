@@ -1019,14 +1019,17 @@ mod tests {
             json!({"field": "fileName", "direction": "descending"}),
         );
         let (stalled, full) = {
+            let (started, wait_for_start) = std::sync::mpsc::channel::<()>();
             let (sender, receiver) = std::sync::mpsc::channel::<()>();
             let writer = Arc::clone(&app.writer);
             writer
                 .write(move |_| {
+                    started.send(()).unwrap();
                     let _ = receiver.recv();
                     Ok(())
                 })
                 .unwrap();
+            wait_for_start.recv().unwrap();
             let queued: Vec<_> = std::iter::from_fn(|| writer.write(|_| Ok(())).ok()).collect();
             (sender, queued)
         };

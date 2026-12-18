@@ -40,6 +40,8 @@ export interface ImportProgress {
 	done: number;
 	/** How many of the files were in the list already. */
 	alreadyThere: number;
+	/** The folders under what was added that can't be read. Their files are not added. */
+	unreadable: string[];
 }
 
 /** Where files from the file manager are, in CSS pixels of the window. */

@@ -247,6 +247,21 @@ describe('LibraryWindow', () => {
 		);
 	});
 
+	it('names the folders of an add that could not be read, also when the whole add came in one batch of messages', async () => {
+		const { store, send, libraryPatch } = await connectedStore();
+		render(LibraryWindow, { store });
+		await screen.findByRole('button', { name: /So What/ });
+
+		send(
+			libraryPatch({ imports: [importing({ total: 3, done: 3, unreadable: ['/music/locked'] })] }),
+			libraryPatch({ imports: [] })
+		);
+
+		await vi.waitFor(() =>
+			expect(screen.getByRole('status')).toHaveTextContent("/music/locked can't be read.")
+		);
+	});
+
 	it('adds dropped files at the line above the item they are dropped on', async () => {
 		const { store, send } = await connectedStore();
 		render(LibraryWindow, { store });

@@ -10,8 +10,8 @@ describe('readLibrary', () => {
 		const state = readLibrary({
 			revision: 3,
 			imports: [
-				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1 },
-				{ id: 5, state: 'waiting', total: null, done: 0, alreadyThere: 0 }
+				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1, unreadable: ['/music/a'] },
+				{ id: 5, state: 'waiting', total: null, done: 0, alreadyThere: 0, unreadable: [] }
 			]
 		});
 
@@ -19,8 +19,8 @@ describe('readLibrary', () => {
 			revision: 3,
 			undoSortFolderId: null,
 			imports: [
-				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1 },
-				{ id: 5, state: 'waiting', total: null, done: 0, alreadyThere: 0 }
+				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1, unreadable: ['/music/a'] },
+				{ id: 5, state: 'waiting', total: null, done: 0, alreadyThere: 0, unreadable: [] }
 			]
 		});
 	});
@@ -45,7 +45,7 @@ describe('readLibrary', () => {
 
 	it('counts what the host does not say as zero', () => {
 		expect(readLibrary({ imports: [{ id: 1, state: 'adding' }] }).imports).toEqual([
-			{ id: 1, state: 'adding', total: null, done: 0, alreadyThere: 0 }
+			{ id: 1, state: 'adding', total: null, done: 0, alreadyThere: 0, unreadable: [] }
 		]);
 	});
 
@@ -54,5 +54,16 @@ describe('readLibrary', () => {
 		expect(readLibrary({ undoSortFolderId: null }).undoSortFolderId).toBeNull();
 		expect(readLibrary({ undoSortFolderId: 7 }).undoSortFolderId).toBeNull();
 		expect(readLibrary({}).undoSortFolderId).toBeNull();
+	});
+
+	it('reads the folders that could not be read, and nothing else the host puts there', () => {
+		const { imports } = readLibrary({
+			imports: [{ id: 1, state: 'adding', unreadable: ['/music/a', 3, null, '/music/b'] }]
+		});
+
+		expect(imports[0].unreadable).toEqual(['/music/a', '/music/b']);
+		expect(
+			readLibrary({ imports: [{ id: 1, state: 'adding', unreadable: 'x' }] }).imports[0].unreadable
+		).toEqual([]);
 	});
 });

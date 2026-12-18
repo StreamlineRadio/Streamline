@@ -58,6 +58,7 @@ const importing = (extra: Partial<ImportProgress> = {}): ImportProgress => ({
 	total: 3_000,
 	done: 1_200,
 	alreadyThere: 0,
+	unreadable: [],
 	...extra
 });
 
@@ -938,6 +939,46 @@ describe('Library', () => {
 			} finally {
 				vi.useRealTimers();
 			}
+		});
+	});
+
+	describe('the folders under an added folder that could not be read', () => {
+		it('names each of them as soon as the add says so, and the note about the songs at its end', async () => {
+			const { importsChange } = renderLibrary({ imports: [importing({ id: 2, total: null })] });
+
+			importsChange([importing({ id: 2, total: 1, done: 0, alreadyThere: 1 })]);
+			expect(messages()).toHaveTextContent(/^\s*$/);
+			importsChange([
+				importing({
+					id: 2,
+					total: 1,
+					done: 0,
+					alreadyThere: 1,
+					unreadable: ['/music/locked', '/music/other/locked']
+				})
+			]);
+
+			await vi.waitFor(() => {
+				expect(messages()).toHaveTextContent("/music/locked can't be read.");
+				expect(messages()).toHaveTextContent("/music/other/locked can't be read.");
+			});
+			importsChange([]);
+			await vi.waitFor(() => {
+				expect(messages()).toHaveTextContent("/music/locked can't be read.");
+				expect(messages()).toHaveTextContent('This song was already in the list.');
+			});
+		});
+
+		it('names them once, however often the add changes after that', async () => {
+			const { importsChange } = renderLibrary();
+			const unreadable = ['/music/locked'];
+
+			importsChange([importing({ id: 2, unreadable })]);
+			importsChange([importing({ id: 2, done: 600, unreadable })]);
+			importsChange([importing({ id: 2, done: 900, unreadable })]);
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent("/music/locked can't be read."));
+			expect(messages().querySelectorAll('p')).toHaveLength(1);
 		});
 	});
 

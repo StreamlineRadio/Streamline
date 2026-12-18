@@ -35,7 +35,10 @@ function readImport(value: unknown): ImportProgress | undefined {
 		state: value.state as ImportState,
 		total: typeof value.total === 'number' ? value.total : null,
 		done: count(value.done),
-		alreadyThere: count(value.alreadyThere)
+		alreadyThere: count(value.alreadyThere),
+		unreadable: Array.isArray(value.unreadable)
+			? value.unreadable.filter((folder) => typeof folder === 'string')
+			: []
 	};
 }
 

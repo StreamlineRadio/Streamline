@@ -652,6 +652,28 @@ describe('the library in the app', () => {
 		await waitForSelected(order[2]);
 	});
 
+	it('moves songs that are apart each one place with Alt+Down, and keeps the gap between them', async () => {
+		await scrollListTo(0);
+		const order = await firstTitles(8);
+		await app.ui.clickAt(await rowMiddle(order[1]));
+		await app.ui.clickAt(await rowMiddle(order[4]), { modifiers: ['ctrl'] });
+		await waitForSelected(order[1], order[4]);
+
+		await app.ui.press(KEYS.alt, KEYS.down);
+
+		const down = [order[0], order[2], order[1], order[3], order[5], order[4], ...order.slice(6)];
+		await waitUntil('both songs one place down', async () =>
+			(await firstTitles(8)).every((title, index) => title === down[index])
+		);
+		await waitForSelected(order[1], order[4]);
+
+		await app.ui.press(KEYS.alt, KEYS.up);
+
+		await waitUntil('both songs back', async () =>
+			(await firstTitles(8)).every((title, index) => title === order[index])
+		);
+	});
+
 	it('undoes a sort with Ctrl+Z, but leaves Ctrl+Z to the search box', async () => {
 		const order = await firstTitles(8);
 		await app.ui.click(`${LIBRARY} button[title="Menu"]`);

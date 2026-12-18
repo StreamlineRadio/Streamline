@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Library from './Library.svelte';
 import type {
@@ -7,7 +8,8 @@ import type {
 	ItemPage,
 	LibraryHost,
 	LibraryItem,
-	Position
+	Position,
+	SkippedPath
 } from './types';
 
 const ROW_HEIGHT = 44;
@@ -827,6 +829,97 @@ describe('Library', () => {
 			await vi.waitFor(() => expect(messages()).not.toHaveTextContent(/^\s*$/));
 			await fireEvent.click(button('Dismiss'));
 			expect(messages()).toHaveTextContent(/^\s*$/);
+		});
+	});
+
+	describe('what an add says when it leaves paths out and its songs end up in the list', () => {
+		const gone: SkippedPath = { path: '/music/gone', reason: 'notFound' };
+		const unreadable: SkippedPath = { path: '/music/gone', reason: 'unreadable' };
+
+		/** Starts an add whose answer from the host comes when `answer` is called. */
+		async function startAdd(progress: Partial<ImportProgress>) {
+			let answer: (skipped: SkippedPath[]) => void = () => {};
+			const view = renderLibrary({
+				pickFiles: vi.fn<LibraryHost['pickFiles']>(async () => ['/music/gone', '/music/a.mp3']),
+				add: vi.fn<LibraryHost['add']>(() => new Promise((resolve) => (answer = resolve)))
+			});
+			await fireEvent.click(button('Add files'));
+			await vi.waitFor(() => expect(view.host.add).toHaveBeenCalled());
+			view.importsChange([importing({ id: 2, ...progress })]);
+			return {
+				answer: (skipped: SkippedPath[]) => answer(skipped),
+				finish: () => view.importsChange([])
+			};
+		}
+
+		const orders = [
+			['the answer of the host', 'the end of the add'],
+			['the end of the add', 'the answer of the host']
+		];
+
+		it.each(orders)(
+			'shows both the path that was left out and the note that the song was there already, %s first and then %s',
+			async (first) => {
+				const { answer, finish } = await startAdd({ total: 1, done: 1, alreadyThere: 1 });
+
+				if (first === 'the end of the add') {
+					finish();
+					await tick();
+					answer([gone]);
+				} else {
+					answer([gone]);
+					await tick();
+					finish();
+				}
+
+				await vi.waitFor(() => {
+					expect(messages()).toHaveTextContent('There is nothing at /music/gone.');
+					expect(messages()).toHaveTextContent('This song was already in the list.');
+				});
+			}
+		);
+
+		it.each(orders)(
+			'shows both the path that could not be read and that there were no songs, %s first and then %s',
+			async (first) => {
+				const { answer, finish } = await startAdd({ total: 0, done: 0 });
+
+				if (first === 'the end of the add') {
+					finish();
+					await tick();
+					answer([unreadable]);
+				} else {
+					answer([unreadable]);
+					await tick();
+					finish();
+				}
+
+				await vi.waitFor(() => {
+					expect(messages()).toHaveTextContent("/music/gone can't be read.");
+					expect(messages()).toHaveTextContent('There are no songs in what you added.');
+				});
+			}
+		);
+
+		it('closes the note after 8 seconds and the path that was left out after 15, each on its own', async () => {
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			try {
+				const { answer, finish } = await startAdd({ total: 1, done: 1, alreadyThere: 1 });
+				finish();
+				answer([gone]);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(messages()).toHaveTextContent('There is nothing at /music/gone.');
+				expect(messages()).toHaveTextContent('This song was already in the list.');
+
+				await vi.advanceTimersByTimeAsync(8_000);
+				expect(messages()).not.toHaveTextContent('This song was already');
+				expect(messages()).toHaveTextContent('There is nothing at /music/gone.');
+				await vi.advanceTimersByTimeAsync(7_000);
+
+				expect(messages()).toHaveTextContent(/^\s*$/);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 	});
 

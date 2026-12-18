@@ -49,6 +49,7 @@
 	let searchText = $state('');
 	/** What the last thing the user did said, until they dismiss it or do the next thing. */
 	let messages = $state<Notice[]>([]);
+	let nextNoticeId = 0;
 	let isPicking = $state(false);
 	let root = $state<HTMLElement>();
 	let listElement = $state<HTMLElement>();
@@ -172,6 +173,10 @@
 		return { kind: 'line', line, beforeEntryId: itemBelow?.entryId ?? null };
 	}
 
+	function say(texts: string[], isError: boolean) {
+		messages = [...messages, ...texts.map((text) => ({ id: nextNoticeId++, text, isError }))];
+	}
+
 	function handleDrop({ paths, x, y }: Dropped) {
 		const spot = targetAt({ x, y });
 		if (!spot || paths.length === 0) return;
@@ -187,7 +192,7 @@
 			paths = await pick();
 		} catch (err) {
 			console.warn('cannot pick files', err);
-			messages = [{ text: m.library_pick_failed(), isError: true }];
+			say([m.library_pick_failed()], true);
 		} finally {
 			isPicking = false;
 		}
@@ -197,40 +202,31 @@
 	const add = (paths: string[], beforeEntryId: number | null) =>
 		host
 			.add(paths, beforeEntryId)
-			.then((skipped) => {
-				messages = skippedTexts(skipped).map((text) => ({ text, isError: true }));
-			})
-			.catch((err) => {
-				messages = addErrorTexts(err).map((text) => ({ text, isError: true }));
-			});
+			.then((skipped) => say(skippedTexts(skipped), true))
+			.catch((err) => say(addErrorTexts(err), true));
 
 	function stop(importId: number) {
 		tracker.stopped(importId);
 		host.stopImport(importId).catch((err) => {
 			tracker.notStopped(importId);
-			messages = addErrorTexts(err).map((text) => ({ text, isError: true }));
+			say(addErrorTexts(err), true);
 		});
 	}
 
 	function showFinished({ total: added, alreadyThere }: FinishedImport) {
 		if (added === 0) {
-			messages = [{ text: m.library_nothing_found(), isError: false }];
+			say([m.library_nothing_found()], false);
 		} else if (alreadyThere > 0 && added !== null) {
 			const wording =
 				alreadyThere === added ? m.library_all_already_there : m.library_already_there;
-			messages = [
-				{
-					text: wording({ count: alreadyThere, total: numbers.format(added) }),
-					isError: false
-				}
-			];
+			say([wording({ count: alreadyThere, total: numbers.format(added) })], false);
 		}
 	}
 
 	async function load(item: LibraryItem) {
 		messages = [];
 		await host.loadSong(item.songId).catch((err) => {
-			messages = [{ text: loadErrorText(err, item.title), isError: true }];
+			say([loadErrorText(err, item.title)], true);
 		});
 	}
 
@@ -342,7 +338,12 @@
 		{/if}
 	</div>
 
-	<Messages persistent={problems} notices={messages} onclose={() => (messages = [])} />
+	<Messages
+		persistent={problems}
+		notices={messages}
+		onexpire={(expired) => (messages = messages.filter((notice) => notice.id !== expired.id))}
+		ondismiss={() => (messages = [])}
+	/>
 
 	<div data-library-status class="flex h-6 shrink-0 items-center gap-1.5 text-xs text-primary-300">
 		<p class="min-w-0 flex-1 truncate" title={statusText}>{statusText}</p>

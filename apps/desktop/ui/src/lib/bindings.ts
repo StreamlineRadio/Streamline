@@ -85,10 +85,11 @@ export const commands = {
 	/**
 	 * Adds the songs of the files and folders to All media, in path order: at the line above the
 	 * entry `before_entry_id`, or at the bottom without it. The add runs on the background pool, and
-	 * its progress is in the store. Refuses the whole add when one of the paths can't be added,
-	 * which is every path that the last pick and the last drop don't hold.
+	 * its progress is in the store. A path that can't be read is left out and named in the answer,
+	 * and the rest is added. A path that the last pick and the last drop don't hold refuses the whole
+	 * add, and so does an add where no path can be added.
 	 */
-	libraryAdd: (paths: string[], beforeEntryId: LibraryId | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_add", { paths, beforeEntryId }, options),
+	libraryAdd: (paths: string[], beforeEntryId: LibraryId | null, options?: InvokeOptions) => __TAURI_INVOKE<AddOutcome>("library_add", { paths, beforeEntryId }, options),
 	/** "Stop": ends the add, also one that waits for its disk. What it already added stays. */
 	libraryStopImport: (importId: LibraryId, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_stop_import", { importId }, options),
 	/**
@@ -202,6 +203,12 @@ export const tauriEvents = {
 };
 
 /* Types */
+/**  What an add did: it added every path but these. */
+export type AddOutcome = {
+	/**  The paths that can't be added, each with why. Empty when the whole add went in. */
+	skipped: RefusedPath[],
+};
+
 /**
  *  The values of `audio.host`. Auto is cpal's order: PipeWire when its daemon runs, then
  *  PulseAudio, then ALSA. A host that isn't available gives way to the next one in that order,

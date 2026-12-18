@@ -59,6 +59,13 @@ pub enum LibraryError {
     },
 }
 
+/// What an add did: it added every path but these.
+#[derive(Debug, PartialEq, Serialize, Type)]
+pub struct AddOutcome {
+    /// The paths that can't be added, each with why. Empty when the whole add went in.
+    skipped: Vec<RefusedPath>,
+}
+
 #[derive(Debug, PartialEq, Serialize, Type)]
 pub struct RefusedPath {
     path: String,
@@ -148,8 +155,9 @@ pub async fn library_page(
 
 /// Adds the songs of the files and folders to All media, in path order: at the line above the
 /// entry `before_entry_id`, or at the bottom without it. The add runs on the background pool, and
-/// its progress is in the store. Refuses the whole add when one of the paths can't be added,
-/// which is every path that the last pick and the last drop don't hold.
+/// its progress is in the store. A path that can't be read is left out and named in the answer,
+/// and the rest is added. A path that the last pick and the last drop don't hold refuses the whole
+/// add, and so does an add where no path can be added.
 #[tauri::command]
 pub async fn library_add(
     library: State<'_, Arc<Library>>,
@@ -157,7 +165,7 @@ pub async fn library_add(
     dropped_files: State<'_, Arc<DroppedFiles>>,
     paths: Vec<PathBuf>,
     before_entry_id: Option<LibraryId>,
-) -> Result<(), LibraryError> {
+) -> Result<AddOutcome, LibraryError> {
     let not_handed_over = refused_with(&paths, |path| {
         (!picked_paths.contains(path) && !dropped_files.contains(path))
             .then_some(PathProblem::NotHandedOver)
@@ -169,7 +177,10 @@ pub async fn library_add(
     }
     let library = Arc::clone(&library);
     blocking(move || {
-        let paths = checked_paths(paths)?;
+        let (paths, skipped) = checked_paths(paths);
+        if paths.is_empty() && !skipped.is_empty() {
+            return Err(LibraryError::PathsRefused { paths: skipped });
+        }
         library
             .import(ImportRequest {
                 target_folder_id: ALL_MEDIA.to_owned(),
@@ -180,8 +191,8 @@ pub async fn library_add(
                     .map(|path| PickedPath { path, choice: None })
                     .collect(),
             })
-            .map(drop)
-            .map_err(import_error)
+            .map_err(import_error)?;
+        Ok(AddOutcome { skipped })
     })
     .await
 }
@@ -333,22 +344,26 @@ impl From<Item> for LibraryItem {
     }
 }
 
-/// The paths in the one spelling the library keeps, so a file can't be in there twice. Fails with
-/// every path that can't be added.
-fn checked_paths(paths: Vec<PathBuf>) -> Result<Vec<String>, LibraryError> {
-    let refused = refused_with(&paths, problem_with);
-    if !refused.is_empty() {
-        return Err(LibraryError::PathsRefused { paths: refused });
+/// The paths that can be added, in the one spelling the library keeps so a file can't be in there
+/// twice, and each path that can't be, with why.
+fn checked_paths(paths: Vec<PathBuf>) -> (Vec<String>, Vec<RefusedPath>) {
+    let mut addable = Vec::new();
+    let mut skipped = Vec::new();
+    for path in paths {
+        match problem_with(&path) {
+            Some(reason) => skipped.push(RefusedPath {
+                path: path.display().to_string(),
+                reason,
+            }),
+            None => addable.push(
+                path.components()
+                    .collect::<PathBuf>()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        }
     }
-    Ok(paths
-        .iter()
-        .map(|path| {
-            path.components()
-                .collect::<PathBuf>()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect())
+    (addable, skipped)
 }
 
 fn refused_with(
@@ -569,6 +584,11 @@ mod tests {
         }
     }
 
+    /// What an add says when every path was added.
+    fn nothing_skipped() -> Value {
+        json!({"skipped": []})
+    }
+
     fn titles(page: &Value) -> Vec<&str> {
         page["items"]
             .as_array()
@@ -586,7 +606,7 @@ mod tests {
         let added = app.add(&[&music]);
         let all = app.wait_for_total(2);
 
-        assert_eq!(added, Value::Null);
+        assert_eq!(added, nothing_skipped());
         assert_eq!(titles(&all), ["Help", "Yesterday"]);
         let item = &all["items"][1];
         assert_eq!(item["path"], json!(music.join("Yesterday.mp3")));
@@ -628,7 +648,7 @@ mod tests {
             json!({"paths": [music.join("b.mp3")], "beforeEntryId": entry_of_c}),
         );
 
-        assert_eq!(added, Value::Null);
+        assert_eq!(added, nothing_skipped());
         let all = app.wait_for_total(3);
         assert_eq!(titles(&all), ["a", "b", "c"]);
     }
@@ -663,16 +683,41 @@ mod tests {
     }
 
     #[test]
-    fn an_add_is_refused_whole_with_the_reason_for_each_path_that_cant_be_added() {
+    fn the_paths_that_can_be_added_are_added_and_each_that_cant_is_named_with_its_reason() {
         let app = TestApp::new();
         let music = app.music(&["Help"]);
         let nowhere = app.dir.path().join("nowhere");
+        let also_nowhere = app.dir.path().join("also nowhere");
+        let yesterday = app.dir.path().join("Yesterday.mp3");
+        fs::write(&yesterday, b"not really audio").unwrap();
 
-        let refused = app.add(&[&music, &nowhere]);
+        let added = app.add(&[&nowhere, &music, &also_nowhere, &yesterday]);
+
+        assert_eq!(
+            added,
+            json!({"skipped": [
+                {"path": nowhere, "reason": "notFound"},
+                {"path": also_nowhere, "reason": "notFound"},
+            ]})
+        );
+        let all = app.wait_for_total(2);
+        assert_eq!(titles(&all), ["Help", "Yesterday"]);
+    }
+
+    #[test]
+    fn an_add_where_no_path_can_be_added_is_refused_with_the_reason_for_each() {
+        let app = TestApp::new();
+        let nowhere = app.dir.path().join("nowhere");
+        let also_nowhere = app.dir.path().join("also nowhere");
+
+        let refused = app.add(&[&nowhere, &also_nowhere]);
 
         assert_eq!(
             refused,
-            json!({"kind": "pathsRefused", "paths": [{"path": nowhere, "reason": "notFound"}]})
+            json!({"kind": "pathsRefused", "paths": [
+                {"path": nowhere, "reason": "notFound"},
+                {"path": also_nowhere, "reason": "notFound"},
+            ]})
         );
         assert_eq!(app.page("", 0)["total"], 0);
     }
@@ -723,7 +768,7 @@ mod tests {
 
         let added = app.add_without_handing_over(&[&music]);
 
-        assert_eq!(added, Value::Null);
+        assert_eq!(added, nothing_skipped());
         app.wait_for_total(1);
     }
 
@@ -751,7 +796,7 @@ mod tests {
         );
         assert_eq!(
             app.add_without_handing_over(&[&songs[1], &songs[3]]),
-            Value::Null
+            nothing_skipped()
         );
         app.wait_for_total(2);
     }
@@ -798,7 +843,7 @@ mod tests {
             refused,
             json!({"kind": "pathsRefused", "paths": [{"path": music, "reason": "unreadable"}]})
         );
-        assert_eq!(app.add(&[&music]), Value::Null);
+        assert_eq!(app.add(&[&music]), nothing_skipped());
         app.wait_for_total(1);
     }
 
@@ -824,13 +869,13 @@ mod tests {
         let app = TestApp::new();
         let music = app.music(&["Help"]);
 
-        let spellings = checked_paths(vec![
+        let (spellings, skipped) = checked_paths(vec![
             music.join(""),
             music.join("."),
             music.join("Help.mp3"),
-        ])
-        .unwrap();
+        ]);
 
+        assert!(skipped.is_empty());
         let music = music.to_str().unwrap();
         assert_eq!(spellings[..2], [music, music]);
         assert_eq!(
@@ -851,7 +896,7 @@ mod tests {
 
         assert_eq!(refused, json!({"kind": "busy"}));
         drop(places);
-        assert_eq!(app.add(&[&music]), Value::Null);
+        assert_eq!(app.add(&[&music]), nothing_skipped());
         app.wait_for_total(1);
     }
 

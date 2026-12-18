@@ -303,8 +303,12 @@ describe('the library in the app', () => {
 		assert.equal((await page('', 0)).total, 0);
 	});
 
-	it('lists the songs of a folder that is added, in path order', async () => {
-		await add([music]);
+	it('lists the songs of a folder that is added, in path order, and names the path that is not there', async () => {
+		const nowhere = path.join(music, 'nowhere');
+
+		const added = await add([nowhere, music]);
+
+		assert.deepEqual(added, { skipped: [{ path: nowhere, reason: 'notFound' }] });
 
 		await waitForSongs('Help', 'Yesterday');
 		await waitForStatus(/^2 songs$/);

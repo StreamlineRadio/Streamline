@@ -23,7 +23,7 @@
 			commands.pickFiles([{ name: m.library_song_files(), extensions: SONG_EXTENSIONS }], true),
 		pickFolders: () => commands.pickFolders(true),
 		page: (text, offset) => commands.libraryPage(text, offset),
-		add: (paths, beforeEntryId) => commands.libraryAdd(paths, beforeEntryId),
+		add: async (paths, beforeEntryId) => (await commands.libraryAdd(paths, beforeEntryId)).skipped,
 		stopImport: (importId) => commands.libraryStopImport(importId),
 		entryIds: (text, offset, count) => commands.libraryEntryIds(text, offset, count),
 		move: (entryIds, line) => commands.libraryMove(entryIds, line),

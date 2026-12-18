@@ -308,7 +308,8 @@ pub enum DeleteMode {
 pub enum DeleteFailure {
     /// The item is in a deck, or loading into one.
     InDeck,
-    /// The file is not there any more, so there is nothing to delete.
+    /// The file is not there any more, or something else is in its place, so there is nothing
+    /// to delete.
     Gone,
     /// Another program has the file open (Windows).
     InUse,
@@ -556,8 +557,13 @@ fn delete_file(
     mode: DeleteMode,
     trash: &dyn Fn(&Path) -> Result<(), DeleteFailure>,
 ) -> Result<(), DeleteFailure> {
-    if fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
-        return Err(DeleteFailure::Gone);
+    // Only a file goes: the trash takes a folder too, and a folder in the place of the file is
+    // not the item's file. A link to a file counts as a file, and it is the link that goes.
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(DeleteFailure::Gone),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(DeleteFailure::Gone),
+        Err(_) => return Err(DeleteFailure::Failed),
     }
     match mode {
         DeleteMode::Trash => trash(Path::new(path)),
@@ -1455,6 +1461,54 @@ mod tests {
         assert_eq!(report.deleted, [a, c]);
         assert_eq!(report.failed, [(b, DeleteFailure::InUse)]);
         assert_eq!(test.paths_of(ALL_MEDIA), [test.path("b.mp3")]);
+        assert!(Path::new(&test.path("b.mp3")).exists());
+    }
+
+    #[test]
+    fn a_folder_in_the_place_of_the_file_is_left_alone_in_both_modes() {
+        for mode in [DeleteMode::Trash, DeleteMode::Permanent] {
+            let test = with_files(&["a.mp3", "b.mp3"]);
+            let a = item(&test, "a.mp3");
+            fs::remove_file(test.path("a.mp3")).unwrap();
+            fs::create_dir(test.path("a.mp3")).unwrap();
+            fs::write(test.path("a.mp3/inside.txt"), b"text").unwrap();
+            let trash = test.music.join("trash");
+
+            let report = delete(&test, &["a.mp3"], mode, &[], &trash_into(&trash));
+
+            assert_eq!(report.deleted, Vec::<String>::new(), "{mode:?}");
+            assert_eq!(report.failed, [(a, DeleteFailure::Gone)], "{mode:?}");
+            assert!(
+                Path::new(&test.path("a.mp3/inside.txt")).exists(),
+                "{mode:?}"
+            );
+            assert!(!trash.exists(), "{mode:?}");
+            assert_eq!(
+                test.paths_of(ALL_MEDIA),
+                [test.path("a.mp3"), test.path("b.mp3")],
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_is_deleted_and_the_file_it_points_to_stays() {
+        let test = with_files(&["a.mp3", "b.mp3"]);
+        let a = item(&test, "a.mp3");
+        fs::remove_file(test.path("a.mp3")).unwrap();
+        std::os::unix::fs::symlink(test.path("b.mp3"), test.path("a.mp3")).unwrap();
+
+        let report = delete(
+            &test,
+            &["a.mp3"],
+            DeleteMode::Permanent,
+            &[],
+            &no_trash_call,
+        );
+
+        assert_eq!(report.deleted, [a]);
+        assert!(fs::symlink_metadata(test.path("a.mp3")).is_err());
         assert!(Path::new(&test.path("b.mp3")).exists());
     }
 

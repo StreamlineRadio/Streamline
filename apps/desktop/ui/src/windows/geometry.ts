@@ -10,6 +10,9 @@ export interface Rect extends Size {
 
 export const MINIMUM_WINDOW_SIZE: Size = { width: 200, height: 150 };
 
+/** How far from its left, right and bottom edge a window starts a resize, in pixels. */
+export const RESIZE_MARGIN = 8;
+
 export function fitInside(rect: Rect, viewport: Size): Rect {
 	const width = Math.min(rect.width, viewport.width);
 	const height = Math.min(rect.height, viewport.height);

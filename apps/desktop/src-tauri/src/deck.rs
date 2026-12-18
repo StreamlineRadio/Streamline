@@ -691,6 +691,10 @@ mod tests {
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../fixtures/audio");
     const WAIT: Duration = Duration::from_secs(10);
+    /// How long a position holds still before it counts as at rest. The last publish after a
+    /// pause waits for the render thread and for the next 30 Hz tick, and a slow machine delays
+    /// both.
+    const REST: Duration = Duration::from_millis(500);
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(FIXTURES).join(name)
@@ -862,6 +866,28 @@ mod tests {
         /// the position is after it is where the deck rests.
         fn wait_past_the_next_position_publish(&self) {
             std::thread::sleep(Duration::from_millis(150));
+        }
+
+        /// Waits until the position has held still for `REST`, and returns it. The deck reports a
+        /// pause at once, but the playhead's last publish, the one that says where it rests,
+        /// comes after the render thread has stopped and the next 30 Hz tick has run.
+        fn wait_for_the_position_to_rest(&self) -> f64 {
+            let deadline = Instant::now() + WAIT;
+            let mut resting = self.position();
+            let mut held_since = Instant::now();
+            while held_since.elapsed() < REST {
+                assert!(
+                    Instant::now() < deadline,
+                    "the position did not come to rest: {resting}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+                let position = self.position();
+                if position != resting {
+                    resting = position;
+                    held_since = Instant::now();
+                }
+            }
+            resting
         }
 
         /// Loads the file without reading its tags first, so that two loads follow each other
@@ -1075,11 +1101,13 @@ mod tests {
         });
 
         rig.deck.pause();
-        rig.wait_for("pause", |state| state["isPlaying"] == false);
-        std::thread::sleep(Duration::from_millis(100));
-        let resting = rig.position();
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(rig.position(), resting);
+        let paused = rig.wait_for("pause", |state| state["isPlaying"] == false);
+        let paused_at = paused["position"].as_f64().unwrap();
+        let resting = rig.wait_for_the_position_to_rest();
+        assert!(
+            (paused_at..=paused_at + 1.0).contains(&resting),
+            "the deck rests at {resting}, where it was at {paused_at} when it paused"
+        );
     }
 
     #[test]

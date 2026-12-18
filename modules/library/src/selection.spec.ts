@@ -104,4 +104,16 @@ describe('Selection', () => {
 
 		expect(counted).toEqual([1, 2, 3, 4, 5, 5]);
 	});
+
+	it('gives each change that waits for an answer a number that the next change makes stale', () => {
+		const selection = new Selection();
+
+		const first = selection.expectChange();
+		const second = selection.expectChange();
+
+		expect(selection.version).toBe(second);
+		expect(first).not.toBe(second);
+		selection.only(1, 0);
+		expect(selection.version).not.toBe(second);
+	});
 });

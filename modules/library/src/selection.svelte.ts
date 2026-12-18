@@ -23,6 +23,14 @@ export class Selection {
 		return this.#ids.has(entryId);
 	}
 
+	/**
+	 * Takes the next number for a change that waits for an answer. The answer may be used while
+	 * `version` is still this number: any change after it, and the next change that waits, make it stale.
+	 */
+	expectChange(): number {
+		return ++this.version;
+	}
+
 	/** Selects this row and no other, and starts ranges at it. */
 	only(entryId: number, index: number) {
 		this.#ids.clear();

@@ -1197,12 +1197,15 @@ describe('Library', () => {
 			const everyEntry = Array.from({ length: 1_000 }, (_, i) => i + 1);
 
 			function renderWithLateAnswer() {
-				let answer!: (entryIds: number[]) => void;
+				const answers: ((entryIds: number[]) => void)[] = [];
 				const entryIds = vi.fn<LibraryHost['entryIds']>(
-					() => new Promise<number[]>((resolve) => (answer = resolve))
+					() => new Promise<number[]>((resolve) => answers.push(resolve))
 				);
 				const view = renderLibrary({ total: 1_000, first: [], entryIds });
-				return { ...view, answer: (ids: number[]) => answer(ids) };
+				return {
+					...view,
+					answer: (ids: number[], asked = answers.length) => answers[asked - 1](ids)
+				};
 			}
 
 			async function settle() {
@@ -1261,6 +1264,58 @@ describe('Library', () => {
 					'aria-pressed',
 					'true'
 				);
+			});
+
+			async function askForTwoRanges(view: ReturnType<typeof renderWithLateAnswer>) {
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 0/ }));
+				await scrollTo(450 * ROW_HEIGHT);
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 450/ }), {
+					shiftKey: true
+				});
+				await vi.waitFor(() => expect(view.host.entryIds).toHaveBeenCalledTimes(1));
+				await scrollTo(600 * ROW_HEIGHT);
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 600/ }), {
+					shiftKey: true
+				});
+				await vi.waitFor(() => expect(view.host.entryIds).toHaveBeenCalledTimes(2));
+			}
+
+			it('keeps the last of two ranges when the answer of the first comes first', async () => {
+				const view = renderWithLateAnswer();
+				await askForTwoRanges(view);
+
+				view.answer(everyEntry.slice(0, 451), 1);
+				await settle();
+				view.answer(everyEntry.slice(0, 601), 2);
+				await settle();
+
+				expect(await screen.findByText(/^601 selected/)).toBeInTheDocument();
+			});
+
+			it('keeps the last of two ranges when the answer of the first comes last', async () => {
+				const view = renderWithLateAnswer();
+				await askForTwoRanges(view);
+
+				view.answer(everyEntry.slice(0, 601), 2);
+				await settle();
+				view.answer(everyEntry.slice(0, 451), 1);
+				await settle();
+
+				expect(await screen.findByText(/^601 selected/)).toBeInTheDocument();
+			});
+
+			it('selects nothing from two ranges when Escape cleared the selection meanwhile', async () => {
+				const view = renderWithLateAnswer();
+				await askForTwoRanges(view);
+
+				await fireEvent.keyDown(screen.getByRole('button', { name: /Song 600/ }), {
+					key: 'Escape'
+				});
+				view.answer(everyEntry.slice(0, 451), 1);
+				view.answer(everyEntry.slice(0, 601), 2);
+				await settle();
+
+				expect(screen.queryByText(/ selected/)).not.toBeInTheDocument();
 			});
 
 			it('selects the answer when nothing changed meanwhile', async () => {

@@ -309,10 +309,8 @@
 			known.push(entryId);
 		}
 		if (known.length === last - first + 1) return known;
-		const version = selection.version;
 		try {
-			const entryIds = await host.entryIds(searchText, first, last - first + 1);
-			return selection.version === version ? entryIds : undefined;
+			return await host.entryIds(searchText, first, last - first + 1);
 		} catch (err) {
 			console.warn('cannot select the songs', err);
 			messages = [{ text: changeErrorText(err, m.library_select_failed()), isError: true }];
@@ -326,11 +324,12 @@
 		{ range, additive }: { range: boolean; additive: boolean }
 	) {
 		if (range && selection.anchor !== null) {
+			const change = selection.expectChange();
 			const entryIds = await entryIdsBetween(
 				Math.min(selection.anchor, index),
 				Math.max(selection.anchor, index)
 			);
-			if (entryIds) selection.range(entryIds, additive);
+			if (entryIds && selection.version === change) selection.range(entryIds, additive);
 		} else if (additive) {
 			selection.toggle(item.entryId, index);
 		} else {
@@ -348,8 +347,9 @@
 
 	async function selectAll() {
 		if (total === 0) return;
+		const change = selection.expectChange();
 		const entryIds = await entryIdsBetween(0, total - 1);
-		if (entryIds) selection.selectAll(entryIds);
+		if (entryIds && selection.version === change) selection.selectAll(entryIds);
 	}
 
 	/** Moves the focus to the next or previous row, and selects it unless Ctrl or Cmd is held. */

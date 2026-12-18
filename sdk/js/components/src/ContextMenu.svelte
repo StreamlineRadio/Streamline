@@ -45,6 +45,6 @@
 
 <svelte:window onpointerdown={closeOnPressOutside} onblur={onClose} onresize={onClose} />
 
-<div bind:this={root}>
+<div bind:this={root} class="contents">
 	<MenuList {items} {label} {x} {y} {onClose} focusFirst />
 </div>

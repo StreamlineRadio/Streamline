@@ -216,4 +216,16 @@ describe('ItemPages', () => {
 		expect(pages.itemAt(9 * PAGE_SIZE)).toBeDefined();
 		expect(pages.itemAt(0)).toBeUndefined();
 	});
+
+	it('finds the row of an entry in the pages it has, and nowhere else', async () => {
+		const host = slowHost();
+		const pages = new ItemPages(host.fetchPage);
+		pages.show(PAGE_SIZE, PAGE_SIZE + 5);
+		host.asked[0].answer();
+		await settle();
+
+		expect(pages.indexOf(PAGE_SIZE + 3)).toBe(PAGE_SIZE + 2);
+		expect(pages.indexOf(7)).toBeUndefined();
+		expect(pages.indexOf(99_999)).toBeUndefined();
+	});
 });

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LiveValue, StoreMessage } from '../lib/bindings';
@@ -14,6 +14,11 @@ const { commands, subscriptions } = vi.hoisted(() => ({
 		libraryPage: vi.fn(),
 		libraryAdd: vi.fn(),
 		libraryStopImport: vi.fn(),
+		libraryEntryIds: vi.fn(),
+		libraryMove: vi.fn(),
+		librarySort: vi.fn(),
+		libraryUndoSort: vi.fn(),
+		libraryRemove: vi.fn(),
 		deckLoad: vi.fn()
 	},
 	subscriptions: [] as {
@@ -276,5 +281,59 @@ describe('LibraryWindow', () => {
 		});
 
 		expect(commands.libraryAdd).not.toHaveBeenCalled();
+	});
+
+	it('shows "Undo" while the host says the list has a sort to undo, and takes it away again', async () => {
+		const { store, send, libraryPatch } = await connectedStore();
+		render(LibraryWindow, { store });
+		await screen.findByRole('button', { name: /So What/ });
+		expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
+
+		send(libraryPatch({ undoSortFolderId: 'all-media' }));
+		expect(await screen.findByRole('button', { name: 'Undo' })).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(commands.libraryUndoSort).toHaveBeenCalledOnce();
+		send(libraryPatch({ undoSortFolderId: null }));
+
+		await vi.waitFor(() =>
+			expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
+		);
+	});
+
+	it('shows no "Undo" for the sort of another list', async () => {
+		const { store } = await connectedStore({ undoSortFolderId: 'pop' });
+		render(LibraryWindow, { store });
+		await screen.findByRole('button', { name: /So What/ });
+
+		expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
+	});
+
+	it('sorts the list the way the menu says', async () => {
+		render(LibraryWindow, { store: (await connectedStore()).store });
+		await screen.findByRole('button', { name: /So What/ });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort all' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'File name' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Descending' }));
+
+		expect(commands.librarySort).toHaveBeenCalledExactlyOnceWith('fileName', 'descending');
+	});
+
+	it('removes the selected entries from the library after asking', async () => {
+		render(LibraryWindow, { store: (await connectedStore()).store });
+		await screen.findByRole('button', { name: /So What/ });
+
+		await fireEvent.keyDown(screen.getByRole('button', { name: /So What/ }), {
+			key: 'a',
+			ctrlKey: true
+		});
+		await fireEvent.contextMenu(screen.getByRole('button', { name: /So What/ }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from the library' }));
+		await fireEvent.click(
+			within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove from the library' })
+		);
+
+		await vi.waitFor(() => expect(commands.libraryRemove).toHaveBeenCalledExactlyOnceWith([1, 2]));
 	});
 });

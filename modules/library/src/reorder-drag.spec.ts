@@ -1,0 +1,153 @@
+import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { DRAG_THRESHOLD, dragRows, type RowDragHandlers } from './reorder-drag';
+
+const { interactable, interact } = vi.hoisted(() => {
+	const interactable = { styleCursor: vi.fn(), draggable: vi.fn(), unset: vi.fn() };
+	interactable.styleCursor.mockReturnValue(interactable);
+	interactable.draggable.mockReturnValue(interactable);
+	return { interactable, interact: vi.fn(() => interactable) };
+});
+
+vi.mock('interactjs', () => ({ default: interact }));
+
+type Mocks = { [Name in keyof RowDragHandlers]: Mock<RowDragHandlers[Name]> };
+
+function attach(overrides: Partial<Mocks> = {}) {
+	const handlers: Mocks = {
+		begin: vi.fn(() => true),
+		move: vi.fn(),
+		drop: vi.fn(),
+		cancel: vi.fn(),
+		...overrides
+	};
+	const element = document.createElement('div');
+	const cleanup = dragRows(handlers)(element);
+	const listeners = interactable.draggable.mock.calls.at(-1)![0].listeners;
+	const interaction = { stop: vi.fn() };
+	return {
+		element,
+		handlers,
+		cleanup,
+		interaction,
+		start: (x: number, y: number) => listeners.start({ clientX0: x, clientY0: y, interaction }),
+		move: (x: number, y: number) => listeners.move({ client: { x, y }, interaction }),
+		end: (x: number, y: number) => listeners.end({ client: { x, y }, interaction })
+	};
+}
+
+describe('dragRows', () => {
+	beforeEach(() => {
+		interact.mockClear();
+		interactable.styleCursor.mockClear();
+		interactable.draggable.mockClear();
+		interactable.unset.mockClear();
+	});
+
+	it('lets the user drag the element by its song rows, and leaves the cursor to the list', () => {
+		const { element } = attach();
+
+		expect(interact).toHaveBeenCalledWith(element);
+		expect(interactable.styleCursor).toHaveBeenCalledWith(false);
+		expect(interactable.draggable.mock.calls[0][0].allowFrom).toBe('[data-song-row]');
+	});
+
+	it('waits until the pointer is a few pixels from where it went down, so a click is no drag', () => {
+		const { handlers, start, move } = attach();
+
+		start(100, 100);
+		move(100 + DRAG_THRESHOLD - 1, 100);
+		expect(handlers.begin).not.toHaveBeenCalled();
+		expect(handlers.move).not.toHaveBeenCalled();
+		move(100, 100 + DRAG_THRESHOLD);
+
+		expect(handlers.begin).toHaveBeenCalledExactlyOnceWith({ x: 100, y: 100 });
+		expect(handlers.move).toHaveBeenCalledExactlyOnceWith({ x: 100, y: 100 + DRAG_THRESHOLD });
+	});
+
+	it('follows the pointer from then on, and tells where it is let go', () => {
+		const { handlers, start, move, end } = attach();
+		start(10, 10);
+
+		move(10, 40);
+		move(12, 70);
+		end(15, 80);
+
+		expect(handlers.begin).toHaveBeenCalledOnce();
+		expect(handlers.move.mock.calls).toEqual([[{ x: 10, y: 40 }], [{ x: 12, y: 70 }]]);
+		expect(handlers.drop).toHaveBeenCalledExactlyOnceWith({ x: 15, y: 80 });
+	});
+
+	it('drops nothing when the pointer never went far enough, which is a click', () => {
+		const { handlers, start, move, end } = attach();
+		start(10, 10);
+
+		move(11, 11);
+		end(11, 11);
+
+		expect(handlers.drop).not.toHaveBeenCalled();
+		expect(handlers.cancel).not.toHaveBeenCalled();
+	});
+
+	it('stops the drag when the row can not be dragged, and drops nothing', () => {
+		const { handlers, interaction, start, move, end } = attach({ begin: vi.fn(() => false) });
+		start(10, 10);
+
+		move(10, 50);
+		move(10, 80);
+		end(10, 80);
+
+		expect(interaction.stop).toHaveBeenCalledOnce();
+		expect(handlers.move).not.toHaveBeenCalled();
+		expect(handlers.drop).not.toHaveBeenCalled();
+	});
+
+	it('cancels the drag on Escape, and drops nothing when the pointer is let go', () => {
+		const { handlers, interaction, start, move, end } = attach();
+		start(10, 10);
+		move(10, 50);
+
+		window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+		end(10, 90);
+
+		expect(interaction.stop).toHaveBeenCalledOnce();
+		expect(handlers.cancel).toHaveBeenCalledOnce();
+		expect(handlers.drop).not.toHaveBeenCalled();
+	});
+
+	it('ignores Escape when nothing is dragged, and after a drag is over', () => {
+		const { handlers, start, move, end } = attach();
+
+		window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+		start(10, 10);
+		move(10, 50);
+		end(10, 50);
+		window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+
+		expect(handlers.cancel).not.toHaveBeenCalled();
+	});
+
+	it('begins again with the next drag', () => {
+		const { handlers, start, move, end } = attach();
+		start(10, 10);
+		move(10, 50);
+		end(10, 50);
+
+		start(20, 20);
+		move(20, 60);
+
+		expect(handlers.begin).toHaveBeenCalledTimes(2);
+		expect(handlers.begin).toHaveBeenLastCalledWith({ x: 20, y: 20 });
+	});
+
+	it('stops listening when the element goes', () => {
+		const { cleanup, handlers, start, move } = attach();
+		start(10, 10);
+		move(10, 50);
+
+		cleanup?.();
+		window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+
+		expect(interactable.unset).toHaveBeenCalledOnce();
+		expect(handlers.cancel).not.toHaveBeenCalled();
+	});
+});

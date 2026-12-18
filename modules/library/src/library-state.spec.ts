@@ -3,7 +3,7 @@ import { readLibrary } from './library-state';
 
 describe('readLibrary', () => {
 	it('is empty until the host has published the library', () => {
-		expect(readLibrary(undefined)).toEqual({ revision: 0, imports: [] });
+		expect(readLibrary(undefined)).toEqual({ revision: 0, imports: [], undoSortFolderId: null });
 	});
 
 	it('reads the revision and the adds in the order they run', () => {
@@ -17,6 +17,7 @@ describe('readLibrary', () => {
 
 		expect(state).toEqual({
 			revision: 3,
+			undoSortFolderId: null,
 			imports: [
 				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1 },
 				{ id: 5, state: 'waiting', total: null, done: 0, alreadyThere: 0 }
@@ -46,5 +47,12 @@ describe('readLibrary', () => {
 		expect(readLibrary({ imports: [{ id: 1, state: 'adding' }] }).imports).toEqual([
 			{ id: 1, state: 'adding', total: null, done: 0, alreadyThere: 0 }
 		]);
+	});
+
+	it('reads the list whose sort can be undone, if there is one', () => {
+		expect(readLibrary({ undoSortFolderId: 'all-media' }).undoSortFolderId).toBe('all-media');
+		expect(readLibrary({ undoSortFolderId: null }).undoSortFolderId).toBeNull();
+		expect(readLibrary({ undoSortFolderId: 7 }).undoSortFolderId).toBeNull();
+		expect(readLibrary({}).undoSortFolderId).toBeNull();
 	});
 });

@@ -20,6 +20,15 @@ export interface ItemPage {
 	total: number;
 }
 
+/** The id of the list with every item, which is the only list the window shows for now. */
+export const ALL_MEDIA = 'all-media';
+
+/** What "Sort all" sorts by. */
+export type SortField =
+	'title' | 'artist' | 'album' | 'length' | 'fileName' | 'dateAddedToList' | 'dateAddedToLibrary';
+
+export type SortDirection = 'ascending' | 'descending';
+
 export type ImportState = 'waiting' | 'adding' | 'diskMissing' | 'failed';
 
 /** An add that runs or waits. */
@@ -55,6 +64,22 @@ export interface LibraryHost {
 	add(paths: string[], beforeEntryId: number | null): Promise<unknown>;
 	/** Ends the add. What it already added stays. */
 	stopImport(importId: number): Promise<unknown>;
+	/**
+	 * The ids of the entries at the positions `offset` to `offset + count` of the items that match
+	 * the text, in the order of the list. It is how a range, or all of the list, gets selected.
+	 */
+	entryIds(text: string, offset: number, count: number): Promise<number[]>;
+	/**
+	 * Moves the entries to the line, in order, where 0 is above the first item and the number of
+	 * items is below the last, as the list is drawn now.
+	 */
+	move(entryIds: number[], line: number): Promise<unknown>;
+	/** Sorts the whole list at once. The host keeps the old order for `undoSort`. */
+	sort(field: SortField, direction: SortDirection): Promise<unknown>;
+	/** Puts the list back in the order it had before the last sort. */
+	undoSort(): Promise<unknown>;
+	/** Takes the songs of the entries out of the library. Their files stay on disk. */
+	remove(entryIds: number[]): Promise<unknown>;
 	/** Loads the song into the deck. */
 	loadSong(songId: string): Promise<unknown>;
 	/**

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import {
+		ALL_MEDIA,
 		LIBRARY_INSTANCE,
 		LIBRARY_INTERFACE,
 		Library,
@@ -24,6 +25,11 @@
 		page: (text, offset) => commands.libraryPage(text, offset),
 		add: (paths, beforeEntryId) => commands.libraryAdd(paths, beforeEntryId),
 		stopImport: (importId) => commands.libraryStopImport(importId),
+		entryIds: (text, offset, count) => commands.libraryEntryIds(text, offset, count),
+		move: (entryIds, line) => commands.libraryMove(entryIds, line),
+		sort: (field, direction) => commands.librarySort(field, direction),
+		undoSort: () => commands.libraryUndoSort(),
+		remove: (entryIds) => commands.libraryRemove(entryIds),
 		loadSong: (songId) => commands.deckLoad(songId),
 		onImports: (listener) =>
 			store.onState(LIBRARY_INSTANCE, LIBRARY_INTERFACE, (state) =>
@@ -40,4 +46,10 @@
 	const dragOver = $derived(readOver(store.state('host', FILE_DROP_INTERFACE)));
 </script>
 
-<Library revision={library.revision} imports={library.imports} {dragOver} {host} />
+<Library
+	revision={library.revision}
+	imports={library.imports}
+	canUndoSort={library.undoSortFolderId === ALL_MEDIA}
+	{dragOver}
+	{host}
+/>

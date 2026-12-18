@@ -60,5 +60,40 @@
 	"library_load_no_engine": "There is no audio engine, so the deck can't load a song.",
 	"library_load_unknown_song": "{title} is no longer in the library.",
 	"library_load_failed": "Couldn't load {title}.",
-	"library_empty_adding": "The songs show up here as they are added."
+	"library_empty_adding": "The songs show up here as they are added.",
+	"library_menu": "Menu",
+	"library_select_all": "Select all",
+	"library_selected": "{total} selected",
+	"library_sort_all": "Sort all",
+	"library_sort_title": "Title",
+	"library_sort_artist": "Artist",
+	"library_sort_album": "Album",
+	"library_sort_length": "Length",
+	"library_sort_file_name": "File name",
+	"library_sort_date_added_to_list": "Date added to this list",
+	"library_sort_date_added_to_library": "Date added to the library",
+	"library_sort_ascending": "Ascending",
+	"library_sort_descending": "Descending",
+	"library_undo": "Undo",
+	"library_undo_title": "Put the list back in the order it had before the sort",
+	"library_remove": "Remove from the library",
+	"library_remove_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Remove {total} song from the library?",
+				"countPlural=*": "Remove {total} songs from the library?"
+			}
+		}
+	],
+	"library_remove_note": "The files stay on your disk.",
+	"library_cancel": "Cancel",
+	"library_list_changed": "The list changed while you did that. Try again.",
+	"library_nothing_to_undo": "There is nothing to undo any more.",
+	"library_select_failed": "Couldn't select the songs.",
+	"library_move_failed": "Couldn't move the songs.",
+	"library_sort_failed": "Couldn't sort the list.",
+	"library_undo_failed": "Couldn't undo the sort.",
+	"library_remove_failed": "Couldn't remove the songs from the library."
 }

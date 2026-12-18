@@ -36,6 +36,13 @@ describe('ContextMenu', () => {
 		expect(menu()).toHaveStyle({ left: '40px', top: '60px' });
 	});
 
+	it('takes no room of its own in the list it opens in, so nothing around it moves', () => {
+		const { container } = renderMenu([{ label: 'One' }]);
+
+		expect(container.firstElementChild).toHaveClass('contents');
+		expect(menu()).toHaveClass('fixed');
+	});
+
 	it('puts the focus on the first item that can be used', () => {
 		renderMenu([{ label: 'Remove', disabled: true }, { label: 'Select all' }]);
 

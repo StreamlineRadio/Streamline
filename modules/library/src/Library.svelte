@@ -1,36 +1,61 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { on } from 'svelte/events';
 	import {
 		faCircleExclamation,
+		faEllipsisVertical,
 		faFileCirclePlus,
 		faFolderPlus,
 		faXmark
 	} from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
-	import { IconButton, SongRow } from '@streamline/components';
-	import { ROW_HEIGHT, edgeSpeed, lineAt } from './drop-spot';
+	import { ContextMenu, IconButton, Modal, SongRow, type MenuItem } from '@streamline/components';
+	import { ROW_HEIGHT, edgeSpeed, isNoMove, lineAt } from './drop-spot';
 	import { formatDuration } from './duration';
 	import { ImportTracker, type FinishedImport } from './import-tracker';
-	import { ItemPages } from './item-pages.svelte';
+	import { ItemPages, PAGE_SIZE } from './item-pages.svelte';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
-	import type { Dropped, ImportProgress, LibraryHost, LibraryItem, Position } from './types';
-	import { addErrorTexts, loadErrorText } from './words';
+	import { dragRows, type RowDragHandlers } from './reorder-drag';
+	import { Selection } from './selection.svelte';
+	import type {
+		Dropped,
+		ImportProgress,
+		LibraryHost,
+		LibraryItem,
+		Position,
+		SortDirection,
+		SortField
+	} from './types';
+	import { addErrorTexts, changeErrorText, loadErrorText } from './words';
 
 	interface Props {
 		/** Changes whenever the list may hold other items than before. */
 		revision: number;
 		/** The adds that run or wait. */
 		imports: ImportProgress[];
+		/** The last sort of the list can be undone. */
+		canUndoSort: boolean;
 		/** Where files from the file manager are while they are dragged over the app, if they are. */
 		dragOver: Position | null;
 		host: LibraryHost;
 	}
 
-	const { revision, imports, dragOver, host }: Props = $props();
+	const { revision, imports, canUndoSort, dragOver, host }: Props = $props();
 
 	/** Rows drawn above and below the ones in view, so a scroll shows no gaps before the rows fill in. */
 	const OVERSCAN = 5;
+
+	/** The fields "Sort all" sorts by, in the order of the menu. */
+	const SORT_FIELDS: { field: SortField; label: () => string }[] = [
+		{ field: 'title', label: () => m.library_sort_title() },
+		{ field: 'artist', label: () => m.library_sort_artist() },
+		{ field: 'album', label: () => m.library_sort_album() },
+		{ field: 'length', label: () => m.library_sort_length() },
+		{ field: 'fileName', label: () => m.library_sort_file_name() },
+		{ field: 'dateAddedToList', label: () => m.library_sort_date_added_to_list() },
+		{ field: 'dateAddedToLibrary', label: () => m.library_sort_date_added_to_library() }
+	];
 
 	type Message = { text: string; isError: boolean };
 	/** Where files dropped now would land: at a line of the list, or at the bottom of it. */
@@ -38,6 +63,7 @@
 
 	const pages = new ItemPages((text, offset) => host.page(text, offset));
 	const tracker = new ImportTracker(showFinished);
+	const selection = new Selection();
 	const numbers = new Intl.NumberFormat(getLocale());
 
 	let searchText = $state('');
@@ -49,6 +75,18 @@
 	let scrollTop = $state(0);
 	let listHeight = $state(0);
 	let shownRevision = untrack(() => revision);
+	/** Where the menu is, and whether it is the one of a row, which can also remove. */
+	let menu = $state<{ at: Position; ofRow: boolean }>();
+	/** What had the focus when the menu opened, which gets it back when the menu is done. */
+	let menuOpener: Element | null = null;
+	/** The menu was open when the pointer went down on its button, which closed it. */
+	let menuWasOpenAtPress = false;
+	/** The entries the user is asked about removing. */
+	let removing = $state<number[]>();
+	/** The songs that are dragged, and where the pointer is. */
+	let dragging = $state<{ at: Position }>();
+	/** The click that ends a drag is not a click on a row. */
+	let ignoreClick = false;
 
 	const total = $derived(pages.total ?? 0);
 	const hasSearchText = $derived(searchText.trim() !== '');
@@ -78,7 +116,7 @@
 			(text) => ({ text, isError: true })
 		)
 	);
-	const statusText = $derived.by(() => {
+	const listStatus = $derived.by(() => {
 		if (!importShown) {
 			return pages.total === undefined
 				? ''
@@ -97,15 +135,46 @@
 			? `${progress} · ${m.library_more_adds({ count: imports.length - 1 })}`
 			: progress;
 	});
+	const statusText = $derived(
+		selection.size > 0
+			? [m.library_selected({ total: numbers.format(selection.size) }), listStatus]
+					.filter(Boolean)
+					.join(' · ')
+			: listStatus
+	);
+	const menuItems = $derived.by<MenuItem[]>(() => {
+		const listItems: MenuItem[] = [
+			{ label: m.library_select_all(), disabled: total === 0, onselect: selectAll },
+			{
+				label: m.library_sort_all(),
+				disabled: total === 0 || hasSearchText,
+				items: SORT_FIELDS.map(({ field, label }) => ({
+					label: label(),
+					items: [
+						{ label: m.library_sort_ascending(), onselect: () => sort(field, 'ascending') },
+						{ label: m.library_sort_descending(), onselect: () => sort(field, 'descending') }
+					]
+				}))
+			}
+		];
+		if (!menu?.ofRow) return listItems;
+		return [
+			{ label: m.library_remove(), destructive: true, onselect: askToRemove },
+			{ ...listItems[0], separator: true },
+			...listItems.slice(1)
+		];
+	});
 
+	/** Where the files from the file manager or the songs of the list are dragged now, if they are. */
+	const pointer = $derived(dragging?.at ?? dragOver);
 	const target = $derived.by<Target | null>(() => {
 		void scrollTop;
-		return dragOver ? targetAt(dragOver) : null;
+		return pointer ? targetAt(pointer) : null;
 	});
 	const scrollSpeed = $derived.by(() => {
-		if (!dragOver || !listElement || target === null) return 0;
+		if (!pointer || !listElement || target === null) return 0;
 		const rect = listElement.getBoundingClientRect();
-		return isInside(dragOver, rect) ? edgeSpeed(dragOver.y, rect.top, rect.bottom) : 0;
+		return isInside(pointer, rect) ? edgeSpeed(pointer.y, rect.top, rect.bottom) : 0;
 	});
 
 	$effect(() => {
@@ -144,6 +213,7 @@
 	}
 
 	function search() {
+		selection.clear();
 		pages.search(searchText);
 		if (listElement) listElement.scrollTop = 0;
 		scrollTop = 0;
@@ -225,6 +295,201 @@
 	}
 
 	const missingTitle = (item: LibraryItem) => `${m.library_missing()}\n${item.path}`;
+
+	/** The entries of the rows from `first` to `last`, from the pages that are there or else from the host. */
+	async function entryIdsBetween(first: number, last: number): Promise<number[] | undefined> {
+		const known: number[] = [];
+		for (let index = first; index <= last; index++) {
+			const entryId = pages.itemAt(index)?.entryId;
+			if (entryId === undefined) break;
+			known.push(entryId);
+		}
+		if (known.length === last - first + 1) return known;
+		try {
+			return await host.entryIds(searchText, first, last - first + 1);
+		} catch (err) {
+			console.warn('cannot select the songs', err);
+			messages = [{ text: changeErrorText(err, m.library_select_failed()), isError: true }];
+			return undefined;
+		}
+	}
+
+	async function select(
+		index: number,
+		item: LibraryItem,
+		{ range, additive }: { range: boolean; additive: boolean }
+	) {
+		if (range && selection.anchor !== null) {
+			const entryIds = await entryIdsBetween(
+				Math.min(selection.anchor, index),
+				Math.max(selection.anchor, index)
+			);
+			if (entryIds) selection.range(entryIds, additive);
+		} else if (additive) {
+			selection.toggle(item.entryId, index);
+		} else {
+			selection.only(item.entryId, index);
+		}
+	}
+
+	function clickRow(event: MouseEvent, index: number, item: LibraryItem) {
+		if (ignoreClick) return;
+		void select(index, item, {
+			range: event.shiftKey,
+			additive: event.ctrlKey || event.metaKey
+		});
+	}
+
+	async function selectAll() {
+		if (total === 0) return;
+		const entryIds = await entryIdsBetween(0, total - 1);
+		if (entryIds) selection.selectAll(entryIds);
+	}
+
+	/** Moves the focus to the next or previous row, and selects it unless Ctrl or Cmd is held. */
+	function moveFocus(event: KeyboardEvent, step: number) {
+		const current = (event.target as Element).closest('li');
+		const nextIndex = Number(current?.dataset.index) + step;
+		const nextRow = listElement?.querySelector<HTMLElement>(`li[data-index="${nextIndex}"] button`);
+		const nextItem = pages.itemAt(nextIndex);
+		if (!nextRow || !nextItem) return;
+		event.preventDefault();
+		nextRow.focus();
+		if (event.ctrlKey || event.metaKey) return;
+		void select(nextIndex, nextItem, { range: event.shiftKey, additive: false });
+	}
+
+	function handleListKeydown(event: KeyboardEvent) {
+		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+			event.preventDefault();
+			void selectAll();
+		} else if (event.key === 'Escape') {
+			selection.clear();
+		} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+			moveFocus(event, event.key === 'ArrowDown' ? 1 : -1);
+		}
+	}
+
+	/** A right click where there is no row asks for the menu of the list. */
+	function handleListContextmenu(event: MouseEvent) {
+		if (event.defaultPrevented) return;
+		event.preventDefault();
+		openMenu({ x: event.clientX, y: event.clientY }, false, document.activeElement);
+	}
+
+	function openMenu(at: Position, ofRow: boolean, opener: Element | null) {
+		menuOpener = opener;
+		menu = { at, ofRow };
+	}
+
+	function openRowMenu(index: number, item: LibraryItem, at: Position) {
+		if (!selection.has(item.entryId)) selection.only(item.entryId, index);
+		openMenu(at, true, listElement?.querySelector(`li[data-index="${index}"] button`) ?? null);
+	}
+
+	function toggleMenu(event: MouseEvent) {
+		if (menuWasOpenAtPress) {
+			menuWasOpenAtPress = false;
+			return;
+		}
+		const button = event.currentTarget as HTMLElement;
+		const { left, bottom } = button.getBoundingClientRect();
+		openMenu({ x: left, y: bottom }, false, button);
+	}
+
+	function giveBackFocus() {
+		if (menuOpener?.isConnected && menuOpener instanceof HTMLElement) menuOpener.focus();
+	}
+
+	async function sort(field: SortField, direction: SortDirection) {
+		messages = [];
+		await host.sort(field, direction).catch((err) => {
+			messages = [{ text: changeErrorText(err, m.library_sort_failed()), isError: true }];
+		});
+	}
+
+	async function undoSort() {
+		messages = [];
+		await host.undoSort().catch((err) => {
+			messages = [{ text: changeErrorText(err, m.library_undo_failed()), isError: true }];
+		});
+	}
+
+	function askToRemove() {
+		removing = selection.ids;
+	}
+
+	function cancelRemoving() {
+		removing = undefined;
+		giveBackFocus();
+	}
+
+	async function confirmRemoving() {
+		const entryIds = removing;
+		removing = undefined;
+		if (!entryIds) return;
+		messages = [];
+		try {
+			await host.remove(entryIds);
+			selection.clear();
+		} catch (err) {
+			messages = [{ text: changeErrorText(err, m.library_remove_failed()), isError: true }];
+		}
+		giveBackFocus();
+	}
+
+	async function moveSelected(entryIds: number[], line: number) {
+		messages = [];
+		selection.forgetAnchor();
+		await host.move(entryIds, line).catch((err) => {
+			messages = [{ text: changeErrorText(err, m.library_move_failed()), isError: true }];
+		});
+	}
+
+	/** The click that follows the end of a drag is not meant for a row. */
+	function endDrag() {
+		dragging = undefined;
+		ignoreClick = true;
+		setTimeout(() => (ignoreClick = false), 0);
+	}
+
+	/** Whether the rows, which are all in the pages that are there, would stay where they are. */
+	function staysInPlace(entryIds: number[], line: number) {
+		if (entryIds.length > PAGE_SIZE) return false;
+		const indexes = entryIds
+			.map((entryId) => pages.indexOf(entryId))
+			.filter((index) => index !== undefined);
+		if (indexes.length !== entryIds.length) return false;
+		return isNoMove(
+			indexes.sort((a, b) => a - b),
+			line
+		);
+	}
+
+	const rowDrag: RowDragHandlers = {
+		begin(origin) {
+			if (hasSearchText || !listElement) return false;
+			const index = Math.floor(
+				(origin.y - listElement.getBoundingClientRect().top + listElement.scrollTop) / ROW_HEIGHT
+			);
+			const item = pages.itemAt(index);
+			if (!item) return false;
+			if (!selection.has(item.entryId)) selection.only(item.entryId, index);
+			dragging = { at: origin };
+			return true;
+		},
+		move(at) {
+			dragging = { at };
+		},
+		drop(at) {
+			const spot = targetAt(at);
+			const entryIds = selection.ids;
+			endDrag();
+			if (spot?.kind !== 'line' || staysInPlace(entryIds, spot.line)) return;
+			void moveSelected(entryIds, spot.line);
+		},
+		cancel: endDrag
+	};
 </script>
 
 <div
@@ -254,6 +519,13 @@
 			disabled={isPicking}
 			onclick={() => pickAndAdd(host.pickFolders)}
 		/>
+		<IconButton
+			icon={faEllipsisVertical}
+			title={m.library_menu()}
+			size="sm"
+			onpointerdown={() => (menuWasOpenAtPress = menu !== undefined)}
+			onclick={toggleMenu}
+		/>
 	</div>
 
 	<div
@@ -261,10 +533,14 @@
 		data-library-list
 		class={[
 			'relative min-h-0 flex-1 overflow-y-auto rounded',
-			target?.kind === 'outline' && 'ring-2 ring-secondary-500'
+			target?.kind === 'outline' && !dragging && 'ring-2 ring-secondary-500',
+			dragging && 'cursor-grabbing select-none'
 		]}
 		onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
 		{@attach observeHeight}
+		{@attach dragRows(rowDrag)}
+		{@attach (element) => on(element, 'keydown', handleListKeydown)}
+		{@attach (element) => on(element, 'contextmenu', handleListContextmenu)}
 	>
 		<ul aria-label={m.library_songs()} class="relative" style:height="{contentHeight}px">
 			{#each rows as index (index)}
@@ -273,15 +549,21 @@
 				<li
 					class="absolute inset-x-0 h-11 [&>button]:h-full"
 					style:top="{index * ROW_HEIGHT}px"
+					data-index={index}
 					aria-setsize={total}
 					aria-posinset={index + 1}
 				>
 					{#if item}
+						{@const dimmed =
+							item.missing || (dragging !== undefined && selection.has(item.entryId))}
 						<SongRow
 							title={item.missing ? missingTitle(item) : item.path}
+							selected={selection.has(item.entryId)}
 							onactivate={() => load(item)}
+							onselect={(event) => clickRow(event, index, item)}
+							onmenu={(at) => openRowMenu(index, item, at)}
 						>
-							<span class={['flex min-w-0 flex-1 flex-col', item.missing && 'opacity-50']}>
+							<span class={['flex min-w-0 flex-1 flex-col', dimmed && 'opacity-50']}>
 								<span class="truncate text-sm">{item.title}</span>
 								{#if item.artist || item.album}
 									<span class="truncate text-xs text-primary-300">
@@ -298,7 +580,7 @@
 								<span
 									class={[
 										'shrink-0 font-mono text-xs text-primary-200 tabular-nums',
-										item.missing && 'opacity-50'
+										dimmed && 'opacity-50'
 									]}
 								>
 									{formatDuration(item.durationSec)}
@@ -366,5 +648,56 @@
 				</button>
 			{/if}
 		</div>
+		<div class="flex h-6 w-16 shrink-0 items-center justify-end">
+			{#if canUndoSort}
+				<button
+					type="button"
+					title={m.library_undo_title()}
+					class="h-6 rounded border border-primary-700 bg-primary-800 px-2 text-xs text-primary-100 hover:bg-primary-700 focus-visible:ring-2 focus-visible:ring-secondary-400 focus-visible:outline-none"
+					onclick={undoSort}
+				>
+					{m.library_undo()}
+				</button>
+			{/if}
+		</div>
 	</div>
+
+	{#if menu}
+		<ContextMenu
+			items={menuItems}
+			label={m.library_menu()}
+			x={menu.at.x}
+			y={menu.at.y}
+			onClose={() => (menu = undefined)}
+		/>
+	{/if}
+
+	{#if removing}
+		<Modal title={m.library_remove()} onClose={cancelRemoving} width="22rem">
+			<p class="text-primary-100">
+				{m.library_remove_question({
+					count: removing.length,
+					total: numbers.format(removing.length)
+				})}
+			</p>
+			<p class="text-primary-300">{m.library_remove_note()}</p>
+			{#snippet actions()}
+				<button
+					type="button"
+					class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
+					onclick={cancelRemoving}
+					{@attach (button) => button.focus()}
+				>
+					{m.library_cancel()}
+				</button>
+				<button
+					type="button"
+					class="rounded border border-danger-500 bg-danger-700 px-3 py-1.5 text-primary-50 hover:bg-danger-600 focus:border-secondary-500 focus:outline-none"
+					onclick={confirmRemoving}
+				>
+					{m.library_remove()}
+				</button>
+			{/snippet}
+		</Modal>
+	{/if}
 </div>

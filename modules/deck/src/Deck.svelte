@@ -19,11 +19,6 @@
 		deck: DeckState | undefined;
 		/** Why the last load failed, until it is dismissed. */
 		loadError?: string | null;
-		/**
-		 * How many loads have failed. A load that fails takes the seek that was queued behind it
-		 * with it, so the deck stops showing where that seek was to go.
-		 */
-		loadFailures?: number;
 		/** How long the fade-out lasts, which `onfadeout` asks the host for. */
 		fadeOutMs: number;
 		/** The level meter of the deck. */
@@ -40,7 +35,6 @@
 	const {
 		deck,
 		loadError = null,
-		loadFailures = 0,
 		fadeOutMs,
 		meter,
 		onplay,
@@ -113,14 +107,6 @@
 			seekPreview = null;
 			seekAsked = false;
 		}
-	});
-
-	let loadFailuresSeen = 0;
-	$effect(() => {
-		if (loadFailures === loadFailuresSeen) return;
-		loadFailuresSeen = loadFailures;
-		seekPreview = null;
-		seekAsked = false;
 	});
 
 	$effect(() => {

@@ -154,17 +154,16 @@ describe('Deck', () => {
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:02.0');
 	});
 
-	it('stops waiting for a seek when a load failed, which drops the seek', async () => {
+	it('keeps showing where a seek was asked when a load fails, which leaves the seek alone', async () => {
 		const { rerender } = renderDeck(loaded);
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });
 		await fireEvent.input(slider, { target: { value: '30' } });
 		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await rerender({ loadError: "Couldn't load a.mp3" });
+
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
-
-		await rerender({ loadFailures: 1 });
-
-		expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4');
-		expect(remaining()).toHaveTextContent('-1:54.6');
+		expect(remaining()).toHaveTextContent('-2:30.0');
 	});
 
 	describe('stops waiting for a seek when a load took the place of the song', () => {
@@ -210,17 +209,6 @@ describe('Deck', () => {
 		await fireEvent.change(slider, { target: { value: '30' } });
 
 		await rerender({ deck: { ...loaded, isPlaying: true, position: 65.5, startedAt: 2000 } });
-
-		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
-	});
-
-	it('keeps showing a drag that a load that failed did not ask for', async () => {
-		const { rerender } = renderDeck(loaded);
-		await rerender({ loadFailures: 1 });
-		const slider = screen.getByRole('slider', { name: 'Position in the song' });
-
-		await fireEvent.input(slider, { target: { value: '30' } });
-		await rerender({ loadFailures: 1 });
 
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
 	});

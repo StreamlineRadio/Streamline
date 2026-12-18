@@ -43,8 +43,8 @@ const BATCH_SIZE: usize = 200;
 /// Writes of one add that wait in the writer queue. The add reads on once one is committed.
 const BATCHES_IN_FLIGHT: usize = 2;
 
-const FIRST_RETRY: Duration = Duration::from_millis(10);
-const LAST_RETRY: Duration = Duration::from_secs(1);
+pub(crate) const FIRST_RETRY: Duration = Duration::from_millis(10);
+pub(crate) const LAST_RETRY: Duration = Duration::from_secs(1);
 
 /// The pool key of the job that runs the adds.
 const RUNNER_KEY: &str = "library-imports";
@@ -700,7 +700,7 @@ fn found(path: String, root: usize, metadata: &Metadata) -> io::Result<FoundFile
     })
 }
 
-fn is_supported(path: &Path) -> bool {
+pub(crate) fn is_supported(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
@@ -759,19 +759,34 @@ fn read(
             path: file.path.clone(),
             root: file.root,
             song_id: song_id(&file.path, file.size, file.mtime),
-            song: (!unchanged).then(|| song(file, added_at, &shared.read_gate)),
+            song: (!unchanged).then(|| {
+                read_song(
+                    &file.path,
+                    file.size,
+                    file.mtime,
+                    added_at,
+                    &shared.read_gate,
+                )
+            }),
         });
     }
     Ok(Some(files))
 }
 
-fn song(file: &FoundFile, added_at: i64, read_gate: &ReadGate) -> Song {
-    let metadata = read_gate.read(|| read_metadata(Path::new(&file.path)));
+/// The song for the file as it is on disk: its tags and audio properties are read now.
+pub(crate) fn read_song(
+    path: &str,
+    size: i64,
+    mtime: i64,
+    added_at: i64,
+    read_gate: &ReadGate,
+) -> Song {
+    let metadata = read_gate.read(|| read_metadata(Path::new(path)));
     Song {
-        id: song_id(&file.path, file.size, file.mtime),
-        path: file.path.clone(),
-        file_size: file.size,
-        file_mtime: file.mtime,
+        id: song_id(path, size, mtime),
+        path: path.to_owned(),
+        file_size: size,
+        file_mtime: mtime,
         title: Some(metadata.title),
         artist: metadata.artist,
         album: metadata.album,
@@ -1197,8 +1212,8 @@ mod tests {
     use streamline_db::{Error, song_id};
 
     use super::{
-        BATCH_SIZE, BatchFile, Batches, FoundFile, Halt, ImportError, ImportRequest,
-        QUEUED_IMPORTS_LIMIT, path_order,
+        BATCH_SIZE, BatchFile, Batches, Halt, ImportError, ImportRequest, QUEUED_IMPORTS_LIMIT,
+        path_order,
     };
     use crate::testing::{TestLibrary, block_on, wait};
     use crate::{FolderClash, LIBRARY_INSTANCE, OnNameClash, SortDirection, SortField, millis};
@@ -1305,17 +1320,11 @@ mod tests {
     }
 
     fn file(test: &TestLibrary, path: &str) -> BatchFile {
-        let found = FoundFile {
-            path: path.to_owned(),
-            size: 5,
-            mtime: 1,
-            root: 0,
-        };
         BatchFile {
             path: path.to_owned(),
             root: 0,
             song_id: song_id(path, 5, 1),
-            song: Some(super::song(&found, 1, &test.read_gate)),
+            song: Some(super::read_song(path, 5, 1, 1, &test.read_gate)),
         }
     }
 

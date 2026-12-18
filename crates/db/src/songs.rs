@@ -1,10 +1,12 @@
 //! The `songs` table: every item that was ever added. An item is in the library while it has an
 //! entry in `all-media`. One without entries was removed, and keeps its play count.
 
+use std::path::{MAIN_SEPARATOR, Path};
+
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use sha2::{Digest, Sha256};
 
-use crate::Error;
+use crate::{Error, folder_entries};
 
 /// A row of the `songs` table. Timestamps are in milliseconds.
 #[derive(Debug, Clone, PartialEq)]
@@ -122,9 +124,163 @@ pub fn set_analysis(conn: &Connection, id: &str, analyzed_at: i64) -> Result<boo
     Ok(updated > 0)
 }
 
-/// Marks the song at this path as missing. Songs whose file disappears are kept.
-pub fn mark_missing(conn: &Connection, path: &str) -> Result<(), Error> {
-    conn.execute("UPDATE songs SET missing = 1 WHERE path = ?1", [path])?;
+/// Records what the last check found: the song's file can't be opened (`missing`), or it can.
+/// Returns false when no song has the id any more, because its file changed after the check
+/// started: the result is for a file that no longer exists.
+pub fn set_missing(conn: &Connection, id: &str, missing: bool) -> Result<bool, Error> {
+    let updated = conn.execute(
+        "UPDATE songs SET missing = ?2 WHERE id = ?1",
+        rusqlite::params![id, missing],
+    )?;
+    Ok(updated > 0)
+}
+
+/// The songs of the library with these ids, in the order of the ids. An id nobody has, or of a
+/// song that is not in the library, is skipped.
+pub fn get_many(conn: &Connection, ids: &[String]) -> Result<Vec<Song>, Error> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT * FROM songs WHERE id = ?1 AND {IN_LIBRARY}"
+    ))?;
+    let mut found = Vec::with_capacity(ids.len());
+    for id in ids {
+        found.extend(statement.query_row([id], from_row).optional()?);
+    }
+    Ok(found)
+}
+
+/// The next `limit` songs of the library after this path, in path order: those with an entry in
+/// `all-media`. `None` starts at the first.
+pub fn library_after(
+    conn: &Connection,
+    after: Option<&str>,
+    limit: u32,
+) -> Result<Vec<Song>, Error> {
+    Ok(conn
+        .prepare(&format!(
+            "SELECT songs.* FROM songs WHERE path > ?1 AND {IN_LIBRARY} ORDER BY path LIMIT ?2"
+        ))?
+        .query_map(rusqlite::params![after.unwrap_or(""), limit], from_row)?
+        .collect::<Result<_, _>>()?)
+}
+
+/// The songs of the library whose file is directly in this folder on disk, in path order.
+pub fn library_in_directory(conn: &Connection, directory: &str) -> Result<Vec<Song>, Error> {
+    let mut found = library_with_prefix(conn, directory)?;
+    found.retain(|song| Path::new(&song.path).parent() == Some(Path::new(directory)));
+    Ok(found)
+}
+
+/// The songs of the library whose file is `root` or under it, in path order. `root` is matched
+/// by whole folder names: `/music/pop` holds `/music/pop/a.mp3`, not `/music/pop2/a.mp3`.
+pub fn library_under(conn: &Connection, root: &str) -> Result<Vec<Song>, Error> {
+    let mut found: Vec<Song> = conn
+        .prepare(&format!(
+            "SELECT songs.* FROM songs WHERE path = ?1 AND {IN_LIBRARY}"
+        ))?
+        .query_map([root], from_row)?
+        .collect::<Result<_, _>>()?;
+    found.extend(library_with_prefix(conn, root)?);
+    found.retain(|song| Path::new(&song.path).starts_with(root));
+    Ok(found)
+}
+
+/// The songs of the library with a path that continues `folder` after a separator. Whether they
+/// are in it, or deeper, is left to the caller. A range on the path index, not a pattern, so the
+/// characters `LIKE` treats as wildcards need no care.
+fn library_with_prefix(conn: &Connection, folder: &str) -> Result<Vec<Song>, Error> {
+    let mut prefix = folder.to_owned();
+    if !prefix.ends_with(MAIN_SEPARATOR) {
+        prefix.push(MAIN_SEPARATOR);
+    }
+    // The separator is ASCII, so the next character ends the range.
+    let mut end = prefix.clone();
+    end.pop();
+    end.push(char::from(MAIN_SEPARATOR as u8 + 1));
+    Ok(conn
+        .prepare(&format!(
+            "SELECT songs.* FROM songs WHERE path >= ?1 AND path < ?2 AND {IN_LIBRARY}
+             ORDER BY path"
+        ))?
+        .query_map([prefix, end], from_row)?
+        .collect::<Result<_, _>>()?)
+}
+
+/// The song has an entry in `all-media`.
+const IN_LIBRARY: &str = "EXISTS (
+    SELECT 1 FROM folder_entries WHERE song_id = songs.id AND folder_id = 'all-media'
+)";
+
+/// What [`set_file`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSet {
+    /// No song has the id any more.
+    UnknownSong,
+    Set,
+    /// A song was at the new path already, and the two became one.
+    Merged,
+}
+
+/// Points a song at the file it has now: another path, or the same path with another size or
+/// modification time. `file` is the song as that file is: its new id, path, file fields, tags,
+/// and `missing`. The play count, dates and entries stay, so the item keeps its places and the
+/// entries follow the new id.
+///
+/// If another song is at the new path, the two become one, because a path holds one song. The
+/// merged song has the new file, the play counts added up, the later `last_played_at` and the
+/// earlier `added_at`. It has the entries of both. All media holds a song once, so it keeps the
+/// place the first song had there, and the other song's entry in All media goes. Run it inside
+/// a transaction, as the writer does.
+pub fn set_file(conn: &Connection, song_id: &str, file: &Song) -> Result<FileSet, Error> {
+    let Some(song) = get(conn, song_id)? else {
+        return Ok(FileSet::UnknownSong);
+    };
+    let Some(other) = get_by_path(conn, &file.path)?.filter(|other| other.id != song.id) else {
+        write_file(conn, &song.id, file, &song)?;
+        return Ok(FileSet::Set);
+    };
+    folder_entries::give_entries(conn, &song.id, &other.id)?;
+    conn.execute("DELETE FROM songs WHERE id = ?1", [&song.id])?;
+    let merged = Song {
+        play_count: song.play_count + other.play_count,
+        last_played_at: song.last_played_at.max(other.last_played_at),
+        added_at: song.added_at.min(other.added_at),
+        ..other
+    };
+    write_file(conn, &merged.id, file, &merged)?;
+    Ok(FileSet::Merged)
+}
+
+/// Sets the file and tag fields of the song with id `id` to those of `file`, and its dates and
+/// play count to those of `history`.
+fn write_file(conn: &Connection, id: &str, file: &Song, history: &Song) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE songs SET
+             id = :new_id, path = :path, file_size = :file_size, file_mtime = :file_mtime,
+             title = :title, artist = :artist, album = :album, duration_sec = :duration_sec,
+             sample_rate = :sample_rate, channels = :channels, bitrate_kbps = :bitrate_kbps,
+             codec = :codec, added_at = :added_at, last_played_at = :last_played_at,
+             play_count = :play_count, missing = :missing
+         WHERE id = :id",
+        named_params! {
+            ":id": id,
+            ":new_id": file.id,
+            ":path": file.path,
+            ":file_size": file.file_size,
+            ":file_mtime": file.file_mtime,
+            ":title": file.title,
+            ":artist": file.artist,
+            ":album": file.album,
+            ":duration_sec": file.duration_sec,
+            ":sample_rate": file.sample_rate,
+            ":channels": file.channels,
+            ":bitrate_kbps": file.bitrate_kbps,
+            ":codec": file.codec,
+            ":added_at": history.added_at,
+            ":last_played_at": history.last_played_at,
+            ":play_count": history.play_count,
+            ":missing": file.missing,
+        },
+    )?;
     Ok(())
 }
 
@@ -154,7 +310,8 @@ pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Song> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_db;
+    use crate::folders::{self, ALL_MEDIA, Folder};
+    use crate::{folder_entries, test_db};
 
     fn song(path: &str, file_size: i64, file_mtime: i64) -> Song {
         Song {
@@ -262,11 +419,285 @@ mod tests {
         let original = song("/music/a.mp3", 1024, 1);
         upsert(&conn, &original).unwrap();
 
-        mark_missing(&conn, "/music/a.mp3").unwrap();
+        assert!(set_missing(&conn, &original.id, true).unwrap());
         assert!(get(&conn, &original.id).unwrap().unwrap().missing);
 
         upsert(&conn, &original).unwrap();
         assert!(!get(&conn, &original.id).unwrap().unwrap().missing);
+    }
+
+    #[test]
+    fn a_song_is_marked_missing_and_back_by_its_id() {
+        let (_dir, conn) = test_db();
+        let original = song("/music/a.mp3", 1024, 1);
+        upsert(&conn, &original).unwrap();
+
+        assert!(set_missing(&conn, &original.id, true).unwrap());
+        assert!(get(&conn, &original.id).unwrap().unwrap().missing);
+        assert!(set_missing(&conn, &original.id, false).unwrap());
+        assert!(!get(&conn, &original.id).unwrap().unwrap().missing);
+        assert!(!set_missing(&conn, "unknown", true).unwrap());
+    }
+
+    fn library(conn: &Connection, paths: &[&str]) {
+        let song_ids: Vec<String> = paths
+            .iter()
+            .map(|path| {
+                upsert(conn, &song(path, 1, 1)).unwrap();
+                song_id(path, 1, 1)
+            })
+            .collect();
+        let length = folder_entries::count(conn, ALL_MEDIA).unwrap();
+        folder_entries::insert(conn, ALL_MEDIA, length, &song_ids).unwrap();
+    }
+
+    fn paths(songs: &[Song]) -> Vec<&str> {
+        songs.iter().map(|song| song.path.as_str()).collect()
+    }
+
+    #[test]
+    fn get_many_returns_the_library_songs_with_these_ids_in_that_order() {
+        let (_dir, conn) = test_db();
+        library(&conn, &["/music/a.mp3", "/music/b.mp3", "/music/c.mp3"]);
+        upsert(&conn, &song("/music/never-added.mp3", 1, 1)).unwrap();
+        let id = |name: &str| song_id(&format!("/music/{name}.mp3"), 1, 1);
+        folder_entries::remove_songs(&conn, &[id("b")]).unwrap();
+
+        let found = get_many(
+            &conn,
+            &[
+                id("c"),
+                "unknown".to_owned(),
+                id("b"),
+                id("never-added"),
+                id("a"),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(paths(&found), ["/music/c.mp3", "/music/a.mp3"]);
+        assert_eq!(get_many(&conn, &[]).unwrap(), []);
+    }
+
+    #[test]
+    fn the_library_is_listed_in_path_order_in_pages_that_leave_out_removed_songs() {
+        let (_dir, conn) = test_db();
+        library(&conn, &["/m/c.mp3", "/m/a.mp3", "/m/d.mp3", "/m/b.mp3"]);
+        upsert(&conn, &song("/m/never-added.mp3", 1, 1)).unwrap();
+        folder_entries::remove_songs(&conn, &[song_id("/m/d.mp3", 1, 1)]).unwrap();
+
+        let first = library_after(&conn, None, 2).unwrap();
+        let second = library_after(&conn, Some("/m/b.mp3"), 2).unwrap();
+        let last = library_after(&conn, Some("/m/c.mp3"), 2).unwrap();
+
+        assert_eq!(paths(&first), ["/m/a.mp3", "/m/b.mp3"]);
+        assert_eq!(paths(&second), ["/m/c.mp3"]);
+        assert_eq!(last, []);
+    }
+
+    #[test]
+    fn the_library_songs_directly_in_a_folder_on_disk_are_listed() {
+        let (_dir, conn) = test_db();
+        library(
+            &conn,
+            &[
+                "/m/pop/a.mp3",
+                "/m/pop/b.mp3",
+                "/m/pop/live/c.mp3",
+                "/m/pop2/d.mp3",
+                "/m/pop.mp3",
+                "/m/rock/e.mp3",
+            ],
+        );
+        upsert(&conn, &song("/m/pop/never-added.mp3", 1, 1)).unwrap();
+
+        let found = library_in_directory(&conn, "/m/pop").unwrap();
+
+        assert_eq!(paths(&found), ["/m/pop/a.mp3", "/m/pop/b.mp3"]);
+    }
+
+    #[test]
+    fn the_library_songs_under_a_root_are_listed_by_whole_folder_names() {
+        let (_dir, conn) = test_db();
+        library(
+            &conn,
+            &[
+                "/m/pop/a.mp3",
+                "/m/pop/live/b.mp3",
+                "/m/pop2/c.mp3",
+                "/m/pop.mp3",
+                "/m/pop/%/d.mp3",
+            ],
+        );
+
+        let under = library_under(&conn, "/m/pop").unwrap();
+        let everything = library_under(&conn, "/").unwrap();
+        let one_file = library_under(&conn, "/m/pop.mp3").unwrap();
+
+        assert_eq!(
+            paths(&under),
+            ["/m/pop/%/d.mp3", "/m/pop/a.mp3", "/m/pop/live/b.mp3"]
+        );
+        assert_eq!(everything.len(), 5);
+        assert_eq!(paths(&one_file), ["/m/pop.mp3"]);
+    }
+
+    fn entry_song_ids(conn: &Connection, folder_id: &str) -> Vec<String> {
+        conn.prepare("SELECT song_id FROM folder_entries WHERE folder_id = ?1 ORDER BY position")
+            .unwrap()
+            .query_map([folder_id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn add_folder(conn: &Connection, id: &str) {
+        folders::create(
+            conn,
+            &Folder {
+                id: id.to_owned(),
+                parent_id: None,
+                name: id.to_owned(),
+                created_at: 0,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_song_whose_file_moved_keeps_its_places_and_its_play_count() {
+        let (_dir, conn) = test_db();
+        library(&conn, &["/old/a.mp3", "/old/b.mp3"]);
+        add_folder(&conn, "pop");
+        let moved = song_id("/old/a.mp3", 1, 1);
+        let entries = folder_entries::insert(&conn, "pop", 0, &[moved.as_str()]).unwrap();
+        conn.execute("UPDATE songs SET play_count = 4, added_at = 7", [])
+            .unwrap();
+        let new_file = Song {
+            title: Some("New tags".to_owned()),
+            ..song("/new/a.mp3", 5, 6)
+        };
+
+        let outcome = set_file(&conn, &moved, &new_file).unwrap();
+
+        assert_eq!(outcome, FileSet::Set);
+        assert_eq!(get(&conn, &moved).unwrap(), None);
+        let found = get(&conn, &new_file.id).unwrap().unwrap();
+        assert_eq!(found.path, "/new/a.mp3");
+        assert_eq!((found.file_size, found.file_mtime), (5, 6));
+        assert_eq!(found.title.as_deref(), Some("New tags"));
+        assert_eq!((found.play_count, found.added_at), (4, 7));
+        assert_eq!(
+            entry_song_ids(&conn, ALL_MEDIA),
+            [new_file.id.as_str(), &song_id("/old/b.mp3", 1, 1)]
+        );
+        assert_eq!(entry_song_ids(&conn, "pop"), [new_file.id.as_str()]);
+        let kept = folder_entries::list(&conn, "pop", 0, 10).unwrap();
+        assert_eq!(kept[0].id, entries[0]);
+    }
+
+    #[test]
+    fn a_file_that_comes_back_is_no_longer_missing() {
+        let (_dir, conn) = test_db();
+        library(&conn, &["/m/a.mp3"]);
+        let id = song_id("/m/a.mp3", 1, 1);
+        set_missing(&conn, &id, true).unwrap();
+
+        set_file(&conn, &id, &song("/m/a.mp3", 2, 2)).unwrap();
+
+        assert!(
+            !get(&conn, &song_id("/m/a.mp3", 2, 2))
+                .unwrap()
+                .unwrap()
+                .missing
+        );
+    }
+
+    #[test]
+    fn setting_the_file_of_a_song_that_is_gone_does_nothing() {
+        let (_dir, conn) = test_db();
+
+        let outcome = set_file(&conn, "unknown", &song("/m/a.mp3", 1, 1)).unwrap();
+
+        assert_eq!(outcome, FileSet::UnknownSong);
+        assert_eq!(get_by_path(&conn, "/m/a.mp3").unwrap(), None);
+    }
+
+    #[test]
+    fn two_songs_that_end_up_at_one_file_become_one_with_all_places_and_added_up_play_counts() {
+        let (_dir, conn) = test_db();
+        library(&conn, &["/old/a.mp3", "/m/x.mp3", "/new/a.mp3", "/m/y.mp3"]);
+        add_folder(&conn, "pop");
+        add_folder(&conn, "rock");
+        let old = song_id("/old/a.mp3", 1, 1);
+        let new = song_id("/new/a.mp3", 1, 1);
+        folder_entries::insert(&conn, "pop", 0, &[old.as_str(), new.as_str()]).unwrap();
+        folder_entries::insert(&conn, "rock", 0, &[new.as_str()]).unwrap();
+        conn.execute(
+            "UPDATE songs SET play_count = 3, last_played_at = 50, added_at = 20
+             WHERE id = ?1",
+            [&old],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE songs SET play_count = 4, last_played_at = 90, added_at = 10
+             WHERE id = ?1",
+            [&new],
+        )
+        .unwrap();
+        let file = Song {
+            title: Some("Fresh".to_owned()),
+            ..song("/new/a.mp3", 9, 9)
+        };
+
+        let outcome = set_file(&conn, &old, &file).unwrap();
+
+        assert_eq!(outcome, FileSet::Merged);
+        assert_eq!(get(&conn, &old).unwrap(), None);
+        assert_eq!(get(&conn, &new).unwrap(), None);
+        let merged = get(&conn, &file.id).unwrap().unwrap();
+        assert_eq!(merged.path, "/new/a.mp3");
+        assert_eq!(merged.title.as_deref(), Some("Fresh"));
+        assert_eq!(
+            (merged.play_count, merged.last_played_at, merged.added_at),
+            (7, Some(90), 10)
+        );
+        // The merged item keeps the place the moved one had in All media.
+        let merged_id = merged.id.as_str();
+        assert_eq!(
+            entry_song_ids(&conn, ALL_MEDIA),
+            [
+                merged_id,
+                &song_id("/m/x.mp3", 1, 1),
+                &song_id("/m/y.mp3", 1, 1)
+            ]
+        );
+        assert_eq!(entry_song_ids(&conn, "pop"), [merged_id, merged_id]);
+        assert_eq!(entry_song_ids(&conn, "rock"), [merged_id]);
+        let positions: Vec<i64> = folder_entries::list(&conn, ALL_MEDIA, 0, 10)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.position)
+            .collect();
+        assert_eq!(positions, [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_song_merges_with_a_removed_song_at_the_new_file_and_adds_up_its_play_count() {
+        let (_dir, conn) = test_db();
+        library(&conn, &["/old/a.mp3", "/new/a.mp3"]);
+        let old = song_id("/old/a.mp3", 1, 1);
+        let removed = song_id("/new/a.mp3", 1, 1);
+        folder_entries::remove_songs(&conn, &[removed.as_str()]).unwrap();
+        conn.execute("UPDATE songs SET play_count = 2", []).unwrap();
+
+        let outcome = set_file(&conn, &old, &song("/new/a.mp3", 1, 1)).unwrap();
+
+        assert_eq!(outcome, FileSet::Merged);
+        let merged = get(&conn, &removed).unwrap().unwrap();
+        assert_eq!(merged.play_count, 4);
+        assert_eq!(entry_song_ids(&conn, ALL_MEDIA), [removed.as_str()]);
+        assert_eq!(get_by_path(&conn, "/old/a.mp3").unwrap(), None);
     }
 
     #[test]

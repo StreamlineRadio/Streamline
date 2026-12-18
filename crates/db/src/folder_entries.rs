@@ -260,6 +260,43 @@ pub fn remove_songs(conn: &Connection, song_ids: &[impl AsRef<str>]) -> Result<V
     Ok(changed_folders.into_iter().collect())
 }
 
+/// The folders that have an entry of one of the songs, in id order.
+pub fn folders_holding(
+    conn: &Connection,
+    song_ids: &[impl AsRef<str>],
+) -> Result<Vec<String>, Error> {
+    let mut folders_of =
+        conn.prepare("SELECT DISTINCT folder_id FROM folder_entries WHERE song_id = ?1")?;
+    let mut folder_ids = BTreeSet::new();
+    for song_id in song_ids {
+        for folder_id in folders_of.query_map([song_id.as_ref()], |row| row.get::<_, String>(0))? {
+            folder_ids.insert(folder_id?);
+        }
+    }
+    Ok(folder_ids.into_iter().collect())
+}
+
+/// Gives every entry of song `from` to song `into`, which keeps their ids and places. All media
+/// holds a song once, so when both have an entry there, `into`'s goes and `from`'s stays where
+/// it is. Run it inside a transaction, as the writer does.
+pub fn give_entries(conn: &Connection, from: &str, into: &str) -> Result<(), Error> {
+    let removed = conn.execute(
+        "DELETE FROM folder_entries WHERE song_id = ?2 AND folder_id = 'all-media'
+         AND EXISTS (
+             SELECT 1 FROM folder_entries WHERE song_id = ?1 AND folder_id = 'all-media'
+         )",
+        [from, into],
+    )?;
+    if removed > 0 {
+        renumber(conn, "all-media")?;
+    }
+    conn.execute(
+        "UPDATE folder_entries SET song_id = ?2 WHERE song_id = ?1",
+        [from, into],
+    )?;
+    Ok(())
+}
+
 /// What "Sort all" sorts a list by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortField {
@@ -1292,6 +1329,31 @@ mod tests {
             .collect();
         assert_eq!(positions, [4, 5, 6]);
         assert_eq!(count(&conn, ALL_MEDIA).unwrap(), 10);
+    }
+
+    #[test]
+    fn the_folders_holding_songs_are_listed_once_in_id_order() {
+        let (_dir, conn) = test_db();
+        add_songs(&conn, &["a", "b", "c"]);
+        add_folder(&conn, "rock");
+        add_folder(&conn, "pop");
+        add_folder(&conn, "empty");
+        insert(&conn, ALL_MEDIA, 0, &["a", "b", "c"]).unwrap();
+        insert(&conn, "rock", 0, &["a", "a"]).unwrap();
+        insert(&conn, "pop", 0, &["b"]).unwrap();
+
+        assert_eq!(
+            folders_holding(&conn, &["a", "b"]).unwrap(),
+            ["all-media", "pop", "rock"]
+        );
+        assert_eq!(
+            folders_holding(&conn, &["c", "unknown"]).unwrap(),
+            ["all-media"]
+        );
+        assert_eq!(
+            folders_holding(&conn, &[] as &[&str]).unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

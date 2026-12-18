@@ -132,7 +132,7 @@ mod tests {
     use super::*;
     use crate::folder_entries;
     use crate::folders::{self, ALL_MEDIA, Folder};
-    use crate::songs::mark_missing;
+    use crate::songs::set_missing;
     use crate::test_db;
 
     fn add_song(
@@ -426,7 +426,7 @@ mod tests {
     fn missing_songs_are_found_and_say_they_are_missing() {
         let (_dir, conn) = test_db();
         seed_beatles_and_miles(&conn);
-        mark_missing(&conn, "/music/rock/help.mp3").unwrap();
+        set_missing(&conn, &crate::song_id("/music/rock/help.mp3", 1, 1), true).unwrap();
 
         let page = search(&conn, &query(ALL_MEDIA, "beatles")).unwrap();
 

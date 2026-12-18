@@ -1,4 +1,5 @@
-//! Music library: folders and their lists, adding files, and search.
+//! Music library: folders and their lists, adding files, checking, locating and deleting their
+//! files, and search.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -14,10 +15,12 @@ use tokio::sync::oneshot;
 
 mod analyzer;
 mod entries;
+mod files;
 mod folders;
 mod import;
 
 pub use analyzer::{AnalyzeError, Analyzer};
+pub use files::{DeleteFailure, DeleteMode, DeleteReport, LocateError, Located};
 pub use folders::OnNameClash;
 pub use import::{FolderClash, ImportError, ImportRequest};
 pub use streamline_db::folder_entries::{SortDirection, SortField};
@@ -57,11 +60,17 @@ struct Shared {
     /// The adds that run or wait. Their progress is published while holding this lock, so it
     /// reaches the store in order.
     imports: Mutex<import::Imports>,
+    /// The checks of files that wait. Never held while taking another lock.
+    checks: Mutex<files::Checks>,
 }
 
 impl Shared {
     fn imports(&self) -> MutexGuard<'_, import::Imports> {
         self.imports.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn checks(&self) -> MutexGuard<'_, files::Checks> {
+        self.checks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn reader(&self) -> MutexGuard<'_, Connection> {
@@ -70,6 +79,35 @@ impl Shared {
 
     fn changes(&self) -> MutexGuard<'_, Changes> {
         self.changes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`Library::change`].
+    fn change<T: Send + 'static>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<Changed<T>, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let mut changes = self.changes();
+        let (sender, written) = oneshot::channel();
+        let committed = self.writer.write(move |conn| {
+            let _ = sender.send(write(conn)?);
+            Ok(())
+        })?;
+        committed
+            .blocking_recv()
+            .map_err(|_| Error::WriterStopped)??;
+        let Changed {
+            value,
+            lists,
+            tree,
+            undo,
+        } = written.blocking_recv().map_err(|_| Error::WriterStopped)?;
+        let fields = changes.record(undo, &lists, tree.as_deref());
+        if !fields.is_empty() {
+            self.store
+                .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
+                .expect("the library fields match the library interface");
+        }
+        Ok(value)
     }
 }
 
@@ -97,6 +135,9 @@ struct Changed<T> {
 
 enum UndoChange {
     Keep,
+    /// The lists hold the same items in the same order, and only what they show of an item
+    /// changed, so the undo of a sort stays.
+    Stay,
     Set(SortUndo),
     /// Forgets this sort, unless another sort came after it.
     Clear(Arc<Sorted>),
@@ -109,6 +150,14 @@ impl<T> Changed<T> {
             lists,
             tree: None,
             undo: UndoChange::Keep,
+        }
+    }
+
+    /// A change of what the lists show of their items: the items and their order stay.
+    fn details(value: T, lists: Vec<String>) -> Self {
+        Self {
+            undo: UndoChange::Stay,
+            ..Self::lists(value, lists)
         }
     }
 
@@ -125,13 +174,14 @@ impl Changes {
     /// Counts a committed change, and returns the store fields it changed.
     fn record(
         &mut self,
-        undo: UndoChange,
+        undo_change: UndoChange,
         lists: &[String],
         tree: Option<&[Folder]>,
     ) -> Map<String, Value> {
         let undo_before = self.undo_folder_id();
         if let Some(undo) = &self.sort_undo {
-            let list_changed = lists.contains(&undo.folder_id);
+            let list_changed =
+                !matches!(undo_change, UndoChange::Stay) && lists.contains(&undo.folder_id);
             let folder_gone = tree.is_some_and(|tree| {
                 undo.folder_id != ALL_MEDIA
                     && !tree.iter().any(|folder| folder.id == undo.folder_id)
@@ -140,8 +190,8 @@ impl Changes {
                 self.sort_undo = None;
             }
         }
-        match undo {
-            UndoChange::Keep => {}
+        match undo_change {
+            UndoChange::Keep | UndoChange::Stay => {}
             UndoChange::Set(undo) => self.sort_undo = Some(undo),
             UndoChange::Clear(sorted) => {
                 if self
@@ -235,6 +285,7 @@ impl Library {
                 read_gate,
                 changes: Mutex::new(Changes::default()),
                 imports: Mutex::new(import::Imports::default()),
+                checks: Mutex::new(files::Checks::default()),
             }),
             pool,
         })
@@ -247,29 +298,7 @@ impl Library {
         &self,
         write: impl FnOnce(&Connection) -> Result<Changed<T>, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let mut changes = self.shared.changes();
-        let (sender, written) = oneshot::channel();
-        let committed = self.shared.writer.write(move |conn| {
-            let _ = sender.send(write(conn)?);
-            Ok(())
-        })?;
-        committed
-            .blocking_recv()
-            .map_err(|_| Error::WriterStopped)??;
-        let Changed {
-            value,
-            lists,
-            tree,
-            undo,
-        } = written.blocking_recv().map_err(|_| Error::WriterStopped)?;
-        let fields = changes.record(undo, &lists, tree.as_deref());
-        if !fields.is_empty() {
-            self.shared
-                .store
-                .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
-                .expect("the library fields match the library interface");
-        }
-        Ok(value)
+        self.shared.change(write)
     }
 
     fn reader(&self) -> MutexGuard<'_, Connection> {
@@ -298,7 +327,8 @@ mod testing {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use serde_json::{Map, Value};
     use streamline_core::pool::BackgroundPool;
@@ -411,6 +441,15 @@ mod testing {
             fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
             fs::write(&path, contents).unwrap();
             path
+        }
+
+        /// Waits until no check of files runs or waits.
+        pub fn wait_until_checks_done(&self) {
+            let deadline = Instant::now() + WAIT;
+            while !self.library.shared.checks().is_idle() {
+                assert!(Instant::now() < deadline, "the checks did not finish");
+                thread::sleep(Duration::from_millis(2));
+            }
         }
 
         pub fn subscribe(&self) -> Subscription {

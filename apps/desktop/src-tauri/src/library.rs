@@ -1051,7 +1051,7 @@ mod tests {
         assert_eq!(removed, Value::Null);
         assert_eq!(titles(&app.page("", 0)), ["b"]);
         assert!(music.join("a.mp3").exists() && music.join("c.mp3").exists());
-        assert_eq!(app.add(&[&music]), Value::Null);
+        assert_eq!(app.add(&[&music]), nothing_skipped());
         assert_eq!(app.wait_for_total(3)["total"], 3);
     }
 

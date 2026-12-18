@@ -1,19 +1,8 @@
 import { SvelteMap } from 'svelte/reactivity';
-import { commands, type ModuleInstance } from '../lib/bindings';
+import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings';
 import { fitInside, MINIMUM_WINDOW_SIZE, type Rect, type Size } from './geometry';
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
-import { mergeSettings, parseSettings } from './window-settings';
-
-/**
- * The saves of one window that have not answered yet. Each save sends all the settings of its
- * window, so they go one at a time, and each sends what the last answered save left on disk plus
- * its own change. A save that fails then never writes a change that an earlier one lost.
- */
-interface SettingsSaves {
-	lastSave: Promise<unknown>;
-	savedJson: string;
-	changesInOrder: Record<string, unknown>[];
-}
+import { SettingsSaves } from './window-settings';
 
 export class WindowModel {
 	windows = $state<ModuleInstance[]>([]);
@@ -23,6 +12,12 @@ export class WindowModel {
 	// the snapped position instead would never let the window go again.
 	#pointer?: { instanceId: string; rect: Rect };
 	#settingsSaves = new SvelteMap<string, SettingsSaves>();
+	#singletonSaves?: SettingsSaves;
+	/**
+	 * What the user chose for the settings of a singleton in the dialog, as JSON. It shows over the
+	 * values the app tells, which can still be those from before the last answered save.
+	 */
+	singletonChoicesJson = $state('{}');
 	frontId = $derived(
 		this.windows.reduce<ModuleInstance | undefined>(
 			(front, candidate) => (!front || candidate.zIndex >= front.zIndex ? candidate : front),
@@ -108,6 +103,31 @@ export class WindowModel {
 		if (failed) throw failed.reason;
 	}
 
+	/**
+	 * Saves a setting that all windows of a module share, through the app settings. The saves go
+	 * one at a time like those of a window, so two quick toggles reach Rust in order.
+	 */
+	async saveSingletonSetting(key: SettingKey, value: boolean) {
+		const saves = (this.#singletonSaves ??= new SettingsSaves(this.singletonChoicesJson));
+		try {
+			await saves.save(
+				{ [key]: value },
+				{
+					read: () => this.singletonChoicesJson,
+					write: (settingsJson) => (this.singletonChoicesJson = settingsJson)
+				},
+				() => commands.settingsSet(key, value)
+			);
+		} finally {
+			if (saves.idle && this.#singletonSaves === saves) this.#singletonSaves = undefined;
+		}
+	}
+
+	/** Lets the values of the app show again, as when a dialog opens. A save that waits keeps its own. */
+	forgetSingletonChoices() {
+		if (!this.#singletonSaves) this.singletonChoicesJson = '{}';
+	}
+
 	bringToFront(instanceId: string) {
 		const moduleWindow = this.#find(instanceId);
 		if (!moduleWindow || this.frontId === instanceId) return;
@@ -115,49 +135,25 @@ export class WindowModel {
 		this.#renumber([...others, moduleWindow]);
 	}
 
-	// The window shows a change at once. A failed save shows the value on disk again, unless a
-	// save that waits has asked for another value of the same setting.
-	#saveSettings(moduleWindow: ModuleInstance, changes: Record<string, unknown>) {
+	async #saveSettings(moduleWindow: ModuleInstance, changes: Record<string, unknown>) {
 		let saves = this.#settingsSaves.get(moduleWindow.id);
 		if (!saves) {
-			saves = {
-				lastSave: Promise.resolve(),
-				savedJson: moduleWindow.settingsJson,
-				changesInOrder: []
-			};
+			saves = new SettingsSaves(moduleWindow.settingsJson);
 			this.#settingsSaves.set(moduleWindow.id, saves);
 		}
-		const waiting = saves;
-		waiting.changesInOrder.push(changes);
-		moduleWindow.settingsJson = mergeSettings(moduleWindow.settingsJson, changes);
-		const save = waiting.lastSave.then(() => this.#sendSettings(moduleWindow, waiting, changes));
-		waiting.lastSave = save.catch(() => {});
-		return save;
-	}
-
-	async #sendSettings(
-		moduleWindow: ModuleInstance,
-		saves: SettingsSaves,
-		changes: Record<string, unknown>
-	) {
-		const settingsJson = mergeSettings(saves.savedJson, changes);
 		try {
-			await commands.layoutUpdateInstance(moduleWindow.id, { settingsJson });
-			saves.savedJson = settingsJson;
-		} catch (err) {
-			const [, ...laterChanges] = saves.changesInOrder;
-			const onDisk = parseSettings(saves.savedJson);
-			const lost = Object.keys(changes).filter(
-				(key) => !laterChanges.some((later) => key in later)
+			await saves.save(
+				changes,
+				{
+					read: () => moduleWindow.settingsJson,
+					write: (settingsJson) => (moduleWindow.settingsJson = settingsJson)
+				},
+				(settingsJson) => commands.layoutUpdateInstance(moduleWindow.id, { settingsJson })
 			);
-			moduleWindow.settingsJson = mergeSettings(
-				moduleWindow.settingsJson,
-				Object.fromEntries(lost.map((key) => [key, onDisk[key]]))
-			);
-			throw err;
 		} finally {
-			saves.changesInOrder.shift();
-			if (saves.changesInOrder.length === 0) this.#settingsSaves.delete(moduleWindow.id);
+			if (saves.idle && this.#settingsSaves.get(moduleWindow.id) === saves) {
+				this.#settingsSaves.delete(moduleWindow.id);
+			}
 		}
 	}
 

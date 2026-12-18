@@ -823,6 +823,109 @@ describe('WindowManager', () => {
 				expect(screen.getByRole('switch', { name: 'Snap windows' })).toBeChecked();
 			});
 
+			it('sends two quick toggles of a setting to Rust one at a time, in the order of the clicks', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: () => singletonSettings });
+				await openSettingsOf('Window a');
+				let answerFirstSave: () => void = () => {};
+				settingsSet.mockImplementationOnce(
+					() => new Promise((resolve) => (answerFirstSave = () => resolve(null)))
+				);
+				const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
+
+				await fireEvent.click(snapSwitch);
+				await fireEvent.click(snapSwitch);
+
+				expect(settingsSet).toHaveBeenCalledTimes(1);
+				expect(snapSwitch).toBeChecked();
+
+				answerFirstSave();
+				await waitFor(() => expect(settingsSet).toHaveBeenCalledTimes(2));
+
+				expect(settingsSet.mock.calls).toEqual([
+					['ui.snapWindows', false],
+					['ui.snapWindows', true]
+				]);
+				expect(snapSwitch).toBeChecked();
+			});
+
+			it('shows the last choice while the app still tells the value of an earlier save', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				const settingsOf = (value: boolean): WindowSettings => ({
+					singleton: true,
+					settings: [{ key: 'ui.snapWindows', label: 'Snap windows', value }]
+				});
+				const { rerender } = render(WindowManager, { windowSettings: () => settingsOf(true) });
+				await openSettingsOf('Window a');
+				let answerSecondSave: () => void = () => {};
+				settingsSet.mockResolvedValueOnce(null);
+				settingsSet.mockImplementationOnce(
+					() => new Promise((resolve) => (answerSecondSave = () => resolve(null)))
+				);
+				const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
+
+				await fireEvent.click(snapSwitch);
+				await fireEvent.click(snapSwitch);
+				await rerender({ windowSettings: () => settingsOf(false) });
+
+				expect(snapSwitch).toBeChecked();
+
+				answerSecondSave();
+				await rerender({ windowSettings: () => settingsOf(true) });
+				await new Promise((resolve) => setTimeout(resolve, 0));
+
+				expect(snapSwitch).toBeChecked();
+			});
+
+			it('keeps the switch where the last click put it while earlier saves fail, and puts the app value back when the last one fails', async () => {
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: () => singletonSettings });
+				await openSettingsOf('Window a');
+				const failures: Array<() => void> = [];
+				for (let heldSave = 0; heldSave < 2; heldSave++) {
+					settingsSet.mockImplementationOnce(
+						() =>
+							new Promise((_resolve, reject) => failures.push(() => reject(new Error('no IPC'))))
+					);
+				}
+				settingsSet.mockRejectedValueOnce(new Error('no IPC'));
+				const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
+
+				await fireEvent.click(snapSwitch);
+				await fireEvent.click(snapSwitch);
+				await fireEvent.click(snapSwitch);
+				failures[0]();
+				await waitFor(() => expect(settingsSet).toHaveBeenCalledTimes(2));
+				await new Promise((resolve) => setTimeout(resolve, 0));
+
+				expect(snapSwitch).not.toBeChecked();
+
+				failures[1]();
+				await waitFor(() => expect(settingsSet).toHaveBeenCalledTimes(3));
+				await new Promise((resolve) => setTimeout(resolve, 0));
+
+				expect(snapSwitch).toBeChecked();
+				expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting");
+			});
+
+			it('forgets what was chosen when the dialog is opened again, so a change made elsewhere shows', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				const settingsOf = (value: boolean): WindowSettings => ({
+					singleton: true,
+					settings: [{ key: 'ui.snapWindows', label: 'Snap windows', value }]
+				});
+				const { rerender } = render(WindowManager, { windowSettings: () => settingsOf(true) });
+				await openSettingsOf('Window a');
+				await fireEvent.click(screen.getByRole('switch', { name: 'Snap windows' }));
+				await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+
+				await rerender({ windowSettings: () => settingsOf(true) });
+				await openSettingsOf('Window a');
+
+				expect(screen.getByRole('switch', { name: 'Snap windows' })).toBeChecked();
+			});
+
 			it('shows no apply buttons, also with several windows', async () => {
 				activeLayout(
 					instance('a', { moduleId: 'library' }),

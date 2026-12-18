@@ -2,12 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
 import { WindowModel } from './window-model.svelte';
 
-const { layoutActive, layoutUpdateInstance } = vi.hoisted(() => ({
+const { layoutActive, layoutUpdateInstance, settingsSet } = vi.hoisted(() => ({
 	layoutActive: vi.fn(),
-	layoutUpdateInstance: vi.fn()
+	layoutUpdateInstance: vi.fn(),
+	settingsSet: vi.fn()
 }));
 
-vi.mock('../lib/bindings', () => ({ commands: { layoutActive, layoutUpdateInstance } }));
+vi.mock('../lib/bindings', () => ({
+	commands: { layoutActive, layoutUpdateInstance, settingsSet }
+}));
 
 function instance(id: string, overrides: Partial<ModuleInstance> = {}): ModuleInstance {
 	return {
@@ -61,6 +64,8 @@ describe('WindowModel', () => {
 		layoutActive.mockReset();
 		layoutUpdateInstance.mockReset();
 		layoutUpdateInstance.mockResolvedValue(undefined);
+		settingsSet.mockReset();
+		settingsSet.mockResolvedValue(null);
 	});
 
 	describe('load', () => {
@@ -800,6 +805,124 @@ describe('WindowModel', () => {
 			await model.saveSettings(['gone'], { askBeforeRemoving: false });
 
 			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('saveSingletonSetting', () => {
+		const chosen = (model: WindowModel) => JSON.parse(model.singletonChoicesJson);
+
+		/** The next call to settings_set waits for the answer that the test gives. */
+		function unansweredSave() {
+			let answer: { succeed: () => void; fail: () => void } = { succeed() {}, fail() {} };
+			const gate = new Promise<null>((resolve, reject) => {
+				answer = { succeed: () => resolve(null), fail: () => reject(new Error('no IPC')) };
+			});
+			settingsSet.mockImplementationOnce(() => gate);
+			return answer;
+		}
+
+		it('saves the setting through the app settings, and not in a window', async () => {
+			const model = await modelWith(instance('a'));
+
+			await model.saveSingletonSetting('ui.snapWindows', false);
+
+			expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.snapWindows', false);
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+
+		it('shows the choice at once', async () => {
+			const model = await modelWith();
+			unansweredSave();
+
+			void model.saveSingletonSetting('ui.snapWindows', false);
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
+		});
+
+		it('keeps the choice after the answer, as the store may not have caught up yet', async () => {
+			const model = await modelWith();
+
+			await model.saveSingletonSetting('ui.snapWindows', false);
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
+		});
+
+		it('sends the saves one at a time, so two quick toggles reach Rust in order', async () => {
+			const model = await modelWith();
+			const first = unansweredSave();
+
+			const firstSave = model.saveSingletonSetting('ui.snapWindows', false);
+			const secondSave = model.saveSingletonSetting('ui.snapWindows', true);
+			await Promise.resolve();
+
+			expect(settingsSet).toHaveBeenCalledTimes(1);
+
+			first.succeed();
+			await Promise.all([firstSave, secondSave]);
+
+			expect(settingsSet.mock.calls).toEqual([
+				['ui.snapWindows', false],
+				['ui.snapWindows', true]
+			]);
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': true });
+		});
+
+		it('does not show a choice that failed, so the setting shows what the app has', async () => {
+			const model = await modelWith();
+			settingsSet.mockRejectedValueOnce(new Error('no IPC'));
+
+			await expect(model.saveSingletonSetting('ui.snapWindows', false)).rejects.toThrow('no IPC');
+
+			expect(chosen(model)).toEqual({});
+		});
+
+		it('keeps what a later save of the setting asked for while the save before it fails', async () => {
+			const model = await modelWith();
+			const first = unansweredSave();
+			const second = unansweredSave();
+
+			const firstSave = model.saveSingletonSetting('ui.snapWindows', false);
+			const secondSave = model.saveSingletonSetting('ui.snapWindows', true);
+			const thirdSave = model.saveSingletonSetting('ui.snapWindows', false);
+			first.fail();
+			await expect(firstSave).rejects.toThrow('no IPC');
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
+
+			second.succeed();
+			await Promise.all([secondSave, thirdSave]);
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
+			expect(settingsSet.mock.calls.at(-1)).toEqual(['ui.snapWindows', false]);
+		});
+
+		it('shows the last value that was saved when the next save fails, whatever the store shows', async () => {
+			const model = await modelWith();
+			await model.saveSingletonSetting('ui.snapWindows', false);
+			settingsSet.mockRejectedValueOnce(new Error('no IPC'));
+
+			await expect(model.saveSingletonSetting('ui.snapWindows', true)).rejects.toThrow('no IPC');
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
+		});
+
+		it('forgets the choices when nothing waits for an answer, so the store shows through again', async () => {
+			const model = await modelWith();
+			await model.saveSingletonSetting('ui.snapWindows', false);
+
+			model.forgetSingletonChoices();
+
+			expect(chosen(model)).toEqual({});
+		});
+
+		it('keeps the choices while a save waits for its answer', async () => {
+			const model = await modelWith();
+			unansweredSave();
+			void model.saveSingletonSetting('ui.snapWindows', false);
+
+			model.forgetSingletonChoices();
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
 		});
 	});
 

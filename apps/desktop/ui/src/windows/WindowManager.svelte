@@ -2,7 +2,7 @@
 	import { IconButton } from '@streamline/components';
 	import { faGear } from '@fortawesome/free-solid-svg-icons';
 	import { onMount, type Snippet } from 'svelte';
-	import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings';
+	import type { ModuleInstance, SettingKey } from '../lib/bindings';
 	import { m } from '../paraglide/messages.js';
 	import { interactWindow } from './interact-window';
 	import { WindowModel } from './window-model.svelte';
@@ -38,6 +38,7 @@
 	}
 
 	function openSettings(instanceId: string, event: MouseEvent) {
+		model.forgetSingletonChoices();
 		settingsWindowId = instanceId;
 		settingsGear = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined;
 	}
@@ -55,7 +56,7 @@
 		value: boolean
 	) {
 		return declared.singleton
-			? commands.settingsSet(key as SettingKey, value)
+			? model.saveSingletonSetting(key as SettingKey, value)
 			: model.saveSettings([moduleWindow.id], { [key]: value });
 	}
 
@@ -129,7 +130,10 @@
 		{@const declared = settingsDeclared}
 		<WindowSettings
 			windowTitle={moduleWindow.title}
-			settings={currentSettings(moduleWindow.settingsJson, declared)}
+			settings={currentSettings(
+				declared.singleton ? model.singletonChoicesJson : moduleWindow.settingsJson,
+				declared
+			)}
 			canApply={!declared.singleton && sameTypeWindows.length > 0}
 			onchange={(key, value) => saveSetting(moduleWindow, declared, key, value)}
 			onapply={(keys) => applySettings(moduleWindow, declared, keys)}

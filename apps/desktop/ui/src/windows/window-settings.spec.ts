@@ -79,12 +79,23 @@ describe('currentSettings', () => {
 		]);
 	});
 
-	it('shows the value of the module as it is for a singleton, whatever the window saved', () => {
+	it('shows the value the module gives for a setting that the json has no value for, also for a singleton', () => {
 		const declared: WindowSettings = {
 			singleton: true,
 			settings: [{ key: 'ui.snapWindows', label: 'Snap windows', value: false }]
 		};
 
-		expect(currentSettings('{"ui.snapWindows":true}', declared)).toEqual(declared.settings);
+		expect(currentSettings('{}', declared)).toEqual(declared.settings);
+	});
+
+	it('shows what the user chose over the value the module gives for a singleton', () => {
+		const declared: WindowSettings = {
+			singleton: true,
+			settings: [{ key: 'ui.snapWindows', label: 'Snap windows', value: false }]
+		};
+
+		expect(currentSettings('{"ui.snapWindows":true}', declared)).toEqual([
+			{ key: 'ui.snapWindows', label: 'Snap windows', value: true }
+		]);
 	});
 });

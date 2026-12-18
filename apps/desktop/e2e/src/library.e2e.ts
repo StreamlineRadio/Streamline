@@ -13,6 +13,8 @@ const SHORT_SONG_SECONDS = 0.05;
 const ROW_HEIGHT = 44;
 const PAGE_SIZE = 200;
 const STALL_MS = 8_000;
+/** The key code of Enter for WebDriver. */
+const ENTER = '\uE007';
 
 const moduleWindow = (moduleId: string, x: number, zIndex: number) => ({
 	id: `${moduleId}-a`,
@@ -283,9 +285,23 @@ describe('the library in the app', () => {
 		assert.deepEqual(await places(), before);
 		assert.equal((await deckState()).isPlaying, true);
 
-		await app.ui.click(`${LIBRARY} button[title="Dismiss"]`);
+		const dismiss = `${LIBRARY} button[title="Dismiss"]`;
+		await app.ui.executeScript(
+			'document.querySelector(arguments[0]).focus(); return null;',
+			dismiss
+		);
+		await app.ui.type(dismiss, ENTER);
 		await waitUntil('the message to go', async () => (await texts(MESSAGES))[0] === '');
 		assert.deepEqual(await places(), before);
+	});
+
+	it('closes the next message by itself, also after the button that had the focus went away', async () => {
+		await add([path.join(app.dataDir, 'Zebra.wav')]);
+
+		await waitUntil('the message', async () =>
+			(await texts(MESSAGES))[0]?.includes('already in the list')
+		);
+		await waitUntil('the message to close', async () => (await texts(MESSAGES))[0] === '', 12_000);
 	});
 
 	it('pages through a long list, drawing only the rows in view', async () => {

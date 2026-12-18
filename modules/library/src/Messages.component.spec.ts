@@ -140,6 +140,22 @@ describe('Messages', () => {
 			expect(onclose).toHaveBeenCalledOnce();
 		});
 
+		it('stops holding when the button that has the focus goes away, as WebKit sends no focusout for it, so the next notice counts down', async () => {
+			const { onclose, rerender } = renderMessages([info]);
+			await tick();
+			dismiss().focus();
+			await tick();
+
+			await rerender({ notices: [] });
+			await tick();
+			expect(document.activeElement).toBe(document.body);
+			await rerender({ notices: [{ ...info }] });
+			await tick();
+			vi.advanceTimersByTime(8_000);
+
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
 		it('holds while either the pointer is over the messages or the focus is inside them', async () => {
 			const { onclose } = renderMessages([info]);
 			await tick();

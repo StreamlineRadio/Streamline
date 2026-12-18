@@ -18,6 +18,7 @@
 	const INFO_COUNTDOWN_MS = 8_000;
 	const ERROR_COUNTDOWN_MS = 15_000;
 
+	let box = $state<HTMLElement>();
 	let pointerOver = $state(false);
 	let focusInside = $state(false);
 	let isVisible = $state(document.visibilityState === 'visible');
@@ -26,6 +27,13 @@
 		notices.some((notice) => notice.isError) ? ERROR_COUNTDOWN_MS : INFO_COUNTDOWN_MS
 	);
 	const isRunning = $derived(!pointerOver && !focusInside && isVisible);
+
+	// WebKit sends no focusout when the element that has the focus is removed, as the dismiss button is
+	// once the notices are gone. Without this, the next notice would hold for good.
+	$effect(() => {
+		void notices.length;
+		if (focusInside && !box?.contains(document.activeElement)) focusInside = false;
+	});
 
 	// A notice must not close under the pointer or the focus of the user, or in a window that can't be
 	// seen. Then it holds, and counts from the full time again once it runs.
@@ -39,6 +47,7 @@
 <svelte:document onvisibilitychange={() => (isVisible = document.visibilityState === 'visible')} />
 
 <div
+	bind:this={box}
 	class="flex shrink-0 items-start gap-1"
 	role="presentation"
 	onmouseenter={() => (pointerOver = true)}

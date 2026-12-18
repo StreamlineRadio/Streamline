@@ -51,6 +51,7 @@ export interface SkippedPath {
 
 /** What the window says after something the user did. It closes by itself. */
 export interface Notice {
+	id: number;
 	text: string;
 	isError: boolean;
 }

@@ -312,6 +312,7 @@ mod tests {
     use super::*;
     use crate::folders::{self, ALL_MEDIA, Folder};
     use crate::{folder_entries, test_db};
+    use std::path::MAIN_SEPARATOR_STR;
 
     fn song(path: &str, file_size: i64, file_mtime: i64) -> Song {
         Song {
@@ -455,6 +456,11 @@ mod tests {
         songs.iter().map(|song| song.path.as_str()).collect()
     }
 
+    /// The path as this system writes it: the folder lookups split on its separator.
+    fn native(path: &str) -> String {
+        path.replace('/', MAIN_SEPARATOR_STR)
+    }
+
     #[test]
     fn get_many_returns_the_library_songs_with_these_ids_in_that_order() {
         let (_dir, conn) = test_db();
@@ -501,19 +507,22 @@ mod tests {
         library(
             &conn,
             &[
-                "/m/pop/a.mp3",
-                "/m/pop/b.mp3",
-                "/m/pop/live/c.mp3",
-                "/m/pop2/d.mp3",
-                "/m/pop.mp3",
-                "/m/rock/e.mp3",
+                &native("/m/pop/a.mp3"),
+                &native("/m/pop/b.mp3"),
+                &native("/m/pop/live/c.mp3"),
+                &native("/m/pop2/d.mp3"),
+                &native("/m/pop.mp3"),
+                &native("/m/rock/e.mp3"),
             ],
         );
-        upsert(&conn, &song("/m/pop/never-added.mp3", 1, 1)).unwrap();
+        upsert(&conn, &song(&native("/m/pop/never-added.mp3"), 1, 1)).unwrap();
 
-        let found = library_in_directory(&conn, "/m/pop").unwrap();
+        let found = library_in_directory(&conn, &native("/m/pop")).unwrap();
 
-        assert_eq!(paths(&found), ["/m/pop/a.mp3", "/m/pop/b.mp3"]);
+        assert_eq!(
+            paths(&found),
+            [native("/m/pop/a.mp3"), native("/m/pop/b.mp3")]
+        );
     }
 
     #[test]
@@ -522,24 +531,28 @@ mod tests {
         library(
             &conn,
             &[
-                "/m/pop/a.mp3",
-                "/m/pop/live/b.mp3",
-                "/m/pop2/c.mp3",
-                "/m/pop.mp3",
-                "/m/pop/%/d.mp3",
+                &native("/m/pop/a.mp3"),
+                &native("/m/pop/live/b.mp3"),
+                &native("/m/pop2/c.mp3"),
+                &native("/m/pop.mp3"),
+                &native("/m/pop/%/d.mp3"),
             ],
         );
 
-        let under = library_under(&conn, "/m/pop").unwrap();
-        let everything = library_under(&conn, "/").unwrap();
-        let one_file = library_under(&conn, "/m/pop.mp3").unwrap();
+        let under = library_under(&conn, &native("/m/pop")).unwrap();
+        let everything = library_under(&conn, &native("/")).unwrap();
+        let one_file = library_under(&conn, &native("/m/pop.mp3")).unwrap();
 
         assert_eq!(
             paths(&under),
-            ["/m/pop/%/d.mp3", "/m/pop/a.mp3", "/m/pop/live/b.mp3"]
+            [
+                native("/m/pop/%/d.mp3"),
+                native("/m/pop/a.mp3"),
+                native("/m/pop/live/b.mp3")
+            ]
         );
         assert_eq!(everything.len(), 5);
-        assert_eq!(paths(&one_file), ["/m/pop.mp3"]);
+        assert_eq!(paths(&one_file), [native("/m/pop.mp3")]);
     }
 
     fn entry_song_ids(conn: &Connection, folder_id: &str) -> Vec<String> {

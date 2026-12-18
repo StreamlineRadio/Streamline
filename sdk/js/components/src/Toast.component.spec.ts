@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { render, fireEvent } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import Toast from './Toast.svelte';
 
 describe('Toast', () => {
@@ -194,6 +195,26 @@ describe('Toast', () => {
 			getByRole('button').blur();
 			vi.advanceTimersByTime(15_000);
 			expect(onClose).toHaveBeenCalledOnce();
+		});
+
+		it('keeps in place what takes a press on the close button when the focus enters, so the first click is not lost', async () => {
+			const { getByRole } = render(Toast, {
+				message: 'Test',
+				type: 'warning',
+				onClose: vi.fn(),
+				durationMs: 15_000
+			});
+			const closeButton = getByRole('button');
+			const takesPress = [closeButton, ...closeButton.querySelectorAll('*')].filter(
+				(element) => !element.closest('.pointer-events-none')
+			);
+
+			closeButton.focus();
+			await tick();
+
+			for (const element of takesPress) {
+				expect(element).toBeInTheDocument();
+			}
 		});
 
 		it('stays open without a countdown, even when the keyboard focus enters', () => {

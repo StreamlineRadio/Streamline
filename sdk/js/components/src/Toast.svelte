@@ -57,7 +57,8 @@
 	} as const;
 	const style = $derived(styles[type]);
 
-	// `cycle` re-keys the countdown ring so its CSS animation restarts from full.
+	// `cycle` re-keys the countdown ring so its CSS animation restarts from full. The ring takes no
+	// pointer events: replaced between a press and its release, it would lose the click.
 	let cycle = $state(0);
 	let timer: ReturnType<typeof setTimeout>;
 	let pointerOver = $state(false);
@@ -132,7 +133,7 @@
 		{#if durationMs !== null}
 			{#key cycle}
 				<svg
-					class="absolute inset-0 h-full w-full -rotate-90"
+					class="pointer-events-none absolute inset-0 h-full w-full -rotate-90"
 					viewBox="0 0 24 24"
 					aria-hidden="true"
 				>

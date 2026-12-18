@@ -46,6 +46,8 @@
 
 	/** Rows drawn above and below the ones in view, so a scroll shows no gaps before the rows fill in. */
 	const OVERSCAN = 5;
+	/** More entries than a list holds: the host answers with the ones there are. */
+	const EVERY_ENTRY = 2 ** 32 - 1;
 
 	/** The fields "Sort all" sorts by, in the order of the menu. In All media both dates are one, so it has one "Date added". */
 	const SORT_FIELDS: { field: SortField; label: () => string }[] = [
@@ -512,9 +514,40 @@
 		}
 	}
 
+	/** The list as the host has it right now. */
+	async function currentEntryIds(): Promise<number[] | undefined> {
+		try {
+			return await host.entryIds('', 0, EVERY_ENTRY);
+		} catch (err) {
+			console.warn('cannot read the list', err);
+			say([changeErrorText(err, m.library_move_failed())], true);
+			return undefined;
+		}
+	}
+
+	/**
+	 * Where the entries are in `current`, if they are still next to each other and the song they would
+	 * pass is not selected too. If not, they stay where they are, so the selected songs keep their order.
+	 */
+	function spanToMove(
+		entryIds: number[],
+		current: number[],
+		selected: Set<number>,
+		step: 1 | -1
+	): { first: number; last: number } | undefined {
+		const first = current.indexOf(entryIds[0]);
+		const isTogether =
+			first >= 0 && entryIds.every((entryId, offset) => current[first + offset] === entryId);
+		if (!isTogether) return undefined;
+		const last = first + entryIds.length - 1;
+		const passed = current[step === -1 ? first - 1 : last + 1];
+		return passed === undefined || selected.has(passed) ? undefined : { first, last };
+	}
+
 	/**
 	 * Alt+Up or Down moves every selected song one place, so the gaps between them stay. Songs that
 	 * sit next to each other move together, and the songs against the top or bottom stay where they are.
+	 * The list may change between two moves, so each block after the first is looked up again.
 	 */
 	async function moveSelectionByOne(step: 1 | -1) {
 		if (hasSearchText || selection.size === 0 || isMovingWithKeys) return;
@@ -523,27 +556,31 @@
 			const version = selection.version;
 			const rows = await rowsOfSelection();
 			if (!rows || selection.version !== version) return;
+			const selected = new Set(rows.map((row) => row.entryId));
 			const groups = groupsOf(rows).filter((group) =>
 				step === -1 ? group[0].index > 0 : group[group.length - 1].index < total - 1
 			);
-			for (const group of groups) {
-				const line = step === -1 ? group[0].index - 1 : group[group.length - 1].index + 2;
-				if (
-					!(await moveSelected(
-						group.map((row) => row.entryId),
-						line
-					))
-				)
-					return;
+			const moved: { first: number; last: number }[] = [];
+			for (const [turn, group] of groups.entries()) {
+				const entryIds = group.map((row) => row.entryId);
+				let span: { first: number; last: number } | undefined = {
+					first: group[0].index,
+					last: group[group.length - 1].index
+				};
+				if (turn > 0) {
+					const current = await currentEntryIds();
+					if (!current) return;
+					span = spanToMove(entryIds, current, selected, step);
+				}
+				if (!span) continue;
+				if (!(await moveSelected(entryIds, step === -1 ? span.first - 1 : span.last + 2))) return;
+				moved.push(span);
 			}
-			if (groups.length === 0) return;
-			const lastGroup = groups[groups.length - 1];
-			const lead = step === -1 ? groups[0][0] : lastGroup[lastGroup.length - 1];
-			revealRow(lead.index + step);
+			if (moved.length === 0) return;
+			const movedTo = step === -1 ? moved[0].first - 1 : moved[moved.length - 1].last + 1;
+			revealRow(movedTo);
 			await tick();
-			listElement
-				?.querySelector<HTMLElement>(`li[data-index="${lead.index + step}"] button`)
-				?.focus();
+			listElement?.querySelector<HTMLElement>(`li[data-index="${movedTo}"] button`)?.focus();
 		} finally {
 			isMovingWithKeys = false;
 		}

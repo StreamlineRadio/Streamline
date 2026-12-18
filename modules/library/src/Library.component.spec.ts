@@ -2006,6 +2006,94 @@ describe('Library', () => {
 			await vi.waitFor(() => expect(list().scrollTop).toBe(0));
 		});
 
+		describe('when the list changes after the first move', () => {
+			function renderWithListChange(change: (list: number[]) => void) {
+				const list = Array.from({ length: 100 }, (_, index) => index + 1);
+				let moves = 0;
+				const move = vi.fn<LibraryHost['move']>(async () => {
+					if (++moves === 1) change(list);
+					return null;
+				});
+				const entryIds = vi.fn<LibraryHost['entryIds']>(async (_text, offset, count) =>
+					list.slice(offset, offset + count)
+				);
+				return renderLibrary({ total: 100, first: [], move, entryIds });
+			}
+
+			it('moves the next block one place from where it is now, after songs came in above it', async () => {
+				const { host } = renderWithListChange((list) =>
+					list.unshift(...Array.from({ length: 20 }, (_, index) => 1_000 + index))
+				);
+				await select(3, 6);
+
+				await altArrow(await songRow(3), 'ArrowDown');
+
+				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
+				expect(host.move).toHaveBeenNthCalledWith(1, [4], 5);
+				expect(host.move).toHaveBeenNthCalledWith(2, [7], 28);
+			});
+
+			it('moves the next block one place from where it is now, after the list was sorted', async () => {
+				const { host } = renderWithListChange((list) => list.reverse());
+				await select(3, 6);
+
+				await altArrow(await songRow(3), 'ArrowDown');
+
+				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
+				expect(host.move).toHaveBeenNthCalledWith(2, [7], 95);
+			});
+
+			it('leaves a block where it is when its songs are no longer next to each other', async () => {
+				const { host } = renderWithListChange((list) => list.splice(7, 0, 999));
+				await select(2, 6, 7);
+
+				await altArrow(await songRow(2), 'ArrowUp');
+
+				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledOnce());
+				await tick();
+				expect(host.move).toHaveBeenCalledExactlyOnceWith([3], 1);
+			});
+
+			it('leaves a block where it is when one of its songs left the list', async () => {
+				const { host } = renderWithListChange((list) => list.splice(7, 1));
+				await select(2, 6, 7);
+
+				await altArrow(await songRow(2), 'ArrowUp');
+
+				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledOnce());
+				await tick();
+				expect(host.move).toHaveBeenCalledExactlyOnceWith([3], 1);
+			});
+
+			it('leaves a block where it is when the song it would pass is selected too', async () => {
+				const { host } = renderWithListChange((list) => list.splice(6, 1));
+				await select(3, 5, 7);
+
+				await altArrow(await songRow(3), 'ArrowDown');
+
+				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(2));
+				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
+				expect(host.move).toHaveBeenNthCalledWith(1, [4], 5);
+				expect(host.move).toHaveBeenNthCalledWith(2, [8], 8);
+			});
+
+			it('stops when the list can not be read again, and says so', async () => {
+				const move = vi.fn<LibraryHost['move']>(async () => null);
+				const entryIds = vi
+					.fn<LibraryHost['entryIds']>()
+					.mockRejectedValue({ kind: 'listChanged' });
+				renderLibrary({ total: 100, first: [], move, entryIds });
+				await select(3, 6);
+
+				await altArrow(await songRow(3), 'ArrowDown');
+
+				await vi.waitFor(() =>
+					expect(messages()).toHaveTextContent('The list changed while you did that. Try again.')
+				);
+				expect(move).toHaveBeenCalledExactlyOnceWith([4], 5);
+			});
+		});
+
 		it('puts the focus on the row where the first song that moved up went', async () => {
 			const { host } = renderLibrary({ total: 10, first: [] });
 			await select(0, 4, 7);

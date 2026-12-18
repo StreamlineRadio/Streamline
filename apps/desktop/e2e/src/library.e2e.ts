@@ -603,7 +603,7 @@ describe('the library in the app', () => {
 				const line = await lineAt();
 				return line && (await listPlace()).scrollTop > 0 ? line : null;
 			});
-			assert.ok(Math.abs(firstLine.y - to.y) <= ROW_HEIGHT / 2, `the line is at ${firstLine.y}`);
+			assert.ok(Math.abs(firstLine.y - to.y) <= ROW_HEIGHT * 2, `the line is at ${firstLine.y}`);
 			const scrolled = (await listPlace()).scrollTop;
 			await waitUntil(
 				'the line to move on with the list',

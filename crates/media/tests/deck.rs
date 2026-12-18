@@ -406,6 +406,55 @@ fn a_held_load_waits_while_the_song_plays_on_past_its_read_ahead_and_takes_over_
 }
 
 #[test]
+fn a_seek_for_the_song_that_plays_moves_it_while_a_held_load_waits_which_starts_at_its_beginning() {
+    let directory = tempfile::tempdir().unwrap();
+    let playing = directory.path().join("playing.wav");
+    write_counting_wav(&playing, 20);
+    let next = directory.path().join("next.wav");
+    write_counting_wav(&next, 20);
+    let (deck, mut output) = new_deck();
+    let playing_load = deck.load(&playing);
+    assert_loaded(next_event(&deck, &mut output), &playing);
+    deck.hold_loads(true);
+    deck.load(&next);
+
+    let position = Duration::from_secs(12);
+    deck.seek_song(playing_load, position, SeekMode::Exact);
+
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked { position }
+    );
+    let mut block = [0.0; 2 * 256];
+    assert_eq!(output.read(&mut block), 256);
+    assert_eq!(counted(block[0]), engine_frames(12.0) % 16_384);
+    deck.hold_loads(false);
+    assert_loaded(next_event(&deck, &mut output), &next);
+    assert_eq!(output.position(), 0);
+    assert_eq!(output.read(&mut block), 256);
+    assert_eq!(counted(block[0]), 0);
+}
+
+#[test]
+fn a_seek_for_a_song_that_a_newer_load_took_the_place_of_does_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let song = directory.path().join("counting.wav");
+    write_counting_wav(&song, 20);
+    let (deck, mut output) = new_deck();
+    let first_load = deck.load(&song);
+    assert_loaded(next_event(&deck, &mut output), &song);
+
+    deck.load(&song);
+    deck.seek_song(first_load, Duration::from_secs(4), SeekMode::Exact);
+
+    assert_loaded(next_event(&deck, &mut output), &song);
+    thread::sleep(Duration::from_millis(50));
+    output.sync();
+    assert!(deck.events().try_recv().is_err());
+    assert_eq!(output.position(), 0);
+}
+
+#[test]
 fn a_newer_load_cancels_a_held_one() {
     let (deck, mut output) = new_deck();
     let held = fixture("flac.flac");

@@ -159,6 +159,36 @@ describe('Deck', () => {
 		expect(remaining()).toHaveTextContent('-1:54.6');
 	});
 
+	describe('stops waiting for a seek when a load took the place of the song', () => {
+		async function seekTo(seconds: number) {
+			const rendered = renderDeck(loaded);
+			const slider = screen.getByRole('slider', { name: 'Position in the song' });
+			await fireEvent.input(slider, { target: { value: String(seconds) } });
+			await fireEvent.change(slider, { target: { value: String(seconds) } });
+			return { ...rendered, slider };
+		}
+
+		it('a new song', async () => {
+			const { rerender, slider } = await seekTo(30);
+
+			await rerender({
+				deck: { ...loaded, song: { title: 'Next', artist: null }, duration: 200, position: 0 }
+			});
+
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+			expect(slider).toHaveValue('0');
+		});
+
+		it('the same song, started again', async () => {
+			const { rerender, slider } = await seekTo(30);
+
+			await rerender({ deck: { ...loaded, isPlaying: true, position: 0.5, startedAt: 2000 } });
+
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.5');
+			expect(slider).toHaveValue('0.5');
+		});
+	});
+
 	it('keeps showing a drag that a load that failed did not ask for', async () => {
 		const { rerender } = renderDeck(loaded);
 		await rerender({ loadFailures: 1 });

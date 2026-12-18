@@ -75,8 +75,16 @@ type Opener = Box<dyn Fn(&Path) -> io::Result<Box<dyn MediaSource>> + Send>;
 
 enum Command {
     Load(u64, PathBuf, Option<Arc<SeekPoints>>),
-    Seek(Duration, SeekMode),
+    Seek(Seek),
     Stop,
+}
+
+#[derive(Clone, Copy)]
+struct Seek {
+    /// The load whose song it moves, or `None` for the newest load.
+    load_id: Option<u64>,
+    position: Duration,
+    mode: SeekMode,
 }
 
 #[derive(Default)]
@@ -195,7 +203,22 @@ impl Deck {
     /// new song, and a newer seek replaces one that hasn't started. A seek past the end ends the
     /// song, and so does a read error. Does nothing when no song is loaded.
     pub fn seek(&self, position: Duration, mode: SeekMode) {
-        let _ = self.commands.send(Command::Seek(position, mode));
+        let _ = self.commands.send(Command::Seek(Seek {
+            load_id: None,
+            position,
+            mode,
+        }));
+    }
+
+    /// Like [`Deck::seek`], for the song of the load `load_id` only: a load on its way starts at
+    /// its beginning. While loads are held the song plays on, and the seek moves it at once. Once a
+    /// newer load has taken its place, the seek does nothing.
+    pub fn seek_song(&self, load_id: u64, position: Duration, mode: SeekMode) {
+        let _ = self.commands.send(Command::Seek(Seek {
+            load_id: Some(load_id),
+            position,
+            mode,
+        }));
     }
 
     /// While loads are held, a load that is ready waits with taking the place of the song, which
@@ -280,6 +303,11 @@ impl DeckOutput {
         self.shared.at_end.load(Ordering::Acquire) && self.ring.is_empty()
     }
 
+    /// Goes up when the audio switches to a new load or position, and only then.
+    pub fn switches(&self) -> u64 {
+        self.flushes_seen
+    }
+
     fn flush_requested(&self) -> Option<u64> {
         let requested = self.shared.flush_requested.load(Ordering::Acquire);
         (requested != self.flushes_seen).then_some(requested)
@@ -332,6 +360,7 @@ impl DeckOutput {
 }
 
 struct Playing {
+    load_id: u64,
     path: PathBuf,
     seek_points: Option<Arc<SeekPoints>>,
     source: Source,
@@ -430,7 +459,7 @@ struct DecodeThread {
 #[derive(Default)]
 struct Queued {
     load: Option<(u64, PathBuf, Option<Arc<SeekPoints>>)>,
-    seek: Option<(Duration, SeekMode)>,
+    seek: Option<Seek>,
     stop: bool,
 }
 
@@ -439,10 +468,10 @@ impl Queued {
         match command {
             Command::Load(load_id, path, seek_points) => {
                 self.load = Some((load_id, path, seek_points));
-                // A seek sent before the load was for the old song.
-                self.seek = None;
+                // A seek for the newest load sent before this one was for the old song.
+                self.seek = self.seek.filter(|seek| seek.load_id.is_some());
             }
-            Command::Seek(position, mode) => self.seek = Some((position, mode)),
+            Command::Seek(seek) => self.seek = Some(seek),
             Command::Stop => self.stop = true,
         }
     }
@@ -459,8 +488,8 @@ impl DecodeThread {
                 self.load(load_id, path, seek_points);
                 continue;
             }
-            if let Some((position, mode)) = self.queued.seek.take() {
-                self.seek(position, mode);
+            if let Some(seek) = self.queued.seek.take() {
+                self.seek(seek);
                 continue;
             }
             let command = if self.shared.at_end.load(Ordering::Relaxed) {
@@ -484,8 +513,9 @@ impl DecodeThread {
         let read_gate = Arc::clone(&self.read_gate);
         let deck_busy = read_gate.deck_busy();
         let was_ready = self.shared.ready.swap(false, Ordering::AcqRel);
-        let started = panic::catch_unwind(AssertUnwindSafe(|| self.start(&path, seek_points)))
-            .unwrap_or(Err(LoadError::Corrupt));
+        let started =
+            panic::catch_unwind(AssertUnwindSafe(|| self.start(load_id, &path, seek_points)))
+                .unwrap_or(Err(LoadError::Corrupt));
         let (next, first) = match started {
             Ok(Some(started)) => started,
             Ok(None) => {
@@ -532,11 +562,13 @@ impl DecodeThread {
     /// newer load or a stop cancelled the load.
     fn start(
         &mut self,
+        load_id: u64,
         path: &Path,
         seek_points: Option<Arc<SeekPoints>>,
     ) -> Result<Option<(Playing, Vec<f32>)>, LoadError> {
         let source = open(&self.opener, path)?;
         let mut playing = Playing {
+            load_id,
             path: path.to_path_buf(),
             seek_points,
             converter: ToEngineFormat::new(source.sample_rate),
@@ -549,7 +581,8 @@ impl DecodeThread {
             while let Ok(command) = self.commands.try_recv() {
                 self.queued.add(command);
             }
-            // A seek waits for the load: it is for the new song.
+            // A seek waits for the load: it is for the new song, or for the one it takes the
+            // place of.
             if self.queued.load.is_some() || self.queued.stop {
                 return Ok(None);
             }
@@ -575,7 +608,11 @@ impl DecodeThread {
             if !held {
                 return true;
             }
-            if self.wants_data() {
+            if let Some(seek) = self.queued.seek.take_if(|seek| seek.load_id.is_some()) {
+                self.seek(seek);
+                // The load that waits still runs.
+                self.shared.ready.store(false, Ordering::Release);
+            } else if self.wants_data() {
                 self.read_ahead();
             } else {
                 thread::sleep(SYNC_WAIT);
@@ -583,10 +620,17 @@ impl DecodeThread {
         }
     }
 
-    fn seek(&mut self, position: Duration, mode: SeekMode) {
+    fn seek(&mut self, seek: Seek) {
         let Some(playing) = &mut self.playing else {
             return;
         };
+        // A newer load has taken the place of the song the seek is for.
+        if let Some(load_id) = seek.load_id
+            && load_id != playing.load_id
+        {
+            return;
+        }
+        let Seek { position, mode, .. } = seek;
         let read_gate = Arc::clone(&self.read_gate);
         let deck_busy = read_gate.deck_busy();
         self.shared.at_end.store(false, Ordering::Release);

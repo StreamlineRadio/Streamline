@@ -142,6 +142,31 @@ pub fn clear_spots(conn: &Connection, target_folder_id: &str) -> Result<usize, E
     )?)
 }
 
+/// Where the next items of the import go in its target list: after the last entry it added,
+/// else above the entry below the line, else at the bottom. An entry that is not in the target
+/// list counts as gone.
+pub fn spot_position(conn: &Connection, import: &PendingImport) -> Result<i64, Error> {
+    let position_of = |entry_id: Option<i64>| -> Result<Option<i64>, Error> {
+        let Some(entry_id) = entry_id else {
+            return Ok(None);
+        };
+        Ok(conn
+            .query_row(
+                "SELECT position FROM folder_entries WHERE id = ?1 AND folder_id = ?2",
+                params![entry_id, import.target_folder_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    };
+    if let Some(position) = position_of(import.last_entry_id)? {
+        return Ok(position + 1);
+    }
+    if let Some(position) = position_of(import.before_entry_id)? {
+        return Ok(position);
+    }
+    crate::folder_entries::count(conn, &import.target_folder_id)
+}
+
 /// Points the imports into `from_folder_id`, and the folders on disk that became it, at
 /// `to_folder_id`, for a merge that is about to delete `from_folder_id`.
 pub fn follow_merge(
@@ -456,6 +481,30 @@ mod tests {
         );
         assert_eq!(spot(&conn, into_all), (Some(all[0]), None));
         assert_eq!(clear_spots(&conn, "nope").unwrap(), 0);
+    }
+
+    #[test]
+    fn the_next_items_go_after_the_last_added_entry_else_above_the_line_else_at_the_bottom() {
+        let (_dir, conn) = test_db();
+        add_folder(&conn, "pop");
+        let entries = add_entries(&conn, "pop", 4);
+        let other = add_entries(&conn, ALL_MEDIA, 1);
+        let id = create(&conn, "pop", false, Some(entries[1]), &[picked("/a", None)]).unwrap();
+        let position =
+            |conn: &Connection| spot_position(conn, &get(conn, id).unwrap().unwrap()).unwrap();
+        assert_eq!(position(&conn), 1);
+
+        save_progress(&conn, id, "/a/1.mp3", Some(entries[2])).unwrap();
+        assert_eq!(position(&conn), 3);
+
+        folder_entries::move_to(&conn, "pop", &[entries[2]], 0).unwrap();
+        assert_eq!(position(&conn), 1);
+
+        save_progress(&conn, id, "/a/2.mp3", Some(other[0])).unwrap();
+        assert_eq!(position(&conn), 2, "an entry of another list is no spot");
+
+        folder_entries::remove(&conn, "pop", &[entries[1]]).unwrap();
+        assert_eq!(position(&conn), 3);
     }
 
     #[test]

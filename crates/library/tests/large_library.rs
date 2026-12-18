@@ -6,15 +6,19 @@
 //!
 //! It isn't a CI check, because shared runners are too uneven for time limits.
 
+use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
 use streamline_core::pool::BackgroundPool;
-use streamline_core::store::Store;
+use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
 use streamline_db::Writer;
 use streamline_db::folder_entries::{SortDirection, SortField};
 use streamline_db::folders::ALL_MEDIA;
-use streamline_library::{Library, PAGE_SIZE, ReadGate, SearchQuery};
+use streamline_library::{
+    ImportRequest, LIBRARY_INSTANCE, Library, PAGE_SIZE, PickedPath, ReadGate, SearchQuery,
+};
 
 const SIZE: u32 = 100_000;
 
@@ -63,10 +67,11 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
     let path = dir.path().join("streamline.db");
     let seeded = streamline_db::open(&path).unwrap();
     seeded.execute_batch(SEED).unwrap();
+    let store = Arc::new(Store::new(1));
     let library = Library::new(
         streamline_db::open(&path).unwrap(),
         Arc::new(Writer::spawn(seeded)),
-        Arc::new(Store::new(1)),
+        Arc::clone(&store),
         BackgroundPool::new(),
         Arc::new(ReadGate::new()),
     )
@@ -139,4 +144,59 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
     );
     assert_eq!(added.len(), 200);
     assert_eq!(library.page(&query("", 0)).unwrap().total, SIZE + 200);
+
+    let music = dir.path().join("music");
+    fs::create_dir(&music).unwrap();
+    for number in 0..200 {
+        fs::write(music.join(format!("{number:03}.mp3")), b"audio").unwrap();
+    }
+    let top = library.page(&query("", 0)).unwrap().items[0].entry_id;
+    let subscription = store.subscribe(QUEUE_CAPACITY);
+    timed(
+        "add 200 files from disk at the top, from the click until they are in",
+        Duration::from_millis(500),
+        || {
+            library
+                .import(ImportRequest {
+                    target_folder_id: ALL_MEDIA.to_owned(),
+                    before_entry_id: Some(top),
+                    keep_subfolders: false,
+                    paths: vec![PickedPath {
+                        path: music.to_str().unwrap().to_owned(),
+                        choice: None,
+                    }],
+                })
+                .unwrap();
+            wait_until_imports_done(&subscription);
+        },
+    );
+    let below = library.page(&query("", 200)).unwrap();
+    assert_eq!(below.total, SIZE + 400);
+    assert_eq!(below.items[0].entry_id, top);
+}
+
+/// Waits until the list of adds in the store was not empty and then is.
+fn wait_until_imports_done(subscription: &Subscription) {
+    let mut seen = false;
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            loop {
+                for message in subscription.messages().await {
+                    if let StoreMessage::Patch {
+                        instance, changes, ..
+                    } = message
+                        && instance == LIBRARY_INSTANCE
+                        && let Some(Value::Array(imports)) = changes.get("imports")
+                    {
+                        if !imports.is_empty() {
+                            seen = true;
+                        } else if seen {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
 }

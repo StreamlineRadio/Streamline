@@ -117,7 +117,7 @@ impl Library {
     }
 }
 
-fn trimmed_name(name: &str) -> Result<String, Error> {
+pub(crate) fn trimmed_name(name: &str) -> Result<String, Error> {
     match name.trim() {
         "" => Err(Error::FolderNameEmpty),
         name => Ok(name.to_owned()),

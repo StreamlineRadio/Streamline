@@ -1,0 +1,2584 @@
+//! Adding files and folders: a one-off import of the paths the user picked into a list, at a
+//! spot. It collects their supported files in path order, reads the tags on the background pool
+//! and writes batches through the DB writer. Each batch also saves how far the add has come, so
+//! an add that a quit cut off goes on at the next start. Adds run one at a time, the oldest
+//! first.
+
+use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, DirEntry, Metadata};
+use std::io;
+use std::iter;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{self, AtomicBool};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use streamline_core::pool::{CancelToken, Lane, QueueFull, QueuePlace};
+use streamline_db::folders::{self, ALL_MEDIA, Folder, NameSortKey};
+use streamline_db::pending_imports::{
+    self, FolderChoice, ImportedFolder, PendingImport, PickedPath,
+};
+use streamline_db::songs::{self, Song};
+use streamline_db::{Connection, Error, folder_entries, song_id};
+use streamline_media::read_metadata;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use crate::folders::trimmed_name;
+use crate::{
+    Changed, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, ReadGate, Shared, UndoChange, millis,
+    now_millis,
+};
+
+/// The extensions the decoders play.
+const SUPPORTED_EXTENSIONS: [&str; 7] = ["mp3", "aac", "m4a", "flac", "ogg", "opus", "wav"];
+
+/// Files per write. One write is one transaction.
+const BATCH_SIZE: usize = 200;
+
+/// Writes of one add that wait in the writer queue. The add reads on once one is committed.
+const BATCHES_IN_FLIGHT: usize = 2;
+
+const FIRST_RETRY: Duration = Duration::from_millis(10);
+const LAST_RETRY: Duration = Duration::from_secs(1);
+
+/// The pool key of the job that runs the adds.
+const RUNNER_KEY: &str = "library-imports";
+
+/// The most adds that run or wait. A new add past it is refused with [`QueueFull`].
+const QUEUED_IMPORTS_LIMIT: usize = 256;
+
+type Committed = oneshot::Receiver<Result<(), Error>>;
+
+/// An add by the user: the files and folders they picked, and where they land.
+#[derive(Debug, Clone)]
+pub struct ImportRequest {
+    /// The list the items land in: All media, or a folder. Items that land in a folder also go
+    /// to the bottom of All media.
+    pub target_folder_id: String,
+    /// The entry below the line the user dropped at, or `None` for the bottom, as the add
+    /// buttons do. An entry that is no longer in the list also means the bottom.
+    pub before_entry_id: Option<i64>,
+    /// The checkbox "Keep the subfolders as folders".
+    pub keep_subfolders: bool,
+    /// With a choice for each picked folder that [`Library::folder_clashes`] listed.
+    pub paths: Vec<PickedPath>,
+}
+
+/// A picked folder whose name a folder in the target already has, or an earlier picked folder
+/// gets, ignoring capitals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderClash {
+    pub path: String,
+    /// The name of the folder that is there, or of the earlier picked folder.
+    pub name: String,
+    /// The first free numbered name, such as `Pop (1)`.
+    pub new_name: String,
+    /// False when the folder that is there is All media, which is never merged into.
+    pub can_merge: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    #[error(transparent)]
+    Db(#[from] Error),
+    #[error(transparent)]
+    QueueFull(#[from] QueueFull),
+    /// A picked file or folder can't be read. The message leaves the path out, so it never
+    /// ends up in a log.
+    #[error("a picked file or folder can't be read: {reason}")]
+    Unreadable { path: String, reason: String },
+}
+
+/// The adds that run or wait, and the job that runs them.
+#[derive(Default)]
+pub(crate) struct Imports {
+    /// In the order they run.
+    queue: Vec<Progress>,
+    /// Whether the job that runs the adds is queued or runs.
+    runner: bool,
+    /// The add that runs, with the flag that "Stop" sets.
+    running: Option<(i64, Arc<AtomicBool>)>,
+}
+
+struct Progress {
+    import_id: i64,
+    state: State,
+    total: Option<usize>,
+    done: usize,
+    already_there: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Waiting,
+    Adding,
+    /// A picked path wasn't there. The next start tries again.
+    DiskMissing,
+    /// A batch couldn't be written. The next start tries again.
+    Failed,
+}
+
+impl State {
+    fn name(self) -> &'static str {
+        match self {
+            State::Waiting => "waiting",
+            State::Adding => "adding",
+            State::DiskMissing => "diskMissing",
+            State::Failed => "failed",
+        }
+    }
+}
+
+impl Imports {
+    fn progress(&mut self, import_id: i64) -> Option<&mut Progress> {
+        self.queue
+            .iter_mut()
+            .find(|progress| progress.import_id == import_id)
+    }
+
+    fn json(&self) -> Value {
+        self.queue
+            .iter()
+            .map(|progress| {
+                json!({
+                    "id": progress.import_id,
+                    "state": progress.state.name(),
+                    "total": progress.total,
+                    "done": progress.done,
+                    "alreadyThere": progress.already_there,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Publishes `fields` with the adds as they are now.
+fn publish(shared: &Shared, imports: &Imports, mut fields: Map<String, Value>) {
+    fields.insert("imports".to_owned(), imports.json());
+    shared
+        .store
+        .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
+        .expect("the library fields match the library interface");
+}
+
+impl Library {
+    /// The picked folders whose name a folder in the target has already, or an earlier picked
+    /// folder has, for the question "Merge" or a new numbered name. Folders from the target All
+    /// media land at the top of the tree, where All media itself has its name. Paths that are
+    /// not folders are left out.
+    pub fn folder_clashes(
+        &self,
+        target_folder_id: &str,
+        paths: &[String],
+    ) -> Result<Vec<FolderClash>, Error> {
+        // Before the reader is taken, so a slow disk doesn't hold up pages and searches.
+        let picked_folders: Vec<(&String, String)> = paths
+            .iter()
+            .filter(|path| Path::new(path).is_dir())
+            .filter_map(|path| Some((path, folder_name(Path::new(path))?)))
+            .collect();
+        let reader = self.reader();
+        let parent_id = parent_of(target_folder_id);
+        let mut new_names = HashSet::new();
+        let mut first_names: HashMap<String, String> = HashMap::new();
+        let mut clashes = Vec::new();
+        for (path, name) in picked_folders {
+            new_names.insert(folders::name_key(&name));
+            let earlier_name = match first_names.entry(folders::name_key(&name)) {
+                Entry::Occupied(first) => Some(first.get().clone()),
+                Entry::Vacant(slot) => {
+                    slot.insert(name.clone());
+                    None
+                }
+            };
+            let (name_there, can_merge) = match (
+                folders::find_child(&reader, parent_id, &name)?,
+                earlier_name,
+            ) {
+                (Some(existing), _) => (existing.name, existing.id != ALL_MEDIA),
+                (None, Some(earlier_name)) => (earlier_name, true),
+                (None, None) => continue,
+            };
+            clashes.push(FolderClash {
+                path: path.clone(),
+                new_name: free_name(&reader, parent_id, &name, &mut new_names)?,
+                can_merge,
+                name: name_there,
+            });
+        }
+        Ok(clashes)
+    }
+
+    /// Adds the picked files and folders on the background pool, and returns the id of the
+    /// add. Its progress is in the store under `imports`. With the checkbox, each picked folder
+    /// becomes a folder, as do its subfolders with audio; a clash (a folder in the target with
+    /// its name, or an earlier pick of it) without a choice gets the first free numbered name.
+    /// The choices are saved with the add, so it never asks again.
+    ///
+    /// A picked path that can't be read refuses the whole add with
+    /// [`ImportError::Unreadable`], and merging into All media is refused with
+    /// [`Error::FolderNameOfAllMedia`]. A full writer queue refuses it with
+    /// [`Error::WriterFull`], and a full background queue or 256 adds that run or wait with
+    /// [`QueueFull`]; then nothing is saved.
+    pub fn import(&self, request: ImportRequest) -> Result<i64, ImportError> {
+        let is_folder = request
+            .paths
+            .iter()
+            .map(|picked| {
+                readable(&picked.path).map_err(|err| ImportError::Unreadable {
+                    path: picked.path.clone(),
+                    reason: err.to_string(),
+                })
+            })
+            .collect::<Result<Vec<bool>, _>>()?;
+        if self.shared.imports().queue.len() >= QUEUED_IMPORTS_LIMIT {
+            return Err(QueueFull.into());
+        }
+        let place = self.pool.reserve(Lane::Bulk)?;
+        let import_id = self.change(move |conn| {
+            let ImportRequest {
+                target_folder_id,
+                before_entry_id,
+                keep_subfolders,
+                paths,
+            } = request;
+            folders::get(conn, &target_folder_id)?.ok_or(Error::FolderNotFound)?;
+            let parent_id = parent_of(&target_folder_id);
+            let mut taken_names = HashSet::new();
+            let mut saved = Vec::with_capacity(paths.len());
+            for (picked, is_folder) in paths.into_iter().zip(is_folder) {
+                let choice = if keep_subfolders && is_folder {
+                    saved_choice(conn, parent_id, &picked, &mut taken_names)?
+                } else {
+                    None
+                };
+                saved.push(PickedPath {
+                    path: picked.path,
+                    choice,
+                });
+            }
+            merge_into_earlier_picks(&mut saved);
+            let before_entry_id = match before_entry_id {
+                Some(entry_id) if is_entry_of(conn, &target_folder_id, entry_id)? => Some(entry_id),
+                _ => None,
+            };
+            let import_id = pending_imports::create(
+                conn,
+                &target_folder_id,
+                keep_subfolders,
+                before_entry_id,
+                &saved,
+            )?;
+            Ok(Changed::lists(import_id, Vec::new()))
+        })?;
+        self.enqueue([import_id], place);
+        Ok(import_id)
+    }
+
+    /// Goes on with the adds that a quit cut off. Call it once after the start. They run after
+    /// the adds made before them.
+    pub fn continue_imports(&self) -> Result<(), ImportError> {
+        let place = self.pool.reserve(Lane::Bulk)?;
+        let import_ids: Vec<i64> = pending_imports::list(&self.reader())?
+            .into_iter()
+            .map(|import| import.id)
+            .collect();
+        self.enqueue(import_ids, place);
+        Ok(())
+    }
+
+    /// "Stop": forgets the add, also one that waits for its disk. What it already added stays.
+    /// The add that runs writes nothing after this. A full writer queue refuses it with
+    /// [`Error::WriterFull`], and the add goes on.
+    pub fn stop_import(&self, import_id: i64) -> Result<(), Error> {
+        self.change(move |conn| {
+            pending_imports::delete(conn, import_id)?;
+            Ok(Changed::lists((), Vec::new()))
+        })?;
+        let mut imports = self.shared.imports();
+        if let Some((running_id, stop)) = &imports.running
+            && *running_id == import_id
+        {
+            stop.store(true, atomic::Ordering::Release);
+        }
+        imports
+            .queue
+            .retain(|progress| progress.import_id != import_id);
+        publish(&self.shared, &imports, Map::new());
+        Ok(())
+    }
+
+    /// Puts the adds in the queue as waiting, and starts the job that runs them on `place`
+    /// unless it runs already.
+    fn enqueue(&self, import_ids: impl IntoIterator<Item = i64>, place: QueuePlace<'_>) {
+        let mut imports = self.shared.imports();
+        for import_id in import_ids {
+            if imports.progress(import_id).is_none() {
+                let index = imports
+                    .queue
+                    .partition_point(|progress| progress.import_id < import_id);
+                imports.queue.insert(
+                    index,
+                    Progress {
+                        import_id,
+                        state: State::Waiting,
+                        total: None,
+                        done: 0,
+                        already_there: 0,
+                    },
+                );
+            }
+        }
+        let waiting = imports
+            .queue
+            .iter()
+            .any(|progress| progress.state == State::Waiting);
+        if waiting && !imports.runner {
+            imports.runner = true;
+            let shared = Arc::clone(&self.shared);
+            place.submit(RUNNER_KEY, move |cancel| run_imports(&shared, cancel));
+        }
+        publish(&self.shared, &imports, Map::new());
+    }
+}
+
+/// Where folders made for the target go: into it, or at the top of the tree for All media.
+fn parent_of(target_folder_id: &str) -> Option<&str> {
+    (target_folder_id != ALL_MEDIA).then_some(target_folder_id)
+}
+
+/// The name a folder on disk gets as a folder: its own, without spaces at its ends. `None` when
+/// nothing is left.
+fn folder_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The first of `base (1)`, `base (2)` and on that no folder in `parent_id` has and that is
+/// not in `taken`, which gets its key.
+fn free_name(
+    conn: &Connection,
+    parent_id: Option<&str>,
+    base: &str,
+    taken: &mut HashSet<String>,
+) -> Result<String, Error> {
+    let mut number = 1;
+    loop {
+        let name = format!("{base} ({number})");
+        let key = folders::name_key(&name);
+        if !taken.contains(&key) && folders::find_child(conn, parent_id, &name)?.is_none() {
+            taken.insert(key);
+            return Ok(name);
+        }
+        number += 1;
+    }
+}
+
+/// The choice saved for a picked folder: the one given, or for a clash without one the first
+/// free numbered name. A clash is a folder in the parent with its name, or an earlier pick that
+/// takes it, as `taken_names` lists. Merging into All media is refused.
+fn saved_choice(
+    conn: &Connection,
+    parent_id: Option<&str>,
+    picked: &PickedPath,
+    taken_names: &mut HashSet<String>,
+) -> Result<Option<FolderChoice>, Error> {
+    let Some(name) = folder_name(Path::new(&picked.path)) else {
+        return Ok(None);
+    };
+    let existing = folders::find_child(conn, parent_id, &name)?;
+    let taken = taken_names.contains(&folders::name_key(&name));
+    let choice = match &picked.choice {
+        Some(FolderChoice::Merge)
+            if existing
+                .as_ref()
+                .is_some_and(|folder| folder.id == ALL_MEDIA) =>
+        {
+            return Err(Error::FolderNameOfAllMedia);
+        }
+        Some(FolderChoice::Merge) => Some(FolderChoice::Merge),
+        Some(FolderChoice::Name(chosen)) => Some(FolderChoice::Name(trimmed_name(chosen)?)),
+        None if existing.is_some() || taken => Some(FolderChoice::Name(free_name(
+            conn,
+            parent_id,
+            &name,
+            taken_names,
+        )?)),
+        None => None,
+    };
+    let takes = match &choice {
+        Some(FolderChoice::Name(chosen)) => chosen,
+        _ => &name,
+    };
+    taken_names.insert(folders::name_key(takes));
+    Ok(choice)
+}
+
+/// A pick without a choice merges when a later pick of its name merges into it, so the two end
+/// up in one folder whichever of them gets its folder first.
+fn merge_into_earlier_picks(saved: &mut [PickedPath]) {
+    let merged: HashSet<String> = saved
+        .iter()
+        .filter(|picked| picked.choice == Some(FolderChoice::Merge))
+        .filter_map(|picked| folder_name(Path::new(&picked.path)))
+        .map(|name| folders::name_key(&name))
+        .collect();
+    for picked in saved.iter_mut().filter(|picked| picked.choice.is_none()) {
+        let name = folder_name(Path::new(&picked.path)).map(|name| folders::name_key(&name));
+        if name.is_some_and(|name| merged.contains(&name)) {
+            picked.choice = Some(FolderChoice::Merge);
+        }
+    }
+}
+
+/// Whether the picked path is a folder. A path that can't be read fails with the reason.
+fn readable(path: &str) -> io::Result<bool> {
+    let metadata = fs::metadata(path)?;
+    if metadata.is_dir() {
+        fs::read_dir(path)?;
+    } else {
+        fs::File::open(path)?;
+    }
+    Ok(metadata.is_dir())
+}
+
+fn is_entry_of(conn: &Connection, folder_id: &str, entry_id: i64) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM folder_entries WHERE id = ?1 AND folder_id = ?2)",
+        (entry_id, folder_id),
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether the folder's list holds the song.
+fn holds(conn: &Connection, folder_id: &str, song_id: &str) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM folder_entries WHERE song_id = ?1 AND folder_id = ?2)",
+        [song_id, folder_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// What ends an add early: the pool shutting down, or "Stop".
+struct Halt<'a> {
+    cancel: &'a CancelToken,
+    stop: &'a AtomicBool,
+}
+
+impl Halt<'_> {
+    fn is_set(&self) -> bool {
+        self.cancel.is_cancelled() || self.stop.load(atomic::Ordering::Acquire)
+    }
+}
+
+/// How a run of an add ended.
+enum Outcome {
+    /// It added everything, or it is gone: stopped, or its target folder was deleted.
+    Done,
+    DiskMissing,
+    Failed,
+    /// The pool shuts down. The next start goes on with it.
+    Interrupted,
+}
+
+/// Runs the waiting adds one at a time, the oldest first, until none waits.
+fn run_imports(shared: &Shared, cancel: &CancelToken) {
+    loop {
+        let stop = Arc::new(AtomicBool::new(false));
+        let import_id = {
+            let mut imports = shared.imports();
+            let next = imports
+                .queue
+                .iter()
+                .position(|progress| progress.state == State::Waiting);
+            let Some(index) = next.filter(|_| !cancel.is_cancelled()) else {
+                imports.runner = false;
+                return;
+            };
+            let progress = &mut imports.queue[index];
+            progress.state = State::Adding;
+            let import_id = progress.import_id;
+            imports.running = Some((import_id, Arc::clone(&stop)));
+            publish(shared, &imports, Map::new());
+            import_id
+        };
+        let halt = Halt {
+            cancel,
+            stop: &stop,
+        };
+        let outcome = add(shared, import_id, &halt).unwrap_or_else(|err| {
+            tracing::warn!(%err, "adding files stopped");
+            Outcome::Failed
+        });
+        let mut imports = shared.imports();
+        imports.running = None;
+        let state = match outcome {
+            Outcome::Done => {
+                imports
+                    .queue
+                    .retain(|progress| progress.import_id != import_id);
+                None
+            }
+            Outcome::DiskMissing => Some(State::DiskMissing),
+            Outcome::Failed => Some(State::Failed),
+            Outcome::Interrupted => None,
+        };
+        if let Some(state) = state
+            && let Some(progress) = imports.progress(import_id)
+        {
+            progress.state = state;
+        }
+        publish(shared, &imports, Map::new());
+    }
+}
+
+/// Adds the files of the add that are not added yet, after `done_through`.
+fn add(shared: &Shared, import_id: i64, halt: &Halt<'_>) -> Result<Outcome, Error> {
+    let Some(import) = pending_imports::get(&shared.reader(), import_id)? else {
+        return Ok(Outcome::Done);
+    };
+    let files = match collect(&import.paths, &shared.read_gate, halt) {
+        Ok(files) => files,
+        Err(err) => {
+            tracing::warn!(%err, "a disk with files to add isn't there");
+            return Ok(Outcome::DiskMissing);
+        }
+    };
+    let done_through = import.done_through.as_deref().map(Path::new);
+    let done = files.partition_point(|file| {
+        done_through
+            .is_some_and(|done_through| path_order(Path::new(&file.path), done_through).is_le())
+    });
+    update(shared, import_id, |progress| {
+        progress.total = Some(files.len());
+        progress.done = done;
+    });
+    let mut batches = Batches::new(shared, import_id, halt, import.done_through.clone());
+    let queued = batches.queue_all(&files[done..]);
+    // The batches in the queue commit also when a later one fails, so their progress counts.
+    batches.wait_for_commits();
+    queued?;
+    Ok(batches.outcome())
+}
+
+fn update(shared: &Shared, import_id: i64, change: impl FnOnce(&mut Progress)) {
+    let mut imports = shared.imports();
+    if let Some(progress) = imports.progress(import_id) {
+        change(progress);
+    }
+    publish(shared, &imports, Map::new());
+}
+
+struct FoundFile {
+    path: String,
+    size: i64,
+    mtime: i64,
+    /// The index of the picked path it was found under.
+    root: usize,
+}
+
+/// The supported files of the picked paths, each once, in path order. Fails when a picked path
+/// isn't there. A folder or file under it that can't be read is skipped.
+fn collect(
+    paths: &[PickedPath],
+    read_gate: &ReadGate,
+    halt: &Halt<'_>,
+) -> io::Result<Vec<FoundFile>> {
+    let mut files = Vec::new();
+    'picked: for (root, picked) in paths.iter().enumerate() {
+        let mut folders = Vec::new();
+        read_gate.read(|| add_picked(&picked.path, root, &mut folders, &mut files))?;
+        while let Some(folder) = folders.pop() {
+            if halt.is_set() {
+                break 'picked;
+            }
+            if let Err(err) = read_gate.read(|| list(&folder, root, &mut folders, &mut files)) {
+                tracing::warn!(%err, "adding files skipped a folder it can't read");
+            }
+        }
+    }
+    files.sort_by(|file, other| path_order(Path::new(&file.path), Path::new(&other.path)));
+    files.dedup_by(|file, kept| file.path == kept.path);
+    Ok(files)
+}
+
+/// The order files are added in: part by part, each part in [`NameSortKey`] order as the tree
+/// lists names, so "Track 2" comes before "Track 10". Parts that only differ in capitals or
+/// accent forms go by their bytes.
+fn path_order(path: &Path, other: &Path) -> Ordering {
+    let mut parts = path.components();
+    let mut other_parts = other.components();
+    loop {
+        match (parts.next(), other_parts.next()) {
+            (Some(part), Some(other_part)) if part == other_part => {}
+            (Some(part), Some(other_part)) => {
+                let key = NameSortKey::new(&part.as_os_str().to_string_lossy());
+                let other_key = NameSortKey::new(&other_part.as_os_str().to_string_lossy());
+                return key.cmp(&other_key).then_with(|| part.cmp(&other_part));
+            }
+            (part, other_part) => return part.is_some().cmp(&other_part.is_some()),
+        }
+    }
+}
+
+/// Adds the picked path: a folder to list, or a supported file.
+fn add_picked(
+    path: &str,
+    root: usize,
+    folders: &mut Vec<PathBuf>,
+    files: &mut Vec<FoundFile>,
+) -> io::Result<()> {
+    let metadata = fs::metadata(path)?;
+    if metadata.is_dir() {
+        folders.push(PathBuf::from(path));
+    } else if metadata.is_file() && is_supported(Path::new(path)) {
+        files.push(found(path.to_owned(), root, &metadata)?);
+    }
+    Ok(())
+}
+
+/// Adds the subfolders and supported files of `folder`. Symlinks are skipped.
+fn list(
+    folder: &Path,
+    root: usize,
+    folders: &mut Vec<PathBuf>,
+    files: &mut Vec<FoundFile>,
+) -> io::Result<()> {
+    add_entries(fs::read_dir(folder)?, root, folders, files);
+    Ok(())
+}
+
+/// An entry that vanished while listing is skipped. Any other entry that can't be read is
+/// skipped with a warning, and the entries after it are still listed.
+fn add_entries(
+    entries: impl Iterator<Item = io::Result<DirEntry>>,
+    root: usize,
+    folders: &mut Vec<PathBuf>,
+    files: &mut Vec<FoundFile>,
+) {
+    for entry in entries {
+        if let Err(err) = entry.and_then(|entry| add_entry(&entry, root, folders, files))
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%err, "adding files skipped an entry it can't read");
+        }
+    }
+}
+
+fn add_entry(
+    entry: &DirEntry,
+    root: usize,
+    folders: &mut Vec<PathBuf>,
+    files: &mut Vec<FoundFile>,
+) -> io::Result<()> {
+    let file_type = entry.file_type()?;
+    let path = entry.path();
+    if file_type.is_dir() {
+        folders.push(path);
+    } else if file_type.is_file() && is_supported(&path) {
+        let metadata = entry.metadata()?;
+        let Ok(path) = path.into_os_string().into_string() else {
+            tracing::warn!("adding files skipped a path that isn't UTF-8");
+            return Ok(());
+        };
+        files.push(found(path, root, &metadata)?);
+    }
+    Ok(())
+}
+
+fn found(path: String, root: usize, metadata: &Metadata) -> io::Result<FoundFile> {
+    Ok(FoundFile {
+        path,
+        size: metadata.len() as i64,
+        mtime: millis(metadata.modified()?),
+        root,
+    })
+}
+
+fn is_supported(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
+        })
+}
+
+/// Size, mtime and missing of the songs at these paths, by path.
+fn known_songs(
+    shared: &Shared,
+    files: &[FoundFile],
+) -> Result<HashMap<String, (i64, i64, bool)>, Error> {
+    let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    let reader = shared.reader();
+    let mut statement = reader.prepare(
+        "SELECT path, file_size, file_mtime, missing FROM songs
+         WHERE path IN (SELECT value FROM json_each(?1))",
+    )?;
+    let songs = statement
+        .query_map([json!(paths).to_string()], |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(songs)
+}
+
+/// A file of a batch, with its song as it is on disk now.
+struct BatchFile {
+    path: String,
+    root: usize,
+    song_id: String,
+    /// `None` when the song is saved as the file is now, so its tags were not read again.
+    song: Option<Song>,
+}
+
+/// The files of `chunk`, with the tags read of those that are new or changed since they were
+/// added. `None` once the add halts.
+fn read(
+    shared: &Shared,
+    chunk: &[FoundFile],
+    added_at: i64,
+    halt: &Halt<'_>,
+) -> Result<Option<Vec<BatchFile>>, Error> {
+    let known = known_songs(shared, chunk)?;
+    let mut files = Vec::with_capacity(chunk.len());
+    for file in chunk {
+        if halt.is_set() {
+            return Ok(None);
+        }
+        let unchanged = known
+            .get(&file.path)
+            .is_some_and(|song| *song == (file.size, file.mtime, false));
+        files.push(BatchFile {
+            path: file.path.clone(),
+            root: file.root,
+            song_id: song_id(&file.path, file.size, file.mtime),
+            song: (!unchanged).then(|| song(file, added_at, &shared.read_gate)),
+        });
+    }
+    Ok(Some(files))
+}
+
+fn song(file: &FoundFile, added_at: i64, read_gate: &ReadGate) -> Song {
+    let metadata = read_gate.read(|| read_metadata(Path::new(&file.path)));
+    Song {
+        id: song_id(&file.path, file.size, file.mtime),
+        path: file.path.clone(),
+        file_size: file.size,
+        file_mtime: file.mtime,
+        title: Some(metadata.title),
+        artist: metadata.artist,
+        album: metadata.album,
+        duration_sec: metadata.duration_sec,
+        sample_rate: metadata.sample_rate,
+        channels: metadata.channels.map(u16::from),
+        bitrate_kbps: metadata.bitrate_kbps,
+        codec: metadata.codec.map(str::to_owned),
+        added_at,
+        last_played_at: None,
+        play_count: 0,
+        missing: false,
+        peaks_key: None,
+        analyzed_at: None,
+    }
+}
+
+/// One write of an add.
+struct Batch {
+    import_id: i64,
+    /// The `done_through` the add has once the batches before this one are written.
+    after: Option<String>,
+    files: Vec<BatchFile>,
+    /// The last batch also forgets the add.
+    last: bool,
+}
+
+enum Written {
+    /// The add is gone: stopped, or its target folder was deleted.
+    Gone,
+    /// A batch before this one was not written.
+    Behind,
+    Added {
+        lists: Vec<String>,
+        tree: Option<Vec<Folder>>,
+        files: usize,
+        already_there: usize,
+    },
+}
+
+/// Saves the batch's songs, entries, folders, spot and `done_through` in one transaction, or
+/// nothing when the add is gone or a batch before it was not written. A file that its list
+/// holds already stays where it is.
+fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
+    let Some(import) = pending_imports::get(conn, batch.import_id)? else {
+        return Ok(Written::Gone);
+    };
+    if import.done_through != batch.after {
+        return Ok(Written::Behind);
+    }
+    for song in batch.files.iter().filter_map(|file| file.song.as_ref()) {
+        songs::upsert(conn, song)?;
+    }
+    let target = import.target_folder_id.as_str();
+    let mut destinations = Destinations {
+        conn,
+        import: &import,
+        known: HashMap::new(),
+        made: false,
+    };
+    let mut at_spot = Vec::new();
+    let mut to_all_media = Vec::new();
+    let mut to_folders: Vec<(String, Vec<String>)> = Vec::new();
+    let mut already_there = 0;
+    for file in &batch.files {
+        let in_library = holds(conn, ALL_MEDIA, &file.song_id)?;
+        if !in_library {
+            if target == ALL_MEDIA {
+                at_spot.push(file.song_id.clone());
+            } else {
+                to_all_media.push(file.song_id.clone());
+            }
+        }
+        match destinations.list_for(file)? {
+            Some(folder_id) if folder_id != ALL_MEDIA => {
+                if holds(conn, &folder_id, &file.song_id)? {
+                    already_there += 1;
+                } else if folder_id == target {
+                    at_spot.push(file.song_id.clone());
+                } else if let Some((_, song_ids)) =
+                    to_folders.iter_mut().find(|(id, _)| *id == folder_id)
+                {
+                    song_ids.push(file.song_id.clone());
+                } else {
+                    to_folders.push((folder_id, vec![file.song_id.clone()]));
+                }
+            }
+            _ if in_library => already_there += 1,
+            _ => {}
+        }
+    }
+    let mut lists = Vec::new();
+    let mut last_entry_id = None;
+    if !at_spot.is_empty() {
+        let position = pending_imports::spot_position(conn, &import)?;
+        last_entry_id = folder_entries::insert(conn, target, position, &at_spot)?
+            .last()
+            .copied();
+        lists.push(target.to_owned());
+    }
+    for (folder_id, song_ids) in iter::once((ALL_MEDIA.to_owned(), to_all_media)).chain(to_folders)
+    {
+        if !song_ids.is_empty() {
+            let bottom = folder_entries::count(conn, &folder_id)?;
+            folder_entries::insert(conn, &folder_id, bottom, &song_ids)?;
+            lists.push(folder_id);
+        }
+    }
+    if batch.last {
+        pending_imports::delete(conn, import.id)?;
+    } else if let Some(file) = batch.files.last() {
+        pending_imports::save_progress(conn, import.id, &file.path, last_entry_id)?;
+    }
+    let tree = if destinations.made {
+        Some(folders::list(conn)?)
+    } else {
+        None
+    };
+    Ok(Written::Added {
+        lists,
+        tree,
+        files: batch.files.len(),
+        already_there,
+    })
+}
+
+/// The folders that the folders on disk became, made as their files come.
+struct Destinations<'a> {
+    conn: &'a Connection,
+    import: &'a PendingImport,
+    /// What the folders on disk became, by folder on disk.
+    known: HashMap<String, ImportedFolder>,
+    made: bool,
+}
+
+impl Destinations<'_> {
+    /// The list the file lands in next to All media: the target, or with the checkbox the
+    /// folder its folder on disk became. `None` when the user deleted that folder, so the file
+    /// only goes to All media.
+    fn list_for(&mut self, file: &BatchFile) -> Result<Option<String>, Error> {
+        let picked = &self.import.paths[file.root];
+        let root = Path::new(&picked.path);
+        let target = &self.import.target_folder_id;
+        if !self.import.keep_subfolders || Path::new(&file.path) == root {
+            return Ok(Some(target.clone()));
+        }
+        let relative = Path::new(&file.path)
+            .parent()
+            .and_then(|folder| folder.strip_prefix(root).ok())
+            .unwrap_or(Path::new(""));
+        // The folders on disk from the picked one down to the file's, with their depth. A
+        // folder on disk without a name keeps its files in the folder above it.
+        let mut levels = Vec::new();
+        let mut disk_folder = root.to_path_buf();
+        for (depth, part) in iter::once(None)
+            .chain(relative.components().map(Some))
+            .enumerate()
+        {
+            if let Some(part) = part {
+                disk_folder.push(part);
+            }
+            if let Some(name) = folder_name(&disk_folder) {
+                levels.push((depth, disk_folder.to_string_lossy().into_owned(), name));
+            }
+        }
+        // The deepest one that became a folder decides, so a made folder that the user moved
+        // out of a deleted one keeps getting its files.
+        let mut parent_id = parent_of(target).map(str::to_owned);
+        let mut first_to_make = 0;
+        for (index, (_, disk_path, _)) in levels.iter().enumerate().rev() {
+            match self.made_folder(disk_path)? {
+                Some(ImportedFolder::Folder(folder_id)) => {
+                    parent_id = Some(folder_id);
+                    first_to_make = index + 1;
+                    break;
+                }
+                Some(ImportedFolder::Gone) => return Ok(None),
+                None => {}
+            }
+        }
+        for (depth, disk_path, name) in &levels[first_to_make..] {
+            let choice = picked.choice.as_ref().filter(|_| *depth == 0);
+            let folder_id = self.make(parent_id.as_deref(), name, choice, *depth == 0)?;
+            pending_imports::set_imported_folder(self.conn, self.import.id, disk_path, &folder_id)?;
+            self.known
+                .insert(disk_path.clone(), ImportedFolder::Folder(folder_id.clone()));
+            parent_id = Some(folder_id);
+        }
+        Ok(Some(parent_id.unwrap_or_else(|| ALL_MEDIA.to_owned())))
+    }
+
+    /// What the folder on disk became, or `None` when it has not become a folder yet.
+    fn made_folder(&mut self, disk_path: &str) -> Result<Option<ImportedFolder>, Error> {
+        if let Some(known) = self.known.get(disk_path) {
+            return Ok(Some(known.clone()));
+        }
+        let made = pending_imports::imported_folder(self.conn, self.import.id, disk_path)?;
+        if let Some(made) = &made {
+            self.known.insert(disk_path.to_owned(), made.clone());
+        }
+        Ok(made)
+    }
+
+    /// The folder that `name` becomes in `parent_id`. A subfolder, or a picked folder the user
+    /// chose to merge, goes into the folder there with that name. Any other gets a new folder,
+    /// with the chosen name, or numbered when the name is taken by now.
+    fn make(
+        &mut self,
+        parent_id: Option<&str>,
+        name: &str,
+        choice: Option<&FolderChoice>,
+        is_picked: bool,
+    ) -> Result<String, Error> {
+        let merge = !is_picked || choice == Some(&FolderChoice::Merge);
+        let existing = folders::find_child(self.conn, parent_id, name)?
+            .filter(|folder| folder.id != ALL_MEDIA);
+        if merge && let Some(existing) = existing {
+            return Ok(existing.id);
+        }
+        let wanted = match choice {
+            Some(FolderChoice::Name(chosen)) => chosen.as_str(),
+            _ => name,
+        };
+        let name = match folders::find_child(self.conn, parent_id, wanted)? {
+            Some(_) => free_name(self.conn, parent_id, name, &mut HashSet::new())?,
+            None => wanted.to_owned(),
+        };
+        let folder = Folder {
+            id: Uuid::new_v4().to_string(),
+            parent_id: parent_id.map(str::to_owned),
+            name,
+            created_at: now_millis(),
+        };
+        folders::create(self.conn, &folder)?;
+        self.made = true;
+        Ok(folder.id)
+    }
+}
+
+/// The writes of one run of an add. At most [`BATCHES_IN_FLIGHT`] wait in the writer queue.
+struct Batches<'a> {
+    shared: &'a Shared,
+    import_id: i64,
+    halt: &'a Halt<'a>,
+    in_flight: VecDeque<InFlight>,
+    /// What `done_through` is once every queued batch is written.
+    done_through: Option<String>,
+    /// False once a batch was not written.
+    all_written: bool,
+    /// The add is gone: stopped, or its target folder was deleted.
+    gone: bool,
+    /// The last batch is written, and the add forgotten.
+    finished: bool,
+}
+
+struct InFlight {
+    committed: Committed,
+    written: oneshot::Receiver<Written>,
+    last: bool,
+}
+
+impl<'a> Batches<'a> {
+    fn new(
+        shared: &'a Shared,
+        import_id: i64,
+        halt: &'a Halt<'a>,
+        done_through: Option<String>,
+    ) -> Self {
+        Self {
+            shared,
+            import_id,
+            halt,
+            in_flight: VecDeque::new(),
+            done_through,
+            all_written: true,
+            gone: false,
+            finished: false,
+        }
+    }
+
+    fn going(&self) -> bool {
+        self.all_written && !self.gone
+    }
+
+    fn outcome(&self) -> Outcome {
+        if self.finished || self.gone || self.halt.stop.load(atomic::Ordering::Acquire) {
+            Outcome::Done
+        } else if self.halt.cancel.is_cancelled() {
+            Outcome::Interrupted
+        } else {
+            Outcome::Failed
+        }
+    }
+
+    /// Reads the files and queues them in batches, until the add halts or a batch was not
+    /// written.
+    fn queue_all(&mut self, files: &[FoundFile]) -> Result<(), Error> {
+        // The last batch also forgets the add, so there is one when nothing is left.
+        let count = files.len().div_ceil(BATCH_SIZE).max(1);
+        let added_at = now_millis();
+        for index in 0..count {
+            if self.halt.is_set() || !self.going() {
+                break;
+            }
+            let chunk = &files[index * BATCH_SIZE..files.len().min((index + 1) * BATCH_SIZE)];
+            let Some(batch_files) = read(self.shared, chunk, added_at, self.halt)? else {
+                break;
+            };
+            self.add(batch_files, index + 1 == count)?;
+        }
+        Ok(())
+    }
+
+    /// Queues a batch of files. The last one also forgets the add.
+    fn add(&mut self, files: Vec<BatchFile>, last: bool) -> Result<(), Error> {
+        let after = self.done_through.clone();
+        if let Some(file) = files.last() {
+            self.done_through = Some(file.path.clone());
+        }
+        let batch = Arc::new(Batch {
+            import_id: self.import_id,
+            after,
+            files,
+            last,
+        });
+        self.queue(&batch)
+    }
+
+    fn wait_for_commits(&mut self) {
+        while let Some(in_flight) = self.in_flight.pop_front() {
+            self.wait_for(in_flight);
+        }
+    }
+
+    fn wait_for(&mut self, in_flight: InFlight) {
+        let written = match in_flight.committed.blocking_recv() {
+            Ok(Ok(())) => in_flight.written.blocking_recv().ok(),
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "a batch of added files failed");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("the DB writer dropped a batch of added files");
+                None
+            }
+        };
+        match written {
+            Some(Written::Added {
+                lists,
+                tree,
+                files,
+                already_there,
+            }) => {
+                self.finished |= in_flight.last;
+                let mut changes = self.shared.changes();
+                let fields = changes.record(UndoChange::Keep, &lists, tree.as_deref());
+                let mut imports = self.shared.imports();
+                if let Some(progress) = imports.progress(self.import_id) {
+                    progress.done += files;
+                    progress.already_there += already_there;
+                }
+                publish(self.shared, &imports, fields);
+            }
+            Some(Written::Gone) => self.gone = true,
+            Some(Written::Behind) | None => self.all_written = false,
+        }
+    }
+
+    /// Queues the batch once fewer than [`BATCHES_IN_FLIGHT`] wait. While the writer queue is
+    /// full, tries again with a growing pause. Does nothing once the add halts.
+    fn queue(&mut self, batch: &Arc<Batch>) -> Result<(), Error> {
+        if self.in_flight.len() == BATCHES_IN_FLIGHT
+            && let Some(oldest) = self.in_flight.pop_front()
+        {
+            self.wait_for(oldest);
+        }
+        let mut pause = FIRST_RETRY;
+        while !self.halt.is_set() {
+            let (sender, written) = oneshot::channel();
+            let queued = Arc::clone(batch);
+            let write = move |conn: &Connection| {
+                let _ = sender.send(write(conn, &queued)?);
+                Ok(())
+            };
+            match self.shared.writer.write(write) {
+                Ok(committed) => {
+                    self.in_flight.push_back(InFlight {
+                        committed,
+                        written,
+                        last: batch.last,
+                    });
+                    return Ok(());
+                }
+                Err(Error::WriterFull) => {
+                    thread::sleep(pause);
+                    pause = (pause * 2).min(LAST_RETRY);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::slice;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    use lofty::config::WriteOptions;
+    use lofty::tag::{Accessor, Tag, TagExt, TagType};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use serde_json::{Value, json};
+    use streamline_core::pool::{BackgroundPool, CancelToken, Lane, QueueFull};
+    use streamline_core::store::StoreMessage;
+    use streamline_db::folders::{self, ALL_MEDIA, Folder};
+    use streamline_db::pending_imports::{self, FolderChoice, PendingImport, PickedPath};
+    use streamline_db::{Error, song_id};
+
+    use super::{
+        BATCH_SIZE, BatchFile, Batches, FoundFile, Halt, ImportError, ImportRequest,
+        QUEUED_IMPORTS_LIMIT, path_order,
+    };
+    use crate::testing::{TestLibrary, block_on, wait};
+    use crate::{FolderClash, LIBRARY_INSTANCE, OnNameClash, SortDirection, SortField, millis};
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/audio")
+            .join(name)
+    }
+
+    fn picked(path: String, choice: Option<FolderChoice>) -> PickedPath {
+        PickedPath { path, choice }
+    }
+
+    fn pending(test: &TestLibrary) -> Vec<PendingImport> {
+        pending_imports::list(&test.reader).unwrap()
+    }
+
+    /// An add into the target that nothing has added from yet.
+    fn pending_import(target_folder_id: &str, paths: Vec<PickedPath>) -> PendingImport {
+        PendingImport {
+            id: 0,
+            target_folder_id: target_folder_id.to_owned(),
+            keep_subfolders: false,
+            done_through: None,
+            before_entry_id: None,
+            last_entry_id: None,
+            paths,
+        }
+    }
+
+    /// Saves an add as a quit leaves it, and returns its id.
+    fn save_pending(test: &TestLibrary, import: PendingImport) -> i64 {
+        let (sender, receiver) = mpsc::channel();
+        test.write(move |conn| {
+            let import_id = pending_imports::create(
+                conn,
+                &import.target_folder_id,
+                import.keep_subfolders,
+                import.before_entry_id,
+                &import.paths,
+            )?;
+            if let Some(done_through) = &import.done_through {
+                pending_imports::save_progress(
+                    conn,
+                    import_id,
+                    done_through,
+                    import.last_entry_id,
+                )?;
+            }
+            sender.send(import_id).unwrap();
+            Ok(())
+        });
+        receiver.recv().unwrap()
+    }
+
+    /// Saves that the add made `folder_id` for the folder on disk.
+    fn save_made_folder(test: &TestLibrary, import_id: i64, disk_path: String, folder_id: &str) {
+        let folder_id = folder_id.to_owned();
+        test.write(move |conn| {
+            pending_imports::set_imported_folder(conn, import_id, &disk_path, &folder_id)
+        });
+    }
+
+    fn folder_named(test: &TestLibrary, parent_id: Option<&str>, name: &str) -> Folder {
+        folders::find_child(&test.reader, parent_id, name)
+            .unwrap()
+            .unwrap_or_else(|| panic!("there is no folder {name}"))
+    }
+
+    /// Each folder of the tree as the names from the top down to it, such as `Pop/Live`.
+    fn tree(test: &TestLibrary) -> Vec<String> {
+        let all = folders::list(&test.reader).unwrap();
+        let mut paths: Vec<String> = all
+            .iter()
+            .map(|folder| {
+                let mut names = vec![folder.name.clone()];
+                let mut parent_id = folder.parent_id.clone();
+                while let Some(id) = parent_id {
+                    let parent = all.iter().find(|folder| folder.id == id).unwrap();
+                    names.push(parent.name.clone());
+                    parent_id = parent.parent_id.clone();
+                }
+                names.reverse();
+                names.join("/")
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Creates `count` files, named by number so that their path order is their number order.
+    fn numbered_files(test: &TestLibrary, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|number| test.create(&format!("{number:04}.mp3"), b"audio"))
+            .collect()
+    }
+
+    fn cancel_token() -> CancelToken {
+        let job = BackgroundPool::new()
+            .submit(Lane::Bulk, "test", |cancel| cancel.clone())
+            .unwrap();
+        block_on(job.join()).unwrap()
+    }
+
+    fn file(test: &TestLibrary, path: &str) -> BatchFile {
+        let found = FoundFile {
+            path: path.to_owned(),
+            size: 5,
+            mtime: 1,
+            root: 0,
+        };
+        BatchFile {
+            path: path.to_owned(),
+            root: 0,
+            song_id: song_id(path, 5, 1),
+            song: Some(super::song(&found, 1, &test.read_gate)),
+        }
+    }
+
+    fn has_done(imports: &[Value], done: usize) -> bool {
+        imports
+            .first()
+            .is_some_and(|progress| progress["done"].as_u64() >= Some(done as u64))
+    }
+
+    fn in_state(imports: &[Value], state: &str) -> bool {
+        imports
+            .first()
+            .is_some_and(|progress| progress["state"] == state)
+    }
+
+    #[test]
+    fn an_add_takes_every_supported_file_and_only_those() {
+        let test = TestLibrary::new();
+        let supported: Vec<String> = [
+            "a.mp3",
+            "b.m4a",
+            "c.aac",
+            "d.FLAC",
+            "e.ogg",
+            "rock/f.opus",
+            "rock/live/g.wav",
+        ]
+        .iter()
+        .map(|name| test.create(name, b"audio"))
+        .collect();
+        test.create("cover.jpg", b"image");
+        test.create("notes.txt", b"text");
+        test.create("rock/mp3", b"no extension");
+
+        test.import_music();
+
+        assert_eq!(test.paths_of(ALL_MEDIA), supported);
+        let path = &supported[0];
+        let mtime = millis(fs::metadata(path).unwrap().modified().unwrap());
+        let song = test.song(path).unwrap();
+        assert_eq!(song.id, song_id(path, 5, mtime));
+        assert_eq!((song.file_size, song.file_mtime), (5, mtime));
+        assert!(!song.missing);
+        assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn an_add_reads_the_tags_and_audio_properties() {
+        let test = TestLibrary::new();
+        let path = test.create("tagged.mp3", &fs::read(fixture("mp3-cbr.mp3")).unwrap());
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title("Test Title".to_owned());
+        tag.set_artist("Test Artist".to_owned());
+        tag.set_album("Test Album".to_owned());
+        tag.save_to_path(&path, WriteOptions::default()).unwrap();
+        let untagged = test.create("untagged.mp3", &fs::read(fixture("mp3-cbr.mp3")).unwrap());
+
+        test.import_music();
+
+        let song = test.song(&path).unwrap();
+        assert_eq!(song.title.as_deref(), Some("Test Title"));
+        assert_eq!(song.artist.as_deref(), Some("Test Artist"));
+        assert_eq!(song.album.as_deref(), Some("Test Album"));
+        assert_eq!(song.codec.as_deref(), Some("MP3"));
+        assert_eq!((song.sample_rate, song.channels), (Some(44_100), Some(2)));
+        assert!((2.9..3.1).contains(&song.duration_sec.unwrap()));
+        assert!(song.bitrate_kbps.is_some());
+        assert_eq!(
+            test.song(&untagged).unwrap().title.as_deref(),
+            Some("untagged")
+        );
+    }
+
+    #[test]
+    fn picked_files_and_folders_land_in_path_order_and_a_second_add_adds_nothing() {
+        let test = TestLibrary::new();
+        for name in ["b/2.mp3", "b/1.mp3", "a.mp3", "c.mp3"] {
+            test.create(name, b"audio");
+        }
+        let request = test.request(ALL_MEDIA, &["c.mp3", "b", "a.mp3"]);
+
+        test.import(request.clone());
+        let entry_ids = test.entry_ids_of(ALL_MEDIA);
+        let progress = test.import(request);
+
+        let expected = ["a.mp3", "b/1.mp3", "b/2.mp3", "c.mp3"].map(|name| test.path(name));
+        assert_eq!(test.paths_of(ALL_MEDIA), expected);
+        assert_eq!(test.entry_ids_of(ALL_MEDIA), entry_ids);
+        assert_eq!(progress["alreadyThere"], 4);
+        assert_eq!(test.library_state()["folders"], json!([]));
+    }
+
+    #[test]
+    fn files_land_in_the_order_the_tree_lists_names() {
+        let test = TestLibrary::new();
+        for name in [
+            "Track 10.mp3",
+            "Track 2.mp3",
+            "c.mp3",
+            "B.mp3",
+            "Live/x.mp3",
+            "a.mp3",
+        ] {
+            test.create(name, b"audio");
+        }
+
+        test.import_music();
+
+        let expected = [
+            "a.mp3",
+            "B.mp3",
+            "c.mp3",
+            "Live/x.mp3",
+            "Track 2.mp3",
+            "Track 10.mp3",
+        ]
+        .map(|name| test.path(name));
+        assert_eq!(test.paths_of(ALL_MEDIA), expected);
+    }
+
+    #[test]
+    fn parts_that_only_differ_in_capitals_are_ordered_by_their_bytes() {
+        assert_eq!(
+            path_order(Path::new("/m/Pop/b.mp3"), Path::new("/m/pop/a.mp3")),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            path_order(Path::new("/m/pop/a.mp3"), Path::new("/m/Pop/b.mp3")),
+            std::cmp::Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn an_add_cut_off_after_track_2_goes_on_with_track_10() {
+        let test = TestLibrary::new();
+        test.create("Track 1.mp3", b"audio");
+        let two = test.create("Track 2.mp3", b"audio");
+        let ten = test.create("Track 10.mp3", b"audio");
+        save_pending(
+            &test,
+            PendingImport {
+                done_through: Some(two),
+                ..pending_import(ALL_MEDIA, vec![picked(test.path(""), None)])
+            },
+        );
+
+        test.continue_imports();
+
+        assert_eq!(test.paths_of(ALL_MEDIA), [ten]);
+    }
+
+    #[test]
+    fn adding_again_reads_only_a_changed_file_and_it_keeps_its_place() {
+        let test = TestLibrary::new();
+        let unchanged = test.create("unchanged.mp3", b"audio");
+        let changed = test.create("changed.mp3", b"audio");
+        test.import_music();
+        let before = test.song(&changed).unwrap();
+        let entry_ids = test.entry_ids_of(ALL_MEDIA);
+        test.write(|conn| {
+            conn.execute("UPDATE songs SET title = 'Edited'", [])?;
+            Ok(())
+        });
+        fs::write(&changed, b"new audio").unwrap();
+
+        test.import_music();
+
+        assert_eq!(
+            test.song(&unchanged).unwrap().title.as_deref(),
+            Some("Edited")
+        );
+        let after = test.song(&changed).unwrap();
+        assert_eq!(after.title.as_deref(), Some("changed"));
+        assert_eq!(after.file_size, 9);
+        assert_ne!(after.id, before.id);
+        assert_eq!(test.entry_ids_of(ALL_MEDIA), entry_ids);
+    }
+
+    #[test]
+    fn an_item_removed_from_the_library_comes_back_with_its_play_count() {
+        let test = TestLibrary::new();
+        let path = test.create("a.mp3", b"audio");
+        test.import_music();
+        test.write(|conn| {
+            conn.execute("UPDATE songs SET play_count = 7", [])?;
+            Ok(())
+        });
+        let removed = test.song(&path).unwrap().id;
+        test.library.remove_from_library(&[removed]).unwrap();
+        assert_eq!(test.paths_of(ALL_MEDIA), Vec::<String>::new());
+
+        test.import_music();
+
+        assert_eq!(test.paths_of(ALL_MEDIA), slice::from_ref(&path));
+        assert_eq!(test.song(&path).unwrap().play_count, 7);
+    }
+
+    #[test]
+    fn an_add_into_a_folder_lands_at_the_line_there_and_at_the_bottom_of_all_media() {
+        let test = TestLibrary::new();
+        let (x, y) = ("/m/x.mp3".to_owned(), "/m/y.mp3".to_owned());
+        let songs = test.add_to_library(&[&x, &y]);
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let entry_ids = test.library.add_entries(&pop, 0, &songs).unwrap();
+        let a = test.create("a.mp3", b"audio");
+        let b = test.create("b.mp3", b"audio");
+
+        test.import(ImportRequest {
+            before_entry_id: Some(entry_ids[1]),
+            ..test.request(&pop, &["b.mp3", "a.mp3"])
+        });
+
+        assert_eq!(
+            test.paths_of(&pop),
+            [x.clone(), a.clone(), b.clone(), y.clone()]
+        );
+        assert_eq!(test.paths_of(ALL_MEDIA), [x, y, a, b]);
+    }
+
+    #[test]
+    fn a_line_at_an_item_of_another_list_adds_at_the_bottom() {
+        let test = TestLibrary::new();
+        let songs = test.add_to_library(&["/m/x.mp3"]);
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let in_pop = test.library.add_entries(&pop, 0, &songs).unwrap();
+        let a = test.create("a.mp3", b"audio");
+
+        test.import(ImportRequest {
+            before_entry_id: Some(in_pop[0]),
+            ..test.request(ALL_MEDIA, &["a.mp3"])
+        });
+
+        assert_eq!(test.paths_of(ALL_MEDIA), ["/m/x.mp3".to_owned(), a]);
+    }
+
+    #[test]
+    fn a_file_already_in_the_list_stays_where_it_is_and_counts_as_already_there() {
+        let test = TestLibrary::new();
+        let a = test.create("a.mp3", b"audio");
+        let b = test.create("b.mp3", b"audio");
+        test.import_music();
+        let c = test.create("c.mp3", b"audio");
+        let top = test.entry_ids_of(ALL_MEDIA)[0];
+
+        let progress = test.import(ImportRequest {
+            before_entry_id: Some(top),
+            ..test.request(ALL_MEDIA, &[""])
+        });
+
+        assert_eq!(test.paths_of(ALL_MEDIA), [c, a, b]);
+        assert_eq!(progress["alreadyThere"], 2);
+        assert_eq!(progress["done"], 3);
+    }
+
+    #[test]
+    fn the_progress_shows_the_count_then_what_is_done_together_with_the_list_change() {
+        let test = TestLibrary::new();
+        for number in 0..3 {
+            test.create(&format!("{number}.mp3"), b"audio");
+        }
+        let subscription = test.subscribe();
+
+        let import_id = test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
+        let mut patches = Vec::new();
+        block_on(async {
+            loop {
+                for message in subscription.messages().await {
+                    if let StoreMessage::Patch {
+                        instance, changes, ..
+                    } = message
+                        && instance == LIBRARY_INSTANCE
+                    {
+                        let done = changes.get("imports") == Some(&json!([]));
+                        patches.push(changes);
+                        if done {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        let progress = |state: &str, total: Value, done: usize| {
+            json!([{
+                "id": import_id,
+                "state": state,
+                "total": total,
+                "done": done,
+                "alreadyThere": 0,
+            }])
+        };
+        let imports: Vec<&Value> = patches
+            .iter()
+            .filter_map(|patch| patch.get("imports"))
+            .collect();
+        assert_eq!(
+            imports,
+            [
+                &progress("waiting", Value::Null, 0),
+                &progress("adding", Value::Null, 0),
+                &progress("adding", json!(3), 0),
+                &progress("adding", json!(3), 3),
+                &json!([]),
+            ]
+        );
+        let added = patches
+            .iter()
+            .find(|patch| patch.get("imports") == Some(&progress("adding", json!(3), 3)))
+            .unwrap();
+        assert!(added.contains_key("revision"), "{added:?}");
+    }
+
+    #[test]
+    fn with_the_checkbox_the_picked_folder_and_its_subfolders_with_audio_become_folders() {
+        let test = TestLibrary::new();
+        let a = test.create("Pop/a.mp3", b"audio");
+        let b = test.create("Pop/Live/b.mp3", b"audio");
+        let c = test.create("Pop/Deep/Deeper/c.mp3", b"audio");
+        test.create("Pop/Empty/notes.txt", b"text");
+        let loose = test.create("loose.mp3", b"audio");
+        let show = test.library.create_folder(None, "Show").unwrap();
+
+        test.import(ImportRequest {
+            keep_subfolders: true,
+            ..test.request(&show, &["Pop", "loose.mp3"])
+        });
+
+        assert_eq!(
+            tree(&test),
+            [
+                "Show",
+                "Show/Pop",
+                "Show/Pop/Deep",
+                "Show/Pop/Deep/Deeper",
+                "Show/Pop/Live"
+            ]
+        );
+        let pop = folder_named(&test, Some(&show), "Pop").id;
+        let deep = folder_named(&test, Some(&pop), "Deep").id;
+        assert_eq!(test.paths_of(&show), slice::from_ref(&loose));
+        assert_eq!(test.paths_of(&pop), slice::from_ref(&a));
+        assert_eq!(
+            test.paths_of(&folder_named(&test, Some(&pop), "Live").id),
+            slice::from_ref(&b)
+        );
+        assert_eq!(test.paths_of(&deep), Vec::<String>::new());
+        assert_eq!(
+            test.paths_of(&folder_named(&test, Some(&deep), "Deeper").id),
+            slice::from_ref(&c)
+        );
+        assert_eq!(test.paths_of(ALL_MEDIA), [loose, a, c, b]);
+    }
+
+    #[test]
+    fn clashing_folders_are_listed_with_a_free_name_and_all_media_is_never_offered_to_merge() {
+        let test = TestLibrary::new();
+        test.library.create_folder(None, "Pop").unwrap();
+        test.library.create_folder(None, "Pop (1)").unwrap();
+        for name in [
+            "Pop/a.mp3",
+            "other/pop/b.mp3",
+            "All Media/c.mp3",
+            "Rock/d.mp3",
+            "e.mp3",
+        ] {
+            test.create(name, b"audio");
+        }
+        let paths = ["Pop", "other/pop", "All Media", "Rock", "e.mp3", "nowhere"]
+            .map(|name| test.path(name));
+
+        let clashes = test.library.folder_clashes(ALL_MEDIA, &paths).unwrap();
+
+        let clash = |path: &String, name: &str, new_name: &str, can_merge| FolderClash {
+            path: path.clone(),
+            name: name.to_owned(),
+            new_name: new_name.to_owned(),
+            can_merge,
+        };
+        assert_eq!(
+            clashes,
+            [
+                clash(&paths[0], "Pop", "Pop (2)", true),
+                clash(&paths[1], "Pop", "pop (3)", true),
+                clash(&paths[2], "All media", "All Media (1)", false),
+            ]
+        );
+        let show = test.library.create_folder(None, "Show").unwrap();
+        assert_eq!(
+            test.library.folder_clashes(&show, &paths).unwrap(),
+            [clash(&paths[1], "Pop", "pop (1)", true)]
+        );
+    }
+
+    #[test]
+    fn a_picked_folder_with_the_name_of_an_earlier_pick_is_listed_when_the_target_has_none() {
+        let test = TestLibrary::new();
+        for name in [
+            "one/Pop/a.mp3",
+            "two/pop/b.mp3",
+            "three/Pop/c.mp3",
+            "Rock/d.mp3",
+        ] {
+            test.create(name, b"audio");
+        }
+        let paths = ["one/Pop", "two/pop", "three/Pop", "Rock"].map(|name| test.path(name));
+
+        let clashes = test.library.folder_clashes(ALL_MEDIA, &paths).unwrap();
+
+        let clash = |path: &String, new_name: &str| FolderClash {
+            path: path.clone(),
+            name: "Pop".to_owned(),
+            new_name: new_name.to_owned(),
+            can_merge: true,
+        };
+        assert_eq!(
+            clashes,
+            [clash(&paths[1], "pop (1)"), clash(&paths[2], "Pop (2)")]
+        );
+    }
+
+    #[test]
+    fn a_suggested_name_is_never_the_name_another_pick_takes() {
+        let test = TestLibrary::new();
+        for name in ["z/Pop (1)/a.mp3", "a/Pop/b.mp3", "b/Pop/c.mp3"] {
+            test.create(name, b"audio");
+        }
+        let paths = ["z/Pop (1)", "a/Pop", "b/Pop"].map(|name| test.path(name));
+
+        let clashes = test.library.folder_clashes(ALL_MEDIA, &paths).unwrap();
+
+        assert_eq!(
+            clashes,
+            [FolderClash {
+                path: paths[2].clone(),
+                name: "Pop".to_owned(),
+                new_name: "Pop (2)".to_owned(),
+                can_merge: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn merging_into_all_media_is_refused_and_a_new_name_is_added() {
+        let test = TestLibrary::new();
+        test.create("All Media/a.mp3", b"audio");
+        let mut request = ImportRequest {
+            keep_subfolders: true,
+            ..test.request(ALL_MEDIA, &["All Media"])
+        };
+        request.paths[0].choice = Some(FolderChoice::Merge);
+
+        let refused = test.library.import(request.clone());
+
+        assert!(
+            matches!(refused, Err(ImportError::Db(Error::FolderNameOfAllMedia))),
+            "{refused:?}"
+        );
+        assert_eq!(pending(&test), []);
+        request.paths[0].choice = Some(FolderChoice::Name("All Media (1)".to_owned()));
+        test.import(request);
+        assert_eq!(tree(&test), ["All Media (1)"]);
+    }
+
+    #[test]
+    fn a_clashing_folder_merges_with_its_subfolders_or_gets_the_chosen_name() {
+        let test = TestLibrary::new();
+        let x = "/m/x.mp3".to_owned();
+        let songs = test.add_to_library(&[&x]);
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let live = test.library.create_folder(Some(&pop), "live").unwrap();
+        test.library.add_entries(&pop, 0, &songs).unwrap();
+        let a = test.create("Pop/a.mp3", b"audio");
+        let b = test.create("Pop/Live/b.mp3", b"audio");
+        let c = test.create("Pop/New/c.mp3", b"audio");
+        let mut merge = ImportRequest {
+            keep_subfolders: true,
+            ..test.request(ALL_MEDIA, &["Pop"])
+        };
+        merge.paths[0].choice = Some(FolderChoice::Merge);
+        let mut numbered = merge.clone();
+        numbered.paths[0].choice = Some(FolderChoice::Name("Pop (1)".to_owned()));
+
+        test.import(merge);
+
+        assert_eq!(tree(&test), ["Pop", "Pop/New", "Pop/live"]);
+        assert_eq!(test.paths_of(&pop), [x, a.clone()]);
+        assert_eq!(test.paths_of(&live), [b]);
+        assert_eq!(
+            test.paths_of(&folder_named(&test, Some(&pop), "New").id),
+            [c]
+        );
+
+        test.import(numbered);
+
+        assert_eq!(
+            tree(&test),
+            [
+                "Pop",
+                "Pop (1)",
+                "Pop (1)/Live",
+                "Pop (1)/New",
+                "Pop/New",
+                "Pop/live"
+            ]
+        );
+        assert_eq!(test.paths_of(&folder_named(&test, None, "Pop (1)").id), [a]);
+    }
+
+    #[test]
+    fn a_clash_without_a_choice_saves_the_first_free_number() {
+        let test = TestLibrary::new();
+        test.library.create_folder(None, "Pop").unwrap();
+        test.create("Pop/a.mp3", b"audio");
+        test.create("b.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+
+        test.library
+            .import(ImportRequest {
+                keep_subfolders: true,
+                ..test.request(ALL_MEDIA, &["Pop", "b.mp3"])
+            })
+            .unwrap();
+        let mut saved = pending(&test);
+        drop(busy);
+        test.wait_until_imports_done(&subscription);
+
+        assert_eq!(saved.len(), 1, "one add is one pending import");
+        assert_eq!(
+            saved.remove(0).paths,
+            [
+                picked(
+                    test.path("Pop"),
+                    Some(FolderChoice::Name("Pop (1)".to_owned()))
+                ),
+                picked(test.path("b.mp3"), None),
+            ]
+        );
+        assert_eq!(tree(&test), ["Pop", "Pop (1)"]);
+    }
+
+    #[test]
+    fn a_second_pick_with_the_same_name_saves_the_first_free_number_without_a_choice() {
+        let test = TestLibrary::new();
+        test.create("one/Pop/a.mp3", b"audio");
+        test.create("two/Pop/b.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+
+        test.library
+            .import(ImportRequest {
+                keep_subfolders: true,
+                ..test.request(ALL_MEDIA, &["one/Pop", "two/Pop"])
+            })
+            .unwrap();
+        let mut saved = pending(&test);
+        drop(busy);
+        test.wait_until_imports_done(&subscription);
+
+        assert_eq!(
+            saved.remove(0).paths,
+            [
+                picked(test.path("one/Pop"), None),
+                picked(
+                    test.path("two/Pop"),
+                    Some(FolderChoice::Name("Pop (1)".to_owned()))
+                ),
+            ]
+        );
+        assert_eq!(tree(&test), ["Pop", "Pop (1)"]);
+    }
+
+    #[test]
+    fn a_second_pick_that_merges_joins_the_first_whichever_gets_its_folder_first() {
+        let test = TestLibrary::new();
+        let first = test.create("z/Pop/a.mp3", b"audio");
+        let second = test.create("a/Pop/b.mp3", b"audio");
+        let mut request = ImportRequest {
+            keep_subfolders: true,
+            ..test.request(ALL_MEDIA, &["z/Pop", "a/Pop"])
+        };
+        request.paths[1].choice = Some(FolderChoice::Merge);
+
+        test.import(request);
+
+        assert_eq!(tree(&test), ["Pop"]);
+        assert_eq!(
+            test.paths_of(&folder_named(&test, None, "Pop").id),
+            [second, first]
+        );
+    }
+
+    #[test]
+    fn a_restart_never_asks_again_and_never_makes_a_second_numbered_folder() {
+        let mut test = TestLibrary::new();
+        test.library.create_folder(None, "Pop").unwrap();
+        let a = test.create("Pop/a.mp3", b"audio");
+        let b = test.create("Pop/b.mp3", b"audio");
+        let numbered = test.library.create_folder(None, "Pop (1)").unwrap();
+        let choice = Some(FolderChoice::Name("Pop (1)".to_owned()));
+        let import_id = save_pending(
+            &test,
+            PendingImport {
+                keep_subfolders: true,
+                done_through: Some(a),
+                ..pending_import(ALL_MEDIA, vec![picked(test.path("Pop"), choice)])
+            },
+        );
+        save_made_folder(&test, import_id, test.path("Pop"), &numbered);
+
+        test.restart();
+        test.continue_imports();
+
+        assert_eq!(tree(&test), ["Pop", "Pop (1)"]);
+        assert_eq!(test.paths_of(&numbered), [b]);
+    }
+
+    #[test]
+    fn a_made_folder_keeps_getting_files_after_a_rename_or_move_and_none_after_a_delete() {
+        let test = TestLibrary::new();
+        let a = test.create("Pop/a.mp3", b"audio");
+        let b = test.create("Pop/b.mp3", b"audio");
+        let c = test.create("Rock/c.mp3", b"audio");
+        let d = test.create("Rock/Live/d.mp3", b"audio");
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        let import_id = save_pending(
+            &test,
+            PendingImport {
+                keep_subfolders: true,
+                done_through: Some(a),
+                ..pending_import(
+                    ALL_MEDIA,
+                    vec![
+                        picked(test.path("Pop"), None),
+                        picked(test.path("Rock"), None),
+                    ],
+                )
+            },
+        );
+        save_made_folder(&test, import_id, test.path("Pop"), &pop);
+        save_made_folder(&test, import_id, test.path("Rock"), &rock);
+        let show = test.library.create_folder(None, "Show").unwrap();
+        test.library
+            .rename_folder(&pop, "Mine", OnNameClash::Refuse)
+            .unwrap();
+        test.library
+            .move_folder(&pop, Some(&show), OnNameClash::Refuse)
+            .unwrap();
+        test.library.delete_folder(&rock).unwrap();
+
+        test.continue_imports();
+
+        assert_eq!(tree(&test), ["Show", "Show/Mine"]);
+        assert_eq!(test.paths_of(&pop), slice::from_ref(&b));
+        assert_eq!(test.paths_of(ALL_MEDIA), [b, c, d]);
+    }
+
+    #[test]
+    fn a_made_subfolder_moved_out_keeps_getting_files_after_its_made_parent_is_deleted() {
+        let test = TestLibrary::new();
+        let a = test.create("Pop/Live/a.mp3", b"audio");
+        let b = test.create("Pop/Live/b.mp3", b"audio");
+        let c = test.create("Pop/Live/deep/c.mp3", b"audio");
+        test.create("Pop/d.mp3", b"audio");
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let live = test.library.create_folder(Some(&pop), "Live").unwrap();
+        let import_id = save_pending(
+            &test,
+            PendingImport {
+                keep_subfolders: true,
+                done_through: Some(a),
+                ..pending_import(ALL_MEDIA, vec![picked(test.path("Pop"), None)])
+            },
+        );
+        save_made_folder(&test, import_id, test.path("Pop"), &pop);
+        save_made_folder(&test, import_id, test.path("Pop/Live"), &live);
+        test.library
+            .move_folder(&live, None, OnNameClash::Refuse)
+            .unwrap();
+        test.library.delete_folder(&pop).unwrap();
+
+        test.continue_imports();
+
+        assert_eq!(tree(&test), ["Live", "Live/deep"]);
+        assert_eq!(test.paths_of(&live), slice::from_ref(&b));
+        assert_eq!(
+            test.paths_of(&folder_named(&test, Some(&live), "deep").id),
+            slice::from_ref(&c)
+        );
+    }
+
+    #[test]
+    fn an_add_into_a_folder_that_merges_into_another_goes_on_there() {
+        let test = TestLibrary::new();
+        let a = test.create("a.mp3", b"audio");
+        let b = test.create("b.mp3", b"audio");
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        test.import(test.request(&pop, &["a.mp3"]));
+        save_pending(
+            &test,
+            PendingImport {
+                done_through: Some(a.clone()),
+                ..pending_import(&pop, vec![picked(test.path(""), None)])
+            },
+        );
+
+        test.library
+            .rename_folder(&pop, "Rock", OnNameClash::Merge)
+            .unwrap();
+        test.continue_imports();
+
+        assert_eq!(test.paths_of(&rock), [a, b]);
+        assert_eq!(tree(&test), ["Rock"]);
+    }
+
+    #[test]
+    fn a_quit_halfway_goes_on_after_the_last_added_item_without_doubles_or_removed_items() {
+        let test = TestLibrary::new();
+        test.create("a.mp3", b"audio");
+        let b = test.create("b.mp3", b"audio");
+        test.import_music();
+        test.add_to_library(&["/z.mp3"]);
+        let c = test.create("c.mp3", b"audio");
+        let d = test.create("d.mp3", b"audio");
+        let [a_entry, b_entry, _] = test.entry_ids_of(ALL_MEDIA)[..] else {
+            panic!("three entries");
+        };
+        save_pending(
+            &test,
+            PendingImport {
+                done_through: Some(b.clone()),
+                last_entry_id: Some(b_entry),
+                ..pending_import(ALL_MEDIA, vec![picked(test.path(""), None)])
+            },
+        );
+        test.library.remove_entries(ALL_MEDIA, &[a_entry]).unwrap();
+
+        test.continue_imports();
+
+        assert_eq!(test.paths_of(ALL_MEDIA), [b, c, d, "/z.mp3".to_owned()]);
+        assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn an_add_cut_off_by_a_quit_goes_on_at_the_next_start() {
+        let mut test = TestLibrary::new();
+        let files = numbered_files(&test, 2 * BATCH_SIZE + 1);
+        let busy = test.read_gate.deck_busy();
+        test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
+        let release = test.stall_writer();
+        drop(busy);
+        thread::sleep(Duration::from_millis(100));
+        let pool = test.pool.clone();
+        let quit = thread::spawn(move || pool.shutdown());
+        while !test.pool.is_shutting_down() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(release);
+        quit.join().unwrap();
+        assert_eq!(pending(&test).len(), 1, "the quit cut the add off");
+
+        test.restart();
+        test.continue_imports();
+
+        assert_eq!(test.paths_of(ALL_MEDIA), files);
+        assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn stop_keeps_what_was_added_and_forgets_the_add() {
+        let test = TestLibrary::new();
+        let files = numbered_files(&test, 5 * BATCH_SIZE + 1);
+        let subscription = test.subscribe();
+        let import_id = test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
+        test.wait_for_imports(&subscription, |imports| has_done(imports, BATCH_SIZE));
+
+        test.library.stop_import(import_id).unwrap();
+        test.write(|_| Ok(()));
+
+        let added = test.paths_of(ALL_MEDIA);
+        assert!(
+            added.len().is_multiple_of(BATCH_SIZE) && added.len() < files.len(),
+            "{} added",
+            added.len()
+        );
+        assert_eq!(added, files[..added.len()]);
+        assert_eq!(pending(&test), []);
+        assert_eq!(test.library_state()["imports"], json!([]));
+    }
+
+    #[test]
+    fn stop_before_anything_was_read_adds_nothing() {
+        let test = TestLibrary::new();
+        test.create("a.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        let import_id = test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
+        test.wait_for_imports(&subscription, |imports| in_state(imports, "adding"));
+
+        test.library.stop_import(import_id).unwrap();
+        drop(busy);
+        test.wait_for_imports(&subscription, |imports| imports.is_empty());
+        test.write(|_| Ok(()));
+
+        assert_eq!(test.paths_of(ALL_MEDIA), Vec::<String>::new());
+        assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn a_batch_that_waits_for_the_writer_is_not_written_once_the_add_is_stopped() {
+        let test = TestLibrary::new();
+        let path = test.create("a.mp3", b"audio");
+        let import_id = save_pending(
+            &test,
+            pending_import(ALL_MEDIA, vec![picked(path.clone(), None)]),
+        );
+        let (cancel, stop) = (cancel_token(), AtomicBool::new(false));
+        let halt = Halt {
+            cancel: &cancel,
+            stop: &stop,
+        };
+        let mut batches = Batches::new(&test.library.shared, import_id, &halt, None);
+        let release = test.stall_writer();
+        let stopped = test
+            .writer
+            .write(move |conn| pending_imports::delete(conn, import_id).map(drop))
+            .unwrap();
+
+        batches.add(vec![file(&test, &path)], false).unwrap();
+        drop(release);
+        batches.wait_for_commits();
+        wait(stopped).unwrap();
+
+        assert!(batches.gone);
+        assert_eq!(test.paths_of(ALL_MEDIA), Vec::<String>::new());
+        assert!(test.song(&path).is_none());
+    }
+
+    #[test]
+    fn deleting_the_target_folder_stops_the_add_and_what_was_added_stays_in_all_media() {
+        let test = TestLibrary::new();
+        let files = numbered_files(&test, 5 * BATCH_SIZE + 1);
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let subscription = test.subscribe();
+        test.library.import(test.request(&pop, &[""])).unwrap();
+        test.wait_for_imports(&subscription, |imports| has_done(imports, BATCH_SIZE));
+
+        test.library.delete_folder(&pop).unwrap();
+        test.wait_for_imports(&subscription, |imports| imports.is_empty());
+
+        let added = test.paths_of(ALL_MEDIA);
+        assert!(
+            added.len().is_multiple_of(BATCH_SIZE) && added.len() < files.len(),
+            "{} added",
+            added.len()
+        );
+        assert_eq!(added, files[..added.len()]);
+        assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn a_disk_that_is_not_there_waits_for_the_next_start_and_stop_ends_that() {
+        let mut test = TestLibrary::new();
+        save_pending(
+            &test,
+            pending_import(ALL_MEDIA, vec![picked(test.path("usb"), None)]),
+        );
+        let subscription = test.subscribe();
+        test.library.continue_imports().unwrap();
+        test.wait_for_imports(&subscription, |imports| in_state(imports, "diskMissing"));
+        assert_eq!(pending(&test).len(), 1);
+
+        let a = test.create("usb/a.mp3", b"audio");
+        test.restart();
+        test.continue_imports();
+
+        assert_eq!(test.paths_of(ALL_MEDIA), [a]);
+        let import_id = save_pending(
+            &test,
+            pending_import(ALL_MEDIA, vec![picked(test.path("gone"), None)]),
+        );
+        let subscription = test.subscribe();
+        test.library.continue_imports().unwrap();
+        test.wait_for_imports(&subscription, |imports| in_state(imports, "diskMissing"));
+        test.library.stop_import(import_id).unwrap();
+        assert_eq!(pending(&test), []);
+        assert_eq!(test.library_state()["imports"], json!([]));
+    }
+
+    #[test]
+    fn a_picked_path_that_cannot_be_read_refuses_the_add_with_the_reason() {
+        let test = TestLibrary::new();
+        test.create("a.mp3", b"audio");
+
+        let refused = test
+            .library
+            .import(test.request(ALL_MEDIA, &["a.mp3", "nowhere"]));
+
+        let Err(ImportError::Unreadable { path, reason }) = &refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(*path, test.path("nowhere"));
+        assert!(!reason.is_empty());
+        assert!(!refused.unwrap_err().to_string().contains("nowhere"));
+        assert_eq!(pending(&test), []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_is_refused_and_a_subfolder_that_cannot_be_read_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let test = TestLibrary::new();
+        let kept = test.create("open/a.mp3", b"audio");
+        test.create("open/locked/b.mp3", b"audio");
+        test.create("locked/c.mp3", b"audio");
+        let locked = ["open/locked", "locked"].map(|name| test.music.join(name));
+        for folder in &locked {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let refused = test.library.import(test.request(ALL_MEDIA, &["locked"]));
+        test.import(test.request(ALL_MEDIA, &["open"]));
+        for folder in &locked {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert!(
+            matches!(refused, Err(ImportError::Unreadable { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(test.paths_of(ALL_MEDIA), [kept]);
+    }
+
+    #[test]
+    fn a_full_writer_queue_refuses_the_click_and_the_add_retries() {
+        let test = TestLibrary::new();
+        let song = test.create("a.mp3", b"audio");
+        let full = test.fill_writer_queue();
+        let refused = test.library.import(test.request(ALL_MEDIA, &[""]));
+        full.release();
+        assert!(
+            matches!(refused, Err(ImportError::Db(Error::WriterFull))),
+            "{refused:?}"
+        );
+        assert_eq!(pending(&test), []);
+
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
+        let full = test.fill_writer_queue();
+        drop(busy);
+        thread::sleep(Duration::from_millis(100));
+        full.release();
+        test.wait_until_imports_done(&subscription);
+
+        assert_eq!(test.paths_of(ALL_MEDIA), [song]);
+    }
+
+    #[test]
+    fn a_full_background_queue_refuses_the_add_and_saves_nothing() {
+        let test = TestLibrary::new();
+        test.create("a.mp3", b"audio");
+        let places: Vec<_> = (0..Lane::Bulk.queue_limit())
+            .map(|_| test.pool.reserve(Lane::Bulk).unwrap())
+            .collect();
+
+        let refused = test.library.import(test.request(ALL_MEDIA, &[""]));
+
+        drop(places);
+        assert!(
+            matches!(refused, Err(ImportError::QueueFull(QueueFull))),
+            "{refused:?}"
+        );
+        assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn past_256_adds_that_run_or_wait_a_new_add_is_refused_and_saves_nothing() {
+        let test = TestLibrary::new();
+        test.create("a.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        let import_ids: Vec<i64> = (0..QUEUED_IMPORTS_LIMIT)
+            .map(|_| test.library.import(test.request(ALL_MEDIA, &[""])).unwrap())
+            .collect();
+
+        let refused = test.library.import(test.request(ALL_MEDIA, &[""]));
+
+        assert!(
+            matches!(refused, Err(ImportError::QueueFull(QueueFull))),
+            "{refused:?}"
+        );
+        assert_eq!(pending(&test).len(), QUEUED_IMPORTS_LIMIT);
+        test.library.stop_import(import_ids[1]).unwrap();
+        test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
+        let subscription = test.subscribe();
+        drop(busy);
+        test.wait_until_imports_done(&subscription);
+    }
+
+    #[test]
+    fn an_add_waits_while_a_deck_loads() {
+        let test = TestLibrary::new();
+        let song = test.create("a.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+
+        test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
+        test.wait_for_imports(&subscription, |imports| in_state(imports, "adding"));
+        thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(test.library_state()["imports"][0]["total"], Value::Null);
+        drop(busy);
+        test.wait_until_imports_done(&subscription);
+        assert_eq!(test.paths_of(ALL_MEDIA), [song]);
+    }
+
+    #[test]
+    fn adds_run_one_at_a_time_in_the_order_they_were_made() {
+        let test = TestLibrary::new();
+        let late = test.create("a/late.mp3", b"audio");
+        let early = test.create("b/early.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+
+        let first = test
+            .library
+            .import(test.request(ALL_MEDIA, &["b"]))
+            .unwrap();
+        let second = test
+            .library
+            .import(test.request(ALL_MEDIA, &["a"]))
+            .unwrap();
+        let imports = test.wait_for_imports(&subscription, |imports| {
+            imports.len() == 2 && in_state(imports, "adding")
+        });
+        drop(busy);
+        test.wait_until_imports_done(&subscription);
+
+        assert_eq!(imports[0]["id"], first);
+        assert_eq!(imports[1]["id"], second);
+        assert_eq!(imports[1]["state"], "waiting");
+        assert_eq!(test.paths_of(ALL_MEDIA), [early, late]);
+    }
+
+    #[test]
+    fn a_dropped_block_stays_together_at_its_spot_across_batches() {
+        let test = TestLibrary::new();
+        test.add_to_library(&["/m/x.mp3", "/m/y.mp3"]);
+        let y = test.entry_ids_of(ALL_MEDIA)[1];
+        let files = numbered_files(&test, 2 * BATCH_SIZE + 1);
+
+        test.import(ImportRequest {
+            before_entry_id: Some(y),
+            ..test.request(ALL_MEDIA, &[""])
+        });
+
+        let mut expected = vec!["/m/x.mp3".to_owned()];
+        expected.extend(files);
+        expected.push("/m/y.mp3".to_owned());
+        assert_eq!(test.paths_of(ALL_MEDIA), expected);
+    }
+
+    /// x and y in All media, and f0 between them from an add at the line above y that a quit
+    /// cut off before f1 and f2. Returns the entries of x, f0 and y, and the paths of f0 to f2.
+    fn cut_off_above_y(test: &TestLibrary) -> ([i64; 3], [String; 3]) {
+        test.add_to_library(&["/m/x.mp3", "/m/y.mp3"]);
+        let files = ["f0.mp3", "f1.mp3", "f2.mp3"].map(|name| test.create(name, b"audio"));
+        let y = test.entry_ids_of(ALL_MEDIA)[1];
+        test.import(ImportRequest {
+            before_entry_id: Some(y),
+            ..test.request(ALL_MEDIA, &["f0.mp3"])
+        });
+        let [x, f0, y] = test.entry_ids_of(ALL_MEDIA)[..] else {
+            panic!("three entries");
+        };
+        save_pending(
+            test,
+            PendingImport {
+                before_entry_id: Some(y),
+                last_entry_id: Some(f0),
+                done_through: Some(files[0].clone()),
+                ..pending_import(ALL_MEDIA, vec![picked(test.path(""), None)])
+            },
+        );
+        ([x, f0, y], files)
+    }
+
+    #[test]
+    fn the_rest_of_a_cut_off_add_follows_its_last_item_after_a_restart_and_a_drag() {
+        let mut test = TestLibrary::new();
+        let ([_, f0, _], [f0_path, f1, f2]) = cut_off_above_y(&test);
+        test.library
+            .move_entries(ALL_MEDIA, &[f0], ALL_MEDIA, 0)
+            .unwrap();
+
+        test.restart();
+        test.continue_imports();
+
+        assert_eq!(
+            test.paths_of(ALL_MEDIA),
+            [
+                f0_path,
+                f1,
+                f2,
+                "/m/x.mp3".to_owned(),
+                "/m/y.mp3".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn the_rest_goes_above_the_line_once_the_last_added_item_is_removed() {
+        let test = TestLibrary::new();
+        let ([_, f0, _], [_, f1, f2]) = cut_off_above_y(&test);
+        test.library.remove_entries(ALL_MEDIA, &[f0]).unwrap();
+
+        test.continue_imports();
+
+        assert_eq!(
+            test.paths_of(ALL_MEDIA),
+            ["/m/x.mp3".to_owned(), f1, f2, "/m/y.mp3".to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_rest_goes_to_the_bottom_once_both_items_of_the_spot_are_removed() {
+        let test = TestLibrary::new();
+        let ([_, f0, y], [_, f1, f2]) = cut_off_above_y(&test);
+        test.add_to_library(&["/m/z.mp3"]);
+        test.library.remove_entries(ALL_MEDIA, &[f0, y]).unwrap();
+
+        test.continue_imports();
+
+        assert_eq!(
+            test.paths_of(ALL_MEDIA),
+            ["/m/x.mp3".to_owned(), "/m/z.mp3".to_owned(), f1, f2]
+        );
+    }
+
+    #[test]
+    fn a_sort_of_the_list_sends_the_rest_of_the_add_to_the_bottom() {
+        let test = TestLibrary::new();
+        let (_, [f0, f1, f2]) = cut_off_above_y(&test);
+
+        test.library
+            .sort(ALL_MEDIA, SortField::Title, SortDirection::Descending)
+            .unwrap();
+        test.continue_imports();
+
+        assert_eq!(
+            test.paths_of(ALL_MEDIA),
+            ["/m/y.mp3".to_owned(), "/m/x.mp3".to_owned(), f0, f1, f2]
+        );
+    }
+
+    #[test]
+    fn a_read_that_fails_after_a_batch_was_queued_still_publishes_that_batch() {
+        let test = TestLibrary::new();
+        let files = numbered_files(&test, BATCH_SIZE + 1);
+        let reads = AtomicUsize::new(0);
+        // The look-up of the songs of the second batch fails.
+        test.library
+            .shared
+            .reader()
+            .authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "songs",
+                    column_name: "file_mtime",
+                } if reads.fetch_add(1, Ordering::SeqCst) == 1 => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+        let subscription = test.subscribe();
+
+        test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
+        let imports = test.wait_for_imports(&subscription, |imports| in_state(imports, "failed"));
+
+        assert_eq!(imports[0]["done"], BATCH_SIZE);
+        assert_eq!(test.paths_of(ALL_MEDIA), files[..BATCH_SIZE]);
+    }
+
+    #[test]
+    fn songs_are_written_in_batches() {
+        let commits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&commits);
+        let test = TestLibrary::with_writer_connection(move |conn| {
+            conn.commit_hook(Some(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                false
+            }))
+            .unwrap();
+        });
+        let files = numbered_files(&test, 2 * BATCH_SIZE + 1);
+
+        test.import_music();
+
+        assert_eq!(test.paths_of(ALL_MEDIA), files);
+        // One to save the add, and three batches.
+        assert!(commits.load(Ordering::SeqCst) <= 4);
+    }
+
+    #[test]
+    fn only_two_batches_wait_in_the_writer_queue() {
+        let test = TestLibrary::new();
+        let import_id = save_pending(&test, pending_import(ALL_MEDIA, Vec::new()));
+        let (cancel, stop) = (cancel_token(), AtomicBool::new(false));
+        let release = test.stall_writer();
+        let (queued, wait_for_queued) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let halt = Halt {
+                    cancel: &cancel,
+                    stop: &stop,
+                };
+                let mut batches = Batches::new(&test.library.shared, import_id, &halt, None);
+                for _ in 0..3 {
+                    batches.add(Vec::new(), false).unwrap();
+                    queued.send(()).unwrap();
+                }
+                batches.wait_for_commits();
+            });
+            for _ in 0..2 {
+                wait_for_queued
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+
+            assert!(
+                wait_for_queued
+                    .recv_timeout(Duration::from_millis(200))
+                    .is_err()
+            );
+            drop(release);
+            wait_for_queued
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_vanishes_while_listing_does_not_cut_the_listing_short() {
+        use super::add_entries;
+
+        let test = TestLibrary::new();
+        for name in ["a.mp3", "b.mp3", "c.mp3"] {
+            test.create(name, b"audio");
+        }
+        let mut entries = fs::read_dir(&test.music).unwrap();
+        let first = entries.next().unwrap().unwrap();
+        fs::remove_file(first.path()).unwrap();
+        let mut files = Vec::new();
+
+        add_entries(
+            std::iter::once(Ok(first)).chain(entries),
+            0,
+            &mut Vec::new(),
+            &mut files,
+        );
+
+        assert_eq!(files.len(), 2);
+    }
+}

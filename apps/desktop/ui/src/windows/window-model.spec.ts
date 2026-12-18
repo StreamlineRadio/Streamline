@@ -516,6 +516,113 @@ describe('WindowModel', () => {
 		});
 	});
 
+	describe('saveSettings', () => {
+		it('merges a change into the settings of the window and saves them', async () => {
+			const model = await modelWith(instance('a', { settingsJson: '{"folderId":"pop"}' }));
+
+			await model.saveSettings(['a'], { askBeforeRemoving: false });
+
+			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({
+				folderId: 'pop',
+				askBeforeRemoving: false
+			});
+			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('a', {
+				settingsJson: windowOf(model, 'a').settingsJson
+			});
+		});
+
+		it('changes the settings of every window it is given, and no other window', async () => {
+			const model = await modelWith(instance('a'), instance('b'), instance('c'));
+
+			await model.saveSettings(['a', 'b'], { askBeforeRemoving: false });
+
+			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: false });
+			expect(JSON.parse(windowOf(model, 'b').settingsJson)).toEqual({ askBeforeRemoving: false });
+			expect(windowOf(model, 'c').settingsJson).toBe('{}');
+			expect(layoutUpdateInstance.mock.calls.map(([instanceId]) => instanceId)).toEqual(['a', 'b']);
+		});
+
+		it('shows the change before the save is done', async () => {
+			const model = await modelWith(instance('a'));
+			layoutUpdateInstance.mockReturnValue(new Promise(() => {}));
+
+			void model.saveSettings(['a'], { askBeforeRemoving: false });
+
+			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: false });
+		});
+
+		it('does not touch the geometry of the window in the same save', async () => {
+			const model = await modelWith(instance('a'));
+
+			await model.saveSettings(['a'], { askBeforeRemoving: false });
+
+			expect(Object.keys(layoutUpdateInstance.mock.calls[0][1])).toEqual(['settingsJson']);
+		});
+
+		it('puts a setting back to what it was when the save fails, and says so', async () => {
+			const model = await modelWith(
+				instance('a', { settingsJson: '{"askBeforeRemoving":true,"folderId":"pop"}' })
+			);
+			layoutUpdateInstance.mockRejectedValue(new Error('no IPC'));
+
+			await expect(model.saveSettings(['a'], { askBeforeRemoving: false })).rejects.toThrow(
+				'no IPC'
+			);
+
+			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({
+				askBeforeRemoving: true,
+				folderId: 'pop'
+			});
+		});
+
+		it('removes a setting the window had not saved when the save of it fails', async () => {
+			const model = await modelWith(instance('a'));
+			layoutUpdateInstance.mockRejectedValue(new Error('no IPC'));
+
+			await expect(model.saveSettings(['a'], { askBeforeRemoving: false })).rejects.toThrow();
+
+			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({});
+		});
+
+		it('keeps a change of another setting that was made while the failed save ran', async () => {
+			const model = await modelWith(instance('a'));
+			let failFirstSave: (error: Error) => void = () => {};
+			layoutUpdateInstance.mockReturnValueOnce(
+				new Promise((_resolve, reject) => (failFirstSave = reject))
+			);
+			layoutUpdateInstance.mockResolvedValueOnce(undefined);
+
+			const firstSave = model.saveSettings(['a'], { askBeforeRemoving: false });
+			await model.saveSettings(['a'], { showTips: true });
+			failFirstSave(new Error('no IPC'));
+			await expect(firstSave).rejects.toThrow('no IPC');
+
+			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ showTips: true });
+		});
+
+		it('puts back only the windows whose save failed, and still reports the failure', async () => {
+			const model = await modelWith(instance('a'), instance('b'));
+			layoutUpdateInstance.mockImplementation((instanceId: string) =>
+				instanceId === 'a' ? Promise.reject(new Error('no IPC')) : Promise.resolve()
+			);
+
+			await expect(model.saveSettings(['a', 'b'], { askBeforeRemoving: false })).rejects.toThrow(
+				'no IPC'
+			);
+
+			expect(windowOf(model, 'a').settingsJson).toBe('{}');
+			expect(JSON.parse(windowOf(model, 'b').settingsJson)).toEqual({ askBeforeRemoving: false });
+		});
+
+		it('ignores a window that is not there any more', async () => {
+			const model = await modelWith(instance('a'));
+
+			await model.saveSettings(['gone'], { askBeforeRemoving: false });
+
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+	});
+
 	describe('z-order', () => {
 		it('has no front window without windows', () => {
 			expect(new WindowModel().frontId).toBeUndefined();

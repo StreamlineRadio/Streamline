@@ -1,6 +1,7 @@
 import { commands, type ModuleInstance } from '../lib/bindings';
 import { fitInside, MINIMUM_WINDOW_SIZE, type Rect, type Size } from './geometry';
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
+import { mergeSettings, parseSettings } from './window-settings';
 
 export class WindowModel {
 	windows = $state<ModuleInstance[]>([]);
@@ -79,11 +80,39 @@ export class WindowModel {
 			.catch((err) => console.warn('cannot save the window geometry', err));
 	}
 
+	/**
+	 * Merges the changes into the settings of each window, so a setting and what the window shows,
+	 * such as its open folder, never overwrite each other. A window whose save fails gets its
+	 * settings back, and the others keep theirs. The first failure is thrown.
+	 */
+	async saveSettings(instanceIds: string[], changes: Record<string, unknown>) {
+		const saves = instanceIds.flatMap((instanceId) => {
+			const moduleWindow = this.#find(instanceId);
+			return moduleWindow ? [this.#saveSettings(moduleWindow, changes)] : [];
+		});
+		const failed = (await Promise.allSettled(saves)).find((save) => save.status === 'rejected');
+		if (failed) throw failed.reason;
+	}
+
 	bringToFront(instanceId: string) {
 		const moduleWindow = this.#find(instanceId);
 		if (!moduleWindow || this.frontId === instanceId) return;
 		const others = this.#stackingOrder().filter((candidate) => candidate.id !== instanceId);
 		this.#renumber([...others, moduleWindow]);
+	}
+
+	async #saveSettings(moduleWindow: ModuleInstance, changes: Record<string, unknown>) {
+		const before = parseSettings(moduleWindow.settingsJson);
+		moduleWindow.settingsJson = mergeSettings(moduleWindow.settingsJson, changes);
+		try {
+			await commands.layoutUpdateInstance(moduleWindow.id, {
+				settingsJson: moduleWindow.settingsJson
+			});
+		} catch (err) {
+			const previous = Object.fromEntries(Object.keys(changes).map((key) => [key, before[key]]));
+			moduleWindow.settingsJson = mergeSettings(moduleWindow.settingsJson, previous);
+			throw err;
+		}
 	}
 
 	#pointerRect(moduleWindow: ModuleInstance) {

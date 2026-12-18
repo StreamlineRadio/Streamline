@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/sve
 import { createRawSnippet, tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
+import { RESIZE_MARGIN } from './geometry';
 import type { WindowGestures } from './interact-window';
 import WindowManager from './WindowManager.svelte';
 import type { WindowSettings } from './window-settings';
@@ -546,6 +547,20 @@ describe('WindowManager', () => {
 
 				expect(gear.closest('[data-drag-handle]')).toBeNull();
 				expect(screen.getByText('Window a').closest('[data-drag-handle]')).not.toBeNull();
+			});
+
+			it('keeps the gear clear of the margin at the right edge where a resize starts', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+
+				const holder = (await gearOf('Window a')).parentElement;
+
+				const [, spacingSteps] = /(?:^|\s)pr-(\d+)(?:\s|$)/.exec(holder?.className ?? '') ?? [];
+				const windowBorder = 1;
+				const tailwindSpacingStep = 4;
+				expect(windowBorder + Number(spacingSteps) * tailwindSpacingStep).toBeGreaterThanOrEqual(
+					RESIZE_MARGIN
+				);
 			});
 
 			it('lets a click on the gear neither move nor save the window', async () => {

@@ -109,7 +109,7 @@
 					{moduleWindow.title}
 				</div>
 				{#if declaredSettings(moduleWindow)}
-					<div class="shrink-0 pr-1">
+					<div class="shrink-0 pr-2">
 						<IconButton
 							icon={faGear}
 							title={m.window_settings()}

@@ -1,3 +1,4 @@
+import { SvelteMap } from 'svelte/reactivity';
 import { commands, type ModuleInstance } from '../lib/bindings';
 import { fitInside, MINIMUM_WINDOW_SIZE, type Rect, type Size } from './geometry';
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
@@ -10,6 +11,9 @@ export class WindowModel {
 	// Snapping shows the window somewhere else than the pointer took it. Following the pointer from
 	// the snapped position instead would never let the window go again.
 	#pointer?: { instanceId: string; rect: Rect };
+	// Each save sends all the settings of its window, so a save may only start once the one before
+	// it has answered and, if that failed, has put its change back. Otherwise it writes that change.
+	#settingsSaves = new SvelteMap<string, Promise<unknown>>();
 	frontId = $derived(
 		this.windows.reduce<ModuleInstance | undefined>(
 			(front, candidate) => (!front || candidate.zIndex >= front.zIndex ? candidate : front),
@@ -82,8 +86,9 @@ export class WindowModel {
 
 	/**
 	 * Merges the changes into the settings of each window, so a setting and what the window shows,
-	 * such as its open folder, never overwrite each other. A window whose save fails gets its
-	 * settings back, and the others keep theirs. The first failure is thrown.
+	 * such as its open folder, never overwrite each other. The saves of one window go one at a time,
+	 * in order. A window whose save fails gets its settings back, and the others keep theirs. The
+	 * first failure is thrown.
 	 */
 	async saveSettings(instanceIds: string[], changes: Record<string, unknown>) {
 		const saves = instanceIds.flatMap((instanceId) => {
@@ -101,7 +106,17 @@ export class WindowModel {
 		this.#renumber([...others, moduleWindow]);
 	}
 
-	async #saveSettings(moduleWindow: ModuleInstance, changes: Record<string, unknown>) {
+	#saveSettings(moduleWindow: ModuleInstance, changes: Record<string, unknown>) {
+		const earlierSave = this.#settingsSaves.get(moduleWindow.id) ?? Promise.resolve();
+		const save = earlierSave.then(() => this.#sendSettings(moduleWindow, changes));
+		this.#settingsSaves.set(
+			moduleWindow.id,
+			save.catch(() => {})
+		);
+		return save;
+	}
+
+	async #sendSettings(moduleWindow: ModuleInstance, changes: Record<string, unknown>) {
 		const before = parseSettings(moduleWindow.settingsJson);
 		moduleWindow.settingsJson = mergeSettings(moduleWindow.settingsJson, changes);
 		try {

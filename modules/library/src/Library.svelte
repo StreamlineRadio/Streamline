@@ -509,7 +509,7 @@
 <div
 	bind:this={root}
 	class="flex h-full min-h-0 w-full flex-col gap-1.5 overflow-y-auto bg-primary-950 p-1.5 text-primary-100"
-	onkeydown={handleUndoKey}
+	{@attach (element) => on(element, 'keydown', handleUndoKey)}
 >
 	<div class="flex shrink-0 items-center gap-1.5">
 		<input

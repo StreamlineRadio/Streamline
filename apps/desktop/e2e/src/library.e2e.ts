@@ -152,6 +152,21 @@ describe('the library in the app', () => {
 			LIBRARY
 		);
 
+	const saveLayout = (...instances: ReturnType<typeof moduleWindow>[]) =>
+		app.inspect.call('rpc', {
+			command: 'layout_save',
+			args: {
+				layout: {
+					id: 'main',
+					name: 'Main',
+					isActive: true,
+					createdAt: 0,
+					updatedAt: 0,
+					instances
+				}
+			}
+		});
+
 	const writeSongs = async (folder: string, count: number) => {
 		await mkdir(folder);
 		const song = silentWav(SHORT_SONG_SECONDS);
@@ -176,19 +191,7 @@ describe('the library in the app', () => {
 				async () => (await app.ui.text('h1')) === 'Streamline',
 				SHELL_TIMEOUT_MS
 			);
-			await app.inspect.call('rpc', {
-				command: 'layout_save',
-				args: {
-					layout: {
-						id: 'main',
-						name: 'Main',
-						isActive: true,
-						createdAt: 0,
-						updatedAt: 0,
-						instances: [moduleWindow('deck', 20, 1), moduleWindow('library', 420, 2)]
-					}
-				}
-			});
+			await saveLayout(moduleWindow('deck', 20, 1), moduleWindow('library', 420, 2));
 			await app.ui.executeScript('location.reload(); return null;');
 			await waitUntil(
 				'the empty library',
@@ -319,5 +322,47 @@ describe('the library in the app', () => {
 		const { total } = await page('', 0);
 		assert.ok(total >= 253 && total < 253 + 1_000, `${total} songs: the add stopped part way`);
 		assert.deepEqual(await places(), idle);
+	});
+
+	it('keeps the search, the buttons and the status row in view in a small window, and the list takes what is left', async () => {
+		await saveLayout({ ...moduleWindow('library', 20, 1), width: 240, height: 224 });
+		await app.ui.executeScript('location.reload(); return null;');
+		await waitUntil('the library', async () => (await texts(SONGS)).length > 0, SHELL_TIMEOUT_MS);
+
+		const { window, parts } = await app.ui.executeScript<{
+			window: Place;
+			parts: Record<string, Place>;
+		}>(
+			`const place = (element) => {
+				const { x, y, width, height } = element.getBoundingClientRect();
+				return { x, y, width, height };
+			};
+			const library = document.querySelector(arguments[0]);
+			const part = (selector) => place(library.querySelector(selector));
+			return {
+				window: place(library),
+				parts: {
+					search: part('input[type="search"]'),
+					addFiles: part('button[title="Add files"]'),
+					addFolder: part('button[title="Add a folder"]'),
+					list: part('[data-library-list]'),
+					messages: part('[role="status"]'),
+					status: part('[data-library-status]')
+				}
+			};`,
+			LIBRARY
+		);
+
+		for (const [name, place] of Object.entries(parts)) {
+			assert.ok(place.y >= window.y, `${name} starts above the window`);
+			assert.ok(
+				place.y + place.height <= window.y + window.height,
+				`${name} ends below the window`
+			);
+			assert.ok(
+				place.x + place.width <= window.x + window.width,
+				`${name} is wider than the window`
+			);
+		}
 	});
 });

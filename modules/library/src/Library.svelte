@@ -258,7 +258,7 @@
 		bind:this={listElement}
 		data-library-list
 		class={[
-			'relative min-h-24 flex-1 overflow-y-auto rounded',
+			'relative min-h-0 flex-1 overflow-y-auto rounded',
 			target?.kind === 'outline' && 'ring-2 ring-secondary-500'
 		]}
 		onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}

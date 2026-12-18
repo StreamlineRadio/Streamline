@@ -798,6 +798,24 @@ describe('Library', () => {
 			expect(screen.getByText('So What').closest('li')).toHaveStyle({ top: `${ROW_HEIGHT}px` });
 		});
 
+		it('lets only the list shrink, down to nothing, so a small window keeps the search, the buttons and the status row in view', async () => {
+			renderLibrary({ imports: [importing()] });
+			await row(/Help!/);
+
+			const sizes = (element: Element | null) =>
+				(element?.className ?? '').split(' ').filter((name) => /^(min-h-|shrink)/.test(name));
+
+			expect(sizes(list())).toEqual(['min-h-0']);
+			expect(list()).toHaveClass('flex-1');
+			for (const fixed of [
+				screen.getByRole('searchbox').parentElement,
+				messages().parentElement,
+				document.querySelector('[data-library-status]')
+			]) {
+				expect(sizes(fixed)).toEqual(['shrink-0']);
+			}
+		});
+
 		it('keeps a long message in a box of its own that scrolls', async () => {
 			renderLibrary({
 				loadSong: vi.fn<LibraryHost['loadSong']>().mockRejectedValue({ kind: 'playing' })

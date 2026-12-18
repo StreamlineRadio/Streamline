@@ -336,6 +336,20 @@ describe('the library in the app', () => {
 		assert.equal((await deckState()).isPlaying, false);
 	});
 
+	it('closes a message by itself after 8 seconds, with nothing moving', async () => {
+		const idle = await places();
+
+		await add([path.join(app.dataDir, 'Zebra.wav')]);
+
+		await waitUntil('the message', async () =>
+			(await texts(MESSAGES))[0]?.includes('already in the list')
+		);
+		assert.deepEqual(await places(), idle);
+		await waitUntil('the message to close', async () => (await texts(MESSAGES))[0] === '', 12_000);
+		assert.deepEqual(await places(), idle);
+		assert.equal((await page('', 0)).total, 3);
+	});
+
 	it('keeps the controls in place when the deck refuses a song and the library says so', async () => {
 		await app.ui.click('button[title="Play"]:enabled');
 		await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);

@@ -815,6 +815,62 @@ describe('Library', () => {
 		});
 	});
 
+	describe('messages that close by themselves', () => {
+		beforeEach(() => {
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		const settle = () => vi.advanceTimersByTimeAsync(0);
+
+		it('closes what the deck said after 15 seconds, and leaves the box and its dismiss slot where they are', async () => {
+			renderLibrary({
+				loadSong: vi.fn<LibraryHost['loadSong']>().mockRejectedValue({ kind: 'playing' })
+			});
+			await settle();
+			const box = messages();
+
+			await fireEvent.dblClick(await row(/So What/));
+			await settle();
+			expect(messages()).toHaveTextContent('The deck is playing');
+
+			await vi.advanceTimersByTimeAsync(14_999);
+			expect(messages()).toHaveTextContent('The deck is playing');
+			await vi.advanceTimersByTimeAsync(1);
+
+			expect(messages()).toHaveTextContent(/^\s*$/);
+			expect(messages()).toBe(box);
+			expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument();
+		});
+
+		it('closes the note that songs were in the list already after 8 seconds', async () => {
+			const { importsChange } = renderLibrary({ imports: [importing()] });
+			await settle();
+			importsChange([importing({ id: 2, total: 2, done: 2, alreadyThere: 2 })]);
+			importsChange([]);
+			await settle();
+			expect(messages()).toHaveTextContent('These 2 songs were already in the list.');
+
+			await vi.advanceTimersByTimeAsync(7_999);
+			expect(messages()).toHaveTextContent('These 2 songs');
+			await vi.advanceTimersByTimeAsync(1);
+
+			expect(messages()).toHaveTextContent(/^\s*$/);
+		});
+
+		it('keeps a problem that lasts for as long as its cause does', async () => {
+			renderLibrary({ imports: [importing({ state: 'diskMissing', done: 0 })] });
+			await settle();
+
+			await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+
+			expect(messages()).toHaveTextContent("The disk with these files isn't there.");
+		});
+	});
+
 	describe('nothing jumps', () => {
 		const structure = () => ({
 			toolbar: screen.getByRole('searchbox').parentElement,

@@ -344,6 +344,41 @@ mod testing {
 
     const WAIT: Duration = Duration::from_secs(10);
 
+    /// The state of `interface` for `instance` as the subscription sees it: its snapshot, then
+    /// every patch that came after.
+    pub fn state_seen_by(
+        subscription: &Subscription,
+        instance: &str,
+        interface: &str,
+    ) -> Option<Map<String, Value>> {
+        let mut state = None;
+        for message in block_on(subscription.messages()) {
+            match message {
+                StoreMessage::Snapshot { entries, .. } => {
+                    state = entries
+                        .into_iter()
+                        .find(|entry| entry.instance == instance && entry.interface == interface)
+                        .map(|entry| entry.state);
+                }
+                StoreMessage::Patch {
+                    instance: patched,
+                    interface: patched_interface,
+                    changes,
+                    ..
+                } if patched == instance && patched_interface == interface => {
+                    state.get_or_insert_default().extend(changes);
+                }
+                StoreMessage::Removed {
+                    instance: removed,
+                    interface: removed_interface,
+                    ..
+                } if removed == instance && removed_interface == interface => state = None,
+                _ => {}
+            }
+        }
+        state
+    }
+
     pub struct TestLibrary {
         pub library: Library,
         pub pool: BackgroundPool,
@@ -575,15 +610,7 @@ mod testing {
 
         /// The state of `interface` for `instance` in the store.
         pub fn state(&self, instance: &str, interface: &str) -> Option<Map<String, Value>> {
-            let subscription = self.subscribe();
-            let mut messages = block_on(subscription.messages());
-            let Some(StoreMessage::Snapshot { entries, .. }) = messages.pop() else {
-                panic!("a new subscription starts with a snapshot");
-            };
-            entries
-                .into_iter()
-                .find(|entry| entry.instance == instance && entry.interface == interface)
-                .map(|entry| entry.state)
+            state_seen_by(&self.subscribe(), instance, interface)
         }
 
         /// The library state in the store.
@@ -706,7 +733,8 @@ mod testing {
 mod tests {
     use serde_json::{Value, json};
 
-    use crate::testing::TestLibrary;
+    use crate::testing::{TestLibrary, state_seen_by};
+    use crate::{LIBRARY_INSTANCE, LIBRARY_INTERFACE};
 
     #[test]
     fn a_new_library_publishes_its_tree_at_revision_0() {
@@ -762,5 +790,16 @@ mod tests {
         assert_eq!(revision(), 2);
         test.library.delete_folder(&pop).unwrap();
         assert_eq!(revision(), 3);
+    }
+
+    #[test]
+    fn the_state_includes_the_patches_that_came_after_the_snapshot() {
+        let test = TestLibrary::new();
+        let subscription = test.subscribe();
+        test.library.create_folder(None, "Pop").unwrap();
+
+        let state = state_seen_by(&subscription, LIBRARY_INSTANCE, LIBRARY_INTERFACE).unwrap();
+
+        assert_eq!(state["revision"], json!(1));
     }
 }

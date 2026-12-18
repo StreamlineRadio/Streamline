@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { mkdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
+import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const SONG_SECONDS = 30;
@@ -598,6 +600,51 @@ describe('the library in the app', () => {
 		});
 		await waitUntil('Undo to go', async () => (await texts(`${STATUS} button`)).length === 0);
 		assert.deepEqual(await places(), before);
+	});
+
+	it('moves the selected song one place with Alt+Down and Alt+Up, and it stays selected', async () => {
+		await scrollListTo(0);
+		const order = await firstTitles(8);
+		await app.ui.clickAt(await rowMiddle(order[2]));
+		await waitForSelected(order[2]);
+
+		await app.ui.press(KEYS.alt, KEYS.down);
+
+		const down = [order[0], order[1], order[3], order[2], ...order.slice(4)];
+		await waitUntil('the song one place down', async () =>
+			(await firstTitles(8)).every((title, index) => title === down[index])
+		);
+		await waitForSelected(order[2]);
+
+		await app.ui.press(KEYS.alt, KEYS.up);
+
+		await waitUntil('the song back', async () =>
+			(await firstTitles(8)).every((title, index) => title === order[index])
+		);
+		await waitForSelected(order[2]);
+	});
+
+	it('undoes a sort with Ctrl+Z, but leaves Ctrl+Z to the search box', async () => {
+		const order = await firstTitles(8);
+		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+		await clickText('[role="menuitem"]', 'Sort all');
+		await clickText('[role="menuitem"]', 'Length');
+		await clickText('[role="menuitem"]', 'Descending');
+		await waitUntil('the Undo button', async () => (await texts(`${STATUS} button`))[0] === 'Undo');
+
+		await app.ui.click(`${LIBRARY} input[type="search"]`);
+		await app.ui.press(KEYS.ctrl, 'z');
+		await sleep(300);
+
+		assert.deepEqual(await texts(`${STATUS} button`), ['Undo']);
+
+		await app.ui.clickAt(await rowMiddle((await firstTitles(1))[0]));
+		await app.ui.press(KEYS.ctrl, 'z');
+
+		await waitUntil('the old order', async () =>
+			(await firstTitles(8)).every((title, index) => title === order[index])
+		);
+		await waitUntil('Undo to go', async () => (await texts(`${STATUS} button`)).length === 0);
 	});
 
 	it('opens the menu of a song with a right click, which asks before it removes the song from the library, and keeps the file on disk', async () => {

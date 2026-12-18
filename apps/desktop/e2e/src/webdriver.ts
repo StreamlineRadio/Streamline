@@ -1,5 +1,8 @@
 const ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
 const MODIFIER_KEYS = { ctrl: '\uE009', shift: '\uE008' };
+
+/** The values WebDriver gives keys that have no character. */
+export const KEYS = { alt: '\uE00A', ctrl: '\uE009', up: '\uE013', down: '\uE015' };
 const REQUEST_TIMEOUT_MS = 60_000;
 
 interface ErrorValue {
@@ -119,6 +122,22 @@ export class Session {
 						{ type: 'keyUp', value: MODIFIER_KEYS[modifier] }
 					]
 				}))
+			]
+		});
+	}
+
+	/** Holds the keys down together, in this order, and lets go of them again. The page element with the focus gets them. */
+	async press(...keys: string[]): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'key',
+					id: 'keyboard',
+					actions: [
+						...keys.map((key) => ({ type: 'keyDown', value: key })),
+						...[...keys].reverse().map((key) => ({ type: 'keyUp', value: key }))
+					]
+				}
 			]
 		});
 	}

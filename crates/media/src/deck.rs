@@ -4,7 +4,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -620,10 +620,12 @@ impl DecodeThread {
         while self.shared.flush_done.load(Ordering::Acquire) != flush && !self.ring.is_abandoned() {
             // The old audio is on its way out, so commands run after the switch: if a new load
             // fails, the deck still has a song.
-            match self.commands.recv_timeout(SYNC_WAIT) {
+            match self.commands.try_recv() {
                 Ok(command) => self.queued.add(command),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => self.queued.stop = true,
+                // A 1 ms recv_timeout lasts until the next timer tick on Windows, up to 15.6 ms, and
+                // the engine plays silence until the new audio is queued. A sleep doesn't.
+                Err(TryRecvError::Empty) => thread::sleep(SYNC_WAIT),
+                Err(TryRecvError::Disconnected) => self.queued.stop = true,
             }
             if self.queued.stop {
                 return false;

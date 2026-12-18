@@ -1,6 +1,7 @@
-//! The library (LIB-05): the commands of the Library window. They page through All media with
-//! search, add the files and folders the user picked or dropped, at the bottom or at a spot, and
-//! stop an add. An add only takes the paths of the last pick or the last drop, so the webview
+//! The library (LIB-05, LIB-13): the commands of the Library window. They page through All media
+//! with search, add the files and folders the user picked or dropped, at the bottom or at a spot,
+//! stop an add, and order the list: move entries to a line, sort all with its undo, and remove
+//! entries from the library. An add only takes the paths of the last pick or the last drop, so the webview
 //! can't have the library open a path the user didn't hand it. The folders and the progress of the adds reach the webview through the store, as
 //! `streamline:library@1`. Nothing here changes a music file.
 
@@ -12,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use streamline_db::folders::ALL_MEDIA;
 use streamline_library::{
-    ImportError, ImportRequest, Item, Library, PAGE_SIZE, PickedPath, SearchQuery,
+    ImportError, ImportRequest, Item, Library, PAGE_SIZE, PickedPath, SearchQuery, SortDirection,
+    SortField,
 };
 use tauri::State;
 
@@ -43,6 +45,11 @@ pub enum LibraryError {
     },
     /// The database or the background work has no room right now. Nothing changed: try again.
     Busy,
+    /// The list is not as long as the webview thought, because it changed meanwhile. Nothing
+    /// changed.
+    ListChanged,
+    /// The list was not the last one sorted, or it changed since.
+    NothingToUndo,
     Db {
         message: String,
     },
@@ -69,6 +76,26 @@ pub enum PathProblem {
     NotFound,
     /// The system doesn't let the app open it, or it is neither a file nor a folder.
     Unreadable,
+}
+
+/// What "Sort all" sorts by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LibrarySortField {
+    Title,
+    Artist,
+    Album,
+    Length,
+    FileName,
+    DateAddedToList,
+    DateAddedToLibrary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LibrarySortDirection {
+    Ascending,
+    Descending,
 }
 
 #[derive(Debug, PartialEq, Serialize, Type)]
@@ -169,11 +196,122 @@ pub async fn library_stop_import(
     blocking(move || library.stop_import(import_id.0).map_err(db_error)).await
 }
 
+/// The ids of the entries at the positions `offset` to `offset + count` of the items that match
+/// the text, in the order of the list. This is how the webview selects a whole range, or all of
+/// the list, without having every page.
+#[tauri::command]
+pub async fn library_entry_ids(
+    library: State<'_, Arc<Library>>,
+    text: String,
+    offset: u32,
+    count: u32,
+) -> Result<Vec<LibraryId>, LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        library
+            .entry_ids(
+                ALL_MEDIA,
+                &text.chars().take(MAX_SEARCH_CHARS).collect::<String>(),
+                offset,
+                count,
+            )
+            .map(|entry_ids| entry_ids.into_iter().map(LibraryId).collect())
+            .map_err(db_error)
+    })
+    .await
+}
+
+/// Moves the entries to the line of All media: 0 is above the first item and the number of items
+/// is below the last, as the list was when the webview drew it. The entries keep their order
+/// among themselves. An id that is not an entry any more is skipped.
+#[tauri::command]
+pub async fn library_move(
+    library: State<'_, Arc<Library>>,
+    entry_ids: Vec<LibraryId>,
+    line: u32,
+) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        let entry_ids: Vec<i64> = entry_ids.into_iter().map(|entry_id| entry_id.0).collect();
+        library
+            .move_entries(ALL_MEDIA, &entry_ids, ALL_MEDIA, i64::from(line))
+            .map(drop)
+            .map_err(db_error)
+    })
+    .await
+}
+
+/// "Sort all": sorts the whole list at once, which keeps its old order for [`library_undo_sort`].
+#[tauri::command]
+pub async fn library_sort(
+    library: State<'_, Arc<Library>>,
+    field: LibrarySortField,
+    direction: LibrarySortDirection,
+) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        library
+            .sort(ALL_MEDIA, field.into(), direction.into())
+            .map_err(db_error)
+    })
+    .await
+}
+
+/// "Undo": puts the list back in the order it had before the last sort, if it did not change
+/// since.
+#[tauri::command]
+pub async fn library_undo_sort(library: State<'_, Arc<Library>>) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || library.undo_sort(ALL_MEDIA).map_err(db_error)).await
+}
+
+/// "Remove from the library": takes the songs of the entries out of every list. Their files stay
+/// on disk, and their rows stay, so they come back with their play counts when added again. An
+/// id that is not an entry any more is skipped.
+#[tauri::command]
+pub async fn library_remove(
+    library: State<'_, Arc<Library>>,
+    entry_ids: Vec<LibraryId>,
+) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        let entry_ids: Vec<i64> = entry_ids.into_iter().map(|entry_id| entry_id.0).collect();
+        library
+            .remove_entries(ALL_MEDIA, &entry_ids)
+            .map(drop)
+            .map_err(db_error)
+    })
+    .await
+}
+
 /// Goes on with the adds that a quit cut off. Call it once after the start, off the thread of the
 /// event loop.
 pub fn resume_adding(library: &Library) {
     if let Err(err) = library.continue_imports() {
         tracing::warn!(%err, "the adds that a quit cut off did not start again");
+    }
+}
+
+impl From<LibrarySortField> for SortField {
+    fn from(field: LibrarySortField) -> Self {
+        match field {
+            LibrarySortField::Title => Self::Title,
+            LibrarySortField::Artist => Self::Artist,
+            LibrarySortField::Album => Self::Album,
+            LibrarySortField::Length => Self::Length,
+            LibrarySortField::FileName => Self::FileName,
+            LibrarySortField::DateAddedToList => Self::DateAddedToList,
+            LibrarySortField::DateAddedToLibrary => Self::DateAddedToLibrary,
+        }
+    }
+}
+
+impl From<LibrarySortDirection> for SortDirection {
+    fn from(direction: LibrarySortDirection) -> Self {
+        match direction {
+            LibrarySortDirection::Ascending => Self::Ascending,
+            LibrarySortDirection::Descending => Self::Descending,
+        }
     }
 }
 
@@ -264,6 +402,8 @@ fn import_error(err: ImportError) -> LibraryError {
 fn db_error(err: streamline_db::Error) -> LibraryError {
     match err {
         streamline_db::Error::WriterFull => LibraryError::Busy,
+        streamline_db::Error::PositionOutOfRange { .. } => LibraryError::ListChanged,
+        streamline_db::Error::NothingToUndo => LibraryError::NothingToUndo,
         err => LibraryError::Db {
             message: err.to_string(),
         },
@@ -309,6 +449,7 @@ mod tests {
     struct TestApp {
         window: WebviewWindow<MockRuntime>,
         library: Arc<Library>,
+        writer: Arc<Writer>,
         dropped: Arc<DroppedFiles>,
         picked: Arc<PickedPaths>,
         pool: BackgroundPool,
@@ -324,10 +465,11 @@ mod tests {
         fn open(dir: TempDir) -> Self {
             let db_path = dir.path().join("streamline.db");
             let pool = BackgroundPool::new();
+            let writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
             let library = Arc::new(
                 Library::new(
                     streamline_db::open(&db_path).unwrap(),
-                    Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap())),
+                    Arc::clone(&writer),
                     Arc::new(Store::new(1)),
                     pool.clone(),
                     Arc::new(ReadGate::new()),
@@ -349,6 +491,7 @@ mod tests {
             Self {
                 window,
                 library,
+                writer,
                 dropped,
                 picked,
                 pool,
@@ -710,6 +853,202 @@ mod tests {
         drop(places);
         assert_eq!(app.add(&[&music]), Value::Null);
         app.wait_for_total(1);
+    }
+
+    /// The songs a.mp3, b.mp3 and so on, one for each title, added in path order.
+    fn library_of(app: &TestApp, titles: &[&str]) -> Value {
+        let music = app.music(titles);
+        app.add(&[&music]);
+        app.wait_for_total(titles.len() as u32)
+    }
+
+    fn entry_ids(page: &Value) -> Vec<Value> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["entryId"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_webview_gets_the_entry_ids_of_a_range_of_the_list_and_of_a_search() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["a", "b", "c", "d"]);
+        let ids = entry_ids(&all);
+
+        let middle = app.invoke(
+            "library_entry_ids",
+            json!({"text": "", "offset": 1, "count": 2}),
+        );
+        let found = app.invoke(
+            "library_entry_ids",
+            json!({"text": "c.mp", "offset": 0, "count": 100}),
+        );
+        let everything = app.invoke(
+            "library_entry_ids",
+            json!({"text": "", "offset": 0, "count": u32::MAX}),
+        );
+
+        assert_eq!(middle, json!(ids[1..3]));
+        assert_eq!(found, json!(ids[2..3]));
+        assert_eq!(everything, json!(ids));
+    }
+
+    #[test]
+    fn selected_entries_move_to_a_line_and_keep_their_order_among_themselves() {
+        let app = TestApp::new();
+        let ids = entry_ids(&library_of(&app, &["a", "b", "c", "d"]));
+
+        let moved = app.invoke(
+            "library_move",
+            json!({"entryIds": [ids[3], ids[0]], "line": 2}),
+        );
+
+        assert_eq!(moved, Value::Null);
+        let page = app.page("", 0);
+        assert_eq!(titles(&page), ["b", "a", "d", "c"]);
+        assert_eq!(
+            entry_ids(&page),
+            [
+                ids[1].clone(),
+                ids[0].clone(),
+                ids[3].clone(),
+                ids[2].clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_move_to_a_line_the_list_no_longer_has_says_that_the_list_changed() {
+        let app = TestApp::new();
+        let ids = entry_ids(&library_of(&app, &["a", "b"]));
+
+        let refused = app.invoke("library_move", json!({"entryIds": [ids[0]], "line": 3}));
+
+        assert_eq!(refused, json!({"kind": "listChanged"}));
+        assert_eq!(entry_ids(&app.page("", 0)), ids);
+    }
+
+    #[test]
+    fn a_sort_orders_the_whole_list_and_undo_brings_the_old_order_back() {
+        let app = TestApp::new();
+        let ids = entry_ids(&library_of(&app, &["a", "b", "c"]));
+
+        let sorted = app.invoke(
+            "library_sort",
+            json!({"field": "fileName", "direction": "descending"}),
+        );
+
+        assert_eq!(sorted, Value::Null);
+        assert_eq!(titles(&app.page("", 0)), ["c", "b", "a"]);
+        assert_eq!(app.invoke("library_undo_sort", json!({})), Value::Null);
+        assert_eq!(entry_ids(&app.page("", 0)), ids);
+    }
+
+    #[test]
+    fn every_sort_field_and_direction_is_one_the_webview_can_name() {
+        let app = TestApp::new();
+        library_of(&app, &["a", "b"]);
+
+        for field in [
+            "title",
+            "artist",
+            "album",
+            "length",
+            "fileName",
+            "dateAddedToList",
+            "dateAddedToLibrary",
+        ] {
+            for direction in ["ascending", "descending"] {
+                let sorted = app.invoke(
+                    "library_sort",
+                    json!({"field": field, "direction": direction}),
+                );
+                assert_eq!(sorted, Value::Null, "{field} {direction}");
+            }
+        }
+        let refused = app.invoke(
+            "library_sort",
+            json!({"field": "path", "direction": "ascending"}),
+        );
+        assert_ne!(refused, Value::Null);
+    }
+
+    #[test]
+    fn undo_without_a_sort_or_after_another_change_says_there_is_nothing_to_undo() {
+        let app = TestApp::new();
+        let ids = entry_ids(&library_of(&app, &["a", "b", "c"]));
+        let nothing = json!({"kind": "nothingToUndo"});
+
+        assert_eq!(app.invoke("library_undo_sort", json!({})), nothing);
+        app.invoke(
+            "library_sort",
+            json!({"field": "fileName", "direction": "descending"}),
+        );
+        app.invoke("library_move", json!({"entryIds": [ids[0]], "line": 0}));
+
+        assert_eq!(app.invoke("library_undo_sort", json!({})), nothing);
+    }
+
+    #[test]
+    fn removing_entries_takes_the_songs_out_of_the_library_and_leaves_their_files() {
+        let app = TestApp::new();
+        let music = app.music(&["a", "b", "c"]);
+        app.add(&[&music]);
+        let ids = entry_ids(&app.wait_for_total(3));
+
+        let removed = app.invoke(
+            "library_remove",
+            json!({"entryIds": [ids[0], ids[2], 9_999]}),
+        );
+
+        assert_eq!(removed, Value::Null);
+        assert_eq!(titles(&app.page("", 0)), ["b"]);
+        assert!(music.join("a.mp3").exists() && music.join("c.mp3").exists());
+        assert_eq!(app.add(&[&music]), Value::Null);
+        assert_eq!(app.wait_for_total(3)["total"], 3);
+    }
+
+    #[test]
+    fn a_full_writer_queue_says_to_try_again_for_every_change_to_the_list() {
+        let app = TestApp::new();
+        let ids = entry_ids(&library_of(&app, &["a", "b"]));
+        app.invoke(
+            "library_sort",
+            json!({"field": "fileName", "direction": "descending"}),
+        );
+        let (stalled, full) = {
+            let (sender, receiver) = std::sync::mpsc::channel::<()>();
+            let writer = Arc::clone(&app.writer);
+            writer
+                .write(move |_| {
+                    let _ = receiver.recv();
+                    Ok(())
+                })
+                .unwrap();
+            let queued: Vec<_> = std::iter::from_fn(|| writer.write(|_| Ok(())).ok()).collect();
+            (sender, queued)
+        };
+        let busy = json!({"kind": "busy"});
+
+        assert_eq!(
+            app.invoke("library_move", json!({"entryIds": [ids[0]], "line": 0})),
+            busy
+        );
+        assert_eq!(
+            app.invoke(
+                "library_sort",
+                json!({"field": "title", "direction": "ascending"})
+            ),
+            busy
+        );
+        assert_eq!(app.invoke("library_undo_sort", json!({})), busy);
+        assert_eq!(
+            app.invoke("library_remove", json!({"entryIds": [ids[0]]})),
+            busy
+        );
+        drop((stalled, full));
     }
 
     #[test]

@@ -692,6 +692,34 @@ describe('Library', () => {
 			);
 		});
 
+		it('says that all of the songs were in the list already, when every one was', async () => {
+			const { importsChange } = renderLibrary({ imports: [importing()] });
+			importsChange([importing({ id: 2, total: 2, done: 2, alreadyThere: 2 })]);
+
+			importsChange([]);
+
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent(
+					'These 2 songs were already in the list. They stay where they are.'
+				)
+			);
+			expect(messages()).not.toHaveTextContent('of the');
+			importsChange([importing({ id: 3, total: 1, done: 1, alreadyThere: 1 })]);
+			importsChange([]);
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent(
+					'This song was already in the list. It stays where it is.'
+				)
+			);
+			importsChange([importing({ id: 4, total: 1_200, done: 1_200, alreadyThere: 1_200 })]);
+			importsChange([]);
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent(
+					'These 1,200 songs were already in the list. They stay where they are.'
+				)
+			);
+		});
+
 		it('says nothing when none of the songs were there already', async () => {
 			const { importsChange } = renderLibrary({ imports: [importing()] });
 			importsChange([importing()]);

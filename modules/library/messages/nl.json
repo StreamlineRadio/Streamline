@@ -45,6 +45,16 @@
 			}
 		}
 	],
+	"library_all_already_there": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Dit nummer stond al in de lijst. Het blijft waar het staat.",
+				"countPlural=*": "Deze {total} nummers stonden al in de lijst. Ze blijven waar ze staan."
+			}
+		}
+	],
 	"library_nothing_found": "Er staan geen nummers in wat je toevoegde.",
 	"library_load_playing": "Het deck speelt, dus er wordt geen ander nummer geladen. Pauzeer het nummer of fade het eerst uit.",
 	"library_load_no_engine": "Er is geen audio-engine, dus het deck kan geen nummer laden.",

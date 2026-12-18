@@ -45,6 +45,16 @@
 			}
 		}
 	],
+	"library_all_already_there": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "This song was already in the list. It stays where it is.",
+				"countPlural=*": "These {total} songs were already in the list. They stay where they are."
+			}
+		}
+	],
 	"library_nothing_found": "There are no songs in what you added.",
 	"library_load_playing": "The deck is playing, so it won't load another song. Pause the song or fade it out first.",
 	"library_load_no_engine": "There is no audio engine, so the deck can't load a song.",

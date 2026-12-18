@@ -206,9 +206,11 @@
 		if (added === 0) {
 			messages = [{ text: m.library_nothing_found(), isError: false }];
 		} else if (alreadyThere > 0 && added !== null) {
+			const wording =
+				alreadyThere === added ? m.library_all_already_there : m.library_already_there;
 			messages = [
 				{
-					text: m.library_already_there({ count: alreadyThere, total: numbers.format(added) }),
+					text: wording({ count: alreadyThere, total: numbers.format(added) }),
 					isError: false
 				}
 			];

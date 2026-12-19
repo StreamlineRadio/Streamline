@@ -93,7 +93,25 @@ pub(crate) struct SinkControl {
     writers: Producer<Option<SinkWriter>>,
     retired: Consumer<SinkWriter>,
     counters: Arc<SinkCounters>,
-    volume: ParameterHandle,
+    volume: OutputVolume,
+}
+
+/// The volume of what the device plays, as linear gain from 0.0 to 1.0. Setting it never locks,
+/// so it never waits for a device that opens, and the device gets it within 10 ms. A clone sets
+/// the same volume. The encoders don't get it.
+#[derive(Clone)]
+pub struct OutputVolume(ParameterHandle);
+
+impl OutputVolume {
+    /// Anything outside 0.0 to 1.0 is clamped.
+    pub fn set(&self, volume: f32) {
+        self.0.set(volume.clamp(0.0, 1.0));
+    }
+
+    /// The volume set last.
+    pub fn get(&self) -> f32 {
+        self.0.target()
+    }
 }
 
 pub(crate) fn sink_link() -> (SinkControl, SinkFeed) {
@@ -106,7 +124,7 @@ pub(crate) fn sink_link() -> (SinkControl, SinkFeed) {
             writers: writers_producer,
             retired: retired_consumer,
             counters: Arc::clone(&counters),
-            volume: volume_handle,
+            volume: OutputVolume(volume_handle),
         },
         SinkFeed {
             writers: writers_consumer,
@@ -176,11 +194,6 @@ pub(crate) fn feed_with_ring(clock: &Arc<ClockState>) -> (SinkControl, SinkFeed,
 impl SinkControl {
     pub(crate) fn counters(&self) -> Arc<SinkCounters> {
         Arc::clone(&self.counters)
-    }
-
-    /// Linear gain from 0.0 to 1.0, clamped. The device gets it within 10 ms.
-    fn set_volume(&self, volume: f32) {
-        self.volume.set(volume.clamp(0.0, 1.0));
     }
 
     /// Drops the writers the render thread has swapped out, and checks that it will take another
@@ -269,10 +282,9 @@ impl OutputSink {
         }
     }
 
-    /// The volume of what the device plays, as linear gain from 0.0 to 1.0. Anything outside
-    /// that range is clamped. The encoders don't get it.
-    pub fn set_volume(&self, volume: f32) {
-        self.control.set_volume(volume);
+    /// The volume of what the device plays, which every device the sink opens gets.
+    pub fn volume(&self) -> OutputVolume {
+        self.control.volume.clone()
     }
 
     /// The buffer size the host accepted, or `None` when it runs on the host default.
@@ -429,7 +441,7 @@ mod tests {
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
 
-        control.set_volume(0.5);
+        control.volume.set(0.5);
         for _ in 0..3 {
             feed.push(&filled(1.0));
         }
@@ -456,10 +468,10 @@ mod tests {
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
 
-        control.set_volume(3.0);
+        control.volume.set(3.0);
         feed.push(&filled(0.5));
         feed.push(&filled(0.5));
-        control.set_volume(-1.0);
+        control.volume.set(-1.0);
         for _ in 0..3 {
             feed.push(&filled(0.5));
         }

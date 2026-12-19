@@ -130,9 +130,12 @@ impl LocalOutput {
         }
     }
 
-    pub fn set_volume(&mut self, volume: f32) {
-        self.volume = volume;
-        self.publish();
+    /// Publishes the volume when it changed.
+    pub fn show_volume(&mut self, volume: f32) {
+        if volume != self.volume {
+            self.volume = volume;
+            self.publish();
+        }
     }
 
     fn raise_missing_toast(&mut self) {
@@ -300,7 +303,7 @@ pub async fn output_set_volume(
             message: "the volume is from 0 to 1".to_owned(),
         });
     }
-    blocking(move || audio_engine.set_output_volume(volume as f32)).await
+    audio_engine.set_output_volume(volume as f32)
 }
 
 fn engine(
@@ -309,7 +312,7 @@ fn engine(
     audio_engine.inner().clone().ok_or(OutputError::NoEngine)
 }
 
-/// Listing and opening devices wait on the audio host, and the volume waits while a device opens.
+/// Listing and opening devices wait on the audio host.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tauri::async_runtime::spawn_blocking(work)
         .await
@@ -563,7 +566,7 @@ pub(crate) mod tests {
         let host = host();
         let mut local_output = host.local_output();
 
-        local_output.set_volume(0.25);
+        local_output.show_volume(0.25);
 
         assert_eq!(host.state()["volume"], 0.25);
     }

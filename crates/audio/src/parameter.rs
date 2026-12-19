@@ -9,7 +9,8 @@ use crate::{BLOCK_FRAMES, SAMPLE_RATE};
 /// Parameter changes ramp over 10 ms.
 const RAMP_FRAMES: usize = SAMPLE_RATE as usize / 100;
 
-/// The control side of a parameter. Setting it never locks.
+/// The control side of a parameter. Setting it never locks. A clone sets the same parameter.
+#[derive(Clone)]
 pub struct ParameterHandle {
     target: Arc<AtomicU32>,
 }
@@ -39,6 +40,11 @@ impl ParameterHandle {
         if value.is_finite() {
             self.target.store(value.to_bits(), Ordering::Relaxed);
         }
+    }
+
+    /// The value the parameter ramps to: the one set last.
+    pub fn target(&self) -> f32 {
+        f32::from_bits(self.target.load(Ordering::Relaxed))
     }
 }
 

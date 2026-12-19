@@ -19,7 +19,7 @@ use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::meters::meter_publisher;
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::playhead::playhead_publisher;
-use streamline_audio::sink::{OutputSink, SinkError};
+use streamline_audio::sink::{OutputSink, OutputVolume, SinkError};
 use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
 use streamline_core::health::Health;
@@ -49,6 +49,8 @@ pub struct AudioEngine {
     backend: Backend,
     stats: StatsHandle,
     clock: Arc<ClockState>,
+    /// Outside `parts`, so a new volume never waits for a device that opens.
+    output_volume: OutputVolume,
     toasts: Arc<Toasts>,
     parts: Mutex<Option<Parts>>,
 }
@@ -271,6 +273,7 @@ impl AudioEngine {
             backend,
             stats: engine.stats_handle(),
             clock,
+            output_volume: sink.volume(),
             toasts,
             parts: Mutex::new(Some(Parts {
                 host,
@@ -349,27 +352,31 @@ impl AudioEngine {
         list_output_devices(self.backend, host)
     }
 
-    /// Linear gain from 0.0 to 1.0 for what the device plays. The encoders don't get it.
+    /// Linear gain from 0.0 to 1.0 for what the device plays, clamped. The encoders don't get it.
+    /// It never waits for a device that opens, so the volume set last wins. The Local Output shows
+    /// it at once, or at its next look while a device opens.
     pub fn set_output_volume(&self, volume: f32) -> Result<(), OutputError> {
-        let mut parts = self.lock();
+        self.output_volume.set(volume);
+        let Some(mut parts) = self.try_lock() else {
+            return Ok(());
+        };
         let parts = parts.as_mut().ok_or(OutputError::NoEngine)?;
-        parts.sink.set_volume(volume);
-        parts.local_output.set_volume(volume);
+        parts.local_output.show_volume(self.output_volume.get());
         Ok(())
     }
 
-    /// Lets the Local Output follow the clock. Skips the look while a device opens, since that
-    /// holds the lock for up to seconds. Returns false once the engine has stopped.
+    /// Lets the Local Output follow the clock and the volume. Skips the look while a device
+    /// opens, since that holds the lock for up to seconds. Returns false once the engine has
+    /// stopped.
     fn check_output(&self) -> bool {
-        let mut parts = match self.parts.try_lock() {
-            Ok(parts) => parts,
-            Err(TryLockError::WouldBlock) => return true,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        let Some(mut parts) = self.try_lock() else {
+            return true;
         };
         let Some(parts) = parts.as_mut() else {
             return false;
         };
         parts.local_output.check(&self.clock);
+        parts.local_output.show_volume(self.output_volume.get());
         true
     }
 
@@ -443,6 +450,15 @@ impl AudioEngine {
 
     fn lock(&self) -> MutexGuard<'_, Option<Parts>> {
         self.parts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `None` while something holds the parts, such as a device that opens.
+    fn try_lock(&self) -> Option<MutexGuard<'_, Option<Parts>>> {
+        match self.parts.try_lock() {
+            Ok(parts) => Some(parts),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        }
     }
 }
 
@@ -720,6 +736,45 @@ mod tests {
             audio_engine.set_output_volume(0.25),
             Err(OutputError::NoEngine)
         );
+    }
+
+    /// A pick holds the parts for as long as the device takes to open.
+    #[test]
+    fn a_volume_set_while_a_device_opens_does_not_wait_and_the_last_one_set_wins() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let opening = audio_engine.lock();
+
+        let (done, sets_done) = std::sync::mpsc::channel();
+        let setter = thread::spawn({
+            let audio_engine = Arc::clone(&audio_engine);
+            move || {
+                for volume in [0.8, 0.4, 0.0] {
+                    audio_engine.set_output_volume(volume).unwrap();
+                }
+                done.send(()).unwrap();
+            }
+        });
+        let waited = sets_done.recv_timeout(Duration::from_secs(1));
+        drop(opening);
+        setter.join().unwrap();
+        audio_engine.check_output();
+
+        assert!(waited.is_ok(), "the volume waited for the device");
+        assert_eq!(output_state(&host.store)["volume"], 0.0);
+    }
+
+    #[test]
+    fn a_volume_outside_0_to_1_is_clamped() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+
+        audio_engine.set_output_volume(1.5).unwrap();
+        let above = output_state(&host.store)["volume"].clone();
+        audio_engine.set_output_volume(-0.5).unwrap();
+
+        assert_eq!(above, 1.0);
+        assert_eq!(output_state(&host.store)["volume"], 0.0);
     }
 
     #[test]
@@ -1029,6 +1084,7 @@ mod tests {
             backend: Backend::Null,
             stats: engine.stats_handle(),
             clock: clock_state,
+            output_volume: sink.volume(),
             toasts: Arc::clone(&host.toasts),
             parts: Mutex::new(Some(Parts {
                 host: AudioHost::Auto,

@@ -27,6 +27,9 @@ const { commands, subscriptions } = vi.hoisted(() => ({
 		libraryRenameFolder: vi.fn(),
 		libraryMoveFolder: vi.fn(),
 		libraryDeleteFolder: vi.fn(),
+		libraryCheck: vi.fn(),
+		libraryLocate: vi.fn(),
+		libraryDeleteFromDevice: vi.fn(),
 		deckLoad: vi.fn()
 	},
 	subscriptions: [] as {
@@ -429,6 +432,61 @@ describe('LibraryWindow', () => {
 			expect(commands.libraryRemove).toHaveBeenCalledExactlyOnceWith('all-media', [1, 2])
 		);
 	});
+	it('checks the files of the songs in view in the host', async () => {
+		renderWindow((await connectedStore()).store);
+		await screen.findByRole('button', { name: /So What/ });
+
+		await vi.waitFor(() =>
+			expect(commands.libraryCheck).toHaveBeenCalledExactlyOnceWith(['song-0', 'song-1'])
+		);
+	});
+
+	it('locates the file of a missing song with the file the user picks, one song file only', async () => {
+		commands.libraryPage.mockResolvedValue({
+			items: [entry(0), entry(1, { title: 'Gone', missing: true })],
+			total: 2
+		});
+		commands.pickFiles.mockResolvedValue(['/moved/1.mp3']);
+		commands.libraryLocate.mockResolvedValue(2);
+		renderWindow((await connectedStore()).store);
+
+		await fireEvent.contextMenu(await screen.findByRole('button', { name: /Gone/ }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Locate file' }));
+
+		await vi.waitFor(() =>
+			expect(commands.libraryLocate).toHaveBeenCalledExactlyOnceWith('all-media', 2, '/moved/1.mp3')
+		);
+		const [filters, multiple] = commands.pickFiles.mock.calls[0];
+		expect(multiple).toBe(false);
+		expect(filters).toEqual([
+			{ name: 'Songs', extensions: ['mp3', 'aac', 'm4a', 'flac', 'ogg', 'opus', 'wav'] }
+		]);
+		expect(await screen.findByText('2 songs work again.')).toBeInTheDocument();
+	});
+
+	it('deletes the files of the selected songs in the host after asking', async () => {
+		commands.libraryDeleteFromDevice.mockResolvedValue({
+			deleted: 1,
+			failed: [],
+			removalFailed: false
+		});
+		renderWindow((await connectedStore()).store);
+
+		await fireEvent.contextMenu(await screen.findByRole('button', { name: /So What/ }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete from device' }));
+		await fireEvent.click(
+			within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' })
+		);
+
+		await vi.waitFor(() =>
+			expect(commands.libraryDeleteFromDevice).toHaveBeenCalledExactlyOnceWith(
+				{ kind: 'entries', folderId: 'all-media', entryIds: [2] },
+				false
+			)
+		);
+		expect(await screen.findByText('1 file is in the trash.')).toBeInTheDocument();
+	});
+
 	describe('folders', () => {
 		const folders = [
 			{ id: 'show', name: 'Show', children: [] },

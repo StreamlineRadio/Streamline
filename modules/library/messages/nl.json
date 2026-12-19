@@ -172,5 +172,71 @@
 	"library_keep_subfolders": "Submappen als mappen behouden",
 	"library_add": "Toevoegen",
 	"library_sort_date_added_to_list": "Datum toegevoegd aan deze lijst",
-	"library_sort_date_added_to_library": "Datum toegevoegd aan de bibliotheek"
+	"library_sort_date_added_to_library": "Datum toegevoegd aan de bibliotheek",
+	"library_locate": "Bestand zoeken",
+	"library_located": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} nummer werkt weer.",
+				"countPlural=*": "{total} nummers werken weer."
+			}
+		}
+	],
+	"library_located_none": "Het bestand van dit nummer is er toch.",
+	"library_locate_failed": "Kan het bestand niet koppelen.",
+	"library_not_audio": "{path} is geen audiobestand.",
+	"library_delete_from_device": "Van apparaat verwijderen",
+	"library_delete_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Het bestand van {total} nummer van dit apparaat verwijderen?",
+				"countPlural=*": "De bestanden van {total} nummers van dit apparaat verwijderen?"
+			}
+		}
+	],
+	"library_delete_note": "Ze gaan naar de prullenbak, en de nummers gaan uit de bibliotheek.",
+	"library_delete_permanently": "Definitief verwijderen",
+	"library_no_trash_title": "Geen prullenbak",
+	"library_no_trash_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "De schijf van {total} bestand heeft geen prullenbak. Definitief verwijderen?",
+				"countPlural=*": "De schijven van {total} bestanden hebben geen prullenbak. Definitief verwijderen?"
+			}
+		}
+	],
+	"library_no_trash_note": "Dit kan niet ongedaan worden gemaakt.",
+	"library_deleted_to_trash": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} bestand staat in de prullenbak.",
+				"countPlural=*": "{total} bestanden staan in de prullenbak."
+			}
+		}
+	],
+	"library_deleted_permanently": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} bestand is verwijderd.",
+				"countPlural=*": "{total} bestanden zijn verwijderd."
+			}
+		}
+	],
+	"library_delete_in_deck": "{title} staat in het deck, dus het bestand blijft.",
+	"library_delete_gone": "{title} heeft geen bestand meer om te verwijderen.",
+	"library_delete_in_use": "{title} is open in een ander programma, dus het bestand blijft.",
+	"library_delete_no_trash": "De schijf van {title} heeft geen prullenbak, dus het bestand blijft.",
+	"library_delete_file_failed": "Kan het bestand van {title} niet verwijderen.",
+	"library_delete_not_removed": "De bestanden zijn verwijderd, maar de nummers staan nog in de bibliotheek. Haal ze uit de bibliotheek.",
+	"library_delete_failed": "Kan de bestanden niet verwijderen."
 }

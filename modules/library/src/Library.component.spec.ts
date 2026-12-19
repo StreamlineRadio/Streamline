@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FolderNode } from './folder-tree';
 import Library from './Library.svelte';
 import type {
+	DeleteOutcome,
 	Dropped,
 	ImportProgress,
 	ItemPage,
@@ -97,6 +98,14 @@ function renderLibrary({
 		add: vi.fn<LibraryHost['add']>(async () => []),
 		stopImport: vi.fn<LibraryHost['stopImport']>(async () => null),
 		loadSong: vi.fn<LibraryHost['loadSong']>(async () => null),
+		checkFiles: vi.fn<LibraryHost['checkFiles']>(async () => null),
+		pickFile: vi.fn<LibraryHost['pickFile']>(async () => []),
+		locate: vi.fn<LibraryHost['locate']>(async () => 1),
+		deleteFromDevice: vi.fn<LibraryHost['deleteFromDevice']>(async (): Promise<DeleteOutcome> => ({
+			deleted: 1,
+			failed: [],
+			removalFailed: false
+		})),
 		entryIds: vi.fn<LibraryHost['entryIds']>(async (_folderId, _text, offset, count) =>
 			Array.from({ length: Math.max(0, Math.min(count, total - offset)) }, (_, i) => offset + i + 1)
 		),
@@ -1122,6 +1131,385 @@ describe('Library', () => {
 		});
 	});
 
+	describe('missing files', () => {
+		const gone = item(1, { title: 'Gone', missing: true });
+		const dialog = () => screen.getByRole('dialog');
+		const inDialog = (name: string) => within(dialog()).getByRole('button', { name });
+		const menuItem = (name: string) => screen.getByRole('menuitem', { name });
+		const menuNames = () =>
+			within(screen.getByRole('menu', { name: 'Menu' }))
+				.getAllByRole('menuitem')
+				.map((entry) => entry.textContent!.trim());
+		const openMenuOf = async (title: RegExp) => {
+			await fireEvent.contextMenu(await row(title));
+		};
+		const outcome = (extra: Partial<DeleteOutcome> = {}): DeleteOutcome => ({
+			deleted: 0,
+			failed: [],
+			removalFailed: false,
+			...extra
+		});
+
+		it('checks the files of the songs in view once the list holds still, and again after a scroll', async () => {
+			const { host } = renderLibrary({ total: 1_000, first: [] });
+			await screen.findByText('Song 0');
+
+			await vi.waitFor(() => expect(host.checkFiles).toHaveBeenCalledTimes(1));
+			const inView = Array.from({ length: LIST_HEIGHT / ROW_HEIGHT + 6 }, (_, i) => `song-${i}`);
+			expect(host.checkFiles).toHaveBeenCalledWith(inView);
+
+			await scrollTo(450 * ROW_HEIGHT);
+			await screen.findByText('Song 450');
+
+			await vi.waitFor(() => expect(host.checkFiles).toHaveBeenCalledTimes(2));
+			const checked = vi.mocked(host.checkFiles).mock.lastCall![0];
+			expect(checked).toContain('song-450');
+			expect(checked).not.toContain('song-0');
+			expect(checked.length).toBeLessThanOrEqual(LIST_HEIGHT / ROW_HEIGHT + 12);
+		});
+
+		it('does not check again when the list reads again and the same songs are in view', async () => {
+			const { host, rerender } = renderLibrary();
+			await row(/So What/);
+			await vi.waitFor(() => expect(host.checkFiles).toHaveBeenCalledTimes(1));
+
+			await rerender({ revision: 2 });
+			await vi.waitFor(() => expect(host.page).toHaveBeenCalledTimes(2));
+			await new Promise((resolve) => setTimeout(resolve, 400));
+
+			expect(host.checkFiles).toHaveBeenCalledTimes(1);
+		});
+
+		it('gives the error icon of a missing song the text that says why', async () => {
+			renderLibrary({ first: [help, gone] });
+
+			const icon = within(await row(/Gone/)).getByRole('img');
+
+			expect(icon).toHaveAccessibleName("This file can't be found or read.");
+			expect(icon).toHaveAttribute('title', "This file can't be found or read.");
+		});
+
+		it('turns a row grey and normal again without changing its size or place', async () => {
+			let first = [help, soWhat];
+			const view = renderLibrary({
+				page: vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) =>
+					pageAt(offset, 2, first)
+				)
+			});
+			const normal = await row(/So What/);
+			const li = normal.closest('li')!;
+			const classesBefore = [li.className, normal.className];
+
+			first = [help, item(1, { title: 'So What', missing: true })];
+			await view.rerender({ revision: 2 });
+			await vi.waitFor(() =>
+				expect(
+					within(screen.getByRole('button', { name: /So What/ })).getByRole('img')
+				).toBeInTheDocument()
+			);
+
+			const grey = screen.getByRole('button', { name: /So What/ });
+			expect(grey.closest('li')).toBe(li);
+			expect([li.className, grey.className]).toEqual(classesBefore);
+			expect(li).toHaveStyle({ top: `${ROW_HEIGHT}px` });
+			expect(grey.querySelector('.opacity-50')).not.toBeNull();
+		});
+
+		it('offers "Locate file" in the menu of a missing song only', async () => {
+			renderLibrary({ first: [help, gone] });
+
+			await openMenuOf(/Gone/);
+			expect(menuNames()[0]).toBe('Locate file');
+			await fireEvent.keyDown(menuItem('Locate file'), { key: 'Escape' });
+
+			await openMenuOf(/Help!/);
+			expect(menuNames()).not.toContain('Locate file');
+		});
+
+		it('locates the picked file and says how many songs work again', async () => {
+			const { host } = renderLibrary({
+				first: [help, gone],
+				pickFile: vi.fn<LibraryHost['pickFile']>(async () => ['/moved/1.mp3']),
+				locate: vi.fn<LibraryHost['locate']>(async () => 3)
+			});
+			await openMenuOf(/Gone/);
+
+			await fireEvent.click(menuItem('Locate file'));
+
+			await vi.waitFor(() =>
+				expect(host.locate).toHaveBeenCalledExactlyOnceWith('all-media', 2, '/moved/1.mp3')
+			);
+			await vi.waitFor(() => expect(messages()).toHaveTextContent('3 songs work again.'));
+		});
+
+		it('says it in the singular, and says when the file was there after all', async () => {
+			const locate = vi.fn<LibraryHost['locate']>().mockResolvedValueOnce(1).mockResolvedValue(0);
+			renderLibrary({
+				first: [help, gone],
+				pickFile: vi.fn<LibraryHost['pickFile']>(async () => ['/moved/1.mp3']),
+				locate
+			});
+
+			await openMenuOf(/Gone/);
+			await fireEvent.click(menuItem('Locate file'));
+			await vi.waitFor(() => expect(messages()).toHaveTextContent('1 song works again.'));
+			await openMenuOf(/Gone/);
+			await fireEvent.click(menuItem('Locate file'));
+
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent('The file of this song is there after all.')
+			);
+		});
+
+		it('locates nothing when the picker is cancelled', async () => {
+			const { host } = renderLibrary({ first: [help, gone] });
+			await openMenuOf(/Gone/);
+
+			await fireEvent.click(menuItem('Locate file'));
+
+			await vi.waitFor(() => expect(host.pickFile).toHaveBeenCalled());
+			expect(host.locate).not.toHaveBeenCalled();
+		});
+
+		it('says why a located file is refused', async () => {
+			renderLibrary({
+				first: [help, gone],
+				pickFile: vi.fn<LibraryHost['pickFile']>(async () => ['/moved/notes.txt']),
+				locate: vi.fn<LibraryHost['locate']>().mockRejectedValue({
+					kind: 'pathsRefused',
+					paths: [{ path: '/moved/notes.txt', reason: 'notAudio' }]
+				})
+			});
+			await openMenuOf(/Gone/);
+
+			await fireEvent.click(menuItem('Locate file'));
+
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent("/moved/notes.txt isn't an audio file.")
+			);
+		});
+
+		it('asks before it deletes from the device, with "Delete permanently" off', async () => {
+			const { host } = renderLibrary();
+			await fireEvent.click(await row(/Help!/));
+			await fireEvent.click(await row(/So What/), { ctrlKey: true });
+			await openMenuOf(/So What/);
+
+			await fireEvent.click(menuItem('Delete from device'));
+
+			expect(dialog()).toHaveAccessibleName('Delete from device');
+			expect(dialog()).toHaveTextContent('Delete the files of 2 songs from this device?');
+			expect(dialog()).toHaveTextContent('They go to the trash, and the songs leave the library.');
+			expect(
+				within(dialog()).getByRole('checkbox', { name: 'Delete permanently' })
+			).not.toBeChecked();
+			expect(inDialog('Cancel')).toHaveFocus();
+			expect(host.deleteFromDevice).not.toHaveBeenCalled();
+		});
+
+		it('moves the files to the trash, or deletes them for good with the box ticked', async () => {
+			const deleteFromDevice = vi
+				.fn<LibraryHost['deleteFromDevice']>()
+				.mockResolvedValueOnce(outcome({ deleted: 1 }))
+				.mockResolvedValue(outcome({ deleted: 2 }));
+			renderLibrary({ deleteFromDevice });
+
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+			expect(dialog()).toHaveTextContent('Delete the file of 1 song from this device?');
+			await fireEvent.click(inDialog('Delete'));
+			await vi.waitFor(() => expect(messages()).toHaveTextContent('1 file is in the trash.'));
+			await openMenuOf(/Help!/);
+			await fireEvent.click(menuItem('Delete from device'));
+			await fireEvent.click(within(dialog()).getByRole('checkbox', { name: 'Delete permanently' }));
+			await fireEvent.click(inDialog('Delete'));
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent('2 files are deleted.'));
+			expect(deleteFromDevice.mock.calls).toEqual([
+				[{ kind: 'entries', folderId: 'all-media', entryIds: [2] }, false],
+				[{ kind: 'entries', folderId: 'all-media', entryIds: [1] }, true]
+			]);
+		});
+
+		it('deletes nothing on "Cancel"', async () => {
+			const { host } = renderLibrary();
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+
+			await fireEvent.click(inDialog('Cancel'));
+
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			expect(host.deleteFromDevice).not.toHaveBeenCalled();
+		});
+
+		it('says when a drive has no trash, and then only offers to delete permanently', async () => {
+			const deleteFromDevice = vi
+				.fn<LibraryHost['deleteFromDevice']>()
+				.mockResolvedValueOnce(
+					outcome({ failed: [{ songId: 'song-1', title: 'So What', reason: 'noTrash' }] })
+				)
+				.mockResolvedValue(outcome({ deleted: 1 }));
+			renderLibrary({ deleteFromDevice });
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+			await fireEvent.click(inDialog('Delete'));
+
+			await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('No trash'));
+			expect(dialog()).toHaveTextContent(
+				'The drive of 1 file has no trash. Delete it permanently?'
+			);
+			expect(dialog()).toHaveTextContent("This can't be undone.");
+			expect(within(dialog()).queryByRole('checkbox')).not.toBeInTheDocument();
+			expect(within(dialog()).queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
+			await fireEvent.click(inDialog('Delete permanently'));
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent('1 file is deleted.'));
+			expect(deleteFromDevice).toHaveBeenLastCalledWith(
+				{ kind: 'songs', songIds: ['song-1'] },
+				true
+			);
+		});
+
+		it('keeps the files of a drive without a trash when that question is cancelled', async () => {
+			const deleteFromDevice = vi
+				.fn<LibraryHost['deleteFromDevice']>()
+				.mockResolvedValue(
+					outcome({ failed: [{ songId: 'song-1', title: 'So What', reason: 'noTrash' }] })
+				);
+			renderLibrary({ deleteFromDevice });
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+			await fireEvent.click(inDialog('Delete'));
+			await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('No trash'));
+
+			await fireEvent.click(inDialog('Cancel'));
+
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			expect(deleteFromDevice).toHaveBeenCalledTimes(1);
+		});
+
+		it('refuses a song in the deck and says so', async () => {
+			renderLibrary({
+				deleteFromDevice: vi
+					.fn<LibraryHost['deleteFromDevice']>()
+					.mockResolvedValue(
+						outcome({ failed: [{ songId: 'song-1', title: 'So What', reason: 'inDeck' }] })
+					)
+			});
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+
+			await fireEvent.click(inDialog('Delete'));
+
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent('So What is in the deck, so its file stays.')
+			);
+		});
+
+		it('names each file that stays with why, and says when the songs of deleted files stay', async () => {
+			renderLibrary({
+				deleteFromDevice: vi.fn<LibraryHost['deleteFromDevice']>().mockResolvedValue(
+					outcome({
+						deleted: 1,
+						removalFailed: true,
+						failed: [
+							{ songId: 'a', title: 'Open', reason: 'inUse' },
+							{ songId: 'b', title: 'Away', reason: 'gone' },
+							{ songId: 'c', title: 'Stuck', reason: 'failed' }
+						]
+					})
+				)
+			});
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+
+			await fireEvent.click(inDialog('Delete'));
+
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent('Open is open in another program, so its file stays.')
+			);
+			expect(messages()).toHaveTextContent('Away has no file to delete any more.');
+			expect(messages()).toHaveTextContent("Couldn't delete the file of Stuck.");
+			expect(messages()).toHaveTextContent(
+				'The files are deleted, but their songs are still in the library. Remove them from the library.'
+			);
+		});
+
+		it('says why it could not delete', async () => {
+			renderLibrary({
+				deleteFromDevice: vi
+					.fn<LibraryHost['deleteFromDevice']>()
+					.mockRejectedValue({ kind: 'db', message: 'gone' })
+			});
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+
+			await fireEvent.click(inDialog('Delete'));
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent("Couldn't delete the files."));
+		});
+
+		it('turns "Delete from device" off for a song whose file is gone, and "Remove from the library" still works', async () => {
+			const { host } = renderLibrary({ first: [help, gone] });
+			await openMenuOf(/Gone/);
+
+			expect(menuItem('Delete from device')).toBeDisabled();
+			await fireEvent.click(menuItem('Remove from the library'));
+			await fireEvent.click(inDialog('Remove from the library'));
+
+			expect(host.remove).toHaveBeenCalledExactlyOnceWith('all-media', [2]);
+		});
+
+		it('keeps "Delete from device" on when one of the selected songs has its file', async () => {
+			renderLibrary({ first: [help, gone] });
+			await fireEvent.click(await row(/Help!/));
+			await fireEvent.click(await row(/Gone/), { ctrlKey: true });
+
+			await openMenuOf(/Gone/);
+
+			expect(menuItem('Delete from device')).toBeEnabled();
+		});
+
+		it('keeps the controls and the rows in place when a locate and a delete say what they did', async () => {
+			renderLibrary({
+				first: [help, gone],
+				pickFile: vi.fn<LibraryHost['pickFile']>(async () => ['/moved/1.mp3']),
+				deleteFromDevice: vi.fn<LibraryHost['deleteFromDevice']>().mockResolvedValue(
+					outcome({
+						failed: [
+							{ songId: 'song-0', title: 'Help!', reason: 'inDeck' },
+							{ songId: 'song-1', title: 'x'.repeat(400), reason: 'inUse' }
+						]
+					})
+				)
+			});
+			await row(/Gone/);
+			const structure = () => ({
+				toolbar: screen.getByRole('searchbox').parentElement,
+				list: list(),
+				messages: messages(),
+				status: document.querySelector('[data-library-status]'),
+				helpRow: screen.getByText('Help!').closest('li'),
+				goneRow: screen.getByText('Gone').closest('li')
+			});
+			const before = structure();
+			const classesBefore = Object.values(before).map((element) => element?.className);
+
+			await openMenuOf(/Gone/);
+			await fireEvent.click(menuItem('Locate file'));
+			await vi.waitFor(() => expect(messages()).toHaveTextContent('1 song works again.'));
+			await openMenuOf(/Help!/);
+			await fireEvent.click(menuItem('Delete from device'));
+			await fireEvent.click(inDialog('Delete'));
+			await vi.waitFor(() => expect(messages()).toHaveTextContent('is open in another program'));
+
+			const after = structure();
+			expect(Object.values(after)).toEqual(Object.values(before));
+			expect(Object.values(after).map((element) => element?.className)).toEqual(classesBefore);
+			expect(after.goneRow).toHaveStyle({ top: `${ROW_HEIGHT}px` });
+		});
+	});
+
 	describe('nothing jumps', () => {
 		const structure = () => ({
 			toolbar: screen.getByRole('searchbox').parentElement,
@@ -1560,7 +1948,13 @@ describe('Library', () => {
 				within(menu())
 					.getAllByRole('menuitem')
 					.map((entry) => entry.textContent!.trim())
-			).toEqual(['Add to folder', 'Remove from the library', 'Select all', 'Sort all']);
+			).toEqual([
+				'Add to folder',
+				'Remove from the library',
+				'Delete from device',
+				'Select all',
+				'Sort all'
+			]);
 			expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(1);
 			expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'true');
 		});
@@ -2687,6 +3081,7 @@ describe('Library', () => {
 				'Add to folder',
 				'Remove from this folder',
 				'Remove from the library',
+				'Delete from device',
 				'Select all',
 				'Sort all'
 			]);

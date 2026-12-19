@@ -24,10 +24,12 @@
 		saves
 	}: { store: HostStore; moduleWindow: ModuleInstance; saves: WindowSaves } = $props();
 
+	const songFiles = [{ name: m.library_song_files(), extensions: SONG_EXTENSIONS }];
+
 	/** Inc 1 has one deck, so that is the one a song loads into. */
 	const host: LibraryHost = {
-		pickFiles: () =>
-			commands.pickFiles([{ name: m.library_song_files(), extensions: SONG_EXTENSIONS }], true),
+		pickFiles: () => commands.pickFiles(songFiles, true),
+		pickFile: () => commands.pickFiles(songFiles, false),
 		pickFolders: () => commands.pickFolders(true),
 		page: (folderId, text, offset) => commands.libraryPage(folderId, text, offset),
 		checkAdd: (folderId, paths) => commands.libraryCheckAdd(folderId, paths),
@@ -52,6 +54,9 @@
 			commands.libraryMoveFolder(folderId, parentId, onClash),
 		deleteFolder: (folderId) => commands.libraryDeleteFolder(folderId),
 		loadSong: (songId) => commands.deckLoad(songId),
+		checkFiles: (songIds) => commands.libraryCheck(songIds),
+		locate: (folderId, entryId, path) => commands.libraryLocate(folderId, entryId, path),
+		deleteFromDevice: (items, permanently) => commands.libraryDeleteFromDevice(items, permanently),
 		saveOpenFolder: (folderId) => {
 			saves
 				.saveSettings({ folderId })

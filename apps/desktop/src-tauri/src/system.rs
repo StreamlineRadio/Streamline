@@ -3,10 +3,12 @@
 //! OS lookups) go to the blocking pool, so they never hold up a worker of the shared runtime.
 
 use std::path::{Component, PathBuf, Prefix};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use streamline_core::paths::AppPaths;
+use streamline_core::toasts::{Toast, Toasts};
 use tauri::{AppHandle, Runtime, State, Url, Window};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tauri_plugin_opener::OpenerExt;
@@ -15,7 +17,50 @@ use tokio::sync::oneshot;
 /// Opens an http or https link in the default browser.
 #[tauri::command]
 pub async fn open_url<R: Runtime>(app: AppHandle<R>, url: String) -> Result<(), String> {
-    let url = web_url(&url)?;
+    open_web_url(app, web_url(&url)?).await
+}
+
+/// The pages the Help menu links to. The webview names one, and the URL stays here.
+#[derive(Debug, Clone, Copy, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum HelpLink {
+    Documentation,
+    ReportIssue,
+    Releases,
+}
+
+impl HelpLink {
+    fn url(self) -> &'static str {
+        match self {
+            Self::Documentation => concat!(env!("CARGO_PKG_REPOSITORY"), "#readme"),
+            Self::ReportIssue => concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new"),
+            Self::Releases => concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest"),
+        }
+    }
+}
+
+/// Opens a page of the Help menu in the default browser.
+#[tauri::command]
+pub async fn open_help_link<R: Runtime>(
+    app: AppHandle<R>,
+    toasts: State<'_, Arc<Toasts>>,
+    link: HelpLink,
+) -> Result<(), String> {
+    let opened = open_web_url(app, web_url(link.url())?).await;
+    report_open(&toasts, Toast::warning("help_open_link_failed"), opened)
+}
+
+/// A page or folder that doesn't open gets a toast on top of the error, since the Help menu has
+/// closed by then and nothing else tells the user.
+fn report_open(toasts: &Toasts, failed: Toast, opened: Result<(), String>) -> Result<(), String> {
+    if let Err(err) = &opened {
+        tracing::warn!(%err, "cannot open a page or folder of the Help menu");
+        toasts.raise(failed);
+    }
+    opened
+}
+
+async fn open_web_url<R: Runtime>(app: AppHandle<R>, url: Url) -> Result<(), String> {
     blocking(move || {
         app.opener()
             .open_url(url.as_str(), None::<&str>)
@@ -37,13 +82,17 @@ pub async fn reveal_path<R: Runtime>(app: AppHandle<R>, path: PathBuf) -> Result
 }
 
 #[tauri::command]
-pub async fn open_logs_folder(paths: State<'_, AppPaths>) -> Result<(), String> {
+pub async fn open_logs_folder(
+    paths: State<'_, AppPaths>,
+    toasts: State<'_, Arc<Toasts>>,
+) -> Result<(), String> {
     let logs = paths.logs();
-    blocking(move || {
+    let opened = blocking(move || {
         tauri_plugin_opener::open_path(&logs, None::<&str>)
             .map_err(|err| format!("cannot open the logs folder {}: {err}", logs.display()))
     })
-    .await?
+    .await?;
+    report_open(&toasts, Toast::warning("help_open_logs_failed"), opened)
 }
 
 #[derive(Debug, Serialize, Type)]
@@ -193,6 +242,8 @@ fn absolute(path: PathBuf) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use streamline_core::store::{Store, StoreMessage};
+    use streamline_core::toasts;
 
     #[test]
     fn web_links_open() {
@@ -216,6 +267,96 @@ mod tests {
     fn text_that_is_no_url_is_refused() {
         assert!(web_url("example.com").is_err());
         assert!(web_url("").is_err());
+    }
+
+    #[test]
+    fn help_links_are_web_links_into_the_repository() {
+        let repository = env!("CARGO_PKG_REPOSITORY");
+        for link in [
+            HelpLink::Documentation,
+            HelpLink::ReportIssue,
+            HelpLink::Releases,
+        ] {
+            let url = web_url(link.url()).expect("a help link is a web link");
+            assert!(
+                url.as_str().starts_with(repository),
+                "{url} is not in {repository}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_links_go_to_three_different_pages() {
+        let urls = [
+            HelpLink::Documentation.url(),
+            HelpLink::ReportIssue.url(),
+            HelpLink::Releases.url(),
+        ];
+        assert_eq!(
+            urls.iter().collect::<std::collections::HashSet<_>>().len(),
+            urls.len()
+        );
+    }
+
+    fn open_toasts(store: &Store) -> serde_json::Value {
+        let messages = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(store.subscribe(1).messages());
+        match messages.into_iter().next() {
+            Some(StoreMessage::Snapshot { entries, .. }) => entries
+                .into_iter()
+                .find(|entry| entry.interface == toasts::INTERFACE)
+                .map(|entry| entry.state["open"].clone())
+                .unwrap_or_default(),
+            other => panic!("expected a snapshot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_page_that_cannot_open_raises_a_warning_and_still_reports_the_error() {
+        let store = Arc::new(Store::new(1));
+        let toasts = Toasts::new(Arc::clone(&store));
+
+        let reported = report_open(
+            &toasts,
+            Toast::warning("help_open_link_failed"),
+            Err("no browser".to_owned()),
+        );
+
+        assert_eq!(reported, Err("no browser".to_owned()));
+        let open = open_toasts(&store);
+        assert_eq!(open.as_array().map(Vec::len), Some(1), "{open}");
+        assert_eq!(open[0]["kind"], "warning");
+        assert_eq!(open[0]["messageKey"], "help_open_link_failed");
+    }
+
+    #[test]
+    fn the_logs_folder_that_cannot_open_has_a_warning_of_its_own() {
+        let store = Arc::new(Store::new(1));
+        let toasts = Toasts::new(Arc::clone(&store));
+
+        let _ = report_open(
+            &toasts,
+            Toast::warning("help_open_logs_failed"),
+            Err("no file manager".to_owned()),
+        );
+
+        let open = open_toasts(&store);
+        assert_eq!(open[0]["messageKey"], "help_open_logs_failed");
+    }
+
+    #[test]
+    fn a_page_that_opens_raises_no_warning() {
+        let store = Arc::new(Store::new(1));
+        let toasts = Toasts::new(Arc::clone(&store));
+
+        assert_eq!(
+            report_open(&toasts, Toast::warning("help_open_link_failed"), Ok(())),
+            Ok(())
+        );
+
+        assert_eq!(open_toasts(&store), serde_json::json!([]));
     }
 
     #[test]

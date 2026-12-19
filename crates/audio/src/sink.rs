@@ -256,9 +256,14 @@ impl OutputSink {
     /// Plays the engine's out on a device that `find_output` found. Returns the fallback when the
     /// chosen host wasn't available and the device is on another one. The device that was open
     /// before is closed once the new one plays, and the clock moves to the new one. When this
-    /// fails, the device that was open keeps playing.
+    /// fails, the device that was open keeps playing. A device the system reported gone is
+    /// closed first: a card that is back can't open while its dead stream holds it (ALSA's
+    /// EBUSY).
     pub fn open_found(&mut self, found: FoundOutput) -> Result<Option<HostFallback>, SinkError> {
         self.control.ready()?;
+        if self.clock.is_gone() {
+            self.device.close();
+        }
         let (prepared, writer) = self.device.prepare(found)?;
         let host_fallback = prepared.host_fallback();
         // The engine gets the ring before the new device attaches: a ring only gets blocks for a

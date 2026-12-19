@@ -167,6 +167,24 @@ pub fn list_output_devices(
         .collect())
 }
 
+/// Whether the host that `device_id` names lists the device, to see when a device that went away
+/// is back. Like `list_output_devices`, it starts a new host every call. The null backend has no
+/// devices.
+pub fn has_output_device(backend: Backend, device_id: &str) -> bool {
+    if backend == Backend::Null {
+        return false;
+    }
+    let Ok(id) = DeviceId::from_str(device_id) else {
+        return false;
+    };
+    cpal::host_from_id(id.host())
+        .ok()
+        .and_then(|host| host.output_devices().ok())
+        .is_some_and(|mut devices| {
+            devices.any(|device| device.id().is_ok_and(|listed| listed == id))
+        })
+}
+
 /// Whether `device_id` names a host other than the one the output plays on for the chosen `host`:
 /// that host, or the next one in cpal's order while it isn't available. So a device picked from
 /// the list while the output fell back is kept. Auto takes a device of any host. An id that is not
@@ -1114,6 +1132,15 @@ mod tests {
             AudioHost::PipeWire,
             &without_pipewire
         ));
+    }
+
+    #[test]
+    fn the_null_backend_and_an_id_that_is_not_a_device_id_have_no_device_there() {
+        assert!(!has_output_device(
+            Backend::Null,
+            "alsa:plughw:CARD=PCH,DEV=0"
+        ));
+        assert!(!has_output_device(Backend::Device, "not a device id"));
     }
 
     #[test]

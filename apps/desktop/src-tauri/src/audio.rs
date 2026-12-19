@@ -5,12 +5,13 @@
 use std::io;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
 use streamline_audio::clock::ClockState;
 use streamline_audio::device::{
-    DeviceError, HostFallback, OutputDevice, find_output, is_on_other_host, list_output_devices,
+    DeviceError, HostFallback, OutputDevice, find_output, has_output_device, is_on_other_host,
+    list_output_devices,
 };
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
@@ -192,7 +193,8 @@ pub fn change_host(audio_engine: Option<&AudioEngine>, toasts: &Toasts, host: Au
     }
 }
 
-/// Lets the Local Output follow the clock until the engine stops or is dropped.
+/// Lets the Local Output follow the clock until the engine stops or is dropped, and opens a
+/// device the system reported gone once it is back.
 fn watch_output(audio_engine: Weak<AudioEngine>) {
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval(OUTPUT_CHECK_INTERVAL);
@@ -202,11 +204,31 @@ fn watch_output(audio_engine: Weak<AudioEngine>) {
             let Some(audio_engine) = audio_engine.upgrade() else {
                 return;
             };
-            if !audio_engine.check_output() {
-                return;
+            match audio_engine.check_output(Instant::now()) {
+                OutputLook::Stopped => return,
+                OutputLook::Fine => {}
+                OutputLook::Retry(device_id) => {
+                    // Listing and opening devices wait on the audio host.
+                    let retried = tauri::async_runtime::spawn_blocking(move || {
+                        audio_engine.retry_output(&device_id, Instant::now());
+                    })
+                    .await;
+                    if let Err(err) = retried {
+                        tracing::error!(%err, "the look for the output device failed");
+                    }
+                }
             }
         }
     });
+}
+
+/// What the output watcher does after a look.
+#[derive(Debug, PartialEq)]
+enum OutputLook {
+    Stopped,
+    Fine,
+    /// Look for the device with this id: the system reported it gone.
+    Retry(String),
 }
 
 /// The setting stays as chosen, so the next start tries the chosen host again.
@@ -366,18 +388,53 @@ impl AudioEngine {
     }
 
     /// Lets the Local Output follow the clock and the volume. Skips the look while a device
-    /// opens, since that holds the lock for up to seconds. Returns false once the engine has
-    /// stopped.
-    fn check_output(&self) -> bool {
+    /// opens, since that holds the lock for up to seconds.
+    fn check_output(&self, now: Instant) -> OutputLook {
         let Some(mut parts) = self.try_lock() else {
-            return true;
+            return OutputLook::Fine;
         };
         let Some(parts) = parts.as_mut() else {
-            return false;
+            return OutputLook::Stopped;
         };
-        parts.local_output.check(&self.clock);
+        parts.local_output.check(&self.clock, now);
         parts.local_output.show_volume(self.output_volume.get());
-        true
+        parts
+            .local_output
+            .retry_due(now)
+            .map_or(OutputLook::Fine, OutputLook::Retry)
+    }
+
+    /// Opens the device the system reported gone once its host lists it again, and waits longer
+    /// before the next look when it isn't back. Listing and finding it happen before the lock, as
+    /// in `select_output`. A pick that holds the lock goes first, and the next look tries again.
+    fn retry_output(&self, device_id: &str, now: Instant) {
+        let found = has_output_device(self.backend, device_id)
+            .then(|| find_output(self.backend, AudioHost::Auto, Some(device_id)));
+        let Some(mut parts) = self.try_lock() else {
+            return;
+        };
+        let Some(parts) = parts.as_mut() else {
+            return;
+        };
+        if !parts.local_output.waits_for(device_id) {
+            return;
+        }
+        let reopened = found.map(|found| {
+            found
+                .map_err(SinkError::from)
+                .and_then(|found| parts.sink.open_found(found))
+        });
+        match reopened {
+            Some(Ok(_)) => {
+                tracing::info!(device = device_id, "the output device is back");
+                parts.show_open_device();
+            }
+            Some(Err(err)) => {
+                tracing::warn!(%err, device = device_id, "the output device is back but did not open");
+                parts.local_output.retry_later(now);
+            }
+            None => parts.local_output.retry_later(now),
+        }
     }
 
     /// A new tap on the out. `remove_tap(tap_id)` removes it, and no other.
@@ -758,10 +815,68 @@ mod tests {
         let waited = sets_done.recv_timeout(Duration::from_secs(1));
         drop(opening);
         setter.join().unwrap();
-        audio_engine.check_output();
+        audio_engine.check_output(Instant::now());
 
         assert!(waited.is_ok(), "the volume waited for the device");
         assert_eq!(output_state(&host.store)["volume"], 0.0);
+    }
+
+    /// The null backend has no devices, so a device opened by hand and failed through the clock
+    /// stands in for a card the system reported gone, and it is never listed again.
+    fn engine_with_a_gone_device(host: &Host, lost_at: Instant) -> Arc<AudioEngine> {
+        let audio_engine = start_on(host, Ok(Backend::Null)).unwrap();
+        audio_engine
+            .lock()
+            .as_mut()
+            .unwrap()
+            .local_output
+            .opened(GONE_CARD, "USB headset");
+        audio_engine.clock.attach();
+        audio_engine.clock.lose();
+        assert_eq!(audio_engine.check_output(lost_at), OutputLook::Fine);
+        audio_engine
+    }
+
+    const GONE_CARD: &str = "alsa:plughw:CARD=USB,DEV=0";
+
+    #[test]
+    fn a_device_the_system_reported_gone_is_looked_for_and_stays_missing_while_it_is_not_there() {
+        let host = host();
+        let lost_at = Instant::now();
+        let audio_engine = engine_with_a_gone_device(&host, lost_at);
+        let first_look = lost_at + Duration::from_secs(1);
+
+        let due = audio_engine.check_output(first_look);
+        audio_engine.retry_output(GONE_CARD, first_look);
+
+        assert_eq!(due, OutputLook::Retry(GONE_CARD.to_owned()));
+        assert_eq!(output_state(&host.store)["status"], "missing");
+        assert_eq!(
+            audio_engine.check_output(first_look + Duration::from_secs(1)),
+            OutputLook::Fine
+        );
+        assert_eq!(
+            audio_engine.check_output(first_look + Duration::from_secs(2)),
+            OutputLook::Retry(GONE_CARD.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_pick_that_holds_the_output_goes_before_the_look_for_a_gone_device() {
+        let host = host();
+        let lost_at = Instant::now();
+        let audio_engine = engine_with_a_gone_device(&host, lost_at);
+        let first_look = lost_at + Duration::from_secs(1);
+
+        let picking = audio_engine.lock();
+        audio_engine.retry_output(GONE_CARD, first_look);
+        drop(picking);
+
+        assert_eq!(
+            audio_engine.check_output(first_look),
+            OutputLook::Retry(GONE_CARD.to_owned()),
+            "the next look tries again"
+        );
     }
 
     #[test]
@@ -782,10 +897,13 @@ mod tests {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
 
-        assert!(audio_engine.check_output());
+        assert_eq!(audio_engine.check_output(Instant::now()), OutputLook::Fine);
         audio_engine.stop();
 
-        assert!(!audio_engine.check_output());
+        assert_eq!(
+            audio_engine.check_output(Instant::now()),
+            OutputLook::Stopped
+        );
     }
 
     #[test]

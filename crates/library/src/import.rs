@@ -28,7 +28,7 @@ use streamline_media::read_metadata;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::folders::trimmed_name;
+use crate::folders::{free_name, trimmed_name};
 use crate::{
     Changed, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, ReadGate, Shared, UndoChange, millis,
     now_millis,
@@ -361,26 +361,6 @@ fn parent_of(target_folder_id: &str) -> Option<&str> {
 fn folder_name(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?.trim();
     (!name.is_empty()).then(|| name.to_owned())
-}
-
-/// The first of `base (1)`, `base (2)` and on that no folder in `parent_id` has and that is
-/// not in `taken`, which gets its key.
-fn free_name(
-    conn: &Connection,
-    parent_id: Option<&str>,
-    base: &str,
-    taken: &mut HashSet<String>,
-) -> Result<String, Error> {
-    let mut number = 1;
-    loop {
-        let name = format!("{base} ({number})");
-        let key = folders::name_key(&name);
-        if !taken.contains(&key) && folders::find_child(conn, parent_id, &name)?.is_none() {
-            taken.insert(key);
-            return Ok(name);
-        }
-        number += 1;
-    }
 }
 
 /// The choice saved for a picked folder: the one given, or for a clash without one the first

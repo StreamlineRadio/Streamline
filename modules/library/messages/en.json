@@ -94,5 +94,83 @@
 	"library_move_failed": "Couldn't move the songs.",
 	"library_sort_failed": "Couldn't sort the list.",
 	"library_undo_failed": "Couldn't undo the sort.",
-	"library_remove_failed": "Couldn't remove the songs from the library."
+	"library_remove_failed": "Couldn't remove the songs from the library.",
+	"library_folders": "Folders",
+	"library_all_media": "All media",
+	"library_show_subfolders": "Show the subfolders of {name}",
+	"library_hide_subfolders": "Hide the subfolders of {name}",
+	"library_new_folder": "New folder",
+	"library_folder_name": "Name",
+	"library_use_name": "Use \"{name}\"",
+	"library_search_in": "Search in",
+	"library_this_list": "This list",
+	"library_whole_library": "Whole library",
+	"library_folder_empty_title": "This folder is empty",
+	"library_folder_empty_hint": "Drag songs here, or add files or a folder.",
+	"library_move_to_folder": "Move to folder",
+	"library_add_to_folder": "Add to folder",
+	"library_move_folder_to": "Move to",
+	"library_top_level": "Top level",
+	"library_remove_from_folder": "Remove from this folder",
+	"library_remove_from_folder_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Remove {total} song from \"{folder}\"?",
+				"countPlural=*": "Remove {total} songs from \"{folder}\"?"
+			}
+		}
+	],
+	"library_remove_from_folder_note": "They stay in the library and in All media.",
+	"library_dont_ask_again": "Don't ask again",
+	"library_remove_from_folder_failed": "Couldn't remove the songs from this folder.",
+	"library_dont_ask_failed": "Couldn't save \"Don't ask again\". Streamline asks again next time.",
+	"library_add_to_failed": "Couldn't add the songs to the folder.",
+	"library_new_folder_title": "New folder",
+	"library_create": "Create",
+	"library_rename": "Rename",
+	"library_rename_folder": "Rename folder",
+	"library_delete_folder": "Delete folder",
+	"library_delete": "Delete",
+	"library_delete_folder_question": "Delete \"{name}\" and its subfolders?",
+	"library_delete_folder_note": "The songs stay in the library and in All media.",
+	"library_name_taken_title": "This name is taken",
+	"library_name_taken": "A folder named \"{name}\" is already there.",
+	"library_name_of_all_media": "\"All media\" is the name of the list with every song.",
+	"library_merge_note": "Merging can't be undone.",
+	"library_merge": "Merge",
+	"library_for_the_others": "Do this for the others too",
+	"library_folder_name_empty": "A folder needs a name.",
+	"library_folder_gone": "That folder isn't there any more.",
+	"library_folder_into_itself": "A folder can't go into itself or one of its own subfolders.",
+	"library_merge_into_outer_folder": "A folder can't merge into a folder it is in.",
+	"library_create_folder_failed": "Couldn't create the folder.",
+	"library_rename_folder_failed": "Couldn't rename the folder.",
+	"library_move_folder_failed": "Couldn't move the folder.",
+	"library_delete_folder_failed": "Couldn't delete the folder.",
+	"library_add_folders_title": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Add a folder",
+				"countPlural=*": "Add {total} folders"
+			}
+		}
+	],
+	"library_add_folders_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Add the songs of this folder to \"{list}\"?",
+				"countPlural=*": "Add the songs of these {total} folders to \"{list}\"?"
+			}
+		}
+	],
+	"library_keep_subfolders": "Keep the subfolders as folders",
+	"library_add": "Add",
+	"library_sort_date_added_to_list": "Date added to this list",
+	"library_sort_date_added_to_library": "Date added to the library"
 }

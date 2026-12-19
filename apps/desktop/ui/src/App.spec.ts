@@ -14,6 +14,7 @@ const {
 	storeAck,
 	settingsSet,
 	libraryPage,
+	layoutUpdateInstance,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
@@ -27,6 +28,7 @@ const {
 	storeAck: vi.fn(),
 	settingsSet: vi.fn(),
 	libraryPage: vi.fn(),
+	layoutUpdateInstance: vi.fn(async () => null),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -42,7 +44,8 @@ vi.mock('./lib/bindings', () => ({
 		storeSubscribe,
 		storeAck,
 		settingsSet,
-		libraryPage
+		libraryPage,
+		layoutUpdateInstance
 	}
 }));
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
@@ -222,6 +225,46 @@ describe('App', () => {
 
 		const moduleWindow = await screen.findByRole('region', { name: 'Library' });
 		expect(await within(moduleWindow).findByText('No songs yet')).toBeInTheDocument();
+	});
+
+	it('gives the library windows "Ask before removing from a folder" in the settings dialog, one setting for all of them', async () => {
+		libraryPage.mockResolvedValue({ items: [], total: 0 });
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [
+				{ ...deckLayout.instances[0], moduleId: 'library', title: 'Library' },
+				{ ...deckLayout.instances[0], id: 'deck-b', title: 'Deck B' }
+			]
+		});
+		render(App);
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+		subscriptions[0][0].onmessage([
+			{
+				kind: 'snapshot',
+				epoch: 1,
+				seq: 1,
+				entries: [
+					{
+						instance: 'host',
+						interface: 'streamline:settings@1',
+						state: { 'library.askBeforeRemovingFromFolder': false }
+					}
+				]
+			}
+		]);
+		const libraryWindow = await screen.findByRole('region', { name: 'Library' });
+		const deckWindow = screen.getByRole('region', { name: 'Deck B' });
+
+		expect(within(deckWindow).queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument();
+		await fireEvent.click(within(libraryWindow).getByRole('button', { name: 'Settings' }));
+		const setting = await screen.findByRole('switch', {
+			name: 'Ask before removing from a folder'
+		});
+		await vi.waitFor(() => expect(setting).not.toBeChecked());
+		expect(screen.queryByRole('button', { name: /Apply/ })).not.toBeInTheDocument();
+		await fireEvent.click(setting);
+
+		expect(settingsSet).toHaveBeenLastCalledWith('library.askBeforeRemovingFromFolder', true);
 	});
 
 	it('fills the window with the theme background', () => {

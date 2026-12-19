@@ -1,8 +1,10 @@
-//! The library (LIB-05, LIB-13): the commands of the Library window. They page through All media
-//! with search, add the files and folders the user picked or dropped, at the bottom or at a spot,
-//! stop an add, and order the list: move entries to a line, sort all with its undo, and remove
-//! entries from the library. An add only takes the paths of the last pick or the last drop, so the webview
-//! can't have the library open a path the user didn't hand it. The folders and the progress of the adds reach the webview through the store, as
+//! The library (LIB-05, LIB-13, LIB-09): the commands of the Library window. They page through a
+//! list with search, add the files and folders the user picked or dropped to a list, at the
+//! bottom or at a spot, stop an add, order a list (move entries to a line, sort all with its
+//! undo), move or add entries to another list, remove entries from a list or the library, and
+//! create, rename, move and delete folders. An add only takes the paths of the last pick or the
+//! last drop, so the webview can't have the library open a path the user didn't hand it. The
+//! folders and the progress of the adds reach the webview through the store, as
 //! `streamline:library@1`. Nothing here changes a music file.
 
 use std::fs::File;
@@ -11,10 +13,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use streamline_db::folders::ALL_MEDIA;
 use streamline_library::{
-    ImportError, ImportRequest, Item, Library, PAGE_SIZE, PickedPath, SearchQuery, SortDirection,
-    SortField,
+    FolderChoice, FolderClash, ImportError, ImportRequest, Item, Library, OnNameClash, PAGE_SIZE,
+    PickedPath, SearchQuery, SortDirection, SortField, Spot, Transfer,
 };
 use tauri::State;
 
@@ -25,6 +26,9 @@ use crate::system::{PickedPaths, is_network_path};
 /// Search text is cut to this many characters: more than fits in a search box, and about what
 /// [`Library::page`] looks at.
 const MAX_SEARCH_CHARS: usize = 2_000;
+
+/// A folder name is cut to this many characters, which is what the name box takes.
+pub const MAX_FOLDER_NAME_CHARS: usize = 255;
 
 /// A row id of the library: an entry of a list, or an add. Ids count up from 1, far below what a
 /// JavaScript number holds exactly.
@@ -50,6 +54,22 @@ pub enum LibraryError {
     ListChanged,
     /// The list was not the last one sorted, or it changed since.
     NothingToUndo,
+    /// A folder there has this name already, ignoring capitals. Nothing changed.
+    FolderNameTaken {
+        /// The name of the folder that is there.
+        name: String,
+        /// The first free numbered name, such as `Pop (1)`.
+        new_name: String,
+        /// False when the folder there is All media, which is never merged into.
+        can_merge: bool,
+    },
+    FolderNameEmpty,
+    /// The folder, or the one it would go into, is not there any more.
+    FolderGone,
+    /// A folder can't go into itself or one of its own subfolders.
+    FolderIntoItself,
+    /// A folder can't merge into a folder it is in.
+    MergeIntoOuterFolder,
     Db {
         message: String,
     },
@@ -64,6 +84,56 @@ pub enum LibraryError {
 pub struct AddOutcome {
     /// The paths that can't be added, each with why. Empty when the whole add went in.
     skipped: Vec<RefusedPath>,
+}
+
+/// What an add would run into, so the window can ask before it starts.
+#[derive(Debug, PartialEq, Serialize, Type)]
+pub struct AddCheck {
+    /// The paths that are folders, in the order given: the add asks about their subfolders.
+    folders: Vec<String>,
+    /// The folders whose name a folder in the list has already, or an earlier one of them gets,
+    /// for when their subfolders are kept as folders.
+    clashes: Vec<LibraryFolderClash>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryFolderClash {
+    path: String,
+    /// The name of the folder that is there, or of the earlier added folder.
+    name: String,
+    /// The first free numbered name, such as `Pop (1)`.
+    new_name: String,
+    /// False when the folder there is All media, which is never merged into.
+    can_merge: bool,
+}
+
+/// The answer to the question about a folder whose name is taken.
+#[derive(Debug, Clone, PartialEq, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LibraryFolderChoice {
+    /// Add to the folder that is there.
+    Merge,
+    /// Make a new folder with this name, such as `Pop (1)`.
+    Name { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Type)]
+pub struct LibraryPathChoice {
+    path: PathBuf,
+    choice: LibraryFolderChoice,
+}
+
+/// What a rename or move does when a folder there has the name already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LibraryOnNameClash {
+    /// Refuse with [`LibraryError::FolderNameTaken`].
+    Refuse,
+    /// Merge into the folder that is there. This can't be undone.
+    Merge,
+    /// Take the first free numbered name, such as `Pop (1)`.
+    Number,
 }
 
 #[derive(Debug, PartialEq, Serialize, Type)]
@@ -127,11 +197,13 @@ pub struct LibraryPage {
     total: u32,
 }
 
-/// A page of All media, `PAGE_SIZE` items from `offset` on. With search text, the items that
-/// have every word of it in their title, artist, album or path, in the order of the list.
+/// A page of the list `folder_id` (All media for the whole library), `PAGE_SIZE` items from
+/// `offset` on. With search text, the items that have every word of it in their title, artist,
+/// album or path, in the order of the list.
 #[tauri::command]
 pub async fn library_page(
     library: State<'_, Arc<Library>>,
+    folder_id: String,
     text: String,
     offset: u32,
 ) -> Result<LibraryPage, LibraryError> {
@@ -139,8 +211,8 @@ pub async fn library_page(
     blocking(move || {
         let page = library
             .page(&SearchQuery {
-                folder_id: ALL_MEDIA.to_owned(),
-                text: text.chars().take(MAX_SEARCH_CHARS).collect(),
+                folder_id,
+                text: cut(&text, MAX_SEARCH_CHARS),
                 offset,
                 limit: PAGE_SIZE,
             })
@@ -153,43 +225,91 @@ pub async fn library_page(
     .await
 }
 
-/// Adds the songs of the files and folders to All media, in path order: at the line above the
-/// entry `before_entry_id`, or at the bottom without it. The add runs on the background pool, and
-/// its progress is in the store. A path that can't be read is left out and named in the answer,
-/// and the rest is added. A path that the last pick and the last drop don't hold refuses the whole
-/// add, and so does an add where no path can be added.
+/// Which of the paths are folders, and which of those clash with a folder in the list
+/// `folder_id`, for the questions before an add. Only the paths of the last pick or the last
+/// drop are looked at, as [`library_add`] does.
+#[tauri::command]
+pub async fn library_check_add(
+    library: State<'_, Arc<Library>>,
+    picked_paths: State<'_, Arc<PickedPaths>>,
+    dropped_files: State<'_, Arc<DroppedFiles>>,
+    folder_id: String,
+    paths: Vec<PathBuf>,
+) -> Result<AddCheck, LibraryError> {
+    refuse_not_handed_over(&paths, &picked_paths, &dropped_files)?;
+    let library = Arc::clone(&library);
+    blocking(move || {
+        let (paths, _) = checked_paths(paths);
+        let folders: Vec<String> = paths
+            .into_iter()
+            .filter(|path| Path::new(path).is_dir())
+            .collect();
+        let clashes = library
+            .folder_clashes(&folder_id, &folders)
+            .map_err(db_error)?;
+        Ok(AddCheck {
+            folders,
+            clashes: clashes.into_iter().map(LibraryFolderClash::from).collect(),
+        })
+    })
+    .await
+}
+
+/// An add of files and folders to a list.
+#[derive(Debug, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryAddRequest {
+    paths: Vec<PathBuf>,
+    /// The list the songs land in. Songs added to a folder also go to the bottom of All media.
+    folder_id: String,
+    /// The entry below the line the songs land above, or the bottom without it.
+    before_entry_id: Option<LibraryId>,
+    /// "Keep the subfolders as folders": each folder becomes a folder in the list, as do its
+    /// subfolders with audio.
+    keep_subfolders: bool,
+    /// The answer for each folder that [`library_check_add`] said clashes.
+    choices: Vec<LibraryPathChoice>,
+}
+
+/// Adds the songs of the files and folders of the request, in path order. The add runs on the
+/// background pool, and its progress is in the store. A path that can't be read is left out and
+/// named in the answer, and the rest is added. A path that the last pick and the last drop don't
+/// hold refuses the whole add, and so does an add where no path can be added.
 #[tauri::command]
 pub async fn library_add(
     library: State<'_, Arc<Library>>,
     picked_paths: State<'_, Arc<PickedPaths>>,
     dropped_files: State<'_, Arc<DroppedFiles>>,
-    paths: Vec<PathBuf>,
-    before_entry_id: Option<LibraryId>,
+    request: LibraryAddRequest,
 ) -> Result<AddOutcome, LibraryError> {
-    let not_handed_over = refused_with(&paths, |path| {
-        (!picked_paths.contains(path) && !dropped_files.contains(path))
-            .then_some(PathProblem::NotHandedOver)
-    });
-    if !not_handed_over.is_empty() {
-        return Err(LibraryError::PathsRefused {
-            paths: not_handed_over,
-        });
-    }
+    refuse_not_handed_over(&request.paths, &picked_paths, &dropped_files)?;
     let library = Arc::clone(&library);
     blocking(move || {
-        let (paths, skipped) = checked_paths(paths);
-        if paths.is_empty() && !skipped.is_empty() {
+        let (addable, skipped) = checked_paths(request.paths);
+        if addable.is_empty() && !skipped.is_empty() {
             return Err(LibraryError::PathsRefused { paths: skipped });
         }
+        let choices: Vec<(String, FolderChoice)> = request
+            .choices
+            .into_iter()
+            .map(|chosen| (spelling(&chosen.path), chosen.choice.into()))
+            .collect();
+        let paths = addable
+            .into_iter()
+            .map(|path| {
+                let choice = choices
+                    .iter()
+                    .find(|(chosen, _)| *chosen == path)
+                    .map(|(_, choice)| choice.clone());
+                PickedPath { path, choice }
+            })
+            .collect();
         library
             .import(ImportRequest {
-                target_folder_id: ALL_MEDIA.to_owned(),
-                before_entry_id: before_entry_id.map(|entry_id| entry_id.0),
-                keep_subfolders: false,
-                paths: paths
-                    .into_iter()
-                    .map(|path| PickedPath { path, choice: None })
-                    .collect(),
+                target_folder_id: request.folder_id,
+                before_entry_id: request.before_entry_id.map(|entry_id| entry_id.0),
+                keep_subfolders: request.keep_subfolders,
+                paths,
             })
             .map_err(import_error)?;
         Ok(AddOutcome { skipped })
@@ -207,12 +327,13 @@ pub async fn library_stop_import(
     blocking(move || library.stop_import(import_id.0).map_err(db_error)).await
 }
 
-/// The ids of the entries at the positions `offset` to `offset + count` of the items that match
-/// the text, in the order of the list. This is how the webview selects a whole range, or all of
-/// the list, without having every page.
+/// The ids of the entries at the positions `offset` to `offset + count` of the items of the list
+/// `folder_id` that match the text, in the order of the list. This is how the webview selects a
+/// whole range, or all of the list, without having every page.
 #[tauri::command]
 pub async fn library_entry_ids(
     library: State<'_, Arc<Library>>,
+    folder_id: String,
     text: String,
     offset: u32,
     count: u32,
@@ -220,32 +341,78 @@ pub async fn library_entry_ids(
     let library = Arc::clone(&library);
     blocking(move || {
         library
-            .entry_ids(
-                ALL_MEDIA,
-                &text.chars().take(MAX_SEARCH_CHARS).collect::<String>(),
-                offset,
-                count,
-            )
+            .entry_ids(&folder_id, &cut(&text, MAX_SEARCH_CHARS), offset, count)
             .map(|entry_ids| entry_ids.into_iter().map(LibraryId).collect())
             .map_err(db_error)
     })
     .await
 }
 
-/// Moves the entries to the line of All media: 0 is above the first item and the number of items
-/// is below the last, as the list was when the webview drew it. The entries keep their order
-/// among themselves. An id that is not an entry any more is skipped.
+/// Moves the entries of the list `from_folder_id` to the list `to_folder_id`: to a line, where 0
+/// is above the first item and the number of items is below the last, as the list was when the
+/// webview drew it, or to the bottom without a line. Inside one list this orders it. Out of All
+/// media the items are added, since they stay in the library. The entries keep their order among
+/// themselves. An id that is not an entry of that list any more is skipped.
 #[tauri::command]
 pub async fn library_move(
     library: State<'_, Arc<Library>>,
+    from_folder_id: String,
     entry_ids: Vec<LibraryId>,
-    line: u32,
+    to_folder_id: String,
+    line: Option<u32>,
+) -> Result<(), LibraryError> {
+    transfer(
+        library,
+        from_folder_id,
+        entry_ids,
+        to_folder_id,
+        line,
+        Transfer::Move,
+    )
+    .await
+}
+
+/// Adds the items of the entries of the list `from_folder_id` to the list `to_folder_id`, at a
+/// line or at the bottom as [`library_move`] does, and leaves the entries where they are. A list
+/// may then hold an item more than once.
+#[tauri::command]
+pub async fn library_add_to(
+    library: State<'_, Arc<Library>>,
+    from_folder_id: String,
+    entry_ids: Vec<LibraryId>,
+    to_folder_id: String,
+    line: Option<u32>,
+) -> Result<(), LibraryError> {
+    transfer(
+        library,
+        from_folder_id,
+        entry_ids,
+        to_folder_id,
+        line,
+        Transfer::Add,
+    )
+    .await
+}
+
+async fn transfer(
+    library: State<'_, Arc<Library>>,
+    from_folder_id: String,
+    entry_ids: Vec<LibraryId>,
+    to_folder_id: String,
+    line: Option<u32>,
+    transfer: Transfer,
 ) -> Result<(), LibraryError> {
     let library = Arc::clone(&library);
     blocking(move || {
-        let entry_ids: Vec<i64> = entry_ids.into_iter().map(|entry_id| entry_id.0).collect();
+        let spot = line.map_or(Spot::Bottom, |line| Spot::Line(i64::from(line)));
         library
-            .move_entries(ALL_MEDIA, &entry_ids, ALL_MEDIA, i64::from(line))
+            .transfer_entries(
+                &from_folder_id,
+                &raw_ids(entry_ids),
+                &to_folder_id,
+                spot,
+                transfer,
+            )
             .map(drop)
             .map_err(db_error)
     })
@@ -256,13 +423,14 @@ pub async fn library_move(
 #[tauri::command]
 pub async fn library_sort(
     library: State<'_, Arc<Library>>,
+    folder_id: String,
     field: LibrarySortField,
     direction: LibrarySortDirection,
 ) -> Result<(), LibraryError> {
     let library = Arc::clone(&library);
     blocking(move || {
         library
-            .sort(ALL_MEDIA, field.into(), direction.into())
+            .sort(&folder_id, field.into(), direction.into())
             .map_err(db_error)
     })
     .await
@@ -271,28 +439,133 @@ pub async fn library_sort(
 /// "Undo": puts the list back in the order it had before the last sort, if it did not change
 /// since.
 #[tauri::command]
-pub async fn library_undo_sort(library: State<'_, Arc<Library>>) -> Result<(), LibraryError> {
+pub async fn library_undo_sort(
+    library: State<'_, Arc<Library>>,
+    folder_id: String,
+) -> Result<(), LibraryError> {
     let library = Arc::clone(&library);
-    blocking(move || library.undo_sort(ALL_MEDIA).map_err(db_error)).await
+    blocking(move || library.undo_sort(&folder_id).map_err(db_error)).await
 }
 
-/// "Remove from the library": takes the songs of the entries out of every list. Their files stay
-/// on disk, and their rows stay, so they come back with their play counts when added again. An
-/// id that is not an entry any more is skipped.
+/// "Remove from this folder": takes the entries out of the list. The items stay in the library,
+/// except when the list is All media: there this is "Remove from the library". An id that is not
+/// an entry any more is skipped.
 #[tauri::command]
 pub async fn library_remove(
     library: State<'_, Arc<Library>>,
+    folder_id: String,
     entry_ids: Vec<LibraryId>,
 ) -> Result<(), LibraryError> {
     let library = Arc::clone(&library);
     blocking(move || {
-        let entry_ids: Vec<i64> = entry_ids.into_iter().map(|entry_id| entry_id.0).collect();
         library
-            .remove_entries(ALL_MEDIA, &entry_ids)
+            .remove_entries(&folder_id, &raw_ids(entry_ids))
             .map(drop)
             .map_err(db_error)
     })
     .await
+}
+
+/// "Remove from the library": takes the songs of the entries of the list out of every list.
+/// Their files stay on disk, and their rows stay, so they come back with their play counts when
+/// added again. An id that is not an entry any more is skipped.
+#[tauri::command]
+pub async fn library_remove_from_library(
+    library: State<'_, Arc<Library>>,
+    folder_id: String,
+    entry_ids: Vec<LibraryId>,
+) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        library
+            .remove_items_from_library(&folder_id, &raw_ids(entry_ids))
+            .map_err(db_error)
+    })
+    .await
+}
+
+/// Creates a folder in `parent_id`, or at the top level without it, and answers with its id.
+#[tauri::command]
+pub async fn library_create_folder(
+    library: State<'_, Arc<Library>>,
+    parent_id: Option<String>,
+    name: String,
+) -> Result<String, LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        let name = cut(&name, MAX_FOLDER_NAME_CHARS);
+        library
+            .create_folder(parent_id.as_deref(), &name)
+            .map_err(|err| folder_error(&library, parent_id.as_deref(), &name, err))
+    })
+    .await
+}
+
+/// Renames a folder, and answers with the id of the folder that holds its items now: its own, or
+/// that of the folder it merged into.
+#[tauri::command]
+pub async fn library_rename_folder(
+    library: State<'_, Arc<Library>>,
+    folder_id: String,
+    name: String,
+    on_clash: LibraryOnNameClash,
+) -> Result<String, LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        let name = cut(&name, MAX_FOLDER_NAME_CHARS);
+        library
+            .rename_folder(&folder_id, &name, on_clash.into())
+            .map_err(|err| {
+                let parent_id = library
+                    .folder(&folder_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|folder| folder.parent_id);
+                folder_error(&library, parent_id.as_deref(), &name, err)
+            })
+    })
+    .await
+}
+
+/// Moves a folder into `parent_id`, or to the top level without it, and answers with the id of
+/// the folder that holds its items now: its own, or that of the folder it merged into.
+#[tauri::command]
+pub async fn library_move_folder(
+    library: State<'_, Arc<Library>>,
+    folder_id: String,
+    parent_id: Option<String>,
+    on_clash: LibraryOnNameClash,
+) -> Result<String, LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        library
+            .move_folder(&folder_id, parent_id.as_deref(), on_clash.into())
+            .map_err(|err| {
+                let name = library
+                    .folder(&folder_id)
+                    .ok()
+                    .flatten()
+                    .map(|folder| folder.name);
+                folder_error(
+                    &library,
+                    parent_id.as_deref(),
+                    &name.unwrap_or_default(),
+                    err,
+                )
+            })
+    })
+    .await
+}
+
+/// Deletes a folder with its subfolders and all their entries. The items stay in the library and
+/// in All media.
+#[tauri::command]
+pub async fn library_delete_folder(
+    library: State<'_, Arc<Library>>,
+    folder_id: String,
+) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || library.delete_folder(&folder_id).map_err(db_error)).await
 }
 
 /// Goes on with the adds that a quit cut off. Call it once after the start, off the thread of the
@@ -326,6 +599,36 @@ impl From<LibrarySortDirection> for SortDirection {
     }
 }
 
+impl From<LibraryOnNameClash> for OnNameClash {
+    fn from(on_clash: LibraryOnNameClash) -> Self {
+        match on_clash {
+            LibraryOnNameClash::Refuse => Self::Refuse,
+            LibraryOnNameClash::Merge => Self::Merge,
+            LibraryOnNameClash::Number => Self::Number,
+        }
+    }
+}
+
+impl From<LibraryFolderChoice> for FolderChoice {
+    fn from(choice: LibraryFolderChoice) -> Self {
+        match choice {
+            LibraryFolderChoice::Merge => Self::Merge,
+            LibraryFolderChoice::Name { name } => Self::Name(cut(&name, MAX_FOLDER_NAME_CHARS)),
+        }
+    }
+}
+
+impl From<FolderClash> for LibraryFolderClash {
+    fn from(clash: FolderClash) -> Self {
+        Self {
+            path: clash.path,
+            name: clash.name,
+            new_name: clash.new_name,
+            can_merge: clash.can_merge,
+        }
+    }
+}
+
 impl From<Item> for LibraryItem {
     fn from(item: Item) -> Self {
         let song = item.song;
@@ -344,6 +647,33 @@ impl From<Item> for LibraryItem {
     }
 }
 
+fn cut(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn raw_ids(entry_ids: Vec<LibraryId>) -> Vec<i64> {
+    entry_ids.into_iter().map(|entry_id| entry_id.0).collect()
+}
+
+/// Refuses the paths unless the last pick or the last drop holds each of them.
+fn refuse_not_handed_over(
+    paths: &[PathBuf],
+    picked_paths: &PickedPaths,
+    dropped_files: &DroppedFiles,
+) -> Result<(), LibraryError> {
+    let not_handed_over = refused_with(paths, |path| {
+        (!picked_paths.contains(path) && !dropped_files.contains(path))
+            .then_some(PathProblem::NotHandedOver)
+    });
+    if not_handed_over.is_empty() {
+        Ok(())
+    } else {
+        Err(LibraryError::PathsRefused {
+            paths: not_handed_over,
+        })
+    }
+}
+
 /// The paths that can be added, in the one spelling the library keeps so a file can't be in there
 /// twice, and each path that can't be, with why.
 fn checked_paths(paths: Vec<PathBuf>) -> (Vec<String>, Vec<RefusedPath>) {
@@ -355,15 +685,18 @@ fn checked_paths(paths: Vec<PathBuf>) -> (Vec<String>, Vec<RefusedPath>) {
                 path: path.display().to_string(),
                 reason,
             }),
-            None => addable.push(
-                path.components()
-                    .collect::<PathBuf>()
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
+            None => addable.push(spelling(&path)),
         }
     }
     (addable, skipped)
+}
+
+/// The one spelling of a path that the library keeps, so a file can't be in there twice.
+fn spelling(path: &Path) -> String {
+    path.components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn refused_with(
@@ -414,11 +747,39 @@ fn import_error(err: ImportError) -> LibraryError {
     }
 }
 
+/// A taken name says which folder has it and which numbered name is free, for the question.
+fn folder_error(
+    library: &Library,
+    parent_id: Option<&str>,
+    name: &str,
+    err: streamline_db::Error,
+) -> LibraryError {
+    use streamline_db::Error::{FolderNameOfAllMedia, FolderNameTaken};
+    if !matches!(err, FolderNameTaken | FolderNameOfAllMedia) {
+        return db_error(err);
+    }
+    match library.name_clash(parent_id, name) {
+        Ok(Some(clash)) => LibraryError::FolderNameTaken {
+            name: clash.name,
+            new_name: clash.new_name,
+            can_merge: clash.can_merge,
+        },
+        // The folder with that name went meanwhile.
+        Ok(None) => LibraryError::ListChanged,
+        Err(err) => db_error(err),
+    }
+}
+
 fn db_error(err: streamline_db::Error) -> LibraryError {
+    use streamline_db::Error;
     match err {
-        streamline_db::Error::WriterFull => LibraryError::Busy,
-        streamline_db::Error::PositionOutOfRange { .. } => LibraryError::ListChanged,
-        streamline_db::Error::NothingToUndo => LibraryError::NothingToUndo,
+        Error::WriterFull => LibraryError::Busy,
+        Error::PositionOutOfRange { .. } | Error::NotInLibrary => LibraryError::ListChanged,
+        Error::NothingToUndo => LibraryError::NothingToUndo,
+        Error::FolderNameEmpty => LibraryError::FolderNameEmpty,
+        Error::FolderNotFound => LibraryError::FolderGone,
+        Error::FolderIntoItself => LibraryError::FolderIntoItself,
+        Error::MergeIntoOuterFolder => LibraryError::MergeIntoOuterFolder,
         err => LibraryError::Db {
             message: err.to_string(),
         },
@@ -450,6 +811,7 @@ mod tests {
     use streamline_core::pool::{BackgroundPool, Lane};
     use streamline_core::store::Store;
     use streamline_db::Writer;
+    use streamline_db::folders::ALL_MEDIA;
     use streamline_db::pending_imports;
     use streamline_library::ReadGate;
     use tauri::ipc::{CallbackFn, InvokeBody};
@@ -545,7 +907,30 @@ mod tests {
         }
 
         fn page(&self, text: &str, offset: u32) -> Value {
-            self.invoke("library_page", json!({"text": text, "offset": offset}))
+            self.page_of(ALL_MEDIA, text, offset)
+        }
+
+        fn page_of(&self, folder_id: &str, text: &str, offset: u32) -> Value {
+            self.invoke(
+                "library_page",
+                json!({"folderId": folder_id, "text": text, "offset": offset}),
+            )
+        }
+
+        /// The titles of a list, from the top.
+        fn titles_of(&self, folder_id: &str) -> Vec<String> {
+            titles(&self.page_of(folder_id, "", 0))
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn create_folder(&self, parent_id: Option<&str>, name: &str) -> String {
+            let created = self.invoke(
+                "library_create_folder",
+                json!({"parentId": parent_id, "name": name}),
+            );
+            created.as_str().expect("a folder id").to_owned()
         }
 
         /// Adds what the user just dropped on the window.
@@ -565,10 +950,7 @@ mod tests {
         }
 
         fn add_without_handing_over(&self, paths: &[&Path]) -> Value {
-            self.invoke(
-                "library_add",
-                json!({"paths": paths, "beforeEntryId": null}),
-            )
+            self.invoke("library_add", add_args(paths, ALL_MEDIA, None))
         }
 
         fn wait_for_total(&self, total: u32) -> Value {
@@ -582,6 +964,17 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+
+    /// An add of the paths to a list, without the checkbox and without choices.
+    fn add_args(paths: &[&Path], folder_id: &str, before_entry_id: Option<Value>) -> Value {
+        json!({"request": {
+            "paths": paths,
+            "folderId": folder_id,
+            "beforeEntryId": before_entry_id,
+            "keepSubfolders": false,
+            "choices": [],
+        }})
     }
 
     /// What an add says when every path was added.
@@ -645,7 +1038,7 @@ mod tests {
 
         let added = app.invoke(
             "library_add",
-            json!({"paths": [music.join("b.mp3")], "beforeEntryId": entry_of_c}),
+            add_args(&[&music.join("b.mp3")], ALL_MEDIA, Some(entry_of_c)),
         );
 
         assert_eq!(added, nothing_skipped());
@@ -924,15 +1317,15 @@ mod tests {
 
         let middle = app.invoke(
             "library_entry_ids",
-            json!({"text": "", "offset": 1, "count": 2}),
+            json!({"folderId": ALL_MEDIA, "text": "", "offset": 1, "count": 2}),
         );
         let found = app.invoke(
             "library_entry_ids",
-            json!({"text": "c.mp", "offset": 0, "count": 100}),
+            json!({"folderId": ALL_MEDIA, "text": "c.mp", "offset": 0, "count": 100}),
         );
         let everything = app.invoke(
             "library_entry_ids",
-            json!({"text": "", "offset": 0, "count": u32::MAX}),
+            json!({"folderId": ALL_MEDIA, "text": "", "offset": 0, "count": u32::MAX}),
         );
 
         assert_eq!(middle, json!(ids[1..3]));
@@ -947,7 +1340,7 @@ mod tests {
 
         let moved = app.invoke(
             "library_move",
-            json!({"entryIds": [ids[3], ids[0]], "line": 2}),
+            json!({"fromFolderId": ALL_MEDIA, "entryIds": [ids[3], ids[0]], "toFolderId": ALL_MEDIA, "line": 2}),
         );
 
         assert_eq!(moved, Value::Null);
@@ -969,7 +1362,7 @@ mod tests {
         let app = TestApp::new();
         let ids = entry_ids(&library_of(&app, &["a", "b"]));
 
-        let refused = app.invoke("library_move", json!({"entryIds": [ids[0]], "line": 3}));
+        let refused = app.invoke("library_move", json!({"fromFolderId": ALL_MEDIA, "entryIds": [ids[0]], "toFolderId": ALL_MEDIA, "line": 3}));
 
         assert_eq!(refused, json!({"kind": "listChanged"}));
         assert_eq!(entry_ids(&app.page("", 0)), ids);
@@ -982,12 +1375,15 @@ mod tests {
 
         let sorted = app.invoke(
             "library_sort",
-            json!({"field": "fileName", "direction": "descending"}),
+            json!({"folderId": ALL_MEDIA, "field": "fileName", "direction": "descending"}),
         );
 
         assert_eq!(sorted, Value::Null);
         assert_eq!(titles(&app.page("", 0)), ["c", "b", "a"]);
-        assert_eq!(app.invoke("library_undo_sort", json!({})), Value::Null);
+        assert_eq!(
+            app.invoke("library_undo_sort", json!({"folderId": ALL_MEDIA})),
+            Value::Null
+        );
         assert_eq!(entry_ids(&app.page("", 0)), ids);
     }
 
@@ -1008,14 +1404,14 @@ mod tests {
             for direction in ["ascending", "descending"] {
                 let sorted = app.invoke(
                     "library_sort",
-                    json!({"field": field, "direction": direction}),
+                    json!({"folderId": ALL_MEDIA, "field": field, "direction": direction}),
                 );
                 assert_eq!(sorted, Value::Null, "{field} {direction}");
             }
         }
         let refused = app.invoke(
             "library_sort",
-            json!({"field": "path", "direction": "ascending"}),
+            json!({"folderId": ALL_MEDIA, "field": "path", "direction": "ascending"}),
         );
         assert_ne!(refused, Value::Null);
     }
@@ -1026,14 +1422,20 @@ mod tests {
         let ids = entry_ids(&library_of(&app, &["a", "b", "c"]));
         let nothing = json!({"kind": "nothingToUndo"});
 
-        assert_eq!(app.invoke("library_undo_sort", json!({})), nothing);
+        assert_eq!(
+            app.invoke("library_undo_sort", json!({"folderId": ALL_MEDIA})),
+            nothing
+        );
         app.invoke(
             "library_sort",
-            json!({"field": "fileName", "direction": "descending"}),
+            json!({"folderId": ALL_MEDIA, "field": "fileName", "direction": "descending"}),
         );
-        app.invoke("library_move", json!({"entryIds": [ids[0]], "line": 0}));
+        app.invoke("library_move", json!({"fromFolderId": ALL_MEDIA, "entryIds": [ids[0]], "toFolderId": ALL_MEDIA, "line": 0}));
 
-        assert_eq!(app.invoke("library_undo_sort", json!({})), nothing);
+        assert_eq!(
+            app.invoke("library_undo_sort", json!({"folderId": ALL_MEDIA})),
+            nothing
+        );
     }
 
     #[test]
@@ -1045,7 +1447,7 @@ mod tests {
 
         let removed = app.invoke(
             "library_remove",
-            json!({"entryIds": [ids[0], ids[2], 9_999]}),
+            json!({"folderId": ALL_MEDIA, "entryIds": [ids[0], ids[2], 9_999]}),
         );
 
         assert_eq!(removed, Value::Null);
@@ -1061,7 +1463,7 @@ mod tests {
         let ids = entry_ids(&library_of(&app, &["a", "b"]));
         app.invoke(
             "library_sort",
-            json!({"field": "fileName", "direction": "descending"}),
+            json!({"folderId": ALL_MEDIA, "field": "fileName", "direction": "descending"}),
         );
         let (stalled, full) = {
             let (started, wait_for_start) = std::sync::mpsc::channel::<()>();
@@ -1081,19 +1483,25 @@ mod tests {
         let busy = json!({"kind": "busy"});
 
         assert_eq!(
-            app.invoke("library_move", json!({"entryIds": [ids[0]], "line": 0})),
+            app.invoke("library_move", json!({"fromFolderId": ALL_MEDIA, "entryIds": [ids[0]], "toFolderId": ALL_MEDIA, "line": 0})),
             busy
         );
         assert_eq!(
             app.invoke(
                 "library_sort",
-                json!({"field": "title", "direction": "ascending"})
+                json!({"folderId": ALL_MEDIA, "field": "title", "direction": "ascending"})
             ),
             busy
         );
-        assert_eq!(app.invoke("library_undo_sort", json!({})), busy);
         assert_eq!(
-            app.invoke("library_remove", json!({"entryIds": [ids[0]]})),
+            app.invoke("library_undo_sort", json!({"folderId": ALL_MEDIA})),
+            busy
+        );
+        assert_eq!(
+            app.invoke(
+                "library_remove",
+                json!({"folderId": ALL_MEDIA, "entryIds": [ids[0]]})
+            ),
             busy
         );
         drop((stalled, full));
@@ -1135,6 +1543,338 @@ mod tests {
         resume_adding(&restarted.library);
 
         restarted.wait_for_total(2);
+    }
+
+    #[test]
+    fn a_folder_is_created_renamed_moved_and_deleted_and_its_items_stay_in_all_media() {
+        let app = TestApp::new();
+        let ids = entry_ids(&library_of(&app, &["a", "b"]));
+        let show = app.create_folder(None, " Show ");
+        let jingles = app.create_folder(Some(&show), "Jingles");
+        let news = app.create_folder(None, "News");
+        app.invoke(
+            "library_add_to",
+            json!({"fromFolderId": ALL_MEDIA, "entryIds": ids, "toFolderId": jingles, "line": null}),
+        );
+
+        let renamed = app.invoke(
+            "library_rename_folder",
+            json!({"folderId": jingles, "name": "Idents", "onClash": "refuse"}),
+        );
+        let moved = app.invoke(
+            "library_move_folder",
+            json!({"folderId": jingles, "parentId": news, "onClash": "refuse"}),
+        );
+
+        assert_eq!(renamed, json!(jingles));
+        assert_eq!(moved, json!(jingles));
+        assert_eq!(app.titles_of(&jingles), ["a", "b"]);
+        let folder = app.library.folder(&jingles).unwrap().unwrap();
+        assert_eq!(
+            (folder.parent_id, folder.name),
+            (Some(news.clone()), "Idents".to_owned())
+        );
+        assert_eq!(app.library.folder(&show).unwrap().unwrap().name, "Show");
+        assert_eq!(
+            app.invoke("library_delete_folder", json!({"folderId": news})),
+            Value::Null
+        );
+        assert_eq!(app.library.folder(&jingles).unwrap(), None);
+        assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b"]);
+        assert_eq!(
+            app.invoke("library_delete_folder", json!({"folderId": news})),
+            json!({"kind": "folderGone"})
+        );
+    }
+
+    #[test]
+    fn a_taken_folder_name_is_refused_with_the_name_there_and_a_free_numbered_name() {
+        let app = TestApp::new();
+        let show = app.create_folder(None, "Show");
+        app.create_folder(None, "Show (1)");
+        let live = app.create_folder(Some(&show), "Live");
+        app.create_folder(None, "Live");
+        let rock = app.create_folder(None, "Rock");
+
+        let created = app.invoke(
+            "library_create_folder",
+            json!({"parentId": null, "name": "show"}),
+        );
+        let renamed = app.invoke(
+            "library_rename_folder",
+            json!({"folderId": rock, "name": "SHOW", "onClash": "refuse"}),
+        );
+        let moved = app.invoke(
+            "library_move_folder",
+            json!({"folderId": live, "parentId": null, "onClash": "refuse"}),
+        );
+        let all_media = app.invoke(
+            "library_rename_folder",
+            json!({"folderId": rock, "name": "all media", "onClash": "refuse"}),
+        );
+
+        let taken = |name: &str, new_name: &str, can_merge: bool| json!({"kind": "folderNameTaken", "name": name, "newName": new_name, "canMerge": can_merge});
+        assert_eq!(created, taken("Show", "show (2)", true));
+        assert_eq!(renamed, taken("Show", "SHOW (2)", true));
+        assert_eq!(moved, taken("Live", "Live (1)", true));
+        assert_eq!(all_media, taken("All media", "all media (1)", false));
+        let numbered = app.invoke(
+            "library_move_folder",
+            json!({"folderId": live, "parentId": null, "onClash": "number"}),
+        );
+        assert_eq!(numbered, json!(live));
+        assert_eq!(app.library.folder(&live).unwrap().unwrap().name, "Live (1)");
+        let merged = app.invoke(
+            "library_rename_folder",
+            json!({"folderId": rock, "name": "show", "onClash": "merge"}),
+        );
+        assert_eq!(merged, json!(show));
+        assert_eq!(app.library.folder(&rock).unwrap(), None);
+    }
+
+    #[test]
+    fn a_folder_change_that_cannot_be_is_refused_with_why() {
+        let app = TestApp::new();
+        let music = app.create_folder(None, "Music");
+        let pop = app.create_folder(Some(&music), "Pop");
+        let inner = app.create_folder(Some(&pop), "Music");
+
+        let into_itself = app.invoke(
+            "library_move_folder",
+            json!({"folderId": music, "parentId": pop, "onClash": "refuse"}),
+        );
+        let into_outer = app.invoke(
+            "library_move_folder",
+            json!({"folderId": inner, "parentId": null, "onClash": "merge"}),
+        );
+        let empty = app.invoke(
+            "library_create_folder",
+            json!({"parentId": null, "name": "  "}),
+        );
+        let gone_parent = app.invoke(
+            "library_create_folder",
+            json!({"parentId": "nope", "name": "New"}),
+        );
+
+        assert_eq!(into_itself, json!({"kind": "folderIntoItself"}));
+        assert_eq!(into_outer, json!({"kind": "mergeIntoOuterFolder"}));
+        assert_eq!(empty, json!({"kind": "folderNameEmpty"}));
+        assert_eq!(gone_parent, json!({"kind": "folderGone"}));
+    }
+
+    #[test]
+    fn a_folder_name_is_cut_to_the_cap() {
+        let app = TestApp::new();
+        let long = "x".repeat(MAX_FOLDER_NAME_CHARS + 10);
+
+        let folder_id = app.create_folder(None, &long);
+
+        assert_eq!(
+            app.library.folder(&folder_id).unwrap().unwrap().name,
+            "x".repeat(MAX_FOLDER_NAME_CHARS)
+        );
+    }
+
+    #[test]
+    fn entries_move_or_are_added_to_another_list_at_a_line_or_at_its_bottom() {
+        let app = TestApp::new();
+        let all = entry_ids(&library_of(&app, &["a", "b", "c"]));
+        let show = app.create_folder(None, "Show");
+        let news = app.create_folder(None, "News");
+        let to = |command: &str, from: &str, ids: Value, target: &str, line: Value| {
+            app.invoke(
+                command,
+                json!({"fromFolderId": from, "entryIds": ids, "toFolderId": target, "line": line}),
+            )
+        };
+
+        assert_eq!(
+            to("library_move", ALL_MEDIA, json!(all), &show, Value::Null),
+            Value::Null
+        );
+        let shown = entry_ids(&app.page_of(&show, "", 0));
+        to(
+            "library_add_to",
+            &show,
+            json!([shown[2]]),
+            &news,
+            Value::Null,
+        );
+        to("library_add_to", &show, json!([shown[0]]), &news, json!(0));
+        to(
+            "library_add_to",
+            &show,
+            json!([shown[0]]),
+            &show,
+            Value::Null,
+        );
+        to("library_move", &show, json!([shown[1]]), &news, json!(1));
+
+        assert_eq!(app.titles_of(&show), ["a", "c", "a"]);
+        assert_eq!(app.titles_of(&news), ["a", "b", "c"]);
+        assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b", "c"]);
+        assert_eq!(
+            to("library_move", &show, json!([shown[0]]), &news, json!(9)),
+            json!({"kind": "listChanged"})
+        );
+        assert_eq!(
+            to(
+                "library_move",
+                &show,
+                json!([shown[0]]),
+                "nope",
+                Value::Null
+            ),
+            json!({"kind": "folderGone"})
+        );
+    }
+
+    #[test]
+    fn removing_from_a_folder_keeps_the_items_and_removing_from_the_library_takes_them_out_of_every_list()
+     {
+        let app = TestApp::new();
+        let all = entry_ids(&library_of(&app, &["a", "b", "c"]));
+        let show = app.create_folder(None, "Show");
+        app.invoke(
+            "library_add_to",
+            json!({"fromFolderId": ALL_MEDIA, "entryIds": all, "toFolderId": show, "line": null}),
+        );
+        let shown = entry_ids(&app.page_of(&show, "", 0));
+
+        app.invoke(
+            "library_remove",
+            json!({"folderId": show, "entryIds": [shown[0]]}),
+        );
+        let removed = app.invoke(
+            "library_remove_from_library",
+            json!({"folderId": show, "entryIds": [shown[1], 9_999]}),
+        );
+
+        assert_eq!(removed, Value::Null);
+        assert_eq!(app.titles_of(&show), ["c"]);
+        assert_eq!(app.titles_of(ALL_MEDIA), ["a", "c"]);
+    }
+
+    #[test]
+    fn a_folder_is_paged_searched_sorted_and_its_sort_undone() {
+        let app = TestApp::new();
+        let all = entry_ids(&library_of(&app, &["a", "b", "c"]));
+        let show = app.create_folder(None, "Show");
+        app.invoke(
+            "library_add_to",
+            json!({"fromFolderId": ALL_MEDIA, "entryIds": [all[1], all[0]], "toFolderId": show, "line": null}),
+        );
+
+        let sorted = app.invoke(
+            "library_sort",
+            json!({"folderId": show, "field": "fileName", "direction": "descending"}),
+        );
+
+        assert_eq!(sorted, Value::Null);
+        assert_eq!(app.titles_of(&show), ["b", "a"]);
+        assert_eq!(app.page_of(&show, "a.mp", 0)["total"], 1);
+        assert_eq!(
+            app.invoke(
+                "library_entry_ids",
+                json!({"folderId": show, "text": "", "offset": 0, "count": 10})
+            ),
+            json!(entry_ids(&app.page_of(&show, "", 0)))
+        );
+        assert_eq!(
+            app.invoke("library_undo_sort", json!({"folderId": show})),
+            Value::Null
+        );
+        assert_eq!(app.titles_of(&show), ["a", "b"]);
+        assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_check_of_an_add_names_its_folders_and_their_clashes() {
+        let app = TestApp::new();
+        let music = app.music(&["a"]);
+        let pop = music.join("Pop");
+        fs::create_dir(&pop).unwrap();
+        fs::write(pop.join("b.mp3"), b"not really audio").unwrap();
+        let song = music.join("a.mp3");
+        let show = app.create_folder(None, "Show");
+        app.create_folder(Some(&show), "pop");
+        app.drop_files(&[&music, &pop, &song]);
+
+        let checked = app.invoke(
+            "library_check_add",
+            json!({"folderId": show, "paths": [music, pop, song]}),
+        );
+        let at_the_top = app.invoke(
+            "library_check_add",
+            json!({"folderId": ALL_MEDIA, "paths": [pop]}),
+        );
+        let not_handed_over = app.invoke(
+            "library_check_add",
+            json!({"folderId": show, "paths": [app.dir.path()]}),
+        );
+
+        assert_eq!(
+            checked,
+            json!({
+                "folders": [music, pop],
+                "clashes": [{"path": pop, "name": "pop", "newName": "Pop (1)", "canMerge": true}],
+            })
+        );
+        assert_eq!(at_the_top, json!({"folders": [pop], "clashes": []}));
+        assert_eq!(
+            not_handed_over,
+            json!({"kind": "pathsRefused", "paths": [{"path": app.dir.path(), "reason": "notHandedOver"}]})
+        );
+    }
+
+    #[test]
+    fn an_add_into_a_folder_keeps_the_subfolders_as_folders_with_the_choice_for_each_clash() {
+        let app = TestApp::new();
+        let music = app.music(&[]);
+        for path in ["Pop/a.mp3", "Pop/Live/b.mp3", "Rock/c.mp3"] {
+            let path = music.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"not really audio").unwrap();
+        }
+        let show = app.create_folder(None, "Show");
+        let show_pop = app.create_folder(Some(&show), "Pop");
+        app.create_folder(Some(&show), "Rock");
+        let (pop, rock) = (music.join("Pop"), music.join("Rock"));
+        app.drop_files(&[&pop, &rock]);
+
+        let added = app.invoke(
+            "library_add",
+            json!({"request": {
+                "paths": [pop, rock],
+                "folderId": show,
+                "beforeEntryId": null,
+                "keepSubfolders": true,
+                "choices": [
+                    {"path": pop.join(""), "choice": {"kind": "merge"}},
+                    {"path": rock, "choice": {"kind": "name", "name": "Rock (1)"}},
+                ],
+            }}),
+        );
+
+        assert_eq!(added, nothing_skipped());
+        app.wait_for_total(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.titles_of(&show_pop) != ["a"] {
+            assert!(
+                Instant::now() < deadline,
+                "Pop is {:?}",
+                app.titles_of(&show_pop)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let names: Vec<String> = streamline_db::folders::list(
+            &streamline_db::open(&app.dir.path().join("streamline.db")).unwrap(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|folder| folder.name)
+        .collect();
+        assert_eq!(names, ["Live", "Pop", "Rock", "Rock (1)", "Show"]);
     }
 
     #[test]

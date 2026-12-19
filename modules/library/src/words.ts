@@ -59,3 +59,32 @@ export function changeErrorText(err: unknown, fallback: string): string {
 			return fallback;
 	}
 }
+
+/** Why a folder change was refused. A reason the user can act on says so, else `fallback`. */
+export function folderErrorText(err: unknown, fallback: string): string {
+	switch (kindOf(err)) {
+		case 'folderNameTaken': {
+			const { name, canMerge } = err as { name?: unknown; canMerge?: unknown };
+			return canMerge === false
+				? m.library_name_of_all_media()
+				: m.library_name_taken({ name: typeof name === 'string' ? name : '' });
+		}
+		case 'folderNameEmpty':
+			return m.library_folder_name_empty();
+		case 'folderGone':
+			return m.library_folder_gone();
+		case 'folderIntoItself':
+			return m.library_folder_into_itself();
+		case 'mergeIntoOuterFolder':
+			return m.library_merge_into_outer_folder();
+		default:
+			return changeErrorText(err, fallback);
+	}
+}
+
+/** The name a taken folder name can be changed to, if the host said one. */
+export function freeName(err: unknown): string | undefined {
+	if (kindOf(err) !== 'folderNameTaken') return undefined;
+	const { newName } = err as { newName?: unknown };
+	return typeof newName === 'string' ? newName : undefined;
+}

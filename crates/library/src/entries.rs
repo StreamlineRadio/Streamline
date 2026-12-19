@@ -10,6 +10,26 @@ use streamline_db::{Connection, Error, pending_imports};
 
 use crate::{Changed, Library, MAX_SEARCH_TERM_CHARS, MAX_SEARCH_TERMS, SortUndo, UndoChange};
 
+/// Where entries land in a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spot {
+    /// A line in the list as it is before the change, from 0 (the top) to the number of entries
+    /// (the bottom).
+    Line(i64),
+    /// Below the last entry, however long the list is by then.
+    Bottom,
+}
+
+/// What a change does with the entries it takes to a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transfer {
+    /// They leave the list they are in.
+    Move,
+    /// Their items go into the list too, and the entries stay. The list may then hold an item
+    /// more than once.
+    Add,
+}
+
 impl Library {
     /// Adds an entry for each song at `position` of the list, in the order given, and returns
     /// their ids. `position` is a line in the list, from 0 (the top) to the number of entries
@@ -34,12 +54,8 @@ impl Library {
         })
     }
 
-    /// Moves entries to `position` of a list, and returns their ids in their new place, in the
-    /// order they keep among themselves. `position` is a line in the target list as it is
-    /// before the move, from 0 to the number of entries. Inside one list the entries keep their
-    /// ids. To another list a move removes them and inserts their items, in one transaction, so
-    /// they get new ids. Out of All media a move adds, since the items stay in the library. An
-    /// id that is not an entry of `from_folder_id` is skipped.
+    /// Moves entries to `position` of a list, as [`Library::transfer_entries`] does with
+    /// [`Transfer::Move`].
     pub fn move_entries(
         &self,
         from_folder_id: &str,
@@ -47,18 +63,44 @@ impl Library {
         to_folder_id: &str,
         position: i64,
     ) -> Result<Vec<i64>, Error> {
+        self.transfer_entries(
+            from_folder_id,
+            entry_ids,
+            to_folder_id,
+            Spot::Line(position),
+            Transfer::Move,
+        )
+    }
+
+    /// Moves entries to a spot of a list, or adds their items there, and returns the ids of the
+    /// entries in their new place, in the order they keep among themselves. Inside one list a
+    /// move keeps the ids. To another list a move removes them and inserts their items, in one
+    /// transaction, so they get new ids. Out of All media a move adds, since the items stay in
+    /// the library. An id that is not an entry of `from_folder_id` is skipped.
+    pub fn transfer_entries(
+        &self,
+        from_folder_id: &str,
+        entry_ids: &[i64],
+        to_folder_id: &str,
+        spot: Spot,
+        transfer: Transfer,
+    ) -> Result<Vec<i64>, Error> {
         let (from, to) = (from_folder_id.to_owned(), to_folder_id.to_owned());
         let entry_ids = entry_ids.to_vec();
         self.change(move |conn| {
             existing_list(conn, &from)?;
             existing_list(conn, &to)?;
-            let (moved, lists) = if from == to {
-                let moved = folder_entries::move_to(conn, &from, &entry_ids, position)?;
-                (moved, vec![from])
-            } else if from == ALL_MEDIA {
-                let song_ids = folder_entries::song_ids_of(conn, ALL_MEDIA, &entry_ids)?;
+            let position = match spot {
+                Spot::Line(position) => position,
+                Spot::Bottom => folder_entries::count(conn, &to)?,
+            };
+            let (moved, lists) = if transfer == Transfer::Add || (from == ALL_MEDIA && from != to) {
+                let song_ids = folder_entries::song_ids_of(conn, &from, &entry_ids)?;
                 let moved = folder_entries::insert(conn, &to, position, &song_ids)?;
                 (moved, vec![to])
+            } else if from == to {
+                let moved = folder_entries::move_to(conn, &from, &entry_ids, position)?;
+                (moved, vec![from])
             } else {
                 let moved = folder_entries::move_to_folder(conn, &from, &entry_ids, &to, position)?;
                 (moved, vec![from, to])
@@ -92,6 +134,21 @@ impl Library {
     pub fn remove_from_library(&self, song_ids: &[String]) -> Result<(), Error> {
         let song_ids = song_ids.to_vec();
         self.change(move |conn| {
+            let lists = folder_entries::remove_songs(conn, &song_ids)?;
+            Ok(Changed::lists((), lists))
+        })
+    }
+
+    /// Removes the items of these entries of the list from the library, as
+    /// [`Library::remove_from_library`] does. An id that is not an entry of the list is skipped.
+    pub fn remove_items_from_library(
+        &self,
+        folder_id: &str,
+        entry_ids: &[i64],
+    ) -> Result<(), Error> {
+        let (folder_id, entry_ids) = (folder_id.to_owned(), entry_ids.to_vec());
+        self.change(move |conn| {
+            let song_ids = folder_entries::song_ids_of(conn, &folder_id, &entry_ids)?;
             let lists = folder_entries::remove_songs(conn, &song_ids)?;
             Ok(Changed::lists((), lists))
         })
@@ -208,8 +265,8 @@ mod tests {
     use streamline_db::song_search::{PAGE_SIZE, SearchPage, SearchQuery};
     use streamline_db::{Error, folder_entries, pending_imports, songs};
 
-    use crate::MAX_SEARCH_TERMS;
     use crate::testing::{TestLibrary, wait};
+    use crate::{MAX_SEARCH_TERMS, Spot, Transfer};
 
     fn assert_no_gaps(test: &TestLibrary, folder_id: &str) {
         let positions: Vec<i64> = folder_entries::list(&test.reader, folder_id, 0, u32::MAX)
@@ -395,6 +452,87 @@ mod tests {
         assert_eq!(moved, test.entry_ids_of(&pop));
         assert_eq!(test.entry_ids_of(ALL_MEDIA), all_media);
         assert_eq!(test_songs.len(), 2);
+    }
+
+    #[test]
+    fn adding_to_another_list_keeps_the_entries_and_can_put_an_item_in_twice() {
+        let test = TestLibrary::new();
+        let (pop, songs, ids) = pop_with_five(&test);
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        test.library.add_entries(&rock, 0, &songs[0..2]).unwrap();
+
+        let added = test
+            .library
+            .transfer_entries(&pop, &[ids[4], ids[0]], &rock, Spot::Line(1), Transfer::Add)
+            .unwrap();
+        let at_bottom = test
+            .library
+            .transfer_entries(&pop, &ids[1..2], &rock, Spot::Bottom, Transfer::Add)
+            .unwrap();
+
+        assert_eq!(test.entry_ids_of(&pop), ids);
+        assert_eq!(
+            test.paths_of(&rock),
+            ["/m/a.mp3", "/m/a.mp3", "/m/e.mp3", "/m/b.mp3", "/m/b.mp3"]
+        );
+        assert_eq!(added, test.entry_ids_of(&rock)[1..3]);
+        assert_eq!(at_bottom, test.entry_ids_of(&rock)[4..]);
+        assert_no_gaps(&test, &rock);
+    }
+
+    #[test]
+    fn a_move_to_the_bottom_goes_below_the_last_entry_of_that_list() {
+        let test = TestLibrary::new();
+        let (pop, songs, ids) = pop_with_five(&test);
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        test.library.add_entries(&rock, 0, &songs[0..1]).unwrap();
+
+        test.library
+            .transfer_entries(&pop, &ids[0..2], &pop, Spot::Bottom, Transfer::Move)
+            .unwrap();
+        test.library
+            .transfer_entries(&pop, &ids[2..3], &rock, Spot::Bottom, Transfer::Move)
+            .unwrap();
+        let all_media = test.entry_ids_of(ALL_MEDIA);
+        test.library
+            .transfer_entries(
+                ALL_MEDIA,
+                &all_media[4..],
+                &rock,
+                Spot::Bottom,
+                Transfer::Move,
+            )
+            .unwrap();
+
+        assert_eq!(
+            test.paths_of(&pop),
+            ["/m/d.mp3", "/m/e.mp3", "/m/a.mp3", "/m/b.mp3"]
+        );
+        assert_eq!(test.paths_of(&rock), ["/m/a.mp3", "/m/c.mp3", "/m/e.mp3"]);
+        assert_eq!(test.entry_ids_of(ALL_MEDIA), all_media);
+        assert_no_gaps(&test, &pop);
+        assert_no_gaps(&test, &rock);
+    }
+
+    #[test]
+    fn the_items_of_entries_of_a_folder_are_removed_from_the_library() {
+        let test = TestLibrary::new();
+        let (pop, _, ids) = pop_with_five(&test);
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        test.library
+            .transfer_entries(&pop, &ids[0..2], &rock, Spot::Bottom, Transfer::Add)
+            .unwrap();
+
+        test.library
+            .remove_items_from_library(&pop, &[ids[1], ids[3], 9_999])
+            .unwrap();
+
+        assert_eq!(test.paths_of(&pop), ["/m/a.mp3", "/m/c.mp3", "/m/e.mp3"]);
+        assert_eq!(test.paths_of(&rock), ["/m/a.mp3"]);
+        assert_eq!(
+            test.paths_of(ALL_MEDIA),
+            ["/m/a.mp3", "/m/c.mp3", "/m/e.mp3"]
+        );
     }
 
     #[test]

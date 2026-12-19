@@ -7,30 +7,57 @@
 		readLibrary,
 		type LibraryHost
 	} from '@streamline/module-library';
-	import { commands } from '../lib/bindings';
+	import { untrack } from 'svelte';
+	import { commands, type ModuleInstance } from '../lib/bindings';
 	import { FILE_DROP_INTERFACE, readDropped, readOver } from '../lib/file-drop';
 	import type { HostStore } from '../lib/store.svelte';
 	import { m } from '../paraglide/messages.js';
+	import { parseSettings, type WindowSaves } from '../windows/window-settings';
 
 	/** The extensions the decoders play, as the host adds them. */
 	const SONG_EXTENSIONS = ['mp3', 'aac', 'm4a', 'flac', 'ogg', 'opus', 'wav'];
+	const ASK_BEFORE_REMOVING = 'library.askBeforeRemovingFromFolder';
 
-	let { store }: { store: HostStore } = $props();
+	let {
+		store,
+		moduleWindow,
+		saves
+	}: { store: HostStore; moduleWindow: ModuleInstance; saves: WindowSaves } = $props();
 
 	/** Inc 1 has one deck, so that is the one a song loads into. */
 	const host: LibraryHost = {
 		pickFiles: () =>
 			commands.pickFiles([{ name: m.library_song_files(), extensions: SONG_EXTENSIONS }], true),
 		pickFolders: () => commands.pickFolders(true),
-		page: (text, offset) => commands.libraryPage(text, offset),
-		add: async (paths, beforeEntryId) => (await commands.libraryAdd(paths, beforeEntryId)).skipped,
+		page: (folderId, text, offset) => commands.libraryPage(folderId, text, offset),
+		checkAdd: (folderId, paths) => commands.libraryCheckAdd(folderId, paths),
+		add: async (request) => (await commands.libraryAdd(request)).skipped,
 		stopImport: (importId) => commands.libraryStopImport(importId),
-		entryIds: (text, offset, count) => commands.libraryEntryIds(text, offset, count),
-		move: (entryIds, line) => commands.libraryMove(entryIds, line),
-		sort: (field, direction) => commands.librarySort(field, direction),
-		undoSort: () => commands.libraryUndoSort(),
-		remove: (entryIds) => commands.libraryRemove(entryIds),
+		entryIds: (folderId, text, offset, count) =>
+			commands.libraryEntryIds(folderId, text, offset, count),
+		move: (folderId, entryIds, line) => commands.libraryMove(folderId, entryIds, folderId, line),
+		moveTo: (fromFolderId, entryIds, toFolderId, line) =>
+			commands.libraryMove(fromFolderId, entryIds, toFolderId, line),
+		addTo: (fromFolderId, entryIds, toFolderId, line) =>
+			commands.libraryAddTo(fromFolderId, entryIds, toFolderId, line),
+		sort: (folderId, field, direction) => commands.librarySort(folderId, field, direction),
+		undoSort: (folderId) => commands.libraryUndoSort(folderId),
+		remove: (folderId, entryIds) => commands.libraryRemove(folderId, entryIds),
+		removeFromLibrary: (folderId, entryIds) =>
+			commands.libraryRemoveFromLibrary(folderId, entryIds),
+		createFolder: (parentId, name) => commands.libraryCreateFolder(parentId, name),
+		renameFolder: (folderId, name, onClash) =>
+			commands.libraryRenameFolder(folderId, name, onClash),
+		moveFolder: (folderId, parentId, onClash) =>
+			commands.libraryMoveFolder(folderId, parentId, onClash),
+		deleteFolder: (folderId) => commands.libraryDeleteFolder(folderId),
 		loadSong: (songId) => commands.deckLoad(songId),
+		saveOpenFolder: (folderId) => {
+			saves
+				.saveSettings({ folderId })
+				.catch((err) => console.warn('cannot keep the open folder', err));
+		},
+		stopAskingBeforeRemoving: () => saves.saveSingletonSetting(ASK_BEFORE_REMOVING, false),
 		onImports: (listener) =>
 			store.onState(LIBRARY_INSTANCE, LIBRARY_INTERFACE, (state) =>
 				listener(readLibrary(state).imports)
@@ -42,14 +69,26 @@
 			})
 	};
 
+	// The window keeps the folder it opens, so the saved one only counts at the start.
+	const startFolderId = untrack(() => {
+		const saved = parseSettings(moduleWindow.settingsJson).folderId;
+		return typeof saved === 'string' ? saved : ALL_MEDIA;
+	});
+
 	const library = $derived(readLibrary(store.state(LIBRARY_INSTANCE, LIBRARY_INTERFACE)));
 	const dragOver = $derived(readOver(store.state('host', FILE_DROP_INTERFACE)));
+	const askBeforeRemoving = $derived(
+		store.state('host', 'streamline:settings@1')?.[ASK_BEFORE_REMOVING] !== false
+	);
 </script>
 
 <Library
 	revision={library.revision}
 	imports={library.imports}
-	canUndoSort={library.undoSortFolderId === ALL_MEDIA}
+	undoSortFolderId={library.undoSortFolderId}
+	folders={library.folders}
+	{askBeforeRemoving}
+	{startFolderId}
 	{dragOver}
 	{host}
 />

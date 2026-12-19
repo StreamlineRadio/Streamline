@@ -35,7 +35,8 @@
 	const recentProblems = new RecentProblems();
 	let problems = $state<HealthProblem[]>([]);
 	$effect(() => {
-		recentProblems.record(health, Date.now());
+		// Not Date.now(): the host's window runs on its own uptime, and the system clock can step.
+		recentProblems.record(health, performance.now());
 		problems = recentProblems.list();
 	});
 </script>

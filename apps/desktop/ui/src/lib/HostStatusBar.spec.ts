@@ -245,21 +245,72 @@ describe('HostStatusBar', () => {
 			vi.useFakeTimers({ now: new Date(2026, 0, 1, 12, 0, 0) });
 			await showStatusBar();
 			await hostSends([healthSnapshot()]);
-			vi.setSystemTime(new Date(2026, 0, 1, 12, 0, 1));
+			await vi.advanceTimersByTimeAsync(1000);
 			await hostSends([patch('host', HEALTH, { encoderDropoutsPcm: 4800, warning: true })]);
 			expect(
 				within(screen.getByRole('tooltip')).getByText('4800 audio frames dropped by an encoder')
 			).toBeInTheDocument();
 
-			vi.setSystemTime(new Date(2026, 0, 1, 12, 1, 0));
+			await vi.advanceTimersByTimeAsync(59_000);
 			await hostSends([patch('host', HEALTH, { cpuPercent: 2 })]);
 			expect(screen.getByRole('tooltip')).toBeInTheDocument();
 
-			vi.setSystemTime(new Date(2026, 0, 1, 12, 1, 1));
+			await vi.advanceTimersByTimeAsync(1000);
 			await hostSends([patch('host', HEALTH, { cpuPercent: 3, warning: false })]);
 
 			expect(screen.queryByRole('button', { name: WARNING })).not.toBeInTheDocument();
 			expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+		});
+
+		describe('when the system clock steps', () => {
+			const TEN_MINUTES_MS = 600_000;
+			const lateBlocksSeen = async (lateBlocks: number) => {
+				await vi.advanceTimersByTimeAsync(1000);
+				await hostSends([patch('host', HEALTH, { lateBlocks, warning: true })]);
+			};
+
+			beforeEach(async () => {
+				vi.useFakeTimers({ now: new Date(2026, 0, 1, 12, 0, 0) });
+				await showStatusBar();
+				await hostSends([healthSnapshot()]);
+				await lateBlocksSeen(2);
+				expect(
+					within(screen.getByRole('tooltip')).getByText('2 late audio blocks')
+				).toBeInTheDocument();
+			});
+
+			it('forgets the problems a minute of running time after them, also when the clock stepped back', async () => {
+				vi.setSystemTime(Date.now() - TEN_MINUTES_MS);
+
+				await vi.advanceTimersByTimeAsync(58_000);
+				await hostSends([patch('host', HEALTH, { cpuPercent: 2 })]);
+				expect(screen.getByText('2 late audio blocks')).toBeInTheDocument();
+
+				await vi.advanceTimersByTimeAsync(2000);
+				await hostSends([patch('host', HEALTH, { cpuPercent: 3 })]);
+				expect(screen.queryByText('2 late audio blocks')).not.toBeInTheDocument();
+			});
+
+			it('lists only the new problems after the host warns again, also when the clock stepped back', async () => {
+				vi.setSystemTime(Date.now() - TEN_MINUTES_MS);
+				await vi.advanceTimersByTimeAsync(60_000);
+				await hostSends([patch('host', HEALTH, { warning: false })]);
+
+				await lateBlocksSeen(3);
+
+				const tooltip = screen.getByRole('tooltip');
+				expect(within(tooltip).getByText('1 late audio block')).toBeInTheDocument();
+				expect(within(tooltip).queryByText(/3 late audio blocks/)).not.toBeInTheDocument();
+			});
+
+			it('keeps the problems while the host warns, also when the clock stepped forward', async () => {
+				vi.setSystemTime(Date.now() + TEN_MINUTES_MS);
+
+				await vi.advanceTimersByTimeAsync(1000);
+				await hostSends([patch('host', HEALTH, { cpuPercent: 2 })]);
+
+				expect(screen.getByText('2 late audio blocks')).toBeInTheDocument();
+			});
 		});
 	});
 

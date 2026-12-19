@@ -2,12 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
 import { WindowModel } from './window-model.svelte';
 
-const { layoutActive, layoutUpdateInstance } = vi.hoisted(() => ({
+const { layoutActive, layoutUpdateInstance, settingsSet } = vi.hoisted(() => ({
 	layoutActive: vi.fn(),
-	layoutUpdateInstance: vi.fn()
+	layoutUpdateInstance: vi.fn(),
+	settingsSet: vi.fn()
 }));
 
-vi.mock('../lib/bindings', () => ({ commands: { layoutActive, layoutUpdateInstance } }));
+vi.mock('../lib/bindings', () => ({
+	commands: { layoutActive, layoutUpdateInstance, settingsSet }
+}));
 
 function instance(id: string, overrides: Partial<ModuleInstance> = {}): ModuleInstance {
 	return {
@@ -61,6 +64,8 @@ describe('WindowModel', () => {
 		layoutActive.mockReset();
 		layoutUpdateInstance.mockReset();
 		layoutUpdateInstance.mockResolvedValue(undefined);
+		settingsSet.mockReset();
+		settingsSet.mockResolvedValue(null);
 	});
 
 	describe('load', () => {
@@ -513,6 +518,411 @@ describe('WindowModel', () => {
 					new Error('ipc failed')
 				)
 			);
+		});
+	});
+
+	describe('saveSettings', () => {
+		it('merges a change into the settings of the window and saves them', async () => {
+			const model = await modelWith(instance('a', { settingsJson: '{"folderId":"pop"}' }));
+
+			await model.saveSettings(['a'], { askBeforeRemoving: false });
+
+			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({
+				folderId: 'pop',
+				askBeforeRemoving: false
+			});
+			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('a', {
+				settingsJson: windowOf(model, 'a').settingsJson
+			});
+		});
+
+		it('changes the settings of every window it is given, and no other window', async () => {
+			const model = await modelWith(instance('a'), instance('b'), instance('c'));
+
+			await model.saveSettings(['a', 'b'], { askBeforeRemoving: false });
+
+			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: false });
+			expect(JSON.parse(windowOf(model, 'b').settingsJson)).toEqual({ askBeforeRemoving: false });
+			expect(windowOf(model, 'c').settingsJson).toBe('{}');
+			expect(layoutUpdateInstance.mock.calls.map(([instanceId]) => instanceId)).toEqual(['a', 'b']);
+		});
+
+		it('shows the change before the save is done', async () => {
+			const model = await modelWith(instance('a'));
+			layoutUpdateInstance.mockReturnValue(new Promise(() => {}));
+
+			void model.saveSettings(['a'], { askBeforeRemoving: false });
+
+			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: false });
+		});
+
+		it('does not touch the geometry of the window in the same save', async () => {
+			const model = await modelWith(instance('a'));
+
+			await model.saveSettings(['a'], { askBeforeRemoving: false });
+
+			expect(Object.keys(layoutUpdateInstance.mock.calls[0][1])).toEqual(['settingsJson']);
+		});
+
+		it('puts a setting back to what it was when the save fails, and says so', async () => {
+			const model = await modelWith(
+				instance('a', { settingsJson: '{"askBeforeRemoving":true,"folderId":"pop"}' })
+			);
+			layoutUpdateInstance.mockRejectedValue(new Error('no IPC'));
+
+			await expect(model.saveSettings(['a'], { askBeforeRemoving: false })).rejects.toThrow(
+				'no IPC'
+			);
+
+			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({
+				askBeforeRemoving: true,
+				folderId: 'pop'
+			});
+		});
+
+		it('removes a setting the window had not saved when the save of it fails', async () => {
+			const model = await modelWith(instance('a'));
+			layoutUpdateInstance.mockRejectedValue(new Error('no IPC'));
+
+			await expect(model.saveSettings(['a'], { askBeforeRemoving: false })).rejects.toThrow();
+
+			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({});
+		});
+
+		describe('saves that overlap', () => {
+			// Rust answers in order, and what it saved last is what a restart brings back.
+			const disk: Record<string, string> = {};
+
+			/** The next call to Rust waits for the answer that the test gives, and then writes to the disk. */
+			function unansweredSave() {
+				let answer: { succeed: () => void; fail: () => void } = { succeed() {}, fail() {} };
+				const gate = new Promise<void>((resolve, reject) => {
+					answer = { succeed: resolve, fail: () => reject(new Error('no IPC')) };
+				});
+				layoutUpdateInstance.mockImplementationOnce(
+					async (instanceId: string, patch: { settingsJson: string }) => {
+						await gate;
+						disk[instanceId] = patch.settingsJson;
+					}
+				);
+				return answer;
+			}
+
+			function sentSettings(callIndex: number) {
+				return JSON.parse(layoutUpdateInstance.mock.calls[callIndex][1].settingsJson);
+			}
+
+			beforeEach(() => {
+				for (const instanceId of Object.keys(disk)) delete disk[instanceId];
+				layoutUpdateInstance.mockImplementation(
+					async (instanceId: string, patch: { settingsJson: string }) => {
+						disk[instanceId] = patch.settingsJson;
+					}
+				);
+			});
+
+			it('sends the next save of a window only after the one before has answered', async () => {
+				const model = await modelWith(instance('a'));
+				const first = unansweredSave();
+
+				const firstSave = model.saveSettings(['a'], { askBeforeRemoving: false });
+				const secondSave = model.saveSettings(['a'], { showTips: true });
+				await Promise.resolve();
+
+				expect(layoutUpdateInstance).toHaveBeenCalledTimes(1);
+
+				first.succeed();
+				await Promise.all([firstSave, secondSave]);
+
+				expect(layoutUpdateInstance).toHaveBeenCalledTimes(2);
+			});
+
+			it('sends the change of the save before it when that worked', async () => {
+				const model = await modelWith(instance('a'));
+				const first = unansweredSave();
+
+				const firstSave = model.saveSettings(['a'], { askBeforeRemoving: false });
+				const secondSave = model.saveSettings(['a'], { showTips: true });
+				first.succeed();
+				await Promise.all([firstSave, secondSave]);
+
+				expect(sentSettings(1)).toEqual({ askBeforeRemoving: false, showTips: true });
+			});
+
+			it('sends the next save without the change of the save before it when that failed', async () => {
+				const model = await modelWith(instance('a'));
+				const first = unansweredSave();
+
+				const firstSave = model.saveSettings(['a'], { askBeforeRemoving: false });
+				const secondSave = model.saveSettings(['a'], { showTips: true });
+				first.fail();
+				await expect(firstSave).rejects.toThrow('no IPC');
+				await secondSave;
+
+				expect(sentSettings(1)).toEqual({ showTips: true });
+			});
+
+			it('leaves on disk what the window shows once the answers are in, also when the first save fails', async () => {
+				const model = await modelWith(instance('a', { settingsJson: '{"folderId":"pop"}' }));
+				const first = unansweredSave();
+
+				const firstSave = model.saveSettings(['a'], { askBeforeRemoving: false });
+				const secondSave = model.saveSettings(['a'], { showTips: true });
+				first.fail();
+				await expect(firstSave).rejects.toThrow('no IPC');
+				await secondSave;
+
+				expect(JSON.parse(disk.a)).toEqual({ folderId: 'pop', showTips: true });
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual(JSON.parse(disk.a));
+			});
+
+			it('leaves on disk what the window shows once the answers are in, also when the second save fails', async () => {
+				const model = await modelWith(instance('a'));
+				const first = unansweredSave();
+				layoutUpdateInstance.mockRejectedValueOnce(new Error('no IPC'));
+
+				const firstSave = model.saveSettings(['a'], { askBeforeRemoving: false });
+				const secondSave = model.saveSettings(['a'], { showTips: true });
+				first.succeed();
+				await firstSave;
+				await expect(secondSave).rejects.toThrow('no IPC');
+
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: false });
+				expect(JSON.parse(disk.a)).toEqual({ askBeforeRemoving: false });
+			});
+
+			it('sends a third save without the change of a second one that failed, and with the first', async () => {
+				const model = await modelWith(instance('a'));
+				layoutUpdateInstance.mockResolvedValueOnce(undefined);
+				layoutUpdateInstance.mockRejectedValueOnce(new Error('no IPC'));
+
+				const saves = [
+					model.saveSettings(['a'], { askBeforeRemoving: false }),
+					model.saveSettings(['a'], { showTips: true }),
+					model.saveSettings(['a'], { folderId: 'pop' })
+				];
+				const answers = await Promise.allSettled(saves);
+
+				expect(answers.map(({ status }) => status)).toEqual(['fulfilled', 'rejected', 'fulfilled']);
+				expect(sentSettings(2)).toEqual({ askBeforeRemoving: false, folderId: 'pop' });
+				expect(JSON.parse(disk.a)).toEqual(JSON.parse(windowOf(model, 'a').settingsJson));
+			});
+
+			it('puts back a change the same way when an apply to the window overlaps a switch in it', async () => {
+				const model = await modelWith(instance('a'), instance('b'));
+				const switchSave = unansweredSave();
+
+				const switchInB = model.saveSettings(['b'], { askBeforeRemoving: false });
+				const applyFromA = model.saveSettings(['b'], { showTips: true });
+				switchSave.fail();
+				await expect(switchInB).rejects.toThrow('no IPC');
+				await applyFromA;
+
+				expect(JSON.parse(disk.b)).toEqual({ showTips: true });
+				expect(JSON.parse(windowOf(model, 'b').settingsJson)).toEqual({ showTips: true });
+			});
+
+			it('shows a change at once while the save before it waits for its answer', async () => {
+				const model = await modelWith(instance('a'));
+				unansweredSave();
+
+				void model.saveSettings(['a'], { askBeforeRemoving: false });
+				void model.saveSettings(['a'], { showTips: true });
+
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({
+					askBeforeRemoving: false,
+					showTips: true
+				});
+			});
+
+			it('keeps what a later save of the same setting asked for while the save before it fails', async () => {
+				const model = await modelWith(
+					instance('a', { settingsJson: '{"askBeforeRemoving":false}' })
+				);
+				const first = unansweredSave();
+				const second = unansweredSave();
+
+				const firstSave = model.saveSettings(['a'], { askBeforeRemoving: true });
+				const secondSave = model.saveSettings(['a'], { askBeforeRemoving: false });
+				const thirdSave = model.saveSettings(['a'], { askBeforeRemoving: true });
+				first.fail();
+				await expect(firstSave).rejects.toThrow('no IPC');
+
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: true });
+
+				second.succeed();
+				await Promise.all([secondSave, thirdSave]);
+
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: true });
+				expect(JSON.parse(disk.a)).toEqual({ askBeforeRemoving: true });
+			});
+
+			it('ends with the window and what was sent saying the same after two saves of one setting fail in a row', async () => {
+				const model = await modelWith(
+					instance('a', { settingsJson: '{"askBeforeRemoving":false}' })
+				);
+				const first = unansweredSave();
+				layoutUpdateInstance.mockRejectedValueOnce(new Error('no IPC'));
+
+				const firstSave = model.saveSettings(['a'], { askBeforeRemoving: true });
+				const secondSave = model.saveSettings(['a'], { askBeforeRemoving: false });
+				first.fail();
+				await expect(firstSave).rejects.toThrow('no IPC');
+				await expect(secondSave).rejects.toThrow('no IPC');
+
+				expect(sentSettings(1)).toEqual({ askBeforeRemoving: false });
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ askBeforeRemoving: false });
+			});
+
+			it('does not make a window wait for a save of another window', async () => {
+				const model = await modelWith(instance('a'), instance('b'));
+				unansweredSave();
+
+				void model.saveSettings(['a'], { askBeforeRemoving: false });
+				await model.saveSettings(['b'], { askBeforeRemoving: false });
+
+				expect(JSON.parse(disk.b)).toEqual({ askBeforeRemoving: false });
+			});
+		});
+
+		it('puts back only the windows whose save failed, and still reports the failure', async () => {
+			const model = await modelWith(instance('a'), instance('b'));
+			layoutUpdateInstance.mockImplementation((instanceId: string) =>
+				instanceId === 'a' ? Promise.reject(new Error('no IPC')) : Promise.resolve()
+			);
+
+			await expect(model.saveSettings(['a', 'b'], { askBeforeRemoving: false })).rejects.toThrow(
+				'no IPC'
+			);
+
+			expect(windowOf(model, 'a').settingsJson).toBe('{}');
+			expect(JSON.parse(windowOf(model, 'b').settingsJson)).toEqual({ askBeforeRemoving: false });
+		});
+
+		it('ignores a window that is not there any more', async () => {
+			const model = await modelWith(instance('a'));
+
+			await model.saveSettings(['gone'], { askBeforeRemoving: false });
+
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('saveSingletonSetting', () => {
+		const chosen = (model: WindowModel) => JSON.parse(model.singletonChoicesJson);
+
+		/** The next call to settings_set waits for the answer that the test gives. */
+		function unansweredSave() {
+			let answer: { succeed: () => void; fail: () => void } = { succeed() {}, fail() {} };
+			const gate = new Promise<null>((resolve, reject) => {
+				answer = { succeed: () => resolve(null), fail: () => reject(new Error('no IPC')) };
+			});
+			settingsSet.mockImplementationOnce(() => gate);
+			return answer;
+		}
+
+		it('saves the setting through the app settings, and not in a window', async () => {
+			const model = await modelWith(instance('a'));
+
+			await model.saveSingletonSetting('ui.snapWindows', false);
+
+			expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.snapWindows', false);
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+
+		it('shows the choice at once', async () => {
+			const model = await modelWith();
+			unansweredSave();
+
+			void model.saveSingletonSetting('ui.snapWindows', false);
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
+		});
+
+		it('keeps the choice after the answer, as the store may not have caught up yet', async () => {
+			const model = await modelWith();
+
+			await model.saveSingletonSetting('ui.snapWindows', false);
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
+		});
+
+		it('sends the saves one at a time, so two quick toggles reach Rust in order', async () => {
+			const model = await modelWith();
+			const first = unansweredSave();
+
+			const firstSave = model.saveSingletonSetting('ui.snapWindows', false);
+			const secondSave = model.saveSingletonSetting('ui.snapWindows', true);
+			await Promise.resolve();
+
+			expect(settingsSet).toHaveBeenCalledTimes(1);
+
+			first.succeed();
+			await Promise.all([firstSave, secondSave]);
+
+			expect(settingsSet.mock.calls).toEqual([
+				['ui.snapWindows', false],
+				['ui.snapWindows', true]
+			]);
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': true });
+		});
+
+		it('does not show a choice that failed, so the setting shows what the app has', async () => {
+			const model = await modelWith();
+			settingsSet.mockRejectedValueOnce(new Error('no IPC'));
+
+			await expect(model.saveSingletonSetting('ui.snapWindows', false)).rejects.toThrow('no IPC');
+
+			expect(chosen(model)).toEqual({});
+		});
+
+		it('keeps what a later save of the setting asked for while the save before it fails', async () => {
+			const model = await modelWith();
+			const first = unansweredSave();
+			const second = unansweredSave();
+
+			const firstSave = model.saveSingletonSetting('ui.snapWindows', false);
+			const secondSave = model.saveSingletonSetting('ui.snapWindows', true);
+			const thirdSave = model.saveSingletonSetting('ui.snapWindows', false);
+			first.fail();
+			await expect(firstSave).rejects.toThrow('no IPC');
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
+
+			second.succeed();
+			await Promise.all([secondSave, thirdSave]);
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
+			expect(settingsSet.mock.calls.at(-1)).toEqual(['ui.snapWindows', false]);
+		});
+
+		it('shows the last value that was saved when the next save fails, whatever the store shows', async () => {
+			const model = await modelWith();
+			await model.saveSingletonSetting('ui.snapWindows', false);
+			settingsSet.mockRejectedValueOnce(new Error('no IPC'));
+
+			await expect(model.saveSingletonSetting('ui.snapWindows', true)).rejects.toThrow('no IPC');
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
+		});
+
+		it('forgets the choices when nothing waits for an answer, so the store shows through again', async () => {
+			const model = await modelWith();
+			await model.saveSingletonSetting('ui.snapWindows', false);
+
+			model.forgetSingletonChoices();
+
+			expect(chosen(model)).toEqual({});
+		});
+
+		it('keeps the choices while a save waits for its answer', async () => {
+			const model = await modelWith();
+			unansweredSave();
+			void model.saveSingletonSetting('ui.snapWindows', false);
+
+			model.forgetSingletonChoices();
+
+			expect(chosen(model)).toEqual({ 'ui.snapWindows': false });
 		});
 	});
 

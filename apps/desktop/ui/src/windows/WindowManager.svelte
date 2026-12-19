@@ -1,15 +1,74 @@
 <script lang="ts">
+	import { IconButton } from '@streamline/components';
+	import { faGear } from '@fortawesome/free-solid-svg-icons';
 	import { onMount, type Snippet } from 'svelte';
-	import type { ModuleInstance } from '../lib/bindings';
+	import type { ModuleInstance, SettingKey } from '../lib/bindings';
+	import { m } from '../paraglide/messages.js';
 	import { interactWindow } from './interact-window';
 	import { WindowModel } from './window-model.svelte';
+	import { currentSettings, type WindowSettings as WindowSettingsList } from './window-settings';
+	import WindowSettings from './WindowSettings.svelte';
 
 	let {
 		content,
+		windowSettings,
 		snapWindows = true
-	}: { content?: Snippet<[ModuleInstance]>; snapWindows?: boolean } = $props();
+	}: {
+		content?: Snippet<[ModuleInstance]>;
+		/** The settings of the module of a window. A window without any gets no gear. */
+		windowSettings?: (moduleWindow: ModuleInstance) => WindowSettingsList | undefined;
+		snapWindows?: boolean;
+	} = $props();
 
 	const model = new WindowModel();
+
+	let settingsWindowId = $state<string>();
+	let settingsGear: HTMLElement | undefined;
+	const settingsWindow = $derived(model.windows.find(({ id }) => id === settingsWindowId));
+	const settingsDeclared = $derived(settingsWindow && declaredSettings(settingsWindow));
+	const sameTypeWindows = $derived(
+		model.windows.filter(
+			({ id, moduleId }) => id !== settingsWindow?.id && moduleId === settingsWindow?.moduleId
+		)
+	);
+
+	function declaredSettings(moduleWindow: ModuleInstance) {
+		const declared = windowSettings?.(moduleWindow);
+		return declared?.settings.length ? declared : undefined;
+	}
+
+	function openSettings(instanceId: string, event: MouseEvent) {
+		model.forgetSingletonChoices();
+		settingsWindowId = instanceId;
+		settingsGear = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined;
+	}
+
+	function closeSettings() {
+		settingsWindowId = undefined;
+		settingsGear?.focus();
+	}
+
+	// A singleton keeps its settings in the app, the other modules in each window.
+	function saveSetting(
+		moduleWindow: ModuleInstance,
+		declared: WindowSettingsList,
+		key: string,
+		value: boolean
+	) {
+		return declared.singleton
+			? model.saveSingletonSetting(key as SettingKey, value)
+			: model.saveSettings([moduleWindow.id], { [key]: value });
+	}
+
+	function applySettings(source: ModuleInstance, declared: WindowSettingsList, keys: string[]) {
+		const values = currentSettings(source.settingsJson, declared)
+			.filter(({ key }) => keys.includes(key))
+			.map(({ key, value }) => [key, value]);
+		return model.saveSettings(
+			sameTypeWindows.map(({ id }) => id),
+			Object.fromEntries(values)
+		);
+	}
 
 	// Without Tauri (plain vite) there is no IPC: the workspace then stays empty.
 	onMount(() => {
@@ -43,17 +102,44 @@
 				onEnd: () => model.endGesture(moduleWindow.id)
 			})}
 		>
-			<div
-				class="truncate bg-primary-800 px-3 py-2 text-xs font-medium text-primary-100"
-				data-drag-handle
-			>
-				{moduleWindow.title}
+			<div class="flex h-8 shrink-0 items-center bg-primary-800">
+				<div
+					class="min-w-0 flex-1 truncate px-3 text-xs leading-8 font-medium text-primary-100"
+					data-drag-handle
+				>
+					{moduleWindow.title}
+				</div>
+				{#if declaredSettings(moduleWindow)}
+					<div class="shrink-0 pr-2">
+						<IconButton
+							icon={faGear}
+							title={m.window_settings()}
+							size="xs"
+							onclick={(event) => openSettings(moduleWindow.id, event)}
+						/>
+					</div>
+				{/if}
 			</div>
 			<div class="min-h-0 flex-1 overflow-hidden">
 				{@render content?.(moduleWindow)}
 			</div>
 		</section>
 	{/each}
+	{#if settingsWindow && settingsDeclared}
+		{@const moduleWindow = settingsWindow}
+		{@const declared = settingsDeclared}
+		<WindowSettings
+			windowTitle={moduleWindow.title}
+			settings={currentSettings(
+				declared.singleton ? model.singletonChoicesJson : moduleWindow.settingsJson,
+				declared
+			)}
+			canApply={!declared.singleton && sameTypeWindows.length > 0}
+			onchange={(key, value) => saveSetting(moduleWindow, declared, key, value)}
+			onapply={(keys) => applySettings(moduleWindow, declared, keys)}
+			onclose={closeSettings}
+		/>
+	{/if}
 	{#each model.guides as guide (`${guide.orientation}-${guide.position}`)}
 		<div
 			class={[

@@ -28,12 +28,14 @@ const folders = [
 	node('pop', 'Pop')
 ];
 
-function renderTree(props: { openFolderId?: string; highlightId?: string | null } = {}) {
+function renderTree(
+	props: { openFolderId?: string; highlightId?: string | null; folders?: FolderNode[] } = {}
+) {
 	const onopen = vi.fn();
 	const onmenu = vi.fn();
 	const onnewfolder = vi.fn();
 	const rendered = render(FolderTree, {
-		folders,
+		folders: props.folders ?? folders,
 		openFolderId: props.openFolderId ?? ALL_MEDIA,
 		highlightId: props.highlightId ?? null,
 		outlined: false,
@@ -89,6 +91,26 @@ describe('FolderTree', () => {
 		expect(shownNames()).toEqual(['All media', 'Show', 'Jingles', 'Short', 'News', 'Pop']);
 		expect(screen.getByRole('button', { name: 'Short' })).toHaveAttribute('aria-current', 'true');
 		expect(screen.getByRole('button', { name: 'All media' })).not.toHaveAttribute('aria-current');
+	});
+
+	it('keeps a folder the user folded away folded when the library changes, until another folder opens', async () => {
+		const { rerender } = renderTree({ openFolderId: 'short' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Hide the subfolders of Show' }));
+
+		await rerender({ folders: structuredClone(folders) });
+
+		expect(shownNames()).toEqual(['All media', 'Show', 'Pop']);
+		await rerender({ openFolderId: 'news' });
+		expect(shownNames()).toEqual(['All media', 'Show', 'Jingles', 'Short', 'News', 'Pop']);
+	});
+
+	it('unfolds to the open folder once the folders are there', async () => {
+		const { rerender } = renderTree({ openFolderId: 'short', folders: [] });
+		expect(shownNames()).toEqual(['All media']);
+
+		await rerender({ folders });
+
+		expect(shownNames()).toEqual(['All media', 'Show', 'Jingles', 'Short', 'News', 'Pop']);
 	});
 
 	it('opens a folder or All media when it is clicked', async () => {

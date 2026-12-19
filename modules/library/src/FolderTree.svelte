@@ -45,8 +45,16 @@
 		listed.filter((folder) => ancestorIds(folders, folder.id).every((id) => expanded.has(id)))
 	);
 
-	// The open folder shows, also when it opens from elsewhere than the tree.
+	/** The open folder the tree unfolded to last, so a change in the library keeps what the user folded. */
+	let unfoldedFor: string | undefined;
+
+	// A folder that opens shows, also when it opens from elsewhere than the tree, or before the
+	// folders are there.
 	$effect(() => {
+		if (openFolderId === unfoldedFor || !listed.some((folder) => folder.id === openFolderId)) {
+			return;
+		}
+		unfoldedFor = openFolderId;
 		for (const id of ancestorIds(folders, openFolderId)) expanded.add(id);
 	});
 

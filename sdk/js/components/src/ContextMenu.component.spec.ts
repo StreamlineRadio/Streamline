@@ -1,0 +1,253 @@
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
+
+function renderMenu(items: MenuItem[], position = { x: 40, y: 60 }) {
+	const onClose = vi.fn();
+	const rendered = render(ContextMenu, { items, label: 'Song menu', onClose, ...position });
+	return { ...rendered, onClose };
+}
+
+const menu = () => screen.getByRole('menu', { name: 'Song menu' });
+const entry = (name: string) => screen.getByRole('menuitem', { name });
+
+describe('ContextMenu', () => {
+	let opener: HTMLButtonElement;
+
+	beforeEach(() => {
+		opener = document.createElement('button');
+		document.body.append(opener);
+		opener.focus();
+	});
+
+	afterEach(() => {
+		opener.remove();
+		vi.restoreAllMocks();
+	});
+
+	it('lists the items under the name it is given, at the point it opens at', () => {
+		renderMenu([{ label: 'Remove' }, { label: 'Select all' }]);
+
+		expect(
+			within(menu())
+				.getAllByRole('menuitem')
+				.map((item) => item.textContent?.trim())
+		).toEqual(['Remove', 'Select all']);
+		expect(menu()).toHaveStyle({ left: '40px', top: '60px' });
+	});
+
+	it('takes no room of its own in the list it opens in, so nothing around it moves', () => {
+		const { container } = renderMenu([{ label: 'One' }]);
+
+		expect(container.firstElementChild).toHaveClass('contents');
+		expect(menu()).toHaveClass('fixed');
+	});
+
+	it('puts the focus on the first item that can be used', () => {
+		renderMenu([{ label: 'Remove', disabled: true }, { label: 'Select all' }]);
+
+		expect(entry('Select all')).toHaveFocus();
+	});
+
+	it('runs the item that is clicked and closes', async () => {
+		const onselect = vi.fn();
+		const { onClose } = renderMenu([{ label: 'Remove', onselect }]);
+
+		await fireEvent.click(entry('Remove'));
+
+		expect(onselect).toHaveBeenCalledOnce();
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('leaves an item that is off alone', async () => {
+		const onselect = vi.fn();
+		const { onClose } = renderMenu([{ label: 'Remove', onselect, disabled: true }]);
+
+		await fireEvent.click(entry('Remove'));
+
+		expect(onselect).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
+		expect(entry('Remove')).toBeDisabled();
+	});
+
+	it('draws a line above an item that asks for one', () => {
+		renderMenu([{ label: 'Remove' }, { label: 'Select all', separator: true }]);
+
+		expect(within(menu()).getAllByRole('separator')).toHaveLength(1);
+	});
+
+	it('moves through the items with the arrow keys, round the ends, skipping what is off', async () => {
+		renderMenu([{ label: 'One' }, { label: 'Two', disabled: true }, { label: 'Three' }]);
+
+		await fireEvent.keyDown(entry('One'), { key: 'ArrowDown' });
+		expect(entry('Three')).toHaveFocus();
+		await fireEvent.keyDown(entry('Three'), { key: 'ArrowDown' });
+		expect(entry('One')).toHaveFocus();
+		await fireEvent.keyDown(entry('One'), { key: 'ArrowUp' });
+		expect(entry('Three')).toHaveFocus();
+		await fireEvent.keyDown(entry('Three'), { key: 'Home' });
+		expect(entry('One')).toHaveFocus();
+		await fireEvent.keyDown(entry('One'), { key: 'End' });
+		expect(entry('Three')).toHaveFocus();
+	});
+
+	it('runs the focused item with Enter and with Space', async () => {
+		const first = vi.fn();
+		const second = vi.fn();
+		const { onClose } = renderMenu([
+			{ label: 'One', onselect: first },
+			{ label: 'Two', onselect: second }
+		]);
+
+		await fireEvent.keyDown(entry('One'), { key: 'Enter' });
+		expect(first).toHaveBeenCalledOnce();
+		await fireEvent.keyDown(entry('Two'), { key: ' ' });
+		expect(second).toHaveBeenCalledOnce();
+		expect(onClose).toHaveBeenCalledTimes(2);
+	});
+
+	it('closes on Escape and hands the focus back to what had it', async () => {
+		const { onClose, unmount } = renderMenu([{ label: 'One' }]);
+		expect(opener).not.toHaveFocus();
+
+		await fireEvent.keyDown(entry('One'), { key: 'Escape' });
+		expect(onClose).toHaveBeenCalledOnce();
+		unmount();
+
+		expect(opener).toHaveFocus();
+	});
+
+	it('closes when the user presses outside it, and not when they press inside', async () => {
+		const { onClose } = renderMenu([{ label: 'One' }]);
+
+		await fireEvent.pointerDown(entry('One'));
+		expect(onClose).not.toHaveBeenCalled();
+		await fireEvent.pointerDown(document.body);
+
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('closes when the window loses focus or is resized', async () => {
+		const { onClose } = renderMenu([{ label: 'One' }]);
+
+		await fireEvent.blur(window);
+		await fireEvent.resize(window);
+
+		expect(onClose).toHaveBeenCalledTimes(2);
+	});
+
+	it('closes on Tab, which leaves the menu', async () => {
+		const { onClose } = renderMenu([{ label: 'One' }]);
+
+		await fireEvent.keyDown(entry('One'), { key: 'Tab' });
+
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('keeps inside the window when it opens near the right or bottom edge', () => {
+		vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+			width: 200,
+			height: 100,
+			top: 0,
+			left: 0,
+			right: 200,
+			bottom: 100,
+			x: 0,
+			y: 0,
+			toJSON: () => ({})
+		});
+		vi.stubGlobal('innerWidth', 300);
+		vi.stubGlobal('innerHeight', 200);
+
+		renderMenu([{ label: 'One' }], { x: 250, y: 190 });
+
+		expect(menu()).toHaveStyle({ left: '96px', top: '96px' });
+		vi.unstubAllGlobals();
+	});
+
+	describe('with a submenu', () => {
+		const withSubmenu = (onselect = vi.fn()): MenuItem[] => [
+			{ label: 'Sort all', items: [{ label: 'Title', items: [{ label: 'Ascending', onselect }] }] },
+			{ label: 'Select all' }
+		];
+
+		it('opens it with the right arrow, and puts the focus in it', async () => {
+			renderMenu(withSubmenu());
+			expect(entry('Sort all')).toHaveAttribute('aria-haspopup', 'menu');
+			expect(entry('Sort all')).toHaveAttribute('aria-expanded', 'false');
+
+			await fireEvent.keyDown(entry('Sort all'), { key: 'ArrowRight' });
+
+			expect(entry('Sort all')).toHaveAttribute('aria-expanded', 'true');
+			expect(entry('Title')).toHaveFocus();
+		});
+
+		it('opens it with Enter and with a click, and does not close the menu for that', async () => {
+			const { onClose } = renderMenu(withSubmenu());
+
+			await fireEvent.keyDown(entry('Sort all'), { key: 'Enter' });
+			expect(entry('Title')).toBeInTheDocument();
+			await fireEvent.keyDown(entry('Title'), { key: 'ArrowLeft' });
+			await fireEvent.click(entry('Sort all'));
+
+			expect(entry('Title')).toHaveFocus();
+			expect(onClose).not.toHaveBeenCalled();
+		});
+
+		it('opens it when the pointer moves onto the item, and closes it when it moves to another', async () => {
+			renderMenu(withSubmenu());
+
+			await fireEvent.pointerEnter(entry('Sort all'));
+			expect(entry('Title')).toBeInTheDocument();
+			expect(entry('Title')).not.toHaveFocus();
+			await fireEvent.pointerEnter(entry('Select all'));
+
+			expect(screen.queryByRole('menuitem', { name: 'Title' })).not.toBeInTheDocument();
+		});
+
+		it('closes only the submenu on the left arrow and on Escape, and hands the focus back', async () => {
+			const { onClose } = renderMenu(withSubmenu());
+			await fireEvent.keyDown(entry('Sort all'), { key: 'ArrowRight' });
+
+			await fireEvent.keyDown(entry('Title'), { key: 'ArrowLeft' });
+			expect(screen.queryByRole('menuitem', { name: 'Title' })).not.toBeInTheDocument();
+			expect(entry('Sort all')).toHaveFocus();
+			await fireEvent.keyDown(entry('Sort all'), { key: 'ArrowRight' });
+			await fireEvent.keyDown(entry('Title'), { key: 'Escape' });
+
+			expect(screen.queryByRole('menuitem', { name: 'Title' })).not.toBeInTheDocument();
+			expect(entry('Sort all')).toHaveFocus();
+			expect(onClose).not.toHaveBeenCalled();
+		});
+
+		it('runs an item of a submenu two levels down and closes everything', async () => {
+			const onselect = vi.fn();
+			const { onClose } = renderMenu(withSubmenu(onselect));
+			await fireEvent.keyDown(entry('Sort all'), { key: 'ArrowRight' });
+			await fireEvent.keyDown(entry('Title'), { key: 'ArrowRight' });
+
+			await fireEvent.click(entry('Ascending'));
+
+			expect(onselect).toHaveBeenCalledOnce();
+			expect(onClose).toHaveBeenCalledOnce();
+		});
+
+		it('does not open the submenu of an item that is off', async () => {
+			renderMenu([{ label: 'Sort all', disabled: true, items: [{ label: 'Title' }] }]);
+
+			await fireEvent.click(entry('Sort all'));
+			await fireEvent.pointerEnter(entry('Sort all'));
+
+			expect(screen.queryByRole('menuitem', { name: 'Title' })).not.toBeInTheDocument();
+		});
+
+		it('does not close when the user presses inside the submenu', async () => {
+			const { onClose } = renderMenu(withSubmenu());
+			await fireEvent.keyDown(entry('Sort all'), { key: 'ArrowRight' });
+
+			await fireEvent.pointerDown(entry('Title'));
+
+			expect(onClose).not.toHaveBeenCalled();
+		});
+	});
+});

@@ -38,6 +38,15 @@ export class ItemPages {
 		return this.#pages.find((kept) => kept.page === page)?.items[index % PAGE_SIZE];
 	}
 
+	/** The row of the entry, as far as the pages that are there know it. */
+	indexOf(entryId: number): number | undefined {
+		for (const { page, items } of this.#pages) {
+			const found = items.findIndex((item) => item.entryId === entryId);
+			if (found !== -1) return page * PAGE_SIZE + found;
+		}
+		return undefined;
+	}
+
 	/** The rows from `first` to `last`, as far as the list goes, are in view. */
 	show(first: number, last: number) {
 		const firstPage = Math.floor(first / PAGE_SIZE);

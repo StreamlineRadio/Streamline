@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { EDGE_SIZE, MAX_EDGE_SPEED, ROW_HEIGHT, edgeSpeed, lineAt } from './drop-spot';
+import { EDGE_SIZE, MAX_EDGE_SPEED, ROW_HEIGHT, edgeSpeed, isNoMove, lineAt } from './drop-spot';
 
 describe('lineAt', () => {
 	const listTop = 100;
@@ -46,5 +46,31 @@ describe('edgeSpeed', () => {
 
 	it('does not scroll a list that is too short to have two edges', () => {
 		expect(edgeSpeed(105, 100, 110)).toBe(0);
+	});
+});
+
+describe('isNoMove', () => {
+	it('is when one row is dropped on the line above it or below it', () => {
+		expect(isNoMove([4], 4)).toBe(true);
+		expect(isNoMove([4], 5)).toBe(true);
+		expect(isNoMove([4], 3)).toBe(false);
+		expect(isNoMove([4], 6)).toBe(false);
+	});
+
+	it('is when rows that sit together are dropped on a line in or beside them', () => {
+		expect(isNoMove([4, 5, 6], 4)).toBe(true);
+		expect(isNoMove([4, 5, 6], 6)).toBe(true);
+		expect(isNoMove([4, 5, 6], 7)).toBe(true);
+		expect(isNoMove([4, 5, 6], 3)).toBe(false);
+		expect(isNoMove([4, 5, 6], 8)).toBe(false);
+	});
+
+	it('is not when the rows do not sit together, because they would come together', () => {
+		expect(isNoMove([4, 6], 5)).toBe(false);
+		expect(isNoMove([1, 9], 1)).toBe(false);
+	});
+
+	it('is not when there is no row to move, or the rows are not known', () => {
+		expect(isNoMove([], 0)).toBe(false);
 	});
 });

@@ -37,6 +37,15 @@ describe('IconButton', () => {
 		expect(onclick).toHaveBeenCalledOnce();
 	});
 
+	it('calls onpointerdown when the pointer goes down on it, before the click', async () => {
+		const onpointerdown = vi.fn();
+		const { getByRole } = render(IconButton, { icon: fakeIcon, title: 'Menu', onpointerdown });
+
+		await fireEvent.pointerDown(getByRole('button'));
+
+		expect(onpointerdown).toHaveBeenCalledOnce();
+	});
+
 	it('is disabled when disabled prop set', () => {
 		const { getByRole } = render(IconButton, { icon: fakeIcon, title: 'Play', disabled: true });
 		expect((getByRole('button') as HTMLButtonElement).disabled).toBe(true);

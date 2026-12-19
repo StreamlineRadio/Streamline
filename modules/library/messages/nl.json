@@ -60,5 +60,39 @@
 	"library_load_no_engine": "Er is geen audio-engine, dus het deck kan geen nummer laden.",
 	"library_load_unknown_song": "{title} staat niet meer in de bibliotheek.",
 	"library_load_failed": "Kan {title} niet laden.",
-	"library_empty_adding": "De nummers verschijnen hier zodra ze zijn toegevoegd."
+	"library_empty_adding": "De nummers verschijnen hier zodra ze zijn toegevoegd.",
+	"library_menu": "Menu",
+	"library_select_all": "Alles selecteren",
+	"library_selected": "{total} geselecteerd",
+	"library_sort_all": "Alles sorteren",
+	"library_sort_title": "Titel",
+	"library_sort_artist": "Artiest",
+	"library_sort_album": "Album",
+	"library_sort_length": "Lengte",
+	"library_sort_file_name": "Bestandsnaam",
+	"library_sort_date_added": "Datum toegevoegd",
+	"library_sort_ascending": "Oplopend",
+	"library_sort_descending": "Aflopend",
+	"library_undo": "Herstel",
+	"library_undo_title": "Zet de lijst terug in de volgorde van voor het sorteren",
+	"library_remove": "Uit de bibliotheek halen",
+	"library_remove_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} nummer uit de bibliotheek halen?",
+				"countPlural=*": "{total} nummers uit de bibliotheek halen?"
+			}
+		}
+	],
+	"library_remove_note": "De bestanden blijven op je schijf staan.",
+	"library_cancel": "Annuleren",
+	"library_list_changed": "De lijst veranderde terwijl je dat deed. Probeer het opnieuw.",
+	"library_nothing_to_undo": "Er is niets meer om ongedaan te maken.",
+	"library_select_failed": "Kan de nummers niet selecteren.",
+	"library_move_failed": "Kan de nummers niet verplaatsen.",
+	"library_sort_failed": "Kan de lijst niet sorteren.",
+	"library_undo_failed": "Kan het sorteren niet ongedaan maken.",
+	"library_remove_failed": "Kan de nummers niet uit de bibliotheek halen."
 }

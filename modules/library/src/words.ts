@@ -45,3 +45,17 @@ export function loadErrorText(err: unknown, title: string): string {
 			return m.library_load_failed({ title });
 	}
 }
+
+/** Why a change to the list failed. A reason the user can act on says so, else `fallback`. */
+export function changeErrorText(err: unknown, fallback: string): string {
+	switch (kindOf(err)) {
+		case 'busy':
+			return m.library_busy();
+		case 'listChanged':
+			return m.library_list_changed();
+		case 'nothingToUndo':
+			return m.library_nothing_to_undo();
+		default:
+			return fallback;
+	}
+}

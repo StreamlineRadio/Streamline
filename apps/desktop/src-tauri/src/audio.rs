@@ -259,8 +259,7 @@ impl AudioEngine {
                     }
                     Err(err) => {
                         tracing::error!(%err, device = ?device_id, "the output device did not open, the engine runs on the timer");
-                        toasts.raise(output_toast(&err));
-                        local_output.not_opened(device_id);
+                        local_output.not_opened(device_id, output_toast(&err));
                         None
                     }
                 }
@@ -646,6 +645,26 @@ mod tests {
         let output = output_state(&host.store);
         assert_eq!(output["status"], "missing");
         assert_eq!(output["deviceId"], "not a device id");
+    }
+
+    #[test]
+    fn the_toast_that_the_device_did_not_open_closes_once_a_device_plays() {
+        let host = host();
+        let audio_engine = start(
+            Ok(Backend::Device),
+            AudioHost::Auto,
+            Some("not a device id"),
+            &host.store,
+            &host.toasts,
+            &host.health,
+            silent_player(),
+        )
+        .unwrap();
+        assert_eq!(open_toasts(&host.store).as_array().unwrap().len(), 1);
+
+        audio_engine.lock().as_mut().unwrap().show_open_device();
+
+        assert_eq!(open_toasts(&host.store), json!([]));
     }
 
     #[test]

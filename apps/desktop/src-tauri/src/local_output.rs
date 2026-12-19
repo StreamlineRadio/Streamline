@@ -53,7 +53,8 @@ pub struct LocalOutput {
     device_name: Option<String>,
     /// The device went missing while it played, so it plays again when it calls back again.
     lost_while_open: bool,
-    missing_toast: Option<ToastId>,
+    /// The toast that says nothing plays on this computer, open until a device plays.
+    toast: Option<ToastId>,
     volume: f32,
 }
 
@@ -75,7 +76,7 @@ impl LocalOutput {
             device_id: None,
             device_name: None,
             lost_while_open: false,
-            missing_toast: None,
+            toast: None,
             volume: 1.0,
         };
         local_output.publish();
@@ -88,13 +89,13 @@ impl LocalOutput {
         self.device_id = Some(device_id.to_owned());
         self.device_name = Some(device_name.to_owned());
         self.lost_while_open = false;
-        self.close_missing_toast();
+        self.close_toast();
         self.publish();
     }
 
-    /// The output didn't open on `device_id`, or on the host's default device for `None`. The
-    /// caller tells the user why.
-    pub fn not_opened(&mut self, device_id: Option<&str>) {
+    /// The output didn't open on `device_id`, or on the host's default device for `None`, and
+    /// `toast` says why. It stays open until a device plays.
+    pub fn not_opened(&mut self, device_id: Option<&str>, toast: Toast) {
         self.status = if device_id.is_some() {
             Status::Missing
         } else {
@@ -103,6 +104,8 @@ impl LocalOutput {
         self.device_id = device_id.map(str::to_owned);
         self.device_name = None;
         self.lost_while_open = false;
+        self.close_toast();
+        self.toast = Some(self.toasts.raise(toast));
         self.publish();
     }
 
@@ -120,7 +123,7 @@ impl LocalOutput {
             (Status::Missing, false) if self.lost_while_open => {
                 self.status = Status::Open;
                 self.lost_while_open = false;
-                self.close_missing_toast();
+                self.close_toast();
                 self.publish();
             }
             _ => {}
@@ -142,14 +145,14 @@ impl LocalOutput {
             device,
             "the output device is missing, the engine runs on the timer"
         );
-        self.missing_toast = Some(
+        self.toast = Some(
             self.toasts
                 .raise(Toast::warning("output_device_missing").param("device", device)),
         );
     }
 
-    fn close_missing_toast(&mut self) {
-        if let Some(toast_id) = self.missing_toast.take() {
+    fn close_toast(&mut self) {
+        if let Some(toast_id) = self.toast.take() {
             self.toasts.close(toast_id, false);
         }
     }
@@ -431,16 +434,21 @@ pub(crate) mod tests {
         let host = host();
         let mut local_output = host.local_output();
 
-        local_output.not_opened(Some("pipewire:headphones"));
+        local_output.not_opened(
+            Some("pipewire:headphones"),
+            Toast::warning("audio_output_not_found"),
+        );
         let with_a_chosen_device = host.state();
-        local_output.not_opened(None);
+        local_output.not_opened(None, Toast::warning("audio_output_no_device"));
 
         assert_eq!(with_a_chosen_device["status"], "missing");
         assert_eq!(with_a_chosen_device["deviceId"], "pipewire:headphones");
         assert_eq!(with_a_chosen_device["deviceName"], Value::Null);
         assert_eq!(host.state()["status"], "none");
         assert_eq!(host.state()["deviceId"], Value::Null);
-        assert!(host.open_toasts().is_empty(), "the caller says why");
+        let open = host.open_toasts();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0]["messageKey"], "audio_output_no_device");
     }
 
     #[test]
@@ -511,7 +519,10 @@ pub(crate) mod tests {
         let host = host();
         let mut local_output = host.local_output();
 
-        local_output.not_opened(Some("pipewire:headphones"));
+        local_output.not_opened(
+            Some("pipewire:headphones"),
+            Toast::warning("audio_output_not_found"),
+        );
         local_output.check(&ClockState::new());
 
         assert_eq!(host.state()["status"], "missing");

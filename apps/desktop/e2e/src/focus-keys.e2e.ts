@@ -141,14 +141,16 @@ describe('the keys the app captures', () => {
 		});
 
 		it('takes Space again once the focus is on a button, which then does not press', async () => {
-			await run(
-				`[...document.querySelectorAll('[role="dialog"] button')]
-					.find((candidate) => candidate.textContent.trim() === 'Cancel')
-					.focus();
-				return null;`
+			const cancelHasFocus = await run<boolean>(
+				`const cancel = [...document.querySelectorAll('[role="dialog"] button')].find(
+					(candidate) => candidate.textContent.trim() === 'Cancel'
+				);
+				cancel.focus();
+				return document.activeElement === cancel;`
 			);
+			assert.ok(cancelHasFocus, 'Cancel has the focus');
 
-			await app.ui.type('[role="dialog"] button:focus', KEYS.space);
+			await app.ui.typeInFocused(KEYS.space);
 
 			assert.deepEqual(await takeKeyDowns(), [{ code: 'Space', prevented: true }]);
 			assert.ok(

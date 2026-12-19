@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -16,8 +16,9 @@ const ROW_HEIGHT = 44;
 const PAGE_SIZE = 200;
 const STALL_MS = 8_000;
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null' };
-/** The key code of Enter for WebDriver. */
+/** The key codes of Enter and Escape for WebDriver. */
 const ENTER = '\uE007';
+const ESCAPE = '\uE00C';
 const ALL_MEDIA = 'all-media';
 
 const moduleWindow = (moduleId: string, x: number, zIndex: number) => ({
@@ -37,6 +38,7 @@ interface Item {
 	entryId: number;
 	songId: string;
 	title: string;
+	path: string;
 }
 
 interface Page {
@@ -761,6 +763,7 @@ describe('the library in the app', () => {
 		assert.deepEqual(await texts('[role="menuitem"]'), [
 			'Add to folder',
 			'Remove from the library',
+			'Delete from device',
 			'Select all',
 			'Sort all'
 		]);
@@ -789,12 +792,125 @@ describe('the library in the app', () => {
 		assert.deepEqual((await places()).menu, before.menu);
 	});
 
+	describe('missing files', () => {
+		const MISSING = "This file can't be found or read.";
+		let away: string;
+		let moved: string;
+
+		/** Whether each row of a song from the folder that moves shows the error icon, from the top. */
+		const awayRows = () =>
+			app.ui.executeScript<{ missing: boolean; y: number; height: number }[]>(
+				`return [...document.querySelectorAll(arguments[0])]
+					.filter((row) => row.textContent.trim().startsWith('Away'))
+					.map((row) => {
+						const { y, height } = row.getBoundingClientRect();
+						const icon = row.querySelector('[role="img"]');
+						return { missing: icon?.getAttribute('aria-label') === arguments[1], y, height };
+					});`,
+				SONGS,
+				MISSING
+			);
+
+		const waitForAwayRows = (missing: boolean) =>
+			waitUntil(
+				`the songs that moved to be ${missing ? 'grey' : 'normal'}`,
+				async () => {
+					const rows = await awayRows();
+					return rows.length === 3 && rows.every((row) => row.missing === missing) && rows;
+				},
+				15_000
+			);
+
+		/** Scrolls to other songs and back, as the user does to look at the songs again. */
+		const scrollAwayAndBack = async () => {
+			await scrollListTo(PAGE_SIZE * ROW_HEIGHT);
+			await waitUntil('other songs in view', async () => (await awayRows()).length === 0);
+			await sleep(500);
+			await scrollListTo(0);
+		};
+
+		before(async () => {
+			away = path.join(app.dataDir, 'away');
+			moved = path.join(app.dataDir, 'moved');
+			await mkdir(away);
+			for (const name of ['Away 1', 'Away 2', 'Away 3']) {
+				await writeFile(path.join(away, `${name}.wav`), silentWav(SHORT_SONG_SECONDS));
+			}
+			await scrollListTo(0);
+			const { items } = await page('', 0);
+			await add([away], items[0].entryId);
+			await waitForAwayRows(false);
+		});
+
+		it('turns the songs of a folder that moved grey with the error icon once they are in view again, with nothing moving', async () => {
+			const before = await places();
+			const rowsBefore = await awayRows();
+
+			await rename(away, moved);
+			await scrollAwayAndBack();
+
+			const grey = await waitForAwayRows(true);
+			assert.deepEqual(
+				grey.map(({ y, height }) => ({ y, height })),
+				rowsBefore.map(({ y, height }) => ({ y, height }))
+			);
+			assert.deepEqual(await places(), before);
+			const titles = await app.ui.executeScript<string[]>(
+				`return [...document.querySelectorAll(arguments[0] + ' [role="img"][aria-label="' + arguments[1] + '"]')]
+					.map((icon) => icon.title);`,
+				SONGS,
+				MISSING
+			);
+			assert.deepEqual(titles, [MISSING, MISSING, MISSING]);
+		});
+
+		it('offers "Locate file" for a grey song, and locating one fixes the others of its folder, with nothing moving', async () => {
+			const before = await places();
+			const rowsBefore = await awayRows();
+
+			await app.ui.clickAt(await rowMiddle('Away 2'), { button: 2 });
+			await waitUntil(
+				'the menu of the song',
+				async () => (await texts('[role="menuitem"]'))[0] === 'Locate file'
+			);
+			await app.ui.press(ESCAPE);
+			await waitUntil(
+				'the menu to close',
+				async () => (await texts('[role="menuitem"]')).length === 0
+			);
+			// The menu item opens the system's file picker, which WebDriver can't reach, so the
+			// file comes as a drop.
+			const entryId = (await page('', 0)).items.find((item) =>
+				item.title.startsWith('Away 2')
+			)!.entryId;
+			const located = path.join(moved, 'Away 2.wav');
+			await app.inspect.call('drop_files', { paths: [located] });
+			const fixed = await app.inspect.call('rpc', {
+				command: 'library_locate',
+				args: { folderId: ALL_MEDIA, entryId, path: located }
+			});
+
+			assert.equal(fixed, 3);
+			const normal = await waitForAwayRows(false);
+			assert.deepEqual(
+				normal.map(({ y, height }) => ({ y, height })),
+				rowsBefore.map(({ y, height }) => ({ y, height }))
+			);
+			assert.deepEqual(await places(), before);
+			const paths = (await page('', 0)).items
+				.filter((item) => item.title.startsWith('Away'))
+				.map((item) => item.path);
+			assert.deepEqual(
+				paths,
+				['Away 1', 'Away 2', 'Away 3'].map((name) => path.join(moved, `${name}.wav`))
+			);
+		});
+	});
+
 	describe('folders', () => {
 		const LIBRARY_B = '[aria-label="library b"]';
 		const SONGS_B = `${LIBRARY_B} ul[aria-label="Songs"] li`;
 		const DIALOG = '[role="dialog"]';
-		/** The key code of Escape for WebDriver. */
-		const ESCAPE = '\uE00C';
 		const tree = (libraryWindow: string) => `${libraryWindow} nav[aria-label="Folders"]`;
 
 		const libraryFolders = async () => {

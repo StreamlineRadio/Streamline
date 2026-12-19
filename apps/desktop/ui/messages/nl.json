@@ -35,5 +35,6 @@
 	"window_settings_apply": "Op alle vensters van dit type toepassen",
 	"window_settings_apply_all": "Alle instellingen op alle vensters van dit type toepassen",
 	"window_settings_save_failed": "De instelling kon niet worden opgeslagen. Probeer het opnieuw.",
-	"library_ask_before_removing_from_folder": "Vragen voor het uit een map halen"
+	"library_ask_before_removing_from_folder": "Vragen voor het uit een map halen",
+	"library_check_all_media_at_start": "Alle media controleren als Streamline start"
 }

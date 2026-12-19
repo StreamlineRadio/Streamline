@@ -1,4 +1,5 @@
 import { m } from './paraglide/messages.js';
+import type { DeleteOutcome } from './types';
 
 const kindOf = (err: unknown) =>
 	typeof err === 'object' && err !== null && 'kind' in err ? err.kind : undefined;
@@ -16,6 +17,8 @@ function refusedPathText(refused: unknown): string {
 			return m.library_network_path({ path: shown });
 		case 'notFound':
 			return m.library_not_found({ path: shown });
+		case 'notAudio':
+			return m.library_not_audio({ path: shown });
 		default:
 			return m.library_unreadable({ path: shown });
 	}
@@ -31,6 +34,31 @@ export function addErrorTexts(err: unknown): string[] {
 	}
 	return [kindOf(err) === 'busy' ? m.library_busy() : m.library_add_failed()];
 }
+
+/** Why a located file was refused. */
+export function locateErrorTexts(err: unknown): string[] {
+	if (kindOf(err) === 'pathsRefused' && Array.isArray((err as { paths?: unknown }).paths)) {
+		return skippedTexts((err as { paths: unknown[] }).paths);
+	}
+	return [changeErrorText(err, m.library_locate_failed())];
+}
+
+/** Why each file that a delete left alone stays. */
+export const deleteFailureTexts = (failed: DeleteOutcome['failed']): string[] =>
+	failed.map(({ title, reason }) => {
+		switch (reason) {
+			case 'inDeck':
+				return m.library_delete_in_deck({ title });
+			case 'gone':
+				return m.library_delete_gone({ title });
+			case 'inUse':
+				return m.library_delete_in_use({ title });
+			case 'noTrash':
+				return m.library_delete_no_trash({ title });
+			default:
+				return m.library_delete_file_failed({ title });
+		}
+	});
 
 /** Why the deck didn't take a song. A file that can't be played is for the deck to tell. */
 export function loadErrorText(err: unknown, title: string): string {

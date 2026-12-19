@@ -39,6 +39,32 @@ describe('Question', () => {
 		expect(merge).toHaveBeenCalledExactlyOnceWith(true);
 	});
 
+	it('shows the note for a ticked checkbox in place of the other, in the room of both, so the checkbox stays put', async () => {
+		render(Question, {
+			title: 'Delete from device',
+			text: 'Delete the file of 1 song from this device?',
+			note: 'They go to the trash.',
+			checkedNote: "They are deleted for good. This can't be undone.",
+			checkboxLabel: 'Delete permanently',
+			answers: [{ label: 'Delete', onselect: vi.fn() }],
+			oncancel: vi.fn()
+		});
+		const note = screen.getByText('They go to the trash.');
+		const checkedNote = screen.getByText("They are deleted for good. This can't be undone.");
+		expect(note.parentElement).toBe(checkedNote.parentElement);
+		expect(note.parentElement).toHaveClass('grid');
+		for (const paragraph of [note, checkedNote]) {
+			expect(paragraph).toHaveClass('col-start-1', 'row-start-1');
+		}
+		expect(note).not.toHaveClass('invisible');
+		expect(checkedNote).toHaveClass('invisible');
+
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Delete permanently' }));
+
+		expect(note).toHaveClass('invisible');
+		expect(checkedNote).not.toHaveClass('invisible');
+	});
+
 	it('has no checkbox when it has nothing to tick', () => {
 		renderQuestion();
 

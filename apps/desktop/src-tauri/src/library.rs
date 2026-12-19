@@ -1,25 +1,30 @@
-//! The library (LIB-05, LIB-13, LIB-09): the commands of the Library window. They page through a
-//! list with search, add the files and folders the user picked or dropped to a list, at the
-//! bottom or at a spot, stop an add, order a list (move entries to a line, sort all with its
-//! undo), move or add entries to another list, remove entries from a list or the library, and
-//! create, rename, move and delete folders. An add only takes the paths of the last pick or the
-//! last drop, so the webview can't have the library open a path the user didn't hand it. The
-//! folders and the progress of the adds reach the webview through the store, as
-//! `streamline:library@1`. Nothing here changes a music file.
+//! The library (LIB-05, LIB-13, LIB-09, LIB-14): the commands of the Library window. They page
+//! through a list with search, add the files and folders the user picked or dropped to a list, at
+//! the bottom or at a spot, stop an add, order a list (move entries to a line, sort all with its
+//! undo), move or add entries to another list, remove entries from a list or the library, create,
+//! rename, move and delete folders, check the files of items, locate a file that moved, and delete
+//! files from the device. An add and a locate only take the paths of the last pick or the last
+//! drop, so the webview can't have the library open a path the user didn't hand it. The folders
+//! and the progress of the adds reach the webview through the store, as `streamline:library@1`.
+//! Only "Delete from device" changes a music file.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use streamline_core::settings::{SettingKey, SettingValue, Settings};
+use streamline_db::songs::Song;
 use streamline_library::{
-    FolderChoice, FolderClash, ImportError, ImportRequest, Item, Library, OnNameClash, PAGE_SIZE,
-    PickedPath, SearchQuery, SortDirection, SortField, Spot, Transfer,
+    DeleteFailure, DeleteMode, FolderChoice, FolderClash, ImportError, ImportRequest, Item,
+    Library, LocateError, OnNameClash, PAGE_SIZE, PickedPath, SearchQuery, SortDirection,
+    SortField, Spot, Transfer,
 };
 use tauri::State;
 
-use crate::deck::file_name;
+use crate::deck::{DeckControl, file_name};
 use crate::file_drop::DroppedFiles;
 use crate::system::{PickedPaths, is_network_path};
 
@@ -153,6 +158,8 @@ pub enum PathProblem {
     NotFound,
     /// The system doesn't let the app open it, or it is neither a file nor a folder.
     Unreadable,
+    /// A located file that is not of a kind the decoders play.
+    NotAudio,
 }
 
 /// What "Sort all" sorts by.
@@ -568,6 +575,227 @@ pub async fn library_delete_folder(
     blocking(move || library.delete_folder(&folder_id).map_err(db_error)).await
 }
 
+/// Checks the files of these items on the background pool, one check at a time, as the Library
+/// window asks for the rows in view. An item whose file can't be opened turns missing, and one
+/// whose file is back turns normal, each with the other items of its folder on disk. The lists
+/// read again when a check found something. Ids that are not items of the library are skipped.
+#[tauri::command]
+pub async fn library_check(
+    library: State<'_, Arc<Library>>,
+    song_ids: Vec<String>,
+) -> Result<(), LibraryError> {
+    library
+        .check_files(&song_ids)
+        .map_err(|_| LibraryError::Busy)
+}
+
+/// "Locate file": gives the item of the entry the file the user just picked, and fixes the other
+/// missing items that moved along with it. Answers with how many items have a new file. The file
+/// must be one of the last pick or the last drop, and an audio file that is not on a network
+/// share.
+#[tauri::command]
+pub async fn library_locate(
+    library: State<'_, Arc<Library>>,
+    picked_paths: State<'_, Arc<PickedPaths>>,
+    dropped_files: State<'_, Arc<DroppedFiles>>,
+    folder_id: String,
+    entry_id: LibraryId,
+    path: PathBuf,
+) -> Result<u32, LibraryError> {
+    refuse_not_handed_over(std::slice::from_ref(&path), &picked_paths, &dropped_files)?;
+    let library = Arc::clone(&library);
+    blocking(move || {
+        let item = library
+            .items_of_entries(&folder_id, &[entry_id.0])
+            .map_err(db_error)?
+            .pop()
+            .ok_or(LibraryError::ListChanged)?;
+        library
+            .locate(&item.id, &spelling(&path))
+            .map(|located| located.fixed as u32)
+            .map_err(|err| locate_error(&path, err))
+    })
+    .await
+}
+
+/// Which items "Delete from device" deletes the files of.
+#[derive(Debug, Deserialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum LibraryDeleteItems {
+    /// The items of these entries of a list.
+    Entries {
+        folder_id: String,
+        entry_ids: Vec<LibraryId>,
+    },
+    /// These items, such as the ones an earlier delete could not move to the trash.
+    Songs { song_ids: Vec<String> },
+}
+
+/// What "Delete from device" did.
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteOutcome {
+    /// How many files are deleted. Their items left the library, unless `removal_failed`.
+    deleted: u32,
+    /// The items whose file stays, each with why. They are still in the library.
+    failed: Vec<FailedDelete>,
+    /// The files are deleted, but their items could not be taken out of the library: they stay,
+    /// and a check marks them missing.
+    removal_failed: bool,
+}
+
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedDelete {
+    song_id: String,
+    title: String,
+    reason: DeleteProblem,
+}
+
+/// Why the file of an item was not deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum DeleteProblem {
+    /// The item is in the deck, or loading into it.
+    InDeck,
+    /// There is no file to delete any more.
+    Gone,
+    /// Another program has the file open.
+    InUse,
+    /// The drive has no trash. Deleting permanently works there.
+    NoTrash,
+    Failed,
+}
+
+/// "Delete from device": deletes the files of the items, to the system's trash or for good, and
+/// takes the items whose file is deleted out of the library. An item in the deck, or loading into
+/// it, keeps its file. Ids that are not items any more are skipped.
+#[tauri::command]
+pub async fn library_delete_from_device(
+    library: State<'_, Arc<Library>>,
+    deck: State<'_, Option<Arc<DeckControl>>>,
+    items: LibraryDeleteItems,
+    permanently: bool,
+) -> Result<DeleteOutcome, LibraryError> {
+    let library = Arc::clone(&library);
+    let deck = deck.inner().clone();
+    blocking(move || {
+        let songs = match items {
+            LibraryDeleteItems::Entries {
+                folder_id,
+                entry_ids,
+            } => library.items_of_entries(&folder_id, &raw_ids(entry_ids)),
+            LibraryDeleteItems::Songs { song_ids } => library.items(&song_ids),
+        }
+        .map_err(db_error)?;
+        let song_ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
+        let in_deck = deck
+            .map(|deck| items_in_deck(&deck, &songs))
+            .unwrap_or_default();
+        let mode = if permanently {
+            DeleteMode::Permanent
+        } else {
+            DeleteMode::Trash
+        };
+        let report = library
+            .delete_from_device(&song_ids, mode, &in_deck)
+            .map_err(db_error)?;
+        let failed = report
+            .failed
+            .into_iter()
+            .map(|(song_id, failure)| FailedDelete {
+                title: songs
+                    .iter()
+                    .find(|song| song.id == song_id)
+                    .map(title_of)
+                    .unwrap_or_default(),
+                song_id,
+                reason: failure.into(),
+            })
+            .collect();
+        Ok(DeleteOutcome {
+            deleted: report.deleted.len() as u32,
+            failed,
+            removal_failed: report.removal_failed,
+        })
+    })
+    .await
+}
+
+/// The items that are in the deck or on their way into it: by id, or because the deck may have
+/// their file, also by another path to it, such as a link or other letter case on a disk that
+/// ignores case. It looks at the files after the deck has let go of its lock.
+fn items_in_deck(deck: &DeckControl, songs: &[Song]) -> Vec<String> {
+    let deck_songs = deck.songs();
+    let paths: Vec<String> = deck_songs.paths.iter().map(|path| spelling(path)).collect();
+    let deck_files: Vec<FileIdentity> = deck_songs
+        .paths
+        .iter()
+        .filter_map(|path| FileIdentity::of(path))
+        .collect();
+    let may_have_file = |song: &Song| {
+        !deck_files.is_empty()
+            && FileIdentity::of(Path::new(&song.path))
+                .is_some_and(|file| deck_files.iter().any(|deck_file| deck_file.may_be(&file)))
+    };
+    songs
+        .iter()
+        .filter(|song| {
+            deck_songs.song_ids.contains(&song.id)
+                || paths.contains(&song.path)
+                || may_have_file(song)
+        })
+        .map(|song| song.id.clone())
+        .collect()
+}
+
+/// What tells two paths to the same file apart from paths to other files: the file itself, or
+/// else the path with its links resolved, which needs no right to read the file.
+struct FileIdentity {
+    file: Option<Handle>,
+    resolved: Option<PathBuf>,
+}
+
+impl FileIdentity {
+    /// `None` when there is no file at the path.
+    fn of(path: &Path) -> Option<Self> {
+        let file = Handle::from_path(path).ok();
+        let resolved = match std::fs::canonicalize(path) {
+            Ok(resolved) => Some(resolved),
+            Err(err) if file.is_none() && err.kind() == std::io::ErrorKind::NotFound => {
+                return None;
+            }
+            Err(_) => None,
+        };
+        Some(Self { file, resolved })
+    }
+
+    /// Whether the paths may lead to the same file. When that can't be told, they may.
+    fn may_be(&self, other: &Self) -> bool {
+        match (&self.file, &other.file, &self.resolved, &other.resolved) {
+            (Some(file), Some(other_file), _, _) => file == other_file,
+            (_, _, Some(resolved), Some(other_resolved)) => resolved == other_resolved,
+            _ => true,
+        }
+    }
+}
+
+/// Checks the file of every item once after the start, when the user turned "Check all media when
+/// Streamline starts" on.
+pub fn check_at_start(library: &Library, settings: &Settings) {
+    let checks = matches!(
+        settings.get(SettingKey::LibraryCheckAllMediaAtStart),
+        Ok(Some(SettingValue::Bool(true)))
+    );
+    if checks && library.check_all_files().is_err() {
+        tracing::warn!("the check of all media at the start found the background queue full");
+    }
+}
+
 /// Goes on with the adds that a quit cut off. Call it once after the start, off the thread of the
 /// event loop.
 pub fn resume_adding(library: &Library) {
@@ -629,15 +857,32 @@ impl From<FolderClash> for LibraryFolderClash {
     }
 }
 
+impl From<DeleteFailure> for DeleteProblem {
+    fn from(failure: DeleteFailure) -> Self {
+        match failure {
+            DeleteFailure::InDeck => Self::InDeck,
+            DeleteFailure::Gone => Self::Gone,
+            DeleteFailure::InUse => Self::InUse,
+            DeleteFailure::NoTrash => Self::NoTrash,
+            DeleteFailure::Failed => Self::Failed,
+        }
+    }
+}
+
+/// The title of the song, or its file name when its tags have none.
+fn title_of(song: &Song) -> String {
+    song.title
+        .clone()
+        .unwrap_or_else(|| file_name(Path::new(&song.path)))
+}
+
 impl From<Item> for LibraryItem {
     fn from(item: Item) -> Self {
         let song = item.song;
         Self {
             entry_id: LibraryId(item.entry_id),
+            title: title_of(&song),
             song_id: song.id,
-            title: song
-                .title
-                .unwrap_or_else(|| file_name(Path::new(&song.path))),
             artist: song.artist,
             album: song.album,
             duration_sec: song.duration_sec,
@@ -734,6 +979,23 @@ fn problem_with(path: &Path) -> Option<PathProblem> {
     }
 }
 
+fn locate_error(path: &Path, err: LocateError) -> LibraryError {
+    let reason = match err {
+        LocateError::UnknownItem => return LibraryError::ListChanged,
+        LocateError::Database(err) => return db_error(err),
+        LocateError::NetworkPath => PathProblem::NetworkPath,
+        LocateError::NotAudio => PathProblem::NotAudio,
+        LocateError::Unreadable(std::io::ErrorKind::NotFound) => PathProblem::NotFound,
+        LocateError::Unreadable(_) => PathProblem::Unreadable,
+    };
+    LibraryError::PathsRefused {
+        paths: vec![RefusedPath {
+            path: path.display().to_string(),
+            reason,
+        }],
+    }
+}
+
 fn import_error(err: ImportError) -> LibraryError {
     match err {
         ImportError::Db(err) => db_error(err),
@@ -821,6 +1083,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::deck::DeckControl;
     use crate::ipc::WEBVIEW_ORIGIN;
 
     struct TestApp {
@@ -840,6 +1103,15 @@ mod tests {
 
         /// The app as it starts with the database in `dir`.
         fn open(dir: TempDir) -> Self {
+            Self::open_with_deck(dir, false)
+        }
+
+        /// The app with a deck, which loads songs but plays nothing: there is no engine.
+        fn with_deck() -> Self {
+            Self::open_with_deck(tempfile::tempdir().unwrap(), true)
+        }
+
+        fn open_with_deck(dir: TempDir, with_deck: bool) -> Self {
             let db_path = dir.path().join("streamline.db");
             let pool = BackgroundPool::new();
             let writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
@@ -855,8 +1127,20 @@ mod tests {
             );
             let dropped = Arc::new(DroppedFiles::new(Arc::new(Store::new(1))));
             let picked = Arc::new(PickedPaths::default());
+            let deck = with_deck.then(|| {
+                Arc::new(
+                    DeckControl::new(
+                        Arc::new(Store::new(1)),
+                        streamline_db::open(&db_path).unwrap(),
+                        dir.path().join("cache"),
+                        Arc::new(ReadGate::new()),
+                    )
+                    .unwrap(),
+                )
+            });
             let app = mock_builder()
                 .manage(Arc::clone(&library))
+                .manage(deck)
                 .manage(Arc::clone(&dropped))
                 .manage(Arc::clone(&picked))
                 .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
@@ -951,6 +1235,19 @@ mod tests {
 
         fn add_without_handing_over(&self, paths: &[&Path]) -> Value {
             self.invoke("library_add", add_args(paths, ALL_MEDIA, None))
+        }
+
+        /// Waits until the first page of All media is as `condition` wants it, and returns it.
+        fn wait_for_page(&self, what: &str, condition: impl Fn(&Value) -> bool) -> Value {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let found = self.page("", 0);
+                if condition(&found) {
+                    return found;
+                }
+                assert!(Instant::now() < deadline, "not {what}: {found}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
 
         fn wait_for_total(&self, total: u32) -> Value {
@@ -1909,5 +2206,369 @@ mod tests {
         assert_eq!(item.title, "a.mp3");
         assert_eq!(item.entry_id, LibraryId(7));
         assert!(item.missing);
+    }
+
+    /// Whether each item of the page has a file that the last check could open, by title.
+    fn missing(page: &Value) -> Vec<(String, bool)> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item["title"].as_str().unwrap().to_owned(),
+                    item["missing"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn song_id_of(page: &Value, title: &str) -> Value {
+        item_of(page, title)["songId"].clone()
+    }
+
+    fn entry_id_of(page: &Value, title: &str) -> Value {
+        item_of(page, title)["entryId"].clone()
+    }
+
+    fn item_of<'a>(page: &'a Value, title: &str) -> &'a Value {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["title"] == title)
+            .unwrap_or_else(|| panic!("no {title} in {page}"))
+    }
+
+    fn pairs(expected: &[(&str, bool)]) -> Vec<(String, bool)> {
+        expected
+            .iter()
+            .map(|(title, missing)| ((*title).to_owned(), *missing))
+            .collect()
+    }
+
+    #[test]
+    fn a_check_of_the_items_in_view_marks_a_gone_file_missing_with_the_others_of_its_folder() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["a", "b", "c"]);
+        let music = app.dir.path().join("music");
+        fs::remove_file(music.join("a.mp3")).unwrap();
+        fs::remove_file(music.join("b.mp3")).unwrap();
+
+        let checked = app.invoke("library_check", json!({"songIds": [song_id_of(&all, "a")]}));
+
+        assert_eq!(checked, Value::Null);
+        let expected = pairs(&[("a", true), ("b", true), ("c", false)]);
+        app.wait_for_page("a and b missing", |page| missing(page) == expected);
+    }
+
+    #[test]
+    fn a_check_that_has_no_place_in_the_background_queue_says_to_try_again() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["a"]);
+        let places: Vec<_> = (0..Lane::Bulk.queue_limit())
+            .map(|_| app.pool.reserve(Lane::Bulk).unwrap())
+            .collect();
+
+        let refused = app.invoke("library_check", json!({"songIds": [song_id_of(&all, "a")]}));
+
+        assert_eq!(refused, json!({"kind": "busy"}));
+        drop(places);
+    }
+
+    #[test]
+    fn loading_a_song_into_the_deck_checks_its_file() {
+        let app = TestApp::with_deck();
+        let all = library_of(&app, &["a", "b"]);
+        let music = app.dir.path().join("music");
+        fs::remove_file(music.join("a.mp3")).unwrap();
+        fs::remove_file(music.join("b.mp3")).unwrap();
+
+        app.invoke("deck_load", json!({"songId": song_id_of(&all, "a")}));
+
+        let expected = pairs(&[("a", true), ("b", true)]);
+        app.wait_for_page("a and b missing", |page| missing(page) == expected);
+    }
+
+    fn check_at_start_with(app: &TestApp, checks: bool) {
+        let settings = Settings::open(
+            Arc::new(Store::new(1)),
+            Arc::clone(&app.writer),
+            streamline_db::open(&app.dir.path().join("streamline.db")).unwrap(),
+        )
+        .unwrap();
+        settings
+            .set(
+                SettingKey::LibraryCheckAllMediaAtStart,
+                SettingValue::Bool(checks),
+            )
+            .unwrap();
+        check_at_start(&app.library, &settings);
+    }
+
+    #[test]
+    fn the_start_checks_every_item_when_the_setting_says_so() {
+        let app = TestApp::new();
+        library_of(&app, &["a", "b"]);
+        fs::remove_file(app.dir.path().join("music").join("b.mp3")).unwrap();
+
+        check_at_start_with(&app, true);
+
+        let expected = pairs(&[("a", false), ("b", true)]);
+        app.wait_for_page("b missing", |page| missing(page) == expected);
+    }
+
+    #[test]
+    fn the_start_checks_nothing_by_default() {
+        let app = TestApp::new();
+        library_of(&app, &["a", "b"]);
+        fs::remove_file(app.dir.path().join("music").join("b.mp3")).unwrap();
+
+        check_at_start_with(&app, false);
+
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            missing(&app.page("", 0)),
+            pairs(&[("a", false), ("b", false)])
+        );
+    }
+
+    /// Moves the music folder to `moved`, as the user would in the file manager.
+    fn move_music(app: &TestApp) -> PathBuf {
+        let moved = app.dir.path().join("moved");
+        fs::rename(app.dir.path().join("music"), &moved).unwrap();
+        moved
+    }
+
+    #[test]
+    fn locating_a_picked_file_fixes_the_item_and_the_others_of_its_folder_and_says_how_many() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["a", "b"]);
+        let moved = move_music(&app);
+        let picked = moved.join("a.mp3");
+        app.pick(&[&picked]);
+
+        let fixed = app.invoke(
+            "library_locate",
+            json!({"folderId": ALL_MEDIA, "entryId": entry_id_of(&all, "a"), "path": picked}),
+        );
+
+        assert_eq!(fixed, 2);
+        let page = app.page("", 0);
+        assert_eq!(item_of(&page, "a")["path"], json!(picked));
+        assert_eq!(item_of(&page, "b")["path"], json!(moved.join("b.mp3")));
+    }
+
+    #[test]
+    fn a_located_file_must_be_handed_over_be_there_and_be_audio() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["a"]);
+        let moved = move_music(&app);
+        let entry_id = entry_id_of(&all, "a");
+        let text = moved.join("notes.txt");
+        fs::write(&text, b"notes").unwrap();
+        let nowhere = moved.join("nowhere.mp3");
+        let locate = |path: &Path| {
+            app.invoke(
+                "library_locate",
+                json!({"folderId": ALL_MEDIA, "entryId": entry_id, "path": path}),
+            )
+        };
+        let refused = |path: &Path, reason: &str| json!({"kind": "pathsRefused", "paths": [{"path": path, "reason": reason}]});
+
+        let not_picked = locate(&moved.join("a.mp3"));
+        app.pick(&[&text, &nowhere]);
+        let not_audio = locate(&text);
+        let not_there = locate(&nowhere);
+
+        assert_eq!(not_picked, refused(&moved.join("a.mp3"), "notHandedOver"));
+        assert_eq!(not_audio, refused(&text, "notAudio"));
+        assert_eq!(not_there, refused(&nowhere, "notFound"));
+        assert_eq!(
+            item_of(&app.page("", 0), "a")["path"],
+            json!(app.dir.path().join("music").join("a.mp3"))
+        );
+    }
+
+    #[test]
+    fn locating_an_entry_that_is_not_there_any_more_says_that_the_list_changed() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["a"]);
+        let picked = move_music(&app).join("a.mp3");
+        app.pick(&[&picked]);
+        let entry_id = entry_id_of(&all, "a");
+        app.invoke(
+            "library_remove",
+            json!({"folderId": ALL_MEDIA, "entryIds": [entry_id]}),
+        );
+
+        let refused = app.invoke(
+            "library_locate",
+            json!({"folderId": ALL_MEDIA, "entryId": entry_id, "path": picked}),
+        );
+
+        assert_eq!(refused, json!({"kind": "listChanged"}));
+    }
+
+    #[test]
+    fn deleting_takes_the_files_and_their_items_away_and_names_each_file_that_stays_with_why() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["a", "b", "c"]);
+        let music = app.dir.path().join("music");
+        fs::remove_file(music.join("b.mp3")).unwrap();
+
+        let outcome = app.invoke(
+            "library_delete_from_device",
+            json!({
+                "items": {
+                    "kind": "entries",
+                    "folderId": ALL_MEDIA,
+                    "entryIds": [entry_id_of(&all, "a"), entry_id_of(&all, "b")]
+                },
+                "permanently": true
+            }),
+        );
+
+        assert_eq!(
+            outcome,
+            json!({
+                "deleted": 1,
+                "failed": [{"songId": song_id_of(&all, "b"), "title": "b", "reason": "gone"}],
+                "removalFailed": false
+            })
+        );
+        assert!(!music.join("a.mp3").exists());
+        assert!(music.join("c.mp3").exists());
+        assert_eq!(app.titles_of(ALL_MEDIA), ["b", "c"]);
+    }
+
+    #[test]
+    fn the_items_that_an_earlier_delete_named_are_deleted_by_their_ids() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["a", "b"]);
+        let music = app.dir.path().join("music");
+
+        let outcome = app.invoke(
+            "library_delete_from_device",
+            json!({
+                "items": {"kind": "songs", "songIds": [song_id_of(&all, "b"), "nope"]},
+                "permanently": true
+            }),
+        );
+
+        assert_eq!(
+            outcome,
+            json!({"deleted": 1, "failed": [], "removalFailed": false})
+        );
+        assert!(!music.join("b.mp3").exists());
+        assert_eq!(app.titles_of(ALL_MEDIA), ["a"]);
+    }
+
+    #[test]
+    fn an_item_in_the_deck_or_loading_into_it_is_refused_and_its_file_stays() {
+        let app = TestApp::with_deck();
+        let all = library_of(&app, &["a", "b"]);
+        app.invoke("deck_load", json!({"songId": song_id_of(&all, "a")}));
+
+        let outcome = app.invoke(
+            "library_delete_from_device",
+            json!({
+                "items": {"kind": "entries", "folderId": ALL_MEDIA, "entryIds": [entry_id_of(&all, "a")]},
+                "permanently": true
+            }),
+        );
+
+        assert_eq!(
+            outcome["failed"],
+            json!([{"songId": song_id_of(&all, "a"), "title": "a", "reason": "inDeck"}])
+        );
+        assert!(app.dir.path().join("music").join("a.mp3").exists());
+        assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_file_dropped_on_the_deck_and_added_afterwards_is_refused_and_its_file_stays() {
+        let app = TestApp::with_deck();
+        let music = app.music(&["a", "b"]);
+        let dropped = music.join("a.mp3");
+        app.drop_files(&[&dropped]);
+        app.invoke("deck_load_file", json!({"path": dropped, "playNow": false}));
+        app.add(&[&music]);
+        let all = app.wait_for_total(2);
+
+        let outcome = app.invoke(
+            "library_delete_from_device",
+            json!({
+                "items": {"kind": "entries", "folderId": ALL_MEDIA, "entryIds": [entry_id_of(&all, "a")]},
+                "permanently": true
+            }),
+        );
+
+        assert_eq!(
+            outcome["failed"],
+            json!([{"songId": song_id_of(&all, "a"), "title": "a", "reason": "inDeck"}])
+        );
+        assert!(dropped.exists());
+        assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b"]);
+    }
+
+    /// Loads the song with this title into the deck through a linked folder, as the user drops it.
+    #[cfg(unix)]
+    fn load_through_a_link(app: &TestApp, title: &str) {
+        let links = app.dir.path().join("links");
+        fs::create_dir(&links).unwrap();
+        std::os::unix::fs::symlink(app.dir.path().join("music"), links.join("music")).unwrap();
+        let dropped = links.join("music").join(format!("{title}.mp3"));
+        app.drop_files(&[&dropped]);
+        app.invoke("deck_load_file", json!({"path": dropped, "playNow": false}));
+    }
+
+    fn delete_permanently(app: &TestApp, all: &Value, title: &str) -> Value {
+        app.invoke(
+            "library_delete_from_device",
+            json!({
+                "items": {"kind": "entries", "folderId": ALL_MEDIA, "entryIds": [entry_id_of(all, title)]},
+                "permanently": true
+            }),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_on_the_deck_by_another_path_to_it_is_refused_and_stays() {
+        let app = TestApp::with_deck();
+        let all = library_of(&app, &["a", "b"]);
+        load_through_a_link(&app, "a");
+
+        let outcome = delete_permanently(&app, &all, "a");
+
+        assert_eq!(
+            outcome["failed"],
+            json!([{"songId": song_id_of(&all, "a"), "title": "a", "reason": "inDeck"}])
+        );
+        assert!(app.dir.path().join("music").join("a.mp3").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_on_the_deck_that_can_not_be_read_any_more_is_refused_and_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let app = TestApp::with_deck();
+        let all = library_of(&app, &["a", "b"]);
+        load_through_a_link(&app, "a");
+        let file = app.dir.path().join("music").join("a.mp3");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&file).is_ok() {
+            // Root reads the file anyway.
+            return;
+        }
+
+        let outcome = delete_permanently(&app, &all, "a");
+
+        assert_eq!(
+            outcome["failed"],
+            json!([{"songId": song_id_of(&all, "a"), "title": "a", "reason": "inDeck"}])
+        );
+        assert!(file.exists());
     }
 }

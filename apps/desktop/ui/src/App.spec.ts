@@ -267,6 +267,28 @@ describe('App', () => {
 		expect(settingsSet).toHaveBeenLastCalledWith('library.askBeforeRemovingFromFolder', true);
 	});
 
+	it('gives the library windows "Check all media when Streamline starts", off by default, and puts it back when it is not saved', async () => {
+		libraryPage.mockResolvedValue({ items: [], total: 0 });
+		settingsSet.mockRejectedValue({ kind: 'db', message: 'the disk is full' });
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: 'Library' }]
+		});
+		render(App);
+		const libraryWindow = await screen.findByRole('region', { name: 'Library' });
+
+		await fireEvent.click(within(libraryWindow).getByRole('button', { name: 'Settings' }));
+		const setting = await screen.findByRole('switch', {
+			name: 'Check all media when Streamline starts'
+		});
+		expect(setting).not.toBeChecked();
+		await fireEvent.click(setting);
+
+		expect(settingsSet).toHaveBeenLastCalledWith('library.checkAllMediaAtStart', true);
+		await vi.waitFor(() => expect(setting).not.toBeChecked());
+		expect(await screen.findByText("Couldn't save the setting. Try again.")).toBeInTheDocument();
+	});
+
 	it('fills the window with the theme background', () => {
 		const { container } = render(App);
 

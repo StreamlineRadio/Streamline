@@ -31,11 +31,13 @@ pub use streamline_media::ReadGate;
 /// The library in the store: `folders`, the tree without All media, as a list of
 /// `{ id, name, children }` in name order; `revision`, which goes up on every change of a folder
 /// or a list; `undoSortFolderId`, the list whose sort can be undone, if any; and `imports`, the
-/// adds that run or wait, in the order they run, as `{ id, state, total, done, alreadyThere }`.
-/// `state` is `waiting`, `adding`, `diskMissing` (tried again at the next start) or `failed`
-/// (also tried again at the next start). `total` is null until the files are counted, and
-/// `alreadyThere` counts the files that were in their list already. The items of the lists are
-/// never in the store: read them per page with [`Library::page`].
+/// adds that run or wait, in the order they run, as
+/// `{ id, state, total, done, alreadyThere, unreadable }`. `state` is `waiting`, `adding`,
+/// `diskMissing` (tried again at the next start) or `failed` (also tried again at the next
+/// start). `total` is null until the files are counted, `alreadyThere` counts the files that
+/// were in their list already, and `unreadable` lists the folders under the picked paths that
+/// couldn't be read, once the files are counted. The items of the lists are never in the store:
+/// read them per page with [`Library::page`].
 pub const LIBRARY_INTERFACE: &str = "streamline:library@1";
 
 /// The one instance of [`LIBRARY_INTERFACE`].

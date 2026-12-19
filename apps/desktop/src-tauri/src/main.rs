@@ -5,8 +5,10 @@ mod deck;
 mod encoder_configs;
 mod encoders;
 mod file_drop;
+mod first_run;
 mod ipc;
 mod layouts;
+mod library;
 mod lifecycle;
 mod local_output;
 mod native_quit;
@@ -19,6 +21,7 @@ mod settings;
 mod slow_sink;
 mod state;
 mod system;
+mod ui_messages;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -43,6 +46,7 @@ use streamline_core::settings::Settings;
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_db::Writer;
+use streamline_library::Library;
 use streamline_media::ReadGate;
 #[cfg(debug_assertions)]
 use tauri::Manager;
@@ -100,6 +104,11 @@ fn main() {
         SAVE_DEBOUNCE,
     )
     .expect("the layouts load");
+    if let Err(err) = layouts.create_first_run_layout(&first_run::texts(
+        &sys_locale::get_locales().collect::<Vec<_>>(),
+    )) {
+        tracing::warn!(%err, "cannot make the first-run layout");
+    }
     lifecycle.on_shutdown(ShutdownStage::Modules, "layouts", {
         let layouts = layouts.clone();
         move || layouts.flush()
@@ -125,7 +134,7 @@ fn main() {
     let settings = Arc::new(
         Settings::open(
             Arc::clone(&store),
-            db_writer,
+            Arc::clone(&db_writer),
             streamline_db::open(&paths.db()).expect("the database opens"),
         )
         .expect("the settings load"),
@@ -141,8 +150,18 @@ fn main() {
         health_task.abort()
     });
 
-    // The library shares the gate once it is in the app (LIB-05): scans then yield to the deck.
+    // The deck and the library share the gate, so scans yield to the deck.
     let read_gate = Arc::new(ReadGate::new());
+    let library = Arc::new(
+        Library::new(
+            streamline_db::open(&paths.db()).expect("the database opens"),
+            db_writer,
+            Arc::clone(&store),
+            background_pool.clone(),
+            Arc::clone(&read_gate),
+        )
+        .expect("the library loads"),
+    );
     let deck = DeckControl::new(
         Arc::clone(&store),
         streamline_db::open(&paths.db()).expect("the database opens"),
@@ -222,6 +241,7 @@ fn main() {
     let in_background = lifecycle::starts_in_background();
     #[cfg(target_os = "macos")]
     let builder = builder.activate_ignoring_other_apps(!in_background);
+    let library_at_start = Arc::clone(&library);
     let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
@@ -238,8 +258,10 @@ fn main() {
         .manage(encoder_configs)
         .manage(deck)
         .manage(dropped_files)
+        .manage(Arc::new(system::PickedPaths::default()))
         .manage(settings)
         .manage(layouts)
+        .manage(library)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(|window, event| {
@@ -250,6 +272,9 @@ fn main() {
             #[cfg(debug_assertions)]
             app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
             lifecycle::start(app, in_background)?;
+            tauri::async_runtime::spawn_blocking(move || {
+                library::resume_adding(&library_at_start);
+            });
             #[cfg(debug_assertions)]
             {
                 let dev_inspect = streamline_dev_inspect::start(

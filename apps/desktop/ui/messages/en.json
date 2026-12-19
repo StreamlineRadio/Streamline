@@ -31,5 +31,11 @@
 	"settings_audio_host_pulseaudio": "PulseAudio",
 	"settings_audio_host_alsa": "ALSA",
 	"settings_audio_host_hint": "Auto uses PipeWire, then PulseAudio, then ALSA.",
-	"snap_windows": "Snap windows"
+	"snap_windows": "Snap windows",
+	"library_song_files": "Songs",
+	"first_run_layout_name": "Default",
+	"module_deck": "Deck",
+	"module_library": "Library",
+	"module_local_output": "Local Output",
+	"module_encoders": "Encoders"
 }

@@ -1,0 +1,61 @@
+import { describe, expect, it } from 'vitest';
+import { readLibrary } from './library-state';
+
+describe('readLibrary', () => {
+	it('is empty until the host has published the library', () => {
+		expect(readLibrary(undefined)).toEqual({ revision: 0, imports: [] });
+	});
+
+	it('reads the revision and the adds in the order they run', () => {
+		const state = readLibrary({
+			revision: 3,
+			imports: [
+				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1, unreadable: ['/music/a'] },
+				{ id: 5, state: 'waiting', total: null, done: 0, alreadyThere: 0, unreadable: [] }
+			]
+		});
+
+		expect(state).toEqual({
+			revision: 3,
+			imports: [
+				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1, unreadable: ['/music/a'] },
+				{ id: 5, state: 'waiting', total: null, done: 0, alreadyThere: 0, unreadable: [] }
+			]
+		});
+	});
+
+	it('knows every state an add can be in', () => {
+		const states = ['waiting', 'adding', 'diskMissing', 'failed'];
+
+		const { imports } = readLibrary({
+			imports: states.map((state, id) => ({ id, state, total: null, done: 0, alreadyThere: 0 }))
+		});
+
+		expect(imports.map((progress) => progress.state)).toEqual(states);
+	});
+
+	it('leaves out what is no add', () => {
+		const { imports } = readLibrary({
+			imports: [null, 'adding', { id: 'x', state: 'adding' }, { id: 1, state: 'unknown' }]
+		});
+
+		expect(imports).toEqual([]);
+	});
+
+	it('counts what the host does not say as zero', () => {
+		expect(readLibrary({ imports: [{ id: 1, state: 'adding' }] }).imports).toEqual([
+			{ id: 1, state: 'adding', total: null, done: 0, alreadyThere: 0, unreadable: [] }
+		]);
+	});
+
+	it('reads the folders that could not be read, and nothing else the host puts there', () => {
+		const { imports } = readLibrary({
+			imports: [{ id: 1, state: 'adding', unreadable: ['/music/a', 3, null, '/music/b'] }]
+		});
+
+		expect(imports[0].unreadable).toEqual(['/music/a', '/music/b']);
+		expect(
+			readLibrary({ imports: [{ id: 1, state: 'adding', unreadable: 'x' }] }).imports[0].unreadable
+		).toEqual([]);
+	});
+});

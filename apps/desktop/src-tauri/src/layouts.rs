@@ -20,8 +20,8 @@ pub async fn layout_load(
     blocking(move || layouts.load(&layout_id)).await
 }
 
-/// The layout the app restored at startup, or the last one saved as active. `null` on a first
-/// run, before the first layout is saved.
+/// The layout the app restored at startup, or the last one saved as active. A first run starts
+/// with the first-run layout. `null` when no layout is active.
 #[tauri::command]
 pub async fn layout_active<R: Runtime>(webview: Webview<R>) -> Option<Layout> {
     webview.state::<Layouts>().active()
@@ -246,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn a_first_run_has_no_active_layout() {
+    fn without_a_layout_none_is_active() {
         let Fixture { window, .. } = fixture();
 
         assert_eq!(invoke(&window, "layout_active", json!({})), Value::Null);

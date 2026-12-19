@@ -104,6 +104,11 @@ export class Session {
 		});
 	}
 
+	/** Resizes the main window to `width` by `height` pixels, outer size. */
+	async resizeWindow(width: number, height: number): Promise<void> {
+		await send('POST', `${this.#url}/window/rect`, { width, height });
+	}
+
 	executeScript<T>(script: string, ...args: unknown[]): Promise<T> {
 		return send('POST', `${this.#url}/execute/sync`, { script, args });
 	}

@@ -100,6 +100,15 @@ describe('App', () => {
 		expect(screen.getByText('0 encoders active')).toBeInTheDocument();
 	});
 
+	it('offers the Help menu, with the version from Rust', async () => {
+		render(App);
+		await screen.findByText(/v1\.2\.3/);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Help' }));
+
+		expect(await screen.findByRole('menuitem', { name: 'Version 1.2.3' })).toBeInTheDocument();
+	});
+
 	it('leaves the version out when Rust does not answer', async () => {
 		appVersion.mockRejectedValue(new Error('no IPC'));
 		const unhandledRejection = vi.fn();

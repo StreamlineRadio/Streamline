@@ -15,7 +15,35 @@ use tokio::sync::oneshot;
 /// Opens an http or https link in the default browser.
 #[tauri::command]
 pub async fn open_url<R: Runtime>(app: AppHandle<R>, url: String) -> Result<(), String> {
-    let url = web_url(&url)?;
+    open_web_url(app, web_url(&url)?).await
+}
+
+/// The pages the Help menu links to. The webview names one, and the URL stays here.
+#[derive(Debug, Clone, Copy, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum HelpLink {
+    Documentation,
+    ReportIssue,
+    Releases,
+}
+
+impl HelpLink {
+    fn url(self) -> &'static str {
+        match self {
+            Self::Documentation => concat!(env!("CARGO_PKG_REPOSITORY"), "#readme"),
+            Self::ReportIssue => concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new"),
+            Self::Releases => concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest"),
+        }
+    }
+}
+
+/// Opens a page of the Help menu in the default browser.
+#[tauri::command]
+pub async fn open_help_link<R: Runtime>(app: AppHandle<R>, link: HelpLink) -> Result<(), String> {
+    open_web_url(app, web_url(link.url())?).await
+}
+
+async fn open_web_url<R: Runtime>(app: AppHandle<R>, url: Url) -> Result<(), String> {
     blocking(move || {
         app.opener()
             .open_url(url.as_str(), None::<&str>)
@@ -216,6 +244,35 @@ mod tests {
     fn text_that_is_no_url_is_refused() {
         assert!(web_url("example.com").is_err());
         assert!(web_url("").is_err());
+    }
+
+    #[test]
+    fn help_links_are_web_links_into_the_repository() {
+        let repository = env!("CARGO_PKG_REPOSITORY");
+        for link in [
+            HelpLink::Documentation,
+            HelpLink::ReportIssue,
+            HelpLink::Releases,
+        ] {
+            let url = web_url(link.url()).expect("a help link is a web link");
+            assert!(
+                url.as_str().starts_with(repository),
+                "{url} is not in {repository}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_links_go_to_three_different_pages() {
+        let urls = [
+            HelpLink::Documentation.url(),
+            HelpLink::ReportIssue.url(),
+            HelpLink::Releases.url(),
+        ];
+        assert_eq!(
+            urls.iter().collect::<std::collections::HashSet<_>>().len(),
+            urls.len()
+        );
     }
 
     #[test]

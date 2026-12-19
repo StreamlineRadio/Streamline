@@ -3,6 +3,7 @@
 	import { Encoders } from '@streamline/module-encoders';
 	import { onMount } from 'svelte';
 	import AudioHostSetting from './lib/AudioHostSetting.svelte';
+	import HelpMenu from './lib/HelpMenu.svelte';
 	import { commands, type AudioHost, type OpenDialog, type OpenToast } from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
 	import { HostStore } from './lib/store.svelte';
@@ -68,6 +69,7 @@
 				></span>
 				{m.snap_windows()}
 			</label>
+			<HelpMenu {version} />
 		</div>
 	</header>
 	<main class="relative isolate flex-1">

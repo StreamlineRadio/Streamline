@@ -27,6 +27,7 @@ const APP_COMMANDS: &[&str] = &[
     "layout_export",
     "layout_import",
     "open_url",
+    "open_help_link",
     "reveal_path",
     "open_logs_folder",
     "os_info",

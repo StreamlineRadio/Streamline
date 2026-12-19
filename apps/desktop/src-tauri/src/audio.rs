@@ -200,6 +200,7 @@ pub fn follow_output(audio_engine: &Arc<AudioEngine>, settings: Arc<Settings>) {
         .set_output_volume(stored_volume)
         .expect("a new engine runs");
     let mut volume_to_store = VolumeToStore::new(stored_volume);
+    let mut store_failed = false;
     let audio_engine = Arc::downgrade(audio_engine);
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval(OUTPUT_CHECK_INTERVAL);
@@ -232,8 +233,16 @@ pub fn follow_output(audio_engine: &Arc<AudioEngine>, settings: Arc<Settings>) {
                 })
                 .await;
                 match stored {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => tracing::warn!(%err, "the output volume was not stored"),
+                    Ok(Ok(())) => {
+                        volume_to_store.stored(volume);
+                        store_failed = false;
+                    }
+                    // The next look tries again, so only the first failure in a row is logged.
+                    Ok(Err(err)) => {
+                        if !mem::replace(&mut store_failed, true) {
+                            tracing::warn!(%err, "the output volume is not stored yet");
+                        }
+                    }
                     Err(err) => tracing::error!(%err, "storing the output volume failed"),
                 }
             }

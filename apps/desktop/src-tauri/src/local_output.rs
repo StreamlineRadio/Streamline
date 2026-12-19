@@ -234,14 +234,17 @@ impl VolumeToStore {
         }
     }
 
-    /// The volume to store after a look that found `volume`.
+    /// The volume to store after a look that found `volume`. Every look gives it again until
+    /// `stored` gets it, so a write that failed is tried again.
     pub fn after(&mut self, volume: f32) -> Option<f32> {
-        let stayed_put = volume == self.seen && volume != self.stored;
+        let stayed_put = volume == self.seen;
         self.seen = volume;
-        if stayed_put {
-            self.stored = volume;
-        }
-        stayed_put.then_some(volume)
+        (stayed_put && volume != self.stored).then_some(volume)
+    }
+
+    /// The database has this volume.
+    pub fn stored(&mut self, volume: f32) {
+        self.stored = volume;
     }
 }
 
@@ -390,6 +393,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -742,7 +746,10 @@ pub(crate) mod tests {
     fn a_volume_is_stored_once_it_stayed_put_for_a_look_so_a_drag_is_stored_once() {
         let mut to_store = VolumeToStore::new(1.0);
 
-        let stored = [1.0, 0.8, 0.5, 0.5, 0.5, 0.3, 0.3, 1.0].map(|volume| to_store.after(volume));
+        let stored = [1.0, 0.8, 0.5, 0.5, 0.5, 0.3, 0.3, 1.0].map(|volume| {
+            let volume = to_store.after(volume);
+            volume.inspect(|volume| to_store.stored(*volume))
+        });
 
         assert_eq!(
             stored,
@@ -754,23 +761,35 @@ pub(crate) mod tests {
     fn the_output_starts_at_the_stored_volume_and_a_new_one_is_stored_once_it_stays_put() {
         let app = null_engine_app();
         app.settings.set_output_volume(0.25).unwrap();
-        let audio_engine = app
-            .window
-            .state::<Option<Arc<AudioEngine>>>()
-            .inner()
-            .clone()
-            .unwrap();
+        let audio_engine = app.audio_engine();
 
         crate::audio::follow_output(&audio_engine, Arc::clone(&app.settings));
         let restored = app.state()["volume"].clone();
         audio_engine.set_output_volume(0.5).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while app.settings.audio_output_volume().unwrap() != 0.5 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
 
         assert_eq!(restored, 0.25);
-        assert_eq!(app.settings.audio_output_volume().unwrap(), 0.5);
+        wait_until("the new volume to be stored", || {
+            app.settings.audio_output_volume().unwrap() == 0.5
+        });
+    }
+
+    #[test]
+    fn a_volume_that_a_full_writer_queue_refused_is_stored_at_a_later_look() {
+        let app = null_engine_app();
+        let audio_engine = app.audio_engine();
+        crate::audio::follow_output(&audio_engine, Arc::clone(&app.settings));
+        let stalled_writer = stall_writer(&app.db_writer);
+        let refused_writes = app.db_writer.refused_writes();
+
+        audio_engine.set_output_volume(0.3).unwrap();
+        wait_until("the writer to refuse the volume", || {
+            app.db_writer.refused_writes() > refused_writes
+        });
+        drop(stalled_writer);
+
+        wait_until("the volume to be stored", || {
+            app.settings.audio_output_volume().unwrap() == 0.3
+        });
     }
 
     #[test]
@@ -809,9 +828,34 @@ pub(crate) mod tests {
         );
     }
 
+    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Holds the writer until the returned sender is dropped, then fills its queue.
+    fn stall_writer(db_writer: &Writer) -> mpsc::Sender<()> {
+        let (started, wait_for_start) = mpsc::channel();
+        let (release, stalled) = mpsc::channel::<()>();
+        db_writer
+            .write(move |_| {
+                started.send(()).unwrap();
+                let _ = stalled.recv();
+                Ok(())
+            })
+            .unwrap();
+        wait_for_start.recv().unwrap();
+        while db_writer.write(|_| Ok(())).is_ok() {}
+        release
+    }
+
     struct App {
         _dir: TempDir,
         store: Arc<Store>,
+        db_writer: Arc<Writer>,
         settings: Arc<Settings>,
         window: WebviewWindow<MockRuntime>,
     }
@@ -823,10 +867,11 @@ pub(crate) mod tests {
         let path = dir.path().join("streamline.db");
         let store = Arc::new(Store::new(1));
         let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+        let db_writer = Arc::new(Writer::spawn(streamline_db::open(&path).unwrap()));
         let settings = Arc::new(
             Settings::open(
                 Arc::clone(&store),
-                Arc::new(Writer::spawn(streamline_db::open(&path).unwrap())),
+                Arc::clone(&db_writer),
                 streamline_db::open(&path).unwrap(),
             )
             .unwrap(),
@@ -843,6 +888,7 @@ pub(crate) mod tests {
         App {
             _dir: dir,
             store,
+            db_writer,
             settings,
             window,
         }
@@ -883,6 +929,14 @@ pub(crate) mod tests {
     }
 
     impl App {
+        fn audio_engine(&self) -> Arc<AudioEngine> {
+            self.window
+                .state::<Option<Arc<AudioEngine>>>()
+                .inner()
+                .clone()
+                .unwrap()
+        }
+
         fn state(&self) -> Value {
             let messages = tokio::runtime::Builder::new_current_thread()
                 .build()

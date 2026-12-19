@@ -4923,6 +4923,7 @@ dependencies = [
  "streamline-db",
  "streamline-dev-inspect",
  "streamline-encode",
+ "streamline-library",
  "streamline-media",
  "streamline-stream",
  "streamline-test-servers",

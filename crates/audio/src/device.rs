@@ -167,6 +167,28 @@ pub fn list_output_devices(
         .collect())
 }
 
+/// Whether `device_id` names a host other than the chosen one, so it can't play there. Auto takes
+/// a device of any host. An id that is not a device id names no host, and opening it says so.
+#[cfg(target_os = "linux")]
+pub fn is_on_other_host(device_id: &str, host: AudioHost) -> bool {
+    let Ok(id) = DeviceId::from_str(device_id) else {
+        return false;
+    };
+    let chosen = match host {
+        AudioHost::Auto => return false,
+        AudioHost::PipeWire => HostId::PipeWire,
+        AudioHost::PulseAudio => HostId::PulseAudio,
+        AudioHost::Alsa => HostId::Alsa,
+    };
+    id.host() != chosen
+}
+
+/// Other platforms have a single host, and every choice gets it.
+#[cfg(not(target_os = "linux"))]
+pub fn is_on_other_host(_device_id: &str, _host: AudioHost) -> bool {
+    false
+}
+
 /// ALSA lists plugin PCMs next to the cards: `default`, `pulse`, `null` and more. SPK-02 measured
 /// the ones that go through a sound server as 170-frame bursts with an error flood at the start,
 /// so only the cards themselves are offered.
@@ -511,6 +533,7 @@ pub struct PreparedOutput {
     open_stream: OpenStream,
     buffer_frames: Option<u32>,
     device: String,
+    device_name: String,
     channels: cpal::ChannelCount,
     format: SampleFormat,
     host_fallback: Option<HostFallback>,
@@ -532,6 +555,7 @@ pub struct DeviceOutput {
     stream: Option<OpenStream>,
     /// The id of the device `stream` plays on.
     device_id: String,
+    device_name: String,
     buffer_frames: Option<u32>,
 }
 
@@ -544,6 +568,7 @@ impl DeviceOutput {
             xruns,
             stream: None,
             device_id: String::new(),
+            device_name: String::new(),
             buffer_frames: None,
         }
     }
@@ -572,15 +597,20 @@ impl DeviceOutput {
             .map_err(DeviceError::Open)?;
 
         open_stream.stream.play().map_err(DeviceError::Open)?;
+        let device_id = device.id().ok();
         let prepared = PreparedOutput {
             open_stream,
             buffer_frames: match buffer_size {
                 BufferSize::Fixed(frames) => Some(frames),
                 BufferSize::Default => None,
             },
-            device: device
-                .id()
-                .map_or_else(|_| String::new(), |id| id.to_string()),
+            device: device_id
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string),
+            device_name: device.description().map_or_else(
+                |_| device_id.map_or_else(String::new, |id| id.id().to_owned()),
+                |description| description.name().to_owned(),
+            ),
             channels: range.channels(),
             format: range.sample_format(),
             host_fallback,
@@ -607,6 +637,7 @@ impl DeviceOutput {
         );
         self.stream = Some(prepared.open_stream);
         self.device_id = prepared.device;
+        self.device_name = prepared.device_name;
     }
 
     pub fn close(&mut self) {
@@ -629,6 +660,11 @@ impl DeviceOutput {
     /// The id of the open device, as `list_output_devices` has it.
     pub fn device_id(&self) -> Option<&str> {
         self.stream.as_ref().map(|_| self.device_id.as_str())
+    }
+
+    /// The name of the open device, as `list_output_devices` has it.
+    pub fn device_name(&self) -> Option<&str> {
+        self.stream.as_ref().map(|_| self.device_name.as_str())
     }
 
     /// For fault injection: the open device fails like one that was unplugged. Its callbacks stop
@@ -1029,6 +1065,36 @@ mod tests {
         assert_eq!(fallback(AudioHost::PipeWire, PipeWire), None);
         assert_eq!(fallback(AudioHost::Alsa, Alsa), None);
         assert_eq!(fallback(AudioHost::Auto, Alsa), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chosen_host_takes_only_its_own_devices_and_auto_takes_any() {
+        let device = "pipewire:alsa_output.usb-headset.analog-stereo";
+
+        assert!(!is_on_other_host(device, AudioHost::Auto));
+        assert!(!is_on_other_host(device, AudioHost::PipeWire));
+        assert!(is_on_other_host(device, AudioHost::PulseAudio));
+        assert!(is_on_other_host(device, AudioHost::Alsa));
+        assert!(!is_on_other_host(
+            "pulseaudio:auto_null",
+            AudioHost::PulseAudio
+        ));
+        assert!(!is_on_other_host(
+            "alsa:plughw:CARD=PCH,DEV=0",
+            AudioHost::Alsa
+        ));
+        assert!(is_on_other_host(
+            "alsa:plughw:CARD=PCH,DEV=0",
+            AudioHost::PipeWire
+        ));
+    }
+
+    #[test]
+    fn an_id_that_is_not_a_device_id_is_on_no_other_host() {
+        for host in AudioHost::ALL {
+            assert!(!is_on_other_host("not a device id", host), "{host:?}");
+        }
     }
 
     fn block_of(left: f32, right: f32) -> Block {

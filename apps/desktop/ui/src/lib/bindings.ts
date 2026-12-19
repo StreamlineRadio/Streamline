@@ -78,6 +78,18 @@ export const commands = {
 	/** Reads an exported layout. The copy has new ids and is not saved yet. */
 	layoutImport: (json: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout>("layout_import", { json }, options),
 	/**
+	 * The output devices of the audio host in use. The null backend has none. Call it again to
+	 * refresh: the host tells nobody when a device comes or goes.
+	 */
+	outputDevices: (options?: InvokeOptions) => __TAURI_INVOKE<OutputDeviceView[]>("output_devices", undefined, options),
+	/**
+	 * Plays the output on the device with this id, from `output_devices`, and makes it the clock.
+	 * The next start opens it again. When it doesn't open, the output stays as it was.
+	 */
+	outputSelect: (deviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_select", { deviceId }, options),
+	/** Linear gain, from 0 to 1. Only the device gets it: the encoders don't. */
+	outputSetVolume: (volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_set_volume", { volume }, options),
+	/**
 	 * Stores a stream password under `secret_ref`, the key the encoder config refers to. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
 	 * then store again. On `keychainLocked` the password is in memory only, like after
@@ -466,6 +478,29 @@ export type OsInfo = {
 	arch: string,
 };
 
+export type OutputDeviceView = {
+	/**  Pass it to `output_select`. */
+	id: string,
+	name: string,
+	/**  The device the output opens when none was picked. */
+	isDefault: boolean,
+};
+
+export type OutputError = 
+/**  The app runs without an audio engine. */
+{ kind: "noEngine" } | 
+/**  The device isn't there. */
+{ kind: "notFound" } | 
+/**  The device can't play 48 kHz stereo. */
+{ kind: "unsupported" } | 
+/**  The device or the audio host failed. */
+{ kind: "failed"; message: string } | 
+/**
+ *  The output plays on the device, but the choice wasn't stored, so the next start doesn't
+ *  open it.
+ */
+{ kind: "notSaved"; message: string } | { kind: "invalid"; message: string };
+
 export type SavedEncoder = SavedEncoder_Serialize | SavedEncoder_Deserialize;
 
 export type SavedEncoder_Deserialize = {
@@ -511,6 +546,11 @@ export type SettingKey =
 "audio.bufferFrames" | 
 /**  The audio host on Linux, one of the [`AudioHost`] values. */
 "audio.host" | 
+/**
+ *  The id of the device the Local Output plays on, as the user picked it. Unset until they
+ *  pick one: the output then opens the default device of the audio host. Read-only here.
+ */
+"audio.outputDevice" | 
 /**
  *  `true` once the user opted in to the local file for stream passwords, `false` once they
  *  picked "Don't save". Unset until they're asked. Read-only here.

@@ -1633,15 +1633,16 @@ pub(crate) mod tests {
         let lifecycle = Lifecycle::new();
         let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
         let health = Arc::new(Health::new(Arc::clone(&store)));
-        let audio_engine = crate::start_audio(
+        let audio_engine = crate::audio::start(
             Ok(Backend::Null),
             AudioHost::Auto,
-            &lifecycle,
+            None,
             &store,
             &toasts,
             &health,
             crate::audio::silent_player(),
         );
+        crate::stop_audio_at_quit(&lifecycle, audio_engine.clone());
         let encoders = crate::start_encoders(
             &lifecycle,
             Encoders::new(

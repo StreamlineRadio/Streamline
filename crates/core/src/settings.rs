@@ -9,6 +9,9 @@
 //! [`crate::secrets::Secrets::choose_fallback`] owns it, because the answer also clears the
 //! stored passwords. Call [`Settings::reload`] after that changes it.
 //!
+//! `audio.outputDevice` is read-only for [`Settings::set`] too: the Local Output stores it with
+//! [`Settings::set_output_device`] once the device has opened.
+//!
 //! Stream passwords never go into settings.
 
 use std::ops::RangeInclusive;
@@ -28,7 +31,8 @@ pub const INSTANCE: &str = "host";
 /// How many frames the engine renders at a time.
 const BUFFER_FRAMES: RangeInclusive<i32> = 64..=1024;
 const DEFAULT_BUFFER_FRAMES: i32 = 256;
-const MAX_CLOCK_LENGTH: usize = 256;
+/// For `audio.clock` and `audio.outputDevice`, which hold device ids.
+const MAX_DEVICE_ID_LENGTH: usize = 256;
 /// The clock follows the Local Output device, and the timer takes over without one.
 const DEFAULT_CLOCK: &str = "auto";
 
@@ -43,6 +47,10 @@ pub enum SettingKey {
     /// The audio host on Linux, one of the [`AudioHost`] values.
     #[serde(rename = "audio.host")]
     AudioHost,
+    /// The id of the device the Local Output plays on, as the user picked it. Unset until they
+    /// pick one: the output then opens the default device of the audio host. Read-only here.
+    #[serde(rename = "audio.outputDevice")]
+    AudioOutputDevice,
     /// `true` once the user opted in to the local file for stream passwords, `false` once they
     /// picked "Don't save". Unset until they're asked. Read-only here.
     #[serde(rename = "secrets.fileFallback")]
@@ -133,10 +141,11 @@ impl From<streamline_db::Error> for SettingsError {
 }
 
 impl SettingKey {
-    const ALL: [SettingKey; 6] = [
+    const ALL: [SettingKey; 7] = [
         SettingKey::AudioClock,
         SettingKey::AudioBufferFrames,
         SettingKey::AudioHost,
+        SettingKey::AudioOutputDevice,
         SettingKey::SecretsFileFallback,
         SettingKey::UpdatesAutoCheck,
         SettingKey::UiSnapWindows,
@@ -148,6 +157,7 @@ impl SettingKey {
             SettingKey::AudioClock => "audio.clock",
             SettingKey::AudioBufferFrames => "audio.bufferFrames",
             SettingKey::AudioHost => "audio.host",
+            SettingKey::AudioOutputDevice => "audio.outputDevice",
             SettingKey::SecretsFileFallback => "secrets.fileFallback",
             SettingKey::UpdatesAutoCheck => "updates.autoCheck",
             SettingKey::UiSnapWindows => "ui.snapWindows",
@@ -156,7 +166,9 @@ impl SettingKey {
 
     fn field_type(self) -> FieldType {
         match self {
-            SettingKey::AudioClock | SettingKey::AudioHost => FieldType::String,
+            SettingKey::AudioClock | SettingKey::AudioHost | SettingKey::AudioOutputDevice => {
+                FieldType::String
+            }
             SettingKey::AudioBufferFrames => FieldType::Number,
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
@@ -172,7 +184,7 @@ impl SettingKey {
             SettingKey::AudioHost => {
                 Some(SettingValue::Text(AudioHost::default().as_str().to_owned()))
             }
-            SettingKey::SecretsFileFallback => None,
+            SettingKey::AudioOutputDevice | SettingKey::SecretsFileFallback => None,
             SettingKey::UpdatesAutoCheck | SettingKey::UiSnapWindows => {
                 Some(SettingValue::Bool(true))
             }
@@ -188,14 +200,17 @@ impl SettingKey {
             )))
         };
         match (self, value) {
-            (SettingKey::AudioClock, SettingValue::Text(clock)) => {
-                if (1..=MAX_CLOCK_LENGTH).contains(&clock.chars().count()) {
+            (
+                SettingKey::AudioClock | SettingKey::AudioOutputDevice,
+                SettingValue::Text(device_id),
+            ) => {
+                if (1..=MAX_DEVICE_ID_LENGTH).contains(&device_id.chars().count()) {
                     Ok(())
                 } else {
-                    invalid(&format!("1 to {MAX_CLOCK_LENGTH} characters"))
+                    invalid(&format!("1 to {MAX_DEVICE_ID_LENGTH} characters"))
                 }
             }
-            (SettingKey::AudioClock, _) => invalid("text"),
+            (SettingKey::AudioClock | SettingKey::AudioOutputDevice, _) => invalid("text"),
             (SettingKey::AudioBufferFrames, SettingValue::Integer(frames))
                 if BUFFER_FRAMES.contains(frames) =>
             {
@@ -230,7 +245,9 @@ impl SettingKey {
     /// The value a stored text stands for, if it fits.
     fn parse(self, stored: &str) -> Option<SettingValue> {
         let value = match self {
-            SettingKey::AudioClock | SettingKey::AudioHost => SettingValue::Text(stored.to_owned()),
+            SettingKey::AudioClock | SettingKey::AudioHost | SettingKey::AudioOutputDevice => {
+                SettingValue::Text(stored.to_owned())
+            }
             SettingKey::AudioBufferFrames => SettingValue::Integer(stored.parse().ok()?),
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
@@ -315,12 +332,37 @@ impl Settings {
         }
     }
 
+    /// The `audio.outputDevice` setting: `None` until the user picked a device.
+    pub fn audio_output_device(&self) -> Result<Option<String>, SettingsError> {
+        match self.get(SettingKey::AudioOutputDevice)? {
+            Some(SettingValue::Text(device_id)) => Ok(Some(device_id)),
+            None => Ok(None),
+            other => unreachable!("audio.outputDevice is text or unset, not {other:?}"),
+        }
+    }
+
     /// Stores and publishes the value, and waits for the commit. A full writer queue refuses
     /// the change. Blocks on the writer, so it never runs on the main thread or an async worker.
     pub fn set(&self, key: SettingKey, value: SettingValue) -> Result<(), SettingsError> {
-        if key == SettingKey::SecretsFileFallback {
+        if matches!(
+            key,
+            SettingKey::SecretsFileFallback | SettingKey::AudioOutputDevice
+        ) {
             return Err(SettingsError::ReadOnly(key.as_str().to_owned()));
         }
+        self.store(key, value)
+    }
+
+    /// Stores the device the Local Output plays on, like `set` does a value. Call it once the
+    /// device has opened.
+    pub fn set_output_device(&self, device_id: &str) -> Result<(), SettingsError> {
+        self.store(
+            SettingKey::AudioOutputDevice,
+            SettingValue::Text(device_id.to_owned()),
+        )
+    }
+
+    fn store(&self, key: SettingKey, value: SettingValue) -> Result<(), SettingsError> {
         key.check(&value)?;
         let _change = lock(&self.change);
         let stored = value.to_stored();
@@ -478,6 +520,7 @@ mod tests {
                 "audio.clock": "auto",
                 "audio.bufferFrames": 256,
                 "audio.host": "auto",
+                "audio.outputDevice": null,
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
                 "ui.snapWindows": true
@@ -503,6 +546,7 @@ mod tests {
             Some(SettingValue::Bool(true))
         );
         assert_eq!(settings.get(SettingKey::SecretsFileFallback).unwrap(), None);
+        assert_eq!(settings.audio_output_device().unwrap(), None);
     }
 
     #[test]
@@ -576,7 +620,7 @@ mod tests {
         let Fixture {
             store, settings, ..
         } = Fixture::new();
-        let too_long = "x".repeat(MAX_CLOCK_LENGTH + 1);
+        let too_long = "x".repeat(MAX_DEVICE_ID_LENGTH + 1);
         let refused = [
             (SettingKey::AudioBufferFrames, SettingValue::Integer(63)),
             (SettingKey::AudioBufferFrames, SettingValue::Integer(1025)),
@@ -677,6 +721,49 @@ mod tests {
     }
 
     #[test]
+    fn the_output_device_is_only_set_by_the_local_output_and_survives_a_restart() {
+        let fixture = Fixture::new();
+
+        let through_set = fixture.settings.set(
+            SettingKey::AudioOutputDevice,
+            text("pipewire:alsa_output.usb-headset.analog-stereo"),
+        );
+        fixture
+            .settings
+            .set_output_device("pulseaudio:auto_null")
+            .unwrap();
+
+        assert_eq!(
+            through_set,
+            Err(SettingsError::ReadOnly("audio.outputDevice".to_owned()))
+        );
+        assert_eq!(
+            published(&fixture.store)["audio.outputDevice"],
+            json!("pulseaudio:auto_null")
+        );
+        let (_store, settings) = fixture.restart();
+        assert_eq!(
+            settings.audio_output_device().unwrap().as_deref(),
+            Some("pulseaudio:auto_null")
+        );
+    }
+
+    #[test]
+    fn an_output_device_id_that_does_not_fit_is_refused_and_a_stored_one_is_ignored() {
+        let fixture = Fixture::new();
+
+        for device_id in [String::new(), "x".repeat(257)] {
+            assert!(matches!(
+                fixture.settings.set_output_device(&device_id),
+                Err(SettingsError::Invalid(_))
+            ));
+        }
+        fixture.write_row("audio.outputDevice", "");
+
+        assert_eq!(fixture.settings.audio_output_device().unwrap(), None);
+    }
+
+    #[test]
     fn the_file_fallback_shows_the_answer_the_secrets_stored() {
         let fixture = Fixture::new();
         let subscription = fixture.store.subscribe(QUEUE_CAPACITY);
@@ -712,6 +799,7 @@ mod tests {
         fixture.write_row("ui.snapWindows", "2");
         fixture.write_row("audio.clock", "");
         fixture.write_row("audio.host", "jack");
+        fixture.write_row("audio.outputDevice", "");
         fixture.write_row("secrets.fileFallback", "perhaps");
         fixture.write_row("firstRunComplete", "1");
 
@@ -723,6 +811,7 @@ mod tests {
                 "audio.clock": "auto",
                 "audio.bufferFrames": 256,
                 "audio.host": "auto",
+                "audio.outputDevice": null,
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
                 "ui.snapWindows": true

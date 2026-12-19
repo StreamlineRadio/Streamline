@@ -8,6 +8,7 @@ mod file_drop;
 mod ipc;
 mod layouts;
 mod lifecycle;
+mod local_output;
 mod native_quit;
 mod plugins;
 mod secrets;
@@ -26,7 +27,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use streamline_audio::backend::{Backend, UnknownBackend};
+use streamline_audio::backend::Backend;
 use streamline_core::dialogs::Dialogs;
 use streamline_core::health::Health;
 use streamline_core::layouts::{Layouts, SAVE_DEBOUNCE};
@@ -38,7 +39,7 @@ use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::quit::QuitConfirmation;
 use streamline_core::secrets::{OsKeychain, Secrets};
-use streamline_core::settings::{AudioHost, Settings};
+use streamline_core::settings::Settings;
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_db::Writer;
@@ -152,16 +153,20 @@ fn main() {
     .inspect_err(|err| tracing::error!(?err, "the deck did not start"))
     .ok();
     let audio_engine = deck.as_ref().and_then(|deck| {
-        start_audio(
+        audio::start(
             Backend::from_env(),
             settings.audio_host().expect("the settings load"),
-            &lifecycle,
+            settings
+                .audio_output_device()
+                .expect("the settings load")
+                .as_deref(),
             &store,
             &toasts,
             &health,
             deck.player(),
         )
     });
+    stop_audio_at_quit(&lifecycle, audio_engine.clone());
     let deck = deck
         .filter(|_| audio_engine.is_some())
         .map(|deck| start_deck(&lifecycle, deck, runtime.handle()));
@@ -266,26 +271,13 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-/// Starts the engine on the chosen audio host, and stops it at quit, after the encoders.
-fn start_audio(
-    backend: Result<Backend, UnknownBackend>,
-    host: AudioHost,
-    lifecycle: &Lifecycle,
-    store: &Arc<Store>,
-    toasts: &Arc<Toasts>,
-    health: &Health,
-    player: Arc<streamline_audio::player::PlayerHandle>,
-) -> Option<Arc<AudioEngine>> {
-    let audio_engine = audio::start(backend, host, None, store, toasts, health, player);
-    lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", {
-        let audio_engine = audio_engine.clone();
-        move || {
-            if let Some(audio_engine) = audio_engine {
-                audio_engine.stop();
-            }
+/// Stops the engine at quit, after the encoders.
+fn stop_audio_at_quit(lifecycle: &Lifecycle, audio_engine: Option<Arc<AudioEngine>>) {
+    lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", move || {
+        if let Some(audio_engine) = audio_engine {
+            audio_engine.stop();
         }
     });
-    audio_engine
 }
 
 /// Starts the deck, and stops it at quit with the modules, after the engine.
@@ -443,7 +435,7 @@ mod tests {
         let store = Arc::new(Store::new(1));
         audio::start(
             Ok(Backend::Null),
-            AudioHost::Auto,
+            streamline_core::settings::AudioHost::Auto,
             None,
             &store,
             &Arc::new(Toasts::new(Arc::clone(&store))),

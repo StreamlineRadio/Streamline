@@ -171,6 +171,28 @@ fn popout_window_cannot_drive_the_deck_yet() {
     }
 }
 
+const OUTPUT_COMMANDS: [&str; 3] = ["output_devices", "output_select", "output_set_volume"];
+
+#[test]
+fn main_window_drives_the_local_output() {
+    for command in OUTPUT_COMMANDS {
+        // The mock app has no engine, so the command itself fails, but the ACL lets it in.
+        let refused = invoke_from("main", command).expect_err(command);
+        assert!(!refused.to_string().contains("not allowed"), "{refused}");
+    }
+}
+
+#[test]
+fn popout_window_cannot_drive_the_local_output_yet() {
+    for command in OUTPUT_COMMANDS {
+        let denied = invoke_from("module-deck-1", command).expect_err(command);
+        assert!(
+            denied.to_string().contains("not allowed"),
+            "{command}: {denied}"
+        );
+    }
+}
+
 #[test]
 fn only_the_main_window_closes_toasts() {
     let denied = invoke_from("module-deck-1", "toast_close").expect_err("pop-out closed a toast");

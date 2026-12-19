@@ -1,0 +1,783 @@
+//! The Local Output (OUT-01): the device the engine's out plays on, which in Inc 1 is also the
+//! engine's clock. Its state is the `local-output` instance of `streamline:local-output@1`, which
+//! every Local Output window shows: Inc 1 has one output. The commands here list the devices,
+//! pick one and set the volume.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use specta::Type;
+use streamline_audio::clock::ClockState;
+use streamline_audio::device::{DeviceError, OutputDevice};
+use streamline_audio::sink::SinkError;
+use streamline_core::settings::Settings;
+use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_core::toasts::{Toast, ToastId, Toasts};
+use tauri::State;
+
+use crate::audio::AudioEngine;
+
+pub const INTERFACE: &str = "streamline:local-output@1";
+pub const INSTANCE: &str = "local-output";
+/// Like the setting that stores it.
+const MAX_DEVICE_ID_LENGTH: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    /// The device is open, and the engine follows it as its clock.
+    Open,
+    /// The device stopped playing, or the chosen one didn't open. The engine runs on the timer.
+    Missing,
+    /// No device is open and none was asked for: the null backend, or no device at all.
+    None,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Open => "open",
+            Status::Missing => "missing",
+            Status::None => "none",
+        }
+    }
+}
+
+/// What the store shows of the output. The engine keeps it with its output, so a device change
+/// and a look at the clock never cross.
+pub struct LocalOutput {
+    store: Arc<Store>,
+    toasts: Arc<Toasts>,
+    status: Status,
+    device_id: Option<String>,
+    device_name: Option<String>,
+    /// The device went missing while it played, so it plays again when it calls back again.
+    lost_while_open: bool,
+    missing_toast: Option<ToastId>,
+    volume: f32,
+}
+
+impl LocalOutput {
+    /// Registers the interface and publishes an output with no device, at full volume.
+    pub fn new(store: Arc<Store>, toasts: Arc<Toasts>) -> Self {
+        store.register_interface(
+            INTERFACE,
+            InterfaceSchema::new()
+                .field("deviceId", FieldType::String)
+                .field("deviceName", FieldType::String)
+                .field("status", FieldType::String)
+                .field("volume", FieldType::Number),
+        );
+        let local_output = Self {
+            store,
+            toasts,
+            status: Status::None,
+            device_id: None,
+            device_name: None,
+            lost_while_open: false,
+            missing_toast: None,
+            volume: 1.0,
+        };
+        local_output.publish();
+        local_output
+    }
+
+    /// The output plays on this device.
+    pub fn opened(&mut self, device_id: &str, device_name: &str) {
+        self.status = Status::Open;
+        self.device_id = Some(device_id.to_owned());
+        self.device_name = Some(device_name.to_owned());
+        self.lost_while_open = false;
+        self.close_missing_toast();
+        self.publish();
+    }
+
+    /// The output didn't open on `device_id`, or on the host's default device for `None`. The
+    /// caller tells the user why.
+    pub fn not_opened(&mut self, device_id: Option<&str>) {
+        self.status = if device_id.is_some() {
+            Status::Missing
+        } else {
+            Status::None
+        };
+        self.device_id = device_id.map(str::to_owned);
+        self.device_name = None;
+        self.lost_while_open = false;
+        self.publish();
+    }
+
+    /// Follows the clock: a device that is lost goes missing, with a toast, and one that calls
+    /// back again after a stall plays again. A device that reported an error stays lost until
+    /// another one opens.
+    pub fn check(&mut self, clock: &ClockState) {
+        match (self.status, clock.is_lost()) {
+            (Status::Open, true) => {
+                self.status = Status::Missing;
+                self.lost_while_open = true;
+                self.raise_missing_toast();
+                self.publish();
+            }
+            (Status::Missing, false) if self.lost_while_open => {
+                self.status = Status::Open;
+                self.lost_while_open = false;
+                self.close_missing_toast();
+                self.publish();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume;
+        self.publish();
+    }
+
+    fn raise_missing_toast(&mut self) {
+        let device = self
+            .device_name
+            .clone()
+            .or_else(|| self.device_id.clone())
+            .unwrap_or_default();
+        tracing::warn!(
+            device,
+            "the output device is missing, the engine runs on the timer"
+        );
+        self.missing_toast = Some(
+            self.toasts
+                .raise(Toast::warning("output_device_missing").param("device", device)),
+        );
+    }
+
+    fn close_missing_toast(&mut self) {
+        if let Some(toast_id) = self.missing_toast.take() {
+            self.toasts.close(toast_id, false);
+        }
+    }
+
+    fn publish(&self) {
+        let state = json!({
+            "deviceId": self.device_id,
+            "deviceName": self.device_name,
+            "status": self.status.as_str(),
+            "volume": self.volume,
+        });
+        let Value::Object(fields) = state else {
+            unreachable!("a JSON object")
+        };
+        self.store
+            .publish(INSTANCE, INTERFACE, fields)
+            .expect("the local output interface is registered with every field");
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputDeviceView {
+    /// Pass it to `output_select`.
+    pub id: String,
+    pub name: String,
+    /// The device the output opens when none was picked.
+    pub is_default: bool,
+}
+
+impl From<OutputDevice> for OutputDeviceView {
+    fn from(device: OutputDevice) -> Self {
+        Self {
+            id: device.id,
+            name: device.name,
+            is_default: device.is_default,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum OutputError {
+    /// The app runs without an audio engine.
+    NoEngine,
+    /// The device isn't there.
+    NotFound,
+    /// The device can't play 48 kHz stereo.
+    Unsupported,
+    /// The device or the audio host failed.
+    Failed {
+        message: String,
+    },
+    /// The output plays on the device, but the choice wasn't stored, so the next start doesn't
+    /// open it.
+    NotSaved {
+        message: String,
+    },
+    Invalid {
+        message: String,
+    },
+}
+
+impl From<SinkError> for OutputError {
+    fn from(err: SinkError) -> Self {
+        match err {
+            SinkError::Device(DeviceError::InvalidId(_) | DeviceError::NotFound(_)) => {
+                OutputError::NotFound
+            }
+            SinkError::Device(DeviceError::NoSupportedConfig) => OutputError::Unsupported,
+            SinkError::EngineStopped => OutputError::NoEngine,
+            other => OutputError::Failed {
+                message: other.to_string(),
+            },
+        }
+    }
+}
+
+/// The output devices of the audio host in use. The null backend has none. Call it again to
+/// refresh: the host tells nobody when a device comes or goes.
+#[tauri::command]
+pub async fn output_devices(
+    audio_engine: State<'_, Option<Arc<AudioEngine>>>,
+) -> Result<Vec<OutputDeviceView>, OutputError> {
+    let audio_engine = engine(&audio_engine)?;
+    blocking(move || {
+        let devices = audio_engine.output_devices().map_err(|err| {
+            tracing::warn!(%err, "the output devices could not be listed");
+            OutputError::Failed {
+                message: err.to_string(),
+            }
+        })?;
+        Ok(devices.into_iter().map(OutputDeviceView::from).collect())
+    })
+    .await
+}
+
+/// Held from opening a picked device until it is stored, so two quick picks are stored in the
+/// order they opened.
+static OUTPUT_PICK: Mutex<()> = Mutex::new(());
+
+/// Plays the output on the device with this id, from `output_devices`, and makes it the clock.
+/// The next start opens it again. When it doesn't open, the output stays as it was.
+#[tauri::command]
+pub async fn output_select(
+    audio_engine: State<'_, Option<Arc<AudioEngine>>>,
+    settings: State<'_, Arc<Settings>>,
+    device_id: String,
+) -> Result<(), OutputError> {
+    let audio_engine = engine(&audio_engine)?;
+    if device_id.is_empty() || device_id.chars().count() > MAX_DEVICE_ID_LENGTH {
+        return Err(OutputError::Invalid {
+            message: format!("a device id has 1 to {MAX_DEVICE_ID_LENGTH} characters"),
+        });
+    }
+    let settings = Arc::clone(&settings);
+    blocking(move || {
+        let _pick = OUTPUT_PICK.lock().unwrap_or_else(PoisonError::into_inner);
+        audio_engine.select_output(&device_id).map_err(|err| {
+            tracing::warn!(%err, device = device_id, "the picked output device did not open");
+            OutputError::from(err)
+        })?;
+        settings
+            .set_output_device(&device_id)
+            .map_err(|err| OutputError::NotSaved {
+                message: err.to_string(),
+            })
+    })
+    .await
+}
+
+/// Linear gain, from 0 to 1. Only the device gets it: the encoders don't.
+#[tauri::command]
+pub async fn output_set_volume(
+    audio_engine: State<'_, Option<Arc<AudioEngine>>>,
+    volume: f64,
+) -> Result<(), OutputError> {
+    let audio_engine = engine(&audio_engine)?;
+    if !(0.0..=1.0).contains(&volume) {
+        return Err(OutputError::Invalid {
+            message: "the volume is from 0 to 1".to_owned(),
+        });
+    }
+    blocking(move || audio_engine.set_output_volume(volume as f32)).await
+}
+
+fn engine(
+    audio_engine: &State<'_, Option<Arc<AudioEngine>>>,
+) -> Result<Arc<AudioEngine>, OutputError> {
+    audio_engine.inner().clone().ok_or(OutputError::NoEngine)
+}
+
+/// Listing and opening devices wait on the audio host, and the volume waits while a device opens.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .expect("the output work does not panic")
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::thread;
+    use std::time::Duration;
+
+    use serde_json::Value;
+    use streamline_audio::backend::Backend;
+    use streamline_audio::clock::EngineClock;
+    use streamline_audio::engine::Clock;
+    use streamline_core::health::Health;
+    use streamline_core::settings::AudioHost;
+    use streamline_core::store::{StoreEntry, StoreMessage};
+    use streamline_core::toasts;
+    use streamline_db::Writer;
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
+    use tauri::webview::InvokeRequest;
+    use tauri::{WebviewWindow, WebviewWindowBuilder};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::ipc::WEBVIEW_ORIGIN;
+
+    const FRAMES: u32 = 256;
+
+    struct Host {
+        store: Arc<Store>,
+        toasts: Arc<Toasts>,
+    }
+
+    fn host() -> Host {
+        let store = Arc::new(Store::new(1));
+        Host {
+            toasts: Arc::new(Toasts::new(Arc::clone(&store))),
+            store,
+        }
+    }
+
+    impl Host {
+        fn local_output(&self) -> LocalOutput {
+            LocalOutput::new(Arc::clone(&self.store), Arc::clone(&self.toasts))
+        }
+
+        fn entries(&self) -> Vec<StoreEntry> {
+            let messages = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(self.store.subscribe(1).messages());
+            match messages.into_iter().next() {
+                Some(StoreMessage::Snapshot { entries, .. }) => entries,
+                other => panic!("expected a snapshot, got {other:?}"),
+            }
+        }
+
+        fn state(&self) -> Value {
+            output_state(&self.entries())
+        }
+
+        fn open_toasts(&self) -> Vec<Value> {
+            self.entries()
+                .into_iter()
+                .find(|entry| entry.interface == toasts::INTERFACE)
+                .and_then(|entry| entry.state["open"].as_array().cloned())
+                .unwrap_or_default()
+        }
+    }
+
+    pub(crate) fn output_state(entries: &[StoreEntry]) -> Value {
+        entries
+            .iter()
+            .find(|entry| entry.instance == INSTANCE && entry.interface == INTERFACE)
+            .map(|entry| Value::Object(entry.state.clone()))
+            .expect("the local output is published")
+    }
+
+    /// A device that attached and has played a callback.
+    fn playing_clock() -> Arc<ClockState> {
+        let clock = ClockState::new();
+        clock.attach();
+        clock.advance(FRAMES);
+        clock
+    }
+
+    #[test]
+    fn a_new_output_has_no_device_and_full_volume() {
+        let host = host();
+
+        let _local_output = host.local_output();
+
+        assert_eq!(
+            host.state(),
+            json!({"deviceId": null, "deviceName": null, "status": "none", "volume": 1.0})
+        );
+    }
+
+    #[test]
+    fn an_open_device_shows_with_its_name() {
+        let host = host();
+        let mut local_output = host.local_output();
+
+        local_output.opened("pipewire:headphones", "Headphones");
+
+        assert_eq!(
+            host.state(),
+            json!({
+                "deviceId": "pipewire:headphones",
+                "deviceName": "Headphones",
+                "status": "open",
+                "volume": 1.0
+            })
+        );
+    }
+
+    #[test]
+    fn a_chosen_device_that_did_not_open_is_missing_and_the_default_is_no_device() {
+        let host = host();
+        let mut local_output = host.local_output();
+
+        local_output.not_opened(Some("pipewire:headphones"));
+        let with_a_chosen_device = host.state();
+        local_output.not_opened(None);
+
+        assert_eq!(with_a_chosen_device["status"], "missing");
+        assert_eq!(with_a_chosen_device["deviceId"], "pipewire:headphones");
+        assert_eq!(with_a_chosen_device["deviceName"], Value::Null);
+        assert_eq!(host.state()["status"], "none");
+        assert_eq!(host.state()["deviceId"], Value::Null);
+        assert!(host.open_toasts().is_empty(), "the caller says why");
+    }
+
+    #[test]
+    fn a_device_lost_while_it_plays_goes_missing_with_one_warning_that_names_it() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let clock = playing_clock();
+        local_output.opened("pipewire:headphones", "Headphones");
+        local_output.check(&clock);
+        assert_eq!(host.state()["status"], "open");
+
+        clock.lose();
+        local_output.check(&clock);
+        local_output.check(&clock);
+
+        assert_eq!(host.state()["status"], "missing");
+        assert_eq!(host.state()["deviceName"], "Headphones");
+        let open = host.open_toasts();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0]["kind"], "warning");
+        assert_eq!(open[0]["messageKey"], "output_device_missing");
+        assert_eq!(open[0]["params"], json!({"device": "Headphones"}));
+    }
+
+    #[test]
+    fn a_device_that_reported_an_error_stays_missing_when_it_calls_back() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let clock = playing_clock();
+        local_output.opened("pipewire:headphones", "Headphones");
+        clock.lose();
+        local_output.check(&clock);
+
+        clock.advance(FRAMES);
+        local_output.check(&clock);
+
+        assert_eq!(host.state()["status"], "missing");
+        assert_eq!(host.open_toasts().len(), 1);
+    }
+
+    /// q18: a device that stalled past the watchdog is picked back up when it calls back again.
+    #[test]
+    fn a_stalled_device_that_calls_back_again_plays_again_and_its_warning_closes() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let clock = playing_clock();
+        let mut engine_clock = EngineClock::new(Arc::clone(&clock));
+        engine_clock.wait();
+        local_output.opened("pipewire:headphones", "Headphones");
+
+        // No callback for longer than the 100 ms watchdog: the engine gives up on the device.
+        thread::sleep(Duration::from_millis(300));
+        engine_clock.wait();
+        local_output.check(&clock);
+        assert_eq!(host.state()["status"], "missing");
+        assert_eq!(host.open_toasts().len(), 1);
+
+        clock.advance(FRAMES);
+        local_output.check(&clock);
+
+        assert_eq!(host.state()["status"], "open");
+        assert_eq!(host.state()["deviceId"], "pipewire:headphones");
+        assert!(host.open_toasts().is_empty());
+    }
+
+    #[test]
+    fn a_chosen_device_that_never_opened_stays_missing_on_a_clock_that_is_not_lost() {
+        let host = host();
+        let mut local_output = host.local_output();
+
+        local_output.not_opened(Some("pipewire:headphones"));
+        local_output.check(&ClockState::new());
+
+        assert_eq!(host.state()["status"], "missing");
+    }
+
+    #[test]
+    fn another_device_after_a_loss_plays_and_the_warning_closes() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let clock = playing_clock();
+        local_output.opened("pipewire:headphones", "Headphones");
+        clock.lose();
+        local_output.check(&clock);
+
+        clock.attach();
+        local_output.opened("pipewire:speakers", "Speakers");
+        local_output.check(&clock);
+
+        assert_eq!(host.state()["status"], "open");
+        assert_eq!(host.state()["deviceName"], "Speakers");
+        assert!(host.open_toasts().is_empty());
+    }
+
+    #[test]
+    fn the_warning_has_its_text_in_every_language() {
+        for messages in [
+            include_str!("../../ui/messages/en.json"),
+            include_str!("../../ui/messages/nl.json"),
+        ] {
+            let messages: Value = serde_json::from_str(messages).unwrap();
+            let message = messages["output_device_missing"].as_str().unwrap();
+            assert!(message.contains("{device}"), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_volume_is_published() {
+        let host = host();
+        let mut local_output = host.local_output();
+
+        local_output.set_volume(0.25);
+
+        assert_eq!(host.state()["volume"], 0.25);
+    }
+
+    #[test]
+    fn a_device_that_is_not_there_or_cannot_play_48_khz_has_its_own_error() {
+        let errors = [
+            SinkError::Device(DeviceError::NotFound("pipewire:gone".to_owned())),
+            SinkError::Device(DeviceError::InvalidId("gone".to_owned())),
+            SinkError::Device(DeviceError::NoSupportedConfig),
+            SinkError::EngineStopped,
+            SinkError::Device(DeviceError::NullBackend),
+        ];
+
+        let kinds: Vec<_> = errors.into_iter().map(OutputError::from).collect();
+
+        assert_eq!(
+            kinds,
+            [
+                OutputError::NotFound,
+                OutputError::NotFound,
+                OutputError::Unsupported,
+                OutputError::NoEngine,
+                OutputError::Failed {
+                    message: "the null backend has no output devices".to_owned()
+                },
+            ]
+        );
+    }
+
+    struct App {
+        _dir: TempDir,
+        store: Arc<Store>,
+        settings: Arc<Settings>,
+        window: WebviewWindow<MockRuntime>,
+    }
+
+    fn app_with(
+        audio_engine: impl FnOnce(&Arc<Store>, &Arc<Toasts>) -> Option<Arc<AudioEngine>>,
+    ) -> App {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streamline.db");
+        let store = Arc::new(Store::new(1));
+        let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+        let settings = Arc::new(
+            Settings::open(
+                Arc::clone(&store),
+                Arc::new(Writer::spawn(streamline_db::open(&path).unwrap())),
+                streamline_db::open(&path).unwrap(),
+            )
+            .unwrap(),
+        );
+        let app = mock_builder()
+            .manage(audio_engine(&store, &toasts))
+            .manage(Arc::clone(&settings))
+            .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
+            .build(mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview builds");
+        App {
+            _dir: dir,
+            store,
+            settings,
+            window,
+        }
+    }
+
+    fn null_engine_app() -> App {
+        app_with(|store, toasts| {
+            crate::audio::start(
+                Ok(Backend::Null),
+                AudioHost::Auto,
+                None,
+                store,
+                toasts,
+                &Health::new(Arc::clone(store)),
+                crate::audio::silent_player(),
+            )
+        })
+    }
+
+    /// The reply as the webview gets it, success or error.
+    fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, args: Value) -> Value {
+        let reply = get_ipc_response(
+            window,
+            InvokeRequest {
+                cmd: command.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: WEBVIEW_ORIGIN.parse().expect("valid url"),
+                body: InvokeBody::Json(args),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        );
+        match reply {
+            Ok(body) => body.deserialize().expect("a JSON reply"),
+            Err(err) => err,
+        }
+    }
+
+    impl App {
+        fn state(&self) -> Value {
+            let messages = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(self.store.subscribe(1).messages());
+            match messages.into_iter().next() {
+                Some(StoreMessage::Snapshot { entries, .. }) => output_state(&entries),
+                other => panic!("expected a snapshot, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_null_backend_lists_no_devices_and_opens_none() {
+        let app = null_engine_app();
+
+        let devices = invoke(&app.window, "output_devices", json!({}));
+        let picked = invoke(
+            &app.window,
+            "output_select",
+            json!({"deviceId": "pipewire:headphones"}),
+        );
+
+        assert_eq!(devices, json!([]));
+        assert_eq!(
+            picked,
+            json!({"kind": "failed", "message": "the null backend has no output devices"})
+        );
+        assert_eq!(app.state()["status"], "none");
+        assert_eq!(app.settings.audio_output_device().unwrap(), None);
+    }
+
+    #[test]
+    fn without_an_engine_every_command_says_so() {
+        let app = app_with(|_, _| None);
+
+        for (command, args) in [
+            ("output_devices", json!({})),
+            ("output_select", json!({"deviceId": "pipewire:headphones"})),
+            ("output_set_volume", json!({"volume": 0.5})),
+        ] {
+            assert_eq!(
+                invoke(&app.window, command, args),
+                json!({"kind": "noEngine"}),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_device_id_that_is_empty_or_too_long_is_refused_before_the_host_is_asked() {
+        let app = null_engine_app();
+
+        for device_id in [String::new(), "x".repeat(257)] {
+            let refused = invoke(&app.window, "output_select", json!({"deviceId": device_id}));
+            assert_eq!(refused["kind"], "invalid", "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_webview_sets_the_volume_and_the_store_shows_it() {
+        let app = null_engine_app();
+
+        let set = invoke(&app.window, "output_set_volume", json!({"volume": 0.5}));
+
+        assert_eq!(set, Value::Null);
+        assert_eq!(app.state()["volume"], 0.5);
+    }
+
+    #[test]
+    fn a_volume_outside_0_to_1_is_refused_and_changes_nothing() {
+        let app = null_engine_app();
+
+        for volume in [json!(-0.1), json!(1.5)] {
+            let refused = invoke(&app.window, "output_set_volume", json!({"volume": volume}));
+            assert_eq!(refused["kind"], "invalid", "{refused}");
+        }
+        assert_eq!(app.state()["volume"], 1.0);
+    }
+
+    /// Opens the default device of the host, at a volume of 0.
+    #[test]
+    #[ignore = "needs an audio device: run with --ignored"]
+    fn real_device_a_picked_device_plays_and_is_stored_for_the_next_start() {
+        let app = app_with(|store, toasts| {
+            crate::audio::start(
+                Ok(Backend::Device),
+                AudioHost::Auto,
+                None,
+                store,
+                toasts,
+                &Health::new(Arc::clone(store)),
+                crate::audio::silent_player(),
+            )
+        });
+        assert_eq!(
+            invoke(&app.window, "output_set_volume", json!({"volume": 0.0})),
+            Value::Null
+        );
+        let devices = invoke(&app.window, "output_devices", json!({}));
+        let default = devices
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|device| device["isDefault"] == true)
+            .expect("a default device")
+            .clone();
+
+        let picked = invoke(
+            &app.window,
+            "output_select",
+            json!({"deviceId": default["id"]}),
+        );
+
+        assert_eq!(picked, Value::Null);
+        assert_eq!(app.state()["status"], "open");
+        assert_eq!(app.state()["deviceId"], default["id"]);
+        assert_eq!(app.state()["deviceName"], default["name"]);
+        assert_eq!(
+            app.settings.audio_output_device().unwrap().as_deref(),
+            default["id"].as_str()
+        );
+    }
+}

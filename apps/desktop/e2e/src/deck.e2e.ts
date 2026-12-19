@@ -12,6 +12,17 @@ const STATE_TIMEOUT_MS = 10_000;
 const DECK_INTERFACE = 'streamline:deck@1';
 const SONG_SECONDS = 30;
 const FADE_OUT_SECONDS = 3;
+const SEEK_BAR = 'input[aria-label="Position in the song"]';
+/** The values WebDriver gives these keys. */
+const KEYS = { left: '\uE012', right: '\uE014' };
+const KEY_SEEK_SECONDS = 5;
+const KEY_SEEK_SONG_SECONDS = 14;
+/** How far from where a seek was asked the deck may be, in seconds, to be there. */
+const SEEK_TOLERANCE = 0.15;
+/** A seek of a playing deck lands a moment after the deck's position was read, so it can land a little short. */
+const SEEK_PLAYING_SLACK = 0.5;
+/** Shorter than the time the song needs to play 5 seconds on its own. */
+const SEEK_PLAYING_TIMEOUT_MS = 2_000;
 
 /** The text of a time display, such as `-0:02.6`, in seconds. */
 const seconds = (display: string): number => {
@@ -277,5 +288,80 @@ describe('the deck in the app', () => {
 		await loadFile(await dropSong('fourth.wav', SONG_SECONDS), true);
 
 		await waitUntil('the fourth song to play', () => isPlayingSong('fourth'));
+	});
+
+	describe('the arrow keys on the seek bar', () => {
+		const position = async () => Number((await deckState()).position);
+
+		/** Presses the key on the seek bar, and waits until the deck has gone to `expected`. */
+		const pressAndWaitFor = async (key: string, expected: number) => {
+			await app.ui.type(SEEK_BAR, key);
+			await waitUntil(
+				`the deck to be at ${expected} s`,
+				async () => Math.abs((await position()) - expected) < SEEK_TOLERANCE
+			);
+		};
+
+		before(async () => {
+			await clickButton('Pause');
+			await waitUntil('the deck to pause', async () => (await deckState()).isPlaying === false);
+			await loadFile(await dropSong('seek-keys.wav', KEY_SEEK_SONG_SECONDS), false);
+			await waitUntil('the song for the keys', async () => (await currentTitle()) === 'seek-keys');
+			assert.equal(await position(), 0);
+		});
+
+		it('seeks 5 seconds on with ArrowRight and stops at the end of the song', async () => {
+			await pressAndWaitFor(KEYS.right, KEY_SEEK_SECONDS);
+			await waitForText('deck-position', /^0:05\.0$/);
+			await pressAndWaitFor(KEYS.right, 2 * KEY_SEEK_SECONDS);
+			await pressAndWaitFor(KEYS.right, KEY_SEEK_SONG_SECONDS);
+
+			assert.equal((await deckState()).isPlaying, false);
+			assert.equal(await currentTitle(), 'seek-keys');
+		});
+
+		it('seeks 5 seconds back with ArrowLeft and stops at the start of the song', async () => {
+			await pressAndWaitFor(KEYS.left, KEY_SEEK_SONG_SECONDS - KEY_SEEK_SECONDS);
+			await pressAndWaitFor(KEYS.left, KEY_SEEK_SONG_SECONDS - 2 * KEY_SEEK_SECONDS);
+			await pressAndWaitFor(KEYS.left, 0);
+
+			assert.equal((await deckState()).isPlaying, false);
+		});
+
+		it('keeps the role, the minimum, the maximum and the value of the slider', async () => {
+			await pressAndWaitFor(KEYS.right, KEY_SEEK_SECONDS);
+
+			const slider = await app.ui.executeScript<Record<string, string>>(
+				`const bar = document.querySelector(arguments[0]);
+				return { type: bar.type, min: bar.min, max: bar.max, value: bar.value };`,
+				SEEK_BAR
+			);
+			assert.deepEqual(
+				{ type: slider.type, min: slider.min, max: Number(slider.max) },
+				{ type: 'range', min: '0', max: KEY_SEEK_SONG_SECONDS }
+			);
+			assert.ok(Math.abs(Number(slider.value) - KEY_SEEK_SECONDS) < SEEK_TOLERANCE);
+		});
+
+		it('keeps a playing deck playing after the seek', async () => {
+			await pressAndWaitFor(KEYS.left, 0);
+			await clickButton('Play');
+			await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);
+
+			const before = await position();
+
+			await app.ui.type(SEEK_BAR, KEYS.right);
+
+			await waitUntil(
+				'the seek, which is faster than the song plays',
+				async () => (await position()) >= before + KEY_SEEK_SECONDS - SEEK_PLAYING_SLACK,
+				SEEK_PLAYING_TIMEOUT_MS
+			);
+			assert.equal((await deckState()).isPlaying, true);
+			const seeked = await position();
+			await waitUntil('the song to play on', async () => (await position()) > seeked);
+			assert.equal(await currentTitle(), 'seek-keys');
+			await clickButton('Pause');
+		});
 	});
 });

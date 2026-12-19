@@ -50,6 +50,8 @@
 	const FADE_TICK_MS = 50;
 	/** How long after the end of a fade the deck may keep playing before it is shown playing on. */
 	const FADE_GRACE_MS = 1000;
+	/** How far ArrowLeft and ArrowRight seek the song, in seconds. */
+	const KEY_SEEK_SECONDS = 5;
 
 	/** Where the position slider was dragged to, until the deck has gone there. */
 	let seekPreview = $state<number | null>(null);
@@ -141,6 +143,13 @@
 				seekAsked = false;
 			}
 		});
+	}
+
+	function seekByKey(event: KeyboardEvent) {
+		if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+		event.preventDefault();
+		const step = event.key === 'ArrowRight' ? KEY_SEEK_SECONDS : -KEY_SEEK_SECONDS;
+		seek(Math.min(duration, Math.max(0, position + step)));
 	}
 
 	function preview(seconds: number) {
@@ -235,6 +244,7 @@
 					disabled={song === null || duration === 0}
 					aria-label={m.deck_seek()}
 					class="min-w-0 flex-1 accent-secondary-500 disabled:opacity-40"
+					onkeydown={seekByKey}
 					oninput={(event) => preview(sliderValue(event))}
 					onchange={(event) => seek(sliderValue(event))}
 				/>

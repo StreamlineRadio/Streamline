@@ -213,6 +213,146 @@ describe('Deck', () => {
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
 	});
 
+	describe('the arrow keys on the position slider', () => {
+		const slider = () => screen.getByRole('slider', { name: 'Position in the song' });
+		const press = (key: string, init: KeyboardEventInit = {}) =>
+			fireEvent.keyDown(slider(), { key, ...init });
+
+		it('seeks 5 seconds on with ArrowRight and 5 seconds back with ArrowLeft', async () => {
+			const { onseek, rerender } = renderDeck(loaded);
+
+			await press('ArrowRight');
+			expect(onseek).toHaveBeenLastCalledWith(70.4);
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('1:10.4');
+
+			await rerender({ deck: { ...loaded, position: 70.4 } });
+			await press('ArrowLeft');
+			expect(onseek).toHaveBeenLastCalledWith(65.4);
+			expect(onseek).toHaveBeenCalledTimes(2);
+		});
+
+		it('keeps the slider from also stepping by its own 0.1 seconds', async () => {
+			renderDeck(loaded);
+
+			const wasNotPrevented = await press('ArrowRight');
+
+			expect(wasNotPrevented).toBe(false);
+		});
+
+		it('stops at the start of the song', async () => {
+			const { onseek } = renderDeck({ ...loaded, position: 3 });
+
+			await press('ArrowLeft');
+
+			expect(onseek).toHaveBeenCalledExactlyOnceWith(0);
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+		});
+
+		it('stops at the end of the song', async () => {
+			const { onseek } = renderDeck({ ...loaded, position: 177 });
+
+			await press('ArrowRight');
+
+			expect(onseek).toHaveBeenCalledExactlyOnceWith(180);
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('3:00.0');
+		});
+
+		it('goes on from where the last seek was asked to go until the deck has gone there', async () => {
+			const { onseek, rerender } = renderDeck(loaded);
+
+			await press('ArrowRight');
+			await rerender({ deck: { ...loaded, position: 66 } });
+			await press('ArrowRight');
+
+			expect(onseek).toHaveBeenNthCalledWith(1, 70.4);
+			expect(onseek).toHaveBeenNthCalledWith(2, 75.4);
+		});
+
+		it('seeks again for every press of a key that is held down', async () => {
+			const { onseek } = renderDeck({ ...loaded, position: 10 });
+
+			await press('ArrowRight');
+			await press('ArrowRight', { repeat: true });
+			await press('ArrowRight', { repeat: true });
+
+			expect(onseek.mock.calls).toEqual([[15], [20], [25]]);
+		});
+
+		it('seeks 5 seconds with Shift held too', async () => {
+			const { onseek } = renderDeck({ ...loaded, position: 65 });
+
+			await press('ArrowLeft', { shiftKey: true });
+
+			expect(onseek).toHaveBeenCalledExactlyOnceWith(60);
+		});
+
+		it('follows the deck again once it has gone there', async () => {
+			const { rerender } = renderDeck(loaded);
+			await press('ArrowRight');
+
+			await rerender({ deck: { ...loaded, isPlaying: true, position: 70.5 } });
+			await rerender({ deck: { ...loaded, isPlaying: true, position: 72 } });
+
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('1:12.0');
+		});
+
+		it('shows the deck again when the seek failed', async () => {
+			renderDeck(loaded, { onseek: vi.fn().mockRejectedValue(new Error('refused')) });
+
+			await press('ArrowRight');
+
+			await vi.waitFor(() =>
+				expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4')
+			);
+		});
+
+		it.each([
+			['a playing', true],
+			['a paused', false]
+		])('does not play or pause %s deck', async (_name, isPlaying) => {
+			const { onplay, onpause } = renderDeck({ ...loaded, isPlaying });
+
+			await press('ArrowRight');
+			await press('ArrowLeft');
+
+			expect(onplay).not.toHaveBeenCalled();
+			expect(onpause).not.toHaveBeenCalled();
+		});
+
+		it('keeps the slider role, and its minimum, maximum and value', async () => {
+			const { rerender } = renderDeck(loaded);
+			await press('ArrowRight');
+
+			expect(slider()).toHaveAttribute('min', '0');
+			expect(slider()).toHaveAttribute('max', '180');
+			expect(slider()).toHaveValue('70.4');
+
+			await rerender({ deck: { ...loaded, position: 70.4 } });
+			expect(slider()).toHaveValue('70.4');
+		});
+
+		it('leaves the other keys to the slider', async () => {
+			const { onseek } = renderDeck(loaded);
+
+			for (const key of ['ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']) {
+				const wasNotPrevented = await press(key);
+				expect(wasNotPrevented, key).toBe(true);
+			}
+
+			expect(onseek).not.toHaveBeenCalled();
+		});
+
+		it('seeks while the song fades out', async () => {
+			vi.useFakeTimers();
+			const { onseek } = renderDeck({ ...loaded, isPlaying: true });
+			await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+
+			await press('ArrowRight');
+
+			expect(onseek).toHaveBeenCalledExactlyOnceWith(70.4);
+		});
+	});
+
 	describe('while it fades out', () => {
 		const playing: DeckState = { ...loaded, isPlaying: true };
 

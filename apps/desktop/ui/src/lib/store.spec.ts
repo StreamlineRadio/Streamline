@@ -83,6 +83,17 @@ describe('HostStore', () => {
 		expect(storeAck).toHaveBeenCalledExactlyOnceWith('messages');
 	});
 
+	it('lists the state of every instance of an interface', async () => {
+		const store = new HostStore();
+		await store.connect();
+		const instancesOf = () => store.instances(DIALOGS);
+		expect(instancesOf()).toEqual([]);
+
+		lastSubscription().onMessage.onmessage([snapshot(1, [{ id: 0 }])]);
+
+		expect(instancesOf()).toEqual([{ open: [{ id: 0 }] }]);
+	});
+
 	it('subscribes again instead of acknowledging when a batch leaves a gap', async () => {
 		const store = new HostStore();
 		await store.connect();

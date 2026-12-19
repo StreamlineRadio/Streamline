@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render } from '@testing-library/svelte';
+import { render, within } from '@testing-library/svelte';
 import StatusBar from './StatusBar.svelte';
 
 describe('StatusBar', () => {
@@ -102,5 +102,193 @@ describe('StatusBar', () => {
 		expect(getByText('12:00:00')).toBeTruthy();
 		await vi.advanceTimersByTimeAsync(1000);
 		expect(getByText('12:00:01')).toBeTruthy();
+	});
+
+	describe('the master level', () => {
+		it('shows the master level it is given', () => {
+			const { getByRole } = render(StatusBar, { version: '1.2.3', masterLevel: [0.5, 0.25] });
+
+			expect(getByRole('meter', { name: 'Master level' })).toHaveAttribute('aria-valuenow', '-6');
+		});
+
+		it('shows silence until it has a level', () => {
+			const { getByRole } = render(StatusBar, { version: '1.2.3' });
+
+			expect(getByRole('meter', { name: 'Master level' })).toHaveAttribute('aria-valuenow', '-60');
+		});
+
+		it('follows the level as it changes', async () => {
+			const { getByRole, rerender } = render(StatusBar, { version: '1.2.3', masterLevel: [1, 1] });
+
+			await rerender({ masterLevel: [0.1, 0.05] });
+
+			expect(getByRole('meter')).toHaveAttribute('aria-valuenow', '-20');
+		});
+	});
+
+	describe('the render load', () => {
+		it('shows the render load rounded to a whole percent', () => {
+			const { getByText } = render(StatusBar, { version: '1.2.3', renderLoad: 36.6 });
+
+			expect(getByText('Load: 37%')).toBeTruthy();
+		});
+
+		it('shows a load above 100 % as it is, since the engine then falls behind', () => {
+			const { getByText } = render(StatusBar, { version: '1.2.3', renderLoad: 250 });
+
+			expect(getByText('Load: 250%')).toBeTruthy();
+		});
+
+		it('shows no more than 999 % of load or CPU', () => {
+			const { getByText } = render(StatusBar, {
+				version: '1.2.3',
+				renderLoad: 12_345,
+				cpuUsage: 5_000
+			});
+
+			expect(getByText('Load: 999%')).toBeTruthy();
+			expect(getByText('CPU: 999%')).toBeTruthy();
+		});
+
+		it('hides the load when it is not given', () => {
+			const { queryByText } = render(StatusBar, { version: '1.2.3' });
+
+			expect(queryByText(/Load:/)).toBeNull();
+		});
+	});
+
+	describe('the health warning', () => {
+		const WARNING = 'Something went wrong in the last 60 seconds';
+
+		it('shows no warning while nothing went wrong', () => {
+			const { queryByRole, queryByText } = render(StatusBar, { version: '1.2.3' });
+
+			expect(queryByRole('button', { name: WARNING })).toBeNull();
+			expect(queryByRole('tooltip')).toBeNull();
+			expect(queryByText(WARNING)).toBeNull();
+		});
+
+		it('shows a warning icon with a tooltip that says what went wrong', () => {
+			const { getByRole } = render(StatusBar, {
+				version: '1.2.3',
+				warning: true,
+				problems: [{ kind: 'lateBlocks', count: 3 }]
+			});
+
+			const icon = getByRole('button', { name: WARNING });
+			const tooltip = getByRole('tooltip');
+			expect(icon).toHaveAttribute('aria-describedby', tooltip.id);
+			expect(within(tooltip).getByText(WARNING)).toBeTruthy();
+			expect(within(tooltip).getByText('3 late audio blocks')).toBeTruthy();
+		});
+
+		it('lists every kind of problem it is given, in that order', () => {
+			const { getByRole } = render(StatusBar, {
+				version: '1.2.3',
+				warning: true,
+				problems: [
+					{ kind: 'lateBlocks', count: 1 },
+					{ kind: 'deviceUnderruns', count: 2 },
+					{ kind: 'encoderDropoutsPcm', count: 4800 },
+					{ kind: 'encoderDropoutsNet', count: 1200 },
+					{ kind: 'bufferingEvents', count: 1 }
+				]
+			});
+
+			const lines = within(getByRole('tooltip'))
+				.getAllByRole('listitem')
+				.map((line) => line.textContent);
+			expect(lines).toEqual([
+				'1 late audio block',
+				'2 output underruns',
+				'4800 audio frames dropped by an encoder',
+				'1200 bytes dropped on the way to a server',
+				'1 stream outage that skipped audio'
+			]);
+		});
+
+		it('says only that something went wrong when it has no list to show', () => {
+			const { getByRole, queryAllByRole } = render(StatusBar, { version: '1.2.3', warning: true });
+
+			expect(within(getByRole('tooltip')).getByText(WARNING)).toBeTruthy();
+			expect(queryAllByRole('listitem')).toHaveLength(0);
+		});
+
+		it('takes the warning away when the problems are gone', async () => {
+			const { queryByRole, rerender } = render(StatusBar, {
+				version: '1.2.3',
+				warning: true,
+				problems: [{ kind: 'deviceUnderruns', count: 1 }]
+			});
+
+			await rerender({ warning: false, problems: [] });
+
+			expect(queryByRole('button', { name: WARNING })).toBeNull();
+			expect(queryByRole('tooltip')).toBeNull();
+		});
+
+		it('draws the tooltip over the window, out of the layout of the bar', () => {
+			const { getByRole } = render(StatusBar, { version: '1.2.3', warning: true });
+
+			expect(getByRole('tooltip')).toHaveClass('absolute');
+		});
+	});
+
+	describe('keeping every item in its place (class checks only, jsdom has no layout)', () => {
+		const slot = (container: HTMLElement, name: string) =>
+			container.querySelector<HTMLElement>(`[data-slot="${name}"]`)!;
+
+		it('reserves the room of the longest value for CPU, load and the clock', () => {
+			const { container } = render(StatusBar, { version: '1.2.3', cpuUsage: 1, renderLoad: 2 });
+
+			expect(slot(container, 'cpu').dataset.widest).toBe('CPU: 999%');
+			expect(slot(container, 'load').dataset.widest).toBe('Load: 999%');
+			expect(slot(container, 'clock').dataset.widest).toBe('00:00:00');
+		});
+
+		it('keeps the CPU and load slots, empty, while there is no value yet', () => {
+			const { container } = render(StatusBar, { version: '1.2.3' });
+
+			expect(slot(container, 'cpu').textContent).toBe('');
+			expect(slot(container, 'load').textContent).toBe('');
+		});
+
+		it('keeps the same elements when the values change', async () => {
+			const { container, rerender } = render(StatusBar, {
+				version: '1.2.3',
+				cpuUsage: 9,
+				renderLoad: 9
+			});
+			const before = ['cpu', 'load', 'clock', 'warning', 'encoders'].map((name) =>
+				slot(container, name)
+			);
+
+			expect(before.every(Boolean)).toBe(true);
+
+			await rerender({
+				cpuUsage: 100,
+				renderLoad: 100,
+				warning: true,
+				problems: [{ kind: 'lateBlocks', count: 1 }],
+				encoderStatuses: [{ status: 'streaming' }, { status: 'streaming' }],
+				onAir: true
+			});
+
+			const after = ['cpu', 'load', 'clock', 'warning', 'encoders'].map((name) =>
+				slot(container, name)
+			);
+			after.forEach((element, index) => expect(element).toBe(before[index]));
+		});
+
+		it('gives the warning slot the same size with and without a warning', async () => {
+			const { container, rerender } = render(StatusBar, { version: '1.2.3' });
+			const sizeClasses = () => slot(container, 'warning').className;
+			const withoutWarning = sizeClasses();
+
+			await rerender({ warning: true });
+
+			expect(sizeClasses()).toBe(withoutWarning);
+			expect(slot(container, 'warning')).toHaveClass('size-4');
+		});
 	});
 });

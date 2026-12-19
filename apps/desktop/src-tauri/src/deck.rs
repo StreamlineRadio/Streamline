@@ -216,15 +216,26 @@ struct PendingLoad {
     /// The library song it loads, from when it is asked for. `None` for a dropped file until its
     /// song is looked up, and for a file that is not in the library.
     song_id: Option<String>,
+    /// The dropped file it loads, from when it is asked for. `None` for a library song.
+    path: Option<PathBuf>,
     /// What the deck loads, with the id `Deck::load` gave it. `None` while the tags are read.
     sent: Option<(u64, Load)>,
 }
 
 struct LoadedSong {
+    path: PathBuf,
     song: CurrentSong,
     duration_sec: Option<f64>,
     /// The song is to play, but newer loads come first: it plays when they all fail.
     plays_if_loads_fail: bool,
+}
+
+/// The songs in a deck: library songs by id, and files by path. A file dropped on the deck keeps
+/// no id, also once the library has it.
+#[derive(Debug, Default, PartialEq)]
+pub struct DeckSongs {
+    pub song_ids: Vec<String>,
+    pub paths: Vec<PathBuf>,
 }
 
 pub struct DeckControl {
@@ -264,7 +275,9 @@ struct LoadRequest {
 }
 
 impl LoadRequest {
-    fn load_song(self, song_id: &str) -> Result<(), DeckError> {
+    /// Notes in the deck's place for the load what it is going to load, so the deck can tell
+    /// while it looks the song up.
+    fn note(&self, note: impl FnOnce(&mut PendingLoad)) {
         if let Some(pending) = self
             .control
             .lock()
@@ -272,8 +285,12 @@ impl LoadRequest {
             .iter_mut()
             .find(|load| load.request_id == self.id)
         {
-            pending.song_id = Some(song_id.to_owned());
+            note(pending);
         }
+    }
+
+    fn load_song(self, song_id: &str) -> Result<(), DeckError> {
+        self.note(|pending| pending.song_id = Some(song_id.to_owned()));
         let song = songs::get(&self.control.library(), song_id)
             .map_err(db_error)?
             .ok_or(DeckError::UnknownSong)?;
@@ -282,6 +299,7 @@ impl LoadRequest {
 
     /// A dropped file that is in the library loads as that song, with its tags and seek points.
     fn load_file(self, path: &Path) -> Result<(), DeckError> {
+        self.note(|pending| pending.path = Some(path.to_path_buf()));
         let library_song = match path.to_str() {
             Some(path) => songs::get_by_path(&self.control.library(), path).map_err(db_error)?,
             None => None,
@@ -399,18 +417,27 @@ impl DeckControl {
         Arc::clone(&self.player)
     }
 
-    /// The library songs that are in the deck or on their way into it.
-    pub fn song_ids(&self) -> Vec<String> {
+    /// The songs that are in the deck or on their way into it.
+    pub fn songs(&self) -> DeckSongs {
         let inner = self.lock();
-        let loaded = inner
-            .song
-            .as_ref()
-            .and_then(|loaded| loaded.song.id.clone());
-        let loading = inner.loads.iter().filter_map(|load| match &load.sent {
-            Some((_, sent)) => sent.song.id.clone(),
-            None => load.song_id.clone(),
-        });
-        loaded.into_iter().chain(loading).collect()
+        let mut songs = DeckSongs::default();
+        if let Some(loaded) = &inner.song {
+            songs.song_ids.extend(loaded.song.id.clone());
+            songs.paths.push(loaded.path.clone());
+        }
+        for load in &inner.loads {
+            match &load.sent {
+                Some((_, sent)) => {
+                    songs.song_ids.extend(sent.song.id.clone());
+                    songs.paths.push(sent.path.clone());
+                }
+                None => {
+                    songs.song_ids.extend(load.song_id.clone());
+                    songs.paths.extend(load.path.clone());
+                }
+            }
+        }
+        songs
     }
 
     /// Puts the deck in the store, and looks at it every `PUMP_INTERVAL` from then on.
@@ -461,6 +488,7 @@ impl DeckControl {
             request_id: id,
             plays,
             song_id: None,
+            path: None,
             sent: None,
         });
         Ok(LoadRequest {
@@ -574,6 +602,7 @@ impl DeckControl {
                     return;
                 };
                 inner.song = Some(LoadedSong {
+                    path: load.path,
                     song: load.song,
                     duration_sec: duration
                         .map(|duration| duration.as_secs_f64())
@@ -1103,20 +1132,54 @@ mod tests {
     }
 
     #[test]
-    fn the_deck_names_the_library_songs_it_has_and_the_ones_on_their_way_into_it() {
+    fn the_deck_names_the_songs_it_has_and_the_ones_on_their_way_into_it() {
         let rig = Rig::new();
         let loaded = rig.add_song(&fixture("wav.wav"), "Loaded");
         let loading = rig.add_song(&fixture("opus.opus"), "Loading");
-        assert!(rig.deck.song_ids().is_empty());
+        assert_eq!(rig.deck.songs(), DeckSongs::default());
 
         rig.load_song(&loaded).unwrap();
         rig.wait_until_loaded("Loaded");
-        assert_eq!(rig.deck.song_ids(), std::slice::from_ref(&loaded));
+        assert_eq!(
+            rig.deck.songs(),
+            DeckSongs {
+                song_ids: vec![loaded.clone()],
+                paths: vec![fixture("wav.wav")]
+            }
+        );
 
         rig.stop_the_pump();
         rig.load_song(&loading).unwrap();
-        rig.load_without_tags(&fixture("wav.wav"));
-        assert_eq!(rig.deck.song_ids(), [loaded, loading]);
+        rig.load_without_tags(&fixture("flac.flac"));
+        assert_eq!(
+            rig.deck.songs(),
+            DeckSongs {
+                song_ids: vec![loaded, loading],
+                paths: vec![
+                    fixture("wav.wav"),
+                    fixture("opus.opus"),
+                    fixture("flac.flac")
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn the_deck_names_a_dropped_file_by_its_path_from_when_it_is_asked_for() {
+        let rig = Rig::new();
+        let dropped = fixture("opus.opus");
+        let library = rig.deck.library();
+
+        let deck = Arc::clone(&rig.deck);
+        let path = dropped.clone();
+        let dropping = std::thread::spawn(move || deck.ask(false)?.load_file(&path));
+        rig.tick_until("the dropped file", || {
+            rig.deck.songs().paths == std::slice::from_ref(&dropped)
+        });
+        assert!(rig.deck.songs().song_ids.is_empty());
+
+        drop(library);
+        dropping.join().unwrap().unwrap();
     }
 
     #[test]
@@ -1209,6 +1272,7 @@ mod tests {
                 request_id: id,
                 plays: id == 2,
                 song_id: None,
+                path: None,
                 sent: Some((id, load_of(path))),
             })
             .collect();

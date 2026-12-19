@@ -692,7 +692,9 @@ pub async fn library_delete_from_device(
         }
         .map_err(db_error)?;
         let song_ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
-        let in_deck = deck.map(|deck| deck.song_ids()).unwrap_or_default();
+        let in_deck = deck
+            .map(|deck| items_in_deck(&deck, &songs))
+            .unwrap_or_default();
         let mode = if permanently {
             DeleteMode::Permanent
         } else {
@@ -721,6 +723,17 @@ pub async fn library_delete_from_device(
         })
     })
     .await
+}
+
+/// The items that are in the deck or on their way into it, by id or by the path of their file.
+fn items_in_deck(deck: &DeckControl, songs: &[Song]) -> Vec<String> {
+    let deck_songs = deck.songs();
+    let paths: Vec<String> = deck_songs.paths.iter().map(|path| spelling(path)).collect();
+    songs
+        .iter()
+        .filter(|song| deck_songs.song_ids.contains(&song.id) || paths.contains(&song.path))
+        .map(|song| song.id.clone())
+        .collect()
 }
 
 /// Checks the file of every item once after the start, when the user turned "Check all media when
@@ -2422,6 +2435,32 @@ mod tests {
             json!([{"songId": song_id_of(&all, "a"), "title": "a", "reason": "inDeck"}])
         );
         assert!(app.dir.path().join("music").join("a.mp3").exists());
+        assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_file_dropped_on_the_deck_and_added_afterwards_is_refused_and_its_file_stays() {
+        let app = TestApp::with_deck();
+        let music = app.music(&["a", "b"]);
+        let dropped = music.join("a.mp3");
+        app.drop_files(&[&dropped]);
+        app.invoke("deck_load_file", json!({"path": dropped, "playNow": false}));
+        app.add(&[&music]);
+        let all = app.wait_for_total(2);
+
+        let outcome = app.invoke(
+            "library_delete_from_device",
+            json!({
+                "items": {"kind": "entries", "folderId": ALL_MEDIA, "entryIds": [entry_id_of(&all, "a")]},
+                "permanently": true
+            }),
+        );
+
+        assert_eq!(
+            outcome["failed"],
+            json!([{"songId": song_id_of(&all, "a"), "title": "a", "reason": "inDeck"}])
+        );
+        assert!(dropped.exists());
         assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b"]);
     }
 }

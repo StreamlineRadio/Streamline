@@ -151,6 +151,67 @@ describe('HostStore', () => {
 		warn.mockRestore();
 	});
 
+	it('hands every state an entry has to its listeners, also when changes arrive together', async () => {
+		const store = new HostStore();
+		await store.connect();
+		const heard = vi.fn();
+		const stopListening = store.onState('host', DIALOGS, heard);
+		lastSubscription().onMessage.onmessage([
+			snapshot(1, [{ id: 0 }]),
+			patch(2, [{ id: 1 }]),
+			{
+				kind: 'patch',
+				epoch: 1,
+				seq: 3,
+				instance: 'other',
+				interface: DIALOGS,
+				changes: { open: [] }
+			},
+			patch(4, [])
+		]);
+
+		stopListening();
+		lastSubscription().onMessage.onmessage([patch(5, [{ id: 2 }])]);
+
+		expect(heard.mock.calls).toEqual([
+			[undefined],
+			[{ open: [{ id: 0 }] }],
+			[{ open: [{ id: 1 }] }],
+			[{ open: [] }]
+		]);
+	});
+
+	it('hands the state the entry has now to a new listener at once', async () => {
+		const store = new HostStore();
+		await store.connect();
+		lastSubscription().onMessage.onmessage([snapshot(1, [{ id: 0 }])]);
+		const heard = vi.fn();
+
+		store.onState('host', DIALOGS, heard);
+		store.onState('host', 'streamline:unknown@1', heard);
+
+		expect(heard.mock.calls).toEqual([[{ open: [{ id: 0 }] }], [undefined]]);
+	});
+
+	it('goes on with the batch when a state listener throws', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const store = new HostStore();
+		await store.connect();
+		let calls = 0;
+		const heard = vi.fn();
+		store.onState('host', DIALOGS, () => {
+			if (calls++ > 0) throw new Error('a bug in a listener');
+		});
+		store.onState('host', DIALOGS, heard);
+
+		lastSubscription().onMessage.onmessage([snapshot(1), patch(2, [{ id: 0 }])]);
+
+		expect(heard).toHaveBeenCalledTimes(3);
+		expect(storeAck).toHaveBeenCalledExactlyOnceWith('messages');
+		expect(warn).toHaveBeenCalled();
+		warn.mockRestore();
+	});
+
 	it('drops the events after a gap, since it subscribes again', async () => {
 		const store = new HostStore();
 		await store.connect();

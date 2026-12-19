@@ -111,6 +111,8 @@ struct Progress {
     total: Option<usize>,
     done: usize,
     already_there: usize,
+    /// The folders under the picked paths that couldn't be read, so none of their files are added.
+    unreadable: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +153,7 @@ impl Imports {
                     "total": progress.total,
                     "done": progress.done,
                     "alreadyThere": progress.already_there,
+                    "unreadable": progress.unreadable,
                 })
             })
             .collect()
@@ -330,6 +333,7 @@ impl Library {
                         total: None,
                         done: 0,
                         already_there: 0,
+                        unreadable: Vec::new(),
                     },
                 );
             }
@@ -542,8 +546,8 @@ fn add(shared: &Shared, import_id: i64, halt: &Halt<'_>) -> Result<Outcome, Erro
     let Some(import) = pending_imports::get(&shared.reader(), import_id)? else {
         return Ok(Outcome::Done);
     };
-    let files = match collect(&import.paths, &shared.read_gate, halt) {
-        Ok(files) => files,
+    let (files, unreadable) = match collect(&import.paths, &shared.read_gate, halt) {
+        Ok(found) => found,
         Err(err) => {
             tracing::warn!(%err, "a disk with files to add isn't there");
             return Ok(Outcome::DiskMissing);
@@ -557,6 +561,7 @@ fn add(shared: &Shared, import_id: i64, halt: &Halt<'_>) -> Result<Outcome, Erro
     update(shared, import_id, |progress| {
         progress.total = Some(files.len());
         progress.done = done;
+        progress.unreadable = unreadable;
     });
     let mut batches = Batches::new(shared, import_id, halt, import.done_through.clone());
     let queued = batches.queue_all(&files[done..]);
@@ -582,14 +587,16 @@ struct FoundFile {
     root: usize,
 }
 
-/// The supported files of the picked paths, each once, in path order. Fails when a picked path
-/// isn't there. A folder or file under it that can't be read is skipped.
+/// The supported files of the picked paths, each once, in path order, and the folders under them
+/// that can't be read, whose files are skipped. Fails when a picked path isn't there. A file
+/// under it that can't be read is skipped.
 fn collect(
     paths: &[PickedPath],
     read_gate: &ReadGate,
     halt: &Halt<'_>,
-) -> io::Result<Vec<FoundFile>> {
+) -> io::Result<(Vec<FoundFile>, Vec<String>)> {
     let mut files = Vec::new();
+    let mut unreadable = Vec::new();
     'picked: for (root, picked) in paths.iter().enumerate() {
         let mut folders = Vec::new();
         read_gate.read(|| add_picked(&picked.path, root, &mut folders, &mut files))?;
@@ -599,12 +606,17 @@ fn collect(
             }
             if let Err(err) = read_gate.read(|| list(&folder, root, &mut folders, &mut files)) {
                 tracing::warn!(%err, "adding files skipped a folder it can't read");
+                if err.kind() != io::ErrorKind::NotFound {
+                    unreadable.push(folder.to_string_lossy().into_owned());
+                }
             }
         }
     }
     files.sort_by(|file, other| path_order(Path::new(&file.path), Path::new(&other.path)));
     files.dedup_by(|file, kept| file.path == kept.path);
-    Ok(files)
+    unreadable.sort_by(|folder, other| path_order(Path::new(folder), Path::new(other)));
+    unreadable.dedup();
+    Ok((files, unreadable))
 }
 
 /// The order files are added in: part by part, each part in [`NameSortKey`] order as the tree
@@ -1614,6 +1626,7 @@ mod tests {
                 "total": total,
                 "done": done,
                 "alreadyThere": 0,
+                "unreadable": [],
             }])
         };
         let imports: Vec<&Value> = patches
@@ -2259,6 +2272,30 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(test.paths_of(ALL_MEDIA), [kept]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_subfolder_that_cannot_be_read_is_named_in_the_progress_of_the_add() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let test = TestLibrary::new();
+        let kept = test.create("open/a.mp3", b"audio");
+        test.create("open/locked/b.mp3", b"audio");
+        test.create("open/fine/deeper/c.mp3", b"audio");
+        let locked = test.music.join("open/locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let progress = test.import(test.request(ALL_MEDIA, &["open"]));
+        let clean = test.import(test.request(ALL_MEDIA, &["open/fine"]));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(progress["unreadable"], json!([test.path("open/locked")]));
+        assert_eq!(clean["unreadable"], json!([]));
+        assert_eq!(
+            test.paths_of(ALL_MEDIA),
+            [kept, test.path("open/fine/deeper/c.mp3")]
+        );
     }
 
     #[test]

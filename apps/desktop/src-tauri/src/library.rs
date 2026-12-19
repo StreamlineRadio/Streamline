@@ -726,27 +726,62 @@ pub async fn library_delete_from_device(
     .await
 }
 
-/// The items that are in the deck or on their way into it: by id, or because the deck has their
-/// file, also by another path to it, such as a link or other letter case on a disk that ignores
-/// case. It opens the files, after the deck has let go of its lock.
+/// The items that are in the deck or on their way into it: by id, or because the deck may have
+/// their file, also by another path to it, such as a link or other letter case on a disk that
+/// ignores case. It looks at the files after the deck has let go of its lock.
 fn items_in_deck(deck: &DeckControl, songs: &[Song]) -> Vec<String> {
     let deck_songs = deck.songs();
     let paths: Vec<String> = deck_songs.paths.iter().map(|path| spelling(path)).collect();
-    let files: Vec<Handle> = deck_songs
+    let deck_files: Vec<FileIdentity> = deck_songs
         .paths
         .iter()
-        .filter_map(|path| Handle::from_path(path).ok())
+        .filter_map(|path| FileIdentity::of(path))
         .collect();
-    let has_file = |song: &Song| {
-        !files.is_empty() && Handle::from_path(&song.path).is_ok_and(|file| files.contains(&file))
+    let may_have_file = |song: &Song| {
+        !deck_files.is_empty()
+            && FileIdentity::of(Path::new(&song.path))
+                .is_some_and(|file| deck_files.iter().any(|deck_file| deck_file.may_be(&file)))
     };
     songs
         .iter()
         .filter(|song| {
-            deck_songs.song_ids.contains(&song.id) || paths.contains(&song.path) || has_file(song)
+            deck_songs.song_ids.contains(&song.id)
+                || paths.contains(&song.path)
+                || may_have_file(song)
         })
         .map(|song| song.id.clone())
         .collect()
+}
+
+/// What tells two paths to the same file apart from paths to other files: the file itself, or
+/// else the path with its links resolved, which needs no right to read the file.
+struct FileIdentity {
+    file: Option<Handle>,
+    resolved: Option<PathBuf>,
+}
+
+impl FileIdentity {
+    /// `None` when there is no file at the path.
+    fn of(path: &Path) -> Option<Self> {
+        let file = Handle::from_path(path).ok();
+        let resolved = match std::fs::canonicalize(path) {
+            Ok(resolved) => Some(resolved),
+            Err(err) if file.is_none() && err.kind() == std::io::ErrorKind::NotFound => {
+                return None;
+            }
+            Err(_) => None,
+        };
+        Some(Self { file, resolved })
+    }
+
+    /// Whether the paths may lead to the same file. When that can't be told, they may.
+    fn may_be(&self, other: &Self) -> bool {
+        match (&self.file, &other.file, &self.resolved, &other.resolved) {
+            (Some(file), Some(other_file), _, _) => file == other_file,
+            (_, _, Some(resolved), Some(other_resolved)) => resolved == other_resolved,
+            _ => true,
+        }
+    }
 }
 
 /// Checks the file of every item once after the start, when the user turned "Check all media when
@@ -2477,30 +2512,63 @@ mod tests {
         assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b"]);
     }
 
+    /// Loads the song with this title into the deck through a linked folder, as the user drops it.
+    #[cfg(unix)]
+    fn load_through_a_link(app: &TestApp, title: &str) {
+        let links = app.dir.path().join("links");
+        fs::create_dir(&links).unwrap();
+        std::os::unix::fs::symlink(app.dir.path().join("music"), links.join("music")).unwrap();
+        let dropped = links.join("music").join(format!("{title}.mp3"));
+        app.drop_files(&[&dropped]);
+        app.invoke("deck_load_file", json!({"path": dropped, "playNow": false}));
+    }
+
+    fn delete_permanently(app: &TestApp, all: &Value, title: &str) -> Value {
+        app.invoke(
+            "library_delete_from_device",
+            json!({
+                "items": {"kind": "entries", "folderId": ALL_MEDIA, "entryIds": [entry_id_of(all, title)]},
+                "permanently": true
+            }),
+        )
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_file_on_the_deck_by_another_path_to_it_is_refused_and_stays() {
         let app = TestApp::with_deck();
         let all = library_of(&app, &["a", "b"]);
-        let links = app.dir.path().join("links");
-        fs::create_dir(&links).unwrap();
-        std::os::unix::fs::symlink(app.dir.path().join("music"), links.join("music")).unwrap();
-        let dropped = links.join("music").join("a.mp3");
-        app.drop_files(&[&dropped]);
-        app.invoke("deck_load_file", json!({"path": dropped, "playNow": false}));
+        load_through_a_link(&app, "a");
 
-        let outcome = app.invoke(
-            "library_delete_from_device",
-            json!({
-                "items": {"kind": "entries", "folderId": ALL_MEDIA, "entryIds": [entry_id_of(&all, "a")]},
-                "permanently": true
-            }),
-        );
+        let outcome = delete_permanently(&app, &all, "a");
 
         assert_eq!(
             outcome["failed"],
             json!([{"songId": song_id_of(&all, "a"), "title": "a", "reason": "inDeck"}])
         );
         assert!(app.dir.path().join("music").join("a.mp3").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_on_the_deck_that_can_not_be_read_any_more_is_refused_and_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let app = TestApp::with_deck();
+        let all = library_of(&app, &["a", "b"]);
+        load_through_a_link(&app, "a");
+        let file = app.dir.path().join("music").join("a.mp3");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&file).is_ok() {
+            // Root reads the file anyway.
+            return;
+        }
+
+        let outcome = delete_permanently(&app, &all, "a");
+
+        assert_eq!(
+            outcome["failed"],
+            json!([{"songId": song_id_of(&all, "a"), "title": "a", "reason": "inDeck"}])
+        );
+        assert!(file.exists());
     }
 }

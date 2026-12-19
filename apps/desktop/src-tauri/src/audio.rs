@@ -108,8 +108,8 @@ fn output_toast(err: &SinkError) -> Toast {
     }
 }
 
-/// The chosen device, unless it is a device of another host than `host`: the host's default
-/// plays then, and the choice is kept for when that host is chosen again.
+/// The chosen device, unless it is a device of another host than the one `host` plays on: that
+/// host's default plays then, and the choice is kept for when its host is in use again.
 fn device_to_open(chosen_device: Option<&str>, host: AudioHost) -> Option<&str> {
     chosen_device.filter(|device_id| !is_on_other_host(device_id, host))
 }
@@ -683,9 +683,10 @@ mod tests {
     #[test]
     fn a_picked_device_of_another_host_gives_way_to_the_hosts_default_and_auto_takes_any() {
         let headphones = Some("pipewire:alsa_output.usb-headset.analog-stereo");
+        let card = Some("alsa:plughw:CARD=PCH,DEV=0");
 
         assert_eq!(device_to_open(headphones, AudioHost::Auto), headphones);
-        assert_eq!(device_to_open(headphones, AudioHost::PipeWire), headphones);
+        assert_eq!(device_to_open(card, AudioHost::Alsa), card);
         assert_eq!(device_to_open(None, AudioHost::PipeWire), None);
         #[cfg(target_os = "linux")]
         assert_eq!(device_to_open(headphones, AudioHost::PulseAudio), None);

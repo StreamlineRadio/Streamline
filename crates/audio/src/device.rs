@@ -167,20 +167,27 @@ pub fn list_output_devices(
         .collect())
 }
 
-/// Whether `device_id` names a host other than the chosen one, so it can't play there. Auto takes
-/// a device of any host. An id that is not a device id names no host, and opening it says so.
+/// Whether `device_id` names a host other than the one the output plays on for the chosen `host`:
+/// that host, or the next one in cpal's order while it isn't available. So a device picked from
+/// the list while the output fell back is kept. Auto takes a device of any host. An id that is not
+/// a device id names no host, and opening it says so.
 #[cfg(target_os = "linux")]
 pub fn is_on_other_host(device_id: &str, host: AudioHost) -> bool {
+    names_other_host(device_id, host, &cpal::available_hosts())
+}
+
+#[cfg(target_os = "linux")]
+fn names_other_host(device_id: &str, host: AudioHost, available: &[HostId]) -> bool {
     let Ok(id) = DeviceId::from_str(device_id) else {
         return false;
     };
-    let chosen = match host {
-        AudioHost::Auto => return false,
-        AudioHost::PipeWire => HostId::PipeWire,
-        AudioHost::PulseAudio => HostId::PulseAudio,
-        AudioHost::Alsa => HostId::Alsa,
-    };
-    id.host() != chosen
+    if host == AudioHost::Auto {
+        return false;
+    }
+    hosts_to_try(host)
+        .iter()
+        .find(|host_id| available.contains(host_id))
+        .is_some_and(|in_use| id.host() != *in_use)
 }
 
 /// Other platforms have a single host, and every choice gets it.
@@ -1071,22 +1078,41 @@ mod tests {
     #[test]
     fn a_chosen_host_takes_only_its_own_devices_and_auto_takes_any() {
         let device = "pipewire:alsa_output.usb-headset.analog-stereo";
+        let card = "alsa:plughw:CARD=PCH,DEV=0";
 
-        assert!(!is_on_other_host(device, AudioHost::Auto));
-        assert!(!is_on_other_host(device, AudioHost::PipeWire));
-        assert!(is_on_other_host(device, AudioHost::PulseAudio));
-        assert!(is_on_other_host(device, AudioHost::Alsa));
-        assert!(!is_on_other_host(
+        assert!(!names_other_host(device, AudioHost::Auto, &HOST_ORDER));
+        assert!(!names_other_host(device, AudioHost::PipeWire, &HOST_ORDER));
+        assert!(names_other_host(device, AudioHost::PulseAudio, &HOST_ORDER));
+        assert!(names_other_host(device, AudioHost::Alsa, &HOST_ORDER));
+        assert!(!names_other_host(
             "pulseaudio:auto_null",
-            AudioHost::PulseAudio
+            AudioHost::PulseAudio,
+            &HOST_ORDER
         ));
-        assert!(!is_on_other_host(
-            "alsa:plughw:CARD=PCH,DEV=0",
-            AudioHost::Alsa
+        assert!(!names_other_host(card, AudioHost::Alsa, &HOST_ORDER));
+        assert!(names_other_host(card, AudioHost::PipeWire, &HOST_ORDER));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_of_the_host_the_output_fell_back_to_is_kept_while_the_chosen_host_is_away() {
+        let usb_on_pulse = "pulseaudio:alsa_output.usb-headset.analog-stereo";
+        let without_pipewire = [HostId::PulseAudio, HostId::Alsa];
+
+        assert!(!names_other_host(
+            usb_on_pulse,
+            AudioHost::PipeWire,
+            &without_pipewire
         ));
-        assert!(is_on_other_host(
+        assert!(names_other_host(
+            usb_on_pulse,
+            AudioHost::PipeWire,
+            &HOST_ORDER
+        ));
+        assert!(names_other_host(
             "alsa:plughw:CARD=PCH,DEV=0",
-            AudioHost::PipeWire
+            AudioHost::PipeWire,
+            &without_pipewire
         ));
     }
 

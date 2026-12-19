@@ -57,6 +57,10 @@ pub enum SettingKey {
     /// off, and the settings of a Library window turn it back on.
     #[serde(rename = "library.askBeforeRemovingFromFolder")]
     LibraryAskBeforeRemovingFromFolder,
+    /// Whether the Library checks the file of every item when Streamline starts, and not only
+    /// of the items in view and the ones that load.
+    #[serde(rename = "library.checkAllMediaAtStart")]
+    LibraryCheckAllMediaAtStart,
 }
 
 /// The values of `audio.host`. Auto is cpal's order: PipeWire when its daemon runs, then
@@ -137,7 +141,7 @@ impl From<streamline_db::Error> for SettingsError {
 }
 
 impl SettingKey {
-    const ALL: [SettingKey; 7] = [
+    const ALL: [SettingKey; 8] = [
         SettingKey::AudioClock,
         SettingKey::AudioBufferFrames,
         SettingKey::AudioHost,
@@ -145,6 +149,7 @@ impl SettingKey {
         SettingKey::UpdatesAutoCheck,
         SettingKey::UiSnapWindows,
         SettingKey::LibraryAskBeforeRemovingFromFolder,
+        SettingKey::LibraryCheckAllMediaAtStart,
     ];
 
     /// The name the key has in the database, the store and the UI.
@@ -157,6 +162,7 @@ impl SettingKey {
             SettingKey::UpdatesAutoCheck => "updates.autoCheck",
             SettingKey::UiSnapWindows => "ui.snapWindows",
             SettingKey::LibraryAskBeforeRemovingFromFolder => "library.askBeforeRemovingFromFolder",
+            SettingKey::LibraryCheckAllMediaAtStart => "library.checkAllMediaAtStart",
         }
     }
 
@@ -167,7 +173,8 @@ impl SettingKey {
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows
-            | SettingKey::LibraryAskBeforeRemovingFromFolder => FieldType::Bool,
+            | SettingKey::LibraryAskBeforeRemovingFromFolder
+            | SettingKey::LibraryCheckAllMediaAtStart => FieldType::Bool,
         }
     }
 
@@ -183,6 +190,7 @@ impl SettingKey {
             SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows
             | SettingKey::LibraryAskBeforeRemovingFromFolder => Some(SettingValue::Bool(true)),
+            SettingKey::LibraryCheckAllMediaAtStart => Some(SettingValue::Bool(false)),
         }
     }
 
@@ -223,14 +231,16 @@ impl SettingKey {
                 SettingKey::SecretsFileFallback
                 | SettingKey::UpdatesAutoCheck
                 | SettingKey::UiSnapWindows
-                | SettingKey::LibraryAskBeforeRemovingFromFolder,
+                | SettingKey::LibraryAskBeforeRemovingFromFolder
+                | SettingKey::LibraryCheckAllMediaAtStart,
                 SettingValue::Bool(_),
             ) => Ok(()),
             (
                 SettingKey::SecretsFileFallback
                 | SettingKey::UpdatesAutoCheck
                 | SettingKey::UiSnapWindows
-                | SettingKey::LibraryAskBeforeRemovingFromFolder,
+                | SettingKey::LibraryAskBeforeRemovingFromFolder
+                | SettingKey::LibraryCheckAllMediaAtStart,
                 _,
             ) => invalid("true or false"),
         }
@@ -244,9 +254,8 @@ impl SettingKey {
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows
-            | SettingKey::LibraryAskBeforeRemovingFromFolder => {
-                SettingValue::Bool(stored.parse().ok()?)
-            }
+            | SettingKey::LibraryAskBeforeRemovingFromFolder
+            | SettingKey::LibraryCheckAllMediaAtStart => SettingValue::Bool(stored.parse().ok()?),
         };
         self.check(&value).ok()?;
         Some(value)
@@ -493,7 +502,8 @@ mod tests {
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
                 "ui.snapWindows": true,
-                "library.askBeforeRemovingFromFolder": true
+                "library.askBeforeRemovingFromFolder": true,
+                "library.checkAllMediaAtStart": false
             })
             .as_object()
             .unwrap()
@@ -573,6 +583,13 @@ mod tests {
                 SettingValue::Bool(false),
             )
             .unwrap();
+        fixture
+            .settings
+            .set(
+                SettingKey::LibraryCheckAllMediaAtStart,
+                SettingValue::Bool(true),
+            )
+            .unwrap();
 
         let (store, settings) = fixture.restart();
 
@@ -588,6 +605,12 @@ mod tests {
         assert_eq!(
             published(&store)["library.askBeforeRemovingFromFolder"],
             json!(false)
+        );
+        assert_eq!(
+            settings
+                .get(SettingKey::LibraryCheckAllMediaAtStart)
+                .unwrap(),
+            Some(SettingValue::Bool(true))
         );
         assert_eq!(
             fixture.stored("updates.autoCheck").as_deref(),
@@ -627,6 +650,7 @@ mod tests {
                 SettingKey::LibraryAskBeforeRemovingFromFolder,
                 SettingValue::Integer(0),
             ),
+            (SettingKey::LibraryCheckAllMediaAtStart, text("true")),
         ];
 
         for (key, value) in refused {
@@ -743,6 +767,7 @@ mod tests {
         fixture.write_row("updates.autoCheck", "maybe");
         fixture.write_row("ui.snapWindows", "2");
         fixture.write_row("library.askBeforeRemovingFromFolder", "no");
+        fixture.write_row("library.checkAllMediaAtStart", "yes");
         fixture.write_row("audio.clock", "");
         fixture.write_row("audio.host", "jack");
         fixture.write_row("secrets.fileFallback", "perhaps");
@@ -759,7 +784,8 @@ mod tests {
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
                 "ui.snapWindows": true,
-                "library.askBeforeRemovingFromFolder": true
+                "library.askBeforeRemovingFromFolder": true,
+                "library.checkAllMediaAtStart": false
             })
             .as_object()
             .unwrap()

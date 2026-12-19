@@ -212,6 +212,9 @@ struct PendingLoad {
 }
 
 struct LoadedSong {
+    /// What `Deck::load` returned for it. The state has it as `loadId`: every load has its own,
+    /// also of the same song.
+    load_id: u64,
     song: CurrentSong,
     duration_sec: Option<f64>,
     /// The song is to play, but newer loads come first: it plays when they all fail.
@@ -343,6 +346,7 @@ fn schema() -> InterfaceSchema {
         .field("volume", FieldType::Number)
         .field("acceptsFromQueue", FieldType::Bool)
         .field("lastStartedAt", FieldType::Number)
+        .field("loadId", FieldType::Number)
         .live_field("position", FieldType::Number)
         .event("ended")
         .event("loadFailed")
@@ -460,11 +464,14 @@ impl DeckControl {
         self.publish_changes(&mut inner);
     }
 
+    /// Moves the song the deck has, which is the one the user sees and hears, also while it fades
+    /// out: a song on its way starts at its beginning. An empty deck moves the song on its way.
     fn seek(&self, position: Duration) {
         let inner = self.lock();
-        if (inner.song.is_some() || !inner.loads.is_empty())
-            && let Some(deck) = &inner.deck
-        {
+        let Some(deck) = &inner.deck else { return };
+        if let Some(song) = &inner.song {
+            deck.seek_song(song.load_id, position, SeekMode::Exact);
+        } else if !inner.loads.is_empty() {
             deck.seek(position, SeekMode::Exact);
         }
     }
@@ -541,6 +548,7 @@ impl DeckControl {
                     return;
                 };
                 inner.song = Some(LoadedSong {
+                    load_id,
                     song: load.song,
                     duration_sec: duration
                         .map(|duration| duration.as_secs_f64())
@@ -567,7 +575,12 @@ impl DeckControl {
                     json!({"reason": reason.reason(), "file": file_name(&path)}),
                 );
             }
-            DeckEvent::Seeked { position } => self.publish_position(position.as_secs_f64()),
+            // A seek that lands as the song ends, or after it, is for a song the deck no longer has.
+            DeckEvent::Seeked { position } => {
+                if inner.song.is_some() {
+                    self.publish_position(position.as_secs_f64());
+                }
+            }
         }
     }
 
@@ -592,6 +605,7 @@ impl DeckControl {
             ("volume", json!(inner.volume)),
             ("acceptsFromQueue", json!(false)),
             ("lastStartedAt", json!(inner.last_started_at)),
+            ("loadId", json!(loaded.map(|loaded| loaded.load_id))),
         ];
         let mut changes = Map::new();
         for (field, value) in state {
@@ -1038,7 +1052,24 @@ mod tests {
         assert_eq!(state["volume"], 1.0);
         assert_eq!(state["acceptsFromQueue"], false);
         assert_eq!(state["lastStartedAt"], Value::Null);
+        assert_eq!(state["loadId"], Value::Null);
         assert_eq!(state["position"], 0.0);
+    }
+
+    #[test]
+    fn every_load_has_a_load_id_of_its_own_also_of_the_same_song() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        let first = rig.wait_until_loaded("wav")["loadId"].clone();
+        assert!(first.as_u64().is_some(), "{first:?}");
+
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+
+        rig.wait_for("the second load", |state| {
+            state["currentSong"]["title"] == "wav"
+                && state["loadId"].as_u64().is_some()
+                && state["loadId"] != first
+        });
     }
 
     #[test]
@@ -1215,7 +1246,74 @@ mod tests {
         assert_eq!(state["isPlaying"], false);
         assert_eq!(state["isReady"], false);
         assert_eq!(state["duration"], Value::Null);
+        assert_eq!(state["loadId"], Value::Null);
         assert_eq!(state["position"], 0.0);
+    }
+
+    #[test]
+    fn play_after_a_paused_seek_to_the_end_ends_the_song_like_its_end_does() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        let duration = rig.wait_until_loaded("wav")["duration"].as_f64().unwrap();
+        rig.deck.seek(Duration::from_secs_f64(duration));
+        rig.wait_for("the seek", |state| {
+            state["position"]
+                .as_f64()
+                .is_some_and(|position| (position - duration).abs() < 1e-6)
+        });
+
+        rig.deck.play();
+
+        assert_eq!(rig.wait_for_event("ended"), Value::Null);
+        rig.wait_for("an empty deck", |state| {
+            state["currentSong"].is_null() && state["isPlaying"] == false
+        });
+    }
+
+    #[test]
+    fn a_seek_that_lands_as_the_song_ends_leaves_the_empty_deck_at_no_position() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.deck.play();
+        rig.wait_for("play", |state| state["isPlaying"] == true);
+        rig.stop_the_pump();
+
+        // Past the end: the seek lands and the song ends before the deck takes in either.
+        rig.deck.seek(Duration::from_secs(10));
+        let player = rig.deck.player();
+        let deadline = Instant::now() + WAIT;
+        while player.ended() == 0 {
+            assert!(Instant::now() < deadline, "the song did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ended_at = Instant::now();
+        rig.tick_until("the seek and the end", || {
+            ended_at.elapsed() > Duration::from_millis(100)
+        });
+
+        assert_eq!(rig.wait_for_the_position_to_rest(), 0.0);
+        assert_eq!(rig.state()["currentSong"], Value::Null);
+    }
+
+    #[test]
+    fn a_seek_during_a_fade_moves_the_fading_song_and_the_song_that_waits_starts_at_its_beginning()
+    {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        let request = rig.deck.ask(true).unwrap();
+        rig.deck.fade_out(Duration::from_secs(2));
+        request.load_file(&fixture("opus.opus")).unwrap();
+
+        rig.deck.seek(Duration::from_secs(2));
+
+        rig.wait_for("the fading song to move", |state| {
+            state["currentSong"]["title"] == "long"
+                && state["position"]
+                    .as_f64()
+                    .is_some_and(|position| (2.0..3.0).contains(&position))
+        });
+        rig.assert_waits_at_its_start("opus");
+        assert_eq!(rig.deck.player().faded(), 1);
     }
 
     #[test]

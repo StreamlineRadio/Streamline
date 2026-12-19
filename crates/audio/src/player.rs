@@ -36,6 +36,9 @@ pub(crate) struct PlayerState {
     /// seek doesn't step it back while the audio from before is still on its way out.
     pub(crate) run_start_frames: AtomicU64,
     ended: AtomicU64,
+    /// The deck's `switches` when the player last found the end of its audio. The same audio
+    /// doesn't end twice.
+    switches_at_end: AtomicU64,
     /// Whether the player stopped because the song ended or faded out, until it plays again.
     /// Stored before `playing`, so a reader that sees the stop sees this too.
     pub(crate) song_over: AtomicBool,
@@ -70,6 +73,7 @@ impl PlayerHandle {
                 consumed_frames: AtomicU64::new(0),
                 run_start_frames: AtomicU64::new(0),
                 ended: AtomicU64::new(0),
+                switches_at_end: AtomicU64::new(0),
                 song_over: AtomicBool::new(false),
                 underruns: AtomicU64::new(0),
                 fade_request: AtomicU32::new(0),
@@ -211,8 +215,10 @@ impl Node for Player {
         let mut song_over = false;
         if playing && deck.is_finished() {
             self.state.play.store(false, Ordering::Relaxed);
-            // Playing an empty deck, or a song that already ended, stops without an end.
-            if frames > 0 || was_playing {
+            // Playing an empty deck, or a song that already ended, stops without an end. Playing a
+            // song that a seek or a load put at its end ends it, like playing to its end does.
+            let switches = deck.switches();
+            if self.state.switches_at_end.swap(switches, Ordering::Relaxed) != switches {
                 self.state.ended.fetch_add(1, Ordering::Relaxed);
                 song_over = true;
             }
@@ -716,5 +722,27 @@ mod tests {
         player.play();
         graph.render();
         assert_eq!(*graph.output(), ramp_block(48_000));
+    }
+
+    #[test]
+    fn play_after_a_paused_seek_to_the_end_ends_the_song_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let (deck, player, mut graph) = loaded(&ramp_song(directory.path(), 3_000));
+        deck.seek(
+            Duration::from_secs_f64(3_000.0 / f64::from(SAMPLE_RATE)),
+            SeekMode::Exact,
+        );
+        let event = render_until_event(&deck, &mut graph);
+        assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
+
+        player.play();
+        graph.render();
+
+        assert_eq!(*graph.output(), SILENCE);
+        assert!(!player.is_playing());
+        assert_eq!(player.ended(), 1);
+        player.play();
+        render(&mut graph, 2);
+        assert_eq!(player.ended(), 1);
     }
 }

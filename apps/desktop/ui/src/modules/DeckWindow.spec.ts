@@ -131,7 +131,7 @@ describe('DeckWindow', () => {
 		warn.mockRestore();
 	});
 
-	it('shows the position of the deck again when a load fails that a seek was queued behind', async () => {
+	it('keeps showing where a seek was asked when a load fails, which leaves the seek alone', async () => {
 		render(DeckWindow, { store: await connectedStore() });
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });
 		await fireEvent.input(slider, { target: { value: '1.5' } });
@@ -149,7 +149,8 @@ describe('DeckWindow', () => {
 		]);
 		await tick();
 
-		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+		expect(screen.getByRole('alert')).toBeInTheDocument();
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:01.5');
 	});
 
 	it('pauses and fades out a playing song over 3 seconds', async () => {

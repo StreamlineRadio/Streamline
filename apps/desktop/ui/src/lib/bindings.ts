@@ -551,6 +551,8 @@ export type SettingKey =
  *  pick one: the output then opens the default device of the audio host. Read-only here.
  */
 "audio.outputDevice" | 
+/**  The volume of the Local Output, as linear gain from 0 to 1. Read-only here. */
+"audio.outputVolume" | 
 /**
  *  `true` once the user opted in to the local file for stream passwords, `false` once they
  *  picked "Don't save". Unset until they're asked. Read-only here.

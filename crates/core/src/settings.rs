@@ -9,8 +9,9 @@
 //! [`crate::secrets::Secrets::choose_fallback`] owns it, because the answer also clears the
 //! stored passwords. Call [`Settings::reload`] after that changes it.
 //!
-//! `audio.outputDevice` is read-only for [`Settings::set`] too: the Local Output stores it with
-//! [`Settings::set_output_device`] once the device has opened.
+//! `audio.outputDevice` and `audio.outputVolume` are read-only for [`Settings::set`] too: the
+//! Local Output stores them with [`Settings::set_output_device`], once the device has opened, and
+//! [`Settings::set_output_volume`].
 //!
 //! Stream passwords never go into settings.
 
@@ -35,6 +36,8 @@ const DEFAULT_BUFFER_FRAMES: i32 = 256;
 const MAX_DEVICE_ID_LENGTH: usize = 256;
 /// The clock follows the Local Output device, and the timer takes over without one.
 const DEFAULT_CLOCK: &str = "auto";
+/// Linear gain, at most 0 dB.
+const OUTPUT_VOLUME: RangeInclusive<f64> = 0.0..=1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub enum SettingKey {
@@ -51,6 +54,9 @@ pub enum SettingKey {
     /// pick one: the output then opens the default device of the audio host. Read-only here.
     #[serde(rename = "audio.outputDevice")]
     AudioOutputDevice,
+    /// The volume of the Local Output, as linear gain from 0 to 1. Read-only here.
+    #[serde(rename = "audio.outputVolume")]
+    AudioOutputVolume,
     /// `true` once the user opted in to the local file for stream passwords, `false` once they
     /// picked "Don't save". Unset until they're asked. Read-only here.
     #[serde(rename = "secrets.fileFallback")]
@@ -115,8 +121,9 @@ impl FromStr for AudioHost {
 pub enum SettingValue {
     Bool(bool),
     Integer(i32),
-    /// Any other number. No setting takes one: it only lets such a number reach the checks, so
-    /// it is refused with an `invalid` error instead of a failure to read the arguments.
+    /// Any other number. Only `audio.outputVolume` takes one, and only the Local Output sets it.
+    /// From the UI it only lets such a number reach the checks, so it is refused with an
+    /// `invalid` error instead of a failure to read the arguments.
     #[specta(skip)]
     Real(f64),
     Text(String),
@@ -141,11 +148,12 @@ impl From<streamline_db::Error> for SettingsError {
 }
 
 impl SettingKey {
-    const ALL: [SettingKey; 7] = [
+    const ALL: [SettingKey; 8] = [
         SettingKey::AudioClock,
         SettingKey::AudioBufferFrames,
         SettingKey::AudioHost,
         SettingKey::AudioOutputDevice,
+        SettingKey::AudioOutputVolume,
         SettingKey::SecretsFileFallback,
         SettingKey::UpdatesAutoCheck,
         SettingKey::UiSnapWindows,
@@ -158,6 +166,7 @@ impl SettingKey {
             SettingKey::AudioBufferFrames => "audio.bufferFrames",
             SettingKey::AudioHost => "audio.host",
             SettingKey::AudioOutputDevice => "audio.outputDevice",
+            SettingKey::AudioOutputVolume => "audio.outputVolume",
             SettingKey::SecretsFileFallback => "secrets.fileFallback",
             SettingKey::UpdatesAutoCheck => "updates.autoCheck",
             SettingKey::UiSnapWindows => "ui.snapWindows",
@@ -169,7 +178,7 @@ impl SettingKey {
             SettingKey::AudioClock | SettingKey::AudioHost | SettingKey::AudioOutputDevice => {
                 FieldType::String
             }
-            SettingKey::AudioBufferFrames => FieldType::Number,
+            SettingKey::AudioBufferFrames | SettingKey::AudioOutputVolume => FieldType::Number,
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows => FieldType::Bool,
@@ -184,6 +193,7 @@ impl SettingKey {
             SettingKey::AudioHost => {
                 Some(SettingValue::Text(AudioHost::default().as_str().to_owned()))
             }
+            SettingKey::AudioOutputVolume => Some(SettingValue::Real(*OUTPUT_VOLUME.end())),
             SettingKey::AudioOutputDevice | SettingKey::SecretsFileFallback => None,
             SettingKey::UpdatesAutoCheck | SettingKey::UiSnapWindows => {
                 Some(SettingValue::Bool(true))
@@ -227,6 +237,12 @@ impl SettingKey {
                 Ok(())
             }
             (SettingKey::AudioHost, _) => invalid("auto, pipewire, pulseaudio or alsa"),
+            (SettingKey::AudioOutputVolume, SettingValue::Real(volume))
+                if OUTPUT_VOLUME.contains(volume) =>
+            {
+                Ok(())
+            }
+            (SettingKey::AudioOutputVolume, _) => invalid("a number from 0 to 1"),
             (
                 SettingKey::SecretsFileFallback
                 | SettingKey::UpdatesAutoCheck
@@ -249,6 +265,7 @@ impl SettingKey {
                 SettingValue::Text(stored.to_owned())
             }
             SettingKey::AudioBufferFrames => SettingValue::Integer(stored.parse().ok()?),
+            SettingKey::AudioOutputVolume => SettingValue::Real(stored.parse().ok()?),
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows => SettingValue::Bool(stored.parse().ok()?),
@@ -341,12 +358,22 @@ impl Settings {
         }
     }
 
+    /// The `audio.outputVolume` setting, or full volume until the Local Output stored one.
+    pub fn audio_output_volume(&self) -> Result<f32, SettingsError> {
+        match self.get(SettingKey::AudioOutputVolume)? {
+            Some(SettingValue::Real(volume)) => Ok(volume as f32),
+            other => unreachable!("audio.outputVolume is a number with a default, not {other:?}"),
+        }
+    }
+
     /// Stores and publishes the value, and waits for the commit. A full writer queue refuses
     /// the change. Blocks on the writer, so it never runs on the main thread or an async worker.
     pub fn set(&self, key: SettingKey, value: SettingValue) -> Result<(), SettingsError> {
         if matches!(
             key,
-            SettingKey::SecretsFileFallback | SettingKey::AudioOutputDevice
+            SettingKey::SecretsFileFallback
+                | SettingKey::AudioOutputDevice
+                | SettingKey::AudioOutputVolume
         ) {
             return Err(SettingsError::ReadOnly(key.as_str().to_owned()));
         }
@@ -359,6 +386,14 @@ impl Settings {
         self.store(
             SettingKey::AudioOutputDevice,
             SettingValue::Text(device_id.to_owned()),
+        )
+    }
+
+    /// Stores the volume of the Local Output, like `set` does a value.
+    pub fn set_output_volume(&self, volume: f32) -> Result<(), SettingsError> {
+        self.store(
+            SettingKey::AudioOutputVolume,
+            SettingValue::Real(f64::from(volume)),
         )
     }
 
@@ -521,6 +556,7 @@ mod tests {
                 "audio.bufferFrames": 256,
                 "audio.host": "auto",
                 "audio.outputDevice": null,
+                "audio.outputVolume": 1.0,
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
                 "ui.snapWindows": true
@@ -749,6 +785,42 @@ mod tests {
     }
 
     #[test]
+    fn the_output_volume_is_only_set_by_the_local_output_and_survives_a_restart() {
+        let fixture = Fixture::new();
+
+        let through_set = fixture
+            .settings
+            .set(SettingKey::AudioOutputVolume, SettingValue::Real(0.5));
+        fixture.settings.set_output_volume(0.25).unwrap();
+
+        assert_eq!(
+            through_set,
+            Err(SettingsError::ReadOnly("audio.outputVolume".to_owned()))
+        );
+        assert_eq!(published(&fixture.store)["audio.outputVolume"], json!(0.25));
+        let (_store, settings) = fixture.restart();
+        assert_eq!(settings.audio_output_volume().unwrap(), 0.25);
+    }
+
+    #[test]
+    fn an_output_volume_outside_0_to_1_is_refused_and_a_stored_one_is_ignored() {
+        let fixture = Fixture::new();
+
+        for volume in [-0.1, 1.5, f32::NAN] {
+            assert!(
+                matches!(
+                    fixture.settings.set_output_volume(volume),
+                    Err(SettingsError::Invalid(_))
+                ),
+                "{volume}"
+            );
+        }
+        fixture.write_row("audio.outputVolume", "2");
+
+        assert_eq!(fixture.settings.audio_output_volume().unwrap(), 1.0);
+    }
+
+    #[test]
     fn an_output_device_id_that_does_not_fit_is_refused_and_a_stored_one_is_ignored() {
         let fixture = Fixture::new();
 
@@ -800,6 +872,7 @@ mod tests {
         fixture.write_row("audio.clock", "");
         fixture.write_row("audio.host", "jack");
         fixture.write_row("audio.outputDevice", "");
+        fixture.write_row("audio.outputVolume", "loud");
         fixture.write_row("secrets.fileFallback", "perhaps");
         fixture.write_row("firstRunComplete", "1");
 
@@ -812,6 +885,7 @@ mod tests {
                 "audio.bufferFrames": 256,
                 "audio.host": "auto",
                 "audio.outputDevice": null,
+                "audio.outputVolume": 1.0,
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
                 "ui.snapWindows": true

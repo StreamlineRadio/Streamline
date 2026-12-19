@@ -4,7 +4,7 @@
 
 use std::io;
 use std::mem;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
@@ -24,12 +24,12 @@ use streamline_audio::sink::{OutputSink, OutputVolume, SinkError};
 use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
 use streamline_core::health::Health;
-use streamline_core::settings::AudioHost;
+use streamline_core::settings::{AudioHost, Settings};
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 
 use crate::deck::DECK_INSTANCE;
-use crate::local_output::{LocalOutput, OutputError};
+use crate::local_output::{LocalOutput, OutputError, VolumeToStore};
 
 /// The stable id of the deck's node: its meter is `node-1` of `streamline:meters@1`.
 pub const DECK_NODE: u32 = 1;
@@ -157,9 +157,7 @@ fn report_start(
             }
             let stats = audio_engine.stats.clone();
             health.set_engine(move || stats.snapshot().into());
-            let audio_engine = Arc::new(audio_engine);
-            watch_output(Arc::downgrade(&audio_engine));
-            Some(audio_engine)
+            Some(Arc::new(audio_engine))
         }
         Err(failure) => {
             tracing::error!(
@@ -193,9 +191,16 @@ pub fn change_host(audio_engine: Option<&AudioEngine>, toasts: &Toasts, host: Au
     }
 }
 
-/// Lets the Local Output follow the clock until the engine stops or is dropped, and opens a
-/// device the system reported gone once it is back.
-fn watch_output(audio_engine: Weak<AudioEngine>) {
+/// Puts the output at the stored volume, then follows it until the engine stops or is dropped:
+/// the Local Output shows a device that went missing or came back, a device the system reported
+/// gone opens again once it is back, and the volume is stored once it stays put for a look.
+pub fn follow_output(audio_engine: &Arc<AudioEngine>, settings: Arc<Settings>) {
+    let stored_volume = settings.audio_output_volume().expect("the settings load");
+    audio_engine
+        .set_output_volume(stored_volume)
+        .expect("a new engine runs");
+    let mut volume_to_store = VolumeToStore::new(stored_volume);
+    let audio_engine = Arc::downgrade(audio_engine);
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval(OUTPUT_CHECK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -208,14 +213,28 @@ fn watch_output(audio_engine: Weak<AudioEngine>) {
                 OutputLook::Stopped => return,
                 OutputLook::Fine => {}
                 OutputLook::Retry(device_id) => {
+                    let retrying = Arc::clone(&audio_engine);
                     // Listing and opening devices wait on the audio host.
                     let retried = tauri::async_runtime::spawn_blocking(move || {
-                        audio_engine.retry_output(&device_id, Instant::now());
+                        retrying.retry_output(&device_id, Instant::now());
                     })
                     .await;
                     if let Err(err) = retried {
                         tracing::error!(%err, "the look for the output device failed");
                     }
+                }
+            }
+            if let Some(volume) = volume_to_store.after(audio_engine.output_volume.get()) {
+                let settings = Arc::clone(&settings);
+                // Only this task stores the volume, one at a time, so the last one stored wins.
+                let stored = tauri::async_runtime::spawn_blocking(move || {
+                    settings.set_output_volume(volume)
+                })
+                .await;
+                match stored {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => tracing::warn!(%err, "the output volume was not stored"),
+                    Err(err) => tracing::error!(%err, "storing the output volume failed"),
                 }
             }
         }

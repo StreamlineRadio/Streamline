@@ -167,6 +167,9 @@ fn main() {
         )
     });
     stop_audio_at_quit(&lifecycle, audio_engine.clone());
+    if let Some(audio_engine) = &audio_engine {
+        audio::follow_output(audio_engine, Arc::clone(&settings));
+    }
     let deck = deck
         .filter(|_| audio_engine.is_some())
         .map(|deck| start_deck(&lifecycle, deck, runtime.handle()));

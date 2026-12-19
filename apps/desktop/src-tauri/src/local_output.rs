@@ -219,6 +219,32 @@ impl LocalOutput {
     }
 }
 
+/// The volume to store: one that stayed put for a look and isn't stored yet. A drag of the slider
+/// is stored once, when it ends.
+pub struct VolumeToStore {
+    seen: f32,
+    stored: f32,
+}
+
+impl VolumeToStore {
+    pub fn new(stored: f32) -> Self {
+        Self {
+            seen: stored,
+            stored,
+        }
+    }
+
+    /// The volume to store after a look that found `volume`.
+    pub fn after(&mut self, volume: f32) -> Option<f32> {
+        let stayed_put = volume == self.seen && volume != self.stored;
+        self.seen = volume;
+        if stayed_put {
+            self.stored = volume;
+        }
+        stayed_put.then_some(volume)
+    }
+}
+
 #[derive(Debug, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputDeviceView {
@@ -379,7 +405,7 @@ pub(crate) mod tests {
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
     use tauri::webview::InvokeRequest;
-    use tauri::{WebviewWindow, WebviewWindowBuilder};
+    use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
 
     use super::*;
@@ -710,6 +736,41 @@ pub(crate) mod tests {
             let message = messages["output_device_missing"].as_str().unwrap();
             assert!(message.contains("{device}"), "{message}");
         }
+    }
+
+    #[test]
+    fn a_volume_is_stored_once_it_stayed_put_for_a_look_so_a_drag_is_stored_once() {
+        let mut to_store = VolumeToStore::new(1.0);
+
+        let stored = [1.0, 0.8, 0.5, 0.5, 0.5, 0.3, 0.3, 1.0].map(|volume| to_store.after(volume));
+
+        assert_eq!(
+            stored,
+            [None, None, None, Some(0.5), None, None, Some(0.3), None]
+        );
+    }
+
+    #[test]
+    fn the_output_starts_at_the_stored_volume_and_a_new_one_is_stored_once_it_stays_put() {
+        let app = null_engine_app();
+        app.settings.set_output_volume(0.25).unwrap();
+        let audio_engine = app
+            .window
+            .state::<Option<Arc<AudioEngine>>>()
+            .inner()
+            .clone()
+            .unwrap();
+
+        crate::audio::follow_output(&audio_engine, Arc::clone(&app.settings));
+        let restored = app.state()["volume"].clone();
+        audio_engine.set_output_volume(0.5).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.settings.audio_output_volume().unwrap() != 0.5 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(restored, 0.25);
+        assert_eq!(app.settings.audio_output_volume().unwrap(), 0.5);
     }
 
     #[test]

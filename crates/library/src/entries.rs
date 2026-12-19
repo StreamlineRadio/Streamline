@@ -1,11 +1,13 @@
 //! The lists: adding, moving and removing entries at a spot, pages with search, and "Sort all"
 //! with its undo.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use streamline_db::folder_entries::{self, SortDirection, SortField};
 use streamline_db::folders::{self, ALL_MEDIA};
 use streamline_db::song_search::{self, SearchPage, SearchQuery};
+use streamline_db::songs::{self, Song};
 use streamline_db::{Connection, Error, pending_imports};
 
 use crate::{Changed, Library, MAX_SEARCH_TERM_CHARS, MAX_SEARCH_TERMS, SortUndo, UndoChange};
@@ -152,6 +154,22 @@ impl Library {
             let lists = folder_entries::remove_songs(conn, &song_ids)?;
             Ok(Changed::lists((), lists))
         })
+    }
+
+    /// The items of these entries of the list, once each, in the order of the list. An id that is
+    /// not an entry of the list is skipped.
+    pub fn items_of_entries(&self, folder_id: &str, entry_ids: &[i64]) -> Result<Vec<Song>, Error> {
+        let reader = self.reader();
+        let mut song_ids = folder_entries::song_ids_of(&reader, folder_id, entry_ids)?;
+        let mut seen = HashSet::new();
+        song_ids.retain(|song_id| seen.insert(song_id.clone()));
+        songs::get_many(&reader, &song_ids)
+    }
+
+    /// The items of the library with these ids, in the order of the ids. An id that is not an
+    /// item of the library is skipped.
+    pub fn items(&self, song_ids: &[String]) -> Result<Vec<Song>, Error> {
+        songs::get_many(&self.reader(), song_ids)
     }
 
     /// A page of a list, as [`song_search::search`] finds it: All media for the whole library.
@@ -301,6 +319,37 @@ mod tests {
         let pop = test.library.create_folder(None, "Pop").unwrap();
         let entry_ids = test.library.add_entries(&pop, 0, &songs).unwrap();
         (pop, songs, entry_ids)
+    }
+
+    #[test]
+    fn the_items_of_entries_come_once_each_and_ids_of_other_lists_are_skipped() {
+        let test = TestLibrary::new();
+        let (pop, songs, entry_ids) = pop_with_five(&test);
+        let twice = test.library.add_entries(&pop, 5, &songs[3..4]).unwrap();
+        let all_media = test.entry_ids_of(ALL_MEDIA);
+
+        let found = test
+            .library
+            .items_of_entries(&pop, &[entry_ids[3], entry_ids[1], twice[0], all_media[0]])
+            .unwrap();
+
+        let paths: Vec<&str> = found.iter().map(|song| song.path.as_str()).collect();
+        assert_eq!(paths, ["/m/b.mp3", "/m/d.mp3"]);
+    }
+
+    #[test]
+    fn the_items_with_ids_are_those_of_the_library() {
+        let test = TestLibrary::new();
+        let songs = test.add_to_library(&["/m/a.mp3", "/m/b.mp3"]);
+        test.library.remove_from_library(&songs[1..]).unwrap();
+
+        let found = test
+            .library
+            .items(&[songs[1].clone(), songs[0].clone(), "nope".to_owned()])
+            .unwrap();
+
+        let paths: Vec<&str> = found.iter().map(|song| song.path.as_str()).collect();
+        assert_eq!(paths, ["/m/a.mp3"]);
     }
 
     #[test]

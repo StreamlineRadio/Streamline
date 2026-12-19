@@ -16,6 +16,7 @@ use streamline_audio::player::{MAX_VOLUME, PlayerHandle};
 use streamline_audio::playhead::DECK_INTERFACE;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_db::{Connection, songs};
+use streamline_library::Library;
 use streamline_media::{Deck, DeckEvent, ReadGate, SeekMode, SeekPoints};
 use tauri::State;
 use tokio::runtime::Handle;
@@ -61,10 +62,12 @@ pub enum DeckError {
 }
 
 /// Loads the library song with this id. It waits at its start. A deck that is playing refuses the
-/// load with `Playing`, so a song that is on air is never cut by accident.
+/// load with `Playing`, so a song that is on air is never cut by accident. The file of the song
+/// is checked too, so the Library shows it as missing when it is gone.
 #[tauri::command]
 pub async fn deck_load(
     deck: State<'_, Option<Arc<DeckControl>>>,
+    library: State<'_, Arc<Library>>,
     song_id: String,
 ) -> Result<(), DeckError> {
     let deck = engine_deck(&deck)?;
@@ -72,6 +75,9 @@ pub async fn deck_load(
         return Err(DeckError::UnknownSong);
     }
     let request = deck.ask(false)?;
+    if library.check_files(std::slice::from_ref(&song_id)).is_err() {
+        tracing::debug!("the file of the song that loads is not checked: the queue is full");
+    }
     blocking(move || request.load_song(&song_id)).await
 }
 
@@ -207,6 +213,9 @@ struct PendingLoad {
     request_id: u64,
     /// Whether the song plays as soon as it is ready.
     plays: bool,
+    /// The library song it loads, from when it is asked for. `None` for a dropped file until its
+    /// song is looked up, and for a file that is not in the library.
+    song_id: Option<String>,
     /// What the deck loads, with the id `Deck::load` gave it. `None` while the tags are read.
     sent: Option<(u64, Load)>,
 }
@@ -256,6 +265,15 @@ struct LoadRequest {
 
 impl LoadRequest {
     fn load_song(self, song_id: &str) -> Result<(), DeckError> {
+        if let Some(pending) = self
+            .control
+            .lock()
+            .loads
+            .iter_mut()
+            .find(|load| load.request_id == self.id)
+        {
+            pending.song_id = Some(song_id.to_owned());
+        }
         let song = songs::get(&self.control.library(), song_id)
             .map_err(db_error)?
             .ok_or(DeckError::UnknownSong)?;
@@ -381,6 +399,20 @@ impl DeckControl {
         Arc::clone(&self.player)
     }
 
+    /// The library songs that are in the deck or on their way into it.
+    pub fn song_ids(&self) -> Vec<String> {
+        let inner = self.lock();
+        let loaded = inner
+            .song
+            .as_ref()
+            .and_then(|loaded| loaded.song.id.clone());
+        let loading = inner.loads.iter().filter_map(|load| match &load.sent {
+            Some((_, sent)) => sent.song.id.clone(),
+            None => load.song_id.clone(),
+        });
+        loaded.into_iter().chain(loading).collect()
+    }
+
     /// Puts the deck in the store, and looks at it every `PUMP_INTERVAL` from then on.
     pub fn start(self: &Arc<Self>, runtime: &Handle) {
         self.store.register_interface(DECK_INTERFACE, schema());
@@ -428,6 +460,7 @@ impl DeckControl {
         inner.loads.push_back(PendingLoad {
             request_id: id,
             plays,
+            song_id: None,
             sent: None,
         });
         Ok(LoadRequest {
@@ -1070,6 +1103,23 @@ mod tests {
     }
 
     #[test]
+    fn the_deck_names_the_library_songs_it_has_and_the_ones_on_their_way_into_it() {
+        let rig = Rig::new();
+        let loaded = rig.add_song(&fixture("wav.wav"), "Loaded");
+        let loading = rig.add_song(&fixture("opus.opus"), "Loading");
+        assert!(rig.deck.song_ids().is_empty());
+
+        rig.load_song(&loaded).unwrap();
+        rig.wait_until_loaded("Loaded");
+        assert_eq!(rig.deck.song_ids(), std::slice::from_ref(&loaded));
+
+        rig.stop_the_pump();
+        rig.load_song(&loading).unwrap();
+        rig.load_without_tags(&fixture("wav.wav"));
+        assert_eq!(rig.deck.song_ids(), [loaded, loading]);
+    }
+
+    #[test]
     fn an_unknown_song_id_loads_nothing() {
         let rig = Rig::new();
 
@@ -1158,6 +1208,7 @@ mod tests {
             .map(|(path, id)| PendingLoad {
                 request_id: id,
                 plays: id == 2,
+                song_id: None,
                 sent: Some((id, load_of(path))),
             })
             .collect();

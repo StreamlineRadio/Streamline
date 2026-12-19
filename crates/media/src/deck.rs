@@ -1558,6 +1558,87 @@ mod tests {
         assert!(deck.is_ready());
     }
 
+    /// Plays 20 seconds of silence from a file, and returns the id of its load with the deck.
+    fn play_with_hung_files(directory: &Path) -> (Deck, DeckOutput, Hang, u64) {
+        let playing = long_wav(directory, "playing.wav", 20);
+        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO);
+        let playing_load = deck.load(&playing);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+        (deck, output, hang, playing_load)
+    }
+
+    #[test]
+    fn a_seek_for_the_song_that_plays_runs_after_a_load_that_hung_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let broken = directory.path().join("hung.flac");
+        std::fs::write(&broken, b"no audio in here").unwrap();
+        let (deck, mut output, hang, playing_load) = play_with_hung_files(directory.path());
+
+        let broken_load = deck.load(&broken);
+        wait_until(|| !deck.is_ready(), "the load did not start");
+        let position = Duration::from_secs(4);
+        deck.seek_song(playing_load, position, SeekMode::Exact);
+        drop(hang);
+
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::LoadFailed { load_id, .. } if load_id == broken_load
+        ));
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { position }
+        );
+        assert_eq!(output.position(), 4 * 48_000);
+    }
+
+    #[test]
+    fn a_seek_for_the_song_that_plays_outlives_the_loads_that_replace_one_that_hangs() {
+        let directory = tempfile::tempdir().unwrap();
+        let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
+        let (deck, mut output, _hang, playing_load) = play_with_hung_files(directory.path());
+
+        deck.load(&hung);
+        wait_until(|| !deck.is_ready(), "the load did not start");
+        let position = Duration::from_secs(4);
+        deck.seek_song(playing_load, position, SeekMode::Exact);
+        let missing_load = deck.load(directory.path().join("missing.flac"));
+
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::LoadFailed { load_id, .. } if load_id == missing_load
+        ));
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { position }
+        );
+    }
+
+    #[test]
+    fn a_seek_sent_while_a_load_hangs_moves_only_the_song_it_is_for() {
+        let directory = tempfile::tempdir().unwrap();
+        let next = long_wav(directory.path(), "hung.wav", 20);
+        let (deck, mut output, hang, playing_load) = play_with_hung_files(directory.path());
+
+        let next_load = deck.load(&next);
+        wait_until(|| !deck.is_ready(), "the load did not start");
+        deck.seek_song(playing_load, Duration::from_secs(4), SeekMode::Exact);
+        drop(hang);
+
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { load_id, .. } if load_id == next_load
+        ));
+        let position = Duration::from_secs(2);
+        deck.seek_song(next_load, position, SeekMode::Exact);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { position }
+        );
+    }
+
     #[test]
     fn a_panic_while_loading_fails_the_load() {
         let directory = tempfile::tempdir().unwrap();

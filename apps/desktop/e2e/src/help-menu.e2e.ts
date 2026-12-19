@@ -12,14 +12,17 @@ const REPOSITORY = 'https://github.com/StreamlineRadio/Streamline';
 const BUTTON = '[data-testid="help-menu-button"]';
 const MENU = '[role="menu"]';
 
-// On Linux the app hands every page and folder it opens to `xdg-open`. A stand-in first on the
-// PATH writes down what it is asked to open, so the test starts no browser and no file manager.
+// On Linux the app hands every page and folder it opens to the first launcher that works. Stand-ins
+// first on the PATH write down what they are asked to open, or fail while the `fail` file exists,
+// so the test starts no browser and no file manager.
 const OPENER_ON_LINUX_ONLY = { skip: process.platform !== 'linux' };
+const LAUNCHERS = ['xdg-open', 'gio', 'gnome-open', 'kde-open6', 'kde-open5', 'kde-open'];
 
 describe('the Help menu of the real app', () => {
 	let app: RunningApp;
 	let openerDir: string;
 	let openedFile: string;
+	let failFile: string;
 
 	const opened = async (): Promise<string[]> => {
 		const written = await readFile(openedFile, 'utf8').catch((err: NodeJS.ErrnoException) => {
@@ -50,11 +53,11 @@ describe('the Help menu of the real app', () => {
 		async () => {
 			openerDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-opener-'));
 			openedFile = path.join(openerDir, 'opened.txt');
-			await writeFile(
-				path.join(openerDir, 'xdg-open'),
-				`#!/bin/sh\nprintf '%s\\n' "$1" >> '${openedFile}'\n`,
-				{ mode: 0o755 }
-			);
+			failFile = path.join(openerDir, 'fail');
+			const launcher = `#!/bin/sh\n[ -e '${failFile}' ] && exit 1\nprintf '%s\\n' "$1" >> '${openedFile}'\n`;
+			for (const name of LAUNCHERS) {
+				await writeFile(path.join(openerDir, name), launcher, { mode: 0o755 });
+			}
 			app = await startApp({
 				environment: {
 					STREAMLINE_AUDIO_BACKEND: 'null',
@@ -127,6 +130,40 @@ describe('the Help menu of the real app', () => {
 				await opened(),
 				expected.map(([, target]) => target)
 			);
+		}
+	);
+
+	it(
+		'warns in a message, and leaves everything in place, when a page or the folder will not open',
+		OPENER_ON_LINUX_ONLY,
+		async () => {
+			const alertText = () =>
+				app.ui.executeScript<string>(
+					`return document.querySelector('[role="alert"]')?.textContent ?? ''`
+				);
+			const placesBefore = await headerPlaces();
+			const openedBefore = await opened();
+			await writeFile(failFile, '');
+
+			try {
+				await openMenu();
+				await app.ui.click('[data-testid="help-documentation"]');
+				await waitUntil('the warning about the link', async () =>
+					(await alertText()).includes("Couldn't open the link in your browser.")
+				);
+				assert.deepEqual(await headerPlaces(), placesBefore);
+
+				await openMenu();
+				await app.ui.click('[data-testid="help-logs"]');
+				await waitUntil('the warning about the folder', async () =>
+					(await alertText()).includes("Couldn't open the logs folder in your file manager.")
+				);
+				assert.deepEqual(await headerPlaces(), placesBefore);
+			} finally {
+				await rm(failFile, { force: true });
+			}
+
+			assert.deepEqual(await opened(), openedBefore);
 		}
 	);
 });

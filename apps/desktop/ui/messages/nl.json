@@ -29,6 +29,8 @@
 	"help_report_issue": "Een probleem melden",
 	"help_check_updates": "Controleren op updates",
 	"help_open_logs": "Logmap openen",
+	"help_open_link_failed": "De link kon niet in de browser worden geopend.",
+	"help_open_logs_failed": "De logmap kon niet in het bestandsbeheer worden geopend.",
 	"settings_audio_host": "Audiohost",
 	"settings_audio_host_auto": "Automatisch",
 	"settings_audio_host_pipewire": "PipeWire",

@@ -29,6 +29,8 @@
 	"help_report_issue": "Report an issue",
 	"help_check_updates": "Check for updates",
 	"help_open_logs": "Open logs folder",
+	"help_open_link_failed": "Couldn't open the link in your browser.",
+	"help_open_logs_failed": "Couldn't open the logs folder in your file manager.",
 	"settings_audio_host": "Audio host",
 	"settings_audio_host_auto": "Auto",
 	"settings_audio_host_pipewire": "PipeWire",

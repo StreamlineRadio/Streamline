@@ -4,6 +4,7 @@
 //! pick one and set the volume.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -11,8 +12,9 @@ use serde_json::{Value, json};
 use specta::Type;
 use streamline_audio::clock::ClockState;
 use streamline_audio::device::{DeviceError, OutputDevice};
-use streamline_audio::sink::SinkError;
-use streamline_core::settings::Settings;
+use streamline_audio::sink::{OutputVolume, SinkError};
+use streamline_core::lifecycle::ShutdownStage;
+use streamline_core::settings::{Settings, SettingsError};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::{Toast, ToastId, Toasts};
 use tauri::State;
@@ -27,6 +29,8 @@ const MAX_DEVICE_ID_LENGTH: usize = 256;
 /// after every look, up to `LAST_RETRY`.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(10);
+/// The volume is stored at quit in the last stage before the DB writer's.
+pub const QUIT_STAGE: ShutdownStage = ShutdownStage::Modules;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -219,8 +223,49 @@ impl LocalOutput {
     }
 }
 
-/// The volume to store: one that stayed put for a look and isn't stored yet. A drag of the slider
-/// is stored once, when it ends.
+/// Stores the volume of the output, for the output watcher and at quit.
+pub struct VolumeStore {
+    volume: OutputVolume,
+    settings: Arc<Settings>,
+    /// Held from reading the volume until it is stored, so the newest one is stored last.
+    storing: Mutex<()>,
+}
+
+impl VolumeStore {
+    pub fn new(volume: OutputVolume, settings: Arc<Settings>) -> Self {
+        Self {
+            volume,
+            settings,
+            storing: Mutex::new(()),
+        }
+    }
+
+    /// Stores the volume the output has now, unless it is stored already, and returns it. Blocks
+    /// on the DB writer, and never on an audio host.
+    pub fn store(&self) -> Result<f32, SettingsError> {
+        let _storing = self.storing.lock().unwrap_or_else(PoisonError::into_inner);
+        let volume = self.volume.get();
+        if volume != self.settings.audio_output_volume()? {
+            self.settings.set_output_volume(volume)?;
+        }
+        Ok(volume)
+    }
+
+    /// Stores the volume at quit. A full writer queue refuses it, so this tries again for as
+    /// long as the stage lasts.
+    pub fn flush(&self) {
+        let deadline = Instant::now() + QUIT_STAGE.timeout();
+        while let Err(err) = self.store() {
+            if Instant::now() >= deadline {
+                return tracing::warn!(%err, "the output volume was not stored at quit");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Whether to store the volume: it stayed put for a look and isn't stored yet. A drag of the
+/// slider is stored once, when it ends.
 pub struct VolumeToStore {
     seen: f32,
     stored: f32,
@@ -234,12 +279,12 @@ impl VolumeToStore {
         }
     }
 
-    /// The volume to store after a look that found `volume`. Every look gives it again until
-    /// `stored` gets it, so a write that failed is tried again.
-    pub fn after(&mut self, volume: f32) -> Option<f32> {
+    /// Whether to store after a look that found `volume`. Every look says so until `stored` gets
+    /// the volume, so a write that failed is tried again.
+    pub fn after(&mut self, volume: f32) -> bool {
         let stayed_put = volume == self.seen;
         self.seen = volume;
-        (stayed_put && volume != self.stored).then_some(volume)
+        stayed_put && volume != self.stored
     }
 
     /// The database has this volume.
@@ -402,6 +447,7 @@ pub(crate) mod tests {
     use streamline_audio::clock::EngineClock;
     use streamline_audio::engine::Clock;
     use streamline_core::health::Health;
+    use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
     use streamline_core::settings::AudioHost;
     use streamline_core::store::{StoreEntry, StoreMessage};
     use streamline_core::toasts;
@@ -747,13 +793,16 @@ pub(crate) mod tests {
         let mut to_store = VolumeToStore::new(1.0);
 
         let stored = [1.0, 0.8, 0.5, 0.5, 0.5, 0.3, 0.3, 1.0].map(|volume| {
-            let volume = to_store.after(volume);
-            volume.inspect(|volume| to_store.stored(*volume))
+            let store = to_store.after(volume);
+            if store {
+                to_store.stored(volume);
+            }
+            store
         });
 
         assert_eq!(
             stored,
-            [None, None, None, Some(0.5), None, None, Some(0.3), None]
+            [false, false, false, true, false, false, true, false]
         );
     }
 
@@ -763,7 +812,7 @@ pub(crate) mod tests {
         app.settings.set_output_volume(0.25).unwrap();
         let audio_engine = app.audio_engine();
 
-        crate::audio::follow_output(&audio_engine, Arc::clone(&app.settings));
+        crate::audio::follow_output(&app.lifecycle, &audio_engine, Arc::clone(&app.settings));
         let restored = app.state()["volume"].clone();
         audio_engine.set_output_volume(0.5).unwrap();
 
@@ -777,7 +826,7 @@ pub(crate) mod tests {
     fn a_volume_that_a_full_writer_queue_refused_is_stored_at_a_later_look() {
         let app = null_engine_app();
         let audio_engine = app.audio_engine();
-        crate::audio::follow_output(&audio_engine, Arc::clone(&app.settings));
+        crate::audio::follow_output(&app.lifecycle, &audio_engine, Arc::clone(&app.settings));
         let stalled_writer = stall_writer(&app.db_writer);
         let refused_writes = app.db_writer.refused_writes();
 
@@ -790,6 +839,58 @@ pub(crate) mod tests {
         wait_until("the volume to be stored", || {
             app.settings.audio_output_volume().unwrap() == 0.3
         });
+    }
+
+    #[test]
+    fn a_volume_set_right_before_the_engine_stops_is_stored_at_quit() {
+        let app = null_engine_app();
+        let audio_engine = app.audio_engine();
+        app.lifecycle
+            .on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", {
+                let audio_engine = Arc::clone(&audio_engine);
+                move || audio_engine.stop()
+            });
+        crate::audio::follow_output(&app.lifecycle, &audio_engine, Arc::clone(&app.settings));
+
+        audio_engine.set_output_volume(0.3).unwrap();
+        app.lifecycle.shutdown();
+
+        assert_eq!(app.settings.audio_output_volume().unwrap(), 0.3);
+    }
+
+    #[test]
+    fn storing_the_volume_at_quit_does_not_wait_for_a_device_that_opens() {
+        let app = null_engine_app();
+        let audio_engine = app.audio_engine();
+        crate::audio::follow_output(&app.lifecycle, &audio_engine, Arc::clone(&app.settings));
+        let opening = audio_engine.hold_output();
+
+        audio_engine.set_output_volume(0.3).unwrap();
+        app.lifecycle.shutdown();
+
+        assert_eq!(app.settings.audio_output_volume().unwrap(), 0.3);
+        drop(opening);
+    }
+
+    #[test]
+    fn storing_the_volume_at_quit_waits_for_room_in_a_full_writer_queue() {
+        let app = null_engine_app();
+        let audio_engine = app.audio_engine();
+        crate::audio::follow_output(&app.lifecycle, &audio_engine, Arc::clone(&app.settings));
+        audio_engine.set_output_volume(0.3).unwrap();
+        audio_engine.stop();
+        let stalled_writer = stall_writer(&app.db_writer);
+        let refused_writes = app.db_writer.refused_writes();
+
+        thread::scope(|scope| {
+            scope.spawn(|| app.lifecycle.shutdown());
+            wait_until("the writer to refuse the volume", || {
+                app.db_writer.refused_writes() > refused_writes
+            });
+            drop(stalled_writer);
+        });
+
+        assert_eq!(app.settings.audio_output_volume().unwrap(), 0.3);
     }
 
     #[test]
@@ -857,6 +958,7 @@ pub(crate) mod tests {
         store: Arc<Store>,
         db_writer: Arc<Writer>,
         settings: Arc<Settings>,
+        lifecycle: Lifecycle,
         window: WebviewWindow<MockRuntime>,
     }
 
@@ -890,6 +992,7 @@ pub(crate) mod tests {
             store,
             db_writer,
             settings,
+            lifecycle: Lifecycle::new(),
             window,
         }
     }

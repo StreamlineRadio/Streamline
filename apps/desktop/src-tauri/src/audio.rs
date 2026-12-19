@@ -24,12 +24,13 @@ use streamline_audio::sink::{OutputSink, OutputVolume, SinkError};
 use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
 use streamline_core::health::Health;
+use streamline_core::lifecycle::Lifecycle;
 use streamline_core::settings::{AudioHost, Settings};
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 
 use crate::deck::DECK_INSTANCE;
-use crate::local_output::{LocalOutput, OutputError, VolumeToStore};
+use crate::local_output::{self, LocalOutput, OutputError, VolumeStore, VolumeToStore};
 
 /// The stable id of the deck's node: its meter is `node-1` of `streamline:meters@1`.
 pub const DECK_NODE: u32 = 1;
@@ -193,12 +194,25 @@ pub fn change_host(audio_engine: Option<&AudioEngine>, toasts: &Toasts, host: Au
 
 /// Puts the output at the stored volume, then follows it until the engine stops or is dropped:
 /// the Local Output shows a device that went missing or came back, a device the system reported
-/// gone opens again once it is back, and the volume is stored once it stays put for a look.
-pub fn follow_output(audio_engine: &Arc<AudioEngine>, settings: Arc<Settings>) {
+/// gone opens again once it is back, and the volume is stored once it stays put for a look. A
+/// volume no look has stored yet is stored at quit.
+pub fn follow_output(
+    lifecycle: &Lifecycle,
+    audio_engine: &Arc<AudioEngine>,
+    settings: Arc<Settings>,
+) {
     let stored_volume = settings.audio_output_volume().expect("the settings load");
     audio_engine
         .set_output_volume(stored_volume)
         .expect("a new engine runs");
+    let volume_store = Arc::new(VolumeStore::new(
+        audio_engine.output_volume.clone(),
+        settings,
+    ));
+    lifecycle.on_shutdown(local_output::QUIT_STAGE, "output volume", {
+        let volume_store = Arc::clone(&volume_store);
+        move || volume_store.flush()
+    });
     let mut volume_to_store = VolumeToStore::new(stored_volume);
     let mut store_failed = false;
     let audio_engine = Arc::downgrade(audio_engine);
@@ -225,15 +239,12 @@ pub fn follow_output(audio_engine: &Arc<AudioEngine>, settings: Arc<Settings>) {
                     }
                 }
             }
-            if let Some(volume) = volume_to_store.after(audio_engine.output_volume.get()) {
-                let settings = Arc::clone(&settings);
-                // Only this task stores the volume, one at a time, so the last one stored wins.
-                let stored = tauri::async_runtime::spawn_blocking(move || {
-                    settings.set_output_volume(volume)
-                })
-                .await;
+            if volume_to_store.after(audio_engine.output_volume.get()) {
+                let volume_store = Arc::clone(&volume_store);
+                let stored =
+                    tauri::async_runtime::spawn_blocking(move || volume_store.store()).await;
                 match stored {
-                    Ok(Ok(())) => {
+                    Ok(Ok(volume)) => {
                         volume_to_store.stored(volume);
                         store_failed = false;
                     }
@@ -480,6 +491,12 @@ impl AudioEngine {
         let Some(parts) = parts.as_mut() else { return };
         parts.taps.retain(|(id, _)| *id != tap_id);
         parts.send_graph();
+    }
+
+    /// Holds the output like a device that opens does, until the guard is dropped.
+    #[cfg(test)]
+    pub fn hold_output(&self) -> impl Drop + '_ {
+        self.lock()
     }
 
     #[cfg(test)]

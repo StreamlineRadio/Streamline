@@ -5,6 +5,7 @@ mod deck;
 mod encoder_configs;
 mod encoders;
 mod file_drop;
+mod first_run;
 mod ipc;
 mod layouts;
 mod library;
@@ -20,6 +21,7 @@ mod settings;
 mod slow_sink;
 mod state;
 mod system;
+mod ui_messages;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -102,6 +104,11 @@ fn main() {
         SAVE_DEBOUNCE,
     )
     .expect("the layouts load");
+    if let Err(err) = layouts.create_first_run_layout(&first_run::texts(
+        &sys_locale::get_locales().collect::<Vec<_>>(),
+    )) {
+        tracing::warn!(%err, "cannot make the first-run layout");
+    }
     lifecycle.on_shutdown(ShutdownStage::Modules, "layouts", {
         let layouts = layouts.clone();
         move || layouts.flush()

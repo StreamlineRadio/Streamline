@@ -32,5 +32,10 @@
 	"settings_audio_host_alsa": "ALSA",
 	"settings_audio_host_hint": "Automatisch gebruikt PipeWire, dan PulseAudio, dan ALSA.",
 	"snap_windows": "Vensters laten vastklikken",
-	"library_song_files": "Nummers"
+	"library_song_files": "Nummers",
+	"first_run_layout_name": "Standaard",
+	"module_deck": "Deck",
+	"module_library": "Bibliotheek",
+	"module_local_output": "Lokale uitvoer",
+	"module_encoders": "Encoders"
 }

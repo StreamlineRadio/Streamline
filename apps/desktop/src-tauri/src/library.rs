@@ -12,6 +12,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use streamline_core::settings::{SettingKey, SettingValue, Settings};
@@ -725,13 +726,25 @@ pub async fn library_delete_from_device(
     .await
 }
 
-/// The items that are in the deck or on their way into it, by id or by the path of their file.
+/// The items that are in the deck or on their way into it: by id, or because the deck has their
+/// file, also by another path to it, such as a link or other letter case on a disk that ignores
+/// case. It opens the files, after the deck has let go of its lock.
 fn items_in_deck(deck: &DeckControl, songs: &[Song]) -> Vec<String> {
     let deck_songs = deck.songs();
     let paths: Vec<String> = deck_songs.paths.iter().map(|path| spelling(path)).collect();
+    let files: Vec<Handle> = deck_songs
+        .paths
+        .iter()
+        .filter_map(|path| Handle::from_path(path).ok())
+        .collect();
+    let has_file = |song: &Song| {
+        !files.is_empty() && Handle::from_path(&song.path).is_ok_and(|file| files.contains(&file))
+    };
     songs
         .iter()
-        .filter(|song| deck_songs.song_ids.contains(&song.id) || paths.contains(&song.path))
+        .filter(|song| {
+            deck_songs.song_ids.contains(&song.id) || paths.contains(&song.path) || has_file(song)
+        })
         .map(|song| song.id.clone())
         .collect()
 }
@@ -2462,5 +2475,32 @@ mod tests {
         );
         assert!(dropped.exists());
         assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_on_the_deck_by_another_path_to_it_is_refused_and_stays() {
+        let app = TestApp::with_deck();
+        let all = library_of(&app, &["a", "b"]);
+        let links = app.dir.path().join("links");
+        fs::create_dir(&links).unwrap();
+        std::os::unix::fs::symlink(app.dir.path().join("music"), links.join("music")).unwrap();
+        let dropped = links.join("music").join("a.mp3");
+        app.drop_files(&[&dropped]);
+        app.invoke("deck_load_file", json!({"path": dropped, "playNow": false}));
+
+        let outcome = app.invoke(
+            "library_delete_from_device",
+            json!({
+                "items": {"kind": "entries", "folderId": ALL_MEDIA, "entryIds": [entry_id_of(&all, "a")]},
+                "permanently": true
+            }),
+        );
+
+        assert_eq!(
+            outcome["failed"],
+            json!([{"songId": song_id_of(&all, "a"), "title": "a", "reason": "inDeck"}])
+        );
+        assert!(app.dir.path().join("music").join("a.mp3").exists());
     }
 }

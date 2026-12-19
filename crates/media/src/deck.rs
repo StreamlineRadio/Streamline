@@ -3,7 +3,7 @@ use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -25,6 +25,8 @@ const RING_FRAMES: usize = 480_000;
 
 const DECODE_THREAD: &str = "deck-decode";
 const LOAD_THREAD: &str = "deck-load";
+/// A load thread that hangs in a read can't be stopped, so a deck runs at most this many.
+const MAX_LOAD_THREADS: usize = 3;
 /// How long the decode thread sleeps while the ring is full. The ring holds 10 s, so this only
 /// bounds how fast a new command is picked up.
 const IDLE_WAIT: Duration = Duration::from_millis(10);
@@ -97,6 +99,8 @@ struct Shared {
     /// load from the moment it asks for the old audio to be dropped.
     switching: AtomicBool,
     starved: AtomicBool,
+    /// The load threads that run, the ones that hang in a read included.
+    load_threads: AtomicUsize,
     /// Set by the control side: a load that is ready waits with the switch to its song.
     loads_held: AtomicBool,
 }
@@ -535,12 +539,17 @@ impl DecodeThread {
     /// Opens the file and decodes its first 100 ms on a thread of its own, and reads on for the
     /// old song meanwhile: a file that hangs, such as one on a share that doesn't answer, mustn't
     /// silence it. `None` when a newer load or a stop cancelled the load. A thread that hangs in a
-    /// read is left to end when the read does.
+    /// read is left to end when the read does, and while `MAX_LOAD_THREADS` run, a load fails at
+    /// once.
     fn start(
         &mut self,
         path: &Path,
         seek_points: Option<Arc<SeekPoints>>,
     ) -> Option<Result<(Playing, Vec<f32>), LoadError>> {
+        if self.shared.load_threads.load(Ordering::Relaxed) >= MAX_LOAD_THREADS {
+            return Some(Err(LoadError::Io(io::ErrorKind::ResourceBusy)));
+        }
+        let counted = LoadThread::count(&self.shared);
         let cancelled = Arc::new(AtomicBool::new(false));
         let (answer, started) = mpsc::sync_channel(1);
         let opener = Arc::clone(&self.opener);
@@ -549,6 +558,7 @@ impl DecodeThread {
         let spawned = thread::Builder::new()
             .name(LOAD_THREAD.into())
             .spawn(move || {
+                let _counted = counted;
                 if let Some(started) =
                     decode_start(&opener, path, seek_points, &load_cancelled).transpose()
                 {
@@ -702,6 +712,22 @@ impl DecodeThread {
         if decoded_all && self.pending_at == self.pending.len() {
             self.shared.at_end.store(true, Ordering::Release);
         }
+    }
+}
+
+/// Counts a load thread in `Shared::load_threads` until it ends, also when it panics.
+struct LoadThread(Arc<Shared>);
+
+impl LoadThread {
+    fn count(shared: &Arc<Shared>) -> Self {
+        shared.load_threads.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for LoadThread {
+    fn drop(&mut self) {
+        self.0.load_threads.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1406,6 +1432,41 @@ mod tests {
     }
 
     #[test]
+    fn a_load_fails_at_once_while_three_loads_hang_and_the_song_plays_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let playing = long_wav(directory.path(), "playing.wav", 20);
+        let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
+        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO);
+        deck.load(&playing);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+
+        let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
+        for running in 1..=3 {
+            deck.load(&hung);
+            wait_until(|| load_threads() == running, "the load did not start");
+        }
+        let refused = deck.load(&hung);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::LoadFailed {
+                load_id: refused,
+                path: hung,
+                reason: LoadError::Io(io::ErrorKind::ResourceBusy),
+            }
+        );
+        assert_eq!(load_threads(), 3);
+        assert!(deck.is_ready());
+        let mut block = [0.0; 2 * 256];
+        assert_eq!(output.read(&mut block), 256);
+
+        drop(hang);
+        wait_until(|| load_threads() == 0, "the load threads did not end");
+    }
+
+    #[test]
     fn a_new_load_replaces_a_load_that_hangs() {
         let directory = tempfile::tempdir().unwrap();
         let playing = fixture_copy(directory.path(), "wav.wav", "playing.wav");
@@ -1448,6 +1509,10 @@ mod tests {
                 path: broken,
                 reason: LoadError::Corrupt,
             }
+        );
+        wait_until(
+            || deck.shared.load_threads.load(Ordering::Relaxed) == 0,
+            "the load thread that panicked is still counted",
         );
         deck.load(&fine);
         assert!(matches!(

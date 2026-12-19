@@ -603,10 +603,13 @@ impl DecodeThread {
                 self.queued.add(command);
             }
             // A seek waits for the load: it is for the new song, or for the one it takes the
-            // place of.
+            // place of. Only while loads are held the song that plays can move at once.
             if self.queued.load.is_some() || self.queued.stop {
                 cancelled.store(true, Ordering::Relaxed);
                 return None;
+            }
+            if self.shared.loads_held.load(Ordering::Acquire) && self.seek_while_held() {
+                continue;
             }
             let wait = if self.wants_data() {
                 Duration::ZERO
@@ -637,16 +640,27 @@ impl DecodeThread {
             if !held {
                 return true;
             }
-            if let Some(seek) = self.queued.seek.take_if(|seek| seek.load_id.is_some()) {
-                self.seek(seek);
-                // The load that waits still runs.
-                self.shared.ready.store(false, Ordering::Release);
-            } else if self.wants_data() {
+            if self.seek_while_held() {
+                continue;
+            }
+            if self.wants_data() {
                 self.read_ahead();
             } else {
                 thread::sleep(SYNC_WAIT);
             }
         }
+    }
+
+    /// Runs a queued seek for the song that plays, which a held load can't take the place of yet.
+    /// False when there is none.
+    fn seek_while_held(&mut self) -> bool {
+        let Some(seek) = self.queued.seek.take_if(|seek| seek.load_id.is_some()) else {
+            return false;
+        };
+        self.seek(seek);
+        // The held load still runs.
+        self.shared.ready.store(false, Ordering::Release);
+        true
     }
 
     fn seek(&mut self, seek: Seek) {
@@ -1637,6 +1651,32 @@ mod tests {
             next_event(&deck, &mut output),
             DeckEvent::Seeked { position }
         );
+    }
+
+    #[test]
+    fn a_seek_for_the_song_that_plays_does_not_wait_for_a_held_load_that_hangs() {
+        let directory = tempfile::tempdir().unwrap();
+        let next = fixture_copy(directory.path(), "flac.flac", "hung.flac");
+        let (deck, mut output, hang, playing_load) = play_with_hung_files(directory.path());
+
+        deck.hold_loads(true);
+        let next_load = deck.load(&next);
+        wait_until(|| !deck.is_ready(), "the load did not start");
+        let position = Duration::from_secs(4);
+        deck.seek_song(playing_load, position, SeekMode::Exact);
+
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { position }
+        );
+        wait_until(|| !deck.is_ready(), "the load no longer runs");
+        drop(hang);
+        deck.hold_loads(false);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { load_id, .. } if load_id == next_load
+        ));
+        assert_eq!(output.position(), 0);
     }
 
     #[test]

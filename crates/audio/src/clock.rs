@@ -236,6 +236,12 @@ impl ClockState {
         self.lost.load(Ordering::Acquire) || self.stalled.load(Ordering::Acquire)
     }
 
+    /// The clock device reported an error: the system says it is gone, and only the next device
+    /// that attaches ends that. A stalled device isn't gone: it plays again when it calls back.
+    pub fn is_gone(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
     /// A sink ring installed now belongs to the device that attaches next: the first generation
     /// after this one. Generations start at 0, and the first attach makes it 1.
     pub(crate) fn generation(&self) -> u64 {
@@ -680,6 +686,26 @@ mod tests {
 
         assert!(state.is_lost());
         drop(engine);
+    }
+
+    #[test]
+    fn only_a_device_that_reported_an_error_is_gone_until_another_attach() {
+        let state = ClockState::manual();
+        let mut clock = EngineClock::new(state.clone());
+        state.attach();
+        state.advance(BLOCK_FRAMES as u32);
+        state.tick(WATCHDOG + Duration::from_millis(1));
+        clock.wait();
+        let stalled = (state.is_lost(), state.is_gone());
+
+        state.lose();
+        state.detach();
+        let reported = state.is_gone();
+        state.attach();
+
+        assert_eq!(stalled, (true, false));
+        assert!(reported);
+        assert!(!state.is_gone());
     }
 
     #[test]

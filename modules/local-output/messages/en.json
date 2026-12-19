@@ -1,0 +1,17 @@
+{
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"local_output_device": "Output device",
+	"local_output_device_default": "{device} (default)",
+	"local_output_device_missing": "{device} (missing)",
+	"local_output_device_none": "No output device",
+	"local_output_no_engine": "No audio engine, so nothing plays here.",
+	"local_output_status_missing": "Device missing. The stream keeps going.",
+	"local_output_status_none": "No output device. The stream keeps going.",
+	"local_output_pick_not_found": "That device isn't there any more.",
+	"local_output_pick_unsupported": "That device can't play 48 kHz stereo.",
+	"local_output_pick_failed": "That device didn't open.",
+	"local_output_pick_not_saved": "Playing, but Streamline couldn't save the choice for the next start.",
+	"local_output_volume": "Volume",
+	"local_output_volume_db": "{decibels} dB",
+	"local_output_volume_silent": "-inf"
+}

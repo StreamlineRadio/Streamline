@@ -93,8 +93,8 @@ struct Shared {
     /// Nothing more is coming: the decode thread has pushed the last audio of the song, or no
     /// song is loaded.
     at_end: AtomicBool,
-    /// Set by the decode thread from the moment it asks for the old audio to be dropped until the
-    /// new audio is queued.
+    /// Set by the decode thread until the new audio is queued: from the start of a seek, and for a
+    /// load from the moment it asks for the old audio to be dropped.
     switching: AtomicBool,
     starved: AtomicBool,
     /// Set by the control side: a load that is ready waits with the switch to its song.
@@ -610,6 +610,7 @@ impl DecodeThread {
         };
         let read_gate = Arc::clone(&self.read_gate);
         let deck_busy = read_gate.deck_busy();
+        self.shared.switching.store(true, Ordering::Release);
         self.shared.at_end.store(false, Ordering::Release);
         self.shared.ready.store(false, Ordering::Release);
         let opener = &self.opener;
@@ -1259,6 +1260,32 @@ mod tests {
             DeckEvent::Seeked { position }
         );
         assert!(!output.is_finished());
+    }
+
+    #[test]
+    fn a_song_that_runs_out_while_it_seeks_is_not_buffering() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let stalled = Arc::new(AtomicBool::new(false));
+        let (deck, mut output) = load_stallable(Arc::new(ReadGate::new()), &song, &stalled);
+        let mut block = [0.0; 2 * 256];
+        while output.ring.slots() >= block.len() {
+            output.read(&mut block);
+        }
+
+        stalled.store(true, Ordering::Relaxed);
+        let position = Duration::from_secs(1);
+        deck.seek(position, SeekMode::Exact);
+        wait_until(|| !deck.is_ready(), "the seek did not start");
+        let read = output.read(&mut block);
+        let starved = (output.is_starved(), deck.is_buffering());
+        stalled.store(false, Ordering::Relaxed);
+        assert!(read < 256);
+        assert_eq!(starved, (false, false));
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { position }
+        );
     }
 
     #[test]

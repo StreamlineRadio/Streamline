@@ -53,8 +53,10 @@ describe('the first run', () => {
 					title: section.getAttribute('aria-label'),
 					...rect(section),
 					isFilled: section.lastElementChild.childElementCount > 0,
-					isScrolling: [...section.lastElementChild.children].some(
-						(module) => module.scrollHeight > module.clientHeight
+					isScrolling: [...section.lastElementChild.querySelectorAll('*')].some(
+						(element) =>
+							['auto', 'scroll'].includes(getComputedStyle(element).overflowY) &&
+							element.scrollHeight > element.clientHeight
 					)
 				}))
 			};`,

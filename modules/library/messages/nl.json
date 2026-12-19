@@ -199,6 +199,7 @@
 		}
 	],
 	"library_delete_note": "Ze gaan naar de prullenbak, en de nummers gaan uit de bibliotheek.",
+	"library_delete_permanently_note": "Ze worden voorgoed verwijderd, en de nummers gaan uit de bibliotheek. Dit kan niet ongedaan worden gemaakt.",
 	"library_delete_permanently": "Definitief verwijderen",
 	"library_no_trash_title": "Geen prullenbak",
 	"library_no_trash_question": [

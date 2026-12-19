@@ -199,6 +199,7 @@
 		}
 	],
 	"library_delete_note": "They go to the trash, and the songs leave the library.",
+	"library_delete_permanently_note": "They are deleted for good, and the songs leave the library. This can't be undone.",
 	"library_delete_permanently": "Delete permanently",
 	"library_no_trash_title": "No trash",
 	"library_no_trash_question": [

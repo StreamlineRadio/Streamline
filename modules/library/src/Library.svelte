@@ -123,6 +123,7 @@
 		title: string;
 		text: string;
 		note?: string;
+		checkedNote?: string;
 		checkboxLabel?: string;
 		answers: { label: string; destructive?: boolean; onselect: (checked: boolean) => void }[];
 		oncancel: () => void;
@@ -890,6 +891,7 @@
 			title: m.library_delete_from_device(),
 			text: m.library_delete_question({ count, total: numbers.format(count) }),
 			note: m.library_delete_note(),
+			checkedNote: m.library_delete_permanently_note(),
 			checkboxLabel: m.library_delete_permanently(),
 			answers: [{ label: m.library_delete(), destructive: true, value: true }]
 		});

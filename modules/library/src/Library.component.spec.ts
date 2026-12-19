@@ -1307,6 +1307,25 @@ describe('Library', () => {
 			expect(host.deleteFromDevice).not.toHaveBeenCalled();
 		});
 
+		it('says in the question that the files are deleted for good once "Delete permanently" is ticked', async () => {
+			renderLibrary();
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+			const trashNote = within(dialog()).getByText(
+				'They go to the trash, and the songs leave the library.'
+			);
+			const permanentNote = within(dialog()).getByText(
+				"They are deleted for good, and the songs leave the library. This can't be undone."
+			);
+			expect(trashNote).not.toHaveClass('invisible');
+			expect(permanentNote).toHaveClass('invisible');
+
+			await fireEvent.click(within(dialog()).getByRole('checkbox', { name: 'Delete permanently' }));
+
+			expect(trashNote).toHaveClass('invisible');
+			expect(permanentNote).not.toHaveClass('invisible');
+		});
+
 		it('moves the files to the trash, or deletes them for good with the box ticked', async () => {
 			const deleteFromDevice = vi
 				.fn<LibraryHost['deleteFromDevice']>()

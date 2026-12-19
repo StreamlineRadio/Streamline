@@ -558,10 +558,10 @@ impl DecodeThread {
         let spawned = thread::Builder::new()
             .name(LOAD_THREAD.into())
             .spawn(move || {
-                let _counted = counted;
-                if let Some(started) =
-                    decode_start(&opener, path, seek_points, &load_cancelled).transpose()
-                {
+                let started = decode_start(&opener, path, seek_points, &load_cancelled);
+                // Before the answer, so the next load never counts a thread that has answered.
+                drop(counted);
+                if let Some(started) = started.transpose() {
                     let _ = answer.send(started);
                 }
             });
@@ -1464,6 +1464,26 @@ mod tests {
 
         drop(hang);
         wait_until(|| load_threads() == 0, "the load threads did not end");
+    }
+
+    #[test]
+    fn a_load_thread_that_answered_no_longer_counts() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.mp3");
+        let (deck, mut output) = deck_with_opener(|path| Ok(Box::new(File::open(path)?)));
+
+        for _ in 0..500 {
+            let load_id = deck.load(&missing);
+            assert_eq!(
+                next_event(&deck, &mut output),
+                DeckEvent::LoadFailed {
+                    load_id,
+                    path: missing.clone(),
+                    reason: LoadError::Io(io::ErrorKind::NotFound),
+                }
+            );
+            assert_eq!(deck.shared.load_threads.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[test]

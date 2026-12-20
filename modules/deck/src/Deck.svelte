@@ -19,11 +19,6 @@
 		deck: DeckState | undefined;
 		/** Why the last load failed, until it is dismissed. */
 		loadError?: string | null;
-		/**
-		 * How many loads have failed. A load that fails takes the seek that was queued behind it
-		 * with it, so the deck stops showing where that seek was to go.
-		 */
-		loadFailures?: number;
 		/** How long the fade-out lasts, which `onfadeout` asks the host for. */
 		fadeOutMs: number;
 		/** The level meter of the deck. */
@@ -40,7 +35,6 @@
 	const {
 		deck,
 		loadError = null,
-		loadFailures = 0,
 		fadeOutMs,
 		meter,
 		onplay,
@@ -61,6 +55,8 @@
 	let seekPreview = $state<number | null>(null);
 	/** Whether the slider was let go, so the host was asked to seek to `seekPreview`. */
 	let seekAsked = $state(false);
+	/** The `loadId` of the song the seek was asked in: a load that takes its place drops the seek. */
+	let seekLoadId: number | null = null;
 	let volumeTrackHeight = $state(0);
 	/** When the fade-out that was asked for ends, as `Date.now()`. `null` while none runs. */
 	let fadeEndsAt = $state<number | null>(null);
@@ -106,18 +102,11 @@
 
 	$effect(() => {
 		if (seekPreview === null || !seekAsked) return;
-		if (song === null || Math.abs((deck?.position ?? 0) - seekPreview) <= SEEK_LANDED_WITHIN) {
+		const hasLanded = Math.abs((deck?.position ?? 0) - seekPreview) <= SEEK_LANDED_WITHIN;
+		if (song === null || deck?.loadId !== seekLoadId || hasLanded) {
 			seekPreview = null;
 			seekAsked = false;
 		}
-	});
-
-	let loadFailuresSeen = 0;
-	$effect(() => {
-		if (loadFailures === loadFailuresSeen) return;
-		loadFailuresSeen = loadFailures;
-		seekPreview = null;
-		seekAsked = false;
 	});
 
 	$effect(() => {
@@ -145,6 +134,7 @@
 	function seek(seconds: number) {
 		seekPreview = seconds;
 		seekAsked = true;
+		seekLoadId = deck?.loadId ?? null;
 		Promise.resolve(onseek(seconds)).catch(() => {
 			if (seekPreview === seconds) {
 				seekPreview = null;

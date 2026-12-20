@@ -10,6 +10,7 @@ const published = {
 	volume: 0.8,
 	acceptsFromQueue: false,
 	lastStartedAt: 1000,
+	loadId: 7,
 	position: 12.3
 };
 
@@ -23,7 +24,8 @@ describe('readDeckState', () => {
 			isPlaying: false,
 			isBuffering: false,
 			volume: 0.8,
-			startedAt: 1000
+			startedAt: 1000,
+			loadId: 7
 		});
 	});
 
@@ -35,6 +37,7 @@ describe('readDeckState', () => {
 		expect(
 			readDeckState({ ...published, currentSong: null, duration: null, position: undefined })
 		).toMatchObject({ song: null, duration: 0, position: 0 });
+		expect(readDeckState({ ...published, currentSong: null, loadId: null })?.loadId).toBeNull();
 	});
 
 	it('takes what it cannot read as an empty, paused deck at full volume', () => {
@@ -48,7 +51,8 @@ describe('readDeckState', () => {
 			isPlaying: false,
 			isBuffering: false,
 			volume: 1,
-			startedAt: null
+			startedAt: null,
+			loadId: null
 		});
 	});
 });

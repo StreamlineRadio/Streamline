@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-stop-import"
+description = "Enables the library_stop_import command without any pre-configured scope."
+commands.allow = ["library_stop_import"]
+
+[[permission]]
+identifier = "deny-library-stop-import"
+description = "Denies the library_stop_import command without any pre-configured scope."
+commands.deny = ["library_stop_import"]

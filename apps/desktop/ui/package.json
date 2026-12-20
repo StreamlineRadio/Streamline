@@ -30,7 +30,6 @@
 		"@testing-library/jest-dom": "^8.0.0",
 		"@testing-library/svelte": "^5.4.2",
 		"@tsconfig/svelte": "^5.0.9",
-		"@vitest/coverage-v8": "^5.1.2",
 		"jsdom": "^31.0.0",
 		"svelte": "^5.60.2",
 		"svelte-check": "^4.7.9",
@@ -44,6 +43,7 @@
 		"@streamline/components": "workspace:*",
 		"@streamline/module-encoders": "workspace:*",
 		"@streamline/module-deck": "workspace:*",
+		"@streamline/module-library": "workspace:*",
 		"@tauri-apps/api": "^2.13.0",
 		"interactjs": "^1.10.29"
 	}

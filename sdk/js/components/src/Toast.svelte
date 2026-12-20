@@ -57,13 +57,23 @@
 	} as const;
 	const style = $derived(styles[type]);
 
-	// `cycle` re-keys the countdown ring so its CSS animation restarts from full.
+	// `cycle` re-keys the countdown ring so its CSS animation restarts from full. The ring takes no
+	// pointer events: replaced between a press and its release, it would lose the click.
 	let cycle = $state(0);
 	let timer: ReturnType<typeof setTimeout>;
+	let pointerOver = $state(false);
+	let focusInside = $state(false);
+	const held = $derived(pointerOver || focusInside);
+	const ringPlayState = $derived(held ? 'paused' : 'running');
 
+	// A toast that expires in a hidden window would go unseen, so it counts down only while shown.
+	// While the pointer is over it or the keyboard focus is inside it, it must not close under the
+	// user, so it holds, and starts over from the full time once both have left.
 	function startTimer() {
 		clearTimeout(timer);
-		if (durationMs !== null) timer = setTimeout(onClose, durationMs);
+		if (durationMs !== null && document.visibilityState === 'visible' && !held) {
+			timer = setTimeout(onClose, durationMs);
+		}
 	}
 
 	function resetTimer() {
@@ -77,10 +87,27 @@
 	});
 </script>
 
+<svelte:document onvisibilitychange={resetTimer} />
+
 <div
 	class="relative flex items-start gap-3 overflow-hidden rounded-lg border py-3 pr-3 pl-4 text-sm shadow-xl {style.surface}"
 	role="alert"
-	onmouseenter={resetTimer}
+	onmouseenter={() => {
+		pointerOver = true;
+		resetTimer();
+	}}
+	onmouseleave={() => {
+		pointerOver = false;
+		resetTimer();
+	}}
+	onfocusin={() => {
+		focusInside = true;
+		resetTimer();
+	}}
+	onfocusout={() => {
+		focusInside = false;
+		resetTimer();
+	}}
 >
 	<span class="absolute inset-y-0 left-0 w-1 {style.accent}" aria-hidden="true"></span>
 	<span class="shrink-0 leading-5 {style.glyph}" aria-hidden="true">
@@ -106,7 +133,7 @@
 		{#if durationMs !== null}
 			{#key cycle}
 				<svg
-					class="absolute inset-0 h-full w-full -rotate-90"
+					class="pointer-events-none absolute inset-0 h-full w-full -rotate-90"
 					viewBox="0 0 24 24"
 					aria-hidden="true"
 				>
@@ -119,7 +146,7 @@
 						fill="none"
 						stroke="currentColor"
 						stroke-width="1.5"
-						style="animation-duration: {durationMs}ms"
+						style="animation-duration: {durationMs}ms; animation-play-state: {ringPlayState}"
 					/>
 				</svg>
 			{/key}

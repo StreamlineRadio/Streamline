@@ -3,6 +3,7 @@ export { default as DbMeter } from './DbMeter.svelte';
 export { default as IconButton } from './IconButton.svelte';
 export { default as Modal } from './Modal.svelte';
 export { default as OnAirIndicator } from './OnAirIndicator.svelte';
+export { default as SongRow } from './SongRow.svelte';
 export {
 	default as StatusBar,
 	type EncoderStatus,

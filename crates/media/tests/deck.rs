@@ -443,19 +443,25 @@ fn a_seek_for_a_song_that_a_newer_load_took_the_place_of_does_nothing() {
     let (deck, mut output) = new_deck();
     let first_load = deck.load(&song);
     assert_loaded(next_event(&deck, &mut output), &song);
+    let second_load = deck.load(&song);
+    assert_loaded(next_event(&deck, &mut output), &song);
 
-    deck.load(&song);
     deck.seek_song(first_load, Duration::from_secs(4), SeekMode::Exact);
 
-    assert_loaded(next_event(&deck, &mut output), &song);
     thread::sleep(Duration::from_millis(50));
     output.sync();
     assert!(deck.events().try_recv().is_err());
     assert_eq!(output.position(), 0);
+    let position = Duration::from_secs(2);
+    deck.seek_song(second_load, position, SeekMode::Exact);
+    assert_eq!(
+        next_event(&deck, &mut output),
+        DeckEvent::Seeked { position }
+    );
 }
 
 #[test]
-fn a_seek_for_the_song_that_plays_still_runs_after_a_load_that_fails() {
+fn a_seek_for_the_song_that_plays_does_not_wait_for_the_load_sent_before_it() {
     let directory = tempfile::tempdir().unwrap();
     let song = directory.path().join("counting.wav");
     write_counting_wav(&song, 20);
@@ -474,14 +480,14 @@ fn a_seek_for_the_song_that_plays_still_runs_after_a_load_that_fails() {
         next_event(&deck, &mut output),
         DeckEvent::Seeked { position: first }
     );
-    assert!(matches!(
-        next_event(&deck, &mut output),
-        DeckEvent::LoadFailed { .. }
-    ));
     assert_eq!(
         next_event(&deck, &mut output),
         DeckEvent::Seeked { position: second }
     );
+    assert!(matches!(
+        next_event(&deck, &mut output),
+        DeckEvent::LoadFailed { .. }
+    ));
     assert_eq!(output.position(), engine_frames(1.0));
 }
 

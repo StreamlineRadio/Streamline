@@ -202,6 +202,28 @@ describe('Deck', () => {
 		});
 	});
 
+	it('moves the song you hear while the next one loads, which then starts at its beginning', async () => {
+		const loading: DeckState = { ...loaded, isPlaying: true, isReady: false };
+		const { onseek, rerender } = renderDeck(loading);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		expect(slider).toBeEnabled();
+
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+		expect(onseek).toHaveBeenCalledExactlyOnceWith(30);
+
+		await rerender({ deck: { ...loading, position: 30.1 } });
+		await rerender({ deck: { ...loading, position: 31 } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:31.0');
+		expect(slider).toHaveValue('31');
+
+		await rerender({
+			deck: { ...loaded, song: { title: 'Next', artist: null }, position: 0, loadId: 2 }
+		});
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+		expect(slider).toHaveValue('0');
+	});
+
 	it('keeps showing where a seek was asked when the song only starts to play', async () => {
 		const { rerender } = renderDeck(loaded);
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });

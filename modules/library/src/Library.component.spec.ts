@@ -2531,6 +2531,101 @@ describe('Library', () => {
 				expect(await arrow('ArrowDown')).toBe(true);
 			});
 		});
+
+		describe('when the list changes under the song a range starts at', () => {
+			let songs: LibraryItem[];
+			let revision: number;
+			const pressed = (count: number) =>
+				vi.waitFor(() => expect(screen.getByText(new RegExp(`^${count} selected`))).toBeVisible());
+			const move = (from: number, to: number) => {
+				const rest = songs.filter((_, index) => index !== from);
+				rest.splice(to, 0, songs[from]);
+				return rest;
+			};
+
+			function renderChanging(total: number) {
+				songs = Array.from({ length: total }, (_, index) => item(index));
+				revision = 1;
+				return renderLibrary({
+					total,
+					first: [],
+					page: vi.fn<LibraryHost['page']>(async (_text, offset) => ({
+						items: songs.slice(offset, offset + 200),
+						total: songs.length
+					})),
+					entryIds: vi.fn<LibraryHost['entryIds']>(async (_text, offset, count) =>
+						songs.slice(offset, offset + count).map((song) => song.entryId)
+					)
+				});
+			}
+
+			/** The host has `next` now, and the library says so. */
+			async function changeTo(view: ReturnType<typeof renderChanging>, next: LibraryItem[]) {
+				const page = vi.mocked(view.host.page);
+				const asked = page.mock.calls.length;
+				songs = next;
+				await view.rerender({ revision: ++revision });
+				await vi.waitFor(() => expect(page.mock.calls.length).toBeGreaterThan(asked));
+				await new Promise((resolve) => setTimeout(resolve, 0));
+			}
+
+			it('starts a Shift+arrow range at the song that was clicked, also after a sort moved it', async () => {
+				const view = renderChanging(100);
+				await fireEvent.click(await songRow(5));
+				await changeTo(view, move(5, 90));
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true });
+
+				await pressed(2);
+			});
+
+			it('starts a Shift+arrow range at the song that was clicked, also after songs came in above it', async () => {
+				const view = renderChanging(100);
+				await fireEvent.click(await songRow(5));
+				const newcomers = Array.from({ length: 10 }, (_, index) => item(1_000 + index));
+				await changeTo(view, [...newcomers, ...songs]);
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true });
+
+				await pressed(2);
+			});
+
+			it('starts a Shift-click range at the song that was clicked, also after a sort moved it', async () => {
+				const view = renderChanging(100);
+				await fireEvent.click(await songRow(5));
+				await changeTo(view, move(5, 90));
+
+				await fireEvent.click(await songRow(8), { shiftKey: true });
+
+				await pressed(84);
+			});
+
+			it('starts a range at a song whose page the list no longer has, and finds it through the host', async () => {
+				const view = renderChanging(1_000);
+				await fireEvent.click(await songRow(0));
+				await scrollTo(600 * ROW_HEIGHT);
+				await changeTo(view, songs);
+
+				await fireEvent.click(await songRow(600), { shiftKey: true });
+
+				await pressed(601);
+			});
+
+			it('starts the range at the song last clicked when the song the range started at is gone', async () => {
+				const view = renderChanging(10);
+				await fireEvent.click(await songRow(2));
+				await fireEvent.click(await songRow(5), { shiftKey: true });
+				await vi.waitFor(() => expect(selectedRows()).toHaveLength(4));
+				await changeTo(
+					view,
+					songs.filter((song) => song.title !== 'Song 2')
+				);
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true });
+
+				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 5', 'Song 6']));
+			});
+		});
 	});
 
 	describe('moving songs by dragging', () => {

@@ -341,23 +341,37 @@
 		item: LibraryItem,
 		{ range, additive }: { range: boolean; additive: boolean }
 	) {
+		const previousSongId = lastSongId;
+		lastSongId = item.entryId;
 		if (range && selection.anchor !== null) {
 			const change = selection.expectChange();
-			const entryIds = await entryIdsBetween(
-				Math.min(selection.anchor, index),
-				Math.max(selection.anchor, index)
-			);
+			const start = (await rangeStart(previousSongId)) ?? index;
+			const entryIds = await entryIdsBetween(Math.min(start, index), Math.max(start, index));
 			if (entryIds && selection.version === change) selection.range(entryIds, additive);
 		} else if (additive) {
-			selection.toggle(item.entryId, index);
+			selection.toggle(item.entryId);
 		} else {
-			selection.only(item.entryId, index);
+			selection.only(item.entryId);
 		}
+	}
+
+	/**
+	 * The row a range starts at: where the song it started at is now, or when that song is gone,
+	 * where the song last clicked or moved to is. The song is looked up in the list by its entry,
+	 * from the pages that are there or else from the host, as the list may have changed since.
+	 */
+	async function rangeStart(previousSongId: number | null): Promise<number | undefined> {
+		if (selection.anchor === null) return undefined;
+		const inPages = pages.indexOf(selection.anchor);
+		if (inPages !== undefined) return inPages;
+		const everyEntry = await entryIdsBetween(0, total - 1);
+		return [selection.anchor, previousSongId]
+			.map((entryId) => (entryId === null ? -1 : (everyEntry?.indexOf(entryId) ?? -1)))
+			.find((row) => row !== -1);
 	}
 
 	function clickRow(event: MouseEvent, index: number, item: LibraryItem) {
 		if (ignoreClick) return;
-		lastSongId = item.entryId;
 		void select(index, item, {
 			range: event.shiftKey,
 			additive: event.ctrlKey || event.metaKey
@@ -382,9 +396,11 @@
 		const nextItem = pages.itemAt(nextIndex);
 		if (!nextItem) return;
 		event.preventDefault();
-		lastSongId = nextItem.entryId;
 		void focusRow(nextIndex);
-		if (event.ctrlKey || event.metaKey) return;
+		if (event.ctrlKey || event.metaKey) {
+			lastSongId = nextItem.entryId;
+			return;
+		}
 		void select(nextIndex, nextItem, { range: event.shiftKey, additive: false });
 	}
 
@@ -451,7 +467,7 @@
 
 	function openRowMenu(index: number, item: LibraryItem, at: Position) {
 		lastSongId = item.entryId;
-		if (!selection.has(item.entryId)) selection.only(item.entryId, index);
+		if (!selection.has(item.entryId)) selection.only(item.entryId);
 		openMenu(at, true, listElement?.querySelector(`li[data-index="${index}"] button`) ?? null);
 	}
 
@@ -508,7 +524,6 @@
 
 	async function moveSelected(entryIds: number[], line: number): Promise<boolean> {
 		messages = [];
-		selection.forgetAnchor();
 		try {
 			await host.move(entryIds, line);
 			return true;
@@ -664,7 +679,7 @@
 			const item = pages.itemAt(index);
 			if (!item) return false;
 			lastSongId = item.entryId;
-			if (!selection.has(item.entryId)) selection.only(item.entryId, index);
+			if (!selection.has(item.entryId)) selection.only(item.entryId);
 			dragging = { at: origin };
 			return true;
 		},

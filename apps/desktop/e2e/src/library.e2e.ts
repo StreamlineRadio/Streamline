@@ -903,6 +903,36 @@ describe('the library in the app', () => {
 		assert.deepEqual(await places(), before);
 	});
 
+	it('starts a Shift-click range at the song that was clicked, also after a sort moved it to the bottom', async () => {
+		await scrollListTo(0);
+		const order = await firstTitles(8);
+		const { total } = await page('', 0);
+		const longest = order.find((title) => ['Help', 'Yesterday', 'Zebra'].includes(title))!;
+		await app.ui.clickAt(await rowMiddle(longest));
+		await waitForSelected(longest);
+		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+		await clickText('[role="menuitem"]', 'Sort all');
+		await clickText('[role="menuitem"]', 'Length');
+		await clickText('[role="menuitem"]', 'Ascending');
+		await waitUntil('the Undo button', async () => (await texts(`${STATUS} button`))[0] === 'Undo');
+		await waitUntil('the song to leave the top', async () =>
+			(await texts(SONGS)).every((row) => !row.startsWith(longest))
+		);
+
+		await app.ui.clickAt(await rowMiddle((await firstTitles(1))[0]), { modifiers: ['shift'] });
+
+		await waitUntil('the range from the song to the top', async () => {
+			const status = (await texts(STATUS_TEXT))[0] ?? '';
+			return Number(/^([\d,]+) selected/.exec(status)?.[1].replaceAll(',', '')) >= total - 2;
+		});
+		await app.ui.click(`${STATUS} button`);
+		await waitUntil('the old order', async () =>
+			(await firstTitles(8)).every((title, index) => title === order[index])
+		);
+		await app.ui.press(KEYS.escape);
+		await waitForSelected();
+	});
+
 	it('opens the menu of a song with a right click, which asks before it removes the song from the library, and keeps the file on disk', async () => {
 		const zebra = path.join(app.dataDir, 'Zebra.wav');
 		const { total } = await page('', 0);

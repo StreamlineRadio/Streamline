@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use streamline_core::priority::raise_above_normal;
@@ -27,6 +27,8 @@ const DECODE_THREAD: &str = "deck-decode";
 const LOAD_THREAD: &str = "deck-load";
 /// A load thread that hangs in a read can't be stopped, so a deck runs at most this many.
 const MAX_LOAD_THREADS: usize = 3;
+/// A load that is not ready after this fails: its file hangs, such as on a share that went away.
+const LOAD_LIMIT: Duration = Duration::from_secs(10);
 /// How long the decode thread sleeps while the ring is full. The ring holds 10 s, so this only
 /// bounds how fast a new command is picked up.
 const IDLE_WAIT: Duration = Duration::from_millis(10);
@@ -137,10 +139,18 @@ impl Deck {
     /// Starts the deck's decode thread. A load or seek holds `read_gate` busy until it has decoded
     /// its first 100 ms, so background reads wait.
     pub fn new(read_gate: Arc<ReadGate>) -> io::Result<(Deck, DeckOutput)> {
-        Deck::with_opener(read_gate, Arc::new(|path| Ok(Box::new(File::open(path)?))))
+        Deck::with_opener(
+            read_gate,
+            Arc::new(|path| Ok(Box::new(File::open(path)?))),
+            LOAD_LIMIT,
+        )
     }
 
-    fn with_opener(read_gate: Arc<ReadGate>, opener: Opener) -> io::Result<(Deck, DeckOutput)> {
+    fn with_opener(
+        read_gate: Arc<ReadGate>,
+        opener: Opener,
+        load_limit: Duration,
+    ) -> io::Result<(Deck, DeckOutput)> {
         let (producer, consumer) = RingBuffer::new(2 * RING_FRAMES);
         let (command_sender, commands) = mpsc::channel();
         let (event_sender, events) = mpsc::channel();
@@ -155,6 +165,7 @@ impl Deck {
             ring: producer,
             read_gate,
             opener,
+            load_limit,
             playing: None,
             pending: Vec::new(),
             pending_at: 0,
@@ -182,7 +193,8 @@ impl Deck {
 
     /// Starts loading a file, and returns the id of the load, which its event carries. A load that
     /// is still reading its file is cancelled, and a cancelled load has no event. The deck plays
-    /// the song it has until the new one is ready, and keeps it when the load fails.
+    /// the song it has until the new one is ready, and keeps it when the load fails. A load whose
+    /// file hangs fails after 10 s.
     pub fn load(&self, path: impl Into<PathBuf>) -> u64 {
         self.send_load(path.into(), None)
     }
@@ -457,6 +469,7 @@ struct DecodeThread {
     ring: Producer<f32>,
     read_gate: Arc<ReadGate>,
     opener: Opener,
+    load_limit: Duration,
     playing: Option<Playing>,
     /// Engine-format audio that did not fit in the ring yet.
     pending: Vec<f32>,
@@ -567,9 +580,9 @@ impl DecodeThread {
 
     /// Opens the file and decodes its first 100 ms on a thread of its own, and reads on for the
     /// old song meanwhile: a file that hangs, such as one on a share that doesn't answer, mustn't
-    /// silence it. `None` when a newer load or a stop cancelled the load. A thread that hangs in a
-    /// read is left to end when the read does, and while `MAX_LOAD_THREADS` run, a load fails at
-    /// once.
+    /// silence it. `None` when a newer load or a stop cancelled the load. A load that takes longer
+    /// than the limit fails. A thread that hangs in a read is left to end when the read does, and
+    /// while `MAX_LOAD_THREADS` run, a load fails at once.
     fn start(
         &mut self,
         load_id: u64,
@@ -598,6 +611,7 @@ impl DecodeThread {
         if let Err(err) = spawned {
             return Some(Err(LoadError::Io(err.kind())));
         }
+        let gives_up_at = Instant::now() + self.load_limit;
         loop {
             while let Ok(command) = self.commands.try_recv() {
                 self.queued.add(command);
@@ -618,6 +632,10 @@ impl DecodeThread {
             };
             match started.recv_timeout(wait) {
                 Ok(started) => return Some(started),
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= gives_up_at => {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return Some(Err(LoadError::Io(io::ErrorKind::TimedOut)));
+                }
                 Err(RecvTimeoutError::Timeout) => self.read_ahead(),
                 // The load thread ended without an answer: it panicked, like a decoder bug would.
                 Err(RecvTimeoutError::Disconnected) => return Some(Err(LoadError::Corrupt)),
@@ -826,7 +844,6 @@ fn open(opener: &Opener, path: &Path) -> Result<Source, LoadError> {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Seek, SeekFrom};
-    use std::time::Instant;
 
     use super::*;
 
@@ -863,7 +880,7 @@ mod tests {
     fn deck_with_opener(
         opener: impl Fn(&Path) -> io::Result<Box<dyn MediaSource>> + Send + Sync + 'static,
     ) -> (Deck, DeckOutput) {
-        Deck::with_opener(Arc::new(ReadGate::new()), Arc::new(opener)).unwrap()
+        Deck::with_opener(Arc::new(ReadGate::new()), Arc::new(opener), LOAD_LIMIT).unwrap()
     }
 
     /// Opens files whose name starts with "slow" through a `SlowFile`.
@@ -987,6 +1004,7 @@ mod tests {
                 let stalled = Arc::clone(&stalled);
                 Ok(Box::new(StalledFile { file, stalled }))
             }),
+            LOAD_LIMIT,
         )
         .unwrap();
         deck.load(song);
@@ -1014,10 +1032,10 @@ mod tests {
     /// Opens files whose name starts with "hung" through a `StalledFile` that waits until the
     /// `Hang` is dropped, files whose name starts with "slow" through a `SlowFile`, and the others
     /// as they are.
-    fn deck_with_hung_files(delay: Duration) -> (Deck, DeckOutput, Hang) {
+    fn deck_with_hung_files(delay: Duration, load_limit: Duration) -> (Deck, DeckOutput, Hang) {
         let hang = Hang(Arc::new(AtomicBool::new(true)));
         let stalled = Arc::clone(&hang.0);
-        let (deck, output) = deck_with_opener(move |path| {
+        let opener: Opener = Arc::new(move |path| {
             let file = File::open(path)?;
             let name = path.file_name().unwrap().to_string_lossy();
             if name.starts_with("hung") {
@@ -1029,6 +1047,8 @@ mod tests {
                 Ok(Box::new(file))
             }
         });
+        let (deck, output) =
+            Deck::with_opener(Arc::new(ReadGate::new()), opener, load_limit).unwrap();
         (deck, output, hang)
     }
 
@@ -1071,8 +1091,10 @@ mod tests {
         copy
     }
 
+    const WAIT: Duration = Duration::from_secs(10);
+
     fn next_event(deck: &Deck, output: &mut DeckOutput) -> DeckEvent {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + WAIT;
         loop {
             output.sync();
             if let Ok(event) = deck.events().recv_timeout(Duration::from_millis(1)) {
@@ -1247,6 +1269,7 @@ mod tests {
                 let delay = Duration::from_millis(5);
                 Ok(Box::new(SlowFile { file, delay }))
             }),
+            LOAD_LIMIT,
         )
         .unwrap();
 
@@ -1431,7 +1454,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let playing = long_wav(directory.path(), "playing.wav", 20);
         let next = fixture_copy(directory.path(), "flac.flac", "hung.flac");
-        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO);
+        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO, LOAD_LIMIT);
         deck.load(&playing);
         assert!(matches!(
             next_event(&deck, &mut output),
@@ -1474,7 +1497,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let playing = fixture_copy(directory.path(), "wav.wav", "slow.wav");
         let next = fixture_copy(directory.path(), "flac.flac", "hung.flac");
-        let (deck, mut output, _hang) = deck_with_hung_files(Duration::from_millis(5));
+        let (deck, mut output, _hang) = deck_with_hung_files(Duration::from_millis(5), LOAD_LIMIT);
         deck.load(&playing);
         assert!(matches!(
             next_event(&deck, &mut output),
@@ -1494,7 +1517,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let playing = long_wav(directory.path(), "playing.wav", 20);
         let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
-        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO);
+        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO, LOAD_LIMIT);
         deck.load(&playing);
         assert!(matches!(
             next_event(&deck, &mut output),
@@ -1524,6 +1547,126 @@ mod tests {
         wait_until(|| load_threads() == 0, "the load threads did not end");
     }
 
+    /// Short enough for a test, and long enough for a load that doesn't hang on a slow machine.
+    const SHORT_LOAD_LIMIT: Duration = Duration::from_secs(1);
+
+    /// The failure of a load of `path` that hung for longer than the limit.
+    fn gave_up(load_id: u64, path: &Path) -> DeckEvent {
+        DeckEvent::LoadFailed {
+            load_id,
+            path: path.to_path_buf(),
+            reason: LoadError::Io(io::ErrorKind::TimedOut),
+        }
+    }
+
+    #[test]
+    fn a_load_that_hangs_gives_up_and_the_playing_song_plays_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
+        let (deck, mut output, _hang, _) = play_with_hung_files(directory.path(), SHORT_LOAD_LIMIT);
+        wait_until(
+            || output.ring.slots() >= 2 * (RING_FRAMES - REFILL_FRAMES),
+            "the read-ahead did not fill up",
+        );
+
+        let started = Instant::now();
+        let hung_load = deck.load(&hung);
+        let mut block = [0.0; 2 * 256];
+        let mut played = 0;
+        let event = loop {
+            let event = deck.events().try_recv();
+            assert_eq!(output.read(&mut block), 256);
+            played += 256;
+            if let Ok(event) = event {
+                break event;
+            }
+            assert!(started.elapsed() < WAIT, "the load did not give up");
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        assert_eq!(event, gave_up(hung_load, &hung));
+        assert!(started.elapsed() >= SHORT_LOAD_LIMIT);
+        assert!(deck.is_ready());
+        assert_eq!(output.position(), played);
+        assert_eq!(output.read(&mut block), 256);
+        assert_eq!(output.position(), played + 256);
+    }
+
+    #[test]
+    fn a_paused_deck_plays_its_song_from_where_it_was_after_a_load_gave_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
+        let (deck, mut output, _hang, _) = play_with_hung_files(directory.path(), SHORT_LOAD_LIMIT);
+        let mut block = [0.0; 2 * 256];
+        assert_eq!(output.read(&mut block), 256);
+
+        let hung_load = deck.load(&hung);
+        wait_until(|| !deck.is_ready(), "the load did not start");
+        assert_eq!(next_event(&deck, &mut output), gave_up(hung_load, &hung));
+
+        assert!(deck.is_ready());
+        assert_eq!(output.position(), 256);
+        assert_eq!(output.read(&mut block), 256);
+        assert_eq!(output.position(), 2 * 256);
+    }
+
+    #[test]
+    fn a_load_that_finishes_after_it_gave_up_changes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
+        let (deck, mut output, hang, _) = play_with_hung_files(directory.path(), SHORT_LOAD_LIMIT);
+        let hung_load = deck.load(&hung);
+        assert_eq!(next_event(&deck, &mut output), gave_up(hung_load, &hung));
+        let switches = output.switches();
+        let mut block = [0.0; 2 * 256];
+        assert_eq!(output.read(&mut block), 256);
+
+        drop(hang);
+        wait_until(
+            || deck.shared.load_threads.load(Ordering::Relaxed) == 0,
+            "the load thread did not end",
+        );
+        thread::sleep(Duration::from_millis(50));
+
+        output.sync();
+        assert!(deck.events().try_recv().is_err());
+        assert!(deck.is_ready());
+        assert_eq!(output.switches(), switches);
+        assert_eq!(output.position(), 256);
+    }
+
+    #[test]
+    fn a_load_that_gave_up_counts_until_its_thread_ends() {
+        let directory = tempfile::tempdir().unwrap();
+        let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
+        let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
+        let (deck, mut output, hang, _) = play_with_hung_files(directory.path(), SHORT_LOAD_LIMIT);
+        let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
+        for running in 1..=3 {
+            let hung_load = deck.load(&hung);
+            assert_eq!(next_event(&deck, &mut output), gave_up(hung_load, &hung));
+            assert_eq!(load_threads(), running);
+        }
+
+        let refused = deck.load(&fine);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::LoadFailed {
+                load_id: refused,
+                path: fine.clone(),
+                reason: LoadError::Io(io::ErrorKind::ResourceBusy),
+            }
+        );
+
+        drop(hang);
+        wait_until(|| load_threads() == 0, "the load threads did not end");
+        let fine_load = deck.load(&fine);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { load_id, .. } if load_id == fine_load
+        ));
+    }
+
     #[test]
     fn a_load_thread_that_answered_no_longer_counts() {
         let directory = tempfile::tempdir().unwrap();
@@ -1550,7 +1693,7 @@ mod tests {
         let playing = fixture_copy(directory.path(), "wav.wav", "playing.wav");
         let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
         let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
-        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO);
+        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO, LOAD_LIMIT);
         deck.load(&playing);
         assert!(matches!(
             next_event(&deck, &mut output),
@@ -1573,9 +1716,12 @@ mod tests {
     }
 
     /// Plays 20 seconds of silence from a file, and returns the id of its load with the deck.
-    fn play_with_hung_files(directory: &Path) -> (Deck, DeckOutput, Hang, u64) {
+    fn play_with_hung_files(
+        directory: &Path,
+        load_limit: Duration,
+    ) -> (Deck, DeckOutput, Hang, u64) {
         let playing = long_wav(directory, "playing.wav", 20);
-        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO);
+        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO, load_limit);
         let playing_load = deck.load(&playing);
         assert!(matches!(
             next_event(&deck, &mut output),
@@ -1589,7 +1735,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let broken = directory.path().join("hung.flac");
         std::fs::write(&broken, b"no audio in here").unwrap();
-        let (deck, mut output, hang, playing_load) = play_with_hung_files(directory.path());
+        let (deck, mut output, hang, playing_load) =
+            play_with_hung_files(directory.path(), LOAD_LIMIT);
 
         let broken_load = deck.load(&broken);
         wait_until(|| !deck.is_ready(), "the load did not start");
@@ -1612,7 +1759,8 @@ mod tests {
     fn a_seek_for_the_song_that_plays_outlives_the_loads_that_replace_one_that_hangs() {
         let directory = tempfile::tempdir().unwrap();
         let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
-        let (deck, mut output, _hang, playing_load) = play_with_hung_files(directory.path());
+        let (deck, mut output, _hang, playing_load) =
+            play_with_hung_files(directory.path(), LOAD_LIMIT);
 
         deck.load(&hung);
         wait_until(|| !deck.is_ready(), "the load did not start");
@@ -1634,7 +1782,8 @@ mod tests {
     fn a_seek_sent_while_a_load_hangs_moves_only_the_song_it_is_for() {
         let directory = tempfile::tempdir().unwrap();
         let next = long_wav(directory.path(), "hung.wav", 20);
-        let (deck, mut output, hang, playing_load) = play_with_hung_files(directory.path());
+        let (deck, mut output, hang, playing_load) =
+            play_with_hung_files(directory.path(), LOAD_LIMIT);
 
         let next_load = deck.load(&next);
         wait_until(|| !deck.is_ready(), "the load did not start");
@@ -1657,7 +1806,8 @@ mod tests {
     fn a_seek_for_the_song_that_plays_does_not_wait_for_a_held_load_that_hangs() {
         let directory = tempfile::tempdir().unwrap();
         let next = fixture_copy(directory.path(), "flac.flac", "hung.flac");
-        let (deck, mut output, hang, playing_load) = play_with_hung_files(directory.path());
+        let (deck, mut output, hang, playing_load) =
+            play_with_hung_files(directory.path(), LOAD_LIMIT);
 
         deck.hold_loads(true);
         let next_load = deck.load(&next);

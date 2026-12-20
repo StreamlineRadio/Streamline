@@ -106,6 +106,25 @@ describe('ContextMenu', () => {
 		expect(onClose).toHaveBeenCalledTimes(2);
 	});
 
+	it('leaves a key alone that the app already handled, and runs the item when it did not', async () => {
+		const onselect = vi.fn();
+		const { onClose } = renderMenu([{ label: 'One', onselect }]);
+		const handleSpace = (event: KeyboardEvent) => event.preventDefault();
+
+		window.addEventListener('keydown', handleSpace, { capture: true });
+		try {
+			await fireEvent.keyDown(entry('One'), { key: ' ' });
+		} finally {
+			window.removeEventListener('keydown', handleSpace, { capture: true });
+		}
+		expect(onselect).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
+
+		await fireEvent.keyDown(entry('One'), { key: ' ' });
+		expect(onselect).toHaveBeenCalledOnce();
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
 	it('closes on Escape and hands the focus back to what had it', async () => {
 		const { onClose, unmount } = renderMenu([{ label: 'One' }]);
 		expect(opener).not.toHaveFocus();

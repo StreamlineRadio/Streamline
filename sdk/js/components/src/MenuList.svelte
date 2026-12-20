@@ -82,6 +82,7 @@
 	}
 
 	function handleKeydown(event: KeyboardEvent) {
+		if (event.defaultPrevented) return;
 		const button = (event.target as HTMLElement).closest('button');
 		const index = button ? Array.from(list?.querySelectorAll('button') ?? []).indexOf(button) : -1;
 		const item = items[index];

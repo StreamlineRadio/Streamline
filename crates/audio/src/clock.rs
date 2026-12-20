@@ -521,7 +521,7 @@ mod tests {
 
     #[test]
     fn the_queued_frames_are_zero_on_the_timer_whatever_the_render_thread_said() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         state.set_queued_frames(1_024);
 
         assert_eq!(state.queued_frames(), 0);
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn on_the_device_the_queued_frames_are_what_the_render_thread_said() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let _clock = clock_on_device(&state);
 
         state.set_queued_frames(1_024);
@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_new_device_starts_with_nothing_queued() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let _clock = clock_on_device(&state);
         state.set_queued_frames(1_024);
 
@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn nothing_is_queued_once_the_timer_takes_over() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let mut clock = clock_on_device(&state);
         state.set_queued_frames(1_024);
 
@@ -563,7 +563,7 @@ mod tests {
 
     #[test]
     fn the_output_latency_is_zero_on_the_timer_whatever_the_device_said() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         state.set_output_latency(Duration::from_millis(30));
 
         assert_eq!(state.output_latency(), Duration::ZERO);
@@ -571,7 +571,7 @@ mod tests {
 
     #[test]
     fn on_the_device_the_output_latency_is_what_its_callback_reported() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let _clock = clock_on_device(&state);
 
         state.set_output_latency(Duration::from_millis(30));
@@ -581,7 +581,7 @@ mod tests {
 
     #[test]
     fn a_new_device_starts_at_zero_latency_until_its_callback_reports() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let _clock = clock_on_device(&state);
         state.set_output_latency(Duration::from_millis(30));
 
@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn the_output_latency_is_zero_again_once_the_timer_takes_over() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let mut clock = clock_on_device(&state);
         state.set_output_latency(Duration::from_millis(30));
 
@@ -735,7 +735,7 @@ mod tests {
 
     #[test]
     fn a_device_that_calls_back_after_a_stall_is_followed_for_the_frames_it_takes_from_then_on() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let mut clock = EngineClock::new(state.clone());
         state.attach();
         for _ in 0..10 {
@@ -744,7 +744,7 @@ mod tests {
         }
         assert_eq!(state.source(), ClockSource::Device);
 
-        thread::sleep(WATCHDOG + Duration::from_millis(50));
+        state.tick(WATCHDOG + Duration::from_millis(50));
         clock.wait();
         assert!(state.is_lost());
         assert_eq!(state.source(), ClockSource::Timer);
@@ -758,7 +758,7 @@ mod tests {
 
     #[test]
     fn a_device_that_reported_an_error_stays_lost_whatever_its_callbacks_do() {
-        let state = ClockState::new();
+        let state = ClockState::manual();
         let mut clock = EngineClock::new(state.clone());
         state.attach();
         state.advance(BLOCK_FRAMES as u32);

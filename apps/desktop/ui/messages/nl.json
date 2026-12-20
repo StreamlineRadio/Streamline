@@ -37,5 +37,6 @@
 	"settings_audio_host_pulseaudio": "PulseAudio",
 	"settings_audio_host_alsa": "ALSA",
 	"settings_audio_host_hint": "Automatisch gebruikt PipeWire, dan PulseAudio, dan ALSA.",
-	"snap_windows": "Vensters laten vastklikken"
+	"snap_windows": "Vensters laten vastklikken",
+	"library_song_files": "Nummers"
 }

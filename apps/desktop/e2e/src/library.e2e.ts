@@ -1,0 +1,424 @@
+import assert from 'node:assert/strict';
+import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { startApp, type RunningApp } from './app.ts';
+import { isRecord } from './dev-inspect.ts';
+import { silentWav } from './silent-wav.ts';
+import { waitUntil } from './wait.ts';
+
+const SHELL_TIMEOUT_MS = 30_000;
+const SONG_SECONDS = 30;
+const SHORT_SONG_SECONDS = 0.05;
+const ROW_HEIGHT = 44;
+const PAGE_SIZE = 200;
+const STALL_MS = 8_000;
+/** The key code of Enter for WebDriver. */
+const ENTER = '\uE007';
+
+const moduleWindow = (moduleId: string, x: number, zIndex: number) => ({
+	id: `${moduleId}-a`,
+	moduleId,
+	title: moduleId,
+	x,
+	y: 20,
+	width: 380,
+	height: 420,
+	zIndex,
+	minimized: false,
+	settingsJson: '{}'
+});
+
+interface Item {
+	entryId: number;
+	songId: string;
+	title: string;
+}
+
+interface Page {
+	items: Item[];
+	total: number;
+}
+
+type Place = { x: number; y: number; width: number; height: number };
+
+describe('the library in the app', () => {
+	let app: RunningApp;
+	let music: string;
+	let bulk: string;
+	let many: string;
+
+	const storeState = async (instance: string, storeInterface: string) => {
+		const entries = await app.inspect.call<unknown>('store_dump');
+		const entry = Array.isArray(entries)
+			? entries.find(
+					(candidate) =>
+						isRecord(candidate) &&
+						candidate.instance === instance &&
+						candidate.interface === storeInterface
+				)
+			: undefined;
+		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
+	};
+
+	const deckState = () => storeState('deck', 'streamline:deck@1');
+	const imports = async () => {
+		const { imports: running } = await storeState('library', 'streamline:library@1');
+		return Array.isArray(running) ? running : [];
+	};
+
+	const deckTitle = async () => {
+		const { currentSong } = await deckState();
+		return isRecord(currentSong) ? currentSong.title : null;
+	};
+
+	const page = (text: string, offset: number) =>
+		app.inspect.call<Page>('rpc', { command: 'library_page', args: { text, offset } });
+
+	const addUnhanded = (paths: string[], beforeEntryId: number | null = null) =>
+		app.inspect.call('rpc', { command: 'library_add', args: { paths, beforeEntryId } });
+
+	/** The buttons open a native dialog, which WebDriver can't reach, so the paths come as a drop. */
+	const add = async (paths: string[], beforeEntryId: number | null = null) => {
+		await app.inspect.call('drop_files', { paths });
+		return addUnhanded(paths, beforeEntryId);
+	};
+
+	/** The text of every element that matches, such as of every row in the list of songs. */
+	const texts = (selector: string) =>
+		app.ui.executeScript<string[]>(
+			'return [...document.querySelectorAll(arguments[0])].map((element) => element.textContent.trim())',
+			selector
+		);
+
+	const LIBRARY = '[aria-label="library"]';
+	const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
+	const MESSAGES = `${LIBRARY} [role="status"]`;
+	const STATUS = `${LIBRARY} [data-library-status]`;
+	const STATUS_TEXT = `${STATUS} p`;
+
+	const waitForSongs = (...titles: string[]) =>
+		waitUntil(`the songs ${titles.join(', ')}`, async () => {
+			const rows = await texts(SONGS);
+			return (
+				rows.length === titles.length && rows.every((row, index) => row.startsWith(titles[index]))
+			);
+		});
+
+	const waitForFirstSongs = (...titles: string[]) =>
+		waitUntil(`the songs ${titles.join(', ')} at the top`, async () => {
+			const rows = await texts(SONGS);
+			return titles.every((title, index) => rows[index]?.startsWith(title));
+		});
+
+	const waitForStatus = (expected: RegExp) =>
+		waitUntil(`the status ${expected}`, async () =>
+			expected.test((await texts(STATUS_TEXT))[0] ?? '')
+		);
+
+	const doubleClickSong = async (title: string) => {
+		const middle = await app.ui.executeScript<{ x: number; y: number }>(
+			`const row = [...document.querySelectorAll(arguments[0])]
+				.find((element) => element.textContent.trim().startsWith(arguments[1]));
+			const { x, y, width, height } = row.getBoundingClientRect();
+			return { x: x + width / 2, y: y + height / 2 };`,
+			SONGS,
+			title
+		);
+		await app.ui.doubleClick(middle);
+	};
+
+	const scrollListTo = (scrollTop: number) =>
+		app.ui.executeScript(
+			`document.querySelector(arguments[0]).scrollTop = arguments[1]; return null;`,
+			`${LIBRARY} [data-library-list]`,
+			scrollTop
+		);
+
+	/** Where the controls of the window are: they must not move when a message or the progress comes and goes. */
+	const places = () =>
+		app.ui.executeScript<Record<string, Place>>(
+			`const place = (selector) => {
+				const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+				return { x, y, width, height };
+			};
+			return {
+				search: place(arguments[0] + ' input[type="search"]'),
+				addFiles: place(arguments[0] + ' button[title="Add files"]'),
+				addFolder: place(arguments[0] + ' button[title="Add a folder"]'),
+				list: place(arguments[0] + ' [data-library-list]'),
+				firstRow: place(arguments[0] + ' ul[aria-label="Songs"] li'),
+				messages: place(arguments[0] + ' [role="status"]'),
+				status: place(arguments[0] + ' [data-library-status]')
+			};`,
+			LIBRARY
+		);
+
+	const saveLayout = (...instances: ReturnType<typeof moduleWindow>[]) =>
+		app.inspect.call('rpc', {
+			command: 'layout_save',
+			args: {
+				layout: {
+					id: 'main',
+					name: 'Main',
+					isActive: true,
+					createdAt: 0,
+					updatedAt: 0,
+					instances
+				}
+			}
+		});
+
+	const writeSongs = async (folder: string, count: number) => {
+		await mkdir(folder);
+		const song = silentWav(SHORT_SONG_SECONDS);
+		for (let index = 0; index < count; index++) {
+			await writeFile(path.join(folder, `file-${String(index).padStart(4, '0')}.wav`), song);
+		}
+	};
+
+	before(
+		async () => {
+			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null' } });
+			music = path.join(app.dataDir, 'music');
+			bulk = path.join(app.dataDir, 'bulk');
+			many = path.join(app.dataDir, 'many');
+			await mkdir(music);
+			await writeFile(path.join(music, 'Help.wav'), silentWav(SONG_SECONDS));
+			await writeFile(path.join(music, 'Yesterday.wav'), silentWav(SONG_SECONDS));
+			await writeSongs(many, PAGE_SIZE + 50);
+			await writeSongs(bulk, 1_000);
+			await waitUntil(
+				'the heading',
+				async () => (await app.ui.text('h1')) === 'Streamline',
+				SHELL_TIMEOUT_MS
+			);
+			await saveLayout(moduleWindow('deck', 20, 1), moduleWindow('library', 420, 2));
+			await app.ui.executeScript('location.reload(); return null;');
+			await waitUntil(
+				'the empty library',
+				async () => (await texts(LIBRARY))[0]?.includes('No songs yet'),
+				SHELL_TIMEOUT_MS
+			);
+		},
+		{ timeout: 180_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+	});
+
+	it('refuses a path the user never handed over, whether it is there or not', async () => {
+		await assert.rejects(addUnhanded([music]), /notHandedOver/);
+		await assert.rejects(addUnhanded([path.join(music, 'nowhere')]), /notHandedOver/);
+
+		assert.equal((await page('', 0)).total, 0);
+	});
+
+	it('refuses a path that is not there, and adds nothing', async () => {
+		await assert.rejects(add([path.join(music, 'nowhere')]), /notFound/);
+
+		assert.equal((await page('', 0)).total, 0);
+	});
+
+	it('lists the songs of a folder that is added, in path order, and names the path that is not there', async () => {
+		const nowhere = path.join(music, 'nowhere');
+
+		const added = await add([nowhere, music]);
+
+		assert.deepEqual(added, { skipped: [{ path: nowhere, reason: 'notFound' }] });
+
+		await waitForSongs('Help', 'Yesterday');
+		await waitForStatus(/^2 songs$/);
+		assert.deepEqual(await imports(), []);
+	});
+
+	it('adds files at the line above an item', async () => {
+		const zebra = path.join(app.dataDir, 'Zebra.wav');
+		await writeFile(zebra, silentWav(SONG_SECONDS));
+		const { items } = await page('', 0);
+
+		await add([zebra], items[1].entryId);
+
+		await waitForSongs('Help', 'Zebra', 'Yesterday');
+	});
+
+	it('finds songs while the user types', async () => {
+		await app.ui.type(`${LIBRARY} input[type="search"]`, 'yester');
+
+		await waitForSongs('Yesterday');
+		await waitForStatus(/^1 song$/);
+	});
+
+	it('loads a double-clicked song into the deck, which waits at its start', async () => {
+		await doubleClickSong('Yesterday');
+
+		await waitUntil('the song in the deck', async () => (await deckState()).isReady === true);
+		assert.equal(await deckTitle(), 'Yesterday');
+		assert.equal((await deckState()).isPlaying, false);
+	});
+
+	it('closes a message by itself after 8 seconds, with nothing moving', async () => {
+		const idle = await places();
+
+		await add([path.join(app.dataDir, 'Zebra.wav')]);
+
+		await waitUntil('the message', async () =>
+			(await texts(MESSAGES))[0]?.includes('already in the list')
+		);
+		assert.deepEqual(await places(), idle);
+		await waitUntil('the message to close', async () => (await texts(MESSAGES))[0] === '', 12_000);
+		assert.deepEqual(await places(), idle);
+		assert.equal((await page('', 0)).total, 3);
+	});
+
+	it('keeps the controls in place when the deck refuses a song and the library says so', async () => {
+		await app.ui.click('button[title="Play"]:enabled');
+		await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);
+		const before = await places();
+
+		await doubleClickSong('Yesterday');
+
+		await waitUntil('the refusal', async () =>
+			(await texts(MESSAGES))[0]?.includes('The deck is playing')
+		);
+		assert.deepEqual(await places(), before);
+		assert.equal((await deckState()).isPlaying, true);
+
+		const dismiss = `${LIBRARY} button[title="Dismiss"]`;
+		await app.ui.executeScript(
+			'document.querySelector(arguments[0]).focus(); return null;',
+			dismiss
+		);
+		await app.ui.type(dismiss, ENTER);
+		await waitUntil('the message to go', async () => (await texts(MESSAGES))[0] === '');
+		assert.deepEqual(await places(), before);
+	});
+
+	it('closes the next message by itself, also after the button that had the focus went away', async () => {
+		await add([path.join(app.dataDir, 'Zebra.wav')]);
+
+		await waitUntil('the message', async () =>
+			(await texts(MESSAGES))[0]?.includes('already in the list')
+		);
+		await waitUntil('the message to close', async () => (await texts(MESSAGES))[0] === '', 12_000);
+	});
+
+	it('names a folder under an added folder that cannot be read, and goes on with the rest', async () => {
+		const locked = path.join(music, 'locked');
+		await mkdir(locked);
+		await writeFile(path.join(locked, 'Hidden.wav'), silentWav(SHORT_SONG_SECONDS));
+		await chmod(locked, 0o000);
+
+		try {
+			await add([music]);
+
+			await waitUntil('the folder to be named', async () =>
+				(await texts(MESSAGES))[0]?.includes(`${locked} can't be read`)
+			);
+			await waitUntil('the note about the songs', async () =>
+				(await texts(MESSAGES))[0]?.includes('already in the list')
+			);
+		} finally {
+			await chmod(locked, 0o755);
+			await rm(locked, { recursive: true });
+		}
+		assert.equal((await page('', 0)).total, 3);
+	});
+
+	it('pages through a long list, drawing only the rows in view', async () => {
+		await app.ui.executeScript(
+			`const search = document.querySelector(arguments[0] + ' input[type="search"]');
+			search.value = ''; search.dispatchEvent(new Event('input', { bubbles: true })); return null;`,
+			LIBRARY
+		);
+		await waitForSongs('Help', 'Zebra', 'Yesterday');
+		await add([many]);
+		await waitForStatus(/^253 songs$/);
+
+		await scrollListTo(PAGE_SIZE * ROW_HEIGHT);
+
+		await waitUntil('the rows of the second page', async () => {
+			const rows = await texts(SONGS);
+			return rows.some((row) => row.startsWith(`file-${String(PAGE_SIZE - 3).padStart(4, '0')}`));
+		});
+		assert.ok((await texts(SONGS)).length <= 20, 'only the rows in view are in the page');
+
+		await scrollListTo(1_000_000);
+
+		await waitUntil('the last row', async () => {
+			const rows = await texts(SONGS);
+			return rows.at(-1)?.startsWith(`file-${String(PAGE_SIZE + 49).padStart(4, '0')}`);
+		});
+		assert.deepEqual(await imports(), []);
+	});
+
+	it('shows how far an add is and keeps everything in place, until "Stop" ends it', async () => {
+		await scrollListTo(0);
+		await waitForFirstSongs('Help', 'Zebra', 'Yesterday', 'file-0000', 'file-0001');
+		const idle = await places();
+
+		await add([bulk]);
+		await app.inspect.call('stall_db_writer', { ms: STALL_MS });
+
+		await waitUntil(
+			'the progress',
+			async () => /^Adding [\d,]+ of 1,000$/.test((await texts(STATUS_TEXT))[0] ?? ''),
+			SHELL_TIMEOUT_MS
+		);
+		assert.deepEqual(await places(), idle);
+
+		await app.ui.click(`${STATUS} button`);
+
+		await waitUntil('the add to end', async () => (await imports()).length === 0, STALL_MS * 3);
+		await waitUntil('the status without progress', async () => {
+			const [status] = await texts(STATUS_TEXT);
+			return /^\d[\d,]* songs$/.test(status ?? '');
+		});
+		const { total } = await page('', 0);
+		assert.ok(total >= 253 && total < 253 + 1_000, `${total} songs: the add stopped part way`);
+		assert.deepEqual(await places(), idle);
+	});
+
+	it('keeps the search, the buttons and the status row in view in a small window, and the list takes what is left', async () => {
+		await saveLayout({ ...moduleWindow('library', 20, 1), width: 240, height: 224 });
+		await app.ui.executeScript('location.reload(); return null;');
+		await waitUntil('the library', async () => (await texts(SONGS)).length > 0, SHELL_TIMEOUT_MS);
+
+		const { window, parts } = await app.ui.executeScript<{
+			window: Place;
+			parts: Record<string, Place>;
+		}>(
+			`const place = (element) => {
+				const { x, y, width, height } = element.getBoundingClientRect();
+				return { x, y, width, height };
+			};
+			const library = document.querySelector(arguments[0]);
+			const part = (selector) => place(library.querySelector(selector));
+			return {
+				window: place(library),
+				parts: {
+					search: part('input[type="search"]'),
+					addFiles: part('button[title="Add files"]'),
+					addFolder: part('button[title="Add a folder"]'),
+					list: part('[data-library-list]'),
+					messages: part('[role="status"]'),
+					status: part('[data-library-status]')
+				}
+			};`,
+			LIBRARY
+		);
+
+		for (const [name, place] of Object.entries(parts)) {
+			assert.ok(place.y >= window.y, `${name} starts above the window`);
+			assert.ok(
+				place.y + place.height <= window.y + window.height,
+				`${name} ends below the window`
+			);
+			assert.ok(
+				place.x + place.width <= window.x + window.width,
+				`${name} is wider than the window`
+			);
+		}
+	});
+});

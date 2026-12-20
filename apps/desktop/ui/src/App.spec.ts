@@ -13,6 +13,7 @@ const {
 	storeSubscribe,
 	storeAck,
 	settingsSet,
+	libraryPage,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
@@ -25,6 +26,7 @@ const {
 	storeSubscribe: vi.fn(),
 	storeAck: vi.fn(),
 	settingsSet: vi.fn(),
+	libraryPage: vi.fn(),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -39,7 +41,8 @@ vi.mock('./lib/bindings', () => ({
 		toastClose,
 		storeSubscribe,
 		storeAck,
-		settingsSet
+		settingsSet,
+		libraryPage
 	}
 }));
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
@@ -215,6 +218,19 @@ describe('App', () => {
 		const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
 		// The host published no deck, as it does without an audio engine.
 		expect(within(moduleWindow).getByText(/No audio engine/)).toBeInTheDocument();
+	});
+
+	it('shows the library in a library window', async () => {
+		libraryPage.mockResolvedValue({ items: [], total: 0 });
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: 'Library' }]
+		});
+
+		render(App);
+
+		const moduleWindow = await screen.findByRole('region', { name: 'Library' });
+		expect(await within(moduleWindow).findByText('No songs yet')).toBeInTheDocument();
 	});
 
 	it('fills the window with the theme background', () => {

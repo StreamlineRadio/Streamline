@@ -1,5 +1,8 @@
+import { waitUntil } from './wait.ts';
+
 const ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
 const REQUEST_TIMEOUT_MS = 60_000;
+const RELOAD_TIMEOUT_MS = 30_000;
 
 interface ErrorValue {
 	error: string;
@@ -111,6 +114,19 @@ export class Session {
 
 	executeScript<T>(script: string, ...args: unknown[]): Promise<T> {
 		return send('POST', `${this.#url}/execute/sync`, { script, args });
+	}
+
+	/**
+	 * Reloads the page and returns once the new page is there. The old page keeps answering until
+	 * the new one takes over, so waiting for what the page shows can match the old one.
+	 */
+	async reload(): Promise<void> {
+		await this.executeScript('window.pageBeforeReload = true; location.reload(); return null;');
+		await waitUntil(
+			'the page to reload',
+			async () => !(await this.executeScript<boolean>('return window.pageBeforeReload === true;')),
+			RELOAD_TIMEOUT_MS
+		);
 	}
 
 	async #find(selector: string): Promise<string> {

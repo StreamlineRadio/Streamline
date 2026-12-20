@@ -194,7 +194,7 @@ describe('the library in the app', () => {
 				SHELL_TIMEOUT_MS
 			);
 			await saveLayout(moduleWindow('deck', 20, 1), moduleWindow('library', 420, 2));
-			await app.ui.executeScript('location.reload(); return null;');
+			await app.ui.reload();
 			await waitUntil(
 				'the empty library',
 				async () => (await texts(LIBRARY))[0]?.includes('No songs yet'),
@@ -382,7 +382,7 @@ describe('the library in the app', () => {
 
 	it('keeps the search, the buttons and the status row in view in a small window, and the list takes what is left', async () => {
 		await saveLayout({ ...moduleWindow('library', 20, 1), width: 240, height: 224 });
-		await app.ui.executeScript('location.reload(); return null;');
+		await app.ui.reload();
 		await waitUntil('the library', async () => (await texts(SONGS)).length > 0, SHELL_TIMEOUT_MS);
 
 		const { window, parts } = await app.ui.executeScript<{

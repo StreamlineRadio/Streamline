@@ -111,7 +111,7 @@ describe('the deck in the app', () => {
 					}
 				}
 			});
-			await app.ui.executeScript('location.reload(); return null;');
+			await app.ui.reload();
 			await waitUntil(
 				'the deck window',
 				async () => (await text('deck-duration')) !== '',

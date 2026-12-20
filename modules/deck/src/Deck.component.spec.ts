@@ -132,6 +132,59 @@ describe('Deck', () => {
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('1:06.0');
 	});
 
+	describe('asked back to where the deck still is while an earlier seek is on its way', () => {
+		const shownPosition = () => screen.getByTestId('deck-position');
+
+		/** Asks the deck, which is at 60 seconds, for `away` and then for 60 again. */
+		async function seekAwayAndBack(away: number, state: Partial<DeckState> = {}) {
+			const { onseek, rerender } = renderDeck({ ...loaded, ...state, position: 60 });
+			const slider = screen.getByRole('slider', { name: 'Position in the song' });
+			for (const value of [away, 60]) {
+				await fireEvent.input(slider, { target: { value: String(value) } });
+				await fireEvent.change(slider, { target: { value: String(value) } });
+			}
+			expect(onseek.mock.calls).toEqual([[away], [60]]);
+			return (position: number, isReady = true) =>
+				rerender({ deck: { ...loaded, ...state, position, isReady } });
+		}
+
+		it.each([61, 65])(
+			'keeps showing the last seek while the deck goes to %d seconds first',
+			async (away) => {
+				const deckGoesTo = await seekAwayAndBack(away);
+
+				await deckGoesTo(away);
+				expect(shownPosition()).toHaveTextContent('1:00.0');
+				await deckGoesTo(60);
+				expect(shownPosition()).toHaveTextContent('1:00.0');
+
+				await deckGoesTo(62);
+				expect(shownPosition()).toHaveTextContent('1:02.0');
+			}
+		);
+
+		it('keeps showing the last seek on a deck that plays on until a slow earlier seek lands', async () => {
+			const deckGoesTo = await seekAwayAndBack(65, { isPlaying: true });
+
+			for (const position of [60.1, 60.3, 60.6, 65, 65.1]) {
+				await deckGoesTo(position, false);
+				expect(shownPosition()).toHaveTextContent('1:00.0');
+			}
+
+			await deckGoesTo(60.1);
+			expect(shownPosition()).toHaveTextContent('1:00.1');
+		});
+
+		it('follows a playing deck again that went there and back unseen', async () => {
+			const deckGoesTo = await seekAwayAndBack(65, { isPlaying: true });
+
+			await deckGoesTo(60.1);
+			await deckGoesTo(60.3);
+
+			expect(shownPosition()).toHaveTextContent('1:00.3');
+		});
+	});
+
 	it('shows the deck again when the seek failed', async () => {
 		renderDeck(loaded, { onseek: vi.fn().mockRejectedValue(new Error('refused')) });
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });

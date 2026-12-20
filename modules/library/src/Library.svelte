@@ -45,7 +45,10 @@
 		canUndoSort: boolean;
 		/** Where files from the file manager are while they are dragged over the app, if they are. */
 		dragOver: Position | null;
-		/** The user works in this window, also in its title bar, a menu or a dialog of it. */
+		/**
+		 * The user works in this window, also in its title bar, a menu or a dialog of it. The keys for
+		 * the selection then work wherever the focus is, so a host with more windows has to say this.
+		 */
 		inFocus?: boolean;
 		host: LibraryHost;
 	}
@@ -379,19 +382,29 @@
 	}
 
 	function handleListKeydown(event: KeyboardEvent) {
+		if (event.altKey) return;
+		if (event.key === 'ArrowDown') moveFocus(event, 1);
+		else if (event.key === 'ArrowUp') moveFocus(event, -1);
+	}
+
+	/**
+	 * The keys for the selection work wherever the focus is while this is the window in focus: a press
+	 * on a plain part of it, such as the title bar, leaves nothing in it with the focus. A text field and
+	 * a menu keep their keys, and nothing gets through an open dialog.
+	 */
+	function handleWindowKeydown(event: KeyboardEvent) {
+		const isInFieldOrMenu =
+			event.target instanceof Element && event.target.closest('input, textarea, [role="menu"]');
+		const isDialogOpen = document.querySelector('[aria-modal="true"]') !== null;
+		if (!inFocus || isInFieldOrMenu || isDialogOpen) return;
 		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
 			event.preventDefault();
 			void selectAll();
 		} else if (event.key === 'Escape') {
 			selection.clear();
-		} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-			const step = event.key === 'ArrowDown' ? 1 : -1;
-			if (event.altKey) {
-				event.preventDefault();
-				void moveSelectionByOne(step);
-			} else {
-				moveFocus(event, step);
-			}
+		} else if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+			event.preventDefault();
+			void moveSelectionByOne(event.key === 'ArrowDown' ? 1 : -1);
 		}
 	}
 
@@ -643,6 +656,8 @@
 		cancel: endDrag
 	};
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <div
 	bind:this={root}

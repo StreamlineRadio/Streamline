@@ -2194,6 +2194,133 @@ describe('Library', () => {
 		});
 	});
 
+	describe('the keys while the window is in focus', () => {
+		/** The keys that work on the selection, with what each one would do to 10 songs of which the fourth is selected. */
+		const KEYS = [
+			['Escape', { key: 'Escape' }],
+			['Ctrl+A', { key: 'a', ctrlKey: true }],
+			['Alt+Up', { key: 'ArrowUp', altKey: true }],
+			['Alt+Down', { key: 'ArrowDown', altKey: true }]
+		] as const;
+		const songRow = (index: number) => screen.findByRole('button', { name: `Song ${index}` });
+		const selectedRows = () => screen.queryAllByRole('button', { pressed: true });
+		const selectedTitles = () => selectedRows().map((selected) => selected.textContent!.trim());
+
+		async function renderWithSelection(options: RenderOptions = {}) {
+			const view = renderLibrary({ total: 10, first: [], ...options });
+			await fireEvent.click(await songRow(3));
+			return view;
+		}
+
+		async function expectUntouched(host: LibraryHost) {
+			await tick();
+			expect(selectedTitles()).toEqual(['Song 3']);
+			expect(host.move).not.toHaveBeenCalled();
+		}
+
+		// A press on a plain part of the window, such as its title bar, leaves the focus on the body.
+		it('clears the selection on Escape when nothing in the window has the focus', async () => {
+			await renderWithSelection();
+
+			await fireEvent.keyDown(document.body, { key: 'Escape' });
+
+			expect(selectedRows()).toHaveLength(0);
+		});
+
+		it('selects everything on Ctrl+A when nothing in the window has the focus', async () => {
+			await renderWithSelection();
+
+			const allowed = await fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true });
+
+			await vi.waitFor(() => expect(selectedRows()).toHaveLength(10));
+			expect(allowed).toBe(false);
+		});
+
+		it.each([
+			['ArrowUp', 2],
+			['ArrowDown', 5]
+		])(
+			'moves the selected song once on Alt and %s when nothing in the window has the focus',
+			async (key, line) => {
+				const { host } = await renderWithSelection();
+
+				await fireEvent.keyDown(document.body, { key, altKey: true });
+
+				await vi.waitFor(() => expect(host.move).toHaveBeenCalled());
+				expect(host.move).toHaveBeenCalledExactlyOnceWith([4], line);
+			}
+		);
+
+		it('works from a button of the window too', async () => {
+			await renderWithSelection();
+
+			await fireEvent.keyDown(button('Add files'), { key: 'Escape' });
+
+			expect(selectedRows()).toHaveLength(0);
+		});
+
+		it.each(KEYS)('leaves %s alone while another window is in focus', async (_name, key) => {
+			const { host, rerender } = await renderWithSelection();
+			await rerender({ inFocus: false });
+
+			expect(await fireEvent.keyDown(document.body, key)).toBe(true);
+
+			await expectUntouched(host);
+		});
+
+		it.each(KEYS)('leaves %s to the search box', async (_name, key) => {
+			const { host } = await renderWithSelection();
+
+			expect(await fireEvent.keyDown(screen.getByRole('searchbox'), key)).toBe(true);
+
+			await expectUntouched(host);
+		});
+
+		it.each(KEYS)('leaves %s to the open menu', async (_name, key) => {
+			const { host } = await renderWithSelection();
+			await fireEvent.click(button('Menu'));
+
+			await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Select all' }), key);
+
+			await expectUntouched(host);
+		});
+
+		it.each(KEYS)('leaves %s to the question about removing', async (_name, key) => {
+			const { host } = await renderWithSelection();
+			await fireEvent.contextMenu(await songRow(3));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from the library' }));
+
+			await fireEvent.keyDown(button('Cancel'), key);
+
+			await expectUntouched(host);
+		});
+
+		it.each(KEYS)(
+			'leaves %s alone while a dialog is open that does not have the focus',
+			async (_name, key) => {
+				const { host } = await renderWithSelection();
+				const dialog = document.createElement('div');
+				dialog.setAttribute('aria-modal', 'true');
+				document.body.append(dialog);
+
+				try {
+					expect(await fireEvent.keyDown(document.body, key)).toBe(true);
+					await expectUntouched(host);
+				} finally {
+					dialog.remove();
+				}
+			}
+		);
+
+		it('leaves the arrow keys without Alt alone when no song has the focus', async () => {
+			const { host } = await renderWithSelection();
+
+			expect(await fireEvent.keyDown(document.body, { key: 'ArrowDown' })).toBe(true);
+
+			await expectUntouched(host);
+		});
+	});
+
 	describe('moving songs by dragging', () => {
 		/** The pointer drag the list asked interact.js for, driven by hand. */
 		function drag() {
@@ -2386,6 +2513,10 @@ describe('Library', () => {
 			pointer.end(atLine(6));
 
 			expect(host.move).not.toHaveBeenCalled();
+			expect(await screen.findByRole('button', { name: 'Song 1' })).toHaveAttribute(
+				'aria-pressed',
+				'true'
+			);
 			await vi.waitFor(() => expect(dropLine()).toBeNull());
 		});
 

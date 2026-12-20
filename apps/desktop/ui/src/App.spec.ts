@@ -228,7 +228,7 @@ describe('App', () => {
 		expect(await within(moduleWindow).findByText('No songs yet')).toBeInTheDocument();
 	});
 
-	it('makes the selected song quieter when the user goes to another window, and brings it back', async () => {
+	it('makes the selected song quieter and leaves the keys alone when the user goes to another window, and brings both back', async () => {
 		libraryPage.mockResolvedValue({
 			items: [
 				{
@@ -261,8 +261,13 @@ describe('App', () => {
 		expect(song).toHaveAttribute('aria-pressed', 'true');
 		expect(song.className).not.toBe(inFocus);
 
+		await fireEvent.keyDown(document.body, { key: 'Escape' });
+		expect(song).toHaveAttribute('aria-pressed', 'true');
+
 		await fireEvent.pointerDown(screen.getByText('Library'));
 		expect(song.className).toBe(inFocus);
+		await fireEvent.keyDown(document.body, { key: 'Escape' });
+		expect(song).toHaveAttribute('aria-pressed', 'false');
 	});
 
 	it('fills the window with the theme background', () => {

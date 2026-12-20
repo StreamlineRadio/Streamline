@@ -2,7 +2,13 @@ const ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
 const MODIFIER_KEYS = { ctrl: '\uE009', shift: '\uE008' };
 
 /** The values WebDriver gives keys that have no character. */
-export const KEYS = { alt: '\uE00A', ctrl: '\uE009', up: '\uE013', down: '\uE015' };
+export const KEYS = {
+	alt: '\uE00A',
+	ctrl: '\uE009',
+	escape: '\uE00C',
+	up: '\uE013',
+	down: '\uE015'
+};
 const REQUEST_TIMEOUT_MS = 60_000;
 
 interface ErrorValue {

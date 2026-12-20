@@ -352,6 +352,46 @@ describe('the library in the app', () => {
 		await waitForSongs('Help', 'Zebra', 'Yesterday');
 	});
 
+	it('takes the keys for the selection after a click on its title bar or an empty part of the list, and not after one on the deck, with nothing moving', async () => {
+		const list = await listPlace();
+		const emptyPart = { x: list.x + list.width / 2, y: list.y + list.height - 10 };
+		const clickTitle = () => app.ui.click(LIBRARY_TITLE);
+		const clickEmptyPart = () => app.ui.clickAt(emptyPart);
+		const waitForTitles = (...titles: string[]) =>
+			waitUntil(`the order ${titles.join(', ')}`, async () => {
+				const current = await firstTitles(titles.length);
+				return current.every((title, index) => title === titles[index]);
+			});
+		const before = await places();
+
+		for (const clickPlainPart of [clickTitle, clickEmptyPart]) {
+			await app.ui.clickAt(await rowMiddle('Help'));
+			await waitForSelected('Help');
+
+			await clickPlainPart();
+			await app.ui.press(KEYS.alt, KEYS.down);
+			await waitForTitles('Zebra', 'Help', 'Yesterday');
+			await waitForSongs('Zebra', 'Help', 'Yesterday');
+			await clickPlainPart();
+			await app.ui.press(KEYS.alt, KEYS.up);
+			await waitForTitles('Help', 'Zebra', 'Yesterday');
+			await waitForSongs('Help', 'Zebra', 'Yesterday');
+
+			await clickPlainPart();
+			await app.ui.press(KEYS.ctrl, 'a');
+			await waitForSelected('Help', 'Zebra', 'Yesterday');
+
+			await app.ui.click(DECK_TITLE);
+			await app.ui.press(KEYS.escape);
+			await waitForSelected('Help', 'Zebra', 'Yesterday');
+
+			await clickPlainPart();
+			await app.ui.press(KEYS.escape);
+			await waitForSelected();
+			assert.deepEqual(await places(), before);
+		}
+	});
+
 	it('finds songs while the user types', async () => {
 		await app.ui.type(`${LIBRARY} input[type="search"]`, 'yester');
 

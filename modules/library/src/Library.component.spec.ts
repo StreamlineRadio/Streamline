@@ -943,7 +943,7 @@ describe('Library', () => {
 	});
 
 	describe('the folders under an added folder that could not be read', () => {
-		it('names each of them as soon as the add says so, and the note about the songs at its end', async () => {
+		it('names them in one message as soon as the add says so, and the note about the songs at its end', async () => {
 			const { importsChange } = renderLibrary({ imports: [importing({ id: 2, total: null })] });
 
 			importsChange([importing({ id: 2, total: 1, done: 0, alreadyThere: 1 })]);
@@ -958,15 +958,34 @@ describe('Library', () => {
 				})
 			]);
 
-			await vi.waitFor(() => {
-				expect(messages()).toHaveTextContent("/music/locked can't be read.");
-				expect(messages()).toHaveTextContent("/music/other/locked can't be read.");
-			});
+			const named = "/music/locked and /music/other/locked can't be read.";
+			await vi.waitFor(() => expect(messages()).toHaveTextContent(named));
+			expect(messages().querySelectorAll('p')).toHaveLength(1);
 			importsChange([]);
-			await vi.waitFor(() => {
-				expect(messages()).toHaveTextContent("/music/locked can't be read.");
-				expect(messages()).toHaveTextContent('This song was already in the list.');
-			});
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent('This song was already in the list.')
+			);
+			expect(messages()).toHaveTextContent(named);
+		});
+
+		it('names the first 3 and counts the rest, in one message that closes after 15 seconds', async () => {
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			try {
+				const { importsChange } = renderLibrary();
+				const unreadable = Array.from({ length: 12 }, (_, i) => `/music/${i + 1}`);
+
+				importsChange([importing({ id: 2, unreadable })]);
+				await vi.advanceTimersByTimeAsync(14_000);
+
+				expect(messages().querySelectorAll('p')).toHaveLength(1);
+				expect(messages()).toHaveTextContent(
+					"/music/1, /music/2, /music/3 and 9 more can't be read."
+				);
+				await vi.advanceTimersByTimeAsync(2_000);
+				expect(messages()).toHaveTextContent(/^\s*$/);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it('names them once, however often the add changes after that', async () => {

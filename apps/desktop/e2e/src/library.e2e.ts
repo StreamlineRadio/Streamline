@@ -413,24 +413,36 @@ describe('the library in the app', () => {
 		await waitUntil('the message to close', async () => (await texts(MESSAGES))[0] === '', 12_000);
 	});
 
-	it('names a folder under an added folder that cannot be read, and goes on with the rest', async () => {
-		const locked = path.join(music, 'locked');
-		await mkdir(locked);
-		await writeFile(path.join(locked, 'Hidden.wav'), silentWav(SHORT_SONG_SECONDS));
-		await chmod(locked, 0o000);
+	it('names the first 3 folders under an added folder that cannot be read in one message, counts the rest, and goes on with the songs, with nothing moving', async () => {
+		const lockedFolders = ['a', 'b', 'c', 'd', 'e'].map((letter) =>
+			path.join(music, `locked-${letter}-${'a-long-name-'.repeat(12)}`)
+		);
+		for (const locked of lockedFolders) {
+			await mkdir(locked);
+			await writeFile(path.join(locked, 'Hidden.wav'), silentWav(SHORT_SONG_SECONDS));
+			await chmod(locked, 0o000);
+		}
+		const before = await places();
 
 		try {
 			await add([music]);
 
-			await waitUntil('the folder to be named', async () =>
-				(await texts(MESSAGES))[0]?.includes(`${locked} can't be read`)
+			const named = lockedFolders.slice(0, 3).join(', ');
+			await waitUntil('the folders to be named', async () =>
+				(await texts(`${MESSAGES} p`)).some((text) =>
+					text.startsWith(`${named} and 2 more can't be read`)
+				)
 			);
 			await waitUntil('the note about the songs', async () =>
 				(await texts(MESSAGES))[0]?.includes('already in the list')
 			);
+			assert.equal((await texts(`${MESSAGES} p`)).length, 2);
+			assert.deepEqual(await places(), before);
 		} finally {
-			await chmod(locked, 0o755);
-			await rm(locked, { recursive: true });
+			for (const locked of lockedFolders) {
+				await chmod(locked, 0o755);
+				await rm(locked, { recursive: true });
+			}
 		}
 		assert.equal((await page('', 0)).total, 3);
 	});

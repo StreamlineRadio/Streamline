@@ -28,7 +28,13 @@
 		SortDirection,
 		SortField
 	} from './types';
-	import { addErrorTexts, changeErrorText, loadErrorText, skippedTexts } from './words';
+	import {
+		addErrorTexts,
+		changeErrorText,
+		loadErrorText,
+		skippedTexts,
+		unreadableText
+	} from './words';
 
 	interface Props {
 		/** Changes whenever the list may hold other items than before. */
@@ -285,10 +291,7 @@
 	}
 
 	function showUnreadable(folders: string[]) {
-		say(
-			folders.map((path) => m.library_unreadable({ path })),
-			true
-		);
+		say([unreadableText(folders)], true);
 	}
 
 	function showFinished({ total: added, alreadyThere }: FinishedImport) {

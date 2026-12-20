@@ -32,16 +32,6 @@ pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// changes it but [`Layouts::create_first_run_layout`].
 const FIRST_RUN_KEY: &str = "layouts.firstRun";
 
-/// The words of the first-run layout, in the language of the user.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FirstRunTexts {
-    pub layout_name: String,
-    pub deck: String,
-    pub library: String,
-    pub local_output: String,
-    pub encoders: String,
-}
-
 /// A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which
 /// a JS number holds exactly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -135,32 +125,19 @@ impl Layout {
     /// A Deck, the Library, the Local Output and the Encoders, laid out for a workspace of
     /// 1000 by 640 pixels and up: the Deck above the Local Output and the Encoders on the left,
     /// the Library as tall as them on the right. Each is tall enough to show its module whole
-    /// while it is empty. Active, and made now. The caller saves it.
-    fn first_run(texts: &FirstRunTexts) -> Layout {
+    /// while it is empty. The windows have no title of their own, so they show the name of their
+    /// module in the language of the app. Active, and made now. The caller saves it.
+    fn first_run(layout_name: &str) -> Layout {
         let now = now_millis();
         let places = [
-            ("deck", &texts.deck, 16.0, 16.0, 480.0, 208.0),
-            ("library", &texts.library, 512.0, 16.0, 472.0, 608.0),
-            (
-                "streamline.local-output",
-                &texts.local_output,
-                16.0,
-                240.0,
-                480.0,
-                168.0,
-            ),
-            (
-                "streamline.encoders",
-                &texts.encoders,
-                16.0,
-                424.0,
-                480.0,
-                200.0,
-            ),
+            ("deck", 16.0, 16.0, 480.0, 208.0),
+            ("library", 512.0, 16.0, 472.0, 608.0),
+            ("streamline.local-output", 16.0, 240.0, 480.0, 168.0),
+            ("streamline.encoders", 16.0, 424.0, 480.0, 200.0),
         ];
         Layout {
             id: new_id(),
-            name: texts.layout_name.clone(),
+            name: layout_name.to_owned(),
             is_active: true,
             created_at: now,
             updated_at: now,
@@ -168,10 +145,10 @@ impl Layout {
                 .into_iter()
                 .zip(1..)
                 .map(
-                    |((module_id, title, x, y, width, height), z_index)| ModuleInstance {
+                    |((module_id, x, y, width, height), z_index)| ModuleInstance {
                         id: new_id(),
                         module_id: module_id.to_owned(),
-                        title: title.clone(),
+                        title: String::new(),
                         x,
                         y,
                         width,
@@ -310,13 +287,13 @@ impl Layouts {
     /// and has no layout. True when it did. Without that row, a profile whose layouts are all
     /// gone would get the layout again at the next start, so it is written even when the profile
     /// already has a layout, which stays as it is.
-    pub fn create_first_run_layout(&self, texts: &FirstRunTexts) -> Result<bool, LayoutError> {
+    pub fn create_first_run_layout(&self, layout_name: &str) -> Result<bool, LayoutError> {
         if streamline_db::settings::get(&lock(&self.inner.db_reader), FIRST_RUN_KEY)?.is_some() {
             return Ok(false);
         }
         let is_fresh = self.list()?.is_empty();
         if is_fresh {
-            self.save(Layout::first_run(texts))?;
+            self.save(Layout::first_run(layout_name))?;
         }
         let committed = self
             .inner
@@ -1606,26 +1583,18 @@ mod tests {
         );
     }
 
-    fn texts() -> FirstRunTexts {
-        FirstRunTexts {
-            layout_name: "Default".to_string(),
-            deck: "Deck".to_string(),
-            library: "Library".to_string(),
-            local_output: "Local Output".to_string(),
-            encoders: "Encoders".to_string(),
-        }
-    }
+    const LAYOUT_NAME: &str = "Default";
 
     /// The smallest workspace the first-run windows are placed for: a small app window less its
     /// header and status bar.
     const SMALL_WORKSPACE: (f64, f64) = (1000.0, 640.0);
 
     #[test]
-    fn a_fresh_profile_gets_a_deck_the_library_a_local_output_and_the_encoders() {
+    fn a_fresh_profile_gets_the_four_windows_with_no_title_of_their_own() {
         let fixture = running();
         let layouts = fixture.open(SAVE_DEBOUNCE);
 
-        assert!(layouts.create_first_run_layout(&texts()).unwrap());
+        assert!(layouts.create_first_run_layout(LAYOUT_NAME).unwrap());
 
         let active = layouts.active().unwrap();
         assert_eq!(active.name, "Default");
@@ -1637,10 +1606,10 @@ mod tests {
         assert_eq!(
             windows,
             [
-                ("deck", "Deck"),
-                ("library", "Library"),
-                ("streamline.local-output", "Local Output"),
-                ("streamline.encoders", "Encoders"),
+                ("deck", ""),
+                ("library", ""),
+                ("streamline.local-output", ""),
+                ("streamline.encoders", ""),
             ]
         );
         let (stored, _) = fixture.stored(&active.id).unwrap();
@@ -1652,14 +1621,14 @@ mod tests {
     fn the_first_run_layout_is_the_active_one_after_a_restart() {
         let fixture = running();
         let layouts = fixture.open(SAVE_DEBOUNCE);
-        layouts.create_first_run_layout(&texts()).unwrap();
+        layouts.create_first_run_layout(LAYOUT_NAME).unwrap();
         let made = layouts.active().unwrap();
         drop(layouts);
 
         let restarted = fixture.open(SAVE_DEBOUNCE);
 
         assert_eq!(restarted.active().unwrap().id, made.id);
-        assert!(!restarted.create_first_run_layout(&texts()).unwrap());
+        assert!(!restarted.create_first_run_layout(LAYOUT_NAME).unwrap());
         assert_eq!(restarted.list().unwrap().len(), 1);
     }
 
@@ -1667,7 +1636,7 @@ mod tests {
     fn the_first_run_windows_are_inside_a_small_workspace_and_apart() {
         let fixture = running();
         let layouts = fixture.open(SAVE_DEBOUNCE);
-        layouts.create_first_run_layout(&texts()).unwrap();
+        layouts.create_first_run_layout(LAYOUT_NAME).unwrap();
         let windows = layouts.active().unwrap().instances;
 
         for window in &windows {
@@ -1701,7 +1670,7 @@ mod tests {
         layouts.save(layout("mine", false)).unwrap();
         let before = fixture.stored("mine").unwrap();
 
-        assert!(!layouts.create_first_run_layout(&texts()).unwrap());
+        assert!(!layouts.create_first_run_layout(LAYOUT_NAME).unwrap());
 
         let listed = layouts.list().unwrap();
         assert_eq!(listed.len(), 1);
@@ -1715,13 +1684,13 @@ mod tests {
         let fixture = running();
         let layouts = fixture.open(SAVE_DEBOUNCE);
         layouts.save(layout("mine", true)).unwrap();
-        layouts.create_first_run_layout(&texts()).unwrap();
+        layouts.create_first_run_layout(LAYOUT_NAME).unwrap();
         fixture.run_sql("DELETE FROM layouts");
         drop(layouts);
 
         let restarted = fixture.open(SAVE_DEBOUNCE);
 
-        assert!(!restarted.create_first_run_layout(&texts()).unwrap());
+        assert!(!restarted.create_first_run_layout(LAYOUT_NAME).unwrap());
         assert!(restarted.list().unwrap().is_empty());
     }
 
@@ -1729,13 +1698,13 @@ mod tests {
     fn a_deleted_first_run_layout_does_not_come_back() {
         let fixture = running();
         let layouts = fixture.open(SAVE_DEBOUNCE);
-        layouts.create_first_run_layout(&texts()).unwrap();
+        layouts.create_first_run_layout(LAYOUT_NAME).unwrap();
         fixture.run_sql("DELETE FROM layouts");
         drop(layouts);
 
         let restarted = fixture.open(SAVE_DEBOUNCE);
 
-        assert!(!restarted.create_first_run_layout(&texts()).unwrap());
+        assert!(!restarted.create_first_run_layout(LAYOUT_NAME).unwrap());
         assert!(restarted.list().unwrap().is_empty());
         assert!(restarted.active().is_none());
     }

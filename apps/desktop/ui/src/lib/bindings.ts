@@ -499,6 +499,10 @@ export type LiveValue = {
 export type ModuleInstance = {
 	id: string,
 	moduleId: string,
+	/**
+	 *  The title the user or an imported layout gave the window. Empty when it has none: the
+	 *  window then shows the name of its module, in the language of the app.
+	 */
 	title: string,
 	x: number,
 	y: number,

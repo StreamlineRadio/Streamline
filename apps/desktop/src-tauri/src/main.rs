@@ -104,7 +104,7 @@ fn main() {
         SAVE_DEBOUNCE,
     )
     .expect("the layouts load");
-    if let Err(err) = layouts.create_first_run_layout(&first_run::texts(
+    if let Err(err) = layouts.create_first_run_layout(&first_run::layout_name(
         &sys_locale::get_locales().collect::<Vec<_>>(),
     )) {
         tracing::warn!(%err, "cannot make the first-run layout");

@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { DevInspect } from './dev-inspect.ts';
+import { DevInspect, DISCOVERY_FILE } from './dev-inspect.ts';
 import { waitUntil } from './wait.ts';
 import { Session } from './webdriver.ts';
 
@@ -22,6 +22,12 @@ const OUTPUT_KEPT_CHARS = 20_000;
 export interface StartOptions {
 	/** More variables for the app, on top of the ones of this process. */
 	environment?: Record<string, string>;
+	/**
+	 * A data folder of the caller's, for a run that starts on the data of an earlier one. `stop`
+	 * leaves it, and its data, where they are. Without one the run gets a new folder, which `stop`
+	 * removes.
+	 */
+	dataDir?: string;
 }
 
 export interface RunningApp {
@@ -29,9 +35,9 @@ export interface RunningApp {
 	ui: Session;
 	/** The dev-inspect bridge of the app. */
 	inspect: DevInspect;
-	/** The folder the app keeps all its data in. It is new for every run. */
+	/** The folder the app keeps all its data in. It is new for every run, unless the caller gave one. */
 	dataDir: string;
-	/** Closes the app and removes its data. */
+	/** Closes the app and removes its data, unless the caller gave the data folder. */
 	stop: () => Promise<void>;
 }
 
@@ -177,13 +183,16 @@ const startDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
  * connects to it by WebDriver and by dev-inspect. The build has to have its UI built in:
  * `pnpm --filter @streamline/desktop-e2e build-app`.
  */
-export const startApp = async ({ environment }: StartOptions = {}): Promise<RunningApp> => {
+export const startApp = async ({
+	environment,
+	dataDir: givenDataDir
+}: StartOptions = {}): Promise<RunningApp> => {
 	if (!existsSync(appPath)) {
 		throw new Error(
 			`${appPath} does not exist: build it with pnpm --filter @streamline/desktop-e2e build-app`
 		);
 	}
-	const dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
+	const dataDir = givenDataDir ?? (await mkdtemp(path.join(tmpdir(), 'streamline-e2e-')));
 	let driver: Driver | undefined;
 	let ui: Session | undefined;
 	let inspect: DevInspect | undefined;
@@ -191,9 +200,12 @@ export const startApp = async ({ environment }: StartOptions = {}): Promise<Runn
 		inspect?.close();
 		await ui?.close().catch(() => {});
 		await driver?.stop();
-		await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
+		if (givenDataDir === undefined) {
+			await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
+		}
 	};
 	try {
+		await rm(path.join(dataDir, DISCOVERY_FILE), { force: true });
 		driver = await startDriver(appEnvironment(dataDir, environment));
 		ui = await Session.create(driver.url, appPath);
 		inspect = await DevInspect.connect(dataDir);

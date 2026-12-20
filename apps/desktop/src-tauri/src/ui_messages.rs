@@ -1,5 +1,5 @@
 //! Text the host puts on screen itself, where there is no webview to run Paraglide: the quit
-//! dialog and the words of the first-run layout. It reads the message files the UI compiles
+//! dialog and the name of the first-run layout. It reads the message files the UI compiles
 //! from, in the language of the OS.
 
 use std::collections::HashMap;

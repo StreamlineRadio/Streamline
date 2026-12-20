@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
@@ -152,25 +155,25 @@ describe('the first run', () => {
 	});
 });
 
-describe('the first run on a Dutch system', () => {
-	let app: RunningApp;
+/** The windows are saved with no title, so they show the name of their module in the app's language. */
+describe('the first run, and then the app in another language', () => {
+	let dataDir: string;
+	let app: RunningApp | undefined;
+	let firstLayoutId: unknown;
 
-	before(
-		async () => {
-			app = await startApp({
-				environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'nl', LC_ALL: 'nl_NL.UTF-8' }
-			});
-		},
-		{ timeout: 120_000 }
-	);
+	const start = async (language: string, locale: string) => {
+		await app?.stop();
+		app = await startApp({
+			dataDir,
+			environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: language, LC_ALL: locale }
+		});
+	};
 
-	after(() => app?.stop());
-
-	it('names the layout and its windows in Dutch', async () => {
-		const titles = await waitUntil(
+	const windowTitles = () =>
+		waitUntil(
 			'the four windows',
 			async () => {
-				const found = await app.ui.executeScript<string[]>(
+				const found = await app!.ui.executeScript<string[]>(
 					`return [...document.querySelectorAll(arguments[0])].map((section) => section.getAttribute('aria-label'));`,
 					WINDOWS
 				);
@@ -179,9 +182,50 @@ describe('the first run on a Dutch system', () => {
 			SHELL_TIMEOUT_MS
 		);
 
-		assert.deepEqual(titles.sort(), ['Bibliotheek', 'Deck', 'Encoders', 'Lokale uitvoer']);
-		const layouts = await app.inspect.call<unknown>('rpc', { command: 'layout_list', args: {} });
-		assert.ok(Array.isArray(layouts) && isRecord(layouts[0]));
-		assert.equal(layouts[0].name, 'Standaard');
+	const layouts = async () => {
+		const listed = await app!.inspect.call<unknown>('rpc', { command: 'layout_list', args: {} });
+		assert.ok(Array.isArray(listed) && listed.every(isRecord));
+		return listed as Record<string, unknown>[];
+	};
+
+	before(
+		async () => {
+			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+		await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	it('names the layout and its windows in Dutch when the first start is Dutch', async () => {
+		await start('nl', 'nl_NL.UTF-8');
+
+		assert.deepEqual((await windowTitles()).sort(), [
+			'Bibliotheek',
+			'Deck',
+			'Encoders',
+			'Lokale uitvoer'
+		]);
+		const [layout, ...others] = await layouts();
+		assert.equal(others.length, 0);
+		assert.equal(layout.name, 'Standaard');
+		firstLayoutId = layout.id;
+	});
+
+	it('names the windows in English when the app starts in English, in the same layout', async () => {
+		await start('en', 'en_US.UTF-8');
+
+		assert.deepEqual((await windowTitles()).sort(), [
+			'Deck',
+			'Encoders',
+			'Library',
+			'Local Output'
+		]);
+		const [layout, ...others] = await layouts();
+		assert.equal(others.length, 0);
+		assert.equal(layout.id, firstLayoutId);
 	});
 });

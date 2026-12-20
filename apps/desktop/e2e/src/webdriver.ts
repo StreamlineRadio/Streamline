@@ -6,6 +6,7 @@ export const KEYS = {
 	alt: '\uE00A',
 	ctrl: '\uE009',
 	escape: '\uE00C',
+	shift: '\uE008',
 	up: '\uE013',
 	down: '\uE015'
 };

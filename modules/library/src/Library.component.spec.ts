@@ -2195,19 +2195,22 @@ describe('Library', () => {
 	});
 
 	describe('the keys while the window is in focus', () => {
-		/** The keys that work on the selection, with what each one would do to 10 songs of which the fourth is selected. */
+		/** The keys that work on the selection or the sort, with what each one would do to 10 songs of which the fourth is selected and the sort can be undone. */
 		const KEYS = [
 			['Escape', { key: 'Escape' }],
 			['Ctrl+A', { key: 'a', ctrlKey: true }],
+			['Ctrl+Z', { key: 'z', ctrlKey: true }],
 			['Alt+Up', { key: 'ArrowUp', altKey: true }],
-			['Alt+Down', { key: 'ArrowDown', altKey: true }]
+			['Alt+Down', { key: 'ArrowDown', altKey: true }],
+			['Down', { key: 'ArrowDown' }],
+			['Shift+Up', { key: 'ArrowUp', shiftKey: true }]
 		] as const;
 		const songRow = (index: number) => screen.findByRole('button', { name: `Song ${index}` });
 		const selectedRows = () => screen.queryAllByRole('button', { pressed: true });
 		const selectedTitles = () => selectedRows().map((selected) => selected.textContent!.trim());
 
 		async function renderWithSelection(options: RenderOptions = {}) {
-			const view = renderLibrary({ total: 10, first: [], ...options });
+			const view = renderLibrary({ total: 10, first: [], canUndoSort: true, ...options });
 			await fireEvent.click(await songRow(3));
 			return view;
 		}
@@ -2216,6 +2219,7 @@ describe('Library', () => {
 			await tick();
 			expect(selectedTitles()).toEqual(['Song 3']);
 			expect(host.move).not.toHaveBeenCalled();
+			expect(host.undoSort).not.toHaveBeenCalled();
 		}
 
 		// A press on a plain part of the window, such as its title bar, leaves the focus on the body.
@@ -2324,12 +2328,208 @@ describe('Library', () => {
 			}
 		);
 
-		it('leaves the arrow keys without Alt alone when no song has the focus', async () => {
+		it('undoes the sort on Ctrl+Z when nothing in the window has the focus', async () => {
 			const { host } = await renderWithSelection();
 
-			expect(await fireEvent.keyDown(document.body, { key: 'ArrowDown' })).toBe(true);
+			const allowed = await fireEvent.keyDown(document.body, { key: 'z', ctrlKey: true });
 
-			await expectUntouched(host);
+			expect(host.undoSort).toHaveBeenCalledOnce();
+			expect(allowed).toBe(false);
+		});
+
+		it('undoes the sort on Cmd+Z from a button of the window', async () => {
+			const { host } = await renderWithSelection();
+
+			await fireEvent.keyDown(button('Add files'), { key: 'z', metaKey: true });
+
+			expect(host.undoSort).toHaveBeenCalledOnce();
+		});
+
+		it('leaves Ctrl+Z alone when nothing in the window has the focus and there is nothing to undo', async () => {
+			const { host } = await renderWithSelection({ canUndoSort: false });
+
+			expect(await fireEvent.keyDown(document.body, { key: 'z', ctrlKey: true })).toBe(true);
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			['Ctrl+Shift+Z', { shiftKey: true }],
+			['Alt+Ctrl+Z', { altKey: true }]
+		])('leaves %s alone when nothing in the window has the focus', async (_name, modifier) => {
+			const { host } = await renderWithSelection();
+
+			await fireEvent.keyDown(document.body, { key: 'z', ctrlKey: true, ...modifier });
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+		});
+
+		describe('the arrow keys when no song has the focus', () => {
+			const arrow = (key: 'ArrowUp' | 'ArrowDown', modifiers: KeyboardEventInit = {}) =>
+				fireEvent.keyDown(document.body, { key, ...modifiers });
+			const expectSelected = (...indexes: number[]) =>
+				vi.waitFor(() => expect(selectedTitles()).toEqual(indexes.map((index) => `Song ${index}`)));
+
+			it.each([
+				['ArrowDown', 4],
+				['ArrowUp', 2]
+			] as const)(
+				'goes on from the song that was clicked on %s, selecting the song it lands on and giving it the focus',
+				async (key, landed) => {
+					await renderWithSelection();
+
+					const allowed = await arrow(key);
+
+					await expectSelected(landed);
+					await vi.waitFor(async () => expect(await songRow(landed)).toHaveFocus());
+					expect(allowed).toBe(false);
+				}
+			);
+
+			it('goes on from the song that was clicked while it is no longer selected', async () => {
+				await renderWithSelection();
+				await fireEvent.click(await songRow(3), { ctrlKey: true });
+				expect(selectedRows()).toHaveLength(0);
+
+				await arrow('ArrowDown');
+
+				await expectSelected(4);
+			});
+
+			it('goes on from the song that was clicked after Escape cleared the selection', async () => {
+				await renderWithSelection();
+				await fireEvent.keyDown(document.body, { key: 'Escape' });
+				expect(selectedRows()).toHaveLength(0);
+
+				await arrow('ArrowUp');
+
+				await expectSelected(2);
+			});
+
+			it('goes on from the last song that was clicked, and not from what is selected', async () => {
+				await renderWithSelection();
+				await fireEvent.click(await songRow(6), { ctrlKey: true });
+				await fireEvent.click(await songRow(6), { ctrlKey: true });
+				expect(selectedTitles()).toEqual(['Song 3']);
+
+				await arrow('ArrowDown');
+
+				await expectSelected(7);
+			});
+
+			it('goes on from the song the focus was moved to with Ctrl and an arrow, which did not select it', async () => {
+				await renderWithSelection();
+				(await songRow(3)).focus();
+				await fireEvent.keyDown(await songRow(3), { key: 'ArrowDown', ctrlKey: true });
+				await vi.waitFor(async () => expect(await songRow(4)).toHaveFocus());
+				expect(selectedTitles()).toEqual(['Song 3']);
+				(document.activeElement as HTMLElement).blur();
+
+				await arrow('ArrowDown');
+
+				await expectSelected(5);
+			});
+
+			it('goes on from the song the arrow keys selected last', async () => {
+				await renderWithSelection();
+				(await songRow(3)).focus();
+				await fireEvent.keyDown(await songRow(3), { key: 'ArrowDown' });
+				await expectSelected(4);
+				(document.activeElement as HTMLElement).blur();
+
+				await arrow('ArrowDown');
+
+				await expectSelected(5);
+			});
+
+			it('goes on from the song of a right click', async () => {
+				await renderWithSelection();
+				await fireEvent.contextMenu(await songRow(6));
+				await fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+				expect(selectedTitles()).toEqual(['Song 6']);
+
+				await arrow('ArrowDown');
+
+				await expectSelected(7);
+			});
+
+			it.each(['ArrowDown', 'ArrowUp'] as const)(
+				'lands on the first song on %s when nothing is selected and no song was clicked',
+				async (key) => {
+					renderLibrary({ total: 10, first: [] });
+					await songRow(0);
+
+					await arrow(key);
+
+					await expectSelected(0);
+				}
+			);
+
+			it('extends a range with Shift from where the clicks started, going on from the last song clicked', async () => {
+				renderLibrary({ total: 10, first: [] });
+				await fireEvent.click(await songRow(2));
+				await fireEvent.click(await songRow(5), { shiftKey: true });
+				await expectSelected(2, 3, 4, 5);
+
+				await arrow('ArrowDown', { shiftKey: true });
+
+				await expectSelected(2, 3, 4, 5, 6);
+			});
+
+			it('starts a range with Shift at the song that was clicked', async () => {
+				await renderWithSelection();
+
+				await arrow('ArrowUp', { shiftKey: true });
+
+				await expectSelected(2, 3);
+			});
+
+			it('leaves the selection alone on Ctrl and an arrow, and moves the focus to the next song', async () => {
+				await renderWithSelection();
+
+				await arrow('ArrowDown', { ctrlKey: true });
+
+				await vi.waitFor(async () => expect(await songRow(4)).toHaveFocus());
+				expect(selectedTitles()).toEqual(['Song 3']);
+			});
+
+			it('leaves the focus on the song that has it, and goes on from there', async () => {
+				await renderWithSelection();
+				const focused = await songRow(6);
+				focused.focus();
+
+				await fireEvent.keyDown(focused, { key: 'ArrowDown' });
+
+				await expectSelected(7);
+				await vi.waitFor(async () => expect(await songRow(7)).toHaveFocus());
+			});
+
+			it('scrolls the list to the next song when it is out of view, and gives it the focus', async () => {
+				renderLibrary({ total: 100, first: [] });
+				await fireEvent.click(await songRow(3));
+				await scrollTo(30 * ROW_HEIGHT);
+
+				await arrow('ArrowDown');
+
+				await expectSelected(4);
+				await vi.waitFor(() => expect(list().scrollTop).toBe(4 * ROW_HEIGHT));
+				await vi.waitFor(async () => expect(await songRow(4)).toHaveFocus());
+			});
+
+			it('does nothing after the last song, and leaves the key alone', async () => {
+				renderLibrary({ total: 10, first: [] });
+				await fireEvent.click(await songRow(9));
+
+				expect(await arrow('ArrowDown')).toBe(true);
+
+				expect(selectedTitles()).toEqual(['Song 9']);
+			});
+
+			it('does nothing in an empty list, and leaves the key alone', async () => {
+				renderLibrary({ total: 0, first: [] });
+
+				expect(await arrow('ArrowDown')).toBe(true);
+			});
 		});
 	});
 
@@ -2390,6 +2590,25 @@ describe('Library', () => {
 			);
 			expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(1);
 			pointer.end(onRow(5));
+		});
+
+		it('lets the arrow keys go on from the song the drag started on, when no song has the focus', async () => {
+			renderLibrary({ total: 10, first: [] });
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 0/ }));
+			const pointer = drag();
+			pointer.start(onRow(3));
+			pointer.move(onRow(4));
+			pointer.end(onRow(3));
+
+			await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+
+			await vi.waitFor(() =>
+				expect(screen.getByRole('button', { name: /Song 4/ })).toHaveAttribute(
+					'aria-pressed',
+					'true'
+				)
+			);
+			expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(1);
 		});
 
 		it('moves every selected row together when one of them is dragged', async () => {

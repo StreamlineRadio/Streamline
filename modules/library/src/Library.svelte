@@ -104,6 +104,8 @@
 	let ignoreClick = false;
 	/** A move with the keys is on its way. A key held down must not start the next from rows that have not moved yet. */
 	let isMovingWithKeys = false;
+	/** The song the user last clicked or moved the focus to, which the arrow keys go on from when no song has the focus. */
+	let lastSongId: number | null = null;
 
 	const total = $derived(pages.total ?? 0);
 	const hasSearchText = $derived(searchText.trim() !== '');
@@ -355,6 +357,7 @@
 
 	function clickRow(event: MouseEvent, index: number, item: LibraryItem) {
 		if (ignoreClick) return;
+		lastSongId = item.entryId;
 		void select(index, item, {
 			range: event.shiftKey,
 			additive: event.ctrlKey || event.metaKey
@@ -368,29 +371,44 @@
 		if (entryIds && selection.version === change) selection.selectAll(entryIds);
 	}
 
-	/** Moves the focus to the next or previous row, and selects it unless Ctrl or Cmd is held. */
-	function moveFocus(event: KeyboardEvent, step: number) {
-		const current = (event.target as Element).closest('li');
-		const nextIndex = Number(current?.dataset.index) + step;
-		const nextRow = listElement?.querySelector<HTMLElement>(`li[data-index="${nextIndex}"] button`);
+	/** The way an arrow key without Alt goes: 1 for down, -1 for up, and 0 for any other key. */
+	function arrowStep(event: KeyboardEvent): 1 | -1 | 0 {
+		if (event.altKey) return 0;
+		return event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+	}
+
+	/** Moves the focus to the row, and selects it unless Ctrl or Cmd is held. */
+	function moveFocus(event: KeyboardEvent, nextIndex: number) {
 		const nextItem = pages.itemAt(nextIndex);
-		if (!nextRow || !nextItem) return;
+		if (!nextItem) return;
 		event.preventDefault();
-		nextRow.focus();
+		lastSongId = nextItem.entryId;
+		void focusRow(nextIndex);
 		if (event.ctrlKey || event.metaKey) return;
 		void select(nextIndex, nextItem, { range: event.shiftKey, additive: false });
 	}
 
 	function handleListKeydown(event: KeyboardEvent) {
-		if (event.altKey) return;
-		if (event.key === 'ArrowDown') moveFocus(event, 1);
-		else if (event.key === 'ArrowUp') moveFocus(event, -1);
+		const step = arrowStep(event);
+		if (step === 0) return;
+		const focusedRow = (event.target as Element).closest('li');
+		moveFocus(event, Number(focusedRow?.dataset.index) + step);
 	}
 
+	/** The row the arrow keys go to when no song has the focus: next to the song last clicked or moved to, else the first. */
+	function rowFromLastSong(step: number): number {
+		const lastIndex = lastSongId === null ? undefined : pages.indexOf(lastSongId);
+		return lastIndex === undefined ? 0 : lastIndex + step;
+	}
+
+	const isInList = (target: EventTarget | null) =>
+		target instanceof Node && listElement !== undefined && listElement.contains(target);
+
 	/**
-	 * The keys for the selection work wherever the focus is while this is the window in focus: a press
-	 * on a plain part of it, such as the title bar, leaves nothing in it with the focus. A text field
-	 * keeps its keys, and nothing gets through an open menu or dialog.
+	 * The keys for the selection, the arrows and Ctrl+Z work wherever the focus is while this is the
+	 * window in focus: a press on a plain part of it, such as the title bar, leaves nothing in it with
+	 * the focus. A song that has the focus takes its own arrow keys. A text field keeps its keys, and
+	 * nothing gets through an open menu or dialog.
 	 */
 	function handleWindowKeydown(event: KeyboardEvent) {
 		// Escape closes the menu before it gets here, so the menu it came from counts too.
@@ -399,14 +417,23 @@
 		const isMenuOrDialogOpen =
 			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
 		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
-		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+		const hasCommandKey = event.ctrlKey || event.metaKey;
+		const letter = event.key.toLowerCase();
+		const step = arrowStep(event);
+		if (hasCommandKey && letter === 'a') {
 			event.preventDefault();
 			void selectAll();
+		} else if (hasCommandKey && letter === 'z' && !event.shiftKey && !event.altKey) {
+			if (!canUndoSort) return;
+			event.preventDefault();
+			void undoSort();
 		} else if (event.key === 'Escape') {
 			selection.clear();
 		} else if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
 			event.preventDefault();
 			void moveSelectionByOne(event.key === 'ArrowDown' ? 1 : -1);
+		} else if (step !== 0 && !isInList(event.target)) {
+			moveFocus(event, rowFromLastSong(step));
 		}
 	}
 
@@ -423,6 +450,7 @@
 	}
 
 	function openRowMenu(index: number, item: LibraryItem, at: Position) {
+		lastSongId = item.entryId;
 		if (!selection.has(item.entryId)) selection.only(item.entryId, index);
 		openMenu(at, true, listElement?.querySelector(`li[data-index="${index}"] button`) ?? null);
 	}
@@ -446,19 +474,6 @@
 		await host.sort(field, direction).catch((err) => {
 			say([changeErrorText(err, m.library_sort_failed())], true);
 		});
-	}
-
-	/** Ctrl or Cmd+Z undoes the sort while "Undo" is there. A text field keeps its own undo. */
-	function handleUndoKey(event: KeyboardEvent) {
-		const isUndo =
-			event.key.toLowerCase() === 'z' &&
-			(event.ctrlKey || event.metaKey) &&
-			!event.shiftKey &&
-			!event.altKey;
-		const isTyping = event.target instanceof Element && event.target.closest('input, textarea');
-		if (!isUndo || !canUndoSort || isTyping || removing) return;
-		event.preventDefault();
-		void undoSort();
 	}
 
 	async function undoSort() {
@@ -539,6 +554,13 @@
 		else if (bottom > listElement.scrollTop + listHeight) {
 			scrollTop = listElement.scrollTop = bottom - listHeight;
 		}
+	}
+
+	/** Scrolls to the row if it is out of view, and gives it the focus. */
+	async function focusRow(index: number) {
+		revealRow(index);
+		await tick();
+		listElement?.querySelector<HTMLElement>(`li[data-index="${index}"] button`)?.focus();
 	}
 
 	/** The list as the host has it right now. */
@@ -641,6 +663,7 @@
 			);
 			const item = pages.itemAt(index);
 			if (!item) return false;
+			lastSongId = item.entryId;
 			if (!selection.has(item.entryId)) selection.only(item.entryId, index);
 			dragging = { at: origin };
 			return true;
@@ -664,7 +687,6 @@
 <div
 	bind:this={root}
 	class="flex h-full min-h-0 w-full flex-col gap-1.5 overflow-y-auto bg-primary-950 p-1.5 text-primary-100"
-	{@attach (element) => on(element, 'keydown', handleUndoKey)}
 >
 	<div class="flex shrink-0 items-center gap-1.5">
 		<input

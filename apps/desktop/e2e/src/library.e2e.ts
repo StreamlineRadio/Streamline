@@ -846,6 +846,63 @@ describe('the library in the app', () => {
 		await waitUntil('Undo to go', async () => (await texts(`${STATUS} button`)).length === 0);
 	});
 
+	it('undoes a sort with Ctrl+Z after a click on the title bar or on the status row, and not after one on the deck', async () => {
+		const order = await firstTitles(8);
+
+		for (const plainPart of [LIBRARY_TITLE, STATUS_TEXT]) {
+			await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+			await clickText('[role="menuitem"]', 'Sort all');
+			await clickText('[role="menuitem"]', 'Length');
+			await clickText('[role="menuitem"]', 'Descending');
+			await waitUntil(
+				'the Undo button',
+				async () => (await texts(`${STATUS} button`))[0] === 'Undo'
+			);
+
+			await app.ui.click(DECK_TITLE);
+			await app.ui.press(KEYS.ctrl, 'z');
+			await sleep(300);
+			assert.deepEqual(await texts(`${STATUS} button`), ['Undo']);
+
+			await app.ui.click(plainPart);
+			await app.ui.press(KEYS.ctrl, 'z');
+
+			await waitUntil('the old order', async () =>
+				(await firstTitles(8)).every((title, index) => title === order[index])
+			);
+			await waitUntil('Undo to go', async () => (await texts(`${STATUS} button`)).length === 0);
+		}
+	});
+
+	it('goes on with the arrow keys from the song last clicked, also when it is no longer selected, after a click on the title bar and not after one on the deck, with nothing moving', async () => {
+		await scrollListTo(0);
+		const order = await firstTitles(8);
+		const before = await places();
+		await app.ui.clickAt(await rowMiddle(order[2]));
+		await waitForSelected(order[2]);
+
+		await app.ui.click(DECK_TITLE);
+		await app.ui.press(KEYS.down);
+		await sleep(300);
+		await waitForSelected(order[2]);
+
+		await app.ui.click(LIBRARY_TITLE);
+		await app.ui.press(KEYS.down);
+		await waitForSelected(order[3]);
+
+		await app.ui.click(LIBRARY_TITLE);
+		await app.ui.press(KEYS.escape);
+		await waitForSelected();
+		await app.ui.click(LIBRARY_TITLE);
+		await app.ui.press(KEYS.up);
+		await waitForSelected(order[2]);
+
+		await app.ui.click(LIBRARY_TITLE);
+		await app.ui.press(KEYS.shift, KEYS.down);
+		await waitForSelected(order[2], order[3]);
+		assert.deepEqual(await places(), before);
+	});
+
 	it('opens the menu of a song with a right click, which asks before it removes the song from the library, and keeps the file on disk', async () => {
 		const zebra = path.join(app.dataDir, 'Zebra.wav');
 		const { total } = await page('', 0);

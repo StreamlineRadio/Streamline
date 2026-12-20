@@ -127,6 +127,15 @@ describe('ContextMenu', () => {
 		expect(onClose).toHaveBeenCalledOnce();
 	});
 
+	it('leaves the focus to what the user presses outside it, instead of handing it back', async () => {
+		const { unmount } = renderMenu([{ label: 'One' }]);
+
+		await fireEvent.pointerDown(document.body);
+		unmount();
+
+		expect(opener).not.toHaveFocus();
+	});
+
 	it('closes when the window loses focus or is resized', async () => {
 		const { onClose } = renderMenu([{ label: 'One' }]);
 

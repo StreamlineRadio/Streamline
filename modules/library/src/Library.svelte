@@ -39,10 +39,12 @@
 		canUndoSort: boolean;
 		/** Where files from the file manager are while they are dragged over the app, if they are. */
 		dragOver: Position | null;
+		/** The user works in this window, also in its title bar, a menu or a dialog of it. */
+		inFocus?: boolean;
 		host: LibraryHost;
 	}
 
-	const { revision, imports, canUndoSort, dragOver, host }: Props = $props();
+	const { revision, imports, canUndoSort, dragOver, inFocus = true, host }: Props = $props();
 
 	/** Rows drawn above and below the ones in view, so a scroll shows no gaps before the rows fill in. */
 	const OVERSCAN = 5;
@@ -707,6 +709,7 @@
 						<SongRow
 							title={item.missing ? missingTitle(item) : item.path}
 							selected={selection.has(item.entryId)}
+							{inFocus}
 							onactivate={() => load(item)}
 							onselect={(event) => clickRow(event, index, item)}
 							onmenu={(at) => openRowMenu(index, item, at)}

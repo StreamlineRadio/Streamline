@@ -161,6 +161,8 @@ describe('the library in the app', () => {
 
 	const SELECTED = `${SONGS} button[aria-pressed="true"]`;
 	const LINE = `${LIBRARY} [data-drop-line]`;
+	const LIBRARY_TITLE = `${LIBRARY} [data-drag-handle]`;
+	const DECK_TITLE = '[aria-label="deck"] [data-drag-handle]';
 
 	/** The titles of the first `count` songs of the list, as the host has them. */
 	const firstTitles = async (count: number) =>
@@ -171,6 +173,19 @@ describe('the library in the app', () => {
 			const rows = await texts(SELECTED);
 			return rows.length === titles.length && rows.every((row, i) => row.startsWith(titles[i]));
 		});
+
+	/** The ring of the first selected row, which stays the same while the pointer is over the row. */
+	const selectedRing = () =>
+		app.ui.executeScript<string>(
+			'return getComputedStyle(document.querySelector(arguments[0])).boxShadow;',
+			SELECTED
+		);
+
+	const waitForRing = (ring: string) =>
+		waitUntil('the ring of a library in focus', async () => (await selectedRing()) === ring);
+
+	const waitForOtherRing = (ring: string) =>
+		waitUntil('the ring of a library out of focus', async () => (await selectedRing()) !== ring);
 
 	/** The middle of the visible menu item, dialog button or other element with this text, if there is one. */
 	const middleOfText = (selector: string, text: string) =>
@@ -517,7 +532,10 @@ describe('the library in the app', () => {
 	});
 
 	it('selects songs with Ctrl and Shift, and with "Select all", and says how many', async () => {
-		await saveLayout({ ...moduleWindow('library', 20, 1), height: 520 });
+		await saveLayout(
+			{ ...moduleWindow('library', 20, 1), height: 520 },
+			moduleWindow('deck', 420, 2)
+		);
 		await reloadPage();
 		await waitForFirstSongs('Help', 'Zebra', 'Yesterday', 'file-0000', 'file-0001');
 
@@ -539,6 +557,35 @@ describe('the library in the app', () => {
 
 		await app.ui.clickAt(await rowMiddle('Help'));
 		await waitForSelected('Help');
+	});
+
+	it('makes the selection quieter when the user clicks outside the library, and brings it back, with nothing moving', async () => {
+		await app.ui.clickAt(await rowMiddle('Help'));
+		await waitForSelected('Help');
+		await app.ui.click(LIBRARY_TITLE);
+		const inFocus = await selectedRing();
+		const before = await places();
+
+		await app.ui.click(DECK_TITLE);
+		await waitForOtherRing(inFocus);
+		await waitForSelected('Help');
+		await waitForStatus(/^1 selected · /);
+		assert.deepEqual(await places(), before);
+
+		await app.ui.click(LIBRARY_TITLE);
+		await waitForRing(inFocus);
+
+		await app.ui.click('h1');
+		await waitForOtherRing(inFocus);
+
+		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+		await waitUntil('the menu', async () => (await texts('[role="menuitem"]')).length > 0);
+		await waitForRing(inFocus);
+
+		await app.ui.click(DECK_TITLE);
+		await waitUntil('the menu to close', async () => (await texts('[role="menu"]')).length === 0);
+		await waitForOtherRing(inFocus);
+		assert.deepEqual(await places(), before);
 	});
 
 	it('opens the menu with its button, and nothing moves when it opens and closes', async () => {
@@ -739,6 +786,10 @@ describe('the library in the app', () => {
 		const zebra = path.join(app.dataDir, 'Zebra.wav');
 		const { total } = await page('', 0);
 		const before = await places();
+		await app.ui.clickAt(await rowMiddle('Zebra'));
+		await waitForSelected('Zebra');
+		await app.ui.click(LIBRARY_TITLE);
+		const inFocus = await selectedRing();
 
 		await app.ui.clickAt(await rowMiddle('Zebra'), { button: 2 });
 		await waitUntil(
@@ -750,9 +801,11 @@ describe('the library in the app', () => {
 			'Select all',
 			'Sort all'
 		]);
+		assert.equal(await selectedRing(), inFocus);
 		await clickText('[role="menuitem"]', 'Remove from the library');
 		await waitUntil('the question', async () => (await texts('[role="dialog"]')).length > 0);
 		assert.match((await texts('[role="dialog"]'))[0], /The files stay on your disk\./);
+		assert.equal(await selectedRing(), inFocus);
 		await clickText('[role="dialog"] button', 'Cancel');
 
 		await waitUntil(

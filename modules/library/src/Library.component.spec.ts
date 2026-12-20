@@ -1258,6 +1258,21 @@ describe('Library', () => {
 			expect(selectedRows()).toHaveLength(0);
 		});
 
+		it('keeps the selection but makes it quieter while the window is not in focus, and brings it back', async () => {
+			const view = renderLibrary();
+			const help = await row(/Help!/);
+			await fireEvent.click(help);
+			const inFocus = help.className;
+
+			await view.rerender({ inFocus: false });
+			expect(selectedRows()).toEqual([help]);
+			expect(help.className).not.toBe(inFocus);
+			expect(screen.getByText('1 selected · 2 songs')).toBeInTheDocument();
+
+			await view.rerender({ inFocus: true });
+			expect(help.className).toBe(inFocus);
+		});
+
 		it('keeps the selection when the songs of the library change', async () => {
 			const view = renderLibrary();
 			await fireEvent.click(await row(/Help!/));

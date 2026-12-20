@@ -15,7 +15,7 @@
 	/** The extensions the decoders play, as the host adds them. */
 	const SONG_EXTENSIONS = ['mp3', 'aac', 'm4a', 'flac', 'ogg', 'opus', 'wav'];
 
-	let { store }: { store: HostStore } = $props();
+	let { store, inFocus = true }: { store: HostStore; inFocus?: boolean } = $props();
 
 	/** Inc 1 has one deck, so that is the one a song loads into. */
 	const host: LibraryHost = {
@@ -51,5 +51,6 @@
 	imports={library.imports}
 	canUndoSort={library.undoSortFolderId === ALL_MEDIA}
 	{dragOver}
+	{inFocus}
 	{host}
 />

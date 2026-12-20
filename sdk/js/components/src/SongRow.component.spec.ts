@@ -5,13 +5,13 @@ import SongRow from './SongRow.svelte';
 
 function renderRow(extra: Record<string, unknown> = {}) {
 	const onactivate = vi.fn();
-	render(SongRow, {
+	const { rerender } = render(SongRow, {
 		title: '/music/help.mp3',
 		onactivate,
 		children: createRawSnippet(() => ({ render: () => '<span>Help!</span>' })),
 		...extra
 	});
-	return { row: screen.getByRole('button', { name: 'Help!' }), onactivate };
+	return { row: screen.getByRole('button', { name: 'Help!' }), onactivate, rerender };
 }
 
 describe('SongRow', () => {
@@ -66,6 +66,23 @@ describe('SongRow', () => {
 		const { row } = renderRow({ selected: false });
 
 		expect(row).toHaveAttribute('aria-pressed', 'false');
+	});
+
+	it('looks quieter when it is selected in a list that is not in focus, and still says it is selected', () => {
+		const { row } = renderRow({ selected: true, inFocus: false });
+
+		expect(row).toHaveAttribute('aria-pressed', 'true');
+		expect(row).toHaveClass('ring-1', 'ring-primary-400/70');
+		expect(row).not.toHaveClass('ring-secondary-600');
+	});
+
+	it('looks the same in and out of focus when it is not selected', async () => {
+		const { row, rerender } = renderRow({ selected: false });
+		const inFocus = row.className;
+
+		await rerender({ inFocus: false });
+
+		expect(row.className).toBe(inFocus);
 	});
 
 	it('passes the click, with the keys held, to whoever selects', async () => {

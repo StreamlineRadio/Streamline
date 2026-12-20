@@ -45,6 +45,15 @@ describe('Selection', () => {
 		expect(selection.anchor).toBe(10);
 	});
 
+	it('starts later ranges at another song when a range says so', () => {
+		const selection = new Selection();
+		selection.only(10);
+
+		selection.range([11, 12], false, 11);
+
+		expect(selection.anchor).toBe(11);
+	});
+
 	it('adds a range to the selection when asked to keep it', () => {
 		const selection = new Selection();
 		selection.only(10);

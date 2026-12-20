@@ -46,10 +46,11 @@ export class Selection {
 		this.version++;
 	}
 
-	/** Selects the rows of a range, and with `keepOthers` also what was selected. */
-	range(entryIds: number[], keepOthers: boolean) {
+	/** Selects the rows of a range, and with `keepOthers` also what was selected. Later ranges start at `anchor` when it is given. */
+	range(entryIds: number[], keepOthers: boolean, anchor?: number) {
 		if (!keepOthers) this.#ids.clear();
 		for (const entryId of entryIds) this.#ids.add(entryId);
+		if (anchor !== undefined) this.anchor = anchor;
 		this.version++;
 	}
 

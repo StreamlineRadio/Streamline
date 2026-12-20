@@ -391,24 +391,31 @@
 		return event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
 	}
 
-	/** Moves the focus to the row, and selects it unless Ctrl or Cmd is held. */
-	function moveFocus(event: KeyboardEvent, nextIndex: number) {
-		const nextItem = pages.itemAt(nextIndex);
-		if (!nextItem) return;
+	/**
+	 * Moves the focus to the row, and selects it unless Ctrl or Cmd is held. When the page of the row
+	 * is not there, the list scrolls to the row and the move waits for the page, unless the user
+	 * clicked or selected something else meanwhile.
+	 */
+	async function moveFocus(event: KeyboardEvent, nextIndex: number) {
+		if (!(nextIndex >= 0 && nextIndex < total)) return;
 		event.preventDefault();
+		const { ctrlKey, metaKey, shiftKey } = event;
+		const { version } = selection;
+		const nextItem = pages.itemAt(nextIndex) ?? (await loadRow(nextIndex));
+		if (!nextItem || selection.version !== version) return;
 		void focusRow(nextIndex);
-		if (event.ctrlKey || event.metaKey) {
+		if (ctrlKey || metaKey) {
 			lastSongId = nextItem.entryId;
 			return;
 		}
-		void select(nextIndex, nextItem, { range: event.shiftKey, additive: false });
+		void select(nextIndex, nextItem, { range: shiftKey, additive: false });
 	}
 
 	function handleListKeydown(event: KeyboardEvent) {
 		const step = arrowStep(event);
 		if (step === 0) return;
 		const focusedRow = (event.target as Element).closest('li');
-		moveFocus(event, Number(focusedRow?.dataset.index) + step);
+		void moveFocus(event, Number(focusedRow?.dataset.index) + step);
 	}
 
 	/** The row the arrow keys go to when no song has the focus: next to the song last clicked or moved to, else the first. */
@@ -449,7 +456,7 @@
 			event.preventDefault();
 			void moveSelectionByOne(event.key === 'ArrowDown' ? 1 : -1);
 		} else if (step !== 0 && !isInList(event.target)) {
-			moveFocus(event, rowFromLastSong(step));
+			void moveFocus(event, rowFromLastSong(step));
 		}
 	}
 
@@ -576,6 +583,14 @@
 		revealRow(index);
 		await tick();
 		listElement?.querySelector<HTMLElement>(`li[data-index="${index}"] button`)?.focus();
+	}
+
+	/** Scrolls to the row so its page is asked for, and waits for it. */
+	async function loadRow(index: number): Promise<LibraryItem | undefined> {
+		revealRow(index);
+		await tick();
+		await pages.settled();
+		return pages.itemAt(index);
 	}
 
 	/** The list as the host has it right now. */

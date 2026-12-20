@@ -2626,6 +2626,66 @@ describe('Library', () => {
 				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 5', 'Song 6']));
 			});
 		});
+
+		describe('when the next song is on a page that is not there', () => {
+			async function renderAfterRefresh(overrides: Partial<LibraryHost> = {}) {
+				const view = renderLibrary({ total: 500, first: [], ...overrides });
+				await scrollTo(195 * ROW_HEIGHT);
+				await fireEvent.click(await songRow(199));
+				await scrollTo(0);
+				const page = vi.mocked(view.host.page);
+				const asked = page.mock.calls.length;
+				await view.rerender({ revision: 2 });
+				await vi.waitFor(() => expect(page.mock.calls.length).toBeGreaterThan(asked));
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				return view;
+			}
+
+			it('loads the page, scrolls to the next song, selects it and gives it the focus', async () => {
+				const { host } = await renderAfterRefresh();
+				vi.mocked(host.page).mockClear();
+
+				const allowed = await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+
+				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 200']));
+				await vi.waitFor(async () => expect(await songRow(200)).toHaveFocus());
+				expect(host.page).toHaveBeenCalledWith('', 200);
+				expect(list().scrollTop).toBeGreaterThan(0);
+				expect(allowed).toBe(false);
+			});
+
+			it('leaves what the user clicked meanwhile', async () => {
+				let holding = false;
+				let letThrough: () => void = () => {};
+				const page = vi.fn<LibraryHost['page']>(async (_text, offset) => {
+					if (holding && offset >= 200)
+						await new Promise<void>((resolve) => (letThrough = resolve));
+					return pageAt(offset, 500, []);
+				});
+				await renderAfterRefresh({ page });
+				holding = true;
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+				await fireEvent.click(await songRow(195));
+				letThrough();
+				await new Promise((resolve) => setTimeout(resolve, 50));
+
+				expect(selectedTitles()).toEqual(['Song 195']);
+			});
+
+			it('does nothing, and leaves the selection, when the page does not come', async () => {
+				const page = vi.fn<LibraryHost['page']>(async (_text, offset) => {
+					if (offset >= 200 && page.mock.calls.length > 3) throw new Error('no page');
+					return pageAt(offset, 500, []);
+				});
+				await renderAfterRefresh({ page });
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+				await new Promise((resolve) => setTimeout(resolve, 50));
+
+				expect(screen.getByText(/^1 selected/)).toBeVisible();
+			});
+		});
 	});
 
 	describe('moving songs by dragging', () => {

@@ -190,6 +190,30 @@ fn mount_stats<'a>(admin_stats: &'a str, mount: &str) -> &'a str {
     &admin_stats[start..end]
 }
 
+/// The mount as the server lists it, once its audio info is there. Icecast adds that after the
+/// listen URL and the rest of the details, when the source's own thread starts.
+async fn wait_for_details(icecast: &Icecast, mount: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let listed = sources(icecast).await;
+        let source = listed.iter().find(|source| {
+            source["listenurl"]
+                .as_str()
+                .is_some_and(|url| url.ends_with(mount))
+        });
+        if let Some(source) = source
+            && source["audio_info"].is_string()
+        {
+            return source.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{mount} never got its audio info: {source:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn the_server_shows_the_station_details() {
     let Some(icecast) = streamline_test_servers::icecast() else {
@@ -211,15 +235,7 @@ async fn the_server_shows_the_station_details() {
     };
     let pump = go_live(&icecast, &icecast_config).await;
 
-    let listed = sources(&icecast).await;
-    let source = listed
-        .iter()
-        .find(|source| {
-            source["listenurl"]
-                .as_str()
-                .is_some_and(|url| url.ends_with(&mount))
-        })
-        .unwrap();
+    let source = wait_for_details(&icecast, &mount).await;
     assert_eq!(source["server_name"], "Test Radio");
     assert_eq!(source["server_description"], "Music all day");
     assert_eq!(source["genre"], "Jazz");

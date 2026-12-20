@@ -554,6 +554,10 @@ export type OpenToast_Deserialize = {
 	messageKey: string,
 	/**  The values the message takes. */
 	params: { [key in string]: unknown },
+	/**
+	 *  How long the webview shows the toast before it closes it. Without one, the toast stays
+	 *  until the user closes it or clicks its action.
+	 */
 	countdownMs?: number | null,
 	/**  The Paraglide message key of the action button's label, if the toast has one. */
 	actionKey?: string | null,
@@ -567,6 +571,10 @@ export type OpenToast_Serialize = {
 	messageKey: string,
 	/**  The values the message takes. */
 	params: { [key in string]: unknown },
+	/**
+	 *  How long the webview shows the toast before it closes it. Without one, the toast stays
+	 *  until the user closes it or clicks its action.
+	 */
 	countdownMs: number | null,
 	/**  The Paraglide message key of the action button's label, if the toast has one. */
 	actionKey: string | null,

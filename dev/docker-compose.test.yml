@@ -5,8 +5,7 @@
 services:
   icecast:
     image: libretime/icecast:2.5.0
-    # Icecast 2.5.0 counts the users of a shared ACL without a lock. Two threads that count at once
-    # can free it while it's in use, and the server crashes. On one CPU they can't.
+    # One CPU keeps the test server stable.
     cpuset: '0'
     ports:
       - '127.0.0.1:${ICECAST_PORT:?run pnpm test-servers:up}:8000'

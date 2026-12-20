@@ -14,9 +14,20 @@ const SONG_SECONDS = 30;
 const FADE_OUT_SECONDS = 3;
 const SEEK_BAR = 'input[aria-label="Position in the song"]';
 /** The values WebDriver gives these keys. */
-const KEYS = { left: '\uE012', right: '\uE014' };
+const KEYS = {
+	left: '\uE012',
+	right: '\uE014',
+	shift: '\uE008',
+	control: '\uE009',
+	alt: '\uE00A',
+	releaseModifiers: '\uE000'
+};
 const KEY_SEEK_SECONDS = 5;
+const KEY_SEEK_FINE_SECONDS = 1;
+const KEY_SEEK_COARSE_SECONDS = 30;
 const KEY_SEEK_SONG_SECONDS = 14;
+/** Long enough for two seeks of 30 seconds and a third that stops at the end. */
+const KEY_SEEK_LONG_SONG_SECONDS = 70;
 /** How far from where a seek was asked the deck may be, in seconds, to be there. */
 const SEEK_TOLERANCE = 0.15;
 /** A seek of a playing deck lands a moment after the deck's position was read, so it can land a little short. */
@@ -362,6 +373,42 @@ describe('the deck in the app', () => {
 			await waitUntil('the song to play on', async () => (await position()) > seeked);
 			assert.equal(await currentTitle(), 'seek-keys');
 			await clickButton('Pause');
+		});
+
+		describe('with Shift, Ctrl or Alt held', () => {
+			/** The key pressed while the modifier is held down. */
+			const chord = (modifier: string, key: string) => modifier + key + KEYS.releaseModifiers;
+
+			before(async () => {
+				await loadFile(await dropSong('seek-keys-long.wav', KEY_SEEK_LONG_SONG_SECONDS), false);
+				await waitUntil(
+					'the long song for the keys',
+					async () => (await currentTitle()) === 'seek-keys-long'
+				);
+				assert.equal(await position(), 0);
+			});
+
+			it('seeks 1 second with Shift', async () => {
+				await pressAndWaitFor(chord(KEYS.shift, KEYS.right), KEY_SEEK_FINE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.shift, KEYS.right), 2 * KEY_SEEK_FINE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.shift, KEYS.left), KEY_SEEK_FINE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.shift, KEYS.left), 0);
+			});
+
+			it('seeks 30 seconds with Ctrl and stops at the ends of the song', async () => {
+				await pressAndWaitFor(chord(KEYS.control, KEYS.right), KEY_SEEK_COARSE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.control, KEYS.right), 2 * KEY_SEEK_COARSE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.control, KEYS.right), KEY_SEEK_LONG_SONG_SECONDS);
+				const backOnce = KEY_SEEK_LONG_SONG_SECONDS - KEY_SEEK_COARSE_SECONDS;
+				await pressAndWaitFor(chord(KEYS.control, KEYS.left), backOnce);
+				await pressAndWaitFor(chord(KEYS.control, KEYS.left), backOnce - KEY_SEEK_COARSE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.control, KEYS.left), 0);
+			});
+
+			it('seeks 5 seconds with Alt', async () => {
+				await pressAndWaitFor(chord(KEYS.alt, KEYS.right), KEY_SEEK_SECONDS);
+				await pressAndWaitFor(chord(KEYS.alt, KEYS.left), 0);
+			});
 		});
 	});
 });

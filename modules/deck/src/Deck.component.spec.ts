@@ -278,13 +278,80 @@ describe('Deck', () => {
 			expect(onseek.mock.calls).toEqual([[15], [20], [25]]);
 		});
 
-		it('seeks 5 seconds with Shift held too', async () => {
+		describe.each([
+			['Shift', { shiftKey: true }, 1],
+			['Ctrl', { ctrlKey: true }, 30]
+		])('with %s held', (_name, modifier, step) => {
+			it(`seeks ${step} second(s) on with ArrowRight and back with ArrowLeft`, async () => {
+				const { onseek, rerender } = renderDeck({ ...loaded, position: 65 });
+
+				await press('ArrowRight', modifier);
+				expect(onseek).toHaveBeenLastCalledWith(65 + step);
+
+				await rerender({ deck: { ...loaded, position: 65 + step } });
+				await press('ArrowLeft', modifier);
+				expect(onseek).toHaveBeenLastCalledWith(65);
+				expect(onseek).toHaveBeenCalledTimes(2);
+			});
+
+			it('seeks again for every press of a key that is held down', async () => {
+				const { onseek } = renderDeck({ ...loaded, position: 10 });
+
+				await press('ArrowRight', modifier);
+				await press('ArrowRight', { ...modifier, repeat: true });
+				await press('ArrowRight', { ...modifier, repeat: true });
+
+				expect(onseek.mock.calls).toEqual([[10 + step], [10 + 2 * step], [10 + 3 * step]]);
+			});
+
+			it('stops at the start of the song', async () => {
+				const { onseek } = renderDeck({ ...loaded, position: step / 2 });
+
+				await press('ArrowLeft', modifier);
+
+				expect(onseek).toHaveBeenCalledExactlyOnceWith(0);
+			});
+
+			it('stops at the end of the song', async () => {
+				const { onseek } = renderDeck({ ...loaded, position: 180 - step / 2 });
+
+				await press('ArrowRight', modifier);
+
+				expect(onseek).toHaveBeenCalledExactlyOnceWith(180);
+			});
+
+			it('keeps the slider from also stepping by its own 0.1 seconds', async () => {
+				renderDeck(loaded);
+
+				expect(await press('ArrowRight', modifier)).toBe(false);
+			});
+		});
+
+		it.each([
+			['Alt', { altKey: true }],
+			['Meta', { metaKey: true }],
+			['Ctrl and Shift', { ctrlKey: true, shiftKey: true }],
+			['Shift and Alt', { shiftKey: true, altKey: true }],
+			['Ctrl and Meta', { ctrlKey: true, metaKey: true }]
+		])('seeks 5 seconds with %s held', async (_name, modifier) => {
 			const { onseek } = renderDeck({ ...loaded, position: 65 });
 
-			await press('ArrowLeft', { shiftKey: true });
+			await press('ArrowLeft', modifier);
+			await press('ArrowRight', modifier);
 
-			expect(onseek).toHaveBeenCalledExactlyOnceWith(60);
+			expect(onseek.mock.calls).toEqual([[60], [65]]);
 		});
+
+		it.each(['ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])(
+			'leaves %s with Shift or Ctrl held to the slider',
+			async (key) => {
+				const { onseek } = renderDeck(loaded);
+
+				expect(await press(key, { shiftKey: true }), 'Shift').toBe(true);
+				expect(await press(key, { ctrlKey: true }), 'Ctrl').toBe(true);
+				expect(onseek).not.toHaveBeenCalled();
+			}
+		);
 
 		it('follows the deck again once it has gone there', async () => {
 			const { rerender } = renderDeck(loaded);

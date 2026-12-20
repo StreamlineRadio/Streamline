@@ -11,6 +11,7 @@ const FIXTURES_DIR = path.resolve(import.meta.dirname, '../../../../fixtures/aud
 const FIXTURE = 'wav.wav';
 const STORE_TIMEOUT_MS = 10_000;
 const SHELL_TIMEOUT_MS = 30_000;
+const DECK = { instance: 'deck', interface: 'streamline:deck@1' };
 
 const isFixtureCopies = (value: unknown): value is { files: string[] } =>
 	isRecord(value) &&
@@ -19,6 +20,20 @@ const isFixtureCopies = (value: unknown): value is { files: string[] } =>
 
 describe('the app', () => {
 	let app: RunningApp;
+	let fixtureCopy: string;
+
+	const deckState = async (): Promise<Record<string, unknown>> => {
+		const entries = await app.inspect.call<unknown>('store_dump');
+		const entry = Array.isArray(entries)
+			? entries.find(
+					(candidate) =>
+						isRecord(candidate) &&
+						candidate.instance === DECK.instance &&
+						candidate.interface === DECK.interface
+				)
+			: undefined;
+		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
+	};
 
 	before(
 		async () => {
@@ -68,8 +83,41 @@ describe('the app', () => {
 			copies.files.map((file) => path.relative(app.dataDir, file)),
 			[path.join('test-library', FIXTURE)]
 		);
-		const copy = await readFile(copies.files[0]);
+		fixtureCopy = copies.files[0];
+		const copy = await readFile(fixtureCopy);
 		assert.ok(copy.equals(await readFile(path.join(FIXTURES_DIR, FIXTURE))));
+	});
+
+	it('plays the fixture on the deck', async () => {
+		await app.inspect.call('drop_files', { paths: [fixtureCopy] });
+		await app.inspect.call('rpc', {
+			command: 'deck_load_file',
+			args: { path: fixtureCopy, playNow: false }
+		});
+		await app.inspect.call('wait_for', {
+			...DECK,
+			field: 'isReady',
+			equals: true,
+			timeoutMs: STORE_TIMEOUT_MS
+		});
+		assert.equal((await deckState()).isPlaying, false);
+
+		await app.inspect.call('rpc', { command: 'deck_play', args: {} });
+
+		await app.inspect.call('wait_for', {
+			...DECK,
+			field: 'isPlaying',
+			equals: true,
+			timeoutMs: STORE_TIMEOUT_MS
+		});
+		await waitUntil(
+			'the position to move',
+			async () => {
+				const { isPlaying, position } = await deckState();
+				return isPlaying === true && typeof position === 'number' && position > 0;
+			},
+			STORE_TIMEOUT_MS
+		);
 	});
 
 	it('publishes a setting that is changed over IPC to the store', async () => {

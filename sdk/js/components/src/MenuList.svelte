@@ -175,14 +175,17 @@
 	{@const submenu = items[opened.index]}
 	{#if submenu?.items}
 		<div bind:this={submenuRoot} class="contents">
-			<MenuList
-				items={submenu.items}
-				label={submenu.label}
-				anchor={opened.anchor}
-				{onClose}
-				onBack={closeSubmenu}
-				focusFirst={opened.focusIt}
-			/>
+			<!-- A menu works out its place once, when it opens. -->
+			{#key opened.index}
+				<MenuList
+					items={submenu.items}
+					label={submenu.label}
+					anchor={opened.anchor}
+					{onClose}
+					onBack={closeSubmenu}
+					focusFirst={opened.focusIt}
+				/>
+			{/key}
 		</div>
 	{/if}
 {/if}

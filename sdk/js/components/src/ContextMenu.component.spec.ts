@@ -259,6 +259,25 @@ describe('ContextMenu', () => {
 			expect(entry('Title')).toHaveFocus();
 		});
 
+		it('opens each submenu beside its own item when the pointer goes from one to the next', async () => {
+			const tops: Record<string, number> = { Title: 100, Artist: 130 };
+			vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+				this: HTMLElement
+			) {
+				return new DOMRect(0, tops[this.textContent!.trim()] ?? 0, 100, 30);
+			});
+			renderMenu([
+				{ label: 'Title', items: [{ label: 'Ascending' }] },
+				{ label: 'Artist', items: [{ label: 'Ascending' }] }
+			]);
+
+			await fireEvent.pointerEnter(entry('Title'));
+			expect(screen.getByRole('menu', { name: 'Title' })).toHaveStyle({ top: '100px' });
+			await fireEvent.pointerEnter(entry('Artist'));
+
+			expect(screen.getByRole('menu', { name: 'Artist' })).toHaveStyle({ top: '130px' });
+		});
+
 		it('closes only the submenu on the left arrow and on Escape, and hands the focus back', async () => {
 			const { onClose } = renderMenu(withSubmenu());
 			await fireEvent.keyDown(entry('Sort all'), { key: 'ArrowRight' });

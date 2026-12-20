@@ -2285,6 +2285,18 @@ describe('Library', () => {
 			await expectUntouched(host);
 		});
 
+		it.each(KEYS)(
+			'leaves %s alone while the menu is open without having the focus',
+			async (_name, key) => {
+				const { host } = await renderWithSelection();
+				await fireEvent.click(button('Menu'));
+
+				expect(await fireEvent.keyDown(document.body, key)).toBe(true);
+
+				await expectUntouched(host);
+			}
+		);
+
 		it.each(KEYS)('leaves %s to the question about removing', async (_name, key) => {
 			const { host } = await renderWithSelection();
 			await fireEvent.contextMenu(await songRow(3));

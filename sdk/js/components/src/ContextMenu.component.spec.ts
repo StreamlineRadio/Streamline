@@ -233,6 +233,32 @@ describe('ContextMenu', () => {
 			expect(screen.queryByRole('menuitem', { name: 'Title' })).not.toBeInTheDocument();
 		});
 
+		it('takes the focus back when the pointer closes a submenu that has it, so Escape still closes the menu', async () => {
+			const { onClose } = renderMenu(withSubmenu());
+			await fireEvent.keyDown(entry('Sort all'), { key: 'ArrowRight' });
+			await fireEvent.keyDown(entry('Title'), { key: 'ArrowRight' });
+			expect(entry('Ascending')).toHaveFocus();
+
+			await fireEvent.pointerEnter(entry('Select all'));
+
+			expect(screen.queryByRole('menuitem', { name: 'Title' })).not.toBeInTheDocument();
+			expect(entry('Sort all')).toHaveFocus();
+			await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+			expect(onClose).toHaveBeenCalledOnce();
+		});
+
+		it('leaves the focus where it is when the pointer closes a submenu without it, or stays on its item', async () => {
+			renderMenu(withSubmenu());
+			entry('Select all').focus();
+			await fireEvent.pointerEnter(entry('Sort all'));
+			await fireEvent.pointerEnter(entry('Select all'));
+			expect(entry('Select all')).toHaveFocus();
+
+			await fireEvent.keyDown(entry('Sort all'), { key: 'ArrowRight' });
+			await fireEvent.pointerEnter(entry('Sort all'));
+			expect(entry('Title')).toHaveFocus();
+		});
+
 		it('closes only the submenu on the left arrow and on Escape, and hands the focus back', async () => {
 			const { onClose } = renderMenu(withSubmenu());
 			await fireEvent.keyDown(entry('Sort all'), { key: 'ArrowRight' });

@@ -35,6 +35,7 @@
 	const MARGIN = 4;
 
 	let list = $state<HTMLElement>();
+	let submenuRoot = $state<HTMLElement>();
 	let left = $state(untrack(() => (anchor ? anchor.right : x)));
 	let top = $state(untrack(() => (anchor ? anchor.top : y)));
 	let opened = $state<{ index: number; anchor: DOMRect; focusIt: boolean }>();
@@ -77,6 +78,8 @@
 	}
 
 	function hover(item: MenuItem, button: HTMLButtonElement, index: number) {
+		// Without this the focus would go with the submenu, and the menu would get no more keys.
+		if (opened?.index !== index && submenuRoot?.contains(document.activeElement)) closeSubmenu();
 		if (item.items && !item.disabled) openSubmenu(button, index, false);
 		else opened = undefined;
 	}
@@ -171,13 +174,15 @@
 {#if opened}
 	{@const submenu = items[opened.index]}
 	{#if submenu?.items}
-		<MenuList
-			items={submenu.items}
-			label={submenu.label}
-			anchor={opened.anchor}
-			{onClose}
-			onBack={closeSubmenu}
-			focusFirst={opened.focusIt}
-		/>
+		<div bind:this={submenuRoot} class="contents">
+			<MenuList
+				items={submenu.items}
+				label={submenu.label}
+				anchor={opened.anchor}
+				{onClose}
+				onBack={closeSubmenu}
+				focusFirst={opened.focusIt}
+			/>
+		</div>
 	{/if}
 {/if}

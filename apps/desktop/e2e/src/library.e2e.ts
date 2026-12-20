@@ -653,6 +653,15 @@ describe('the library in the app', () => {
 
 		await waitUntil('the menu to close', async () => (await texts('[role="menu"]')).length === 0);
 		assert.deepEqual(await places(), before);
+
+		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+		await waitUntil('the menu again', async () => (await texts('[role="menuitem"]')).length > 0);
+		await app.ui.press(KEYS.escape);
+		await waitUntil(
+			'Escape to close the menu',
+			async () => (await texts('[role="menu"]')).length === 0
+		);
+		assert.equal((await texts(SELECTED)).length, 1, 'Escape closes the menu and nothing more');
 	});
 
 	it('moves a song by dragging it to a line, and shows the line while it drags', async () => {

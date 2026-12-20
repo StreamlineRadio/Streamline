@@ -389,14 +389,16 @@
 
 	/**
 	 * The keys for the selection work wherever the focus is while this is the window in focus: a press
-	 * on a plain part of it, such as the title bar, leaves nothing in it with the focus. A text field and
-	 * a menu keep their keys, and nothing gets through an open dialog.
+	 * on a plain part of it, such as the title bar, leaves nothing in it with the focus. A text field
+	 * keeps its keys, and nothing gets through an open menu or dialog.
 	 */
 	function handleWindowKeydown(event: KeyboardEvent) {
+		// Escape closes the menu before it gets here, so the menu it came from counts too.
 		const isInFieldOrMenu =
 			event.target instanceof Element && event.target.closest('input, textarea, [role="menu"]');
-		const isDialogOpen = document.querySelector('[aria-modal="true"]') !== null;
-		if (!inFocus || isInFieldOrMenu || isDialogOpen) return;
+		const isMenuOrDialogOpen =
+			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
+		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
 		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
 			event.preventDefault();
 			void selectAll();

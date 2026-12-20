@@ -731,7 +731,10 @@ describe('the library in the app', () => {
 				async () =>
 					Number.parseFloat((await lineAt())?.top ?? '0') > Number.parseFloat(firstLine.top)
 			);
-			assert.ok((await listPlace()).scrollTop > scrolled);
+			await waitUntil(
+				'the list to scroll on',
+				async () => (await listPlace()).scrollTop > scrolled
+			);
 		} finally {
 			await drop();
 		}

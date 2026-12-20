@@ -570,6 +570,9 @@ impl DeckControl {
             } => {
                 answered(&mut inner.loads, load_id);
                 self.play_if_loads_failed(inner);
+                // An earlier load may just have put its song in. It goes out first, so it doesn't
+                // pass for a song that came after the failure.
+                self.publish_changes(inner);
                 self.emit(
                     "loadFailed",
                     json!({"reason": reason.reason(), "file": file_name(&path)}),
@@ -670,7 +673,7 @@ fn answered(loads: &mut VecDeque<PendingLoad>, load_id: u64) -> Option<(bool, Lo
     answered.sent.map(|(_, load)| (answered.plays, load))
 }
 
-fn file_name(path: &Path) -> String {
+pub fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
@@ -936,6 +939,13 @@ mod tests {
             let pump = self.deck.pump.lock().unwrap().take().unwrap();
             pump.abort();
             let _ = self.runtime.block_on(pump);
+        }
+
+        /// Waits for what the deck answers next, which the deck control then never hears of.
+        fn next_deck_event(&self) -> DeckEvent {
+            let inner = self.deck.lock();
+            let deck = inner.deck.as_ref().unwrap();
+            deck.events().recv_timeout(WAIT).unwrap()
         }
 
         fn tick_until(&self, what: &str, condition: impl Fn() -> bool) {
@@ -1734,6 +1744,27 @@ mod tests {
             .find(|entry| entry.interface == toasts::INTERFACE)
             .map(|entry| entry.state["open"].clone());
         assert_eq!(open_toasts, Some(json!([])));
+    }
+
+    #[test]
+    fn a_song_that_loaded_right_before_a_failed_load_is_in_the_state_before_the_failure() {
+        let rig = Rig::new();
+        rig.stop_the_pump();
+        rig.drop_file(&fixture("opus.opus"), false).unwrap();
+        let mut answers = vec![rig.next_deck_event()];
+        rig.drop_file(&fixture("bad/empty.mp3"), false).unwrap();
+        answers.push(rig.next_deck_event());
+
+        for answer in answers {
+            rig.deck.take_in(&mut rig.deck.lock(), answer);
+        }
+
+        let messages = rig.messages_until_event("loadFailed");
+        let song = messages.iter().rev().find_map(|message| match message {
+            StoreMessage::Patch { changes, .. } => changes.get("currentSong"),
+            _ => None,
+        });
+        assert_eq!(song.unwrap()["title"], "opus", "{messages:?}");
     }
 
     #[test]

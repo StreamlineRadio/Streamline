@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readDropped } from './file-drop';
+import { readDropped, readOver } from './file-drop';
 
 describe('readDropped', () => {
 	it('reads the paths and the place of a drop', () => {
@@ -39,6 +39,31 @@ describe('readDropped', () => {
 			{ paths: ['/music/a.wav'], x: 1, y: 1, shift: 'yes' }
 		]) {
 			expect(readDropped(payload)).toBeNull();
+		}
+	});
+});
+
+describe('readOver', () => {
+	it('reads where the cursor is while files are dragged over the window', () => {
+		expect(readOver({ over: { x: 40.5, y: 30 } })).toEqual({ x: 40.5, y: 30 });
+	});
+
+	it('reads no position when no files are over the window', () => {
+		expect(readOver(undefined)).toBeNull();
+		expect(readOver({})).toBeNull();
+		expect(readOver({ over: null })).toBeNull();
+	});
+
+	it('reads anything else as no position', () => {
+		for (const over of [
+			'here',
+			{},
+			{ x: 1 },
+			{ x: '1', y: 2 },
+			{ x: Number.NaN, y: 2 },
+			{ x: 1, y: Number.POSITIVE_INFINITY }
+		]) {
+			expect(readOver({ over })).toBeNull();
 		}
 	});
 });

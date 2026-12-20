@@ -75,7 +75,7 @@ describe('the message keys Rust raises as toasts', () => {
 	it('are found as a literal key, an action label, a key field and the arms of every key match', () => {
 		const source = `
 			toasts.raise(Toast::error("stream_lost").param("server", "main"));
-			toasts.raise_with_action(Toast::warning("update_ready").countdown(Duration::from_secs(8)), "restart");
+			toasts.raise_with_action(Toast::warning("update_ready"), "restart");
 			let toast = Toast::new(ToastKind::Info, "now_playing");
 			Failure { message_key: "audio_backend_unknown", cause };
 			let message_key = match self {

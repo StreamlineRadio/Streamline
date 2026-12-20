@@ -215,6 +215,53 @@ describe('DeckWindow', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
+	describe('the message of a failed load', () => {
+		const patchSong = (currentSong: unknown) =>
+			sequenced({ kind: 'patch', instance: 'deck', interface: DECK, changes: { currentSong } });
+		const songNamed = (title: string) => ({ id: title, title, artist: null, album: null });
+		const loadFailed = (file: string) =>
+			sequenced({
+				kind: 'event',
+				instance: 'deck',
+				interface: DECK,
+				event: 'loadFailed',
+				payload: { reason: 'missing', file }
+			});
+
+		it('goes away once another song is in the deck, and stays away when that song ends', async () => {
+			render(DeckWindow, { store: await connectedStore() });
+			hostSends([loadFailed('gone.mp3')]);
+			await tick();
+			expect(screen.getByRole('alert')).toHaveTextContent(/gone\.mp3/);
+
+			hostSends([patchSong(songNamed('From the library'))]);
+			await tick();
+			expect(screen.queryByRole('alert')).toBeNull();
+
+			hostSends([patchSong(null)]);
+			await tick();
+			expect(screen.queryByRole('alert')).toBeNull();
+		});
+
+		it('stays when the song that was in the deck ends', async () => {
+			render(DeckWindow, { store: await connectedStore() });
+
+			hostSends([loadFailed('gone.mp3'), patchSong(null)]);
+			await tick();
+
+			expect(screen.getByRole('alert')).toHaveTextContent(/gone\.mp3/);
+		});
+
+		it('shows when an earlier song got into the deck right before it', async () => {
+			render(DeckWindow, { store: await connectedStore() });
+
+			hostSends([patchSong(songNamed('Earlier')), loadFailed('gone.mp3')]);
+			await tick();
+
+			expect(screen.getByRole('alert')).toHaveTextContent(/gone\.mp3/);
+		});
+	});
+
 	it('loads the first file dropped on it', async () => {
 		const { container } = render(DeckWindow, { store: await connectedStore() });
 		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));

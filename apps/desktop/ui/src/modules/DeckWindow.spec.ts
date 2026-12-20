@@ -131,7 +131,7 @@ describe('DeckWindow', () => {
 		warn.mockRestore();
 	});
 
-	it('shows the position of the deck again when a load fails that a seek was queued behind', async () => {
+	it('keeps showing where a seek was asked when a load fails, which leaves the seek alone', async () => {
 		render(DeckWindow, { store: await connectedStore() });
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });
 		await fireEvent.input(slider, { target: { value: '1.5' } });
@@ -149,7 +149,8 @@ describe('DeckWindow', () => {
 		]);
 		await tick();
 
-		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+		expect(screen.getByRole('alert')).toBeInTheDocument();
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:01.5');
 	});
 
 	it('pauses and fades out a playing song over 3 seconds', async () => {
@@ -212,6 +213,53 @@ describe('DeckWindow', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
 		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	describe('the message of a failed load', () => {
+		const patchSong = (currentSong: unknown) =>
+			sequenced({ kind: 'patch', instance: 'deck', interface: DECK, changes: { currentSong } });
+		const songNamed = (title: string) => ({ id: title, title, artist: null, album: null });
+		const loadFailed = (file: string) =>
+			sequenced({
+				kind: 'event',
+				instance: 'deck',
+				interface: DECK,
+				event: 'loadFailed',
+				payload: { reason: 'missing', file }
+			});
+
+		it('goes away once another song is in the deck, and stays away when that song ends', async () => {
+			render(DeckWindow, { store: await connectedStore() });
+			hostSends([loadFailed('gone.mp3')]);
+			await tick();
+			expect(screen.getByRole('alert')).toHaveTextContent(/gone\.mp3/);
+
+			hostSends([patchSong(songNamed('From the library'))]);
+			await tick();
+			expect(screen.queryByRole('alert')).toBeNull();
+
+			hostSends([patchSong(null)]);
+			await tick();
+			expect(screen.queryByRole('alert')).toBeNull();
+		});
+
+		it('stays when the song that was in the deck ends', async () => {
+			render(DeckWindow, { store: await connectedStore() });
+
+			hostSends([loadFailed('gone.mp3'), patchSong(null)]);
+			await tick();
+
+			expect(screen.getByRole('alert')).toHaveTextContent(/gone\.mp3/);
+		});
+
+		it('shows when an earlier song got into the deck right before it', async () => {
+			render(DeckWindow, { store: await connectedStore() });
+
+			hostSends([patchSong(songNamed('Earlier')), loadFailed('gone.mp3')]);
+			await tick();
+
+			expect(screen.getByRole('alert')).toHaveTextContent(/gone\.mp3/);
+		});
 	});
 
 	it('loads the first file dropped on it', async () => {

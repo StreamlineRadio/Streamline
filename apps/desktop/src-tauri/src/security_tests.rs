@@ -194,6 +194,20 @@ fn popout_window_cannot_drive_the_local_output_yet() {
 }
 
 #[test]
+fn only_the_main_window_reaches_the_library() {
+    for command in ["library_page", "library_add", "library_stop_import"] {
+        // The mock app has no library, so the command itself fails, but the ACL lets it in.
+        let refused = invoke_from("main", command).expect_err(command);
+        assert!(!refused.to_string().contains("not allowed"), "{refused}");
+        let denied = invoke_from("module-library-1", command).expect_err(command);
+        assert!(
+            denied.to_string().contains("not allowed"),
+            "{command}: {denied}"
+        );
+    }
+}
+
+#[test]
 fn only_the_main_window_closes_toasts() {
     let denied = invoke_from("module-deck-1", "toast_close").expect_err("pop-out closed a toast");
     assert!(denied.to_string().contains("not allowed"), "{denied}");

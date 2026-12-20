@@ -17,10 +17,17 @@
 	let { store }: { store: HostStore } = $props();
 
 	let loadError = $state<string | null>(null);
-	let loadFailures = $state(0);
+	/** What was in the deck when `loadError` came up. */
+	let songAtError = $state.raw<unknown>(null);
 
 	const deck = $derived(readDeckState(store.state(DECK_INSTANCE, DECK_INTERFACE)));
 	const deckMeter = $derived(store.state(DECK_METER, 'streamline:meters@1'));
+	const currentSong = $derived(store.state(DECK_INSTANCE, DECK_INTERFACE)?.currentSong);
+
+	// The error is about an earlier load once another song, such as one of the library, is in.
+	$effect(() => {
+		if (currentSong && currentSong !== songAtError) loadError = null;
+	});
 
 	const levels = (value: unknown): [number, number] =>
 		Array.isArray(value) && value.length === 2 && value.every((level) => typeof level === 'number')
@@ -37,11 +44,15 @@
 			throw err;
 		});
 
+	function showError(text: string) {
+		loadError = text;
+		songAtError = store.state(DECK_INSTANCE, DECK_INTERFACE)?.currentSong;
+	}
+
 	onMount(() =>
 		store.onEvent(DECK_INSTANCE, DECK_INTERFACE, 'loadFailed', (payload) => {
 			const { reason, file } = readLoadFailed(payload);
-			loadError = translate(`deck_load_failed_${reason}`, { file });
-			loadFailures += 1;
+			showError(translate(`deck_load_failed_${reason}`, { file }));
 		})
 	);
 
@@ -53,7 +64,7 @@
 		loadError = null;
 		commands.deckLoadFile(path, playNow).catch((err) => {
 			if (isPlayingRefusal(err)) {
-				loadError = m.deck_load_refused_playing();
+				showError(m.deck_load_refused_playing());
 			} else {
 				console.warn('the deck refused', err);
 			}
@@ -76,7 +87,6 @@
 	<Deck
 		{deck}
 		{loadError}
-		{loadFailures}
 		fadeOutMs={FADE_OUT_MS}
 		onplay={() => warnIfRefused(commands.deckPlay())}
 		onpause={() => warnIfRefused(commands.deckPause())}

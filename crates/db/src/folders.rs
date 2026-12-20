@@ -4,7 +4,8 @@ use std::cmp::Ordering;
 use std::iter::Peekable;
 use std::str::Chars;
 
-use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_normalizer::properties::CanonicalCombiningClassMapBorrowed;
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 
 use crate::Error;
@@ -136,21 +137,78 @@ pub fn find_child(
         .optional()?)
 }
 
-/// Every folder of the tree, which is every folder but [`ALL_MEDIA`], ordered by name ignoring
-/// capitals, with the numbers in it by value: "Hour 2" comes before "Hour 10".
+/// Every folder of the tree, which is every folder but [`ALL_MEDIA`], in [`NameSortKey`] order.
 pub fn list(conn: &Connection) -> Result<Vec<Folder>, Error> {
     let mut statement = conn.prepare("SELECT * FROM folders WHERE id != ?1")?;
-    let mut keyed: Vec<(String, Folder)> = statement
+    let mut keyed: Vec<(NameSortKey, Folder)> = statement
         .query_map([ALL_MEDIA], |row| {
-            Ok((row.get("name_key")?, from_row(row)?))
+            let folder = from_row(row)?;
+            Ok((NameSortKey::new(&folder.name), folder))
         })?
         .collect::<Result<_, _>>()?;
     keyed.sort_by(|(key, folder), (other_key, other_folder)| {
-        natural_cmp(key, other_key)
-            .then_with(|| key.cmp(other_key))
+        key.cmp(other_key)
             .then_with(|| folder.id.cmp(&other_folder.id))
     });
     Ok(keyed.into_iter().map(|(_, folder)| folder).collect())
+}
+
+/// The order names are listed in: folder names, and the text fields "Sort all" sorts by. It
+/// ignores capitals, takes the numbers in a name by value, so "Hour 2" comes before "Hour 10",
+/// and puts an accented letter with its base letter, just after it: "Electro", "Électro",
+/// "Zouk". A letter that has no accent mark to drop sorts as the letters it is written as,
+/// just after them too: ø as o, ł as l, đ as d, ı as i, ß as ss, æ as ae, œ as oe and þ as th.
+/// This is the only place that order is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameSortKey {
+    /// The name without its accents, in lower case, with the letters above written out.
+    base: String,
+    /// [`name_key`]: breaks a tie between names that only differ in their accents.
+    key: String,
+}
+
+impl NameSortKey {
+    pub fn new(name: &str) -> Self {
+        let combining_classes = CanonicalCombiningClassMapBorrowed::new();
+        let without_accents: String = DecomposingNormalizerBorrowed::new_nfd()
+            .normalize(name)
+            .chars()
+            .filter(|character| combining_classes.get_u8(*character) == 0)
+            .collect();
+        // The whole string, not each letter, so a Σ that ends a word becomes ς as in name_key.
+        let mut base = String::with_capacity(name.len());
+        for character in without_accents.to_lowercase().chars() {
+            match character {
+                'ø' => base.push('o'),
+                'ł' => base.push('l'),
+                'đ' => base.push('d'),
+                'ı' => base.push('i'),
+                'ß' => base.push_str("ss"),
+                'æ' => base.push_str("ae"),
+                'œ' => base.push_str("oe"),
+                'þ' => base.push_str("th"),
+                other => base.push(other),
+            }
+        }
+        Self {
+            base,
+            key: name_key(name),
+        }
+    }
+}
+
+impl Ord for NameSortKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        natural_cmp(&self.base, &other.base)
+            .then_with(|| natural_cmp(&self.key, &other.key))
+            .then_with(|| self.key.cmp(&other.key))
+    }
+}
+
+impl PartialOrd for NameSortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Compares text, with each run of ASCII digits taken as a number of any size.
@@ -291,6 +349,157 @@ mod tests {
                 "Hour", "Hour 1", "Hour 1 a", "Hour 1 b", "Hour 02", "hour 2", "Hour 9", "Hour 10",
                 "Hour 100", "Jingles"
             ]
+        );
+    }
+
+    #[test]
+    fn an_accented_letter_sorts_with_its_base_letter_and_just_after_it() {
+        let (_dir, conn) = test_db();
+        let names = [
+            "Zouk",
+            "\u{c9}lectro",
+            "Electro",
+            "Eclair",
+            "\u{e9}t\u{e9}",
+            "Ete",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
+        }
+
+        let listed: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "Eclair",
+                "Electro",
+                "\u{c9}lectro",
+                "Ete",
+                "\u{e9}t\u{e9}",
+                "Zouk"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_letter_without_an_accent_mark_sorts_as_the_letters_it_is_written_as() {
+        let (_dir, conn) = test_db();
+        let names = [
+            "Sigur",
+            "R\u{f8}yksopp",
+            "Royksopp",
+            "Rozen",
+            "Royal",
+            "Stra\u{df}e",
+            "Strasse",
+            "Strato",
+            "\u{c6}on",
+            "Aeon",
+            "Afro",
+            "Adam",
+            "\u{141}odz",
+            "Lodz",
+            "\u{152}uvre",
+            "Oeuvre",
+            "\u{110}ura",
+            "Dura",
+            "\u{de}orn",
+            "Thorn",
+            "K\u{131}l\u{131}\u{e7}",
+            "Kilic",
+            "Kim",
+            "\u{f0}orn",
+            "Zulu",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
+        }
+
+        let listed: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "Adam",
+                "Aeon",
+                "\u{c6}on",
+                "Afro",
+                "Dura",
+                "\u{110}ura",
+                "Kilic",
+                "K\u{131}l\u{131}\u{e7}",
+                "Kim",
+                "Lodz",
+                "\u{141}odz",
+                "Oeuvre",
+                "\u{152}uvre",
+                "Royal",
+                "Royksopp",
+                "R\u{f8}yksopp",
+                "Rozen",
+                "Sigur",
+                "Strasse",
+                "Stra\u{df}e",
+                "Strato",
+                "Thorn",
+                "\u{de}orn",
+                "Zulu",
+                "\u{f0}orn",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_capital_sigma_at_the_end_of_a_word_sorts_as_the_final_sigma() {
+        let (_dir, conn) = test_db();
+        create(
+            &conn,
+            &folder("f0", None, "\u{3bf}\u{3b4}\u{3bf}\u{3c2} \u{3b2}"),
+        )
+        .unwrap();
+        create(
+            &conn,
+            &folder("f1", None, "\u{39f}\u{394}\u{39f}\u{3a3} \u{391}"),
+        )
+        .unwrap();
+
+        let listed: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+
+        assert_eq!(
+            listed,
+            [
+                "\u{39f}\u{394}\u{39f}\u{3a3} \u{391}",
+                "\u{3bf}\u{3b4}\u{3bf}\u{3c2} \u{3b2}"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_decomposed_accent_sorts_as_the_composed_one() {
+        assert_eq!(
+            NameSortKey::new("E\u{301}lectro").cmp(&NameSortKey::new("\u{c9}lectro")),
+            Ordering::Equal
+        );
+        assert_eq!(
+            NameSortKey::new("E\u{301}lectro").cmp(&NameSortKey::new("Electro")),
+            Ordering::Greater
+        );
+        assert_eq!(
+            NameSortKey::new("E\u{301}lectro").cmp(&NameSortKey::new("Elf")),
+            Ordering::Less
         );
     }
 

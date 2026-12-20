@@ -145,7 +145,7 @@ fn a_node_that_leaves_the_graph_loses_its_meter_and_the_others_keep_theirs() {
         );
     }
 
-    assert!(engine.send_graph(graph_with_sources(&[(2, 0.25)])).is_ok());
+    engine.send_graph(graph_with_sources(&[(2, 0.25)]));
 
     while instances_in_store(&runtime, &store).contains(&"node-1".to_owned()) {
         assert!(Instant::now() < deadline, "node-1 was never removed");

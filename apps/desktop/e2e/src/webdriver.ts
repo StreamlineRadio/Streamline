@@ -46,6 +46,11 @@ export class Session {
 		await send('DELETE', this.#url);
 	}
 
+	/** Sets the size of the window, in pixels. */
+	async resizeWindow(width: number, height: number): Promise<void> {
+		await send('POST', `${this.#url}/window/rect`, { width, height });
+	}
+
 	title(): Promise<string> {
 		return send('GET', `${this.#url}/title`);
 	}

@@ -280,6 +280,13 @@ describe('StatusBar', () => {
 			after.forEach((element, index) => expect(element).toBe(before[index]));
 		});
 
+		it('keeps every label on one line, and lets the text of the tooltip wrap', () => {
+			const { container, getByRole } = render(StatusBar, { version: '1.2.3', warning: true });
+
+			expect(slot(container, 'status-bar')).toHaveClass('whitespace-nowrap');
+			expect(getByRole('tooltip')).toHaveClass('whitespace-normal');
+		});
+
 		it('gives the warning slot the same size with and without a warning', async () => {
 			const { container, rerender } = render(StatusBar, { version: '1.2.3' });
 			const sizeClasses = () => slot(container, 'warning').className;

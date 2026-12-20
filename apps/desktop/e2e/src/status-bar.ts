@@ -33,3 +33,43 @@ export const moved = (before: Placement[], after: Placement[], growing: string[]
 			? []
 			: [`${was.slot}: ${JSON.stringify(was)} became ${JSON.stringify(now)}`];
 	});
+
+/** Less than this of overlap is the rounding of the layout. */
+const OVERLAP_TOLERANCE_PX = 0.5;
+
+const overlap = (first: Placement, second: Placement): boolean =>
+	Math.min(first.x + first.width, second.x + second.width) - Math.max(first.x, second.x) >
+		OVERLAP_TOLERANCE_PX &&
+	Math.min(first.y + first.height, second.y + second.height) - Math.max(first.y, second.y) >
+		OVERLAP_TOLERANCE_PX;
+
+/**
+ * What is wrong with the bar: a slot higher than it is on one line (`oneLine` has them), a slot
+ * outside the window, or two slots over each other.
+ */
+export const crowded = (
+	placed: Placement[],
+	oneLine: Placement[],
+	windowWidth: number
+): string[] => {
+	const problems = placed.flatMap((slot) => {
+		const line = oneLine.find((placement) => placement.slot === slot.slot);
+		const wraps = line !== undefined && slot.height > line.height;
+		const outside = slot.x < 0 || slot.x + slot.width > windowWidth;
+		return [
+			...(wraps
+				? [`${slot.slot} wraps: ${slot.height} px high, ${line.height} px on one line`]
+				: []),
+			...(outside ? [`${slot.slot} sticks out of the window: ${JSON.stringify(slot)}`] : [])
+		];
+	});
+	const parts = placed.filter(({ slot }) => slot !== 'status-bar');
+	for (const [index, first] of parts.entries()) {
+		for (const second of parts.slice(index + 1)) {
+			if (overlap(first, second)) {
+				problems.push(`${first.slot} and ${second.slot} overlap`);
+			}
+		}
+	}
+	return problems;
+};

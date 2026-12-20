@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
-import { moved, placements, slotText, type Placement } from './status-bar.ts';
+import { crowded, moved, placements, slotText, type Placement } from './status-bar.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -101,3 +101,123 @@ describe('the status bar of the real app', () => {
 		assert.deepEqual(moved(before, after), []);
 	});
 });
+
+const NARROW_WINDOW = { width: 800, height: 560 };
+
+interface Language {
+	name: string;
+	locale: string;
+	load: string;
+	encoders: { none: string; one: string; many: string };
+}
+
+const LANGUAGES: Language[] = [
+	{
+		name: 'English',
+		locale: 'en_GB.UTF-8',
+		load: 'Load',
+		encoders: { none: '0 encoders active', one: '1 encoder active', many: '10 encoders active' }
+	},
+	{
+		name: 'Dutch',
+		locale: 'nl_NL.UTF-8',
+		load: 'Belasting',
+		encoders: { none: '0 encoders actief', one: '1 encoder actief', many: '10 encoders actief' }
+	}
+];
+
+for (const language of LANGUAGES) {
+	describe(`the status bar of the real app in a window of ${NARROW_WINDOW.width} px, in ${language.name}`, () => {
+		let app: RunningApp;
+		let oneLine: Placement[];
+
+		const windowWidth = () => app.ui.executeScript<number>('return window.innerWidth;');
+
+		/** Sets what the host would show, as the existing tests do, and measures the bar. */
+		const show = (state: {
+			cpu: number;
+			load: number;
+			onAir: boolean;
+			encoders: string;
+			warning: boolean;
+		}) =>
+			app.ui.executeScript<Placement[]>(
+				`
+				const slot = (name) => document.querySelector('[data-slot="' + name + '"]');
+				const state = arguments[0];
+				const label = slot('on-air-label');
+				slot('cpu').textContent = 'CPU: ' + state.cpu + '%';
+				slot('load').textContent = arguments[1] + ': ' + state.load + '%';
+				label.textContent = state.onAir ? 'ON AIR' : 'OFF AIR';
+				label.classList.toggle('font-bold', state.onAir);
+				slot('encoders').textContent = state.encoders;
+				slot('warning').innerHTML = state.warning
+					? '<button type="button" class="rounded-sm text-warning-400"><svg viewBox="0 0 512 512" width="12" height="12" fill="currentColor"><path d="M256 0 512 480H0Z"/></svg></button>'
+					: '';
+				return [...document.querySelectorAll('[data-slot]')].map((element) => {
+					const { x, y, width, height } = element.getBoundingClientRect();
+					return { slot: element.dataset.slot, x, y, width, height };
+				});
+			`,
+				{ ...state },
+				language.load
+			);
+
+		before(
+			async () => {
+				app = await startApp({
+					environment: {
+						STREAMLINE_AUDIO_BACKEND: 'null',
+						LC_ALL: language.locale,
+						LANGUAGE: language.locale.slice(0, 2)
+					}
+				});
+				await waitUntil(
+					'the heading',
+					async () => (await app.ui.text('h1')) === 'Streamline',
+					SHELL_TIMEOUT_MS
+				);
+				await waitUntil(`the load in ${language.name}`, async () =>
+					new RegExp(`^${language.load}: \\d+%$`).test(await slotText(app, 'load'))
+				);
+				oneLine = await placements(app);
+				await app.ui.resizeWindow(NARROW_WINDOW.width, NARROW_WINDOW.height);
+				await waitUntil(
+					'the narrow window',
+					async () => (await windowWidth()) <= NARROW_WINDOW.width
+				);
+			},
+			{ timeout: 120_000 }
+		);
+
+		after(async () => {
+			await app?.stop();
+		});
+
+		it('keeps every label on one line, apart from the others and inside the window', async () => {
+			assert.deepEqual(crowded(await placements(app), oneLine, await windowWidth()), []);
+		});
+
+		it('moves nothing when a value changes its length, on air, with a warning or not', async () => {
+			const quiet = { cpu: 0, load: 7, onAir: false, encoders: language.encoders.none };
+			const before = await show({ ...quiet, warning: false });
+
+			const states = [
+				{ ...quiet, cpu: 5, load: 5, warning: false },
+				{ ...quiet, cpu: 42, load: 130, warning: false },
+				{ ...quiet, cpu: 999, load: 999, warning: false },
+				{ ...quiet, cpu: 999, load: 999, warning: true },
+				{ ...quiet, onAir: true, encoders: language.encoders.one, warning: false },
+				{ ...quiet, onAir: true, encoders: language.encoders.one, warning: true },
+				{ cpu: 999, load: 999, onAir: true, encoders: language.encoders.many, warning: true },
+				{ ...quiet, cpu: 7, load: 3, onAir: true, encoders: language.encoders.one, warning: true }
+			];
+			for (const state of states) {
+				const after = await show(state);
+				const width = await windowWidth();
+				assert.deepEqual(moved(before, after, ['encoders']), [], JSON.stringify(state));
+				assert.deepEqual(crowded(after, oneLine, width), [], JSON.stringify(state));
+			}
+		});
+	});
+}

@@ -120,14 +120,15 @@
 {/snippet}
 
 <div
-	class="flex items-center border-t border-primary-800 bg-primary-950 px-4 py-1.5 text-xs text-primary-400 select-none"
+	data-slot="status-bar"
+	class="flex items-center border-t border-primary-800 bg-primary-950 px-4 py-1.5 text-xs whitespace-nowrap text-primary-400 select-none"
 >
 	<div class="flex flex-1 items-center gap-4">
 		<OnAirIndicator active={onAir} />
 		<span data-slot="encoders" class={encoderColor}>{encoderCountText}</span>
 	</div>
 	<div class="flex flex-1 justify-center">
-		<span>
+		<span data-slot="version">
 			<span translate="no">Streamline</span>
 			{#if version}
 				<span class="text-primary-600">&bull; </span>{versionLabel}
@@ -151,7 +152,7 @@
 				<div
 					role="tooltip"
 					id={tooltipId}
-					class="pointer-events-none invisible absolute right-0 bottom-full z-10 mb-2 w-max max-w-80 rounded-sm border border-warning-700 bg-primary-900 px-3 py-2 text-left text-primary-100 shadow-lg group-focus-within:visible group-hover:visible"
+					class="pointer-events-none invisible absolute right-0 bottom-full z-10 mb-2 w-max max-w-80 rounded-sm border border-warning-700 bg-primary-900 px-3 py-2 text-left whitespace-normal text-primary-100 shadow-lg group-focus-within:visible group-hover:visible"
 				>
 					<p class="font-semibold text-warning-400">{m.status_bar_warning()}</p>
 					{#if problems.length > 0}

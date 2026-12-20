@@ -302,6 +302,10 @@ pub struct EngineClock {
     on_device: bool,
     generation: u64,
     device_blocks: u64,
+    /// How often `wait_on_device` slept because no block was due, so a test can tell a wait
+    /// from a block that was due without timing it.
+    #[cfg(test)]
+    device_poll_sleeps: u32,
 }
 
 impl EngineClock {
@@ -312,6 +316,8 @@ impl EngineClock {
             on_device: false,
             generation: 0,
             device_blocks: 0,
+            #[cfg(test)]
+            device_poll_sleeps: 0,
         }
     }
 
@@ -344,6 +350,10 @@ impl EngineClock {
             }
             if started.elapsed() >= block_duration() {
                 return Some(0);
+            }
+            #[cfg(test)]
+            {
+                self.device_poll_sleeps += 1;
             }
             thread::sleep(DEVICE_POLL);
         }
@@ -636,14 +646,13 @@ mod tests {
         state.attach();
         // A first callback of three blocks, before the engine's clock has seen the device.
         state.advance(3 * BLOCK_FRAMES as u32);
-        let started = Instant::now();
 
         let due: Vec<u32> = (0..3).map(|_| clock.wait()).collect();
 
         assert_eq!(due, [1, 1, 1]);
         assert_eq!(state.source(), ClockSource::Device);
-        assert!(
-            started.elapsed() < 3 * BLOCK,
+        assert_eq!(
+            clock.device_poll_sleeps, 0,
             "waited for a block that was due"
         );
     }

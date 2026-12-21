@@ -65,7 +65,7 @@ pub struct LocalOutput {
     /// The toast that says nothing plays on this computer, open until a device plays.
     toast: Option<ToastId>,
     volume: f32,
-    /// When to look for a device again, while the one that played is missing.
+    /// When to look for a device again, while none plays.
     retry: Option<Retry>,
 }
 
@@ -113,8 +113,9 @@ impl LocalOutput {
     }
 
     /// The output didn't open on `device_id`, or on the host's default device for `None`, and
-    /// `toast` says why. It stays open until a device plays.
-    pub fn not_opened(&mut self, device_id: Option<&str>, toast: Toast) {
+    /// `toast` says why. It stays open until a device plays. The default device is looked for from
+    /// 1 s after `now`.
+    pub fn not_opened(&mut self, device_id: Option<&str>, toast: Toast, now: Instant) {
         self.status = if device_id.is_some() {
             Status::Missing
         } else {
@@ -124,6 +125,9 @@ impl LocalOutput {
         self.device_name = None;
         self.lost_while_open = false;
         self.retry = None;
+        if device_id.is_none() {
+            self.retry_from(now);
+        }
         self.close_toast();
         self.toast = Some(self.toasts.raise(toast));
         self.publish();
@@ -162,7 +166,7 @@ impl LocalOutput {
         }
     }
 
-    /// The device is gone at `now`, so the looks for it start.
+    /// There is no device at `now`, so the looks for one start.
     pub fn retry_from(&mut self, now: Instant) {
         self.retry = Some(Retry {
             at: now + FIRST_RETRY,
@@ -170,16 +174,20 @@ impl LocalOutput {
         });
     }
 
-    /// The device to look for at `now`: the one that went missing, once its wait is over.
-    pub fn retry_due(&self, now: Instant) -> Option<String> {
-        self.retry
-            .filter(|retry| retry.at <= now)
-            .and_then(|_| self.device_id.clone())
+    /// Whether to look for a device at `now`, for the one in `device_id` that went missing.
+    pub fn retry_due(&self, now: Instant) -> bool {
+        self.retry.is_some_and(|retry| retry.at <= now)
     }
 
-    /// Whether the output is still missing this device: no device opened since.
-    pub fn waits_for(&self, device_id: &str) -> bool {
-        self.retry.is_some() && self.device_id.as_deref() == Some(device_id)
+    /// The device that plays, or that is missing.
+    pub fn device_id(&self) -> Option<&str> {
+        self.device_id.as_deref()
+    }
+
+    /// Whether the output is still missing this device, or any device for `None`: none opened
+    /// since.
+    pub fn waits_for(&self, device_id: Option<&str>) -> bool {
+        self.retry.is_some() && self.device_id() == device_id
     }
 
     /// Nothing changed at `now`: the next look waits twice as long, up to `LAST_RETRY`.
@@ -572,9 +580,14 @@ pub(crate) mod tests {
         local_output.not_opened(
             Some("pipewire:headphones"),
             Toast::warning("audio_output_not_found"),
+            Instant::now(),
         );
         let with_a_chosen_device = host.state();
-        local_output.not_opened(None, Toast::warning("audio_output_no_device"));
+        local_output.not_opened(
+            None,
+            Toast::warning("audio_output_no_device"),
+            Instant::now(),
+        );
 
         assert_eq!(with_a_chosen_device["status"], "missing");
         assert_eq!(with_a_chosen_device["deviceId"], "pipewire:headphones");
@@ -657,6 +670,7 @@ pub(crate) mod tests {
         local_output.not_opened(
             Some("pipewire:headphones"),
             Toast::warning("audio_output_not_found"),
+            Instant::now(),
         );
         local_output.check(&ClockState::new(), Instant::now());
 
@@ -694,16 +708,9 @@ pub(crate) mod tests {
         local_output.check(&clock, lost_at);
 
         assert_eq!(host.state()["status"], "missing");
-        assert_eq!(
-            local_output.retry_due(lost_at + Duration::from_millis(999)),
-            None
-        );
-        assert_eq!(
-            local_output
-                .retry_due(lost_at + Duration::from_secs(1))
-                .as_deref(),
-            Some("alsa:plughw:CARD=USB,DEV=0")
-        );
+        assert!(!local_output.retry_due(lost_at + Duration::from_millis(999)));
+        assert!(local_output.retry_due(lost_at + Duration::from_secs(1)));
+        assert_eq!(local_output.device_id(), Some("alsa:plughw:CARD=USB,DEV=0"));
     }
 
     #[test]
@@ -721,7 +728,7 @@ pub(crate) mod tests {
         for _ in 0..6 {
             let due = (1..=20)
                 .map(|seconds| now + Duration::from_secs(seconds))
-                .find(|at| local_output.retry_due(*at).is_some())
+                .find(|at| local_output.retry_due(*at))
                 .unwrap();
             waits.push((due - now).as_secs());
             local_output.retry_later(due);
@@ -748,16 +755,13 @@ pub(crate) mod tests {
         local_output.check(&clock, now);
 
         assert_eq!(host.state()["status"], "missing");
-        assert_eq!(
-            local_output.retry_due(now).as_deref(),
-            Some("pipewire:headphones")
-        );
+        assert!(local_output.retry_due(now));
 
         clock.advance(FRAMES);
         local_output.check(&clock, now);
 
         assert_eq!(host.state()["status"], "open");
-        assert_eq!(local_output.retry_due(now + Duration::from_secs(60)), None);
+        assert!(!local_output.retry_due(now + Duration::from_secs(60)));
     }
 
     #[test]
@@ -769,7 +773,7 @@ pub(crate) mod tests {
         let lost_at = Instant::now();
         clock.lose();
         local_output.check(&clock, lost_at);
-        assert!(local_output.waits_for("alsa:plughw:CARD=USB,DEV=0"));
+        assert!(local_output.waits_for(Some("alsa:plughw:CARD=USB,DEV=0")));
 
         clock.attach();
         local_output.opened("alsa:plughw:CARD=USB,DEV=0", "USB headset");
@@ -777,11 +781,44 @@ pub(crate) mod tests {
 
         assert_eq!(host.state()["status"], "open");
         assert!(host.open_toasts().is_empty());
-        assert_eq!(
-            local_output.retry_due(lost_at + Duration::from_secs(60)),
-            None
+        assert!(!local_output.retry_due(lost_at + Duration::from_secs(60)));
+        assert!(!local_output.waits_for(Some("alsa:plughw:CARD=USB,DEV=0")));
+    }
+
+    #[test]
+    fn without_a_device_at_start_the_default_is_looked_for_after_1_s_until_it_plays() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let started_at = Instant::now();
+
+        local_output.not_opened(None, Toast::warning("audio_output_no_device"), started_at);
+        local_output.check(&ClockState::new(), started_at);
+        let looks = [999, 1000]
+            .map(|millis| local_output.retry_due(started_at + Duration::from_millis(millis)));
+        let waits_for_any = local_output.waits_for(None);
+        local_output.opened("pipewire:speakers", "Speakers");
+
+        assert_eq!(looks, [false, true]);
+        assert!(waits_for_any);
+        assert_eq!(host.state()["status"], "open");
+        assert!(host.open_toasts().is_empty());
+        assert!(!local_output.retry_due(started_at + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_chosen_device_that_is_not_there_at_start_starts_no_looks() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let started_at = Instant::now();
+
+        local_output.not_opened(
+            Some("pipewire:headphones"),
+            Toast::warning("audio_output_not_found"),
+            started_at,
         );
-        assert!(!local_output.waits_for("alsa:plughw:CARD=USB,DEV=0"));
+        local_output.check(&ClockState::new(), started_at);
+
+        assert!(!local_output.retry_due(started_at + Duration::from_secs(60)));
     }
 
     #[test]
@@ -795,8 +832,8 @@ pub(crate) mod tests {
 
         local_output.opened("pipewire:speakers", "Speakers");
 
-        assert!(!local_output.waits_for("alsa:plughw:CARD=USB,DEV=0"));
-        assert!(!local_output.waits_for("pipewire:speakers"));
+        assert!(!local_output.waits_for(Some("alsa:plughw:CARD=USB,DEV=0")));
+        assert!(!local_output.waits_for(Some("pipewire:speakers")));
     }
 
     #[test]

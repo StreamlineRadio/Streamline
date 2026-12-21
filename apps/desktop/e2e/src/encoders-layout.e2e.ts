@@ -3,7 +3,7 @@ import { connect, createServer, type AddressInfo, type Server, type Socket } fro
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { describeWithIcecast, mountIsLive, type Icecast } from './icecast.ts';
-import { liveBadgeCutOff, measure, moved, type Rects } from './encoders-window.ts';
+import { cardPartsCutOff, liveBadgeCutOff, measure, moved, type Rects } from './encoders-window.ts';
 import { storePassword, uniqueMount } from './stream.ts';
 import { waitUntil } from './wait.ts';
 
@@ -14,6 +14,8 @@ const ANSWER_TIMEOUT_MS = 120_000;
 const MOUNT = uniqueMount('layout');
 const OTHER_MOUNT = uniqueMount('layout-denied');
 const HELD_MOUNT = uniqueMount('layout-held');
+const FORMAT = /^MP3 · 128 kbps · 48 kHz · Stereo$/;
+const COUNTS = /^Time\s*\d\d:\d\d:\d\d\s*Data/;
 
 /** The window sizes: the one the encoders window opens with, and the smallest a window can be. */
 const SIZES = [
@@ -100,9 +102,10 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 					`return document.querySelector('li[data-encoder-id="${encoderId}"]')?.dataset.state ?? null;`
 				);
 
-			const errorText = (encoderId: string) =>
+			/** The second row of a card: the counts while it streams, else the message, else the format. */
+			const detailText = (encoderId: string) =>
 				app.ui.executeScript<string>(
-					`return document.querySelector('li[data-encoder-id="${encoderId}"] [data-slot="error"]')?.textContent.trim() ?? '';`
+					`return document.querySelector('li[data-encoder-id="${encoderId}"] [data-slot="detail"]')?.textContent.trim() ?? '';`
 				);
 
 			// Clicks the button titled `title` of a card, or of the window when there is no card.
@@ -119,6 +122,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 
 			const expectNothingMoved = async (what: string) => {
 				assert.deepEqual(moved(baseline, await measure(app)), [], what);
+				assert.deepEqual(await cardPartsCutOff(app), [], `${what}: part of a card is cut off`);
 			};
 
 			before(
@@ -210,6 +214,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 				{ timeout: 3 * ANSWER_TIMEOUT_MS },
 				async () => {
 					await expectNothingMoved('before anything runs');
+					for (const { id } of ENCODERS) assert.match(await detailText(id), FORMAT);
 
 					const [main, taken, denied] = ENCODERS;
 					assert.ok(await press('Start', main.id));
@@ -223,6 +228,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 						() => mountIsLive(icecast, MOUNT),
 						STREAM_TIMEOUT_MS
 					);
+					assert.match(await detailText(main.id), COUNTS);
 					assert.equal(await liveBadgeCutOff(app), null, 'with an encoder live');
 					await expectNothingMoved('with an encoder live');
 
@@ -234,7 +240,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 					);
 					await waitUntil(
 						'its message',
-						async () => (await errorText(taken.id)) === 'Another source is already on this mount.'
+						async () => (await detailText(taken.id)) === 'Another source is already on this mount.'
 					);
 					await expectNothingMoved('with an encoder that finds its mount taken');
 
@@ -244,7 +250,10 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 						async () => (await cardState(denied.id)) === 'failed',
 						ANSWER_TIMEOUT_MS
 					);
-					assert.equal(await errorText(denied.id), 'The server refused the user name or password.');
+					assert.equal(
+						await detailText(denied.id),
+						'The server refused the user name or password.'
+					);
 					await expectNothingMoved('with an encoder that is refused');
 
 					assert.ok(await press('Stop', taken.id));
@@ -252,7 +261,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 						'the second encoder to stop',
 						async () => (await cardState(taken.id)) === 'stopped'
 					);
-					assert.equal(await errorText(taken.id), '');
+					assert.match(await detailText(taken.id), FORMAT);
 					await expectNothingMoved('after an encoder stops');
 				}
 			);
@@ -314,7 +323,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 					await waitUntil(
 						'its message',
 						async () =>
-							(await errorText(held.id)) ===
+							(await detailText(held.id)) ===
 							'The server still holds the old connection. Trying again.',
 						ANSWER_TIMEOUT_MS
 					);
@@ -327,7 +336,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 						async () => (await cardState(held.id)) === 'live',
 						ANSWER_TIMEOUT_MS
 					);
-					assert.equal(await errorText(held.id), '');
+					assert.match(await detailText(held.id), COUNTS);
 					await expectNothingMoved('with the encoder live again');
 					assert.ok(await press('Stop', held.id));
 					await waitUntil(

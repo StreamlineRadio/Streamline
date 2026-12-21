@@ -75,3 +75,25 @@ export const liveBadgeCutOff = (app: RunningApp): Promise<string | null> =>
 			? 'the live badge ' + JSON.stringify(inside) + ' is not inside its room ' + JSON.stringify(room) + ' in the header ' + JSON.stringify(header)
 			: null;
 	`);
+
+/**
+ * What is cut off on a card: a button that is not inside it, and a second row that does not fit on
+ * its one line (it wraps, and the rest is hidden).
+ */
+export const cardPartsCutOff = (app: RunningApp): Promise<string[]> =>
+	app.ui.executeScript<string[]>(`
+		const cut = [];
+		for (const card of document.querySelectorAll('li[data-encoder-id]')) {
+			const id = card.dataset.encoderId;
+			const outer = card.getBoundingClientRect();
+			for (const button of card.querySelectorAll('button')) {
+				const { left, right, top, bottom } = button.getBoundingClientRect();
+				if (left < outer.left || right > outer.right || top < outer.top || bottom > outer.bottom) {
+					cut.push(id + ': the button ' + button.title + ' is not inside the card');
+				}
+			}
+			const detail = card.querySelector('[data-slot="detail"]');
+			if (detail.scrollHeight > detail.clientHeight) cut.push(id + ': the second row is on two lines');
+		}
+		return cut;
+	`);

@@ -22,14 +22,22 @@ describe('Encoders', () => {
 		expect(await findByText('No encoders yet')).toBeInTheDocument();
 	});
 
-	it('lists each encoder with its format and target, off until it starts', async () => {
+	it('lists each encoder with its format, off until it starts', async () => {
 		const { findByText, getByText } = await renderWith(savedEncoder({ channels: 1 }));
 
 		expect(await findByText('Main stream')).toBeInTheDocument();
-		expect(getByText('radio.example:8000/live')).toBeInTheDocument();
-		expect(getByText(/MP3 · 128 kbps · 44.1 kHz/)).toBeInTheDocument();
-		expect(getByText('Mono')).toBeInTheDocument();
+		expect(getByText('MP3 · 128 kbps · 44.1 kHz · Mono')).toBeInTheDocument();
 		expect(getByText('Off')).toBeInTheDocument();
+	});
+
+	it('keeps the server address off the card, and gives it and the format in the tooltip of the name', async () => {
+		const { findByText, queryByText } = await renderWith(savedEncoder());
+
+		expect(await findByText('Main stream')).toHaveAttribute(
+			'title',
+			'MP3 · 128 kbps · 44.1 kHz · Stereo\nradio.example:8000/live'
+		);
+		expect(queryByText(/radio\.example/)).not.toBeInTheDocument();
 	});
 
 	it('shows the time, data, listeners and dropped audio of a live encoder', async () => {
@@ -53,6 +61,24 @@ describe('Encoders', () => {
 		await findByText('Main stream');
 
 		statuses.set('main', {
+			state: 'live',
+			lastError: null,
+			hasBeenLive: true,
+			bitrateKbps: 128
+		});
+		flushSync();
+
+		expect(getByText('00:00:00')).toBeInTheDocument();
+		expect(getByText('0 B')).toBeInTheDocument();
+		expect(getByText('0.0 s')).toBeInTheDocument();
+		expect(queryByText(/NaN/)).not.toBeInTheDocument();
+	});
+
+	it('keeps the format in view while an encoder connects, as it has no counts yet', async () => {
+		const { findByText, statuses, getByText, queryByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set('main', {
 			state: 'connecting',
 			lastError: null,
 			hasBeenLive: false,
@@ -61,10 +87,8 @@ describe('Encoders', () => {
 		flushSync();
 
 		expect(getByText('Connecting')).toBeInTheDocument();
-		expect(getByText('00:00:00')).toBeInTheDocument();
-		expect(getByText('0 B')).toBeInTheDocument();
-		expect(getByText('0.0 s')).toBeInTheDocument();
-		expect(queryByText(/NaN/)).not.toBeInTheDocument();
+		expect(getByText('MP3 · 128 kbps · 44.1 kHz · Stereo')).toBeInTheDocument();
+		expect(queryByText('Time')).not.toBeInTheDocument();
 	});
 
 	it('shows why a failed encoder stopped, like a refused password', async () => {
@@ -410,15 +434,34 @@ describe('the layout of the Encoders window', () => {
 		return view;
 	}
 
-	it('gives every card a slot for its counts and one for its message, from the start', async () => {
+	it('gives every card one slot under its name for the counts, the message or the format, from the start', async () => {
 		const { container } = await renderTwo();
+		const card = places(find(container, '[data-encoder-id="main"]'));
 
-		expect(places(find(container, '[data-encoder-id="main"]'))).toEqual(
-			expect.arrayContaining([
-				expect.stringMatching(/^slot stats /),
-				expect.stringMatching(/^slot error /)
-			])
-		);
+		expect(card).toEqual(expect.arrayContaining([expect.stringMatching(/^slot detail /)]));
+		expect(card.filter((place) => place.startsWith('slot '))).toHaveLength(2);
+	});
+
+	it('fills the one slot with the message first, then the counts, then the format', async () => {
+		const { container, statuses } = await renderTwo();
+		const detail = () => slot(container, 'detail').textContent?.replace(/\s+/g, ' ').trim();
+		expect(detail()).toBe('MP3 · 128 kbps · 44.1 kHz · Stereo');
+
+		statuses.set('main', liveStatus());
+		flushSync();
+		expect(detail()).toMatch(/^Time 01:02:05\s*Data 1\.5 KB\s*Listeners –\s*Dropped 0\.5 s$/);
+		statuses.set('main', liveStatus({ state: 'reconnecting', lastError: 'network' }));
+		flushSync();
+		expect(detail()).toBe("Can't reach the server.");
+		statuses.set('main', liveStatus({ state: 'connecting' }));
+		flushSync();
+		expect(detail()).toBe('MP3 · 128 kbps · 44.1 kHz · Stereo');
+		statuses.set('main', liveStatus({ state: 'failed', lastError: 'auth' }));
+		flushSync();
+		expect(detail()).toBe('The server refused the user name or password.');
+		statuses.set('main', liveStatus({ state: 'stopped', lastError: 'auth' }));
+		flushSync();
+		expect(detail()).toBe('MP3 · 128 kbps · 44.1 kHz · Stereo');
 	});
 
 	it('moves no control or slot of any card while an encoder starts, reconnects, fails and stops', async () => {
@@ -464,8 +507,11 @@ describe('the layout of the Encoders window', () => {
 		flushSync();
 
 		expect(places(list)).toEqual(short);
-		expect(slot(container, 'stats')).toHaveAttribute('title', expect.stringContaining('100:00:00'));
-		expect(slot(container, 'stats')).toHaveAttribute('title', expect.stringContaining('123456'));
+		expect(slot(container, 'detail')).toHaveAttribute(
+			'title',
+			expect.stringContaining('100:00:00')
+		);
+		expect(slot(container, 'detail')).toHaveAttribute('title', expect.stringContaining('123456'));
 	});
 
 	it.each(ALL_FAILURES)(
@@ -478,14 +524,14 @@ describe('the layout of the Encoders window', () => {
 			statuses.set('main', liveStatus({ state: 'failed', lastError: failure }));
 			flushSync();
 
-			const message = slot(container, 'error');
+			const message = slot(container, 'detail');
 			expect(message.textContent?.trim()).not.toBe('');
 			expect(message).toHaveAttribute('title', message.textContent?.trim());
 			expect(places(list)).toEqual(off);
 		}
 	);
 
-	it('shows why an encoder did not start in the slot of the message, and clears it there', async () => {
+	it('shows why an encoder did not start in the slot of the card, and clears it there', async () => {
 		const { container, host, findAllByTitle, statuses } = await renderTwo();
 		const list = find(container, 'ul');
 		const off = places(list);
@@ -493,14 +539,14 @@ describe('the layout of the Encoders window', () => {
 
 		await fireEvent.click((await findAllByTitle('Start'))[0]);
 		await waitFor(() =>
-			expect(slot(container, 'error')).toHaveTextContent('Streamline runs at most 16 encoders.')
+			expect(slot(container, 'detail')).toHaveTextContent('Streamline runs at most 16 encoders.')
 		);
 		expect(places(list)).toEqual(off);
 		await fireEvent.click((await findAllByTitle('Start'))[0]);
 		statuses.set('main', liveStatus({ state: 'connecting' }));
 		flushSync();
 
-		expect(slot(container, 'error').textContent?.trim()).toBe('');
+		expect(slot(container, 'detail')).not.toHaveTextContent('Streamline runs at most 16 encoders.');
 		expect(places(list)).toEqual(off);
 	});
 

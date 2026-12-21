@@ -1,0 +1,211 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { captureAppKeys, isCapturedKey, isTextField } from './key-capture';
+
+/** Whether the app took the key: dispatching returns false when something prevented the default. */
+function pressKey(
+	target: EventTarget,
+	code: string,
+	modifiers: KeyboardEventInit = {},
+	type = 'keydown'
+): boolean {
+	return !target.dispatchEvent(
+		new KeyboardEvent(type, { code, bubbles: true, cancelable: true, ...modifiers })
+	);
+}
+
+const focused = (markup: string): HTMLElement => {
+	document.body.insertAdjacentHTML('beforeend', markup);
+	const element = document.body.lastElementChild as HTMLElement;
+	element.focus();
+	return element;
+};
+
+describe('isCapturedKey', () => {
+	it.each(['F1', 'F5', 'F9', 'F10', 'F12', 'F13', 'F24'])('takes %s', (code) => {
+		expect(isCapturedKey(new KeyboardEvent('keydown', { code }))).toBe(true);
+	});
+
+	it('takes Space', () => {
+		expect(isCapturedKey(new KeyboardEvent('keydown', { code: 'Space' }))).toBe(true);
+	});
+
+	it.each(['F0', 'F25', 'F100', 'KeyF', 'Enter', 'Escape', 'ArrowUp', 'Tab', 'KeyA', 'Digit1'])(
+		'leaves %s alone',
+		(code) => {
+			expect(isCapturedKey(new KeyboardEvent('keydown', { code }))).toBe(false);
+		}
+	);
+
+	it.each([
+		['Ctrl', { ctrlKey: true }],
+		['Alt', { altKey: true }],
+		['Shift', { shiftKey: true }],
+		['Meta', { metaKey: true }]
+	])('leaves a key alone while %s is held', (_name, modifiers) => {
+		expect(isCapturedKey(new KeyboardEvent('keydown', { code: 'F5', ...modifiers }))).toBe(false);
+		expect(isCapturedKey(new KeyboardEvent('keydown', { code: 'Space', ...modifiers }))).toBe(
+			false
+		);
+	});
+});
+
+describe('isTextField', () => {
+	afterEach(() => {
+		document.body.innerHTML = '';
+	});
+
+	it.each(['text', 'search', 'email', 'url', 'tel', 'password', 'number', 'date', 'time'])(
+		'is true for an input of type %s',
+		(type) => {
+			expect(isTextField(focused(`<input type="${type}" />`))).toBe(true);
+		}
+	);
+
+	it('is true for an input without a type', () => {
+		expect(isTextField(focused('<input />'))).toBe(true);
+	});
+
+	it('is true for a textarea', () => {
+		expect(isTextField(focused('<textarea></textarea>'))).toBe(true);
+	});
+
+	it('is true for an element the user can edit', () => {
+		expect(isTextField(focused('<div contenteditable="true" tabindex="0"></div>'))).toBe(true);
+	});
+
+	it('is true inside an element the user can edit', () => {
+		const editable = focused('<div contenteditable="true"><span id="inner">a</span></div>');
+
+		expect(isTextField(editable.querySelector('#inner'))).toBe(true);
+	});
+
+	it('is false for a contenteditable that is switched off', () => {
+		expect(isTextField(focused('<div contenteditable="false" tabindex="0"></div>'))).toBe(false);
+	});
+
+	it.each(['checkbox', 'radio', 'range', 'button', 'submit', 'reset', 'file', 'color', 'image'])(
+		'is false for an input of type %s',
+		(type) => {
+			expect(isTextField(focused(`<input type="${type}" />`))).toBe(false);
+		}
+	);
+
+	it('is false for a select, a button and a link', () => {
+		expect(isTextField(focused('<select><option>a</option></select>'))).toBe(false);
+		expect(isTextField(focused('<button type="button">a</button>'))).toBe(false);
+		expect(isTextField(focused('<a href="#a">a</a>'))).toBe(false);
+	});
+
+	it('is false for the page itself and for no element', () => {
+		expect(isTextField(document.body)).toBe(false);
+		expect(isTextField(window)).toBe(false);
+		expect(isTextField(null)).toBe(false);
+	});
+});
+
+describe('captureAppKeys', () => {
+	let stopCapturing: () => void;
+
+	beforeEach(() => {
+		stopCapturing = captureAppKeys();
+	});
+
+	afterEach(() => {
+		stopCapturing();
+		document.body.innerHTML = '';
+	});
+
+	it.each(['F1', 'F2', 'F3', 'F4', 'F5', 'F11', 'F12', 'F13', 'F24'])(
+		'takes %s from the page',
+		(code) => {
+			expect(pressKey(document.body, code)).toBe(true);
+		}
+	);
+
+	it('takes Space from the page', () => {
+		expect(pressKey(document.body, 'Space')).toBe(true);
+	});
+
+	it('takes the keys while the focus is on something that is not a text field', () => {
+		for (const markup of [
+			'<button type="button">Play</button>',
+			'<input type="checkbox" role="switch" />',
+			'<input type="range" />',
+			'<select><option>a</option></select>',
+			'<a href="#a">a</a>',
+			'<div role="menuitem" tabindex="-1">a</div>'
+		]) {
+			const element = focused(markup);
+
+			expect(pressKey(element, 'Space'), `Space on ${markup}`).toBe(true);
+			expect(pressKey(element, 'F5'), `F5 on ${markup}`).toBe(true);
+		}
+	});
+
+	it('takes the keys again while the key is held down', () => {
+		expect(pressKey(document.body, 'Space', { repeat: true })).toBe(true);
+	});
+
+	it.each([
+		['an input', '<input type="text" />'],
+		['a search input', '<input type="search" />'],
+		['a textarea', '<textarea></textarea>'],
+		['an editable element', '<div contenteditable="true" tabindex="0"></div>']
+	])('leaves Space and the F-keys to %s', (_name, markup) => {
+		const field = focused(markup);
+
+		expect(pressKey(field, 'Space')).toBe(false);
+		expect(pressKey(field, 'F1')).toBe(false);
+		expect(pressKey(field, 'F5')).toBe(false);
+		expect(pressKey(field, 'F24')).toBe(false);
+	});
+
+	it('leaves the keys to the field of a key pressed inside an element the user can edit', () => {
+		const editable = focused('<div contenteditable="true"><b id="inner">a</b></div>');
+
+		expect(pressKey(editable.querySelector('#inner')!, 'Space')).toBe(false);
+	});
+
+	it('takes the keys again once the focus has left the text field', () => {
+		const field = focused('<input type="text" />');
+		const button = focused('<button type="button">Play</button>');
+
+		expect(pressKey(button, 'Space')).toBe(true);
+		expect(pressKey(field, 'Space')).toBe(false);
+		field.focus();
+		expect(pressKey(field, 'Space')).toBe(false);
+		field.blur();
+		expect(pressKey(document.body, 'Space')).toBe(true);
+	});
+
+	it('leaves every other key alone, also outside a text field', () => {
+		for (const code of ['Enter', 'Escape', 'ArrowUp', 'ArrowDown', 'Tab', 'KeyZ', 'Delete']) {
+			expect(pressKey(document.body, code), code).toBe(false);
+		}
+	});
+
+	it('leaves Shift+F10, the keyboard route to a context menu, to the page', () => {
+		expect(pressKey(focused('<li tabindex="0">song</li>'), 'F10', { shiftKey: true })).toBe(false);
+	});
+
+	it('leaves a key with Ctrl, Alt or Meta held to the page', () => {
+		for (const modifiers of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+			expect(pressKey(document.body, 'F5', modifiers)).toBe(false);
+			expect(pressKey(document.body, 'Space', modifiers)).toBe(false);
+		}
+	});
+
+	it('takes the key before an element that stops the event can', () => {
+		const button = focused('<button type="button">Play</button>');
+		button.addEventListener('keydown', (event) => event.stopPropagation());
+
+		expect(pressKey(button, 'Space')).toBe(true);
+	});
+
+	it('stops when it is told to', () => {
+		stopCapturing();
+
+		expect(pressKey(document.body, 'Space')).toBe(false);
+		expect(pressKey(document.body, 'F5')).toBe(false);
+	});
+});

@@ -17,8 +17,8 @@ const MOUNT = uniqueMount('encoders');
 const EDITED_MOUNT = uniqueMount('encoders-edited');
 const AUTH_MOUNT = uniqueMount('encoders-auth');
 const CARD = 'li[data-encoder-id]';
-/** The time and a size that is not zero, in any unit and with a thousands separator: 512 B, 1,000 KB, 1 MB. */
-const DATA_SHOWN = /Time\s*\d\d:\d\d:\d\d\s+Data\s*[1-9][\d.,]*\s(?:B|KB|MB|GB)\b/;
+/** The time and a size that is not zero, in any unit and with a thousands separator: 512 B, 1,000 KB, 1 MB. WebDriver puts no space between the items of the line, so no word boundary after the unit. */
+const DATA_SHOWN = /Time\s*\d\d:\d\d:\d\d\s*Data\s*[1-9][\d.,]*\s(?:B|KB|MB|GB)/;
 
 await describeWithIcecast('the encoders module', (icecast) => {
 	let app: RunningApp;

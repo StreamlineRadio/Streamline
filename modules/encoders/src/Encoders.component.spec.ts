@@ -5,7 +5,8 @@ import { flushSync } from 'svelte';
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
 
 import Encoders from './Encoders.svelte';
-import { fakeHost, fieldInput, liveStatus, savedEncoder } from './fake-host';
+import { fakeHost, fieldInput, liveStatus, places, savedEncoder } from './fake-host';
+import type { EncoderFailure, EncoderStatus } from './types';
 
 async function renderWith(...saved: ReturnType<typeof savedEncoder>[]) {
 	const fake = fakeHost(saved);
@@ -322,5 +323,151 @@ describe('Encoders', () => {
 		expect(
 			await findByText('Streamline runs without audio, so no encoder can start.')
 		).toBeInTheDocument();
+	});
+});
+
+describe('the layout of the Encoders window', () => {
+	const ALL_FAILURES: EncoderFailure[] = [
+		'auth',
+		'forbidden',
+		'mountNotFound',
+		'mountInUse',
+		'serverFull',
+		'network',
+		'certificate',
+		'tls',
+		'protocol',
+		'noPassword',
+		'codec'
+	];
+
+	function find(container: HTMLElement, selector: string): HTMLElement {
+		const element = container.querySelector<HTMLElement>(selector);
+		if (!element) throw new Error(`nothing matches ${selector}`);
+		return element;
+	}
+
+	const slot = (container: HTMLElement, name: string) =>
+		find(container, `[data-encoder-id="main"] [data-slot="${name}"]`);
+
+	async function renderTwo() {
+		const view = await renderWith(
+			savedEncoder(),
+			savedEncoder({ encoderId: 'second', name: 'Second' })
+		);
+		await view.findByText('Second');
+		return view;
+	}
+
+	it('gives every card a slot for its counts and one for its message, from the start', async () => {
+		const { container } = await renderTwo();
+
+		expect(places(find(container, '[data-encoder-id="main"]'))).toEqual(
+			expect.arrayContaining([
+				expect.stringMatching(/^slot stats /),
+				expect.stringMatching(/^slot error /)
+			])
+		);
+	});
+
+	it('moves no control or slot of any card while an encoder starts, reconnects, fails and stops', async () => {
+		const { container, statuses } = await renderTwo();
+		const list = find(container, 'ul');
+		const off = places(list);
+		const steps: Array<EncoderStatus | undefined> = [
+			{ state: 'connecting', lastError: null, bitrateKbps: 128 },
+			liveStatus(),
+			liveStatus({ state: 'reconnecting', lastError: 'network' }),
+			liveStatus({ state: 'reconnecting', lastError: 'mountInUse' }),
+			liveStatus({ state: 'live', lastError: 'mountInUse' }),
+			liveStatus({ state: 'failed', lastError: 'auth' }),
+			liveStatus({ state: 'stopped', lastError: 'auth' }),
+			undefined
+		];
+
+		for (const step of steps) {
+			if (step) statuses.set('main', step);
+			else statuses.delete('main');
+			flushSync();
+
+			expect(places(list), JSON.stringify(step)).toEqual(off);
+		}
+	});
+
+	it('moves nothing when the counts get longer than they ever were', async () => {
+		const { container, statuses } = await renderTwo();
+		const list = find(container, 'ul');
+		statuses.set('main', liveStatus());
+		flushSync();
+		const short = places(list);
+
+		statuses.set(
+			'main',
+			liveStatus({
+				secondsEncoded: 360_000,
+				bytes: 1100 * 1024 ** 3,
+				listeners: 123_456,
+				dropoutsPcm: 48_000 * 12_345
+			})
+		);
+		flushSync();
+
+		expect(places(list)).toEqual(short);
+		expect(slot(container, 'stats')).toHaveAttribute('title', expect.stringContaining('100:00:00'));
+		expect(slot(container, 'stats')).toHaveAttribute('title', expect.stringContaining('123456'));
+	});
+
+	it.each(ALL_FAILURES)(
+		'keeps the full text of the %s message readable and in its slot',
+		async (failure) => {
+			const { container, statuses } = await renderTwo();
+			const list = find(container, 'ul');
+			const off = places(list);
+
+			statuses.set('main', liveStatus({ state: 'failed', lastError: failure }));
+			flushSync();
+
+			const message = slot(container, 'error');
+			expect(message.textContent?.trim()).not.toBe('');
+			expect(message).toHaveAttribute('title', message.textContent?.trim());
+			expect(places(list)).toEqual(off);
+		}
+	);
+
+	it('shows why an encoder did not start in the slot of the message, and clears it there', async () => {
+		const { container, host, findAllByTitle, statuses } = await renderTwo();
+		const list = find(container, 'ul');
+		const off = places(list);
+		host.start.mockRejectedValueOnce({ kind: 'tooMany', max: 16 });
+
+		await fireEvent.click((await findAllByTitle('Start'))[0]);
+		await waitFor(() =>
+			expect(slot(container, 'error')).toHaveTextContent('Streamline runs at most 16 encoders.')
+		);
+		expect(places(list)).toEqual(off);
+		await fireEvent.click((await findAllByTitle('Start'))[0]);
+		statuses.set('main', liveStatus({ state: 'connecting' }));
+		flushSync();
+
+		expect(slot(container, 'error').textContent?.trim()).toBe('');
+		expect(places(list)).toEqual(off);
+	});
+
+	it('moves nothing in the header when the live count comes, grows and goes', async () => {
+		const { container, statuses } = await renderTwo();
+		const header = find(container, 'ul').previousElementSibling as HTMLElement;
+		const none = places(header);
+
+		statuses.set('main', liveStatus());
+		flushSync();
+		expect(places(header)).toEqual(none);
+		statuses.set('second', liveStatus());
+		flushSync();
+		expect(places(header)).toEqual(none);
+		statuses.delete('main');
+		statuses.delete('second');
+		flushSync();
+
+		expect(places(header)).toEqual(none);
 	});
 });

@@ -62,3 +62,21 @@ export function fieldInput(container: HTMLElement, label: string): HTMLInputElem
 	if (!element) throw new Error(`no input labelled ${label}`);
 	return element;
 }
+
+/**
+ * Where each element sits in the markup, as the path of child indexes from `root`, apart from what
+ * is inside a `data-slot` or a button: a slot is where a message, a count or a badge comes and goes. jsdom has
+ * no layout, so this is what a state change can move; the e2e of the app measures the real
+ * positions. An element that is pushed along, appears or goes shows up as a difference.
+ */
+export function places(root: HTMLElement): string[] {
+	const found: string[] = [];
+	const walk = (element: Element, path: number[]) => {
+		const slot = element.getAttribute('data-slot');
+		found.push(`${slot ? `slot ${slot}` : element.tagName.toLowerCase()} ${path.join('.')}`);
+		if (slot || element.tagName === 'BUTTON') return;
+		[...element.children].forEach((child, index) => walk(child, [...path, index]));
+	};
+	[...root.children].forEach((child, index) => walk(child, [index]));
+	return found;
+}

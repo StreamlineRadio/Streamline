@@ -3,7 +3,7 @@
 //! every node runs the code it runs live.
 //!
 //! The output is the same bits on every run, as long as nothing outside the graph feeds it. A
-//! graph with a player node is only repeatable while the deck's decode thread keeps ahead of the
+//! graph with a player node is only repeatable while the deck's read-ahead keeps up with the
 //! render: `PlayerHandle::underruns` counts the blocks where it did not.
 //!
 //! The render thread's floating-point mode is the process default. If flush-to-zero or

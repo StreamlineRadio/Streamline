@@ -1772,7 +1772,8 @@ mod tests {
         let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
         for running in 1..=3 {
             deck.load(&hung);
-            wait_until(|| load_threads() == running, "the load did not start");
+            // A newer load ends the thread of one that has not opened its file yet.
+            hang.wait_for_hung_reads(running);
         }
         let refused = deck.load(&hung);
         assert_eq!(

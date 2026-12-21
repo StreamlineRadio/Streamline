@@ -54,7 +54,7 @@
 			<button
 				type="button"
 				class={[
-					'max-w-48 truncate rounded border px-3 py-1.5 focus:border-secondary-500 focus:outline-none',
+					'truncate rounded border px-3 py-1.5 focus:border-secondary-500 focus:outline-none',
 					answer.destructive
 						? 'border-danger-500 bg-danger-700 text-primary-50 hover:bg-danger-600'
 						: 'border-secondary-600 bg-secondary-700 text-primary-50 hover:bg-secondary-600'

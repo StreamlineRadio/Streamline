@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+import { startApp, type RunningApp } from './app.ts';
+import { isRecord } from './dev-inspect.ts';
+import { waitUntil } from './wait.ts';
+
+const SHELL_TIMEOUT_MS = 30_000;
+const OUTPUT_INTERFACE = 'streamline:local-output@1';
+
+/** On the null backend there is no device to play on, so these steps cover what the window does then. */
+describe('the local output on the null backend', () => {
+	let app: RunningApp;
+
+	const outputState = async (): Promise<Record<string, unknown>> => {
+		const entries = await app.inspect.call<unknown>('store_dump');
+		const entry = Array.isArray(entries)
+			? entries.find(
+					(candidate) =>
+						isRecord(candidate) &&
+						candidate.instance === 'local-output' &&
+						candidate.interface === OUTPUT_INTERFACE
+				)
+			: undefined;
+		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
+	};
+
+	const text = (testId: string) =>
+		app.ui.executeScript<string>(
+			`return document.querySelector('[data-testid="${testId}"]')?.textContent?.trim() ?? ''`
+		);
+
+	const inWindow = `document.querySelector('[data-testid="local-output-status"]').parentElement`;
+
+	const deviceList = () =>
+		app.ui.executeScript<{ disabled: boolean; options: string[] }>(
+			`const list = ${inWindow}.querySelector('select');
+			return { disabled: list.disabled, options: [...list.options].map((option) => option.textContent.trim()) };`
+		);
+
+	const engineBlocks = async () => {
+		const stats = await app.inspect.call('stats');
+		return isRecord(stats) && isRecord(stats.engine) ? Number(stats.engine.blocks) : 0;
+	};
+
+	before(
+		async () => {
+			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null' } });
+			await waitUntil(
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
+				SHELL_TIMEOUT_MS
+			);
+			await app.inspect.call('rpc', {
+				command: 'layout_save',
+				args: {
+					layout: {
+						id: 'main',
+						name: 'Main',
+						isActive: true,
+						createdAt: 0,
+						updatedAt: 0,
+						instances: [
+							{
+								id: 'local-output-a',
+								moduleId: 'streamline.local-output',
+								title: 'Local Output',
+								x: 40,
+								y: 40,
+								width: 300,
+								height: 160,
+								zIndex: 1,
+								minimized: false,
+								settingsJson: '{}'
+							}
+						]
+					}
+				}
+			});
+			await app.ui.executeScript('location.reload(); return null;');
+			await waitUntil(
+				'the local output window',
+				async () => (await text('local-output-volume')) !== '',
+				SHELL_TIMEOUT_MS
+			);
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+	});
+
+	it('shows that there is no output device, and that the stream keeps going', async () => {
+		assert.deepEqual(await outputState(), {
+			deviceId: null,
+			deviceName: null,
+			status: 'none',
+			volume: 1
+		});
+		assert.deepEqual(await deviceList(), { disabled: true, options: ['No output device'] });
+		await waitUntil(
+			'the status line',
+			async () =>
+				(await text('local-output-status')) === 'No output device. The stream keeps going.'
+		);
+		const blocks = await engineBlocks();
+		await waitUntil('the engine to go on', async () => (await engineBlocks()) > blocks + 10);
+	});
+
+	it('has no devices to list, and refuses a pick', async () => {
+		assert.deepEqual(await app.inspect.call('rpc', { command: 'output_devices' }), []);
+		await assert.rejects(
+			app.inspect.call('rpc', {
+				command: 'output_select',
+				args: { deviceId: 'pipewire:headphones' }
+			}),
+			/the null backend has no output devices/
+		);
+		assert.equal((await outputState()).status, 'none');
+	});
+
+	it('sets the volume from the slider and shows it in dB', async () => {
+		await app.ui.executeScript(
+			`const slider = ${inWindow}.querySelector('input[aria-label="Volume"]');
+			slider.value = '0.5';
+			slider.dispatchEvent(new Event('input', { bubbles: true }));
+			return null;`
+		);
+
+		await waitUntil('the volume in the store', async () => (await outputState()).volume === 0.5);
+		await waitUntil(
+			'the volume label',
+			async () => (await text('local-output-volume')) === '-6.0 dB'
+		);
+	});
+});

@@ -1,7 +1,7 @@
 //! The output sink: plays the engine's out on the output device. The render thread pushes every
-//! block it delivers into the ring of the open device while the device is the clock, and the
-//! device callback copies it out (see `device`). In Inc 1 there is one sink, and its device is
-//! the clock. `Engine::output_sink` hands out the control side.
+//! block it delivers into the ring of the open device while the device is the clock, at the
+//! sink's own volume, and the device callback copies it out (see `device`). In Inc 1 there is one
+//! sink, and its device is the clock. `Engine::output_sink` hands out the control side.
 
 use std::mem;
 use std::sync::Arc;
@@ -10,13 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rtrb::{Consumer, Producer, RingBuffer};
 use streamline_core::settings::AudioHost;
 
-use crate::Block;
 use crate::backend::Backend;
 use crate::clock::ClockState;
 use crate::device::{
     DeviceError, DeviceOutput, DeviceWriter, FoundOutput, HostFallback, find_output,
 };
+use crate::parameter::{Parameter, ParameterHandle, parameter};
 use crate::xruns::XrunCounters;
+use crate::{Block, SILENCE};
 
 /// Writers waiting for the render thread. The way back holds one more: a swap between `ready`'s
 /// collect and `send`'s push retires a writer that collect didn't see.
@@ -82,6 +83,9 @@ pub(crate) struct SinkFeed {
     retired: Producer<SinkWriter>,
     current: Option<SinkWriter>,
     counters: Arc<SinkCounters>,
+    volume: Parameter,
+    /// The block at the sink's volume, kept here so `push` never allocates.
+    scaled: Block,
 }
 
 /// The control side of the swap: sends writers and drops the ones swapped out.
@@ -89,23 +93,46 @@ pub(crate) struct SinkControl {
     writers: Producer<Option<SinkWriter>>,
     retired: Consumer<SinkWriter>,
     counters: Arc<SinkCounters>,
+    volume: OutputVolume,
+}
+
+/// The volume of what the device plays, as linear gain from 0.0 to 1.0. Setting it never locks,
+/// so it never waits for a device that opens, and the device gets it within 10 ms. A clone sets
+/// the same volume. The encoders don't get it.
+#[derive(Clone)]
+pub struct OutputVolume(ParameterHandle);
+
+impl OutputVolume {
+    /// Anything outside 0.0 to 1.0 is clamped.
+    pub fn set(&self, volume: f32) {
+        self.0.set(volume.clamp(0.0, 1.0));
+    }
+
+    /// The volume set last.
+    pub fn get(&self) -> f32 {
+        self.0.target()
+    }
 }
 
 pub(crate) fn sink_link() -> (SinkControl, SinkFeed) {
     let (writers_producer, writers_consumer) = RingBuffer::new(PENDING_WRITERS);
     let (retired_producer, retired_consumer) = RingBuffer::new(PENDING_WRITERS + 1);
     let counters = Arc::new(SinkCounters::default());
+    let (volume_handle, volume) = parameter(1.0);
     (
         SinkControl {
             writers: writers_producer,
             retired: retired_consumer,
             counters: Arc::clone(&counters),
+            volume: OutputVolume(volume_handle),
         },
         SinkFeed {
             writers: writers_consumer,
             retired: retired_producer,
             current: None,
             counters,
+            volume,
+            scaled: SILENCE,
         },
     )
 }
@@ -116,15 +143,22 @@ impl SinkFeed {
     /// before never reaches the ring of the next one. The engine only gets ahead of the device
     /// while the clock is the timer, and blocks pushed then would only pile up as latency. A block
     /// the ring has no room for is dropped and counted. The clock gets the frames the ring holds,
-    /// for the playhead.
+    /// for the playhead. The device gets the block at the sink's volume; the encoders never see
+    /// it.
     pub(crate) fn push(&mut self, block: &Block) {
         self.adopt_pending();
+        let gains = self.volume.next_block();
         if let Some(sink) = &mut self.current
             && sink
                 .clock
                 .follows_device_attached_after(sink.installed_generation)
         {
-            if sink.writer.push(block) {
+            for (scaled_channel, channel) in self.scaled.iter_mut().zip(block) {
+                for ((scaled, sample), gain) in scaled_channel.iter_mut().zip(channel).zip(&gains) {
+                    *scaled = sample * gain;
+                }
+            }
+            if sink.writer.push(&self.scaled) {
                 self.counters.dropped_blocks.fetch_add(1, Ordering::Relaxed);
             }
             sink.clock.set_queued_frames(sink.writer.queued_frames());
@@ -222,9 +256,14 @@ impl OutputSink {
     /// Plays the engine's out on a device that `find_output` found. Returns the fallback when the
     /// chosen host wasn't available and the device is on another one. The device that was open
     /// before is closed once the new one plays, and the clock moves to the new one. When this
-    /// fails, the device that was open keeps playing.
+    /// fails, the device that was open keeps playing. A device the system reported gone is
+    /// closed first: a card that is back can't open while its dead stream holds it (ALSA's
+    /// EBUSY).
     pub fn open_found(&mut self, found: FoundOutput) -> Result<Option<HostFallback>, SinkError> {
         self.control.ready()?;
+        if self.clock.is_gone() {
+            self.device.close();
+        }
         let (prepared, writer) = self.device.prepare(found)?;
         let host_fallback = prepared.host_fallback();
         // The engine gets the ring before the new device attaches: a ring only gets blocks for a
@@ -248,6 +287,11 @@ impl OutputSink {
         }
     }
 
+    /// The volume of what the device plays, which every device the sink opens gets.
+    pub fn volume(&self) -> OutputVolume {
+        self.control.volume.clone()
+    }
+
     /// The buffer size the host accepted, or `None` when it runs on the host default.
     pub fn buffer_frames(&self) -> Option<u32> {
         self.device.buffer_frames()
@@ -256,6 +300,11 @@ impl OutputSink {
     /// The id of the open device, as `list_output_devices` has it.
     pub fn device_id(&self) -> Option<&str> {
         self.device.device_id()
+    }
+
+    /// The name of the open device, as `list_output_devices` has it.
+    pub fn device_name(&self) -> Option<&str> {
+        self.device.device_name()
     }
 
     /// For fault injection: the open device fails like one that was unplugged, and the engine
@@ -283,7 +332,7 @@ mod tests {
     use crate::player::PlayerHandle;
     use crate::test_decks::{new_deck, ramp_frame, ramp_song};
     use crate::test_nodes::filled;
-    use crate::{BLOCK_FRAMES, CHANNELS};
+    use crate::{BLOCK_FRAMES, CHANNELS, SAMPLE_RATE};
     use streamline_media::DeckEvent;
 
     /// The silence a test device's ring starts with, as the real one's does.
@@ -388,6 +437,53 @@ mod tests {
             heard.iter().all(|sample| *sample == 0.5),
             "the newest block won"
         );
+    }
+
+    #[test]
+    fn the_volume_ramps_over_10_ms_and_then_scales_every_block_the_device_gets() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link();
+        let (writer, mut ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+
+        control.volume.set(0.5);
+        for _ in 0..3 {
+            feed.push(&filled(1.0));
+        }
+
+        let heard = take_all(&mut ring);
+        let left: Vec<f32> = heard.iter().step_by(CHANNELS).copied().collect();
+        assert!(left[0] < 1.0 && left[0] > 0.99, "{}", left[0]);
+        assert!(left.windows(2).all(|pair| pair[1] <= pair[0]), "a jump");
+        let ramp_frames = SAMPLE_RATE as usize / 100;
+        assert!(left[ramp_frames - 1..].iter().all(|sample| *sample == 0.5));
+        assert!(
+            heard
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| frame[0] == frame[1])
+        );
+    }
+
+    #[test]
+    fn a_volume_outside_0_to_1_is_clamped() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link();
+        let (writer, mut ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+
+        control.volume.set(3.0);
+        feed.push(&filled(0.5));
+        feed.push(&filled(0.5));
+        control.volume.set(-1.0);
+        for _ in 0..3 {
+            feed.push(&filled(0.5));
+        }
+
+        let heard = take_all(&mut ring);
+        assert!(heard.iter().all(|sample| *sample <= 0.5));
+        assert_eq!(heard[heard.len() - 1], 0.0);
     }
 
     #[test]

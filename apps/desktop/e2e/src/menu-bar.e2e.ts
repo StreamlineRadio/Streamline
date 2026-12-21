@@ -358,6 +358,83 @@ describe('the menu bar of the real app', () => {
 		});
 	});
 
+	describe('under a dialog of a module', () => {
+		const ADD_ENCODER = '[title="Add encoder"]';
+		const DIALOG = '[role="dialog"]';
+
+		const dialogIsOpen = () =>
+			run<boolean>(`return document.querySelector(arguments[0]) !== null;`, DIALOG);
+
+		const openTheDialog = async () => {
+			await run(`document.querySelector(arguments[0]).click(); return null;`, ADD_ENCODER);
+			await waitUntil('the dialog', dialogIsOpen);
+		};
+
+		const centreOfTitle = () =>
+			run<{ x: number; y: number }>(
+				`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
+				return { x: x + width / 2, y: y + height / 2 };`,
+				TITLE.view
+			);
+
+		before(async () => {
+			await showWindows(windowInstance('encoders', 20, 40));
+		});
+
+		it('is covered by the backdrop of the dialog, and does not answer a click or a key', async () => {
+			await openTheDialog();
+			await app.ui.type(`${DIALOG} input`, 'Draft');
+
+			const coveredWhenNotInert = await run<boolean>(
+				`const bar = document.querySelector(arguments[0]);
+				const { x, y, width, height } = document.querySelector(arguments[1]).getBoundingClientRect();
+				bar.inert = false;
+				const top = document.elementFromPoint(x + width / 2, y + height / 2);
+				bar.inert = true;
+				return top !== null && top.closest('[data-modal]') !== null;`,
+				BAR,
+				TITLE.view
+			);
+			await app.ui.clickAt(await centreOfTitle());
+			await run(`document.querySelector(arguments[0]).focus(); return null;`, TITLE.view);
+
+			assert.equal(coveredWhenNotInert, true);
+			assert.equal(
+				await run<boolean>(`return document.querySelector(arguments[0]).inert;`, BAR),
+				true
+			);
+			assert.equal(await hasFocus(TITLE.view), false);
+			assert.equal(await noMenuIsOpen(), true);
+			assert.equal(
+				await run<string>(`return document.querySelector(arguments[0]).value;`, `${DIALOG} input`),
+				'Draft'
+			);
+		});
+
+		it('leaves Escape to the dialog, and works again when the dialog is gone', async () => {
+			await app.ui.typeInFocused(KEYS.escape);
+
+			await waitUntil('the dialog to close', async () => !(await dialogIsOpen()));
+			assert.equal(await noMenuIsOpen(), true);
+			await app.ui.click(TITLE.view);
+			await waitUntil('the View menu', () => menuIsOpen('View'));
+			await app.ui.typeInFocused(KEYS.escape);
+			await waitUntil('the menu to close', noMenuIsOpen);
+		});
+
+		it('closes an open menu when a dialog opens, and Escape then closes only the dialog', async () => {
+			await app.ui.click(TITLE.view);
+			await waitUntil('the View menu', () => menuIsOpen('View'));
+
+			await openTheDialog();
+			await waitUntil('the menu to close', noMenuIsOpen);
+			await app.ui.typeInFocused(KEYS.escape);
+
+			await waitUntil('the dialog to close', async () => !(await dialogIsOpen()));
+			assert.equal(await noMenuIsOpen(), true);
+		});
+	});
+
 	describe('in a small window', () => {
 		before(async () => {
 			await showWindows();

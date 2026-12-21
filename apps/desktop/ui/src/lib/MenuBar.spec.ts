@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import MenuBar, { type Menu } from './MenuBar.svelte';
 
@@ -99,10 +99,11 @@ describe('MenuBar', () => {
 			);
 		});
 
-		it('lies above the module windows, and its menus open over them', async () => {
+		it('lies under the backdrop of a dialog, and its menus open over the module windows', async () => {
 			render(MenuBar, { menus: menus() });
 
-			expect(screen.getByRole('menubar')).toHaveClass('relative', 'z-40');
+			expect(screen.getByRole('menubar')).toHaveClass('relative');
+			expect(screen.getByRole('menubar')).not.toHaveClass('z-40');
 			expect(await open('File')).toHaveClass('absolute', 'top-full', 'z-40');
 		});
 	});
@@ -450,6 +451,162 @@ describe('MenuBar', () => {
 		});
 	});
 
+	describe('a dialog', () => {
+		afterEach(() =>
+			document.querySelectorAll('[data-modal]').forEach((element) => element.remove())
+		);
+
+		const dialog = () => {
+			const element = document.createElement('div');
+			element.setAttribute('data-modal', '');
+			document.body.append(element);
+			return element;
+		};
+
+		it('leaves the bar inert while it is open, and closes the menu that was open', async () => {
+			render(MenuBar, { menus: menus() });
+			await open('File');
+
+			const element = dialog();
+
+			await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument());
+			expect(screen.getByRole('menubar').inert).toBe(true);
+			element.remove();
+			await waitFor(() => expect(screen.getByRole('menubar').inert).toBe(false));
+			await open('File');
+		});
+
+		it('is inert from the start when a dialog is already open', () => {
+			const element = dialog();
+
+			render(MenuBar, { menus: menus() });
+
+			expect(screen.getByRole('menubar').inert).toBe(true);
+			element.remove();
+		});
+
+		it('leaves Escape to the dialog: the bar closes nothing', async () => {
+			render(MenuBar, { menus: menus() });
+			const element = dialog();
+			await waitFor(() => expect(screen.getByRole('menubar').inert).toBe(true));
+
+			const handled = vi.fn();
+			window.addEventListener('keydown', handled);
+			await key(document.body, 'Escape');
+			window.removeEventListener('keydown', handled);
+
+			expect(handled).toHaveBeenCalledOnce();
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			element.remove();
+		});
+	});
+
+	describe('a key held down', () => {
+		it('chooses an entry once, not again for every repeat of Enter', async () => {
+			render(MenuBar, { menus: menus() });
+			await open('File');
+			await waitFor(() => expect(item('Open')).toHaveFocus());
+
+			const notCancelled = await fireEvent.keyDown(item('Open'), { key: 'Enter', repeat: true });
+
+			expect(notCancelled).toBe(false);
+			expect(onchoose.open).not.toHaveBeenCalled();
+			expect(screen.getByRole('menu')).toBeInTheDocument();
+		});
+
+		it('opens a menu on a title once, not again for every repeat of Enter', async () => {
+			render(MenuBar, { menus: menus() });
+			title('File').focus();
+
+			await fireEvent.keyDown(title('File'), { key: 'Enter', repeat: true });
+
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		});
+	});
+
+	describe('a press on the empty part of the bar', () => {
+		it('closes the menu, and the focus goes to the title, not to the bar', async () => {
+			render(MenuBar, { menus: menus() });
+			await open('File');
+
+			const notCancelled = await fireEvent.mouseDown(screen.getByRole('menubar'));
+
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			expect(notCancelled).toBe(false);
+			expect(title('File')).toHaveFocus();
+		});
+	});
+
+	describe('the pointer of a touch screen', () => {
+		it('does not open a menu when it reaches a title: the tap that follows opens it once', async () => {
+			render(MenuBar, { menus: menus() });
+			await open('File');
+
+			await fireEvent.pointerEnter(title('View'), { pointerType: 'touch' });
+			expect(screen.getByRole('menu', { name: 'File' })).toBeInTheDocument();
+			await fireEvent.click(title('View'));
+
+			expect(await screen.findByRole('menu', { name: 'View' })).toBeInTheDocument();
+		});
+
+		it('still opens a menu when a mouse reaches a title', async () => {
+			render(MenuBar, { menus: menus() });
+			await open('File');
+
+			await fireEvent.pointerEnter(title('View'), { pointerType: 'mouse' });
+
+			expect(await screen.findByRole('menu', { name: 'View' })).toBeInTheDocument();
+		});
+	});
+
+	describe('Up and Down after a click on a line of plain information', () => {
+		it('go to the last and the first entry, as the focus is on the menu itself', async () => {
+			render(MenuBar, { menus: menus() });
+			const menu = await open('Help');
+			await fireEvent.click(item('Version 1'));
+			menu.focus();
+
+			await key(menu, 'ArrowUp');
+			expect(item('Logs')).toHaveFocus();
+
+			menu.focus();
+			await key(menu, 'ArrowDown');
+			expect(item('Docs')).toHaveFocus();
+		});
+	});
+
+	describe('a window that is resized while a menu is open', () => {
+		const wide = {
+			left: 200,
+			right: 350,
+			top: 0,
+			bottom: 100,
+			width: 150,
+			height: 100,
+			x: 200,
+			y: 0
+		};
+
+		it('places the menu again', async () => {
+			const innerWidth = vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1000);
+			vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue({
+				...wide,
+				toJSON: () => ({})
+			});
+			render(MenuBar, { menus: menus() });
+			const menu = await open('File');
+			expect(menu.style.translate).toBe('');
+
+			innerWidth.mockReturnValue(300);
+			await fireEvent(window, new Event('resize'));
+
+			await waitFor(() => expect(menu.style.translate).toBe('-58px'));
+			innerWidth.mockReturnValue(1000);
+			await fireEvent(window, new Event('resize'));
+			await waitFor(() => expect(menu.style.translate).toBe(''));
+		});
+	});
+
 	describe('a submenu', () => {
 		const settings = (): Menu[] => [
 			{
@@ -599,6 +756,31 @@ describe('MenuBar', () => {
 			expect(one).toHaveFocus();
 			await key(one, 'End');
 			expect(two).toHaveFocus();
+		});
+
+		it('closes only itself on Left when the pointer opened it and the focus is still on its entry', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.pointerEnter(parent());
+			await submenu();
+
+			await key(parent(), 'ArrowLeft');
+
+			expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument();
+			expect(screen.getByRole('menu', { name: 'Settings' })).toBeInTheDocument();
+			expect(parent()).toHaveFocus();
+		});
+
+		it('puts its radio entries in a group with the name of the submenu', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.click(parent());
+			await submenu();
+
+			const group = screen.getByRole('group', { name: 'Host' });
+
+			expect(within(group).getAllByRole('menuitemradio')).toHaveLength(2);
+			expect(within(group).queryByRole('menuitem', { name: 'Hint' })).not.toBeInTheDocument();
 		});
 
 		it('opens when the pointer moves onto its entry, without taking the focus', async () => {

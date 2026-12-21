@@ -112,6 +112,24 @@ export class Session {
 		});
 	}
 
+	/** Presses and releases the left mouse button once at `at`, in viewport pixels. */
+	async clickAt(at: { x: number; y: number }): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'pointer',
+					id: 'mouse',
+					parameters: { pointerType: 'mouse' },
+					actions: [
+						{ type: 'pointerMove', duration: 0, x: Math.round(at.x), y: Math.round(at.y) },
+						{ type: 'pointerDown', button: 0 },
+						{ type: 'pointerUp', button: 0 }
+					]
+				}
+			]
+		});
+	}
+
 	/** Presses and releases the left mouse button twice at `at`, in viewport pixels. */
 	async doubleClick(at: { x: number; y: number }): Promise<void> {
 		const click = [

@@ -35,12 +35,25 @@
 
 	const ROLES = { action: 'menuitem', radio: 'menuitemradio', check: 'menuitemcheckbox' } as const;
 
+	/** Pointers that point from afar: a touch has no hover, and the tap that follows does the opening. */
+	const POINTERS_WITHOUT_HOVER = ['touch', 'pen'];
+
 	let barElement = $state<HTMLElement>();
 	let openId = $state<string>();
 	let openSubmenuId = $state<string>();
 	let lastFocusedId = $state<string>();
+	let dialogOpen = $state(hasDialog());
+	let viewport = $state(measureViewport());
 
 	const tabStopId = $derived(menus.find((menu) => menu.id === lastFocusedId)?.id ?? menus[0]?.id);
+
+	function hasDialog() {
+		return document.querySelector('[data-modal]') !== null;
+	}
+
+	function measureViewport() {
+		return { width: window.innerWidth, height: window.innerHeight };
+	}
 
 	const domId = (...parts: string[]) => [barId, ...parts].join('-');
 	const titleOf = (menuId: string) =>
@@ -113,8 +126,10 @@
 		const inSubmenu = target.closest('[role="menu"]')?.getAttribute('data-level') === 'sub';
 		const entries = entriesIn(target.closest('[role="menu"]'));
 		const position = entries.indexOf(document.activeElement as HTMLElement);
-		const nextEntry = (step: number) =>
-			entries[(position + step + entries.length) % entries.length];
+		const nextEntry = (step: 1 | -1) => {
+			if (position === -1) return step === 1 ? entries[0] : entries.at(-1);
+			return entries[(position + step + entries.length) % entries.length];
+		};
 
 		switch (event.key) {
 			case 'ArrowRight':
@@ -122,7 +137,8 @@
 				else goTo(neighbour(menuId, 1));
 				break;
 			case 'ArrowLeft':
-				if (inSubmenu) closeSubmenu(true);
+				if (inSubmenu || target.matches('[data-submenu-parent][aria-expanded="true"]'))
+					closeSubmenu(true);
 				else goTo(neighbour(menuId, -1));
 				break;
 			case 'ArrowDown':
@@ -142,6 +158,7 @@
 				else entries.at(-1)?.focus();
 				break;
 			case 'Enter':
+				if (event.repeat) break;
 				if (onTitle) open(menuId, 'first');
 				else if (target.matches('button')) target.click();
 				else return;
@@ -168,23 +185,49 @@
 	}
 
 	function handleWindowMousedown(event: MouseEvent) {
-		if (openId === undefined || barElement?.contains(event.target as Node)) return;
+		const target = event.target as HTMLElement;
+		if (target === barElement) {
+			event.preventDefault();
+			close();
+		} else if (!target.closest('[data-menu]')) {
+			openId = undefined;
+			openSubmenuId = undefined;
+		}
+	}
+
+	/** A dialog takes the whole window: the bar closes its menu and can't be used until the dialog is gone. */
+	function syncDialog() {
+		dialogOpen = hasDialog();
+		if (!dialogOpen) return;
 		openId = undefined;
 		openSubmenuId = undefined;
 	}
 
-	function hover(menuId: string) {
+	$effect(() => {
+		const observer = new MutationObserver(syncDialog);
+		observer.observe(document.body, { childList: true, subtree: true });
+		return () => observer.disconnect();
+	});
+
+	function hover(event: PointerEvent, menuId: string) {
+		if (POINTERS_WITHOUT_HOVER.includes(event.pointerType)) return;
 		if (openId !== undefined && openId !== menuId) open(menuId, 'title');
 	}
 
+	function hoverSubmenuParent(event: PointerEvent, entry: MenuEntry) {
+		if (!POINTERS_WITHOUT_HOVER.includes(event.pointerType)) openSubmenuOf(entry, false);
+	}
+
 	/** Leaving the entry of a submenu for the submenu doesn't close it. Only another entry of the menu does. */
-	function hoverEntryWithoutSubmenu() {
+	function hoverEntryWithoutSubmenu(event: PointerEvent) {
+		if (POINTERS_WITHOUT_HOVER.includes(event.pointerType)) return;
 		closeSubmenu(openSubmenuElement()?.contains(document.activeElement) ?? false);
 	}
 
 	/** A menu that reaches past the right edge of a small window moves left, and never grows past it. */
 	function keepInView(menuElement: HTMLElement) {
-		const overflow = menuElement.getBoundingClientRect().right - (window.innerWidth - MARGIN);
+		menuElement.style.translate = '';
+		const overflow = menuElement.getBoundingClientRect().right - (viewport.width - MARGIN);
 		if (overflow > 0) menuElement.style.translate = `${-overflow}px`;
 	}
 
@@ -196,10 +239,10 @@
 			if (!origin || !anchor) return;
 			const { width, height } = submenuElement.getBoundingClientRect();
 			let left = anchor.right;
-			if (left + width > window.innerWidth - MARGIN) left = Math.max(MARGIN, anchor.left - width);
+			if (left + width > viewport.width - MARGIN) left = Math.max(MARGIN, anchor.left - width);
 			const top = Math.max(
 				MARGIN,
-				Math.min(anchor.top - MENU_PADDING, window.innerHeight - MARGIN - height)
+				Math.min(anchor.top - MENU_PADDING, viewport.height - MARGIN - height)
 			);
 			submenuElement.style.left = `${left - origin.left}px`;
 			submenuElement.style.top = `${top - origin.top}px`;
@@ -259,14 +302,19 @@
 	{/if}
 {/snippet}
 
-<svelte:window onkeydown={handleWindowKeydown} onmousedown={handleWindowMousedown} />
+<svelte:window
+	onkeydown={handleWindowKeydown}
+	onmousedown={handleWindowMousedown}
+	onresize={() => (viewport = measureViewport())}
+/>
 
 <div
 	bind:this={barElement}
 	role="menubar"
 	tabindex="-1"
 	aria-label={m.menu_bar()}
-	class="relative z-40 flex shrink-0 items-center gap-1 border-b border-primary-800 px-2 py-0.5 focus:outline-none"
+	inert={dialogOpen}
+	class="relative flex shrink-0 items-center gap-1 border-b border-primary-800 px-2 py-0.5 focus:outline-none"
 	onkeydown={handleKeydown}
 	onfocusin={handleFocusin}
 >
@@ -283,7 +331,7 @@
 				tabindex={menu.id === tabStopId ? 0 : -1}
 				class="rounded px-2 py-1 text-xs text-primary-200 hover:bg-primary-800 hover:text-primary-50 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none aria-expanded:bg-primary-800 aria-expanded:text-primary-50"
 				onclick={() => (openId === menu.id ? close() : open(menu.id, 'first'))}
-				onpointerenter={() => hover(menu.id)}
+				onpointerenter={(event) => hover(event, menu.id)}
 			>
 				{menu.label}
 			</button>
@@ -314,7 +362,7 @@
 								data-testid="menu-{menu.id}-{entry.id}"
 								class="flex w-full items-center justify-between gap-4 px-3 py-1.5 text-left text-xs text-primary-100 hover:bg-primary-800 focus:bg-primary-800 focus:outline-none disabled:text-primary-500 disabled:hover:bg-transparent aria-expanded:bg-primary-800"
 								onclick={() => openSubmenuOf(entry, true)}
-								onpointerenter={() => openSubmenuOf(entry, false)}
+								onpointerenter={(event) => hoverSubmenuParent(event, entry)}
 							>
 								{entry.label}
 								<svg viewBox="0 0 16 16" class="size-3 shrink-0" aria-hidden="true">
@@ -337,7 +385,12 @@
 							class="absolute {MENU_CLASS}"
 							{@attach placeSubmenu(entry.id)}
 						>
-							{#each entry.entries as subEntry (subEntry.id)}
+							<div role="group" aria-label={entry.label}>
+								{#each entry.entries.filter((subEntry) => subEntry.kind === 'radio') as subEntry (subEntry.id)}
+									{@render leaf(subEntry, `menu-${menu.id}-${entry.id}-${subEntry.id}`, true)}
+								{/each}
+							</div>
+							{#each entry.entries.filter((subEntry) => subEntry.kind !== 'radio') as subEntry (subEntry.id)}
 								{@render leaf(subEntry, `menu-${menu.id}-${entry.id}-${subEntry.id}`, true)}
 							{/each}
 						</div>

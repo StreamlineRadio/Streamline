@@ -18,5 +18,59 @@
 	"combo_field_toggle_options": "Toggle options",
 	"folder_field_browse": "Browse",
 	"folder_field_none_selected": "(none selected)",
-	"filename_field_placeholder": "recording"
+	"filename_field_placeholder": "recording",
+	"status_bar_master_level": "Master level",
+	"status_bar_level_db": "{decibels} dB",
+	"status_bar_render_load": "Load: {percent}%",
+	"status_bar_warning": "Something went wrong in the last 60 seconds",
+	"status_bar_problem_late_blocks": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} late audio block",
+				"countPlural=*": "{count} late audio blocks"
+			}
+		}
+	],
+	"status_bar_problem_device_underruns": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} output underrun",
+				"countPlural=*": "{count} output underruns"
+			}
+		}
+	],
+	"status_bar_problem_encoder_dropouts_pcm": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} audio frame dropped by an encoder",
+				"countPlural=*": "{count} audio frames dropped by an encoder"
+			}
+		}
+	],
+	"status_bar_problem_encoder_dropouts_net": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} byte dropped on the way to a server",
+				"countPlural=*": "{count} bytes dropped on the way to a server"
+			}
+		}
+	],
+	"status_bar_problem_buffering_events": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} stream outage that skipped audio",
+				"countPlural=*": "{count} stream outages that skipped audio"
+			}
+		}
+	]
 }

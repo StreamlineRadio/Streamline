@@ -14,9 +14,10 @@ use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::io::MediaSource;
 
 use crate::engine_format::ToEngineFormat;
+use crate::metadata::metadata_of;
 use crate::read_gate::DeckBusy;
 use crate::source::{Source, packet_error};
-use crate::{ENGINE_SAMPLE_RATE, LoadError, ReadGate, SeekPoints};
+use crate::{ENGINE_SAMPLE_RATE, LoadError, Metadata, ReadGate, SeekPoints};
 
 /// Audio a load decodes before the deck is ready: 100 ms (SPK-06).
 pub const READY_FRAMES: usize = 4_800;
@@ -49,6 +50,8 @@ pub enum DeckEvent {
         path: PathBuf,
         /// `None` when the file doesn't say, such as an MP3 without a LAME or Xing tag.
         duration: Option<Duration>,
+        /// The tags of the file, for a [`Deck::load_with_metadata`].
+        metadata: Option<Metadata>,
     },
     /// The file didn't load, and the deck is as it was: a song that was playing plays on. A file
     /// that goes bad after it loaded isn't reported: a damaged packet is skipped, and a file that
@@ -80,12 +83,19 @@ pub enum SeekMode {
 type Opener = Arc<dyn Fn(&Path) -> io::Result<Box<dyn MediaSource>> + Send + Sync>;
 
 /// What the limit of a load goes by. The tests have one that they move by hand.
-type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 enum Command {
-    Load(u64, PathBuf, Option<Arc<SeekPoints>>),
+    Load(Load),
     Seek(Seek),
     Stop,
+}
+
+struct Load {
+    load_id: u64,
+    path: PathBuf,
+    seek_points: Option<Arc<SeekPoints>>,
+    with_metadata: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -147,10 +157,15 @@ impl Deck {
     /// Starts the deck's thread. A load or seek holds `read_gate` busy until it has decoded
     /// its first 100 ms, so background reads wait.
     pub fn new(read_gate: Arc<ReadGate>) -> io::Result<(Deck, DeckOutput)> {
+        Deck::with_clock(read_gate, Arc::new(Instant::now))
+    }
+
+    /// Like [`Deck::new`], with another clock for the limit of a load.
+    pub fn with_clock(read_gate: Arc<ReadGate>, clock: Clock) -> io::Result<(Deck, DeckOutput)> {
         Deck::with_opener(
             read_gate,
             Arc::new(|path| Ok(Box::new(File::open(path)?))),
-            Arc::new(Instant::now),
+            clock,
         )
     }
 
@@ -204,7 +219,13 @@ impl Deck {
     /// the song it has until the new one is ready, and keeps it when the load fails. A load whose
     /// file hangs fails after 10 s.
     pub fn load(&self, path: impl Into<PathBuf>) -> u64 {
-        self.send_load(path.into(), None)
+        self.send_load(path.into(), None, false)
+    }
+
+    /// Like [`Deck::load`], and reads the tags of the file, which come with [`DeckEvent::Loaded`].
+    /// The 10 s are for the tags and the song together.
+    pub fn load_with_metadata(&self, path: impl Into<PathBuf>) -> u64 {
+        self.send_load(path.into(), None, true)
     }
 
     /// Like [`Deck::load`], and exact seeks in the song start from the seek points that the
@@ -216,12 +237,22 @@ impl Deck {
         path: impl Into<PathBuf>,
         seek_points: Arc<SeekPoints>,
     ) -> u64 {
-        self.send_load(path.into(), Some(seek_points))
+        self.send_load(path.into(), Some(seek_points), false)
     }
 
-    fn send_load(&self, path: PathBuf, seek_points: Option<Arc<SeekPoints>>) -> u64 {
+    fn send_load(
+        &self,
+        path: PathBuf,
+        seek_points: Option<Arc<SeekPoints>>,
+        with_metadata: bool,
+    ) -> u64 {
         let load_id = self.loads_started.fetch_add(1, Ordering::Relaxed) + 1;
-        self.send(Command::Load(load_id, path, seek_points));
+        self.send(Command::Load(Load {
+            load_id,
+            path,
+            seek_points,
+            with_metadata,
+        }));
         load_id
     }
 
@@ -585,7 +616,7 @@ struct DeckThread {
 /// The commands still to run: the latest load, and the latest seek after it.
 #[derive(Default)]
 struct Queued {
-    load: Option<(u64, PathBuf, Option<Arc<SeekPoints>>)>,
+    load: Option<Load>,
     seek: Option<Seek>,
     stop: bool,
 }
@@ -593,8 +624,8 @@ struct Queued {
 impl Queued {
     fn add(&mut self, command: Command) {
         match command {
-            Command::Load(load_id, path, seek_points) => {
-                self.load = Some((load_id, path, seek_points));
+            Command::Load(load) => {
+                self.load = Some(load);
                 // A seek for the newest load sent before this one was for the old song.
                 self.seek = self.seek.filter(|seek| seek.load_id.is_some());
             }
@@ -614,7 +645,7 @@ impl DeckThread {
         raise_above_normal(DECK_THREAD);
         while !self.queued.stop {
             match self.queued.load.take() {
-                Some((load_id, path, seek_points)) => self.load(load_id, path, seek_points),
+                Some(load) => self.load(load),
                 None => self.play_on(),
             }
         }
@@ -651,10 +682,13 @@ impl DeckThread {
         }
     }
 
-    fn load(&mut self, load_id: u64, path: PathBuf, seek_points: Option<Arc<SeekPoints>>) {
+    fn load(&mut self, load: Load) {
+        let gives_up_at = (self.clock)() + LOAD_LIMIT;
         let deck_busy = self.read_gate.deck_busy();
         self.shared.loading.store(true, Ordering::Release);
-        let (next, first) = match self.start(load_id, &path, seek_points) {
+        let load_id = load.load_id;
+        let path = load.path.clone();
+        let (next, first, metadata) = match self.start(load, gives_up_at) {
             Some(Ok(started)) => started,
             None => {
                 self.shared.loading.store(false, Ordering::Release);
@@ -695,6 +729,7 @@ impl DeckThread {
                 load_id,
                 path,
                 duration,
+                metadata,
             });
         }
     }
@@ -702,33 +737,31 @@ impl DeckThread {
     /// Opens the file and decodes its first 100 ms on a thread of its own, which goes on as the
     /// thread of the song, and keeps the old song going meanwhile: a file that hangs, such as one
     /// on a share that doesn't answer, mustn't silence it. `None` when a newer load or a stop
-    /// cancelled the load. A load that takes longer than the limit fails. A thread that hangs in a
+    /// cancelled the load. A load that is not ready at `gives_up_at` fails. A thread that hangs in a
     /// read is left to end when the read does, and while `MAX_LOAD_THREADS` run, a load fails at
     /// once.
     fn start(
         &mut self,
-        load_id: u64,
-        path: &Path,
-        seek_points: Option<Arc<SeekPoints>>,
-    ) -> Option<Result<(Playing, Vec<f32>), LoadError>> {
+        load: Load,
+        gives_up_at: Instant,
+    ) -> Option<Result<Started<Playing>, LoadError>> {
         if self.shared.load_threads.load(Ordering::Relaxed) >= MAX_LOAD_THREADS {
             return Some(Err(LoadError::Io(io::ErrorKind::ResourceBusy)));
         }
-        let gives_up_at = (self.clock)() + LOAD_LIMIT;
         let counted = LoadThread::count(&self.shared);
         let cancelled = Arc::new(AtomicBool::new(false));
         let (answer, started) = mpsc::sync_channel(1);
         let opener = Arc::clone(&self.opener);
-        let path = path.to_path_buf();
+        let load_id = load.load_id;
         let load_cancelled = Arc::clone(&cancelled);
         let deck_thread = thread::current();
         let spawned = thread::Builder::new()
             .name(SONG_THREAD.into())
             .spawn(move || {
-                let started = decode_start(&opener, path, seek_points, &load_cancelled);
+                let started = decode_start(&opener, load, &load_cancelled);
                 // Before the answer, so the next load never counts a thread that has answered.
                 drop(counted);
-                let (song, first) = match started {
+                let (song, first, metadata) = match started {
                     Ok(Some(started)) => started,
                     Ok(None) => return,
                     Err(reason) => {
@@ -748,7 +781,7 @@ impl DeckThread {
                     answers: answered,
                     reading: None,
                 };
-                let _ = answer.send(Ok((playing, first)));
+                let _ = answer.send(Ok((playing, first, metadata)));
                 deck_thread.unpark();
                 song.answer_reads(&asked, &answers, &opener, &deck_thread);
             });
@@ -958,17 +991,26 @@ impl Drop for LoadThread {
     }
 }
 
-/// Opens the file and decodes its first 100 ms. `None` once the load is cancelled.
+/// The song, its first 100 ms, and its tags when the load asked for them.
+type Started<T> = (T, Vec<f32>, Option<Metadata>);
+
+/// Reads the tags when the load asks for them, opens the file and decodes its first 100 ms. `None`
+/// once the load is cancelled.
 fn decode_start(
     opener: &Opener,
-    path: PathBuf,
-    seek_points: Option<Arc<SeekPoints>>,
+    load: Load,
     cancelled: &AtomicBool,
-) -> Result<Option<(SongFile, Vec<f32>)>, LoadError> {
-    let source = open(opener, &path)?;
+) -> Result<Option<Started<SongFile>>, LoadError> {
+    let metadata = load
+        .with_metadata
+        .then(|| metadata_of(&load.path, opener(&load.path)));
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let source = open(opener, &load.path)?;
     let mut song = SongFile {
-        path,
-        seek_points,
+        path: load.path,
+        seek_points: load.seek_points,
         converter: ToEngineFormat::new(source.sample_rate),
         source,
         decoded_all: false,
@@ -983,7 +1025,7 @@ fn decode_start(
     if first.is_empty() {
         return Err(song.read_error.unwrap_or(LoadError::NoAudio));
     }
-    Ok(Some((song, first)))
+    Ok(Some((song, first, metadata)))
 }
 
 fn open(opener: &Opener, path: &Path) -> Result<Source, LoadError> {
@@ -995,6 +1037,7 @@ fn open(opener: &Opener, path: &Path) -> Result<Source, LoadError> {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Seek, SeekFrom};
+    use std::sync::Mutex;
 
     use super::*;
 
@@ -1194,11 +1237,25 @@ mod tests {
     }
 
     impl Hang {
+        fn new() -> Self {
+            Self {
+                stalled: Arc::new(AtomicBool::new(true)),
+                waiting: Arc::default(),
+                clock_ms: Arc::default(),
+            }
+        }
+
         fn wait_for_hung_reads(&self, count: usize) {
             wait_until(
                 || self.waiting.load(Ordering::Relaxed) == count,
                 "the reads that hang are not the expected number",
             );
+        }
+
+        fn clock(&self) -> Clock {
+            let clock_ms = Arc::clone(&self.clock_ms);
+            let start = Instant::now();
+            Arc::new(move || start + Duration::from_millis(clock_ms.load(Ordering::Relaxed)))
         }
 
         fn pass(&self, time: Duration) {
@@ -1217,17 +1274,9 @@ mod tests {
     /// `Hang` is dropped, files whose name starts with "slow" through a `SlowFile`, and the others
     /// as they are.
     fn deck_with_hung_files(delay: Duration) -> (Deck, DeckOutput, Hang) {
-        let hang = Hang {
-            stalled: Arc::new(AtomicBool::new(true)),
-            waiting: Arc::default(),
-            clock_ms: Arc::default(),
-        };
+        let hang = Hang::new();
         let stalled = Arc::clone(&hang.stalled);
         let waiting = Arc::clone(&hang.waiting);
-        let clock_ms = Arc::clone(&hang.clock_ms);
-        let start = Instant::now();
-        let clock =
-            Arc::new(move || start + Duration::from_millis(clock_ms.load(Ordering::Relaxed)));
         let opener: Opener = Arc::new(move |path| {
             let file = File::open(path)?;
             let name = path.file_name().unwrap().to_string_lossy();
@@ -1243,7 +1292,8 @@ mod tests {
                 Ok(Box::new(file))
             }
         });
-        let (deck, output) = Deck::with_opener(Arc::new(ReadGate::new()), opener, clock).unwrap();
+        let (deck, output) =
+            Deck::with_opener(Arc::new(ReadGate::new()), opener, hang.clock()).unwrap();
         (deck, output, hang)
     }
 
@@ -1867,6 +1917,63 @@ mod tests {
             next_event(&deck, &mut output),
             DeckEvent::Loaded { load_id, .. } if load_id == fine_load
         ));
+    }
+
+    #[test]
+    fn a_load_whose_tags_hang_gives_up_and_counts_like_any_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
+        let (deck, mut output, hang, _) = play_with_hung_files(directory.path());
+        let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
+
+        let hung_load = deck.load_with_metadata(&hung);
+        hang.wait_for_hung_reads(1);
+        hang.pass(LOAD_LIMIT);
+        assert_eq!(next_event(&deck, &mut output), gave_up(hung_load, &hung));
+        assert_eq!(load_threads(), 1);
+
+        drop(hang);
+        wait_until(|| load_threads() == 0, "the load thread did not end");
+        thread::sleep(Duration::from_millis(50));
+        output.sync();
+        assert!(deck.events().try_recv().is_err());
+        assert!(deck.is_ready());
+        let mut block = [0.0; 2 * 256];
+        assert_eq!(output.read(&mut block), 256);
+        assert_eq!(output.position(), 256);
+    }
+
+    #[test]
+    fn the_tags_and_the_song_have_one_limit_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "flac.flac", "song.flac");
+        let hang = Hang::new();
+        // The tags and the song each open the file, which hangs until the test lets it go on.
+        let (go_on, may_go_on) = mpsc::channel::<()>();
+        let may_go_on = Mutex::new(may_go_on);
+        let waiting = Arc::clone(&hang.waiting);
+        let (deck, mut output) = Deck::with_opener(
+            Arc::new(ReadGate::new()),
+            Arc::new(move |path| {
+                waiting.fetch_add(1, Ordering::Relaxed);
+                let _ = may_go_on.lock().unwrap().recv();
+                Ok(Box::new(File::open(path)?))
+            }),
+            hang.clock(),
+        )
+        .unwrap();
+
+        let load = deck.load_with_metadata(&song);
+        hang.wait_for_hung_reads(1);
+        hang.pass(Duration::from_secs(6));
+        go_on.send(()).unwrap();
+        hang.wait_for_hung_reads(2);
+        hang.pass(LOAD_LIMIT - Duration::from_secs(6) - Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(50));
+        assert!(deck.events().try_recv().is_err(), "it gave up too early");
+
+        hang.pass(Duration::from_millis(1));
+        assert_eq!(next_event(&deck, &mut output), gave_up(load, &song));
     }
 
     #[test]

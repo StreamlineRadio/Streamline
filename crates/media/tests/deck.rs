@@ -256,6 +256,30 @@ fn a_file_without_audio_fails_to_load() {
 }
 
 #[test]
+fn only_a_load_with_metadata_carries_the_tags_of_the_file() {
+    let (deck, mut output) = new_deck();
+    let song = fixture("mp3-cbr-art.mp3");
+
+    deck.load(&song);
+    let event = next_event(&deck, &mut output);
+    assert!(
+        matches!(event, DeckEvent::Loaded { metadata: None, .. }),
+        "{event:?}"
+    );
+
+    let load = deck.load_with_metadata(&song);
+    let event = next_event(&deck, &mut output);
+    let DeckEvent::Loaded {
+        load_id, metadata, ..
+    } = event
+    else {
+        panic!("expected the song to load, got {event:?}");
+    };
+    assert_eq!(load_id, load);
+    assert_eq!(metadata, Some(read_metadata(&song)));
+}
+
+#[test]
 fn a_guessed_mp3_duration_is_not_reported() {
     let (deck, mut output) = new_deck();
     for (name, has_duration) in [("mp3-vbr-notoc.mp3", false), ("mp3-vbr-xing.mp3", true)] {

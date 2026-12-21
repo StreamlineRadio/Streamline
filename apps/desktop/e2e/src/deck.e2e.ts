@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { promisify } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { silentWav } from './silent-wav.ts';
@@ -9,9 +11,34 @@ import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const STATE_TIMEOUT_MS = 10_000;
+const DRAG_TRIES = 3;
+const DRAG_TIMEOUT_MS = 2_000;
+const LONG_SONG_SECONDS = 60;
 const DECK_INTERFACE = 'streamline:deck@1';
 const SONG_SECONDS = 30;
 const FADE_OUT_SECONDS = 3;
+const SEEK_BAR = 'input[aria-label="Position in the song"]';
+/** The values WebDriver gives these keys. */
+const KEYS = {
+	left: '\uE012',
+	right: '\uE014',
+	shift: '\uE008',
+	control: '\uE009',
+	alt: '\uE00A',
+	releaseModifiers: '\uE000'
+};
+const KEY_SEEK_SECONDS = 5;
+const KEY_SEEK_FINE_SECONDS = 1;
+const KEY_SEEK_COARSE_SECONDS = 30;
+const KEY_SEEK_SONG_SECONDS = 14;
+/** Long enough for two seeks of 30 seconds and a third that stops at the end. */
+const KEY_SEEK_LONG_SONG_SECONDS = 70;
+/** How far from where a seek was asked the deck may be, in seconds, to be there. */
+const SEEK_TOLERANCE = 0.15;
+/** A seek of a playing deck lands a moment after the deck's position was read, so it can land a little short. */
+const SEEK_PLAYING_SLACK = 0.5;
+/** Shorter than the time the song needs to play 5 seconds on its own. */
+const SEEK_PLAYING_TIMEOUT_MS = 2_000;
 
 /** The text of a time display, such as `-0:02.6`, in seconds. */
 const seconds = (display: string): number => {
@@ -127,18 +154,22 @@ describe('the deck in the app', () => {
 		await app?.stop();
 	});
 
-	const volumeTrack = async () => {
+	const sliderTrack = async (label: string) => {
 		const track = await app.ui.executeScript<{
 			x: number;
 			y: number;
 			width: number;
 			height: number;
 		}>(
-			`const { x, y, width, height } = document.querySelector('input[aria-label="Volume"]').getBoundingClientRect();
-			return { x, y, width, height };`
+			`const slider = document.querySelector('input[aria-label="' + arguments[0] + '"]');
+			const { x, y, width, height } = slider.getBoundingClientRect();
+			return { x, y, width, height };`,
+			label
 		);
 		return { ...track, middle: { x: track.x + track.width / 2, y: track.y + track.height / 2 } };
 	};
+
+	const volumeTrack = () => sliderTrack('Volume');
 
 	/**
 	 * Drags the fader to about -10 dB. When another window opens or closes, the app can get an event
@@ -257,6 +288,63 @@ describe('the deck in the app', () => {
 		});
 	});
 
+	/** Drags the position to the middle of the song, again when the real mouse pointer got in between. */
+	const dragPositionToTheMiddle = async () => {
+		for (let tries = 1; ; tries++) {
+			const { x, middle } = await sliderTrack('Position in the song');
+			await app.ui.drag({ x: x + 8, y: middle.y }, middle);
+			try {
+				return await waitUntil(
+					'the song to go to its middle',
+					async () => {
+						const { position } = await deckState();
+						return Math.abs(Number(position) - LONG_SONG_SECONDS / 2) < 5;
+					},
+					DRAG_TIMEOUT_MS
+				);
+			} catch (err) {
+				if (tries === DRAG_TRIES) throw err;
+			}
+		}
+	};
+
+	it(
+		'moves the playing song with the slider while the next song hangs in its load',
+		{ skip: process.platform === 'win32' && 'a file that hangs is a named pipe here' },
+		async () => {
+			await loadFile(await dropSong('long.wav', LONG_SONG_SECONDS), true);
+			await waitUntil('the long song to play', () => isPlayingSong('long'));
+			// A library song, so only the deck reads its file: nothing but a write opens the pipe.
+			const hung = await dropSong('hung.wav', 1);
+			await app.inspect.call('rpc', {
+				command: 'library_add',
+				args: { paths: [hung], beforeEntryId: null }
+			});
+			await waitUntil('the song in the library', async () => {
+				const songs = await app.inspect.call<{ total: number }>('rpc', {
+					command: 'library_page',
+					args: { text: 'hung', offset: 0 }
+				});
+				return songs.total === 1;
+			});
+			await rm(hung);
+			await promisify(execFile)('mkfifo', [hung]);
+
+			await loadFile(hung, true);
+			await waitUntil('the load', async () => (await deckState()).isReady === false);
+			await dragPositionToTheMiddle();
+
+			await waitForText('deck-position', /^\s*0:[23]\d\.\d\s*$/);
+			assert.equal((await deckState()).isReady, false, 'the load no longer hangs');
+			assert.ok(await isPlayingSong('long'));
+
+			await writeFile(hung, '');
+			await waitUntil('the load to fail', async () => (await alertText()).includes('hung.wav'));
+			assert.ok(await isPlayingSong('long'));
+			assert.ok(Number((await deckState()).position) >= LONG_SONG_SECONDS / 2 - 5);
+		}
+	);
+
 	it('plays a song loaded to play now onto a paused deck at once', async () => {
 		await clickButton('Pause');
 		await waitUntil('the deck to pause', async () => (await deckState()).isPlaying === false);
@@ -277,5 +365,116 @@ describe('the deck in the app', () => {
 		await loadFile(await dropSong('fourth.wav', SONG_SECONDS), true);
 
 		await waitUntil('the fourth song to play', () => isPlayingSong('fourth'));
+	});
+
+	describe('the arrow keys on the seek bar', () => {
+		const position = async () => Number((await deckState()).position);
+
+		/** Presses the key on the seek bar, and waits until the deck has gone to `expected`. */
+		const pressAndWaitFor = async (key: string, expected: number) => {
+			await app.ui.type(SEEK_BAR, key);
+			await waitUntil(
+				`the deck to be at ${expected} s`,
+				async () => Math.abs((await position()) - expected) < SEEK_TOLERANCE
+			);
+		};
+
+		before(async () => {
+			await clickButton('Pause');
+			await waitUntil('the deck to pause', async () => (await deckState()).isPlaying === false);
+			await loadFile(await dropSong('seek-keys.wav', KEY_SEEK_SONG_SECONDS), false);
+			await waitUntil('the song for the keys', async () => (await currentTitle()) === 'seek-keys');
+			assert.equal(await position(), 0);
+		});
+
+		it('seeks 5 seconds on with ArrowRight and stops at the end of the song', async () => {
+			await pressAndWaitFor(KEYS.right, KEY_SEEK_SECONDS);
+			await waitForText('deck-position', /^0:05\.0$/);
+			await pressAndWaitFor(KEYS.right, 2 * KEY_SEEK_SECONDS);
+			await pressAndWaitFor(KEYS.right, KEY_SEEK_SONG_SECONDS);
+
+			assert.equal((await deckState()).isPlaying, false);
+			assert.equal(await currentTitle(), 'seek-keys');
+		});
+
+		it('seeks 5 seconds back with ArrowLeft and stops at the start of the song', async () => {
+			await pressAndWaitFor(KEYS.left, KEY_SEEK_SONG_SECONDS - KEY_SEEK_SECONDS);
+			await pressAndWaitFor(KEYS.left, KEY_SEEK_SONG_SECONDS - 2 * KEY_SEEK_SECONDS);
+			await pressAndWaitFor(KEYS.left, 0);
+
+			assert.equal((await deckState()).isPlaying, false);
+		});
+
+		it('keeps the role, the minimum, the maximum and the value of the slider', async () => {
+			await pressAndWaitFor(KEYS.right, KEY_SEEK_SECONDS);
+
+			const slider = await app.ui.executeScript<Record<string, string>>(
+				`const bar = document.querySelector(arguments[0]);
+				return { type: bar.type, min: bar.min, max: bar.max, value: bar.value };`,
+				SEEK_BAR
+			);
+			assert.deepEqual(
+				{ type: slider.type, min: slider.min, max: Number(slider.max) },
+				{ type: 'range', min: '0', max: KEY_SEEK_SONG_SECONDS }
+			);
+			assert.ok(Math.abs(Number(slider.value) - KEY_SEEK_SECONDS) < SEEK_TOLERANCE);
+		});
+
+		it('keeps a playing deck playing after the seek', async () => {
+			await pressAndWaitFor(KEYS.left, 0);
+			await clickButton('Play');
+			await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);
+
+			const before = await position();
+
+			await app.ui.type(SEEK_BAR, KEYS.right);
+
+			await waitUntil(
+				'the seek, which is faster than the song plays',
+				async () => (await position()) >= before + KEY_SEEK_SECONDS - SEEK_PLAYING_SLACK,
+				SEEK_PLAYING_TIMEOUT_MS
+			);
+			assert.equal((await deckState()).isPlaying, true);
+			const seeked = await position();
+			await waitUntil('the song to play on', async () => (await position()) > seeked);
+			assert.equal(await currentTitle(), 'seek-keys');
+			await clickButton('Pause');
+		});
+
+		describe('with Shift, Ctrl or Alt held', () => {
+			/** The key pressed while the modifier is held down. */
+			const chord = (modifier: string, key: string) => modifier + key + KEYS.releaseModifiers;
+
+			before(async () => {
+				await loadFile(await dropSong('seek-keys-long.wav', KEY_SEEK_LONG_SONG_SECONDS), false);
+				await waitUntil(
+					'the long song for the keys',
+					async () => (await currentTitle()) === 'seek-keys-long'
+				);
+				assert.equal(await position(), 0);
+			});
+
+			it('seeks 1 second with Shift', async () => {
+				await pressAndWaitFor(chord(KEYS.shift, KEYS.right), KEY_SEEK_FINE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.shift, KEYS.right), 2 * KEY_SEEK_FINE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.shift, KEYS.left), KEY_SEEK_FINE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.shift, KEYS.left), 0);
+			});
+
+			it('seeks 30 seconds with Ctrl and stops at the ends of the song', async () => {
+				await pressAndWaitFor(chord(KEYS.control, KEYS.right), KEY_SEEK_COARSE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.control, KEYS.right), 2 * KEY_SEEK_COARSE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.control, KEYS.right), KEY_SEEK_LONG_SONG_SECONDS);
+				const backOnce = KEY_SEEK_LONG_SONG_SECONDS - KEY_SEEK_COARSE_SECONDS;
+				await pressAndWaitFor(chord(KEYS.control, KEYS.left), backOnce);
+				await pressAndWaitFor(chord(KEYS.control, KEYS.left), backOnce - KEY_SEEK_COARSE_SECONDS);
+				await pressAndWaitFor(chord(KEYS.control, KEYS.left), 0);
+			});
+
+			it('seeks 5 seconds with Alt', async () => {
+				await pressAndWaitFor(chord(KEYS.alt, KEYS.right), KEY_SEEK_SECONDS);
+				await pressAndWaitFor(chord(KEYS.alt, KEYS.left), 0);
+			});
+		});
 	});
 });

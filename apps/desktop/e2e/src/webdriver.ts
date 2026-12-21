@@ -49,6 +49,11 @@ export class Session {
 		await send('DELETE', this.#url);
 	}
 
+	/** Sets the size of the window, in pixels. */
+	async resizeWindow(width: number, height: number): Promise<void> {
+		await send('POST', `${this.#url}/window/rect`, { width, height });
+	}
+
 	title(): Promise<string> {
 		return send('GET', `${this.#url}/title`);
 	}
@@ -63,6 +68,15 @@ export class Session {
 
 	async type(selector: string, text: string): Promise<void> {
 		await send('POST', `${this.#url}/element/${await this.#find(selector)}/value`, { text });
+	}
+
+	/**
+	 * Types into the element that has the focus in the page. Not through `:focus`, which matches
+	 * nothing while another window has the focus, such as the app of a test file that runs alongside.
+	 */
+	async typeInFocused(text: string): Promise<void> {
+		const element = await send<Record<string, string>>('GET', `${this.#url}/element/active`);
+		await send('POST', `${this.#url}/element/${element[ELEMENT_KEY]}/value`, { text });
 	}
 
 	/** Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. */
@@ -105,11 +119,6 @@ export class Session {
 				}
 			]
 		});
-	}
-
-	/** Resizes the main window to `width` by `height` pixels, outer size. */
-	async resizeWindow(width: number, height: number): Promise<void> {
-		await send('POST', `${this.#url}/window/rect`, { width, height });
 	}
 
 	executeScript<T>(script: string, ...args: unknown[]): Promise<T> {

@@ -3,6 +3,7 @@
 //! every Local Output window shows: Inc 1 has one output. The commands here list the devices,
 //! pick one and set the volume.
 
+use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,8 +26,8 @@ pub const INTERFACE: &str = "streamline:local-output@1";
 pub const INSTANCE: &str = "local-output";
 /// Like the setting that stores it.
 const MAX_DEVICE_ID_LENGTH: usize = 256;
-/// A device the system reported gone is first looked for this long after, and then twice as long
-/// after every look, up to `LAST_RETRY`.
+/// A device that is gone is first looked for this long after, and then twice as long after every
+/// look, up to `LAST_RETRY`.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(10);
 /// The volume is stored at quit in the last stage before the DB writer's.
@@ -65,7 +66,7 @@ pub struct LocalOutput {
     /// The toast that says nothing plays on this computer, open until a device plays.
     toast: Option<ToastId>,
     volume: f32,
-    /// When to look for the device again, while the system says it is gone.
+    /// When to look for a device again, while none plays.
     retry: Option<Retry>,
 }
 
@@ -73,6 +74,18 @@ pub struct LocalOutput {
 struct Retry {
     at: Instant,
     wait: Duration,
+    /// A device was there but did not open since the looks started.
+    has_failed: bool,
+}
+
+impl Retry {
+    fn new(at: Instant) -> Self {
+        Self {
+            at,
+            wait: FIRST_RETRY,
+            has_failed: false,
+        }
+    }
 }
 
 impl LocalOutput {
@@ -113,8 +126,14 @@ impl LocalOutput {
     }
 
     /// The output didn't open on `device_id`, or on the host's default device for `None`, and
-    /// `toast` says why. It stays open until a device plays.
-    pub fn not_opened(&mut self, device_id: Option<&str>, toast: Toast) {
+    /// `toast` says why. It stays open until a device plays. The device is looked for from 1 s
+    /// after `look_from`, or not at all for `None`.
+    pub fn not_opened(
+        &mut self,
+        device_id: Option<&str>,
+        toast: Toast,
+        look_from: Option<Instant>,
+    ) {
         self.status = if device_id.is_some() {
             Status::Missing
         } else {
@@ -124,14 +143,18 @@ impl LocalOutput {
         self.device_name = None;
         self.lost_while_open = false;
         self.retry = None;
+        if let Some(now) = look_from {
+            self.retry_from(now);
+        }
         self.close_toast();
         self.toast = Some(self.toasts.raise(toast));
         self.publish();
     }
 
     /// Follows the clock: a device that is lost goes missing, with a toast, and one that calls
-    /// back again after a stall plays again. A device the system reported gone stays lost until
-    /// a device opens, and from `now` it is looked for: see `retry_due`.
+    /// back again after a stall plays again. A device that is gone stays lost until a device
+    /// opens, and it is looked for from 1 s after `now`. A stalled one is looked at right away,
+    /// to see whether it is still there. See `retry_due`.
     pub fn check(&mut self, clock: &ClockState, now: Instant) {
         match (self.status, clock.is_lost()) {
             (Status::Open, true) => {
@@ -149,32 +172,60 @@ impl LocalOutput {
             }
             _ => {}
         }
-        if self.lost_while_open && self.retry.is_none() && clock.is_gone() {
-            self.retry = Some(Retry {
-                at: now + FIRST_RETRY,
-                wait: FIRST_RETRY,
-            });
+        if self.lost_while_open && self.retry.is_none() {
+            if clock.is_gone() {
+                self.retry_from(now);
+            } else {
+                self.retry = Some(Retry::new(now));
+            }
         }
     }
 
-    /// The device to look for at `now`: the one the system reported gone, once its wait is over.
-    pub fn retry_due(&self, now: Instant) -> Option<String> {
-        self.retry
-            .filter(|retry| retry.at <= now)
-            .and_then(|_| self.device_id.clone())
+    /// There is no device at `now`, so the looks for one start.
+    pub fn retry_from(&mut self, now: Instant) {
+        self.retry = Some(Retry::new(now + FIRST_RETRY));
     }
 
-    /// Whether the output still waits for this device to be back: no other device opened since.
-    pub fn waits_for(&self, device_id: &str) -> bool {
-        self.retry.is_some() && self.device_id.as_deref() == Some(device_id)
+    /// Whether to look for a device at `now`, for the one in `device_id` that went missing.
+    pub fn retry_due(&self, now: Instant) -> bool {
+        self.retry.is_some_and(|retry| retry.at <= now)
     }
 
-    /// The device wasn't back at `now`: the next look waits twice as long, up to `LAST_RETRY`.
+    /// Whether a device plays, or has only stalled.
+    pub fn has_device(&self, clock: &ClockState) -> bool {
+        (self.status == Status::Open || self.lost_while_open) && !clock.is_gone()
+    }
+
+    /// Whether the device that played has only stalled, so it can call back again.
+    pub fn is_stalled(&self, clock: &ClockState) -> bool {
+        self.lost_while_open && !clock.is_gone()
+    }
+
+    /// The device that plays, or that is missing.
+    pub fn device_id(&self) -> Option<&str> {
+        self.device_id.as_deref()
+    }
+
+    /// Whether the output is still missing this device, or any device for `None`: none opened
+    /// since.
+    pub fn waits_for(&self, device_id: Option<&str>) -> bool {
+        self.retry.is_some() && self.device_id() == device_id
+    }
+
+    /// Nothing changed at `now`: the next look waits twice as long, up to `LAST_RETRY`.
     pub fn retry_later(&mut self, now: Instant) {
         if let Some(retry) = &mut self.retry {
             retry.wait = (retry.wait * 2).min(LAST_RETRY);
             retry.at = now + retry.wait;
         }
+    }
+
+    /// A device was there but did not open. Whether that is the first time since the looks
+    /// started, so that it is logged once and not at every look.
+    pub fn first_failure(&mut self) -> bool {
+        self.retry
+            .as_mut()
+            .is_some_and(|retry| !mem::replace(&mut retry.has_failed, true))
     }
 
     /// Publishes the volume when it changed.
@@ -559,9 +610,14 @@ pub(crate) mod tests {
         local_output.not_opened(
             Some("pipewire:headphones"),
             Toast::warning("audio_output_not_found"),
+            Some(Instant::now()),
         );
         let with_a_chosen_device = host.state();
-        local_output.not_opened(None, Toast::warning("audio_output_no_device"));
+        local_output.not_opened(
+            None,
+            Toast::warning("audio_output_no_device"),
+            Some(Instant::now()),
+        );
 
         assert_eq!(with_a_chosen_device["status"], "missing");
         assert_eq!(with_a_chosen_device["deviceId"], "pipewire:headphones");
@@ -644,6 +700,7 @@ pub(crate) mod tests {
         local_output.not_opened(
             Some("pipewire:headphones"),
             Toast::warning("audio_output_not_found"),
+            Some(Instant::now()),
         );
         local_output.check(&ClockState::new(), Instant::now());
 
@@ -681,16 +738,9 @@ pub(crate) mod tests {
         local_output.check(&clock, lost_at);
 
         assert_eq!(host.state()["status"], "missing");
-        assert_eq!(
-            local_output.retry_due(lost_at + Duration::from_millis(999)),
-            None
-        );
-        assert_eq!(
-            local_output
-                .retry_due(lost_at + Duration::from_secs(1))
-                .as_deref(),
-            Some("alsa:plughw:CARD=USB,DEV=0")
-        );
+        assert!(!local_output.retry_due(lost_at + Duration::from_millis(999)));
+        assert!(local_output.retry_due(lost_at + Duration::from_secs(1)));
+        assert_eq!(local_output.device_id(), Some("alsa:plughw:CARD=USB,DEV=0"));
     }
 
     #[test]
@@ -708,7 +758,7 @@ pub(crate) mod tests {
         for _ in 0..6 {
             let due = (1..=20)
                 .map(|seconds| now + Duration::from_secs(seconds))
-                .find(|at| local_output.retry_due(*at).is_some())
+                .find(|at| local_output.retry_due(*at))
                 .unwrap();
             waits.push((due - now).as_secs());
             local_output.retry_later(due);
@@ -718,8 +768,9 @@ pub(crate) mod tests {
         assert_eq!(waits, [1, 2, 4, 8, 10, 10]);
     }
 
+    /// PipeWire doesn't say that a device is gone: its stream only stalls.
     #[test]
-    fn a_stalled_device_is_not_looked_for_since_it_plays_again_when_it_calls_back() {
+    fn a_stalled_device_is_looked_at_right_away_until_it_calls_back() {
         let host = host();
         let mut local_output = host.local_output();
         let clock = ClockState::new();
@@ -734,7 +785,13 @@ pub(crate) mod tests {
         local_output.check(&clock, now);
 
         assert_eq!(host.state()["status"], "missing");
-        assert_eq!(local_output.retry_due(now + Duration::from_secs(60)), None);
+        assert!(local_output.retry_due(now));
+
+        clock.advance(FRAMES);
+        local_output.check(&clock, now);
+
+        assert_eq!(host.state()["status"], "open");
+        assert!(!local_output.retry_due(now + Duration::from_secs(60)));
     }
 
     #[test]
@@ -746,7 +803,7 @@ pub(crate) mod tests {
         let lost_at = Instant::now();
         clock.lose();
         local_output.check(&clock, lost_at);
-        assert!(local_output.waits_for("alsa:plughw:CARD=USB,DEV=0"));
+        assert!(local_output.waits_for(Some("alsa:plughw:CARD=USB,DEV=0")));
 
         clock.attach();
         local_output.opened("alsa:plughw:CARD=USB,DEV=0", "USB headset");
@@ -754,11 +811,76 @@ pub(crate) mod tests {
 
         assert_eq!(host.state()["status"], "open");
         assert!(host.open_toasts().is_empty());
-        assert_eq!(
-            local_output.retry_due(lost_at + Duration::from_secs(60)),
-            None
+        assert!(!local_output.retry_due(lost_at + Duration::from_secs(60)));
+        assert!(!local_output.waits_for(Some("alsa:plughw:CARD=USB,DEV=0")));
+    }
+
+    #[test]
+    fn without_a_device_at_start_the_default_is_looked_for_after_1_s_until_it_plays() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let started_at = Instant::now();
+
+        local_output.not_opened(
+            None,
+            Toast::warning("audio_output_no_device"),
+            Some(started_at),
         );
-        assert!(!local_output.waits_for("alsa:plughw:CARD=USB,DEV=0"));
+        local_output.check(&ClockState::new(), started_at);
+        let looks = [999, 1000]
+            .map(|millis| local_output.retry_due(started_at + Duration::from_millis(millis)));
+        let waits_for_any = local_output.waits_for(None);
+        local_output.opened("pipewire:speakers", "Speakers");
+
+        assert_eq!(looks, [false, true]);
+        assert!(waits_for_any);
+        assert_eq!(host.state()["status"], "open");
+        assert!(host.open_toasts().is_empty());
+        assert!(!local_output.retry_due(started_at + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_chosen_device_that_is_not_there_at_start_is_looked_for_after_1_s_until_it_plays() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let started_at = Instant::now();
+
+        local_output.not_opened(
+            Some("pipewire:headphones"),
+            Toast::warning("audio_output_not_found"),
+            Some(started_at),
+        );
+        local_output.check(&ClockState::new(), started_at);
+        let looks = [999, 1000]
+            .map(|millis| local_output.retry_due(started_at + Duration::from_millis(millis)));
+        let waits_for_it = local_output.waits_for(Some("pipewire:headphones"));
+        local_output.opened("pipewire:headphones", "Headphones");
+
+        assert_eq!(looks, [false, true]);
+        assert!(waits_for_it);
+        assert_eq!(host.state()["status"], "open");
+        assert!(host.open_toasts().is_empty());
+        assert!(!local_output.retry_due(started_at + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_device_that_is_there_but_does_not_open_is_a_first_failure_once_per_wait() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let now = Instant::now();
+        let not_opened = |local_output: &mut LocalOutput| {
+            local_output.not_opened(None, Toast::warning("audio_output_failed"), Some(now));
+        };
+
+        not_opened(&mut local_output);
+        let first_wait = [(); 3].map(|()| {
+            local_output.retry_later(now);
+            local_output.first_failure()
+        });
+        not_opened(&mut local_output);
+
+        assert_eq!(first_wait, [true, false, false]);
+        assert!(local_output.first_failure());
     }
 
     #[test]
@@ -772,8 +894,8 @@ pub(crate) mod tests {
 
         local_output.opened("pipewire:speakers", "Speakers");
 
-        assert!(!local_output.waits_for("alsa:plughw:CARD=USB,DEV=0"));
-        assert!(!local_output.waits_for("pipewire:speakers"));
+        assert!(!local_output.waits_for(Some("alsa:plughw:CARD=USB,DEV=0")));
+        assert!(!local_output.waits_for(Some("pipewire:speakers")));
     }
 
     #[test]

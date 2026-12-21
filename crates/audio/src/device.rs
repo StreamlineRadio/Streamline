@@ -12,8 +12,9 @@ use std::time::Duration;
 use assert_no_alloc::assert_no_alloc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, DeviceDirection, DeviceId, ErrorKind, FromSample, HostId, Sample, SampleFormat,
-    SizedSample, StreamConfig, SupportedBufferSize, SupportedStreamConfigRange,
+    BufferSize, DeviceDescription, DeviceDirection, DeviceId, ErrorKind, FromSample, HostId,
+    Sample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize,
+    SupportedStreamConfigRange,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use streamline_core::settings::AudioHost;
@@ -154,17 +155,23 @@ pub fn list_output_devices(
             if !is_listed(&id, direction) {
                 return None;
             }
-            let name = description.map_or_else(
-                || id.id().to_owned(),
-                |description| description.name().to_owned(),
-            );
             Some(OutputDevice {
                 is_default: default_id.as_ref() == Some(&id),
                 id: id.to_string(),
-                name,
+                name: device_name(&id, description.as_ref()),
             })
         })
         .collect())
+}
+
+/// The name to show for a device: the one the system describes it with, and the device's own name
+/// in the id when there is none. cpal calls a PipeWire node without a description "unknown".
+fn device_name(device_id: &DeviceId, description: Option<&DeviceDescription>) -> String {
+    description
+        .map(DeviceDescription::name)
+        .filter(|name| *name != "unknown")
+        .unwrap_or(device_id.id())
+        .to_owned()
 }
 
 /// Whether the host that `device_id` names lists the device, to see when a device that went away
@@ -318,6 +325,22 @@ fn find_device(
         .device_by_id(&id)
         .ok_or_else(|| DeviceError::NotFound(text.to_owned()))?;
     Ok((device, None))
+}
+
+/// The device that is now the default of the host that `device_id` names, for an output whose
+/// device is gone. It never tries another host: while PipeWire restarts, that would be ALSA, which
+/// takes the card from it. Like `list_output_devices`, it starts a new host every call. The null
+/// backend has no devices.
+pub fn find_default_on_host_of(backend: Backend, device_id: &str) -> Option<FoundOutput> {
+    if backend == Backend::Null {
+        return None;
+    }
+    let id = DeviceId::from_str(device_id).ok()?;
+    let host = cpal::host_from_id(id.host()).ok()?;
+    Some(FoundOutput {
+        device: default_device(&host)?,
+        host_fallback: None,
+    })
 }
 
 /// The config closest to the engine's: two channels before more, then f32 before the integer
@@ -632,10 +655,9 @@ impl DeviceOutput {
             device: device_id
                 .as_ref()
                 .map_or_else(String::new, ToString::to_string),
-            device_name: device.description().map_or_else(
-                |_| device_id.map_or_else(String::new, |id| id.id().to_owned()),
-                |description| description.name().to_owned(),
-            ),
+            device_name: device_id.map_or_else(String::new, |id| {
+                device_name(&id, device.description().ok().as_ref())
+            }),
             channels: range.channels(),
             format: range.sample_format(),
             host_fallback,
@@ -1134,6 +1156,20 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_without_a_description_has_the_name_from_its_id() {
+        let sink = DeviceId::new(cpal::HostId::PipeWire, "xrdp-sink");
+        let named = |name: &str| {
+            let description = cpal::DeviceDescriptionBuilder::new(name).build();
+            device_name(&sink, Some(&description))
+        };
+
+        assert_eq!(named("USB headset"), "USB headset");
+        assert_eq!(named("unknown"), "xrdp-sink");
+        assert_eq!(device_name(&sink, None), "xrdp-sink");
+    }
+
     #[test]
     fn the_null_backend_and_an_id_that_is_not_a_device_id_have_no_device_there() {
         assert!(!has_output_device(
@@ -1141,6 +1177,12 @@ mod tests {
             "alsa:plughw:CARD=PCH,DEV=0"
         ));
         assert!(!has_output_device(Backend::Device, "not a device id"));
+    }
+
+    #[test]
+    fn the_null_backend_and_an_id_that_names_no_host_have_no_default_to_follow() {
+        assert!(find_default_on_host_of(Backend::Null, "alsa:plughw:CARD=PCH,DEV=0").is_none());
+        assert!(find_default_on_host_of(Backend::Device, "not a device id").is_none());
     }
 
     #[test]

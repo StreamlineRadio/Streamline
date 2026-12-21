@@ -7,6 +7,11 @@ export const KEYS = {
 	ctrl: '\uE009',
 	escape: '\uE00C',
 	shift: '\uE008',
+	space: '\uE00D',
+	pageUp: '\uE00E',
+	pageDown: '\uE00F',
+	end: '\uE010',
+	home: '\uE011',
 	up: '\uE013',
 	down: '\uE015'
 };

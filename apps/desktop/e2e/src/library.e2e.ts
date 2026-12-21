@@ -959,6 +959,9 @@ describe('the library in the app', () => {
 			await app.ui.press(KEYS.ctrl, 'a');
 			await app.ui.press(KEYS.down);
 			await app.ui.press(KEYS.alt, KEYS.up);
+			for (const key of [KEYS.home, KEYS.pageUp, KEYS.pageDown, KEYS.end, KEYS.space]) {
+				await app.ui.press(key);
+			}
 			await sleep(300);
 			await waitForSelected(order[2]);
 			assert.deepEqual(await firstTitles(8), order);

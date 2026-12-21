@@ -3094,8 +3094,14 @@ describe('Library', () => {
 				['Ctrl+Z', { key: 'z', ctrlKey: true }],
 				['Down', { key: 'ArrowDown' }],
 				['Shift+Up', { key: 'ArrowUp', shiftKey: true }],
-				['Alt+Down', { key: 'ArrowDown', altKey: true }]
+				['Alt+Down', { key: 'ArrowDown', altKey: true }],
+				['Page Up', { key: 'PageUp' }],
+				['Page Down', { key: 'PageDown' }],
+				['Home', { key: 'Home' }],
+				['End', { key: 'End' }],
+				['Space', { key: ' ' }]
 			] as const;
+			const SCROLL_KEYS = ['ArrowDown', 'ArrowUp', 'PageUp', 'PageDown', 'Home', 'End', ' '];
 			const pressedNames = () =>
 				screen
 					.queryAllByRole('button', { pressed: true })
@@ -3137,19 +3143,32 @@ describe('Library', () => {
 				pointer.end(atLine(3));
 			});
 
-			it.each([['ArrowDown'], ['ArrowUp']])(
-				'keeps %s from scrolling the list under the dragged songs, but leaves other keys alone',
+			it.each(SCROLL_KEYS)(
+				'keeps %j from scrolling the list under the dragged songs',
 				async (key) => {
 					const { pointer } = await startDrag();
 
 					expect(await fireEvent.keyDown(document.body, { key })).toBe(false);
-					expect(await fireEvent.keyDown(document.body, { key: 'ArrowDown', altKey: true })).toBe(
-						false
-					);
-					expect(await fireEvent.keyDown(document.body, { key: 'Tab' })).toBe(true);
 					pointer.end(atLine(3));
 				}
 			);
+
+			it('keeps the arrow keys with Alt from scrolling the list too, and leaves Tab alone', async () => {
+				const { pointer } = await startDrag();
+
+				expect(await fireEvent.keyDown(document.body, { key: 'ArrowDown', altKey: true })).toBe(
+					false
+				);
+				expect(await fireEvent.keyDown(document.body, { key: 'Tab' })).toBe(true);
+				pointer.end(atLine(3));
+			});
+
+			it.each(SCROLL_KEYS.slice(2))('leaves %j alone when no songs are dragged', async (key) => {
+				renderLibrary({ total: 10, first: [], canUndoSort: true });
+				await screen.findByText('Song 0');
+
+				expect(await fireEvent.keyDown(document.body, { key })).toBe(true);
+			});
 
 			it('takes the keys again right after the drop', async () => {
 				const { pointer } = await startDrag();

@@ -61,6 +61,8 @@
 	const EVERY_ENTRY = 2 ** 32 - 1;
 	/** How often a move looks again at the list after waiting for the host, as the list may change while it waits. */
 	const MOVE_ATTEMPTS = 3;
+	/** The keys that scroll the list or press a row, which do nothing while songs are dragged. */
+	const KEYS_PAUSED_BY_DRAG = ['ArrowDown', 'ArrowUp', 'PageUp', 'PageDown', 'Home', 'End', ' '];
 
 	/** The fields "Sort all" sorts by, in the order of the menu. In All media both dates are one, so it has one "Date added". */
 	const SORT_FIELDS: { field: SortField; label: () => string }[] = [
@@ -501,7 +503,7 @@
 			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
 		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
 		if (dragging) {
-			if (event.key === 'ArrowDown' || event.key === 'ArrowUp') event.preventDefault();
+			if (KEYS_PAUSED_BY_DRAG.includes(event.key)) event.preventDefault();
 			return;
 		}
 		const hasCommandKey = event.ctrlKey || event.metaKey;

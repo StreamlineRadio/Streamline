@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { Encoders } from '@streamline/module-encoders';
 	import { onMount } from 'svelte';
-	import AudioHostSetting from './lib/AudioHostSetting.svelte';
 	import { commands, type AudioHost, type OpenDialog, type OpenToast } from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
 	import HostMenuBar from './lib/HostMenuBar.svelte';
@@ -11,7 +10,6 @@
 	import ToastHost from './lib/ToastHost.svelte';
 	import DeckWindow from './modules/DeckWindow.svelte';
 	import LibraryWindow from './modules/LibraryWindow.svelte';
-	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
 
 	const store = new HostStore();
@@ -34,13 +32,6 @@
 		store.connect().catch((err) => console.warn('cannot reach the host store', err));
 	});
 
-	function setSnapWindows(snapSwitch: HTMLInputElement) {
-		commands.settingsSet('ui.snapWindows', snapSwitch.checked).catch((err) => {
-			console.warn('cannot save the snap setting', err);
-			snapSwitch.checked = snapWindows;
-		});
-	}
-
 	let version = $state('');
 	// Without Tauri (plain vite) there is no IPC: the status bar then shows no version.
 	commands
@@ -50,28 +41,8 @@
 </script>
 
 <div class="flex h-screen w-screen flex-col overflow-hidden bg-primary-950 text-primary-100">
-	<HostMenuBar {version} />
-	<header class="flex items-center justify-between px-4 py-2">
-		<h1 class="text-lg font-semibold" translate="no">Streamline</h1>
-		<div class="flex items-end gap-6">
-			<!-- Until the Settings window (SHL-06) has an Audio section. -->
-			<AudioHostSetting current={audioHost} />
-			<label class="flex cursor-pointer items-center gap-2 pb-2 text-xs text-primary-200">
-				<input
-					type="checkbox"
-					role="switch"
-					class="peer sr-only"
-					checked={snapWindows}
-					onchange={(event) => setSnapWindows(event.currentTarget)}
-				/>
-				<span
-					class="relative h-4 w-7 rounded-full bg-primary-400 transition-colors peer-checked:bg-secondary-600 peer-focus-visible:ring-2 peer-focus-visible:ring-secondary-300 after:absolute after:top-0.5 after:left-0.5 after:size-3 after:rounded-full after:bg-primary-950 after:transition-transform peer-checked:after:translate-x-3 peer-checked:after:bg-primary-50"
-					aria-hidden="true"
-				></span>
-				{m.snap_windows()}
-			</label>
-		</div>
-	</header>
+	<h1 class="sr-only" translate="no">Streamline</h1>
+	<HostMenuBar {audioHost} {snapWindows} {version} />
 	<main class="relative isolate flex-1">
 		<WindowManager {snapWindows}>
 			{#snippet content(moduleWindow)}

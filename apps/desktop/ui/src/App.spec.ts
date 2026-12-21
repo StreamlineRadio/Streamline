@@ -90,10 +90,24 @@ describe('App', () => {
 		});
 	});
 
-	it('shows the app name', () => {
+	it('names the app for screen readers only, and has no header: the menu bar is all there is above the windows', () => {
 		render(App);
 
-		expect(screen.getByRole('heading', { name: 'Streamline' })).toBeInTheDocument();
+		const heading = screen.getByRole('heading', { name: 'Streamline' });
+		expect(heading).toHaveClass('sr-only');
+		expect(screen.queryByRole('banner')).not.toBeInTheDocument();
+		const menuBar = screen.getByRole('menubar');
+		expect(menuBar.nextElementSibling).toBe(screen.getByRole('main'));
+	});
+
+	it('has the three menus of the bar, in this order: Audio, View and Help', async () => {
+		render(App);
+
+		expect(
+			within(screen.getByRole('menubar'))
+				.getAllByRole('menuitem')
+				.map((entry) => entry.textContent?.trim())
+		).toEqual(['Audio', 'View', 'Help']);
 	});
 
 	it('shows the version from Rust in the status bar', async () => {
@@ -356,27 +370,35 @@ describe('App', () => {
 				{ instance: 'host', interface: 'streamline:settings@1', state: { 'audio.host': host } }
 			]
 		});
+		const openAudioMenu = async () => {
+			await vi.waitFor(() => expect(screen.getByRole('menuitem', { name: 'Audio' })).toBeEnabled());
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Audio' }));
+		};
 
-		it('shows the stored audio host and stores the one the user picks', async () => {
+		it('marks the stored audio host and stores the one the user picks', async () => {
 			render(App);
 			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
 			subscriptions[0][0].onmessage([settingsSnapshot('pipewire')]);
 
-			const select = await screen.findByRole('combobox', { name: 'Audio host' });
-			await vi.waitFor(() => expect(select).toHaveValue('pipewire'));
-			await fireEvent.change(select, { target: { value: 'pulseaudio' } });
+			await openAudioMenu();
+			await vi.waitFor(() =>
+				expect(screen.getByRole('menuitemradio', { name: 'PipeWire' })).toBeChecked()
+			);
+			await fireEvent.click(screen.getByRole('menuitemradio', { name: 'PulseAudio' }));
 
 			expect(settingsSet).toHaveBeenCalledExactlyOnceWith('audio.host', 'pulseaudio');
 		});
 
-		it('shows Auto until the store says otherwise', async () => {
+		it('marks Auto until the store says otherwise', async () => {
 			render(App);
 
-			expect(await screen.findByRole('combobox', { name: 'Audio host' })).toHaveValue('auto');
+			await openAudioMenu();
+
+			expect(screen.getByRole('menuitemradio', { name: 'Auto' })).toBeChecked();
 		});
 	});
 
-	describe('the snap windows switch', () => {
+	describe('the snap windows item', () => {
 		const hostSends = async (messages: unknown[]) => {
 			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
 			subscriptions[0][0].onmessage(messages);
@@ -394,11 +416,15 @@ describe('App', () => {
 				}
 			]
 		});
+		const openViewMenu = () => fireEvent.click(screen.getByRole('menuitem', { name: 'View' }));
+		const snapItem = () => screen.getByRole('menuitemcheckbox', { name: 'Snap windows' });
 
-		it('is on until the host says otherwise', () => {
+		it('is on until the host says otherwise', async () => {
 			render(App);
 
-			expect(screen.getByRole('switch', { name: 'Snap windows' })).toBeChecked();
+			await openViewMenu();
+
+			expect(snapItem()).toBeChecked();
 		});
 
 		it('shows the setting the host has', async () => {
@@ -406,17 +432,16 @@ describe('App', () => {
 
 			await hostSends([settingsSnapshot(false)]);
 
-			await vi.waitFor(() =>
-				expect(screen.getByRole('switch', { name: 'Snap windows' })).not.toBeChecked()
-			);
+			await openViewMenu();
+			await vi.waitFor(() => expect(snapItem()).not.toBeChecked());
 		});
 
 		it('switches the setting off and on in the host', async () => {
 			render(App);
 			await hostSends([settingsSnapshot(true)]);
-			const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
+			await openViewMenu();
 
-			await fireEvent.click(snapSwitch);
+			await fireEvent.click(snapItem());
 			expect(settingsSet).toHaveBeenLastCalledWith('ui.snapWindows', false);
 
 			subscriptions[0][0].onmessage([
@@ -429,24 +454,11 @@ describe('App', () => {
 					changes: { 'ui.snapWindows': false }
 				}
 			]);
-			await vi.waitFor(() => expect(snapSwitch).not.toBeChecked());
+			await openViewMenu();
+			await vi.waitFor(() => expect(snapItem()).not.toBeChecked());
 
-			await fireEvent.click(snapSwitch);
+			await fireEvent.click(snapItem());
 			expect(settingsSet).toHaveBeenLastCalledWith('ui.snapWindows', true);
-		});
-
-		it('warns in the console and goes back to the setting when the host does not take the change', async () => {
-			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-			settingsSet.mockRejectedValue(new Error('no IPC'));
-			render(App);
-			const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
-
-			await fireEvent.click(snapSwitch);
-
-			await vi.waitFor(() =>
-				expect(warn).toHaveBeenCalledWith('cannot save the snap setting', new Error('no IPC'))
-			);
-			expect(snapSwitch).toBeChecked();
 		});
 	});
 

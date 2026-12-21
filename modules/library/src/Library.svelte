@@ -499,7 +499,11 @@
 			event.target instanceof Element && event.target.closest('input, textarea, [role="menu"]');
 		const isMenuOrDialogOpen =
 			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
-		if (!inFocus || dragging || isInFieldOrMenu || isMenuOrDialogOpen) return;
+		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
+		if (dragging) {
+			if (event.key === 'ArrowDown' || event.key === 'ArrowUp') event.preventDefault();
+			return;
+		}
 		const hasCommandKey = event.ctrlKey || event.metaKey;
 		const letter = event.key.toLowerCase();
 		const step = arrowStep(event);

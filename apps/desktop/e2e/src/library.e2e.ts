@@ -217,37 +217,34 @@ describe('the library in the app', () => {
 	 * Presses a pointer at `from` and moves it to `to`, with pointer events that the page dispatches
 	 * itself, and gives back what lets go of it. The mouse of the display is not used: the apps of
 	 * the other test files run at the same time on the same display, and when their windows open or
-	 * close, the mouse moves the pointer of a drag that is held for a while. For the same reason the
-	 * drop first moves the pointer to `to` again: the page can send a mouse move of its own, from
-	 * where the mouse of the display is, after a key press.
+	 * close, or after a key press, the page can send a mouse move of its own, from where the mouse
+	 * of the display is. So the drop moves the pointer to `to` again, in the same script as the
+	 * pointer up, where nothing can come between the two.
 	 */
 	const dragTo = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
-		const dispatch = (type: string, at: { x: number; y: number }) =>
+		const dispatch = (...events: { type: string; x: number; y: number }[]) =>
 			app.ui.executeScript(
-				`const [type, x, y] = arguments;
-				const target = document.elementFromPoint(x, y) ?? document;
-				target.dispatchEvent(new PointerEvent(type, {
-					bubbles: true, cancelable: true, composed: true, view: window,
-					pointerId: 7, pointerType: 'mouse', isPrimary: true,
-					button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y
-				}));
+				`for (const { type, x, y } of arguments[0]) {
+					const target = document.elementFromPoint(x, y) ?? document;
+					target.dispatchEvent(new PointerEvent(type, {
+						bubbles: true, cancelable: true, composed: true, view: window,
+						pointerId: 7, pointerType: 'mouse', isPrimary: true,
+						button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y
+					}));
+				}
 				return null;`,
-				type,
-				at.x,
-				at.y
+				events
 			);
 		const STEPS = 10;
-		await dispatch('pointerdown', from);
+		await dispatch({ type: 'pointerdown', ...from });
 		for (let step = 1; step <= STEPS; step++) {
-			await dispatch('pointermove', {
+			await dispatch({
+				type: 'pointermove',
 				x: from.x + ((to.x - from.x) * step) / STEPS,
 				y: from.y + ((to.y - from.y) * step) / STEPS
 			});
 		}
-		return async () => {
-			await dispatch('pointermove', to);
-			await dispatch('pointerup', to);
-		};
+		return () => dispatch({ type: 'pointermove', ...to }, { type: 'pointerup', ...to });
 	};
 
 	const listPlace = () =>
@@ -958,12 +955,14 @@ describe('the library in the app', () => {
 		const drop = await dragTo(await rowMiddle(order[2]), to);
 		try {
 			await waitUntil('the line', lineAt);
+			const { scrollTop } = await listPlace();
 			await app.ui.press(KEYS.ctrl, 'a');
 			await app.ui.press(KEYS.down);
 			await app.ui.press(KEYS.alt, KEYS.up);
 			await sleep(300);
 			await waitForSelected(order[2]);
 			assert.deepEqual(await firstTitles(8), order);
+			assert.equal((await listPlace()).scrollTop, scrollTop);
 		} finally {
 			await drop();
 		}

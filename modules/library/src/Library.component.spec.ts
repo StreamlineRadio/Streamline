@@ -3114,7 +3114,7 @@ describe('Library', () => {
 			it.each(KEYS)('leaves %s alone until the drop', async (_name, key) => {
 				const { host, pointer } = await startDrag();
 
-				expect(await fireEvent.keyDown(document.body, key)).toBe(true);
+				await fireEvent.keyDown(document.body, key);
 
 				await tick();
 				expect(pressedNames()).toEqual(['Song 3']);
@@ -3128,7 +3128,7 @@ describe('Library', () => {
 				const focused = await screen.findByRole('button', { name: 'Song 3' });
 				focused.focus();
 
-				expect(await fireEvent.keyDown(focused, { key: 'ArrowDown' })).toBe(true);
+				await fireEvent.keyDown(focused, { key: 'ArrowDown' });
 
 				await tick();
 				expect(pressedNames()).toEqual(['Song 3']);
@@ -3136,6 +3136,20 @@ describe('Library', () => {
 				expect(host.move).not.toHaveBeenCalled();
 				pointer.end(atLine(3));
 			});
+
+			it.each([['ArrowDown'], ['ArrowUp']])(
+				'keeps %s from scrolling the list under the dragged songs, but leaves other keys alone',
+				async (key) => {
+					const { pointer } = await startDrag();
+
+					expect(await fireEvent.keyDown(document.body, { key })).toBe(false);
+					expect(await fireEvent.keyDown(document.body, { key: 'ArrowDown', altKey: true })).toBe(
+						false
+					);
+					expect(await fireEvent.keyDown(document.body, { key: 'Tab' })).toBe(true);
+					pointer.end(atLine(3));
+				}
+			);
 
 			it('takes the keys again right after the drop', async () => {
 				const { pointer } = await startDrag();

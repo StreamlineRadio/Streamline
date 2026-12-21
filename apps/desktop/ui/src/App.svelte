@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Encoders } from '@streamline/module-encoders';
 	import { onMount } from 'svelte';
+	import logo from './assets/logo.svg';
 	import { commands, type AudioHost, type OpenDialog, type OpenToast } from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
 	import HostMenuBar from './lib/HostMenuBar.svelte';
@@ -43,7 +44,15 @@
 <div class="flex h-screen w-screen flex-col overflow-hidden bg-primary-950 text-primary-100">
 	<h1 class="sr-only" translate="no">Streamline</h1>
 	<HostMenuBar {audioHost} {snapWindows} {version} />
-	<main class="relative isolate flex-1">
+	<main class="[container-type:size] relative isolate flex-1">
+		<img
+			src={logo}
+			alt=""
+			aria-hidden="true"
+			draggable="false"
+			data-testid="background-logo"
+			class="pointer-events-none absolute top-1/2 left-1/2 -z-10 size-[50cqmin] -translate-x-1/2 -translate-y-1/2 opacity-10 brightness-0 invert"
+		/>
 		<WindowManager {snapWindows}>
 			{#snippet content(moduleWindow)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}

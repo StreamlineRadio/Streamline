@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
+import logoSource from './assets/logo.svg?raw';
 
 const {
 	appVersion,
@@ -245,6 +246,59 @@ describe('App', () => {
 
 		const moduleWindow = await screen.findByRole('region', { name: 'Library' });
 		expect(await within(moduleWindow).findByText('No songs yet')).toBeInTheDocument();
+	});
+
+	describe('the logo in the background', () => {
+		const logo = () =>
+			screen.getByRole('main').querySelector('img[data-testid="background-logo"]')!;
+
+		it('lies in the area of the module windows, behind every one of them', async () => {
+			layoutActive.mockResolvedValue(deckLayout);
+
+			render(App);
+			const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
+
+			expect(logo()).toBeInTheDocument();
+			expect(
+				Boolean(logo().compareDocumentPosition(moduleWindow) & Node.DOCUMENT_POSITION_FOLLOWING)
+			).toBe(true);
+			expect(logo()).toHaveClass('absolute', '-z-10');
+		});
+
+		it('is centred in that area, and half as wide as its smaller side', () => {
+			render(App);
+
+			expect(screen.getByRole('main').className).toContain('[container-type:size]');
+			expect(logo()).toHaveClass(
+				'top-1/2',
+				'left-1/2',
+				'-translate-x-1/2',
+				'-translate-y-1/2',
+				'size-[50cqmin]'
+			);
+		});
+
+		it('is faint, and one light tint, so that its dark blue parts show on the dark theme', () => {
+			render(App);
+
+			expect(logo()).toHaveClass('opacity-10', 'brightness-0', 'invert');
+		});
+
+		it('takes no click, drag or drop, and screen readers skip it', () => {
+			render(App);
+
+			expect(logo()).toHaveClass('pointer-events-none');
+			expect(logo()).toHaveAttribute('aria-hidden', 'true');
+			expect(logo()).toHaveAttribute('alt', '');
+			expect(logo()).toHaveAttribute('draggable', 'false');
+			expect(screen.queryByRole('img')).not.toBeInTheDocument();
+		});
+
+		it('is the logo of the project, without the metadata of the editor that made it', () => {
+			expect(logoSource).toContain('<svg');
+			expect(logoSource).toContain('viewBox="0 0 1024 1024"');
+			expect(logoSource).not.toMatch(/inkscape|sodipodi|<!--|<metadata/i);
+		});
 	});
 
 	it('fills the window with the theme background', () => {

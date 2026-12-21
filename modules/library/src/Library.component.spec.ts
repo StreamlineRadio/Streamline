@@ -135,7 +135,7 @@ function renderLibrary({
 	const rendered = render(Library, {
 		revision: 1,
 		imports,
-		undoSortFolderId: canUndoSort ? 'all-media' : null,
+		undoSortFolderId: canUndoSort ? startFolderId : null,
 		folders,
 		askBeforeRemoving,
 		startFolderId,
@@ -2795,6 +2795,47 @@ describe('Library', () => {
 			await expectUntouched(host);
 		});
 
+		describe('with a folder open', () => {
+			const withFolder = () =>
+				renderWithSelection({
+					folders: [{ id: 'pop', name: 'Pop', children: [] }],
+					startFolderId: 'pop'
+				});
+
+			it.each(KEYS)('leaves %s to the "Search in" list', async (_name, key) => {
+				const { host } = await withFolder();
+
+				expect(await fireEvent.keyDown(screen.getByLabelText('Search in'), key)).toBe(true);
+
+				await expectUntouched(host);
+			});
+
+			it.each([
+				['Down', { key: 'ArrowDown' }],
+				['Shift+Up', { key: 'ArrowUp', shiftKey: true }],
+				['Alt+Up', { key: 'ArrowUp', altKey: true }],
+				['Alt+Down', { key: 'ArrowDown', altKey: true }]
+			])('leaves %s to the folder tree', async (_name, key) => {
+				const { host } = await withFolder();
+
+				expect(await fireEvent.keyDown(button('Pop'), key)).toBe(true);
+				expect(await fireEvent.keyDown(button('New folder'), key)).toBe(true);
+
+				await expectUntouched(host);
+			});
+
+			it('still takes Escape, Ctrl+A and Ctrl+Z from the folder tree', async () => {
+				const { host } = await withFolder();
+
+				await fireEvent.keyDown(button('Pop'), { key: 'z', ctrlKey: true });
+				expect(host.undoSort).toHaveBeenCalledOnce();
+				await fireEvent.keyDown(button('Pop'), { key: 'a', ctrlKey: true });
+				await vi.waitFor(() => expect(selectedRows()).toHaveLength(10));
+				await fireEvent.keyDown(button('Pop'), { key: 'Escape' });
+				expect(selectedRows()).toHaveLength(0);
+			});
+		});
+
 		it.each(KEYS)('leaves %s to the open menu', async (_name, key) => {
 			const { host } = await renderWithSelection();
 			await fireEvent.click(button('Menu'));
@@ -4420,6 +4461,68 @@ describe('Library', () => {
 				pointer.end(over);
 
 				expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('show', 'pop', 'refuse');
+			});
+
+			describe('the keys while a folder is dragged', () => {
+				const KEYS = [
+					['Ctrl+A', { key: 'a', ctrlKey: true }],
+					['Ctrl+Z', { key: 'z', ctrlKey: true }],
+					['Down', { key: 'ArrowDown' }],
+					['Alt+Down', { key: 'ArrowDown', altKey: true }]
+				] as const;
+				const pressedNames = () =>
+					screen
+						.queryAllByRole('button', { pressed: true })
+						.map((pressed) => pressed.textContent!.trim());
+
+				/** Song 3 is selected, and the folder Show is dragged over Pop. */
+				async function startFolderDrag() {
+					const view = renderLibrary({
+						folders: folderTree,
+						total: 10,
+						first: [],
+						canUndoSort: true
+					});
+					await fireEvent.click(await screen.findByRole('button', { name: 'Song 3' }));
+					const pointer = dragBy('[data-folder-row]');
+					pointAt(
+						() => button('Show'),
+						() => button('Pop')
+					);
+					pointer.start(grabbed);
+					pointer.move(over);
+					await tick();
+					return { ...view, pointer };
+				}
+
+				it.each(KEYS)('leaves %s alone until the drop', async (_name, key) => {
+					const { host, pointer } = await startFolderDrag();
+
+					await fireEvent.keyDown(document.body, key);
+
+					await tick();
+					expect(pressedNames()).toEqual(['Song 3']);
+					expect(host.move).not.toHaveBeenCalled();
+					expect(host.undoSort).not.toHaveBeenCalled();
+					pointer.end(over);
+				});
+
+				it('keeps the keys that scroll from scrolling the list under the dragged folder', async () => {
+					const { pointer } = await startFolderDrag();
+
+					expect(await fireEvent.keyDown(document.body, { key: 'PageDown' })).toBe(false);
+					expect(await fireEvent.keyDown(document.body, { key: 'Tab' })).toBe(true);
+					pointer.end(over);
+				});
+
+				it('takes the keys again right after the drop', async () => {
+					const { pointer } = await startFolderDrag();
+					pointer.end(over);
+
+					await fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true });
+
+					await vi.waitFor(() => expect(pressedNames()).toHaveLength(10));
+				});
 			});
 
 			it('drags a folder to the top level by letting it go below the folders', async () => {

@@ -107,7 +107,7 @@ describe('App', () => {
 		render(App);
 		await screen.findByText(/v1\.2\.3/);
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Help' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Help' }));
 
 		expect(await screen.findByRole('menuitem', { name: 'Version 1.2.3' })).toBeInTheDocument();
 	});

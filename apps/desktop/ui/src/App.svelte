@@ -2,9 +2,9 @@
 	import { Encoders } from '@streamline/module-encoders';
 	import { onMount } from 'svelte';
 	import AudioHostSetting from './lib/AudioHostSetting.svelte';
-	import HelpMenu from './lib/HelpMenu.svelte';
 	import { commands, type AudioHost, type OpenDialog, type OpenToast } from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
+	import HostMenuBar from './lib/HostMenuBar.svelte';
 	import HostStatusBar from './lib/HostStatusBar.svelte';
 	import { HostStore } from './lib/store.svelte';
 	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
@@ -50,6 +50,7 @@
 </script>
 
 <div class="flex h-screen w-screen flex-col overflow-hidden bg-primary-950 text-primary-100">
+	<HostMenuBar {version} />
 	<header class="flex items-center justify-between px-4 py-2">
 		<h1 class="text-lg font-semibold" translate="no">Streamline</h1>
 		<div class="flex items-end gap-6">
@@ -69,7 +70,6 @@
 				></span>
 				{m.snap_windows()}
 			</label>
-			<HelpMenu {version} />
 		</div>
 	</header>
 	<main class="relative isolate flex-1">

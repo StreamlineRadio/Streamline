@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { promisify } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { silentWav } from './silent-wav.ts';
@@ -9,6 +11,9 @@ import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const STATE_TIMEOUT_MS = 10_000;
+const DRAG_TRIES = 3;
+const DRAG_TIMEOUT_MS = 2_000;
+const LONG_SONG_SECONDS = 60;
 const DECK_INTERFACE = 'streamline:deck@1';
 const SONG_SECONDS = 30;
 const FADE_OUT_SECONDS = 3;
@@ -149,18 +154,22 @@ describe('the deck in the app', () => {
 		await app?.stop();
 	});
 
-	const volumeTrack = async () => {
+	const sliderTrack = async (label: string) => {
 		const track = await app.ui.executeScript<{
 			x: number;
 			y: number;
 			width: number;
 			height: number;
 		}>(
-			`const { x, y, width, height } = document.querySelector('input[aria-label="Volume"]').getBoundingClientRect();
-			return { x, y, width, height };`
+			`const slider = document.querySelector('input[aria-label="' + arguments[0] + '"]');
+			const { x, y, width, height } = slider.getBoundingClientRect();
+			return { x, y, width, height };`,
+			label
 		);
 		return { ...track, middle: { x: track.x + track.width / 2, y: track.y + track.height / 2 } };
 	};
+
+	const volumeTrack = () => sliderTrack('Volume');
 
 	/**
 	 * Drags the fader to about -10 dB. When another window opens or closes, the app can get an event
@@ -278,6 +287,63 @@ describe('the deck in the app', () => {
 			return typeof before === 'number' && typeof position === 'number' && position > before;
 		});
 	});
+
+	/** Drags the position to the middle of the song, again when the real mouse pointer got in between. */
+	const dragPositionToTheMiddle = async () => {
+		for (let tries = 1; ; tries++) {
+			const { x, middle } = await sliderTrack('Position in the song');
+			await app.ui.drag({ x: x + 8, y: middle.y }, middle);
+			try {
+				return await waitUntil(
+					'the song to go to its middle',
+					async () => {
+						const { position } = await deckState();
+						return Math.abs(Number(position) - LONG_SONG_SECONDS / 2) < 5;
+					},
+					DRAG_TIMEOUT_MS
+				);
+			} catch (err) {
+				if (tries === DRAG_TRIES) throw err;
+			}
+		}
+	};
+
+	it(
+		'moves the playing song with the slider while the next song hangs in its load',
+		{ skip: process.platform === 'win32' && 'a file that hangs is a named pipe here' },
+		async () => {
+			await loadFile(await dropSong('long.wav', LONG_SONG_SECONDS), true);
+			await waitUntil('the long song to play', () => isPlayingSong('long'));
+			// A library song, so only the deck reads its file: nothing but a write opens the pipe.
+			const hung = await dropSong('hung.wav', 1);
+			await app.inspect.call('rpc', {
+				command: 'library_add',
+				args: { paths: [hung], beforeEntryId: null }
+			});
+			await waitUntil('the song in the library', async () => {
+				const songs = await app.inspect.call<{ total: number }>('rpc', {
+					command: 'library_page',
+					args: { text: 'hung', offset: 0 }
+				});
+				return songs.total === 1;
+			});
+			await rm(hung);
+			await promisify(execFile)('mkfifo', [hung]);
+
+			await loadFile(hung, true);
+			await waitUntil('the load', async () => (await deckState()).isReady === false);
+			await dragPositionToTheMiddle();
+
+			await waitForText('deck-position', /^\s*0:[23]\d\.\d\s*$/);
+			assert.equal((await deckState()).isReady, false, 'the load no longer hangs');
+			assert.ok(await isPlayingSong('long'));
+
+			await writeFile(hung, '');
+			await waitUntil('the load to fail', async () => (await alertText()).includes('hung.wav'));
+			assert.ok(await isPlayingSong('long'));
+			assert.ok(Number((await deckState()).position) >= LONG_SONG_SECONDS / 2 - 5);
+		}
+	);
 
 	it('plays a song loaded to play now onto a paused deck at once', async () => {
 		await clickButton('Pause');

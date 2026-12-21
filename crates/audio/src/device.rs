@@ -343,6 +343,48 @@ pub fn find_default_on_host_of(backend: Backend, device_id: &str) -> Option<Foun
     })
 }
 
+/// The default device for the chosen `host`, for an output that had none to open. It goes on to
+/// the next host like `open_host`, but not from a sound server to ALSA, which takes the card from
+/// a server that restarts. Like `list_output_devices`, it starts a new host every call. The null
+/// backend has no devices.
+pub fn find_default(backend: Backend, host: AudioHost) -> Option<FoundOutput> {
+    if backend == Backend::Null {
+        return None;
+    }
+    let in_use = open_host_for_look(host)?;
+    Some(FoundOutput {
+        device: default_device(&in_use)?,
+        host_fallback: fallback(host, in_use.id()),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn open_host_for_look(chosen: AudioHost) -> Option<cpal::Host> {
+    hosts_for_look(chosen, &cpal::available_hosts())
+        .into_iter()
+        .find_map(|host_id| cpal::host_from_id(host_id).ok())
+}
+
+/// ALSA is always available, and the last one. It only counts without a sound server.
+#[cfg(target_os = "linux")]
+fn hosts_for_look(chosen: AudioHost, available: &[HostId]) -> Vec<HostId> {
+    let mut hosts: Vec<_> = hosts_to_try(chosen)
+        .iter()
+        .copied()
+        .filter(|host_id| available.contains(host_id))
+        .collect();
+    if hosts.len() > 1 {
+        hosts.retain(|host_id| *host_id != HostId::Alsa);
+    }
+    hosts
+}
+
+/// Other platforms have a single host.
+#[cfg(not(target_os = "linux"))]
+fn open_host_for_look(_chosen: AudioHost) -> Option<cpal::Host> {
+    Some(cpal::default_host())
+}
+
 /// The config closest to the engine's: two channels before more, then f32 before the integer
 /// formats. Devices with fewer than two channels or without 48 kHz have none: a raw device
 /// without 48 kHz waits for the v2 resampler (AUD-09b).
@@ -1183,6 +1225,27 @@ mod tests {
     fn the_null_backend_and_an_id_that_names_no_host_have_no_default_to_follow() {
         assert!(find_default_on_host_of(Backend::Null, "alsa:plughw:CARD=PCH,DEV=0").is_none());
         assert!(find_default_on_host_of(Backend::Device, "not a device id").is_none());
+        assert!(find_default(Backend::Null, AudioHost::Auto).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_for_a_device_only_tries_alsa_when_no_sound_server_is_available_or_it_was_chosen() {
+        let without_pipewire = [HostId::PulseAudio, HostId::Alsa];
+
+        assert_eq!(
+            hosts_for_look(AudioHost::Auto, &HOST_ORDER),
+            [HostId::PipeWire, HostId::PulseAudio]
+        );
+        assert_eq!(
+            hosts_for_look(AudioHost::PipeWire, &without_pipewire),
+            [HostId::PulseAudio]
+        );
+        assert_eq!(
+            hosts_for_look(AudioHost::Auto, &[HostId::Alsa]),
+            [HostId::Alsa]
+        );
+        assert_eq!(hosts_for_look(AudioHost::Alsa, &HOST_ORDER), [HostId::Alsa]);
     }
 
     #[test]

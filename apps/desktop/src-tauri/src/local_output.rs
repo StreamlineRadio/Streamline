@@ -3,6 +3,7 @@
 //! every Local Output window shows: Inc 1 has one output. The commands here list the devices,
 //! pick one and set the volume.
 
+use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -73,6 +74,18 @@ pub struct LocalOutput {
 struct Retry {
     at: Instant,
     wait: Duration,
+    /// A device was there but did not open since the looks started.
+    has_failed: bool,
+}
+
+impl Retry {
+    fn new(at: Instant) -> Self {
+        Self {
+            at,
+            wait: FIRST_RETRY,
+            has_failed: false,
+        }
+    }
 }
 
 impl LocalOutput {
@@ -114,8 +127,13 @@ impl LocalOutput {
 
     /// The output didn't open on `device_id`, or on the host's default device for `None`, and
     /// `toast` says why. It stays open until a device plays. The device is looked for from 1 s
-    /// after `now`.
-    pub fn not_opened(&mut self, device_id: Option<&str>, toast: Toast, now: Instant) {
+    /// after `look_from`, or not at all for `None`.
+    pub fn not_opened(
+        &mut self,
+        device_id: Option<&str>,
+        toast: Toast,
+        look_from: Option<Instant>,
+    ) {
         self.status = if device_id.is_some() {
             Status::Missing
         } else {
@@ -124,7 +142,10 @@ impl LocalOutput {
         self.device_id = device_id.map(str::to_owned);
         self.device_name = None;
         self.lost_while_open = false;
-        self.retry_from(now);
+        self.retry = None;
+        if let Some(now) = look_from {
+            self.retry_from(now);
+        }
         self.close_toast();
         self.toast = Some(self.toasts.raise(toast));
         self.publish();
@@ -155,25 +176,24 @@ impl LocalOutput {
             if clock.is_gone() {
                 self.retry_from(now);
             } else {
-                self.retry = Some(Retry {
-                    at: now,
-                    wait: FIRST_RETRY,
-                });
+                self.retry = Some(Retry::new(now));
             }
         }
     }
 
     /// There is no device at `now`, so the looks for one start.
     pub fn retry_from(&mut self, now: Instant) {
-        self.retry = Some(Retry {
-            at: now + FIRST_RETRY,
-            wait: FIRST_RETRY,
-        });
+        self.retry = Some(Retry::new(now + FIRST_RETRY));
     }
 
     /// Whether to look for a device at `now`, for the one in `device_id` that went missing.
     pub fn retry_due(&self, now: Instant) -> bool {
         self.retry.is_some_and(|retry| retry.at <= now)
+    }
+
+    /// Whether a device plays.
+    pub fn plays(&self, clock: &ClockState) -> bool {
+        self.status == Status::Open && !clock.is_lost()
     }
 
     /// Whether the device that played has only stalled, so it can call back again.
@@ -198,6 +218,14 @@ impl LocalOutput {
             retry.wait = (retry.wait * 2).min(LAST_RETRY);
             retry.at = now + retry.wait;
         }
+    }
+
+    /// A device was there but did not open. Whether that is the first time since the looks
+    /// started, so that it is logged once and not at every look.
+    pub fn first_failure(&mut self) -> bool {
+        self.retry
+            .as_mut()
+            .is_some_and(|retry| !mem::replace(&mut retry.has_failed, true))
     }
 
     /// Publishes the volume when it changed.
@@ -582,13 +610,13 @@ pub(crate) mod tests {
         local_output.not_opened(
             Some("pipewire:headphones"),
             Toast::warning("audio_output_not_found"),
-            Instant::now(),
+            Some(Instant::now()),
         );
         let with_a_chosen_device = host.state();
         local_output.not_opened(
             None,
             Toast::warning("audio_output_no_device"),
-            Instant::now(),
+            Some(Instant::now()),
         );
 
         assert_eq!(with_a_chosen_device["status"], "missing");
@@ -672,7 +700,7 @@ pub(crate) mod tests {
         local_output.not_opened(
             Some("pipewire:headphones"),
             Toast::warning("audio_output_not_found"),
-            Instant::now(),
+            Some(Instant::now()),
         );
         local_output.check(&ClockState::new(), Instant::now());
 
@@ -793,7 +821,11 @@ pub(crate) mod tests {
         let mut local_output = host.local_output();
         let started_at = Instant::now();
 
-        local_output.not_opened(None, Toast::warning("audio_output_no_device"), started_at);
+        local_output.not_opened(
+            None,
+            Toast::warning("audio_output_no_device"),
+            Some(started_at),
+        );
         local_output.check(&ClockState::new(), started_at);
         let looks = [999, 1000]
             .map(|millis| local_output.retry_due(started_at + Duration::from_millis(millis)));
@@ -816,7 +848,7 @@ pub(crate) mod tests {
         local_output.not_opened(
             Some("pipewire:headphones"),
             Toast::warning("audio_output_not_found"),
-            started_at,
+            Some(started_at),
         );
         local_output.check(&ClockState::new(), started_at);
         let looks = [999, 1000]
@@ -829,6 +861,26 @@ pub(crate) mod tests {
         assert_eq!(host.state()["status"], "open");
         assert!(host.open_toasts().is_empty());
         assert!(!local_output.retry_due(started_at + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_device_that_is_there_but_does_not_open_is_a_first_failure_once_per_wait() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let now = Instant::now();
+        let not_opened = |local_output: &mut LocalOutput| {
+            local_output.not_opened(None, Toast::warning("audio_output_failed"), Some(now));
+        };
+
+        not_opened(&mut local_output);
+        let first_wait = [(); 3].map(|()| {
+            local_output.retry_later(now);
+            local_output.first_failure()
+        });
+        not_opened(&mut local_output);
+
+        assert_eq!(first_wait, [true, false, false]);
+        assert!(local_output.first_failure());
     }
 
     #[test]

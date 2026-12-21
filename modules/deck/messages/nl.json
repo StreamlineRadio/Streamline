@@ -15,6 +15,5 @@
 	"deck_volume_silent": "-inf",
 	"deck_volume_reset": "Volume terugzetten op 0 dB",
 	"deck_volume_short": "Vol",
-	"deck_level_short": "dB",
-	"deck_dismiss_error": "Sluiten"
+	"deck_level_short": "dB"
 }

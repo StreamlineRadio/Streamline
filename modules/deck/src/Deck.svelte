@@ -4,8 +4,7 @@
 		faArrowTrendDown,
 		faPause,
 		faPlay,
-		faRotateLeft,
-		faXmark
+		faRotateLeft
 	} from '@fortawesome/free-solid-svg-icons';
 	import { IconButton } from '@streamline/components';
 	import { m } from './paraglide/messages.js';
@@ -17,8 +16,6 @@
 	interface Props {
 		/** `undefined` while the app has no audio engine. */
 		deck: DeckState | undefined;
-		/** Why the last load failed, until it is dismissed. */
-		loadError?: string | null;
 		/** How long the fade-out lasts, which `onfadeout` asks the host for. */
 		fadeOutMs: number;
 		/** The level meter of the deck. */
@@ -29,21 +26,9 @@
 		onseek: (seconds: number) => void | Promise<unknown>;
 		onvolume: (volume: number) => void;
 		onfadeout: () => void;
-		ondismisserror?: () => void;
 	}
 
-	const {
-		deck,
-		loadError = null,
-		fadeOutMs,
-		meter,
-		onplay,
-		onpause,
-		onseek,
-		onvolume,
-		onfadeout,
-		ondismisserror
-	}: Props = $props();
+	const { deck, fadeOutMs, meter, onplay, onpause, onseek, onvolume, onfadeout }: Props = $props();
 
 	/** How close the deck has to come to where a seek was asked for, in seconds, to have landed. */
 	const SEEK_LANDED_WITHIN = 0.25;
@@ -202,32 +187,18 @@
 		<div class="flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-y-auto py-1 pr-1 pl-1.5">
 			<div class="flex min-w-0 items-start gap-2">
 				<div class="min-w-0 flex-1">
-					<div class="truncate text-sm leading-tight font-semibold">
+					<div class="truncate text-sm leading-tight font-semibold" data-testid="deck-title">
 						{song?.title ?? m.deck_empty()}
 					</div>
 					<div class="truncate text-xs leading-tight text-primary-300">
-						{song?.artist ?? ' '}
+						<!-- A plain space would collapse, and take the line with it. -->
+						{song?.artist ?? '\u00a0'}
 					</div>
 				</div>
 				{#if song && deck.isBuffering}
 					<span class="shrink-0 text-xs text-warning-400">{m.deck_buffering()}</span>
 				{/if}
 			</div>
-
-			{#if loadError}
-				<div
-					role="alert"
-					class="flex items-center gap-1 rounded border border-danger-800 bg-danger-950 py-0.5 pl-1.5 text-xs leading-tight text-danger-200"
-				>
-					<span class="min-w-0 flex-1">{loadError}</span>
-					<IconButton
-						icon={faXmark}
-						title={m.deck_dismiss_error()}
-						size="xs"
-						onclick={ondismisserror}
-					/>
-				</div>
-			{/if}
 
 			<div
 				class="flex flex-wrap justify-between gap-x-0.5 rounded border border-primary-800 bg-primary-900 px-0.5 py-0.5"

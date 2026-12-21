@@ -72,11 +72,11 @@
 	</header>
 	<main class="relative isolate flex-1">
 		<WindowManager {snapWindows}>
-			{#snippet content(moduleWindow, inFocus)}
+			{#snippet content(moduleWindow, inFocus, showToast)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders host={encoders} />
 				{:else if moduleWindow.moduleId === 'deck'}
-					<DeckWindow {store} />
+					<DeckWindow {store} {showToast} />
 				{:else if moduleWindow.moduleId === 'library'}
 					<LibraryWindow {store} {inFocus} />
 				{/if}

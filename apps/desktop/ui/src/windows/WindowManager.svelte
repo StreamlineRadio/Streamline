@@ -1,19 +1,29 @@
 <script lang="ts">
+	import type { ShowToast } from '@streamline/components';
 	import { onMount, type Snippet } from 'svelte';
 	import type { ModuleInstance } from '../lib/bindings';
 	import { interactWindow } from './interact-window';
+	import ModuleToasts from './ModuleToasts.svelte';
 	import { WindowModel } from './window-model.svelte';
+	import { WindowToasts } from './window-toasts.svelte';
 
 	let {
 		content,
 		snapWindows = true
 	}: {
-		/** What a window shows. The second value says whether it is the window in focus. */
-		content?: Snippet<[ModuleInstance, boolean]>;
+		/**
+		 * What a window shows. The second value says whether it is the window in focus, the third
+		 * is how its module shows a toast in it.
+		 */
+		content?: Snippet<[ModuleInstance, boolean, ShowToast]>;
 		snapWindows?: boolean;
 	} = $props();
 
 	const model = new WindowModel();
+	const windowToasts = new WindowToasts();
+
+	/** The toasts of a window go with it. */
+	const forgetToastsWhenGone = (windowId: string) => () => () => windowToasts.forget(windowId);
 
 	/** The window the user works in. None when that is another part of the app, such as the header. */
 	let focusedId = $state<string>();
@@ -42,6 +52,7 @@
 >
 	{#each model.windows as moduleWindow (moduleWindow.id)}
 		{@const rect = model.rectOf(moduleWindow)}
+		{@const showToast = windowToasts.showIn(moduleWindow.id)}
 		<section
 			class="absolute flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-900 shadow-xl data-front:border-secondary-600"
 			style:left="{rect.x}px"
@@ -61,6 +72,7 @@
 					model.resizeBy(moduleWindow.id, delta, snapWindows && !bypassSnap ? edges : undefined),
 				onEnd: () => model.endGesture(moduleWindow.id)
 			})}
+			{@attach forgetToastsWhenGone(moduleWindow.id)}
 		>
 			<div
 				class="truncate bg-primary-800 px-3 py-2 text-xs font-medium text-primary-100"
@@ -68,8 +80,12 @@
 			>
 				{moduleWindow.title}
 			</div>
-			<div class="min-h-0 flex-1 overflow-hidden">
-				{@render content?.(moduleWindow, moduleWindow.id === focusedId)}
+			<div class="relative min-h-0 flex-1 overflow-hidden">
+				{@render content?.(moduleWindow, moduleWindow.id === focusedId, showToast)}
+				<ModuleToasts
+					toasts={windowToasts.in(moduleWindow.id)}
+					onclose={(toastId) => windowToasts.close(moduleWindow.id, toastId)}
+				/>
 			</div>
 		</section>
 	{/each}

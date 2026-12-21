@@ -1,6 +1,7 @@
+import type { ModuleToast } from '@streamline/components';
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { StoreMessage } from '../lib/bindings';
 import { HostStore } from '../lib/store.svelte';
 import DeckWindow from './DeckWindow.svelte';
@@ -79,9 +80,39 @@ function drop(paths: string[], x: number, y: number, shift = false) {
 	dropPayload({ paths, x, y, shift });
 }
 
+const loadFailed = (reason: string, file: string) =>
+	sequenced({
+		kind: 'event',
+		instance: 'deck',
+		interface: DECK,
+		event: 'loadFailed',
+		payload: { reason, file }
+	});
+
+/** What the deck showed in its window, oldest first, each with the function that closes it. */
+const shown: { toast: ModuleToast; close: Mock }[] = [];
+const showToast = vi.fn((toast: ModuleToast) => {
+	const close = vi.fn();
+	shown.push({ toast, close });
+	return close;
+});
+
+/** jsdom has no layout, so what lies at a point is said here, topmost first. */
+function atThePoint(...elements: (Element | null)[]) {
+	document.elementsFromPoint = vi.fn(() => elements.filter((element) => element !== null));
+}
+
+const onTheDeck = (container: HTMLElement) =>
+	atThePoint(container.querySelector('[data-deck-window] div'));
+
+const playingDeck = () =>
+	connectedStore([{ instance: 'deck', interface: DECK, state: { ...deckState, isPlaying: true } }]);
+
 describe('DeckWindow', () => {
 	beforeEach(() => {
 		channels.length = 0;
+		shown.length = 0;
+		showToast.mockClear();
 		for (const command of Object.values(commands)) {
 			command.mockReset();
 			command.mockResolvedValue(null);
@@ -89,20 +120,20 @@ describe('DeckWindow', () => {
 	});
 
 	it('shows the deck the host published', async () => {
-		render(DeckWindow, { store: await connectedStore() });
+		render(DeckWindow, { store: await connectedStore(), showToast });
 
 		expect(screen.getByText('Fixture')).toBeInTheDocument();
 		expect(screen.getByTestId('deck-duration')).toHaveTextContent('0:03.0');
 	});
 
 	it('says there is no engine when the host published no deck', async () => {
-		render(DeckWindow, { store: await connectedStore([]) });
+		render(DeckWindow, { store: await connectedStore([]), showToast });
 
 		expect(screen.getByText("No audio engine, so the deck can't play")).toBeInTheDocument();
 	});
 
 	it('drives the deck through the host commands', async () => {
-		render(DeckWindow, { store: await connectedStore() });
+		render(DeckWindow, { store: await connectedStore(), showToast });
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Play' }));
 		await fireEvent.change(screen.getByRole('slider', { name: 'Position in the song' }), {
@@ -120,7 +151,7 @@ describe('DeckWindow', () => {
 	it('shows the position of the deck again when the host refuses a seek', async () => {
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		commands.deckSeek.mockRejectedValue('refused');
-		render(DeckWindow, { store: await connectedStore() });
+		render(DeckWindow, { store: await connectedStore(), showToast });
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });
 		await fireEvent.input(slider, { target: { value: '1.5' } });
 
@@ -132,24 +163,16 @@ describe('DeckWindow', () => {
 	});
 
 	it('keeps showing where a seek was asked when a load fails, which leaves the seek alone', async () => {
-		render(DeckWindow, { store: await connectedStore() });
+		render(DeckWindow, { store: await connectedStore(), showToast });
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });
 		await fireEvent.input(slider, { target: { value: '1.5' } });
 		await fireEvent.change(slider, { target: { value: '1.5' } });
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:01.5');
 
-		hostSends([
-			sequenced({
-				kind: 'event',
-				instance: 'deck',
-				interface: DECK,
-				event: 'loadFailed',
-				payload: { reason: 'empty', file: 'empty.mp3' }
-			})
-		]);
+		hostSends([loadFailed('empty', 'empty.mp3')]);
 		await tick();
 
-		expect(screen.getByRole('alert')).toBeInTheDocument();
+		expect(showToast).toHaveBeenCalledOnce();
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:01.5');
 	});
 
@@ -157,7 +180,8 @@ describe('DeckWindow', () => {
 		render(DeckWindow, {
 			store: await connectedStore([
 				{ instance: 'deck', interface: DECK, state: { ...deckState, isPlaying: true } }
-			])
+			]),
+			showToast
 		});
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
@@ -168,7 +192,7 @@ describe('DeckWindow', () => {
 	});
 
 	it('moves the position as the host plays the song', async () => {
-		render(DeckWindow, { store: await connectedStore() });
+		render(DeckWindow, { store: await connectedStore(), showToast });
 
 		channels
 			.at(-1)
@@ -187,198 +211,215 @@ describe('DeckWindow', () => {
 					interface: 'streamline:meters@1',
 					state: { peak: [1, 1], rms: [0.1, 0] }
 				}
-			])
+			]),
+			showToast
 		});
 
 		const fill = container.querySelector('[data-channel="0"] .meter-fill') as HTMLElement;
 		expect(fill.getAttribute('style')).toMatch(/inset\(33\.3\d*% /);
 	});
 
-	it('shows why a load failed until it is dismissed', async () => {
-		render(DeckWindow, { store: await connectedStore() });
+	it.each([
+		['missing', "Couldn't load a.mp3: the file is missing."],
+		['unreadable', "Couldn't load a.mp3: the file can't be read."],
+		['empty', "Couldn't load a.mp3: the file is empty."],
+		['truncated', "Couldn't load a.mp3: the file is cut short."],
+		['unsupported', "Couldn't load a.mp3: this isn't an audio format Streamline can play."],
+		['unsupported_codec', "Couldn't load a.mp3: Streamline can't decode the audio in it."],
+		['no_audio', "Couldn't load a.mp3: there is no audio in the file."],
+		['corrupt', "Couldn't load a.mp3: the file is damaged."]
+	])('shows a load that failed as %s as an error toast in its window', async (reason, text) => {
+		render(DeckWindow, { store: await connectedStore(), showToast });
 
-		hostSends([
-			sequenced({
-				kind: 'event',
-				instance: 'deck',
-				interface: DECK,
-				event: 'loadFailed',
-				payload: { reason: 'empty', file: 'empty.mp3' }
-			})
-		]);
+		hostSends([loadFailed(reason, 'a.mp3')]);
 		await tick();
-		expect(screen.getByRole('alert')).toHaveTextContent(
-			"Couldn't load empty.mp3: the file is empty."
-		);
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+		expect(showToast).toHaveBeenCalledExactlyOnceWith({ kind: 'error', text });
+	});
+
+	it('has no message line of its own, which would push the controls down', async () => {
+		render(DeckWindow, { store: await connectedStore(), showToast });
+
+		hostSends([loadFailed('empty', 'empty.mp3')]);
+		await tick();
+
 		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
+	});
+
+	it('shows one message at a time: a new one closes the one before', async () => {
+		render(DeckWindow, { store: await connectedStore(), showToast });
+
+		hostSends([loadFailed('empty', 'first.mp3'), loadFailed('empty', 'second.mp3')]);
+		await tick();
+
+		expect(shown.map(({ toast }) => toast.text)).toEqual([
+			"Couldn't load first.mp3: the file is empty.",
+			"Couldn't load second.mp3: the file is empty."
+		]);
+		expect(shown[0].close).toHaveBeenCalledOnce();
+		expect(shown[1].close).not.toHaveBeenCalled();
 	});
 
 	describe('the message of a failed load', () => {
 		const patchSong = (currentSong: unknown) =>
 			sequenced({ kind: 'patch', instance: 'deck', interface: DECK, changes: { currentSong } });
 		const songNamed = (title: string) => ({ id: title, title, artist: null, album: null });
-		const loadFailed = (file: string) =>
-			sequenced({
-				kind: 'event',
-				instance: 'deck',
-				interface: DECK,
-				event: 'loadFailed',
-				payload: { reason: 'missing', file }
-			});
 
-		it('goes away once another song is in the deck, and stays away when that song ends', async () => {
-			render(DeckWindow, { store: await connectedStore() });
-			hostSends([loadFailed('gone.mp3')]);
+		it('closes once another song is in the deck, and only once', async () => {
+			render(DeckWindow, { store: await connectedStore(), showToast });
+			hostSends([loadFailed('missing', 'gone.mp3')]);
 			await tick();
-			expect(screen.getByRole('alert')).toHaveTextContent(/gone\.mp3/);
+			expect(shown[0].toast.text).toMatch(/gone\.mp3/);
 
 			hostSends([patchSong(songNamed('From the library'))]);
 			await tick();
-			expect(screen.queryByRole('alert')).toBeNull();
+			expect(shown[0].close).toHaveBeenCalledOnce();
 
 			hostSends([patchSong(null)]);
 			await tick();
-			expect(screen.queryByRole('alert')).toBeNull();
+			expect(shown[0].close).toHaveBeenCalledOnce();
 		});
 
 		it('stays when the song that was in the deck ends', async () => {
-			render(DeckWindow, { store: await connectedStore() });
+			render(DeckWindow, { store: await connectedStore(), showToast });
 
-			hostSends([loadFailed('gone.mp3'), patchSong(null)]);
+			hostSends([loadFailed('missing', 'gone.mp3'), patchSong(null)]);
 			await tick();
 
-			expect(screen.getByRole('alert')).toHaveTextContent(/gone\.mp3/);
+			expect(shown[0].close).not.toHaveBeenCalled();
 		});
 
 		it('shows when an earlier song got into the deck right before it', async () => {
-			render(DeckWindow, { store: await connectedStore() });
+			render(DeckWindow, { store: await connectedStore(), showToast });
 
-			hostSends([patchSong(songNamed('Earlier')), loadFailed('gone.mp3')]);
+			hostSends([patchSong(songNamed('Earlier')), loadFailed('missing', 'gone.mp3')]);
 			await tick();
 
-			expect(screen.getByRole('alert')).toHaveTextContent(/gone\.mp3/);
+			expect(shown[0].toast.text).toMatch(/gone\.mp3/);
+			expect(shown[0].close).not.toHaveBeenCalled();
 		});
 	});
 
 	it('loads the first file dropped on it', async () => {
-		const { container } = render(DeckWindow, { store: await connectedStore() });
-		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+		const { container } = render(DeckWindow, { store: await connectedStore(), showToast });
+		onTheDeck(container);
 
 		drop(['/music/a.wav', '/music/b.wav'], 40, 30);
 
-		expect(document.elementFromPoint).toHaveBeenCalledWith(40, 30);
+		expect(document.elementsFromPoint).toHaveBeenCalledWith(40, 30);
+		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', false);
+	});
+
+	it('loads a file dropped on its toast, as on the deck below it', async () => {
+		const { container } = render(DeckWindow, { store: await connectedStore(), showToast });
+		const toastLayer = document.createElement('div');
+		toastLayer.dataset.moduleToasts = '';
+		toastLayer.innerHTML = '<div role="alert"><span>Couldn&apos;t load</span></div>';
+		container.append(toastLayer);
+		atThePoint(
+			toastLayer.querySelector('span'),
+			toastLayer.querySelector('[role="alert"]'),
+			container.querySelector('[data-deck-window] div')
+		);
+
+		drop(['/music/a.wav'], 40, 12);
+
 		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', false);
 	});
 
 	it('replaces the song when a file is dropped with Shift held', async () => {
-		const { container } = render(DeckWindow, {
-			store: await connectedStore([
-				{ instance: 'deck', interface: DECK, state: { ...deckState, isPlaying: true } }
-			])
-		});
-		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+		const { container } = render(DeckWindow, { store: await playingDeck(), showToast });
+		onTheDeck(container);
 
 		drop(['/music/a.wav'], 40, 30, true);
 
 		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', true);
-		expect(screen.queryByRole('alert')).toBeNull();
+		expect(showToast).not.toHaveBeenCalled();
 	});
 
 	it('asks a paused deck to play a file dropped with Shift held at once', async () => {
-		const { container } = render(DeckWindow, {
-			store: await connectedStore([{ instance: 'deck', interface: DECK, state: deckState }])
-		});
-		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+		const { container } = render(DeckWindow, { store: await connectedStore(), showToast });
+		onTheDeck(container);
 
 		drop(['/music/a.wav'], 40, 30, true);
 
 		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', true);
 	});
 
-	it('keeps the song and says in the deck why a replacement failed to load', async () => {
-		const { container } = render(DeckWindow, {
-			store: await connectedStore([
-				{ instance: 'deck', interface: DECK, state: { ...deckState, isPlaying: true } }
-			])
-		});
-		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+	it('keeps the song and says in its window why a replacement failed to load', async () => {
+		const { container } = render(DeckWindow, { store: await playingDeck(), showToast });
+		onTheDeck(container);
 
 		drop(['/music/empty.mp3'], 40, 30, true);
-		hostSends([
-			sequenced({
-				kind: 'event',
-				instance: 'deck',
-				interface: DECK,
-				event: 'loadFailed',
-				payload: { reason: 'empty', file: 'empty.mp3' }
-			})
-		]);
+		hostSends([loadFailed('empty', 'empty.mp3')]);
+		await tick();
 
-		expect(await screen.findByRole('alert')).toHaveTextContent(
-			"Couldn't load empty.mp3: the file is empty."
-		);
+		expect(showToast).toHaveBeenCalledExactlyOnceWith({
+			kind: 'error',
+			text: "Couldn't load empty.mp3: the file is empty."
+		});
 		expect(screen.getByText('Fixture')).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled();
 	});
 
-	it('says in the deck why a file dropped on a playing deck did not load', async () => {
+	it('warns in its window why a file dropped on a playing deck did not load', async () => {
 		commands.deckLoadFile.mockRejectedValue({ kind: 'playing' });
-		const { container } = render(DeckWindow, {
-			store: await connectedStore([
-				{ instance: 'deck', interface: DECK, state: { ...deckState, isPlaying: true } }
-			])
-		});
-		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+		const { container } = render(DeckWindow, { store: await playingDeck(), showToast });
+		onTheDeck(container);
 
 		drop(['/music/a.wav'], 40, 30);
 
-		expect(await screen.findByRole('alert')).toHaveTextContent(
-			"The deck is playing, so it won't load another song. Pause the song or fade it out first, or hold Shift while you drop a song to replace it."
+		await vi.waitFor(() =>
+			expect(showToast).toHaveBeenCalledExactlyOnceWith({
+				kind: 'warning',
+				text: "The deck is playing, so it won't load another song. Pause the song or fade it out first, or hold Shift while you drop a song to replace it."
+			})
 		);
 		expect(screen.getByText('Fixture')).toBeInTheDocument();
 	});
 
-	it('warns in the console, not in the deck, when the host refuses a drop for another reason', async () => {
+	it('warns in the console, not in its window, when the host refuses a drop for another reason', async () => {
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		commands.deckLoadFile.mockRejectedValue({ kind: 'notDropped' });
-		const { container } = render(DeckWindow, { store: await connectedStore() });
-		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
+		const { container } = render(DeckWindow, { store: await connectedStore(), showToast });
+		onTheDeck(container);
 
 		drop(['/music/a.wav'], 40, 30);
 
 		await vi.waitFor(() =>
 			expect(warn).toHaveBeenCalledWith('the deck refused', { kind: 'notDropped' })
 		);
-		expect(screen.queryByRole('alert')).toBeNull();
+		expect(showToast).not.toHaveBeenCalled();
 		warn.mockRestore();
 	});
 
-	it('drops the message of an earlier load when another file is dropped', async () => {
-		const { container } = render(DeckWindow, { store: await connectedStore() });
-		document.elementFromPoint = vi.fn(() => container.querySelector('[data-deck-window] div'));
-		hostSends([
-			sequenced({
-				kind: 'event',
-				instance: 'deck',
-				interface: DECK,
-				event: 'loadFailed',
-				payload: { reason: 'empty', file: 'empty.mp3' }
-			})
-		]);
+	it('closes the message of an earlier load when another file is dropped', async () => {
+		const { container } = render(DeckWindow, { store: await connectedStore(), showToast });
+		onTheDeck(container);
+		hostSends([loadFailed('empty', 'empty.mp3')]);
 		await tick();
-		expect(screen.getByRole('alert')).toBeInTheDocument();
 
 		drop(['/music/a.wav'], 40, 30);
-		await tick();
 
-		expect(screen.queryByRole('alert')).toBeNull();
+		expect(shown[0].close).toHaveBeenCalledOnce();
+	});
+
+	it('closes the warning about a playing deck when another file is dropped', async () => {
+		commands.deckLoadFile.mockRejectedValueOnce({ kind: 'playing' });
+		const { container } = render(DeckWindow, { store: await playingDeck(), showToast });
+		onTheDeck(container);
+		drop(['/music/a.wav'], 40, 30);
+		await vi.waitFor(() => expect(showToast).toHaveBeenCalledOnce());
+
+		drop(['/music/b.wav'], 40, 30, true);
+
+		expect(shown[0].close).toHaveBeenCalledOnce();
 	});
 
 	it('leaves a drop alone when its payload is not what the host sends', async () => {
-		render(DeckWindow, { store: await connectedStore() });
-		document.elementFromPoint = vi.fn(() => document.body);
+		render(DeckWindow, { store: await connectedStore(), showToast });
+		atThePoint(document.body);
 
 		for (const payload of [
 			null,
@@ -392,13 +433,13 @@ describe('DeckWindow', () => {
 			dropPayload(payload);
 		}
 
-		expect(document.elementFromPoint).not.toHaveBeenCalled();
+		expect(document.elementsFromPoint).not.toHaveBeenCalled();
 		expect(commands.deckLoadFile).not.toHaveBeenCalled();
 	});
 
 	it('leaves a file dropped somewhere else alone', async () => {
-		render(DeckWindow, { store: await connectedStore() });
-		document.elementFromPoint = vi.fn(() => document.body);
+		render(DeckWindow, { store: await connectedStore(), showToast });
+		atThePoint(document.body);
 
 		drop(['/music/a.wav'], 900, 30);
 

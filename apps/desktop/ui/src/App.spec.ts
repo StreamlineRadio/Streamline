@@ -215,6 +215,31 @@ describe('App', () => {
 		expect(within(moduleWindow).getByText(/No audio engine/)).toBeInTheDocument();
 	});
 
+	it('shows what the deck says in its own window, and not with the toasts of the app', async () => {
+		layoutActive.mockResolvedValue(deckLayout);
+		render(App);
+		const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+
+		subscriptions[0][0].onmessage([
+			{ kind: 'snapshot', epoch: 1, seq: 1, entries: [] },
+			{
+				kind: 'event',
+				epoch: 1,
+				seq: 2,
+				instance: 'deck',
+				interface: 'streamline:deck@1',
+				event: 'loadFailed',
+				payload: { reason: 'missing', file: 'jingle.mp3' }
+			}
+		]);
+
+		expect(await within(moduleWindow).findByRole('alert')).toHaveTextContent(
+			"Couldn't load jingle.mp3: the file is missing."
+		);
+		expect(screen.getAllByRole('alert')).toHaveLength(1);
+	});
+
 	it('shows the library in a library window', async () => {
 		libraryPage.mockResolvedValue({ items: [], total: 0 });
 		layoutActive.mockResolvedValue({

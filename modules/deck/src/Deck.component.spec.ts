@@ -32,8 +32,7 @@ function renderDeck(deck: DeckState | undefined, extra: Record<string, unknown> 
 		onpause: vi.fn(),
 		onseek: vi.fn(),
 		onvolume: vi.fn(),
-		onfadeout: vi.fn(),
-		ondismisserror: vi.fn()
+		onfadeout: vi.fn()
 	};
 	const rendered = render(Deck, { deck, fadeOutMs: 3000, ...actions, ...extra });
 	return { ...rendered, ...actions };
@@ -205,18 +204,6 @@ describe('Deck', () => {
 		await rerender({ deck: { ...loaded, position: 2 } });
 
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:02.0');
-	});
-
-	it('keeps showing where a seek was asked when a load fails, which leaves the seek alone', async () => {
-		const { rerender } = renderDeck(loaded);
-		const slider = screen.getByRole('slider', { name: 'Position in the song' });
-		await fireEvent.input(slider, { target: { value: '30' } });
-		await fireEvent.change(slider, { target: { value: '30' } });
-
-		await rerender({ loadError: "Couldn't load a.mp3" });
-
-		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
-		expect(remaining()).toHaveTextContent('-2:30.0');
 	});
 
 	describe('stops waiting for a seek when a load took the place of the song', () => {
@@ -704,15 +691,31 @@ describe('Deck', () => {
 		expect(screen.getByText('Buffering')).toBeInTheDocument();
 	});
 
-	it('shows why a load failed until it is dismissed, and keeps the song it has', async () => {
-		const { ondismisserror } = renderDeck(loaded, { loadError: "Couldn't load a.mp3" });
+	it('says it is buffering in the row of the title, which is taller, so no control moves', async () => {
+		const { rerender } = renderDeck({ ...loaded, isPlaying: true });
+		const titleRow = screen.getByText('Song Title').parentElement!.parentElement!;
+		const rows = () => [...titleRow.parentElement!.children];
+		const rowsBefore = rows();
 
-		expect(screen.getByRole('alert')).toHaveTextContent("Couldn't load a.mp3");
-		expect(screen.getByText('Song Title')).toBeInTheDocument();
-		expect(screen.getByRole('button', { name: 'Play' })).toBeEnabled();
+		await rerender({ deck: { ...loaded, isPlaying: true, isBuffering: true } });
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
-		expect(ondismisserror).toHaveBeenCalledOnce();
+		expect(titleRow).toContainElement(screen.getByText('Buffering'));
+		expect(titleRow).toHaveClass('items-start');
+		expect(rows()).toEqual(rowsBefore);
+	});
+
+	it('keeps the line of the artist for a song without one, so the times stay where they are', () => {
+		renderDeck({ ...loaded, song: { title: 'Song Title', artist: null } });
+
+		const artistLine = screen.getByTestId('deck-title').nextElementSibling!;
+		expect(artistLine.textContent).toBe('\u00a0');
+	});
+
+	it('has no message line: the window shows its messages over it', () => {
+		renderDeck(loaded, { loadError: "Couldn't load a.mp3" });
+
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByText("Couldn't load a.mp3")).toBeNull();
 	});
 
 	it('says so when the app has no audio engine', () => {

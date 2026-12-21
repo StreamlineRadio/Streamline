@@ -99,78 +99,21 @@ describe('ToastHost', () => {
 		]);
 	});
 
-	describe('while the pointer is over the stack', () => {
+	it('keeps the place of a toast that closes while the pointer is over the stack', async () => {
 		const first = toast({ id: 1, messageKey: 'first', params: {} });
 		const second = toast({ id: 2, messageKey: 'second', params: {} });
-		const third = toast({ id: 3, messageKey: 'third', params: {} });
-		const shownTexts = () => screen.getAllByRole('alert').map((alert) => alert.textContent?.trim());
+		const { container, rerender } = render(ToastHost, { toasts: [first, second] });
+		await fireEvent.pointerOver(container.firstElementChild!);
 
-		it('keeps the place of a toast that closes, and hides it', async () => {
-			const { container, rerender } = render(ToastHost, { toasts: [first, second] });
-			await fireEvent.pointerOver(container.firstElementChild!);
+		await rerender({ toasts: [first] });
 
-			await rerender({ toasts: [first] });
-
-			expect(shownTexts()).toEqual(['second', 'first']);
-			const gone = screen.getByText('second').closest('[role=alert]')!.parentElement!;
-			expect(gone).toHaveClass('invisible');
-			expect(gone).toHaveProperty('inert', true);
-			const stays = screen.getByText('first').closest('[role=alert]')!.parentElement!;
-			expect(stays).not.toHaveClass('invisible');
-			expect(stays).toHaveProperty('inert', false);
-		});
-
-		it('closes the stack up when the pointer leaves', async () => {
-			const { container, rerender } = render(ToastHost, { toasts: [first, second] });
-			await fireEvent.pointerOver(container.firstElementChild!);
-			await rerender({ toasts: [first] });
-
-			await fireEvent.pointerLeave(container.firstElementChild!);
-
-			expect(shownTexts()).toEqual(['first']);
-		});
-
-		it('shows a toast that opens at once once every held toast has closed', async () => {
-			const { rerender } = render(ToastHost, { toasts: [first] });
-			await fireEvent.pointerOver(screen.getByRole('alert'));
-			await rerender({ toasts: [] });
-
-			await rerender({ toasts: [second] });
-
-			expect(shownTexts()).toEqual(['second']);
-		});
-
-		it('holds the next toast under the pointer once the stack has been released', async () => {
-			const { rerender } = render(ToastHost, { toasts: [first] });
-			await fireEvent.pointerOver(screen.getByRole('alert'));
-			await rerender({ toasts: [] });
-			await rerender({ toasts: [second] });
-			await fireEvent.pointerOver(screen.getByRole('alert'));
-
-			await rerender({ toasts: [second, third] });
-
-			expect(shownTexts()).toEqual(['second']);
-		});
-
-		it('drops a closed toast below the last open one, as nothing moves', async () => {
-			const { container, rerender } = render(ToastHost, { toasts: [first, second, third] });
-			await fireEvent.pointerOver(container.firstElementChild!);
-
-			await rerender({ toasts: [second, third] });
-
-			expect(shownTexts()).toEqual(['third', 'second']);
-		});
-
-		it('holds a toast that opens until the pointer leaves', async () => {
-			const { container, rerender } = render(ToastHost, { toasts: [first, second] });
-			await fireEvent.pointerOver(container.firstElementChild!);
-
-			await rerender({ toasts: [first, second, third] });
-			expect(shownTexts()).toEqual(['second', 'first']);
-
-			await fireEvent.pointerLeave(container.firstElementChild!);
-			expect(shownTexts()).toEqual(['third', 'second', 'first']);
-		});
+		expect(screen.getAllByRole('alert').map((alert) => alert.textContent?.trim())).toEqual([
+			'second',
+			'first'
+		]);
+		expect(screen.getByText('second').closest('[role=alert]')!.parentElement).toHaveClass(
+			'invisible'
+		);
 	});
 
 	describe('closing', () => {

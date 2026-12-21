@@ -354,7 +354,12 @@ fn dev_inspect_hooks(
             slow_sink.set(kbps);
             Ok(())
         })),
-        drop_files: Some(Box::new(move |paths| dropped_files.set(paths))),
+        drop_files: Some(Box::new(move |paths, at| match at {
+            Some(streamline_dev_inspect::DropAt { x, y, shift }) => {
+                dropped_files.dropped(paths, x, y, shift);
+            }
+            None => dropped_files.set(paths),
+        })),
         ..streamline_dev_inspect::Hooks::default()
     }
 }
@@ -513,9 +518,42 @@ mod tests {
         let dropped_files = dropped_files();
         let hooks = dev_inspect_hooks(None, SlowSink::default(), Arc::clone(&dropped_files));
 
-        hooks.drop_files.unwrap()(vec!["/music/a.wav".into()]);
+        hooks.drop_files.unwrap()(vec!["/music/a.wav".into()], None);
 
         assert!(dropped_files.contains(std::path::Path::new("/music/a.wav")));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn dev_inspect_drops_files_where_the_webview_hears_of_them_when_told_where() {
+        let store = Arc::new(Store::new(1));
+        let dropped_files = Arc::new(DroppedFiles::new(Arc::clone(&store)));
+        let hooks = dev_inspect_hooks(None, SlowSink::default(), Arc::clone(&dropped_files));
+        let subscription = store.subscribe(16);
+        let at = streamline_dev_inspect::DropAt {
+            x: 40.0,
+            y: 12.5,
+            shift: true,
+        };
+
+        hooks.drop_files.unwrap()(vec!["/music/a.wav".into()], Some(at));
+
+        assert!(dropped_files.contains(std::path::Path::new("/music/a.wav")));
+        let messages = tauri::async_runtime::block_on(subscription.messages());
+        let payload = messages.into_iter().find_map(|message| match message {
+            streamline_core::store::StoreMessage::Event { event, payload, .. }
+                if event == "dropped" =>
+            {
+                Some(payload)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            payload,
+            Some(
+                serde_json::json!({"paths": ["/music/a.wav"], "x": 40.0, "y": 12.5, "shift": true})
+            )
+        );
     }
 
     #[test]

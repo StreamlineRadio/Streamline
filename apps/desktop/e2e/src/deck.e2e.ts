@@ -478,3 +478,271 @@ describe('the deck in the app', () => {
 		});
 	});
 });
+
+describe('the messages in the deck window', () => {
+	let app: RunningApp;
+	let steady: string;
+	let other: string;
+	let empty: string;
+
+	type Place = { x: number; y: number; width: number; height: number };
+	const TOAST = '[data-module-toasts] [role="alert"]';
+	const REFUSED = /The deck is playing, so it won't load another song/;
+
+	const deckState = async (): Promise<Record<string, unknown>> => {
+		const entries = await app.inspect.call<unknown>('store_dump');
+		const entry = Array.isArray(entries)
+			? entries.find(
+					(candidate) =>
+						isRecord(candidate) &&
+						candidate.instance === 'deck' &&
+						candidate.interface === DECK_INTERFACE
+				)
+			: undefined;
+		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
+	};
+
+	const currentTitle = async () => {
+		const { currentSong } = await deckState();
+		return isRecord(currentSong) ? currentSong.title : null;
+	};
+
+	const loadFile = (song: string, playNow: boolean) =>
+		app.inspect.call('rpc', { command: 'deck_load_file', args: { path: song, playNow } });
+
+	/** A drop of `song` the deck window hears of, at `at` in the page. */
+	const dropAt = (song: string, at: { x: number; y: number }, shift = false) =>
+		app.inspect.call('drop_files', { paths: [song], at: { ...at, shift } });
+
+	const toastText = () =>
+		app.ui.executeScript<string>(
+			'return document.querySelector(arguments[0])?.textContent ?? ""',
+			TOAST
+		);
+
+	/** Waits until the message shows, and has slid in all the way, so its buttons are in the window. */
+	const waitForToast = (expected: RegExp) =>
+		waitUntil(`the message ${expected}`, async () => {
+			const inPlace = await app.ui.executeScript<boolean>(
+				`const toast = document.querySelector(arguments[0]);
+				const layer = toast?.closest('[data-module-toasts]');
+				return toast !== null && toast.getBoundingClientRect().x === layer.getBoundingClientRect().x;`,
+				TOAST
+			);
+			return inPlace && expected.test(await toastText());
+		});
+
+	const waitForNoToast = () =>
+		waitUntil('no message', async () => (await toastText()) === '', STATE_TIMEOUT_MS);
+
+	const place = (selector: string) =>
+		app.ui.executeScript<Place>(
+			`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
+			return { x, y, width, height };`,
+			selector
+		);
+
+	const middleOf = async (selector: string) => {
+		const { x, y, width, height } = await place(selector);
+		return { x: x + width / 2, y: y + height / 2 };
+	};
+
+	/** Where the title and every control of the deck are, and how big. */
+	const deckPlaces = () =>
+		app.ui.executeScript<Record<string, Place>>(
+			`const deck = document.querySelector('[data-deck-window]');
+			const place = (selector) => {
+				const { x, y, width, height } = deck.querySelector(selector).getBoundingClientRect();
+				return { x, y, width, height };
+			};
+			return {
+				title: place('[data-testid="deck-title"]'),
+				position: place('[data-testid="deck-position"]'),
+				duration: place('[data-testid="deck-duration"]'),
+				remaining: place('[data-testid="deck-remaining"]'),
+				play: place('button[title="Play"], button[title="Pause"]'),
+				fadeOut: place('button[title="Fade out"]'),
+				slider: place('input[aria-label="Position in the song"]'),
+				volume: place('input[aria-label="Volume"]'),
+				meter: place('[data-channel="0"]')
+			};`
+		);
+
+	const clickButton = async (title: string) => {
+		const button = `button[title="${title}"]:enabled`;
+		await waitUntil(`the ${title} button`, () =>
+			app.ui.executeScript<boolean>('return document.querySelector(arguments[0]) !== null', button)
+		);
+		await app.ui.click(button);
+	};
+
+	const play = async () => {
+		await clickButton('Play');
+		await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);
+	};
+
+	const pause = async () => {
+		await clickButton('Pause');
+		await waitUntil('the deck to pause', async () => (await deckState()).isPlaying === false);
+	};
+
+	/** Shows the deck in a window of `width` x `height`, title bar included, with a paused song. */
+	const showDeck = async (width: number, height: number) => {
+		await app.inspect.call('rpc', {
+			command: 'layout_save',
+			args: {
+				layout: {
+					id: 'main',
+					name: 'Main',
+					isActive: true,
+					createdAt: 0,
+					updatedAt: 0,
+					instances: [
+						{
+							id: 'deck-a',
+							moduleId: 'deck',
+							title: 'Deck',
+							x: 40,
+							y: 40,
+							width,
+							height,
+							zIndex: 1,
+							minimized: false,
+							settingsJson: '{}'
+						}
+					]
+				}
+			}
+		});
+		await app.ui.executeScript('window.beforeReload = true; location.reload(); return null;');
+		await waitUntil(
+			'the deck window',
+			() =>
+				app.ui.executeScript<boolean>(
+					`return window.beforeReload === undefined &&
+						document.querySelector('[data-testid="deck-duration"]') !== null`
+				),
+			SHELL_TIMEOUT_MS
+		);
+		if ((await deckState()).isPlaying === true) await pause();
+		await app.inspect.call('drop_files', { paths: [steady] });
+		await loadFile(steady, false);
+		await waitUntil('the steady song', async () => {
+			const { isReady } = await deckState();
+			return isReady === true && (await currentTitle()) === 'steady';
+		});
+	};
+
+	/** The refusal of a drop on the playing deck: the longest message the deck has. */
+	const refuseADrop = async () => {
+		await play();
+		await dropAt(other, await middleOf('[data-testid="deck-duration"]'));
+		await waitForToast(REFUSED);
+	};
+
+	before(
+		async () => {
+			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null' } });
+			await waitUntil(
+				'the heading',
+				async () => (await app.ui.text('h1')) === 'Streamline',
+				SHELL_TIMEOUT_MS
+			);
+			steady = path.join(app.dataDir, 'steady.wav');
+			other = path.join(app.dataDir, 'other.wav');
+			empty = path.join(app.dataDir, 'empty.mp3');
+			await writeFile(steady, silentWav(LONG_SONG_SECONDS));
+			await writeFile(other, silentWav(LONG_SONG_SECONDS));
+			await writeFile(empty, '');
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+	});
+
+	for (const [width, height] of [
+		[480, 208],
+		[240, 224],
+		[200, 150]
+	]) {
+		it(`moves no control of the deck when a failed load or a refusal comes and goes, at ${width}x${height}`, async () => {
+			await showDeck(width, height);
+			const before = await deckPlaces();
+
+			await app.inspect.call('drop_files', { paths: [empty] });
+			await loadFile(empty, false);
+			await waitForToast(/empty\.mp3/);
+			assert.deepEqual(await deckPlaces(), before, 'while the failed load shows');
+			await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
+			await waitForNoToast();
+			assert.deepEqual(await deckPlaces(), before, 'after the failed load');
+
+			await refuseADrop();
+			assert.deepEqual(await deckPlaces(), before, 'while the refusal shows');
+			const timesTop = await app.ui.executeScript<number>(
+				`return document.querySelector('[data-testid="deck-position"]').parentElement.parentElement.getBoundingClientRect().y;`
+			);
+			const toast = await place(TOAST);
+			assert.ok(toast.y + toast.height <= timesTop, 'the message covers the times');
+			await dropAt(other, await middleOf('[data-testid="deck-duration"]'), true);
+			await waitForNoToast();
+			await waitUntil('the other song', async () => (await currentTitle()) === 'other');
+			assert.deepEqual(await deckPlaces(), before, 'after the refusal');
+			await pause();
+		});
+	}
+
+	it('keeps Play and the slider usable at 240x224 while a long message shows', async () => {
+		await showDeck(240, 224);
+		await refuseADrop();
+
+		await app.ui.click('button[title="Pause"]');
+		await waitUntil('the deck to pause', async () => (await deckState()).isPlaying === false);
+		const slider = await place('input[aria-label="Position in the song"]');
+		await app.ui.clickAt({ x: slider.x + slider.width * 0.75, y: slider.y + slider.height / 2 });
+
+		await waitUntil('the seek', async () => Number((await deckState()).position) > 30);
+		assert.match(await toastText(), REFUSED, 'the message went before the controls were used');
+	});
+
+	it('opens a long message in full with its arrow at 240x224, and nothing under it moves', async () => {
+		await showDeck(240, 224);
+		await refuseADrop();
+		const before = await deckPlaces();
+		const closed = await place(TOAST);
+		const arrow = `${TOAST} button[aria-label="Show the whole message"]`;
+
+		await app.ui.click(arrow);
+
+		await waitUntil('the message to open', async () => (await place(TOAST)).height > closed.height);
+		const message = await app.ui.executeScript<{ cutOff: boolean; expanded: string }>(
+			`const toast = document.querySelector(arguments[0]);
+			const button = toast.querySelector('button[aria-expanded]');
+			const text = document.getElementById(button.getAttribute('aria-controls'));
+			return {
+				cutOff: text.scrollHeight > text.clientHeight + 1,
+				expanded: button.getAttribute('aria-expanded')
+			};`,
+			TOAST
+		);
+		assert.deepEqual(message, { cutOff: false, expanded: 'true' });
+		assert.deepEqual(await deckPlaces(), before);
+		await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
+		await waitForNoToast();
+		await pause();
+	});
+
+	it('loads a file dropped on a message into the deck below it, and the message closes', async () => {
+		await showDeck(480, 208);
+		await app.inspect.call('drop_files', { paths: [empty] });
+		await loadFile(empty, false);
+		await waitForToast(/empty\.mp3/);
+
+		await dropAt(other, await middleOf(TOAST));
+
+		await waitUntil('the other song', async () => (await currentTitle()) === 'other');
+		await waitForNoToast();
+	});
+});

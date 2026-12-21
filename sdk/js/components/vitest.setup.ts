@@ -1,5 +1,12 @@
 import '@testing-library/jest-dom/vitest';
 
+// jsdom has no layout, so it does not ship ResizeObserver, which a compact toast watches.
+globalThis.ResizeObserver ??= class {
+	observe() {}
+	unobserve() {}
+	disconnect() {}
+};
+
 // jsdom lacks the Web Animations API that Svelte 5 transitions use; a no-op
 // stub keeps `in:`/`out:` transitions from throwing during component tests.
 if (!Element.prototype.animate) {

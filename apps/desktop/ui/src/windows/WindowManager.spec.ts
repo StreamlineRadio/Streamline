@@ -1,4 +1,5 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import type { ShowToast } from '@streamline/components';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { createRawSnippet, tick } from 'svelte';
 import { toStore } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -188,6 +189,64 @@ describe('WindowManager', () => {
 			render(WindowManager, { content });
 
 			expect(await screen.findByText('content of queue')).toBeInTheDocument();
+		});
+	});
+
+	describe('the toasts of a module', () => {
+		/** A button per window whose module shows a warning in its window, and keeps how to close it. */
+		const closers = new Map<string, () => void>();
+		const content = createRawSnippet<[ModuleInstance, boolean, ShowToast]>(
+			(moduleWindow, _inFocus, showToast) => ({
+				render: () => `<button>Warn ${moduleWindow().id}</button>`,
+				setup: (button) => {
+					button.addEventListener('click', () => {
+						const id = moduleWindow().id;
+						closers.set(id, showToast()({ kind: 'warning', text: `Careful in ${id}` }));
+					});
+				}
+			})
+		);
+
+		beforeEach(() => {
+			closers.clear();
+			activeLayout(instance('a'), instance('b'));
+			render(WindowManager, { content });
+		});
+
+		it('shows a toast in the window of the module that showed it, and in no other', async () => {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Warn a' }));
+
+			const windowA = await windowTitled('Window a');
+			expect(within(windowA).getByRole('alert')).toHaveTextContent('Careful in a');
+			expect(within(await windowTitled('Window b')).queryByRole('alert')).toBeNull();
+		});
+
+		it('lays the toasts over the content, right below the title bar', async () => {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Warn a' }));
+
+			const layer = screen.getByRole('alert').closest('[data-module-toasts]')!;
+			const contentArea = layer.parentElement!;
+			expect(contentArea).toHaveClass('relative');
+			expect(contentArea.previousElementSibling).toHaveAttribute('data-drag-handle');
+			expect(contentArea).toContainElement(screen.getByRole('button', { name: 'Warn a' }));
+			expect(layer).toHaveClass('absolute', 'inset-0');
+		});
+
+		it('closes the toast with the function the module got back', async () => {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Warn a' }));
+
+			closers.get('a')!();
+			await tick();
+
+			expect(screen.queryByRole('alert')).toBeNull();
+		});
+
+		it('closes the toast with its X', async () => {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Warn b' }));
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+
+			expect(screen.queryByRole('alert')).toBeNull();
 		});
 	});
 

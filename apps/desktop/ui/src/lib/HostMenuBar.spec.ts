@@ -176,44 +176,77 @@ describe('HostMenuBar', () => {
 		});
 	});
 
-	describe('the Audio menu', () => {
+	describe('the Settings menu', () => {
+		const audioHostItem = () => screen.getByRole('menuitem', { name: 'Audio host' });
 		const radio = (name: string) => screen.getByRole('menuitemradio', { name });
 		const radioTexts = () =>
-			within(screen.getByRole('menu'))
+			within(screen.getByRole('menu', { name: 'Audio host' }))
 				.getAllByRole('menuitemradio')
 				.map((entry) => entry.textContent?.trim());
 		const hostsAreKnown = async () => {
 			await vi.waitFor(() => expect(audioHosts).toHaveBeenCalled());
 			await new Promise((resolve) => setTimeout(resolve, 0));
 		};
+		const openAudioHost = async () => {
+			await openMenu('Settings');
+			await fireEvent.click(audioHostItem());
+			return screen.findByRole('menu', { name: 'Audio host' });
+		};
 
-		it('offers Auto and the three Linux hosts, with the stored one marked', async () => {
+		it('is the first title of the bar, before View and Help', async () => {
+			render(HostMenuBar, props());
+			await hostsAreKnown();
+
+			expect(screen.getAllByRole('menuitem').map((entry) => entry.textContent?.trim())).toEqual([
+				'Settings',
+				'View',
+				'Help'
+			]);
+		});
+
+		it('holds one entry, Audio host, that opens a submenu', async () => {
+			render(HostMenuBar, props());
+			await hostsAreKnown();
+
+			await openMenu('Settings');
+
+			expect(
+				within(screen.getByRole('menu', { name: 'Settings' }))
+					.getAllByRole('menuitem')
+					.map((entry) => entry.textContent?.trim())
+			).toEqual(['Audio host']);
+			expect(audioHostItem()).toHaveAttribute('aria-haspopup', 'menu');
+			expect(audioHostItem()).toBeEnabled();
+		});
+
+		it('offers Auto and the three Linux hosts in the submenu, with the stored one marked', async () => {
 			render(HostMenuBar, props({ audioHost: 'pulseaudio' }));
 			await hostsAreKnown();
 
-			await openMenu('Audio');
+			await openAudioHost();
 
 			expect(radioTexts()).toEqual(['Auto', 'PipeWire', 'PulseAudio', 'ALSA']);
 			expect(radio('PulseAudio')).toBeChecked();
 			expect(radio('Auto')).not.toBeChecked();
 		});
 
-		it('says what Auto does', async () => {
+		it('says what Auto does, as plain text under the hosts', async () => {
 			render(HostMenuBar, props());
 			await hostsAreKnown();
 
-			await openMenu('Audio');
+			await openAudioHost();
 
-			expect(item('Auto uses PipeWire, then PulseAudio, then ALSA.')).toHaveAttribute(
-				'aria-disabled',
-				'true'
-			);
+			expect(
+				within(screen.getByRole('menu', { name: 'Audio host' })).getByRole('menuitem', {
+					name: 'Auto uses PipeWire, then PulseAudio, then ALSA.'
+				})
+			).toHaveAttribute('aria-disabled', 'true');
 		});
 
-		it('stores the host the user picks, and closes', async () => {
+		it('stores the host the user picks, and closes everything', async () => {
 			render(HostMenuBar, props());
 			await hostsAreKnown();
-			await openMenu('Audio');
+			await openAudioHost();
 
 			await fireEvent.click(radio('ALSA'));
 
@@ -224,7 +257,7 @@ describe('HostMenuBar', () => {
 		it('follows the stored host when it changes', async () => {
 			const { rerender } = render(HostMenuBar, props({ audioHost: 'auto' }));
 			await hostsAreKnown();
-			await openMenu('Audio');
+			await openAudioHost();
 
 			await rerender(props({ audioHost: 'pipewire' }));
 
@@ -237,7 +270,7 @@ describe('HostMenuBar', () => {
 			render(HostMenuBar, props({ audioHost: 'alsa' }));
 			await hostsAreKnown();
 
-			await openMenu('Audio');
+			await openAudioHost();
 
 			expect(screen.getAllByRole('menuitemradio')).toHaveLength(2);
 			expect(screen.queryByRole('menuitemradio', { checked: true })).not.toBeInTheDocument();
@@ -248,7 +281,7 @@ describe('HostMenuBar', () => {
 			settingsSet.mockRejectedValue(new Error('no IPC'));
 			render(HostMenuBar, props());
 			await hostsAreKnown();
-			await openMenu('Audio');
+			await openAudioHost();
 
 			await fireEvent.click(radio('ALSA'));
 
@@ -258,43 +291,49 @@ describe('HostMenuBar', () => {
 			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
 		});
 
-		it('keeps its title, but opens nothing, where there is only one host to pick', async () => {
+		it('opens, with Audio host greyed out, where there is only one host to pick', async () => {
 			audioHosts.mockResolvedValue(['auto']);
 			render(HostMenuBar, props());
 			await hostsAreKnown();
 
-			expect(title('Audio')).toBeDisabled();
-			await fireEvent.click(title('Audio'));
-			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			expect(title('Settings')).toBeEnabled();
+			await openMenu('Settings');
+
+			expect(audioHostItem()).toBeDisabled();
+			await fireEvent.click(audioHostItem());
+			expect(screen.queryByRole('menu', { name: 'Audio host' })).not.toBeInTheDocument();
 		});
 
-		it('keeps its title, but opens nothing, until the host has said which hosts there are', () => {
+		it('has Audio host greyed out until the host has said which hosts there are', async () => {
 			audioHosts.mockReturnValue(new Promise(() => {}));
 			render(HostMenuBar, props());
 
-			expect(title('Audio')).toBeDisabled();
+			await openMenu('Settings');
+
+			expect(audioHostItem()).toBeDisabled();
 		});
 
-		it('keeps its title, but opens nothing, when Rust does not answer', async () => {
+		it('has Audio host greyed out, and warns, when Rust does not answer', async () => {
 			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			audioHosts.mockRejectedValue(new Error('no IPC'));
 			render(HostMenuBar, props());
 
 			await vi.waitFor(() => expect(warn).toHaveBeenCalled());
+			await openMenu('Settings');
 
-			expect(title('Audio')).toBeDisabled();
+			expect(audioHostItem()).toBeDisabled();
 		});
 
-		it('is on the bar whatever the hosts are, so the titles after it keep their places', async () => {
-			audioHosts.mockResolvedValue(['auto']);
+		it('enables Audio host as soon as the hosts are known, in a menu that is open', async () => {
+			let hostsAnswer: (hosts: string[]) => void = () => {};
+			audioHosts.mockReturnValue(new Promise((resolve) => (hostsAnswer = resolve)));
 			render(HostMenuBar, props());
-			await hostsAreKnown();
+			await openMenu('Settings');
+			expect(audioHostItem()).toBeDisabled();
 
-			expect(screen.getAllByRole('menuitem').map((entry) => entry.textContent?.trim())).toEqual([
-				'Audio',
-				'View',
-				'Help'
-			]);
+			hostsAnswer(['auto', 'alsa']);
+
+			await waitFor(() => expect(audioHostItem()).toBeEnabled());
 		});
 
 		it('speaks Dutch on a Dutch system', async () => {
@@ -302,9 +341,14 @@ describe('HostMenuBar', () => {
 			render(HostMenuBar, props());
 			await hostsAreKnown();
 
-			await fireEvent.click(title('Audio'));
+			await fireEvent.click(title('Instellingen'));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Audiohost' }));
 
-			expect(radioTexts()).toEqual(['Automatisch', 'PipeWire', 'PulseAudio', 'ALSA']);
+			expect(
+				within(screen.getByRole('menu', { name: 'Audiohost' }))
+					.getAllByRole('menuitemradio')
+					.map((entry) => entry.textContent?.trim())
+			).toEqual(['Automatisch', 'PipeWire', 'PulseAudio', 'ALSA']);
 		});
 	});
 

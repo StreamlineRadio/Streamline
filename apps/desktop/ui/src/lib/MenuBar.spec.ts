@@ -105,20 +105,6 @@ describe('MenuBar', () => {
 			expect(screen.getByRole('menubar')).toHaveClass('relative', 'z-40');
 			expect(await open('File')).toHaveClass('absolute', 'top-full', 'z-40');
 		});
-
-		it('skips a title that is disabled', async () => {
-			render(MenuBar, { menus: menus({ file: { disabled: true } }) });
-
-			expect(title('File')).toBeDisabled();
-			expect(title('View').tabIndex).toBe(0);
-			await fireEvent.click(title('File'));
-			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
-			title('Help').focus();
-			await key(title('Help'), 'ArrowRight');
-			expect(title('View')).toHaveFocus();
-			await key(title('View'), 'ArrowLeft');
-			expect(title('Help')).toHaveFocus();
-		});
 	});
 
 	describe('opening and closing with the mouse', () => {
@@ -170,15 +156,6 @@ describe('MenuBar', () => {
 			await fireEvent.pointerEnter(title('View'));
 
 			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
-		});
-
-		it('keeps the menu it has when the pointer moves onto a disabled title', async () => {
-			render(MenuBar, { menus: menus({ view: { disabled: true } }) });
-			await open('File');
-
-			await fireEvent.pointerEnter(title('View'));
-
-			expect(screen.getByRole('menu', { name: 'File' })).toBeInTheDocument();
 		});
 	});
 
@@ -470,6 +447,383 @@ describe('MenuBar', () => {
 			const menu = await open('File');
 
 			expect(menu.style.translate).toBe('');
+		});
+	});
+
+	describe('a submenu', () => {
+		const settings = (): Menu[] => [
+			{
+				id: 'settings',
+				label: 'Settings',
+				entries: [
+					{
+						id: 'host',
+						label: 'Host',
+						entries: [
+							{ id: 'one', label: 'One', kind: 'radio', checked: true, onchoose: onchoose.small },
+							{ id: 'two', label: 'Two', kind: 'radio', checked: false, onchoose: onchoose.large },
+							{ id: 'hint', label: 'Hint', kind: 'info', apart: true }
+						]
+					},
+					{ id: 'plain', label: 'Plain', onchoose: onchoose.open },
+					{ id: 'off', label: 'Off', disabled: true, entries: [{ id: 'never', label: 'Never' }] }
+				]
+			},
+			{ id: 'help', label: 'Help', entries: [{ id: 'docs', label: 'Docs' }] }
+		];
+		const parent = () => screen.getByRole('menuitem', { name: 'Host' });
+		const submenu = () => screen.findByRole('menu', { name: 'Host' });
+		const openSettings = async () => {
+			await fireEvent.click(title('Settings'));
+			await waitFor(() => expect(parent()).toHaveFocus());
+		};
+
+		it('shows its entry with an arrow, and no submenu until it is opened', async () => {
+			render(MenuBar, { menus: settings() });
+
+			await openSettings();
+
+			expect(parent()).toHaveAttribute('aria-haspopup', 'menu');
+			expect(parent()).toHaveAttribute('aria-expanded', 'false');
+			expect(parent().querySelector('svg')).not.toBeNull();
+			expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument();
+		});
+
+		it('opens on a click, beside the entry, with the focus on its first entry and the menu still open', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+
+			await fireEvent.click(parent());
+
+			const menu = await submenu();
+			expect(parent()).toHaveAttribute('aria-expanded', 'true');
+			expect(parent()).toHaveAttribute('aria-controls', menu.id);
+			expect(menu).toHaveClass('absolute', 'z-40');
+			expect(screen.getByRole('menu', { name: 'Settings' })).toBeInTheDocument();
+			await waitFor(() => expect(screen.getByRole('menuitemradio', { name: 'One' })).toHaveFocus());
+			expect(screen.getByRole('menuitemradio', { name: 'One' })).toBeChecked();
+		});
+
+		it('opens with Right or Enter on its entry', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+
+			await key(parent(), 'ArrowRight');
+			await submenu();
+			await waitFor(() => expect(screen.getByRole('menuitemradio', { name: 'One' })).toHaveFocus());
+			await key(screen.getByRole('menuitemradio', { name: 'One' }), 'ArrowLeft');
+			await waitFor(() => expect(parent()).toHaveFocus());
+
+			const notCancelled = await key(parent(), 'Enter');
+
+			expect(notCancelled).toBe(false);
+			await submenu();
+			await waitFor(() => expect(screen.getByRole('menuitemradio', { name: 'One' })).toHaveFocus());
+		});
+
+		it('closes only itself on Left, and gives the focus back to its entry', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.click(parent());
+			await submenu();
+
+			await key(screen.getByRole('menuitemradio', { name: 'Two' }), 'ArrowLeft');
+
+			expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument();
+			expect(screen.getByRole('menu', { name: 'Settings' })).toBeInTheDocument();
+			expect(parent()).toHaveFocus();
+			expect(parent()).toHaveAttribute('aria-expanded', 'false');
+		});
+
+		it('closes only itself on Escape, and the menu on the next Escape', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.click(parent());
+			await submenu();
+
+			await key(screen.getByRole('menuitemradio', { name: 'One' }), 'Escape');
+
+			expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument();
+			expect(screen.getByRole('menu', { name: 'Settings' })).toBeInTheDocument();
+			expect(parent()).toHaveFocus();
+			await key(parent(), 'Escape');
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			expect(title('Settings')).toHaveFocus();
+		});
+
+		it('goes to the next menu on Right from an entry without a submenu, and from an entry of the submenu', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await key(parent(), 'ArrowDown');
+			expect(screen.getByRole('menuitem', { name: 'Plain' })).toHaveFocus();
+
+			await key(screen.getByRole('menuitem', { name: 'Plain' }), 'ArrowRight');
+
+			expect(await screen.findByRole('menu', { name: 'Help' })).toBeInTheDocument();
+			expect(screen.getAllByRole('menu')).toHaveLength(1);
+
+			await key(title('Help'), 'ArrowLeft');
+			await screen.findByRole('menu', { name: 'Settings' });
+			await fireEvent.click(parent());
+			await submenu();
+			await key(screen.getByRole('menuitemradio', { name: 'One' }), 'ArrowRight');
+			expect(await screen.findByRole('menu', { name: 'Help' })).toBeInTheDocument();
+			expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument();
+		});
+
+		it('goes to the menu before on Left from an entry that has no submenu open', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+
+			await key(parent(), 'ArrowLeft');
+
+			expect(await screen.findByRole('menu', { name: 'Help' })).toBeInTheDocument();
+		});
+
+		it('moves between its own entries with the arrow keys, Home and End, and skips the plain information', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.click(parent());
+			await submenu();
+			const one = screen.getByRole('menuitemradio', { name: 'One' });
+			const two = screen.getByRole('menuitemradio', { name: 'Two' });
+			await waitFor(() => expect(one).toHaveFocus());
+
+			await key(one, 'ArrowDown');
+			expect(two).toHaveFocus();
+			await key(two, 'ArrowDown');
+			expect(one).toHaveFocus();
+			await key(one, 'ArrowUp');
+			expect(two).toHaveFocus();
+			await key(two, 'Home');
+			expect(one).toHaveFocus();
+			await key(one, 'End');
+			expect(two).toHaveFocus();
+		});
+
+		it('opens when the pointer moves onto its entry, without taking the focus', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+
+			await fireEvent.pointerEnter(parent());
+
+			await submenu();
+			expect(parent()).toHaveFocus();
+		});
+
+		it('stays open when the pointer leaves its entry on the way to it', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.pointerEnter(parent());
+			await submenu();
+
+			await fireEvent.pointerLeave(parent());
+			await fireEvent.pointerMove(screen.getByRole('menu', { name: 'Settings' }));
+			await fireEvent.pointerEnter(screen.getByRole('menuitemradio', { name: 'Two' }));
+
+			expect(screen.getByRole('menu', { name: 'Host' })).toBeInTheDocument();
+		});
+
+		it('closes when the pointer moves onto another entry of the menu', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.pointerEnter(parent());
+			await submenu();
+
+			await fireEvent.pointerEnter(screen.getByRole('menuitem', { name: 'Plain' }));
+
+			expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument();
+		});
+
+		it('runs the entry that is chosen and closes everything, with the focus on the title', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.click(parent());
+			await submenu();
+
+			await fireEvent.click(screen.getByRole('menuitemradio', { name: 'Two' }));
+
+			expect(onchoose.large).toHaveBeenCalledOnce();
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			expect(title('Settings')).toHaveFocus();
+		});
+
+		it('runs the entry with Enter, once', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.click(parent());
+			await submenu();
+
+			await key(screen.getByRole('menuitemradio', { name: 'Two' }), 'Enter');
+
+			expect(onchoose.large).toHaveBeenCalledOnce();
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		});
+
+		it('leaves a line of plain information alone', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.click(parent());
+			await submenu();
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Hint' }));
+
+			expect(screen.getByRole('menu', { name: 'Host' })).toBeInTheDocument();
+			expect(screen.getByRole('menuitem', { name: 'Hint' })).toHaveAttribute(
+				'aria-disabled',
+				'true'
+			);
+		});
+
+		it('is gone when another title opens its menu, or the press is outside the bar', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.click(parent());
+			await submenu();
+
+			await fireEvent.pointerEnter(title('Help'));
+			await screen.findByRole('menu', { name: 'Help' });
+			expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument();
+
+			await fireEvent.click(title('Settings'));
+			await fireEvent.click(parent());
+			await submenu();
+			await fireEvent.mouseDown(document.body);
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			await fireEvent.click(title('Settings'));
+			expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument();
+		});
+
+		it('closes with the menu on Tab', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.click(parent());
+			await submenu();
+
+			await key(screen.getByRole('menuitemradio', { name: 'One' }), 'Tab');
+
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			expect(title('Settings')).toHaveFocus();
+		});
+
+		describe('an entry that is disabled', () => {
+			it('is greyed out, opens nothing and is skipped by the keys', async () => {
+				render(MenuBar, { menus: settings() });
+				await openSettings();
+				const off = screen.getByRole('menuitem', { name: 'Off' });
+
+				expect(off).toBeDisabled();
+				await fireEvent.click(off);
+				expect(screen.queryByRole('menu', { name: 'Off' })).not.toBeInTheDocument();
+				await key(parent(), 'End');
+				expect(screen.getByRole('menuitem', { name: 'Plain' })).toHaveFocus();
+			});
+
+			it('leaves the menu that holds only it open, with the focus on the title, and the keys going on', async () => {
+				const menusWithOnlyThat: Menu[] = [
+					{
+						id: 'settings',
+						label: 'Settings',
+						entries: [
+							{ id: 'off', label: 'Off', disabled: true, entries: [{ id: 'a', label: 'A' }] }
+						]
+					},
+					{ id: 'help', label: 'Help', entries: [{ id: 'docs', label: 'Docs' }] }
+				];
+				render(MenuBar, { menus: menusWithOnlyThat });
+
+				await fireEvent.click(title('Settings'));
+
+				expect(await screen.findByRole('menu', { name: 'Settings' })).toBeInTheDocument();
+				expect(screen.getByRole('menuitem', { name: 'Off' })).toBeDisabled();
+				expect(title('Settings')).toHaveFocus();
+				await key(title('Settings'), 'ArrowRight');
+				expect(await screen.findByRole('menu', { name: 'Help' })).toBeInTheDocument();
+			});
+		});
+
+		describe('in a small window', () => {
+			const rects = (
+				anchor: { left: number; right: number; top: number },
+				size: { width: number; height: number }
+			) =>
+				vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (
+					this: Element
+				) {
+					const box = (left: number, top: number, width: number, height: number) =>
+						({
+							left,
+							top,
+							width,
+							height,
+							right: left + width,
+							bottom: top + height,
+							x: left,
+							y: top,
+							toJSON: () => ({})
+						}) as DOMRect;
+					if (this.hasAttribute('data-submenu-parent'))
+						return box(anchor.left, anchor.top, anchor.right - anchor.left, 28);
+					if (this.getAttribute('data-level') === 'sub') return box(0, 0, size.width, size.height);
+					if (this.hasAttribute('data-menu')) return box(10, 10, 60, 28);
+					return box(0, 0, 0, 0);
+				});
+
+			const openAt = async () => {
+				render(MenuBar, { menus: settings() });
+				await openSettings();
+				await fireEvent.click(parent());
+				return submenu();
+			};
+
+			it('opens to the right of its entry when there is room', async () => {
+				vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1000);
+				vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(800);
+				rects({ left: 200, right: 300, top: 50 }, { width: 150, height: 80 });
+
+				const menu = await openAt();
+
+				expect(menu.style.left).toBe('290px');
+				expect(menu.style.top).toBe('36px');
+			});
+
+			it('opens to the left of its entry when there is no room on the right', async () => {
+				vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(400);
+				vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(800);
+				rects({ left: 200, right: 300, top: 50 }, { width: 150, height: 80 });
+
+				const menu = await openAt();
+
+				expect(menu.style.left).toBe('40px');
+			});
+
+			it('stays inside the window when there is room on neither side', async () => {
+				vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(320);
+				vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(800);
+				rects({ left: 100, right: 300, top: 50 }, { width: 250, height: 80 });
+
+				const menu = await openAt();
+
+				expect(menu.style.left).toBe('-2px');
+			});
+
+			it('moves up until it is inside the window when it reaches past the bottom edge', async () => {
+				vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1000);
+				vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(200);
+				rects({ left: 200, right: 300, top: 150 }, { width: 150, height: 100 });
+
+				const menu = await openAt();
+
+				expect(menu.style.top).toBe('82px');
+			});
+
+			it('can be scrolled when it is taller than the window', async () => {
+				const menu = await openAt();
+
+				expect(menu).toHaveClass('overflow-y-auto');
+				expect(menu.className).toMatch(/max-h-\[calc\(100vh-/);
+				expect(menu.className).toMatch(/max-w-\[calc\(100vw-/);
+			});
 		});
 	});
 });

@@ -101,14 +101,14 @@ describe('App', () => {
 		expect(menuBar.nextElementSibling).toBe(screen.getByRole('main'));
 	});
 
-	it('has the three menus of the bar, in this order: Audio, View and Help', async () => {
+	it('has the three menus of the bar, in this order: Settings, View and Help', async () => {
 		render(App);
 
 		expect(
 			within(screen.getByRole('menubar'))
 				.getAllByRole('menuitem')
 				.map((entry) => entry.textContent?.trim())
-		).toEqual(['Audio', 'View', 'Help']);
+		).toEqual(['Settings', 'View', 'Help']);
 	});
 
 	it('shows the version from Rust in the status bar', async () => {
@@ -425,8 +425,11 @@ describe('App', () => {
 			]
 		});
 		const openAudioMenu = async () => {
-			await vi.waitFor(() => expect(screen.getByRole('menuitem', { name: 'Audio' })).toBeEnabled());
-			await fireEvent.click(screen.getByRole('menuitem', { name: 'Audio' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+			await vi.waitFor(() =>
+				expect(screen.getByRole('menuitem', { name: 'Audio host' })).toBeEnabled()
+			);
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Audio host' }));
 		};
 
 		it('marks the stored audio host and stores the one the user picks', async () => {

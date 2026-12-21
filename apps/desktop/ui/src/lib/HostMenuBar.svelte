@@ -53,22 +53,28 @@
 			.catch((err) => console.warn('cannot save the snap setting', err));
 	}
 
-	// Until the Settings window (SHL-06) has an Audio section. Where there is no host to pick, the
-	// title stays, so the titles after it keep their places.
+	// Until the global Settings dialog has an Audio section. Where there is no host to pick, the entry
+	// stays, greyed out, so nothing on the bar changes when the list of hosts arrives.
 	const menus = $derived<Menu[]>([
 		{
-			id: 'audio',
-			label: m.menu_audio(),
-			disabled: hosts.length < 2,
+			id: 'settings',
+			label: m.menu_settings(),
 			entries: [
-				...hosts.map((host) => ({
-					id: host,
-					label: hostLabels[host](),
-					kind: 'radio' as const,
-					checked: host === audioHost,
-					onchoose: () => chooseHost(host)
-				})),
-				{ id: 'hint', label: m.settings_audio_host_hint(), kind: 'info', apart: true }
+				{
+					id: 'audio-host',
+					label: m.settings_audio_host(),
+					disabled: hosts.length < 2,
+					entries: [
+						...hosts.map((host) => ({
+							id: host,
+							label: hostLabels[host](),
+							kind: 'radio' as const,
+							checked: host === audioHost,
+							onchoose: () => chooseHost(host)
+						})),
+						{ id: 'hint', label: m.settings_audio_host_hint(), kind: 'info', apart: true }
+					]
+				}
 			]
 		},
 		{

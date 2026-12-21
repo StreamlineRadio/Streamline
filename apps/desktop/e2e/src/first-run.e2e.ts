@@ -34,8 +34,8 @@ describe('the first run', () => {
 				environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en' }
 			});
 			await waitUntil(
-				'the heading',
-				async () => (await app.ui.text('h1')) === 'Streamline',
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
 		},

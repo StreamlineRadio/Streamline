@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { createRawSnippet, tick } from 'svelte';
+import { toStore } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
@@ -481,6 +482,98 @@ describe('WindowManager', () => {
 
 			expect(await windowTitled('Window a')).toHaveAttribute('data-front');
 			expect(await windowTitled('Window b')).not.toHaveAttribute('data-front');
+		});
+	});
+
+	describe('the window in focus', () => {
+		/** Shows per window whether it is told that it is in focus, and holds something to put the focus on. */
+		const content = createRawSnippet<[ModuleInstance, boolean]>((moduleWindow, inFocus) => ({
+			render: () => `<button>Play ${moduleWindow().id}</button>`,
+			setup: (element) =>
+				toStore(inFocus).subscribe((value) => element.setAttribute('data-in-focus', String(value)))
+		}));
+		const play = (id: string) => screen.findByRole('button', { name: `Play ${id}` });
+		const inFocus = async () => {
+			await tick();
+			return screen
+				.getAllByRole('button', { name: /^Play/ })
+				.filter((button) => button.dataset.inFocus === 'true')
+				.map((button) => button.textContent);
+		};
+		const outside: HTMLElement[] = [];
+
+		/** Something of the app that is not in a module window, such as a switch in the header. */
+		function addOutside(html: string) {
+			const element = document.createElement('div');
+			element.innerHTML = html;
+			document.body.append(element);
+			outside.push(element);
+			return element.querySelector<HTMLElement>('button')!;
+		}
+
+		beforeEach(async () => {
+			activeLayout(instance('a', { zIndex: 1 }), instance('b', { zIndex: 2 }));
+			render(WindowManager, { content });
+			await play('a');
+		});
+
+		afterEach(() => {
+			outside.splice(0).forEach((element) => element.remove());
+		});
+
+		it('is none before the user works in one, also not the one in front', async () => {
+			expect(await inFocus()).toEqual([]);
+		});
+
+		it('is the one the pointer goes down on, anywhere in it, until it goes down on another', async () => {
+			await fireEvent.pointerDown(await play('a'));
+			expect(await inFocus()).toEqual(['Play a']);
+
+			await fireEvent.pointerDown(screen.getByText('Window b'));
+			expect(await inFocus()).toEqual(['Play b']);
+
+			await fireEvent.pointerDown(await windowTitled('Window a'));
+			expect(await inFocus()).toEqual(['Play a']);
+		});
+
+		it('is the one the keyboard focus moves into', async () => {
+			(await play('b')).focus();
+			expect(await inFocus()).toEqual(['Play b']);
+
+			(await play('a')).focus();
+			expect(await inFocus()).toEqual(['Play a']);
+		});
+
+		it('is none when the focus or the pointer goes to a part of the app outside the windows', async () => {
+			const headerSwitch = addOutside('<button>Snap windows</button>');
+			(await play('a')).focus();
+
+			headerSwitch.focus();
+			expect(await inFocus()).toEqual([]);
+
+			await fireEvent.pointerDown(await play('a'));
+			await fireEvent.pointerDown(document.body);
+			expect(await inFocus()).toEqual([]);
+		});
+
+		it('stays the same while a dialog of the app is over the windows', async () => {
+			const dialogButton = addOutside('<div data-modal><button>Cancel</button></div>');
+			(await play('a')).focus();
+
+			dialogButton.focus();
+			await fireEvent.pointerDown(dialogButton);
+
+			expect(await inFocus()).toEqual(['Play a']);
+		});
+
+		it('stays the same when the app loses the focus to another app', async () => {
+			const playA = await play('a');
+			playA.focus();
+
+			await fireEvent.focusOut(playA);
+			await fireEvent.blur(window);
+
+			expect(await inFocus()).toEqual(['Play a']);
 		});
 	});
 });

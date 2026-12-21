@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-entry-ids"
+description = "Enables the library_entry_ids command without any pre-configured scope."
+commands.allow = ["library_entry_ids"]
+
+[[permission]]
+identifier = "deny-library-entry-ids"
+description = "Denies the library_entry_ids command without any pre-configured scope."
+commands.deny = ["library_entry_ids"]

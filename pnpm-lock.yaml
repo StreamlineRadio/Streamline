@@ -251,6 +251,9 @@ importers:
       '@streamline/components':
         specifier: workspace:*
         version: link:../../sdk/js/components
+      interactjs:
+        specifier: ^1.10.29
+        version: 1.10.29
     devDependencies:
       '@inlang/paraglide-js':
         specifier: 3.5.0

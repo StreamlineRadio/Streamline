@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { DevInspect, DISCOVERY_FILE } from './dev-inspect.ts';
+import { DISCOVERY_FILE, DevInspect } from './dev-inspect.ts';
 import { waitUntil } from './wait.ts';
 import { Session } from './webdriver.ts';
 
@@ -25,7 +25,7 @@ export interface StartOptions {
 	/**
 	 * A data folder of the caller's, for a run that starts on the data of an earlier one. `stop`
 	 * leaves it, and its data, where they are. Without one the run gets a new folder, which `stop`
-	 * removes.
+	 * removes, unless it is called with `keepData`.
 	 */
 	dataDir?: string;
 }
@@ -37,8 +37,8 @@ export interface RunningApp {
 	inspect: DevInspect;
 	/** The folder the app keeps all its data in. It is new for every run, unless the caller gave one. */
 	dataDir: string;
-	/** Closes the app and removes its data, unless the caller gave the data folder. */
-	stop: () => Promise<void>;
+	/** Closes the app and removes its data, unless the caller gave the data folder or `keepData` is set. */
+	stop: (options?: { keepData?: boolean }) => Promise<void>;
 }
 
 const freePort = (): Promise<number> =>
@@ -196,11 +196,11 @@ export const startApp = async ({
 	let driver: Driver | undefined;
 	let ui: Session | undefined;
 	let inspect: DevInspect | undefined;
-	const stop = async () => {
+	const stop = async ({ keepData = false }: { keepData?: boolean } = {}) => {
 		inspect?.close();
 		await ui?.close().catch(() => {});
 		await driver?.stop();
-		if (givenDataDir === undefined) {
+		if (givenDataDir === undefined && !keepData) {
 			await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
 		}
 	};

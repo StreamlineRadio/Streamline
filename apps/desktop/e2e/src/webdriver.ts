@@ -1,6 +1,22 @@
 import { waitUntil } from './wait.ts';
 
 const ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
+const MODIFIER_KEYS = { ctrl: '\uE009', shift: '\uE008' };
+
+/** The values WebDriver gives keys that have no character. */
+export const KEYS = {
+	alt: '\uE00A',
+	ctrl: '\uE009',
+	escape: '\uE00C',
+	shift: '\uE008',
+	space: '\uE00D',
+	pageUp: '\uE00E',
+	pageDown: '\uE00F',
+	end: '\uE010',
+	home: '\uE011',
+	up: '\uE013',
+	down: '\uE015'
+};
 const REQUEST_TIMEOUT_MS = 60_000;
 const RELOAD_TIMEOUT_MS = 30_000;
 
@@ -79,6 +95,22 @@ export class Session {
 		await send('POST', `${this.#url}/element/${element[ELEMENT_KEY]}/value`, { text });
 	}
 
+	/** Moves the mouse pointer to `to`, in viewport pixels, in steps and with no button pressed. */
+	async movePointer(to: { x: number; y: number }): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'pointer',
+					id: 'mouse',
+					parameters: { pointerType: 'mouse' },
+					actions: [
+						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) }
+					]
+				}
+			]
+		});
+	}
+
 	/** Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. */
 	async drag(from: { x: number; y: number }, to: { x: number; y: number }): Promise<void> {
 		await send('POST', `${this.#url}/actions`, {
@@ -93,6 +125,62 @@ export class Session {
 						{ type: 'pause', duration: 100 },
 						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) },
 						{ type: 'pointerUp', button: 0 }
+					]
+				}
+			]
+		});
+	}
+
+	/**
+	 * Presses and releases a mouse button once at `at`, in viewport pixels, with the keys held that
+	 * `modifiers` names. `button` 2 is the right one. WebKitGTK's driver never lets go of the right
+	 * button: after a right click, the page gets no pointer events for the left button any more, so
+	 * only click and keyboard events work.
+	 */
+	async clickAt(
+		at: { x: number; y: number },
+		{
+			button = 0,
+			modifiers = []
+		}: { button?: number; modifiers?: (keyof typeof MODIFIER_KEYS)[] } = {}
+	): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'pointer',
+					id: 'mouse',
+					parameters: { pointerType: 'mouse' },
+					actions: [
+						{ type: 'pointerMove', duration: 0, x: Math.round(at.x), y: Math.round(at.y) },
+						{ type: 'pointerDown', button },
+						{ type: 'pointerUp', button },
+						{ type: 'pause', duration: 0 }
+					]
+				},
+				...modifiers.map((modifier) => ({
+					type: 'key',
+					id: `key-${modifier}`,
+					actions: [
+						{ type: 'keyDown', value: MODIFIER_KEYS[modifier] },
+						{ type: 'pause', duration: 0 },
+						{ type: 'pause', duration: 0 },
+						{ type: 'keyUp', value: MODIFIER_KEYS[modifier] }
+					]
+				}))
+			]
+		});
+	}
+
+	/** Holds the keys down together, in this order, and lets go of them again. The page element with the focus gets them. */
+	async press(...keys: string[]): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'key',
+					id: 'keyboard',
+					actions: [
+						...keys.map((key) => ({ type: 'keyDown', value: key })),
+						...[...keys].reverse().map((key) => ({ type: 'keyUp', value: key }))
 					]
 				}
 			]

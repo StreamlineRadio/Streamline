@@ -211,6 +211,7 @@ fn a_truncated_song_plays_what_is_there_and_ends() {
             load_id,
             path,
             duration: Some(Duration::from_secs(3)),
+            metadata: None,
         }
     );
 

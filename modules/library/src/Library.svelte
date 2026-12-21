@@ -818,17 +818,20 @@
 	/**
 	 * The keys for the selection, the arrows and Ctrl+Z work wherever the focus is while this is the
 	 * window in focus: a press on a plain part of it, such as the title bar, leaves nothing in it with
-	 * the focus. A song that has the focus takes its own arrow keys. A text field keeps its keys, and
-	 * nothing gets through an open menu or dialog, or while songs are dragged.
+	 * the focus. A song that has the focus takes its own arrow keys. A text field, the "Search in" list
+	 * and the folder tree keep their arrow keys, and nothing gets through an open menu or dialog, or
+	 * while songs or a folder are dragged.
 	 */
 	function handleWindowKeydown(event: KeyboardEvent) {
 		// Escape closes the menu before it gets here, so the menu it came from counts too.
 		const isInFieldOrMenu =
-			event.target instanceof Element && event.target.closest('input, textarea, [role="menu"]');
+			event.target instanceof Element &&
+			event.target.closest('input, textarea, select, [role="menu"]');
+		const isInFolderTree = event.target instanceof Element && event.target.closest('nav') !== null;
 		const isMenuOrDialogOpen =
 			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
 		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
-		if (dragging) {
+		if (dragging || folderDragging) {
 			if (KEYS_PAUSED_BY_DRAG.includes(event.key)) event.preventDefault();
 			return;
 		}
@@ -844,10 +847,14 @@
 			void undoSort();
 		} else if (event.key === 'Escape') {
 			selection.clear();
-		} else if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+		} else if (
+			event.altKey &&
+			(event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
+			!isInFolderTree
+		) {
 			event.preventDefault();
 			void moveSelectionByOne(event.key === 'ArrowDown' ? 1 : -1);
-		} else if (step !== 0 && !isInList(event.target)) {
+		} else if (step !== 0 && !isInList(event.target) && !isInFolderTree) {
 			startMove(event, lastSongId, step);
 		}
 	}

@@ -644,8 +644,8 @@ describe('the messages in the deck window', () => {
 		async () => {
 			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null' } });
 			await waitUntil(
-				'the heading',
-				async () => (await app.ui.text('h1')) === 'Streamline',
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
 			steady = path.join(app.dataDir, 'steady.wav');

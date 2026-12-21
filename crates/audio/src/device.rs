@@ -12,8 +12,9 @@ use std::time::Duration;
 use assert_no_alloc::assert_no_alloc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, DeviceDirection, DeviceId, ErrorKind, FromSample, HostId, Sample, SampleFormat,
-    SizedSample, StreamConfig, SupportedBufferSize, SupportedStreamConfigRange,
+    BufferSize, DeviceDescription, DeviceDirection, DeviceId, ErrorKind, FromSample, HostId,
+    Sample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize,
+    SupportedStreamConfigRange,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use streamline_core::settings::AudioHost;
@@ -154,17 +155,23 @@ pub fn list_output_devices(
             if !is_listed(&id, direction) {
                 return None;
             }
-            let name = description.map_or_else(
-                || id.id().to_owned(),
-                |description| description.name().to_owned(),
-            );
             Some(OutputDevice {
                 is_default: default_id.as_ref() == Some(&id),
                 id: id.to_string(),
-                name,
+                name: device_name(&id, description.as_ref()),
             })
         })
         .collect())
+}
+
+/// The name to show for a device: the one the system describes it with, and the device's own name
+/// in the id when there is none. cpal calls a PipeWire node without a description "unknown".
+fn device_name(device_id: &DeviceId, description: Option<&DeviceDescription>) -> String {
+    description
+        .map(DeviceDescription::name)
+        .filter(|name| *name != "unknown")
+        .unwrap_or(device_id.id())
+        .to_owned()
 }
 
 /// Whether the host that `device_id` names lists the device, to see when a device that went away
@@ -648,10 +655,9 @@ impl DeviceOutput {
             device: device_id
                 .as_ref()
                 .map_or_else(String::new, ToString::to_string),
-            device_name: device.description().map_or_else(
-                |_| device_id.map_or_else(String::new, |id| id.id().to_owned()),
-                |description| description.name().to_owned(),
-            ),
+            device_name: device_id.map_or_else(String::new, |id| {
+                device_name(&id, device.description().ok().as_ref())
+            }),
             channels: range.channels(),
             format: range.sample_format(),
             host_fallback,
@@ -1148,6 +1154,20 @@ mod tests {
             AudioHost::PipeWire,
             &without_pipewire
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_without_a_description_has_the_name_from_its_id() {
+        let sink = DeviceId::new(cpal::HostId::PipeWire, "xrdp-sink");
+        let named = |name: &str| {
+            let description = cpal::DeviceDescriptionBuilder::new(name).build();
+            device_name(&sink, Some(&description))
+        };
+
+        assert_eq!(named("USB headset"), "USB headset");
+        assert_eq!(named("unknown"), "xrdp-sink");
+        assert_eq!(device_name(&sink, None), "xrdp-sink");
     }
 
     #[test]

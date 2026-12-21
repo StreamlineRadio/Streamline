@@ -38,6 +38,7 @@
 		"allow-library-undo-sort",
 		"allow-library-remove",
 		"allow-open-url",
+		"allow-open-help-link",
 		"allow-reveal-path",
 		"allow-open-logs-folder",
 		"allow-os-info",

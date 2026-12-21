@@ -92,6 +92,22 @@ export class Session {
 		await send('POST', `${this.#url}/element/${element[ELEMENT_KEY]}/value`, { text });
 	}
 
+	/** Moves the mouse pointer to `to`, in viewport pixels, in steps and with no button pressed. */
+	async movePointer(to: { x: number; y: number }): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'pointer',
+					id: 'mouse',
+					parameters: { pointerType: 'mouse' },
+					actions: [
+						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) }
+					]
+				}
+			]
+		});
+	}
+
 	/** Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. */
 	async drag(from: { x: number; y: number }, to: { x: number; y: number }): Promise<void> {
 		await send('POST', `${this.#url}/actions`, {

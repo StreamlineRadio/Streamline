@@ -48,7 +48,8 @@
 		folderErrorText,
 		freeName,
 		loadErrorText,
-		skippedTexts
+		skippedTexts,
+		unreadableText
 	} from './words';
 
 	interface Props {
@@ -66,6 +67,11 @@
 		startFolderId: string;
 		/** Where files from the file manager are while they are dragged over the app, if they are. */
 		dragOver: Position | null;
+		/**
+		 * The user works in this window, also in its title bar, a menu or a dialog of it. The keys for
+		 * the selection then work wherever the focus is, so a host with more windows has to say this.
+		 */
+		inFocus?: boolean;
 		host: LibraryHost;
 	}
 
@@ -77,6 +83,7 @@
 		askBeforeRemoving,
 		startFolderId,
 		dragOver,
+		inFocus = true,
 		host
 	}: Props = $props();
 
@@ -84,6 +91,10 @@
 	const OVERSCAN = 5;
 	/** More entries than a list holds: the host answers with the ones there are. */
 	const EVERY_ENTRY = 2 ** 32 - 1;
+	/** How often a move looks again at the list after waiting for the host, as the list may change while it waits. */
+	const MOVE_ATTEMPTS = 3;
+	/** The keys that scroll the list or press a row, which do nothing while songs are dragged. */
+	const KEYS_PAUSED_BY_DRAG = ['ArrowDown', 'ArrowUp', 'PageUp', 'PageDown', 'Home', 'End', ' '];
 
 	/** The fields "Sort all" sorts by, in the order of the menu, that every list has. */
 	const SORT_FIELDS: { field: SortField; label: () => string }[] = [
@@ -161,8 +172,8 @@
 	let menuOpener: Element | null = null;
 	/** The menu was open when the pointer went down on its button, which closed it. */
 	let menuWasOpenAtPress = false;
-	/** The songs that are dragged from this window, from which list, and where the pointer is. */
-	let dragging = $state<{ at: Position; fromFolderId: string }>();
+	/** The songs that are dragged from this window, as selected when the drag started, from which list, and where the pointer is. */
+	let dragging = $state.raw<{ at: Position; entryIds: number[]; fromFolderId: string }>();
 	/** Songs dragged from another Library window over this one. */
 	let draggedIn = $state<{ at: Position; fromFolderId: string }>();
 	/** The other Library window the songs dragged from this one are over. */
@@ -175,6 +186,13 @@
 	let ignoreClick = false;
 	/** A move with the keys is on its way. A key held down must not start the next from rows that have not moved yet. */
 	let isMovingWithKeys = false;
+	/** The song the user last clicked or moved the focus to, which the arrow keys go on from when no song has the focus. */
+	let lastSongId: number | null = null;
+	/**
+	 * Counts what the user does in the window. A move or a selection that waits for the host was meant
+	 * for the list as it was, so it gives up when this has changed, also when the selection did not.
+	 */
+	let inputCount = 0;
 
 	const listed = $derived(listFolders(folders ?? []));
 	/** A folder that went, such as one that was deleted, leaves All media open. */
@@ -191,7 +209,6 @@
 		hasSearchText && searchScope === 'library' ? ALL_MEDIA : openFolderId
 	);
 	const canUndoSort = $derived(undoSortFolderId !== null && undoSortFolderId === shownFolderId);
-	const isDialogOpen = $derived(asking !== undefined || nameDialog !== undefined);
 	const firstRow = $derived(Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN));
 	const lastRowInView = $derived(Math.ceil((scrollTop + listHeight) / ROW_HEIGHT) + OVERSCAN);
 	const rows = $derived(
@@ -614,10 +631,7 @@
 	}
 
 	function showUnreadable(folders: string[]) {
-		say(
-			folders.map((path) => m.library_unreadable({ path })),
-			true
-		);
+		say([unreadableText(folders)], true);
 	}
 
 	function showFinished({ total: added, alreadyThere }: FinishedImport) {
@@ -639,15 +653,21 @@
 
 	const missingTitle = (item: LibraryItem) => `${m.library_missing()}\n${item.path}`;
 
-	/** The entries of the rows from `first` to `last`, from the pages that are there or else from the host. */
-	async function entryIdsBetween(first: number, last: number): Promise<number[] | undefined> {
+	/** The entries of the rows from `first` to `last`, if the pages that are there hold all of them. */
+	function knownEntryIds(first: number, last: number): number[] | undefined {
 		const known: number[] = [];
 		for (let index = first; index <= last; index++) {
 			const entryId = pages.itemAt(index)?.entryId;
-			if (entryId === undefined) break;
+			if (entryId === undefined) return undefined;
 			known.push(entryId);
 		}
-		if (known.length === last - first + 1) return known;
+		return known;
+	}
+
+	/** The entries of the rows from `first` to `last`, from the pages that are there or else from the host. */
+	async function entryIdsBetween(first: number, last: number): Promise<number[] | undefined> {
+		const known = knownEntryIds(first, last);
+		if (known) return known;
 		try {
 			return await host.entryIds(shownFolderId, searchText, first, last - first + 1);
 		} catch (err) {
@@ -662,18 +682,55 @@
 		item: LibraryItem,
 		{ range, additive }: { range: boolean; additive: boolean }
 	) {
+		const previousSongId = lastSongId;
+		lastSongId = item.entryId;
 		if (range && selection.anchor !== null) {
 			const change = selection.expectChange();
-			const entryIds = await entryIdsBetween(
-				Math.min(selection.anchor, index),
-				Math.max(selection.anchor, index)
-			);
-			if (entryIds && selection.version === change) selection.range(entryIds, additive);
+			const input = inputCount;
+			const found = await rangeTo(index, item, previousSongId);
+			if (found && selection.version === change && input === inputCount) {
+				selection.range(found.entryIds, additive, found.anchorId);
+			}
 		} else if (additive) {
-			selection.toggle(item.entryId, index);
+			selection.toggle(item.entryId);
 		} else {
-			selection.only(item.entryId, index);
+			selection.only(item.entryId);
 		}
+	}
+
+	/**
+	 * The entries from the song a range started at to `item`, and the entry that range starts at. The
+	 * rows come from the pages when they hold the whole range. Otherwise both songs are looked up by
+	 * their entry in the list as the host has it when it answers, so no row that was read before the
+	 * wait is used after it. When the song the range started at is gone, the range starts at the song
+	 * last clicked or moved to, and the next range starts there too.
+	 */
+	async function rangeTo(
+		index: number,
+		item: LibraryItem,
+		previousSongId: number | null
+	): Promise<{ entryIds: number[]; anchorId: number } | undefined> {
+		const anchorId = selection.anchor;
+		if (anchorId === null) return undefined;
+		const anchorRow = pages.indexOf(anchorId);
+		const known =
+			anchorRow === undefined
+				? undefined
+				: knownEntryIds(Math.min(anchorRow, index), Math.max(anchorRow, index));
+		if (known) return { entryIds: known, anchorId };
+		const everyEntry = await entryIdsBetween(0, total - 1);
+		if (!everyEntry) return undefined;
+		const startId =
+			[anchorId, previousSongId].find(
+				(entryId): entryId is number => entryId !== null && everyEntry.includes(entryId)
+			) ?? item.entryId;
+		const start = everyEntry.indexOf(startId);
+		const target = everyEntry.indexOf(item.entryId);
+		if (target === -1) return undefined;
+		return {
+			entryIds: everyEntry.slice(Math.min(start, target), Math.max(start, target) + 1),
+			anchorId: startId
+		};
 	}
 
 	function clickRow(event: MouseEvent, index: number, item: LibraryItem) {
@@ -687,37 +744,111 @@
 	async function selectAll() {
 		if (total === 0) return;
 		const change = selection.expectChange();
+		const input = inputCount;
 		const entryIds = await entryIdsBetween(0, total - 1);
-		if (entryIds && selection.version === change) selection.selectAll(entryIds);
+		if (entryIds && selection.version === change && input === inputCount) {
+			selection.selectAll(entryIds);
+		}
 	}
 
-	/** Moves the focus to the next or previous row, and selects it unless Ctrl or Cmd is held. */
-	function moveFocus(event: KeyboardEvent, step: number) {
-		const current = (event.target as Element).closest('li');
-		const nextIndex = Number(current?.dataset.index) + step;
-		const nextRow = listElement?.querySelector<HTMLElement>(`li[data-index="${nextIndex}"] button`);
-		const nextItem = pages.itemAt(nextIndex);
-		if (!nextRow || !nextItem) return;
+	/** The way an arrow key without Alt goes: 1 for down, -1 for up, and 0 for any other key. */
+	function arrowStep(event: KeyboardEvent): 1 | -1 | 0 {
+		if (event.altKey) return 0;
+		return event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+	}
+
+	/** The row beside the song, from the pages that are there: `undefined` when they don't have the song. Without a song it is the first row. */
+	function rowBeside(songId: number | null, step: number): number | undefined {
+		if (songId === null) return 0;
+		const row = pages.indexOf(songId);
+		return row === undefined ? undefined : row + step;
+	}
+
+	/** Moves from the song one place up or down, unless that is past the first or last song, where the key is left alone. */
+	function startMove(event: KeyboardEvent, songId: number | null, step: 1 | -1) {
+		const row = rowBeside(songId, step);
+		if (row !== undefined && !(row >= 0 && row < total)) return;
 		event.preventDefault();
-		nextRow.focus();
-		if (event.ctrlKey || event.metaKey) return;
-		void select(nextIndex, nextItem, { range: event.shiftKey, additive: false });
+		void moveFocus(event, songId, step);
+	}
+
+	/**
+	 * Moves the focus from the song to the song beside it, and selects that song unless Ctrl or Cmd is
+	 * held. Without a song, or when the song is gone, it goes to the first song. What the pages lack,
+	 * the host gives: where the song is, and the page of the song beside it, for which the list scrolls
+	 * there. Rows are read again by entry after each wait, and any input of the user in the window
+	 * during a wait ends the move.
+	 */
+	async function moveFocus(event: KeyboardEvent, songId: number | null, step: 1 | -1) {
+		const { ctrlKey, metaKey, shiftKey } = event;
+		const input = inputCount;
+		let from = songId;
+		for (let attempt = 0; attempt < MOVE_ATTEMPTS; attempt++) {
+			let row = rowBeside(from, step);
+			const nextItem = row === undefined ? undefined : pages.itemAt(row);
+			if (row !== undefined && nextItem) {
+				void focusRow(row);
+				if (ctrlKey || metaKey) lastSongId = nextItem.entryId;
+				else void select(row, nextItem, { range: shiftKey, additive: false });
+				return;
+			}
+			if (row === undefined && from !== null) {
+				const rowOfSong = await rowInList(from);
+				if (rowOfSong === undefined || input !== inputCount) return;
+				if (rowOfSong === -1) from = null;
+				row = rowOfSong === -1 ? 0 : rowOfSong + step;
+			}
+			if (row === undefined || !(row >= 0 && row < total)) return;
+			await loadRow(row);
+			if (input !== inputCount || pages.failed) return;
+		}
 	}
 
 	function handleListKeydown(event: KeyboardEvent) {
-		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+		const step = arrowStep(event);
+		if (step === 0 || dragging) return;
+		const focusedRow = (event.target as Element).closest('li');
+		const focusedItem = pages.itemAt(Number(focusedRow?.dataset.index));
+		if (focusedItem) startMove(event, focusedItem.entryId, step);
+	}
+
+	const isInList = (target: EventTarget | null) =>
+		target instanceof Node && listElement !== undefined && listElement.contains(target);
+
+	/**
+	 * The keys for the selection, the arrows and Ctrl+Z work wherever the focus is while this is the
+	 * window in focus: a press on a plain part of it, such as the title bar, leaves nothing in it with
+	 * the focus. A song that has the focus takes its own arrow keys. A text field keeps its keys, and
+	 * nothing gets through an open menu or dialog, or while songs are dragged.
+	 */
+	function handleWindowKeydown(event: KeyboardEvent) {
+		// Escape closes the menu before it gets here, so the menu it came from counts too.
+		const isInFieldOrMenu =
+			event.target instanceof Element && event.target.closest('input, textarea, [role="menu"]');
+		const isMenuOrDialogOpen =
+			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
+		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
+		if (dragging) {
+			if (KEYS_PAUSED_BY_DRAG.includes(event.key)) event.preventDefault();
+			return;
+		}
+		const hasCommandKey = event.ctrlKey || event.metaKey;
+		const letter = event.key.toLowerCase();
+		const step = arrowStep(event);
+		if (hasCommandKey && letter === 'a') {
 			event.preventDefault();
 			void selectAll();
+		} else if (hasCommandKey && letter === 'z' && !event.shiftKey && !event.altKey) {
+			if (!canUndoSort) return;
+			event.preventDefault();
+			void undoSort();
 		} else if (event.key === 'Escape') {
 			selection.clear();
-		} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-			const step = event.key === 'ArrowDown' ? 1 : -1;
-			if (event.altKey) {
-				event.preventDefault();
-				void moveSelectionByOne(step);
-			} else {
-				moveFocus(event, step);
-			}
+		} else if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+			event.preventDefault();
+			void moveSelectionByOne(event.key === 'ArrowDown' ? 1 : -1);
+		} else if (step !== 0 && !isInList(event.target)) {
+			startMove(event, lastSongId, step);
 		}
 	}
 
@@ -734,7 +865,8 @@
 	}
 
 	function openRowMenu(index: number, item: LibraryItem, at: Position) {
-		if (!selection.has(item.entryId)) selection.only(item.entryId, index);
+		lastSongId = item.entryId;
+		if (!selection.has(item.entryId)) selection.only(item.entryId);
 		openMenu(at, true, listElement?.querySelector(`li[data-index="${index}"] button`) ?? null);
 	}
 
@@ -757,19 +889,6 @@
 		await host.sort(shownFolderId, field, direction).catch((err) => {
 			say([changeErrorText(err, m.library_sort_failed())], true);
 		});
-	}
-
-	/** Ctrl or Cmd+Z undoes the sort while "Undo" is there. A text field keeps its own undo. */
-	function handleUndoKey(event: KeyboardEvent) {
-		const isUndo =
-			event.key.toLowerCase() === 'z' &&
-			(event.ctrlKey || event.metaKey) &&
-			!event.shiftKey &&
-			!event.altKey;
-		const isTyping = event.target instanceof Element && event.target.closest('input, textarea');
-		if (!isUndo || !canUndoSort || isTyping || isDialogOpen) return;
-		event.preventDefault();
-		void undoSort();
 	}
 
 	async function undoSort() {
@@ -982,7 +1101,6 @@
 
 	async function moveSelected(entryIds: number[], line: number): Promise<boolean> {
 		messages = [];
-		selection.forgetAnchor();
 		try {
 			await host.move(shownFolderId, entryIds, line);
 			return true;
@@ -1028,6 +1146,26 @@
 		else if (bottom > listElement.scrollTop + listHeight) {
 			scrollTop = listElement.scrollTop = bottom - listHeight;
 		}
+	}
+
+	/** Scrolls to the row if it is out of view, and gives it the focus. */
+	async function focusRow(index: number) {
+		revealRow(index);
+		await tick();
+		listElement?.querySelector<HTMLElement>(`li[data-index="${index}"] button`)?.focus();
+	}
+
+	/** Scrolls to the row so its page is asked for, and waits for it. */
+	async function loadRow(index: number): Promise<LibraryItem | undefined> {
+		revealRow(index);
+		await tick();
+		await pages.settled();
+		return pages.itemAt(index);
+	}
+
+	/** Where the host has the song in the whole list: -1 when it is not in it, `undefined` when the host could not say. */
+	async function rowInList(entryId: number): Promise<number | undefined> {
+		return (await entryIdsBetween(0, total - 1))?.indexOf(entryId);
 	}
 
 	/** The list as the host has it right now. */
@@ -1102,6 +1240,10 @@
 		}
 	}
 
+	function noteInput() {
+		inputCount++;
+	}
+
 	/** The click that follows the end of a drag is not meant for a row. */
 	function endDrag() {
 		dragging = undefined;
@@ -1145,25 +1287,26 @@
 			);
 			const item = pages.itemAt(index);
 			if (!item) return false;
-			if (!selection.has(item.entryId)) selection.only(item.entryId, index);
-			dragging = { at: origin, fromFolderId: shownFolderId };
+			lastSongId = item.entryId;
+			if (!selection.has(item.entryId)) selection.only(item.entryId);
+			dragging = { at: origin, entryIds: selection.ids, fromFolderId: shownFolderId };
 			return true;
 		},
 		move(at) {
 			if (!dragging) return;
 			const { fromFolderId } = dragging;
-			dragging = { at, fromFolderId };
+			dragging = { ...dragging, at };
 			const other = songDropTargetAt(at, asDropTarget);
 			if (other !== hoveredWindow) hoveredWindow?.hover(null, fromFolderId);
 			hoveredWindow = other;
 			other?.hover(at, fromFolderId);
 		},
 		drop(at, { add }) {
-			const fromFolderId = dragging?.fromFolderId ?? shownFolderId;
+			if (!dragging) return;
+			const { fromFolderId, entryIds } = dragging;
 			const landing = hoveredWindow
 				? hoveredWindow.hover(at, fromFolderId)
 				: landingOf(targetAt(at, fromFolderId));
-			const entryIds = selection.ids;
 			endDrag();
 			if (landing) dropSongs(fromFolderId, entryIds, landing, add);
 		},
@@ -1193,10 +1336,17 @@
 	};
 </script>
 
+<svelte:window
+	onkeydown={handleWindowKeydown}
+	onkeydowncapture={noteInput}
+	onpointerdowncapture={noteInput}
+	onclickcapture={noteInput}
+	oncontextmenucapture={noteInput}
+/>
+
 <div
 	bind:this={root}
 	class="flex h-full min-h-0 w-full flex-col gap-1.5 overflow-y-auto bg-primary-950 p-1.5 text-primary-100"
-	{@attach (element) => on(element, 'keydown', handleUndoKey)}
 >
 	<div class="flex shrink-0 items-center gap-1.5">
 		<input
@@ -1289,6 +1439,7 @@
 							<SongRow
 								title={item.missing ? missingTitle(item) : item.path}
 								selected={selection.has(item.entryId)}
+								{inFocus}
 								onactivate={() => load(item)}
 								onselect={(event) => clickRow(event, index, item)}
 								onmenu={(at) => openRowMenu(index, item, at)}

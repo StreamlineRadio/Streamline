@@ -21,8 +21,14 @@
 	let {
 		store,
 		moduleWindow,
-		saves
-	}: { store: HostStore; moduleWindow: ModuleInstance; saves: WindowSaves } = $props();
+		saves,
+		inFocus = true
+	}: {
+		store: HostStore;
+		moduleWindow: ModuleInstance;
+		saves: WindowSaves;
+		inFocus?: boolean;
+	} = $props();
 
 	/** Inc 1 has one deck, so that is the one a song loads into. */
 	const host: LibraryHost = {
@@ -90,5 +96,6 @@
 	{askBeforeRemoving}
 	{startFolderId}
 	{dragOver}
+	{inFocus}
 	{host}
 />

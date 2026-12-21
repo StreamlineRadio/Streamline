@@ -18,5 +18,59 @@
 	"combo_field_toggle_options": "Opties tonen",
 	"folder_field_browse": "Bladeren",
 	"folder_field_none_selected": "(niets gekozen)",
-	"filename_field_placeholder": "opname"
+	"filename_field_placeholder": "opname",
+	"status_bar_master_level": "Masterniveau",
+	"status_bar_level_db": "{decibels} dB",
+	"status_bar_render_load": "Belasting: {percent}%",
+	"status_bar_warning": "Er ging iets mis in de afgelopen 60 seconden",
+	"status_bar_problem_late_blocks": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} te laat audioblok",
+				"countPlural=*": "{count} te late audioblokken"
+			}
+		}
+	],
+	"status_bar_problem_device_underruns": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} uitvoer-underrun",
+				"countPlural=*": "{count} uitvoer-underruns"
+			}
+		}
+	],
+	"status_bar_problem_encoder_dropouts_pcm": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} audioframe verloren bij een encoder",
+				"countPlural=*": "{count} audioframes verloren bij een encoder"
+			}
+		}
+	],
+	"status_bar_problem_encoder_dropouts_net": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} byte verloren op weg naar een server",
+				"countPlural=*": "{count} bytes verloren op weg naar een server"
+			}
+		}
+	],
+	"status_bar_problem_buffering_events": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} storing in een stream waarbij audio is overgeslagen",
+				"countPlural=*": "{count} storingen in een stream waarbij audio is overgeslagen"
+			}
+		}
+	]
 }

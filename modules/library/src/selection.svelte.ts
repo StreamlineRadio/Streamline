@@ -6,7 +6,7 @@ import { SvelteSet } from 'svelte/reactivity';
  */
 export class Selection {
 	#ids = new SvelteSet<number>();
-	/** The row a Shift-click range starts at. `null` before a row was clicked. */
+	/** The entry of the song a Shift-click range starts at, so it stays that song when the list changes. `null` before a song was clicked. */
 	anchor: number | null = null;
 	/** Counts the changes, so an answer that was waited for can tell that the selection moved on. */
 	version = 0;
@@ -31,32 +31,33 @@ export class Selection {
 		return ++this.version;
 	}
 
-	/** Selects this row and no other, and starts ranges at it. */
-	only(entryId: number, index: number) {
+	/** Selects this song and no other, and starts ranges at it. */
+	only(entryId: number) {
 		this.#ids.clear();
 		this.#ids.add(entryId);
-		this.anchor = index;
+		this.anchor = entryId;
 		this.version++;
 	}
 
-	/** Adds the row to the selection, or takes it out when it is in, and starts ranges at it. */
-	toggle(entryId: number, index: number) {
+	/** Adds the song to the selection, or takes it out when it is in, and starts ranges at it. */
+	toggle(entryId: number) {
 		if (!this.#ids.delete(entryId)) this.#ids.add(entryId);
-		this.anchor = index;
+		this.anchor = entryId;
 		this.version++;
 	}
 
-	/** Selects the rows of a range, and with `keepOthers` also what was selected. */
-	range(entryIds: number[], keepOthers: boolean) {
+	/** Selects the rows of a range, and with `keepOthers` also what was selected. Later ranges start at `anchor` when it is given. */
+	range(entryIds: number[], keepOthers: boolean, anchor?: number) {
 		if (!keepOthers) this.#ids.clear();
 		for (const entryId of entryIds) this.#ids.add(entryId);
+		if (anchor !== undefined) this.anchor = anchor;
 		this.version++;
 	}
 
 	selectAll(entryIds: number[]) {
 		this.#ids.clear();
 		for (const entryId of entryIds) this.#ids.add(entryId);
-		this.anchor = 0;
+		this.anchor = entryIds[0] ?? null;
 		this.version++;
 	}
 
@@ -64,10 +65,5 @@ export class Selection {
 		this.#ids.clear();
 		this.anchor = null;
 		this.version++;
-	}
-
-	/** The rows moved, so the row the next range starts at is not where it was. */
-	forgetAnchor() {
-		this.anchor = null;
 	}
 }

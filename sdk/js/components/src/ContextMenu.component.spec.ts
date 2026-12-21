@@ -106,6 +106,25 @@ describe('ContextMenu', () => {
 		expect(onClose).toHaveBeenCalledTimes(2);
 	});
 
+	it('leaves a key alone that the app already handled, and runs the item when it did not', async () => {
+		const onselect = vi.fn();
+		const { onClose } = renderMenu([{ label: 'One', onselect }]);
+		const handleSpace = (event: KeyboardEvent) => event.preventDefault();
+
+		window.addEventListener('keydown', handleSpace, { capture: true });
+		try {
+			await fireEvent.keyDown(entry('One'), { key: ' ' });
+		} finally {
+			window.removeEventListener('keydown', handleSpace, { capture: true });
+		}
+		expect(onselect).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
+
+		await fireEvent.keyDown(entry('One'), { key: ' ' });
+		expect(onselect).toHaveBeenCalledOnce();
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
 	it('closes on Escape and hands the focus back to what had it', async () => {
 		const { onClose, unmount } = renderMenu([{ label: 'One' }]);
 		expect(opener).not.toHaveFocus();
@@ -125,6 +144,15 @@ describe('ContextMenu', () => {
 		await fireEvent.pointerDown(document.body);
 
 		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('leaves the focus to what the user presses outside it, instead of handing it back', async () => {
+		const { unmount } = renderMenu([{ label: 'One' }]);
+
+		await fireEvent.pointerDown(document.body);
+		unmount();
+
+		expect(opener).not.toHaveFocus();
 	});
 
 	it('closes when the window loses focus or is resized', async () => {
@@ -203,6 +231,51 @@ describe('ContextMenu', () => {
 			await fireEvent.pointerEnter(entry('Select all'));
 
 			expect(screen.queryByRole('menuitem', { name: 'Title' })).not.toBeInTheDocument();
+		});
+
+		it('takes the focus back when the pointer closes a submenu that has it, so Escape still closes the menu', async () => {
+			const { onClose } = renderMenu(withSubmenu());
+			await fireEvent.keyDown(entry('Sort all'), { key: 'ArrowRight' });
+			await fireEvent.keyDown(entry('Title'), { key: 'ArrowRight' });
+			expect(entry('Ascending')).toHaveFocus();
+
+			await fireEvent.pointerEnter(entry('Select all'));
+
+			expect(screen.queryByRole('menuitem', { name: 'Title' })).not.toBeInTheDocument();
+			expect(entry('Sort all')).toHaveFocus();
+			await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+			expect(onClose).toHaveBeenCalledOnce();
+		});
+
+		it('leaves the focus where it is when the pointer closes a submenu without it, or stays on its item', async () => {
+			renderMenu(withSubmenu());
+			entry('Select all').focus();
+			await fireEvent.pointerEnter(entry('Sort all'));
+			await fireEvent.pointerEnter(entry('Select all'));
+			expect(entry('Select all')).toHaveFocus();
+
+			await fireEvent.keyDown(entry('Sort all'), { key: 'ArrowRight' });
+			await fireEvent.pointerEnter(entry('Sort all'));
+			expect(entry('Title')).toHaveFocus();
+		});
+
+		it('opens each submenu beside its own item when the pointer goes from one to the next', async () => {
+			const tops: Record<string, number> = { Title: 100, Artist: 130 };
+			vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+				this: HTMLElement
+			) {
+				return new DOMRect(0, tops[this.textContent!.trim()] ?? 0, 100, 30);
+			});
+			renderMenu([
+				{ label: 'Title', items: [{ label: 'Ascending' }] },
+				{ label: 'Artist', items: [{ label: 'Ascending' }] }
+			]);
+
+			await fireEvent.pointerEnter(entry('Title'));
+			expect(screen.getByRole('menu', { name: 'Title' })).toHaveStyle({ top: '100px' });
+			await fireEvent.pointerEnter(entry('Artist'));
+
+			expect(screen.getByRole('menu', { name: 'Artist' })).toHaveStyle({ top: '130px' });
 		});
 
 		it('closes only the submenu on the left arrow and on Escape, and hands the focus back', async () => {

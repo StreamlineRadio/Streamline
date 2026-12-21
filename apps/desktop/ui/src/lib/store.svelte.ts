@@ -17,6 +17,11 @@ export class HostStore {
 		return this.#mirror.state(instance, storeInterface);
 	}
 
+	instances(storeInterface: string): StoreState[] {
+		void this.#changes;
+		return this.#mirror.instances(storeInterface);
+	}
+
 	/** Returns the function that stops listening. */
 	onEvent(instance: string, storeInterface: string, event: string, listener: EventListener) {
 		const entry = { eventKey: key(instance, storeInterface, event), listener };

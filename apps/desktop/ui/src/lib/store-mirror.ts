@@ -50,6 +50,15 @@ export class StoreMirror {
 	state(instance: string, storeInterface: string): StoreState | undefined {
 		return this.#entries.get(key(instance, storeInterface));
 	}
+
+	/** The state of every instance of `storeInterface`. */
+	instances(storeInterface: string): StoreState[] {
+		return [...this.#entries]
+			.filter(([entryKey]) => entryKey.endsWith(`${SEPARATOR}${storeInterface}`))
+			.map(([, state]) => state);
+	}
 }
 
-const key = (instance: string, storeInterface: string) => `${instance}\u0000${storeInterface}`;
+const SEPARATOR = '\u0000';
+const key = (instance: string, storeInterface: string) =>
+	`${instance}${SEPARATOR}${storeInterface}`;

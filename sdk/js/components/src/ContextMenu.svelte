@@ -33,13 +33,17 @@
 
 	let root = $state<HTMLElement>();
 	const opener = document.activeElement;
+	let pressedOutside = false;
 
+	// A press outside moves the focus by itself, so the opener must not take it back.
 	onDestroy(() => {
-		if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+		if (!pressedOutside && opener instanceof HTMLElement && opener.isConnected) opener.focus();
 	});
 
 	function closeOnPressOutside(event: PointerEvent) {
-		if (root && event.target instanceof Node && !root.contains(event.target)) onClose();
+		if (!root || !(event.target instanceof Node) || root.contains(event.target)) return;
+		pressedOutside = true;
+		onClose();
 	}
 </script>
 

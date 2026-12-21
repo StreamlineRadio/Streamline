@@ -26,6 +26,8 @@
 	"library_network_path": "{path} is on the network. Give it a drive letter first, then add that.",
 	"library_not_found": "There is nothing at {path}.",
 	"library_unreadable": "{path} can't be read. Check that you are allowed to open it.",
+	"library_unreadable_folders": "{paths} and {last} can't be read. Check that you are allowed to open them.",
+	"library_unreadable_more": "{paths} and {total} more can't be read. Check that you are allowed to open them.",
 	"library_busy": "Try again in a moment.",
 	"library_add_failed": "Couldn't add what you picked.",
 	"library_adding_counting": "Looking for songs",

@@ -250,4 +250,39 @@ describe('ItemPages', () => {
 		expect(pages.indexOf(7)).toBeUndefined();
 		expect(pages.indexOf(99_999)).toBeUndefined();
 	});
+
+	it('says when the pages that are asked for are there, and at once when none are', async () => {
+		const host = slowHost();
+		const pages = new ItemPages(host.fetchPage);
+		await pages.settled();
+		pages.show(190, 410);
+		let isSettled = false;
+		void pages.settled().then(() => (isSettled = true));
+
+		host.asked[0].answer();
+		await settle();
+		host.asked[1].answer();
+		await settle();
+		expect(isSettled).toBe(false);
+		host.asked[2].answer();
+		await settle();
+
+		expect(isSettled).toBe(true);
+		await pages.settled();
+	});
+
+	it('says that it is done also when a page could not be read', async () => {
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const host = slowHost();
+		const pages = new ItemPages(host.fetchPage);
+		pages.show(0, 20);
+		let isSettled = false;
+		void pages.settled().then(() => (isSettled = true));
+
+		host.asked[0].fail();
+		await settle();
+
+		expect(isSettled).toBe(true);
+		expect(pages.itemAt(0)).toBeUndefined();
+	});
 });

@@ -170,6 +170,8 @@ describe('the library in the app', () => {
 
 	const SELECTED = `${SONGS} button[aria-pressed="true"]`;
 	const LINE = `${LIBRARY} [data-drop-line]`;
+	const LIBRARY_TITLE = `${LIBRARY} [data-drag-handle]`;
+	const DECK_TITLE = '[aria-label="deck"] [data-drag-handle]';
 
 	/** The titles of the first `count` songs of the list, as the host has them. */
 	const firstTitles = async (count: number) =>
@@ -180,6 +182,19 @@ describe('the library in the app', () => {
 			const rows = await texts(SELECTED);
 			return rows.length === titles.length && rows.every((row, i) => row.startsWith(titles[i]));
 		});
+
+	/** The ring of the first selected row, which stays the same while the pointer is over the row. */
+	const selectedRing = () =>
+		app.ui.executeScript<string>(
+			'return getComputedStyle(document.querySelector(arguments[0])).boxShadow;',
+			SELECTED
+		);
+
+	const waitForRing = (ring: string) =>
+		waitUntil('the ring of a library in focus', async () => (await selectedRing()) === ring);
+
+	const waitForOtherRing = (ring: string) =>
+		waitUntil('the ring of a library out of focus', async () => (await selectedRing()) !== ring);
 
 	/** The middle of the visible menu item, dialog button or other element with this text, if there is one. */
 	const middleOfText = (selector: string, text: string) =>
@@ -211,33 +226,35 @@ describe('the library in the app', () => {
 	 * Presses a pointer at `from` and moves it to `to`, with pointer events that the page dispatches
 	 * itself, and gives back what lets go of it. The mouse of the display is not used: the apps of
 	 * the other test files run at the same time on the same display, and when their windows open or
-	 * close, the mouse moves the pointer of a drag that is held for a while.
+	 * close, or after a key press, the page can send a mouse move of its own, from where the mouse
+	 * of the display is. So the drop moves the pointer to `to` again, in the same script as the
+	 * pointer up, where nothing can come between the two.
 	 */
 	const dragTo = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
-		const dispatch = (type: string, at: { x: number; y: number }, ctrlKey = false) =>
+		const dispatch = (...events: { type: string; x: number; y: number; ctrlKey?: boolean }[]) =>
 			app.ui.executeScript(
-				`const [type, x, y, ctrlKey] = arguments;
-				const target = document.elementFromPoint(x, y) ?? document;
-				target.dispatchEvent(new PointerEvent(type, {
-					bubbles: true, cancelable: true, composed: true, view: window,
-					pointerId: 7, pointerType: 'mouse', isPrimary: true, ctrlKey,
-					button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y
-				}));
+				`for (const { type, x, y, ctrlKey = false } of arguments[0]) {
+					const target = document.elementFromPoint(x, y) ?? document;
+					target.dispatchEvent(new PointerEvent(type, {
+						bubbles: true, cancelable: true, composed: true, view: window,
+						pointerId: 7, pointerType: 'mouse', isPrimary: true, ctrlKey,
+						button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y
+					}));
+				}
 				return null;`,
-				type,
-				at.x,
-				at.y,
-				ctrlKey
+				events
 			);
 		const STEPS = 10;
-		await dispatch('pointerdown', from);
+		await dispatch({ type: 'pointerdown', ...from });
 		for (let step = 1; step <= STEPS; step++) {
-			await dispatch('pointermove', {
+			await dispatch({
+				type: 'pointermove',
 				x: from.x + ((to.x - from.x) * step) / STEPS,
 				y: from.y + ((to.y - from.y) * step) / STEPS
 			});
 		}
-		return ({ ctrlKey = false }: { ctrlKey?: boolean } = {}) => dispatch('pointerup', to, ctrlKey);
+		return ({ ctrlKey = false }: { ctrlKey?: boolean } = {}) =>
+			dispatch({ type: 'pointermove', ...to }, { type: 'pointerup', ...to, ctrlKey });
 	};
 
 	const listPlace = () =>
@@ -347,6 +364,46 @@ describe('the library in the app', () => {
 		await waitForSongs('Help', 'Zebra', 'Yesterday');
 	});
 
+	it('takes the keys for the selection after a click on its title bar or an empty part of the list, and not after one on the deck, with nothing moving', async () => {
+		const list = await listPlace();
+		const emptyPart = { x: list.x + list.width / 2, y: list.y + list.height - 10 };
+		const clickTitle = () => app.ui.click(LIBRARY_TITLE);
+		const clickEmptyPart = () => app.ui.clickAt(emptyPart);
+		const waitForTitles = (...titles: string[]) =>
+			waitUntil(`the order ${titles.join(', ')}`, async () => {
+				const current = await firstTitles(titles.length);
+				return current.every((title, index) => title === titles[index]);
+			});
+		const before = await places();
+
+		for (const clickPlainPart of [clickTitle, clickEmptyPart]) {
+			await app.ui.clickAt(await rowMiddle('Help'));
+			await waitForSelected('Help');
+
+			await clickPlainPart();
+			await app.ui.press(KEYS.alt, KEYS.down);
+			await waitForTitles('Zebra', 'Help', 'Yesterday');
+			await waitForSongs('Zebra', 'Help', 'Yesterday');
+			await clickPlainPart();
+			await app.ui.press(KEYS.alt, KEYS.up);
+			await waitForTitles('Help', 'Zebra', 'Yesterday');
+			await waitForSongs('Help', 'Zebra', 'Yesterday');
+
+			await clickPlainPart();
+			await app.ui.press(KEYS.ctrl, 'a');
+			await waitForSelected('Help', 'Zebra', 'Yesterday');
+
+			await app.ui.click(DECK_TITLE);
+			await app.ui.press(KEYS.escape);
+			await waitForSelected('Help', 'Zebra', 'Yesterday');
+
+			await clickPlainPart();
+			await app.ui.press(KEYS.escape);
+			await waitForSelected();
+			assert.deepEqual(await places(), before);
+		}
+	});
+
 	it('finds songs while the user types', async () => {
 		await app.ui.type(`${LIBRARY} input[type="search"]`, 'yester');
 
@@ -408,24 +465,36 @@ describe('the library in the app', () => {
 		await waitUntil('the message to close', async () => (await texts(MESSAGES))[0] === '', 12_000);
 	});
 
-	it('names a folder under an added folder that cannot be read, and goes on with the rest', async () => {
-		const locked = path.join(music, 'locked');
-		await mkdir(locked);
-		await writeFile(path.join(locked, 'Hidden.wav'), silentWav(SHORT_SONG_SECONDS));
-		await chmod(locked, 0o000);
+	it('names the first 3 folders under an added folder that cannot be read in one message, counts the rest, and goes on with the songs, with nothing moving', async () => {
+		const lockedFolders = ['a', 'b', 'c', 'd', 'e'].map((letter) =>
+			path.join(music, `locked-${letter}-${'a-long-name-'.repeat(12)}`)
+		);
+		for (const locked of lockedFolders) {
+			await mkdir(locked);
+			await writeFile(path.join(locked, 'Hidden.wav'), silentWav(SHORT_SONG_SECONDS));
+			await chmod(locked, 0o000);
+		}
+		const before = await places();
 
 		try {
 			await add([music]);
 
-			await waitUntil('the folder to be named', async () =>
-				(await texts(MESSAGES))[0]?.includes(`${locked} can't be read`)
+			const named = lockedFolders.slice(0, 3).join(', ');
+			await waitUntil('the folders to be named', async () =>
+				(await texts(`${MESSAGES} p`)).some((text) =>
+					text.startsWith(`${named} and 2 more can't be read`)
+				)
 			);
 			await waitUntil('the note about the songs', async () =>
 				(await texts(MESSAGES))[0]?.includes('already in the list')
 			);
+			assert.equal((await texts(`${MESSAGES} p`)).length, 2);
+			assert.deepEqual(await places(), before);
 		} finally {
-			await chmod(locked, 0o755);
-			await rm(locked, { recursive: true });
+			for (const locked of lockedFolders) {
+				await chmod(locked, 0o755);
+				await rm(locked, { recursive: true });
+			}
 		}
 		assert.equal((await page('', 0)).total, 3);
 	});
@@ -530,7 +599,10 @@ describe('the library in the app', () => {
 	});
 
 	it('selects songs with Ctrl and Shift, and with "Select all", and says how many', async () => {
-		await saveLayout({ ...moduleWindow('library', 20, 1), height: 520 });
+		await saveLayout(
+			{ ...moduleWindow('library', 20, 1), height: 520 },
+			moduleWindow('deck', 420, 2)
+		);
 		await reloadPage();
 		await waitForFirstSongs('Help', 'Zebra', 'Yesterday', 'file-0000', 'file-0001');
 
@@ -554,6 +626,35 @@ describe('the library in the app', () => {
 		await waitForSelected('Help');
 	});
 
+	it('makes the selection quieter when the user clicks outside the library, and brings it back, with nothing moving', async () => {
+		await app.ui.clickAt(await rowMiddle('Help'));
+		await waitForSelected('Help');
+		await app.ui.click(LIBRARY_TITLE);
+		const inFocus = await selectedRing();
+		const before = await places();
+
+		await app.ui.click(DECK_TITLE);
+		await waitForOtherRing(inFocus);
+		await waitForSelected('Help');
+		await waitForStatus(/^1 selected · /);
+		assert.deepEqual(await places(), before);
+
+		await app.ui.click(LIBRARY_TITLE);
+		await waitForRing(inFocus);
+
+		await app.ui.click('h1');
+		await waitForOtherRing(inFocus);
+
+		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+		await waitUntil('the menu', async () => (await texts('[role="menuitem"]')).length > 0);
+		await waitForRing(inFocus);
+
+		await app.ui.click(DECK_TITLE);
+		await waitUntil('the menu to close', async () => (await texts('[role="menu"]')).length === 0);
+		await waitForOtherRing(inFocus);
+		assert.deepEqual(await places(), before);
+	});
+
 	it('opens the menu with its button, and nothing moves when it opens and closes', async () => {
 		const before = await places();
 
@@ -567,6 +668,15 @@ describe('the library in the app', () => {
 
 		await waitUntil('the menu to close', async () => (await texts('[role="menu"]')).length === 0);
 		assert.deepEqual(await places(), before);
+
+		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+		await waitUntil('the menu again', async () => (await texts('[role="menuitem"]')).length > 0);
+		await app.ui.press(KEYS.escape);
+		await waitUntil(
+			'Escape to close the menu',
+			async () => (await texts('[role="menu"]')).length === 0
+		);
+		assert.equal((await texts(SELECTED)).length, 1, 'Escape closes the menu and nothing more');
 	});
 
 	it('moves a song by dragging it to a line, and shows the line while it drags', async () => {
@@ -645,7 +755,10 @@ describe('the library in the app', () => {
 				async () =>
 					Number.parseFloat((await lineAt())?.top ?? '0') > Number.parseFloat(firstLine.top)
 			);
-			assert.ok((await listPlace()).scrollTop > scrolled);
+			await waitUntil(
+				'the list to scroll on',
+				async () => (await listPlace()).scrollTop > scrolled
+			);
 		} finally {
 			await drop();
 		}
@@ -748,10 +861,164 @@ describe('the library in the app', () => {
 		await waitUntil('Undo to go', async () => (await texts(`${STATUS} button`)).length === 0);
 	});
 
+	it('undoes a sort with Ctrl+Z after a click on the title bar or on the status row, and not after one on the deck', async () => {
+		const order = await firstTitles(8);
+
+		for (const plainPart of [LIBRARY_TITLE, STATUS_TEXT]) {
+			await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+			await clickText('[role="menuitem"]', 'Sort all');
+			await clickText('[role="menuitem"]', 'Length');
+			await clickText('[role="menuitem"]', 'Descending');
+			await waitUntil(
+				'the Undo button',
+				async () => (await texts(`${STATUS} button`))[0] === 'Undo'
+			);
+
+			await app.ui.click(DECK_TITLE);
+			await app.ui.press(KEYS.ctrl, 'z');
+			await sleep(300);
+			assert.deepEqual(await texts(`${STATUS} button`), ['Undo']);
+
+			await app.ui.click(plainPart);
+			await app.ui.press(KEYS.ctrl, 'z');
+
+			await waitUntil('the old order', async () =>
+				(await firstTitles(8)).every((title, index) => title === order[index])
+			);
+			await waitUntil('Undo to go', async () => (await texts(`${STATUS} button`)).length === 0);
+		}
+	});
+
+	it('goes on with the arrow keys from the song last clicked, also when it is no longer selected, after a click on the title bar and not after one on the deck, with nothing moving', async () => {
+		await scrollListTo(0);
+		const order = await firstTitles(8);
+		const before = await places();
+		await app.ui.clickAt(await rowMiddle(order[2]));
+		await waitForSelected(order[2]);
+
+		await app.ui.click(DECK_TITLE);
+		await app.ui.press(KEYS.down);
+		await sleep(300);
+		await waitForSelected(order[2]);
+
+		await app.ui.click(LIBRARY_TITLE);
+		await app.ui.press(KEYS.down);
+		await waitForSelected(order[3]);
+
+		await app.ui.click(LIBRARY_TITLE);
+		await app.ui.press(KEYS.escape);
+		await waitForSelected();
+		await app.ui.click(LIBRARY_TITLE);
+		await app.ui.press(KEYS.up);
+		await waitForSelected(order[2]);
+
+		await app.ui.click(LIBRARY_TITLE);
+		await app.ui.press(KEYS.shift, KEYS.down);
+		await waitForSelected(order[2], order[3]);
+		assert.deepEqual(await places(), before);
+	});
+
+	it('starts a Shift-click range at the song that was clicked, also after a sort moved it to the bottom', async () => {
+		await scrollListTo(0);
+		const order = await firstTitles(8);
+		const { total } = await page('', 0);
+		const longest = order.find((title) => ['Help', 'Yesterday', 'Zebra'].includes(title))!;
+		await app.ui.clickAt(await rowMiddle(longest));
+		await waitForSelected(longest);
+		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+		await clickText('[role="menuitem"]', 'Sort all');
+		await clickText('[role="menuitem"]', 'Length');
+		await clickText('[role="menuitem"]', 'Ascending');
+		await waitUntil('the Undo button', async () => (await texts(`${STATUS} button`))[0] === 'Undo');
+		await waitUntil('the song to leave the top', async () =>
+			(await texts(SONGS)).every((row) => !row.startsWith(longest))
+		);
+
+		await app.ui.clickAt(await rowMiddle((await firstTitles(1))[0]), { modifiers: ['shift'] });
+
+		await waitUntil('the range from the song to the top', async () => {
+			const status = (await texts(STATUS_TEXT))[0] ?? '';
+			return Number(/^([\d,]+) selected/.exec(status)?.[1].replaceAll(',', '')) >= total - 2;
+		});
+		await app.ui.click(`${STATUS} button`);
+		await waitUntil('the old order', async () =>
+			(await firstTitles(8)).every((title, index) => title === order[index])
+		);
+		await app.ui.press(KEYS.escape);
+		await waitForSelected();
+	});
+
+	it('leaves the keys alone while songs are dragged, and takes them again after the drop and after Escape', async () => {
+		await scrollListTo(0);
+		const order = await firstTitles(8);
+		const moved = (index: number) => {
+			const titles = order.filter((title) => title !== order[2]);
+			titles.splice(index, 0, order[2]);
+			return titles;
+		};
+		const waitForOrder = (titles: string[]) =>
+			waitUntil(`the order ${titles.join(', ')}`, async () =>
+				(await firstTitles(8)).every((title, index) => title === titles[index])
+			);
+		await app.ui.clickAt(await rowMiddle(order[2]));
+		await waitForSelected(order[2]);
+		const below = await rowMiddle(order[5]);
+		const to = { x: below.x, y: below.y + ROW_HEIGHT / 2 };
+
+		const drop = await dragTo(await rowMiddle(order[2]), to);
+		try {
+			await waitUntil('the line', lineAt);
+			const { scrollTop } = await listPlace();
+			await app.ui.press(KEYS.ctrl, 'a');
+			await app.ui.press(KEYS.down);
+			await app.ui.press(KEYS.alt, KEYS.up);
+			for (const key of [KEYS.home, KEYS.pageUp, KEYS.pageDown, KEYS.end, KEYS.space]) {
+				await app.ui.press(key);
+			}
+			await sleep(300);
+			await waitForSelected(order[2]);
+			assert.deepEqual(await firstTitles(8), order);
+			assert.equal((await listPlace()).scrollTop, scrollTop);
+		} finally {
+			await drop();
+		}
+
+		await waitForOrder(moved(5));
+		await waitForSelected(order[2]);
+		for (const index of [4, 3, 2]) {
+			await app.ui.press(KEYS.alt, KEYS.up);
+			await waitForOrder(moved(index));
+		}
+
+		const cancelled = await dragTo(await rowMiddle(order[2]), to);
+		try {
+			await waitUntil('the line', lineAt);
+			await app.ui.press(KEYS.escape);
+			await waitUntil('the line to go', async () => (await lineAt()) === null);
+		} finally {
+			await cancelled();
+		}
+		assert.deepEqual(await firstTitles(8), order);
+		await waitForSelected(order[2]);
+
+		const { total } = await page('', 0);
+		await app.ui.press(KEYS.ctrl, 'a');
+		await waitUntil('all songs to be selected', async () => {
+			const status = (await texts(STATUS_TEXT))[0] ?? '';
+			return Number(/^([\d,]+) selected/.exec(status)?.[1].replaceAll(',', '')) === total;
+		});
+		await app.ui.press(KEYS.escape);
+		await waitForSelected();
+	});
+
 	it('opens the menu of a song with a right click, which asks before it removes the song from the library, and keeps the file on disk', async () => {
 		const zebra = path.join(app.dataDir, 'Zebra.wav');
 		const { total } = await page('', 0);
 		const before = await places();
+		await app.ui.clickAt(await rowMiddle('Zebra'));
+		await waitForSelected('Zebra');
+		await app.ui.click(LIBRARY_TITLE);
+		const inFocus = await selectedRing();
 
 		await app.ui.clickAt(await rowMiddle('Zebra'), { button: 2 });
 		await waitUntil(
@@ -764,9 +1031,11 @@ describe('the library in the app', () => {
 			'Select all',
 			'Sort all'
 		]);
+		assert.equal(await selectedRing(), inFocus);
 		await clickText('[role="menuitem"]', 'Remove from the library');
 		await waitUntil('the question', async () => (await texts('[role="dialog"]')).length > 0);
 		assert.match((await texts('[role="dialog"]'))[0], /The files stay on your disk\./);
+		assert.equal(await selectedRing(), inFocus);
 		await clickText('[role="dialog"] button', 'Cancel');
 
 		await waitUntil(

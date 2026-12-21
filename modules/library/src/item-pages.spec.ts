@@ -216,4 +216,51 @@ describe('ItemPages', () => {
 		expect(pages.itemAt(9 * PAGE_SIZE)).toBeDefined();
 		expect(pages.itemAt(0)).toBeUndefined();
 	});
+
+	it('finds the row of an entry in the pages it has, and nowhere else', async () => {
+		const host = slowHost();
+		const pages = new ItemPages(host.fetchPage);
+		pages.show(PAGE_SIZE, PAGE_SIZE + 5);
+		host.asked[0].answer();
+		await settle();
+
+		expect(pages.indexOf(PAGE_SIZE + 3)).toBe(PAGE_SIZE + 2);
+		expect(pages.indexOf(7)).toBeUndefined();
+		expect(pages.indexOf(99_999)).toBeUndefined();
+	});
+
+	it('says when the pages that are asked for are there, and at once when none are', async () => {
+		const host = slowHost();
+		const pages = new ItemPages(host.fetchPage);
+		await pages.settled();
+		pages.show(190, 410);
+		let isSettled = false;
+		void pages.settled().then(() => (isSettled = true));
+
+		host.asked[0].answer();
+		await settle();
+		host.asked[1].answer();
+		await settle();
+		expect(isSettled).toBe(false);
+		host.asked[2].answer();
+		await settle();
+
+		expect(isSettled).toBe(true);
+		await pages.settled();
+	});
+
+	it('says that it is done also when a page could not be read', async () => {
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const host = slowHost();
+		const pages = new ItemPages(host.fetchPage);
+		pages.show(0, 20);
+		let isSettled = false;
+		void pages.settled().then(() => (isSettled = true));
+
+		host.asked[0].fail();
+		await settle();
+
+		expect(isSettled).toBe(true);
+		expect(pages.itemAt(0)).toBeUndefined();
+	});
 });

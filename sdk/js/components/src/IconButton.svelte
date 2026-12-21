@@ -9,6 +9,7 @@
 		icon: IconDefinition;
 		title: string;
 		onclick?: (event: MouseEvent) => void;
+		onpointerdown?: (event: PointerEvent) => void;
 		ondblclick?: (event: MouseEvent) => void;
 		disabled?: boolean;
 		active?: boolean;
@@ -21,6 +22,7 @@
 		icon,
 		title,
 		onclick,
+		onpointerdown,
 		ondblclick,
 		disabled = false,
 		active = false,
@@ -36,6 +38,7 @@
 	aria-label={title}
 	{disabled}
 	{onclick}
+	{onpointerdown}
 	{ondblclick}
 	class={[
 		'flex items-center justify-center rounded border transition-colors disabled:cursor-not-allowed disabled:opacity-40',

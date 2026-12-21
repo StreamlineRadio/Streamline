@@ -183,7 +183,16 @@ fn popout_window_cannot_drive_the_deck_yet() {
 
 #[test]
 fn only_the_main_window_reaches_the_library() {
-    for command in ["library_page", "library_add", "library_stop_import"] {
+    for command in [
+        "library_page",
+        "library_add",
+        "library_stop_import",
+        "library_entry_ids",
+        "library_move",
+        "library_sort",
+        "library_undo_sort",
+        "library_remove",
+    ] {
         // The mock app has no library, so the command itself fails, but the ACL lets it in.
         let refused = invoke_from("main", command).expect_err(command);
         assert!(!refused.to_string().contains("not allowed"), "{refused}");

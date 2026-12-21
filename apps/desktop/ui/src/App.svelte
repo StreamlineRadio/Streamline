@@ -54,13 +54,13 @@
 			class="pointer-events-none absolute top-1/2 left-1/2 -z-10 size-[50cqmin] -translate-x-1/2 -translate-y-1/2 opacity-10 brightness-0 invert"
 		/>
 		<WindowManager {snapWindows}>
-			{#snippet content(moduleWindow)}
+			{#snippet content(moduleWindow, inFocus)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders host={encoders} />
 				{:else if moduleWindow.moduleId === 'deck'}
 					<DeckWindow {store} />
 				{:else if moduleWindow.moduleId === 'library'}
-					<LibraryWindow {store} />
+					<LibraryWindow {store} {inFocus} />
 				{/if}
 			{/snippet}
 		</WindowManager>

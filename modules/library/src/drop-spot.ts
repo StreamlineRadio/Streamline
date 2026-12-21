@@ -29,3 +29,16 @@ export function edgeSpeed(y: number, listTop: number, listBottom: number): numbe
 
 const speedAt = (distanceFromEdge: number) =>
 	Math.ceil((1 - Math.max(distanceFromEdge, 0) / EDGE_SIZE) * MAX_EDGE_SPEED);
+
+/**
+ * Whether dropping the rows at `indexes`, from the top down, on `line` leaves the list as it is:
+ * they sit together, and the line is in them or right beside them. Rows apart come together.
+ */
+export function isNoMove(indexes: number[], line: number): boolean {
+	const first = indexes[0];
+	const last = indexes.at(-1);
+	if (first === undefined || last === undefined || last - first !== indexes.length - 1) {
+		return false;
+	}
+	return line >= first && line <= last + 1;
+}

@@ -7,6 +7,7 @@ const {
 	appVersion,
 	audioHosts,
 	layoutActive,
+	layoutUpdateInstance,
 	encoderList,
 	dialogAnswer,
 	dialogShown,
@@ -20,6 +21,7 @@ const {
 	appVersion: vi.fn(),
 	audioHosts: vi.fn(),
 	layoutActive: vi.fn(),
+	layoutUpdateInstance: vi.fn(),
 	encoderList: vi.fn(),
 	dialogAnswer: vi.fn(),
 	dialogShown: vi.fn(),
@@ -36,6 +38,7 @@ vi.mock('./lib/bindings', () => ({
 		appVersion,
 		audioHosts,
 		layoutActive,
+		layoutUpdateInstance,
 		encoderList,
 		dialogAnswer,
 		dialogShown,
@@ -80,6 +83,7 @@ describe('App', () => {
 		appVersion.mockResolvedValue('1.2.3');
 		audioHosts.mockResolvedValue(['auto', 'pipewire', 'pulseaudio', 'alsa']);
 		layoutActive.mockResolvedValue(null);
+		layoutUpdateInstance.mockResolvedValue(undefined);
 		dialogAnswer.mockResolvedValue(true);
 		dialogShown.mockResolvedValue(true);
 		toastClose.mockResolvedValue(undefined);
@@ -299,6 +303,48 @@ describe('App', () => {
 			expect(logoSource).toContain('viewBox="0 0 1024 1024"');
 			expect(logoSource).not.toMatch(/inkscape|sodipodi|<!--|<metadata/i);
 		});
+	});
+
+	it('makes the selected song quieter and leaves the keys alone when the user goes to another window, and brings both back', async () => {
+		libraryPage.mockResolvedValue({
+			items: [
+				{
+					entryId: 1,
+					songId: 'help',
+					title: 'Help!',
+					artist: null,
+					album: null,
+					durationSec: 139,
+					path: '/music/help.mp3',
+					missing: false
+				}
+			],
+			total: 1
+		});
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [
+				deckLayout.instances[0],
+				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: 'Library' }
+			]
+		});
+		render(App);
+		const song = await screen.findByRole('button', { name: /Help!/ });
+		await fireEvent.pointerDown(song);
+		await fireEvent.click(song);
+		const inFocus = song.className;
+
+		await fireEvent.pointerDown(screen.getByRole('region', { name: 'Deck A' }));
+		expect(song).toHaveAttribute('aria-pressed', 'true');
+		expect(song.className).not.toBe(inFocus);
+
+		await fireEvent.keyDown(document.body, { key: 'Escape' });
+		expect(song).toHaveAttribute('aria-pressed', 'true');
+
+		await fireEvent.pointerDown(screen.getByText('Library'));
+		expect(song.className).toBe(inFocus);
+		await fireEvent.keyDown(document.body, { key: 'Escape' });
+		expect(song).toHaveAttribute('aria-pressed', 'false');
 	});
 
 	it('fills the window with the theme background', () => {

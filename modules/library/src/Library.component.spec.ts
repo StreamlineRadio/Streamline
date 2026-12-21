@@ -12,6 +12,15 @@ import type {
 	SkippedPath
 } from './types';
 
+const { interactable, interact } = vi.hoisted(() => {
+	const interactable = { styleCursor: vi.fn(), draggable: vi.fn(), unset: vi.fn() };
+	interactable.styleCursor.mockReturnValue(interactable);
+	interactable.draggable.mockReturnValue(interactable);
+	return { interactable, interact: vi.fn(() => interactable) };
+});
+
+vi.mock('interactjs', () => ({ default: interact }));
+
 const ROW_HEIGHT = 44;
 const LIST_HEIGHT = 440;
 const LIST_TOP = 100;
@@ -57,6 +66,7 @@ type RenderOptions = {
 	total?: number;
 	first?: LibraryItem[];
 	imports?: ImportProgress[];
+	canUndoSort?: boolean;
 	dragOver?: Position | null;
 } & Partial<LibraryHost>;
 
@@ -64,6 +74,7 @@ function renderLibrary({
 	total = 2,
 	first = [help, soWhat],
 	imports = [],
+	canUndoSort = false,
 	dragOver = null,
 	...overrides
 }: RenderOptions = {}) {
@@ -76,6 +87,13 @@ function renderLibrary({
 		add: vi.fn<LibraryHost['add']>(async () => []),
 		stopImport: vi.fn<LibraryHost['stopImport']>(async () => null),
 		loadSong: vi.fn<LibraryHost['loadSong']>(async () => null),
+		entryIds: vi.fn<LibraryHost['entryIds']>(async (_text, offset, count) =>
+			Array.from({ length: Math.max(0, Math.min(count, total - offset)) }, (_, i) => offset + i + 1)
+		),
+		move: vi.fn<LibraryHost['move']>(async () => null),
+		sort: vi.fn<LibraryHost['sort']>(async () => null),
+		undoSort: vi.fn<LibraryHost['undoSort']>(async () => null),
+		remove: vi.fn<LibraryHost['remove']>(async () => null),
 		onImports: vi.fn<LibraryHost['onImports']>((listener) => {
 			importsListener = listener;
 			return () => {};
@@ -86,7 +104,7 @@ function renderLibrary({
 		}),
 		...overrides
 	};
-	const rendered = render(Library, { revision: 1, imports, dragOver, host });
+	const rendered = render(Library, { revision: 1, imports, canUndoSort, dragOver, host });
 	return {
 		...rendered,
 		host,
@@ -104,6 +122,17 @@ const messages = () => screen.getByRole('status');
 async function scrollTo(scrollTop: number) {
 	list().scrollTop = scrollTop;
 	await fireEvent.scroll(list());
+}
+
+const pause = (ms = 0) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** The library says its songs changed: the pages in view are asked for again, and the pages out of view are dropped. */
+async function refreshList(view: ReturnType<typeof renderLibrary>, revision: number) {
+	const page = vi.mocked(view.host.page);
+	const asked = page.mock.calls.length;
+	await view.rerender({ revision });
+	await vi.waitFor(() => expect(page.mock.calls.length).toBeGreaterThan(asked));
+	await pause();
 }
 
 /** Where the cursor is when it is over `line` of the list, as a drag reports it. */
@@ -925,7 +954,7 @@ describe('Library', () => {
 	});
 
 	describe('the folders under an added folder that could not be read', () => {
-		it('names each of them as soon as the add says so, and the note about the songs at its end', async () => {
+		it('names them in one message as soon as the add says so, and the note about the songs at its end', async () => {
 			const { importsChange } = renderLibrary({ imports: [importing({ id: 2, total: null })] });
 
 			importsChange([importing({ id: 2, total: 1, done: 0, alreadyThere: 1 })]);
@@ -940,15 +969,34 @@ describe('Library', () => {
 				})
 			]);
 
-			await vi.waitFor(() => {
-				expect(messages()).toHaveTextContent("/music/locked can't be read.");
-				expect(messages()).toHaveTextContent("/music/other/locked can't be read.");
-			});
+			const named = "/music/locked and /music/other/locked can't be read.";
+			await vi.waitFor(() => expect(messages()).toHaveTextContent(named));
+			expect(messages().querySelectorAll('p')).toHaveLength(1);
 			importsChange([]);
-			await vi.waitFor(() => {
-				expect(messages()).toHaveTextContent("/music/locked can't be read.");
-				expect(messages()).toHaveTextContent('This song was already in the list.');
-			});
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent('This song was already in the list.')
+			);
+			expect(messages()).toHaveTextContent(named);
+		});
+
+		it('names the first 3 and counts the rest, in one message that closes after 15 seconds', async () => {
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			try {
+				const { importsChange } = renderLibrary();
+				const unreadable = Array.from({ length: 12 }, (_, i) => `/music/${i + 1}`);
+
+				importsChange([importing({ id: 2, unreadable })]);
+				await vi.advanceTimersByTimeAsync(14_000);
+
+				expect(messages().querySelectorAll('p')).toHaveLength(1);
+				expect(messages()).toHaveTextContent(
+					"/music/1, /music/2, /music/3 and 9 more can't be read."
+				);
+				await vi.advanceTimersByTimeAsync(2_000);
+				expect(messages()).toHaveTextContent(/^\s*$/);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it('names them once, however often the add changes after that', async () => {
@@ -1077,6 +1125,2209 @@ describe('Library', () => {
 			await vi.waitFor(() => expect(messages()).not.toHaveTextContent(/^\s*$/));
 
 			expect(messages()).toHaveClass('overflow-y-auto', 'h-8');
+		});
+	});
+
+	describe('selecting', () => {
+		const selectedRows = () => screen.queryAllByRole('button', { pressed: true });
+		const selectedNames = () =>
+			selectedRows().map((selected) => selected.textContent!.trim().split(/\s/)[0]);
+
+		it('selects the row that is clicked, and only that one', async () => {
+			renderLibrary();
+
+			await fireEvent.click(await row(/Help!/));
+			expect(selectedNames()).toEqual(['Help!']);
+			await fireEvent.click(await row(/So What/));
+
+			expect(selectedNames()).toEqual(['So']);
+			expect(await row(/Help!/)).toHaveAttribute('aria-pressed', 'false');
+		});
+
+		it('adds a row to the selection with Ctrl, and takes it out again', async () => {
+			renderLibrary();
+			await fireEvent.click(await row(/Help!/));
+
+			await fireEvent.click(await row(/So What/), { ctrlKey: true });
+			expect(selectedRows()).toHaveLength(2);
+			await fireEvent.click(await row(/Help!/), { ctrlKey: true });
+
+			expect(selectedNames()).toEqual(['So']);
+		});
+
+		it('does the same with Cmd on a Mac', async () => {
+			renderLibrary();
+
+			await fireEvent.click(await row(/Help!/), { metaKey: true });
+			await fireEvent.click(await row(/So What/), { metaKey: true });
+
+			expect(selectedRows()).toHaveLength(2);
+		});
+
+		it('selects the rows between the first click and the Shift-click, from the rows it has', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 2/ }));
+
+			await fireEvent.click(screen.getByRole('button', { name: /Song 5/ }), { shiftKey: true });
+
+			expect(selectedNames().length).toBe(4);
+			expect(selectedRows().map((selected) => selected.textContent!.trim())).toEqual([
+				'Song 2',
+				'Song 3',
+				'Song 4',
+				'Song 5'
+			]);
+			expect(host.entryIds).not.toHaveBeenCalled();
+			await fireEvent.click(screen.getByRole('button', { name: /Song 1/ }), { shiftKey: true });
+			expect(selectedRows().map((selected) => selected.textContent!.trim())).toEqual([
+				'Song 1',
+				'Song 2'
+			]);
+		});
+
+		it('keeps what was selected when Shift and Ctrl are held together', async () => {
+			renderLibrary({ total: 10, first: [] });
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 0/ }));
+			await fireEvent.click(screen.getByRole('button', { name: /Song 3/ }), { ctrlKey: true });
+
+			await fireEvent.click(screen.getByRole('button', { name: /Song 5/ }), {
+				shiftKey: true,
+				ctrlKey: true
+			});
+
+			expect(selectedRows().map((selected) => selected.textContent!.trim())).toEqual([
+				'Song 0',
+				'Song 3',
+				'Song 4',
+				'Song 5'
+			]);
+		});
+
+		it('asks the host for the entries of a range whose rows are not all there', async () => {
+			const { host } = renderLibrary({ total: 1_000, first: [] });
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 0/ }));
+			await scrollTo(450 * ROW_HEIGHT);
+			const last = await screen.findByRole('button', { name: /Song 450/ });
+
+			await fireEvent.click(last, { shiftKey: true });
+
+			await vi.waitFor(() => expect(last).toHaveAttribute('aria-pressed', 'true'));
+			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('', 0, 1_000);
+		});
+
+		it('selects the whole list with Ctrl+A, also the rows that are not in view', async () => {
+			const { host } = renderLibrary({ total: 1_000, first: [] });
+
+			await fireEvent.keyDown(await screen.findByRole('button', { name: /Song 0/ }), {
+				key: 'a',
+				ctrlKey: true
+			});
+
+			await vi.waitFor(() => expect(screen.getByText(/^1,000 selected/)).toBeInTheDocument());
+			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('', 0, 1_000);
+			expect(await screen.findByRole('button', { name: /Song 0/ })).toHaveAttribute(
+				'aria-pressed',
+				'true'
+			);
+		});
+
+		it('leaves Ctrl+A to the search box, which selects its own text', async () => {
+			const { host } = renderLibrary();
+			await row(/Help!/);
+
+			await fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'a', ctrlKey: true });
+
+			expect(host.entryIds).not.toHaveBeenCalled();
+		});
+
+		it('selects the list of the search with Select all, and says how many are selected', async () => {
+			const page = vi.fn<LibraryHost['page']>(async (text, offset) =>
+				text === 'miles' ? pageAt(offset, 1, [soWhat]) : pageAt(offset, 2, [help, soWhat])
+			);
+			renderLibrary({ page });
+			await row(/Help!/);
+			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'miles' } });
+			await row(/So What/);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Select all' }));
+
+			expect(await screen.findByText('1 selected · 1 song')).toBeInTheDocument();
+			expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'true');
+		});
+
+		it('asks the host for the entries of the search when not all of them are in the pages', async () => {
+			const { host } = renderLibrary({
+				total: 1_000,
+				first: [],
+				page: vi.fn<LibraryHost['page']>(async (_text, offset) => pageAt(offset, 1_000))
+			});
+			await screen.findByText('Song 0');
+			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'song' } });
+			await screen.findByText('Song 0');
+
+			await fireEvent.keyDown(screen.getByRole('button', { name: /Song 0/ }), {
+				key: 'a',
+				metaKey: true
+			});
+
+			await vi.waitFor(() =>
+				expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('song', 0, 1_000)
+			);
+		});
+
+		it('clears the selection on Escape, and when the search text changes', async () => {
+			renderLibrary();
+			await fireEvent.click(await row(/Help!/));
+
+			await fireEvent.keyDown(await row(/Help!/), { key: 'Escape' });
+			expect(selectedRows()).toHaveLength(0);
+			await fireEvent.click(await row(/Help!/));
+			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'help' } });
+
+			expect(selectedRows()).toHaveLength(0);
+		});
+
+		it('keeps the selection but makes it quieter while the window is not in focus, and brings it back', async () => {
+			const view = renderLibrary();
+			const help = await row(/Help!/);
+			await fireEvent.click(help);
+			const inFocus = help.className;
+
+			await view.rerender({ inFocus: false });
+			expect(selectedRows()).toEqual([help]);
+			expect(help.className).not.toBe(inFocus);
+			expect(screen.getByText('1 selected · 2 songs')).toBeInTheDocument();
+
+			await view.rerender({ inFocus: true });
+			expect(help.className).toBe(inFocus);
+		});
+
+		it('keeps the selection when the songs of the library change', async () => {
+			const view = renderLibrary();
+			await fireEvent.click(await row(/Help!/));
+
+			await view.rerender({ revision: 2 });
+
+			await vi.waitFor(() => expect(view.host.page).toHaveBeenCalledTimes(2));
+			expect(selectedRows()).toHaveLength(1);
+		});
+
+		it('moves the focus with the arrow keys, selecting where it goes, and a range with Shift', async () => {
+			renderLibrary({ total: 10, first: [] });
+			const first = await screen.findByRole('button', { name: /Song 0/ });
+			first.focus();
+
+			await fireEvent.keyDown(first, { key: 'ArrowDown' });
+			expect(screen.getByRole('button', { name: /Song 1/ })).toHaveFocus();
+			expect(selectedNames()).toEqual(['Song']);
+			await fireEvent.keyDown(screen.getByRole('button', { name: /Song 1/ }), {
+				key: 'ArrowDown',
+				shiftKey: true
+			});
+			await fireEvent.keyDown(screen.getByRole('button', { name: /Song 2/ }), {
+				key: 'ArrowDown',
+				shiftKey: true
+			});
+
+			expect(selectedRows().map((selected) => selected.textContent!.trim())).toEqual([
+				'Song 1',
+				'Song 2',
+				'Song 3'
+			]);
+			await fireEvent.keyDown(screen.getByRole('button', { name: /Song 3/ }), {
+				key: 'ArrowUp',
+				ctrlKey: true
+			});
+			expect(screen.getByRole('button', { name: /Song 2/ })).toHaveFocus();
+			expect(selectedRows()).toHaveLength(3);
+		});
+
+		it('says how many are selected next to how many songs there are, and takes it away again', async () => {
+			renderLibrary();
+			await fireEvent.click(await row(/Help!/));
+			await fireEvent.click(await row(/So What/), { ctrlKey: true });
+
+			expect(screen.getByText('2 selected · 2 songs')).toBeInTheDocument();
+			await fireEvent.keyDown(await row(/So What/), { key: 'Escape' });
+
+			expect(screen.getByText('2 songs')).toBeInTheDocument();
+		});
+
+		it('says so when the host can not give the rows of a range', async () => {
+			vi.spyOn(console, 'warn').mockImplementation(() => {});
+			renderLibrary({
+				total: 1_000,
+				first: [],
+				entryIds: vi.fn<LibraryHost['entryIds']>().mockRejectedValue({ kind: 'db', message: 'x' })
+			});
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 0/ }));
+			await scrollTo(450 * ROW_HEIGHT);
+
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 450/ }), {
+				shiftKey: true
+			});
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent("Couldn't select the songs."));
+		});
+
+		describe('when the host answers late', () => {
+			const everyEntry = Array.from({ length: 1_000 }, (_, i) => i + 1);
+
+			function renderWithLateAnswer() {
+				const answers: ((entryIds: number[]) => void)[] = [];
+				const entryIds = vi.fn<LibraryHost['entryIds']>(
+					() => new Promise<number[]>((resolve) => answers.push(resolve))
+				);
+				const view = renderLibrary({ total: 1_000, first: [], entryIds });
+				return {
+					...view,
+					answer: (ids: number[], asked = answers.length) => answers[asked - 1](ids)
+				};
+			}
+
+			async function settle() {
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				await tick();
+			}
+
+			async function askForAll(view: ReturnType<typeof renderWithLateAnswer>) {
+				await screen.findByText('Song 0');
+				await fireEvent.keyDown(screen.getByRole('button', { name: /Song 0/ }), {
+					key: 'a',
+					ctrlKey: true
+				});
+				await vi.waitFor(() => expect(view.host.entryIds).toHaveBeenCalledOnce());
+			}
+
+			it('selects nothing from the answer of "Select all" when the search text changed meanwhile', async () => {
+				const view = renderWithLateAnswer();
+				await askForAll(view);
+
+				await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'song 1' } });
+				view.answer(everyEntry);
+				await settle();
+
+				expect(selectedRows()).toHaveLength(0);
+				expect(screen.queryByText(/ selected/)).not.toBeInTheDocument();
+			});
+
+			it('selects nothing from the answer of "Select all" when Escape cleared the selection meanwhile', async () => {
+				const view = renderWithLateAnswer();
+				await askForAll(view);
+
+				await fireEvent.keyDown(screen.getByRole('button', { name: /Song 0/ }), { key: 'Escape' });
+				view.answer(everyEntry);
+				await settle();
+
+				expect(selectedRows()).toHaveLength(0);
+				expect(screen.queryByText(/ selected/)).not.toBeInTheDocument();
+			});
+
+			it('keeps the row the user clicked meanwhile, and not the range that comes late', async () => {
+				const view = renderWithLateAnswer();
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 0/ }));
+				await scrollTo(450 * ROW_HEIGHT);
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 450/ }), {
+					shiftKey: true
+				});
+				await vi.waitFor(() => expect(view.host.entryIds).toHaveBeenCalledOnce());
+
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 452/ }));
+				view.answer(everyEntry.slice(0, 451));
+				await settle();
+
+				expect(selectedRows()).toHaveLength(1);
+				expect(screen.getByRole('button', { name: /Song 452/ })).toHaveAttribute(
+					'aria-pressed',
+					'true'
+				);
+			});
+
+			async function askForTwoRanges(view: ReturnType<typeof renderWithLateAnswer>) {
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 0/ }));
+				await scrollTo(450 * ROW_HEIGHT);
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 450/ }), {
+					shiftKey: true
+				});
+				await vi.waitFor(() => expect(view.host.entryIds).toHaveBeenCalledTimes(1));
+				await scrollTo(600 * ROW_HEIGHT);
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 600/ }), {
+					shiftKey: true
+				});
+				await vi.waitFor(() => expect(view.host.entryIds).toHaveBeenCalledTimes(2));
+			}
+
+			it('keeps the last of two ranges when the answer of the first comes first', async () => {
+				const view = renderWithLateAnswer();
+				await askForTwoRanges(view);
+
+				view.answer(everyEntry.slice(0, 451), 1);
+				await settle();
+				view.answer(everyEntry.slice(0, 601), 2);
+				await settle();
+
+				expect(await screen.findByText(/^601 selected/)).toBeInTheDocument();
+			});
+
+			it('keeps the last of two ranges when the answer of the first comes last', async () => {
+				const view = renderWithLateAnswer();
+				await askForTwoRanges(view);
+
+				view.answer(everyEntry.slice(0, 601), 2);
+				await settle();
+				view.answer(everyEntry.slice(0, 451), 1);
+				await settle();
+
+				expect(await screen.findByText(/^601 selected/)).toBeInTheDocument();
+			});
+
+			it('selects nothing from two ranges when Escape cleared the selection meanwhile', async () => {
+				const view = renderWithLateAnswer();
+				await askForTwoRanges(view);
+
+				await fireEvent.keyDown(screen.getByRole('button', { name: /Song 600/ }), {
+					key: 'Escape'
+				});
+				view.answer(everyEntry.slice(0, 451), 1);
+				view.answer(everyEntry.slice(0, 601), 2);
+				await settle();
+
+				expect(screen.queryByText(/ selected/)).not.toBeInTheDocument();
+			});
+
+			it('selects the answer when nothing changed meanwhile', async () => {
+				const view = renderWithLateAnswer();
+				await askForAll(view);
+
+				view.answer(everyEntry);
+
+				expect(await screen.findByText(/^1,000 selected/)).toBeInTheDocument();
+			});
+		});
+	});
+
+	describe('the menu', () => {
+		const menu = () => screen.getByRole('menu', { name: 'Menu' });
+		const menuItem = (name: string) => screen.getByRole('menuitem', { name });
+
+		it('opens on a right click on a row, for that row, with what removes and what orders', async () => {
+			renderLibrary();
+
+			await fireEvent.contextMenu(await row(/So What/), { clientX: 50, clientY: 70 });
+
+			expect(menu()).toHaveStyle({ left: '50px', top: '70px' });
+			expect(
+				within(menu())
+					.getAllByRole('menuitem')
+					.map((entry) => entry.textContent!.trim())
+			).toEqual(['Remove from the library', 'Select all', 'Sort all']);
+			expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(1);
+			expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'true');
+		});
+
+		it('keeps the selection when the right click is on a row that is in it', async () => {
+			renderLibrary();
+			await fireEvent.click(await row(/Help!/));
+			await fireEvent.click(await row(/So What/), { ctrlKey: true });
+
+			await fireEvent.contextMenu(await row(/So What/));
+
+			expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(2);
+		});
+
+		it('opens from the menu key and from Shift and F10, below the row', async () => {
+			renderLibrary();
+			const soWhatRow = await row(/So What/);
+			soWhatRow.focus();
+
+			await fireEvent.keyDown(soWhatRow, { key: 'ContextMenu' });
+
+			expect(menu()).toBeInTheDocument();
+			expect(menuItem('Remove from the library')).toHaveFocus();
+			await fireEvent.keyDown(menuItem('Remove from the library'), { key: 'Escape' });
+			expect(menu).toThrow();
+			expect(soWhatRow).toHaveFocus();
+			await fireEvent.keyDown(soWhatRow, { key: 'F10', shiftKey: true });
+			expect(menu()).toBeInTheDocument();
+		});
+
+		it('opens from the menu button, with what orders the list and no row to remove', async () => {
+			renderLibrary();
+			await row(/Help!/);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+
+			expect(
+				within(menu())
+					.getAllByRole('menuitem')
+					.map((entry) => entry.textContent!.trim())
+			).toEqual(['Select all', 'Sort all']);
+		});
+
+		it('closes when the menu button is clicked again, and does not open once more', async () => {
+			renderLibrary();
+			await row(/Help!/);
+			const menuButton = screen.getByRole('button', { name: 'Menu' });
+			await fireEvent.click(menuButton);
+
+			await fireEvent.pointerDown(menuButton);
+			await fireEvent.click(menuButton);
+
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			await fireEvent.click(menuButton);
+			expect(menu()).toBeInTheDocument();
+		});
+
+		it('opens on a right click on the list where there is no row', async () => {
+			renderLibrary();
+			await row(/Help!/);
+
+			await fireEvent.contextMenu(list(), { clientX: 20, clientY: 400 });
+
+			expect(
+				within(menu())
+					.getAllByRole('menuitem')
+					.map((entry) => entry.textContent!.trim())
+			).toEqual(['Select all', 'Sort all']);
+		});
+
+		it('has no list to select or sort when there are no songs', async () => {
+			renderLibrary({ total: 0, first: [] });
+			await screen.findByText('No songs yet');
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+
+			expect(menuItem('Select all')).toBeDisabled();
+			expect(menuItem('Sort all')).toBeDisabled();
+		});
+	});
+
+	describe('sorting', () => {
+		const openSort = async () => {
+			await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort all' }));
+		};
+
+		it('sorts by a field, in a direction, from the menu', async () => {
+			const { host } = renderLibrary();
+			await row(/Help!/);
+			await openSort();
+
+			expect(
+				within(screen.getByRole('menu', { name: 'Sort all' }))
+					.getAllByRole('menuitem')
+					.map((entry) => entry.textContent!.trim())
+			).toEqual(['Title', 'Artist', 'Album', 'Length', 'File name', 'Date added']);
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Artist' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Descending' }));
+
+			expect(host.sort).toHaveBeenCalledExactlyOnceWith('artist', 'descending');
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		});
+
+		it.each([
+			['Title', 'title'],
+			['Artist', 'artist'],
+			['Album', 'album'],
+			['Length', 'length'],
+			['File name', 'fileName'],
+			['Date added', 'dateAddedToLibrary']
+		])('knows %s', async (name, field) => {
+			const { host } = renderLibrary();
+			await row(/Help!/);
+			await openSort();
+
+			await fireEvent.click(screen.getByRole('menuitem', { name }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Ascending' }));
+
+			expect(host.sort).toHaveBeenCalledExactlyOnceWith(field, 'ascending');
+		});
+
+		it('is off while there is search text, and back when it is cleared', async () => {
+			renderLibrary();
+			await row(/Help!/);
+			const searchbox = screen.getByRole('searchbox');
+
+			await fireEvent.input(searchbox, { target: { value: 'help' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+			expect(screen.getByRole('menuitem', { name: 'Sort all' })).toBeDisabled();
+			await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Select all' }), {
+				key: 'Escape'
+			});
+			await fireEvent.input(searchbox, { target: { value: '  ' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+
+			expect(screen.getByRole('menuitem', { name: 'Sort all' })).toBeEnabled();
+		});
+
+		it('says why a sort failed', async () => {
+			renderLibrary({ sort: vi.fn<LibraryHost['sort']>().mockRejectedValue({ kind: 'busy' }) });
+			await row(/Help!/);
+			await openSort();
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Title' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Ascending' }));
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent('Try again in a moment.'));
+		});
+
+		it('shows "Undo" while the host says the sort can be undone, and takes it away when it can not', async () => {
+			const view = renderLibrary();
+			await row(/Help!/);
+			expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
+
+			await view.rerender({ canUndoSort: true });
+			expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument();
+			await view.rerender({ canUndoSort: false });
+
+			expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
+		});
+
+		it('puts the old order back with "Undo", also while searching', async () => {
+			const { host } = renderLibrary({ canUndoSort: true });
+			await row(/Help!/);
+			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'help' } });
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+
+			expect(host.undoSort).toHaveBeenCalledOnce();
+		});
+
+		it.each([
+			['Ctrl+Z', { ctrlKey: true }],
+			['Cmd+Z', { metaKey: true }]
+		])('puts the old order back with %s', async (_name, modifier) => {
+			const { host } = renderLibrary({ canUndoSort: true });
+
+			const allowed = await fireEvent.keyDown(await row(/Help!/), { key: 'z', ...modifier });
+
+			expect(host.undoSort).toHaveBeenCalledOnce();
+			expect(allowed).toBe(false);
+		});
+
+		it('puts the old order back with Ctrl+Z from the menu button too, and with the caps lock on', async () => {
+			const { host } = renderLibrary({ canUndoSort: true });
+			await row(/Help!/);
+
+			await fireEvent.keyDown(screen.getByRole('button', { name: 'Menu' }), {
+				key: 'Z',
+				ctrlKey: true
+			});
+
+			expect(host.undoSort).toHaveBeenCalledOnce();
+		});
+
+		it('leaves Ctrl+Z alone while there is nothing to undo', async () => {
+			const { host } = renderLibrary({ canUndoSort: false });
+
+			const allowed = await fireEvent.keyDown(await row(/Help!/), { key: 'z', ctrlKey: true });
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+			expect(allowed).toBe(true);
+		});
+
+		it('leaves Ctrl+Z to the search box, which undoes its own text', async () => {
+			const { host } = renderLibrary({ canUndoSort: true });
+			await row(/Help!/);
+
+			const allowed = await fireEvent.keyDown(screen.getByRole('searchbox'), {
+				key: 'z',
+				ctrlKey: true
+			});
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+			expect(allowed).toBe(true);
+		});
+
+		it('leaves Ctrl+Z alone while the question about removing is open', async () => {
+			const { host } = renderLibrary({ canUndoSort: true });
+			await fireEvent.contextMenu(await row(/Help!/));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from the library' }));
+
+			await fireEvent.keyDown(screen.getByRole('button', { name: 'Cancel' }), {
+				key: 'z',
+				ctrlKey: true
+			});
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+		});
+
+		it('leaves Ctrl+Shift+Z and Alt+Ctrl+Z alone', async () => {
+			const { host } = renderLibrary({ canUndoSort: true });
+			const first = await row(/Help!/);
+
+			await fireEvent.keyDown(first, { key: 'z', ctrlKey: true, shiftKey: true });
+			await fireEvent.keyDown(first, { key: 'z', ctrlKey: true, altKey: true });
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+		});
+
+		it('says so when there was nothing to undo any more', async () => {
+			renderLibrary({
+				canUndoSort: true,
+				undoSort: vi.fn<LibraryHost['undoSort']>().mockRejectedValue({ kind: 'nothingToUndo' })
+			});
+			await row(/Help!/);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent('There is nothing to undo any more.')
+			);
+		});
+
+		it('keeps the selection through a sort', async () => {
+			renderLibrary();
+			await fireEvent.click(await row(/Help!/));
+			await openSort();
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Title' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Ascending' }));
+
+			expect(await row(/Help!/)).toHaveAttribute('aria-pressed', 'true');
+		});
+	});
+
+	describe('removing from the library', () => {
+		const askToRemove = async () => {
+			await fireEvent.keyDown(await row(/So What/), { key: 'ContextMenu' });
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from the library' }));
+		};
+
+		it('asks first, and says that the files stay on disk', async () => {
+			const { host } = renderLibrary();
+			await fireEvent.click(await row(/Help!/));
+			await fireEvent.click(await row(/So What/), { ctrlKey: true });
+
+			await askToRemove();
+
+			const dialog = screen.getByRole('dialog', { name: 'Remove from the library' });
+			expect(dialog).toHaveTextContent('Remove 2 songs from the library?');
+			expect(dialog).toHaveTextContent('The files stay on your disk.');
+			expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+			expect(host.remove).not.toHaveBeenCalled();
+		});
+
+		it('says it in the singular for one song', async () => {
+			renderLibrary();
+
+			await askToRemove();
+
+			expect(screen.getByRole('dialog')).toHaveTextContent('Remove 1 song from the library?');
+		});
+
+		it('removes the selected entries when the user confirms, and clears the selection', async () => {
+			const { host } = renderLibrary();
+			await fireEvent.click(await row(/Help!/));
+			await fireEvent.click(await row(/So What/), { ctrlKey: true });
+			await askToRemove();
+
+			await fireEvent.click(
+				within(screen.getByRole('dialog')).getByRole('button', {
+					name: 'Remove from the library'
+				})
+			);
+
+			expect(host.remove).toHaveBeenCalledExactlyOnceWith([1, 2]);
+			await vi.waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+			expect(screen.queryAllByRole('button', { pressed: true })).toHaveLength(0);
+		});
+
+		it('removes nothing on "Cancel" and on Escape, and keeps the selection', async () => {
+			const { host } = renderLibrary();
+			await askToRemove();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			await askToRemove();
+			await fireEvent.keyDown(window, { key: 'Escape' });
+
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			expect(host.remove).not.toHaveBeenCalled();
+			expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'true');
+		});
+
+		it('gives the focus back to the row it came from', async () => {
+			renderLibrary();
+			await askToRemove();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+			await vi.waitFor(() => expect(screen.getByRole('button', { name: /So What/ })).toHaveFocus());
+		});
+
+		it('says why it could not remove, and keeps the selection', async () => {
+			renderLibrary({ remove: vi.fn<LibraryHost['remove']>().mockRejectedValue({ kind: 'busy' }) });
+			await askToRemove();
+
+			await fireEvent.click(
+				within(screen.getByRole('dialog')).getByRole('button', {
+					name: 'Remove from the library'
+				})
+			);
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent('Try again in a moment.'));
+			expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'true');
+		});
+	});
+
+	describe('moving songs with Alt and the arrow keys', () => {
+		const songRow = (index: number) => screen.findByRole('button', { name: `Song ${index}` });
+		const select = async (...indexes: number[]) => {
+			for (const [position, index] of indexes.entries()) {
+				await fireEvent.click(await songRow(index), { ctrlKey: position > 0 });
+			}
+		};
+		const altArrow = (target: HTMLElement, key: 'ArrowUp' | 'ArrowDown') =>
+			fireEvent.keyDown(target, { key, altKey: true });
+
+		it('moves the selected song one place up', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await select(3);
+
+			const allowed = await altArrow(await songRow(3), 'ArrowUp');
+
+			expect(host.move).toHaveBeenCalledExactlyOnceWith([4], 2);
+			expect(allowed).toBe(false);
+		});
+
+		it('moves the selected song one place down', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await select(3);
+
+			await altArrow(await songRow(3), 'ArrowDown');
+
+			expect(host.move).toHaveBeenCalledExactlyOnceWith([4], 5);
+		});
+
+		it('moves songs that sit together as one block', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await select(2, 3, 4);
+
+			await altArrow(await songRow(3), 'ArrowUp');
+			await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(1));
+			await altArrow(await songRow(3), 'ArrowDown');
+
+			expect(host.move).toHaveBeenNthCalledWith(1, [3, 4, 5], 1);
+			await vi.waitFor(() => expect(host.move).toHaveBeenNthCalledWith(2, [3, 4, 5], 6));
+		});
+
+		it('moves songs that are apart each one place, and keeps the gaps between them', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await select(2, 6);
+
+			await altArrow(await songRow(2), 'ArrowDown');
+
+			await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
+			expect(host.move).toHaveBeenNthCalledWith(1, [3], 4);
+			expect(host.move).toHaveBeenNthCalledWith(2, [7], 8);
+		});
+
+		it('moves each block of songs one place up on its own, with the gaps kept', async () => {
+			const { host } = renderLibrary({ total: 12, first: [] });
+			await select(2, 3, 5, 8, 9);
+
+			await altArrow(await songRow(2), 'ArrowUp');
+
+			await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(3));
+			expect(host.move).toHaveBeenNthCalledWith(1, [3, 4], 1);
+			expect(host.move).toHaveBeenNthCalledWith(2, [6], 4);
+			expect(host.move).toHaveBeenNthCalledWith(3, [9, 10], 7);
+		});
+
+		it('leaves the songs at the top where they are and moves the others up', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await select(0, 1, 4);
+
+			await altArrow(await songRow(0), 'ArrowUp');
+
+			await vi.waitFor(() => expect(host.move).toHaveBeenCalledExactlyOnceWith([5], 3));
+		});
+
+		it('leaves the songs at the bottom where they are and moves the others down', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await select(5, 8, 9);
+
+			await altArrow(await songRow(5), 'ArrowDown');
+
+			await vi.waitFor(() => expect(host.move).toHaveBeenCalledExactlyOnceWith([6], 7));
+		});
+
+		it('moves nothing when every selected song is at the top', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await select(0, 1);
+
+			await altArrow(await songRow(0), 'ArrowUp');
+
+			expect(host.move).not.toHaveBeenCalled();
+		});
+
+		it('stops at the first move that fails', async () => {
+			const move = vi.fn<LibraryHost['move']>().mockRejectedValue({ kind: 'listChanged' });
+			renderLibrary({ total: 10, first: [], move });
+			await select(2, 6);
+
+			await altArrow(await songRow(2), 'ArrowUp');
+
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent('The list changed while you did that. Try again.')
+			);
+			expect(move).toHaveBeenCalledOnce();
+		});
+
+		it('keeps the selection', async () => {
+			renderLibrary({ total: 10, first: [] });
+			await select(2, 3);
+
+			await altArrow(await songRow(2), 'ArrowUp');
+
+			await vi.waitFor(() => expect(screen.getByText(/^2 selected/)).toBeInTheDocument());
+			expect(await songRow(2)).toHaveAttribute('aria-pressed', 'true');
+			expect(await songRow(3)).toHaveAttribute('aria-pressed', 'true');
+		});
+
+		it('does nothing at the top or the bottom of the list, and without a selection', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await select(0);
+			await altArrow(await songRow(0), 'ArrowUp');
+			await select(9);
+			await altArrow(await songRow(9), 'ArrowDown');
+			await fireEvent.keyDown(await songRow(5), { key: 'Escape' });
+
+			await altArrow(await songRow(5), 'ArrowDown');
+
+			expect(host.move).not.toHaveBeenCalled();
+		});
+
+		it('does nothing while there is search text', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await select(3);
+			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'song' } });
+			await select(3);
+
+			await altArrow(await songRow(3), 'ArrowUp');
+
+			expect(host.move).not.toHaveBeenCalled();
+		});
+
+		it('finds the places of a selection that is not all in the pages from the host', async () => {
+			const { host } = renderLibrary({ total: 1_000, first: [] });
+			await select(0);
+			await scrollTo(450 * ROW_HEIGHT);
+			await fireEvent.click(await songRow(450), { shiftKey: true });
+			await vi.waitFor(() => expect(screen.getByText('451 selected · 1,000 songs')).toBeVisible());
+			vi.mocked(host.entryIds).mockClear();
+
+			await altArrow(await songRow(450), 'ArrowDown');
+
+			await vi.waitFor(() =>
+				expect(host.move).toHaveBeenCalledExactlyOnceWith(
+					Array.from({ length: 451 }, (_, index) => index + 1),
+					452
+				)
+			);
+			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('', 0, 1_000);
+		});
+
+		it('waits for one move to end before it takes the next', async () => {
+			let finish!: () => void;
+			const move = vi.fn<LibraryHost['move']>(
+				() => new Promise<null>((resolve) => (finish = () => resolve(null)))
+			);
+			renderLibrary({ total: 10, first: [], move });
+			await select(3);
+
+			await altArrow(await songRow(3), 'ArrowUp');
+			await altArrow(await songRow(3), 'ArrowUp');
+			finish();
+			await tick();
+
+			expect(move).toHaveBeenCalledOnce();
+		});
+
+		it('says so when the list changed meanwhile', async () => {
+			renderLibrary({
+				total: 10,
+				first: [],
+				move: vi.fn<LibraryHost['move']>().mockRejectedValue({ kind: 'listChanged' })
+			});
+			await select(3);
+
+			await altArrow(await songRow(3), 'ArrowUp');
+
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent('The list changed while you did that. Try again.')
+			);
+		});
+
+		it('scrolls up to the song that moved up when it was out of view', async () => {
+			renderLibrary({ total: 100, first: [] });
+			await scrollTo(10 * ROW_HEIGHT);
+			await select(10);
+
+			await altArrow(await songRow(10), 'ArrowUp');
+
+			await vi.waitFor(() => expect(list().scrollTop).toBe(9 * ROW_HEIGHT));
+		});
+
+		it('scrolls down to the song that moved down when it was at the bottom of the view', async () => {
+			renderLibrary({ total: 100, first: [] });
+			const lastInView = LIST_HEIGHT / ROW_HEIGHT - 1;
+			await select(lastInView);
+
+			await altArrow(await songRow(lastInView), 'ArrowDown');
+
+			await vi.waitFor(() =>
+				expect(list().scrollTop).toBe((lastInView + 2) * ROW_HEIGHT - LIST_HEIGHT)
+			);
+		});
+
+		it('leaves the scroll alone when the song stays in view', async () => {
+			renderLibrary({ total: 100, first: [] });
+			await select(3);
+
+			await altArrow(await songRow(3), 'ArrowDown');
+
+			await vi.waitFor(() => expect(list().scrollTop).toBe(0));
+		});
+
+		describe('when the list changes after the first move', () => {
+			function renderWithListChange(change: (list: number[]) => void) {
+				const list = Array.from({ length: 100 }, (_, index) => index + 1);
+				let moves = 0;
+				const move = vi.fn<LibraryHost['move']>(async () => {
+					if (++moves === 1) change(list);
+					return null;
+				});
+				const entryIds = vi.fn<LibraryHost['entryIds']>(async (_text, offset, count) =>
+					list.slice(offset, offset + count)
+				);
+				return renderLibrary({ total: 100, first: [], move, entryIds });
+			}
+
+			it('moves the next block one place from where it is now, after songs came in above it', async () => {
+				const { host } = renderWithListChange((list) =>
+					list.unshift(...Array.from({ length: 20 }, (_, index) => 1_000 + index))
+				);
+				await select(3, 6);
+
+				await altArrow(await songRow(3), 'ArrowDown');
+
+				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
+				expect(host.move).toHaveBeenNthCalledWith(1, [4], 5);
+				expect(host.move).toHaveBeenNthCalledWith(2, [7], 28);
+			});
+
+			it('moves the next block one place from where it is now, after the list was sorted', async () => {
+				const { host } = renderWithListChange((list) => list.reverse());
+				await select(3, 6);
+
+				await altArrow(await songRow(3), 'ArrowDown');
+
+				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
+				expect(host.move).toHaveBeenNthCalledWith(2, [7], 95);
+			});
+
+			it('leaves a block where it is when its songs are no longer next to each other', async () => {
+				const { host } = renderWithListChange((list) => list.splice(7, 0, 999));
+				await select(2, 6, 7);
+
+				await altArrow(await songRow(2), 'ArrowUp');
+
+				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledOnce());
+				await tick();
+				expect(host.move).toHaveBeenCalledExactlyOnceWith([3], 1);
+			});
+
+			it('leaves a block where it is when one of its songs left the list', async () => {
+				const { host } = renderWithListChange((list) => list.splice(7, 1));
+				await select(2, 6, 7);
+
+				await altArrow(await songRow(2), 'ArrowUp');
+
+				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledOnce());
+				await tick();
+				expect(host.move).toHaveBeenCalledExactlyOnceWith([3], 1);
+			});
+
+			it('leaves a block where it is when the song it would pass is selected too', async () => {
+				const { host } = renderWithListChange((list) => list.splice(6, 1));
+				await select(3, 5, 7);
+
+				await altArrow(await songRow(3), 'ArrowDown');
+
+				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(2));
+				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
+				expect(host.move).toHaveBeenNthCalledWith(1, [4], 5);
+				expect(host.move).toHaveBeenNthCalledWith(2, [8], 8);
+			});
+
+			it('stops when the list can not be read again, and says so', async () => {
+				const move = vi.fn<LibraryHost['move']>(async () => null);
+				const entryIds = vi
+					.fn<LibraryHost['entryIds']>()
+					.mockRejectedValue({ kind: 'listChanged' });
+				renderLibrary({ total: 100, first: [], move, entryIds });
+				await select(3, 6);
+
+				await altArrow(await songRow(3), 'ArrowDown');
+
+				await vi.waitFor(() =>
+					expect(messages()).toHaveTextContent('The list changed while you did that. Try again.')
+				);
+				expect(move).toHaveBeenCalledExactlyOnceWith([4], 5);
+			});
+		});
+
+		it('puts the focus on the row where the first song that moved up went', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await select(0, 4, 7);
+
+			await altArrow(await songRow(0), 'ArrowUp');
+
+			await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
+			await vi.waitFor(() =>
+				expect(document.querySelector('li[data-index="3"] button')).toHaveFocus()
+			);
+		});
+
+		it('puts the focus on the row where the song went', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await select(3);
+
+			await altArrow(await songRow(3), 'ArrowUp');
+
+			await vi.waitFor(() => expect(host.move).toHaveBeenCalledOnce());
+			await vi.waitFor(() =>
+				expect(document.querySelector('li[data-index="2"] button')).toHaveFocus()
+			);
+		});
+	});
+
+	describe('the keys while the window is in focus', () => {
+		/** The keys that work on the selection or the sort, with what each one would do to 10 songs of which the fourth is selected and the sort can be undone. */
+		const KEYS = [
+			['Escape', { key: 'Escape' }],
+			['Ctrl+A', { key: 'a', ctrlKey: true }],
+			['Ctrl+Z', { key: 'z', ctrlKey: true }],
+			['Alt+Up', { key: 'ArrowUp', altKey: true }],
+			['Alt+Down', { key: 'ArrowDown', altKey: true }],
+			['Down', { key: 'ArrowDown' }],
+			['Shift+Up', { key: 'ArrowUp', shiftKey: true }]
+		] as const;
+		const songRow = (index: number) => screen.findByRole('button', { name: `Song ${index}` });
+		const selectedRows = () => screen.queryAllByRole('button', { pressed: true });
+		const selectedTitles = () => selectedRows().map((selected) => selected.textContent!.trim());
+
+		async function renderWithSelection(options: RenderOptions = {}) {
+			const view = renderLibrary({ total: 10, first: [], canUndoSort: true, ...options });
+			await fireEvent.click(await songRow(3));
+			return view;
+		}
+
+		async function expectUntouched(host: LibraryHost) {
+			await tick();
+			expect(selectedTitles()).toEqual(['Song 3']);
+			expect(host.move).not.toHaveBeenCalled();
+			expect(host.undoSort).not.toHaveBeenCalled();
+		}
+
+		// A press on a plain part of the window, such as its title bar, leaves the focus on the body.
+		it('clears the selection on Escape when nothing in the window has the focus', async () => {
+			await renderWithSelection();
+
+			await fireEvent.keyDown(document.body, { key: 'Escape' });
+
+			expect(selectedRows()).toHaveLength(0);
+		});
+
+		it('selects everything on Ctrl+A when nothing in the window has the focus', async () => {
+			await renderWithSelection();
+
+			const allowed = await fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true });
+
+			await vi.waitFor(() => expect(selectedRows()).toHaveLength(10));
+			expect(allowed).toBe(false);
+		});
+
+		it.each([
+			['ArrowUp', 2],
+			['ArrowDown', 5]
+		])(
+			'moves the selected song once on Alt and %s when nothing in the window has the focus',
+			async (key, line) => {
+				const { host } = await renderWithSelection();
+
+				await fireEvent.keyDown(document.body, { key, altKey: true });
+
+				await vi.waitFor(() => expect(host.move).toHaveBeenCalled());
+				expect(host.move).toHaveBeenCalledExactlyOnceWith([4], line);
+			}
+		);
+
+		it('works from a button of the window too', async () => {
+			await renderWithSelection();
+
+			await fireEvent.keyDown(button('Add files'), { key: 'Escape' });
+
+			expect(selectedRows()).toHaveLength(0);
+		});
+
+		it.each(KEYS)('leaves %s alone while another window is in focus', async (_name, key) => {
+			const { host, rerender } = await renderWithSelection();
+			await rerender({ inFocus: false });
+
+			expect(await fireEvent.keyDown(document.body, key)).toBe(true);
+
+			await expectUntouched(host);
+		});
+
+		it.each(KEYS)('leaves %s to the search box', async (_name, key) => {
+			const { host } = await renderWithSelection();
+
+			expect(await fireEvent.keyDown(screen.getByRole('searchbox'), key)).toBe(true);
+
+			await expectUntouched(host);
+		});
+
+		it.each(KEYS)('leaves %s to the open menu', async (_name, key) => {
+			const { host } = await renderWithSelection();
+			await fireEvent.click(button('Menu'));
+
+			await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Select all' }), key);
+
+			await expectUntouched(host);
+		});
+
+		it.each(KEYS)(
+			'leaves %s alone while the menu is open without having the focus',
+			async (_name, key) => {
+				const { host } = await renderWithSelection();
+				await fireEvent.click(button('Menu'));
+
+				expect(await fireEvent.keyDown(document.body, key)).toBe(true);
+
+				await expectUntouched(host);
+			}
+		);
+
+		it.each(KEYS)('leaves %s to the question about removing', async (_name, key) => {
+			const { host } = await renderWithSelection();
+			await fireEvent.contextMenu(await songRow(3));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from the library' }));
+
+			await fireEvent.keyDown(button('Cancel'), key);
+
+			await expectUntouched(host);
+		});
+
+		it.each(KEYS)(
+			'leaves %s alone while a dialog is open that does not have the focus',
+			async (_name, key) => {
+				const { host } = await renderWithSelection();
+				const dialog = document.createElement('div');
+				dialog.setAttribute('aria-modal', 'true');
+				document.body.append(dialog);
+
+				try {
+					expect(await fireEvent.keyDown(document.body, key)).toBe(true);
+					await expectUntouched(host);
+				} finally {
+					dialog.remove();
+				}
+			}
+		);
+
+		it('undoes the sort on Ctrl+Z when nothing in the window has the focus', async () => {
+			const { host } = await renderWithSelection();
+
+			const allowed = await fireEvent.keyDown(document.body, { key: 'z', ctrlKey: true });
+
+			expect(host.undoSort).toHaveBeenCalledOnce();
+			expect(allowed).toBe(false);
+		});
+
+		it('undoes the sort on Cmd+Z from a button of the window', async () => {
+			const { host } = await renderWithSelection();
+
+			await fireEvent.keyDown(button('Add files'), { key: 'z', metaKey: true });
+
+			expect(host.undoSort).toHaveBeenCalledOnce();
+		});
+
+		it('leaves Ctrl+Z alone when nothing in the window has the focus and there is nothing to undo', async () => {
+			const { host } = await renderWithSelection({ canUndoSort: false });
+
+			expect(await fireEvent.keyDown(document.body, { key: 'z', ctrlKey: true })).toBe(true);
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			['Ctrl+Shift+Z', { shiftKey: true }],
+			['Alt+Ctrl+Z', { altKey: true }]
+		])('leaves %s alone when nothing in the window has the focus', async (_name, modifier) => {
+			const { host } = await renderWithSelection();
+
+			await fireEvent.keyDown(document.body, { key: 'z', ctrlKey: true, ...modifier });
+
+			expect(host.undoSort).not.toHaveBeenCalled();
+		});
+
+		describe('the arrow keys when no song has the focus', () => {
+			const arrow = (key: 'ArrowUp' | 'ArrowDown', modifiers: KeyboardEventInit = {}) =>
+				fireEvent.keyDown(document.body, { key, ...modifiers });
+			const expectSelected = (...indexes: number[]) =>
+				vi.waitFor(() => expect(selectedTitles()).toEqual(indexes.map((index) => `Song ${index}`)));
+
+			it.each([
+				['ArrowDown', 4],
+				['ArrowUp', 2]
+			] as const)(
+				'goes on from the song that was clicked on %s, selecting the song it lands on and giving it the focus',
+				async (key, landed) => {
+					await renderWithSelection();
+
+					const allowed = await arrow(key);
+
+					await expectSelected(landed);
+					await vi.waitFor(async () => expect(await songRow(landed)).toHaveFocus());
+					expect(allowed).toBe(false);
+				}
+			);
+
+			it('goes on from the song that was clicked while it is no longer selected', async () => {
+				await renderWithSelection();
+				await fireEvent.click(await songRow(3), { ctrlKey: true });
+				expect(selectedRows()).toHaveLength(0);
+
+				await arrow('ArrowDown');
+
+				await expectSelected(4);
+			});
+
+			it('goes on from the song that was clicked after Escape cleared the selection', async () => {
+				await renderWithSelection();
+				await fireEvent.keyDown(document.body, { key: 'Escape' });
+				expect(selectedRows()).toHaveLength(0);
+
+				await arrow('ArrowUp');
+
+				await expectSelected(2);
+			});
+
+			it('goes on from the last song that was clicked, and not from what is selected', async () => {
+				await renderWithSelection();
+				await fireEvent.click(await songRow(6), { ctrlKey: true });
+				await fireEvent.click(await songRow(6), { ctrlKey: true });
+				expect(selectedTitles()).toEqual(['Song 3']);
+
+				await arrow('ArrowDown');
+
+				await expectSelected(7);
+			});
+
+			it('goes on from the song the focus was moved to with Ctrl and an arrow, which did not select it', async () => {
+				await renderWithSelection();
+				(await songRow(3)).focus();
+				await fireEvent.keyDown(await songRow(3), { key: 'ArrowDown', ctrlKey: true });
+				await vi.waitFor(async () => expect(await songRow(4)).toHaveFocus());
+				expect(selectedTitles()).toEqual(['Song 3']);
+				(document.activeElement as HTMLElement).blur();
+
+				await arrow('ArrowDown');
+
+				await expectSelected(5);
+			});
+
+			it('goes on from the song the arrow keys selected last', async () => {
+				await renderWithSelection();
+				(await songRow(3)).focus();
+				await fireEvent.keyDown(await songRow(3), { key: 'ArrowDown' });
+				await expectSelected(4);
+				(document.activeElement as HTMLElement).blur();
+
+				await arrow('ArrowDown');
+
+				await expectSelected(5);
+			});
+
+			it('goes on from the song of a right click', async () => {
+				await renderWithSelection();
+				await fireEvent.contextMenu(await songRow(6));
+				await fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+				expect(selectedTitles()).toEqual(['Song 6']);
+
+				await arrow('ArrowDown');
+
+				await expectSelected(7);
+			});
+
+			it.each(['ArrowDown', 'ArrowUp'] as const)(
+				'lands on the first song on %s when nothing is selected and no song was clicked',
+				async (key) => {
+					renderLibrary({ total: 10, first: [] });
+					await songRow(0);
+
+					await arrow(key);
+
+					await expectSelected(0);
+				}
+			);
+
+			it('extends a range with Shift from where the clicks started, going on from the last song clicked', async () => {
+				renderLibrary({ total: 10, first: [] });
+				await fireEvent.click(await songRow(2));
+				await fireEvent.click(await songRow(5), { shiftKey: true });
+				await expectSelected(2, 3, 4, 5);
+
+				await arrow('ArrowDown', { shiftKey: true });
+
+				await expectSelected(2, 3, 4, 5, 6);
+			});
+
+			it('starts a range with Shift at the song that was clicked', async () => {
+				await renderWithSelection();
+
+				await arrow('ArrowUp', { shiftKey: true });
+
+				await expectSelected(2, 3);
+			});
+
+			it('leaves the selection alone on Ctrl and an arrow, and moves the focus to the next song', async () => {
+				await renderWithSelection();
+
+				await arrow('ArrowDown', { ctrlKey: true });
+
+				await vi.waitFor(async () => expect(await songRow(4)).toHaveFocus());
+				expect(selectedTitles()).toEqual(['Song 3']);
+			});
+
+			it('leaves the focus on the song that has it, and goes on from there', async () => {
+				await renderWithSelection();
+				const focused = await songRow(6);
+				focused.focus();
+
+				await fireEvent.keyDown(focused, { key: 'ArrowDown' });
+
+				await expectSelected(7);
+				await vi.waitFor(async () => expect(await songRow(7)).toHaveFocus());
+			});
+
+			it('scrolls the list to the next song when it is out of view, and gives it the focus', async () => {
+				renderLibrary({ total: 100, first: [] });
+				await fireEvent.click(await songRow(3));
+				await scrollTo(30 * ROW_HEIGHT);
+
+				await arrow('ArrowDown');
+
+				await expectSelected(4);
+				await vi.waitFor(() => expect(list().scrollTop).toBe(4 * ROW_HEIGHT));
+				await vi.waitFor(async () => expect(await songRow(4)).toHaveFocus());
+			});
+
+			it('does nothing after the last song, and leaves the key alone', async () => {
+				renderLibrary({ total: 10, first: [] });
+				await fireEvent.click(await songRow(9));
+
+				expect(await arrow('ArrowDown')).toBe(true);
+
+				expect(selectedTitles()).toEqual(['Song 9']);
+			});
+
+			it('does nothing in an empty list, and leaves the key alone', async () => {
+				renderLibrary({ total: 0, first: [] });
+
+				expect(await arrow('ArrowDown')).toBe(true);
+			});
+		});
+
+		describe('when the list changes under the song a range starts at', () => {
+			let songs: LibraryItem[];
+			let revision: number;
+			const pressed = (count: number) =>
+				vi.waitFor(() => expect(screen.getByText(new RegExp(`^${count} selected`))).toBeVisible());
+			const move = (from: number, to: number) => {
+				const rest = songs.filter((_, index) => index !== from);
+				rest.splice(to, 0, songs[from]);
+				return rest;
+			};
+
+			function renderChanging(total: number) {
+				songs = Array.from({ length: total }, (_, index) => item(index));
+				revision = 1;
+				return renderLibrary({
+					total,
+					first: [],
+					page: vi.fn<LibraryHost['page']>(async (_text, offset) => ({
+						items: songs.slice(offset, offset + 200),
+						total: songs.length
+					})),
+					entryIds: vi.fn<LibraryHost['entryIds']>(async (_text, offset, count) =>
+						songs.slice(offset, offset + count).map((song) => song.entryId)
+					)
+				});
+			}
+
+			/** The host has `next` now, and the library says so. */
+			async function changeTo(view: ReturnType<typeof renderChanging>, next: LibraryItem[]) {
+				songs = next;
+				await refreshList(view, ++revision);
+			}
+
+			it('starts a Shift+arrow range at the song that was clicked, also after a sort moved it', async () => {
+				const view = renderChanging(100);
+				await fireEvent.click(await songRow(5));
+				await changeTo(view, move(5, 90));
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true });
+
+				await pressed(2);
+			});
+
+			it('starts a Shift+arrow range at the song that was clicked, also after songs came in above it', async () => {
+				const view = renderChanging(100);
+				await fireEvent.click(await songRow(5));
+				const newcomers = Array.from({ length: 10 }, (_, index) => item(1_000 + index));
+				await changeTo(view, [...newcomers, ...songs]);
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true });
+
+				await pressed(2);
+			});
+
+			it('starts a Shift-click range at the song that was clicked, also after a sort moved it', async () => {
+				const view = renderChanging(100);
+				await fireEvent.click(await songRow(5));
+				await changeTo(view, move(5, 90));
+
+				await fireEvent.click(await songRow(8), { shiftKey: true });
+
+				await pressed(84);
+			});
+
+			it('starts a range at a song whose page the list no longer has, and finds it through the host', async () => {
+				const view = renderChanging(1_000);
+				await fireEvent.click(await songRow(0));
+				await scrollTo(600 * ROW_HEIGHT);
+				await changeTo(view, songs);
+
+				await fireEvent.click(await songRow(600), { shiftKey: true });
+
+				await pressed(601);
+			});
+
+			it('starts the range at the song last clicked when the song the range started at is gone', async () => {
+				const view = renderChanging(10);
+				await fireEvent.click(await songRow(2));
+				await fireEvent.click(await songRow(5), { shiftKey: true });
+				await vi.waitFor(() => expect(selectedRows()).toHaveLength(4));
+				await changeTo(
+					view,
+					songs.filter((song) => song.title !== 'Song 2')
+				);
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true });
+
+				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 5', 'Song 6']));
+			});
+		});
+
+		describe('when the next song is on a page that is not there', () => {
+			async function renderAfterRefresh(overrides: Partial<LibraryHost> = {}) {
+				const view = renderLibrary({ total: 500, first: [], ...overrides });
+				await scrollTo(195 * ROW_HEIGHT);
+				await fireEvent.click(await songRow(199));
+				await scrollTo(0);
+				await refreshList(view, 2);
+				return view;
+			}
+
+			it('loads the page, scrolls to the next song, selects it and gives it the focus', async () => {
+				const { host } = await renderAfterRefresh();
+				vi.mocked(host.page).mockClear();
+
+				const allowed = await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+
+				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 200']));
+				await vi.waitFor(async () => expect(await songRow(200)).toHaveFocus());
+				expect(host.page).toHaveBeenCalledWith('', 200);
+				expect(list().scrollTop).toBeGreaterThan(0);
+				expect(allowed).toBe(false);
+			});
+
+			it('leaves what the user clicked meanwhile', async () => {
+				let holding = false;
+				let letThrough: () => void = () => {};
+				const page = vi.fn<LibraryHost['page']>(async (_text, offset) => {
+					if (holding && offset >= 200)
+						await new Promise<void>((resolve) => (letThrough = resolve));
+					return pageAt(offset, 500, []);
+				});
+				await renderAfterRefresh({ page });
+				holding = true;
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+				await fireEvent.click(await songRow(195));
+				letThrough();
+				await new Promise((resolve) => setTimeout(resolve, 50));
+
+				expect(selectedTitles()).toEqual(['Song 195']);
+			});
+
+			it('does nothing, and leaves the selection, when the page does not come', async () => {
+				const page = vi.fn<LibraryHost['page']>(async (_text, offset) => {
+					if (offset >= 200 && page.mock.calls.length > 3) throw new Error('no page');
+					return pageAt(offset, 500, []);
+				});
+				await renderAfterRefresh({ page });
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+				await new Promise((resolve) => setTimeout(resolve, 50));
+
+				expect(screen.getByText(/^1 selected/)).toBeVisible();
+			});
+		});
+
+		describe('when the song the arrow keys go on from is not in the pages that are there', () => {
+			async function renderAwayFromSong() {
+				const view = renderLibrary({ total: 2_000, first: [] });
+				await scrollTo(145 * ROW_HEIGHT);
+				await fireEvent.click(await songRow(150));
+				await scrollTo(1_500 * ROW_HEIGHT);
+				await refreshList(view, 2);
+				return view;
+			}
+
+			it('goes on from it, which the host finds, scrolling to the next song, selecting it and giving it the focus', async () => {
+				await renderAwayFromSong();
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+
+				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 151']));
+				await vi.waitFor(async () => expect(await songRow(151)).toHaveFocus());
+				expect(list().scrollTop).toBeLessThan(200 * ROW_HEIGHT);
+			});
+
+			it('starts a Shift range at it', async () => {
+				await renderAwayFromSong();
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true });
+
+				await vi.waitFor(() => expect(screen.getByText(/^2 selected/)).toBeVisible());
+				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 150', 'Song 151']));
+			});
+
+			it('lands on the first song when it is no longer in the list', async () => {
+				const view = renderLibrary({ total: 10, first: [] });
+				await fireEvent.click(await songRow(5));
+				const without = vi.mocked(view.host.page);
+				without.mockImplementation(async () => ({
+					items: [0, 1, 2, 3, 4, 6, 7, 8, 9].map((index) => item(index)),
+					total: 9
+				}));
+				await refreshList(view, 2);
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+
+				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 0']));
+			});
+
+			it('does nothing, and keeps the selection, when the host can not say where it is', async () => {
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				const view = await renderAwayFromSong();
+				vi.mocked(view.host.entryIds).mockRejectedValue(new Error('no list'));
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+				await pause(50);
+
+				expect(screen.getByText(/^1 selected/)).toBeVisible();
+				expect(list().scrollTop).toBe(1_500 * ROW_HEIGHT);
+			});
+		});
+
+		describe('while a move waits for the page of the next song', () => {
+			/** Song 199 is selected and the pages hold songs 0 to 199. The key is pressed and the host holds the next page back. */
+			async function renderWaiting() {
+				let holding = false;
+				let letThrough: () => void = () => {};
+				const page = vi.fn<LibraryHost['page']>(async (_text, offset) => {
+					if (holding && offset >= 200)
+						await new Promise<void>((resolve) => (letThrough = resolve));
+					return pageAt(offset, 500, []);
+				});
+				const view = renderLibrary({ total: 500, first: [], page });
+				await scrollTo(195 * ROW_HEIGHT);
+				await fireEvent.click(await songRow(199));
+				await scrollTo(0);
+				await refreshList(view, 2);
+				holding = true;
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+				return { view, answer: () => letThrough() };
+			}
+
+			it('gives up when the user right clicks a song that is selected already', async () => {
+				const { answer } = await renderWaiting();
+
+				await fireEvent.contextMenu(await songRow(199));
+				answer();
+				await pause(50);
+
+				expect(selectedTitles()).toEqual(['Song 199']);
+			});
+
+			it('gives up when the user presses a song, which can start a drag', async () => {
+				const { answer } = await renderWaiting();
+
+				await fireEvent.pointerDown(await songRow(199));
+				answer();
+				await pause(50);
+
+				expect(selectedTitles()).toEqual(['Song 199']);
+			});
+
+			it('gives up when the user moves the focus with Ctrl and an arrow, and leaves the focus where it went', async () => {
+				const { answer } = await renderWaiting();
+				const focused = await songRow(190);
+				focused.focus();
+
+				await fireEvent.keyDown(focused, { key: 'ArrowDown', ctrlKey: true });
+				await vi.waitFor(async () => expect(await songRow(191)).toHaveFocus());
+				answer();
+				await pause(50);
+
+				expect(await songRow(191)).toHaveFocus();
+				expect(selectedTitles()).toEqual(['Song 199']);
+			});
+		});
+
+		describe('when the song a range starts at is looked up again', () => {
+			let songs: LibraryItem[];
+
+			function renderLong(total: number) {
+				songs = Array.from({ length: total }, (_, index) => item(index));
+				return renderLibrary({
+					total,
+					first: [],
+					page: vi.fn<LibraryHost['page']>(async (_text, offset) => ({
+						items: songs.slice(offset, offset + 200),
+						total: songs.length
+					})),
+					entryIds: vi.fn<LibraryHost['entryIds']>(async (_text, offset, count) =>
+						songs.slice(offset, offset + count).map((song) => song.entryId)
+					)
+				});
+			}
+
+			/** The anchor is Song 0 and its page is gone, so the host has to say where it is. */
+			async function renderWithAnchorOutOfPages() {
+				const view = renderLong(1_000);
+				await fireEvent.click(await songRow(0));
+				await scrollTo(600 * ROW_HEIGHT);
+				await refreshList(view, 2);
+				return view;
+			}
+
+			it('keeps the song it fell back to as the start of the next range', async () => {
+				const view = renderLong(10);
+				await fireEvent.click(await songRow(2));
+				await fireEvent.click(await songRow(5), { shiftKey: true });
+				await vi.waitFor(() => expect(selectedRows()).toHaveLength(4));
+				songs = songs.filter((song) => song.title !== 'Song 2');
+				await refreshList(view, 2);
+
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true });
+				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 5', 'Song 6']));
+				await fireEvent.keyDown(document.body, { key: 'ArrowDown', shiftKey: true });
+
+				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 5', 'Song 6', 'Song 7']));
+			});
+
+			it('keeps the selection when the host can not give the list, and says so', async () => {
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				const view = await renderWithAnchorOutOfPages();
+				vi.mocked(view.host.entryIds).mockRejectedValue(new Error('no list'));
+
+				await fireEvent.click(await songRow(600), { shiftKey: true });
+
+				await vi.waitFor(() => expect(messages()).toHaveTextContent("Couldn't select the songs."));
+				await scrollTo(0);
+				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 0']));
+			});
+
+			it('ends the range at the song that was clicked, also when the list changed while the host answered', async () => {
+				const view = await renderWithAnchorOutOfPages();
+				const newcomers = Array.from({ length: 10 }, (_, index) => item(2_000 + index));
+				vi.mocked(view.host.entryIds).mockImplementation(async (_text, offset, count) =>
+					[...newcomers, ...songs].slice(offset, offset + count).map((song) => song.entryId)
+				);
+
+				await fireEvent.click(await songRow(600), { shiftKey: true });
+
+				await vi.waitFor(() => expect(screen.getByText(/^601 selected/)).toBeVisible());
+			});
+		});
+	});
+
+	describe('moving songs by dragging', () => {
+		/** The pointer drag the list asked interact.js for, driven by hand. */
+		function drag() {
+			const { listeners } = interactable.draggable.mock.calls.at(-1)![0];
+			const interaction = { stop: vi.fn() };
+			return {
+				interaction,
+				start: (at: Position) => listeners.start({ clientX0: at.x, clientY0: at.y, interaction }),
+				move: (at: Position) => listeners.move({ client: at, interaction }),
+				end: (at: Position) => listeners.end({ client: at, interaction })
+			};
+		}
+		const onRow = (index: number, scrolled = 0): Position => ({
+			x: LIST_LEFT + 20,
+			y: LIST_TOP + index * ROW_HEIGHT + 10 - scrolled
+		});
+
+		beforeEach(() => {
+			interactable.styleCursor.mockReturnValue(interactable);
+			interactable.draggable.mockReturnValue(interactable);
+		});
+
+		it('asks interact.js for a drag by the song rows', async () => {
+			renderLibrary();
+			await row(/Help!/);
+
+			expect(interactable.draggable.mock.calls.at(-1)![0].allowFrom).toBe('[data-song-row]');
+		});
+
+		it('moves the row that is dragged to the line where it is let go', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await screen.findByText('Song 0');
+			const pointer = drag();
+
+			pointer.start(onRow(1));
+			pointer.move(onRow(5));
+			pointer.end(atLine(6));
+
+			expect(host.move).toHaveBeenCalledExactlyOnceWith([2], 6);
+		});
+
+		it('selects the row it drags when that row was not selected', async () => {
+			renderLibrary({ total: 10, first: [] });
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 0/ }));
+			const pointer = drag();
+
+			pointer.start(onRow(3));
+			pointer.move(onRow(5));
+
+			await vi.waitFor(() =>
+				expect(screen.getByRole('button', { name: /Song 3/ })).toHaveAttribute(
+					'aria-pressed',
+					'true'
+				)
+			);
+			expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(1);
+			pointer.end(onRow(5));
+		});
+
+		it('lets the arrow keys go on from the song the drag started on, when no song has the focus', async () => {
+			renderLibrary({ total: 10, first: [] });
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 0/ }));
+			const pointer = drag();
+			pointer.start(onRow(3));
+			pointer.move(onRow(4));
+			pointer.end(onRow(3));
+
+			await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+
+			await vi.waitFor(() =>
+				expect(screen.getByRole('button', { name: /Song 4/ })).toHaveAttribute(
+					'aria-pressed',
+					'true'
+				)
+			);
+			expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(1);
+		});
+
+		it('moves every selected row together when one of them is dragged', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 1/ }));
+			await fireEvent.click(screen.getByRole('button', { name: /Song 6/ }), { ctrlKey: true });
+			const pointer = drag();
+
+			pointer.start(onRow(6));
+			pointer.move(onRow(8));
+			pointer.end(atLine(9));
+
+			expect(host.move).toHaveBeenCalledOnce();
+			const [entryIds, line] = vi.mocked(host.move).mock.calls[0];
+			expect([...entryIds].sort()).toEqual([2, 7]);
+			expect(line).toBe(9);
+		});
+
+		it('shows the line of the drop, as it does for files, until the pointer is let go', async () => {
+			renderLibrary({ total: 10, first: [] });
+			await screen.findByText('Song 0');
+			const pointer = drag();
+
+			pointer.start(onRow(1));
+			pointer.move(atLine(4));
+
+			await vi.waitFor(() => expect(dropLine()).toHaveStyle({ top: `${4 * ROW_HEIGHT}px` }));
+			expect(dropLine()).toHaveClass('bg-secondary-500');
+			pointer.end(atLine(4));
+			await vi.waitFor(() => expect(dropLine()).toBeNull());
+		});
+
+		it('draws no outline around the list, which is for files', async () => {
+			renderLibrary({ total: 10, first: [] });
+			await screen.findByText('Song 0');
+			const pointer = drag();
+
+			pointer.start(onRow(1));
+			pointer.move({ x: 2, y: 2 });
+
+			expect(list()).not.toHaveClass('ring-2');
+			pointer.end({ x: 2, y: 2 });
+		});
+
+		it('dims the rows that are dragged, and no others', async () => {
+			renderLibrary({ total: 10, first: [] });
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 1/ }));
+			const pointer = drag();
+
+			pointer.start(onRow(1));
+			pointer.move(onRow(3));
+
+			await vi.waitFor(() =>
+				expect(
+					screen.getByRole('button', { name: /Song 1/ }).querySelector('.opacity-50')
+				).not.toBeNull()
+			);
+			expect(
+				screen.getByRole('button', { name: /Song 2/ }).querySelector('.opacity-50')
+			).toBeNull();
+			pointer.end(onRow(3));
+		});
+
+		it('moves nothing when the row is let go where it was', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await screen.findByText('Song 0');
+			const pointer = drag();
+
+			pointer.start(onRow(3));
+			pointer.move(atLine(4));
+			pointer.end(atLine(4));
+			pointer.start(onRow(3));
+			pointer.move(atLine(3));
+			pointer.end(atLine(3));
+
+			expect(host.move).not.toHaveBeenCalled();
+		});
+
+		it('moves nothing when it is let go outside the list', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await screen.findByText('Song 0');
+			document.elementFromPoint = vi.fn(() => document.body);
+			const pointer = drag();
+
+			pointer.start(onRow(1));
+			pointer.move({ x: 900, y: 900 });
+			pointer.end({ x: 900, y: 900 });
+
+			expect(host.move).not.toHaveBeenCalled();
+		});
+
+		it('does not start while there is search text', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await screen.findByText('Song 0');
+			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'song' } });
+			const pointer = drag();
+
+			pointer.start(onRow(1));
+			pointer.move(onRow(5));
+			pointer.end(atLine(6));
+
+			expect(pointer.interaction.stop).toHaveBeenCalled();
+			expect(host.move).not.toHaveBeenCalled();
+		});
+
+		it('does not start on a row that has not come in yet', async () => {
+			const { host } = renderLibrary({
+				total: 1_000,
+				first: [],
+				page: vi.fn<LibraryHost['page']>((_text, offset) =>
+					offset === 0 ? Promise.resolve(pageAt(0, 1_000)) : new Promise(() => {})
+				)
+			});
+			await screen.findByText('Song 0');
+			await scrollTo(450 * ROW_HEIGHT);
+			const pointer = drag();
+
+			pointer.start(onRow(450, 450 * ROW_HEIGHT));
+			pointer.move(onRow(452, 450 * ROW_HEIGHT));
+
+			expect(pointer.interaction.stop).toHaveBeenCalled();
+			expect(host.move).not.toHaveBeenCalled();
+		});
+
+		it('moves nothing when the user cancels with Escape', async () => {
+			const { host } = renderLibrary({ total: 10, first: [] });
+			await screen.findByText('Song 0');
+			const pointer = drag();
+
+			pointer.start(onRow(1));
+			pointer.move(onRow(5));
+			window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+			pointer.end(atLine(6));
+
+			expect(host.move).not.toHaveBeenCalled();
+			expect(await screen.findByRole('button', { name: 'Song 1' })).toHaveAttribute(
+				'aria-pressed',
+				'true'
+			);
+			await vi.waitFor(() => expect(dropLine()).toBeNull());
+		});
+
+		describe('the keys while songs are dragged', () => {
+			const KEYS = [
+				['Ctrl+A', { key: 'a', ctrlKey: true }],
+				['Ctrl+Z', { key: 'z', ctrlKey: true }],
+				['Down', { key: 'ArrowDown' }],
+				['Shift+Up', { key: 'ArrowUp', shiftKey: true }],
+				['Alt+Down', { key: 'ArrowDown', altKey: true }],
+				['Page Up', { key: 'PageUp' }],
+				['Page Down', { key: 'PageDown' }],
+				['Home', { key: 'Home' }],
+				['End', { key: 'End' }],
+				['Space', { key: ' ' }]
+			] as const;
+			const SCROLL_KEYS = ['ArrowDown', 'ArrowUp', 'PageUp', 'PageDown', 'Home', 'End', ' '];
+			const pressedNames = () =>
+				screen
+					.queryAllByRole('button', { pressed: true })
+					.map((pressed) => pressed.textContent!.trim());
+
+			/** Song 3 is dragged, and the pointer is over song 5. */
+			async function startDrag() {
+				const view = renderLibrary({ total: 10, first: [], canUndoSort: true });
+				await screen.findByText('Song 0');
+				const pointer = drag();
+				pointer.start(onRow(3));
+				pointer.move(onRow(5));
+				return { ...view, pointer };
+			}
+
+			it.each(KEYS)('leaves %s alone until the drop', async (_name, key) => {
+				const { host, pointer } = await startDrag();
+
+				await fireEvent.keyDown(document.body, key);
+
+				await tick();
+				expect(pressedNames()).toEqual(['Song 3']);
+				expect(host.move).not.toHaveBeenCalled();
+				expect(host.undoSort).not.toHaveBeenCalled();
+				pointer.end(atLine(3));
+			});
+
+			it('leaves the arrow keys of a song that has the focus alone too', async () => {
+				const { host, pointer } = await startDrag();
+				const focused = await screen.findByRole('button', { name: 'Song 3' });
+				focused.focus();
+
+				await fireEvent.keyDown(focused, { key: 'ArrowDown' });
+
+				await tick();
+				expect(pressedNames()).toEqual(['Song 3']);
+				expect(focused).toHaveFocus();
+				expect(host.move).not.toHaveBeenCalled();
+				pointer.end(atLine(3));
+			});
+
+			it.each(SCROLL_KEYS)(
+				'keeps %j from scrolling the list under the dragged songs',
+				async (key) => {
+					const { pointer } = await startDrag();
+
+					expect(await fireEvent.keyDown(document.body, { key })).toBe(false);
+					pointer.end(atLine(3));
+				}
+			);
+
+			it('keeps the arrow keys with Alt from scrolling the list too, and leaves Tab alone', async () => {
+				const { pointer } = await startDrag();
+
+				expect(await fireEvent.keyDown(document.body, { key: 'ArrowDown', altKey: true })).toBe(
+					false
+				);
+				expect(await fireEvent.keyDown(document.body, { key: 'Tab' })).toBe(true);
+				pointer.end(atLine(3));
+			});
+
+			it.each(SCROLL_KEYS.slice(2))('leaves %j alone when no songs are dragged', async (key) => {
+				renderLibrary({ total: 10, first: [], canUndoSort: true });
+				await screen.findByText('Song 0');
+
+				expect(await fireEvent.keyDown(document.body, { key })).toBe(true);
+			});
+
+			it('takes the keys again right after the drop', async () => {
+				const { pointer } = await startDrag();
+				pointer.end(atLine(3));
+
+				await fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true });
+
+				await vi.waitFor(() => expect(pressedNames()).toHaveLength(10));
+			});
+
+			it('takes the keys again right after Escape cancelled the drag', async () => {
+				const { host, pointer } = await startDrag();
+				window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+				pointer.end(atLine(8));
+
+				await fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true });
+
+				await vi.waitFor(() => expect(pressedNames()).toHaveLength(10));
+				expect(host.move).not.toHaveBeenCalled();
+			});
+
+			it('moves the songs that were selected when the drag started, also when the selection changed meanwhile', async () => {
+				const { host, pointer } = await startDrag();
+
+				await fireEvent.click(await screen.findByRole('button', { name: 'Song 6' }));
+				pointer.end(atLine(8));
+
+				expect(host.move).toHaveBeenCalledExactlyOnceWith([4], 8);
+			});
+		});
+
+		it('does not take the click that follows a drag for a click on a row', async () => {
+			renderLibrary({ total: 10, first: [] });
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 1/ }));
+			await fireEvent.click(screen.getByRole('button', { name: /Song 6/ }), { ctrlKey: true });
+			const pointer = drag();
+
+			pointer.start(onRow(6));
+			pointer.move(onRow(8));
+			pointer.end(atLine(9));
+			await fireEvent.click(screen.getByRole('button', { name: /Song 6/ }));
+
+			expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(2);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			await fireEvent.click(screen.getByRole('button', { name: /Song 6/ }));
+			expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(1);
+		});
+
+		it('says why a move failed, and the line of the drop goes', async () => {
+			renderLibrary({
+				total: 10,
+				first: [],
+				move: vi.fn<LibraryHost['move']>().mockRejectedValue({ kind: 'listChanged' })
+			});
+			await screen.findByText('Song 0');
+			const pointer = drag();
+
+			pointer.start(onRow(1));
+			pointer.move(onRow(5));
+			pointer.end(atLine(6));
+
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent('The list changed while you did that. Try again.')
+			);
+			expect(dropLine()).toBeNull();
+		});
+
+		it('scrolls the list while the pointer is near its top or bottom edge, and the line follows', async () => {
+			vi.useFakeTimers();
+			try {
+				renderLibrary({ total: 1_000, first: [] });
+				await vi.advanceTimersByTimeAsync(0);
+				await scrollTo(100 * ROW_HEIGHT);
+				const pointer = drag();
+
+				pointer.start(onRow(102, 100 * ROW_HEIGHT));
+				pointer.move({ x: LIST_LEFT + 20, y: LIST_TOP + LIST_HEIGHT - 4 });
+				await vi.advanceTimersByTimeAsync(100);
+				expect(list().scrollTop).toBeGreaterThan(100 * ROW_HEIGHT);
+
+				pointer.move({ x: LIST_LEFT + 20, y: LIST_TOP + 4 });
+				const scrolled = list().scrollTop;
+				await vi.advanceTimersByTimeAsync(100);
+				expect(list().scrollTop).toBeLessThan(scrolled);
+
+				pointer.move(atLine(5));
+				const resting = list().scrollTop;
+				await vi.advanceTimersByTimeAsync(100);
+				expect(list().scrollTop).toBe(resting);
+				pointer.end(atLine(5));
+				await vi.advanceTimersByTimeAsync(100);
+				expect(list().scrollTop).toBe(resting);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+	});
+
+	describe('nothing jumps with selecting, the menu and sorting', () => {
+		it('keeps the same elements, in the same places, when rows are selected, a menu opens, "Undo" comes and a message shows', async () => {
+			const view = renderLibrary();
+			await row(/So What/);
+			const structure = () => ({
+				toolbar: screen.getByRole('searchbox').parentElement,
+				list: list(),
+				messages: messages(),
+				status: document.querySelector('[data-library-status]'),
+				searchbox: screen.getByRole('searchbox'),
+				menuButton: screen.getByRole('button', { name: 'Menu' }),
+				rowSoWhat: screen.getByText('So What').closest('li')
+			});
+			const before = structure();
+			const classesBefore = Object.values(before).map((element) => element?.className);
+
+			await fireEvent.click(await row(/Help!/));
+			await fireEvent.click(await row(/So What/), { ctrlKey: true });
+			await fireEvent.contextMenu(await row(/So What/));
+			await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Select all' }), {
+				key: 'Escape'
+			});
+			await view.rerender({ canUndoSort: true });
+			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'so' } });
+
+			const after = structure();
+			expect(Object.values(after)).toEqual(Object.values(before));
+			expect(Object.values(after).map((element) => element?.className)).toEqual(classesBefore);
+			expect(after.rowSoWhat).toHaveStyle({ top: `${ROW_HEIGHT}px` });
+		});
+
+		it('gives "Undo" and "Stop" a place of their own, which is there whether they show or not', async () => {
+			const view = renderLibrary();
+			await row(/Help!/);
+			const slots = () =>
+				Array.from(document.querySelector('[data-library-status]')!.children).map(
+					(child) => child.className
+				);
+			const idle = slots();
+
+			await view.rerender({ canUndoSort: true, imports: [importing()] });
+			expect(button('Undo')).toBeInTheDocument();
+			expect(button('Stop')).toBeInTheDocument();
+
+			expect(slots()).toEqual(idle);
+			expect(slots().filter((name) => name.includes('w-16'))).toHaveLength(2);
+		});
+
+		it('draws the selection with a ring inside the row, which takes no room', async () => {
+			renderLibrary();
+			const soWhatRow = await row(/So What/);
+			const classesBefore = soWhatRow.className
+				.split(' ')
+				.filter((name) => /^(p|m|border|w|h)-/.test(name));
+
+			await fireEvent.click(soWhatRow);
+
+			expect(soWhatRow.className).toContain('ring-inset');
+			expect(
+				soWhatRow.className.split(' ').filter((name) => /^(p|m|border|w|h)-/.test(name))
+			).toEqual(classesBefore);
 		});
 	});
 });

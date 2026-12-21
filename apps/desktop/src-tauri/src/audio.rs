@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use streamline_audio::backend::{Backend, UnknownBackend};
 use streamline_audio::clock::ClockState;
 use streamline_audio::device::{
-    DeviceError, FoundOutput, HostFallback, OutputDevice, find_default, find_default_on_host_of,
-    find_output, has_output_device, is_on_other_host, list_output_devices,
+    DeviceError, FoundOutput, HostFallback, OutputDevice, find_default_on_host_of, find_output,
+    has_output_device, is_on_other_host, list_output_devices,
 };
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
@@ -62,6 +62,9 @@ struct Parts {
     host: AudioHost,
     /// The device the user picked, `audio.outputDevice`. `None` plays on the host's default.
     chosen_device: Option<String>,
+    /// The device that didn't open at the last host change, or the default for `None`, and why.
+    /// The output looks for it once it has no other device.
+    failed_move: Option<(Option<String>, Toast)>,
     sink: OutputSink,
     local_output: LocalOutput,
     engine: Engine,
@@ -362,6 +365,7 @@ impl AudioEngine {
             parts: Mutex::new(Some(Parts {
                 host,
                 chosen_device: output_device.map(str::to_owned),
+                failed_move: None,
                 sink,
                 local_output,
                 engine,
@@ -377,9 +381,9 @@ impl AudioEngine {
     /// Reopens the output on the picked device when it is a device of `host`, and on the
     /// default device of `host` otherwise. The render thread, the taps and the encoders go on,
     /// and the clock moves to the new device. When the new device doesn't open, the one that was
-    /// open keeps playing, and without one that plays the new device is looked for. Either way a
-    /// toast tells when the output isn't on the chosen host. The null backend has nothing to
-    /// reopen. Returns false when the engine has stopped.
+    /// open keeps playing, and the new one is looked for once that one is gone. Either way a toast
+    /// tells when the output isn't on the chosen host. The null backend has nothing to reopen.
+    /// Returns false when the engine has stopped.
     fn set_host(&self, host: AudioHost) -> bool {
         let chosen_device = self
             .lock()
@@ -422,16 +426,13 @@ impl AudioEngine {
                 tracing::info!(from = ?previous, to = ?host, device = ?parts.sink.device_id(), "the output moved to a new audio host");
                 parts.show_open_device();
             }
-            Err(err) if !parts.local_output.plays(&self.clock) => {
-                tracing::error!(%err, ?host, "no device opened on the new audio host, and none plays");
-                // A device that only stalled would play again while the output looks elsewhere.
-                parts.sink.close();
-                parts
-                    .local_output
-                    .not_opened(device_id, output_toast(err), Some(now));
-                return true;
+            Err(err) => {
+                parts.failed_move = Some((device_id.map(str::to_owned), output_toast(err)));
+                if parts.leave_gone_device(&self.clock, now) {
+                    tracing::error!(%err, ?host, "no device opened on the new audio host, and none plays");
+                    return true;
+                }
             }
-            Err(_) => {}
         }
         report_reopen(&self.toasts, reopened);
         true
@@ -482,6 +483,7 @@ impl AudioEngine {
         let Some(parts) = parts.as_mut() else {
             return OutputLook::Stopped;
         };
+        parts.leave_gone_device(&self.clock, now);
         parts.local_output.check(&self.clock, now);
         parts.local_output.show_volume(self.output_volume.get());
         if !parts.local_output.retry_due(now) {
@@ -517,7 +519,10 @@ impl AudioEngine {
             Some(lost) if lost.is_picked => has_output_device(self.backend, &lost.id)
                 .then(|| find_output(self.backend, AudioHost::Auto, Some(&lost.id))),
             Some(lost) => find_default_on_host_of(self.backend, &lost.id).map(Ok),
-            None => find_default(self.backend, host).map(Ok),
+            None => match find_output(self.backend, host, None) {
+                Err(DeviceError::NoDefault) => None,
+                found => Some(found),
+            },
         };
         self.open_after_look(lost.map(|lost| lost.id.as_str()), host, found, now);
     }
@@ -671,7 +676,23 @@ impl AudioEngine {
 }
 
 impl Parts {
+    /// After a failed host change, a device that is gone gives way to the one that didn't open
+    /// then. Returns whether it did.
+    fn leave_gone_device(&mut self, clock: &ClockState, now: Instant) -> bool {
+        if self.local_output.has_device(clock) {
+            return false;
+        }
+        let Some((device_id, toast)) = self.failed_move.take() else {
+            return false;
+        };
+        self.sink.close();
+        self.local_output
+            .not_opened(device_id.as_deref(), toast, Some(now));
+        true
+    }
+
     fn show_open_device(&mut self) {
+        self.failed_move = None;
         self.local_output.opened(
             self.sink.device_id().unwrap_or_default(),
             self.sink.device_name().unwrap_or_default(),
@@ -1145,49 +1166,118 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_device_is_not_followed_on_its_old_host_after_a_change_to_a_host_without_one() {
-        for is_gone in [true, false] {
+    fn a_gone_device_is_not_followed_on_its_old_host_after_a_change_to_a_host_without_one() {
+        let host = host();
+        let changed_at = Instant::now();
+        let audio_engine = engine_with_a_gone_device(&host, changed_at);
+
+        audio_engine.reopen(
+            AudioHost::PulseAudio,
+            None,
+            Err(DeviceError::NoDefault),
+            changed_at,
+        );
+
+        assert_eq!(
+            audio_engine.check_output(changed_at + Duration::from_secs(1)),
+            OutputLook::Retry(None)
+        );
+        assert_eq!(output_state(&host.store)["status"], "none");
+        let open = open_toasts(&host.store);
+        assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
+        assert_eq!(open[0]["messageKey"], "audio_output_no_device");
+    }
+
+    #[test]
+    fn a_device_that_only_stalls_plays_again_after_a_change_to_a_host_without_one() {
+        for is_seen_missing in [true, false] {
             let host = host();
+            let audio_engine = engine_with_a_stalled_device(&host);
             let changed_at = Instant::now();
-            let audio_engine = if is_gone {
-                engine_with_a_gone_device(&host, changed_at)
-            } else {
-                engine_with_a_stalled_device(&host)
-            };
-            audio_engine.check_output(changed_at);
+            if is_seen_missing {
+                audio_engine.check_output(changed_at);
+            }
 
             audio_engine.reopen(
-                AudioHost::PulseAudio,
+                AudioHost::Alsa,
                 None,
                 Err(DeviceError::NoDefault),
                 changed_at,
             );
-            // The old device calls back again, which only a stalled one can do.
             audio_engine.clock.advance(BLOCK_FRAMES as u32);
 
             assert_eq!(
-                audio_engine.check_output(changed_at + Duration::from_secs(1)),
-                OutputLook::Retry(None)
+                audio_engine.check_output(changed_at + Duration::from_secs(60)),
+                OutputLook::Fine
             );
-            assert_eq!(output_state(&host.store)["status"], "none");
+            assert_eq!(output_state(&host.store)["status"], "open");
+            assert_eq!(output_state(&host.store)["deviceId"], STALLED_DEVICE);
             let open = open_toasts(&host.store);
             assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
-            assert_eq!(open[0]["messageKey"], "audio_output_no_device");
+            assert_eq!(open[0]["messageKey"], REOPEN_FAILED);
         }
+    }
+
+    #[test]
+    fn a_device_that_played_on_after_a_failed_host_change_gives_way_to_the_new_host_once_gone() {
+        for picked in [None, Some(GONE_CARD)] {
+            let host = host();
+            let audio_engine = engine_with_a_playing_headset(&host);
+            let changed_at = Instant::now();
+            let lost_at = changed_at + Duration::from_secs(60);
+            if let Some(device_id) = picked {
+                pick(&audio_engine, device_id);
+            }
+
+            audio_engine.reopen(
+                AudioHost::Alsa,
+                picked,
+                Err(picked.map_or(DeviceError::NoDefault, |device_id| {
+                    DeviceError::NotFound(device_id.to_owned())
+                })),
+                changed_at,
+            );
+            let while_it_plays = audio_engine.check_output(lost_at);
+            audio_engine.clock.lose();
+            audio_engine.check_output(lost_at);
+
+            assert_eq!(while_it_plays, OutputLook::Fine);
+            assert_eq!(
+                audio_engine.check_output(lost_at + Duration::from_secs(1)),
+                OutputLook::Retry(picked.map(|_| gone_card(true)))
+            );
+        }
+    }
+
+    #[test]
+    fn a_device_that_opens_after_a_failed_host_change_is_followed_on_its_own_host() {
+        let host = host();
+        let audio_engine = engine_with_a_playing_headset(&host);
+        let changed_at = Instant::now();
+        audio_engine.reopen(
+            AudioHost::Alsa,
+            None,
+            Err(DeviceError::NoDefault),
+            changed_at,
+        );
+
+        if let Some(parts) = audio_engine.lock().as_mut() {
+            parts.show_open_device();
+            parts.local_output.opened(GONE_CARD, "USB headset");
+        }
+        audio_engine.clock.lose();
+        audio_engine.check_output(changed_at);
+
+        assert_eq!(
+            audio_engine.check_output(changed_at + Duration::from_secs(1)),
+            OutputLook::Retry(Some(gone_card(false)))
+        );
     }
 
     #[test]
     fn a_device_that_plays_goes_on_when_the_new_host_has_none() {
         let host = host();
-        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
-        audio_engine
-            .lock()
-            .as_mut()
-            .unwrap()
-            .local_output
-            .opened(HEADSET, "Headphones");
-        audio_engine.clock.attach();
-        audio_engine.clock.advance(BLOCK_FRAMES as u32);
+        let audio_engine = engine_with_a_playing_headset(&host);
         let changed_at = Instant::now();
 
         audio_engine.reopen(
@@ -1204,6 +1294,19 @@ mod tests {
         assert_eq!(output_state(&host.store)["status"], "open");
         assert_eq!(output_state(&host.store)["deviceId"], HEADSET);
         assert_eq!(open_toasts(&host.store)[0]["messageKey"], REOPEN_FAILED);
+    }
+
+    fn engine_with_a_playing_headset(host: &Host) -> Arc<AudioEngine> {
+        let audio_engine = start_on(host, Ok(Backend::Null)).unwrap();
+        audio_engine
+            .lock()
+            .as_mut()
+            .unwrap()
+            .local_output
+            .opened(HEADSET, "Headphones");
+        audio_engine.clock.attach();
+        audio_engine.clock.advance(BLOCK_FRAMES as u32);
+        audio_engine
     }
 
     #[test]
@@ -1717,6 +1820,7 @@ mod tests {
             parts: Mutex::new(Some(Parts {
                 host: AudioHost::Auto,
                 chosen_device: None,
+                failed_move: None,
                 sink,
                 local_output: LocalOutput::new(Arc::clone(&host.store), Arc::clone(&host.toasts)),
                 engine,

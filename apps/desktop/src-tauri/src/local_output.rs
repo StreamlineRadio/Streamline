@@ -191,9 +191,9 @@ impl LocalOutput {
         self.retry.is_some_and(|retry| retry.at <= now)
     }
 
-    /// Whether a device plays.
-    pub fn plays(&self, clock: &ClockState) -> bool {
-        self.status == Status::Open && !clock.is_lost()
+    /// Whether a device plays, or has only stalled.
+    pub fn has_device(&self, clock: &ClockState) -> bool {
+        (self.status == Status::Open || self.lost_while_open) && !clock.is_gone()
     }
 
     /// Whether the device that played has only stalled, so it can call back again.

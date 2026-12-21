@@ -353,7 +353,7 @@ fn schema() -> InterfaceSchema {
 }
 
 impl DeckControl {
-    /// Starts the deck's decode thread. `library` is a connection of its own to the database, and
+    /// Starts the deck's thread. `library` is a connection of its own to the database, and
     /// `cache_dir` holds the seek points of the analysed songs. The engine plays `player()`.
     pub fn new(
         store: Arc<Store>,
@@ -402,7 +402,7 @@ impl DeckControl {
         *self.pump.lock().unwrap_or_else(PoisonError::into_inner) = Some(pump);
     }
 
-    /// Stops looking at the deck and stops its decode thread.
+    /// Stops looking at the deck and stops its thread.
     pub fn stop(&self) {
         if let Some(pump) = self
             .pump

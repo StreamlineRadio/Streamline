@@ -469,25 +469,22 @@ fn a_seek_for_the_song_that_plays_does_not_wait_for_the_load_sent_before_it() {
     let song_load = deck.load(&song);
     assert_loaded(next_event(&deck, &mut output), &song);
 
-    // The first seek waits for the engine to sync, so the load and the second seek queue up.
-    let first = Duration::from_secs(4);
-    deck.seek_song(song_load, first, SeekMode::Exact);
+    deck.seek_song(song_load, Duration::from_secs(4), SeekMode::Exact);
     deck.load(directory.path().join("missing.wav"));
-    let second = Duration::from_secs(1);
-    deck.seek_song(song_load, second, SeekMode::Exact);
+    let last = Duration::from_secs(1);
+    deck.seek_song(song_load, last, SeekMode::Exact);
 
-    assert_eq!(
-        next_event(&deck, &mut output),
-        DeckEvent::Seeked { position: first }
-    );
-    assert_eq!(
-        next_event(&deck, &mut output),
-        DeckEvent::Seeked { position: second }
-    );
-    assert!(matches!(
-        next_event(&deck, &mut output),
-        DeckEvent::LoadFailed { .. }
-    ));
+    // The last seek replaces the first one when that has not started yet, and it runs side by side
+    // with the load, so either can be done first.
+    let mut landed = None;
+    let mut failed = false;
+    while landed != Some(last) || !failed {
+        match next_event(&deck, &mut output) {
+            DeckEvent::Seeked { position } => landed = Some(position),
+            DeckEvent::LoadFailed { .. } => failed = true,
+            event => panic!("{event:?}"),
+        }
+    }
     assert_eq!(output.position(), engine_frames(1.0));
 }
 

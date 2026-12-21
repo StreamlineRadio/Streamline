@@ -103,18 +103,30 @@ impl Library {
     ///
     /// Text past [`MAX_SEARCH_TERMS`] terms of [`MAX_SEARCH_TERM_CHARS`] characters is left out.
     pub fn page(&self, query: &SearchQuery) -> Result<SearchPage, Error> {
-        let text = query
-            .text
-            .split_whitespace()
-            .take(MAX_SEARCH_TERMS)
-            .map(|term| term.chars().take(MAX_SEARCH_TERM_CHARS).collect::<String>())
-            .collect::<Vec<_>>()
-            .join(" ");
         let query = SearchQuery {
-            text,
+            text: cut_search_text(&query.text),
             ..query.clone()
         };
         song_search::search(&self.reader(), &query)
+    }
+
+    /// The ids of the entries that [`Library::page`] finds for `text`, from the `offset`th on and
+    /// at most `limit` of them, in the order of the list. A page holds 200 items at most, and
+    /// this has no such cut: it is how the webview selects a whole list.
+    pub fn entry_ids(
+        &self,
+        folder_id: &str,
+        text: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<i64>, Error> {
+        song_search::entry_ids(
+            &self.reader(),
+            folder_id,
+            &cut_search_text(text),
+            offset,
+            limit,
+        )
     }
 
     /// "Sort all": sorts every entry of the list in one write, as
@@ -163,6 +175,16 @@ impl Library {
         }
         Ok(())
     }
+}
+
+/// The text with the terms past [`MAX_SEARCH_TERMS`] left out, and each term cut to
+/// [`MAX_SEARCH_TERM_CHARS`] characters.
+fn cut_search_text(text: &str) -> String {
+    text.split_whitespace()
+        .take(MAX_SEARCH_TERMS)
+        .map(|term| term.chars().take(MAX_SEARCH_TERM_CHARS).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn existing_list(conn: &Connection, folder_id: &str) -> Result<(), Error> {
@@ -458,6 +480,41 @@ mod tests {
         assert_eq!(
             page_paths(&in_library),
             ["/m/a.mp3", "/m/c.mp3", "/m/d.mp3", "/m/e.mp3", "/m/b.mp3"]
+        );
+    }
+
+    #[test]
+    fn the_entry_ids_of_a_range_follow_the_list_and_the_search() {
+        let test = TestLibrary::new();
+        let (pop, _, ids) = pop_with_five(&test);
+        test.library.move_entries(&pop, &[ids[3]], &pop, 0).unwrap();
+        let in_order = test.entry_ids_of(&pop);
+
+        let all = test.library.entry_ids(&pop, "", 0, 100).unwrap();
+        let middle = test.library.entry_ids(&pop, "", 1, 3).unwrap();
+        let found = test.library.entry_ids(&pop, "mp3 d", 0, 100).unwrap();
+
+        assert_eq!(all, in_order);
+        assert_eq!(middle, in_order[1..4]);
+        assert_eq!(found, in_order[..1]);
+    }
+
+    #[test]
+    fn search_text_that_is_too_long_is_cut_for_the_entry_ids_too() {
+        let test = TestLibrary::new();
+        test.add_to_library(&["/m/song.mp3"]);
+        let found = |text: String| {
+            test.library
+                .entry_ids(ALL_MEDIA, &text, 0, 10)
+                .unwrap()
+                .len()
+        };
+
+        assert_eq!(found("song ".repeat(2_000)), 1);
+        assert_eq!(found("x".repeat(100_000)), 0);
+        assert_eq!(
+            found(format!("{} nothing", "song ".repeat(MAX_SEARCH_TERMS))),
+            1
         );
     }
 

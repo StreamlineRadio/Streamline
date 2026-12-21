@@ -30,6 +30,7 @@
 	"settings_audio_host_alsa": "ALSA",
 	"settings_audio_host_hint": "Auto uses PipeWire, then PulseAudio, then ALSA.",
 	"snap_windows": "Snap windows",
+	"library_song_files": "Songs",
 	"window_settings": "Settings",
 	"window_settings_apply": "Apply to all windows of this type",
 	"window_settings_apply_all": "Apply all settings to all windows of this type",

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { waitUntil } from './wait.ts';
 
-const DISCOVERY_FILE = 'dev-inspect.json';
+export const DISCOVERY_FILE = 'dev-inspect.json';
 
 interface Pending {
 	method: string;

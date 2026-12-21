@@ -44,4 +44,16 @@ describe('OnAirIndicator', () => {
 		const { container } = render(OnAirIndicator, { active: true });
 		expect(container.querySelector('.rounded-full')).toHaveAttribute('aria-hidden', 'true');
 	});
+
+	it('reserves the room of the longer label, so the words next to it stay put (class check only, jsdom has no layout)', async () => {
+		const { container, rerender } = render(OnAirIndicator, { active: false });
+		const label = () => container.querySelector<HTMLElement>('[data-slot="on-air-label"]')!;
+		expect(label().dataset.widest).toBe('OFF AIR');
+		const element = label();
+
+		await rerender({ active: true });
+
+		expect(label()).toBe(element);
+		expect(label().dataset.widest).toBe('OFF AIR');
+	});
 });

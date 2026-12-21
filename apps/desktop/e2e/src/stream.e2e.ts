@@ -5,6 +5,7 @@ import path from 'node:path';
 import { after, before, it } from 'node:test';
 import { readStats } from './health.ts';
 import { describeWithIcecast } from './icecast.ts';
+import { moved, placements, slotText, type Placement } from './status-bar.ts';
 import {
 	assertSteadyStream,
 	deletePassword,
@@ -48,16 +49,32 @@ const REFUSED_STREAM: StreamIdentity = { encoderId: 'refused', secretRef: 'encod
 await describeWithIcecast('the app with a live encoder', (icecast) => {
 	const mount = uniqueMount('live');
 	let streamingRun: StreamingRun;
+	let statusBarBeforeStream: Placement[];
 
 	before(
 		async () => {
-			streamingRun = await startStreaming(icecast, mount);
+			streamingRun = await startStreaming(icecast, mount, async (app) => {
+				statusBarBeforeStream = await placements(app);
+			});
 		},
 		{ timeout: 120_000 }
 	);
 
 	after(async () => {
 		if (streamingRun) await stopStreaming(streamingRun);
+	});
+
+	it('shows ON AIR and the live encoder in the status bar, with nothing moved but the count', async () => {
+		const { app } = streamingRun;
+
+		await waitUntil(
+			'ON AIR and the live encoder in the status bar',
+			async () =>
+				(await slotText(app, 'on-air-label')) === 'ON AIR' &&
+				(await slotText(app, 'encoders')) === '1 encoder active'
+		);
+
+		assert.deepEqual(moved(statusBarBeforeStream, await placements(app), ['encoders']), []);
 	});
 
 	it('streams to the mount of its config with no lost audio', async () => {

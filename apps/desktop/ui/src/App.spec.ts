@@ -6,6 +6,7 @@ const {
 	appVersion,
 	audioHosts,
 	layoutActive,
+	layoutUpdateInstance,
 	encoderList,
 	dialogAnswer,
 	dialogShown,
@@ -13,11 +14,13 @@ const {
 	storeSubscribe,
 	storeAck,
 	settingsSet,
+	libraryPage,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
 	audioHosts: vi.fn(),
 	layoutActive: vi.fn(),
+	layoutUpdateInstance: vi.fn(),
 	encoderList: vi.fn(),
 	dialogAnswer: vi.fn(),
 	dialogShown: vi.fn(),
@@ -25,6 +28,7 @@ const {
 	storeSubscribe: vi.fn(),
 	storeAck: vi.fn(),
 	settingsSet: vi.fn(),
+	libraryPage: vi.fn(),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -33,13 +37,15 @@ vi.mock('./lib/bindings', () => ({
 		appVersion,
 		audioHosts,
 		layoutActive,
+		layoutUpdateInstance,
 		encoderList,
 		dialogAnswer,
 		dialogShown,
 		toastClose,
 		storeSubscribe,
 		storeAck,
-		settingsSet
+		settingsSet,
+		libraryPage
 	}
 }));
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
@@ -76,6 +82,7 @@ describe('App', () => {
 		appVersion.mockResolvedValue('1.2.3');
 		audioHosts.mockResolvedValue(['auto', 'pipewire', 'pulseaudio', 'alsa']);
 		layoutActive.mockResolvedValue(null);
+		layoutUpdateInstance.mockResolvedValue(undefined);
 		dialogAnswer.mockResolvedValue(true);
 		dialogShown.mockResolvedValue(true);
 		toastClose.mockResolvedValue(undefined);
@@ -206,6 +213,61 @@ describe('App', () => {
 		const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
 		// The host published no deck, as it does without an audio engine.
 		expect(within(moduleWindow).getByText(/No audio engine/)).toBeInTheDocument();
+	});
+
+	it('shows the library in a library window', async () => {
+		libraryPage.mockResolvedValue({ items: [], total: 0 });
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: 'Library' }]
+		});
+
+		render(App);
+
+		const moduleWindow = await screen.findByRole('region', { name: 'Library' });
+		expect(await within(moduleWindow).findByText('No songs yet')).toBeInTheDocument();
+	});
+
+	it('makes the selected song quieter and leaves the keys alone when the user goes to another window, and brings both back', async () => {
+		libraryPage.mockResolvedValue({
+			items: [
+				{
+					entryId: 1,
+					songId: 'help',
+					title: 'Help!',
+					artist: null,
+					album: null,
+					durationSec: 139,
+					path: '/music/help.mp3',
+					missing: false
+				}
+			],
+			total: 1
+		});
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [
+				deckLayout.instances[0],
+				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: 'Library' }
+			]
+		});
+		render(App);
+		const song = await screen.findByRole('button', { name: /Help!/ });
+		await fireEvent.pointerDown(song);
+		await fireEvent.click(song);
+		const inFocus = song.className;
+
+		await fireEvent.pointerDown(screen.getByRole('region', { name: 'Deck A' }));
+		expect(song).toHaveAttribute('aria-pressed', 'true');
+		expect(song.className).not.toBe(inFocus);
+
+		await fireEvent.keyDown(document.body, { key: 'Escape' });
+		expect(song).toHaveAttribute('aria-pressed', 'true');
+
+		await fireEvent.pointerDown(screen.getByText('Library'));
+		expect(song.className).toBe(inFocus);
+		await fireEvent.keyDown(document.body, { key: 'Escape' });
+		expect(song).toHaveAttribute('aria-pressed', 'false');
 	});
 
 	it('fills the window with the theme background', () => {

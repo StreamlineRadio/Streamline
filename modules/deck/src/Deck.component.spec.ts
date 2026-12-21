@@ -13,10 +13,18 @@ const loaded: DeckState = {
 	isPlaying: false,
 	isBuffering: false,
 	volume: 1,
-	startedAt: 1000
+	startedAt: 1000,
+	loadId: 1
 };
 
-const empty: DeckState = { ...loaded, song: null, duration: 0, position: 0, isReady: false };
+const empty: DeckState = {
+	...loaded,
+	song: null,
+	duration: 0,
+	position: 0,
+	isReady: false,
+	loadId: null
+};
 
 function renderDeck(deck: DeckState | undefined, extra: Record<string, unknown> = {}) {
 	const actions = {
@@ -124,6 +132,59 @@ describe('Deck', () => {
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('1:06.0');
 	});
 
+	describe('asked back to where the deck still is while an earlier seek is on its way', () => {
+		const shownPosition = () => screen.getByTestId('deck-position');
+
+		/** Asks the deck, which is at 60 seconds, for `away` and then for 60 again. */
+		async function seekAwayAndBack(away: number, state: Partial<DeckState> = {}) {
+			const { onseek, rerender } = renderDeck({ ...loaded, ...state, position: 60 });
+			const slider = screen.getByRole('slider', { name: 'Position in the song' });
+			for (const value of [away, 60]) {
+				await fireEvent.input(slider, { target: { value: String(value) } });
+				await fireEvent.change(slider, { target: { value: String(value) } });
+			}
+			expect(onseek.mock.calls).toEqual([[away], [60]]);
+			return (position: number, isReady = true) =>
+				rerender({ deck: { ...loaded, ...state, position, isReady } });
+		}
+
+		it.each([61, 65])(
+			'keeps showing the last seek while the deck goes to %d seconds first',
+			async (away) => {
+				const deckGoesTo = await seekAwayAndBack(away);
+
+				await deckGoesTo(away);
+				expect(shownPosition()).toHaveTextContent('1:00.0');
+				await deckGoesTo(60);
+				expect(shownPosition()).toHaveTextContent('1:00.0');
+
+				await deckGoesTo(62);
+				expect(shownPosition()).toHaveTextContent('1:02.0');
+			}
+		);
+
+		it('keeps showing the last seek on a deck that plays on until a slow earlier seek lands', async () => {
+			const deckGoesTo = await seekAwayAndBack(65, { isPlaying: true });
+
+			for (const position of [60.1, 60.3, 60.6, 65, 65.1]) {
+				await deckGoesTo(position, false);
+				expect(shownPosition()).toHaveTextContent('1:00.0');
+			}
+
+			await deckGoesTo(60.1);
+			expect(shownPosition()).toHaveTextContent('1:00.1');
+		});
+
+		it('follows a playing deck again that went there and back unseen', async () => {
+			const deckGoesTo = await seekAwayAndBack(65, { isPlaying: true });
+
+			await deckGoesTo(60.1);
+			await deckGoesTo(60.3);
+
+			expect(shownPosition()).toHaveTextContent('1:00.3');
+		});
+	});
+
 	it('shows the deck again when the seek failed', async () => {
 		renderDeck(loaded, { onseek: vi.fn().mockRejectedValue(new Error('refused')) });
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });
@@ -146,28 +207,292 @@ describe('Deck', () => {
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:02.0');
 	});
 
-	it('stops waiting for a seek when a load failed, which drops the seek', async () => {
+	it('keeps showing where a seek was asked when a load fails, which leaves the seek alone', async () => {
 		const { rerender } = renderDeck(loaded);
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });
 		await fireEvent.input(slider, { target: { value: '30' } });
 		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await rerender({ loadError: "Couldn't load a.mp3" });
+
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
-
-		await rerender({ loadFailures: 1 });
-
-		expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4');
-		expect(remaining()).toHaveTextContent('-1:54.6');
+		expect(remaining()).toHaveTextContent('-2:30.0');
 	});
 
-	it('keeps showing a drag that a load that failed did not ask for', async () => {
-		const { rerender } = renderDeck(loaded);
-		await rerender({ loadFailures: 1 });
+	describe('stops waiting for a seek when a load took the place of the song', () => {
+		async function seekTo(seconds: number) {
+			const rendered = renderDeck(loaded);
+			const slider = screen.getByRole('slider', { name: 'Position in the song' });
+			await fireEvent.input(slider, { target: { value: String(seconds) } });
+			await fireEvent.change(slider, { target: { value: String(seconds) } });
+			return { ...rendered, slider };
+		}
+
+		it('a new song', async () => {
+			const { rerender, slider } = await seekTo(30);
+
+			await rerender({
+				deck: {
+					...loaded,
+					song: { title: 'Next', artist: null },
+					duration: 200,
+					position: 0,
+					loadId: 2
+				}
+			});
+
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+			expect(slider).toHaveValue('0');
+		});
+
+		it('the same song, loaded again', async () => {
+			const { rerender, slider } = await seekTo(30);
+
+			await rerender({ deck: { ...loaded, position: 0, loadId: 2 } });
+
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+			expect(slider).toHaveValue('0');
+		});
+	});
+
+	it('moves the song you hear while the next one loads, which then starts at its beginning', async () => {
+		const loading: DeckState = { ...loaded, isPlaying: true, isReady: false };
+		const { onseek, rerender } = renderDeck(loading);
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		expect(slider).toBeEnabled();
 
 		await fireEvent.input(slider, { target: { value: '30' } });
-		await rerender({ loadFailures: 1 });
+		await fireEvent.change(slider, { target: { value: '30' } });
+		expect(onseek).toHaveBeenCalledExactlyOnceWith(30);
+
+		await rerender({ deck: { ...loading, position: 30.1 } });
+		await rerender({ deck: { ...loading, position: 31 } });
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:31.0');
+		expect(slider).toHaveValue('31');
+
+		await rerender({
+			deck: { ...loaded, song: { title: 'Next', artist: null }, position: 0, loadId: 2 }
+		});
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+		expect(slider).toHaveValue('0');
+	});
+
+	it('keeps showing where a seek was asked when the song only starts to play', async () => {
+		const { rerender } = renderDeck(loaded);
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await rerender({ deck: { ...loaded, isPlaying: true, position: 65.5, startedAt: 2000 } });
 
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:30.0');
+	});
+
+	describe('the arrow keys on the position slider', () => {
+		const slider = () => screen.getByRole('slider', { name: 'Position in the song' });
+		const press = (key: string, init: KeyboardEventInit = {}) =>
+			fireEvent.keyDown(slider(), { key, ...init });
+
+		it('seeks 5 seconds on with ArrowRight and 5 seconds back with ArrowLeft', async () => {
+			const { onseek, rerender } = renderDeck(loaded);
+
+			await press('ArrowRight');
+			expect(onseek).toHaveBeenLastCalledWith(70.4);
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('1:10.4');
+
+			await rerender({ deck: { ...loaded, position: 70.4 } });
+			await press('ArrowLeft');
+			expect(onseek).toHaveBeenLastCalledWith(65.4);
+			expect(onseek).toHaveBeenCalledTimes(2);
+		});
+
+		it('keeps the slider from also stepping by its own 0.1 seconds', async () => {
+			renderDeck(loaded);
+
+			const wasNotPrevented = await press('ArrowRight');
+
+			expect(wasNotPrevented).toBe(false);
+		});
+
+		it('stops at the start of the song', async () => {
+			const { onseek } = renderDeck({ ...loaded, position: 3 });
+
+			await press('ArrowLeft');
+
+			expect(onseek).toHaveBeenCalledExactlyOnceWith(0);
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+		});
+
+		it('stops at the end of the song', async () => {
+			const { onseek } = renderDeck({ ...loaded, position: 177 });
+
+			await press('ArrowRight');
+
+			expect(onseek).toHaveBeenCalledExactlyOnceWith(180);
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('3:00.0');
+		});
+
+		it('goes on from where the last seek was asked to go until the deck has gone there', async () => {
+			const { onseek, rerender } = renderDeck(loaded);
+
+			await press('ArrowRight');
+			await rerender({ deck: { ...loaded, position: 66 } });
+			await press('ArrowRight');
+
+			expect(onseek).toHaveBeenNthCalledWith(1, 70.4);
+			expect(onseek).toHaveBeenNthCalledWith(2, 75.4);
+		});
+
+		it('seeks again for every press of a key that is held down', async () => {
+			const { onseek } = renderDeck({ ...loaded, position: 10 });
+
+			await press('ArrowRight');
+			await press('ArrowRight', { repeat: true });
+			await press('ArrowRight', { repeat: true });
+
+			expect(onseek.mock.calls).toEqual([[15], [20], [25]]);
+		});
+
+		describe.each([
+			['Shift', { shiftKey: true }, 1],
+			['Ctrl', { ctrlKey: true }, 30]
+		])('with %s held', (_name, modifier, step) => {
+			it(`seeks ${step} second(s) on with ArrowRight and back with ArrowLeft`, async () => {
+				const { onseek, rerender } = renderDeck({ ...loaded, position: 65 });
+
+				await press('ArrowRight', modifier);
+				expect(onseek).toHaveBeenLastCalledWith(65 + step);
+
+				await rerender({ deck: { ...loaded, position: 65 + step } });
+				await press('ArrowLeft', modifier);
+				expect(onseek).toHaveBeenLastCalledWith(65);
+				expect(onseek).toHaveBeenCalledTimes(2);
+			});
+
+			it('seeks again for every press of a key that is held down', async () => {
+				const { onseek } = renderDeck({ ...loaded, position: 10 });
+
+				await press('ArrowRight', modifier);
+				await press('ArrowRight', { ...modifier, repeat: true });
+				await press('ArrowRight', { ...modifier, repeat: true });
+
+				expect(onseek.mock.calls).toEqual([[10 + step], [10 + 2 * step], [10 + 3 * step]]);
+			});
+
+			it('stops at the start of the song', async () => {
+				const { onseek } = renderDeck({ ...loaded, position: step / 2 });
+
+				await press('ArrowLeft', modifier);
+
+				expect(onseek).toHaveBeenCalledExactlyOnceWith(0);
+			});
+
+			it('stops at the end of the song', async () => {
+				const { onseek } = renderDeck({ ...loaded, position: 180 - step / 2 });
+
+				await press('ArrowRight', modifier);
+
+				expect(onseek).toHaveBeenCalledExactlyOnceWith(180);
+			});
+
+			it('keeps the slider from also stepping by its own 0.1 seconds', async () => {
+				renderDeck(loaded);
+
+				expect(await press('ArrowRight', modifier)).toBe(false);
+			});
+		});
+
+		it.each([
+			['Alt', { altKey: true }],
+			['Meta', { metaKey: true }],
+			['Ctrl and Shift', { ctrlKey: true, shiftKey: true }],
+			['Shift and Alt', { shiftKey: true, altKey: true }],
+			['Ctrl and Meta', { ctrlKey: true, metaKey: true }]
+		])('seeks 5 seconds with %s held', async (_name, modifier) => {
+			const { onseek } = renderDeck({ ...loaded, position: 65 });
+
+			await press('ArrowLeft', modifier);
+			await press('ArrowRight', modifier);
+
+			expect(onseek.mock.calls).toEqual([[60], [65]]);
+		});
+
+		it.each(['ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])(
+			'leaves %s with Shift or Ctrl held to the slider',
+			async (key) => {
+				const { onseek } = renderDeck(loaded);
+
+				expect(await press(key, { shiftKey: true }), 'Shift').toBe(true);
+				expect(await press(key, { ctrlKey: true }), 'Ctrl').toBe(true);
+				expect(onseek).not.toHaveBeenCalled();
+			}
+		);
+
+		it('follows the deck again once it has gone there', async () => {
+			const { rerender } = renderDeck(loaded);
+			await press('ArrowRight');
+
+			await rerender({ deck: { ...loaded, isPlaying: true, position: 70.5 } });
+			await rerender({ deck: { ...loaded, isPlaying: true, position: 72 } });
+
+			expect(screen.getByTestId('deck-position')).toHaveTextContent('1:12.0');
+		});
+
+		it('shows the deck again when the seek failed', async () => {
+			renderDeck(loaded, { onseek: vi.fn().mockRejectedValue(new Error('refused')) });
+
+			await press('ArrowRight');
+
+			await vi.waitFor(() =>
+				expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4')
+			);
+		});
+
+		it.each([
+			['a playing', true],
+			['a paused', false]
+		])('does not play or pause %s deck', async (_name, isPlaying) => {
+			const { onplay, onpause } = renderDeck({ ...loaded, isPlaying });
+
+			await press('ArrowRight');
+			await press('ArrowLeft');
+
+			expect(onplay).not.toHaveBeenCalled();
+			expect(onpause).not.toHaveBeenCalled();
+		});
+
+		it('keeps the slider role, and its minimum, maximum and value', async () => {
+			const { rerender } = renderDeck(loaded);
+			await press('ArrowRight');
+
+			expect(slider()).toHaveAttribute('min', '0');
+			expect(slider()).toHaveAttribute('max', '180');
+			expect(slider()).toHaveValue('70.4');
+
+			await rerender({ deck: { ...loaded, position: 70.4 } });
+			expect(slider()).toHaveValue('70.4');
+		});
+
+		it('leaves the other keys to the slider', async () => {
+			const { onseek } = renderDeck(loaded);
+
+			for (const key of ['ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']) {
+				const wasNotPrevented = await press(key);
+				expect(wasNotPrevented, key).toBe(true);
+			}
+
+			expect(onseek).not.toHaveBeenCalled();
+		});
+
+		it('seeks while the song fades out', async () => {
+			vi.useFakeTimers();
+			const { onseek } = renderDeck({ ...loaded, isPlaying: true });
+			await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+
+			await press('ArrowRight');
+
+			expect(onseek).toHaveBeenCalledExactlyOnceWith(70.4);
+		});
 	});
 
 	describe('while it fades out', () => {

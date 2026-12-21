@@ -30,6 +30,7 @@
 	"settings_audio_host_alsa": "ALSA",
 	"settings_audio_host_hint": "Automatisch gebruikt PipeWire, dan PulseAudio, dan ALSA.",
 	"snap_windows": "Vensters laten vastklikken",
+	"library_song_files": "Nummers",
 	"window_settings": "Instellingen",
 	"window_settings_apply": "Op alle vensters van dit type toepassen",
 	"window_settings_apply_all": "Alle instellingen op alle vensters van dit type toepassen",

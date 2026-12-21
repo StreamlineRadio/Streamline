@@ -1,0 +1,100 @@
+{
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"library_search": "Search songs",
+	"library_search_placeholder": "Title, artist, album or path",
+	"library_add_files": "Add files",
+	"library_add_folder": "Add a folder",
+	"library_songs": "Songs",
+	"library_song_count": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} song",
+				"countPlural=*": "{total} songs"
+			}
+		}
+	],
+	"library_empty_title": "No songs yet",
+	"library_empty_hint": "Add files or a folder with music to fill the library, or drop them here.",
+	"library_no_matches": "No songs match this search.",
+	"library_list_failed": "The songs didn't load. Scroll or change the search to try again.",
+	"library_dismiss": "Dismiss",
+	"library_missing": "This file can't be found or read.",
+	"library_pick_failed": "The file picker didn't open.",
+	"library_not_handed_over": "{path} wasn't picked or dropped, so it isn't added.",
+	"library_network_path": "{path} is on the network. Give it a drive letter first, then add that.",
+	"library_not_found": "There is nothing at {path}.",
+	"library_unreadable": "{path} can't be read. Check that you are allowed to open it.",
+	"library_unreadable_folders": "{paths} and {last} can't be read. Check that you are allowed to open them.",
+	"library_unreadable_more": "{paths} and {total} more can't be read. Check that you are allowed to open them.",
+	"library_busy": "Try again in a moment.",
+	"library_add_failed": "Couldn't add what you picked.",
+	"library_adding_counting": "Looking for songs",
+	"library_adding_progress": "Adding {done} of {total}",
+	"library_adding_waiting": "Waiting to add",
+	"library_disk_missing": "The disk with these files isn't there. Streamline tries again at the next start.",
+	"library_import_failed": "Adding stopped on an error. Streamline tries again at the next start.",
+	"library_more_adds": "{count} more waiting",
+	"library_stop": "Stop",
+	"library_already_there": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} of the {total} songs was already in the list. It stays where it is.",
+				"countPlural=*": "{count} of the {total} songs were already in the list. They stay where they are."
+			}
+		}
+	],
+	"library_all_already_there": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "This song was already in the list. It stays where it is.",
+				"countPlural=*": "These {total} songs were already in the list. They stay where they are."
+			}
+		}
+	],
+	"library_nothing_found": "There are no songs in what you added.",
+	"library_load_playing": "The deck is playing, so it won't load another song. Pause the song or fade it out first.",
+	"library_load_no_engine": "There is no audio engine, so the deck can't load a song.",
+	"library_load_unknown_song": "{title} is no longer in the library.",
+	"library_load_failed": "Couldn't load {title}.",
+	"library_empty_adding": "The songs show up here as they are added.",
+	"library_menu": "Menu",
+	"library_select_all": "Select all",
+	"library_selected": "{total} selected",
+	"library_sort_all": "Sort all",
+	"library_sort_title": "Title",
+	"library_sort_artist": "Artist",
+	"library_sort_album": "Album",
+	"library_sort_length": "Length",
+	"library_sort_file_name": "File name",
+	"library_sort_date_added": "Date added",
+	"library_sort_ascending": "Ascending",
+	"library_sort_descending": "Descending",
+	"library_undo": "Undo",
+	"library_undo_title": "Put the list back in the order it had before the sort",
+	"library_remove": "Remove from the library",
+	"library_remove_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Remove {total} song from the library?",
+				"countPlural=*": "Remove {total} songs from the library?"
+			}
+		}
+	],
+	"library_remove_note": "The files stay on your disk.",
+	"library_cancel": "Cancel",
+	"library_list_changed": "The list changed while you did that. Try again.",
+	"library_nothing_to_undo": "There is nothing to undo any more.",
+	"library_select_failed": "Couldn't select the songs.",
+	"library_move_failed": "Couldn't move the songs.",
+	"library_sort_failed": "Couldn't sort the list.",
+	"library_undo_failed": "Couldn't undo the sort.",
+	"library_remove_failed": "Couldn't remove the songs from the library."
+}

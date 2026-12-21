@@ -78,6 +78,46 @@ export const commands = {
 	/** Reads an exported layout. The copy has new ids and is not saved yet. */
 	layoutImport: (json: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout>("layout_import", { json }, options),
 	/**
+	 * A page of All media, `PAGE_SIZE` items from `offset` on. With search text, the items that
+	 * have every word of it in their title, artist, album or path, in the order of the list.
+	 */
+	libraryPage: (text: string, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<LibraryPage_Serialize>("library_page", { text, offset }, options),
+	/**
+	 * Adds the songs of the files and folders to All media, in path order: at the line above the
+	 * entry `before_entry_id`, or at the bottom without it. The add runs on the background pool, and
+	 * its progress is in the store. A path that can't be read is left out and named in the answer,
+	 * and the rest is added. A path that the last pick and the last drop don't hold refuses the whole
+	 * add, and so does an add where no path can be added.
+	 */
+	libraryAdd: (paths: string[], beforeEntryId: LibraryId | null, options?: InvokeOptions) => __TAURI_INVOKE<AddOutcome>("library_add", { paths, beforeEntryId }, options),
+	/** "Stop": ends the add, also one that waits for its disk. What it already added stays. */
+	libraryStopImport: (importId: LibraryId, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_stop_import", { importId }, options),
+	/**
+	 * The ids of the entries at the positions `offset` to `offset + count` of the items that match
+	 * the text, in the order of the list. This is how the webview selects a whole range, or all of
+	 * the list, without having every page.
+	 */
+	libraryEntryIds: (text: string, offset: number, count: number, options?: InvokeOptions) => __TAURI_INVOKE<LibraryId[]>("library_entry_ids", { text, offset, count }, options),
+	/**
+	 * Moves the entries to the line of All media: 0 is above the first item and the number of items
+	 * is below the last, as the list was when the webview drew it. The entries keep their order
+	 * among themselves. An id that is not an entry any more is skipped.
+	 */
+	libraryMove: (entryIds: LibraryId[], line: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_move", { entryIds, line }, options),
+	/** "Sort all": sorts the whole list at once, which keeps its old order for [`library_undo_sort`]. */
+	librarySort: (field: LibrarySortField, direction: LibrarySortDirection, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_sort", { field, direction }, options),
+	/**
+	 * "Undo": puts the list back in the order it had before the last sort, if it did not change
+	 * since.
+	 */
+	libraryUndoSort: (options?: InvokeOptions) => __TAURI_INVOKE<null>("library_undo_sort", undefined, options),
+	/**
+	 * "Remove from the library": takes the songs of the entries out of every list. Their files stay
+	 * on disk, and their rows stay, so they come back with their play counts when added again. An
+	 * id that is not an entry any more is skipped.
+	 */
+	libraryRemove: (entryIds: LibraryId[], options?: InvokeOptions) => __TAURI_INVOKE<null>("library_remove", { entryIds }, options),
+	/**
 	 * Stores a stream password under `secret_ref`, the key the encoder config refers to. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
 	 * then store again. On `keychainLocked` the password is in memory only, like after
@@ -163,6 +203,12 @@ export const tauriEvents = {
 };
 
 /* Types */
+/**  What an add did: it added every path but these. */
+export type AddOutcome = {
+	/**  The paths that can't be added, each with why. Empty when the whole add went in. */
+	skipped: RefusedPath[],
+};
+
 /**
  *  The values of `audio.host`. Auto is cpal's order: PipeWire when its daemon runs, then
  *  PulseAudio, then ALSA. A host that isn't available gives way to the next one in that order,
@@ -398,6 +444,72 @@ export type LayoutSummary = {
 	updatedAt: number,
 };
 
+export type LibraryError = 
+/**  Nothing was added, because these paths can't be: each says why. */
+{ kind: "pathsRefused"; paths: RefusedPath[] } | 
+/**  The database or the background work has no room right now. Nothing changed: try again. */
+{ kind: "busy" } | 
+/**
+ *  The list is not as long as the webview thought, because it changed meanwhile. Nothing
+ *  changed.
+ */
+{ kind: "listChanged" } | 
+/**  The list was not the last one sorted, or it changed since. */
+{ kind: "nothingToUndo" } | { kind: "db"; message: string } | 
+/**  The work stopped on a bug. */
+{ kind: "failed"; message: string };
+
+/**
+ *  A row id of the library: an entry of a list, or an add. Ids count up from 1, far below what a
+ *  JavaScript number holds exactly.
+ */
+export type LibraryId = number;
+
+export type LibraryItem = LibraryItem_Serialize | LibraryItem_Deserialize;
+
+export type LibraryItem_Deserialize = {
+	entryId: LibraryId,
+	songId: string,
+	title: string,
+	artist?: string | null,
+	album?: string | null,
+	durationSec?: number | null,
+	path: string,
+	/**  The last check of the file could not open it. */
+	missing: boolean,
+};
+
+export type LibraryItem_Serialize = {
+	entryId: LibraryId,
+	songId: string,
+	title: string,
+	artist: string | null,
+	album: string | null,
+	durationSec: number | null,
+	path: string,
+	/**  The last check of the file could not open it. */
+	missing: boolean,
+};
+
+export type LibraryPage = LibraryPage_Serialize | LibraryPage_Deserialize;
+
+export type LibraryPage_Deserialize = {
+	items: LibraryItem_Deserialize[],
+	/**  How many items match, over all pages. */
+	total: number,
+};
+
+export type LibraryPage_Serialize = {
+	items: LibraryItem_Serialize[],
+	/**  How many items match, over all pages. */
+	total: number,
+};
+
+export type LibrarySortDirection = "ascending" | "descending";
+
+/**  What "Sort all" sorts by. */
+export type LibrarySortField = "title" | "artist" | "album" | "length" | "fileName" | "dateAddedToList" | "dateAddedToLibrary";
+
 export type LiveValue = {
 	instance: string,
 	interface: string,
@@ -442,6 +554,10 @@ export type OpenToast_Deserialize = {
 	messageKey: string,
 	/**  The values the message takes. */
 	params: { [key in string]: unknown },
+	/**
+	 *  How long the webview shows the toast before it closes it. Without one, the toast stays
+	 *  until the user closes it or clicks its action.
+	 */
 	countdownMs?: number | null,
 	/**  The Paraglide message key of the action button's label, if the toast has one. */
 	actionKey?: string | null,
@@ -455,6 +571,10 @@ export type OpenToast_Serialize = {
 	messageKey: string,
 	/**  The values the message takes. */
 	params: { [key in string]: unknown },
+	/**
+	 *  How long the webview shows the toast before it closes it. Without one, the toast stays
+	 *  until the user closes it or clicks its action.
+	 */
 	countdownMs: number | null,
 	/**  The Paraglide message key of the action button's label, if the toast has one. */
 	actionKey: string | null,
@@ -464,6 +584,22 @@ export type OsInfo = {
 	name: string,
 	version: string,
 	arch: string,
+};
+
+export type PathProblem = 
+/**
+ *  Not one of the paths of the last pick or the last drop. It says nothing of whether the path
+ *  is there: the disk isn't asked.
+ */
+"notHandedOver" | 
+/**  On a Windows network share, and not through a drive letter. */
+"networkPath" | "notFound" | 
+/**  The system doesn't let the app open it, or it is neither a file nor a folder. */
+"unreadable";
+
+export type RefusedPath = {
+	path: string,
+	reason: PathProblem,
 };
 
 export type SavedEncoder = SavedEncoder_Serialize | SavedEncoder_Deserialize;

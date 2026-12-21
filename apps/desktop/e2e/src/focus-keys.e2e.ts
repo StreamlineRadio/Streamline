@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -78,6 +79,7 @@ describe('the keys the app captures', () => {
 			});
 			await run('location.reload(); return null;');
 			await waitUntil('the encoders window', () => hasButton('Add encoder'), SHELL_TIMEOUT_MS);
+			await ignoreFocusLossOfTheSystem(app);
 			await run(
 				`window.__keyDowns = [];
 				window.addEventListener('keydown', (event) => {

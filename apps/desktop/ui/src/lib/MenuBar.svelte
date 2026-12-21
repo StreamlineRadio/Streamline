@@ -305,6 +305,7 @@
 <svelte:window
 	onkeydown={handleWindowKeydown}
 	onmousedown={handleWindowMousedown}
+	onblur={close}
 	onresize={() => (viewport = measureViewport())}
 />
 

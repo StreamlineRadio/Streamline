@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -69,6 +70,7 @@ describe('the Help menu of the real app', () => {
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
+			await ignoreFocusLossOfTheSystem(app);
 		},
 		{ timeout: 120_000 }
 	);

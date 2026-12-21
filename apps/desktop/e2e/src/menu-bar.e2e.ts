@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -87,6 +88,7 @@ describe('the menu bar of the real app', () => {
 			async () => (await app.ui.text(BAR)).includes('Help'),
 			SHELL_TIMEOUT_MS
 		);
+		await ignoreFocusLossOfTheSystem(app);
 		if (instances.length > 0) {
 			await waitUntil('the windows', async () =>
 				run<boolean>(
@@ -105,6 +107,7 @@ describe('the menu bar of the real app', () => {
 				async () => (await app.ui.text(BAR)).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
+			await ignoreFocusLossOfTheSystem(app);
 		},
 		{ timeout: 120_000 }
 	);
@@ -355,6 +358,47 @@ describe('the menu bar of the real app', () => {
 			await app.ui.typeInFocused(KEYS.escape);
 
 			assert.equal(topElementIsInMenu, true);
+		});
+	});
+
+	describe('when the window loses the focus', LINUX_ONLY, () => {
+		const loseTheFocus = () => run(`window.dispatchEvent(new Event('blur')); return null;`);
+
+		before(async () => {
+			await showWindows();
+		});
+
+		it('closes the menu, and leaves the focus on its title', async () => {
+			await app.ui.click(TITLE.view);
+			await waitUntil('the View menu', () => menuIsOpen('View'));
+			await waitUntil('Snap windows to have the focus', () => hasFocus(SNAP_ITEM));
+
+			await loseTheFocus();
+
+			await waitUntil('the menu to close', noMenuIsOpen);
+			await waitUntil('the View title to have the focus', () => hasFocus(TITLE.view));
+		});
+
+		it('closes the Audio host submenu with its menu', async () => {
+			await app.ui.click(TITLE.settings);
+			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
+			await app.ui.typeInFocused(KEYS.right);
+			await waitUntil('the Audio host submenu', () => menuIsOpen('Audio host'));
+
+			await loseTheFocus();
+
+			await waitUntil('everything to close', noMenuIsOpen);
+			await waitUntil('the Settings title to have the focus', () => hasFocus(TITLE.settings));
+		});
+
+		it('keeps the menu while the focus only moves inside the window', async () => {
+			await app.ui.click(TITLE.view);
+			await waitUntil('the View menu', () => menuIsOpen('View'));
+			await run(`document.querySelector(arguments[0]).focus(); return null;`, TITLE.help);
+
+			assert.equal(await menuIsOpen('View'), true);
+			await app.ui.typeInFocused(KEYS.escape);
+			await waitUntil('the menu to close', noMenuIsOpen);
 		});
 	});
 

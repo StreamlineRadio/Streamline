@@ -451,6 +451,46 @@ describe('MenuBar', () => {
 		});
 	});
 
+	describe('the window losing the focus', () => {
+		const loseTheFocus = () => fireEvent.blur(window);
+
+		it('closes an open menu, and leaves the focus on its title, not on a hidden entry', async () => {
+			render(MenuBar, { menus: menus() });
+			await open('File');
+			await waitFor(() => expect(item('Open')).toHaveFocus());
+
+			await loseTheFocus();
+
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			expect(title('File')).toHaveFocus();
+			expect(title('File')).toHaveAttribute('aria-expanded', 'false');
+		});
+
+		it('does nothing while no menu is open', async () => {
+			render(MenuBar, { menus: menus() });
+			title('View').focus();
+
+			await loseTheFocus();
+
+			expect(title('View')).toHaveFocus();
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		});
+
+		it('keeps the menu open while the focus only moves inside the window', async () => {
+			const outside = document.body.appendChild(document.createElement('button'));
+			render(MenuBar, { menus: menus() });
+			await open('File');
+			await waitFor(() => expect(item('Open')).toHaveFocus());
+
+			outside.focus();
+			await fireEvent.blur(item('Save'));
+			await fireEvent.focusOut(item('Save'));
+
+			expect(screen.getByRole('menu', { name: 'File' })).toBeInTheDocument();
+			outside.remove();
+		});
+	});
+
 	describe('a dialog', () => {
 		afterEach(() =>
 			document.querySelectorAll('[data-modal]').forEach((element) => element.remove())
@@ -756,6 +796,18 @@ describe('MenuBar', () => {
 			expect(one).toHaveFocus();
 			await key(one, 'End');
 			expect(two).toHaveFocus();
+		});
+
+		it('closes with its menu when the window loses the focus, and the focus goes to the title', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.click(parent());
+			await submenu();
+
+			await fireEvent.blur(window);
+
+			expect(screen.queryAllByRole('menu')).toHaveLength(0);
+			expect(screen.getByRole('menuitem', { name: 'Settings' })).toHaveFocus();
 		});
 
 		it('closes only itself on Left when the pointer opened it and the focus is still on its entry', async () => {

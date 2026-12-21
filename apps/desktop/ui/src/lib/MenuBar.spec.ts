@@ -823,6 +823,23 @@ describe('MenuBar', () => {
 			expect(parent()).toHaveFocus();
 		});
 
+		it('closes only itself on Left when the pointer opened it after a hover from another menu, with the focus still on the title', async () => {
+			const [settingsMenu, helpMenu] = settings();
+			render(MenuBar, { menus: [helpMenu, settingsMenu] });
+			await open('Help');
+			await fireEvent.pointerEnter(title('Settings'));
+			await screen.findByRole('menu', { name: 'Settings' });
+			await fireEvent.pointerEnter(parent());
+			await submenu();
+			expect(title('Settings')).toHaveFocus();
+
+			await key(title('Settings'), 'ArrowLeft');
+
+			expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument();
+			expect(screen.getByRole('menu', { name: 'Settings' })).toBeInTheDocument();
+			expect(parent()).toHaveFocus();
+		});
+
 		it('puts its radio entries in a group with the name of the submenu', async () => {
 			render(MenuBar, { menus: settings() });
 			await openSettings();

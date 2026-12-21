@@ -94,6 +94,7 @@ describe('the library in the app', () => {
 			selector
 		);
 
+	const MENU_ITEMS = '[role="menu"] [role="menuitem"]';
 	const LIBRARY = '[aria-label="library"]';
 	const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
 	const MESSAGES = `${LIBRARY} [role="status"]`;
@@ -629,11 +630,11 @@ describe('the library in the app', () => {
 		await app.ui.click(LIBRARY_TITLE);
 		await waitForRing(inFocus);
 
-		await app.ui.click('h1');
+		await app.ui.click('[role="menubar"]');
 		await waitForOtherRing(inFocus);
 
 		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
-		await waitUntil('the menu', async () => (await texts('[role="menuitem"]')).length > 0);
+		await waitUntil('the menu', async () => (await texts(MENU_ITEMS)).length > 0);
 		await waitForRing(inFocus);
 
 		await app.ui.click(DECK_TITLE);
@@ -647,8 +648,8 @@ describe('the library in the app', () => {
 
 		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
 
-		await waitUntil('the menu', async () => (await texts('[role="menuitem"]')).length > 0);
-		assert.deepEqual(await texts('[role="menuitem"]'), ['Select all', 'Sort all']);
+		await waitUntil('the menu', async () => (await texts(MENU_ITEMS)).length > 0);
+		assert.deepEqual(await texts(MENU_ITEMS), ['Select all', 'Sort all']);
 		assert.deepEqual(await places(), before);
 
 		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
@@ -657,7 +658,7 @@ describe('the library in the app', () => {
 		assert.deepEqual(await places(), before);
 
 		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
-		await waitUntil('the menu again', async () => (await texts('[role="menuitem"]')).length > 0);
+		await waitUntil('the menu again', async () => (await texts(MENU_ITEMS)).length > 0);
 		await app.ui.press(KEYS.escape);
 		await waitUntil(
 			'Escape to close the menu',
@@ -1008,11 +1009,8 @@ describe('the library in the app', () => {
 		const inFocus = await selectedRing();
 
 		await app.ui.clickAt(await rowMiddle('Zebra'), { button: 2 });
-		await waitUntil(
-			'the menu of the song',
-			async () => (await texts('[role="menuitem"]')).length > 0
-		);
-		assert.deepEqual(await texts('[role="menuitem"]'), [
+		await waitUntil('the menu of the song', async () => (await texts(MENU_ITEMS)).length > 0);
+		assert.deepEqual(await texts(MENU_ITEMS), [
 			'Remove from the library',
 			'Select all',
 			'Sort all'

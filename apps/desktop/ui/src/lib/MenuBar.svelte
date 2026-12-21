@@ -123,7 +123,6 @@
 		const menuId = target.closest<HTMLElement>('[data-menu]')?.dataset.menu;
 		if (!menuId) return;
 		const onTitle = target.hasAttribute('data-title');
-		const inSubmenu = target.closest('[role="menu"]')?.getAttribute('data-level') === 'sub';
 		const entries = entriesIn(target.closest('[role="menu"]'));
 		const position = entries.indexOf(document.activeElement as HTMLElement);
 		const nextEntry = (step: 1 | -1) => {
@@ -137,8 +136,7 @@
 				else goTo(neighbour(menuId, 1));
 				break;
 			case 'ArrowLeft':
-				if (inSubmenu || target.matches('[data-submenu-parent][aria-expanded="true"]'))
-					closeSubmenu(true);
+				if (openSubmenuId !== undefined) closeSubmenu(true);
 				else goTo(neighbour(menuId, -1));
 				break;
 			case 'ArrowDown':

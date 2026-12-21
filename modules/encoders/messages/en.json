@@ -2,6 +2,7 @@
 	"$schema": "https://inlang.com/schema/inlang-message-format",
 	"encoders_add": "Add encoder",
 	"encoders_live_count": "{count} live",
+	"encoders_input_level": "Input level",
 	"encoders_empty_title": "No encoders yet",
 	"encoders_empty_hint": "Add an Icecast server to start streaming.",
 	"encoders_start": "Start",

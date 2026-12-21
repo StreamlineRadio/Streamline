@@ -11,7 +11,7 @@
 		faTrashCan,
 		faTriangleExclamation
 	} from '@fortawesome/free-solid-svg-icons';
-	import { IconButton, Modal } from '@streamline/components';
+	import { IconButton, MasterLevel, Modal } from '@streamline/components';
 	import EncoderModal from './EncoderModal.svelte';
 	import { droppedSeconds, formatBytes, formatDuration, formatSeconds } from './format';
 	import { m } from './paraglide/messages.js';
@@ -117,6 +117,9 @@
 	>
 		<div class="flex min-w-0 flex-1 items-center gap-2 self-stretch overflow-hidden px-1">
 			<FontAwesomeIcon icon={faTowerBroadcast} class="shrink-0 text-primary-300" />
+			<span class="shrink-0" title={m.encoders_input_level()}>
+				<MasterLevel levels={host.masterLevel()} label={m.encoders_input_level()} />
+			</span>
 			<span data-slot="live-count" class="shrink-0">
 				{#if liveCount > 0}
 					<span

@@ -6,6 +6,7 @@ import type { EncoderStatus, EncodersHost, SavedEncoder } from './types';
 /** An `EncodersHost` for the component tests, with a reactive status per encoder. */
 export function fakeHost(saved: SavedEncoder[] = []) {
 	const statuses = new SvelteMap<string, EncoderStatus>();
+	const levels = new SvelteMap<'master', readonly [number, number]>();
 	const host = {
 		list: vi.fn<EncodersHost['list']>(async () => saved),
 		save: vi.fn<EncodersHost['save']>(async () => null),
@@ -15,9 +16,10 @@ export function fakeHost(saved: SavedEncoder[] = []) {
 		storePassword: vi.fn<EncodersHost['storePassword']>(async () => 'keychain'),
 		chooseFallback: vi.fn<EncodersHost['chooseFallback']>(async () => null),
 		keepPasswordInMemory: vi.fn<EncodersHost['keepPasswordInMemory']>(async () => null),
-		status: (encoderId: string) => statuses.get(encoderId)
+		status: (encoderId: string) => statuses.get(encoderId),
+		masterLevel: () => levels.get('master') ?? ([0, 0] as const)
 	} satisfies EncodersHost;
-	return { host, statuses };
+	return { host, statuses, levels };
 }
 
 export function savedEncoder(overrides: Partial<SavedEncoder> = {}): SavedEncoder {

@@ -99,6 +99,8 @@ export interface EncodersHost {
 	keepPasswordInMemory(passwordRef: string, password: string): Promise<unknown>;
 	/** Reactive: reading it in a template or `$derived` follows the store. */
 	status(encoderId: string): EncoderStatus | undefined;
+	/** The level of the master, which every encoder takes, linear per channel. Reactive. */
+	masterLevel(): readonly [left: number, right: number];
 }
 
 export function hasKind(value: unknown): value is { kind: string } {

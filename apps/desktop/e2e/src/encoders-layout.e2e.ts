@@ -3,6 +3,7 @@ import { connect, createServer, type AddressInfo, type Server, type Socket } fro
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { describeWithIcecast, mountIsLive, type Icecast } from './icecast.ts';
+import { measure, moved, type Rects } from './encoders-window.ts';
 import { storePassword, uniqueMount } from './stream.ts';
 import { waitUntil } from './wait.ts';
 
@@ -19,9 +20,6 @@ const SIZES = [
 	{ name: 'its usual size', width: 560, height: 420 },
 	{ name: 'the smallest size', width: 200, height: 150 }
 ];
-
-type Rect = { x: number; y: number; width: number; height: number };
-type Rects = Record<string, Rect>;
 
 interface Encoder {
 	id: string;
@@ -85,56 +83,6 @@ class Proxy {
 	}
 }
 
-/**
- * What may change by itself, and in which way: the text of a state is longer or shorter, and the
- * badge of the live count is there or not. What is around them stays.
- */
-const MAY_CHANGE: Array<{ slot: string; keys: Array<keyof Rect> }> = [
-	{ slot: 'state', keys: ['width'] },
-	{ slot: 'live-count', keys: ['x', 'y', 'width', 'height'] }
-];
-
-/** Every element that is not in a slot or a button, and each slot and button itself, by its path, with where it is. */
-const MEASURE = `
-	const rectOf = (element) => {
-		const { x, y, width, height } = element.getBoundingClientRect();
-		return { x, y, width, height };
-	};
-	const found = {};
-	const walk = (prefix, element, path) => {
-		const slot = element.dataset.slot;
-		found[prefix + ' ' + (slot ? 'slot ' + slot : element.tagName.toLowerCase()) + ' ' + path.join('.')] =
-			rectOf(element);
-		if (slot || element.tagName === 'BUTTON') return;
-		[...element.children].forEach((child, index) => walk(prefix, child, [...path, index]));
-	};
-	const walkChildren = (prefix, root) =>
-		[...root.children].forEach((child, index) => walk(prefix, child, [index]));
-	const list = document.querySelector('ul');
-	walkChildren('header', list.previousElementSibling);
-	for (const card of list.querySelectorAll('li[data-encoder-id]')) {
-		found['card ' + card.dataset.encoderId] = rectOf(card);
-		walkChildren('card ' + card.dataset.encoderId, card);
-	}
-	const dialog = document.querySelector('[role="dialog"]');
-	if (dialog) walkChildren('dialog', dialog);
-	return found;
-`;
-
-/** Everything in `before` that is not where it was, or not the size it was, apart from what may change. */
-const moved = (before: Rects, after: Rects): string[] =>
-	Object.entries(before).flatMap(([key, was]) => {
-		const now = after[key];
-		if (!now) return [`${key} is gone`];
-		const free = MAY_CHANGE.find(({ slot }) => key.includes(` slot ${slot} `))?.keys ?? [];
-		const differs = (['x', 'y', 'width', 'height'] as const).filter(
-			(side) => !free.includes(side) && now[side] !== was[side]
-		);
-		return differs.length > 0
-			? [`${key}: ${JSON.stringify(was)} became ${JSON.stringify(now)}`]
-			: [];
-	});
-
 await describeWithIcecast('the encoders window in the real app', (icecast) => {
 	/** The stream of the encoder `held` goes through this, so that the test can hold its connection. */
 	const proxy = new Proxy(icecast);
@@ -146,8 +94,6 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 		describe(`at ${size.name}, ${size.width} by ${size.height} px`, () => {
 			let app: RunningApp;
 			let baseline: Rects;
-
-			const measure = () => app.ui.executeScript<Rects>(MEASURE);
 
 			const cardState = (encoderId: string) =>
 				app.ui.executeScript<string | null>(
@@ -172,7 +118,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 				);
 
 			const expectNothingMoved = async (what: string) => {
-				assert.deepEqual(moved(baseline, await measure()), [], what);
+				assert.deepEqual(moved(baseline, await measure(app)), [], what);
 			};
 
 			before(
@@ -250,7 +196,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 							),
 						SHELL_TIMEOUT_MS
 					);
-					baseline = await measure();
+					baseline = await measure(app);
 				},
 				{ timeout: 120_000 }
 			);
@@ -324,7 +270,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 						`return Boolean(document.querySelector('[role="dialog"]'));`
 					)
 				);
-				const withNote = await measure();
+				const withNote = await measure(app);
 				assert.match(await dialogMessage(), /This encoder is running\./);
 
 				assert.ok(await press('Stop', main.id));
@@ -339,7 +285,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 						Object.fromEntries(
 							Object.entries(withNote).filter(([key]) => key.startsWith('dialog '))
 						),
-						await measure()
+						await measure(app)
 					),
 					[]
 				);

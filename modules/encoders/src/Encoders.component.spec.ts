@@ -522,3 +522,51 @@ describe('the layout of the Encoders window', () => {
 		expect(places(header)).toEqual(none);
 	});
 });
+
+describe('the level meter of the Encoders window', () => {
+	const meter = (container: HTMLElement) =>
+		within(container).getByRole('meter', { name: 'Input level' });
+
+	it('is a stereo meter named for the sound that comes in, silent until there is some', async () => {
+		const { container } = await renderWith();
+
+		expect(meter(container)).toHaveAttribute('aria-valuenow', '-60');
+		expect(container.querySelectorAll('[role="meter"] [data-channel]')).toHaveLength(2);
+	});
+
+	it('follows the master level of the host with every encoder off', async () => {
+		const { container, levels } = await renderWith(savedEncoder());
+
+		levels.set('master', [0.5, 0.1]);
+		flushSync();
+		expect(meter(container)).toHaveAttribute('aria-valuenow', '-6');
+		levels.set('master', [0, 0]);
+		flushSync();
+
+		expect(meter(container)).toHaveAttribute('aria-valuenow', '-60');
+	});
+
+	it('follows it just the same with an encoder on', async () => {
+		const { container, levels, statuses, findByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+		statuses.set('main', liveStatus());
+		levels.set('master', [0.1, 0.5]);
+		flushSync();
+
+		expect(meter(container)).toHaveAttribute('aria-valuenow', '-6');
+	});
+
+	it('moves nothing in the header or the cards when the sound comes and goes', async () => {
+		const { container, levels, findByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+		const silent = places(container);
+
+		levels.set('master', [1, 0.3]);
+		flushSync();
+		expect(places(container)).toEqual(silent);
+		levels.set('master', [0, 0]);
+		flushSync();
+
+		expect(places(container)).toEqual(silent);
+	});
+});

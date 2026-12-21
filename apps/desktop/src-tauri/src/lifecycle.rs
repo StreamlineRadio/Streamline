@@ -564,6 +564,30 @@ mod tests {
     }
 
     #[test]
+    fn the_main_window_opens_in_the_background_colour_of_the_app() {
+        let tauri_config: tauri::utils::config::Config =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let main_window = tauri_config
+            .app
+            .windows
+            .iter()
+            .find(|window| window.label == MAIN_WINDOW)
+            .expect("tauri.conf.json has no main window");
+        let stylesheet = include_str!("../../ui/src/app.css");
+        let background_hex = stylesheet
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("--color-primary-950:"))
+            .expect("app.css has no --color-primary-950")
+            .trim()
+            .trim_end_matches(';');
+
+        assert_eq!(
+            main_window.background_color,
+            Some(background_hex.parse().unwrap())
+        );
+    }
+
+    #[test]
     fn only_a_debug_build_with_the_switch_at_1_starts_in_the_background() {
         let set_to = |text: &str| Some(OsString::from(text));
 

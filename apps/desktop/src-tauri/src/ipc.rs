@@ -81,6 +81,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::state::store_ack::<R>,
             crate::state::store_subscribe::<R>,
             crate::system::open_url::<R>,
+            crate::system::open_help_link::<R>,
             crate::system::reveal_path::<R>,
             crate::system::open_logs_folder,
             crate::system::os_info,

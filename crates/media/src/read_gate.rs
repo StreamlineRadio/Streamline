@@ -1,7 +1,7 @@
 //! Background reads yield to decks (ADR 0001, decision 2): they don't start while a deck loads or
 //! seeks. Reads already running finish, and while no deck is busy reads run side by side.
 
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 #[derive(Default)]
 pub struct ReadGate {
@@ -15,9 +15,9 @@ impl ReadGate {
     }
 
     /// A deck holds this while it loads or seeks. Background reads wait until it's dropped.
-    pub fn deck_busy(&self) -> DeckBusy<'_> {
+    pub fn deck_busy(self: &Arc<Self>) -> DeckBusy {
         *self.lock() += 1;
-        DeckBusy(self)
+        DeckBusy(Arc::clone(self))
     }
 
     /// Waits until no deck loads or seeks, then runs `read`.
@@ -38,9 +38,9 @@ impl ReadGate {
     }
 }
 
-pub struct DeckBusy<'a>(&'a ReadGate);
+pub struct DeckBusy(Arc<ReadGate>);
 
-impl Drop for DeckBusy<'_> {
+impl Drop for DeckBusy {
     fn drop(&mut self) {
         *self.0.lock() -= 1;
         self.0.changed.notify_all();
@@ -49,7 +49,6 @@ impl Drop for DeckBusy<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;

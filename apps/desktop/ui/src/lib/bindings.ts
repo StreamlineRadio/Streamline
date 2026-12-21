@@ -154,6 +154,8 @@ export const commands = {
 	storeSubscribe: (onMessage: Channel<StoreMessage[]>, onLive: Channel<LiveValue[]>, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_subscribe", { onMessage, onLive }, options),
 	/** Opens an http or https link in the default browser. */
 	openUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_url", { url }, options),
+	/** Opens a page of the Help menu in the default browser. */
+	openHelpLink: (link: HelpLink, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_help_link", { link }, options),
 	/** Shows a file or folder in the system file manager. */
 	revealPath: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("reveal_path", { path }, options),
 	openLogsFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_logs_folder", undefined, options),
@@ -384,6 +386,9 @@ export type HealthFrame = {
 	/**  Something went wrong in the last 60 seconds. */
 	warning: boolean,
 };
+
+/**  The pages the Help menu links to. The webview names one, and the URL stays here. */
+export type HelpLink = "documentation" | "reportIssue" | "releases";
 
 /**  The fields of a module window to change. A field left out stays as it is. */
 export type InstancePatch = InstancePatch_Serialize | InstancePatch_Deserialize;

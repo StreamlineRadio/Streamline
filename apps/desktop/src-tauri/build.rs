@@ -35,6 +35,7 @@ const APP_COMMANDS: &[&str] = &[
     "library_undo_sort",
     "library_remove",
     "open_url",
+    "open_help_link",
     "reveal_path",
     "open_logs_folder",
     "os_info",

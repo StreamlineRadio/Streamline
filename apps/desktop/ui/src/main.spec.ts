@@ -48,4 +48,21 @@ describe('main', () => {
 
 		expect(localStorage.getItem('PARAGLIDE_LOCALE')).toBeNull();
 	});
+
+	it('keeps Space and the F-keys from the page, except in a text field', async () => {
+		await launchWithSystemLanguages(['en-US']);
+		const searchField = document.createElement('input');
+		searchField.type = 'search';
+		document.body.append(searchField);
+		searchField.focus();
+		const press = (target: HTMLElement, code: string) =>
+			!target.dispatchEvent(
+				new KeyboardEvent('keydown', { code, bubbles: true, cancelable: true })
+			);
+
+		expect(press(document.body, 'Space')).toBe(true);
+		expect(press(document.body, 'F5')).toBe(true);
+		expect(press(searchField, 'Space')).toBe(false);
+		expect(press(searchField, 'F5')).toBe(false);
+	});
 });

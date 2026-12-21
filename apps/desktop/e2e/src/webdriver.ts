@@ -67,6 +67,15 @@ export class Session {
 		await send('POST', `${this.#url}/element/${await this.#find(selector)}/value`, { text });
 	}
 
+	/**
+	 * Types into the element that has the focus in the page. Not through `:focus`, which matches
+	 * nothing while another window has the focus, such as the app of a test file that runs alongside.
+	 */
+	async typeInFocused(text: string): Promise<void> {
+		const element = await send<Record<string, string>>('GET', `${this.#url}/element/active`);
+		await send('POST', `${this.#url}/element/${element[ELEMENT_KEY]}/value`, { text });
+	}
+
 	/** Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. */
 	async drag(from: { x: number; y: number }, to: { x: number; y: number }): Promise<void> {
 		await send('POST', `${this.#url}/actions`, {

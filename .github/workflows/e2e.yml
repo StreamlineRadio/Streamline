@@ -38,7 +38,12 @@ jobs:
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
             libpipewire-0.3-dev libspa-0.2-dev clang cmake \
-            webkitgtk-webdriver xvfb
+            webkitgtk-webdriver xvfb locales
+
+      # The web view takes its language from the locale of the process, and falls back to English when that locale isn't
+      # generated. first-run.e2e.ts starts the app in Dutch and in English, so both have to be.
+      - name: Generate the Dutch and English locales
+        run: sudo locale-gen nl_NL.UTF-8 en_US.UTF-8
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

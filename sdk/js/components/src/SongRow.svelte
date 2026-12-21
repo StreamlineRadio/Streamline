@@ -6,6 +6,8 @@
 		title?: string;
 		/** Whether the row is selected. Leave it out for a list that can't select. */
 		selected?: boolean;
+		/** Whether the list is in focus. When it is not, a selected row looks quieter. */
+		inFocus?: boolean;
 		/** The user double-clicked the row, or pressed Enter on it. */
 		onactivate: () => void;
 		/** The user clicked the row. The event says which of Ctrl, Shift and Meta are held. */
@@ -19,7 +21,15 @@
 		children: Snippet;
 	}
 
-	const { title, selected, onactivate, onselect, onmenu, children }: Props = $props();
+	const {
+		title,
+		selected,
+		inFocus = true,
+		onactivate,
+		onselect,
+		onmenu,
+		children
+	}: Props = $props();
 
 	function handleKeydown(event: KeyboardEvent & { currentTarget: HTMLButtonElement }) {
 		if (event.key === 'Enter' && !event.repeat) {
@@ -50,9 +60,13 @@
 	oncontextmenu={handleContextmenu}
 	class={[
 		'flex w-full min-w-0 items-center gap-2 rounded px-2 py-1 text-left text-primary-100 focus-visible:ring-1 focus-visible:ring-secondary-400 focus-visible:outline-none focus-visible:ring-inset',
-		selected
-			? 'bg-primary-700 ring-1 ring-secondary-600 ring-inset hover:bg-primary-600'
-			: 'hover:bg-primary-800 focus-visible:bg-primary-800'
+		!selected && 'hover:bg-primary-800 focus-visible:bg-primary-800',
+		selected &&
+			inFocus &&
+			'bg-primary-700 ring-1 ring-secondary-600 ring-inset hover:bg-primary-600',
+		selected &&
+			!inFocus &&
+			'bg-primary-900 ring-1 ring-primary-400/70 ring-inset hover:bg-primary-800'
 	]}
 >
 	{@render children()}

@@ -19,11 +19,6 @@
 		deck: DeckState | undefined;
 		/** Why the last load failed, until it is dismissed. */
 		loadError?: string | null;
-		/**
-		 * How many loads have failed. A load that fails takes the seek that was queued behind it
-		 * with it, so the deck stops showing where that seek was to go.
-		 */
-		loadFailures?: number;
 		/** How long the fade-out lasts, which `onfadeout` asks the host for. */
 		fadeOutMs: number;
 		/** The level meter of the deck. */
@@ -40,7 +35,6 @@
 	const {
 		deck,
 		loadError = null,
-		loadFailures = 0,
 		fadeOutMs,
 		meter,
 		onplay,
@@ -56,11 +50,22 @@
 	const FADE_TICK_MS = 50;
 	/** How long after the end of a fade the deck may keep playing before it is shown playing on. */
 	const FADE_GRACE_MS = 1000;
+	/** How far ArrowLeft and ArrowRight seek the song, in seconds: with Shift, with Ctrl, and without. */
+	const KEY_SEEK_FINE_SECONDS = 1;
+	const KEY_SEEK_COARSE_SECONDS = 30;
+	const KEY_SEEK_SECONDS = 5;
 
-	/** Where the position slider was dragged to, until the deck has gone there. */
-	let seekPreview = $state<number | null>(null);
-	/** Whether the slider was let go, so the host was asked to seek to `seekPreview`. */
-	let seekAsked = $state(false);
+	/** Where the position slider is dragged to, until it is let go. */
+	let dragPosition = $state<number | null>(null);
+	/** Where the host was last asked to seek to, until the deck has gone there. */
+	let askedPosition = $state<number | null>(null);
+	/**
+	 * Whether an earlier seek was on its way when the host was asked to seek to where the deck still
+	 * was. The deck goes to the earlier one first, so it has to leave before the last one can land.
+	 */
+	let leavesFirst = false;
+	/** The `loadId` of the song the seek was asked in: a load that takes its place drops the seek. */
+	let seekLoadId: number | null = null;
 	let volumeTrackHeight = $state(0);
 	/** When the fade-out that was asked for ends, as `Date.now()`. `null` while none runs. */
 	let fadeEndsAt = $state<number | null>(null);
@@ -69,7 +74,7 @@
 	let now = $state(Date.now());
 
 	const song = $derived(deck?.song ?? null);
-	const position = $derived(seekPreview ?? deck?.position ?? 0);
+	const position = $derived(dragPosition ?? askedPosition ?? deck?.position ?? 0);
 	const duration = $derived(deck?.duration ?? 0);
 	const isPlaying = $derived(deck?.isPlaying === true);
 	const isFading = $derived(fadeEndsAt !== null);
@@ -104,20 +109,24 @@
 
 	const sliderValue = (event: Event) => Number((event.currentTarget as HTMLInputElement).value);
 
-	$effect(() => {
-		if (seekPreview === null || !seekAsked) return;
-		if (song === null || Math.abs((deck?.position ?? 0) - seekPreview) <= SEEK_LANDED_WITHIN) {
-			seekPreview = null;
-			seekAsked = false;
-		}
-	});
+	const distanceTo = (seconds: number) => Math.abs((deck?.position ?? 0) - seconds);
 
-	let loadFailuresSeen = 0;
 	$effect(() => {
-		if (loadFailures === loadFailuresSeen) return;
-		loadFailuresSeen = loadFailures;
-		seekPreview = null;
-		seekAsked = false;
+		if (askedPosition === null) return;
+		if (song === null || deck?.loadId !== seekLoadId) {
+			askedPosition = null;
+			return;
+		}
+		const isThere = distanceTo(askedPosition) <= SEEK_LANDED_WITHIN;
+		if (!leavesFirst) {
+			if (isThere) askedPosition = null;
+			return;
+		}
+		if (isThere) return;
+		leavesFirst = false;
+		// This close, the deck only played on. When no seek runs any more, both have landed unseen.
+		const hasPlayedOn = distanceTo(askedPosition) <= 2 * SEEK_LANDED_WITHIN;
+		if (hasPlayedOn && deck.isReady) askedPosition = null;
 	});
 
 	$effect(() => {
@@ -143,19 +152,33 @@
 	}
 
 	function seek(seconds: number) {
-		seekPreview = seconds;
-		seekAsked = true;
+		leavesFirst = askedPosition !== null && distanceTo(seconds) <= SEEK_LANDED_WITHIN;
+		dragPosition = null;
+		askedPosition = seconds;
+		seekLoadId = deck?.loadId ?? null;
 		Promise.resolve(onseek(seconds)).catch(() => {
-			if (seekPreview === seconds) {
-				seekPreview = null;
-				seekAsked = false;
-			}
+			if (askedPosition === seconds) askedPosition = null;
 		});
 	}
 
+	/** Only Shift alone and Ctrl alone change the step: every other combination keeps 5 seconds. */
+	function keySeekSeconds(event: KeyboardEvent) {
+		if (event.altKey || event.metaKey) return KEY_SEEK_SECONDS;
+		if (event.shiftKey && !event.ctrlKey) return KEY_SEEK_FINE_SECONDS;
+		if (event.ctrlKey && !event.shiftKey) return KEY_SEEK_COARSE_SECONDS;
+		return KEY_SEEK_SECONDS;
+	}
+
+	function seekByKey(event: KeyboardEvent) {
+		if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+		event.preventDefault();
+		const seconds = keySeekSeconds(event);
+		const step = event.key === 'ArrowRight' ? seconds : -seconds;
+		seek(Math.min(duration, Math.max(0, position + step)));
+	}
+
 	function preview(seconds: number) {
-		seekPreview = seconds;
-		seekAsked = false;
+		dragPosition = seconds;
 	}
 </script>
 
@@ -245,6 +268,7 @@
 					disabled={song === null || duration === 0}
 					aria-label={m.deck_seek()}
 					class="min-w-0 flex-1 accent-secondary-500 disabled:opacity-40"
+					onkeydown={seekByKey}
 					oninput={(event) => preview(sliderValue(event))}
 					onchange={(event) => seek(sliderValue(event))}
 				/>

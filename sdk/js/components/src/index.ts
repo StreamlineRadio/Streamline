@@ -5,7 +5,12 @@ export { default as IconButton } from './IconButton.svelte';
 export { default as Modal } from './Modal.svelte';
 export { default as OnAirIndicator } from './OnAirIndicator.svelte';
 export { default as SongRow } from './SongRow.svelte';
-export { default as StatusBar, type EncoderStatus } from './StatusBar.svelte';
+export {
+	default as StatusBar,
+	type EncoderStatus,
+	type HealthProblem,
+	type HealthProblemKind
+} from './StatusBar.svelte';
 export { default as Toast } from './Toast.svelte';
 export { default as ToastContainer, type ToastItem } from './ToastContainer.svelte';
 export { default as BitrateField } from './forms/BitrateField.svelte';

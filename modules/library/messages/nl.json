@@ -26,6 +26,8 @@
 	"library_network_path": "{path} staat op het netwerk. Geef het eerst een stationsletter en voeg dan dat toe.",
 	"library_not_found": "Op {path} is niets te vinden.",
 	"library_unreadable": "{path} is niet te lezen. Kijk of je het mag openen.",
+	"library_unreadable_folders": "{paths} en {last} zijn niet te lezen. Kijk of je ze mag openen.",
+	"library_unreadable_more": "{paths} en nog {total} zijn niet te lezen. Kijk of je ze mag openen.",
 	"library_busy": "Probeer het zo meteen opnieuw.",
 	"library_add_failed": "Kan niet toevoegen wat je koos.",
 	"library_adding_counting": "Nummers zoeken",

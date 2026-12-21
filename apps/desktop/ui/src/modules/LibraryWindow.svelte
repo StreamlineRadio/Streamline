@@ -21,8 +21,14 @@
 	let {
 		store,
 		moduleWindow,
-		saves
-	}: { store: HostStore; moduleWindow: ModuleInstance; saves: WindowSaves } = $props();
+		saves,
+		inFocus = true
+	}: {
+		store: HostStore;
+		moduleWindow: ModuleInstance;
+		saves: WindowSaves;
+		inFocus?: boolean;
+	} = $props();
 
 	const songFiles = [{ name: m.library_song_files(), extensions: SONG_EXTENSIONS }];
 
@@ -95,5 +101,6 @@
 	{askBeforeRemoving}
 	{startFolderId}
 	{dragOver}
+	{inFocus}
 	{host}
 />

@@ -116,6 +116,24 @@ describe('StoreMirror', () => {
 		expect(mirror.state('gone', DIALOGS)).toBeUndefined();
 	});
 
+	it('lists the state of every instance of an interface, and no other', () => {
+		const mirror = new StoreMirror();
+		const ENCODER = 'streamline:encoder@1';
+		mirror.apply({
+			kind: 'snapshot',
+			epoch: 7,
+			seq: 1,
+			entries: [
+				{ instance: 'main', interface: ENCODER, state: { state: 'live' } },
+				{ instance: 'backup', interface: ENCODER, state: { state: 'failed' } },
+				{ instance: 'main', interface: DIALOGS, state: { open: [] } }
+			]
+		});
+
+		expect(mirror.instances(ENCODER)).toEqual([{ state: 'live' }, { state: 'failed' }]);
+		expect(mirror.instances('streamline:none@1')).toEqual([]);
+	});
+
 	it('needs a resync after a gap', () => {
 		const mirror = new StoreMirror();
 		mirror.apply(snapshot(4));

@@ -2,7 +2,19 @@ const ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
 const MODIFIER_KEYS = { ctrl: '\uE009', shift: '\uE008' };
 
 /** The values WebDriver gives keys that have no character. */
-export const KEYS = { alt: '\uE00A', ctrl: '\uE009', up: '\uE013', down: '\uE015' };
+export const KEYS = {
+	alt: '\uE00A',
+	ctrl: '\uE009',
+	escape: '\uE00C',
+	shift: '\uE008',
+	space: '\uE00D',
+	pageUp: '\uE00E',
+	pageDown: '\uE00F',
+	end: '\uE010',
+	home: '\uE011',
+	up: '\uE013',
+	down: '\uE015'
+};
 const REQUEST_TIMEOUT_MS = 60_000;
 
 interface ErrorValue {
@@ -50,6 +62,11 @@ export class Session {
 		await send('DELETE', this.#url);
 	}
 
+	/** Sets the size of the window, in pixels. */
+	async resizeWindow(width: number, height: number): Promise<void> {
+		await send('POST', `${this.#url}/window/rect`, { width, height });
+	}
+
 	title(): Promise<string> {
 		return send('GET', `${this.#url}/title`);
 	}
@@ -64,6 +81,15 @@ export class Session {
 
 	async type(selector: string, text: string): Promise<void> {
 		await send('POST', `${this.#url}/element/${await this.#find(selector)}/value`, { text });
+	}
+
+	/**
+	 * Types into the element that has the focus in the page. Not through `:focus`, which matches
+	 * nothing while another window has the focus, such as the app of a test file that runs alongside.
+	 */
+	async typeInFocused(text: string): Promise<void> {
+		const element = await send<Record<string, string>>('GET', `${this.#url}/element/active`);
+		await send('POST', `${this.#url}/element/${element[ELEMENT_KEY]}/value`, { text });
 	}
 
 	/** Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. */

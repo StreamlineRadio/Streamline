@@ -113,8 +113,8 @@ impl LocalOutput {
     }
 
     /// The output didn't open on `device_id`, or on the host's default device for `None`, and
-    /// `toast` says why. It stays open until a device plays. The default device is looked for from
-    /// 1 s after `now`.
+    /// `toast` says why. It stays open until a device plays. The device is looked for from 1 s
+    /// after `now`.
     pub fn not_opened(&mut self, device_id: Option<&str>, toast: Toast, now: Instant) {
         self.status = if device_id.is_some() {
             Status::Missing
@@ -124,10 +124,7 @@ impl LocalOutput {
         self.device_id = device_id.map(str::to_owned);
         self.device_name = None;
         self.lost_while_open = false;
-        self.retry = None;
-        if device_id.is_none() {
-            self.retry_from(now);
-        }
+        self.retry_from(now);
         self.close_toast();
         self.toast = Some(self.toasts.raise(toast));
         self.publish();
@@ -177,6 +174,11 @@ impl LocalOutput {
     /// Whether to look for a device at `now`, for the one in `device_id` that went missing.
     pub fn retry_due(&self, now: Instant) -> bool {
         self.retry.is_some_and(|retry| retry.at <= now)
+    }
+
+    /// Whether the device that played has only stalled, so it can call back again.
+    pub fn is_stalled(&self, clock: &ClockState) -> bool {
+        self.lost_while_open && !clock.is_gone()
     }
 
     /// The device that plays, or that is missing.
@@ -806,7 +808,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_chosen_device_that_is_not_there_at_start_starts_no_looks() {
+    fn a_chosen_device_that_is_not_there_at_start_is_looked_for_after_1_s_until_it_plays() {
         let host = host();
         let mut local_output = host.local_output();
         let started_at = Instant::now();
@@ -817,7 +819,15 @@ pub(crate) mod tests {
             started_at,
         );
         local_output.check(&ClockState::new(), started_at);
+        let looks = [999, 1000]
+            .map(|millis| local_output.retry_due(started_at + Duration::from_millis(millis)));
+        let waits_for_it = local_output.waits_for(Some("pipewire:headphones"));
+        local_output.opened("pipewire:headphones", "Headphones");
 
+        assert_eq!(looks, [false, true]);
+        assert!(waits_for_it);
+        assert_eq!(host.state()["status"], "open");
+        assert!(host.open_toasts().is_empty());
         assert!(!local_output.retry_due(started_at + Duration::from_secs(60)));
     }
 

@@ -226,7 +226,7 @@ impl ClockState {
         self.frames.load(Ordering::Acquire)
     }
 
-    /// From the device's error callback: the device is gone.
+    /// The device is gone: its error callback said so, or its host no longer lists it.
     pub fn lose(&self) {
         self.lost.store(true, Ordering::Release);
     }
@@ -236,8 +236,8 @@ impl ClockState {
         self.lost.load(Ordering::Acquire) || self.stalled.load(Ordering::Acquire)
     }
 
-    /// The clock device reported an error: the system says it is gone, and only the next device
-    /// that attaches ends that. A stalled device isn't gone: it plays again when it calls back.
+    /// The clock device is gone (see `lose`), and only the next device that attaches ends that. A
+    /// stalled device isn't gone: it plays again when it calls back.
     pub fn is_gone(&self) -> bool {
         self.lost.load(Ordering::Acquire)
     }

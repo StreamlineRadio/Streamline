@@ -320,6 +320,22 @@ fn find_device(
     Ok((device, None))
 }
 
+/// The device that is now the default of the host that `device_id` names, for an output whose
+/// device is gone. It never tries another host: while PipeWire restarts, that would be ALSA, which
+/// takes the card from it. Like `list_output_devices`, it starts a new host every call. The null
+/// backend has no devices.
+pub fn find_default_on_host_of(backend: Backend, device_id: &str) -> Option<FoundOutput> {
+    if backend == Backend::Null {
+        return None;
+    }
+    let id = DeviceId::from_str(device_id).ok()?;
+    let host = cpal::host_from_id(id.host()).ok()?;
+    Some(FoundOutput {
+        device: default_device(&host)?,
+        host_fallback: None,
+    })
+}
+
 /// The config closest to the engine's: two channels before more, then f32 before the integer
 /// formats. Devices with fewer than two channels or without 48 kHz have none: a raw device
 /// without 48 kHz waits for the v2 resampler (AUD-09b).
@@ -1141,6 +1157,12 @@ mod tests {
             "alsa:plughw:CARD=PCH,DEV=0"
         ));
         assert!(!has_output_device(Backend::Device, "not a device id"));
+    }
+
+    #[test]
+    fn the_null_backend_and_an_id_that_names_no_host_have_no_default_to_follow() {
+        assert!(find_default_on_host_of(Backend::Null, "alsa:plughw:CARD=PCH,DEV=0").is_none());
+        assert!(find_default_on_host_of(Backend::Device, "not a device id").is_none());
     }
 
     #[test]

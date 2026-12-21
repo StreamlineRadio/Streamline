@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use streamline_audio::backend::{Backend, UnknownBackend};
 use streamline_audio::clock::ClockState;
 use streamline_audio::device::{
-    DeviceError, HostFallback, OutputDevice, find_output, has_output_device, is_on_other_host,
-    list_output_devices,
+    DeviceError, HostFallback, OutputDevice, find_default_on_host_of, find_output,
+    has_output_device, is_on_other_host, list_output_devices,
 };
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
@@ -193,9 +193,9 @@ pub fn change_host(audio_engine: Option<&AudioEngine>, toasts: &Toasts, host: Au
 }
 
 /// Puts the output at the stored volume, then follows it until the engine stops or is dropped:
-/// the Local Output shows a device that went missing or came back, a device the system reported
-/// gone opens again once it is back, and the volume is stored once it stays put for a look. A
-/// volume no look has stored yet is stored at quit.
+/// the Local Output shows a device that went missing or came back, a picked device that is gone
+/// opens again once it is back, any other gives way to the default device, and the volume is
+/// stored once it stays put for a look. A volume no look has stored yet is stored at quit.
 pub fn follow_output(
     lifecycle: &Lifecycle,
     audio_engine: &Arc<AudioEngine>,
@@ -227,11 +227,11 @@ pub fn follow_output(
             match audio_engine.check_output(Instant::now()) {
                 OutputLook::Stopped => return,
                 OutputLook::Fine => {}
-                OutputLook::Retry(device_id) => {
+                OutputLook::Retry(lost) => {
                     let retrying = Arc::clone(&audio_engine);
                     // Listing and opening devices wait on the audio host.
                     let retried = tauri::async_runtime::spawn_blocking(move || {
-                        retrying.retry_output(&device_id, Instant::now());
+                        retrying.retry_output(&lost, Instant::now());
                     })
                     .await;
                     if let Err(err) = retried {
@@ -266,8 +266,16 @@ pub fn follow_output(
 enum OutputLook {
     Stopped,
     Fine,
-    /// Look for the device with this id: the system reported it gone.
-    Retry(String),
+    /// Look for a device to play on, or whether this one is still there: see `retry_output`.
+    Retry(LostDevice),
+}
+
+/// The device the output played on when it went missing.
+#[derive(Debug, PartialEq)]
+struct LostDevice {
+    id: String,
+    /// The user picked it, so no other device takes its place.
+    is_picked: bool,
 }
 
 /// The setting stays as chosen, so the next start tries the chosen host again.
@@ -440,15 +448,31 @@ impl AudioEngine {
         parts
             .local_output
             .retry_due(now)
-            .map_or(OutputLook::Fine, OutputLook::Retry)
+            .map_or(OutputLook::Fine, |id| {
+                OutputLook::Retry(LostDevice {
+                    is_picked: parts.chosen_device.as_ref() == Some(&id),
+                    id,
+                })
+            })
     }
 
-    /// Opens the device the system reported gone once its host lists it again, and waits longer
-    /// before the next look when it isn't back. Listing and finding it happen before the lock, as
-    /// in `select_output`. A pick that holds the lock goes first, and the next look tries again.
-    fn retry_output(&self, device_id: &str, now: Instant) {
-        let found = has_output_device(self.backend, device_id)
-            .then(|| find_output(self.backend, AudioHost::Auto, Some(device_id)));
+    /// Looks for a device to play on after `lost` is gone: the same one if the user picked it,
+    /// once its host lists it again, and otherwise the default device its host has now. Waits
+    /// longer before the next look when there is none. Following the default isn't a pick, so
+    /// `audio.outputDevice` stays as it was. Listing and finding happen before the lock, as in
+    /// `select_output`. A pick that holds the lock goes first, and the next look tries again.
+    fn retry_output(&self, lost: &LostDevice, now: Instant) {
+        let device_id = lost.id.as_str();
+        if !self.clock.is_gone() {
+            let is_listed = has_output_device(self.backend, device_id);
+            return self.stall_checked(device_id, is_listed, now);
+        }
+        let found = if lost.is_picked {
+            has_output_device(self.backend, device_id)
+                .then(|| find_output(self.backend, AudioHost::Auto, Some(device_id)))
+        } else {
+            find_default_on_host_of(self.backend, device_id).map(Ok)
+        };
         let Some(mut parts) = self.try_lock() else {
             return;
         };
@@ -465,14 +489,34 @@ impl AudioEngine {
         });
         match reopened {
             Some(Ok(_)) => {
-                tracing::info!(device = device_id, "the output device is back");
+                tracing::info!(lost = device_id, device = ?parts.sink.device_id(), "the output plays on a device again");
                 parts.show_open_device();
             }
             Some(Err(err)) => {
-                tracing::warn!(%err, device = device_id, "the output device is back but did not open");
+                tracing::warn!(%err, lost = device_id, "the device for the output is there but did not open");
                 parts.local_output.retry_later(now);
             }
             None => parts.local_output.retry_later(now),
+        }
+    }
+
+    /// A stalled device that is still there plays again when it calls back. One that its host no
+    /// longer lists is gone: PipeWire doesn't report that, its stream only stalls.
+    fn stall_checked(&self, device_id: &str, is_listed: bool, now: Instant) {
+        let Some(mut parts) = self.try_lock() else {
+            return;
+        };
+        let Some(parts) = parts.as_mut() else {
+            return;
+        };
+        if !parts.local_output.waits_for(device_id) || !self.clock.is_lost() {
+            return;
+        }
+        if is_listed {
+            parts.local_output.retry_later(now);
+        } else {
+            self.clock.lose();
+            parts.local_output.retry_from(now);
         }
     }
 
@@ -606,7 +650,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
-    use streamline_audio::clock::TimerClock;
+    use streamline_audio::clock::{EngineClock, TimerClock};
     use streamline_audio::engine::Clock;
     use streamline_core::store::{StoreEntry, StoreMessage};
     use streamline_core::toasts;
@@ -884,26 +928,152 @@ mod tests {
 
     const GONE_CARD: &str = "alsa:plughw:CARD=USB,DEV=0";
 
+    fn gone_card(is_picked: bool) -> LostDevice {
+        LostDevice {
+            id: GONE_CARD.to_owned(),
+            is_picked,
+        }
+    }
+
+    fn pick(audio_engine: &AudioEngine, device_id: &str) {
+        audio_engine.lock().as_mut().unwrap().chosen_device = Some(device_id.to_owned());
+    }
+
     #[test]
-    fn a_device_the_system_reported_gone_is_looked_for_and_stays_missing_while_it_is_not_there() {
-        let host = host();
-        let lost_at = Instant::now();
-        let audio_engine = engine_with_a_gone_device(&host, lost_at);
-        let first_look = lost_at + Duration::from_secs(1);
+    fn only_a_gone_device_the_user_picked_is_waited_for_and_any_other_gives_way_to_the_default() {
+        let look_with = |picked: Option<&str>| {
+            let host = host();
+            let lost_at = Instant::now();
+            let audio_engine = engine_with_a_gone_device(&host, lost_at);
+            if let Some(device_id) = picked {
+                pick(&audio_engine, device_id);
+            }
+            audio_engine.check_output(lost_at + Duration::from_secs(1))
+        };
 
-        let due = audio_engine.check_output(first_look);
-        audio_engine.retry_output(GONE_CARD, first_look);
+        let nothing_picked = look_with(None);
+        let it_was_picked = look_with(Some(GONE_CARD));
+        let the_pick_is_on_another_host = look_with(Some("pipewire:headphones"));
 
-        assert_eq!(due, OutputLook::Retry(GONE_CARD.to_owned()));
-        assert_eq!(output_state(&host.store)["status"], "missing");
+        assert_eq!(nothing_picked, OutputLook::Retry(gone_card(false)));
+        assert_eq!(it_was_picked, OutputLook::Retry(gone_card(true)));
         assert_eq!(
-            audio_engine.check_output(first_look + Duration::from_secs(1)),
+            the_pick_is_on_another_host,
+            OutputLook::Retry(gone_card(false))
+        );
+    }
+
+    #[test]
+    fn a_gone_device_stays_missing_and_is_looked_for_again_while_there_is_none_to_open() {
+        for is_picked in [true, false] {
+            let host = host();
+            let lost_at = Instant::now();
+            let audio_engine = engine_with_a_gone_device(&host, lost_at);
+            if is_picked {
+                pick(&audio_engine, GONE_CARD);
+            }
+            let first_look = lost_at + Duration::from_secs(1);
+
+            let due = audio_engine.check_output(first_look);
+            audio_engine.retry_output(&gone_card(is_picked), first_look);
+
+            assert_eq!(due, OutputLook::Retry(gone_card(is_picked)));
+            assert_eq!(output_state(&host.store)["status"], "missing");
+            assert_eq!(
+                audio_engine.check_output(first_look + Duration::from_secs(1)),
+                OutputLook::Fine
+            );
+            assert_eq!(
+                audio_engine.check_output(first_look + Duration::from_secs(2)),
+                OutputLook::Retry(gone_card(is_picked))
+            );
+        }
+    }
+
+    /// A device that has gone quiet, which is all PipeWire shows of one that was unplugged.
+    fn engine_with_a_stalled_device(host: &Host) -> Arc<AudioEngine> {
+        let audio_engine = start_on(host, Ok(Backend::Null)).unwrap();
+        audio_engine
+            .lock()
+            .as_mut()
+            .unwrap()
+            .local_output
+            .opened(STALLED_DEVICE, "USB headset");
+        let mut engine_clock = EngineClock::new(Arc::clone(&audio_engine.clock));
+        audio_engine.clock.attach();
+        audio_engine.clock.advance(BLOCK_FRAMES as u32);
+        engine_clock.wait();
+        thread::sleep(Duration::from_millis(300));
+        engine_clock.wait();
+        audio_engine
+    }
+
+    const STALLED_DEVICE: &str = "pipewire:alsa_output.usb-headset.analog-stereo";
+
+    fn stalled_device() -> LostDevice {
+        LostDevice {
+            id: STALLED_DEVICE.to_owned(),
+            is_picked: false,
+        }
+    }
+
+    #[test]
+    fn a_stalled_device_that_its_host_no_longer_lists_is_gone_and_is_looked_for_after_1_s() {
+        let host = host();
+        let audio_engine = engine_with_a_stalled_device(&host);
+        let stalled_at = Instant::now();
+        let look = audio_engine.check_output(stalled_at);
+
+        // The null backend lists no device.
+        audio_engine.retry_output(&stalled_device(), stalled_at);
+
+        assert_eq!(look, OutputLook::Retry(stalled_device()));
+        assert!(audio_engine.clock.is_gone());
+        assert_eq!(
+            audio_engine.check_output(stalled_at + Duration::from_millis(999)),
             OutputLook::Fine
         );
         assert_eq!(
-            audio_engine.check_output(first_look + Duration::from_secs(2)),
-            OutputLook::Retry(GONE_CARD.to_owned())
+            audio_engine.check_output(stalled_at + Duration::from_secs(1)),
+            OutputLook::Retry(stalled_device())
         );
+    }
+
+    #[test]
+    fn a_stalled_device_that_is_still_there_plays_again_when_it_calls_back() {
+        let host = host();
+        let audio_engine = engine_with_a_stalled_device(&host);
+        let stalled_at = Instant::now();
+        audio_engine.check_output(stalled_at);
+
+        audio_engine.stall_checked(STALLED_DEVICE, true, stalled_at);
+        let still_there = output_state(&host.store)["status"].clone();
+        let looks_again = audio_engine.check_output(stalled_at + Duration::from_secs(2));
+        audio_engine.clock.advance(BLOCK_FRAMES as u32);
+        audio_engine.check_output(stalled_at);
+
+        assert_eq!(still_there, "missing");
+        assert_eq!(looks_again, OutputLook::Retry(stalled_device()));
+        assert_eq!(output_state(&host.store)["status"], "open");
+    }
+
+    #[test]
+    fn a_look_at_a_stalled_device_leaves_the_one_that_opened_since_alone() {
+        let host = host();
+        let audio_engine = engine_with_a_stalled_device(&host);
+        audio_engine.check_output(Instant::now());
+        audio_engine.clock.attach();
+        audio_engine
+            .lock()
+            .as_mut()
+            .unwrap()
+            .local_output
+            .opened("pipewire:speakers", "Speakers");
+
+        audio_engine.stall_checked(STALLED_DEVICE, false, Instant::now());
+
+        assert!(!audio_engine.clock.is_gone());
+        assert_eq!(output_state(&host.store)["status"], "open");
     }
 
     #[test]
@@ -914,12 +1084,12 @@ mod tests {
         let first_look = lost_at + Duration::from_secs(1);
 
         let picking = audio_engine.lock();
-        audio_engine.retry_output(GONE_CARD, first_look);
+        audio_engine.retry_output(&gone_card(false), first_look);
         drop(picking);
 
         assert_eq!(
             audio_engine.check_output(first_look),
-            OutputLook::Retry(GONE_CARD.to_owned()),
+            OutputLook::Retry(gone_card(false)),
             "the next look tries again"
         );
     }

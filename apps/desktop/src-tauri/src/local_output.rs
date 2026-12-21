@@ -25,8 +25,8 @@ pub const INTERFACE: &str = "streamline:local-output@1";
 pub const INSTANCE: &str = "local-output";
 /// Like the setting that stores it.
 const MAX_DEVICE_ID_LENGTH: usize = 256;
-/// A device the system reported gone is first looked for this long after, and then twice as long
-/// after every look, up to `LAST_RETRY`.
+/// A device that is gone is first looked for this long after, and then twice as long after every
+/// look, up to `LAST_RETRY`.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(10);
 /// The volume is stored at quit in the last stage before the DB writer's.
@@ -65,7 +65,7 @@ pub struct LocalOutput {
     /// The toast that says nothing plays on this computer, open until a device plays.
     toast: Option<ToastId>,
     volume: f32,
-    /// When to look for the device again, while the system says it is gone.
+    /// When to look for a device again, while the one that played is missing.
     retry: Option<Retry>,
 }
 
@@ -130,8 +130,9 @@ impl LocalOutput {
     }
 
     /// Follows the clock: a device that is lost goes missing, with a toast, and one that calls
-    /// back again after a stall plays again. A device the system reported gone stays lost until
-    /// a device opens, and from `now` it is looked for: see `retry_due`.
+    /// back again after a stall plays again. A device that is gone stays lost until a device
+    /// opens, and it is looked for from 1 s after `now`. A stalled one is looked at right away,
+    /// to see whether it is still there. See `retry_due`.
     pub fn check(&mut self, clock: &ClockState, now: Instant) {
         match (self.status, clock.is_lost()) {
             (Status::Open, true) => {
@@ -149,27 +150,39 @@ impl LocalOutput {
             }
             _ => {}
         }
-        if self.lost_while_open && self.retry.is_none() && clock.is_gone() {
-            self.retry = Some(Retry {
-                at: now + FIRST_RETRY,
-                wait: FIRST_RETRY,
-            });
+        if self.lost_while_open && self.retry.is_none() {
+            if clock.is_gone() {
+                self.retry_from(now);
+            } else {
+                self.retry = Some(Retry {
+                    at: now,
+                    wait: FIRST_RETRY,
+                });
+            }
         }
     }
 
-    /// The device to look for at `now`: the one the system reported gone, once its wait is over.
+    /// The device is gone at `now`, so the looks for it start.
+    pub fn retry_from(&mut self, now: Instant) {
+        self.retry = Some(Retry {
+            at: now + FIRST_RETRY,
+            wait: FIRST_RETRY,
+        });
+    }
+
+    /// The device to look for at `now`: the one that went missing, once its wait is over.
     pub fn retry_due(&self, now: Instant) -> Option<String> {
         self.retry
             .filter(|retry| retry.at <= now)
             .and_then(|_| self.device_id.clone())
     }
 
-    /// Whether the output still waits for this device to be back: no other device opened since.
+    /// Whether the output is still missing this device: no device opened since.
     pub fn waits_for(&self, device_id: &str) -> bool {
         self.retry.is_some() && self.device_id.as_deref() == Some(device_id)
     }
 
-    /// The device wasn't back at `now`: the next look waits twice as long, up to `LAST_RETRY`.
+    /// Nothing changed at `now`: the next look waits twice as long, up to `LAST_RETRY`.
     pub fn retry_later(&mut self, now: Instant) {
         if let Some(retry) = &mut self.retry {
             retry.wait = (retry.wait * 2).min(LAST_RETRY);
@@ -718,8 +731,9 @@ pub(crate) mod tests {
         assert_eq!(waits, [1, 2, 4, 8, 10, 10]);
     }
 
+    /// PipeWire doesn't say that a device is gone: its stream only stalls.
     #[test]
-    fn a_stalled_device_is_not_looked_for_since_it_plays_again_when_it_calls_back() {
+    fn a_stalled_device_is_looked_at_right_away_until_it_calls_back() {
         let host = host();
         let mut local_output = host.local_output();
         let clock = ClockState::new();
@@ -734,6 +748,15 @@ pub(crate) mod tests {
         local_output.check(&clock, now);
 
         assert_eq!(host.state()["status"], "missing");
+        assert_eq!(
+            local_output.retry_due(now).as_deref(),
+            Some("pipewire:headphones")
+        );
+
+        clock.advance(FRAMES);
+        local_output.check(&clock, now);
+
+        assert_eq!(host.state()["status"], "open");
         assert_eq!(local_output.retry_due(now + Duration::from_secs(60)), None);
     }
 

@@ -31,6 +31,7 @@
 	"encoders_failure_forbidden": "The server doesn't let this source on.",
 	"encoders_failure_mount_not_found": "The server has no such mount.",
 	"encoders_failure_mount_in_use": "Another source is already on this mount.",
+	"encoders_failure_old_connection_held": "The server still holds the old connection. Trying again.",
 	"encoders_failure_server_full": "The server has no room for another source.",
 	"encoders_failure_network": "Can't reach the server.",
 	"encoders_failure_certificate": "The server's certificate couldn't be verified. The encoder has stopped.",

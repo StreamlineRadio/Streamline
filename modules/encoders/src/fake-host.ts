@@ -46,6 +46,7 @@ export function liveStatus(overrides: Partial<EncoderStatus> = {}): EncoderStatu
 	return {
 		state: 'live',
 		lastError: null,
+		hasBeenLive: true,
 		bytes: 1536,
 		secondsEncoded: 3725,
 		bitrateKbps: 128,

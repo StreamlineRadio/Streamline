@@ -133,6 +133,9 @@ pub struct EncoderStatusView {
     /// Why the last connection failed or ended, or why the encoder stopped. It stays once the
     /// stream is live again.
     pub last_error: Option<EncoderFailure>,
+    /// Whether the stream was live at any point since the encoder started. A server that answers
+    /// "mount in use" to a stream that was live still holds its old connection.
+    pub has_been_live: bool,
     /// Encoded bytes, including any that were dropped later.
     #[specta(type = Number)]
     pub bytes: u64,
@@ -217,6 +220,7 @@ impl EncoderStatusView {
         Self {
             state: EncoderRunState::Connecting,
             last_error: None,
+            has_been_live: false,
             bytes: 0,
             seconds_encoded: 0.0,
             bitrate_kbps,
@@ -252,6 +256,7 @@ fn status_schema() -> InterfaceSchema {
     InterfaceSchema::new()
         .field("state", FieldType::String)
         .field("lastError", FieldType::String)
+        .field("hasBeenLive", FieldType::Bool)
         .field("bitrateKbps", FieldType::Number)
         .live_field("bytes", FieldType::Number)
         .live_field("secondsEncoded", FieldType::Number)
@@ -607,6 +612,7 @@ impl Encoders {
             self.report(encoder_id, run, |view| {
                 view.state = status.state.into();
                 view.last_error = status.last_error.as_ref().map(EncoderFailure::from);
+                view.has_been_live = has_been_live;
             });
         })
         .await
@@ -1027,6 +1033,30 @@ pub(crate) mod tests {
         (port, accepted)
     }
 
+    /// Answers the first source with `first` and hangs up on it, and every later one with `later`.
+    fn fake_icecast_that_hangs_up(first: &'static str, later: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for (attempt, connection) in listener.incoming().enumerate() {
+                let Ok(connection) = connection else { return };
+                connection
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(connection);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut head).unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let status_line = if attempt == 0 { first } else { later };
+                let _ = write!(reader.get_mut(), "{status_line}\r\n\r\n");
+            }
+        });
+        port
+    }
+
     fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !condition() {
@@ -1417,6 +1447,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_stream_whose_mount_is_taken_when_it_starts_has_not_been_live() {
+        let host = host();
+        host.store_password("hackme");
+        let (port, _sources) = fake_icecast("HTTP/1.1 409 Conflict");
+
+        host.start(config(port, "/live")).unwrap();
+
+        wait_until("the retry after the refusal", || {
+            let status = status(&host.store, "main");
+            status["state"] == "reconnecting" && status["lastError"] == "mountInUse"
+        });
+        assert_eq!(status(&host.store, "main")["hasBeenLive"], false);
+    }
+
+    #[test]
+    fn a_stream_that_was_live_says_so_when_it_finds_its_mount_taken_again() {
+        let host = host();
+        host.store_password("hackme");
+        let port = fake_icecast_that_hangs_up("HTTP/1.1 100 Continue", "HTTP/1.1 409 Conflict");
+
+        host.start(config(port, "/live")).unwrap();
+
+        wait_until("the retry after the outage", || {
+            let status = status(&host.store, "main");
+            status["state"] == "reconnecting" && status["lastError"] == "mountInUse"
+        });
+        assert_eq!(status(&host.store, "main")["hasBeenLive"], true);
+    }
+
+    #[test]
     fn a_live_stream_shows_its_state_and_what_the_encoder_made() {
         let host = host();
         host.store_password("hackme");
@@ -1527,7 +1587,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             Value::Object(changes.clone()),
-            json!({"state": "connecting", "lastError": null, "bitrateKbps": 128})
+            json!({"state": "connecting", "lastError": null, "hasBeenLive": false, "bitrateKbps": 128})
         );
     }
 

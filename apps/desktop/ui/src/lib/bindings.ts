@@ -272,6 +272,11 @@ export type EncoderStatusView_Deserialize = {
 	 *  stream is live again.
 	 */
 	lastError?: EncoderFailure | null,
+	/**
+	 *  Whether the stream was live at any point since the encoder started. A server that answers
+	 *  "mount in use" to a stream that was live still holds its old connection.
+	 */
+	hasBeenLive: boolean,
 	/**  Encoded bytes, including any that were dropped later. */
 	bytes: number,
 	secondsEncoded: number,
@@ -297,6 +302,11 @@ export type EncoderStatusView_Serialize = {
 	 *  stream is live again.
 	 */
 	lastError: EncoderFailure | null,
+	/**
+	 *  Whether the stream was live at any point since the encoder started. A server that answers
+	 *  "mount in use" to a stream that was live still holds its old connection.
+	 */
+	hasBeenLive: boolean,
 	/**  Encoded bytes, including any that were dropped later. */
 	bytes: number,
 	secondsEncoded: number,

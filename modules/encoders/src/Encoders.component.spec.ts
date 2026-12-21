@@ -52,7 +52,12 @@ describe('Encoders', () => {
 		const { findByText, statuses, getByText, queryByText } = await renderWith(savedEncoder());
 		await findByText('Main stream');
 
-		statuses.set('main', { state: 'connecting', lastError: null, bitrateKbps: 128 });
+		statuses.set('main', {
+			state: 'connecting',
+			lastError: null,
+			hasBeenLive: false,
+			bitrateKbps: 128
+		});
 		flushSync();
 
 		expect(getByText('Connecting')).toBeInTheDocument();
@@ -101,6 +106,52 @@ describe('Encoders', () => {
 		flushSync();
 
 		expect(queryByText("Can't reach the server.")).not.toBeInTheDocument();
+	});
+
+	it('says the server still holds the old connection when a stream that was live finds its mount taken', async () => {
+		const { findByText, statuses, getByText, queryByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set(
+			'main',
+			liveStatus({ state: 'reconnecting', lastError: 'mountInUse', hasBeenLive: true })
+		);
+		flushSync();
+
+		expect(getByText('Reconnecting')).toBeInTheDocument();
+		expect(
+			getByText('The server still holds the old connection. Trying again.')
+		).toBeInTheDocument();
+		expect(queryByText('Another source is already on this mount.')).not.toBeInTheDocument();
+	});
+
+	it('says another source is on the mount when a stream that never was live finds it taken', async () => {
+		const { findByText, statuses, getByText, queryByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set(
+			'main',
+			liveStatus({ state: 'reconnecting', lastError: 'mountInUse', hasBeenLive: false })
+		);
+		flushSync();
+
+		expect(getByText('Another source is already on this mount.')).toBeInTheDocument();
+		expect(
+			queryByText('The server still holds the old connection. Trying again.')
+		).not.toBeInTheDocument();
+	});
+
+	it('only changes the text of the mount being in use, and only while reconnecting after it was live', async () => {
+		const { findByText, statuses, getByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set(
+			'main',
+			liveStatus({ state: 'reconnecting', lastError: 'network', hasBeenLive: true })
+		);
+		flushSync();
+
+		expect(getByText("Can't reach the server.")).toBeInTheDocument();
 	});
 
 	it('starts an encoder with its config, TLS included, and stops a running one', async () => {
@@ -375,7 +426,7 @@ describe('the layout of the Encoders window', () => {
 		const list = find(container, 'ul');
 		const off = places(list);
 		const steps: Array<EncoderStatus | undefined> = [
-			{ state: 'connecting', lastError: null, bitrateKbps: 128 },
+			{ state: 'connecting', lastError: null, hasBeenLive: false, bitrateKbps: 128 },
 			liveStatus(),
 			liveStatus({ state: 'reconnecting', lastError: 'network' }),
 			liveStatus({ state: 'reconnecting', lastError: 'mountInUse' }),

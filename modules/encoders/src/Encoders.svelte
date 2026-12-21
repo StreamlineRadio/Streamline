@@ -92,7 +92,7 @@
 		const startError = startErrors.get(encoder.encoderId);
 		if (startError) return startError;
 		if (status?.lastError && (status.state === 'failed' || status.state === 'reconnecting')) {
-			return failureText(status.lastError);
+			return failureText(status.lastError, status.state === 'reconnecting' && status.hasBeenLive);
 		}
 		return undefined;
 	}

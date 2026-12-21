@@ -21,6 +21,8 @@ export type EncoderFailure =
 export interface EncoderStatus {
 	state: EncoderRunState;
 	lastError: EncoderFailure | null;
+	/** Whether the stream was live at any point since the encoder started. */
+	hasBeenLive: boolean;
 	bitrateKbps: number;
 	bytes?: number;
 	secondsEncoded?: number;

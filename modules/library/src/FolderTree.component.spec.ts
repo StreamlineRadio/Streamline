@@ -85,6 +85,29 @@ describe('FolderTree', () => {
 		expect(shownNames()).toEqual(['All media', 'Show', 'Pop']);
 	});
 
+	describe('the chevron of a folder', () => {
+		const chevron = (name: string) =>
+			screen.getByRole('button', { name }).querySelector('svg')!.getAttribute('data-icon');
+
+		it('points right while the folder is folded and down while it is unfolded', async () => {
+			renderTree();
+			expect(chevron('Show the subfolders of Show')).toBe('chevron-right');
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Show the subfolders of Show' }));
+			expect(chevron('Hide the subfolders of Show')).toBe('chevron-down');
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Hide the subfolders of Show' }));
+			expect(chevron('Show the subfolders of Show')).toBe('chevron-right');
+		});
+
+		it('points down for the folders that unfold to the open folder', async () => {
+			renderTree({ openFolderId: 'short' });
+
+			expect(chevron('Hide the subfolders of Show')).toBe('chevron-down');
+			expect(chevron('Hide the subfolders of Jingles')).toBe('chevron-down');
+		});
+	});
+
 	it('opens with the folders above the open folder unfolded, and marks the open one', () => {
 		renderTree({ openFolderId: 'short' });
 

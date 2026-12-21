@@ -120,7 +120,10 @@
 							: m.library_show_subfolders({ name: folder.name })}
 						onclick={() => toggle(folder.id)}
 					>
-						<FontAwesomeIcon icon={isExpanded ? faChevronDown : faChevronRight} />
+						<!-- svelte-fontawesome reads `icon` once, so a new icon needs a new component. -->
+						{#key isExpanded}
+							<FontAwesomeIcon icon={isExpanded ? faChevronDown : faChevronRight} />
+						{/key}
 					</button>
 				{:else}
 					<span class="size-5 shrink-0"></span>

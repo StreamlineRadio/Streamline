@@ -65,11 +65,29 @@ describe('ModuleToasts', () => {
 		const layer = container.querySelector('[data-module-toasts]')!;
 
 		expect(layer).toHaveClass('absolute', 'inset-0', 'pointer-events-none');
-		expect(layer.firstElementChild).toHaveClass('pointer-events-auto');
+		expect(layer.querySelector('[role="presentation"]')).toHaveClass('pointer-events-auto');
 		const zIndex = Number(/\bz-(\d+)/.exec(layer.className)?.[1]);
 		// The menus of a module are z-40 and its dialogs z-50.
 		expect(zIndex).toBeGreaterThan(10);
 		expect(zIndex).toBeLessThan(40);
+	});
+
+	it('scrolls its toasts inside the window, so an opened one under another never runs past it', () => {
+		const { container } = render(ModuleToasts, {
+			toasts: [toast(1), toast(2), toast(3)],
+			onclose: vi.fn()
+		});
+		const layer = container.querySelector('[data-module-toasts]')!;
+		const stack = layer.querySelector('[role="presentation"]')!;
+
+		// A flex column no taller than the window, so the stack in it shrinks and scrolls.
+		expect(stack.parentElement!.parentElement).toBe(layer);
+		expect(stack.parentElement).toHaveClass('flex', 'flex-col', 'max-h-full');
+		expect(stack).toHaveClass('min-h-0', 'overflow-y-auto', 'overflow-x-hidden');
+		// The count of waiting toasts goes under the stack, out of its scroll box.
+		expect(screen.getByText('+2').parentElement!.parentElement).toBe(stack);
+		expect(stack).not.toHaveClass('relative');
+		expect(stack.parentElement).toHaveClass('relative');
 	});
 
 	it('closes a toast when its X is clicked', async () => {

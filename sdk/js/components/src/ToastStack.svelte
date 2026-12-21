@@ -9,7 +9,8 @@
 		toasts: Item[];
 		/** How many show at once. The older ones wait, undrawn, until there is room. */
 		max?: number;
-		/** The place and look of the stack. It needs a position, for the count of waiting toasts. */
+		/** The place and look of the stack. The count of waiting toasts goes under the nearest box
+		 * with a position: the stack's own, or one around it when the stack scrolls. */
 		class?: ClassValue;
 		toast: Snippet<[Item]>;
 	}

@@ -47,15 +47,23 @@
 	data-module-toasts
 	onfocusin={rememberFocusBefore}
 >
-	<ToastStack {toasts} {max} class="pointer-events-auto relative flex flex-col gap-px">
-		{#snippet toast(windowToast)}
-			<Toast
-				compact
-				message={windowToast.text}
-				type={windowToast.kind}
-				durationMs={countdownMs(windowToast.kind)}
-				onClose={() => onclose(windowToast.id)}
-			/>
-		{/snippet}
-	</ToastStack>
+	<!-- No taller than the window, so an opened toast scrolls the stack instead of running past the
+	bottom. The count of waiting toasts is placed by this box, outside the scroll box. -->
+	<div class="relative flex max-h-full flex-col">
+		<ToastStack
+			{toasts}
+			{max}
+			class="pointer-events-auto flex min-h-0 flex-col gap-px overflow-x-hidden overflow-y-auto"
+		>
+			{#snippet toast(windowToast)}
+				<Toast
+					compact
+					message={windowToast.text}
+					type={windowToast.kind}
+					durationMs={countdownMs(windowToast.kind)}
+					onClose={() => onclose(windowToast.id)}
+				/>
+			{/snippet}
+		</ToastStack>
+	</div>
 </div>

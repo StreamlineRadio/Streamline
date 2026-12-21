@@ -100,8 +100,8 @@
 	let menuWasOpenAtPress = false;
 	/** The entries the user is asked about removing. */
 	let removing = $state<number[]>();
-	/** The songs that are dragged, and where the pointer is. */
-	let dragging = $state<{ at: Position }>();
+	/** The songs that are dragged, as selected when the drag started, and where the pointer is. */
+	let dragging = $state.raw<{ at: Position; entryIds: number[] }>();
 	/** The click that ends a drag is not a click on a row. */
 	let ignoreClick = false;
 	/** A move with the keys is on its way. A key held down must not start the next from rows that have not moved yet. */
@@ -478,7 +478,7 @@
 
 	function handleListKeydown(event: KeyboardEvent) {
 		const step = arrowStep(event);
-		if (step === 0) return;
+		if (step === 0 || dragging) return;
 		const focusedRow = (event.target as Element).closest('li');
 		const focusedItem = pages.itemAt(Number(focusedRow?.dataset.index));
 		if (focusedItem) startMove(event, focusedItem.entryId, step);
@@ -491,7 +491,7 @@
 	 * The keys for the selection, the arrows and Ctrl+Z work wherever the focus is while this is the
 	 * window in focus: a press on a plain part of it, such as the title bar, leaves nothing in it with
 	 * the focus. A song that has the focus takes its own arrow keys. A text field keeps its keys, and
-	 * nothing gets through an open menu or dialog.
+	 * nothing gets through an open menu or dialog, or while songs are dragged.
 	 */
 	function handleWindowKeydown(event: KeyboardEvent) {
 		// Escape closes the menu before it gets here, so the menu it came from counts too.
@@ -499,7 +499,7 @@
 			event.target instanceof Element && event.target.closest('input, textarea, [role="menu"]');
 		const isMenuOrDialogOpen =
 			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
-		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
+		if (!inFocus || dragging || isInFieldOrMenu || isMenuOrDialogOpen) return;
 		const hasCommandKey = event.ctrlKey || event.metaKey;
 		const letter = event.key.toLowerCase();
 		const step = arrowStep(event);
@@ -764,15 +764,16 @@
 			if (!item) return false;
 			lastSongId = item.entryId;
 			if (!selection.has(item.entryId)) selection.only(item.entryId);
-			dragging = { at: origin };
+			dragging = { at: origin, entryIds: selection.ids };
 			return true;
 		},
 		move(at) {
-			dragging = { at };
+			if (dragging) dragging = { ...dragging, at };
 		},
 		drop(at) {
+			if (!dragging) return;
 			const spot = targetAt(at);
-			const entryIds = selection.ids;
+			const { entryIds } = dragging;
 			endDrag();
 			if (spot?.kind !== 'line' || staysInPlace(entryIds, spot.line)) return;
 			void moveSelected(entryIds, spot.line);

@@ -217,7 +217,9 @@ describe('the library in the app', () => {
 	 * Presses a pointer at `from` and moves it to `to`, with pointer events that the page dispatches
 	 * itself, and gives back what lets go of it. The mouse of the display is not used: the apps of
 	 * the other test files run at the same time on the same display, and when their windows open or
-	 * close, the mouse moves the pointer of a drag that is held for a while.
+	 * close, the mouse moves the pointer of a drag that is held for a while. For the same reason the
+	 * drop first moves the pointer to `to` again: the page can send a mouse move of its own, from
+	 * where the mouse of the display is, after a key press.
 	 */
 	const dragTo = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
 		const dispatch = (type: string, at: { x: number; y: number }) =>
@@ -242,7 +244,10 @@ describe('the library in the app', () => {
 				y: from.y + ((to.y - from.y) * step) / STEPS
 			});
 		}
-		return () => dispatch('pointerup', to);
+		return async () => {
+			await dispatch('pointermove', to);
+			await dispatch('pointerup', to);
+		};
 	};
 
 	const listPlace = () =>
@@ -929,6 +934,64 @@ describe('the library in the app', () => {
 		await waitUntil('the old order', async () =>
 			(await firstTitles(8)).every((title, index) => title === order[index])
 		);
+		await app.ui.press(KEYS.escape);
+		await waitForSelected();
+	});
+
+	it('leaves the keys alone while songs are dragged, and takes them again after the drop and after Escape', async () => {
+		await scrollListTo(0);
+		const order = await firstTitles(8);
+		const moved = (index: number) => {
+			const titles = order.filter((title) => title !== order[2]);
+			titles.splice(index, 0, order[2]);
+			return titles;
+		};
+		const waitForOrder = (titles: string[]) =>
+			waitUntil(`the order ${titles.join(', ')}`, async () =>
+				(await firstTitles(8)).every((title, index) => title === titles[index])
+			);
+		await app.ui.clickAt(await rowMiddle(order[2]));
+		await waitForSelected(order[2]);
+		const below = await rowMiddle(order[5]);
+		const to = { x: below.x, y: below.y + ROW_HEIGHT / 2 };
+
+		const drop = await dragTo(await rowMiddle(order[2]), to);
+		try {
+			await waitUntil('the line', lineAt);
+			await app.ui.press(KEYS.ctrl, 'a');
+			await app.ui.press(KEYS.down);
+			await app.ui.press(KEYS.alt, KEYS.up);
+			await sleep(300);
+			await waitForSelected(order[2]);
+			assert.deepEqual(await firstTitles(8), order);
+		} finally {
+			await drop();
+		}
+
+		await waitForOrder(moved(5));
+		await waitForSelected(order[2]);
+		for (const index of [4, 3, 2]) {
+			await app.ui.press(KEYS.alt, KEYS.up);
+			await waitForOrder(moved(index));
+		}
+
+		const cancelled = await dragTo(await rowMiddle(order[2]), to);
+		try {
+			await waitUntil('the line', lineAt);
+			await app.ui.press(KEYS.escape);
+			await waitUntil('the line to go', async () => (await lineAt()) === null);
+		} finally {
+			await cancelled();
+		}
+		assert.deepEqual(await firstTitles(8), order);
+		await waitForSelected(order[2]);
+
+		const { total } = await page('', 0);
+		await app.ui.press(KEYS.ctrl, 'a');
+		await waitUntil('all songs to be selected', async () => {
+			const status = (await texts(STATUS_TEXT))[0] ?? '';
+			return Number(/^([\d,]+) selected/.exec(status)?.[1].replaceAll(',', '')) === total;
+		});
 		await app.ui.press(KEYS.escape);
 		await waitForSelected();
 	});

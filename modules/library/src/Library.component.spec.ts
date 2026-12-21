@@ -3088,6 +3088,85 @@ describe('Library', () => {
 			await vi.waitFor(() => expect(dropLine()).toBeNull());
 		});
 
+		describe('the keys while songs are dragged', () => {
+			const KEYS = [
+				['Ctrl+A', { key: 'a', ctrlKey: true }],
+				['Ctrl+Z', { key: 'z', ctrlKey: true }],
+				['Down', { key: 'ArrowDown' }],
+				['Shift+Up', { key: 'ArrowUp', shiftKey: true }],
+				['Alt+Down', { key: 'ArrowDown', altKey: true }]
+			] as const;
+			const pressedNames = () =>
+				screen
+					.queryAllByRole('button', { pressed: true })
+					.map((pressed) => pressed.textContent!.trim());
+
+			/** Song 3 is dragged, and the pointer is over song 5. */
+			async function startDrag() {
+				const view = renderLibrary({ total: 10, first: [], canUndoSort: true });
+				await screen.findByText('Song 0');
+				const pointer = drag();
+				pointer.start(onRow(3));
+				pointer.move(onRow(5));
+				return { ...view, pointer };
+			}
+
+			it.each(KEYS)('leaves %s alone until the drop', async (_name, key) => {
+				const { host, pointer } = await startDrag();
+
+				expect(await fireEvent.keyDown(document.body, key)).toBe(true);
+
+				await tick();
+				expect(pressedNames()).toEqual(['Song 3']);
+				expect(host.move).not.toHaveBeenCalled();
+				expect(host.undoSort).not.toHaveBeenCalled();
+				pointer.end(atLine(3));
+			});
+
+			it('leaves the arrow keys of a song that has the focus alone too', async () => {
+				const { host, pointer } = await startDrag();
+				const focused = await screen.findByRole('button', { name: 'Song 3' });
+				focused.focus();
+
+				expect(await fireEvent.keyDown(focused, { key: 'ArrowDown' })).toBe(true);
+
+				await tick();
+				expect(pressedNames()).toEqual(['Song 3']);
+				expect(focused).toHaveFocus();
+				expect(host.move).not.toHaveBeenCalled();
+				pointer.end(atLine(3));
+			});
+
+			it('takes the keys again right after the drop', async () => {
+				const { pointer } = await startDrag();
+				pointer.end(atLine(3));
+
+				await fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true });
+
+				await vi.waitFor(() => expect(pressedNames()).toHaveLength(10));
+			});
+
+			it('takes the keys again right after Escape cancelled the drag', async () => {
+				const { host, pointer } = await startDrag();
+				window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+				pointer.end(atLine(8));
+
+				await fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true });
+
+				await vi.waitFor(() => expect(pressedNames()).toHaveLength(10));
+				expect(host.move).not.toHaveBeenCalled();
+			});
+
+			it('moves the songs that were selected when the drag started, also when the selection changed meanwhile', async () => {
+				const { host, pointer } = await startDrag();
+
+				await fireEvent.click(await screen.findByRole('button', { name: 'Song 6' }));
+				pointer.end(atLine(8));
+
+				expect(host.move).toHaveBeenCalledExactlyOnceWith([4], 8);
+			});
+		});
+
 		it('does not take the click that follows a drag for a click on a row', async () => {
 			renderLibrary({ total: 10, first: [] });
 			await fireEvent.click(await screen.findByRole('button', { name: /Song 1/ }));

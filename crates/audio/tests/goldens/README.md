@@ -10,7 +10,7 @@ Reference renders for `tests/engine_goldens.rs`. Each file is a short 32-bit flo
 | `limiter_transients.wav`    | spikes of both polarities over a quiet tone, one just over the ceiling, two close together     |
 | `master_bus_mix.wav`        | three sources in one mix, with the master level and mute changing                              |
 
-The sources are generated in the test, never decoded, so a render does not depend on a deck's decode thread.
+The sources are generated in the test, never decoded, so a render does not depend on a deck's read-ahead.
 
 A render passes when the reference has the header and the length `write_wav` gives for it, and every sample is within `TOLERANCE` (1e-4) of its reference. The limiter's release rate comes from `f32::exp`, and that is the one place where platforms can differ in the last bit.
 

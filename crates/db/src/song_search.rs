@@ -60,20 +60,7 @@ pub fn search(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Erro
         return Ok(SearchPage { items, total });
     }
 
-    // ?1 is the folder, and each pattern has the number after it.
-    let filter = (2..patterns.len() + 2)
-        .map(|number| {
-            let in_any_field = ["title", "artist", "album", "path"]
-                .map(|column| format!("songs.{column} LIKE ?{number} ESCAPE '\\'"))
-                .join(" OR ");
-            format!("({in_any_field})")
-        })
-        .collect::<Vec<_>>()
-        .join(" AND ");
-    let matches = format!(
-        "FROM folder_entries JOIN songs ON songs.id = folder_entries.song_id
-         WHERE folder_entries.folder_id = ?1 AND {filter}"
-    );
+    let matches = matching_entries(patterns.len());
     let mut parameters: Vec<&dyn ToSql> = vec![&query.folder_id];
     parameters.extend(patterns.iter().map(|pattern| pattern as &dyn ToSql));
     let total = conn.query_row(
@@ -96,6 +83,63 @@ pub fn search(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Erro
         .query_map(parameters.as_slice(), item_from_row)?
         .collect::<Result<_, _>>()?;
     Ok(SearchPage { items, total })
+}
+
+/// The entry ids of the list's items that match the text, from the `offset`th on and at most
+/// `limit`, in the order of the list. It matches as [`search`] does, but answers with nothing
+/// but ids and is not cut to a page, so the webview can select a whole list with one call.
+pub fn entry_ids(
+    conn: &Connection,
+    folder_id: &str,
+    text: &str,
+    offset: u32,
+    limit: u32,
+) -> Result<Vec<i64>, Error> {
+    let patterns: Vec<String> = text.split_whitespace().map(like_pattern).collect();
+    if patterns.is_empty() {
+        let end = i64::from(offset) + i64::from(limit);
+        return Ok(conn
+            .prepare(
+                "SELECT id FROM folder_entries
+                 WHERE folder_id = ?1 AND position >= ?2 AND position < ?3
+                 ORDER BY position",
+            )?
+            .query_map(rusqlite::params![folder_id, offset, end], |row| row.get(0))?
+            .collect::<Result<_, _>>()?);
+    }
+
+    let limit_number = patterns.len() + 2;
+    let offset_number = patterns.len() + 3;
+    let mut parameters: Vec<&dyn ToSql> = vec![&folder_id];
+    parameters.extend(patterns.iter().map(|pattern| pattern as &dyn ToSql));
+    parameters.extend([&limit as &dyn ToSql, &offset]);
+    Ok(conn
+        .prepare(&format!(
+            "SELECT folder_entries.id {}
+             ORDER BY folder_entries.position
+             LIMIT ?{limit_number} OFFSET ?{offset_number}",
+            matching_entries(patterns.len())
+        ))?
+        .query_map(parameters.as_slice(), |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// The `FROM` and `WHERE` of the entries of folder `?1` that have each of `term_count` patterns,
+/// which are `?2` and on, in their title, artist, album or path.
+fn matching_entries(term_count: usize) -> String {
+    let filter = (2..term_count + 2)
+        .map(|number| {
+            let in_any_field = ["title", "artist", "album", "path"]
+                .map(|column| format!("songs.{column} LIKE ?{number} ESCAPE '\\'"))
+                .join(" OR ");
+            format!("({in_any_field})")
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    format!(
+        "FROM folder_entries JOIN songs ON songs.id = folder_entries.song_id
+         WHERE folder_entries.folder_id = ?1 AND {filter}"
+    )
 }
 
 /// Matches `term` anywhere, with the characters `LIKE` treats as wildcards taken literally.
@@ -482,6 +526,66 @@ mod tests {
         assert!(page("", 10, 2).items.is_empty());
         assert!(page("", 0, 0).items.is_empty());
         assert_eq!(page("", 10, 2).total, 10);
+    }
+
+    #[test]
+    fn the_entry_ids_of_a_range_follow_the_list_with_and_without_text() {
+        let (_dir, conn) = test_db();
+        let song_ids: Vec<String> = (0..10)
+            .map(|number| {
+                let title = if number % 2 == 0 { "Even" } else { "Odd" };
+                add_song(&conn, &format!("/m/{number}.mp3"), Some(title), None)
+            })
+            .collect();
+        enter(&conn, ALL_MEDIA, &song_ids);
+        let all: Vec<i64> = search(&conn, &query(ALL_MEDIA, ""))
+            .unwrap()
+            .items
+            .iter()
+            .map(|item| item.entry_id)
+            .collect();
+
+        assert_eq!(entry_ids(&conn, ALL_MEDIA, "", 0, 10).unwrap(), all);
+        assert_eq!(entry_ids(&conn, ALL_MEDIA, "  ", 3, 4).unwrap(), all[3..7]);
+        assert_eq!(entry_ids(&conn, ALL_MEDIA, "", 8, 100).unwrap(), all[8..]);
+        assert!(entry_ids(&conn, ALL_MEDIA, "", 10, 5).unwrap().is_empty());
+        assert!(entry_ids(&conn, ALL_MEDIA, "", 0, 0).unwrap().is_empty());
+        let even: Vec<i64> = all.iter().copied().step_by(2).collect();
+        assert_eq!(entry_ids(&conn, ALL_MEDIA, "even", 0, 100).unwrap(), even);
+        assert_eq!(
+            entry_ids(&conn, ALL_MEDIA, "EVEN", 1, 2).unwrap(),
+            even[1..3]
+        );
+        assert!(
+            entry_ids(&conn, ALL_MEDIA, "nothing", 0, 100)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn more_entry_ids_than_a_page_come_in_one_answer() {
+        let (_dir, conn) = test_db();
+        conn.execute(
+            "WITH RECURSIVE numbers(number) AS (
+                 SELECT 0 UNION ALL SELECT number + 1 FROM numbers WHERE number < ?1 - 1
+             )
+             INSERT INTO songs (id, path, file_size, file_mtime, added_at)
+             SELECT CAST(number AS TEXT), '/m/' || number, 1, 1, 1 FROM numbers",
+            [PAGE_SIZE * 3],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folder_entries (folder_id, song_id, position)
+             SELECT 'all-media', id, CAST(id AS INTEGER) FROM songs",
+            [],
+        )
+        .unwrap();
+
+        for text in ["", "m"] {
+            let ids = entry_ids(&conn, ALL_MEDIA, text, 0, u32::MAX).unwrap();
+            assert_eq!(ids.len(), (PAGE_SIZE * 3) as usize, "{text:?}");
+        }
     }
 
     #[test]

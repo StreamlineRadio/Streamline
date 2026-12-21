@@ -9,6 +9,8 @@ export type LibraryState = {
 	/** Changes whenever a list may hold other items than before. */
 	revision: number;
 	imports: ImportProgress[];
+	/** The list whose last sort can be undone, if there is one. */
+	undoSortFolderId: string | null;
 };
 
 type Fields = Record<string, unknown>;
@@ -44,6 +46,7 @@ export function readLibrary(state: Fields | undefined): LibraryState {
 	const imports = Array.isArray(state?.imports) ? state.imports : [];
 	return {
 		revision: count(state?.revision),
+		undoSortFolderId: typeof state?.undoSortFolderId === 'string' ? state.undoSortFolderId : null,
 		imports: imports.map(readImport).filter((progress) => progress !== undefined)
 	};
 }

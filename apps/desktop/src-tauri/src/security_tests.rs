@@ -56,6 +56,15 @@ fn main_window_calls_the_system_commands() {
 }
 
 #[test]
+fn main_window_may_open_a_help_link() {
+    let refused = invoke_from("main", "open_help_link").expect_err("no link is named");
+    assert!(
+        !refused.to_string().contains("not allowed"),
+        "the main window is not granted open_help_link: {refused}"
+    );
+}
+
+#[test]
 fn popout_window_cannot_call_shell_commands() {
     assert!(invoke_from("module-deck-1", "app_version").is_err());
 }
@@ -64,6 +73,7 @@ fn popout_window_cannot_call_shell_commands() {
 fn popout_window_cannot_call_system_commands() {
     for command in [
         "open_url",
+        "open_help_link",
         "reveal_path",
         "open_logs_folder",
         "os_info",
@@ -173,7 +183,16 @@ fn popout_window_cannot_drive_the_deck_yet() {
 
 #[test]
 fn only_the_main_window_reaches_the_library() {
-    for command in ["library_page", "library_add", "library_stop_import"] {
+    for command in [
+        "library_page",
+        "library_add",
+        "library_stop_import",
+        "library_entry_ids",
+        "library_move",
+        "library_sort",
+        "library_undo_sort",
+        "library_remove",
+    ] {
         // The mock app has no library, so the command itself fails, but the ACL lets it in.
         let refused = invoke_from("main", command).expect_err(command);
         assert!(!refused.to_string().contains("not allowed"), "{refused}");

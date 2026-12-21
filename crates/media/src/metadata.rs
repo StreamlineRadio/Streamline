@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek};
 use std::path::Path;
 
 use lofty::config::{ParseOptions, ParsingMode};
@@ -25,12 +27,17 @@ pub struct Metadata {
 /// the scanner can call it from any thread. Title, artist and album come from the primary tag
 /// first, then from the file's other tags, field by field.
 pub fn read_metadata(path: &Path) -> Metadata {
+    metadata_of(path, File::open(path))
+}
+
+/// Like [`read_metadata`], from the file as it was opened.
+pub(crate) fn metadata_of(path: &Path, file: io::Result<impl Read + Seek>) -> Metadata {
     let file_name = path
         .file_stem()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned();
-    let Some((file, codec)) = read_file(path) else {
+    let Some((file, codec)) = file.ok().and_then(|file| read_file(path, file)) else {
         return Metadata {
             title: file_name,
             ..Metadata::default()
@@ -55,15 +62,16 @@ pub fn read_metadata(path: &Path) -> Metadata {
     }
 }
 
-fn read_file(path: &Path) -> Option<(TaggedFile, Option<&'static str>)> {
+fn read_file(path: &Path, file: impl Read + Seek) -> Option<(TaggedFile, Option<&'static str>)> {
     let options = ParseOptions::new()
         .parsing_mode(ParsingMode::Relaxed)
         .read_cover_art(false);
-    let probe = Probe::open(path)
-        .ok()?
-        .options(options)
-        .guess_file_type()
-        .ok()?;
+    let file = BufReader::new(file);
+    let probe = match FileType::from_path(path) {
+        Some(file_type) => Probe::with_file_type(file, file_type),
+        None => Probe::new(file),
+    };
+    let probe = probe.options(options).guess_file_type().ok()?;
     let codec = match probe.file_type() {
         Some(FileType::Mp4) => {
             let mp4 = Mp4File::read_from(&mut probe.into_inner(), options).ok()?;

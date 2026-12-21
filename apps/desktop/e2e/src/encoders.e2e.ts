@@ -99,7 +99,7 @@ await describeWithIcecast('the encoders module', (icecast) => {
 			});
 			await waitUntil(
 				'the shell',
-				async () => (await app.ui.text('h1')) === 'Streamline',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
 			await app.inspect.call('rpc', {

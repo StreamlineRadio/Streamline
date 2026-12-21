@@ -7,15 +7,33 @@
 	let {
 		content,
 		snapWindows = true
-	}: { content?: Snippet<[ModuleInstance]>; snapWindows?: boolean } = $props();
+	}: {
+		/** What a window shows. The second value says whether it is the window in focus. */
+		content?: Snippet<[ModuleInstance, boolean]>;
+		snapWindows?: boolean;
+	} = $props();
 
 	const model = new WindowModel();
+
+	/** The window the user works in. None when that is another part of the app, such as the header. */
+	let focusedId = $state<string>();
+
+	// A press on a plain part of a window takes the focus from the page, so the pointer counts too.
+	// Nothing happens when the app itself loses the focus: the window stays the one in focus, as it
+	// does behind a dialog.
+	function followFocus({ target }: Event) {
+		if (!(target instanceof Element)) return;
+		const windowId = target.closest<HTMLElement>('[data-window-id]')?.dataset.windowId;
+		if (windowId || !target.closest('[data-modal]')) focusedId = windowId;
+	}
 
 	// Without Tauri (plain vite) there is no IPC: the workspace then stays empty.
 	onMount(() => {
 		model.load().catch((err) => console.warn('cannot load the layout', err));
 	});
 </script>
+
+<svelte:window onpointerdowncapture={followFocus} onfocusincapture={followFocus} />
 
 <div
 	class="absolute inset-0 overflow-hidden"
@@ -32,6 +50,7 @@
 			style:height="{rect.height}px"
 			style:z-index={moduleWindow.zIndex}
 			aria-label={moduleWindow.title}
+			data-window-id={moduleWindow.id}
 			data-front={moduleWindow.id === model.frontId ? '' : undefined}
 			onpointerdowncapture={() => model.bringToFront(moduleWindow.id)}
 			onfocusin={() => model.bringToFront(moduleWindow.id)}
@@ -50,7 +69,7 @@
 				{moduleWindow.title}
 			</div>
 			<div class="min-h-0 flex-1 overflow-hidden">
-				{@render content?.(moduleWindow)}
+				{@render content?.(moduleWindow, moduleWindow.id === focusedId)}
 			</div>
 		</section>
 	{/each}

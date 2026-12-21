@@ -146,7 +146,7 @@ impl PlayerHandle {
         self.state.ended.load(Ordering::Relaxed)
     }
 
-    /// Blocks that came up short because the decode thread was behind. Only goes up.
+    /// Blocks that came up short because the deck's read-ahead was behind. Only goes up.
     pub fn underruns(&self) -> u64 {
         self.state.underruns.load(Ordering::Relaxed)
     }
@@ -367,7 +367,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         // Longer than the 10 s read-ahead, so the song is never all in the ring.
         let (deck, player, mut graph) = loaded(&ramp_song(directory.path(), 30 * 48_000));
-        // Nothing refills the ring once the decode thread is gone.
+        // Nothing refills the ring once the deck is gone.
         drop(deck);
         player.play();
 

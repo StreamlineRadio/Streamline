@@ -199,9 +199,7 @@
 						class="h-4 overflow-hidden"
 					>
 						{#if stats.length > 0}
-							<dl
-								class="flex gap-x-3 font-mono text-[0.65rem] text-primary-300 tabular-nums"
-							>
+							<dl class="flex gap-x-3 font-mono text-[0.65rem] text-primary-300 tabular-nums">
 								{#each stats as { label, value } (label)}
 									<div class="flex shrink-0 gap-1">
 										<dt>{label}</dt>

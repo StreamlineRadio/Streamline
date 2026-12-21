@@ -43,7 +43,7 @@ describe('the Help menu of the real app', () => {
 	/** Where the parts of the bar and the windows are, so that two moments can be compared. */
 	const barPlaces = () =>
 		app.ui.executeScript<number[][]>(`
-			return ['[role="menubar"]', '[data-testid="menu-audio"]', '[data-testid="menu-view"]', '${BUTTON}', 'main'].map((selector) => {
+			return ['[role="menubar"]', '[data-testid="menu-settings"]', '[data-testid="menu-view"]', '${BUTTON}', 'main'].map((selector) => {
 				const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
 				return [x, y, width, height];
 			});

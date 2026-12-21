@@ -9,7 +9,7 @@ import { waitUntil } from './wait.ts';
 const SHELL_TIMEOUT_MS = 30_000;
 const REPOSITORY = 'https://github.com/StreamlineRadio/Streamline';
 
-const BUTTON = '[data-testid="help-menu-button"]';
+const BUTTON = '[data-testid="menu-help"]';
 const MENU = '[role="menu"]';
 
 // On Linux the app hands every page and folder it opens to the first launcher that works. Stand-ins
@@ -40,10 +40,10 @@ describe('the Help menu of the real app', () => {
 		await waitUntil('the menu', menuIsOpen);
 	};
 
-	/** Where the parts of the header are, so that two moments can be compared. */
-	const headerPlaces = () =>
+	/** Where the parts of the bar and the windows are, so that two moments can be compared. */
+	const barPlaces = () =>
 		app.ui.executeScript<number[][]>(`
-			return ['h1', 'header label', '${BUTTON}', 'main'].map((selector) => {
+			return ['[role="menubar"]', '[data-testid="menu-audio"]', '[data-testid="menu-view"]', '${BUTTON}', 'main'].map((selector) => {
 				const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
 				return [x, y, width, height];
 			});
@@ -65,8 +65,8 @@ describe('the Help menu of the real app', () => {
 				}
 			});
 			await waitUntil(
-				'the heading',
-				async () => (await app.ui.text('h1')) === 'Streamline',
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
 		},
@@ -78,7 +78,7 @@ describe('the Help menu of the real app', () => {
 		if (openerDir) await rm(openerDir, { recursive: true, force: true });
 	});
 
-	it('shows only the Help button until the user opens it', async () => {
+	it('shows only the Help title until the user opens it', async () => {
 		assert.equal(await app.ui.text(BUTTON), 'Help');
 		assert.equal(await menuIsOpen(), false);
 	});
@@ -88,19 +88,19 @@ describe('the Help menu of the real app', () => {
 
 		await openMenu();
 
-		assert.equal(await app.ui.text('[data-testid="help-version"]'), `Version ${version}`);
+		assert.equal(await app.ui.text('[data-testid="menu-help-version"]'), `Version ${version}`);
 		await app.ui.click(BUTTON);
 		await waitUntil('the menu to close', async () => !(await menuIsOpen()));
 	});
 
 	it('leaves everything around it in place while it opens and closes', async () => {
-		const placesBefore = await headerPlaces();
+		const placesBefore = await barPlaces();
 
 		await openMenu();
-		const placesWhileOpen = await headerPlaces();
+		const placesWhileOpen = await barPlaces();
 		await app.ui.click(BUTTON);
 		await waitUntil('the menu to close', async () => !(await menuIsOpen()));
-		const placesAfter = await headerPlaces();
+		const placesAfter = await barPlaces();
 
 		assert.deepEqual(placesWhileOpen, placesBefore);
 		assert.deepEqual(placesAfter, placesBefore);
@@ -119,7 +119,7 @@ describe('the Help menu of the real app', () => {
 
 			for (const [item, target] of expected) {
 				await openMenu();
-				await app.ui.click(`[data-testid="help-${item}"]`);
+				await app.ui.click(`[data-testid="menu-help-${item}"]`);
 				await waitUntil(`the system to be asked to open ${target}`, async () =>
 					(await opened()).includes(target)
 				);
@@ -141,24 +141,24 @@ describe('the Help menu of the real app', () => {
 				app.ui.executeScript<string>(
 					`return document.querySelector('[role="alert"]')?.textContent ?? ''`
 				);
-			const placesBefore = await headerPlaces();
+			const placesBefore = await barPlaces();
 			const openedBefore = await opened();
 			await writeFile(failFile, '');
 
 			try {
 				await openMenu();
-				await app.ui.click('[data-testid="help-documentation"]');
+				await app.ui.click('[data-testid="menu-help-documentation"]');
 				await waitUntil('the warning about the link', async () =>
 					(await alertText()).includes("Couldn't open the link in your browser.")
 				);
-				assert.deepEqual(await headerPlaces(), placesBefore);
+				assert.deepEqual(await barPlaces(), placesBefore);
 
 				await openMenu();
-				await app.ui.click('[data-testid="help-logs"]');
+				await app.ui.click('[data-testid="menu-help-logs"]');
 				await waitUntil('the warning about the folder', async () =>
 					(await alertText()).includes("Couldn't open the logs folder in your file manager.")
 				);
-				assert.deepEqual(await headerPlaces(), placesBefore);
+				assert.deepEqual(await barPlaces(), placesBefore);
 			} finally {
 				await rm(failFile, { force: true });
 			}

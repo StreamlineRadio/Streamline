@@ -189,8 +189,8 @@ describe('the library in the app', () => {
 			await writeSongs(many, PAGE_SIZE + 50);
 			await writeSongs(bulk, 1_000);
 			await waitUntil(
-				'the heading',
-				async () => (await app.ui.text('h1')) === 'Streamline',
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
 			await saveLayout(moduleWindow('deck', 20, 1), moduleWindow('library', 420, 2));

@@ -76,7 +76,7 @@ describe('the local output on the null backend', () => {
 					}
 				}
 			});
-			await app.ui.executeScript('location.reload(); return null;');
+			await app.ui.reload();
 			await waitUntil(
 				'the local output window',
 				async () => (await text('local-output-volume')) !== '',

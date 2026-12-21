@@ -77,7 +77,7 @@ describe('the keys the app captures', () => {
 					}
 				}
 			});
-			await run('location.reload(); return null;');
+			await app.ui.reload();
 			await waitUntil('the encoders window', () => hasButton('Add encoder'), SHELL_TIMEOUT_MS);
 			await ignoreFocusLossOfTheSystem(app);
 			await run(

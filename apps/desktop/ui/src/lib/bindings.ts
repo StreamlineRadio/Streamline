@@ -62,8 +62,8 @@ export const commands = {
 	/** The layout with its module windows. `null` when there is no such layout. */
 	layoutLoad: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_load", { layoutId }, options),
 	/**
-	 * The layout the app restored at startup, or the last one saved as active. `null` on a first
-	 * run, before the first layout is saved.
+	 * The layout the app restored at startup, or the last one saved as active. A first run starts
+	 * with the first-run layout. `null` when no layout is active.
 	 */
 	layoutActive: (options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_active", undefined, options),
 	/** Saves the layout and replaces its module windows. An active layout becomes the active one. */
@@ -541,6 +541,10 @@ export type LiveValue = {
 export type ModuleInstance = {
 	id: string,
 	moduleId: string,
+	/**
+	 *  The title the user or an imported layout gave the window. Empty when it has none: the
+	 *  window then shows the name of its module, in the language of the app.
+	 */
 	title: string,
 	x: number,
 	y: number,

@@ -3,7 +3,7 @@ import { connect, createServer, type AddressInfo, type Server, type Socket } fro
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { describeWithIcecast, mountIsLive, type Icecast } from './icecast.ts';
-import { measure, moved, type Rects } from './encoders-window.ts';
+import { liveBadgeCutOff, measure, moved, type Rects } from './encoders-window.ts';
 import { storePassword, uniqueMount } from './stream.ts';
 import { waitUntil } from './wait.ts';
 
@@ -223,6 +223,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 						() => mountIsLive(icecast, MOUNT),
 						STREAM_TIMEOUT_MS
 					);
+					assert.equal(await liveBadgeCutOff(app), null, 'with an encoder live');
 					await expectNothingMoved('with an encoder live');
 
 					assert.ok(await press('Start', taken.id));

@@ -3,13 +3,9 @@ import type { RunningApp } from './app.ts';
 export type Rect = { x: number; y: number; width: number; height: number };
 export type Rects = Record<string, Rect>;
 
-/**
- * What may change by itself, and in which way: the text of a state is longer or shorter, and the
- * badge of the live count is there or not. What is around them stays.
- */
+/** What may change by itself, and in which way: the text of a state is longer or shorter. What is around it stays. */
 const MAY_CHANGE: Array<{ slot: string; keys: Array<keyof Rect> }> = [
-	{ slot: 'state', keys: ['width'] },
-	{ slot: 'live-count', keys: ['x', 'y', 'width', 'height'] }
+	{ slot: 'state', keys: ['width'] }
 ];
 
 /** Every element that is not in a slot or a button, and each slot and button itself, by its path, with where it is. */
@@ -55,3 +51,27 @@ export const moved = (before: Rects, after: Rects): string[] =>
 
 /** Where every part of the encoders window, and of a dialog over it, is. */
 export const measure = (app: RunningApp): Promise<Rects> => app.ui.executeScript<Rects>(MEASURE);
+
+/**
+ * The live badge of the header, and how far it is from showing in full: it must lie inside the room
+ * the header gives it. Null when it does, a description when it is cut off or is not there.
+ */
+export const liveBadgeCutOff = (app: RunningApp): Promise<string | null> =>
+	app.ui.executeScript<string | null>(`
+		const badge = document.querySelector('[data-slot="live-count"] > span');
+		if (!badge) return 'there is no live badge';
+		const rectOf = (element) => {
+			const { left, right, top, bottom } = element.getBoundingClientRect();
+			return { left, right, top, bottom };
+		};
+		const inside = rectOf(badge);
+		const group = badge.closest('[data-slot="live-count"]').parentElement;
+		const room = rectOf(group);
+		const header = rectOf(group.parentElement);
+		const cut = (outer) =>
+			inside.left < outer.left - 0.5 || inside.right > outer.right + 0.5 ||
+			inside.top < outer.top - 0.5 || inside.bottom > outer.bottom + 0.5;
+		return cut(room) || cut(header)
+			? 'the live badge ' + JSON.stringify(inside) + ' is not inside its room ' + JSON.stringify(room) + ' in the header ' + JSON.stringify(header)
+			: null;
+	`);

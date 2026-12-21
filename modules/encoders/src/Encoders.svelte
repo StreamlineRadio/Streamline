@@ -117,10 +117,10 @@
 	>
 		<div class="flex min-w-0 flex-1 items-center gap-2 self-stretch overflow-hidden px-1">
 			<FontAwesomeIcon icon={faTowerBroadcast} class="shrink-0 text-primary-300" />
-			<span class="shrink-0" title={m.encoders_input_level()}>
+			<span class="flex min-w-0 shrink" title={m.encoders_input_level()}>
 				<MasterLevel levels={host.masterLevel()} label={m.encoders_input_level()} />
 			</span>
-			<span data-slot="live-count" class="shrink-0">
+			<span data-slot="live-count" class="flex h-5 min-w-14 shrink-0 items-center">
 				{#if liveCount > 0}
 					<span
 						class="rounded-full border border-success-700 bg-success-950 px-1.5 py-0.5 text-[0.65rem] font-bold tracking-wider whitespace-nowrap text-success-300 uppercase"

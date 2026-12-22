@@ -120,8 +120,13 @@ await describeWithIcecast('the level meter of the encoders window in the real ap
 				// The deck only loads a file that was dropped on the app.
 				await app.inspect.call('drop_files', { paths: [song] });
 				await callDeck('deck_load_file', { path: song, playNow: false });
-				await app.ui.executeScript('location.reload();');
-				await waitUntil('the meter', async () => (await level()) !== null, SHELL_TIMEOUT_MS);
+				await app.ui.reload();
+				// The meter is there before the encoders are listed.
+				await waitUntil(
+					'the meter and the encoder',
+					async () => (await level()) !== null && (await cardState()) !== null,
+					SHELL_TIMEOUT_MS
+				);
 			},
 			{ timeout: 120_000 }
 		);

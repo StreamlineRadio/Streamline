@@ -191,7 +191,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 						});
 						await storePassword(app.inspect, encoder.password(icecast), identity);
 					}
-					await app.ui.executeScript('location.reload();');
+					await app.ui.reload();
 					await waitUntil(
 						'the four encoders',
 						async () =>

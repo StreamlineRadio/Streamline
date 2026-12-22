@@ -1221,6 +1221,19 @@ mod tests {
                 self.rig
                     .wait_for(file, |state| state["loadingFile"] == file)
             }
+
+            /// Writes `bytes` to the reads that wait on the file. False when none waits.
+            fn write_to_waiting_reads(&self, bytes: &[u8]) -> bool {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+
+                // A plain open would wait for a read.
+                let writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&self.file);
+                writer.is_ok_and(|mut writer| writer.write_all(bytes).is_ok())
+            }
         }
 
         #[test]
@@ -1287,8 +1300,7 @@ mod tests {
 
             let state = hung.rig.wait_until_loaded("wav");
             assert_eq!(state["loadingFile"], Value::Null);
-            // Ends the reads that hang.
-            std::fs::write(&hung.file, b"").unwrap();
+            hung.write_to_waiting_reads(b"");
         }
 
         #[test]
@@ -1299,42 +1311,23 @@ mod tests {
 
             hung.rig.drop_file(&other, false).unwrap();
             hung.wait_until_loading("other.wav");
-            // Ends the read of the first drop, which nothing waits for any more.
-            std::fs::write(&hung.file, b"no audio in here").unwrap();
+            // Ends the read of the first drop, where it still waits.
+            hung.write_to_waiting_reads(b"no audio in here");
 
             let events = hung.rig.events_within(Duration::from_millis(200));
             assert!(events.is_empty(), "{events:?}");
             assert_eq!(hung.rig.state()["loadingFile"], "other.wav");
+            // On Linux the read stops by itself, which leaves no read on the pipe.
+            #[cfg(target_os = "linux")]
+            hung.rig
+                .wait_for("the read of the first drop to stop", |_| {
+                    !hung.write_to_waiting_reads(b"")
+                });
             hung.limit_passed.store(true, Ordering::Relaxed);
             assert_eq!(
                 hung.rig.wait_for_event("loadFailed"),
                 json!({"reason": "unreadable", "file": "other.wav"})
             );
-        }
-
-        #[test]
-        fn a_drop_while_too_many_reads_hang_is_refused_with_why() {
-            let hung = HungDrop::new();
-            // A drop that comes before the deck started the one before it takes that one's place,
-            // so it can take more drops than reads that hang.
-            let mut drops = 0;
-            let refusal = loop {
-                assert!(drops < 40, "the deck never refused the file");
-                hung.rig.drop_file(&hung.file, false).unwrap();
-                drops += 1;
-                let events = hung.rig.events_within(Duration::from_millis(100));
-                if let Some((_, payload)) =
-                    events.into_iter().find(|(event, _)| event == "loadFailed")
-                {
-                    break payload;
-                }
-            };
-
-            assert!(drops > 16, "refused after {drops} drops");
-            assert_eq!(refusal, json!({"reason": "busy", "file": "hung.wav"}));
-            assert_eq!(hung.rig.state()["loadingFile"], Value::Null);
-            // Ends the reads that hang.
-            std::fs::write(&hung.file, b"").unwrap();
         }
 
         #[test]
@@ -1403,8 +1396,8 @@ mod tests {
             hung.drop_it(false);
             hung.give_up();
 
-            // Waits until the read that hangs takes it, and ends that read.
-            std::fs::write(&hung.file, b"no audio in here").unwrap();
+            // Ends the read, where it still waits.
+            hung.write_to_waiting_reads(b"no audio in here");
 
             let events = hung.rig.events_within(Duration::from_millis(200));
             assert!(events.is_empty(), "{events:?}");

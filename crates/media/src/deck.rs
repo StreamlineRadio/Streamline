@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -16,6 +15,7 @@ use symphonia::core::io::MediaSource;
 use crate::engine_format::ToEngineFormat;
 use crate::metadata::metadata_of;
 use crate::read_gate::DeckBusy;
+use crate::song_file::open_song_file;
 use crate::source::{Source, packet_error};
 use crate::{ENGINE_SAMPLE_RATE, LoadError, Metadata, ReadGate, SeekPoints};
 
@@ -26,9 +26,10 @@ const RING_FRAMES: usize = 480_000;
 
 const DECK_THREAD: &str = "deck";
 const SONG_THREAD: &str = "deck-song";
-/// A read that hangs can't be stopped. The deck runs one load at a time, and leaves a read it no
-/// longer waits for to end when it does: that of a load a newer one replaced or that gave up, and
-/// that of a song that left the deck. It starts no load while this many of them still hang.
+/// The deck runs one load at a time. A load that a newer one replaced or that gave up stops, and
+/// on Linux so does its read when it waits on a named pipe. A read at a drive or share that doesn't
+/// answer can't be stopped: the deck leaves it to end when it does, like the read of a song that
+/// left the deck. It starts no load while this many of them still hang.
 const MAX_ABANDONED_READS: usize = 16;
 /// A load that is not ready after this fails: its file hangs, such as on a share that went away.
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
@@ -81,7 +82,9 @@ pub enum SeekMode {
     Coarse,
 }
 
-type Opener = Arc<dyn Fn(&Path) -> io::Result<Box<dyn MediaSource>> + Send + Sync>;
+/// Opens the file of a load. The flag is set once the load is cancelled.
+type Opener =
+    Arc<dyn Fn(&Path, &Arc<AtomicBool>) -> io::Result<Box<dyn MediaSource>> + Send + Sync>;
 
 /// What the limit of a load goes by. The tests have one that they move by hand.
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
@@ -163,11 +166,7 @@ impl Deck {
 
     /// Like [`Deck::new`], with another clock for the limit of a load.
     pub fn with_clock(read_gate: Arc<ReadGate>, clock: Clock) -> io::Result<(Deck, DeckOutput)> {
-        Deck::with_opener(
-            read_gate,
-            Arc::new(|path| Ok(Box::new(File::open(path)?))),
-            clock,
-        )
+        Deck::with_opener(read_gate, Arc::new(open_song_file), clock)
     }
 
     fn with_opener(
@@ -435,6 +434,8 @@ impl DeckOutput {
 /// What the thread of a song reads and decodes.
 struct SongFile {
     path: PathBuf,
+    /// That of the load, for the opens of the file after it.
+    cancelled: Arc<AtomicBool>,
     seek_points: Option<Arc<SeekPoints>>,
     source: Source,
     converter: ToEngineFormat,
@@ -474,7 +475,7 @@ impl SongFile {
         if mode == SeekMode::Exact
             && let Some(seek_points) = &self.seek_points
             && let Some(point) = self.source.seek_point_before(seek_points, position)
-            && let Ok(media) = opener(&self.path)
+            && let Ok(media) = opener(&self.path, &self.cancelled)
             && self.source.seek_from_point(position, point, media).is_ok()
         {
             return Ok(());
@@ -493,7 +494,7 @@ impl SongFile {
         // Symphonia's MP4 reader can't seek once it has read to the end of the file, so a seek
         // after the end opens the file again.
         if self.decoded_all {
-            match open(opener, &self.path) {
+            match open(opener, &self.path, &self.cancelled) {
                 Ok(source) => self.source = source,
                 Err(_) => return (Vec::new(), position),
             }
@@ -1002,17 +1003,18 @@ type Started<T> = (T, Vec<f32>, Option<Metadata>);
 fn decode_start(
     opener: &Opener,
     load: Load,
-    cancelled: &AtomicBool,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<Option<Started<SongFile>>, LoadError> {
     let metadata = load
         .with_metadata
-        .then(|| metadata_of(&load.path, opener(&load.path)));
+        .then(|| metadata_of(&load.path, opener(&load.path, cancelled)));
     if cancelled.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let source = open(opener, &load.path)?;
+    let source = open(opener, &load.path, cancelled)?;
     let mut song = SongFile {
         path: load.path,
+        cancelled: Arc::clone(cancelled),
         seek_points: load.seek_points,
         converter: ToEngineFormat::new(source.sample_rate),
         source,
@@ -1031,14 +1033,15 @@ fn decode_start(
     Ok(Some((song, first, metadata)))
 }
 
-fn open(opener: &Opener, path: &Path) -> Result<Source, LoadError> {
-    let media = opener(path).map_err(|err| LoadError::Io(err.kind()))?;
+fn open(opener: &Opener, path: &Path, cancelled: &Arc<AtomicBool>) -> Result<Source, LoadError> {
+    let media = opener(path, cancelled).map_err(|err| LoadError::Io(err.kind()))?;
     let extension = path.extension().and_then(|extension| extension.to_str());
     Source::open(media, extension)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
     use std::sync::Mutex;
 
@@ -1079,7 +1082,7 @@ mod tests {
     ) -> (Deck, DeckOutput) {
         Deck::with_opener(
             Arc::new(ReadGate::new()),
-            Arc::new(opener),
+            Arc::new(move |path, _| opener(path)),
             Arc::new(Instant::now),
         )
         .unwrap()
@@ -1205,7 +1208,7 @@ mod tests {
         let stalled = Arc::clone(stalled);
         let (deck, mut output) = Deck::with_opener(
             read_gate,
-            Arc::new(move |path| {
+            Arc::new(move |path, _| {
                 let file = File::open(path)?;
                 let stalled = Arc::clone(&stalled);
                 let waiting = Arc::default();
@@ -1280,7 +1283,7 @@ mod tests {
         let hang = Hang::new();
         let stalled = Arc::clone(&hang.stalled);
         let waiting = Arc::clone(&hang.waiting);
-        let opener: Opener = Arc::new(move |path| {
+        let opener: Opener = Arc::new(move |path, _| {
             let file = File::open(path)?;
             let name = path.file_name().unwrap().to_string_lossy();
             if name.starts_with("hung") {
@@ -1511,7 +1514,7 @@ mod tests {
         let (opening, opened) = mpsc::channel();
         let (deck, mut output) = Deck::with_opener(
             Arc::clone(&read_gate),
-            Arc::new(move |path| {
+            Arc::new(move |path, _| {
                 opening.send(()).unwrap();
                 let file = File::open(path)?;
                 let delay = Duration::from_millis(5);
@@ -1760,6 +1763,72 @@ mod tests {
         assert!(deck.is_buffering());
     }
 
+    /// The deck with the opener of the app, and a named pipe that nothing writes to yet.
+    #[cfg(target_os = "linux")]
+    fn deck_with_a_pipe(directory: &Path, clock: Clock) -> (Deck, DeckOutput, PathBuf) {
+        let pipe = directory.join("pipe.wav");
+        let mkfifo = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(mkfifo.unwrap().success());
+        let (deck, output) = Deck::with_clock(Arc::new(ReadGate::new()), clock).unwrap();
+        (deck, output, pipe)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_load_that_waits_on_a_pipe_stops_and_frees_its_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
+        let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), Arc::new(Instant::now));
+        let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
+        deck.load_with_metadata(&pipe);
+        wait_until(|| load_threads() == 1, "the load of the pipe never started");
+
+        let fine_load = deck.load(&fine);
+
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { load_id, .. } if load_id == fine_load
+        ));
+        wait_until(|| load_threads() == 0, "the read of the pipe still waits");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_load_that_waits_on_a_pipe_and_gives_up_stops_and_frees_its_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let hang = Hang::new();
+        let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), hang.clock());
+        let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
+        let pipe_load = deck.load(&pipe);
+        wait_until(|| load_threads() == 1, "the load of the pipe never started");
+
+        hang.pass(LOAD_LIMIT);
+
+        assert_eq!(next_event(&deck, &mut output), gave_up(pipe_load, &pipe));
+        wait_until(|| load_threads() == 0, "the read of the pipe still waits");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_load_of_a_pipe_waits_for_what_its_writer_sends() {
+        let directory = tempfile::tempdir().unwrap();
+        let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), Arc::new(Instant::now));
+        let pipe_load = deck.load(&pipe);
+        let waited_until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < waited_until {
+            output.sync();
+            assert!(deck.events().try_recv().is_err(), "no wait for the writer");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        std::fs::write(&pipe, b"no audio in here").unwrap();
+
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::LoadFailed { load_id, .. } if load_id == pipe_load
+        ));
+    }
+
     #[test]
     fn a_load_replaces_the_one_that_hangs_also_while_three_replaced_reads_hang() {
         let directory = tempfile::tempdir().unwrap();
@@ -1977,7 +2046,7 @@ mod tests {
         let waiting = Arc::clone(&hang.waiting);
         let (deck, mut output) = Deck::with_opener(
             Arc::new(ReadGate::new()),
-            Arc::new(move |path| {
+            Arc::new(move |path, _| {
                 waiting.fetch_add(1, Ordering::Relaxed);
                 let _ = may_go_on.lock().unwrap().recv();
                 Ok(Box::new(File::open(path)?))

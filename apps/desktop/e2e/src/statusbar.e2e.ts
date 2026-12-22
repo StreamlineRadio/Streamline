@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
-import { crowded, moved, placements, slotText, type Placement } from './status-bar.ts';
+import {
+	crowded,
+	moved,
+	placements,
+	STATUS_BAR_SLOTS,
+	slotText,
+	type Placement
+} from './status-bar.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -62,7 +69,7 @@ describe('the status bar of the real app', () => {
 		const before = await placements(app);
 
 		const after = await app.ui.executeScript<Placement[][]>(`
-			const measure = () => [...document.querySelectorAll('[data-slot]')].map((element) => {
+			const measure = () => [...document.querySelectorAll(${JSON.stringify(STATUS_BAR_SLOTS)})].map((element) => {
 				const { x, y, width, height } = element.getBoundingClientRect();
 				return { slot: element.dataset.slot, x, y, width, height };
 			});
@@ -92,7 +99,7 @@ describe('the status bar of the real app', () => {
 			const label = document.querySelector('[data-slot="on-air-label"]');
 			label.textContent = 'ON AIR';
 			label.classList.add('font-bold');
-			return [...document.querySelectorAll('[data-slot]')].map((element) => {
+			return [...document.querySelectorAll(${JSON.stringify(STATUS_BAR_SLOTS)})].map((element) => {
 				const { x, y, width, height } = element.getBoundingClientRect();
 				return { slot: element.dataset.slot, x, y, width, height };
 			});
@@ -154,7 +161,7 @@ for (const language of LANGUAGES) {
 				slot('warning').innerHTML = state.warning
 					? '<button type="button" class="rounded-sm text-warning-400"><svg viewBox="0 0 512 512" width="12" height="12" fill="currentColor"><path d="M256 0 512 480H0Z"/></svg></button>'
 					: '';
-				return [...document.querySelectorAll('[data-slot]')].map((element) => {
+				return [...document.querySelectorAll(${JSON.stringify(STATUS_BAR_SLOTS)})].map((element) => {
 					const { x, y, width, height } = element.getBoundingClientRect();
 					return { slot: element.dataset.slot, x, y, width, height };
 				});

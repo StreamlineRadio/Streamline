@@ -62,8 +62,8 @@ export const commands = {
 	/** The layout with its module windows. `null` when there is no such layout. */
 	layoutLoad: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_load", { layoutId }, options),
 	/**
-	 * The layout the app restored at startup, or the last one saved as active. `null` on a first
-	 * run, before the first layout is saved.
+	 * The layout the app restored at startup, or the last one saved as active. A first run starts
+	 * with the first-run layout. `null` when no layout is active.
 	 */
 	layoutActive: (options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_active", undefined, options),
 	/** Saves the layout and replaces its module windows. An active layout becomes the active one. */
@@ -77,6 +77,18 @@ export const commands = {
 	layoutExport: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("layout_export", { layoutId }, options),
 	/** Reads an exported layout. The copy has new ids and is not saved yet. */
 	layoutImport: (json: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout>("layout_import", { json }, options),
+	/**
+	 * The output devices of the audio host in use. The null backend has none. Call it again to
+	 * refresh: the host tells nobody when a device comes or goes.
+	 */
+	outputDevices: (options?: InvokeOptions) => __TAURI_INVOKE<OutputDeviceView[]>("output_devices", undefined, options),
+	/**
+	 * Plays the output on the device with this id, from `output_devices`, and makes it the clock.
+	 * The next start opens it again. When it doesn't open, the output stays as it was.
+	 */
+	outputSelect: (deviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_select", { deviceId }, options),
+	/** Linear gain, from 0 to 1. Only the device gets it: the encoders don't. */
+	outputSetVolume: (volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_set_volume", { volume }, options),
 	/**
 	 * A page of All media, `PAGE_SIZE` items from `offset` on. With search text, the items that
 	 * have every word of it in their title, artist, album or path, in the order of the list.
@@ -299,6 +311,11 @@ export type EncoderStatusView_Deserialize = {
 	 *  stream is live again.
 	 */
 	lastError?: EncoderFailure | null,
+	/**
+	 *  Whether the stream was live at any point since the encoder started. A server that answers
+	 *  "mount in use" to a stream that was live still holds its old connection.
+	 */
+	hasBeenLive: boolean,
 	/**  Encoded bytes, including any that were dropped later. */
 	bytes: number,
 	secondsEncoded: number,
@@ -324,6 +341,11 @@ export type EncoderStatusView_Serialize = {
 	 *  stream is live again.
 	 */
 	lastError: EncoderFailure | null,
+	/**
+	 *  Whether the stream was live at any point since the encoder started. A server that answers
+	 *  "mount in use" to a stream that was live still holds its old connection.
+	 */
+	hasBeenLive: boolean,
 	/**  Encoded bytes, including any that were dropped later. */
 	bytes: number,
 	secondsEncoded: number,
@@ -529,6 +551,10 @@ export type LiveValue = {
 export type ModuleInstance = {
 	id: string,
 	moduleId: string,
+	/**
+	 *  The title the user or an imported layout gave the window. Empty when it has none: the
+	 *  window then shows the name of its module, in the language of the app.
+	 */
 	title: string,
 	x: number,
 	y: number,
@@ -591,6 +617,29 @@ export type OsInfo = {
 	arch: string,
 };
 
+export type OutputDeviceView = {
+	/**  Pass it to `output_select`. */
+	id: string,
+	name: string,
+	/**  The device the output opens when none was picked. */
+	isDefault: boolean,
+};
+
+export type OutputError = 
+/**  The app runs without an audio engine. */
+{ kind: "noEngine" } | 
+/**  The device isn't there. */
+{ kind: "notFound" } | 
+/**  The device can't play 48 kHz stereo. */
+{ kind: "unsupported" } | 
+/**  The device or the audio host failed. */
+{ kind: "failed"; message: string } | 
+/**
+ *  The output plays on the device, but the choice wasn't stored, so the next start doesn't
+ *  open it.
+ */
+{ kind: "notSaved"; message: string } | { kind: "invalid"; message: string };
+
 export type PathProblem = 
 /**
  *  Not one of the paths of the last pick or the last drop. It says nothing of whether the path
@@ -652,6 +701,13 @@ export type SettingKey =
 "audio.bufferFrames" | 
 /**  The audio host on Linux, one of the [`AudioHost`] values. */
 "audio.host" | 
+/**
+ *  The id of the device the Local Output plays on, as the user picked it. Unset until they
+ *  pick one: the output then opens the default device of the audio host. Read-only here.
+ */
+"audio.outputDevice" | 
+/**  The volume of the Local Output, as linear gain from 0 to 1. Read-only here. */
+"audio.outputVolume" | 
 /**
  *  `true` once the user opted in to the local file for stream passwords, `false` once they
  *  picked "Don't save". Unset until they're asked. Read-only here.

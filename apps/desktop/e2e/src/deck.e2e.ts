@@ -140,7 +140,7 @@ describe('the deck in the app', () => {
 					}
 				}
 			});
-			await app.ui.executeScript('location.reload(); return null;');
+			await app.ui.reload();
 			await waitUntil(
 				'the deck window',
 				async () => (await text('deck-duration')) !== '',
@@ -620,6 +620,7 @@ describe('the messages in the deck window', () => {
 			};
 			return {
 				title: place('[data-testid="deck-title"]'),
+				loadingLine: place('[data-testid="deck-loading-next"]'),
 				position: place('[data-testid="deck-position"]'),
 				duration: place('[data-testid="deck-duration"]'),
 				remaining: place('[data-testid="deck-remaining"]'),
@@ -729,6 +730,18 @@ describe('the messages in the deck window', () => {
 			selector
 		);
 
+	/** Whether the spinner turns in the line, within the height the line has. */
+	const spinsWithin = (selector: string) =>
+		app.ui.executeScript<boolean>(
+			`const line = document.querySelector(arguments[0]);
+			const spinner = line.querySelector('[data-testid="deck-spinner"]');
+			if (spinner === null) return false;
+			const outer = line.getBoundingClientRect();
+			const inner = spinner.getBoundingClientRect();
+			return inner.height > 0 && inner.top >= outer.top && inner.bottom <= outer.bottom;`,
+			selector
+		);
+
 	/** Whether the element is in sight: nothing covers its middle, and no scroll hides it. */
 	const isInSight = (selector: string) =>
 		app.ui.executeScript<boolean>(
@@ -822,6 +835,7 @@ describe('the messages in the deck window', () => {
 				);
 				// At 200x150 the deck has no room left for the line, which folds to nothing.
 				assert.equal(await isInSight(LOADING_LINE), height > 150, 'where the line is');
+				assert.equal(await spinsWithin(LOADING_LINE), height > 150, 'where the spinner is');
 				assert.equal(await currentTitle(), 'steady');
 				assert.deepEqual(await deckPlaces(), before, 'while the next file loads');
 
@@ -848,6 +862,7 @@ describe('the messages in the deck window', () => {
 			await loadFile(hung, false);
 			const title = '[data-testid="deck-title"]';
 			await waitUntil('the title', async () => (await textOf(title)) === 'Loading hung.wav');
+			assert.ok(await spinsWithin(title), 'the spinner turns within the title');
 			assert.deepEqual(await deckPlaces(), before, 'while the file loads');
 
 			await endTheHang(hung);

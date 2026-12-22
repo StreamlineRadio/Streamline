@@ -4,6 +4,7 @@ import { createRawSnippet, tick } from 'svelte';
 import { toStore } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
+import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { WindowGestures } from './interact-window';
 import WindowManager from './WindowManager.svelte';
 
@@ -102,6 +103,7 @@ describe('WindowManager', () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
+		overwriteGetLocale(() => 'en');
 	});
 
 	describe('showing the windows', () => {
@@ -111,6 +113,22 @@ describe('WindowManager', () => {
 
 			expect(await windowTitled('Window a')).toHaveTextContent('Window a');
 			expect(await windowTitled('Window b')).toHaveTextContent('Window b');
+		});
+
+		it('shows the name of the module, in the language of the app, for a window with no title', async () => {
+			activeLayout(
+				instance('a', { moduleId: 'library', title: '' }),
+				instance('b', { moduleId: 'deck', title: 'Studio deck' })
+			);
+			const english = render(WindowManager);
+
+			expect(await windowTitled('Library')).toHaveTextContent('Library');
+			english.unmount();
+			overwriteGetLocale(() => 'nl');
+			render(WindowManager);
+
+			expect(await windowTitled('Bibliotheek')).toHaveTextContent('Bibliotheek');
+			expect(await windowTitled('Studio deck')).toHaveTextContent('Studio deck');
 		});
 
 		it('shows no window on a first run, when there is no active layout', async () => {

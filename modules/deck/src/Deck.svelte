@@ -250,10 +250,11 @@
 			<div class="flex min-w-0 items-start gap-2">
 				<div class="min-w-0 flex-1">
 					<div class="truncate text-sm leading-tight font-semibold" data-testid="deck-title">
-						{song?.title ??
-							(shownLoadingFile === null
-								? m.deck_empty()
-								: m.deck_loading({ file: shownLoadingFile }))}
+						{#if song === null && shownLoadingFile !== null}
+							{@render spinner()}{m.deck_loading({ file: shownLoadingFile })}
+						{:else}
+							{song?.title ?? m.deck_empty()}
+						{/if}
 					</div>
 					<div class="truncate text-xs leading-tight text-primary-300">
 						<!-- A plain space would collapse, and take the line with it. -->
@@ -314,9 +315,11 @@
 				class="truncate text-[0.6rem] leading-tight text-primary-300"
 				data-testid="deck-loading-next"
 			>
-				{song !== null && shownLoadingFile !== null
-					? m.deck_loading_next({ file: shownLoadingFile })
-					: '\u00a0'}
+				{#if song !== null && shownLoadingFile !== null}
+					{@render spinner()}{m.deck_loading_next({ file: shownLoadingFile })}
+				{:else}
+					&nbsp;
+				{/if}
 			</div>
 		</div>
 
@@ -364,6 +367,15 @@
 		</div>
 	</div>
 {/if}
+
+<!-- Smaller than the text, so its line keeps its height. -->
+{#snippet spinner()}
+	<span
+		aria-hidden="true"
+		data-testid="deck-spinner"
+		class="mr-1 inline-block size-[0.75em] animate-spin rounded-full border border-current border-t-transparent motion-reduce:animate-none"
+	></span>
+{/snippet}
 
 {#snippet time(label: string, value: string, testId: string, valueClass: string)}
 	<div class="flex flex-col items-center">

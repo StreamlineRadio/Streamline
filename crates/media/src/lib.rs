@@ -8,6 +8,7 @@ mod metadata;
 mod peaks;
 mod read_gate;
 mod seek_points;
+mod song_file;
 mod source;
 
 pub use analysis::{Analysis, AnalysisError, analyze, read_seek_points};

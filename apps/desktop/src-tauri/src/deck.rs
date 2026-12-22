@@ -15,8 +15,9 @@ use specta::Type;
 use streamline_audio::player::{MAX_VOLUME, PlayerHandle};
 use streamline_audio::playhead::DECK_INTERFACE;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::{Connection, songs};
-use streamline_media::{Deck, DeckEvent, DeckOutput, ReadGate, SeekMode, SeekPoints};
+use streamline_media::{Deck, DeckEvent, DeckOutput, LoadError, ReadGate, SeekMode, SeekPoints};
 use tauri::State;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -32,6 +33,8 @@ const PUMP_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_FADE_MS: u32 = 60_000;
 /// Song ids are 32 hex digits.
 const MAX_SONG_ID_LENGTH: usize = 64;
+/// The toast when the deck refuses loads until a read that hangs ends.
+const TOO_MANY_HANGING: &str = "deck_too_many_hanging";
 
 #[derive(Debug, PartialEq, Serialize, Type)]
 #[serde(
@@ -224,6 +227,7 @@ struct LoadedSong {
 
 pub struct DeckControl {
     store: Arc<Store>,
+    toasts: Arc<Toasts>,
     player: Arc<PlayerHandle>,
     library: Mutex<Connection>,
     cache_dir: PathBuf,
@@ -355,22 +359,25 @@ impl DeckControl {
     /// `cache_dir` holds the seek points of the analysed songs. The engine plays `player()`.
     pub fn new(
         store: Arc<Store>,
+        toasts: Arc<Toasts>,
         library: Connection,
         cache_dir: PathBuf,
         read_gate: Arc<ReadGate>,
     ) -> io::Result<Self> {
         let deck = Deck::new(read_gate)?;
-        Ok(Self::with_deck(store, library, cache_dir, deck))
+        Ok(Self::with_deck(store, toasts, library, cache_dir, deck))
     }
 
     fn with_deck(
         store: Arc<Store>,
+        toasts: Arc<Toasts>,
         library: Connection,
         cache_dir: PathBuf,
         (deck, output): (Deck, DeckOutput),
     ) -> Self {
         Self {
             store,
+            toasts,
             player: Arc::new(PlayerHandle::new(output)),
             library: Mutex::new(library),
             cache_dir,
@@ -586,6 +593,11 @@ impl DeckControl {
                 reason,
             } => {
                 answered(&mut inner.loads, load_id);
+                // Besides the deck's own message: no song loads now, also one from the library
+                // with no deck window open.
+                if reason == LoadError::Busy {
+                    self.toasts.raise(Toast::warning(TOO_MANY_HANGING));
+                }
                 self.play_if_loads_failed(inner);
                 // An earlier load may just have put its song in. It goes out first, so it doesn't
                 // pass for a song that came after the failure.
@@ -798,6 +810,10 @@ mod tests {
         }
 
         fn with_clock(clock: Clock) -> Self {
+            Self::with_media_deck(Deck::with_clock(Arc::new(ReadGate::new()), clock).unwrap())
+        }
+
+        fn with_media_deck(media_deck: (Deck, DeckOutput)) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let store = Arc::new(Store::new(1));
             let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
@@ -809,9 +825,10 @@ mod tests {
                 .unwrap();
             let deck = Arc::new(DeckControl::with_deck(
                 Arc::clone(&store),
+                Arc::clone(&toasts),
                 streamline_db::open(&directory.path().join("streamline.db")).unwrap(),
                 directory.path().join("cache"),
-                Deck::with_clock(Arc::new(ReadGate::new()), clock).unwrap(),
+                media_deck,
             ));
             let engine = audio::start(
                 Ok(Backend::Null),
@@ -870,6 +887,14 @@ mod tests {
                 StoreMessage::Snapshot { entries, .. } => entries,
                 other => panic!("expected a snapshot, got {other:?}"),
             }
+        }
+
+        fn open_toasts(&self) -> Value {
+            self.entries()
+                .into_iter()
+                .find(|entry| entry.interface == toasts::INTERFACE)
+                .map(|entry| entry.state["open"].clone())
+                .unwrap()
         }
 
         fn state(&self) -> Map<String, Value> {
@@ -1161,9 +1186,30 @@ mod tests {
     /// Windows has no named pipes in the file system, so the tests of the deck itself cover it.
     #[cfg(unix)]
     mod hung_drops {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::mpsc;
 
         use super::*;
+
+        /// A clock that stands still until the returned flag is set. From then on each reading is
+        /// the limit of a load later than the one before, so a load hits its limit also when the
+        /// deck reads its start after the flag was set.
+        fn limit_clock() -> (Clock, Arc<AtomicBool>) {
+            let limit_passed = Arc::new(AtomicBool::new(false));
+            let readings_past_the_flag = AtomicU32::new(1);
+            let start = Instant::now();
+            let clock: Clock = Arc::new({
+                let limit_passed = Arc::clone(&limit_passed);
+                move || match limit_passed.load(Ordering::Relaxed) {
+                    true => {
+                        let readings = readings_past_the_flag.fetch_add(1, Ordering::Relaxed);
+                        start + Duration::from_secs(10) * readings
+                    }
+                    false => start,
+                }
+            });
+            (clock, limit_passed)
+        }
 
         /// A deck whose loads all hit their limit once `give_up` is called, and a file that hangs: a
         /// named pipe that nothing writes to.
@@ -1175,15 +1221,8 @@ mod tests {
 
         impl HungDrop {
             fn new() -> Self {
-                let limit_passed = Arc::new(AtomicBool::new(false));
-                let start = Instant::now();
-                let rig = Rig::with_clock(Arc::new({
-                    let limit_passed = Arc::clone(&limit_passed);
-                    move || match limit_passed.load(Ordering::Relaxed) {
-                        true => start + Duration::from_secs(10),
-                        false => start,
-                    }
-                }));
+                let (clock, limit_passed) = limit_clock();
+                let rig = Rig::with_clock(clock);
                 let file = rig.directory.path().join("hung.wav");
                 let mkfifo = std::process::Command::new("mkfifo").arg(&file).status();
                 assert!(mkfifo.unwrap().success());
@@ -1220,6 +1259,19 @@ mod tests {
             fn wait_until_loading(&self, file: &str) -> Map<String, Value> {
                 self.rig
                     .wait_for(file, |state| state["loadingFile"] == file)
+            }
+
+            /// Writes `bytes` to the reads that wait on the file. False when none waits.
+            fn write_to_waiting_reads(&self, bytes: &[u8]) -> bool {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+
+                // A plain open would wait for a read.
+                let writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&self.file);
+                writer.is_ok_and(|mut writer| writer.write_all(bytes).is_ok())
             }
         }
 
@@ -1268,29 +1320,53 @@ mod tests {
             );
         }
 
-        #[test]
-        fn a_drop_while_three_loads_hang_is_refused_with_why() {
-            let hung = HungDrop::new();
-            // A drop that comes before the deck started the one before it takes that one's place,
-            // so it can take more than four drops for three to hang.
-            let mut drops = 0;
-            let refusal = loop {
-                assert!(drops < 20, "the deck never refused the file");
-                hung.rig.drop_file(&hung.file, false).unwrap();
-                drops += 1;
-                let events = hung.rig.events_within(Duration::from_millis(100));
-                if let Some((_, payload)) =
-                    events.into_iter().find(|(event, _)| event == "loadFailed")
-                {
-                    break payload;
-                }
-            };
+        /// Drops the file that hangs, and waits a moment, so the deck has started its load before
+        /// the next drop replaces it.
+        fn drop_and_let_it_hang(hung: &HungDrop) {
+            hung.rig.drop_file(&hung.file, false).unwrap();
+            let events = hung.rig.events_within(Duration::from_millis(100));
+            assert!(events.is_empty(), "{events:?}");
+        }
 
-            assert!(drops >= 4, "refused after {drops} drops");
-            assert_eq!(refusal, json!({"reason": "busy", "file": "hung.wav"}));
-            assert_eq!(hung.rig.state()["loadingFile"], Value::Null);
-            // Ends the reads that hang.
-            std::fs::write(&hung.file, b"").unwrap();
+        #[test]
+        fn a_song_dropped_after_three_drops_that_hang_loads_at_once() {
+            let hung = HungDrop::new();
+            for _ in 0..3 {
+                drop_and_let_it_hang(&hung);
+            }
+
+            hung.rig.drop_file(&fixture("wav.wav"), false).unwrap();
+
+            let state = hung.rig.wait_until_loaded("wav");
+            assert_eq!(state["loadingFile"], Value::Null);
+            hung.write_to_waiting_reads(b"");
+        }
+
+        #[test]
+        fn a_drop_replaces_the_one_that_hangs_whose_late_read_changes_nothing() {
+            let hung = HungDrop::new();
+            let other = hung.another("other.wav");
+            drop_and_let_it_hang(&hung);
+
+            hung.rig.drop_file(&other, false).unwrap();
+            hung.wait_until_loading("other.wav");
+            // Ends the read of the first drop, where it still waits.
+            hung.write_to_waiting_reads(b"no audio in here");
+
+            let events = hung.rig.events_within(Duration::from_millis(200));
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(hung.rig.state()["loadingFile"], "other.wav");
+            // On Linux the read stops by itself, which leaves no read on the pipe.
+            #[cfg(target_os = "linux")]
+            hung.rig
+                .wait_for("the read of the first drop to stop", |_| {
+                    !hung.write_to_waiting_reads(b"")
+                });
+            hung.limit_passed.store(true, Ordering::Relaxed);
+            assert_eq!(
+                hung.rig.wait_for_event("loadFailed"),
+                json!({"reason": "unreadable", "file": "other.wav"})
+            );
         }
 
         #[test]
@@ -1352,19 +1428,41 @@ mod tests {
 
         #[test]
         fn tags_that_are_read_after_the_drop_gave_up_change_nothing() {
-            let hung = HungDrop::new();
-            hung.rig.drop_file(&fixture("wav.wav"), false).unwrap();
-            hung.rig.wait_until_loaded("wav");
-            let before = hung.rig.state();
-            hung.drop_it(false);
-            hung.give_up();
+            // The open of `late.wav` waits for the test, also once the load gave up, like one on a
+            // share that doesn't answer. A pipe can't stand in: the tags of a pipe are never read.
+            let (let_it_open, may_open) = mpsc::channel::<()>();
+            let may_open = Mutex::new(may_open);
+            let (report_open, opening) = mpsc::channel();
+            let (clock, limit_passed) = limit_clock();
+            let hold_late_file = move |path: &Path| {
+                if path.ends_with("late.wav") {
+                    let _ = may_open.lock().unwrap().recv();
+                    let _ = report_open.send(());
+                }
+            };
+            let rig = Rig::with_media_deck(
+                Deck::with_open_hook(Arc::new(ReadGate::new()), clock, hold_late_file).unwrap(),
+            );
+            let late = rig.directory.path().join("late.wav");
+            std::fs::copy(fixture("wav.wav"), &late).unwrap();
+            rig.drop_file(&fixture("wav.wav"), false).unwrap();
+            rig.wait_until_loaded("wav");
+            let before = rig.state();
+            rig.drop_file(&late, false).unwrap();
+            rig.wait_for("the load", |state| state["isReady"] == false);
+            limit_passed.store(true, Ordering::Relaxed);
+            assert_eq!(
+                rig.wait_for_event("loadFailed"),
+                json!({"reason": "unreadable", "file": "late.wav"})
+            );
 
-            // Waits until the read that hangs takes it, and ends that read.
-            std::fs::write(&hung.file, b"no audio in here").unwrap();
+            // The file opens now, and its tags are read.
+            let_it_open.send(()).unwrap();
+            opening.recv_timeout(WAIT).unwrap();
 
-            let events = hung.rig.events_within(Duration::from_millis(200));
+            let events = rig.events_within(Duration::from_millis(200));
             assert!(events.is_empty(), "{events:?}");
-            assert_eq!(hung.rig.state(), before);
+            assert_eq!(rig.state(), before);
         }
     }
 
@@ -1989,12 +2087,41 @@ mod tests {
         let state = rig.state();
         assert_eq!(state["currentSong"]["title"], "wav");
         assert_eq!(state["isReady"], true);
-        let open_toasts = rig
-            .entries()
-            .into_iter()
-            .find(|entry| entry.interface == toasts::INTERFACE)
-            .map(|entry| entry.state["open"].clone());
-        assert_eq!(open_toasts, Some(json!([])));
+        assert_eq!(rig.open_toasts(), json!([]));
+    }
+
+    #[test]
+    fn a_load_refused_for_reads_that_hang_is_said_in_the_deck_and_in_a_toast_of_the_app() {
+        let rig = Rig::new();
+
+        rig.deck.take_in(
+            &mut rig.deck.lock(),
+            DeckEvent::LoadFailed {
+                load_id: 1,
+                path: "song.wav".into(),
+                reason: LoadError::Busy,
+            },
+        );
+
+        assert_eq!(
+            rig.wait_for_event("loadFailed"),
+            json!({"reason": "busy", "file": "song.wav"})
+        );
+        let open = rig.open_toasts();
+        assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
+        assert_eq!(open[0]["kind"], "warning");
+        assert_eq!(open[0]["messageKey"], "deck_too_many_hanging");
+    }
+
+    #[test]
+    fn the_toast_for_reads_that_hang_has_its_text_in_every_language() {
+        for messages in [
+            include_str!("../../ui/messages/en.json"),
+            include_str!("../../ui/messages/nl.json"),
+        ] {
+            let messages: Value = serde_json::from_str(messages).unwrap();
+            assert!(messages["deck_too_many_hanging"].is_string());
+        }
     }
 
     #[test]

@@ -3,8 +3,15 @@
 
 	const FLOOR_DB = -60;
 
-	/** The level of each channel, linear: 0 is silence and 1 is full scale. */
-	let { levels }: { levels: readonly [left: number, right: number] } = $props();
+	let {
+		levels,
+		label = m.status_bar_master_level()
+	}: {
+		/** The level of each channel, linear: 0 is silence and 1 is full scale. */
+		levels: readonly [left: number, right: number];
+		/** The name a screen reader gives it. */
+		label?: string;
+	} = $props();
 
 	const toDb = (linear: number) =>
 		linear > 0 ? Math.min(0, Math.max(FLOOR_DB, 20 * Math.log10(linear))) : FLOOR_DB;
@@ -14,7 +21,7 @@
 
 <div
 	role="meter"
-	aria-label={m.status_bar_master_level()}
+	aria-label={label}
 	aria-valuemin={FLOOR_DB}
 	aria-valuemax={0}
 	aria-valuenow={loudestDb}

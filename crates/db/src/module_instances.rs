@@ -14,6 +14,8 @@ use crate::Error;
 pub struct ModuleInstance {
     pub id: String,
     pub module_id: String,
+    /// The title the user or an imported layout gave the window. Empty when it has none: the
+    /// window then shows the name of its module, in the language of the app.
     pub title: String,
     #[specta(type = Number)]
     pub x: f64,

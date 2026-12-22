@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Adds `Deck::with_open_hook`, which lets a test hold up the opens of a deck as a share that doesn't answer does. The
+# tests turn it on through their dev-dependency on this crate, and the app never does.
+test-hooks = []
+
 [lints]
 workspace = true
 
@@ -32,6 +37,12 @@ symphonia = { version = "0.6.1", default-features = false, features = [
     "wav",
 ] }
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["event", "fs"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # Tests count allocations on real-time paths instead of aborting.

@@ -3,7 +3,7 @@
 
 	interface Props {
 		label: string;
-		/** Shown under the input, which should then set `aria-invalid`. */
+		/** Shown beside the label, which should then set `aria-invalid`. It never takes more room than that line. */
 		error?: string;
 		children: Snippet;
 	}
@@ -11,9 +11,11 @@
 </script>
 
 <label class="flex flex-col gap-1">
-	<span class="form-field-label">{label}</span>
+	<span class="flex h-4 items-center justify-between gap-2">
+		<span class="shrink-0 form-field-label">{label}</span>
+		<span data-slot="error" title={error} class="min-w-0 truncate text-xs text-danger-300">
+			{error}
+		</span>
+	</span>
 	{@render children()}
-	{#if error}
-		<span class="text-xs text-danger-300">{error}</span>
-	{/if}
 </label>

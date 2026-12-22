@@ -1,9 +1,8 @@
-use std::net::TcpListener as StdTcpListener;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
@@ -36,22 +35,18 @@ pub struct Server {
     task: JoinHandle<()>,
 }
 
-/// A port that nothing listens on, until a [`Server`] starts on it.
-pub fn free_port() -> u16 {
-    StdTcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 impl Server {
     pub async fn start(steps: Vec<Step>) -> Self {
-        Self::start_on(0, steps).await
+        Self::serve(TcpListener::bind("127.0.0.1:0").await.unwrap(), steps)
     }
 
-    pub async fn start_on(port: u16, steps: Vec<Step>) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    /// Starts on the socket of a [`closed_port`](crate::ports::closed_port), which refused every
+    /// connection until now.
+    pub fn start_on(closed_socket: TcpSocket, steps: Vec<Step>) -> Self {
+        Self::serve(closed_socket.listen(1024).unwrap(), steps)
+    }
+
+    fn serve(listener: TcpListener, steps: Vec<Step>) -> Self {
         let port = listener.local_addr().unwrap().port();
         let connections = Arc::new(Mutex::new(Vec::new()));
         let accepted = Arc::clone(&connections);

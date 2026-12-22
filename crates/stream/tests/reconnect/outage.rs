@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use streamline_encode::EncoderState;
 use streamline_stream::{StreamError, StreamState};
 
-use crate::server::{Server, Step, free_port};
+use crate::ports::closed_port;
+use crate::server::{Server, Step};
 use crate::support::{
     FRAME_NUMBERS_KBPS, FrameNumbers, PASSWORD, Source, assert_the_encoder_runs_on, eventually,
     frame_numbers, icecast_config, spawn_stream, statuses, times_in,
@@ -19,7 +20,7 @@ async fn the_encoder_keeps_running_through_an_outage() {
     let frames_encoded = Arc::clone(&source.frames_encoded);
     let encoder_status = Arc::clone(&source.status);
     let feeder = source.feed_continuously(0.2);
-    let port = free_port();
+    let (closed_socket, port) = closed_port();
     let (stream, recorded) = spawn_stream(
         icecast_config(port, "/live", PASSWORD, FRAME_NUMBERS_KBPS),
         reader,
@@ -38,7 +39,7 @@ async fn the_encoder_keeps_running_through_an_outage() {
     })
     .await;
     assert_eq!(times_in(&recorded, StreamState::Live), 0);
-    let server = Server::start_on(port, vec![Step::Accept(None)]).await;
+    let server = Server::start_on(closed_socket, vec![Step::Accept(None)]);
     eventually("the stream to go live", limit, || {
         times_in(&recorded, StreamState::Live) == 1
     })

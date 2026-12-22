@@ -5,6 +5,8 @@
 mod certificates;
 mod local_icecast;
 mod outage;
+#[path = "../ports/mod.rs"]
+mod ports;
 mod scripted;
 mod server;
 mod support;

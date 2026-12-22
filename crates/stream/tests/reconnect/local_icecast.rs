@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::sleep;
 
-use crate::server::free_port;
+use crate::ports::closed_port;
 use crate::support::{
     FrameNumbers, MP3_KBPS, Source, assert_the_encoder_runs_on, eventually, icecast_config,
     mp3_codec, spawn_stream, statuses, times_in,
@@ -155,7 +155,7 @@ async fn restarting_icecast_reconnects_the_encoder_without_restarting() {
     };
     let _turn = SOURCES.lock().await;
     let mount = mount("restart");
-    let proxy_port = free_port();
+    let (_closed_socket, proxy_port) = closed_port();
     let proxy = Proxy::start(proxy_port, icecast.port, false).await;
     let (source, reader) = Source::start(mp3_codec());
     let frames_encoded = source.frames_encoded.clone();
@@ -209,7 +209,7 @@ async fn a_slow_sink_counts_dropouts_net_while_the_stream_stays_live() {
     };
     let _turn = SOURCES.lock().await;
     let mount = mount("slow");
-    let proxy_port = free_port();
+    let (_closed_socket, proxy_port) = closed_port();
     let proxy = Proxy::start(proxy_port, icecast.port, true).await;
     let (source, reader) = Source::start(mp3_codec());
     let encoder_status = source.status.clone();

@@ -5,7 +5,6 @@
 //! tests that run beside this one make that racy.
 
 use std::io;
-use std::net::TcpListener;
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,6 +16,11 @@ use secrecy::SecretString;
 use streamline_encode::{BitrateMode, Encoder, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat};
 use streamline_stream::{IcecastConfig, StreamError, StreamState, stream_with_reconnect};
 use tokio::time::{sleep, timeout};
+
+use ports::closed_port;
+
+#[path = "ports/mod.rs"]
+mod ports;
 
 const WRONG_PASSWORD: &str = "not-the-password-4321";
 const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
@@ -57,14 +61,6 @@ fn icecast_config(port: u16, mount: &str, password: &str) -> IcecastConfig {
         #[cfg(debug_assertions)]
         connect_address: None,
     }
-}
-
-fn closed_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 #[tokio::test]
@@ -120,11 +116,12 @@ async fn logs_never_hold_the_password_when_the_stream_goes_live_is_refused_or_re
     .await;
     assert_eq!(refused, StreamError::Auth);
 
+    let (_closed_socket, refused_port) = closed_port();
     let retried = Arc::new(AtomicUsize::new(0));
     let counted_retried = Arc::clone(&retried);
     let retrying = tokio::spawn(async move {
         stream_with_reconnect(
-            &icecast_config(closed_port(), &mount, &source_password),
+            &icecast_config(refused_port, &mount, &source_password),
             &mut reader,
             move |status| {
                 if status.state == StreamState::Reconnecting {

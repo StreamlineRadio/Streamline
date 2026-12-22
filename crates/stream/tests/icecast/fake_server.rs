@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 
 use crate::certificates::{Certificate, TlsServer};
+use crate::ports::closed_port;
 use crate::support::{PASSWORD, eventually, icecast_config, mp3_source};
 
 pub const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n";
@@ -321,10 +322,7 @@ async fn a_server_that_hangs_up_is_a_network_error() {
 
 #[tokio::test]
 async fn a_refused_connection_is_a_network_error() {
-    let port = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let (_closed_port, port) = closed_port();
 
     let outcome = IcecastClient::connect(&icecast_config(port, "/live", PASSWORD)).await;
 
@@ -333,6 +331,18 @@ async fn a_refused_connection_is_a_network_error() {
         "{:?}",
         outcome.err()
     );
+}
+
+/// A port that was only bound and dropped turns up again within a few thousand binds to port 0, so
+/// with this many the test fails every time the port is not held.
+#[tokio::test]
+async fn a_closed_port_is_never_given_to_a_server_that_starts_meanwhile() {
+    let (_closed_port, port) = closed_port();
+
+    for _ in 0..50_000 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert_ne!(listener.local_addr().unwrap().port(), port);
+    }
 }
 
 #[tokio::test(start_paused = true)]

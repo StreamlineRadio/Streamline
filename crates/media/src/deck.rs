@@ -1043,6 +1043,8 @@ fn open(opener: &Opener, path: &Path, cancelled: &Arc<AtomicBool>) -> Result<Sou
 mod tests {
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd;
     use std::sync::Mutex;
 
     use super::*;
@@ -1827,6 +1829,76 @@ mod tests {
             next_event(&deck, &mut output),
             DeckEvent::LoadFailed { load_id, .. } if load_id == pipe_load
         ));
+    }
+
+    /// Takes a write lease on the file, as a Samba server does with kernel oplocks: another open of
+    /// it has to wait until the holder gives the lease up, which dropping it does.
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn take_write_lease(path: &Path) -> File {
+        let holder = File::open(path).unwrap();
+        // SAFETY: neither call takes a pointer, and the descriptor is open while it is used.
+        unsafe {
+            // The kernel asks for a lease back with SIGIO, which ends a process by default.
+            libc::signal(libc::SIGIO, libc::SIG_IGN);
+        }
+        wait_until(
+            // SAFETY: as above.
+            || unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } == 0,
+            "no write lease",
+        );
+        holder
+    }
+
+    /// Waits until an open has asked the holder for its write lease.
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn wait_until_asked_back(holder: &File) {
+        wait_until(
+            // SAFETY: `F_GETLEASE` takes no argument, and the descriptor is open.
+            || unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_GETLEASE) } != libc::F_WRLCK,
+            "the lease was not asked back",
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_under_a_write_lease_loads_once_its_holder_gives_the_lease_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let leased = fixture_copy(directory.path(), "flac.flac", "leased.flac");
+        let holder = take_write_lease(&leased);
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+
+        let leased_load = deck.load(&leased);
+        wait_until_asked_back(&holder);
+        drop(holder);
+
+        let event = next_event(&deck, &mut output);
+        assert!(
+            matches!(event, DeckEvent::Loaded { load_id, .. } if load_id == leased_load),
+            "{event:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_load_that_waits_for_a_write_lease_stops_and_frees_its_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let leased = fixture_copy(directory.path(), "flac.flac", "leased.flac");
+        let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
+        let holder = take_write_lease(&leased);
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
+        deck.load(&leased);
+        wait_until_asked_back(&holder);
+
+        let fine_load = deck.load(&fine);
+
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { load_id, .. } if load_id == fine_load
+        ));
+        wait_until(|| load_threads() == 0, "the load still waits for the lease");
     }
 
     #[test]

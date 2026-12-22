@@ -22,16 +22,10 @@ pub(crate) fn open_song_file(
     path: &Path,
     cancelled: &Arc<AtomicBool>,
 ) -> io::Result<Box<dyn MediaSource>> {
-    use std::fs::OpenOptions;
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    use std::os::unix::fs::FileTypeExt;
 
-    use rustix::fs::OFlags;
-
-    // A regular file ignores O_NONBLOCK (open(2)), so only a pipe reads any other way.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlags::NONBLOCK.bits() as i32)
-        .open(path)?;
+    let file = open_without_waiting(path, cancelled)?;
+    // Once open, a regular file ignores O_NONBLOCK (open(2)), so only a pipe reads any other way.
     if file.metadata()?.file_type().is_fifo() {
         Ok(Box::new(pipe::Pipe {
             file,
@@ -39,6 +33,39 @@ pub(crate) fn open_song_file(
         }))
     } else {
         Ok(Box::new(file))
+    }
+}
+
+/// Opens with O_NONBLOCK, so a pipe doesn't wait for a writer. A file under a write lease, such as
+/// one a Samba client holds an oplock on, fails such an open with `WouldBlock` while its holder is
+/// asked to give the lease up, so this tries again until it has. No try waits in the kernel, also
+/// when the file is swapped for a pipe meanwhile, so a cancelled load always stops.
+#[cfg(target_os = "linux")]
+fn open_without_waiting(path: &Path, cancelled: &AtomicBool) -> io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+    use std::time::Duration;
+
+    use rustix::fs::OFlags;
+
+    const TRY_AGAIN_AFTER: Duration = Duration::from_millis(50);
+
+    loop {
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlags::NONBLOCK.bits() as i32)
+            .open(path);
+        match opened {
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    && !cancelled.load(Ordering::Relaxed) =>
+            {
+                thread::sleep(TRY_AGAIN_AFTER);
+            }
+            opened => return opened,
+        }
     }
 }
 

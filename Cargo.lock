@@ -5066,6 +5066,7 @@ dependencies = [
  "assert_no_alloc",
  "audioadapter-buffers",
  "http",
+ "libc",
  "lofty",
  "peak_alloc",
  "rtrb",

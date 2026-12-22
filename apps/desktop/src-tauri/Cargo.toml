@@ -49,6 +49,7 @@ webview2-com = "0.39"
 winsafe = { version = "0.0.29", features = ["user"] }
 
 [dev-dependencies]
+streamline-media = { path = "../../../crates/media", features = ["test-hooks"] }
 streamline-test-servers = { path = "../../../dev/test-servers" }
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"

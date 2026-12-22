@@ -810,6 +810,10 @@ mod tests {
         }
 
         fn with_clock(clock: Clock) -> Self {
+            Self::with_media_deck(Deck::with_clock(Arc::new(ReadGate::new()), clock).unwrap())
+        }
+
+        fn with_media_deck(media_deck: (Deck, DeckOutput)) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let store = Arc::new(Store::new(1));
             let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
@@ -824,7 +828,7 @@ mod tests {
                 Arc::clone(&toasts),
                 streamline_db::open(&directory.path().join("streamline.db")).unwrap(),
                 directory.path().join("cache"),
-                Deck::with_clock(Arc::new(ReadGate::new()), clock).unwrap(),
+                media_deck,
             ));
             let engine = audio::start(
                 Ok(Backend::Null),
@@ -1183,8 +1187,24 @@ mod tests {
     #[cfg(unix)]
     mod hung_drops {
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
 
         use super::*;
+
+        /// A clock that stands still until the returned flag is set, and then is at the limit of a
+        /// load.
+        fn limit_clock() -> (Clock, Arc<AtomicBool>) {
+            let limit_passed = Arc::new(AtomicBool::new(false));
+            let start = Instant::now();
+            let clock: Clock = Arc::new({
+                let limit_passed = Arc::clone(&limit_passed);
+                move || match limit_passed.load(Ordering::Relaxed) {
+                    true => start + Duration::from_secs(10),
+                    false => start,
+                }
+            });
+            (clock, limit_passed)
+        }
 
         /// A deck whose loads all hit their limit once `give_up` is called, and a file that hangs: a
         /// named pipe that nothing writes to.
@@ -1196,15 +1216,8 @@ mod tests {
 
         impl HungDrop {
             fn new() -> Self {
-                let limit_passed = Arc::new(AtomicBool::new(false));
-                let start = Instant::now();
-                let rig = Rig::with_clock(Arc::new({
-                    let limit_passed = Arc::clone(&limit_passed);
-                    move || match limit_passed.load(Ordering::Relaxed) {
-                        true => start + Duration::from_secs(10),
-                        false => start,
-                    }
-                }));
+                let (clock, limit_passed) = limit_clock();
+                let rig = Rig::with_clock(clock);
                 let file = rig.directory.path().join("hung.wav");
                 let mkfifo = std::process::Command::new("mkfifo").arg(&file).status();
                 assert!(mkfifo.unwrap().success());
@@ -1410,19 +1423,41 @@ mod tests {
 
         #[test]
         fn tags_that_are_read_after_the_drop_gave_up_change_nothing() {
-            let hung = HungDrop::new();
-            hung.rig.drop_file(&fixture("wav.wav"), false).unwrap();
-            hung.rig.wait_until_loaded("wav");
-            let before = hung.rig.state();
-            hung.drop_it(false);
-            hung.give_up();
+            // The open of `late.wav` waits for the test, also once the load gave up, like one on a
+            // share that doesn't answer. A pipe can't stand in: the tags of a pipe are never read.
+            let (let_it_open, may_open) = mpsc::channel::<()>();
+            let may_open = Mutex::new(may_open);
+            let (report_open, opening) = mpsc::channel();
+            let (clock, limit_passed) = limit_clock();
+            let hold_late_file = move |path: &Path| {
+                if path.ends_with("late.wav") {
+                    let _ = may_open.lock().unwrap().recv();
+                    let _ = report_open.send(());
+                }
+            };
+            let rig = Rig::with_media_deck(
+                Deck::with_open_hook(Arc::new(ReadGate::new()), clock, hold_late_file).unwrap(),
+            );
+            let late = rig.directory.path().join("late.wav");
+            std::fs::copy(fixture("wav.wav"), &late).unwrap();
+            rig.drop_file(&fixture("wav.wav"), false).unwrap();
+            rig.wait_until_loaded("wav");
+            let before = rig.state();
+            rig.drop_file(&late, false).unwrap();
+            rig.wait_for("the load", |state| state["isReady"] == false);
+            limit_passed.store(true, Ordering::Relaxed);
+            assert_eq!(
+                rig.wait_for_event("loadFailed"),
+                json!({"reason": "unreadable", "file": "late.wav"})
+            );
 
-            // Ends the read, where it still waits.
-            hung.write_to_waiting_reads(b"no audio in here");
+            // The file opens now, and its tags are read.
+            let_it_open.send(()).unwrap();
+            opening.recv_timeout(WAIT).unwrap();
 
-            let events = hung.rig.events_within(Duration::from_millis(200));
+            let events = rig.events_within(Duration::from_millis(200));
             assert!(events.is_empty(), "{events:?}");
-            assert_eq!(hung.rig.state(), before);
+            assert_eq!(rig.state(), before);
         }
     }
 

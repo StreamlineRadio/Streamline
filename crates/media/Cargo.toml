@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Adds `Deck::with_open_hook`, which lets a test hold up the opens of a deck as a share that doesn't answer does. The
+# tests turn it on through their dev-dependency on this crate, and the app never does.
+test-hooks = []
+
 [lints]
 workspace = true
 

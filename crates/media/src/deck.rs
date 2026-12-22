@@ -170,6 +170,22 @@ impl Deck {
         Deck::with_opener(read_gate, Arc::new(open_song_file), clock)
     }
 
+    /// Like [`Deck::with_clock`], and runs `before_open` ahead of every open of a file. A test can
+    /// hold an open up in it, which a cancelled load can't stop, like one on a share that doesn't
+    /// answer.
+    #[cfg(feature = "test-hooks")]
+    pub fn with_open_hook(
+        read_gate: Arc<ReadGate>,
+        clock: Clock,
+        before_open: impl Fn(&Path) + Send + Sync + 'static,
+    ) -> io::Result<(Deck, DeckOutput)> {
+        let opener: Opener = Arc::new(move |path, cancelled| {
+            before_open(path);
+            open_song_file(path, cancelled)
+        });
+        Deck::with_opener(read_gate, opener, clock)
+    }
+
     fn with_opener(
         read_gate: Arc<ReadGate>,
         opener: Opener,

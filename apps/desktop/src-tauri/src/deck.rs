@@ -15,8 +15,9 @@ use specta::Type;
 use streamline_audio::player::{MAX_VOLUME, PlayerHandle};
 use streamline_audio::playhead::DECK_INTERFACE;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::{Connection, songs};
-use streamline_media::{Deck, DeckEvent, DeckOutput, ReadGate, SeekMode, SeekPoints};
+use streamline_media::{Deck, DeckEvent, DeckOutput, LoadError, ReadGate, SeekMode, SeekPoints};
 use tauri::State;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -32,6 +33,8 @@ const PUMP_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_FADE_MS: u32 = 60_000;
 /// Song ids are 32 hex digits.
 const MAX_SONG_ID_LENGTH: usize = 64;
+/// The toast when the deck refuses loads until a read that hangs ends.
+const TOO_MANY_HANGING: &str = "deck_too_many_hanging";
 
 #[derive(Debug, PartialEq, Serialize, Type)]
 #[serde(
@@ -224,6 +227,7 @@ struct LoadedSong {
 
 pub struct DeckControl {
     store: Arc<Store>,
+    toasts: Arc<Toasts>,
     player: Arc<PlayerHandle>,
     library: Mutex<Connection>,
     cache_dir: PathBuf,
@@ -355,22 +359,25 @@ impl DeckControl {
     /// `cache_dir` holds the seek points of the analysed songs. The engine plays `player()`.
     pub fn new(
         store: Arc<Store>,
+        toasts: Arc<Toasts>,
         library: Connection,
         cache_dir: PathBuf,
         read_gate: Arc<ReadGate>,
     ) -> io::Result<Self> {
         let deck = Deck::new(read_gate)?;
-        Ok(Self::with_deck(store, library, cache_dir, deck))
+        Ok(Self::with_deck(store, toasts, library, cache_dir, deck))
     }
 
     fn with_deck(
         store: Arc<Store>,
+        toasts: Arc<Toasts>,
         library: Connection,
         cache_dir: PathBuf,
         (deck, output): (Deck, DeckOutput),
     ) -> Self {
         Self {
             store,
+            toasts,
             player: Arc::new(PlayerHandle::new(output)),
             library: Mutex::new(library),
             cache_dir,
@@ -586,6 +593,11 @@ impl DeckControl {
                 reason,
             } => {
                 answered(&mut inner.loads, load_id);
+                // Besides the deck's own message: no song loads now, also one from the library
+                // with no deck window open.
+                if reason == LoadError::Busy {
+                    self.toasts.raise(Toast::warning(TOO_MANY_HANGING));
+                }
                 self.play_if_loads_failed(inner);
                 // An earlier load may just have put its song in. It goes out first, so it doesn't
                 // pass for a song that came after the failure.
@@ -809,6 +821,7 @@ mod tests {
                 .unwrap();
             let deck = Arc::new(DeckControl::with_deck(
                 Arc::clone(&store),
+                Arc::clone(&toasts),
                 streamline_db::open(&directory.path().join("streamline.db")).unwrap(),
                 directory.path().join("cache"),
                 Deck::with_clock(Arc::new(ReadGate::new()), clock).unwrap(),
@@ -870,6 +883,14 @@ mod tests {
                 StoreMessage::Snapshot { entries, .. } => entries,
                 other => panic!("expected a snapshot, got {other:?}"),
             }
+        }
+
+        fn open_toasts(&self) -> Value {
+            self.entries()
+                .into_iter()
+                .find(|entry| entry.interface == toasts::INTERFACE)
+                .map(|entry| entry.state["open"].clone())
+                .unwrap()
         }
 
         fn state(&self) -> Map<String, Value> {
@@ -2026,12 +2047,41 @@ mod tests {
         let state = rig.state();
         assert_eq!(state["currentSong"]["title"], "wav");
         assert_eq!(state["isReady"], true);
-        let open_toasts = rig
-            .entries()
-            .into_iter()
-            .find(|entry| entry.interface == toasts::INTERFACE)
-            .map(|entry| entry.state["open"].clone());
-        assert_eq!(open_toasts, Some(json!([])));
+        assert_eq!(rig.open_toasts(), json!([]));
+    }
+
+    #[test]
+    fn a_load_refused_for_reads_that_hang_is_said_in_the_deck_and_in_a_toast_of_the_app() {
+        let rig = Rig::new();
+
+        rig.deck.take_in(
+            &mut rig.deck.lock(),
+            DeckEvent::LoadFailed {
+                load_id: 1,
+                path: "song.wav".into(),
+                reason: LoadError::Busy,
+            },
+        );
+
+        assert_eq!(
+            rig.wait_for_event("loadFailed"),
+            json!({"reason": "busy", "file": "song.wav"})
+        );
+        let open = rig.open_toasts();
+        assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
+        assert_eq!(open[0]["kind"], "warning");
+        assert_eq!(open[0]["messageKey"], "deck_too_many_hanging");
+    }
+
+    #[test]
+    fn the_toast_for_reads_that_hang_has_its_text_in_every_language() {
+        for messages in [
+            include_str!("../../ui/messages/en.json"),
+            include_str!("../../ui/messages/nl.json"),
+        ] {
+            let messages: Value = serde_json::from_str(messages).unwrap();
+            assert!(messages["deck_too_many_hanging"].is_string());
+        }
     }
 
     #[test]

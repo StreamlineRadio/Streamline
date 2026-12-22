@@ -9,6 +9,7 @@
 	"deck_load_failed_no_audio": "Kan {file} niet laden: er zit geen audio in het bestand.",
 	"deck_load_failed_corrupt": "Kan {file} niet laden: het bestand is beschadigd.",
 	"deck_load_failed_busy": "Er blijven te veel bestanden hangen, dus het deck kan nog geen ander bestand laden. Controleer de schijf of de netwerkmap.",
+	"deck_too_many_hanging": "Nieuwe nummers kunnen pas weer laden als de schijf of netwerkmap antwoordt: er blijven te veel bestanden hangen.",
 	"deck_load_refused_playing": "Het deck speelt, dus er wordt geen ander nummer geladen. Pauzeer het nummer of fade het eerst uit, of houd Shift ingedrukt terwijl je een nummer loslaat om het te vervangen.",
 	"quit_on_air_title": "On air",
 	"quit_on_air_message": "Er wordt uitgezonden. Toch afsluiten?",

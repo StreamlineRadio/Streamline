@@ -183,9 +183,9 @@
 	let shownRevision = untrack(() => revision);
 	/**
 	 * Where the menu is, and whether it is the one of a row, which can also remove. A row whose file
-	 * is missing gives its entry, for "Locate file".
+	 * is missing gives its entry, for "Locate file". A row without an artist says so, since "Copy" has
+	 * nothing to give for its artist.
 	 */
-	/** The song the menu is of has no artist, so "Copy" has nothing to give for its artist. */
 	let menu = $state<{
 		at: Position;
 		ofRow: boolean;

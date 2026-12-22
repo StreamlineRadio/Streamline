@@ -512,18 +512,6 @@ describe('WindowManager', () => {
 
 			expect(layoutUpdateInstance).not.toHaveBeenCalled();
 		});
-
-		it('marks only the front window', async () => {
-			render(WindowManager);
-
-			expect(await windowTitled('Window b')).toHaveAttribute('data-front');
-			expect(await windowTitled('Window a')).not.toHaveAttribute('data-front');
-
-			await fireEvent.pointerDown(await windowTitled('Window a'));
-
-			expect(await windowTitled('Window a')).toHaveAttribute('data-front');
-			expect(await windowTitled('Window b')).not.toHaveAttribute('data-front');
-		});
 	});
 
 	describe('the window in focus', () => {
@@ -605,6 +593,54 @@ describe('WindowManager', () => {
 			await fireEvent.pointerDown(dialogButton);
 
 			expect(await inFocus()).toEqual(['Play a']);
+		});
+
+		describe('its border', () => {
+			/** The windows that have the border of the window in focus. */
+			const withBorder = async () => {
+				await tick();
+				return screen
+					.getAllByRole('region')
+					.filter((section) => section.hasAttribute('data-in-focus'))
+					.map((section) => section.getAttribute('aria-label'));
+			};
+
+			it('is on the window in focus only, also when that is not the one in front', async () => {
+				expect(await withBorder()).toEqual([]);
+
+				await fireEvent.pointerDown(await play('a'));
+				expect(await withBorder()).toEqual(['Window a']);
+				await fireEvent.pointerDown(screen.getByText('Window b'));
+				expect(await withBorder()).toEqual(['Window b']);
+			});
+
+			it('goes when the pointer goes down on the background, and the window stays in front', async () => {
+				await fireEvent.pointerDown(await play('a'));
+				expect(await withBorder()).toEqual(['Window a']);
+
+				await fireEvent.pointerDown(document.body);
+
+				expect(await withBorder()).toEqual([]);
+				expect(await windowTitled('Window a')).toHaveStyle({ zIndex: '2' });
+			});
+
+			it('stays while a dialog of the app is over the windows', async () => {
+				const dialogButton = addOutside('<div data-modal><button>Cancel</button></div>');
+				await fireEvent.pointerDown(await play('a'));
+
+				await fireEvent.pointerDown(dialogButton);
+
+				expect(await withBorder()).toEqual(['Window a']);
+			});
+
+			it('changes only its tone, so nothing moves when it comes and goes', async () => {
+				const section = await windowTitled('Window a');
+				const classes = section.getAttribute('class');
+
+				await fireEvent.pointerDown(await play('a'));
+				expect(section).toHaveClass('border', 'data-in-focus:border-secondary-600');
+				expect(section.getAttribute('class')).toBe(classes);
+			});
 		});
 
 		it('stays the same when the app loses the focus to another app', async () => {

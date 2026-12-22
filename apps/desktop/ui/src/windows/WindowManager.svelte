@@ -54,7 +54,7 @@
 		{@const rect = model.rectOf(moduleWindow)}
 		{@const showToast = windowToasts.showIn(moduleWindow.id)}
 		<section
-			class="absolute flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-900 shadow-xl data-front:border-secondary-600"
+			class="absolute flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-900 shadow-xl data-in-focus:border-secondary-600"
 			style:left="{rect.x}px"
 			style:top="{rect.y}px"
 			style:width="{rect.width}px"
@@ -62,7 +62,7 @@
 			style:z-index={moduleWindow.zIndex}
 			aria-label={moduleWindow.title}
 			data-window-id={moduleWindow.id}
-			data-front={moduleWindow.id === model.frontId ? '' : undefined}
+			data-in-focus={moduleWindow.id === focusedId ? '' : undefined}
 			onpointerdowncapture={() => model.bringToFront(moduleWindow.id)}
 			onfocusin={() => model.bringToFront(moduleWindow.id)}
 			{@attach interactWindow({

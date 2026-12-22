@@ -443,6 +443,46 @@ describe('the deck in the app', () => {
 			await waitForPosition(before);
 		});
 
+		it('loses its border and its keys after a click on the background, and nothing moves', async () => {
+			/** The border of the deck window, and the place of it and of everything in it. */
+			const deckWindow = () =>
+				app.ui.executeScript<{ border: string; places: string[] }>(
+					`const section = document.querySelector('[data-window-id="deck-a"]');
+					const place = (element) => {
+						const { x, y, width, height } = element.getBoundingClientRect();
+						return [x, y, width, height].join(',');
+					};
+					return {
+						border: getComputedStyle(section).borderTopColor,
+						places: [section, ...section.querySelectorAll('*')].map(place)
+					};`
+				);
+			const background = await app.ui.executeScript<{ x: number; y: number; isWindow: boolean }>(
+				`const { right, bottom } = document.querySelector('main').getBoundingClientRect();
+				const x = right - 20;
+				const y = bottom - 20;
+				return { x, y, isWindow: document.elementFromPoint(x, y)?.closest('[data-window-id]') != null };`
+			);
+			assert.equal(background.isWindow, false, 'the point is on the background');
+
+			await app.ui.click(DECK_TITLE_BAR);
+			const inFocus = await deckWindow();
+			await app.ui.clickAt(background);
+			await waitUntil(
+				'the border of a window out of focus',
+				async () => (await deckWindow()).border !== inFocus.border
+			);
+
+			const before = await position();
+			await app.ui.press(KEYS.right);
+			await new Promise((resolve) => setTimeout(resolve, SEEK_PLAYING_TIMEOUT_MS / 4));
+			assert.equal(await position(), before, 'Right did not seek');
+			assert.deepEqual((await deckWindow()).places, inFocus.places);
+
+			await app.ui.click(DECK_TITLE_BAR);
+			assert.equal((await deckWindow()).border, inFocus.border);
+		});
+
 		it('keeps a playing deck playing after the seek', async () => {
 			await pressAndWaitFor(KEYS.left, 0);
 			await clickButton('Play');

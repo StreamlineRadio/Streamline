@@ -11,7 +11,7 @@
 		faTrashCan,
 		faTriangleExclamation
 	} from '@fortawesome/free-solid-svg-icons';
-	import { IconButton, Modal } from '@streamline/components';
+	import { IconButton, MasterLevel, Modal } from '@streamline/components';
 	import EncoderModal from './EncoderModal.svelte';
 	import { droppedSeconds, formatBytes, formatDuration, formatSeconds } from './format';
 	import { m } from './paraglide/messages.js';
@@ -92,28 +92,50 @@
 		const startError = startErrors.get(encoder.encoderId);
 		if (startError) return startError;
 		if (status?.lastError && (status.state === 'failed' || status.state === 'reconnecting')) {
-			return failureText(status.lastError);
+			return failureText(status.lastError, status.state === 'reconnecting' && status.hasBeenLive);
 		}
 		return undefined;
 	}
 
+	const statsOf = (status: EncoderStatus) => [
+		{ label: m.encoders_stat_time(), value: formatDuration(status.secondsEncoded ?? 0) },
+		{ label: m.encoders_stat_data(), value: formatBytes(status.bytes ?? 0, locale) },
+		{
+			label: m.encoders_stat_listeners(),
+			value: String(status.listeners ?? m.encoders_stat_unknown())
+		},
+		{ label: m.encoders_stat_dropped(), value: formatSeconds(droppedSeconds(status), locale) }
+	];
+
 	const sampleRateKhz = (sampleRate: number) =>
 		new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(sampleRate / 1000);
+
+	const formatOf = (encoder: SavedEncoder) =>
+		`MP3 · ${encoder.bitrateKbps} kbps · ${sampleRateKhz(encoder.sampleRate)} kHz · ${
+			encoder.channels === 1 ? m.encoders_mono() : m.encoders_stereo()
+		}`;
+
+	const addressOf = (encoder: SavedEncoder) => `${encoder.host}:${encoder.port}${encoder.mount}`;
 </script>
 
 <div class="flex h-full flex-col overflow-hidden bg-primary-950 text-primary-100">
 	<div
 		class="flex shrink-0 items-center justify-between gap-2 border-b border-primary-800 px-2 py-1.5"
 	>
-		<div class="flex min-w-0 items-center gap-2 px-1">
-			<FontAwesomeIcon icon={faTowerBroadcast} class="text-primary-300" />
-			{#if liveCount > 0}
-				<span
-					class="rounded-full border border-success-700 bg-success-950 px-1.5 py-0.5 text-[0.65rem] font-bold tracking-wider text-success-300 uppercase"
-				>
-					{m.encoders_live_count({ count: liveCount })}
-				</span>
-			{/if}
+		<div class="flex min-w-0 flex-1 items-center gap-2 self-stretch overflow-hidden px-1">
+			<FontAwesomeIcon icon={faTowerBroadcast} class="shrink-0 text-primary-300" />
+			<span class="flex min-w-0 shrink" title={m.encoders_input_level()}>
+				<MasterLevel levels={host.masterLevel()} label={m.encoders_input_level()} />
+			</span>
+			<span data-slot="live-count" class="flex h-5 min-w-14 shrink-0 items-center">
+				{#if liveCount > 0}
+					<span
+						class="rounded-full border border-success-700 bg-success-950 px-1.5 py-0.5 text-[0.65rem] font-bold tracking-wider whitespace-nowrap text-success-300 uppercase"
+					>
+						{m.encoders_live_count({ count: liveCount })}
+					</span>
+				{/if}
+			</span>
 		</div>
 		<IconButton icon={faPlus} title={m.encoders_add()} size="sm" onclick={() => (editing = null)} />
 	</div>
@@ -123,11 +145,14 @@
 			{@const status = host.status(encoder.encoderId)}
 			{@const active = isActive(status)}
 			{@const error = errorText(encoder, status)}
+			{@const live = status?.state === 'live'}
+			{@const stats = live && status ? statsOf(status) : []}
+			{@const format = formatOf(encoder)}
 			<li
 				data-encoder-id={encoder.encoderId}
 				data-state={status?.state ?? 'off'}
 				class={[
-					'flex flex-wrap items-center gap-x-2 gap-y-1 rounded border bg-primary-900 p-2',
+					'flex flex-col gap-1 rounded border bg-primary-900 p-2',
 					status?.state === 'live'
 						? 'border-success-700'
 						: active
@@ -137,24 +162,27 @@
 								: 'border-primary-700'
 				]}
 			>
-				<div class="flex min-w-40 flex-1 flex-col gap-0.5">
-					<div class="flex min-w-0 items-center gap-2">
+				<div class="flex items-center gap-2">
+					<span
+						class={[
+							'h-2 w-2 shrink-0 rounded-full',
+							status?.state === 'live'
+								? 'bg-success-400'
+								: active
+									? 'bg-warning-400'
+									: status?.state === 'failed'
+										? 'bg-danger-400'
+										: 'bg-primary-600'
+						]}
+					></span>
+					<span class="min-w-0 flex-1 truncate">
+						<span class="text-sm font-semibold" title={`${format}\n${addressOf(encoder)}`}>
+							{encoder.name}
+						</span>
 						<span
+							data-slot="state"
 							class={[
-								'h-2 w-2 shrink-0 rounded-full',
-								status?.state === 'live'
-									? 'bg-success-400'
-									: active
-										? 'bg-warning-400'
-										: status?.state === 'failed'
-											? 'bg-danger-400'
-											: 'bg-primary-600'
-							]}
-						></span>
-						<span class="truncate text-sm font-semibold">{encoder.name}</span>
-						<span
-							class={[
-								'shrink-0 text-[0.65rem] font-bold tracking-wider uppercase',
+								'ml-1 text-[0.65rem] font-bold tracking-wider uppercase',
 								status?.state === 'live'
 									? 'text-success-300'
 									: active
@@ -166,70 +194,54 @@
 						>
 							{stateText(status?.state)}
 						</span>
+					</span>
+					<div class="flex shrink-0 items-center gap-1">
+						<IconButton
+							icon={active ? faStop : faPlay}
+							title={active ? m.encoders_stop() : m.encoders_start()}
+							onclick={() => toggle(encoder)}
+							{active}
+							activeVariant="danger"
+							size="sm"
+						/>
+						<IconButton
+							icon={faGear}
+							title={m.encoders_edit()}
+							onclick={() => (editing = encoder)}
+							size="sm"
+						/>
+						<IconButton
+							icon={faTrashCan}
+							title={active ? m.encoders_delete_stop_first() : m.encoders_delete()}
+							onclick={() => (deleting = encoder)}
+							disabled={active}
+							destructive
+							size="sm"
+						/>
 					</div>
-					<div class="truncate font-mono text-[0.65rem] text-primary-300" translate="no">
-						MP3 · {encoder.bitrateKbps} kbps · {sampleRateKhz(encoder.sampleRate)} kHz ·
-						<span translate="yes">
-							{encoder.channels === 1 ? m.encoders_mono() : m.encoders_stereo()}
-						</span>
-					</div>
-					<div class="truncate font-mono text-[0.65rem] text-primary-300" translate="no">
-						{encoder.host}:{encoder.port}{encoder.mount}
-					</div>
-					{#if active && status}
-						<dl
-							class="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[0.65rem] text-primary-300 tabular-nums"
-						>
-							<div class="flex gap-1">
-								<dt>{m.encoders_stat_time()}</dt>
-								<dd class="text-primary-100">{formatDuration(status.secondsEncoded ?? 0)}</dd>
-							</div>
-							<div class="flex gap-1">
-								<dt>{m.encoders_stat_data()}</dt>
-								<dd class="text-primary-100">{formatBytes(status.bytes ?? 0, locale)}</dd>
-							</div>
-							<div class="flex gap-1">
-								<dt>{m.encoders_stat_listeners()}</dt>
-								<dd class="text-primary-100">
-									{status.listeners ?? m.encoders_stat_unknown()}
-								</dd>
-							</div>
-							<div class="flex gap-1">
-								<dt>{m.encoders_stat_dropped()}</dt>
-								<dd class="text-primary-100">{formatSeconds(droppedSeconds(status), locale)}</dd>
-							</div>
-						</dl>
-					{/if}
-					{#if error}
-						<p class="flex items-start gap-1 text-xs text-danger-300" role="status">
-							<FontAwesomeIcon icon={faTriangleExclamation} class="mt-0.5 shrink-0" />
-							<span>{error}</span>
-						</p>
-					{/if}
 				</div>
-				<div class="flex shrink-0 items-center gap-1">
-					<IconButton
-						icon={active ? faStop : faPlay}
-						title={active ? m.encoders_stop() : m.encoders_start()}
-						onclick={() => toggle(encoder)}
-						{active}
-						activeVariant="danger"
-						size="sm"
-					/>
-					<IconButton
-						icon={faGear}
-						title={m.encoders_edit()}
-						onclick={() => (editing = encoder)}
-						size="sm"
-					/>
-					<IconButton
-						icon={faTrashCan}
-						title={active ? m.encoders_delete_stop_first() : m.encoders_delete()}
-						onclick={() => (deleting = encoder)}
-						disabled={active}
-						destructive
-						size="sm"
-					/>
+				<div
+					data-slot="detail"
+					title={error ??
+						(live ? stats.map(({ label, value }) => `${label} ${value}`).join(' · ') : format)}
+					class="h-4 overflow-hidden whitespace-nowrap"
+				>
+					{#if error}
+						<p role="status" class="truncate text-xs text-danger-300">
+							<FontAwesomeIcon icon={faTriangleExclamation} class="mr-1 inline-block" />{error}
+						</p>
+					{:else if live}
+						<dl class="flex gap-x-3 font-mono text-[0.65rem] text-primary-300 tabular-nums">
+							{#each stats as { label, value } (label)}
+								<div class="flex shrink-0 gap-1">
+									<dt>{label}</dt>
+									<dd class="text-primary-100">{value}</dd>
+								</div>
+							{/each}
+						</dl>
+					{:else}
+						<p class="truncate font-mono text-[0.65rem] text-primary-300">{format}</p>
+					{/if}
 				</div>
 			</li>
 		{:else}

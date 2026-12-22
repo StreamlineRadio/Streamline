@@ -211,3 +211,7 @@ dev/.test-servers.env
 
 ### Local MCP servers
 /.mcp.json
+
+### Generated music (fixtures/music/generate.sh)
+/fixtures/music/out/
+/fixtures/music/.generate.*

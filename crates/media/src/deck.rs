@@ -30,7 +30,7 @@ const SONG_THREAD: &str = "deck-song";
 /// on Linux so does its read when it waits on a named pipe. A read at a drive or share that doesn't
 /// answer can't be stopped: the deck leaves it to end when it does, like the read of a song that
 /// left the deck. It starts no load while this many of them still hang.
-const MAX_ABANDONED_READS: usize = 16;
+const MAX_ABANDONED_READS: usize = 64;
 /// A load that is not ready after this fails: its file hangs, such as on a share that went away.
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
 /// How often the deck's thread looks whether the ring has room, and whether a load hit its limit. A
@@ -1849,7 +1849,7 @@ mod tests {
     }
 
     #[test]
-    fn a_load_fails_at_once_while_the_most_reads_it_no_longer_waits_for_hang() {
+    fn a_load_fails_at_once_only_while_64_reads_it_no_longer_waits_for_hang() {
         let directory = tempfile::tempdir().unwrap();
         let playing = long_wav(directory.path(), "playing.wav", 20);
         let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
@@ -1861,7 +1861,7 @@ mod tests {
         ));
 
         let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
-        for running in 1..=MAX_ABANDONED_READS {
+        for running in 1..=64 {
             deck.load(&hung);
             // A newer load ends the thread of one that has not opened its file yet.
             hang.wait_for_hung_reads(running);
@@ -1875,7 +1875,7 @@ mod tests {
                 reason: LoadError::Busy,
             }
         );
-        assert_eq!(load_threads(), MAX_ABANDONED_READS);
+        assert_eq!(load_threads(), 64);
         assert!(deck.is_ready());
         let mut block = [0.0; 2 * 256];
         assert_eq!(output.read(&mut block), 256);

@@ -77,4 +77,5 @@ echo "Installing numpy and scipy in a temporary environment..." >&2
 
 # One thread per song: the songs already run side by side.
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
-"$work_dir/venv/bin/python" "$here/generator" "${arguments[@]}" "$out_dir"
+# Bash 3.2 (macOS) calls an empty array unbound under set -u, so it may only expand when set.
+"$work_dir/venv/bin/python" "$here/generator" ${arguments[@]+"${arguments[@]}"} "$out_dir"

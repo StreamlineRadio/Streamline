@@ -17,7 +17,7 @@ use streamline_encode::{BitrateMode, Encoder, INPUT_SAMPLE_RATE, Mp3Codec, PcmFo
 use streamline_stream::{IcecastConfig, StreamError, StreamState, stream_with_reconnect};
 use tokio::time::{sleep, timeout};
 
-use ports::closed_port;
+use ports::ClosedPort;
 
 #[path = "ports/mod.rs"]
 mod ports;
@@ -116,12 +116,12 @@ async fn logs_never_hold_the_password_when_the_stream_goes_live_is_refused_or_re
     .await;
     assert_eq!(refused, StreamError::Auth);
 
-    let (_closed_socket, refused_port) = closed_port();
+    let closed_port = ClosedPort::new().await;
     let retried = Arc::new(AtomicUsize::new(0));
     let counted_retried = Arc::clone(&retried);
     let retrying = tokio::spawn(async move {
         stream_with_reconnect(
-            &icecast_config(refused_port, &mount, &source_password),
+            &icecast_config(closed_port.port, &mount, &source_password),
             &mut reader,
             move |status| {
                 if status.state == StreamState::Reconnecting {

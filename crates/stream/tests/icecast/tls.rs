@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use crate::certificates::Certificate;
 use crate::fake_server::{Answer, CONTINUE, FakeServer, Recorded};
-use crate::ports::closed_port;
+use crate::ports::ClosedPort;
 use crate::support::{PASSWORD, eventually, icecast_config};
 
 fn tls_config(port: u16) -> IcecastConfig {
@@ -209,9 +209,9 @@ async fn a_server_that_hangs_up_during_the_handshake_is_a_network_error() {
 
 #[tokio::test]
 async fn a_refused_connection_stays_a_network_error() {
-    let (_closed_port, port) = closed_port();
+    let closed_port = ClosedPort::new().await;
 
-    let outcome = IcecastClient::connect(&tls_config(port)).await;
+    let outcome = IcecastClient::connect(&tls_config(closed_port.port)).await;
 
     assert!(
         matches!(outcome, Err(StreamError::Network(_))),

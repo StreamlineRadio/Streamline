@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -5,6 +6,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
+
+use crate::ports::ClosedPort;
 
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n";
 
@@ -40,10 +43,14 @@ impl Server {
         Self::serve(TcpListener::bind("127.0.0.1:0").await.unwrap(), steps)
     }
 
-    /// Starts on the socket of a [`closed_port`](crate::ports::closed_port), which refused every
-    /// connection until now.
-    pub fn start_on(closed_socket: TcpSocket, steps: Vec<Step>) -> Self {
-        Self::serve(closed_socket.listen(1024).unwrap(), steps)
+    /// Starts on the port of a [`ClosedPort`], which refused every connection until now.
+    pub fn start_on(closed_port: &ClosedPort, steps: Vec<Step>) -> Self {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket
+            .bind(SocketAddr::from(([127, 0, 0, 1], closed_port.port)))
+            .unwrap();
+        Self::serve(socket.listen(1024).unwrap(), steps)
     }
 
     fn serve(listener: TcpListener, steps: Vec<Step>) -> Self {

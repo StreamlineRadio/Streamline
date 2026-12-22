@@ -237,7 +237,7 @@ describe('DeckWindow', () => {
 		expect(showToast).toHaveBeenCalledExactlyOnceWith({ kind: 'error', text });
 	});
 
-	it('warns that a load is refused while three loads hang, and leaves the file out of it', async () => {
+	it('warns that a load is refused while too many reads hang, and leaves the file out of it', async () => {
 		render(DeckWindow, { store: await connectedStore(), showToast });
 
 		hostSends([loadFailed('busy', 'a.mp3')]);
@@ -245,7 +245,7 @@ describe('DeckWindow', () => {
 
 		expect(showToast).toHaveBeenCalledExactlyOnceWith({
 			kind: 'warning',
-			text: "Three files are still hanging, so the deck can't load another one yet. Check the drive or the network share."
+			text: "Too many files are still hanging, so the deck can't load another one yet. Check the drive or the network share."
 		});
 	});
 

@@ -26,9 +26,10 @@ const RING_FRAMES: usize = 480_000;
 
 const DECK_THREAD: &str = "deck";
 const SONG_THREAD: &str = "deck-song";
-/// A thread that hangs in a read can't be stopped, so a deck runs at most this many besides the one
-/// of the song it plays.
-const MAX_LOAD_THREADS: usize = 3;
+/// A read that hangs can't be stopped. The deck runs one load at a time, and leaves a read it no
+/// longer waits for to end when it does: that of a load a newer one replaced or that gave up, and
+/// that of a song that left the deck. It starts no load while this many of them still hang.
+const MAX_ABANDONED_READS: usize = 16;
 /// A load that is not ready after this fails: its file hangs, such as on a share that went away.
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
 /// How often the deck's thread looks whether the ring has room, and whether a load hit its limit. A
@@ -125,8 +126,8 @@ struct Shared {
     /// load from the moment it asks for the old audio to be dropped.
     switching: AtomicBool,
     starved: AtomicBool,
-    /// The threads that load a song, and the ones that still read one that is no longer on the deck:
-    /// `MAX_LOAD_THREADS` at most, the ones that hang in a read included.
+    /// The thread of the load that runs, and the threads of reads the deck no longer waits for that
+    /// still run.
     load_threads: AtomicUsize,
     /// Set by the control side: a load that is ready waits with the switch to its song.
     loads_held: AtomicBool,
@@ -738,14 +739,16 @@ impl DeckThread {
     /// thread of the song, and keeps the old song going meanwhile: a file that hangs, such as one
     /// on a share that doesn't answer, mustn't silence it. `None` when a newer load or a stop
     /// cancelled the load. A load that is not ready at `gives_up_at` fails. A thread that hangs in a
-    /// read is left to end when the read does, and while `MAX_LOAD_THREADS` run, a load fails at
+    /// read is left to end when the read does, and while `MAX_ABANDONED_READS` run, a load fails at
     /// once as `Busy`.
     fn start(
         &mut self,
         load: Load,
         gives_up_at: Instant,
     ) -> Option<Result<Started<Playing>, LoadError>> {
-        if self.shared.load_threads.load(Ordering::Relaxed) >= MAX_LOAD_THREADS {
+        // The load before this one has been answered or cancelled, so every load thread is one of
+        // a read the deck no longer waits for.
+        if self.shared.load_threads.load(Ordering::Relaxed) >= MAX_ABANDONED_READS {
             return Some(Err(LoadError::Busy));
         }
         let counted = LoadThread::count(&self.shared);
@@ -1758,7 +1761,26 @@ mod tests {
     }
 
     #[test]
-    fn a_load_fails_at_once_while_three_loads_hang_and_the_song_plays_on() {
+    fn a_load_replaces_the_one_that_hangs_also_while_three_replaced_reads_hang() {
+        let directory = tempfile::tempdir().unwrap();
+        let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
+        let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
+        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO);
+        for running in 1..=3 {
+            deck.load(&hung);
+            hang.wait_for_hung_reads(running);
+        }
+
+        let fine_load = deck.load(&fine);
+
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { load_id, .. } if load_id == fine_load
+        ));
+    }
+
+    #[test]
+    fn a_load_fails_at_once_while_the_most_reads_it_no_longer_waits_for_hang() {
         let directory = tempfile::tempdir().unwrap();
         let playing = long_wav(directory.path(), "playing.wav", 20);
         let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
@@ -1770,7 +1792,7 @@ mod tests {
         ));
 
         let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
-        for running in 1..=3 {
+        for running in 1..=MAX_ABANDONED_READS {
             deck.load(&hung);
             // A newer load ends the thread of one that has not opened its file yet.
             hang.wait_for_hung_reads(running);
@@ -1784,7 +1806,7 @@ mod tests {
                 reason: LoadError::Busy,
             }
         );
-        assert_eq!(load_threads(), 3);
+        assert_eq!(load_threads(), MAX_ABANDONED_READS);
         assert!(deck.is_ready());
         let mut block = [0.0; 2 * 256];
         assert_eq!(output.read(&mut block), 256);
@@ -1893,7 +1915,7 @@ mod tests {
         let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
         let (deck, mut output, hang, _) = play_with_hung_files(directory.path());
         let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
-        for running in 1..=3 {
+        for running in 1..=MAX_ABANDONED_READS {
             let hung_load = deck.load(&hung);
             hang.wait_for_hung_reads(running);
             hang.pass(LOAD_LIMIT);

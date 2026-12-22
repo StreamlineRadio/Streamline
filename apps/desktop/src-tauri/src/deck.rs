@@ -1268,14 +1268,58 @@ mod tests {
             );
         }
 
+        /// Drops the file that hangs, and waits a moment, so the deck has started its load before
+        /// the next drop replaces it.
+        fn drop_and_let_it_hang(hung: &HungDrop) {
+            hung.rig.drop_file(&hung.file, false).unwrap();
+            let events = hung.rig.events_within(Duration::from_millis(100));
+            assert!(events.is_empty(), "{events:?}");
+        }
+
         #[test]
-        fn a_drop_while_three_loads_hang_is_refused_with_why() {
+        fn a_song_dropped_after_three_drops_that_hang_loads_at_once() {
+            let hung = HungDrop::new();
+            for _ in 0..3 {
+                drop_and_let_it_hang(&hung);
+            }
+
+            hung.rig.drop_file(&fixture("wav.wav"), false).unwrap();
+
+            let state = hung.rig.wait_until_loaded("wav");
+            assert_eq!(state["loadingFile"], Value::Null);
+            // Ends the reads that hang.
+            std::fs::write(&hung.file, b"").unwrap();
+        }
+
+        #[test]
+        fn a_drop_replaces_the_one_that_hangs_whose_late_read_changes_nothing() {
+            let hung = HungDrop::new();
+            let other = hung.another("other.wav");
+            drop_and_let_it_hang(&hung);
+
+            hung.rig.drop_file(&other, false).unwrap();
+            hung.wait_until_loading("other.wav");
+            // Ends the read of the first drop, which nothing waits for any more.
+            std::fs::write(&hung.file, b"no audio in here").unwrap();
+
+            let events = hung.rig.events_within(Duration::from_millis(200));
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(hung.rig.state()["loadingFile"], "other.wav");
+            hung.limit_passed.store(true, Ordering::Relaxed);
+            assert_eq!(
+                hung.rig.wait_for_event("loadFailed"),
+                json!({"reason": "unreadable", "file": "other.wav"})
+            );
+        }
+
+        #[test]
+        fn a_drop_while_too_many_reads_hang_is_refused_with_why() {
             let hung = HungDrop::new();
             // A drop that comes before the deck started the one before it takes that one's place,
-            // so it can take more than four drops for three to hang.
+            // so it can take more drops than reads that hang.
             let mut drops = 0;
             let refusal = loop {
-                assert!(drops < 20, "the deck never refused the file");
+                assert!(drops < 40, "the deck never refused the file");
                 hung.rig.drop_file(&hung.file, false).unwrap();
                 drops += 1;
                 let events = hung.rig.events_within(Duration::from_millis(100));
@@ -1286,7 +1330,7 @@ mod tests {
                 }
             };
 
-            assert!(drops >= 4, "refused after {drops} drops");
+            assert!(drops > 16, "refused after {drops} drops");
             assert_eq!(refusal, json!({"reason": "busy", "file": "hung.wav"}));
             assert_eq!(hung.rig.state()["loadingFile"], Value::Null);
             // Ends the reads that hang.

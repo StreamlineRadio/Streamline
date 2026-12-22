@@ -1879,8 +1879,11 @@ describe('Library', () => {
 				await fireEvent.click(await songRow(index), { ctrlKey: position > 0 });
 			}
 		};
-		const altArrow = (target: HTMLElement, key: 'ArrowUp' | 'ArrowDown') =>
-			fireEvent.keyDown(target, { key, altKey: true });
+		const altArrow = async (target: HTMLElement, key: 'ArrowUp' | 'ArrowDown') => {
+			const allowed = await fireEvent.keyDown(target, { key, altKey: true });
+			await pause();
+			return allowed;
+		};
 
 		it('moves the selected song one place up', async () => {
 			const { host } = renderLibrary({ total: 10, first: [] });
@@ -2027,7 +2030,59 @@ describe('Library', () => {
 					452
 				)
 			);
-			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('', 0, 1_000);
+			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('', 0, 2 ** 32 - 1);
+		});
+
+		it('moves the song back when the list does not show the first move yet', async () => {
+			const list = Array.from({ length: 10 }, (_, index) => index + 1);
+			const move = vi.fn<LibraryHost['move']>(async () => {
+				list.splice(2, 2, 4, 3);
+				return null;
+			});
+			renderLibrary({ total: 10, first: [], move, entryIds: async () => [...list] });
+			await select(2);
+
+			await altArrow(await songRow(2), 'ArrowDown');
+			await altArrow(await songRow(2), 'ArrowUp');
+
+			expect(move).toHaveBeenCalledTimes(2);
+			expect(move).toHaveBeenNthCalledWith(1, [3], 4);
+			expect(move).toHaveBeenNthCalledWith(2, [3], 2);
+		});
+
+		it('moves the songs that were selected at the press, and leaves the focus on a song that was clicked since', async () => {
+			let answer!: (entryIds: number[]) => void;
+			const entryIds = vi.fn<LibraryHost['entryIds']>(
+				() => new Promise((resolve) => (answer = resolve))
+			);
+			const { host } = renderLibrary({ total: 10, first: [], entryIds });
+			await select(3);
+
+			await altArrow(await songRow(3), 'ArrowDown');
+			await select(7);
+			(await songRow(7)).focus();
+			answer(Array.from({ length: 10 }, (_, index) => index + 1));
+			await pause();
+
+			expect(host.move).toHaveBeenCalledExactlyOnceWith([4], 5);
+			expect(await songRow(7)).toHaveFocus();
+		});
+
+		it('moves nothing when the list can not be read, and says so once, however often the key is pressed', async () => {
+			const { host } = renderLibrary({
+				total: 10,
+				first: [],
+				entryIds: vi.fn<LibraryHost['entryIds']>().mockRejectedValue({ kind: 'listChanged' })
+			});
+			await select(3);
+
+			await altArrow(await songRow(3), 'ArrowUp');
+			await altArrow(await songRow(3), 'ArrowUp');
+
+			expect(screen.getAllByText('The list changed while you did that. Try again.')).toHaveLength(
+				1
+			);
+			expect(host.move).not.toHaveBeenCalled();
 		});
 
 		it('waits for one move to end before it takes the next', async () => {
@@ -2135,7 +2190,7 @@ describe('Library', () => {
 
 				await altArrow(await songRow(2), 'ArrowUp');
 
-				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledOnce());
+				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(2));
 				await tick();
 				expect(host.move).toHaveBeenCalledExactlyOnceWith([3], 1);
 			});
@@ -2146,7 +2201,7 @@ describe('Library', () => {
 
 				await altArrow(await songRow(2), 'ArrowUp');
 
-				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledOnce());
+				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(2));
 				await tick();
 				expect(host.move).toHaveBeenCalledExactlyOnceWith([3], 1);
 			});
@@ -2157,7 +2212,7 @@ describe('Library', () => {
 
 				await altArrow(await songRow(3), 'ArrowDown');
 
-				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(2));
+				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(3));
 				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
 				expect(host.move).toHaveBeenNthCalledWith(1, [4], 5);
 				expect(host.move).toHaveBeenNthCalledWith(2, [8], 8);
@@ -2167,6 +2222,7 @@ describe('Library', () => {
 				const move = vi.fn<LibraryHost['move']>(async () => null);
 				const entryIds = vi
 					.fn<LibraryHost['entryIds']>()
+					.mockResolvedValueOnce(Array.from({ length: 100 }, (_, index) => index + 1))
 					.mockRejectedValue({ kind: 'listChanged' });
 				renderLibrary({ total: 100, first: [], move, entryIds });
 				await select(3, 6);

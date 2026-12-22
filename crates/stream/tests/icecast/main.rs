@@ -5,5 +5,7 @@ mod certificates;
 mod fake_server;
 mod local_icecast;
 mod metadata;
+#[path = "../ports/mod.rs"]
+mod ports;
 mod support;
 mod tls;

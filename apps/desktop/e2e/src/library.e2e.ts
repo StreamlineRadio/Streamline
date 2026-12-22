@@ -271,16 +271,6 @@ describe('the library in the app', () => {
 			}
 		});
 
-	/** A check right after `location.reload()` can still see the old page, which the reload has not replaced yet. */
-	const reloadPage = async () => {
-		await app.ui.executeScript('window.beforeReload = true; location.reload(); return null;');
-		await waitUntil(
-			'the page to load again',
-			() => app.ui.executeScript<boolean>('return window.beforeReload === undefined'),
-			SHELL_TIMEOUT_MS
-		);
-	};
-
 	const writeSongs = async (folder: string, count: number) => {
 		await mkdir(folder);
 		const song = silentWav(SHORT_SONG_SECONDS);
@@ -306,7 +296,7 @@ describe('the library in the app', () => {
 				SHELL_TIMEOUT_MS
 			);
 			await saveLayout(moduleWindow('deck', 20, 1), moduleWindow('library', 420, 2));
-			await app.ui.executeScript('location.reload(); return null;');
+			await app.ui.reload();
 			await waitUntil(
 				'the empty library',
 				async () => (await texts(LIBRARY))[0]?.includes('No songs yet'),
@@ -546,7 +536,7 @@ describe('the library in the app', () => {
 
 	it('keeps the search, the buttons and the status row in view in a small window, and the list takes what is left', async () => {
 		await saveLayout({ ...moduleWindow('library', 20, 1), width: 240, height: 224 });
-		await reloadPage();
+		await app.ui.reload();
 		await waitUntil('the library', async () => (await texts(SONGS)).length > 0, SHELL_TIMEOUT_MS);
 
 		const { window, parts } = await app.ui.executeScript<{
@@ -591,7 +581,7 @@ describe('the library in the app', () => {
 			{ ...moduleWindow('library', 20, 1), height: 520 },
 			moduleWindow('deck', 420, 2)
 		);
-		await reloadPage();
+		await app.ui.reload();
 		await waitForFirstSongs('Help', 'Zebra', 'Yesterday', 'file-0000', 'file-0001');
 
 		await app.ui.clickAt(await rowMiddle('Zebra'));

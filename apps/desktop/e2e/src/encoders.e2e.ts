@@ -128,7 +128,7 @@ await describeWithIcecast('the encoders module', (icecast) => {
 					}
 				}
 			});
-			await app.ui.executeScript('location.reload();');
+			await app.ui.reload();
 		},
 		{ timeout: 120_000 }
 	);

@@ -1,6 +1,6 @@
 //! Opens the file of a song for a deck. A named pipe that nothing writes to would hold the thread
 //! of its load for good: the open waits for a writer, and a read for data. On Linux a pipe opens
-//! at once, and its reads wait only until the load is cancelled.
+//! at once, and its reads wait only until the deck lets go of the file.
 
 use std::io;
 use std::path::Path;

@@ -26,10 +26,10 @@ const RING_FRAMES: usize = 480_000;
 
 const DECK_THREAD: &str = "deck";
 const SONG_THREAD: &str = "deck-song";
-/// The deck runs one load at a time. A load that a newer one replaced or that gave up stops, and
-/// on Linux so does its read when it waits on a named pipe. A read at a drive or share that doesn't
-/// answer can't be stopped: the deck leaves it to end when it does, like the read of a song that
-/// left the deck. It starts no load while this many of them still hang.
+/// The deck runs one load at a time. A load that a newer one replaced or that gave up stops, and so
+/// does the thread of a song that left the deck. On Linux that ends a read that waits on a named
+/// pipe too. A read at a drive or share that doesn't answer can't be stopped: the deck leaves it to
+/// end when it does. It starts no load while this many of them still hang.
 const MAX_ABANDONED_READS: usize = 64;
 /// A load that is not ready after this fails: its file hangs, such as on a share that went away.
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
@@ -82,7 +82,8 @@ pub enum SeekMode {
     Coarse,
 }
 
-/// Opens the file of a load. The flag is set once the load is cancelled.
+/// Opens the file of a load. The flag is set once the deck lets go of the file: the load is
+/// cancelled, or its song left the deck.
 type Opener =
     Arc<dyn Fn(&Path, &Arc<AtomicBool>) -> io::Result<Box<dyn MediaSource>> + Send + Sync>;
 
@@ -434,7 +435,7 @@ impl DeckOutput {
 /// What the thread of a song reads and decodes.
 struct SongFile {
     path: PathBuf,
-    /// That of the load, for the opens of the file after it.
+    /// That of the load, for the opens of the file after it. `Playing::leave` sets it too.
     cancelled: Arc<AtomicBool>,
     seek_points: Option<Arc<SeekPoints>>,
     source: Source,
@@ -571,6 +572,8 @@ struct Playing {
     decoded_all: bool,
     reads: SyncSender<Read>,
     answers: Receiver<Answer>,
+    /// The flag of the song's opens and reads.
+    cancelled: Arc<AtomicBool>,
     /// The read that is not answered yet.
     reading: Option<Reading>,
 }
@@ -590,9 +593,10 @@ impl Playing {
         self.reading = Some(reading);
     }
 
-    /// Lets the thread of the song end. One that is at a read can hang there, so it counts as a
-    /// load thread until it ends.
+    /// Lets the thread of the song end, and stops its read where that can be done. One that is at a
+    /// read can still hang there, so it counts as a load thread until it ends.
     fn leave(self, shared: &Arc<Shared>) {
+        self.cancelled.store(true, Ordering::Relaxed);
         if self.reading.is_some() {
             let _ = self.reads.send(Read::Leave(LoadThread::count(shared)));
         }
@@ -783,6 +787,7 @@ impl DeckThread {
                     decoded_all: song.decoded_all,
                     reads,
                     answers: answered,
+                    cancelled: Arc::clone(&song.cancelled),
                     reading: None,
                 };
                 let _ = answer.send(Ok((playing, first, metadata)));
@@ -1829,6 +1834,45 @@ mod tests {
             next_event(&deck, &mut output),
             DeckEvent::LoadFailed { load_id, .. } if load_id == pipe_load
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_song_that_leaves_the_deck_stops_its_read_that_waits_on_a_pipe() {
+        use std::io::Write;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
+        let wav = std::fs::read(long_wav(directory.path(), "long.wav", 20)).unwrap();
+        let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), Arc::new(Instant::now));
+        let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
+        let pipe_load = deck.load(&pipe);
+        let mut writer = File::options().write(true).open(&pipe).unwrap();
+        // A third of a second of the 20, which fits in the pipe, and then nothing more.
+        writer.write_all(&wav[..60_000]).unwrap();
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { load_id, .. } if load_id == pipe_load
+        ));
+        let mut block = [0.0; 2 * 256];
+        let deadline = Instant::now() + WAIT;
+        while !(output.position() > 10_000 && deck.is_buffering()) {
+            assert!(Instant::now() < deadline, "the song did not run out");
+            output.read(&mut block);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let fine_load = deck.load(&fine);
+
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { load_id, .. } if load_id == fine_load
+        ));
+        wait_until(
+            || load_threads() == 0,
+            "the read of the song that left still waits",
+        );
+        drop(writer);
     }
 
     /// Takes a write lease on the file, as a Samba server does with kernel oplocks: another open of

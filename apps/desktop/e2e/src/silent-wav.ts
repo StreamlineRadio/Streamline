@@ -18,3 +18,28 @@ export const silentWav = (seconds: number): Buffer => {
 	header.writeUInt32LE(dataBytes, 40);
 	return Buffer.concat([header, Buffer.alloc(dataBytes)]);
 };
+
+const infoChunk = (id: string, text: string): Buffer => {
+	const value = Buffer.from(`${text}\0`);
+	const padded = value.length % 2 === 0 ? value : Buffer.concat([value, Buffer.alloc(1)]);
+	const header = Buffer.alloc(8);
+	header.write(id, 0);
+	header.writeUInt32LE(value.length, 4);
+	return Buffer.concat([header, padded]);
+};
+
+/** The silent WAV with a title and an artist in its INFO tags, which the library reads. */
+export const taggedSilentWav = (seconds: number, title: string, artist: string): Buffer => {
+	const wav = silentWav(seconds);
+	const info = Buffer.concat([
+		Buffer.from('INFO'),
+		infoChunk('INAM', title),
+		infoChunk('IART', artist)
+	]);
+	const list = Buffer.alloc(8);
+	list.write('LIST', 0);
+	list.writeUInt32LE(info.length, 4);
+	const tagged = Buffer.concat([wav.subarray(0, 36), list, info, wav.subarray(36)]);
+	tagged.writeUInt32LE(tagged.length - 8, 4);
+	return tagged;
+};

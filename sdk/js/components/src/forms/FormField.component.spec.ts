@@ -24,4 +24,15 @@ describe('FormField', () => {
 		});
 		expect(getByText('The port is missing')).toBeTruthy();
 	});
+
+	it('lets the text of the error be selected, and not the label', () => {
+		const { getByText } = render(FormField, {
+			label: 'Server URL',
+			error: 'The port is missing',
+			children: childrenSnippet
+		});
+
+		expect(getByText('The port is missing')).toHaveClass('select-text');
+		expect(getByText('Server URL')).not.toHaveClass('select-text');
+	});
 });

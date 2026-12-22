@@ -14,6 +14,6 @@
 	<span class="form-field-label">{label}</span>
 	{@render children()}
 	{#if error}
-		<span class="text-xs text-danger-300">{error}</span>
+		<span class="text-xs text-danger-300 select-text">{error}</span>
 	{/if}
 </label>

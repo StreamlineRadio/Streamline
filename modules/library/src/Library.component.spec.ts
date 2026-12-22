@@ -111,6 +111,8 @@ function renderLibrary({
 		),
 		move: vi.fn<LibraryHost['move']>(async () => null),
 		sort: vi.fn<LibraryHost['sort']>(async () => null),
+		shuffle: vi.fn<LibraryHost['shuffle']>(async () => null),
+		copy: vi.fn<LibraryHost['copy']>(async () => null),
 		undoSort: vi.fn<LibraryHost['undoSort']>(async () => null),
 		remove: vi.fn<LibraryHost['remove']>(async () => null),
 		moveTo: vi.fn<LibraryHost['moveTo']>(async () => null),
@@ -2013,6 +2015,7 @@ describe('Library', () => {
 					.getAllByRole('menuitem')
 					.map((entry) => entry.textContent!.trim())
 			).toEqual([
+				'Copy',
 				'Add to folder',
 				'Remove from the library',
 				'Delete from device',
@@ -2041,8 +2044,8 @@ describe('Library', () => {
 			await fireEvent.keyDown(soWhatRow, { key: 'ContextMenu' });
 
 			expect(menu()).toBeInTheDocument();
-			expect(menuItem('Remove from the library')).toHaveFocus();
-			await fireEvent.keyDown(menuItem('Remove from the library'), { key: 'Escape' });
+			expect(menuItem('Copy')).toHaveFocus();
+			await fireEvent.keyDown(menuItem('Copy'), { key: 'Escape' });
 			expect(menu).toThrow();
 			expect(soWhatRow).toHaveFocus();
 			await fireEvent.keyDown(soWhatRow, { key: 'F10', shiftKey: true });
@@ -2115,7 +2118,7 @@ describe('Library', () => {
 				within(screen.getByRole('menu', { name: 'Sort all' }))
 					.getAllByRole('menuitem')
 					.map((entry) => entry.textContent!.trim())
-			).toEqual(['Title', 'Artist', 'Album', 'Length', 'File name', 'Date added']);
+			).toEqual(['Title', 'Artist', 'Album', 'Length', 'File name', 'Date added', 'Shuffle']);
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Artist' }));
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Descending' }));
 
@@ -2139,6 +2142,112 @@ describe('Library', () => {
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Ascending' }));
 
 			expect(host.sort).toHaveBeenCalledExactlyOnceWith('all-media', field, 'ascending');
+		});
+
+		it('shuffles the list in one choice, with no direction to pick, and shuffles again when chosen again', async () => {
+			const { host } = renderLibrary();
+			await row(/Help!/);
+			await openSort();
+			expect(screen.getByRole('menuitem', { name: 'Shuffle' })).not.toHaveAttribute(
+				'aria-haspopup'
+			);
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Shuffle' }));
+
+			expect(host.shuffle).toHaveBeenCalledExactlyOnceWith('all-media');
+			expect(host.sort).not.toHaveBeenCalled();
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			await openSort();
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Shuffle' }));
+			expect(host.shuffle).toHaveBeenCalledTimes(2);
+		});
+
+		it('has "Shuffle" last in a folder too, after both dates', async () => {
+			renderLibrary({ folders: [{ id: 'pop', name: 'Pop', children: [] }], startFolderId: 'pop' });
+			await row(/Help!/);
+			await openSort();
+
+			expect(
+				within(screen.getByRole('menu', { name: 'Sort all' }))
+					.getAllByRole('menuitem')
+					.map((entry) => entry.textContent!.trim())
+					.slice(-3)
+			).toEqual(['Date added to this list', 'Date added to the library', 'Shuffle']);
+		});
+
+		it('shuffles the list the menu of a song belongs to, which is the one that is open', async () => {
+			const { host } = renderLibrary({
+				folders: [{ id: 'pop', name: 'Pop', children: [] }],
+				startFolderId: 'pop'
+			});
+			await fireEvent.contextMenu(await row(/Help!/));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort all' }));
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Shuffle' }));
+
+			expect(host.shuffle).toHaveBeenCalledExactlyOnceWith('pop');
+		});
+
+		it('is off with "Sort all" while there is search text', async () => {
+			renderLibrary();
+			await row(/Help!/);
+			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'help' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+
+			expect(screen.getByRole('menuitem', { name: 'Sort all' })).toBeDisabled();
+			expect(screen.queryByRole('menuitem', { name: 'Shuffle' })).not.toBeInTheDocument();
+		});
+
+		it('shows "Undo" after a shuffle, which puts the old order back, and takes it away when it can not', async () => {
+			const view = renderLibrary();
+			await row(/Help!/);
+			await openSort();
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Shuffle' }));
+			await view.rerender({ undoSortFolderId: 'all-media' });
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+
+			expect(view.host.undoSort).toHaveBeenCalledExactlyOnceWith('all-media');
+			await view.rerender({ undoSortFolderId: null });
+			expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
+		});
+
+		it('says why a shuffle failed', async () => {
+			renderLibrary({
+				shuffle: vi.fn<LibraryHost['shuffle']>().mockRejectedValue({ kind: 'busy' })
+			});
+			await row(/Help!/);
+			await openSort();
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Shuffle' }));
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent('Try again in a moment.'));
+		});
+
+		it('says it could not shuffle the list when the host gives no reason', async () => {
+			renderLibrary({
+				shuffle: vi.fn<LibraryHost['shuffle']>().mockRejectedValue(new Error('no'))
+			});
+			await row(/Help!/);
+			await openSort();
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Shuffle' }));
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent("Couldn't shuffle the list."));
+		});
+
+		it('says the undo of a sort or a shuffle failed when the host gives no reason', async () => {
+			renderLibrary({
+				canUndoSort: true,
+				undoSort: vi.fn<LibraryHost['undoSort']>().mockRejectedValue(new Error('no'))
+			});
+			await row(/Help!/);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent("Couldn't undo the sort or shuffle.")
+			);
 		});
 
 		it('is off while there is search text, and back when it is cleared', async () => {
@@ -2283,6 +2392,151 @@ describe('Library', () => {
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Ascending' }));
 
 			expect(await row(/Help!/)).toHaveAttribute('aria-pressed', 'true');
+		});
+	});
+
+	describe('copying text', () => {
+		const noArtist = item(2, { title: 'Untitled', path: '/music/Untitled.mp3' });
+		const menuItems = (label: string) =>
+			within(screen.getByRole('menu', { name: label }))
+				.getAllByRole('menuitem')
+				.map((entry) => entry.textContent!.trim());
+		const openCopy = async (title: RegExp) => {
+			await fireEvent.contextMenu(await row(title));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' }));
+		};
+
+		it('has "Copy" in the menu of a song, with the four texts, and not in the menu of the list', async () => {
+			renderLibrary();
+			await fireEvent.contextMenu(await row(/So What/));
+
+			expect(menuItems('Menu')).toContain('Copy');
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' }));
+			expect(menuItems('Copy')).toEqual(['Title', 'Artist', 'Artist - Title', 'File location']);
+			await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Title' }), { key: 'Escape' });
+			await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Copy' }), { key: 'Escape' });
+
+			await fireEvent.contextMenu(list(), { clientX: 20, clientY: 400 });
+			expect(menuItems('Menu')).toEqual(['Select all', 'Sort all']);
+			await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Select all' }), {
+				key: 'Escape'
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+			expect(screen.queryByRole('menuitem', { name: 'Copy' })).not.toBeInTheDocument();
+		});
+
+		it.each([
+			['Title', 'title'],
+			['Artist', 'artist'],
+			['Artist - Title', 'artistAndTitle'],
+			['File location', 'fileLocation']
+		] as const)('copies the %s of the selected song', async (name, what) => {
+			const { host } = renderLibrary();
+			await openCopy(/So What/);
+
+			await fireEvent.click(screen.getByRole('menuitem', { name }));
+
+			expect(host.copy).toHaveBeenCalledExactlyOnceWith('all-media', [2], what);
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		});
+
+		it('copies every selected song, which can be more than the songs that are loaded', async () => {
+			const { host } = renderLibrary({ total: 1_000 });
+			await row(/Help!/);
+			await fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true });
+			await vi.waitFor(() => expect(screen.getByText(/1,000 selected/)).toBeInTheDocument());
+
+			await openCopy(/So What/);
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Title' }));
+
+			expect(host.copy).toHaveBeenCalledOnce();
+			const [folderId, entryIds, what] = vi.mocked(host.copy).mock.calls[0];
+			expect([folderId, what]).toEqual(['all-media', 'title']);
+			expect([...entryIds].sort((a, b) => a - b)).toEqual(
+				Array.from({ length: 1_000 }, (_, index) => index + 1)
+			);
+		});
+
+		it('copies from the list that is open', async () => {
+			const { host } = renderLibrary({
+				folders: [{ id: 'pop', name: 'Pop', children: [] }],
+				startFolderId: 'pop'
+			});
+			await openCopy(/So What/);
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'File location' }));
+
+			expect(host.copy).toHaveBeenCalledExactlyOnceWith('pop', [2], 'fileLocation');
+		});
+
+		it('works by keyboard: the menu key, Right opens "Copy", Enter chooses, and the focus goes back to the song', async () => {
+			const { host } = renderLibrary();
+			const soWhatRow = await row(/So What/);
+			soWhatRow.focus();
+
+			await fireEvent.keyDown(soWhatRow, { key: 'ContextMenu' });
+			await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Copy' }), {
+				key: 'ArrowRight'
+			});
+			expect(screen.getByRole('menuitem', { name: 'Title' })).toHaveFocus();
+			await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Title' }), { key: 'Enter' });
+
+			expect(host.copy).toHaveBeenCalledExactlyOnceWith('all-media', [2], 'title');
+			await vi.waitFor(() => expect(soWhatRow).toHaveFocus());
+		});
+
+		it('turns "Artist" off for one song that has no artist, and leaves the other choices on', async () => {
+			renderLibrary({ total: 3, first: [help, soWhat, noArtist] });
+			await openCopy(/Untitled/);
+
+			expect(screen.getByRole('menuitem', { name: 'Artist' })).toBeDisabled();
+			expect(screen.getByRole('menuitem', { name: 'Title' })).toBeEnabled();
+			expect(screen.getByRole('menuitem', { name: 'Artist - Title' })).toBeEnabled();
+			expect(screen.getByRole('menuitem', { name: 'File location' })).toBeEnabled();
+		});
+
+		it('leaves "Artist" on for several songs, even when one has no artist', async () => {
+			renderLibrary({ total: 3, first: [help, soWhat, noArtist] });
+			await fireEvent.click(await row(/Help!/));
+			await fireEvent.click(await row(/Untitled/), { ctrlKey: true });
+			await openCopy(/Untitled/);
+
+			expect(screen.getByRole('menuitem', { name: 'Artist' })).toBeEnabled();
+		});
+
+		it('is also in the menu of a song whose file is missing, where "File location" still works', async () => {
+			const { host } = renderLibrary({
+				total: 1,
+				first: [item(0, { title: 'Gone', path: '/music/Gone.mp3', missing: true })]
+			});
+			await openCopy(/Gone/);
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'File location' }));
+
+			expect(host.copy).toHaveBeenCalledExactlyOnceWith('all-media', [1], 'fileLocation');
+		});
+
+		it('says nothing when the copy works, and says "Couldn\'t copy." when it fails', async () => {
+			const { host } = renderLibrary();
+			await openCopy(/So What/);
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Title' }));
+			await vi.waitFor(() => expect(host.copy).toHaveBeenCalledOnce());
+			expect(messages()).toHaveTextContent(/^\s*$/);
+
+			vi.mocked(host.copy).mockRejectedValueOnce(new Error('no clipboard'));
+			await openCopy(/So What/);
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Title' }));
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent("Couldn't copy."));
+		});
+
+		it('says to try again when the host is busy', async () => {
+			renderLibrary({ copy: vi.fn<LibraryHost['copy']>().mockRejectedValue({ kind: 'busy' }) });
+			await openCopy(/So What/);
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Title' }));
+
+			await vi.waitFor(() => expect(messages()).toHaveTextContent('Try again in a moment.'));
 		});
 	});
 
@@ -3698,6 +3952,16 @@ describe('Library', () => {
 				}
 			);
 
+			it.each([
+				['Ctrl+A', { key: 'a', ctrlKey: true }],
+				['Cmd+A', { key: 'a', metaKey: true }]
+			] as const)('keeps %s from selecting the text of the page', async (_name, key) => {
+				const { pointer } = await startDrag();
+
+				expect(await fireEvent.keyDown(document.body, key)).toBe(false);
+				pointer.end(atLine(3));
+			});
+
 			it('keeps the arrow keys with Alt from scrolling the list too, and leaves Tab alone', async () => {
 				const { pointer } = await startDrag();
 
@@ -3982,6 +4246,7 @@ describe('Library', () => {
 			await fireEvent.contextMenu(await row(/So What/));
 
 			expect(menuNames('Menu')).toEqual([
+				'Copy',
 				'Move to folder',
 				'Add to folder',
 				'Remove from this folder',
@@ -4504,6 +4769,16 @@ describe('Library', () => {
 					expect(pressedNames()).toEqual(['Song 3']);
 					expect(host.move).not.toHaveBeenCalled();
 					expect(host.undoSort).not.toHaveBeenCalled();
+					pointer.end(over);
+				});
+
+				it.each([
+					['Ctrl+A', { key: 'a', ctrlKey: true }],
+					['Cmd+A', { key: 'a', metaKey: true }]
+				] as const)('keeps %s from selecting the text of the page', async (_name, key) => {
+					const { pointer } = await startFolderDrag();
+
+					expect(await fireEvent.keyDown(document.body, key)).toBe(false);
 					pointer.end(over);
 				});
 

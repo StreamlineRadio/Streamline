@@ -69,6 +69,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::library::library_entry_ids,
             crate::library::library_move,
             crate::library::library_sort,
+            crate::library::library_shuffle,
+            crate::library::library_copy,
             crate::library::library_undo_sort,
             crate::library::library_remove,
             crate::library::library_check_add,

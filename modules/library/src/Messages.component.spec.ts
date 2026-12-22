@@ -35,6 +35,15 @@ describe('Messages', () => {
 		expect(lines[2]).toHaveClass('text-danger-300');
 	});
 
+	it('lets the text of a problem and of an error be selected, and no other text', () => {
+		renderMessages([info, error], ['The disk with these files is missing.']);
+
+		const [problem, notice, failure] = [...box().querySelectorAll('p')];
+		expect(problem).toHaveClass('select-text');
+		expect(notice).not.toHaveClass('select-text');
+		expect(failure).toHaveClass('select-text');
+	});
+
 	it('keeps the box and the place of the dismiss button with nothing to say', () => {
 		renderMessages([]);
 

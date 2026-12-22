@@ -31,6 +31,7 @@
 	} from './song-drop-targets';
 	import {
 		ALL_MEDIA,
+		type CopyWhat,
 		type DeleteItems,
 		type DeleteOutcome,
 		type Dropped,
@@ -117,6 +118,13 @@
 		{ field: 'dateAddedToList', label: () => m.library_sort_date_added_to_list() },
 		{ field: 'dateAddedToLibrary', label: () => m.library_sort_date_added_to_library() }
 	];
+	/** What "Copy" copies, in the order of its menu. */
+	const COPY_CHOICES: { what: CopyWhat; label: () => string }[] = [
+		{ what: 'title', label: () => m.library_copy_title() },
+		{ what: 'artist', label: () => m.library_copy_artist() },
+		{ what: 'artistAndTitle', label: () => m.library_copy_artist_title() },
+		{ what: 'fileLocation', label: () => m.library_copy_file_location() }
+	];
 	/** A selected song and the row it is in. */
 	type SelectedRow = { index: number; entryId: number };
 
@@ -177,7 +185,13 @@
 	 * Where the menu is, and whether it is the one of a row, which can also remove. A row whose file
 	 * is missing gives its entry, for "Locate file".
 	 */
-	let menu = $state<{ at: Position; ofRow: boolean; missingEntryId?: number }>();
+	/** The song the menu is of has no artist, so "Copy" has nothing to give for its artist. */
+	let menu = $state<{
+		at: Position;
+		ofRow: boolean;
+		missingEntryId?: number;
+		hasNoArtist?: boolean;
+	}>();
 	/** What had the focus when the menu opened, which gets it back when the menu is done. */
 	let menuOpener: Element | null = null;
 	/** The menu was open when the pointer went down on its button, which closed it. */
@@ -286,17 +300,21 @@
 			{
 				label: m.library_sort_all(),
 				disabled: total === 0 || hasSearchText,
-				items: sortFields.map(({ field, label }) => ({
-					label: label(),
-					items: [
-						{ label: m.library_sort_ascending(), onselect: () => sort(field, 'ascending') },
-						{ label: m.library_sort_descending(), onselect: () => sort(field, 'descending') }
-					]
-				}))
+				items: [
+					...sortFields.map(({ field, label }) => ({
+						label: label(),
+						items: [
+							{ label: m.library_sort_ascending(), onselect: () => sort(field, 'ascending') },
+							{ label: m.library_sort_descending(), onselect: () => sort(field, 'descending') }
+						]
+					})),
+					{ label: m.library_sort_shuffle(), onselect: shuffle }
+				]
 			}
 		];
 		if (!menu?.ofRow) return listItems;
 		const missingEntryId = menu.missingEntryId;
+		const hasNoArtist = menu.hasNoArtist && selection.size === 1;
 		const inFolder = shownFolderId !== ALL_MEDIA;
 		const folderTargets = (add: boolean): MenuItem => {
 			const targets = listed.filter((folder) => add || folder.id !== shownFolderId);
@@ -322,6 +340,14 @@
 							onselect: () => locate(missingEntryId)
 						}
 					]),
+			{
+				label: m.library_copy(),
+				items: COPY_CHOICES.map(({ what, label }) => ({
+					label: label(),
+					disabled: what === 'artist' && hasNoArtist,
+					onselect: () => copy(what)
+				}))
+			},
 			...(inFolder ? [folderTargets(false)] : []),
 			folderTargets(true),
 			...(inFolder
@@ -866,12 +892,14 @@
 		const isMenuOrDialogOpen =
 			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
 		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
-		if (dragging || folderDragging) {
-			if (KEYS_PAUSED_BY_DRAG.includes(event.key)) event.preventDefault();
-			return;
-		}
 		const hasCommandKey = event.ctrlKey || event.metaKey;
 		const letter = event.key.toLowerCase();
+		if (dragging || folderDragging) {
+			if (KEYS_PAUSED_BY_DRAG.includes(event.key) || (hasCommandKey && letter === 'a')) {
+				event.preventDefault();
+			}
+			return;
+		}
 		const step = arrowStep(event);
 		if (hasCommandKey && letter === 'a') {
 			event.preventDefault();
@@ -901,9 +929,14 @@
 		openMenu({ x: event.clientX, y: event.clientY }, false, document.activeElement);
 	}
 
-	function openMenu(at: Position, ofRow: boolean, opener: Element | null, missingEntryId?: number) {
+	function openMenu(at: Position, ofRow: boolean, opener: Element | null, item?: LibraryItem) {
 		menuOpener = opener;
-		menu = { at, ofRow, missingEntryId };
+		menu = {
+			at,
+			ofRow,
+			missingEntryId: item?.missing ? item.entryId : undefined,
+			hasNoArtist: item !== undefined && !item.artist?.trim()
+		};
 	}
 
 	function openRowMenu(index: number, item: LibraryItem, at: Position) {
@@ -913,7 +946,7 @@
 			at,
 			true,
 			listElement?.querySelector(`li[data-index="${index}"] button`) ?? null,
-			item.missing ? item.entryId : undefined
+			item
 		);
 	}
 
@@ -935,6 +968,21 @@
 		messages = [];
 		await host.sort(shownFolderId, field, direction).catch((err) => {
 			say([changeErrorText(err, m.library_sort_failed())], true);
+		});
+	}
+
+	/** "Copy": the text of every selected song, also of the songs whose page is not loaded. */
+	async function copy(what: CopyWhat) {
+		messages = [];
+		await host.copy(shownFolderId, selection.ids, what).catch((err) => {
+			say([changeErrorText(err, m.library_copy_failed())], true);
+		});
+	}
+
+	async function shuffle() {
+		messages = [];
+		await host.shuffle(shownFolderId).catch((err) => {
+			say([changeErrorText(err, m.library_shuffle_failed())], true);
 		});
 	}
 

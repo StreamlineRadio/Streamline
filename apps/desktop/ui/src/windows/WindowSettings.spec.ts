@@ -111,6 +111,7 @@ describe('WindowSettings', () => {
 
 			await waitFor(() => expect(switchOf('Show tips')).not.toBeChecked());
 			expect(saveFailure()).toHaveTextContent("Couldn't save the setting. Try again.");
+			expect(saveFailure()).toHaveClass('select-text');
 		});
 
 		it('shows what the window says after two saves in a row fail, not what the setting was at a click', async () => {

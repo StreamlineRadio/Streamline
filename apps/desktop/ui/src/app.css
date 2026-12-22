@@ -7,13 +7,13 @@
 @source '../../../../modules/library/src';
 
 @layer base {
-	* {
-		user-select: none;
+	body {
+		@apply select-none;
 	}
 	input,
 	textarea,
 	[contenteditable] {
-		user-select: text;
+		@apply select-text;
 	}
 }
 

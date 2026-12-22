@@ -65,6 +65,14 @@ describe('Deck', () => {
 		expect(remaining()).toHaveTextContent('-1:54.6');
 	});
 
+	it('lets the title and artist of the song be selected, and the error of a load', () => {
+		renderDeck(loaded, { loadError: "Couldn't load a.mp3" });
+
+		expect(screen.getByText('Song Title')).toHaveClass('select-text');
+		expect(screen.getByText('The Artist')).toHaveClass('select-text');
+		expect(screen.getByText("Couldn't load a.mp3")).toHaveClass('select-text');
+	});
+
 	it('plays a paused song', async () => {
 		const { onplay } = renderDeck(loaded);
 

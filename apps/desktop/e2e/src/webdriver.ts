@@ -13,7 +13,8 @@ export const KEYS = {
 	end: '\uE010',
 	home: '\uE011',
 	up: '\uE013',
-	down: '\uE015'
+	down: '\uE015',
+	f10: '\uE03A'
 };
 const REQUEST_TIMEOUT_MS = 60_000;
 
@@ -169,7 +170,16 @@ export class Session {
 	}
 
 	/** Presses and releases the left mouse button twice at `at`, in viewport pixels. */
-	async doubleClick(at: { x: number; y: number }): Promise<void> {
+	doubleClick(at: { x: number; y: number }): Promise<void> {
+		return this.clickTimes(at, 2);
+	}
+
+	/** Presses and releases the left mouse button three times at `at`, in viewport pixels. */
+	tripleClick(at: { x: number; y: number }): Promise<void> {
+		return this.clickTimes(at, 3);
+	}
+
+	async clickTimes(at: { x: number; y: number }, count: number): Promise<void> {
 		const click = [
 			{ type: 'pointerDown', button: 0 },
 			{ type: 'pointerUp', button: 0 }
@@ -182,8 +192,7 @@ export class Session {
 					parameters: { pointerType: 'mouse' },
 					actions: [
 						{ type: 'pointerMove', duration: 0, x: Math.round(at.x), y: Math.round(at.y) },
-						...click,
-						...click
+						...Array.from({ length: count }, () => click).flat()
 					]
 				}
 			]

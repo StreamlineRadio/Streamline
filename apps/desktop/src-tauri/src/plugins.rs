@@ -1,6 +1,6 @@
-//! The opener and dialog plugins do the OS work for the system commands. Their own commands stay
-//! denied to every window, so the scripts they inject into each webview have to go: those scripts
-//! call the denied commands.
+//! The opener, dialog and clipboard plugins do the OS work for the system commands and the
+//! library's "Copy". Their own commands stay denied to every window, so the scripts they inject
+//! into each webview have to go: those scripts call the denied commands.
 
 #[cfg(debug_assertions)]
 use std::collections::HashMap;
@@ -84,6 +84,12 @@ impl<R: Runtime> Plugin<R> for WithoutInitScript<R> {
     }
 }
 
+/// The clipboard plugin writes the text of the library's "Copy". No window has a permission for
+/// its own commands: only `library_copy` writes to the clipboard.
+pub fn clipboard<R: Runtime>() -> TauriPlugin<R> {
+    tauri_plugin_clipboard_manager::init()
+}
+
 #[cfg(test)]
 mod tests {
     use tauri::test::MockRuntime;
@@ -103,5 +109,10 @@ mod tests {
     #[test]
     fn the_opener_plugin_injects_no_script() {
         assert!(opener::<MockRuntime>().initialization_script().is_none());
+    }
+
+    #[test]
+    fn the_clipboard_plugin_injects_no_script() {
+        assert!(clipboard::<MockRuntime>().initialization_script().is_none());
     }
 }

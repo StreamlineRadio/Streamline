@@ -102,6 +102,16 @@ describe('Encoders', () => {
 		expect(queryByText("Can't reach the server.")).not.toBeInTheDocument();
 	});
 
+	it('lets the text of the error be selected', async () => {
+		const { findByText, statuses } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set('main', liveStatus({ state: 'reconnecting', lastError: 'network' }));
+		flushSync();
+
+		expect(await findByText("Can't reach the server.")).toHaveClass('select-text');
+	});
+
 	it('starts an encoder with its config, TLS included, and stops a running one', async () => {
 		const { findByTitle, host, statuses, getByTitle } = await renderWith(
 			savedEncoder({ tls: true })

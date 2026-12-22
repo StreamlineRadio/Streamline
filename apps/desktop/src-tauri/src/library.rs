@@ -24,6 +24,7 @@ use streamline_library::{
 };
 use tauri::State;
 
+use crate::clipboard::TextClipboard;
 use crate::deck::{DeckControl, file_name};
 use crate::file_drop::DroppedFiles;
 use crate::system::{PickedPaths, is_network_path};
@@ -443,8 +444,77 @@ pub async fn library_sort(
     .await
 }
 
-/// "Undo": puts the list back in the order it had before the last sort, if it did not change
-/// since.
+/// "Shuffle": puts the whole list in a random order at once, which keeps its old order for
+/// [`library_undo_sort`].
+#[tauri::command]
+pub async fn library_shuffle(
+    library: State<'_, Arc<Library>>,
+    folder_id: String,
+) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || library.shuffle(&folder_id).map_err(db_error)).await
+}
+
+/// What "Copy" puts on the clipboard of each song.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LibraryCopy {
+    Title,
+    Artist,
+    /// Only the title for a song without an artist.
+    ArtistAndTitle,
+    FileLocation,
+}
+
+/// "Copy": puts one line of text for each of the songs of these entries on the clipboard, in the
+/// order of the list. An id that is not an entry of the list is skipped. A song without an artist
+/// has no line for [`LibraryCopy::Artist`].
+#[tauri::command]
+pub async fn library_copy(
+    library: State<'_, Arc<Library>>,
+    clipboard: State<'_, Arc<dyn TextClipboard>>,
+    folder_id: String,
+    entry_ids: Vec<LibraryId>,
+    what: LibraryCopy,
+) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    let clipboard = Arc::clone(&clipboard);
+    blocking(move || {
+        let songs = library
+            .items_of_entries(&folder_id, &raw_ids(entry_ids))
+            .map_err(db_error)?;
+        clipboard
+            .write_text(copy_text(&songs, what))
+            .map_err(|message| LibraryError::Failed { message })
+    })
+    .await
+}
+
+/// The text of `what` for each song, one line each, leaving out the songs that have none.
+fn copy_text(songs: &[Song], what: LibraryCopy) -> String {
+    songs
+        .iter()
+        .filter_map(|song| {
+            let artist = song
+                .artist
+                .as_deref()
+                .filter(|artist| !artist.trim().is_empty());
+            match what {
+                LibraryCopy::Title => Some(title_of(song)),
+                LibraryCopy::Artist => artist.map(str::to_owned),
+                LibraryCopy::ArtistAndTitle => Some(match artist {
+                    Some(artist) => format!("{artist} - {}", title_of(song)),
+                    None => title_of(song),
+                }),
+                LibraryCopy::FileLocation => Some(song.path.clone()),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// "Undo": puts the list back in the order it had before the last sort or shuffle, if it did not
+/// change since.
 #[tauri::command]
 pub async fn library_undo_sort(
     library: State<'_, Arc<Library>>,
@@ -1092,8 +1162,26 @@ mod tests {
         writer: Arc<Writer>,
         dropped: Arc<DroppedFiles>,
         picked: Arc<PickedPaths>,
+        clipboard: Arc<RecordedClipboard>,
         pool: BackgroundPool,
         dir: TempDir,
+    }
+
+    /// The clipboard of the test app: it keeps what is written to it, or refuses it.
+    #[derive(Default)]
+    struct RecordedClipboard {
+        written: std::sync::Mutex<Vec<String>>,
+        refuses: std::sync::atomic::AtomicBool,
+    }
+
+    impl TextClipboard for RecordedClipboard {
+        fn write_text(&self, text: String) -> Result<(), String> {
+            if self.refuses.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("no clipboard".to_owned());
+            }
+            self.written.lock().unwrap().push(text);
+            Ok(())
+        }
     }
 
     impl TestApp {
@@ -1127,6 +1215,7 @@ mod tests {
             );
             let dropped = Arc::new(DroppedFiles::new(Arc::new(Store::new(1))));
             let picked = Arc::new(PickedPaths::default());
+            let clipboard = Arc::new(RecordedClipboard::default());
             let deck = with_deck.then(|| {
                 Arc::new(
                     DeckControl::new(
@@ -1143,6 +1232,7 @@ mod tests {
                 .manage(deck)
                 .manage(Arc::clone(&dropped))
                 .manage(Arc::clone(&picked))
+                .manage(Arc::clone(&clipboard) as Arc<dyn TextClipboard>)
                 .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
                 .build(mock_context(tauri::test::noop_assets()))
                 .expect("mock app builds");
@@ -1155,6 +1245,7 @@ mod tests {
                 writer,
                 dropped,
                 picked,
+                clipboard,
                 pool,
                 dir,
             }
@@ -1685,6 +1776,40 @@ mod tests {
     }
 
     #[test]
+    fn a_shuffle_keeps_every_entry_and_undo_brings_the_old_order_back() {
+        let app = TestApp::new();
+        let songs: Vec<String> = (0..10).map(|number| format!("song{number}")).collect();
+        let ids = entry_ids(&library_of(
+            &app,
+            &songs.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+
+        let shuffled = app.invoke("library_shuffle", json!({"folderId": ALL_MEDIA}));
+
+        assert_eq!(shuffled, Value::Null);
+        let sorted = |ids: Vec<Value>| {
+            let mut ids: Vec<String> = ids.iter().map(Value::to_string).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(sorted(entry_ids(&app.page("", 0))), sorted(ids.clone()));
+        assert_eq!(
+            app.invoke("library_undo_sort", json!({"folderId": ALL_MEDIA})),
+            Value::Null
+        );
+        assert_eq!(entry_ids(&app.page("", 0)), ids);
+    }
+
+    #[test]
+    fn a_shuffle_of_a_list_that_is_not_there_is_refused() {
+        let app = TestApp::new();
+
+        let refused = app.invoke("library_shuffle", json!({"folderId": "nope"}));
+
+        assert_ne!(refused, Value::Null);
+    }
+
+    #[test]
     fn every_sort_field_and_direction_is_one_the_webview_can_name() {
         let app = TestApp::new();
         library_of(&app, &["a", "b"]);
@@ -1733,6 +1858,191 @@ mod tests {
             app.invoke("library_undo_sort", json!({"folderId": ALL_MEDIA})),
             nothing
         );
+    }
+
+    fn tagged(path: &str, title: Option<&str>, artist: Option<&str>) -> Song {
+        Song {
+            id: path.to_owned(),
+            path: path.to_owned(),
+            file_size: 1,
+            file_mtime: 1,
+            title: title.map(str::to_owned),
+            artist: artist.map(str::to_owned),
+            album: None,
+            duration_sec: None,
+            sample_rate: None,
+            channels: None,
+            bitrate_kbps: None,
+            codec: None,
+            added_at: 1,
+            last_played_at: None,
+            play_count: 0,
+            missing: false,
+            peaks_key: None,
+            analyzed_at: None,
+        }
+    }
+
+    #[test]
+    fn each_choice_copies_its_own_text_of_one_song() {
+        let song = tagged("/music/Queen/song.mp3", Some("Bohemian"), Some("Queen"));
+
+        let copied = |what| copy_text(std::slice::from_ref(&song), what);
+
+        assert_eq!(copied(LibraryCopy::Title), "Bohemian");
+        assert_eq!(copied(LibraryCopy::Artist), "Queen");
+        assert_eq!(copied(LibraryCopy::ArtistAndTitle), "Queen - Bohemian");
+        assert_eq!(copied(LibraryCopy::FileLocation), "/music/Queen/song.mp3");
+    }
+
+    #[test]
+    fn a_song_without_an_artist_gives_only_its_title_for_artist_and_title() {
+        for artist in [None, Some(""), Some("  ")] {
+            let song = tagged("/music/song.mp3", Some("Bohemian"), artist);
+
+            let copied = copy_text(&[song], LibraryCopy::ArtistAndTitle);
+
+            assert_eq!(copied, "Bohemian", "{artist:?}");
+        }
+    }
+
+    #[test]
+    fn a_song_without_a_title_goes_by_its_file_name_as_the_list_shows_it() {
+        let song = tagged("/music/Queen/song.mp3", None, Some("Queen"));
+
+        let songs = std::slice::from_ref(&song);
+
+        assert_eq!(copy_text(songs, LibraryCopy::Title), "song.mp3");
+        assert_eq!(
+            copy_text(songs, LibraryCopy::ArtistAndTitle),
+            "Queen - song.mp3"
+        );
+    }
+
+    #[test]
+    fn several_songs_give_one_line_each_and_artist_skips_the_songs_without_one() {
+        let songs = [
+            tagged("/m/a.mp3", Some("A"), Some("Queen")),
+            tagged("/m/b.mp3", Some("B"), None),
+            tagged("/m/c.mp3", Some("C"), Some("Abba")),
+        ];
+
+        assert_eq!(copy_text(&songs, LibraryCopy::Title), "A\nB\nC");
+        assert_eq!(copy_text(&songs, LibraryCopy::Artist), "Queen\nAbba");
+        assert_eq!(
+            copy_text(&songs, LibraryCopy::ArtistAndTitle),
+            "Queen - A\nB\nAbba - C"
+        );
+        assert_eq!(
+            copy_text(&songs, LibraryCopy::FileLocation),
+            "/m/a.mp3\n/m/b.mp3\n/m/c.mp3"
+        );
+    }
+
+    #[test]
+    fn the_file_location_of_a_missing_file_is_still_its_full_path() {
+        let mut song = tagged("/gone/song.mp3", Some("Gone"), None);
+        song.missing = true;
+
+        assert_eq!(
+            copy_text(&[song], LibraryCopy::FileLocation),
+            "/gone/song.mp3"
+        );
+    }
+
+    #[test]
+    fn copying_puts_the_text_of_the_entries_in_the_order_of_the_list_on_the_clipboard() {
+        let app = TestApp::new();
+        let ids = entry_ids(&library_of(&app, &["a", "b", "c", "d"]));
+
+        let copied = app.invoke(
+            "library_copy",
+            json!({"folderId": ALL_MEDIA, "entryIds": [ids[3], ids[0], ids[2]], "what": "title"}),
+        );
+
+        assert_eq!(copied, Value::Null);
+        assert_eq!(*app.clipboard.written.lock().unwrap(), ["a\nc\nd"]);
+    }
+
+    #[test]
+    fn copying_works_for_entries_on_pages_the_webview_never_loaded() {
+        let app = TestApp::new();
+        let titles: Vec<String> = (0..PAGE_SIZE + 100)
+            .map(|number| format!("s{number:03}"))
+            .collect();
+        library_of(&app, &titles.iter().map(String::as_str).collect::<Vec<_>>());
+        let ids = app.invoke(
+            "library_entry_ids",
+            json!({"folderId": ALL_MEDIA, "text": "", "offset": 0, "count": 1_000}),
+        );
+        let ids = ids.as_array().unwrap();
+
+        app.invoke(
+            "library_copy",
+            json!({"folderId": ALL_MEDIA, "entryIds": [ids[250], ids[3], ids[120]], "what": "title"}),
+        );
+
+        assert_eq!(*app.clipboard.written.lock().unwrap(), ["s003\ns120\ns250"]);
+    }
+
+    #[test]
+    fn copying_takes_the_entries_of_the_list_that_is_named() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["a", "b", "c"]);
+        let pop = app.create_folder(None, "Pop");
+        app.invoke(
+            "library_add_to",
+            json!({"fromFolderId": ALL_MEDIA, "entryIds": [entry_ids(&all)[2], entry_ids(&all)[0]], "toFolderId": pop, "line": null}),
+        );
+        let in_pop = entry_ids(&app.page_of(&pop, "", 0));
+
+        app.invoke(
+            "library_copy",
+            json!({"folderId": pop, "entryIds": in_pop, "what": "fileLocation"}),
+        );
+
+        let music = app.dir.path().join("music");
+        let expected = format!(
+            "{}\n{}",
+            music.join("a.mp3").display(),
+            music.join("c.mp3").display()
+        );
+        assert_eq!(*app.clipboard.written.lock().unwrap(), [expected]);
+    }
+
+    #[test]
+    fn a_clipboard_that_refuses_the_text_says_the_copy_failed() {
+        let app = TestApp::new();
+        let ids = entry_ids(&library_of(&app, &["a"]));
+        app.clipboard
+            .refuses
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let refused = app.invoke(
+            "library_copy",
+            json!({"folderId": ALL_MEDIA, "entryIds": ids, "what": "title"}),
+        );
+
+        assert_eq!(refused["kind"], "failed");
+    }
+
+    #[test]
+    fn every_choice_of_the_copy_is_one_the_webview_can_name() {
+        let app = TestApp::new();
+        let ids = entry_ids(&library_of(&app, &["a"]));
+
+        for what in ["title", "artist", "artistAndTitle", "fileLocation"] {
+            let copied = app.invoke(
+                "library_copy",
+                json!({"folderId": ALL_MEDIA, "entryIds": ids, "what": what}),
+            );
+            assert_eq!(copied, Value::Null, "{what}");
+        }
+        let refused = app.invoke(
+            "library_copy",
+            json!({"folderId": ALL_MEDIA, "entryIds": ids, "what": "album"}),
+        );
+        assert_ne!(refused, Value::Null);
     }
 
     #[test]
@@ -1788,6 +2098,10 @@ mod tests {
                 "library_sort",
                 json!({"folderId": ALL_MEDIA, "field": "title", "direction": "ascending"})
             ),
+            busy
+        );
+        assert_eq!(
+            app.invoke("library_shuffle", json!({"folderId": ALL_MEDIA})),
             busy
         );
         assert_eq!(

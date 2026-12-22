@@ -110,8 +110,19 @@ export const commands = {
 	/** "Sort all": sorts the whole list at once, which keeps its old order for [`library_undo_sort`]. */
 	librarySort: (folderId: string, field: LibrarySortField, direction: LibrarySortDirection, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_sort", { folderId, field, direction }, options),
 	/**
-	 * "Undo": puts the list back in the order it had before the last sort, if it did not change
-	 * since.
+	 * "Shuffle": puts the whole list in a random order at once, which keeps its old order for
+	 * [`library_undo_sort`].
+	 */
+	libraryShuffle: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_shuffle", { folderId }, options),
+	/**
+	 * "Copy": puts one line of text for each of the songs of these entries on the clipboard, in the
+	 * order of the list. An id that is not an entry of the list is skipped. A song without an artist
+	 * has no line for [`LibraryCopy::Artist`].
+	 */
+	libraryCopy: (folderId: string, entryIds: LibraryId[], what: LibraryCopy, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_copy", { folderId, entryIds, what }, options),
+	/**
+	 * "Undo": puts the list back in the order it had before the last sort or shuffle, if it did not
+	 * change since.
 	 */
 	libraryUndoSort: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_undo_sort", { folderId }, options),
 	/**
@@ -577,6 +588,11 @@ export type LibraryAddRequest_Serialize = {
 	/**  The answer for each folder that [`library_check_add`] said clashes. */
 	choices: LibraryPathChoice[],
 };
+
+/**  What "Copy" puts on the clipboard of each song. */
+export type LibraryCopy = "title" | "artist" | 
+/**  Only the title for a song without an artist. */
+"artistAndTitle" | "fileLocation";
 
 /**  Which items "Delete from device" deletes the files of. */
 export type LibraryDeleteItems = 

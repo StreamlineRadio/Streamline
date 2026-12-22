@@ -18,6 +18,8 @@ const { commands, subscriptions } = vi.hoisted(() => ({
 		libraryEntryIds: vi.fn(),
 		libraryMove: vi.fn(),
 		librarySort: vi.fn(),
+		libraryShuffle: vi.fn(),
+		libraryCopy: vi.fn(),
 		libraryUndoSort: vi.fn(),
 		libraryRemove: vi.fn(),
 		libraryCheckAdd: vi.fn(),
@@ -411,6 +413,31 @@ describe('LibraryWindow', () => {
 			'all-media',
 			'fileName',
 			'descending'
+		);
+	});
+
+	it('shuffles the list from the menu', async () => {
+		renderWindow((await connectedStore()).store);
+		await screen.findByRole('button', { name: /So What/ });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort all' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Shuffle' }));
+
+		expect(commands.libraryShuffle).toHaveBeenCalledExactlyOnceWith('all-media');
+	});
+
+	it('copies what the menu says of the selected song', async () => {
+		renderWindow((await connectedStore()).store);
+		await fireEvent.contextMenu(await screen.findByRole('button', { name: /So What/ }));
+
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Artist - Title' }));
+
+		expect(commands.libraryCopy).toHaveBeenCalledExactlyOnceWith(
+			'all-media',
+			[2],
+			'artistAndTitle'
 		);
 	});
 

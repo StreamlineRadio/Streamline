@@ -311,7 +311,7 @@
 	</section>
 
 	{#if formError}
-		<p class="text-xs text-danger-300" role="alert">{formError}</p>
+		<p class="text-xs text-danger-300 select-text" role="alert">{formError}</p>
 	{/if}
 
 	{#snippet actions()}

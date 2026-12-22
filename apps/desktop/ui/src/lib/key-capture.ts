@@ -31,14 +31,27 @@ export function isCapturedKey(event: KeyboardEvent): boolean {
 	return !hasModifier && CAPTURED_CODES.test(event.code);
 }
 
+/** Ctrl+A, or Cmd+A on a Mac, which selects all the text of the page. */
+export function isSelectAllKey(event: KeyboardEvent): boolean {
+	return (
+		(event.ctrlKey || event.metaKey) &&
+		!event.shiftKey &&
+		!event.altKey &&
+		event.key.toLowerCase() === 'a'
+	);
+}
+
 /**
- * Keeps Space and the F-keys from the page, in this window, unless a text field has the focus: the
- * webview then does not reload on F5 and a focused button does not press on Space. The hotkeys of
- * the app (HK) take the keys from here. Returns the function that stops it.
+ * Keeps Space, the F-keys and Ctrl or Cmd+A from the page, in this window, unless a text field has
+ * the focus: the webview then does not reload on F5, a focused button does not press on Space and
+ * the page does not select its text. The hotkeys of the app (HK) take the keys from here. Returns
+ * the function that stops it.
  */
 export function captureAppKeys(): () => void {
 	const capture = (event: KeyboardEvent) => {
-		if (isCapturedKey(event) && !isTextField(event.target)) event.preventDefault();
+		if ((isCapturedKey(event) || isSelectAllKey(event)) && !isTextField(event.target)) {
+			event.preventDefault();
+		}
 	};
 	window.addEventListener('keydown', capture, { capture: true });
 	return () => window.removeEventListener('keydown', capture, { capture: true });

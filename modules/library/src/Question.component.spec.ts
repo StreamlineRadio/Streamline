@@ -141,6 +141,14 @@ describe('FolderNameDialog', () => {
 		expect(onusenumbered).toHaveBeenCalledExactlyOnceWith('Pop (1)');
 	});
 
+	it('lets the text of the error be selected', async () => {
+		const { rerender } = renderDialog();
+
+		await rerender({ error: { text: 'A folder named "Pop" is already there.' } });
+
+		expect(screen.getByText('A folder named "Pop" is already there.')).toHaveClass('select-text');
+	});
+
 	it('takes no more than a folder name holds', () => {
 		renderDialog();
 

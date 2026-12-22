@@ -49,6 +49,8 @@
 		addTo: (fromFolderId, entryIds, toFolderId, line) =>
 			commands.libraryAddTo(fromFolderId, entryIds, toFolderId, line),
 		sort: (folderId, field, direction) => commands.librarySort(folderId, field, direction),
+		shuffle: (folderId) => commands.libraryShuffle(folderId),
+		copy: (folderId, entryIds, what) => commands.libraryCopy(folderId, entryIds, what),
 		undoSort: (folderId) => commands.libraryUndoSort(folderId),
 		remove: (folderId, entryIds) => commands.libraryRemove(folderId, entryIds),
 		removeFromLibrary: (folderId, entryIds) =>

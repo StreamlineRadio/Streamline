@@ -29,6 +29,9 @@ export type SortField =
 
 export type SortDirection = 'ascending' | 'descending';
 
+/** What "Copy" puts on the clipboard of each song. */
+export type CopyWhat = 'title' | 'artist' | 'artistAndTitle' | 'fileLocation';
+
 export type ImportState = 'waiting' | 'adding' | 'diskMissing' | 'failed';
 
 /** An add that runs or waits. */
@@ -166,7 +169,14 @@ export interface LibraryHost {
 	): Promise<unknown>;
 	/** Sorts the whole list at once. The host keeps the old order for `undoSort`. */
 	sort(folderId: string, field: SortField, direction: SortDirection): Promise<unknown>;
-	/** Puts the list back in the order it had before the last sort. */
+	/** Puts the whole list in a random order at once. The host keeps the old order for `undoSort`. */
+	shuffle(folderId: string): Promise<unknown>;
+	/**
+	 * Puts one line of text of each song of the entries on the clipboard, in the order of the list.
+	 * A song without an artist has no line for `artist`.
+	 */
+	copy(folderId: string, entryIds: number[], what: CopyWhat): Promise<unknown>;
+	/** Puts the list back in the order it had before the last sort or shuffle. */
 	undoSort(folderId: string): Promise<unknown>;
 	/** Takes the entries out of the list. In All media that takes the songs out of the library. */
 	remove(folderId: string, entryIds: number[]): Promise<unknown>;

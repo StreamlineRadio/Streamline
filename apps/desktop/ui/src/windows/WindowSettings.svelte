@@ -87,7 +87,7 @@
 			</li>
 		{/each}
 	</ul>
-	<p class="min-h-8 text-xs text-danger-300" role="alert">
+	<p class="min-h-8 text-xs text-danger-300 select-text" role="alert">
 		{saveFailed ? m.window_settings_save_failed() : ''}
 	</p>
 </Modal>

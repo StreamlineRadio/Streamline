@@ -203,7 +203,7 @@
 					{#if error}
 						<p class="flex items-start gap-1 text-xs text-danger-300" role="status">
 							<FontAwesomeIcon icon={faTriangleExclamation} class="mt-0.5 shrink-0" />
-							<span>{error}</span>
+							<span class="select-text">{error}</span>
 						</p>
 					{/if}
 				</div>

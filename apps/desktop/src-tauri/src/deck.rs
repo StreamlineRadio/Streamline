@@ -1186,20 +1186,25 @@ mod tests {
     /// Windows has no named pipes in the file system, so the tests of the deck itself cover it.
     #[cfg(unix)]
     mod hung_drops {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         use std::sync::mpsc;
 
         use super::*;
 
-        /// A clock that stands still until the returned flag is set, and then is at the limit of a
-        /// load.
+        /// A clock that stands still until the returned flag is set. From then on each reading is
+        /// the limit of a load later than the one before, so a load hits its limit also when the
+        /// deck reads its start after the flag was set.
         fn limit_clock() -> (Clock, Arc<AtomicBool>) {
             let limit_passed = Arc::new(AtomicBool::new(false));
+            let readings_past_the_flag = AtomicU32::new(1);
             let start = Instant::now();
             let clock: Clock = Arc::new({
                 let limit_passed = Arc::clone(&limit_passed);
                 move || match limit_passed.load(Ordering::Relaxed) {
-                    true => start + Duration::from_secs(10),
+                    true => {
+                        let readings = readings_past_the_flag.fetch_add(1, Ordering::Relaxed);
+                        start + Duration::from_secs(10) * readings
+                    }
                     false => start,
                 }
             });

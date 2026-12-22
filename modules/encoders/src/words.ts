@@ -18,7 +18,8 @@ export function stateText(state: EncoderRunState | undefined): string {
 	}
 }
 
-export function failureText(failure: EncoderFailure): string {
+/** `afterOutage`: the stream was live before this. A server that answers "mount in use" then still holds our old connection. */
+export function failureText(failure: EncoderFailure, afterOutage = false): string {
 	switch (failure) {
 		case 'auth':
 			return m.encoders_failure_auth();
@@ -27,7 +28,9 @@ export function failureText(failure: EncoderFailure): string {
 		case 'mountNotFound':
 			return m.encoders_failure_mount_not_found();
 		case 'mountInUse':
-			return m.encoders_failure_mount_in_use();
+			return afterOutage
+				? m.encoders_failure_old_connection_held()
+				: m.encoders_failure_mount_in_use();
 		case 'serverFull':
 			return m.encoders_failure_server_full();
 		case 'network':

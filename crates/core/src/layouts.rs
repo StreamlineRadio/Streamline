@@ -27,6 +27,11 @@ pub use streamline_db::module_instances::ModuleInstance;
 /// How long the active layout must stay unchanged before it is written to the database.
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
+/// The `settings` row that is there once the first run has been seen: it made the first-run
+/// layout, or the profile already had a layout. It is not a `SettingKey`: nothing reads or
+/// changes it but [`Layouts::create_first_run_layout`].
+const FIRST_RUN_KEY: &str = "layouts.firstRun";
+
 /// A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which
 /// a JS number holds exactly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -115,6 +120,46 @@ impl Layout {
             replace_instance_ids(&mut instance.settings_json, &new_id_by_old_id);
         }
         Ok(layout)
+    }
+
+    /// A Deck, the Library, the Local Output and the Encoders, laid out for a workspace of
+    /// 1000 by 640 pixels and up: the Deck above the Local Output and the Encoders on the left,
+    /// the Library as tall as them on the right. Each is tall enough to show its module whole
+    /// while it is empty. The windows have no title of their own, so they show the name of their
+    /// module in the language of the app. Active, and made now. The caller saves it.
+    fn first_run(layout_name: &str) -> Layout {
+        let now = now_millis();
+        let places = [
+            ("deck", 16.0, 16.0, 480.0, 208.0),
+            ("library", 512.0, 16.0, 472.0, 608.0),
+            ("streamline.local-output", 16.0, 240.0, 480.0, 168.0),
+            ("streamline.encoders", 16.0, 424.0, 480.0, 200.0),
+        ];
+        Layout {
+            id: new_id(),
+            name: layout_name.to_owned(),
+            is_active: true,
+            created_at: now,
+            updated_at: now,
+            instances: places
+                .into_iter()
+                .zip(1..)
+                .map(
+                    |((module_id, x, y, width, height), z_index)| ModuleInstance {
+                        id: new_id(),
+                        module_id: module_id.to_owned(),
+                        title: String::new(),
+                        x,
+                        y,
+                        width,
+                        height,
+                        z_index,
+                        minimized: false,
+                        settings_json: "{}".to_owned(),
+                    },
+                )
+                .collect(),
+        }
     }
 
     fn row(&self) -> streamline_db::layouts::Layout {
@@ -236,6 +281,26 @@ impl Layouts {
                 }),
             }),
         })
+    }
+
+    /// Makes the first-run layout the active one when this profile has never seen a first run
+    /// and has no layout. True when it did. Without that row, a profile whose layouts are all
+    /// gone would get the layout again at the next start, so it is written even when the profile
+    /// already has a layout, which stays as it is.
+    pub fn create_first_run_layout(&self, layout_name: &str) -> Result<bool, LayoutError> {
+        if streamline_db::settings::get(&lock(&self.inner.db_reader), FIRST_RUN_KEY)?.is_some() {
+            return Ok(false);
+        }
+        let is_fresh = self.list()?.is_empty();
+        if is_fresh {
+            self.save(Layout::first_run(layout_name))?;
+        }
+        let committed = self
+            .inner
+            .db_writer
+            .write(|conn| streamline_db::settings::set(conn, FIRST_RUN_KEY, "1"))?;
+        committed_result(committed.blocking_recv())?;
+        Ok(is_fresh)
     }
 
     pub fn list(&self) -> Result<Vec<LayoutSummary>, LayoutError> {
@@ -1516,5 +1581,131 @@ mod tests {
             fixture.stored_instance("main", "main-deck").unwrap().x,
             99.0
         );
+    }
+
+    const LAYOUT_NAME: &str = "Default";
+
+    /// The smallest workspace the first-run windows are placed for: a small app window less its
+    /// header and status bar.
+    const SMALL_WORKSPACE: (f64, f64) = (1000.0, 640.0);
+
+    #[test]
+    fn a_fresh_profile_gets_the_four_windows_with_no_title_of_their_own() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+
+        assert!(layouts.create_first_run_layout(LAYOUT_NAME).unwrap());
+
+        let active = layouts.active().unwrap();
+        assert_eq!(active.name, "Default");
+        let windows: Vec<_> = active
+            .instances
+            .iter()
+            .map(|instance| (instance.module_id.as_str(), instance.title.as_str()))
+            .collect();
+        assert_eq!(
+            windows,
+            [
+                ("deck", ""),
+                ("library", ""),
+                ("streamline.local-output", ""),
+                ("streamline.encoders", ""),
+            ]
+        );
+        let (stored, _) = fixture.stored(&active.id).unwrap();
+        assert_eq!(stored, active.instances);
+        assert_eq!(layouts.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_first_run_layout_is_the_active_one_after_a_restart() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.create_first_run_layout(LAYOUT_NAME).unwrap();
+        let made = layouts.active().unwrap();
+        drop(layouts);
+
+        let restarted = fixture.open(SAVE_DEBOUNCE);
+
+        assert_eq!(restarted.active().unwrap().id, made.id);
+        assert!(!restarted.create_first_run_layout(LAYOUT_NAME).unwrap());
+        assert_eq!(restarted.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_first_run_windows_are_inside_a_small_workspace_and_apart() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.create_first_run_layout(LAYOUT_NAME).unwrap();
+        let windows = layouts.active().unwrap().instances;
+
+        for window in &windows {
+            assert!(window.x >= 0.0 && window.y >= 0.0, "{}", window.title);
+            assert!(
+                window.x + window.width <= SMALL_WORKSPACE.0
+                    && window.y + window.height <= SMALL_WORKSPACE.1,
+                "{} sticks out of the workspace",
+                window.title
+            );
+        }
+        for (index, first) in windows.iter().enumerate() {
+            for second in &windows[index + 1..] {
+                let apart = first.x + first.width <= second.x
+                    || second.x + second.width <= first.x
+                    || first.y + first.height <= second.y
+                    || second.y + second.height <= first.y;
+                assert!(apart, "{} covers {}", first.title, second.title);
+            }
+        }
+        let mut z_indexes: Vec<_> = windows.iter().map(|window| window.z_index).collect();
+        z_indexes.sort_unstable();
+        z_indexes.dedup();
+        assert_eq!(z_indexes.len(), windows.len());
+    }
+
+    #[test]
+    fn a_profile_with_a_layout_gets_nothing_new() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.save(layout("mine", false)).unwrap();
+        let before = fixture.stored("mine").unwrap();
+
+        assert!(!layouts.create_first_run_layout(LAYOUT_NAME).unwrap());
+
+        let listed = layouts.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "mine");
+        assert!(layouts.active().is_none());
+        assert_eq!(fixture.stored("mine").unwrap(), before);
+    }
+
+    #[test]
+    fn a_profile_whose_layouts_are_gone_gets_no_first_run_layout_again() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.save(layout("mine", true)).unwrap();
+        layouts.create_first_run_layout(LAYOUT_NAME).unwrap();
+        fixture.run_sql("DELETE FROM layouts");
+        drop(layouts);
+
+        let restarted = fixture.open(SAVE_DEBOUNCE);
+
+        assert!(!restarted.create_first_run_layout(LAYOUT_NAME).unwrap());
+        assert!(restarted.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_deleted_first_run_layout_does_not_come_back() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.create_first_run_layout(LAYOUT_NAME).unwrap();
+        fixture.run_sql("DELETE FROM layouts");
+        drop(layouts);
+
+        let restarted = fixture.open(SAVE_DEBOUNCE);
+
+        assert!(!restarted.create_first_run_layout(LAYOUT_NAME).unwrap());
+        assert!(restarted.list().unwrap().is_empty());
+        assert!(restarted.active().is_none());
     }
 }

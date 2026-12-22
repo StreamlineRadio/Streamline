@@ -65,6 +65,9 @@ pub struct LocalOutput {
     lost_while_open: bool,
     /// The toast that says nothing plays on this computer, open until a device plays.
     toast: Option<ToastId>,
+    /// The toast that says a host change failed and the output stays on its device, open until
+    /// that device is gone or another one opens.
+    host_change_toast: Option<ToastId>,
     volume: f32,
     /// When to look for a device again, while none plays.
     retry: Option<Retry>,
@@ -107,6 +110,7 @@ impl LocalOutput {
             device_name: None,
             lost_while_open: false,
             toast: None,
+            host_change_toast: None,
             volume: 1.0,
             retry: None,
         };
@@ -122,7 +126,15 @@ impl LocalOutput {
         self.lost_while_open = false;
         self.retry = None;
         self.close_toast();
+        self.close_host_change_toast();
         self.publish();
+    }
+
+    /// The output didn't open on the new host and stays on its device: `toast` says so. A newer
+    /// one replaces it.
+    pub fn host_change_failed(&mut self, toast: Toast) {
+        self.close_host_change_toast();
+        self.host_change_toast = Some(self.toasts.raise(toast));
     }
 
     /// The output didn't open on `device_id`, or on the host's default device for `None`, and
@@ -147,6 +159,7 @@ impl LocalOutput {
             self.retry_from(now);
         }
         self.close_toast();
+        self.close_host_change_toast();
         self.toast = Some(self.toasts.raise(toast));
         self.publish();
     }
@@ -160,6 +173,7 @@ impl LocalOutput {
             (Status::Open, true) => {
                 self.status = Status::Missing;
                 self.lost_while_open = true;
+                self.close_host_change_toast();
                 self.raise_missing_toast();
                 self.publish();
             }
@@ -254,6 +268,12 @@ impl LocalOutput {
 
     fn close_toast(&mut self) {
         if let Some(toast_id) = self.toast.take() {
+            self.toasts.close(toast_id, false);
+        }
+    }
+
+    fn close_host_change_toast(&mut self) {
+        if let Some(toast_id) = self.host_change_toast.take() {
             self.toasts.close(toast_id, false);
         }
     }

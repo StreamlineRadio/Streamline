@@ -141,6 +141,9 @@ const atLine = (line: number, scrolled = 0): Position => ({
 	y: LIST_TOP + line * ROW_HEIGHT - scrolled
 });
 
+/** The top of the line under a cursor `y` pixels below the top of the list, as it is scrolled now. */
+const lineUnder = (y: number) => Math.round((y + list().scrollTop) / ROW_HEIGHT) * ROW_HEIGHT;
+
 beforeEach(() => {
 	const rect = (top: number, height: number, left: number, width: number) =>
 		({
@@ -639,6 +642,8 @@ describe('Library', () => {
 		});
 
 		it('scrolls the list while the files are near its top or bottom edge, and the line follows', async () => {
+			// jsdom sends no scroll event, like a webview that draws its next frame late: the line
+			// has to follow the scroll of the list without one.
 			vi.useFakeTimers();
 			try {
 				const view = renderLibrary({ total: 1_000, first: [] });
@@ -648,11 +653,13 @@ describe('Library', () => {
 				await view.rerender({ dragOver: { x: LIST_LEFT + 20, y: LIST_TOP + LIST_HEIGHT - 4 } });
 				await vi.advanceTimersByTimeAsync(100);
 				expect(list().scrollTop).toBeGreaterThan(100 * ROW_HEIGHT);
+				expect(dropLine()).toHaveStyle({ top: `${lineUnder(LIST_HEIGHT - 4)}px` });
 
 				await view.rerender({ dragOver: { x: LIST_LEFT + 20, y: LIST_TOP + 4 } });
 				const scrolled = list().scrollTop;
 				await vi.advanceTimersByTimeAsync(100);
 				expect(list().scrollTop).toBeLessThan(scrolled);
+				expect(dropLine()).toHaveStyle({ top: `${lineUnder(4)}px` });
 
 				await view.rerender({ dragOver: atLine(5) });
 				const resting = list().scrollTop;

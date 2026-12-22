@@ -757,6 +757,26 @@ describe('Deck', () => {
 			expect(screen.getByRole('slider', { name: 'Position in the song' })).toBeEnabled();
 		});
 
+		it.each([
+			['before the title of an empty deck', empty, title],
+			['before the line of a deck with a song', playing, nextLine]
+		])(
+			'turns a spinner %s, which stands still for who wants less motion',
+			async (_, deck, line) => {
+				renderLoading({ ...deck, loadingFile: 'slow.mp3' });
+				await pass(499);
+				expect(screen.queryByTestId('deck-spinner')).toBeNull();
+
+				await pass(1);
+
+				const spinner = screen.getByTestId('deck-spinner');
+				expect(line().firstElementChild).toBe(spinner);
+				expect(spinner).toHaveClass('animate-spin', 'motion-reduce:animate-none');
+				expect(spinner).toHaveAttribute('aria-hidden', 'true');
+				expect(spinner).toBeEmptyDOMElement();
+			}
+		);
+
 		it('shows nothing for a load that is ready within half a second', async () => {
 			const { rerender } = renderLoading({ ...empty, loadingFile: 'quick.mp3' });
 
@@ -778,6 +798,7 @@ describe('Deck', () => {
 
 			expect(title()).toHaveTextContent(titleAfter);
 			expect(screen.queryByText(/Loading/)).toBeNull();
+			expect(screen.queryByTestId('deck-spinner')).toBeNull();
 		});
 
 		it('goes when another load takes its place, which shows after its own half second', async () => {
@@ -816,9 +837,9 @@ describe('Deck', () => {
 		it.each([
 			['an empty deck', empty],
 			['a deck with a song', playing]
-		])('moves nothing on %s: only the text of a line changes', async (_, deck) => {
+		])('moves nothing on %s: only the text of a line and its spinner change', async (_, deck) => {
 			const { container, rerender } = renderLoading(deck);
-			const elements = () => [...container.querySelectorAll('*')];
+			const elements = () => [...container.querySelectorAll('*:not([data-testid="deck-spinner"])')];
 			const classes = () => elements().map((element) => element.getAttribute('class'));
 			const elementsBefore = elements();
 			const classesBefore = classes();
@@ -831,6 +852,7 @@ describe('Deck', () => {
 
 			await rerender({ deck });
 			expect(screen.queryByText(/Loading/)).toBeNull();
+			expect(screen.queryByTestId('deck-spinner')).toBeNull();
 			expect(elements()).toEqual(elementsBefore);
 			expect(classes()).toEqual(classesBefore);
 		});

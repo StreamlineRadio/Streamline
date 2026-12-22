@@ -16,6 +16,7 @@ const {
 	storeAck,
 	settingsSet,
 	libraryPage,
+	deckSeek,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
@@ -30,6 +31,7 @@ const {
 	storeAck: vi.fn(),
 	settingsSet: vi.fn(),
 	libraryPage: vi.fn(),
+	deckSeek: vi.fn(),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -46,7 +48,8 @@ vi.mock('./lib/bindings', () => ({
 		storeSubscribe,
 		storeAck,
 		settingsSet,
-		libraryPage
+		libraryPage,
+		deckSeek
 	}
 }));
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
@@ -370,6 +373,55 @@ describe('App', () => {
 		expect(song.className).toBe(inFocus);
 		await fireEvent.keyDown(document.body, { key: 'Escape' });
 		expect(song).toHaveAttribute('aria-pressed', 'false');
+	});
+
+	it('seeks with the arrow keys in the deck whose window was clicked last, and not in another window', async () => {
+		deckSeek.mockReset().mockResolvedValue(null);
+		libraryPage.mockResolvedValue({ items: [], total: 0 });
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [
+				deckLayout.instances[0],
+				{ ...deckLayout.instances[0], id: 'deck-b', title: 'Deck B' },
+				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: 'Library' }
+			]
+		});
+		render(App);
+		await screen.findByRole('region', { name: 'Library' });
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+		subscriptions[0][0].onmessage([
+			{
+				kind: 'snapshot',
+				epoch: 1,
+				seq: 1,
+				entries: [
+					{
+						instance: 'deck',
+						interface: 'streamline:deck@1',
+						state: {
+							currentSong: { title: 'Help!', artist: null },
+							duration: 139,
+							position: 20,
+							isReady: true,
+							loadId: 1
+						}
+					}
+				]
+			}
+		]);
+		const titleBar = (name: string) => within(screen.getByRole('region', { name })).getByText(name);
+
+		for (const deck of ['Deck A', 'Deck B']) {
+			deckSeek.mockClear();
+			await fireEvent.pointerDown(titleBar(deck));
+			await fireEvent.keyDown(document.body, { key: 'ArrowRight' });
+			expect(deckSeek, deck).toHaveBeenCalledExactlyOnceWith(25);
+		}
+
+		deckSeek.mockClear();
+		await fireEvent.pointerDown(titleBar('Library'));
+		await fireEvent.keyDown(document.body, { key: 'ArrowRight' });
+		expect(deckSeek).not.toHaveBeenCalled();
 	});
 
 	it('fills the window with the theme background', () => {

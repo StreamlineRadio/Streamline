@@ -15,7 +15,11 @@
 	const DECK_METER = 'node-1';
 	const FADE_OUT_MS = 3000;
 
-	let { store, showToast }: { store: HostStore; showToast: ShowToast } = $props();
+	let {
+		store,
+		showToast,
+		inFocus = true
+	}: { store: HostStore; showToast: ShowToast; inFocus?: boolean } = $props();
 
 	/** Closes what the deck last said in its window. The deck says one thing at a time. */
 	let closeMessage: (() => void) | null = null;
@@ -97,6 +101,7 @@
 	<Deck
 		{deck}
 		fadeOutMs={FADE_OUT_MS}
+		{inFocus}
 		onplay={() => warnIfRefused(commands.deckPlay())}
 		onpause={() => warnIfRefused(commands.deckPause())}
 		onseek={seek}

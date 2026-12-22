@@ -148,6 +148,21 @@ describe('DeckWindow', () => {
 		expect(commands.deckSetVolume).toHaveBeenCalledExactlyOnceWith(10 ** (3 / 20));
 	});
 
+	it('seeks with the arrow keys only while its window is in focus', async () => {
+		const { rerender } = render(DeckWindow, {
+			store: await connectedStore(),
+			showToast,
+			inFocus: false
+		});
+
+		await fireEvent.keyDown(document.body, { key: 'ArrowRight' });
+		expect(commands.deckSeek).not.toHaveBeenCalled();
+
+		await rerender({ inFocus: true });
+		await fireEvent.keyDown(document.body, { key: 'ArrowRight', shiftKey: true });
+		expect(commands.deckSeek).toHaveBeenCalledExactlyOnceWith(1);
+	});
+
 	it('shows the position of the deck again when the host refuses a seek', async () => {
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		commands.deckSeek.mockRejectedValue('refused');

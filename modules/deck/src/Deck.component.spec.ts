@@ -183,6 +183,95 @@ describe('Deck', () => {
 
 			expect(shownPosition()).toHaveTextContent('1:00.3');
 		});
+
+		async function pass(milliseconds: number) {
+			await vi.advanceTimersByTimeAsync(milliseconds);
+			await tick();
+		}
+
+		it('follows a playing deck again that went there and back unseen while its position stood still for half a second', async () => {
+			vi.useFakeTimers();
+			const deckGoesTo = await seekAwayAndBack(65, { isPlaying: true });
+			await deckGoesTo(60.1);
+
+			await pass(500);
+			await deckGoesTo(60.65);
+			expect(shownPosition()).toHaveTextContent('1:00.6');
+			await deckGoesTo(60.7);
+			expect(shownPosition()).toHaveTextContent('1:00.7');
+		});
+
+		it('keeps showing the last seek when the earlier one lands while the position stood still', async () => {
+			vi.useFakeTimers();
+			const deckGoesTo = await seekAwayAndBack(65, { isPlaying: true });
+			await deckGoesTo(60.1);
+
+			await pass(500);
+			await deckGoesTo(65);
+			expect(shownPosition()).toHaveTextContent('1:00.0');
+			await deckGoesTo(60.1);
+			expect(shownPosition()).toHaveTextContent('1:00.1');
+		});
+
+		it('keeps showing the last seek for as long as a slow earlier seek takes while no load runs', async () => {
+			vi.useFakeTimers();
+			const deckGoesTo = await seekAwayAndBack(65, { isPlaying: true });
+
+			for (const position of [60.1, 60.6, 61.1, 61.6, 62.1]) {
+				await pass(500);
+				await deckGoesTo(position, false);
+				expect(shownPosition()).toHaveTextContent('1:00.0');
+			}
+			await deckGoesTo(65, false);
+			expect(shownPosition()).toHaveTextContent('1:00.0');
+
+			await deckGoesTo(60.1);
+			expect(shownPosition()).toHaveTextContent('1:00.1');
+		});
+
+		describe('while a load hangs, so the deck is never ready', () => {
+			const hanging: Partial<DeckState> = {
+				isPlaying: true,
+				isReady: false,
+				loadingFile: 'hang.wav'
+			};
+
+			it('follows a playing deck again that went there and back unseen', async () => {
+				vi.useFakeTimers();
+				const deckGoesTo = await seekAwayAndBack(65, hanging);
+				await deckGoesTo(60.1, false);
+
+				await pass(200);
+				await deckGoesTo(60.3, false);
+				await pass(800);
+				await deckGoesTo(61.1, false);
+				expect(shownPosition()).toHaveTextContent('1:01.1');
+				await pass(100);
+				await deckGoesTo(61.2, false);
+				expect(shownPosition()).toHaveTextContent('1:01.2');
+			});
+
+			it('keeps showing the last seek while a quick earlier seek is on its way', async () => {
+				vi.useFakeTimers();
+				const deckGoesTo = await seekAwayAndBack(65, hanging);
+				await deckGoesTo(60.1, false);
+
+				await pass(200);
+				await deckGoesTo(60.3, false);
+				expect(shownPosition()).toHaveTextContent('1:00.0');
+				await pass(100);
+				await deckGoesTo(65, false);
+				expect(shownPosition()).toHaveTextContent('1:00.0');
+				await pass(1000);
+				await deckGoesTo(66, false);
+				expect(shownPosition()).toHaveTextContent('1:00.0');
+
+				await deckGoesTo(60.1, false);
+				expect(shownPosition()).toHaveTextContent('1:00.1');
+				await deckGoesTo(60.4, false);
+				expect(shownPosition()).toHaveTextContent('1:00.4');
+			});
+		});
 	});
 
 	it('shows the deck again when the seek failed', async () => {
@@ -480,6 +569,154 @@ describe('Deck', () => {
 			await press('ArrowRight');
 
 			expect(onseek).toHaveBeenCalledExactlyOnceWith(70.4);
+		});
+	});
+
+	describe('the arrow keys while the window of the deck is in focus', () => {
+		/** What the host puts in the page besides the deck, such as a text field or a menu. */
+		const others: HTMLElement[] = [];
+		const addToPage = <T extends HTMLElement>(element: T) => {
+			others.push(element);
+			return document.body.appendChild(element);
+		};
+
+		afterEach(() => {
+			for (const element of others.splice(0)) element.remove();
+		});
+
+		/** A press on a plain part of the deck, such as the title bar, leaves the focus on the page. */
+		const pressOnPage = (key: string, init: KeyboardEventInit = {}) =>
+			fireEvent.keyDown(document.body, { key, ...init });
+
+		it.each([
+			['nothing', {}, 5],
+			['Shift', { shiftKey: true }, 1],
+			['Ctrl', { ctrlKey: true }, 30]
+		])(
+			'seeks with the arrow keys and %s held after a click on a plain part of the deck, by the steps of the slider',
+			async (_name, modifier, step) => {
+				const { onseek, rerender } = renderDeck({ ...loaded, position: 65 });
+				await fireEvent.pointerDown(screen.getByTestId('deck-title'));
+
+				expect(await pressOnPage('ArrowRight', modifier)).toBe(false);
+				expect(onseek).toHaveBeenLastCalledWith(65 + step);
+				await rerender({ deck: { ...loaded, position: 65 + step } });
+				expect(await pressOnPage('ArrowLeft', modifier)).toBe(false);
+				expect(onseek).toHaveBeenLastCalledWith(65);
+				expect(onseek).toHaveBeenCalledTimes(2);
+			}
+		);
+
+		it.each([
+			['the volume fader', () => screen.getByRole('slider', { name: 'Volume' })],
+			['Pause', () => screen.getByRole('button', { name: 'Pause' })],
+			['Fade out', () => screen.getByRole('button', { name: 'Fade out' })],
+			[
+				'the reset of the volume',
+				() => screen.getByRole('button', { name: 'Reset volume to 0 dB' })
+			]
+		])('seeks with the arrow keys while %s has the focus', async (_name, control) => {
+			const { onseek, onvolume } = renderDeck({ ...loaded, isPlaying: true });
+			control().focus();
+
+			expect(await fireEvent.keyDown(control(), { key: 'ArrowRight' })).toBe(false);
+			expect(await fireEvent.keyDown(control(), { key: 'ArrowLeft' })).toBe(false);
+
+			expect(onseek.mock.calls).toEqual([[70.4], [65.4]]);
+			expect(onvolume).not.toHaveBeenCalled();
+		});
+
+		it('leaves ArrowUp and ArrowDown to the volume fader, which changes the volume with them', async () => {
+			const { onseek } = renderDeck(loaded);
+			const fader = screen.getByRole('slider', { name: 'Volume' });
+			fader.focus();
+
+			expect(await fireEvent.keyDown(fader, { key: 'ArrowUp' })).toBe(true);
+			expect(await fireEvent.keyDown(fader, { key: 'ArrowDown' })).toBe(true);
+			expect(onseek).not.toHaveBeenCalled();
+		});
+
+		it('seeks once for a press on the position slider', async () => {
+			const { onseek } = renderDeck(loaded);
+			const slider = screen.getByRole('slider', { name: 'Position in the song' });
+			slider.focus();
+
+			await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+
+			expect(onseek).toHaveBeenCalledExactlyOnceWith(70.4);
+		});
+
+		it('does nothing while another window is in focus, and seeks again once the deck is', async () => {
+			const { onseek, rerender } = renderDeck(loaded, { inFocus: false });
+
+			expect(await pressOnPage('ArrowRight')).toBe(true);
+			expect(await pressOnPage('ArrowLeft')).toBe(true);
+			expect(onseek).not.toHaveBeenCalled();
+
+			await rerender({ inFocus: true });
+			await pressOnPage('ArrowRight');
+			expect(onseek).toHaveBeenCalledExactlyOnceWith(70.4);
+		});
+
+		it('seeks only the deck in focus when there are two', async () => {
+			const outOfFocus = renderDeck(loaded, { inFocus: false });
+			const inFocus = renderDeck({ ...loaded, position: 10 }, { inFocus: true });
+
+			await pressOnPage('ArrowRight');
+
+			expect(outOfFocus.onseek).not.toHaveBeenCalled();
+			expect(inFocus.onseek).toHaveBeenCalledExactlyOnceWith(15);
+		});
+
+		it.each([
+			['a text field', () => Object.assign(document.createElement('input'), { type: 'text' })],
+			['a search field', () => Object.assign(document.createElement('input'), { type: 'search' })],
+			['a text area', () => document.createElement('textarea')],
+			['a list to pick from', () => document.createElement('select')]
+		])('leaves the arrow keys to %s that has the focus', async (_name, createField) => {
+			const { onseek } = renderDeck(loaded);
+			const field = addToPage(createField());
+			field.focus();
+
+			expect(await fireEvent.keyDown(field, { key: 'ArrowRight' })).toBe(true);
+			expect(await fireEvent.keyDown(field, { key: 'ArrowLeft', shiftKey: true })).toBe(true);
+			expect(onseek).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			['a menu', { role: 'menu' }],
+			['a dialog', { 'aria-modal': 'true' }]
+		])('does nothing while %s is open', async (_name, attributes) => {
+			const { onseek } = renderDeck(loaded);
+			const opened = addToPage(document.createElement('div'));
+			for (const [name, value] of Object.entries(attributes)) opened.setAttribute(name, value);
+
+			expect(await pressOnPage('ArrowRight')).toBe(true);
+			expect(onseek).not.toHaveBeenCalled();
+
+			opened.remove();
+			await pressOnPage('ArrowRight');
+			expect(onseek).toHaveBeenCalledExactlyOnceWith(70.4);
+		});
+
+		it.each([
+			['an empty deck', empty],
+			['a deck without the length of its song', { ...loaded, duration: 0 }],
+			['a deck without an audio engine', undefined]
+		])('does nothing on %s', async (_name, deck) => {
+			const { onseek } = renderDeck(deck);
+
+			expect(await pressOnPage('ArrowRight')).toBe(true);
+			expect(onseek).not.toHaveBeenCalled();
+		});
+
+		it('leaves the other keys alone', async () => {
+			const { onseek } = renderDeck(loaded);
+
+			for (const key of ['ArrowUp', 'ArrowDown', 'Home', 'End', ' ', 'a']) {
+				expect(await pressOnPage(key), key).toBe(true);
+			}
+			expect(onseek).not.toHaveBeenCalled();
 		});
 	});
 

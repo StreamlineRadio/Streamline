@@ -19,6 +19,7 @@ const DECK_INTERFACE = 'streamline:deck@1';
 const SONG_SECONDS = 30;
 const FADE_OUT_SECONDS = 3;
 const SEEK_BAR = 'input[aria-label="Position in the song"]';
+const DECK_TITLE_BAR = '[data-window-id="deck-a"] [data-drag-handle]';
 /** The values WebDriver gives these keys. */
 const KEYS = {
 	left: '\uE012',
@@ -371,13 +372,16 @@ describe('the deck in the app', () => {
 	describe('the arrow keys on the seek bar', () => {
 		const position = async () => Number((await deckState()).position);
 
-		/** Presses the key on the seek bar, and waits until the deck has gone to `expected`. */
-		const pressAndWaitFor = async (key: string, expected: number) => {
-			await app.ui.type(SEEK_BAR, key);
-			await waitUntil(
+		const waitForPosition = (expected: number) =>
+			waitUntil(
 				`the deck to be at ${expected} s`,
 				async () => Math.abs((await position()) - expected) < SEEK_TOLERANCE
 			);
+
+		/** Presses the key on the seek bar, and waits until the deck has gone to `expected`. */
+		const pressAndWaitFor = async (key: string, expected: number) => {
+			await app.ui.type(SEEK_BAR, key);
+			await waitForPosition(expected);
 		};
 
 		before(async () => {
@@ -419,6 +423,24 @@ describe('the deck in the app', () => {
 				{ type: 'range', min: '0', max: KEY_SEEK_SONG_SECONDS }
 			);
 			assert.ok(Math.abs(Number(slider.value) - KEY_SEEK_SECONDS) < SEEK_TOLERANCE);
+		});
+
+		it('seeks with the arrow keys after a click on the title bar of the deck', async () => {
+			const before = await position();
+
+			await app.ui.click(DECK_TITLE_BAR);
+			assert.equal(
+				await app.ui.executeScript<boolean>(
+					'return document.activeElement === document.querySelector(arguments[0])',
+					SEEK_BAR
+				),
+				false,
+				'the seek bar no longer has the focus'
+			);
+			await app.ui.press(KEYS.right);
+			await waitForPosition(before + KEY_SEEK_SECONDS);
+			await app.ui.press(KEYS.left);
+			await waitForPosition(before);
 		});
 
 		it('keeps a playing deck playing after the seek', async () => {

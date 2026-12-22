@@ -26,12 +26,32 @@
 		onseek: (seconds: number) => void | Promise<unknown>;
 		onvolume: (volume: number) => void;
 		onfadeout: () => void;
+		/**
+		 * The user works in the window of the deck, also in its title bar. The arrow keys then seek
+		 * wherever the focus is, so a host with more windows has to say this.
+		 */
+		inFocus?: boolean;
 	}
 
-	const { deck, fadeOutMs, meter, onplay, onpause, onseek, onvolume, onfadeout }: Props = $props();
+	const {
+		deck,
+		fadeOutMs,
+		meter,
+		onplay,
+		onpause,
+		onseek,
+		onvolume,
+		onfadeout,
+		inFocus = true
+	}: Props = $props();
 
 	/** How close the deck has to come to where a seek was asked for, in seconds, to have landed. */
 	const SEEK_LANDED_WITHIN = 0.25;
+	/**
+	 * How long a seek may take while a load runs, in seconds. The deck is not ready during a load,
+	 * also once its seeks have landed, so a deck that plays on for longer has landed them.
+	 */
+	const SEEK_DURING_LOAD_TAKES = 0.5;
 	const FADE_TICK_MS = 50;
 	/** How long after the end of a fade the deck may keep playing before it is shown playing on. */
 	const FADE_GRACE_MS = 1000;
@@ -51,6 +71,8 @@
 	 * was. The deck goes to the earlier one first, so it has to leave before the last one can land.
 	 */
 	let leavesFirst = false;
+	/** When the deck was last where a seek that leaves first was asked to go, as `Date.now()`. */
+	let lastThereAt = 0;
 	/** The `loadId` of the song the seek was asked in: a load that takes its place drops the seek. */
 	let seekLoadId: number | null = null;
 	let volumeTrackHeight = $state(0);
@@ -113,11 +135,23 @@
 			if (isThere) askedPosition = null;
 			return;
 		}
-		if (isThere) return;
-		leavesFirst = false;
-		// This close, the deck only played on. When no seek runs any more, both have landed unseen.
-		const hasPlayedOn = distanceTo(askedPosition) <= 2 * SEEK_LANDED_WITHIN;
-		if (hasPlayedOn && deck.isReady) askedPosition = null;
+		if (isThere) {
+			lastThereAt = Date.now();
+			return;
+		}
+		const secondsAway = (Date.now() - lastThereAt) / 1000;
+		// This close, the deck only played on since it was there. Further away, the earlier seek has
+		// landed, and the last one lands once the deck is back.
+		const hasPlayedOn = distanceTo(askedPosition) <= 2 * SEEK_LANDED_WITHIN + secondsAway;
+		if (!hasPlayedOn) {
+			leavesFirst = false;
+			return;
+		}
+		// When no seek runs any more, both have landed unseen.
+		const isLoading = deck.loadingFile !== null;
+		if (deck.isReady || (isLoading && secondsAway >= SEEK_DURING_LOAD_TAKES)) {
+			askedPosition = null;
+		}
 	});
 
 	$effect(() => {
@@ -152,6 +186,7 @@
 
 	function seek(seconds: number) {
 		leavesFirst = askedPosition !== null && distanceTo(seconds) <= SEEK_LANDED_WITHIN;
+		lastThereAt = Date.now();
 		dragPosition = null;
 		askedPosition = seconds;
 		seekLoadId = deck?.loadId ?? null;
@@ -168,8 +203,19 @@
 		return KEY_SEEK_SECONDS;
 	}
 
+	/**
+	 * ArrowLeft and ArrowRight seek wherever the focus is while this is the window in focus, also on
+	 * the volume fader, which keeps ArrowUp and ArrowDown. A text field keeps its keys, and nothing
+	 * gets through an open menu or dialog.
+	 */
 	function seekByKey(event: KeyboardEvent) {
 		if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+		const isInTextField =
+			event.target instanceof Element &&
+			event.target.closest('input:not([type="range"]), textarea, select') !== null;
+		const isMenuOrDialogOpen =
+			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
+		if (!inFocus || isInTextField || isMenuOrDialogOpen || song === null || duration === 0) return;
 		event.preventDefault();
 		const seconds = keySeekSeconds(event);
 		const step = event.key === 'ArrowRight' ? seconds : -seconds;
@@ -180,6 +226,8 @@
 		dragPosition = seconds;
 	}
 </script>
+
+<svelte:window onkeydown={seekByKey} />
 
 {#if deck === undefined}
 	<div
@@ -256,7 +304,6 @@
 					disabled={song === null || duration === 0}
 					aria-label={m.deck_seek()}
 					class="min-w-0 flex-1 accent-secondary-500 disabled:opacity-40"
-					onkeydown={seekByKey}
 					oninput={(event) => preview(sliderValue(event))}
 					onchange={(event) => seek(sliderValue(event))}
 				/>

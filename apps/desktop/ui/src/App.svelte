@@ -58,7 +58,7 @@
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders host={encoders} />
 				{:else if moduleWindow.moduleId === 'deck'}
-					<DeckWindow {store} {showToast} />
+					<DeckWindow {store} {inFocus} {showToast} />
 				{:else if moduleWindow.moduleId === 'library'}
 					<LibraryWindow {store} {inFocus} />
 				{/if}

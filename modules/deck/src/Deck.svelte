@@ -39,6 +39,8 @@
 	const KEY_SEEK_FINE_SECONDS = 1;
 	const KEY_SEEK_COARSE_SECONDS = 30;
 	const KEY_SEEK_SECONDS = 5;
+	/** How long a load runs before the deck shows it, so a quick one doesn't flicker. */
+	const LOADING_SHOWN_AFTER_MS = 500;
 
 	/** Where the position slider is dragged to, until it is let go. */
 	let dragPosition = $state<number | null>(null);
@@ -57,8 +59,12 @@
 	/** The `startedAt` of the song that fades out. */
 	let fadingStartedAt: number | null = null;
 	let now = $state(Date.now());
+	/** The file of a load that has run for `LOADING_SHOWN_AFTER_MS`, which the deck shows. */
+	let shownLoadingFile = $state<string | null>(null);
 
 	const song = $derived(deck?.song ?? null);
+	// A string, so a new position doesn't start the wait again.
+	const loadingFile = $derived(deck?.loadingFile ?? null);
 	const position = $derived(dragPosition ?? askedPosition ?? deck?.position ?? 0);
 	const duration = $derived(deck?.duration ?? 0);
 	const isPlaying = $derived(deck?.isPlaying === true);
@@ -129,6 +135,14 @@
 		return () => clearInterval(timer);
 	});
 
+	$effect(() => {
+		const file = loadingFile;
+		shownLoadingFile = null;
+		if (file === null) return;
+		const timer = setTimeout(() => (shownLoadingFile = file), LOADING_SHOWN_AFTER_MS);
+		return () => clearTimeout(timer);
+	});
+
 	function fadeOut() {
 		now = Date.now();
 		fadeEndsAt = now + fadeOutMs;
@@ -188,7 +202,10 @@
 			<div class="flex min-w-0 items-start gap-2">
 				<div class="min-w-0 flex-1">
 					<div class="truncate text-sm leading-tight font-semibold" data-testid="deck-title">
-						{song?.title ?? m.deck_empty()}
+						{song?.title ??
+							(shownLoadingFile === null
+								? m.deck_empty()
+								: m.deck_loading({ file: shownLoadingFile }))}
 					</div>
 					<div class="truncate text-xs leading-tight text-primary-300">
 						<!-- A plain space would collapse, and take the line with it. -->
@@ -243,6 +260,16 @@
 					oninput={(event) => preview(sliderValue(event))}
 					onchange={(event) => seek(sliderValue(event))}
 				/>
+			</div>
+
+			<!-- Always there, so the deck keeps its height when the line comes and goes. -->
+			<div
+				class="truncate text-[0.6rem] leading-tight text-primary-300"
+				data-testid="deck-loading-next"
+			>
+				{song !== null && shownLoadingFile !== null
+					? m.deck_loading_next({ file: shownLoadingFile })
+					: '\u00a0'}
 			</div>
 		</div>
 

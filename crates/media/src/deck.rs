@@ -739,14 +739,14 @@ impl DeckThread {
     /// on a share that doesn't answer, mustn't silence it. `None` when a newer load or a stop
     /// cancelled the load. A load that is not ready at `gives_up_at` fails. A thread that hangs in a
     /// read is left to end when the read does, and while `MAX_LOAD_THREADS` run, a load fails at
-    /// once.
+    /// once as `Busy`.
     fn start(
         &mut self,
         load: Load,
         gives_up_at: Instant,
     ) -> Option<Result<Started<Playing>, LoadError>> {
         if self.shared.load_threads.load(Ordering::Relaxed) >= MAX_LOAD_THREADS {
-            return Some(Err(LoadError::Io(io::ErrorKind::ResourceBusy)));
+            return Some(Err(LoadError::Busy));
         }
         let counted = LoadThread::count(&self.shared);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1781,7 +1781,7 @@ mod tests {
             DeckEvent::LoadFailed {
                 load_id: refused,
                 path: hung,
-                reason: LoadError::Io(io::ErrorKind::ResourceBusy),
+                reason: LoadError::Busy,
             }
         );
         assert_eq!(load_threads(), 3);
@@ -1907,7 +1907,7 @@ mod tests {
             DeckEvent::LoadFailed {
                 load_id: refused,
                 path: fine.clone(),
-                reason: LoadError::Io(io::ErrorKind::ResourceBusy),
+                reason: LoadError::Busy,
             }
         );
 

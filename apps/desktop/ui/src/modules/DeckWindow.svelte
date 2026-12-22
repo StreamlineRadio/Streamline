@@ -60,7 +60,9 @@
 	onMount(() =>
 		store.onEvent(DECK_INSTANCE, DECK_INTERFACE, 'loadFailed', (payload) => {
 			const { reason, file } = readLoadFailed(payload);
-			showMessage({ kind: 'error', text: translate(`deck_load_failed_${reason}`, { file }) });
+			// The deck didn't try the file: nothing is wrong with it.
+			const kind = reason === 'busy' ? 'warning' : 'error';
+			showMessage({ kind, text: translate(`deck_load_failed_${reason}`, { file }) });
 		})
 	);
 

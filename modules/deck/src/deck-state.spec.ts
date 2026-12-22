@@ -11,6 +11,7 @@ const published = {
 	acceptsFromQueue: false,
 	lastStartedAt: 1000,
 	loadId: 7,
+	loadingFile: 'next.mp3',
 	position: 12.3
 };
 
@@ -25,7 +26,8 @@ describe('readDeckState', () => {
 			isBuffering: false,
 			volume: 0.8,
 			startedAt: 1000,
-			loadId: 7
+			loadId: 7,
+			loadingFile: 'next.mp3'
 		});
 	});
 
@@ -40,9 +42,19 @@ describe('readDeckState', () => {
 		expect(readDeckState({ ...published, currentSong: null, loadId: null })?.loadId).toBeNull();
 	});
 
+	it('reads a deck that loads no file', () => {
+		expect(readDeckState({ ...published, loadingFile: null })?.loadingFile).toBeNull();
+	});
+
 	it('takes what it cannot read as an empty, paused deck at full volume', () => {
 		expect(
-			readDeckState({ currentSong: { title: 7 }, isPlaying: 'yes', volume: '1', position: -1 })
+			readDeckState({
+				currentSong: { title: 7 },
+				isPlaying: 'yes',
+				volume: '1',
+				position: -1,
+				loadingFile: 3
+			})
 		).toEqual({
 			song: null,
 			duration: 0,
@@ -52,7 +64,8 @@ describe('readDeckState', () => {
 			isBuffering: false,
 			volume: 1,
 			startedAt: null,
-			loadId: null
+			loadId: null,
+			loadingFile: null
 		});
 	});
 });

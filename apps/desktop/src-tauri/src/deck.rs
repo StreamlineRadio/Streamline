@@ -344,6 +344,7 @@ fn schema() -> InterfaceSchema {
         .field("acceptsFromQueue", FieldType::Bool)
         .field("lastStartedAt", FieldType::Number)
         .field("loadId", FieldType::Number)
+        .field("loadingFile", FieldType::String)
         .live_field("position", FieldType::Number)
         .event("ended")
         .event("loadFailed")
@@ -625,6 +626,7 @@ impl DeckControl {
             ("acceptsFromQueue", json!(false)),
             ("lastStartedAt", json!(inner.last_started_at)),
             ("loadId", json!(loaded.map(|loaded| loaded.load_id))),
+            ("loadingFile", json!(loading_file(&inner.loads))),
         ];
         let mut changes = Map::new();
         for (field, value) in state {
@@ -687,6 +689,16 @@ fn answered(loads: &mut VecDeque<PendingLoad>, load_id: u64) -> Option<(bool, Lo
         .position(|load| matches!(&load.sent, Some((id, _)) if *id == load_id))?;
     let answered = loads.drain(..=index).next_back()?;
     answered.sent.map(|(_, load)| (answered.plays, load))
+}
+
+/// The name of the file the deck loads: that of the newest load it was handed. A newer load that is
+/// still looked up hasn't taken its place yet.
+fn loading_file(loads: &VecDeque<PendingLoad>) -> Option<String> {
+    loads
+        .iter()
+        .rev()
+        .find_map(|load| load.sent.as_ref())
+        .map(|(_, load)| file_name(&load.path))
 }
 
 pub fn file_name(path: &Path) -> String {
@@ -1040,7 +1052,8 @@ mod tests {
             }
         }
 
-        fn events_within(&self, window: Duration) -> Vec<String> {
+        /// The events the store sent within `window`, each with its payload.
+        fn events_within(&self, window: Duration) -> Vec<(String, Value)> {
             let mut events = Vec::new();
             let deadline = Instant::now() + window;
             while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -1050,8 +1063,8 @@ mod tests {
                     break;
                 };
                 for message in messages {
-                    if let StoreMessage::Event { event, .. } = message {
-                        events.push(event);
+                    if let StoreMessage::Event { event, payload, .. } = message {
+                        events.push((event, payload));
                     }
                 }
             }
@@ -1081,7 +1094,17 @@ mod tests {
         assert_eq!(state["acceptsFromQueue"], false);
         assert_eq!(state["lastStartedAt"], Value::Null);
         assert_eq!(state["loadId"], Value::Null);
+        assert_eq!(state["loadingFile"], Value::Null);
         assert_eq!(state["position"], 0.0);
+    }
+
+    #[test]
+    fn a_file_that_loaded_is_no_longer_loading() {
+        let rig = Rig::new();
+
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+
+        assert_eq!(rig.wait_until_loaded("wav")["loadingFile"], Value::Null);
     }
 
     #[test]
@@ -1185,6 +1208,89 @@ mod tests {
                     json!({"reason": "unreadable", "file": "hung.wav"})
                 );
             }
+
+            /// Another file that hangs, next to the first.
+            fn another(&self, name: &str) -> PathBuf {
+                let file = self.rig.directory.path().join(name);
+                let mkfifo = std::process::Command::new("mkfifo").arg(&file).status();
+                assert!(mkfifo.unwrap().success());
+                file
+            }
+
+            fn wait_until_loading(&self, file: &str) -> Map<String, Value> {
+                self.rig
+                    .wait_for(file, |state| state["loadingFile"] == file)
+            }
+        }
+
+        #[test]
+        fn an_empty_deck_says_which_file_it_loads_until_the_load_gives_up() {
+            let hung = HungDrop::new();
+
+            hung.rig.drop_file(&hung.file, false).unwrap();
+
+            let loading = hung.wait_until_loading("hung.wav");
+            assert_eq!(loading["currentSong"], Value::Null);
+            hung.give_up();
+            assert_eq!(hung.rig.state()["loadingFile"], Value::Null);
+        }
+
+        #[test]
+        fn a_deck_with_a_song_keeps_it_and_says_which_file_it_loads_next() {
+            let hung = HungDrop::new();
+            hung.rig.drop_file(&fixture("wav.wav"), false).unwrap();
+            hung.rig.wait_until_loaded("wav");
+
+            hung.rig.drop_file(&hung.file, false).unwrap();
+
+            let loading = hung.wait_until_loading("hung.wav");
+            assert_eq!(loading["currentSong"]["title"], "wav");
+            hung.give_up();
+            let state = hung.rig.state();
+            assert_eq!(state["loadingFile"], Value::Null);
+            assert_eq!(state["currentSong"]["title"], "wav");
+        }
+
+        #[test]
+        fn a_newer_load_takes_the_place_of_the_one_that_hangs() {
+            let hung = HungDrop::new();
+            let other = hung.another("other.wav");
+            hung.rig.drop_file(&hung.file, false).unwrap();
+            hung.wait_until_loading("hung.wav");
+
+            hung.rig.drop_file(&other, false).unwrap();
+            hung.wait_until_loading("other.wav");
+            hung.rig.drop_file(&fixture("wav.wav"), false).unwrap();
+
+            assert_eq!(
+                hung.rig.wait_until_loaded("wav")["loadingFile"],
+                Value::Null
+            );
+        }
+
+        #[test]
+        fn a_drop_while_three_loads_hang_is_refused_with_why() {
+            let hung = HungDrop::new();
+            // A drop that comes before the deck started the one before it takes that one's place,
+            // so it can take more than four drops for three to hang.
+            let mut drops = 0;
+            let refusal = loop {
+                assert!(drops < 20, "the deck never refused the file");
+                hung.rig.drop_file(&hung.file, false).unwrap();
+                drops += 1;
+                let events = hung.rig.events_within(Duration::from_millis(100));
+                if let Some((_, payload)) =
+                    events.into_iter().find(|(event, _)| event == "loadFailed")
+                {
+                    break payload;
+                }
+            };
+
+            assert!(drops >= 4, "refused after {drops} drops");
+            assert_eq!(refusal, json!({"reason": "busy", "file": "hung.wav"}));
+            assert_eq!(hung.rig.state()["loadingFile"], Value::Null);
+            // Ends the reads that hang.
+            std::fs::write(&hung.file, b"").unwrap();
         }
 
         #[test]

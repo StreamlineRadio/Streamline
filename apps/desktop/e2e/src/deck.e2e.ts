@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
@@ -633,6 +634,53 @@ describe('the messages in the deck window', () => {
 		});
 	};
 
+	const LOADING_LINE = '[data-testid="deck-loading-next"]';
+	const isWindows = process.platform === 'win32' && 'a file that hangs is a named pipe here';
+
+	/** A dropped file whose load hangs: a named pipe that nothing writes to. */
+	const hangingFile = async () => {
+		const hung = path.join(app.dataDir, 'hung.wav');
+		await rm(hung, { force: true });
+		await promisify(execFile)('mkfifo', [hung]);
+		await app.inspect.call('drop_files', { paths: [hung] });
+		return hung;
+	};
+
+	/**
+	 * Opens the pipe for writing until the load is over. Each open lets the read that waits for one
+	 * go on, to the end of the empty pipe: first that of the tags, then that of the audio.
+	 */
+	const endTheHang = (hung: string) =>
+		waitUntil('the load to end', async () => {
+			// Fails while nothing reads the pipe.
+			await open(hung, constants.O_WRONLY | constants.O_NONBLOCK).then(
+				(writer) => writer.close(),
+				() => {}
+			);
+			return (await deckState()).loadingFile === null;
+		});
+
+	/** WebDriver reads the text of an element in a deck window as empty, so it is read here. */
+	const textOf = (selector: string) =>
+		app.ui.executeScript<string>(
+			'return document.querySelector(arguments[0]).textContent.trim()',
+			selector
+		);
+
+	/** Whether the element is in sight: nothing covers its middle, and no scroll hides it. */
+	const isInSight = (selector: string) =>
+		app.ui.executeScript<boolean>(
+			`const element = document.querySelector(arguments[0]);
+			const { x, y, width, height } = element.getBoundingClientRect();
+			return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));`,
+			selector
+		);
+
+	const dismissTheMessage = async () => {
+		await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
+		await waitForNoToast();
+	};
+
 	/** The refusal of a drop on the playing deck: the longest message the deck has. */
 	const refuseADrop = async () => {
 		await play();
@@ -662,11 +710,13 @@ describe('the messages in the deck window', () => {
 		await app?.stop();
 	});
 
-	for (const [width, height] of [
+	const SIZES = [
 		[480, 208],
 		[240, 224],
 		[200, 150]
-	]) {
+	];
+
+	for (const [width, height] of SIZES) {
 		it(`moves no control of the deck when a failed load or a refusal comes and goes, at ${width}x${height}`, async () => {
 			await showDeck(width, height);
 			const before = await deckPlaces();
@@ -693,6 +743,58 @@ describe('the messages in the deck window', () => {
 			await pause();
 		});
 	}
+
+	for (const [width, height] of SIZES) {
+		it(
+			`says on a line of its own that the next file loads, and moves no control, at ${width}x${height}`,
+			{ skip: isWindows },
+			async () => {
+				await showDeck(width, height);
+				const before = await deckPlaces();
+				const hung = await hangingFile();
+
+				await loadFile(hung, false);
+				await waitUntil(
+					'the line',
+					async () => (await textOf(LOADING_LINE)) === 'Loading next: hung.wav'
+				);
+				// At 200x150 the deck has no room left for the line, which folds to nothing.
+				assert.equal(await isInSight(LOADING_LINE), height > 150, 'where the line is');
+				assert.equal(await currentTitle(), 'steady');
+				assert.deepEqual(await deckPlaces(), before, 'while the next file loads');
+
+				await endTheHang(hung);
+				await waitForToast(/hung\.wav/);
+				assert.equal(await textOf(LOADING_LINE), '');
+				assert.deepEqual(await deckPlaces(), before, 'after the load failed');
+				await dismissTheMessage();
+			}
+		);
+	}
+
+	it(
+		'says on an empty deck which file it loads where the title comes, and moves nothing',
+		{ skip: isWindows },
+		async () => {
+			await showDeck(480, 208);
+			await play();
+			await clickButton('Fade out');
+			await waitUntil('the empty deck', async () => (await currentTitle()) === null);
+			const before = await deckPlaces();
+			const hung = await hangingFile();
+
+			await loadFile(hung, false);
+			const title = '[data-testid="deck-title"]';
+			await waitUntil('the title', async () => (await textOf(title)) === 'Loading hung.wav');
+			assert.deepEqual(await deckPlaces(), before, 'while the file loads');
+
+			await endTheHang(hung);
+			await waitForToast(/hung\.wav/);
+			assert.equal(await textOf(title), 'Drop a song here');
+			assert.deepEqual(await deckPlaces(), before, 'after the load failed');
+			await dismissTheMessage();
+		}
+	);
 
 	it('keeps Play and the slider usable at 240x224 while a long message shows', async () => {
 		await showDeck(240, 224);

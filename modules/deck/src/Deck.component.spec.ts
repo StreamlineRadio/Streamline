@@ -14,7 +14,8 @@ const loaded: DeckState = {
 	isBuffering: false,
 	volume: 1,
 	startedAt: 1000,
-	loadId: 1
+	loadId: 1,
+	loadingFile: null
 };
 
 const empty: DeckState = {
@@ -716,6 +717,123 @@ describe('Deck', () => {
 
 		expect(screen.queryByRole('alert')).toBeNull();
 		expect(screen.queryByText("Couldn't load a.mp3")).toBeNull();
+	});
+
+	describe('while a file loads', () => {
+		const playing: DeckState = { ...loaded, isPlaying: true };
+		const title = () => screen.getByTestId('deck-title');
+		const nextLine = () => screen.getByTestId('deck-loading-next');
+
+		async function pass(milliseconds: number) {
+			await vi.advanceTimersByTimeAsync(milliseconds);
+			await tick();
+		}
+
+		function renderLoading(deck: DeckState) {
+			vi.useFakeTimers();
+			return renderDeck(deck);
+		}
+
+		it('says on an empty deck which file it loads, where the title comes, after half a second', async () => {
+			renderLoading({ ...empty, loadingFile: 'slow.mp3' });
+
+			await pass(499);
+			expect(title()).toHaveTextContent('Drop a song here');
+			await pass(1);
+			expect(title()).toHaveTextContent('Loading slow.mp3');
+			expect(nextLine().textContent).toBe('\u00a0');
+		});
+
+		it('says on a small line which file loads next, and keeps the song and its controls', async () => {
+			renderLoading({ ...playing, loadingFile: 'next.mp3' });
+
+			await pass(500);
+
+			expect(nextLine()).toHaveTextContent('Loading next: next.mp3');
+			expect(title()).toHaveTextContent('Song Title');
+			expect(screen.getByText('The Artist')).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled();
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
+			expect(screen.getByRole('slider', { name: 'Position in the song' })).toBeEnabled();
+		});
+
+		it('shows nothing for a load that is ready within half a second', async () => {
+			const { rerender } = renderLoading({ ...empty, loadingFile: 'quick.mp3' });
+
+			await pass(499);
+			await rerender({ deck: loaded });
+			await pass(1000);
+
+			expect(screen.queryByText(/Loading/)).toBeNull();
+		});
+
+		it.each([
+			['the song is ready', loaded, 'Song Title'],
+			['the load fails', empty, 'Drop a song here']
+		])('goes when %s', async (_, after, titleAfter) => {
+			const { rerender } = renderLoading({ ...empty, loadingFile: 'slow.mp3' });
+			await pass(500);
+
+			await rerender({ deck: after });
+
+			expect(title()).toHaveTextContent(titleAfter);
+			expect(screen.queryByText(/Loading/)).toBeNull();
+		});
+
+		it('goes when another load takes its place, which shows after its own half second', async () => {
+			const { rerender } = renderLoading({ ...playing, loadingFile: 'first.mp3' });
+			await pass(500);
+
+			await rerender({ deck: { ...playing, loadingFile: 'second.mp3' } });
+			expect(nextLine().textContent).toBe('\u00a0');
+			await pass(499);
+			expect(nextLine().textContent).toBe('\u00a0');
+			await pass(1);
+			expect(nextLine()).toHaveTextContent('Loading next: second.mp3');
+		});
+
+		it('waits its half second from the start of the load, also while the song plays on', async () => {
+			const { rerender } = renderLoading({ ...playing, loadingFile: 'next.mp3' });
+
+			for (let i = 1; i <= 15; i++) {
+				await pass(34);
+				await rerender({
+					deck: { ...playing, position: 65.4 + i * 0.034, loadingFile: 'next.mp3' }
+				});
+			}
+
+			expect(nextLine()).toHaveTextContent('Loading next: next.mp3');
+		});
+
+		it('keeps its line while nothing loads, so the deck keeps its height when it comes and goes', () => {
+			renderDeck(loaded);
+
+			expect(nextLine().textContent).toBe('\u00a0');
+			expect(nextLine()).toHaveClass('truncate');
+			expect(title()).toHaveClass('truncate');
+		});
+
+		it.each([
+			['an empty deck', empty],
+			['a deck with a song', playing]
+		])('moves nothing on %s: only the text of a line changes', async (_, deck) => {
+			const { container, rerender } = renderLoading(deck);
+			const elements = () => [...container.querySelectorAll('*')];
+			const classes = () => elements().map((element) => element.getAttribute('class'));
+			const elementsBefore = elements();
+			const classesBefore = classes();
+
+			await rerender({ deck: { ...deck, loadingFile: 'slow.mp3' } });
+			await pass(500);
+			expect(screen.getByText(/Loading/)).toBeInTheDocument();
+			expect(elements()).toEqual(elementsBefore);
+			expect(classes()).toEqual(classesBefore);
+
+			await rerender({ deck });
+			expect(screen.queryByText(/Loading/)).toBeNull();
+			expect(elements()).toEqual(elementsBefore);
+			expect(classes()).toEqual(classesBefore);
+		});
 	});
 
 	it('says so when the app has no audio engine', () => {

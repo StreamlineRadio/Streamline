@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
@@ -116,6 +117,7 @@ describe('selecting text in the app', () => {
 				}
 			});
 			await app.ui.reload();
+			await ignoreFocusLossOfTheSystem(app);
 			await waitUntil('the library window', () =>
 				run<boolean>(`return document.querySelector(arguments[0]) !== null;`, LIBRARY)
 			);
@@ -202,6 +204,14 @@ describe('selecting text in the app', () => {
 		});
 		const from = await middleOf(`${SONGS}:nth-child(2) button`);
 		const to = await middleOf(`${SONGS}:nth-child(3) button`);
+		// A mouse move of the display would take the drag along, as in library.e2e.ts.
+		await run(
+			`window.dropSystemMove = (event) => {
+				if (event.isTrusted) event.stopImmediatePropagation();
+			};
+			window.addEventListener('pointermove', window.dropSystemMove, true);
+			return null;`
+		);
 		await pointer({ type: 'pointerdown', ...from });
 		for (let step = 1; step <= 5; step++) {
 			await pointer({
@@ -216,6 +226,10 @@ describe('selecting text in the app', () => {
 		assert.equal(await selectedText(), '');
 		assert.equal((await texts(SELECTED)).length, 1);
 		await pointer({ type: 'pointerup', ...from });
+		await run(
+			`window.removeEventListener('pointermove', window.dropSystemMove, true);
+			return null;`
+		);
 	});
 
 	it('still selects the text of a field with Ctrl+A, and only that', async () => {

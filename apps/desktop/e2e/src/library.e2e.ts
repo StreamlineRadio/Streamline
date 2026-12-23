@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
+import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { silentWav, taggedSilentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
@@ -241,25 +242,30 @@ describe('the library in the app', () => {
 	 * Presses a pointer at `from` and moves it to `to`, with pointer events that the page dispatches
 	 * itself, and gives back what lets go of it. The mouse of the display is not used: the apps of
 	 * the other test files run at the same time on the same display, and when their windows open or
-	 * close, or after a key press, the page can send a mouse move of its own, from where the mouse
-	 * of the display is. So the drop moves the pointer to `to` again, in the same script as the
-	 * pointer up, where nothing can come between the two.
+	 * close, or after a key press, the page gets a mouse move from where the mouse of the display
+	 * is. The drag would follow it, so the page drops those moves until the pointer is let go.
 	 */
 	const dragTo = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
-		const dispatch = (...events: { type: string; x: number; y: number; ctrlKey?: boolean }[]) =>
+		const dispatch = (event: { type: string; x: number; y: number; ctrlKey?: boolean }) =>
 			app.ui.executeScript(
-				`for (const { type, x, y, ctrlKey = false } of arguments[0]) {
-					const target = document.elementFromPoint(x, y) ?? document;
-					target.dispatchEvent(new PointerEvent(type, {
-						bubbles: true, cancelable: true, composed: true, view: window,
-						pointerId: 7, pointerType: 'mouse', isPrimary: true, ctrlKey,
-						button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y
-					}));
-				}
+				`const { type, x, y, ctrlKey = false } = arguments[0];
+				const target = document.elementFromPoint(x, y) ?? document;
+				target.dispatchEvent(new PointerEvent(type, {
+					bubbles: true, cancelable: true, composed: true, view: window,
+					pointerId: 7, pointerType: 'mouse', isPrimary: true, ctrlKey,
+					button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y
+				}));
 				return null;`,
-				events
+				event
 			);
 		const STEPS = 10;
+		await app.ui.executeScript(
+			`window.dropSystemMove = (event) => {
+				if (event.isTrusted) event.stopImmediatePropagation();
+			};
+			window.addEventListener('pointermove', window.dropSystemMove, true);
+			return null;`
+		);
 		await dispatch({ type: 'pointerdown', ...from });
 		for (let step = 1; step <= STEPS; step++) {
 			await dispatch({
@@ -268,8 +274,13 @@ describe('the library in the app', () => {
 				y: from.y + ((to.y - from.y) * step) / STEPS
 			});
 		}
-		return ({ ctrlKey = false }: { ctrlKey?: boolean } = {}) =>
-			dispatch({ type: 'pointermove', ...to }, { type: 'pointerup', ...to, ctrlKey });
+		return async ({ ctrlKey = false }: { ctrlKey?: boolean } = {}) => {
+			await dispatch({ type: 'pointerup', ...to, ctrlKey });
+			await app.ui.executeScript(
+				`window.removeEventListener('pointermove', window.dropSystemMove, true);
+				return null;`
+			);
+		};
 	};
 
 	/**
@@ -319,6 +330,11 @@ describe('the library in the app', () => {
 			}
 		});
 
+	const reloadPage = async () => {
+		await app.ui.reload();
+		await ignoreFocusLossOfTheSystem(app);
+	};
+
 	const writeSongs = async (folder: string, count: number) => {
 		await mkdir(folder);
 		const song = silentWav(SHORT_SONG_SECONDS);
@@ -344,7 +360,7 @@ describe('the library in the app', () => {
 				SHELL_TIMEOUT_MS
 			);
 			await saveLayout(moduleWindow('deck', 20, 1), moduleWindow('library', 420, 2));
-			await app.ui.reload();
+			await reloadPage();
 			await waitUntil(
 				'the empty library',
 				async () => (await texts(LIBRARY))[0]?.includes('No songs yet'),
@@ -586,7 +602,7 @@ describe('the library in the app', () => {
 
 	it('keeps the search, the buttons and the status row in view in a small window, and the list takes what is left', async () => {
 		await saveLayout({ ...moduleWindow('library', 20, 1), width: 240, height: 224 });
-		await app.ui.reload();
+		await reloadPage();
 		await waitUntil('the library', async () => (await texts(SONGS)).length > 0, SHELL_TIMEOUT_MS);
 
 		const { window, parts } = await app.ui.executeScript<{
@@ -634,7 +650,7 @@ describe('the library in the app', () => {
 			{ ...moduleWindow('library', 20, 1), height: 520 },
 			moduleWindow('deck', 420, 2)
 		);
-		await app.ui.reload();
+		await reloadPage();
 		await waitForFirstSongs('Help', 'Zebra', 'Yesterday', 'file-0000', 'file-0001');
 
 		await app.ui.clickAt(await rowMiddle('Zebra'));
@@ -758,6 +774,7 @@ describe('the library in the app', () => {
 		await app.stop({ keepData: true });
 		app = await startApp({ environment: ENVIRONMENT, dataDir: app.dataDir });
 		await waitUntil('the list', async () => (await texts(SONGS)).length > 0, SHELL_TIMEOUT_MS);
+		await ignoreFocusLossOfTheSystem(app);
 
 		assert.deepEqual(await firstTitles(8), order);
 		assert.equal((await page('', 0)).total, total);
@@ -870,6 +887,7 @@ describe('the library in the app', () => {
 		await app.stop({ keepData: true });
 		app = await startApp({ environment: ENVIRONMENT, dataDir: app.dataDir });
 		await waitUntil('the list', async () => (await texts(SONGS)).length > 0, SHELL_TIMEOUT_MS);
+		await ignoreFocusLossOfTheSystem(app);
 
 		assert.deepEqual(await firstTitles(8), shuffled);
 		await waitForFirstSongs(...shuffled.slice(0, 6));
@@ -1557,6 +1575,7 @@ describe('the library in the app', () => {
 					(await treeNames(LIBRARY_B)).length > 0 && (await treeNames(LIBRARY)).length > 0,
 				SHELL_TIMEOUT_MS
 			);
+			await ignoreFocusLossOfTheSystem(app);
 		};
 
 		before(async () => {
@@ -1570,7 +1589,7 @@ describe('the library in the app', () => {
 					height: 560
 				}
 			);
-			await app.ui.reload();
+			await reloadPage();
 			await waitForTree(LIBRARY, 'All media');
 			await waitForTree(LIBRARY_B, 'All media');
 		});

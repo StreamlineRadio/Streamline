@@ -2876,20 +2876,188 @@ describe('Library', () => {
 			expect(host.move).not.toHaveBeenCalled();
 		});
 
-		it('waits for one move to end before it takes the next', async () => {
-			let finish!: () => void;
-			const move = vi.fn<LibraryHost['move']>(
-				() => new Promise<null>((resolve) => (finish = () => resolve(null)))
-			);
-			renderLibrary({ total: 10, first: [], move });
-			await select(3);
+		describe('when a key is pressed while songs are moving', () => {
+			const LIST_CHANGED = 'The list changed while you did that. Try again.';
 
-			await altArrow(await songRow(3), 'ArrowUp');
-			await altArrow(await songRow(3), 'ArrowUp');
-			finish();
-			await tick();
+			/** A host that moves the songs at once but answers late, while the rows on the page stay as they were. */
+			function renderWithSlowMoves() {
+				const list = Array.from({ length: 10 }, (_, index) => index + 1);
+				const answers: { finish: () => void; fail: (error: unknown) => void }[] = [];
+				const move = vi.fn<LibraryHost['move']>((_folderId, entryIds, line) => {
+					const moved = new Set(entryIds);
+					const above = list.slice(0, line).filter((entryId) => !moved.has(entryId));
+					const below = list.slice(line).filter((entryId) => !moved.has(entryId));
+					list.splice(0, list.length, ...above, ...entryIds, ...below);
+					return new Promise<null>((resolve, reject) =>
+						answers.push({ finish: () => resolve(null), fail: reject })
+					);
+				});
+				const entryIds = vi.fn<LibraryHost['entryIds']>(async (_folderId, _text, offset, count) =>
+					list.slice(offset, offset + count)
+				);
+				const view = renderLibrary({ total: 10, first: [], move, entryIds });
+				const answerMove = async (turn: number, outcome: 'finish' | 'fail') => {
+					await vi.waitFor(() => expect(answers).toHaveLength(turn));
+					if (outcome === 'finish') answers[turn - 1].finish();
+					else answers[turn - 1].fail({ kind: 'listChanged' });
+					await pause();
+				};
+				return {
+					...view,
+					move,
+					entryIds,
+					list,
+					finishMove: (turn: number) => answerMove(turn, 'finish'),
+					failMove: (turn: number) => answerMove(turn, 'fail')
+				};
+			}
 
-			expect(move).toHaveBeenCalledOnce();
+			it('moves the songs one place for every press, in the order of the presses', async () => {
+				const { move, finishMove, list } = renderWithSlowMoves();
+				await select(2);
+
+				for (let press = 0; press < 3; press++) await altArrow(await songRow(2), 'ArrowDown');
+				expect(move).toHaveBeenCalledOnce();
+				for (const turn of [1, 2, 3]) await finishMove(turn);
+
+				expect(list).toEqual([1, 2, 4, 5, 6, 3, 7, 8, 9, 10]);
+			});
+
+			it('moves the song back when the first move is still on its way', async () => {
+				const { move, finishMove, list } = renderWithSlowMoves();
+				await select(2);
+
+				await altArrow(await songRow(2), 'ArrowDown');
+				await altArrow(await songRow(2), 'ArrowUp');
+				await finishMove(1);
+				await finishMove(2);
+
+				expect(move).toHaveBeenNthCalledWith(2, 'all-media', [3], 2);
+				expect(list).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+			});
+
+			it('puts the focus on the row where the song went after the last move', async () => {
+				const { finishMove } = renderWithSlowMoves();
+				await select(2);
+
+				await altArrow(await songRow(2), 'ArrowDown');
+				await altArrow(await songRow(2), 'ArrowDown');
+				await finishMove(1);
+				await finishMove(2);
+
+				await vi.waitFor(() =>
+					expect(document.querySelector('li[data-index="4"] button')).toHaveFocus()
+				);
+			});
+
+			it('ignores a key that is held down while songs move, so a held key stops when it is let go', async () => {
+				const { move, finishMove } = renderWithSlowMoves();
+				const holdDown = async () =>
+					fireEvent.keyDown(await songRow(2), { key: 'ArrowDown', altKey: true, repeat: true });
+				await select(2);
+
+				await altArrow(await songRow(2), 'ArrowDown');
+				await holdDown();
+				await holdDown();
+				await finishMove(1);
+				await pause();
+				expect(move).toHaveBeenCalledOnce();
+				await holdDown();
+				await finishMove(2);
+				await pause();
+
+				expect(move).toHaveBeenCalledTimes(2);
+			});
+
+			it('moves the songs that were selected at each press', async () => {
+				const { move, finishMove, list } = renderWithSlowMoves();
+				await select(2);
+
+				await altArrow(await songRow(2), 'ArrowDown');
+				await select(7);
+				await altArrow(await songRow(7), 'ArrowUp');
+				await finishMove(1);
+				await finishMove(2);
+
+				expect(move).toHaveBeenNthCalledWith(1, 'all-media', [3], 4);
+				expect(move).toHaveBeenNthCalledWith(2, 'all-media', [8], 6);
+				expect(list).toEqual([1, 2, 4, 3, 5, 6, 8, 7, 9, 10]);
+			});
+
+			it('moves the songs one place from where they are when it is their turn, after the list was sorted', async () => {
+				const { move, finishMove, list } = renderWithSlowMoves();
+				await select(2);
+
+				await altArrow(await songRow(2), 'ArrowDown');
+				await altArrow(await songRow(2), 'ArrowDown');
+				list.reverse();
+				await finishMove(1);
+				await finishMove(2);
+
+				expect(move).toHaveBeenNthCalledWith(2, 'all-media', [3], 8);
+			});
+
+			it('moves nothing for a press when its songs have left the list by its turn', async () => {
+				const { move, entryIds, finishMove, list } = renderWithSlowMoves();
+				await select(2);
+
+				await altArrow(await songRow(2), 'ArrowDown');
+				await altArrow(await songRow(2), 'ArrowDown');
+				list.splice(list.indexOf(3), 1);
+				await finishMove(1);
+				await vi.waitFor(() => expect(entryIds).toHaveBeenCalledTimes(2));
+				await pause();
+
+				expect(move).toHaveBeenCalledOnce();
+			});
+
+			it('drops the presses that wait when a move fails, and takes a new press after that', async () => {
+				const { move, finishMove, failMove } = renderWithSlowMoves();
+				await select(2);
+
+				await altArrow(await songRow(2), 'ArrowDown');
+				await altArrow(await songRow(2), 'ArrowDown');
+				await failMove(1);
+				await vi.waitFor(() => expect(messages()).toHaveTextContent(LIST_CHANGED));
+				await pause();
+				expect(move).toHaveBeenCalledOnce();
+				await altArrow(await songRow(2), 'ArrowDown');
+				await finishMove(2);
+
+				expect(move).toHaveBeenCalledTimes(2);
+			});
+
+			it('drops the presses that wait when the list can not be read, and says so once', async () => {
+				let fail!: (error: unknown) => void;
+				const entryIds = vi.fn<LibraryHost['entryIds']>(
+					() => new Promise((_resolve, reject) => (fail = reject))
+				);
+				const { host } = renderLibrary({ total: 10, first: [], entryIds });
+				await select(3);
+
+				await altArrow(await songRow(3), 'ArrowUp');
+				await altArrow(await songRow(3), 'ArrowUp');
+				fail({ kind: 'listChanged' });
+				await pause();
+
+				expect(entryIds).toHaveBeenCalledOnce();
+				expect(host.move).not.toHaveBeenCalled();
+				expect(screen.getAllByText(LIST_CHANGED)).toHaveLength(1);
+			});
+
+			it('drops the presses that wait when the library closes', async () => {
+				const { move, entryIds, finishMove, unmount } = renderWithSlowMoves();
+				await select(2);
+
+				await altArrow(await songRow(2), 'ArrowDown');
+				await altArrow(await songRow(2), 'ArrowDown');
+				unmount();
+				await finishMove(1);
+				await pause();
+
+				expect(move).toHaveBeenCalledOnce();
+				expect(entryIds).toHaveBeenCalledOnce();
+			});
 		});
 
 		it('says so when the list changed meanwhile', async () => {

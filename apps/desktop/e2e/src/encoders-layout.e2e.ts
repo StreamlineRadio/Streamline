@@ -9,11 +9,16 @@ import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const STREAM_TIMEOUT_MS = 20_000;
-/** A full server is retried with a backoff of up to 30 s, so an answer can wait for that. */
+/**
+ * The Rust streaming tests can fill the test server while they run next to this one. A full server
+ * is retried with a backoff of up to 30 s, so an answer can wait for them to end.
+ */
 const ANSWER_TIMEOUT_MS = 120_000;
 const MOUNT = uniqueMount('layout');
 const OTHER_MOUNT = uniqueMount('layout-denied');
 const HELD_MOUNT = uniqueMount('layout-held');
+/** The server drops a source that sends nothing for 10 s. */
+const HOLD_INTERVAL_MS = 1_000;
 const FORMAT = /^MP3 · 128 kbps · 48 kHz · Stereo$/;
 const COUNTS = /^Time\s*\d\d:\d\d:\d\d\s*Data/;
 
@@ -39,8 +44,8 @@ const ENCODERS: Encoder[] = [
 
 /**
  * A proxy to the test server, for the stream of one encoder. The test can cut the app off from the
- * server and leave the server's side open and silent: the server then still holds the connection,
- * as it does for a stream that timed out.
+ * server and keep the server's side open: the server then still holds the connection, as it does
+ * for a stream that timed out.
  */
 class Proxy {
 	readonly #server: Server;
@@ -62,12 +67,15 @@ class Proxy {
 		this.port = (this.#server.address() as AddressInfo).port;
 	}
 
-	/** Hangs up on the app, and keeps the connection to the server. */
+	/** Hangs up on the app, and keeps the connection to the server until `releaseServer`, however late the app retries. */
 	cutApp(): void {
 		for (const { app, server } of this.#pairs) {
+			if (app.destroyed) continue;
 			app.unpipe(server);
 			server.unpipe(app);
 			app.destroy();
+			const hold = setInterval(() => server.write(Buffer.alloc(100)), HOLD_INTERVAL_MS);
+			server.once('close', () => clearInterval(hold));
 		}
 	}
 

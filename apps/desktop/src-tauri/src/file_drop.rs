@@ -7,6 +7,7 @@
 //! and drags on the main window count: the position is in that window, and the event reaches every
 //! subscriber of the store, so a pop-out would hit-test it in the wrong window.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -156,18 +157,39 @@ impl DroppedFiles {
     }
 }
 
+/// The paths without the ones inside a folder that is also among them, whose add holds them
+/// already. One behind a link in that folder stays, as an add doesn't follow the link. This asks
+/// the disk about links, so it is not for the main thread, nor for network paths.
+pub fn outermost<P: AsRef<Path>>(paths: Vec<P>) -> Vec<P> {
+    let all: HashSet<PathBuf> = paths
+        .iter()
+        .map(|path| path.as_ref().to_path_buf())
+        .collect();
+    let is_in_another = |path: &Path| {
+        path.ancestors()
+            .skip(1)
+            .position(|folder| all.contains(folder))
+            .is_some_and(|between| !path.ancestors().take(between + 1).any(Path::is_symlink))
+    };
+    paths
+        .into_iter()
+        .filter(|path| !is_in_another(path.as_ref()))
+        .collect()
+}
+
 /// Asks the disk what is among the paths, until it knows there are both. `None` once they are not
 /// dragged any more. A network path is left out: opening one would send the user's Windows
 /// credentials to its server, and an add refuses it. So is a path that isn't UTF-8, which the
-/// webview doesn't get.
+/// webview doesn't get, and one that is in a dragged folder already.
 fn kinds_of(paths: &[PathBuf], still_dragged: impl Fn() -> bool) -> Option<Kinds> {
     let mut kinds = Kinds::default();
-    for path in paths {
+    let readable = paths
+        .iter()
+        .filter(|path| !is_network_path(path) && path.to_str().is_some())
+        .collect();
+    for path in outermost::<&PathBuf>(readable) {
         if !still_dragged() {
             return None;
-        }
-        if is_network_path(path) || path.to_str().is_none() {
-            continue;
         }
         if let Ok(metadata) = path.metadata() {
             kinds.files |= metadata.is_file();
@@ -378,6 +400,8 @@ mod tests {
         let (song, folder) = (dir.path().join("a.mp3"), dir.path().join("Pop"));
         std::fs::write(&song, b"audio").unwrap();
         std::fs::create_dir(&folder).unwrap();
+        let song_in_folder = folder.join("b.mp3");
+        std::fs::write(&song_in_folder, b"audio").unwrap();
         let gone = dir.path().join("gone.mp3");
         let store = Arc::new(Store::new(1));
         let dropped = Arc::new(DroppedFiles::new(Arc::clone(&store)));
@@ -385,8 +409,9 @@ mod tests {
         for (paths, files, folders) in [
             (vec![song.clone()], true, false),
             (vec![folder.clone()], false, true),
-            (vec![folder, song.clone()], true, true),
+            (vec![folder.clone(), song.clone()], true, true),
             (vec![gone.clone()], false, false),
+            (vec![song_in_folder, folder], false, true),
             (vec![gone, song], true, false),
         ] {
             dropped.enter(paths, 10.0, 20.0);
@@ -443,6 +468,46 @@ mod tests {
                 folders: true
             })
         );
+    }
+
+    #[test]
+    fn paths_inside_another_of_the_paths_are_left_out() {
+        let paths = |names: &[&str]| -> Vec<PathBuf> {
+            names.iter().map(|name| Path::new(name).into()).collect()
+        };
+
+        assert_eq!(
+            outermost(paths(&[
+                "Pop/Live/Deeper",
+                "Popular",
+                "Pop",
+                "Rock/a.mp3",
+                "Pop/Live"
+            ])),
+            paths(&["Popular", "Pop", "Rock/a.mp3"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_behind_a_link_stays_because_an_add_of_the_folder_skips_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pop, elsewhere) = (dir.path().join("Pop"), dir.path().join("elsewhere"));
+        std::fs::create_dir(&pop).unwrap();
+        std::fs::create_dir_all(elsewhere.join("Live")).unwrap();
+        let link = pop.join("link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let behind_link = link.join("Live");
+
+        assert_eq!(
+            outermost(vec![pop.clone(), link.clone()]),
+            [pop.clone(), link.clone()]
+        );
+        assert_eq!(
+            outermost(vec![behind_link.clone(), pop.clone()]),
+            [behind_link.clone(), pop]
+        );
+        assert_eq!(outermost(vec![behind_link, link.clone()]), [link]);
     }
 
     #[cfg(windows)]

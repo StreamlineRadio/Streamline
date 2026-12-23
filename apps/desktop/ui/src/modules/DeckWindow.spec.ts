@@ -97,6 +97,9 @@ const showToast = vi.fn((toast: ModuleToast) => {
 	return close;
 });
 
+/** How often each message was closed. */
+const closed = () => shown.map(({ close }) => close.mock.calls.length);
+
 /** jsdom has no layout, so what lies at a point is said here, topmost first. */
 function atThePoint(...elements: (Element | null)[]) {
 	document.elementsFromPoint = vi.fn(() => elements.filter((element) => element !== null));
@@ -247,47 +250,66 @@ describe('DeckWindow', () => {
 		expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
 	});
 
-	it('shows one message at a time: a new one closes the one before', async () => {
+	it('adds a message for every failed load, also with the same text, and closes none', async () => {
 		render(DeckWindow, { store: await connectedStore(), showToast });
 
-		hostSends([loadFailed('empty', 'first.mp3'), loadFailed('empty', 'second.mp3')]);
+		hostSends([loadFailed('empty', 'broken.mp3')]);
+		hostSends([loadFailed('empty', 'broken.mp3')]);
 		await tick();
 
-		expect(shown.map(({ toast }) => toast.text)).toEqual([
-			"Couldn't load first.mp3: the file is empty.",
-			"Couldn't load second.mp3: the file is empty."
-		]);
-		expect(shown[0].close).toHaveBeenCalledOnce();
-		expect(shown[1].close).not.toHaveBeenCalled();
+		const broken = { kind: 'error', text: "Couldn't load broken.mp3: the file is empty." };
+		expect(shown.map(({ toast }) => toast)).toEqual([broken, broken]);
+		expect(closed()).toEqual([0, 0]);
 	});
 
-	describe('the message of a failed load', () => {
-		const patchSong = (currentSong: unknown) =>
-			sequenced({ kind: 'patch', instance: 'deck', interface: DECK, changes: { currentSong } });
+	describe('the messages of failed loads', () => {
+		const patch = (changes: Record<string, unknown>) =>
+			sequenced({ kind: 'patch', instance: 'deck', interface: DECK, changes });
+		const patchSong = (currentSong: unknown) => patch({ currentSong });
 		const songNamed = (title: string) => ({ id: title, title, artist: null, album: null });
 
-		it('closes once another song is in the deck, and only once', async () => {
+		it('all close once another song is in the deck, each only once', async () => {
 			render(DeckWindow, { store: await connectedStore(), showToast });
 			hostSends([loadFailed('missing', 'gone.mp3')]);
+			hostSends([loadFailed('empty', 'broken.mp3')]);
 			await tick();
-			expect(shown[0].toast.text).toMatch(/gone\.mp3/);
+			expect(closed()).toEqual([0, 0]);
 
 			hostSends([patchSong(songNamed('From the library'))]);
 			await tick();
-			expect(shown[0].close).toHaveBeenCalledOnce();
+			expect(closed()).toEqual([1, 1]);
 
-			hostSends([patchSong(null)]);
+			hostSends([patchSong(songNamed('The next one'))]);
 			await tick();
-			expect(shown[0].close).toHaveBeenCalledOnce();
+			expect(closed()).toEqual([1, 1]);
 		});
 
-		it('stays when the song that was in the deck ends', async () => {
+		it('stay when the song that was in the deck ends, and close with the next one', async () => {
 			render(DeckWindow, { store: await connectedStore(), showToast });
 
 			hostSends([loadFailed('missing', 'gone.mp3'), patchSong(null)]);
 			await tick();
+			hostSends([loadFailed('empty', 'broken.mp3')]);
+			await tick();
+			expect(closed()).toEqual([0, 0]);
 
-			expect(shown[0].close).not.toHaveBeenCalled();
+			hostSends([patchSong(songNamed('The next one'))]);
+			await tick();
+			expect(closed()).toEqual([1, 1]);
+		});
+
+		it('stay while the same song is in, whatever else changes on the deck', async () => {
+			render(DeckWindow, { store: await connectedStore(), showToast });
+			hostSends([loadFailed('missing', 'gone.mp3')]);
+			await tick();
+
+			hostSends([patch({ isPlaying: true, volume: 0.5 })]);
+			channels
+				.at(-1)
+				?.onmessage([{ instance: 'deck', interface: DECK, field: 'position', value: 1.2 }]);
+			await tick();
+
+			expect(closed()).toEqual([0]);
 		});
 
 		it('shows when an earlier song got into the deck right before it', async () => {
@@ -297,7 +319,32 @@ describe('DeckWindow', () => {
 			await tick();
 
 			expect(shown[0].toast.text).toMatch(/gone\.mp3/);
-			expect(shown[0].close).not.toHaveBeenCalled();
+			expect(closed()).toEqual([0]);
+		});
+
+		it('keeps the one that came after the new song, and closes the ones from before it', async () => {
+			render(DeckWindow, { store: await connectedStore(), showToast });
+			hostSends([loadFailed('missing', 'before.mp3')]);
+			await tick();
+
+			hostSends([patchSong(songNamed('Another')), loadFailed('missing', 'after.mp3')]);
+			await tick();
+
+			expect(closed()).toEqual([1, 0]);
+		});
+
+		it('close in every deck window', async () => {
+			const store = await connectedStore();
+			render(DeckWindow, { store, showToast });
+			render(DeckWindow, { store, showToast });
+			hostSends([loadFailed('empty', 'broken.mp3')]);
+			await tick();
+			expect(closed()).toEqual([0, 0]);
+
+			hostSends([patchSong(songNamed('From the library'))]);
+			await tick();
+
+			expect(closed()).toEqual([1, 1]);
 		});
 	});
 
@@ -394,7 +441,7 @@ describe('DeckWindow', () => {
 		warn.mockRestore();
 	});
 
-	it('closes the message of an earlier load when another file is dropped', async () => {
+	it('keeps the message of an earlier load when another file is dropped', async () => {
 		const { container } = render(DeckWindow, { store: await connectedStore(), showToast });
 		onTheDeck(container);
 		hostSends([loadFailed('empty', 'empty.mp3')]);
@@ -402,19 +449,21 @@ describe('DeckWindow', () => {
 
 		drop(['/music/a.wav'], 40, 30);
 
-		expect(shown[0].close).toHaveBeenCalledOnce();
+		expect(commands.deckLoadFile).toHaveBeenCalledOnce();
+		expect(closed()).toEqual([0]);
 	});
 
-	it('closes the warning about a playing deck when another file is dropped', async () => {
-		commands.deckLoadFile.mockRejectedValueOnce({ kind: 'playing' });
+	it('adds a warning for every drop a playing deck refuses, and keeps them all', async () => {
+		commands.deckLoadFile.mockRejectedValue({ kind: 'playing' });
 		const { container } = render(DeckWindow, { store: await playingDeck(), showToast });
 		onTheDeck(container);
+
 		drop(['/music/a.wav'], 40, 30);
-		await vi.waitFor(() => expect(showToast).toHaveBeenCalledOnce());
+		drop(['/music/a.wav'], 40, 30);
 
-		drop(['/music/b.wav'], 40, 30, true);
-
-		expect(shown[0].close).toHaveBeenCalledOnce();
+		await vi.waitFor(() => expect(showToast).toHaveBeenCalledTimes(2));
+		expect(shown.map(({ toast }) => toast.kind)).toEqual(['warning', 'warning']);
+		expect(closed()).toEqual([0, 0]);
 	});
 
 	it('leaves a drop alone when its payload is not what the host sends', async () => {

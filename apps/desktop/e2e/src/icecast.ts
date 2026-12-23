@@ -64,14 +64,18 @@ export const describeWithIcecast = async (
 	});
 };
 
-/** Whether `mount` has a source. */
+/**
+ * Whether `mount` has a source that streams. The stats also list a mount for a while after the
+ * server refused its source, such as when it is full, but then without a start.
+ */
 export const mountIsLive = async (icecast: Icecast, mount: string): Promise<boolean> => {
 	const response = await fetch(`http://${icecast.host}:${icecast.port}/admin/stats.xml`, {
 		headers: { authorization: `Basic ${Buffer.from(ADMIN_CREDENTIALS).toString('base64')}` },
 		signal: AbortSignal.timeout(5_000)
 	});
 	if (!response.ok) throw new Error(`Icecast answered ${response.status} to its admin stats`);
-	return (await response.text()).includes(`<source mount="${mount}">`);
+	const [, fromMount = ''] = (await response.text()).split(`<source mount="${mount}">`);
+	return fromMount.split('</source>')[0].includes('<stream_start>');
 };
 
 /** Listens to a mount and counts what comes in. Icecast ends the listening when the source goes. */

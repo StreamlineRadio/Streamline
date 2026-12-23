@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { createServer, type AddressInfo, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -41,16 +41,20 @@ export interface RunningApp {
 	stop: (options?: { keepData?: boolean }) => Promise<void>;
 }
 
-const freePort = (): Promise<number> =>
+const listenOnFreePort = (): Promise<Server> =>
 	new Promise((resolve, reject) => {
 		const server = createServer();
 		server.once('error', reject);
-		server.listen(0, '127.0.0.1', () => {
-			const address = server.address();
-			const port = typeof address === 'object' && address ? address.port : 0;
-			server.close(() => resolve(port));
-		});
+		server.listen(0, '127.0.0.1', () => resolve(server));
 	});
+
+/** Two free ports. Both are held until both are known, so they are never the same one. */
+const twoFreePorts = async (): Promise<number[]> => {
+	const servers = [await listenOnFreePort(), await listenOnFreePort()];
+	const ports = servers.map((server) => (server.address() as AddressInfo).port);
+	await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
+	return ports;
+};
 
 /**
  * The data folder is the run's own: `variables` can't point a run at another one. The window opens
@@ -106,8 +110,7 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
  * without a word when its port is taken, and leaves the native driver running.
  */
 const spawnDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
-	const port = await freePort();
-	const nativePort = await freePort();
+	const [port, nativePort] = await twoFreePorts();
 	const driverProcess = spawn(
 		'tauri-driver',
 		['--port', String(port), '--native-port', String(nativePort)],
@@ -148,7 +151,7 @@ const spawnDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
 		liveDrivers.delete(driverProcess);
 	};
 	const url = `http://127.0.0.1:${port}`;
-	// Another run's driver may have taken the port since freePort found it free. Then ours exits
+	// Another run's driver may have taken the port since twoFreePorts found it free. Then ours exits
 	// within a few milliseconds, but the status of the other one is already answering. So ours has to
 	// outlive the first answer by DRIVER_SETTLE_MS.
 	const ready = waitUntil('tauri-driver', async () => {

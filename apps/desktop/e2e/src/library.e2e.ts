@@ -1857,5 +1857,45 @@ describe('the library in the app', () => {
 				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show', 'Zulu');
 			});
 		});
+
+		it('gives the focus to the open folder when the folder that has it is deleted, so Down goes on in the tree and selects no song', async () => {
+			const waitForFocus = (name: string) =>
+				waitUntil(`${name} to have the focus`, () =>
+					app.ui.executeScript<boolean>(
+						`const tree = document.querySelector(arguments[0]);
+						const { activeElement } = document;
+						return tree.contains(activeElement) && activeElement.textContent.trim() === arguments[1];`,
+						tree(LIBRARY),
+						name
+					)
+				);
+			await openFolder(LIBRARY, 'Zulu');
+			await waitForFocus('Zulu');
+
+			await folderMenu(LIBRARY, 'Zulu', 'Delete');
+			await answer('Delete');
+			await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show');
+			await waitForFocus('All media');
+			await app.ui.press(KEYS.down);
+			await waitForFocus('Pop');
+			assert.equal(await openFolderName(LIBRARY), 'Pop');
+
+			await app.ui.executeScript(
+				`[...document.querySelectorAll(arguments[0])]
+					.find((button) => button.textContent.trim() === 'Rock').focus();
+				return null;`,
+				`${tree(LIBRARY)} button`
+			);
+			await app.inspect.call('rpc', {
+				command: 'library_delete_folder',
+				args: { folderId: await folderId('Rock') }
+			});
+			await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Show');
+			await waitForFocus('Pop');
+			await app.ui.press(KEYS.down);
+			await waitForFocus('Pop (1)');
+			assert.equal(await openFolderName(LIBRARY), 'Pop (1)');
+			assert.deepEqual(await texts(SELECTED), []);
+		});
 	});
 });

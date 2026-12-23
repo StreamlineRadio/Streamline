@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { faChevronDown, faChevronRight, faPlus } from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
+	import { tick } from 'svelte';
 	import { on } from 'svelte/events';
 	import type { SvelteSet } from 'svelte/reactivity';
 	import { ancestorIds, listFolders, type FolderNode } from './folder-tree';
@@ -63,17 +64,46 @@
 		for (const id of ancestorIds(folders, openFolderId)) expanded.add(id);
 	});
 
+	// The browser takes the focus from a row that goes or gets another place. This runs before the
+	// rows change, and what comes after `tick` once they have.
+	$effect.pre(() => {
+		void shown;
+		const row = document.activeElement?.closest<HTMLElement>('[data-folder-id]');
+		if (!row || !tree?.contains(row)) return;
+		const { folderId } = row.dataset;
+		void tick().then(() => takeLostFocus(folderId));
+	});
+
+	/**
+	 * Gives the focus to `folderId` when its row still shows, or else to the open folder, or to the
+	 * nearest folder around that one that shows. Only when nothing has the focus.
+	 */
+	export function takeLostFocus(folderId?: string) {
+		if (document.activeElement && document.activeElement !== document.body) return;
+		const aroundOpen = ancestorIds(folders, openFolderId).reverse();
+		const row = [folderId, openFolderId, ...aroundOpen]
+			.map((id) => rows().find((candidate) => candidate.dataset.folderId === id))
+			.find((candidate) => candidate !== undefined);
+		if (row) focusRow(row);
+	}
+
+	const rows = () => [...(tree?.querySelectorAll<HTMLElement>('[data-folder-id]') ?? [])];
+
+	function focusRow(row: HTMLElement) {
+		reveal(row);
+		row.querySelector<HTMLElement>('button:last-of-type')?.focus({ preventScroll: true });
+	}
+
 	/**
 	 * Opens the folder in the row below or above `row` and moves the focus there, if there is such a
 	 * row. The rows are the ones that show, so it skips folded subfolders and unfolds nothing.
 	 */
 	export function openBeside(row: HTMLElement, step: 1 | -1) {
-		const rows = [...(tree?.querySelectorAll<HTMLElement>('[data-folder-id]') ?? [])];
-		const nextRow = rows[rows.indexOf(row) + step];
+		const shownRows = rows();
+		const nextRow = shownRows[shownRows.indexOf(row) + step];
 		if (!nextRow) return;
 		onopen(nextRow.dataset.folderId ?? ALL_MEDIA);
-		reveal(nextRow);
-		nextRow.querySelector<HTMLElement>('button:last-of-type')?.focus({ preventScroll: true });
+		focusRow(nextRow);
 	}
 
 	/** Scrolls the tree just far enough to show the row. The browser would also scroll what is around the tree. */

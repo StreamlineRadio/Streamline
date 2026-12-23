@@ -4096,6 +4096,133 @@ describe('Library', () => {
 			});
 		});
 
+		describe('the focus when the folder that has it goes', () => {
+			const withoutPop = [folderTree[0]];
+			/** Opens the menu of the folder and deletes it, up to the answer of the host. */
+			async function deleteFolder(name: string) {
+				button(name).focus();
+				await fireEvent.contextMenu(button(name));
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+				await fireEvent.click(inDialog('Delete'));
+			}
+
+			it('goes to All media when the open folder is deleted, and Down goes on from there', async () => {
+				const { rerender } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+				await row(/Help!/);
+				button('Pop').focus();
+
+				await rerender({ folders: withoutPop });
+
+				await vi.waitFor(() => expect(button('All media')).toHaveFocus());
+				expect(button('All media')).toHaveAttribute('aria-current', 'true');
+				await fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+				expect(button('Show')).toHaveFocus();
+				expect(button('Show')).toHaveAttribute('aria-current', 'true');
+				expect(screen.queryAllByRole('button', { pressed: true })).toEqual([]);
+			});
+
+			it('goes to the open folder when another folder is deleted, and opens nothing', async () => {
+				const { host, rerender } = renderLibrary({ folders: folderTree, startFolderId: 'show' });
+				await row(/Help!/);
+				button('Pop').focus();
+
+				await rerender({ folders: withoutPop });
+
+				await vi.waitFor(() => expect(button('Show')).toHaveFocus());
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+			});
+
+			it('goes to the folder that shows around the open one when that is folded away', async () => {
+				const { rerender } = renderLibrary({ folders: folderTree, startFolderId: 'jingles' });
+				await row(/Help!/);
+				await fireEvent.click(button('Hide the subfolders of Show'));
+				button('Pop').focus();
+
+				await rerender({ folders: withoutPop });
+
+				await vi.waitFor(() => expect(button('Show')).toHaveFocus());
+			});
+
+			it.each([
+				['before', true],
+				['after', false]
+			])(
+				'goes to the open folder after "Delete" in the menu, when the tree changes %s the host answers',
+				async (_name, changesFirst) => {
+					let answerHost: (value: unknown) => void = () => {};
+					const { rerender } = renderLibrary({
+						folders: folderTree,
+						startFolderId: 'show',
+						deleteFolder: vi.fn<LibraryHost['deleteFolder']>(
+							() => new Promise((resolve) => (answerHost = resolve))
+						)
+					});
+					await row(/Help!/);
+					await deleteFolder('Pop');
+
+					if (changesFirst) await rerender({ folders: withoutPop });
+					answerHost(null);
+					await tick();
+					if (!changesFirst) await rerender({ folders: withoutPop });
+
+					await vi.waitFor(() => expect(button('Show')).toHaveFocus());
+				}
+			);
+
+			it('stays where it is when it is not on the folder that goes', async () => {
+				const { rerender } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+				await row(/Help!/);
+
+				await rerender({ folders: withoutPop });
+				await tick();
+				expect(document.body).toHaveFocus();
+
+				await rerender({ folders: folderTree });
+				screen.getByRole('searchbox').focus();
+				await rerender({ folders: withoutPop });
+				await tick();
+				expect(screen.getByRole('searchbox')).toHaveFocus();
+
+				await rerender({ folders: folderTree });
+				button('Show').focus();
+				await rerender({ folders: withoutPop });
+				await tick();
+				expect(button('Show')).toHaveFocus();
+			});
+
+			it('is not taken from the search box when the user went there before the host answered', async () => {
+				let answerHost: (value: unknown) => void = () => {};
+				const { rerender } = renderLibrary({
+					folders: folderTree,
+					deleteFolder: vi.fn<LibraryHost['deleteFolder']>(
+						() => new Promise((resolve) => (answerHost = resolve))
+					)
+				});
+				await row(/Help!/);
+				await deleteFolder('Pop');
+				screen.getByRole('searchbox').focus();
+
+				await rerender({ folders: withoutPop });
+				answerHost(null);
+				await tick();
+				await tick();
+
+				expect(screen.getByRole('searchbox')).toHaveFocus();
+			});
+
+			it('stays on the folder when a new name moves its row', async () => {
+				const { rerender } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+				await row(/Help!/);
+				button('Pop').focus();
+
+				await rerender({ folders: [{ ...folderTree[1], name: 'Zoo' }, folderTree[0]] });
+				await tick();
+				await rerender({ folders: [folderTree[0], { ...folderTree[1], name: 'Zoo' }] });
+
+				await vi.waitFor(() => expect(button('Zoo')).toHaveFocus());
+			});
+		});
+
 		describe('the folder menu in the tree', () => {
 			it('has what changes the folder, and only "New folder" on All media', async () => {
 				renderLibrary({ folders: folderTree });

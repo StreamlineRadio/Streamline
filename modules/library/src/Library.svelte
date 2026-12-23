@@ -928,7 +928,9 @@
 	}
 
 	function giveBackFocus() {
-		if (menuOpener?.isConnected && menuOpener instanceof HTMLElement) menuOpener.focus();
+		if (!(menuOpener instanceof HTMLElement)) return;
+		if (menuOpener.isConnected) menuOpener.focus();
+		else if (menuOpener.matches('[data-folder-row]')) folderTree?.takeLostFocus();
 	}
 
 	async function sort(field: SortField, direction: SortDirection) {

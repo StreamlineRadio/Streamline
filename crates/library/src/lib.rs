@@ -2,6 +2,7 @@
 //! files, and search.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -61,8 +62,11 @@ struct Shared {
     store: Arc<Store>,
     read_gate: Arc<ReadGate>,
     /// Held from queueing a change until it is published, so changes are counted and published
-    /// in the order they commit. Taken before `imports` when both are held.
+    /// in the order they commit. Taken before `imports` when both are held. The batches of an add
+    /// are queued without it and counted later, so they come with a number from `commits`.
     changes: Mutex<Changes>,
+    /// Counts the writes of changes as the writer runs them, which is the order they commit in.
+    commits: Arc<AtomicU64>,
     /// The adds that run or wait. Their progress is published while holding this lock, so it
     /// reaches the store in order.
     imports: Mutex<import::Imports>,
@@ -94,20 +98,25 @@ impl Shared {
     ) -> Result<T, Error> {
         let mut changes = self.changes();
         let (sender, written) = oneshot::channel();
+        let commits = Arc::clone(&self.commits);
         let committed = self.writer.write(move |conn| {
-            let _ = sender.send(write(conn)?);
+            let commit = next_commit(&commits);
+            let _ = sender.send((commit, write(conn)?));
             Ok(())
         })?;
         committed
             .blocking_recv()
             .map_err(|_| Error::WriterStopped)??;
-        let Changed {
-            value,
-            lists,
-            tree,
-            undo,
-        } = written.blocking_recv().map_err(|_| Error::WriterStopped)?;
-        let fields = changes.record(undo, &lists, tree.as_deref());
+        let (
+            commit,
+            Changed {
+                value,
+                lists,
+                tree,
+                undo,
+            },
+        ) = written.blocking_recv().map_err(|_| Error::WriterStopped)?;
+        let fields = changes.record(commit, undo, &lists, tree.as_deref());
         if !fields.is_empty() {
             self.store
                 .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
@@ -117,11 +126,20 @@ impl Shared {
     }
 }
 
+/// The number of the write that runs now. Call it on the writer thread.
+fn next_commit(commits: &AtomicU64) -> u64 {
+    commits.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 #[derive(Default)]
 struct Changes {
     revision: u64,
     sort_undo: Option<SortUndo>,
+    /// The commit that set `sort_undo`.
+    sort_undo_commit: u64,
     folder_sort_undo: Option<FolderSortUndo>,
+    /// The commit of the newest tree that was counted.
+    tree_commit: u64,
 }
 
 /// The order of the last sorted list before and after the sort.
@@ -189,13 +207,21 @@ impl<T> Changed<T> {
 }
 
 impl Changes {
-    /// Counts a committed change, and returns the store fields it changed.
+    /// Counts a committed change, and returns the store fields it changed. A change is counted
+    /// in the order of its `commit`, but the batch of an add can be counted after a change that
+    /// committed behind it. That batch can't have changed what the later change set: it leaves
+    /// that sort's undo alone, and its tree is older than the one that is counted already.
     fn record(
         &mut self,
+        commit: u64,
         undo_change: UndoChange,
         lists: &[String],
         tree: Option<&[Folder]>,
     ) -> Map<String, Value> {
+        let tree = tree.filter(|_| commit > self.tree_commit);
+        if tree.is_some() {
+            self.tree_commit = commit;
+        }
         let undo_before = (self.undo_folder_id(), self.folder_sort_undo.is_some());
         if let Some(undo) = &self.folder_sort_undo
             && tree
@@ -204,8 +230,9 @@ impl Changes {
             self.folder_sort_undo = None;
         }
         if let Some(undo) = &self.sort_undo {
-            let list_changed =
-                !matches!(undo_change, UndoChange::Stay) && lists.contains(&undo.folder_id);
+            let list_changed = commit > self.sort_undo_commit
+                && !matches!(undo_change, UndoChange::Stay)
+                && lists.contains(&undo.folder_id);
             let folder_gone = tree.is_some_and(|tree| {
                 undo.folder_id != ALL_MEDIA
                     && !tree.iter().any(|folder| folder.id == undo.folder_id)
@@ -218,6 +245,7 @@ impl Changes {
             UndoChange::Keep | UndoChange::Stay => {}
             UndoChange::Set(undo) => {
                 self.sort_undo = Some(undo);
+                self.sort_undo_commit = commit;
                 self.folder_sort_undo = None;
             }
             UndoChange::SetFolders(undo) => {
@@ -340,6 +368,7 @@ impl Library {
                 changes: Mutex::new(Changes::default()),
                 imports: Mutex::new(import::Imports::default()),
                 checks: Mutex::new(files::Checks::default()),
+                commits: Arc::default(),
             }),
             pool,
         })

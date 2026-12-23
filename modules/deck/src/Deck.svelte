@@ -321,13 +321,28 @@
 	</div>
 {/if}
 
-<!-- Smaller than the text, so its line keeps its height. -->
+<!-- Smaller than the text, so its line keeps its height. The circle turns inside the SVG: a turning
+box with a border is painted on whole pixels but turns around its exact centre, so it wobbles. -->
 {#snippet spinner()}
-	<span
+	<svg
 		aria-hidden="true"
 		data-testid="deck-spinner"
-		class="mr-1 inline-block size-[0.75em] animate-spin rounded-full border border-current border-t-transparent motion-reduce:animate-none"
-	></span>
+		viewBox="0 0 12 12"
+		class="mr-1 inline-block size-[0.75em] overflow-visible align-baseline"
+	>
+		<circle
+			class="origin-center animate-spin motion-reduce:animate-none"
+			cx="6"
+			cy="6"
+			r="5.25"
+			fill="none"
+			stroke="currentColor"
+			stroke-width="1.5"
+			pathLength="4"
+			stroke-dasharray="3 1"
+			stroke-dashoffset="0.5"
+		/>
+	</svg>
 {/snippet}
 
 {#snippet time(label: string, value: string, testId: string, valueClass: string)}

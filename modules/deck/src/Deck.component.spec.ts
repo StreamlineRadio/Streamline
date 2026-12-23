@@ -771,9 +771,12 @@ describe('Deck', () => {
 
 				const spinner = screen.getByTestId('deck-spinner');
 				expect(line().firstElementChild).toBe(spinner);
-				expect(spinner).toHaveClass('animate-spin', 'motion-reduce:animate-none');
+				// Only the circle turns, inside the drawing: a box that turns wobbles.
+				const ring = spinner.querySelector('circle');
+				expect(ring).toHaveClass('origin-center', 'animate-spin', 'motion-reduce:animate-none');
+				expect(spinner).not.toHaveClass('animate-spin');
 				expect(spinner).toHaveAttribute('aria-hidden', 'true');
-				expect(spinner).toBeEmptyDOMElement();
+				expect(spinner).toHaveTextContent('');
 			}
 		);
 
@@ -839,7 +842,8 @@ describe('Deck', () => {
 			['a deck with a song', playing]
 		])('moves nothing on %s: only the text of a line and its spinner change', async (_, deck) => {
 			const { container, rerender } = renderLoading(deck);
-			const elements = () => [...container.querySelectorAll('*:not([data-testid="deck-spinner"])')];
+			const spinnerParts = '[data-testid="deck-spinner"], [data-testid="deck-spinner"] *';
+			const elements = () => [...container.querySelectorAll(`*:not(${spinnerParts})`)];
 			const classes = () => elements().map((element) => element.getAttribute('class'));
 			const elementsBefore = elements();
 			const classesBefore = classes();

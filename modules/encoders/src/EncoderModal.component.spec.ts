@@ -152,6 +152,7 @@ describe('EncoderModal', () => {
 		await fireEvent.click(getByText('Save'));
 
 		expect(await findByRole('alert')).toHaveTextContent("Streamline couldn't save the encoder.");
+		expect(await findByRole('alert')).toHaveClass('select-text');
 	});
 
 	it('keeps the stored password of an encoder when the field stays empty', async () => {

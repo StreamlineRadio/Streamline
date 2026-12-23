@@ -13,7 +13,11 @@
 <label class="flex flex-col gap-1">
 	<span class="flex h-4 items-center justify-between gap-2">
 		<span class="shrink-0 form-field-label">{label}</span>
-		<span data-slot="error" title={error} class="min-w-0 truncate text-xs text-danger-300">
+		<span
+			data-slot="error"
+			title={error}
+			class="min-w-0 truncate text-xs text-danger-300 select-text"
+		>
 			{error}
 		</span>
 	</span>

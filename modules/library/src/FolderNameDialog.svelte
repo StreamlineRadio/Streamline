@@ -49,7 +49,7 @@
 		/>
 		<div data-name-error class="flex h-14 flex-col items-start gap-1 overflow-hidden" role="alert">
 			{#if error}
-				<p class="line-clamp-2 text-xs wrap-anywhere text-danger-300">{error.text}</p>
+				<p class="line-clamp-2 text-xs wrap-anywhere text-danger-300 select-text">{error.text}</p>
 				{#if error.newName}
 					{@const newName = error.newName}
 					<button

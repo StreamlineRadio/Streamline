@@ -1,10 +1,10 @@
 //! The lists: adding, moving and removing entries at a spot, pages with search, and "Sort all"
-//! with its undo.
+//! with its shuffle and undo.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use streamline_db::folder_entries::{self, SortDirection, SortField};
+use streamline_db::folder_entries::{self, SortDirection, SortField, Sorted};
 use streamline_db::folders::{self, ALL_MEDIA};
 use streamline_db::song_search::{self, SearchPage, SearchQuery};
 use streamline_db::songs::{self, Song};
@@ -213,10 +213,29 @@ impl Library {
         field: SortField,
         direction: SortDirection,
     ) -> Result<(), Error> {
+        self.reorder(folder_id, move |conn, folder_id| {
+            folder_entries::sort(conn, folder_id, field, direction)
+        })
+    }
+
+    /// "Shuffle": puts every entry of the list in a random order in one write, as
+    /// [`folder_entries::shuffle`] does. It counts as a sort: [`Library::undo_sort`] brings the
+    /// old order back, and imports into this list lose their spot.
+    pub fn shuffle(&self, folder_id: &str) -> Result<(), Error> {
+        self.reorder(folder_id, |conn, folder_id| {
+            folder_entries::shuffle(conn, folder_id, &mut rand::rng())
+        })
+    }
+
+    fn reorder(
+        &self,
+        folder_id: &str,
+        order: impl FnOnce(&Connection, &str) -> Result<Sorted, Error> + Send + 'static,
+    ) -> Result<(), Error> {
         let folder_id = folder_id.to_owned();
         self.change(move |conn| {
             existing_list(conn, &folder_id)?;
-            let sorted = Arc::new(folder_entries::sort(conn, &folder_id, field, direction)?);
+            let sorted = Arc::new(order(conn, &folder_id)?);
             pending_imports::clear_spots(conn, &folder_id)?;
             Ok(Changed {
                 undo: UndoChange::Set(SortUndo {
@@ -412,6 +431,10 @@ mod tests {
         assert!(matches!(
             test.library
                 .sort("nope", SortField::Title, SortDirection::Ascending),
+            Err(Error::FolderNotFound)
+        ));
+        assert!(matches!(
+            test.library.shuffle("nope"),
             Err(Error::FolderNotFound)
         ));
     }
@@ -758,6 +781,85 @@ mod tests {
     }
 
     #[test]
+    fn a_shuffle_keeps_every_entry_and_undo_brings_the_order_back() {
+        let test = TestLibrary::new();
+        let (pop, _, ids) = pop_with_five(&test);
+        test.library.move_entries(&pop, &[ids[0]], &pop, 5).unwrap();
+        let before = test.entry_ids_of(&pop);
+
+        test.library.shuffle(&pop).unwrap();
+
+        let mut after = test.entry_ids_of(&pop);
+        after.sort_unstable();
+        assert_eq!(after, ids);
+        assert_eq!(test.library_state()["undoSortFolderId"], json!(pop));
+        test.library.undo_sort(&pop).unwrap();
+        assert_eq!(test.entry_ids_of(&pop), before);
+        assert_eq!(test.library_state()["undoSortFolderId"], Value::Null);
+        assert!(matches!(
+            test.library.undo_sort(&pop),
+            Err(Error::NothingToUndo)
+        ));
+    }
+
+    #[test]
+    fn a_shuffle_can_be_shuffled_again_and_undone_back_to_the_order_before_the_last() {
+        let test = TestLibrary::new();
+        let (pop, _, _) = pop_with_five(&test);
+        test.library.shuffle(&pop).unwrap();
+        let first = test.entry_ids_of(&pop);
+
+        test.library.shuffle(&pop).unwrap();
+
+        test.library.undo_sort(&pop).unwrap();
+        assert_eq!(test.entry_ids_of(&pop), first);
+    }
+
+    #[test]
+    fn undo_is_gone_after_another_change_to_a_shuffled_list() {
+        let test = TestLibrary::new();
+        let (pop, _, ids) = pop_with_five(&test);
+        test.library.shuffle(&pop).unwrap();
+
+        test.library.remove_entries(&pop, &ids[0..1]).unwrap();
+
+        assert_eq!(test.library_state()["undoSortFolderId"], Value::Null);
+        assert!(matches!(
+            test.library.undo_sort(&pop),
+            Err(Error::NothingToUndo)
+        ));
+    }
+
+    #[test]
+    fn a_shuffle_clears_the_spot_of_an_import_into_that_list() {
+        let test = TestLibrary::new();
+        let (pop, _, ids) = pop_with_five(&test);
+        let spot = ids[2];
+        let pop_import = {
+            let pop = pop.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            wait(
+                test.writer
+                    .write(move |conn| {
+                        let import = pending_imports::create(conn, &pop, false, Some(spot), &[])?;
+                        sender.send(import).unwrap();
+                        Ok(())
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            receiver.recv().unwrap()
+        };
+
+        test.library.shuffle(&pop).unwrap();
+
+        let import = pending_imports::get(&test.reader, pop_import)
+            .unwrap()
+            .unwrap();
+        assert_eq!(import.before_entry_id, None);
+    }
+
+    #[test]
     fn there_is_nothing_to_undo_without_a_sort_of_that_list() {
         let test = TestLibrary::new();
         let (pop, _, _) = pop_with_five(&test);
@@ -946,6 +1048,7 @@ mod tests {
             library.sort(&pop, SortField::Title, SortDirection::Ascending),
             Err(Error::WriterFull)
         ));
+        assert!(matches!(library.shuffle(&pop), Err(Error::WriterFull)));
         assert!(matches!(library.undo_sort(&pop), Err(Error::WriterFull)));
         full.release();
         library.undo_sort(&pop).unwrap();

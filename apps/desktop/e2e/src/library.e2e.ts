@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
-import { silentWav } from './silent-wav.ts';
+import { silentWav, taggedSilentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
@@ -848,6 +848,63 @@ describe('the library in the app', () => {
 		assert.deepEqual(await places(), before);
 	});
 
+	it('shuffles the whole list from the menu, and Undo puts the old order back, with nothing moving', async () => {
+		await scrollListTo(0);
+		const order = await firstTitles(8);
+		const before = await places();
+
+		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+		await clickText('[role="menuitem"]', 'Sort all');
+		await clickText('[role="menuitem"]', 'Shuffle');
+
+		await waitUntil('another order', async () =>
+			(await firstTitles(8)).some((title, index) => title !== order[index])
+		);
+		await waitUntil('the Undo button', async () => (await texts(`${STATUS} button`))[0] === 'Undo');
+		assert.deepEqual(await places(), before);
+
+		await app.ui.click(`${STATUS} button`);
+
+		await waitUntil('the old order', async () => {
+			const titles = await firstTitles(8);
+			return titles.every((title, index) => title === order[index]);
+		});
+		await waitUntil('Undo to go', async () => (await texts(`${STATUS} button`)).length === 0);
+		assert.deepEqual(await places(), before);
+	});
+
+	it('keeps a shuffled order when the app is started again', async () => {
+		await scrollListTo(0);
+		const { total } = await page('', 0);
+		const order = await firstTitles(8);
+		const entryIds = await app.inspect.call<number[]>('rpc', {
+			command: 'library_entry_ids',
+			args: { folderId: ALL_MEDIA, text: '', offset: 0, count: total }
+		});
+		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+		await clickText('[role="menuitem"]', 'Sort all');
+		await clickText('[role="menuitem"]', 'Shuffle');
+		await waitUntil('the Undo button', async () => (await texts(`${STATUS} button`))[0] === 'Undo');
+		const shuffled = await firstTitles(8);
+
+		await app.stop({ keepData: true });
+		app = await startApp({ environment: ENVIRONMENT, dataDir: app.dataDir });
+		await waitUntil('the list', async () => (await texts(SONGS)).length > 0, SHELL_TIMEOUT_MS);
+		await ignoreFocusLossOfTheSystem(app);
+
+		assert.deepEqual(await firstTitles(8), shuffled);
+		await waitForFirstSongs(...shuffled.slice(0, 6));
+		for (const entryId of entryIds) {
+			await app.inspect.call('rpc', {
+				command: 'library_move',
+				args: { fromFolderId: ALL_MEDIA, entryIds: [entryId], toFolderId: ALL_MEDIA, line: null }
+			});
+		}
+		await waitUntil('the order from before the shuffle', async () =>
+			(await firstTitles(8)).every((title, index) => title === order[index])
+		);
+	});
+
 	it('moves the selected song one place with Alt+Down and Alt+Up, and it stays selected', async () => {
 		await scrollListTo(0);
 		const order = await firstTitles(8);
@@ -1071,6 +1128,7 @@ describe('the library in the app', () => {
 		await app.ui.clickAt(await rowMiddle('Zebra'), { button: 2 });
 		await waitUntil('the menu of the song', async () => (await texts(MENU_ITEMS)).length > 0);
 		assert.deepEqual(await texts(MENU_ITEMS), [
+			'Copy',
 			'Add to folder',
 			'Remove from the library',
 			'Delete from device',
@@ -1100,6 +1158,105 @@ describe('the library in the app', () => {
 			(await texts(SONGS)).every((row) => !row.startsWith('Zebra'))
 		);
 		assert.ok((await stat(zebra)).isFile(), 'the file is still on disk');
+		assert.deepEqual((await places()).search, before.search);
+		assert.deepEqual((await places()).menu, before.menu);
+	});
+
+	// After a right click the WebDriver sends no pointer events for the left button, so this stays
+	// behind the tests that click the title bars.
+	it('copies the text of a song from its menu, to paste in the search box, and of two selected songs', async () => {
+		await scrollListTo(0);
+		const [first, second] = await firstTitles(2);
+		const tagged = path.join(app.dataDir, 'Tagged.wav');
+		await writeFile(tagged, taggedSilentWav(SONG_SECONDS, 'Bohemian', 'Queen'));
+		const { items } = await page('', 0);
+		await add([tagged], items[0].entryId);
+		await waitForFirstSongs('Bohemian');
+		const before = await places();
+		const search = `${LIBRARY} input[type="search"]`;
+		const emptySearch = () =>
+			app.ui.executeScript(
+				`const search = document.querySelector(arguments[0]);
+				search.value = '';
+				search.dispatchEvent(new Event('input', { bubbles: true }));
+				search.focus();
+				if (!window.listensToPaste) {
+					window.listensToPaste = true;
+					document.addEventListener('paste', (event) => {
+						window.pastedText = event.clipboardData.getData('text/plain');
+					}, true);
+				}
+				window.pastedText = null;
+				return null;`,
+				search
+			);
+		/** Pastes into the search box until the clipboard holds what the copy put on it, then empties the box. */
+		const pastes = async (expected: string) => {
+			await waitUntil(`the clipboard to hold ${JSON.stringify(expected)}`, async () => {
+				await emptySearch();
+				await app.ui.press(KEYS.ctrl, 'v');
+				const got = await app.ui.executeScript<string | null>('return window.pastedText;');
+				return got === expected;
+			});
+			await emptySearch();
+			await waitUntil('the whole list', async () => (await firstTitles(1))[0] === 'Bohemian');
+		};
+		const copy = async (rowTitle: string, choice: string) => {
+			await app.ui.clickAt(await rowMiddle(rowTitle), { button: 2 });
+			await clickText('[role="menuitem"]', 'Copy');
+			await clickText('[role="menuitem"]', choice);
+			await waitUntil('the menu to close', async () => (await texts(MENU_ITEMS)).length === 0);
+		};
+
+		await copy('Bohemian', 'Title');
+		await pastes('Bohemian');
+		await copy('Bohemian', 'Artist');
+		await pastes('Queen');
+		await copy('Bohemian', 'Artist - Title');
+		await pastes('Queen - Bohemian');
+		await copy('Bohemian', 'File location');
+		await pastes(tagged);
+		await copy(first, 'Artist - Title');
+		await pastes(first);
+
+		const artistIsOff = async (rowTitle: string) => {
+			await app.ui.clickAt(await rowMiddle(rowTitle), { button: 2 });
+			await clickText('[role="menuitem"]', 'Copy');
+			const disabled = await app.ui.executeScript<boolean>(
+				`return [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].find(
+					(item) => item.textContent.trim() === 'Artist'
+				).disabled;`
+			);
+			await app.ui.press(ESCAPE);
+			await app.ui.press(ESCAPE);
+			await waitUntil('the menu to close', async () => (await texts(MENU_ITEMS)).length === 0);
+			return disabled;
+		};
+		assert.equal(await artistIsOff('Bohemian'), false);
+		assert.equal(await artistIsOff(first), true);
+
+		await app.ui.clickAt(await rowMiddle(first));
+		await app.ui.clickAt(await rowMiddle(second), { modifiers: ['ctrl'] });
+		await waitForSelected(first, second);
+		// The WebDriver's right click ends in a click, which would select only the song.
+		await app.ui.press(KEYS.shift, KEYS.f10);
+		await clickText('[role="menuitem"]', 'Copy');
+		await clickText('[role="menuitem"]', 'Title');
+		await pastes(`${first}\n${second}`);
+
+		await app.inspect.call('rpc', {
+			command: 'library_remove',
+			args: { folderId: ALL_MEDIA, entryIds: [(await page('', 0)).items[0].entryId] }
+		});
+		await waitForFirstSongs(first);
+		await app.ui.executeScript(
+			`const search = document.querySelector(arguments[0]);
+			search.value = '';
+			search.dispatchEvent(new Event('input', { bubbles: true }));
+			search.blur();
+			return null;`,
+			search
+		);
 		assert.deepEqual((await places()).search, before.search);
 		assert.deepEqual((await places()).menu, before.menu);
 	});

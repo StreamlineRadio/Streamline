@@ -132,6 +132,16 @@ describe('Encoders', () => {
 		expect(queryByText("Can't reach the server.")).not.toBeInTheDocument();
 	});
 
+	it('lets the text of the error be selected', async () => {
+		const { findByText, statuses } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set('main', liveStatus({ state: 'reconnecting', lastError: 'network' }));
+		flushSync();
+
+		expect(await findByText("Can't reach the server.")).toHaveClass('select-text');
+	});
+
 	it('says the server still holds the old connection when a stream that was live finds its mount taken', async () => {
 		const { findByText, statuses, getByText, queryByText } = await renderWith(savedEncoder());
 		await findByText('Main stream');

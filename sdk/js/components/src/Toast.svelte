@@ -114,7 +114,9 @@
 		<FontAwesomeIcon icon={style.icon} />
 	</span>
 	<div class="flex flex-1 flex-col items-start gap-2 wrap-anywhere">
-		<span class="leading-5">{message}</span>
+		<span class={['leading-5', (type === 'error' || type === 'warning') && 'select-text']}>
+			{message}
+		</span>
 		{#if actionLabel}
 			<button
 				type="button"

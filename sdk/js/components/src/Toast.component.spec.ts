@@ -40,6 +40,18 @@ describe('Toast', () => {
 		expect(container.querySelector('.bg-success-950')).toBeTruthy();
 	});
 
+	it.each(['error', 'warning'] as const)('lets the message of a %s toast be selected', (type) => {
+		const { getByText } = render(Toast, { message: 'Went wrong', type, onClose: vi.fn() });
+
+		expect(getByText('Went wrong')).toHaveClass('select-text');
+	});
+
+	it.each(['info', 'success'] as const)('keeps the message of a %s toast unselectable', (type) => {
+		const { getByText } = render(Toast, { message: 'All fine', type, onClose: vi.fn() });
+
+		expect(getByText('All fine')).not.toHaveClass('select-text');
+	});
+
 	it('has the wrap-anywhere class on the message column (class check only, jsdom has no layout)', () => {
 		const fileName = 'Evening_Show_Opening_Jingle_Final_Master_2026-12-15_v22.flac';
 		const { getByText } = render(Toast, {

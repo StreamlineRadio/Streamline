@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod clipboard;
 mod deck;
 mod encoder_configs;
 mod encoders;
@@ -48,7 +49,6 @@ use streamline_core::toasts::Toasts;
 use streamline_db::Writer;
 use streamline_library::Library;
 use streamline_media::ReadGate;
-#[cfg(debug_assertions)]
 use tauri::Manager;
 
 use crate::audio::AudioEngine;
@@ -211,6 +211,7 @@ fn main() {
     let builder = tauri::Builder::default()
         .plugin(plugins::opener())
         .plugin(plugins::dialog())
+        .plugin(plugins::clipboard())
         .register_asynchronous_uri_scheme_protocol(
             media_protocol::SCHEME,
             move |_app, request, responder| {
@@ -272,6 +273,8 @@ fn main() {
         .setup(move |app| {
             #[cfg(debug_assertions)]
             app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
+            app.manage(Arc::new(clipboard::SystemClipboard(app.handle().clone()))
+                as Arc<dyn clipboard::TextClipboard>);
             lifecycle::start(app, in_background)?;
             tauri::async_runtime::spawn_blocking(move || {
                 library::resume_adding(&library_at_start);

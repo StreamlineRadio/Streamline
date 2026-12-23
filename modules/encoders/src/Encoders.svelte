@@ -227,7 +227,7 @@
 					class="h-4 overflow-hidden whitespace-nowrap"
 				>
 					{#if error}
-						<p role="status" class="truncate text-xs text-danger-300">
+						<p role="status" class="truncate text-xs text-danger-300 select-text">
 							<FontAwesomeIcon icon={faTriangleExclamation} class="mr-1 inline-block" />{error}
 						</p>
 					{:else if live}

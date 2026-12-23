@@ -13,6 +13,7 @@ fn app() -> App<MockRuntime> {
     mock_builder()
         .plugin(crate::plugins::opener())
         .plugin(crate::plugins::dialog())
+        .plugin(crate::plugins::clipboard())
         .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
         .build(tauri::generate_context!(test = true))
         .expect("mock app builds")
@@ -212,6 +213,7 @@ fn only_the_main_window_reaches_the_library() {
         "library_entry_ids",
         "library_move",
         "library_sort",
+        "library_shuffle",
         "library_undo_sort",
         "library_remove",
         "library_check_add",
@@ -224,6 +226,7 @@ fn only_the_main_window_reaches_the_library() {
         "library_check",
         "library_locate",
         "library_delete_from_device",
+        "library_copy",
     ] {
         // The mock app has no library, so the command itself fails, but the ACL lets it in.
         let refused = invoke_from("main", command).expect_err(command);
@@ -277,7 +280,7 @@ fn main_window_cannot_open_windows_or_reach_core_plugins() {
 }
 
 #[test]
-fn no_window_reaches_the_opener_and_dialog_plugins_except_through_app_commands() {
+fn no_window_reaches_the_opener_dialog_and_clipboard_plugins_except_through_app_commands() {
     for window in ["main", "module-deck-1"] {
         for command in [
             "plugin:opener|open_url",
@@ -286,6 +289,13 @@ fn no_window_reaches_the_opener_and_dialog_plugins_except_through_app_commands()
             "plugin:dialog|open",
             "plugin:dialog|save",
             "plugin:dialog|message",
+            "plugin:clipboard-manager|write_text",
+            "plugin:clipboard-manager|read_text",
+            "plugin:clipboard-manager|write_html",
+            "plugin:clipboard-manager|write_image",
+            "plugin:clipboard-manager|read_image",
+            "plugin:clipboard-manager|clear",
+            "plugin:clipboard-manager|write_secret",
         ] {
             let denied = invoke_from(window, command).expect_err(command);
             assert!(

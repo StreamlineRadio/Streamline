@@ -49,7 +49,7 @@
 		class="h-8 min-w-0 flex-1 overflow-y-auto rounded border border-primary-800 bg-primary-900 px-1.5 py-0.5 text-xs leading-tight wrap-anywhere"
 	>
 		{#each persistent as text (text)}
-			<p class="text-danger-300">{text}</p>
+			<p class="text-danger-300 select-text">{text}</p>
 		{/each}
 		{#each notices as notice (notice.id)}
 			<NoticeLine {notice} {isRunning} {onexpire} />

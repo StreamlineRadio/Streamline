@@ -23,7 +23,7 @@
 	});
 </script>
 
-<p class={notice.isError ? 'text-danger-300' : 'text-primary-200'}>
+<p class={notice.isError ? 'text-danger-300 select-text' : 'text-primary-200'}>
 	{notice.text}{#key isRunning}<svg
 			class="ml-1 inline-block h-3 w-3 -rotate-90 align-text-bottom"
 			viewBox="0 0 24 24"

@@ -202,10 +202,16 @@
 		<div class="flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-y-auto py-1 pr-1 pl-1.5">
 			<div class="flex min-w-0 items-start gap-2">
 				<div class="min-w-0 flex-1">
-					<div class="truncate text-sm leading-tight font-semibold">
+					<div
+						data-testid="deck-title"
+						class="truncate text-sm leading-tight font-semibold select-text"
+					>
 						{song?.title ?? m.deck_empty()}
 					</div>
-					<div class="truncate text-xs leading-tight text-primary-300">
+					<div
+						data-testid="deck-artist"
+						class="truncate text-xs leading-tight text-primary-300 select-text"
+					>
 						{song?.artist ?? ' '}
 					</div>
 				</div>
@@ -219,7 +225,7 @@
 					role="alert"
 					class="flex items-center gap-1 rounded border border-danger-800 bg-danger-950 py-0.5 pl-1.5 text-xs leading-tight text-danger-200"
 				>
-					<span class="min-w-0 flex-1">{loadError}</span>
+					<span class="min-w-0 flex-1 select-text">{loadError}</span>
 					<IconButton
 						icon={faXmark}
 						title={m.deck_dismiss_error()}

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { captureAppKeys, isCapturedKey, isTextField } from './key-capture';
+import { captureAppKeys, isCapturedKey, isSelectAllKey, isTextField } from './key-capture';
 
 /** Whether the app took the key: dispatching returns false when something prevented the default. */
 function pressKey(
@@ -46,6 +46,26 @@ describe('isCapturedKey', () => {
 		expect(isCapturedKey(new KeyboardEvent('keydown', { code: 'Space', ...modifiers }))).toBe(
 			false
 		);
+	});
+});
+
+describe('isSelectAllKey', () => {
+	it.each([
+		['Ctrl+A', { key: 'a', ctrlKey: true }],
+		['Ctrl+A with Caps Lock on', { key: 'A', ctrlKey: true }],
+		['Cmd+A', { key: 'a', metaKey: true }]
+	])('takes %s', (_name, init) => {
+		expect(isSelectAllKey(new KeyboardEvent('keydown', init))).toBe(true);
+	});
+
+	it.each([
+		['A alone', { key: 'a' }],
+		['Ctrl+Z', { key: 'z', ctrlKey: true }],
+		['Ctrl+Shift+A', { key: 'A', ctrlKey: true, shiftKey: true }],
+		['Ctrl+Alt+A', { key: 'a', ctrlKey: true, altKey: true }],
+		['Alt+A', { key: 'a', altKey: true }]
+	])('leaves %s alone', (_name, init) => {
+		expect(isSelectAllKey(new KeyboardEvent('keydown', init))).toBe(false);
 	});
 });
 
@@ -140,6 +160,33 @@ describe('captureAppKeys', () => {
 			expect(pressKey(element, 'Space'), `Space on ${markup}`).toBe(true);
 			expect(pressKey(element, 'F5'), `F5 on ${markup}`).toBe(true);
 		}
+	});
+
+	it('takes Ctrl+A and Cmd+A from the page, so the page selects no text', () => {
+		const button = focused('<button type="button">Play</button>');
+
+		expect(pressKey(document.body, 'KeyA', { key: 'a', ctrlKey: true })).toBe(true);
+		expect(pressKey(document.body, 'KeyA', { key: 'a', metaKey: true })).toBe(true);
+		expect(pressKey(button, 'KeyA', { key: 'a', ctrlKey: true })).toBe(true);
+	});
+
+	it.each([
+		['an input', '<input type="text" />'],
+		['a search input', '<input type="search" />'],
+		['a textarea', '<textarea></textarea>'],
+		['an editable element', '<div contenteditable="true" tabindex="0"></div>']
+	])('leaves Ctrl+A and Cmd+A to select the text of %s', (_name, markup) => {
+		const field = focused(markup);
+
+		expect(pressKey(field, 'KeyA', { key: 'a', ctrlKey: true })).toBe(false);
+		expect(pressKey(field, 'KeyA', { key: 'a', metaKey: true })).toBe(false);
+	});
+
+	it('leaves the other keys with Ctrl held to the page', () => {
+		expect(pressKey(document.body, 'KeyZ', { key: 'z', ctrlKey: true })).toBe(false);
+		expect(pressKey(document.body, 'KeyA', { key: 'A', ctrlKey: true, shiftKey: true })).toBe(
+			false
+		);
 	});
 
 	it('takes the keys again while the key is held down', () => {

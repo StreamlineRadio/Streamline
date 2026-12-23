@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::Path;
 
+use rand::Rng;
+use rand::seq::SliceRandom;
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, Row, params};
 
@@ -320,7 +322,7 @@ pub enum SortDirection {
     Descending,
 }
 
-/// The entry ids of a sorted list, in their order before and after the sort.
+/// The entry ids of a sorted or shuffled list, in their order before and after.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sorted {
     pub before: Vec<i64>,
@@ -389,23 +391,37 @@ pub fn sort(
     Ok(Sorted { before, after })
 }
 
+/// Puts every entry of the folder in a random order that `rng` gives, and returns the order
+/// before and after. Every entry keeps its id.
+pub fn shuffle(conn: &Connection, folder_id: &str, rng: &mut impl Rng) -> Result<Sorted, Error> {
+    let before = current_order(conn, folder_id)?;
+    let mut after = before.clone();
+    after.shuffle(rng);
+    set_order(conn, folder_id, &after)?;
+    Ok(Sorted { before, after })
+}
+
 /// Puts the folder's entries back in the order `before`, if they are still in the order
-/// `sorted` that a sort left them in. Returns false and changes nothing once the list changed.
+/// `sorted` that a sort or shuffle left them in. Returns false and changes nothing once the list
+/// changed.
 pub fn restore_order(
     conn: &Connection,
     folder_id: &str,
     sorted: &[i64],
     before: &[i64],
 ) -> Result<bool, Error> {
-    let current: Vec<i64> = conn
-        .prepare("SELECT id FROM folder_entries WHERE folder_id = ?1 ORDER BY position")?
-        .query_map([folder_id], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    if current != sorted {
+    if current_order(conn, folder_id)? != sorted {
         return Ok(false);
     }
     set_order(conn, folder_id, before)?;
     Ok(true)
+}
+
+fn current_order(conn: &Connection, folder_id: &str) -> Result<Vec<i64>, Error> {
+    Ok(conn
+        .prepare("SELECT id FROM folder_entries WHERE folder_id = ?1 ORDER BY position")?
+        .query_map([folder_id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
 }
 
 /// The entry ids of the folder in their current order, and sorted by the values that `key`
@@ -912,6 +928,97 @@ mod tests {
         assert_eq!(sorted.after, entry_ids_of(&conn, "pop"));
         assert_eq!(sorted.after, [pop[3], pop[2], pop[1], pop[0]]);
         assert_eq!(entry_ids_of(&conn, "rock"), rock);
+    }
+
+    fn ten_songs_in_pop(conn: &Connection) -> Vec<i64> {
+        add_folder(conn, "pop");
+        let names: Vec<String> = (0..10).map(|number| format!("song{number}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        add_songs(conn, &names);
+        insert(conn, "pop", 0, &names).unwrap()
+    }
+
+    #[test]
+    fn a_shuffle_puts_the_entries_in_the_order_the_random_source_gives() {
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+        use rand::seq::SliceRandom;
+        let (_dir, conn) = test_db();
+        let before = ten_songs_in_pop(&conn);
+        let mut expected = before.clone();
+        expected.shuffle(&mut StdRng::seed_from_u64(7));
+        assert_ne!(expected, before, "this seed must move the entries");
+
+        let shuffled = shuffle(&conn, "pop", &mut StdRng::seed_from_u64(7)).unwrap();
+
+        assert_eq!(shuffled.before, before);
+        assert_eq!(shuffled.after, expected);
+        assert_eq!(entry_ids_of(&conn, "pop"), expected);
+    }
+
+    #[test]
+    fn a_shuffle_keeps_every_entry_with_its_id_and_the_positions_run_from_0_without_gaps() {
+        let (_dir, conn) = test_db();
+        let (pop, rock) = pop_and_rock(&conn);
+
+        let shuffled = shuffle(&conn, "pop", &mut rand::rng()).unwrap();
+
+        let mut after = entry_ids_of(&conn, "pop");
+        assert_eq!(shuffled.after, after);
+        after.sort_unstable();
+        assert_eq!(after, pop);
+        assert_no_gaps(&conn, "pop");
+        assert_eq!(entry_ids_of(&conn, "rock"), rock);
+        let songs: BTreeSet<_> = songs_of(&conn, "pop").into_iter().collect();
+        assert_eq!(
+            songs,
+            BTreeSet::from(["a", "b", "c", "d"].map(String::from))
+        );
+    }
+
+    #[test]
+    fn shuffling_again_gives_another_order() {
+        let (_dir, conn) = test_db();
+        ten_songs_in_pop(&conn);
+        let mut orders = BTreeSet::new();
+
+        for _ in 0..5 {
+            shuffle(&conn, "pop", &mut rand::rng()).unwrap();
+            orders.insert(entry_ids_of(&conn, "pop"));
+        }
+
+        assert!(
+            orders.len() > 1,
+            "five shuffles of ten entries gave one order"
+        );
+    }
+
+    #[test]
+    fn a_shuffle_of_an_empty_list_changes_nothing() {
+        let (_dir, conn) = test_db();
+        add_folder(&conn, "pop");
+
+        let shuffled = shuffle(&conn, "pop", &mut rand::rng()).unwrap();
+
+        assert_eq!(
+            shuffled,
+            Sorted {
+                before: vec![],
+                after: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn restoring_an_order_puts_the_entries_back_after_a_shuffle() {
+        let (_dir, conn) = test_db();
+        let before = ten_songs_in_pop(&conn);
+        let shuffled = shuffle(&conn, "pop", &mut rand::rng()).unwrap();
+
+        assert!(restore_order(&conn, "pop", &shuffled.after, &shuffled.before).unwrap());
+
+        assert_eq!(entry_ids_of(&conn, "pop"), before);
+        assert_no_gaps(&conn, "pop");
     }
 
     #[test]

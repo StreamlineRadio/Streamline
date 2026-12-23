@@ -16,6 +16,7 @@ const {
 	settingsSet,
 	libraryPage,
 	layoutUpdateInstance,
+	windowDefaults,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
@@ -30,6 +31,7 @@ const {
 	settingsSet: vi.fn(),
 	libraryPage: vi.fn(),
 	layoutUpdateInstance: vi.fn(async () => null),
+	windowDefaults: vi.fn(async () => ({})),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -46,7 +48,8 @@ vi.mock('./lib/bindings', () => ({
 		storeAck,
 		settingsSet,
 		libraryPage,
-		layoutUpdateInstance
+		layoutUpdateInstance,
+		windowDefaults
 	}
 }));
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));

@@ -20,7 +20,7 @@
 	import LibraryWindow from './modules/LibraryWindow.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
-	import type { WindowSettings } from './windows/window-settings';
+	import type { WindowSetting } from './windows/window-settings';
 
 	let windowManager = $state<WindowManager>();
 	const store = new HostStore();
@@ -45,24 +45,23 @@
 		store.state('host', 'streamline:settings@1')?.['library.checkAllMediaAtStart'] === true
 	);
 
-	/** The Library is a singleton: its windows share one set of settings, which the app keeps. */
-	function windowSettings({ moduleId }: ModuleInstance): WindowSettings | undefined {
+	/** The settings of the Library are shared by all its windows, and the app keeps them. */
+	function windowSettings({ moduleId }: ModuleInstance): WindowSetting[] | undefined {
 		if (moduleId !== 'library') return undefined;
-		return {
-			singleton: true,
-			settings: [
-				{
-					key: 'library.askBeforeRemovingFromFolder',
-					label: m.library_ask_before_removing_from_folder(),
-					value: askBeforeRemovingFromFolder
-				},
-				{
-					key: 'library.checkAllMediaAtStart',
-					label: m.library_check_all_media_at_start(),
-					value: checkAllMediaAtStart
-				}
-			]
-		};
+		return [
+			{
+				shared: true,
+				key: 'library.askBeforeRemovingFromFolder',
+				label: m.library_ask_before_removing_from_folder(),
+				value: askBeforeRemovingFromFolder
+			},
+			{
+				shared: true,
+				key: 'library.checkAllMediaAtStart',
+				label: m.library_check_all_media_at_start(),
+				value: checkAllMediaAtStart
+			}
+		];
 	}
 
 	onMount(() => {

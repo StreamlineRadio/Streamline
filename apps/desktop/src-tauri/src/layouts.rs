@@ -1,7 +1,10 @@
 //! The window manager reads and changes the layouts through these commands. Geometry changes go
 //! to `layout_update_instance`, which writes to the database after a debounce.
 
+use std::collections::HashMap;
+
 use streamline_core::layouts::{InstancePatch, Layout, LayoutError, LayoutSummary, Layouts};
+use streamline_core::window_defaults::{WindowDefaults, WindowDefaultsError};
 use tauri::{Manager, Runtime, State, Webview};
 
 #[tauri::command]
@@ -45,6 +48,28 @@ pub async fn layout_update_instance<R: Runtime>(
     webview
         .state::<Layouts>()
         .update_instance(&instance_id, patch);
+}
+
+/// What the user made the default of each window setting, by module id. A module's defaults are
+/// the settings of a window as JSON text, and a module without any is not listed.
+#[tauri::command]
+pub async fn window_defaults(
+    defaults: State<'_, WindowDefaults>,
+) -> Result<HashMap<String, String>, WindowDefaultsError> {
+    let defaults = defaults.inner().clone();
+    blocking(move || defaults.all()).await
+}
+
+/// Replaces the defaults of a module, and answers when they are saved. They count for every
+/// window of the module, in every layout.
+#[tauri::command]
+pub async fn window_defaults_set(
+    defaults: State<'_, WindowDefaults>,
+    module_id: String,
+    settings_json: String,
+) -> Result<(), WindowDefaultsError> {
+    let defaults = defaults.inner().clone();
+    blocking(move || defaults.set(&module_id, &settings_json)).await
 }
 
 /// The layout as JSON text, to write to a file.
@@ -104,9 +129,18 @@ mod tests {
         .unwrap()
     }
 
-    fn main_window(layouts: &Layouts) -> WebviewWindow<MockRuntime> {
+    fn open_defaults(dir: &TempDir) -> WindowDefaults {
+        let path = dir.path().join("streamline.db");
+        WindowDefaults::new(
+            Arc::new(Writer::spawn(streamline_db::open(&path).unwrap())),
+            streamline_db::open(&path).unwrap(),
+        )
+    }
+
+    fn main_window(layouts: &Layouts, defaults: &WindowDefaults) -> WebviewWindow<MockRuntime> {
         let app = mock_builder()
             .manage(layouts.clone())
+            .manage(defaults.clone())
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
@@ -119,7 +153,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let layouts = open_layouts(&dir, &runtime);
-        let window = main_window(&layouts);
+        let window = main_window(&layouts, &open_defaults(&dir));
         Fixture {
             dir,
             runtime,
@@ -242,6 +276,29 @@ mod tests {
         assert_eq!(
             reused_id,
             json!({"kind": "instanceIdTaken", "message": "deck-a"})
+        );
+    }
+
+    #[test]
+    fn the_webview_saves_the_defaults_of_a_module_and_gets_them_back() {
+        let Fixture { window, .. } = fixture();
+        assert_eq!(invoke(&window, "window_defaults", json!({})), json!({}));
+
+        let saved = invoke(
+            &window,
+            "window_defaults_set",
+            json!({"moduleId": "library", "settingsJson": "{\"compact\":true}"}),
+        );
+        invoke(
+            &window,
+            "window_defaults_set",
+            json!({"moduleId": "deck", "settingsJson": "{}"}),
+        );
+
+        assert_eq!(saved, Value::Null);
+        assert_eq!(
+            invoke(&window, "window_defaults", json!({})),
+            json!({"library": "{\"compact\":true}", "deck": "{}"})
         );
     }
 

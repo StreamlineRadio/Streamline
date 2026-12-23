@@ -79,6 +79,16 @@ export const commands = {
 	/** Reads an exported layout. The copy has new ids and is not saved yet. */
 	layoutImport: (json: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout>("layout_import", { json }, options),
 	/**
+	 * What the user made the default of each window setting, by module id. A module's defaults are
+	 * the settings of a window as JSON text, and a module without any is not listed.
+	 */
+	windowDefaults: (options?: InvokeOptions) => __TAURI_INVOKE<{ [key in string]: string }>("window_defaults", undefined, options),
+	/**
+	 * Replaces the defaults of a module, and answers when they are saved. They count for every
+	 * window of the module, in every layout.
+	 */
+	windowDefaultsSet: (moduleId: string, settingsJson: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("window_defaults_set", { moduleId, settingsJson }, options),
+	/**
 	 * The output devices of the audio host in use. The null backend has none. Call it again to
 	 * refresh: the host tells nobody when a device comes or goes.
 	 */
@@ -1049,6 +1059,8 @@ export type StreamConfig_Serialize = {
 };
 
 export type ToastKind = "success" | "info" | "warning" | "error";
+
+export type WindowDefaultsError = { kind: "db"; message: string };
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

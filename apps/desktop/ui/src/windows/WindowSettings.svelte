@@ -1,26 +1,31 @@
 <script lang="ts">
-	import { Modal } from '@streamline/components';
+	import { faRotateLeft } from '@fortawesome/free-solid-svg-icons';
+	import { IconButton, Modal } from '@streamline/components';
 	import { m } from '../paraglide/messages.js';
-	import type { WindowSetting } from './window-settings';
+	import type { ShownSetting } from './window-settings';
 
 	let {
 		windowTitle,
 		settings,
-		canApply,
 		onchange,
-		onapply,
+		onreset,
+		onmakedefault,
+		onuseforall,
 		onclose
 	}: {
 		windowTitle: string;
-		settings: WindowSetting[];
-		canApply: boolean;
+		settings: ShownSetting[];
 		onchange: (key: string, value: boolean) => Promise<unknown>;
-		onapply: (keys: string[]) => Promise<unknown>;
+		onreset: (key: string) => Promise<unknown>;
+		onmakedefault: () => Promise<unknown>;
+		onuseforall: () => Promise<unknown>;
 		onclose: () => void;
 	} = $props();
 
-	const dialogId = $props.id();
 	let saveFailed = $state(false);
+	// Rows keep a place for the mark and the reset button whether or not they show, so one that
+	// comes or goes moves nothing. A dialog of shared settings only has no use for them.
+	const hasWindowSettings = $derived(settings.some((setting) => !setting.shared));
 
 	// The switch shows the value the window has now, not the one it had when it was clicked: saves
 	// that overlap change that value while this one waits.
@@ -36,14 +41,22 @@
 		}
 	}
 
-	async function apply(keys: string[]) {
+	async function save(work: Promise<unknown>) {
 		try {
-			await onapply(keys);
+			await work;
 			saveFailed = false;
 		} catch (err) {
-			console.warn('cannot apply the settings to the other windows', err);
+			console.warn('cannot save the settings', err);
 			saveFailed = true;
 		}
+	}
+
+	// The reset button goes with the own value, so the focus moves to the switch of its row first.
+	function reset(key: string, event: MouseEvent) {
+		if (event.currentTarget instanceof Element) {
+			event.currentTarget.closest('li')?.querySelector('input')?.focus();
+		}
+		return save(onreset(key));
 	}
 
 	const focusOnShow = (input: HTMLInputElement) => input.focus();
@@ -54,11 +67,23 @@
 	eyebrow={windowTitle}
 	width="34rem"
 	onClose={onclose}
-	actions={canApply ? applyAll : undefined}
+	actions={hasWindowSettings ? defaultButtons : undefined}
 >
 	<ul class="flex flex-col gap-3">
 		{#each settings as setting, index (setting.key)}
 			<li class="flex items-start gap-3">
+				{#if hasWindowSettings}
+					<span class="mt-1.5 h-2 w-2 shrink-0">
+						{#if setting.own}
+							<span
+								class="block size-2 rounded-full bg-secondary-500"
+								role="img"
+								aria-label={m.window_settings_own_value()}
+								title={m.window_settings_own_value()}
+							></span>
+						{/if}
+					</span>
+				{/if}
 				<label class="flex min-w-0 flex-1 cursor-pointer items-start gap-2 text-primary-100">
 					<input
 						type="checkbox"
@@ -72,17 +97,19 @@
 						class="relative mt-0.5 h-4 w-7 shrink-0 rounded-full bg-primary-400 transition-colors peer-checked:bg-secondary-600 peer-focus-visible:ring-2 peer-focus-visible:ring-secondary-300 after:absolute after:top-0.5 after:left-0.5 after:size-3 after:rounded-full after:bg-primary-950 after:transition-transform peer-checked:after:translate-x-3 peer-checked:after:bg-primary-50"
 						aria-hidden="true"
 					></span>
-					<span id="{dialogId}-{setting.key}" class="min-w-0 wrap-anywhere">{setting.label}</span>
+					<span class="min-w-0 wrap-anywhere">{setting.label}</span>
 				</label>
-				{#if canApply}
-					<button
-						type="button"
-						class="max-w-44 shrink-0 rounded border border-primary-700 bg-primary-800 px-2 py-1 text-left text-xs text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
-						aria-describedby="{dialogId}-{setting.key}"
-						onclick={() => apply([setting.key])}
-					>
-						{m.window_settings_apply()}
-					</button>
+				{#if hasWindowSettings}
+					<span class="-my-0.5 size-6 shrink-0">
+						{#if setting.own}
+							<IconButton
+								icon={faRotateLeft}
+								title={m.window_settings_reset({ setting: setting.label })}
+								size="xs"
+								onclick={(event) => reset(setting.key, event)}
+							/>
+						{/if}
+					</span>
 				{/if}
 			</li>
 		{/each}
@@ -92,12 +119,21 @@
 	</p>
 </Modal>
 
-{#snippet applyAll()}
-	<button
-		type="button"
-		class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
-		onclick={() => apply(settings.map((setting) => setting.key))}
-	>
-		{m.window_settings_apply_all()}
-	</button>
+{#snippet defaultButtons()}
+	<div class="flex min-w-0 flex-wrap justify-end gap-2">
+		<button
+			type="button"
+			class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
+			onclick={() => save(onmakedefault())}
+		>
+			{m.window_settings_make_default()}
+		</button>
+		<button
+			type="button"
+			class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
+			onclick={() => save(onuseforall())}
+		>
+			{m.window_settings_use_for_all()}
+		</button>
+	</div>
 {/snippet}

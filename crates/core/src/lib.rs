@@ -15,3 +15,4 @@ pub mod secrets;
 pub mod settings;
 pub mod store;
 pub mod toasts;
+pub mod window_defaults;

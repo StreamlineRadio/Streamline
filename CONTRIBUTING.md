@@ -85,6 +85,7 @@ A PR into `main` needs these checks to pass before it can merge. The names are j
 | Check                 | Workflow            |
 | --------------------- | ------------------- |
 | `Rust (Linux)`        | `rust.yml`          |
+| `Rust (Windows)`      | `rust.yml`          |
 | `UI checks`           | `ui.yml`            |
 | `Supply chain (Rust)` | `supply-chain.yml`  |
 | `Supply chain (JS)`   | `supply-chain.yml`  |
@@ -92,6 +93,8 @@ A PR into `main` needs these checks to pass before it can merge. The names are j
 | `DCO sign-off`        | `pr-compliance.yml` |
 | `PR title`            | `pr-compliance.yml` |
 | `PR description`      | `pr-compliance.yml` |
+
+`Rust (macOS)` also runs on every PR, but it doesn't block a merge because GitHub often has no macOS runner free. It gets added to this list once that's reliable.
 
 The smoke test runs in `E2E (Linux)`. The streaming tests run in `Rust (Linux)` and `E2E (Linux)`.
 
@@ -187,7 +190,7 @@ await app.stop();
 - Branch off `main` and open a PR. You don't need an issue first. If there is one, put `Closes #123` in the description
 - Say what changed and why in the description. For UI changes, add the steps to test them
 - Add tests where it makes sense, and update the docs
-- A PR merges once CI is green and it passed code review. UI changes also get tested by hand in the app before they merge
+- A PR merges once the [required checks](#required-checks) pass and it passed code review. UI changes also get tested by hand in the app before they merge
 
 ### PR titles must follow Conventional Commits
 

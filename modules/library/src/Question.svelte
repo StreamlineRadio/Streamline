@@ -14,6 +14,11 @@
 		title: string;
 		text: string;
 		note?: string;
+		/**
+		 * The note while the checkbox is ticked. Both notes take the room of the longer one, so the
+		 * checkbox stays where it is clicked.
+		 */
+		checkedNote?: string;
 		/** A checkbox under the text, off at the start. */
 		checkboxLabel?: string;
 		/** The buttons after "Cancel", which has the focus. */
@@ -21,14 +26,21 @@
 		oncancel: () => void;
 	}
 
-	const { title, text, note, checkboxLabel, answers, oncancel }: Props = $props();
+	const { title, text, note, checkedNote, checkboxLabel, answers, oncancel }: Props = $props();
 
 	let checked = $state(false);
 </script>
 
 <Modal {title} onClose={oncancel} width="24rem">
 	<p class="wrap-anywhere text-primary-100">{text}</p>
-	{#if note}
+	{#if checkedNote}
+		<div class="grid">
+			<p class={['col-start-1 row-start-1 text-primary-300', checked && 'invisible']}>{note}</p>
+			<p class={['col-start-1 row-start-1 text-primary-300', !checked && 'invisible']}>
+				{checkedNote}
+			</p>
+		</div>
+	{:else if note}
 		<p class="text-primary-300">{note}</p>
 	{/if}
 	{#if checkboxLabel}

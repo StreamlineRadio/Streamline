@@ -242,6 +242,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     let builder = builder.activate_ignoring_other_apps(!in_background);
     let library_at_start = Arc::clone(&library);
+    let settings_at_start = Arc::clone(&settings);
     let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
@@ -274,6 +275,7 @@ fn main() {
             lifecycle::start(app, in_background)?;
             tauri::async_runtime::spawn_blocking(move || {
                 library::resume_adding(&library_at_start);
+                library::check_at_start(&library_at_start, &settings_at_start);
             });
             #[cfg(debug_assertions)]
             {

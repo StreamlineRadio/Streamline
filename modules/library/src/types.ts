@@ -115,6 +115,24 @@ export interface AddRequest {
 /** What a rename or move of a folder does when a folder there has the name already. */
 export type OnNameClash = 'refuse' | 'merge' | 'number';
 
+/** Which songs "Delete from device" deletes the files of. */
+export type DeleteItems =
+	| { kind: 'entries'; folderId: string; entryIds: number[] }
+	/** Songs an earlier delete named, such as those whose drive has no trash. */
+	| { kind: 'songs'; songIds: string[] };
+
+export type DeleteProblem = 'inDeck' | 'gone' | 'inUse' | 'noTrash' | 'failed';
+
+/** What "Delete from device" did. */
+export interface DeleteOutcome {
+	/** How many files are deleted. Their songs left the library, unless `removalFailed`. */
+	deleted: number;
+	/** The songs whose file stays, each with why. They are still in the library. */
+	failed: { songId: string; title: string; reason: DeleteProblem }[];
+	/** The files are deleted, but their songs are still in the library. */
+	removalFailed: boolean;
+}
+
 /** What the module needs from the host. The promises reject with the command's error. */
 export interface LibraryHost {
 	/** Opens the file picker for songs. Empty when the user cancels. */
@@ -175,8 +193,23 @@ export interface LibraryHost {
 	moveFolder(folderId: string, parentId: string | null, onClash: OnNameClash): Promise<string>;
 	/** Deletes the folder with its subfolders. Their songs stay in the library. */
 	deleteFolder(folderId: string): Promise<unknown>;
-	/** Loads the song into the deck. */
+	/** Loads the song into the deck. The host checks its file too. */
 	loadSong(songId: string): Promise<unknown>;
+	/**
+	 * Checks the files of the songs in the background. A song whose file can't be opened turns
+	 * missing, and one whose file is back turns normal, each with the songs of its folder on disk.
+	 * The list changes its revision when a check found something.
+	 */
+	checkFiles(songIds: string[]): Promise<unknown>;
+	/** Opens the file picker for one song. Empty when the user cancels. */
+	pickFile(): Promise<string[]>;
+	/**
+	 * "Locate file": gives the song of the entry the picked file, and fixes the other missing songs
+	 * that moved along with it. Answers with how many songs have a new file.
+	 */
+	locate(folderId: string, entryId: number, path: string): Promise<number>;
+	/** Deletes the files of the songs, to the trash or for good. The songs whose file goes leave the library. */
+	deleteFromDevice(items: DeleteItems, permanently: boolean): Promise<DeleteOutcome>;
 	/** Keeps the folder the window has open, so it opens there the next time. */
 	saveOpenFolder(folderId: string): void;
 	/** "Don't ask again": "Remove from this folder" stops asking first, in every Library window. */

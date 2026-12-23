@@ -32,7 +32,8 @@ export const commands = {
 	encoderDelete: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_delete", { encoderId }, options),
 	/**
 	 * Loads the library song with this id. It waits at its start. A deck that is playing refuses the
-	 * load with `Playing`, so a song that is on air is never cut by accident.
+	 * load with `Playing`, so a song that is on air is never cut by accident. The file of the song
+	 * is checked too, so the Library shows it as missing when it is gone.
 	 */
 	deckLoad: (songId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load", { songId }, options),
 	/**
@@ -167,6 +168,26 @@ export const commands = {
 	 */
 	libraryDeleteFolder: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_delete_folder", { folderId }, options),
 	/**
+	 * Checks the files of these items on the background pool, one check at a time, as the Library
+	 * window asks for the rows in view. An item whose file can't be opened turns missing, and one
+	 * whose file is back turns normal, each with the other items of its folder on disk. The lists
+	 * read again when a check found something. Ids that are not items of the library are skipped.
+	 */
+	libraryCheck: (songIds: string[], options?: InvokeOptions) => __TAURI_INVOKE<null>("library_check", { songIds }, options),
+	/**
+	 * "Locate file": gives the item of the entry the file the user just picked, and fixes the other
+	 * missing items that moved along with it. Answers with how many items have a new file. The file
+	 * must be one of the last pick or the last drop, and an audio file that is not on a network
+	 * share.
+	 */
+	libraryLocate: (folderId: string, entryId: LibraryId, path: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("library_locate", { folderId, entryId, path }, options),
+	/**
+	 * "Delete from device": deletes the files of the items, to the system's trash or for good, and
+	 * takes the items whose file is deleted out of the library. An item in the deck, or loading into
+	 * it, keeps its file. Ids that are not items any more are skipped.
+	 */
+	libraryDeleteFromDevice: (items: LibraryDeleteItems, permanently: boolean, options?: InvokeOptions) => __TAURI_INVOKE<DeleteOutcome>("library_delete_from_device", { items, permanently }, options),
+	/**
 	 * Stores a stream password under `secret_ref`, the key the encoder config refers to. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
 	 * then store again. On `keychainLocked` the password is in memory only, like after
@@ -298,6 +319,30 @@ export type DeckError =
 /**  The work stopped on a bug, such as a decoder that panicked. */
 { kind: "failed"; message: string };
 
+/**  What "Delete from device" did. */
+export type DeleteOutcome = {
+	/**  How many files are deleted. Their items left the library, unless `removal_failed`. */
+	deleted: number,
+	/**  The items whose file stays, each with why. They are still in the library. */
+	failed: FailedDelete[],
+	/**
+	 *  The files are deleted, but their items could not be taken out of the library: they stay,
+	 *  and a check marks them missing.
+	 */
+	removalFailed: boolean,
+};
+
+/**  Why the file of an item was not deleted. */
+export type DeleteProblem = 
+/**  The item is in the deck, or loading into it. */
+"inDeck" | 
+/**  There is no file to delete any more. */
+"gone" | 
+/**  Another program has the file open. */
+"inUse" | 
+/**  The drive has no trash. Deleting permanently works there. */
+"noTrash" | "failed";
+
 export type DialogButton = {
 	/**  What the answer carries when the user picks this button. */
 	choice: string,
@@ -407,6 +452,12 @@ export type EncoderStatusView_Serialize = {
 	/**  Encoded bytes the stream fell too far behind to send. */
 	dropoutsNet: number,
 	bufferedSeconds: number,
+};
+
+export type FailedDelete = {
+	songId: string,
+	title: string,
+	reason: DeleteProblem,
 };
 
 /**  The UI words it by its `kind`. */
@@ -565,6 +616,13 @@ export type LibraryAddRequest_Serialize = {
 	/**  The answer for each folder that [`library_check_add`] said clashes. */
 	choices: LibraryPathChoice[],
 };
+
+/**  Which items "Delete from device" deletes the files of. */
+export type LibraryDeleteItems = 
+/**  The items of these entries of a list. */
+{ kind: "entries"; folderId: string; entryIds: LibraryId[] } | 
+/**  These items, such as the ones an earlier delete could not move to the trash. */
+{ kind: "songs"; songIds: string[] };
 
 export type LibraryError = 
 /**  Nothing was added, because these paths can't be: each says why. */
@@ -789,7 +847,9 @@ export type PathProblem =
 /**  On a Windows network share, and not through a drive letter. */
 "networkPath" | "notFound" | 
 /**  The system doesn't let the app open it, or it is neither a file nor a folder. */
-"unreadable";
+"unreadable" | 
+/**  A located file that is not of a kind the decoders play. */
+"notAudio";
 
 export type RefusedPath = {
 	path: string,
@@ -862,7 +922,12 @@ export type SettingKey =
  *  Whether "Remove from this folder" in the Library asks first. "Don't ask again" turns it
  *  off, and the settings of a Library window turn it back on.
  */
-"library.askBeforeRemovingFromFolder";
+"library.askBeforeRemovingFromFolder" | 
+/**
+ *  Whether the Library checks the file of every item when Streamline starts, and not only
+ *  of the items in view and the ones that load.
+ */
+"library.checkAllMediaAtStart";
 
 export type SettingValue = boolean | number | string;
 

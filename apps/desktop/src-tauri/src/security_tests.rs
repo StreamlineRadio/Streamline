@@ -221,6 +221,9 @@ fn only_the_main_window_reaches_the_library() {
         "library_rename_folder",
         "library_move_folder",
         "library_delete_folder",
+        "library_check",
+        "library_locate",
+        "library_delete_from_device",
     ] {
         // The mock app has no library, so the command itself fails, but the ACL lets it in.
         let refused = invoke_from("main", command).expect_err(command);

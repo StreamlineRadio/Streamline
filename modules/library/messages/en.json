@@ -200,5 +200,72 @@
 	"library_keep_subfolders": "Keep the subfolders as folders",
 	"library_add": "Add",
 	"library_sort_date_added_to_list": "Date added to this list",
-	"library_sort_date_added_to_library": "Date added to the library"
+	"library_sort_date_added_to_library": "Date added to the library",
+	"library_locate": "Locate file",
+	"library_located": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} song works again.",
+				"countPlural=*": "{total} songs work again."
+			}
+		}
+	],
+	"library_located_none": "The file of this song is there after all.",
+	"library_locate_failed": "Couldn't locate the file.",
+	"library_not_audio": "{path} isn't an audio file.",
+	"library_delete_from_device": "Delete from device",
+	"library_delete_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Delete the file of {total} song from this device?",
+				"countPlural=*": "Delete the files of {total} songs from this device?"
+			}
+		}
+	],
+	"library_delete_note": "They go to the trash, and the songs leave the library.",
+	"library_delete_permanently_note": "They are deleted for good, and the songs leave the library. This can't be undone.",
+	"library_delete_permanently": "Delete permanently",
+	"library_no_trash_title": "No trash",
+	"library_no_trash_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "The drive of {total} file has no trash. Delete it permanently?",
+				"countPlural=*": "The drives of {total} files have no trash. Delete them permanently?"
+			}
+		}
+	],
+	"library_no_trash_note": "This can't be undone.",
+	"library_deleted_to_trash": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} file is in the trash.",
+				"countPlural=*": "{total} files are in the trash."
+			}
+		}
+	],
+	"library_deleted_permanently": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} file is deleted.",
+				"countPlural=*": "{total} files are deleted."
+			}
+		}
+	],
+	"library_delete_in_deck": "{title} is in the deck, so its file stays.",
+	"library_delete_gone": "{title} has no file to delete any more.",
+	"library_delete_in_use": "{title} is open in another program, so its file stays.",
+	"library_delete_no_trash": "The drive of {title} has no trash, so its file stays.",
+	"library_delete_file_failed": "Couldn't delete the file of {title}.",
+	"library_delete_not_removed": "The files are deleted, but their songs are still in the library. Remove them from the library.",
+	"library_delete_failed": "Couldn't delete the files."
 }

@@ -31,6 +31,8 @@
 	} from './song-drop-targets';
 	import {
 		ALL_MEDIA,
+		type DeleteItems,
+		type DeleteOutcome,
 		type DragOver,
 		type Dropped,
 		type FolderChoice,
@@ -43,12 +45,15 @@
 		type SortDirection,
 		type SortField
 	} from './types';
+	import { ViewChecks } from './view-checks';
 	import {
 		addErrorTexts,
 		changeErrorText,
+		deleteFailureTexts,
 		folderErrorText,
 		freeName,
 		loadErrorText,
+		locateErrorTexts,
 		skippedTexts,
 		unreadableText
 	} from './words';
@@ -135,6 +140,7 @@
 		title: string;
 		text: string;
 		note?: string;
+		checkedNote?: string;
 		checkboxLabel?: string;
 		answers: { label: string; destructive?: boolean; onselect: (checked: boolean) => void }[];
 		oncancel: () => void;
@@ -152,6 +158,7 @@
 	const pages = new ItemPages((text, offset) => host.page(shownFolderId, text, offset));
 	const tracker = new ImportTracker(showFinished, showUnreadable);
 	const selection = new Selection();
+	const viewChecks = new ViewChecks((songIds) => host.checkFiles(songIds));
 	const numbers = new Intl.NumberFormat(getLocale());
 
 	let searchText = $state('');
@@ -173,8 +180,11 @@
 	let scrollTop = $state(0);
 	let listHeight = $state(0);
 	let shownRevision = untrack(() => revision);
-	/** Where the menu is, and whether it is the one of a row, which can also remove. */
-	let menu = $state<{ at: Position; ofRow: boolean }>();
+	/**
+	 * Where the menu is, and whether it is the one of a row, which can also remove. A row whose file
+	 * is missing gives its entry, for "Locate file".
+	 */
+	let menu = $state<{ at: Position; ofRow: boolean; missingEntryId?: number }>();
 	/** What had the focus when the menu opened, which gets it back when the menu is done. */
 	let menuOpener: Element | null = null;
 	/** The menu was open when the pointer went down on its button, which closed it. */
@@ -223,6 +233,12 @@
 			{ length: Math.max(0, Math.min(lastRowInView, total - 1) - firstRow + 1) },
 			(_, i) => firstRow + i
 		)
+	);
+	const songIdsInView = $derived(
+		rows.flatMap((index) => {
+			const item = pages.itemAt(index);
+			return item ? [item.songId] : [];
+		})
 	);
 	/** At least as tall as the list, so the line at the bottom of a short list is in it. */
 	const contentHeight = $derived(Math.max(total * ROW_HEIGHT, listHeight));
@@ -287,6 +303,7 @@
 			}
 		];
 		if (!menu?.ofRow) return listItems;
+		const missingEntryId = menu.missingEntryId;
 		const inFolder = shownFolderId !== ALL_MEDIA;
 		const folderTargets = (add: boolean): MenuItem => {
 			const targets = listed.filter((folder) => add || folder.id !== shownFolderId);
@@ -303,12 +320,27 @@
 			};
 		};
 		return [
+			...(missingEntryId === undefined
+				? []
+				: [
+						{
+							label: m.library_locate(),
+							disabled: isPicking,
+							onselect: () => locate(missingEntryId)
+						}
+					]),
 			...(inFolder ? [folderTargets(false)] : []),
 			folderTargets(true),
 			...(inFolder
 				? [{ label: m.library_remove_from_folder(), onselect: askToRemoveFromFolder }]
 				: []),
 			{ label: m.library_remove(), destructive: true, onselect: askToRemoveFromLibrary },
+			{
+				label: m.library_delete_from_device(),
+				destructive: true,
+				disabled: missingEntryId !== undefined && selection.size === 1,
+				onselect: askToDeleteFromDevice
+			},
 			{ ...listItems[0], separator: true },
 			...listItems.slice(1)
 		];
@@ -412,6 +444,9 @@
 			scrollTop = 0;
 		});
 	});
+
+	$effect(() => viewChecks.show(songIdsInView));
+	$effect(() => () => viewChecks.stop());
 
 	$effect(() => host.onImports((current) => tracker.update(current)));
 	$effect(() => host.onDrop(handleDrop));
@@ -914,15 +949,20 @@
 		openMenu({ x: event.clientX, y: event.clientY }, false, document.activeElement);
 	}
 
-	function openMenu(at: Position, ofRow: boolean, opener: Element | null) {
+	function openMenu(at: Position, ofRow: boolean, opener: Element | null, missingEntryId?: number) {
 		menuOpener = opener;
-		menu = { at, ofRow };
+		menu = { at, ofRow, missingEntryId };
 	}
 
 	function openRowMenu(index: number, item: LibraryItem, at: Position) {
 		lastSongId = item.entryId;
 		if (!selection.has(item.entryId)) selection.only(item.entryId);
-		openMenu(at, true, listElement?.querySelector(`li[data-index="${index}"] button`) ?? null);
+		openMenu(
+			at,
+			true,
+			listElement?.querySelector(`li[data-index="${index}"] button`) ?? null,
+			item.missing ? item.entryId : undefined
+		);
 	}
 
 	function toggleMenu(event: MouseEvent) {
@@ -978,6 +1018,102 @@
 			}
 		}
 		giveBackFocus();
+	}
+
+	/**
+	 * "Locate file": the user picks the file of the song of the entry. Other missing songs that moved
+	 * along with it are fixed too.
+	 */
+	async function locate(entryId: number) {
+		const folderId = shownFolderId;
+		messages = [];
+		isPicking = true;
+		let paths: string[] = [];
+		try {
+			paths = await host.pickFile();
+		} catch (err) {
+			console.warn('cannot pick a file', err);
+			say([m.library_pick_failed()], true);
+		} finally {
+			isPicking = false;
+		}
+		if (paths.length > 0) {
+			try {
+				const fixed = await host.locate(folderId, entryId, paths[0]);
+				say(
+					[
+						fixed === 0
+							? m.library_located_none()
+							: m.library_located({ count: fixed, total: numbers.format(fixed) })
+					],
+					false
+				);
+			} catch (err) {
+				say(locateErrorTexts(err), true);
+			}
+		}
+		giveBackFocus();
+	}
+
+	/** "Delete from device": asks first, with "Delete permanently" off, then deletes the files of the selected songs. */
+	async function askToDeleteFromDevice() {
+		const items: DeleteItems = {
+			kind: 'entries',
+			folderId: shownFolderId,
+			entryIds: selection.ids
+		};
+		const count = items.entryIds.length;
+		const answer = await ask({
+			title: m.library_delete_from_device(),
+			text: m.library_delete_question({ count, total: numbers.format(count) }),
+			note: m.library_delete_note(),
+			checkedNote: m.library_delete_permanently_note(),
+			checkboxLabel: m.library_delete_permanently(),
+			answers: [{ label: m.library_delete(), destructive: true, value: true }]
+		});
+		if (answer) {
+			messages = [];
+			await deleteFiles(items, answer.checked);
+		}
+		giveBackFocus();
+	}
+
+	/**
+	 * Deletes the files and says what happened to them. The files on a drive without a trash can
+	 * only go for good, so that is asked once more.
+	 */
+	async function deleteFiles(items: DeleteItems, permanently: boolean) {
+		let outcome: DeleteOutcome;
+		try {
+			outcome = await host.deleteFromDevice(items, permanently);
+		} catch (err) {
+			say([changeErrorText(err, m.library_delete_failed())], true);
+			return;
+		}
+		const { deleted } = outcome;
+		if (deleted > 0) {
+			selection.clear();
+			const wording = permanently ? m.library_deleted_permanently : m.library_deleted_to_trash;
+			say([wording({ count: deleted, total: numbers.format(deleted) })], false);
+		}
+		if (outcome.removalFailed) say([m.library_delete_not_removed()], true);
+		const noTrash = outcome.failed.filter((failed) => failed.reason === 'noTrash');
+		say(deleteFailureTexts(outcome.failed.filter((failed) => failed.reason !== 'noTrash')), true);
+		if (noTrash.length === 0) return;
+		const answer = await ask({
+			title: m.library_no_trash_title(),
+			text: m.library_no_trash_question({
+				count: noTrash.length,
+				total: numbers.format(noTrash.length)
+			}),
+			note: m.library_no_trash_note(),
+			answers: [{ label: m.library_delete_permanently(), destructive: true, value: true }]
+		});
+		if (answer) {
+			await deleteFiles({ kind: 'songs', songIds: noTrash.map((failed) => failed.songId) }, true);
+		} else {
+			say(deleteFailureTexts(noTrash), true);
+		}
 	}
 
 	/** Takes the selected songs out of the open folder. They stay in the library. */
@@ -1502,6 +1638,7 @@
 									<span
 										role="img"
 										aria-label={m.library_missing()}
+										title={m.library_missing()}
 										class="shrink-0 text-danger-400"
 									>
 										<FontAwesomeIcon icon={faCircleExclamation} />

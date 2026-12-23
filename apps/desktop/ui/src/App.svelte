@@ -41,6 +41,9 @@
 	const askBeforeRemovingFromFolder = $derived(
 		store.state('host', 'streamline:settings@1')?.['library.askBeforeRemovingFromFolder'] !== false
 	);
+	const checkAllMediaAtStart = $derived(
+		store.state('host', 'streamline:settings@1')?.['library.checkAllMediaAtStart'] === true
+	);
 
 	/** The Library is a singleton: its windows share one set of settings, which the app keeps. */
 	function windowSettings({ moduleId }: ModuleInstance): WindowSettings | undefined {
@@ -52,6 +55,11 @@
 					key: 'library.askBeforeRemovingFromFolder',
 					label: m.library_ask_before_removing_from_folder(),
 					value: askBeforeRemovingFromFolder
+				},
+				{
+					key: 'library.checkAllMediaAtStart',
+					label: m.library_check_all_media_at_start(),
+					value: checkAllMediaAtStart
 				}
 			]
 		};

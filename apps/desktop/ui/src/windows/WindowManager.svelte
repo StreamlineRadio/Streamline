@@ -40,8 +40,9 @@
 
 <svelte:window onpointerdowncapture={followFocus} onfocusincapture={followFocus} />
 
+<!-- Not `overflow-hidden`: that still scrolls to a focused control, so all windows seem to move. -->
 <div
-	class="absolute inset-0 overflow-hidden"
+	class="absolute inset-0 overflow-clip"
 	bind:clientWidth={model.viewport.width}
 	bind:clientHeight={model.viewport.height}
 >

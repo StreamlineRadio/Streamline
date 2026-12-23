@@ -1602,8 +1602,8 @@ describe('the library in the app', () => {
 			await createFolder('Show');
 			await clickText(`${tree(LIBRARY)} button`, 'New folder');
 			await createFolder('Pop');
-			await waitForTree(LIBRARY, 'All media', 'Pop', 'Show');
-			await waitForTree(LIBRARY_B, 'All media', 'Pop', 'Show');
+			await waitForTree(LIBRARY, 'All media', 'Show', 'Pop');
+			await waitForTree(LIBRARY_B, 'All media', 'Show', 'Pop');
 
 			await clickText(`${tree(LIBRARY)} button`, 'New folder');
 			await typeName('show');
@@ -1619,16 +1619,16 @@ describe('the library in the app', () => {
 
 			await folderMenu(LIBRARY, 'Pop', 'New folder');
 			await createFolder('Jingles');
-			await waitForTree(LIBRARY, 'All media', 'Pop', 'Jingles', 'Show', 'show (1)');
-			await waitForTree(LIBRARY_B, 'All media', 'Pop', 'Show', 'show (1)');
+			await waitForTree(LIBRARY, 'All media', 'Show', 'Pop', 'Jingles', 'show (1)');
+			await waitForTree(LIBRARY_B, 'All media', 'Show', 'Pop', 'show (1)');
 
 			await folderMenu(LIBRARY, 'show (1)', 'Rename');
 			await typeName('Rock');
 			await answer('Rename');
-			await waitForTree(LIBRARY, 'All media', 'Pop', 'Jingles', 'Rock', 'Show');
+			await waitForTree(LIBRARY, 'All media', 'Show', 'Pop', 'Jingles', 'Rock');
 
 			await folderMenu(LIBRARY, 'Rock', 'Move to', 'Show');
-			await waitForTree(LIBRARY, 'All media', 'Pop', 'Jingles', 'Show', 'Rock');
+			await waitForTree(LIBRARY, 'All media', 'Show', 'Rock', 'Pop', 'Jingles');
 
 			await folderMenu(LIBRARY, 'Pop', 'Rename');
 			await typeName('Show');
@@ -1639,7 +1639,7 @@ describe('the library in the app', () => {
 			assert.match(await dialogText(), /Merging can't be undone\./);
 			await answer('Merge');
 			await waitForNoDialog();
-			await waitForTree(LIBRARY, 'All media', 'Show', 'Jingles', 'Rock');
+			await waitForTree(LIBRARY, 'All media', 'Show', 'Rock', 'Jingles');
 			await waitForTree(LIBRARY_B, 'All media', 'Show');
 
 			await folderMenu(LIBRARY, 'Rock', 'Delete');
@@ -2093,7 +2093,7 @@ describe('the library in the app', () => {
 				assert.deepEqual(await targets(LIBRARY), NOTHING);
 				assert.deepEqual(await targets(LIBRARY_B), NOTHING);
 				await answer('Add');
-				await waitForTree(LIBRARY, 'All media', 'Pop', 'Show');
+				await waitForTree(LIBRARY, 'All media', 'Show', 'Pop');
 				await waitForSongsOf(await folderId('Pop'), 'Angel', 'Bravo');
 			});
 
@@ -2109,7 +2109,7 @@ describe('the library in the app', () => {
 					(await dialogText()).includes('This name is taken')
 				);
 				await answer('Use "Pop (1)"');
-				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Show');
+				await waitForTree(LIBRARY, 'All media', 'Show', 'Pop', 'Pop (1)');
 				await waitForSongsOf(await folderId('Pop (1)'), 'Angel');
 				await waitUntil(
 					'Live in Pop (1)',
@@ -2145,7 +2145,7 @@ describe('the library in the app', () => {
 				}
 
 				await drop([rock], (await besideTree(LIBRARY)).button);
-				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show');
+				await waitForTree(LIBRARY, 'All media', 'Show', 'Pop', 'Pop (1)', 'Rock');
 				await waitForSongsOf(await folderId('Rock'), 'Cobra');
 				assert.deepEqual(await texts(DIALOG), []);
 			});
@@ -2154,11 +2154,16 @@ describe('the library in the app', () => {
 				const rockId = await folderId('Rock');
 				await app.inspect.call('rpc', {
 					command: 'library_move_folder',
-					args: { folderId: rockId, parentId: await folderId('Pop'), onClash: 'refuse' }
+					args: {
+						folderId: rockId,
+						parentId: await folderId('Pop'),
+						beforeFolderId: null,
+						onClash: 'refuse'
+					}
 				});
-				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Show');
+				await waitForTree(LIBRARY, 'All media', 'Show', 'Pop', 'Pop (1)');
 				await toggleFolder('Pop', 'Show');
-				await waitForTree(LIBRARY, 'All media', 'Pop', 'Rock', 'Pop (1)', 'Show');
+				await waitForTree(LIBRARY, 'All media', 'Show', 'Pop', 'Rock', 'Pop (1)');
 
 				const letGo = await dragTo(
 					await treeButton(LIBRARY, 'Rock'),
@@ -2169,13 +2174,139 @@ describe('the library in the app', () => {
 				} finally {
 					await letGo();
 				}
-				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show');
+				await waitForTree(LIBRARY, 'All media', 'Show', 'Pop', 'Pop (1)', 'Rock');
 				assert.equal(await folderId('Rock'), rockId);
 				assert.deepEqual(await texts(DIALOG), []);
 
 				await clickText(`${tree(LIBRARY)} button`, 'New folder');
 				await createFolder('Zulu');
-				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show', 'Zulu');
+				await waitForTree(LIBRARY, 'All media', 'Show', 'Pop', 'Pop (1)', 'Rock', 'Zulu');
+			});
+
+			describe('the order of the folders', () => {
+				/** A place on the top or the bottom edge of the row of a folder, where a line would show. */
+				const edgeOf = (libraryWindow: string, name: string, edge: 'above' | 'below') =>
+					waitUntil(`the ${edge} edge of ${name}`, () =>
+						app.ui.executeScript<{ x: number; y: number } | null>(
+							`const row = [...document.querySelectorAll(arguments[0])]
+								.find((element) => element.textContent.trim() === arguments[1])?.closest('li');
+							if (!row) return null;
+							const { x, y, width, height } = row.getBoundingClientRect();
+							return { x: x + width / 2, y: arguments[2] === 'above' ? y + 3 : y + height - 3 };`,
+							`${tree(libraryWindow)} [data-folder-row]`,
+							name,
+							edge
+						)
+					);
+
+				/** The lines that show in the tree of the window, each at the row it is drawn in. */
+				const dropLines = (libraryWindow: string) =>
+					app.ui.executeScript<{ row: string; edge: string }[]>(
+						`return [...document.querySelectorAll(arguments[0] + ' [data-folder-drop-line]')]
+							.map((line) => ({
+								row: line.closest('li').querySelector('[data-folder-row]').textContent.trim(),
+								edge: line.dataset.edge
+							}));`,
+						tree(libraryWindow)
+					);
+				const waitForLine = (libraryWindow: string, row: string, edge: string) =>
+					waitUntil(`the line ${edge} ${row}`, async () =>
+						isDeepStrictEqual(await dropLines(libraryWindow), [{ row, edge }])
+					);
+
+				/** The names of the folders at the top level, in the order the host keeps them. */
+				const topLevel = async () =>
+					(await libraryFolders()).map((folder) => (isRecord(folder) ? folder.name : null));
+
+				const fusionOrder = ['All media', 'Show', 'Pop', 'Fusion', 'Pop (1)', 'Rock', 'Zulu'];
+
+				it('makes a folder from the file manager a folder at the line between two folders, with the loose files of the drop in All media, and the other window follows', async () => {
+					const from = path.dirname(pop);
+					const fusion = path.join(from, 'Fusion');
+					const solo = path.join(from, 'Solo.wav');
+					await mkdir(fusion);
+					await writeFile(path.join(fusion, 'Dub.wav'), silentWav(SHORT_SONG_SECONDS));
+					await writeFile(solo, silentWav(SHORT_SONG_SECONDS));
+					const before = await places();
+					const treeBefore = await columnPlaces();
+					const between = await edgeOf(LIBRARY, 'Pop (1)', 'above');
+
+					await drag([fusion, solo], between);
+					await waitForLine(LIBRARY, 'Pop (1)', 'above');
+					await waitForTargets(LIBRARY, { ...NOTHING, folders: ['All media'] });
+					assert.deepEqual(await dropLines(LIBRARY_B), []);
+					assert.deepEqual(await places(), before);
+					assert.deepEqual(await columnPlaces(), treeBefore);
+					assert.deepEqual(await topLevel(), ['Show', 'Pop', 'Pop (1)', 'Rock', 'Zulu']);
+
+					await drop([fusion, solo], between);
+					await waitForTree(LIBRARY, ...fusionOrder);
+					await waitForTree(LIBRARY_B, ...fusionOrder);
+					await waitForSongsOf(await folderId('Fusion'), 'Dub');
+					await waitUntil('Solo in All media', async () => (await page('Solo', 0)).total === 1);
+					assert.deepEqual(await dropLines(LIBRARY), []);
+					assert.deepEqual(await texts(DIALOG), []);
+				});
+
+				it('moves a folder of the library to the line between two others, which shows with nothing moving, and keeps the order in the other window and after a restart', async () => {
+					const zulu = await folderId('Zulu');
+					const moved = ['All media', 'Show', 'Zulu', 'Pop', 'Fusion', 'Pop (1)', 'Rock'];
+					const before = await places();
+					const treeBefore = await columnPlaces();
+					const between = await edgeOf(LIBRARY, 'Pop', 'above');
+
+					const letGo = await dragTo(await treeButton(LIBRARY, 'Zulu'), between);
+					try {
+						await waitForLine(LIBRARY, 'Pop', 'above');
+						assert.deepEqual(await targets(LIBRARY), NOTHING);
+						assert.deepEqual(await dropLines(LIBRARY_B), []);
+						assert.deepEqual(await places(), before);
+						assert.deepEqual(await columnPlaces(), treeBefore);
+						await waitForTree(LIBRARY, ...fusionOrder);
+					} finally {
+						await letGo();
+					}
+
+					await waitForTree(LIBRARY, ...moved);
+					await waitForTree(LIBRARY_B, ...moved);
+					assert.equal(await folderId('Zulu'), zulu);
+					assert.deepEqual(await dropLines(LIBRARY), []);
+
+					await restart();
+					await waitForTree(LIBRARY, ...moved);
+					await waitForTree(LIBRARY_B, ...moved);
+				});
+
+				it('sorts the top level by name from the menu of All media, and Undo puts the order back, with nothing moving', async () => {
+					const unsorted = ['All media', 'Show', 'Zulu', 'Pop', 'Fusion', 'Pop (1)', 'Rock'];
+					const sorted = ['All media', 'Fusion', 'Pop', 'Pop (1)', 'Rock', 'Show', 'Zulu'];
+					const before = await places();
+					assert.deepEqual(await texts(`${STATUS} button`), []);
+
+					await rightClick(`${tree(LIBRARY)} button`, 'All media');
+					await clickText('[role="menuitem"]', 'Sort folders by name');
+
+					await waitForTree(LIBRARY, ...sorted);
+					await waitForTree(LIBRARY_B, ...sorted);
+					await waitUntil(
+						'the Undo button',
+						async () => (await texts(`${STATUS} button`))[0] === 'Undo'
+					);
+					assert.deepEqual(await places(), before);
+
+					await app.ui.click(`${STATUS} button`);
+
+					await waitForTree(LIBRARY, ...unsorted);
+					await waitForTree(LIBRARY_B, ...unsorted);
+					await waitUntil('Undo to go', async () => (await texts(`${STATUS} button`)).length === 0);
+					assert.deepEqual(await places(), before);
+
+					await app.inspect.call('rpc', {
+						command: 'library_delete_folder',
+						args: { folderId: await folderId('Fusion') }
+					});
+					await waitForTree(LIBRARY, 'All media', 'Show', 'Zulu', 'Pop', 'Pop (1)', 'Rock');
+				});
 			});
 		});
 
@@ -2195,11 +2326,11 @@ describe('the library in the app', () => {
 
 			await folderMenu(LIBRARY, 'Zulu', 'Delete');
 			await answer('Delete');
-			await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show');
+			await waitForTree(LIBRARY, 'All media', 'Show', 'Pop', 'Pop (1)', 'Rock');
 			await waitForFocus('All media');
 			await app.ui.press(KEYS.down);
-			await waitForFocus('Pop');
-			assert.equal(await openFolderName(LIBRARY), 'Pop');
+			await waitForFocus('Show');
+			assert.equal(await openFolderName(LIBRARY), 'Show');
 
 			await app.ui.executeScript(
 				`[...document.querySelectorAll(arguments[0])]
@@ -2211,11 +2342,11 @@ describe('the library in the app', () => {
 				command: 'library_delete_folder',
 				args: { folderId: await folderId('Rock') }
 			});
-			await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Show');
-			await waitForFocus('Pop');
+			await waitForTree(LIBRARY, 'All media', 'Show', 'Pop', 'Pop (1)');
+			await waitForFocus('Show');
 			await app.ui.press(KEYS.down);
-			await waitForFocus('Pop (1)');
-			assert.equal(await openFolderName(LIBRARY), 'Pop (1)');
+			await waitForFocus('Pop');
+			assert.equal(await openFolderName(LIBRARY), 'Pop');
 			assert.deepEqual(await texts(SELECTED), []);
 		});
 	});

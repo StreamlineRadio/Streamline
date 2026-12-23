@@ -32,7 +32,8 @@ const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
 const SELECTED = `${SONGS} button[aria-pressed="true"]`;
 const SEARCH = `${LIBRARY} input[type="search"]`;
 const DECK_TITLE = '[data-testid="deck-title"]';
-const DECK_ERROR = '[data-window-id="deck-a"] [role="alert"]';
+const DECK_MESSAGE = '[data-window-id="deck-a"] [role="alert"]';
+const DECK_ERROR = `${DECK_MESSAGE} .select-text`;
 const ENCODERS = '[data-window-id="streamline.encoders-a"]';
 
 describe('selecting text in the app', () => {
@@ -75,6 +76,20 @@ describe('selecting text in the app', () => {
 	const emptyEncoders = `${ENCODERS} li span:first-of-type`;
 
 	const pressSelectAll = () => app.ui.press(KEYS.ctrl, 'a');
+
+	/** Has the deck refuse a file, and waits until it says why. It keeps the song it has. */
+	const failToLoad = async () => {
+		const empty = path.join(app.dataDir, 'empty.mp3');
+		await writeFile(empty, '');
+		await app.inspect.call('drop_files', { paths: [empty] });
+		await app.inspect.call('rpc', {
+			command: 'deck_load_file',
+			args: { deckId: 'deck-a', path: empty, playNow: false }
+		});
+		await waitUntil('the failure in the deck', async () =>
+			(await textOf(DECK_ERROR)).includes('empty.mp3')
+		);
+	};
 
 	/** Pointer events that the page dispatches itself, the way library.e2e.ts drags a song. */
 	const pointer = (...events: { type: string; x: number; y: number }[]) =>
@@ -139,22 +154,13 @@ describe('selecting text in the app', () => {
 			});
 			await waitUntil('the songs in the library', async () => (await texts(SONGS)).length === 3);
 
-			// The deck shows the song it keeps and, under it, why the next one did not load.
+			// The deck shows the song it keeps and, over it, why the next one did not load.
 			await app.inspect.call('rpc', {
 				command: 'deck_load_file',
 				args: { deckId: 'deck-a', path: songs[0], playNow: false }
 			});
 			await waitUntil('the song in the deck', async () => (await textOf(DECK_TITLE)) === 'Alpha');
-			const empty = path.join(app.dataDir, 'empty.mp3');
-			await writeFile(empty, '');
-			await app.inspect.call('drop_files', { paths: [empty] });
-			await app.inspect.call('rpc', {
-				command: 'deck_load_file',
-				args: { deckId: 'deck-a', path: empty, playNow: false }
-			});
-			await waitUntil('the failure in the deck', async () =>
-				(await textOf(DECK_ERROR)).includes('empty.mp3')
-			);
+			await failToLoad();
 		},
 		{ timeout: 120_000 }
 	);
@@ -283,6 +289,12 @@ describe('selecting text in the app', () => {
 	});
 
 	it('selects the title of the song in the deck with a double click', async () => {
+		// The message lies over the title while it is open.
+		await run(
+			`document.querySelector(arguments[0] + ' [data-toast-dismiss]')?.click(); return null;`,
+			DECK_MESSAGE
+		);
+		await waitUntil('the message to close', async () => (await texts(DECK_MESSAGE)).length === 0);
 		await clearSelection();
 
 		await app.ui.doubleClick(await middleOfText(DECK_TITLE));
@@ -291,10 +303,11 @@ describe('selecting text in the app', () => {
 	});
 
 	it('selects the text of an error with the mouse, and only that text', async () => {
+		await failToLoad();
 		await clearSelection();
-		const errorText = await textOf(`${DECK_ERROR} span`);
+		const errorText = await textOf(DECK_ERROR);
 
-		await app.ui.tripleClick(await middleOf(`${DECK_ERROR} span`));
+		await app.ui.tripleClick(await middleOf(DECK_ERROR));
 
 		await waitUntil(
 			'the error to be selected',

@@ -1148,7 +1148,6 @@ pub(crate) mod tests {
                 store,
                 toasts,
                 &Health::new(Arc::clone(store)),
-                crate::audio::silent_player(),
             )
         })
     }
@@ -1274,7 +1273,6 @@ pub(crate) mod tests {
                 store,
                 toasts,
                 &Health::new(Arc::clone(store)),
-                crate::audio::silent_player(),
             )
         });
         assert_eq!(

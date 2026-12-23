@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { getLocale, overwriteGetLocale } from './paraglide/runtime.js';
-import { unreadableText } from './words';
+import { loadErrorText, unreadableText } from './words';
 
 const folders = (count: number) => Array.from({ length: count }, (_, i) => `/music/${i + 1}`);
 
@@ -45,5 +45,30 @@ describe('unreadableText', () => {
 		overwriteGetLocale(() => 'en');
 
 		expect(unreadableText(['/music/b', '/music/a'])).toMatch(/^\/music\/b and \/music\/a can't/);
+	});
+});
+
+describe('loadErrorText', () => {
+	const detectLocale = getLocale;
+
+	afterEach(() => overwriteGetLocale(detectLocale));
+
+	it.each([
+		[
+			'en',
+			'playing',
+			'Every deck is playing, so none of them will load another song. Pause a song or fade it out first.'
+		],
+		['en', 'noDeck', 'There is no deck in this layout, so no song can load.'],
+		[
+			'nl',
+			'playing',
+			'Alle decks spelen, dus geen van hen laadt een ander nummer. Pauzeer een nummer of fade het eerst uit.'
+		],
+		['nl', 'noDeck', 'Er is geen deck in deze layout, dus er kan geen nummer laden.']
+	])('says in %s why no deck took the song when the host says %s', (locale, kind, expected) => {
+		overwriteGetLocale(() => locale as 'en' | 'nl');
+
+		expect(loadErrorText({ kind }, 'So What')).toBe(expected);
 	});
 });

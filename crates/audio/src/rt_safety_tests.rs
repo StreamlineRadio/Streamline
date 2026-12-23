@@ -232,6 +232,52 @@ fn handing_the_deck_to_a_new_graph_does_not_allocate() {
 }
 
 #[test]
+fn closing_a_player_and_swapping_it_out_does_not_allocate_or_free_while_another_plays() {
+    let directory = tempfile::tempdir().unwrap();
+    let song = ramp_song(directory.path(), 6_000);
+    let (staying_deck, output) = new_deck();
+    let staying = PlayerHandle::new(output);
+    let (leaving_deck, output) = new_deck();
+    let leaving = PlayerHandle::new(output);
+    let graph_of = |players: &[&PlayerHandle]| {
+        let mut builder = GraphBuilder::new();
+        let bus = add_master_bus(&mut builder, &MasterHandle::default());
+        for (stable_id, player) in (1..).zip(players) {
+            let node = builder.add_metered(stable_id, player.node());
+            builder.connect(node, bus.input);
+        }
+        builder.compile(bus.output).unwrap()
+    };
+    let mut current = Box::new(graph_of(&[&staying, &leaving]));
+    for deck in [&staying_deck, &leaving_deck] {
+        deck.load(&song);
+        render_until_loaded(deck, &mut current);
+    }
+    staying.play();
+    leaving.play();
+
+    let while_closing = allocations_in(|| {
+        current.render();
+        leaving.close();
+        current.render();
+        current.render();
+    });
+
+    assert!(leaving.is_closed());
+    // The old graph is then the last to hold its audio, so a swap that dropped it would free that.
+    drop((leaving, leaving_deck));
+    let (mut sender, mut receiver) = swap_channel();
+    sender.send(graph_of(&[&staying]));
+    let while_swapping = allocations_in(|| {
+        receiver.swap_in(&mut current);
+        current.render();
+    });
+
+    assert_eq!((while_closing, while_swapping), (0, 0));
+    assert!(staying.is_playing());
+}
+
+#[test]
 fn swapping_in_a_graph_does_not_allocate() {
     let mut current = Box::new(constant_graph(0.5));
     let (mut sender, mut receiver) = swap_channel();

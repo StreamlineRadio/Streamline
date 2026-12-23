@@ -14,6 +14,18 @@
 	"on_air_indicator_on_air": "ON AIR",
 	"on_air_indicator_off_air": "OFF AIR",
 	"toast_dismiss": "Dismiss",
+	"toast_whole_message": "Show the whole message",
+	"toast_more": "+{count}",
+	"toast_more_waiting": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} more message",
+				"countPlural=*": "{count} more messages"
+			}
+		}
+	],
 	"modal_close": "Close",
 	"combo_field_toggle_options": "Toggle options",
 	"folder_field_browse": "Browse",

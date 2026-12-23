@@ -1,8 +1,12 @@
 //! The window manager reads and changes the layouts through these commands. Geometry changes go
 //! to `layout_update_instance`, which writes to the database after a debounce.
 
+use std::sync::Arc;
+
 use streamline_core::layouts::{InstancePatch, Layout, LayoutError, LayoutSummary, Layouts};
 use tauri::{Manager, Runtime, State, Webview};
+
+use crate::decks::Decks;
 
 #[tauri::command]
 pub async fn layout_list(layouts: State<'_, Layouts>) -> Result<Vec<LayoutSummary>, LayoutError> {
@@ -28,10 +32,24 @@ pub async fn layout_active<R: Runtime>(webview: Webview<R>) -> Option<Layout> {
 }
 
 /// Saves the layout and replaces its module windows. An active layout becomes the active one.
+/// The decks follow the layout that is active then, also after a failed save, which can leave
+/// either layout active.
 #[tauri::command]
-pub async fn layout_save(layouts: State<'_, Layouts>, layout: Layout) -> Result<(), LayoutError> {
+pub async fn layout_save(
+    layouts: State<'_, Layouts>,
+    decks: State<'_, Option<Arc<Decks>>>,
+    layout: Layout,
+) -> Result<(), LayoutError> {
     let layouts = layouts.inner().clone();
-    blocking(move || layouts.save(layout)).await
+    let decks = decks.inner().clone();
+    blocking(move || {
+        let saved = layouts.save(layout);
+        if let Some(decks) = decks {
+            decks.follow();
+        }
+        saved
+    })
+    .await
 }
 
 /// Changes one module window of the active layout, such as its position, size or settings. The
@@ -72,8 +90,6 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use serde_json::{Value, json};
     use streamline_core::layouts::SAVE_DEBOUNCE;
     use streamline_db::Writer;
@@ -105,8 +121,16 @@ mod tests {
     }
 
     fn main_window(layouts: &Layouts) -> WebviewWindow<MockRuntime> {
+        main_window_with_decks(layouts, None)
+    }
+
+    fn main_window_with_decks(
+        layouts: &Layouts,
+        decks: Option<Arc<Decks>>,
+    ) -> WebviewWindow<MockRuntime> {
         let app = mock_builder()
             .manage(layouts.clone())
+            .manage(decks)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
@@ -243,6 +267,24 @@ mod tests {
             reused_id,
             json!({"kind": "instanceIdTaken", "message": "deck-a"})
         );
+    }
+
+    #[test]
+    fn the_decks_follow_the_layout_that_is_active_after_a_save_also_a_failed_one() {
+        let rig = crate::decks::tests::Rig::new();
+        let window = main_window_with_decks(&rig.layouts, Some(Arc::clone(&rig.decks)));
+        invoke(&window, "layout_save", json!({"layout": deck_layout(true)}));
+        rig.wait_for("deck-a", "the deck", |state| !state.is_empty());
+        let other = crate::decks::tests::layout("other", &[("deck-b", "B")]);
+        rig.layouts.save(other).unwrap();
+
+        let mut reused_id = deck_layout(true);
+        reused_id["id"] = json!("third");
+        let refused = invoke(&window, "layout_save", json!({"layout": reused_id}));
+
+        assert_eq!(refused["kind"], "instanceIdTaken");
+        rig.wait_for("deck-b", "the deck", |state| !state.is_empty());
+        assert!(rig.state("deck-a").is_empty());
     }
 
     #[test]

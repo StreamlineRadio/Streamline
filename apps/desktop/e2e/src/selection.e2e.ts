@@ -27,13 +27,13 @@ const moduleWindow = (moduleId: string, x: number, y: number, height: number, zI
 	settingsJson: '{}'
 });
 
-const LIBRARY = '[aria-label="library"]';
+const LIBRARY = '[data-window-id="library-a"]';
 const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
 const SELECTED = `${SONGS} button[aria-pressed="true"]`;
 const SEARCH = `${LIBRARY} input[type="search"]`;
 const DECK_TITLE = '[data-testid="deck-title"]';
-const DECK_ERROR = '[aria-label="deck"] [role="alert"]';
-const ENCODERS = '[aria-label="streamline.encoders"]';
+const DECK_ERROR = '[data-window-id="deck-a"] [role="alert"]';
+const ENCODERS = '[data-window-id="streamline.encoders-a"]';
 
 describe('selecting text in the app', () => {
 	let app: RunningApp;
@@ -142,7 +142,7 @@ describe('selecting text in the app', () => {
 			// The deck shows the song it keeps and, under it, why the next one did not load.
 			await app.inspect.call('rpc', {
 				command: 'deck_load_file',
-				args: { path: songs[0], playNow: false }
+				args: { deckId: 'deck-a', path: songs[0], playNow: false }
 			});
 			await waitUntil('the song in the deck', async () => (await textOf(DECK_TITLE)) === 'Alpha');
 			const empty = path.join(app.dataDir, 'empty.mp3');
@@ -150,7 +150,7 @@ describe('selecting text in the app', () => {
 			await app.inspect.call('drop_files', { paths: [empty] });
 			await app.inspect.call('rpc', {
 				command: 'deck_load_file',
-				args: { path: empty, playNow: false }
+				args: { deckId: 'deck-a', path: empty, playNow: false }
 			});
 			await waitUntil('the failure in the deck', async () =>
 				(await textOf(DECK_ERROR)).includes('empty.mp3')

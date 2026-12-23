@@ -20,7 +20,7 @@
 //! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
 //! | `slow_sink` | `{kbps}` | null: needs `Hooks::slow_sink`. `null` lifts the limit |
 //! | `drag_files` | `{paths, x, y}` | null: needs `Hooks::drag_files`. The user drags the paths over the main window, at `x`, `y` in CSS pixels of it |
-//! | `drop_files` | `{paths, at}` | null: needs `Hooks::drop_files`. The app takes the paths as files the user dropped on a window. With `at`, `{x, y}` in CSS pixels, the webview hears of the drop there, and without it of none |
+//! | `drop_files` | `{paths, at}` | null: needs `Hooks::drop_files`. The app takes the paths as files the user dropped on a window. With `at`, `{x, y, shift}` in CSS pixels of the main window (no `shift` is no Shift), the webview hears of a drop there; without it, of none |
 //! | `set_on_air` | `{encoderId, onAir}` | null: reports the encoder as streaming or not, as a real encoder would |
 //! | `close_main_window` | | null: asks the main window to close, as its close button does |
 //!
@@ -87,13 +87,23 @@ type EngineStatsHook = Box<dyn Fn() -> Value + Send + Sync>;
 type DropDeviceHook = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 type SlowSinkHook = Box<dyn Fn(Option<u32>) -> Result<(), String> + Send + Sync>;
 type DragFilesHook = Box<dyn Fn(Vec<PathBuf>, WindowPosition) + Send + Sync>;
-type DropFilesHook = Box<dyn Fn(Vec<PathBuf>, Option<WindowPosition>) + Send + Sync>;
+type DropFilesHook = Box<dyn Fn(Vec<PathBuf>, Option<DropAt>) + Send + Sync>;
 
 /// A place in the main window, in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct WindowPosition {
     pub x: f64,
     pub y: f64,
+}
+
+/// Where a drop lands that the webview hears of: in CSS pixels of the main window, with Shift held
+/// or not.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct DropAt {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub shift: bool,
 }
 
 /// What the app plugs into the bridge: the parts it inspects or breaks that this crate can't
@@ -112,7 +122,7 @@ pub struct Hooks {
     /// Drags the paths from the file manager over the main window.
     pub drag_files: Option<DragFilesHook>,
     /// Takes the paths as the files the user last dropped on a window, which the app's commands
-    /// then open. With a position, the webview hears of the drop too.
+    /// then open. With a place, the webview hears of the drop there.
     pub drop_files: Option<DropFilesHook>,
 }
 
@@ -371,7 +381,8 @@ struct DragFiles {
 #[derive(Deserialize)]
 struct DropFiles {
     paths: Vec<PathBuf>,
-    at: Option<WindowPosition>,
+    #[serde(default)]
+    at: Option<DropAt>,
 }
 
 #[derive(Deserialize)]
@@ -1697,19 +1708,34 @@ mod tests {
         let mut client = Client::connect(running.data_dir.path());
 
         let response = client.call("drop_files", json!({"paths": ["/music/a.wav"]}));
+        let at = json!({"x": 40.0, "y": 12.5, "shift": true});
+        let placed = client.call("drop_files", json!({"paths": ["/music/b.wav"], "at": at}));
         client.call(
             "drop_files",
-            json!({"paths": ["/music/b.wav"], "at": {"x": 1.5, "y": 2}}),
+            json!({"paths": ["/music/c.wav"], "at": {"x": 1.5, "y": 2}}),
         );
 
         assert_eq!(response, json!({"id": 1, "result": null}));
+        assert_eq!(placed, json!({"id": 1, "result": null}));
         assert_eq!(
             *drops.lock().unwrap(),
             [
                 (vec![PathBuf::from("/music/a.wav")], None),
                 (
                     vec![PathBuf::from("/music/b.wav")],
-                    Some(WindowPosition { x: 1.5, y: 2.0 })
+                    Some(DropAt {
+                        x: 40.0,
+                        y: 12.5,
+                        shift: true
+                    })
+                ),
+                (
+                    vec![PathBuf::from("/music/c.wav")],
+                    Some(DropAt {
+                        x: 1.5,
+                        y: 2.0,
+                        shift: false
+                    })
                 ),
             ]
         );

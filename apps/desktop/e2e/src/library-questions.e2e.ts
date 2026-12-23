@@ -9,7 +9,7 @@ import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const ALL_MEDIA = 'all-media';
-const LIBRARY = '[aria-label="library"]';
+const LIBRARY = '[data-window-id="library-a"]';
 const SONGS = `${LIBRARY} [data-library-list] li`;
 const FOLDERS = `${LIBRARY} nav`;
 const DIALOG = '[role="dialog"]';

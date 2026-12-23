@@ -90,5 +90,6 @@
 	"encoders_no_keychain_local_file": "Store in a local file",
 	"encoders_no_keychain_local_file_hint": "Anyone with access to this account can read the file.",
 	"encoders_delete_title": "Delete {name}?",
-	"encoders_delete_message": "This removes the encoder and its stored password."
+	"encoders_delete_message": "This removes the encoder and its stored password.",
+	"encoders_edit_deleted": "{name} was deleted. The edit is closed."
 }

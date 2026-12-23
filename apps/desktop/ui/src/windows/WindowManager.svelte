@@ -1,17 +1,19 @@
 <script lang="ts">
-	import { IconButton } from '@streamline/components';
+	import { IconButton, type ShowToast } from '@streamline/components';
 	import { faGear } from '@fortawesome/free-solid-svg-icons';
 	import { onMount, type Snippet } from 'svelte';
 	import { windowTitle } from '../modules/window-title';
 	import type { ModuleInstance, SettingKey } from '../lib/bindings';
 	import { m } from '../paraglide/messages.js';
 	import { interactWindow } from './interact-window';
+	import ModuleToasts from './ModuleToasts.svelte';
 	import { WindowModel } from './window-model.svelte';
 	import {
 		currentSettings,
 		type WindowSaves,
 		type WindowSettings as WindowSettingsList
 	} from './window-settings';
+	import { WindowToasts } from './window-toasts.svelte';
 	import WindowSettings from './WindowSettings.svelte';
 
 	let {
@@ -19,14 +21,21 @@
 		windowSettings,
 		snapWindows = true
 	}: {
-		/** What a window shows. The second value says whether it is the window in focus. */
-		content?: Snippet<[ModuleInstance, boolean, WindowSaves]>;
+		/**
+		 * What a window shows. The second value says whether it is the window in focus, the third
+		 * is how its module shows a toast in it, the fourth how its module saves its settings.
+		 */
+		content?: Snippet<[ModuleInstance, boolean, ShowToast, WindowSaves]>;
 		/** The settings of the module of a window. A window without any gets no gear. */
 		windowSettings?: (moduleWindow: ModuleInstance) => WindowSettingsList | undefined;
 		snapWindows?: boolean;
 	} = $props();
 
 	const model = new WindowModel();
+	const windowToasts = new WindowToasts();
+
+	/** The toasts of a window go with it. */
+	const forgetToastsWhenGone = (windowId: string) => () => () => windowToasts.forget(windowId);
 
 	let settingsWindowId = $state<string>();
 	let settingsGear: HTMLElement | undefined;
@@ -115,9 +124,10 @@
 >
 	{#each model.windows as moduleWindow (moduleWindow.id)}
 		{@const rect = model.rectOf(moduleWindow)}
+		{@const showToast = windowToasts.showIn(moduleWindow.id)}
 		{@const title = windowTitle(moduleWindow)}
 		<section
-			class="absolute flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-900 shadow-xl data-front:border-secondary-600"
+			class="absolute flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-900 shadow-xl data-in-focus:border-secondary-600"
 			style:left="{rect.x}px"
 			style:top="{rect.y}px"
 			style:width="{rect.width}px"
@@ -125,7 +135,7 @@
 			style:z-index={moduleWindow.zIndex}
 			aria-label={title}
 			data-window-id={moduleWindow.id}
-			data-front={moduleWindow.id === model.frontId ? '' : undefined}
+			data-in-focus={moduleWindow.id === focusedId ? '' : undefined}
 			onpointerdowncapture={() => model.bringToFront(moduleWindow.id)}
 			onfocusin={() => model.bringToFront(moduleWindow.id)}
 			{@attach interactWindow({
@@ -135,6 +145,7 @@
 					model.resizeBy(moduleWindow.id, delta, snapWindows && !bypassSnap ? edges : undefined),
 				onEnd: () => model.endGesture(moduleWindow.id)
 			})}
+			{@attach forgetToastsWhenGone(moduleWindow.id)}
 		>
 			<div class="flex h-8 shrink-0 items-center bg-primary-800">
 				<div
@@ -154,8 +165,17 @@
 					</div>
 				{/if}
 			</div>
-			<div class="min-h-0 flex-1 overflow-hidden">
-				{@render content?.(moduleWindow, moduleWindow.id === focusedId, savesOf(moduleWindow))}
+			<div class="relative min-h-0 flex-1 overflow-hidden">
+				{@render content?.(
+					moduleWindow,
+					moduleWindow.id === focusedId,
+					showToast,
+					savesOf(moduleWindow)
+				)}
+				<ModuleToasts
+					toasts={windowToasts.in(moduleWindow.id)}
+					onclose={(toastId) => windowToasts.close(moduleWindow.id, toastId)}
+				/>
 			</div>
 		</section>
 	{/each}

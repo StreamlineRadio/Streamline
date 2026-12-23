@@ -224,7 +224,7 @@ export interface LibraryHost {
 	undoSortFolders(): Promise<unknown>;
 	/** Deletes the folder with its subfolders. Their songs stay in the library. */
 	deleteFolder(folderId: string): Promise<unknown>;
-	/** Loads the song into the deck. The host checks its file too. */
+	/** Loads the song into the deck the host picks. The host checks its file too. */
 	loadSong(songId: string): Promise<unknown>;
 	/**
 	 * Checks the files of the songs in the background. A song whose file can't be opened turns

@@ -32,7 +32,7 @@
 
 	const songFiles = [{ name: m.library_song_files(), extensions: SONG_EXTENSIONS }];
 
-	/** Inc 1 has one deck, so that is the one a song loads into. */
+	/** A song loads into the deck the host picks, so the Library names none. */
 	const host: LibraryHost = {
 		pickFiles: () => commands.pickFiles(songFiles, true),
 		pickFile: () => commands.pickFiles(songFiles, false),

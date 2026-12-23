@@ -74,7 +74,7 @@ describe('the library in the app', () => {
 		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
 	};
 
-	const deckState = () => storeState('deck', 'streamline:deck@1');
+	const deckState = () => storeState('deck-a', 'streamline:deck@1');
 	const imports = async () => {
 		const { imports: running } = await storeState('library', 'streamline:library@1');
 		return Array.isArray(running) ? running : [];
@@ -120,7 +120,7 @@ describe('the library in the app', () => {
 		);
 
 	const MENU_ITEMS = '[role="menu"] [role="menuitem"]';
-	const LIBRARY = '[aria-label="library"]';
+	const LIBRARY = '[data-window-id="library-a"]';
 	const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
 	const MESSAGES = `${LIBRARY} [role="status"]`;
 	const STATUS = `${LIBRARY} [data-library-status]`;
@@ -190,7 +190,7 @@ describe('the library in the app', () => {
 	const SELECTED = `${SONGS} button[aria-pressed="true"]`;
 	const LINE = `${LIBRARY} [data-drop-line]`;
 	const LIBRARY_TITLE = `${LIBRARY} [data-drag-handle]`;
-	const DECK_TITLE = '[aria-label="deck"] [data-drag-handle]';
+	const DECK_TITLE = '[data-window-id="deck-a"] [data-drag-handle]';
 
 	/** The titles of the first `count` songs of the list, as the host has them. */
 	const firstTitles = async (count: number) =>
@@ -491,7 +491,7 @@ describe('the library in the app', () => {
 		await doubleClickSong('Yesterday');
 
 		await waitUntil('the refusal', async () =>
-			(await texts(MESSAGES))[0]?.includes('The deck is playing')
+			(await texts(MESSAGES))[0]?.includes('Every deck is playing')
 		);
 		assert.deepEqual(await places(), before);
 		assert.equal((await deckState()).isPlaying, true);
@@ -1413,7 +1413,7 @@ describe('the library in the app', () => {
 	});
 
 	describe('folders', () => {
-		const LIBRARY_B = '[aria-label="library b"]';
+		const LIBRARY_B = '[data-window-id="library-b"]';
 		const SONGS_B = `${LIBRARY_B} ul[aria-label="Songs"] li`;
 		const DIALOG = '[role="dialog"]';
 		const tree = (libraryWindow: string) => `${libraryWindow} nav[aria-label="Folders"]`;

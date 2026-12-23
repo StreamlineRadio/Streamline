@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
-import { render, fireEvent } from '@testing-library/svelte';
+import { render, fireEvent, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import Toast from './Toast.svelte';
 
@@ -316,6 +316,153 @@ describe('Toast', () => {
 				durationMs: null
 			});
 			expect(withoutCountdown.container.querySelector('.toast-ring')).toBeNull();
+		});
+	});
+
+	describe('the compact form', () => {
+		const longText =
+			"Couldn't load Evening_Show_Opening_Jingle_Final_Master_2026-12-15_v22.flac: the file is not a song the app can read.";
+		const message = () => screen.getByText(longText);
+		const arrow = () => screen.queryByRole('button', { name: 'Show the whole message' });
+		const stripe = () => screen.getByRole('alert').querySelector('.bg-danger-500');
+
+		/** jsdom has no layout: the message is as tall as the lines it has, and shows `shownLines`. */
+		function layOut(lines: number, shownLines: number) {
+			vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(lines * 15);
+			vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(
+				Math.min(lines, shownLines) * 15
+			);
+		}
+
+		/** Calls back on every observe, as a ResizeObserver does once it starts. */
+		const resizeCallbacks: (() => void)[] = [];
+		class ResizeObserverStub {
+			#callback: () => void;
+			constructor(callback: () => void) {
+				this.#callback = callback;
+			}
+			observe() {
+				resizeCallbacks.push(this.#callback);
+				this.#callback();
+			}
+			unobserve() {}
+			disconnect() {}
+		}
+		const resize = async (lines: number) => {
+			layOut(lines, 2);
+			resizeCallbacks.forEach((callback) => callback());
+			await tick();
+		};
+
+		const renderCompact = (text = longText) =>
+			render(Toast, { message: text, type: 'error', onClose: vi.fn(), compact: true });
+
+		beforeEach(() => {
+			resizeCallbacks.length = 0;
+			vi.stubGlobal('ResizeObserver', ResizeObserverStub);
+		});
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+			vi.unstubAllGlobals();
+		});
+
+		it('shows at most 2 lines of small text', () => {
+			layOut(1, 2);
+			renderCompact();
+
+			expect(message()).toHaveClass('line-clamp-2');
+			expect(screen.getByRole('alert')).toHaveClass('text-xs');
+			expect(screen.getByRole('alert')).not.toHaveClass('text-sm');
+		});
+
+		it('has a border at the bottom only, without the stripe on the left', () => {
+			layOut(1, 2);
+			renderCompact();
+
+			expect(screen.getByRole('alert')).toHaveClass('border-b');
+			expect(screen.getByRole('alert')).not.toHaveClass('border');
+			expect(stripe()).toBeNull();
+		});
+
+		it('has no arrow while the whole message fits in its 2 lines', () => {
+			layOut(2, 2);
+			renderCompact();
+
+			expect(arrow()).toBeNull();
+		});
+
+		it('has an arrow when the 2 lines cut the message off', async () => {
+			layOut(4, 2);
+			renderCompact();
+			await tick();
+
+			expect(arrow()).toBeInTheDocument();
+			expect(arrow()).toHaveAttribute('aria-expanded', 'false');
+		});
+
+		it('looks again when the toast gets wider or narrower', async () => {
+			layOut(2, 2);
+			renderCompact();
+
+			await resize(3);
+			expect(arrow()).toBeInTheDocument();
+
+			await resize(2);
+			expect(arrow()).toBeNull();
+		});
+
+		it('opens the whole message with the arrow, and closes it again, and tells a screen reader', async () => {
+			layOut(4, 2);
+			renderCompact();
+			await tick();
+
+			await fireEvent.click(arrow()!);
+			expect(message()).not.toHaveClass('line-clamp-2');
+			expect(message()).toHaveClass('overflow-y-auto');
+			expect(arrow()).toHaveAttribute('aria-expanded', 'true');
+			expect(arrow()).toHaveAttribute('aria-controls', message().id);
+			expect(arrow()!.firstElementChild).toHaveClass('rotate-180');
+
+			await fireEvent.click(arrow()!);
+			expect(message()).toHaveClass('line-clamp-2');
+			expect(arrow()).toHaveAttribute('aria-expanded', 'false');
+			expect(arrow()!.firstElementChild).not.toHaveClass('rotate-180');
+		});
+
+		it('keeps the arrow while the message is open, which then has room for all of it', async () => {
+			layOut(4, 2);
+			renderCompact();
+			await tick();
+			await fireEvent.click(arrow()!);
+
+			layOut(4, 4);
+			resizeCallbacks.forEach((callback) => callback());
+			await tick();
+
+			expect(arrow()).toBeInTheDocument();
+		});
+
+		it('takes the keyboard focus on the arrow, a button that Enter and Space press', async () => {
+			layOut(4, 2);
+			renderCompact();
+			await tick();
+
+			arrow()!.focus();
+
+			expect(document.activeElement).toBe(arrow());
+			expect(arrow()).toHaveAttribute('type', 'button');
+		});
+
+		it('keeps the normal form as it was: no line limit and no arrow', async () => {
+			layOut(4, 2);
+			render(Toast, { message: longText, type: 'error', onClose: vi.fn() });
+			await tick();
+
+			expect(message()).not.toHaveClass('line-clamp-2');
+			expect(arrow()).toBeNull();
+			expect(screen.getByRole('alert')).toHaveClass('text-sm', 'rounded-lg', 'border', 'pl-4');
+			expect(stripe()).toHaveClass('w-1');
 		});
 	});
 

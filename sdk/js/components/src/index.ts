@@ -13,7 +13,9 @@ export {
 	type HealthProblemKind
 } from './StatusBar.svelte';
 export { default as Toast } from './Toast.svelte';
-export { default as ToastContainer, type ToastItem } from './ToastContainer.svelte';
+export { default as ToastStack } from './ToastStack.svelte';
+export { elementUnderToasts } from './element-under-toasts';
+export type { ModuleToast, ShowToast } from './module-toast';
 export { default as BitrateField } from './forms/BitrateField.svelte';
 export { default as ComboField } from './forms/ComboField.svelte';
 export { default as FilenameField } from './forms/FilenameField.svelte';

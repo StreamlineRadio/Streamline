@@ -1,6 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import { SvelteMap } from 'svelte/reactivity';
+	import { onMount, untrack } from 'svelte';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import {
 		faGear,
@@ -11,85 +10,69 @@
 		faTrashCan,
 		faTriangleExclamation
 	} from '@fortawesome/free-solid-svg-icons';
-	import { IconButton, MasterLevel, Modal } from '@streamline/components';
+	import { IconButton, MasterLevel, Modal, type ShowToast } from '@streamline/components';
 	import EncoderModal from './EncoderModal.svelte';
+	import type { EncodersState } from './encoders-state.svelte';
 	import { droppedSeconds, formatBytes, formatDuration, formatSeconds } from './format';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
-	import {
-		isEncoderError,
-		type EncoderStatus,
-		type EncodersHost,
-		type SavedEncoder
-	} from './types';
-	import { failureText, startErrorText, stateText } from './words';
+	import type { EncoderStatus, SavedEncoder } from './types';
+	import { failureText, stateText } from './words';
 
-	const { host }: { host: EncodersHost } = $props();
+	/** `encodersState` is the same object in every Encoders window, so they all show the same. */
+	const { encodersState, showToast }: { encodersState: EncodersState; showToast: ShowToast } =
+		$props();
+	const host = $derived(encodersState.host);
 
-	let encoders = $state<SavedEncoder[]>([]);
 	/** The encoder the modal edits, or `null` to add one. Undefined while it is closed. */
 	let editing = $state<SavedEncoder | null | undefined>(undefined);
 	let deleting = $state<SavedEncoder | undefined>(undefined);
-	const startErrors = new SvelteMap<string, string>();
 	const locale = getLocale();
 
 	const isActive = (status: EncoderStatus | undefined) =>
 		status?.state === 'connecting' || status?.state === 'live' || status?.state === 'reconnecting';
 	const liveCount = $derived(
-		encoders.filter((encoder) => host.status(encoder.encoderId)?.state === 'live').length
+		encodersState.encoders.filter((encoder) => host.status(encoder.encoderId)?.state === 'live')
+			.length
 	);
 
-	async function reload() {
-		try {
-			encoders = await host.list();
-		} catch (err) {
-			console.warn('cannot list the encoders', err);
-		}
-	}
+	onMount(() => encodersState.reload());
 
-	onMount(reload);
-
-	async function start(encoder: SavedEncoder) {
-		startErrors.delete(encoder.encoderId);
-		try {
-			await host.start($state.snapshot(encoder));
-		} catch (err) {
-			const text = isEncoderError(err) ? startErrorText(err) : m.encoders_start_failed();
-			startErrors.set(encoder.encoderId, text);
-		}
-	}
+	// Another window deleted what this one edits or asks to delete. Only the edit says so: nothing
+	// was lost with the question.
+	$effect(() => {
+		const listed = new Set(encodersState.encoders.map((encoder) => encoder.encoderId));
+		untrack(() => {
+			if (editing && !listed.has(editing.encoderId)) {
+				showToast({ kind: 'warning', text: m.encoders_edit_deleted({ name: editing.name }) });
+				editing = undefined;
+			}
+			if (deleting && !listed.has(deleting.encoderId)) deleting = undefined;
+		});
+	});
 
 	async function toggle(encoder: SavedEncoder) {
-		if (isActive(host.status(encoder.encoderId))) {
-			startErrors.delete(encoder.encoderId);
-			await host.stop(encoder.encoderId).catch((err) => console.warn('cannot stop', err));
-			return;
-		}
-		await start(encoder);
+		if (isActive(host.status(encoder.encoderId))) await encodersState.stop(encoder.encoderId);
+		else await encodersState.start(encoder);
 	}
 
 	/** Starting an id that runs replaces its stream, so a saved edit takes effect right away. */
 	async function restartIfActive(encoder: SavedEncoder) {
-		if (isActive(host.status(encoder.encoderId))) await start(encoder);
+		if (isActive(host.status(encoder.encoderId))) await encodersState.start(encoder);
 	}
 
 	async function confirmDelete(encoder: SavedEncoder) {
 		deleting = undefined;
-		try {
-			await host.remove(encoder.encoderId);
-		} catch (err) {
-			console.warn('cannot delete the encoder', err);
-		}
-		await reload();
+		await encodersState.remove(encoder.encoderId);
 	}
 
 	function closeModal() {
 		editing = undefined;
-		reload();
+		encodersState.reload();
 	}
 
 	function errorText(encoder: SavedEncoder, status: EncoderStatus | undefined) {
-		const startError = startErrors.get(encoder.encoderId);
+		const startError = encodersState.startErrors.get(encoder.encoderId);
 		if (startError) return startError;
 		if (status?.lastError && (status.state === 'failed' || status.state === 'reconnecting')) {
 			return failureText(status.lastError, status.state === 'reconnecting' && status.hasBeenLive);
@@ -141,7 +124,7 @@
 	</div>
 
 	<ul class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-2">
-		{#each encoders as encoder (encoder.encoderId)}
+		{#each encodersState.encoders as encoder (encoder.encoderId)}
 			{@const status = host.status(encoder.encoderId)}
 			{@const active = isActive(status)}
 			{@const error = errorText(encoder, status)}

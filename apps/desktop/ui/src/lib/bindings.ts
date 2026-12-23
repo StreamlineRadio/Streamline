@@ -31,26 +31,28 @@ export const commands = {
 	 */
 	encoderDelete: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_delete", { encoderId }, options),
 	/**
-	 * Loads the library song with this id. It waits at its start. A deck that is playing refuses the
-	 * load with `Playing`, so a song that is on air is never cut by accident. The file of the song
-	 * is checked too, so the Library shows it as missing when it is gone.
+	 * Loads the library song with this id into the deck the Library picks: the first empty one, else
+	 * the first one that isn't playing, letters first. It waits at its start. When every deck plays,
+	 * the load is refused with `Playing`, so a song that is on air is never cut by accident. The file
+	 * of the song is checked too, so the Library shows it as missing when it is gone.
 	 */
 	deckLoad: (songId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load", { songId }, options),
 	/**
-	 * Loads a file the user dropped on a window, like `deck_load` does a library song. With
-	 * `play_now`, the new song plays as soon as it is ready, and a deck that is playing doesn't
-	 * refuse: its song plays until then. If the new one fails to load, the deck keeps what it had.
+	 * Loads a file the user dropped on a Deck window into its deck, like `deck_load` does a library
+	 * song. With `play_now`, the new song plays as soon as it is ready, and a deck that is playing
+	 * doesn't refuse: its song plays until then. If the new one fails to load, the deck keeps what it
+	 * had.
 	 */
-	deckLoadFile: (path: string, playNow: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load_file", { path, playNow }, options),
+	deckLoadFile: (deckId: string, path: string, playNow: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load_file", { deckId, path, playNow }, options),
 	/** Plays the song. While a song loads, it plays once it is ready. */
-	deckPlay: (options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_play", undefined, options),
-	deckPause: (options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_pause", undefined, options),
+	deckPlay: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_play", { deckId }, options),
+	deckPause: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_pause", { deckId }, options),
 	/** Moves to `seconds` into the song, exactly. Past the end, the song ends. */
-	deckSeek: (seconds: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_seek", { seconds }, options),
+	deckSeek: (deckId: string, seconds: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_seek", { deckId, seconds }, options),
 	/** Linear gain, from 0 to 1.4125 (+3 dB). 1 is 0 dB. */
-	deckSetVolume: (volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_set_volume", { volume }, options),
+	deckSetVolume: (deckId: string, volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_set_volume", { deckId, volume }, options),
 	/** Fades the playing song out over `duration_ms`, then empties the deck. */
-	deckFadeOut: (durationMs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_fade_out", { durationMs }, options),
+	deckFadeOut: (deckId: string, durationMs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_fade_out", { deckId, durationMs }, options),
 	/**
 	 * Starts the stream of `config`, in place of a running one with the same encoder id. A stream
 	 * that the server refuses for good (a wrong password, a forbidden source, no such mount), or
@@ -67,7 +69,11 @@ export const commands = {
 	 * with the first-run layout. `null` when no layout is active.
 	 */
 	layoutActive: (options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_active", undefined, options),
-	/** Saves the layout and replaces its module windows. An active layout becomes the active one. */
+	/**
+	 * Saves the layout and replaces its module windows. An active layout becomes the active one.
+	 * The decks follow the layout that is active then, also after a failed save, which can leave
+	 * either layout active.
+	 */
 	layoutSave: (layout: Layout, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
 	/**
 	 * Changes one module window of the active layout, such as its position, size or settings. The
@@ -206,8 +212,8 @@ export const commands = {
 	libraryLocate: (folderId: string, entryId: LibraryId, path: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("library_locate", { folderId, entryId, path }, options),
 	/**
 	 * "Delete from device": deletes the files of the items, to the system's trash or for good, and
-	 * takes the items whose file is deleted out of the library. An item in the deck, or loading into
-	 * it, keeps its file. Ids that are not items any more are skipped.
+	 * takes the items whose file is deleted out of the library. An item in one of the decks, or loading
+	 * into one, keeps its file. Ids that are not items any more are skipped.
 	 */
 	libraryDeleteFromDevice: (items: LibraryDeleteItems, permanently: boolean, options?: InvokeOptions) => __TAURI_INVOKE<DeleteOutcome>("library_delete_from_device", { items, permanently }, options),
 	/**
@@ -340,11 +346,16 @@ export type ConfigField = "kind" | "format" | "bitrateKbps" | "sampleRate" | "ch
 export type DeckError = 
 /**  The app runs without an audio engine, so it has no deck. */
 { kind: "noEngine" } | 
+/**  No Deck window of the active layout has this id, or the layout has no Deck window. */
+{ kind: "noDeck" } | 
 /**  No song in the library has this id. */
 { kind: "unknownSong" } | 
 /**  The path is not one of the files the user last dropped on a window. */
 { kind: "notDropped" } | 
-/**  The deck is playing, and a load would cut the song that is on air. */
+/**
+ *  The deck is playing, and a load would cut the song that is on air. For a library song: every
+ *  deck is.
+ */
 { kind: "playing" } | { kind: "invalid"; message: string } | { kind: "db"; message: string } | 
 /**  The work stopped on a bug, such as a decoder that panicked. */
 { kind: "failed"; message: string };
@@ -364,7 +375,7 @@ export type DeleteOutcome = {
 
 /**  Why the file of an item was not deleted. */
 export type DeleteProblem = 
-/**  The item is in the deck, or loading into it. */
+/**  The item is in a deck, or loading into one. */
 "inDeck" | 
 /**  There is no file to delete any more. */
 "gone" | 
@@ -795,8 +806,9 @@ export type ModuleInstance = {
 	id: string,
 	moduleId: string,
 	/**
-	 *  The title the user or an imported layout gave the window. Empty when it has none: the
-	 *  window then shows the name of its module, in the language of the app.
+	 *  The title the user or an imported layout gave the window, or the letter of a deck. The
+	 *  window shows it after the name of its module, in the language of the app. Empty when it
+	 *  has none: the window then shows that name only.
 	 */
 	title: string,
 	x: number,

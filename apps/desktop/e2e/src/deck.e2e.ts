@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { mkdir, open, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
@@ -18,6 +19,7 @@ const DECK_INTERFACE = 'streamline:deck@1';
 const SONG_SECONDS = 30;
 const FADE_OUT_SECONDS = 3;
 const SEEK_BAR = 'input[aria-label="Position in the song"]';
+const DECK_TITLE_BAR = '[data-window-id="deck-a"] [data-drag-handle]';
 /** The values WebDriver gives these keys. */
 const KEYS = {
 	left: '\uE012',
@@ -55,7 +57,7 @@ describe('the deck in the app', () => {
 			? entries.find(
 					(candidate) =>
 						isRecord(candidate) &&
-						candidate.instance === 'deck' &&
+						candidate.instance === 'deck-a' &&
 						candidate.interface === DECK_INTERFACE
 				)
 			: undefined;
@@ -72,7 +74,10 @@ describe('the deck in the app', () => {
 
 	/** `playNow` is what a drop with Shift held asks for. */
 	const loadFile = (song: string, playNow: boolean) =>
-		app.inspect.call('rpc', { command: 'deck_load_file', args: { path: song, playNow } });
+		app.inspect.call('rpc', {
+			command: 'deck_load_file',
+			args: { deckId: 'deck-a', path: song, playNow }
+		});
 
 	const currentTitle = async () => {
 		const { currentSong } = await deckState();
@@ -125,7 +130,7 @@ describe('the deck in the app', () => {
 							{
 								id: 'deck-a',
 								moduleId: 'deck',
-								title: 'Deck',
+								title: 'A',
 								x: 40,
 								y: 40,
 								width: 420,
@@ -379,13 +384,16 @@ describe('the deck in the app', () => {
 	describe('the arrow keys on the seek bar', () => {
 		const position = async () => Number((await deckState()).position);
 
-		/** Presses the key on the seek bar, and waits until the deck has gone to `expected`. */
-		const pressAndWaitFor = async (key: string, expected: number) => {
-			await app.ui.type(SEEK_BAR, key);
-			await waitUntil(
+		const waitForPosition = (expected: number) =>
+			waitUntil(
 				`the deck to be at ${expected} s`,
 				async () => Math.abs((await position()) - expected) < SEEK_TOLERANCE
 			);
+
+		/** Presses the key on the seek bar, and waits until the deck has gone to `expected`. */
+		const pressAndWaitFor = async (key: string, expected: number) => {
+			await app.ui.type(SEEK_BAR, key);
+			await waitForPosition(expected);
 		};
 
 		before(async () => {
@@ -427,6 +435,64 @@ describe('the deck in the app', () => {
 				{ type: 'range', min: '0', max: KEY_SEEK_SONG_SECONDS }
 			);
 			assert.ok(Math.abs(Number(slider.value) - KEY_SEEK_SECONDS) < SEEK_TOLERANCE);
+		});
+
+		it('seeks with the arrow keys after a click on the title bar of the deck', async () => {
+			const before = await position();
+
+			await app.ui.click(DECK_TITLE_BAR);
+			assert.equal(
+				await app.ui.executeScript<boolean>(
+					'return document.activeElement === document.querySelector(arguments[0])',
+					SEEK_BAR
+				),
+				false,
+				'the seek bar no longer has the focus'
+			);
+			await app.ui.press(KEYS.right);
+			await waitForPosition(before + KEY_SEEK_SECONDS);
+			await app.ui.press(KEYS.left);
+			await waitForPosition(before);
+		});
+
+		it('loses its border and its keys after a click on the background, and nothing moves', async () => {
+			/** The border of the deck window, and the place of it and of everything in it. */
+			const deckWindow = () =>
+				app.ui.executeScript<{ border: string; places: string[] }>(
+					`const section = document.querySelector('[data-window-id="deck-a"]');
+					const place = (element) => {
+						const { x, y, width, height } = element.getBoundingClientRect();
+						return [x, y, width, height].join(',');
+					};
+					return {
+						border: getComputedStyle(section).borderTopColor,
+						places: [section, ...section.querySelectorAll('*')].map(place)
+					};`
+				);
+			const background = await app.ui.executeScript<{ x: number; y: number; isWindow: boolean }>(
+				`const { right, bottom } = document.querySelector('main').getBoundingClientRect();
+				const x = right - 20;
+				const y = bottom - 20;
+				return { x, y, isWindow: document.elementFromPoint(x, y)?.closest('[data-window-id]') != null };`
+			);
+			assert.equal(background.isWindow, false, 'the point is on the background');
+
+			await app.ui.click(DECK_TITLE_BAR);
+			const inFocus = await deckWindow();
+			await app.ui.clickAt(background);
+			await waitUntil(
+				'the border of a window out of focus',
+				async () => (await deckWindow()).border !== inFocus.border
+			);
+
+			const before = await position();
+			await app.ui.press(KEYS.right);
+			await new Promise((resolve) => setTimeout(resolve, SEEK_PLAYING_TIMEOUT_MS / 4));
+			assert.equal(await position(), before, 'Right did not seek');
+			assert.deepEqual((await deckWindow()).places, inFocus.places);
+
+			await app.ui.click(DECK_TITLE_BAR);
+			assert.equal((await deckWindow()).border, inFocus.border);
 		});
 
 		it('keeps a playing deck playing after the seek', async () => {
@@ -485,5 +551,556 @@ describe('the deck in the app', () => {
 				await pressAndWaitFor(chord(KEYS.alt, KEYS.left), 0);
 			});
 		});
+	});
+});
+
+describe('the messages in the deck window', () => {
+	let app: RunningApp;
+	let steady: string;
+	let other: string;
+	let empty: string;
+
+	type Place = { x: number; y: number; width: number; height: number };
+	const TOAST = '[data-module-toasts] [role="alert"]';
+	const REFUSED = /The deck is playing, so it won't load another song/;
+
+	const deckState = async (): Promise<Record<string, unknown>> => {
+		const entries = await app.inspect.call<unknown>('store_dump');
+		const entry = Array.isArray(entries)
+			? entries.find(
+					(candidate) =>
+						isRecord(candidate) &&
+						candidate.instance === 'deck-a' &&
+						candidate.interface === DECK_INTERFACE
+				)
+			: undefined;
+		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
+	};
+
+	const currentTitle = async () => {
+		const { currentSong } = await deckState();
+		return isRecord(currentSong) ? currentSong.title : null;
+	};
+
+	const loadFile = (song: string, playNow: boolean) =>
+		app.inspect.call('rpc', {
+			command: 'deck_load_file',
+			args: { deckId: 'deck-a', path: song, playNow }
+		});
+
+	/** A drop of `song` the deck window hears of, at `at` in the page. */
+	const dropAt = (song: string, at: { x: number; y: number }, shift = false) =>
+		app.inspect.call('drop_files', { paths: [song], at: { ...at, shift } });
+
+	const toastText = () =>
+		app.ui.executeScript<string>(
+			'return document.querySelector(arguments[0])?.textContent ?? ""',
+			TOAST
+		);
+
+	/** How many messages show while none comes in, moves or leaves, and nothing while one does. */
+	const toastsAtRest = () =>
+		app.ui.executeScript<number | null>(
+			`const toasts = [...document.querySelectorAll('[data-module-toasts] [data-toast-id]')];
+			if (toasts.some((toast) => toast.getAnimations().length > 0)) return null;
+			return toasts.filter((toast) => getComputedStyle(toast).visibility === 'visible').length;`
+		);
+
+	/** Waits until the message shows, and has slid in all the way, so its buttons are in the window. */
+	const waitForToast = (expected: RegExp) =>
+		waitUntil(`the message ${expected}`, async () => {
+			const inPlace = await app.ui.executeScript<boolean>(
+				`const toast = document.querySelector(arguments[0]);
+				const layer = toast?.closest('[data-module-toasts]');
+				return toast !== null && toast.getBoundingClientRect().x === layer.getBoundingClientRect().x;`,
+				TOAST
+			);
+			return inPlace && (await toastsAtRest()) !== null && expected.test(await toastText());
+		});
+
+	const waitForNoToast = () =>
+		waitUntil('no message', async () => (await toastText()) === '', STATE_TIMEOUT_MS);
+
+	/** The "+1" under the messages, for those that have no room to show yet. */
+	const waitingCount = () =>
+		app.ui.executeScript<string>(
+			`return document.querySelector('[data-module-toasts] [role="presentation"] > span > [aria-hidden="true"]')?.textContent ?? '';`
+		);
+
+	const shownToasts = () =>
+		app.ui.executeScript<number>('return document.querySelectorAll(arguments[0]).length', TOAST);
+
+	const place = (selector: string) =>
+		app.ui.executeScript<Place>(
+			`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
+			return { x, y, width, height };`,
+			selector
+		);
+
+	const middleOf = async (selector: string) => {
+		const { x, y, width, height } = await place(selector);
+		return { x: x + width / 2, y: y + height / 2 };
+	};
+
+	/** Where the title and every control of the deck are, and how big. */
+	const deckPlaces = () =>
+		app.ui.executeScript<Record<string, Place>>(
+			`const deck = document.querySelector('[data-deck-window]');
+			const place = (selector) => {
+				const { x, y, width, height } = deck.querySelector(selector).getBoundingClientRect();
+				return { x, y, width, height };
+			};
+			return {
+				title: place('[data-testid="deck-title"]'),
+				loadingLine: place('[data-testid="deck-loading-next"]'),
+				position: place('[data-testid="deck-position"]'),
+				duration: place('[data-testid="deck-duration"]'),
+				remaining: place('[data-testid="deck-remaining"]'),
+				play: place('button[title="Play"], button[title="Pause"]'),
+				fadeOut: place('button[title="Fade out"]'),
+				slider: place('input[aria-label="Position in the song"]'),
+				volume: place('input[aria-label="Volume"]'),
+				meter: place('[data-channel="0"]')
+			};`
+		);
+
+	const clickButton = async (title: string) => {
+		const button = `button[title="${title}"]:enabled`;
+		await waitUntil(`the ${title} button`, () =>
+			app.ui.executeScript<boolean>('return document.querySelector(arguments[0]) !== null', button)
+		);
+		await app.ui.click(button);
+	};
+
+	const play = async () => {
+		await clickButton('Play');
+		await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);
+	};
+
+	const pause = async () => {
+		await clickButton('Pause');
+		await waitUntil('the deck to pause', async () => (await deckState()).isPlaying === false);
+	};
+
+	/** Shows the deck in a window of `width` x `height`, title bar included, with a paused song. */
+	const showDeck = async (width: number, height: number) => {
+		await app.inspect.call('rpc', {
+			command: 'layout_save',
+			args: {
+				layout: {
+					id: 'main',
+					name: 'Main',
+					isActive: true,
+					createdAt: 0,
+					updatedAt: 0,
+					instances: [
+						{
+							id: 'deck-a',
+							moduleId: 'deck',
+							title: 'A',
+							x: 40,
+							y: 40,
+							width,
+							height,
+							zIndex: 1,
+							minimized: false,
+							settingsJson: '{}'
+						}
+					]
+				}
+			}
+		});
+		await app.ui.executeScript('window.beforeReload = true; location.reload(); return null;');
+		await waitUntil(
+			'the deck window',
+			() =>
+				app.ui.executeScript<boolean>(
+					`return window.beforeReload === undefined &&
+						document.querySelector('[data-testid="deck-duration"]') !== null`
+				),
+			SHELL_TIMEOUT_MS
+		);
+		if ((await deckState()).isPlaying === true) await pause();
+		await app.inspect.call('drop_files', { paths: [steady] });
+		await loadFile(steady, false);
+		await waitUntil('the steady song', async () => {
+			const { isReady } = await deckState();
+			return isReady === true && (await currentTitle()) === 'steady';
+		});
+	};
+
+	const LOADING_LINE = '[data-testid="deck-loading-next"]';
+	const isWindows = process.platform === 'win32' && 'a file that hangs is a named pipe here';
+
+	/** A dropped file whose load hangs: a named pipe that nothing writes to. */
+	const hangingFile = async () => {
+		const hung = path.join(app.dataDir, 'hung.wav');
+		await rm(hung, { force: true });
+		await promisify(execFile)('mkfifo', [hung]);
+		await app.inspect.call('drop_files', { paths: [hung] });
+		return hung;
+	};
+
+	/**
+	 * Opens the pipe for writing until the load is over. Each open lets the read that waits for one
+	 * go on, to the end of the empty pipe: first that of the tags, then that of the audio.
+	 */
+	const endTheHang = (hung: string) =>
+		waitUntil('the load to end', async () => {
+			// Fails while nothing reads the pipe.
+			await open(hung, constants.O_WRONLY | constants.O_NONBLOCK).then(
+				(writer) => writer.close(),
+				() => {}
+			);
+			return (await deckState()).loadingFile === null;
+		});
+
+	/** WebDriver reads the text of an element in a deck window as empty, so it is read here. */
+	const textOf = (selector: string) =>
+		app.ui.executeScript<string>(
+			'return document.querySelector(arguments[0]).textContent.trim()',
+			selector
+		);
+
+	/** Whether the spinner turns in the line, within the height the line has. */
+	const spinsWithin = (selector: string) =>
+		app.ui.executeScript<boolean>(
+			`const line = document.querySelector(arguments[0]);
+			const spinner = line.querySelector('[data-testid="deck-spinner"]');
+			if (spinner === null) return false;
+			const outer = line.getBoundingClientRect();
+			const inner = spinner.getBoundingClientRect();
+			return inner.height > 0 && inner.top >= outer.top && inner.bottom <= outer.bottom;`,
+			selector
+		);
+
+	/** Whether the element is in sight: nothing covers its middle, and no scroll hides it. */
+	const isInSight = (selector: string) =>
+		app.ui.executeScript<boolean>(
+			`const element = document.querySelector(arguments[0]);
+			const { x, y, width, height } = element.getBoundingClientRect();
+			return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));`,
+			selector
+		);
+
+	const dismissTheMessage = async () => {
+		await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
+		await waitForNoToast();
+	};
+
+	/** The refusal of a drop on the playing deck: the longest message the deck has. */
+	const refuseADrop = async () => {
+		await play();
+		await dropAt(other, await middleOf('[data-testid="deck-duration"]'));
+		await waitForToast(REFUSED);
+	};
+
+	before(
+		async () => {
+			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null' } });
+			await waitUntil(
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
+				SHELL_TIMEOUT_MS
+			);
+			steady = path.join(app.dataDir, 'steady.wav');
+			other = path.join(app.dataDir, 'other.wav');
+			empty = path.join(app.dataDir, 'empty.mp3');
+			await writeFile(steady, silentWav(LONG_SONG_SECONDS));
+			await writeFile(other, silentWav(LONG_SONG_SECONDS));
+			await writeFile(empty, '');
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+	});
+
+	const SIZES = [
+		[480, 208],
+		[240, 224],
+		[200, 150]
+	];
+
+	for (const [width, height] of SIZES) {
+		it(`moves no control of the deck when a failed load or a refusal comes and goes, at ${width}x${height}`, async () => {
+			await showDeck(width, height);
+			const before = await deckPlaces();
+
+			await app.inspect.call('drop_files', { paths: [empty] });
+			await loadFile(empty, false);
+			await waitForToast(/empty\.mp3/);
+			assert.deepEqual(await deckPlaces(), before, 'while the failed load shows');
+			await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
+			await waitForNoToast();
+			assert.deepEqual(await deckPlaces(), before, 'after the failed load');
+
+			await refuseADrop();
+			assert.deepEqual(await deckPlaces(), before, 'while the refusal shows');
+			const timesTop = await app.ui.executeScript<number>(
+				`return document.querySelector('[data-testid="deck-position"]').parentElement.parentElement.getBoundingClientRect().y;`
+			);
+			const toast = await place(TOAST);
+			assert.ok(toast.y + toast.height <= timesTop, 'the message covers the times');
+			await dropAt(other, await middleOf('[data-testid="deck-duration"]'), true);
+			await waitForNoToast();
+			await waitUntil('the other song', async () => (await currentTitle()) === 'other');
+			assert.deepEqual(await deckPlaces(), before, 'after the refusal');
+			await pause();
+		});
+	}
+
+	for (const [width, height] of SIZES) {
+		it(
+			`says on a line of its own that the next file loads, and moves no control, at ${width}x${height}`,
+			{ skip: isWindows },
+			async () => {
+				await showDeck(width, height);
+				const before = await deckPlaces();
+				const hung = await hangingFile();
+
+				await loadFile(hung, false);
+				await waitUntil(
+					'the line',
+					async () => (await textOf(LOADING_LINE)) === 'Loading next: hung.wav'
+				);
+				// At 200x150 the deck has no room left for the line, which folds to nothing.
+				assert.equal(await isInSight(LOADING_LINE), height > 150, 'where the line is');
+				assert.equal(await spinsWithin(LOADING_LINE), height > 150, 'where the spinner is');
+				assert.equal(await currentTitle(), 'steady');
+				assert.deepEqual(await deckPlaces(), before, 'while the next file loads');
+
+				await endTheHang(hung);
+				await waitForToast(/hung\.wav/);
+				assert.equal(await textOf(LOADING_LINE), '');
+				assert.deepEqual(await deckPlaces(), before, 'after the load failed');
+				await dismissTheMessage();
+			}
+		);
+	}
+
+	it(
+		'says on an empty deck which file it loads where the title comes, and moves nothing',
+		{ skip: isWindows },
+		async () => {
+			await showDeck(480, 208);
+			await play();
+			await clickButton('Fade out');
+			await waitUntil('the empty deck', async () => (await currentTitle()) === null);
+			const before = await deckPlaces();
+			const hung = await hangingFile();
+
+			await loadFile(hung, false);
+			const title = '[data-testid="deck-title"]';
+			await waitUntil('the title', async () => (await textOf(title)) === 'Loading hung.wav');
+			assert.ok(await spinsWithin(title), 'the spinner turns within the title');
+			assert.deepEqual(await deckPlaces(), before, 'while the file loads');
+
+			await endTheHang(hung);
+			await waitForToast(/hung\.wav/);
+			assert.equal(await textOf(title), 'Drop a song here');
+			assert.deepEqual(await deckPlaces(), before, 'after the load failed');
+			await dismissTheMessage();
+		}
+	);
+
+	it('keeps Play and the slider usable at 240x224 while a long message shows', async () => {
+		await showDeck(240, 224);
+		await refuseADrop();
+
+		await app.ui.click('button[title="Pause"]');
+		await waitUntil('the deck to pause', async () => (await deckState()).isPlaying === false);
+		const slider = await place('input[aria-label="Position in the song"]');
+		await app.ui.clickAt({ x: slider.x + slider.width * 0.75, y: slider.y + slider.height / 2 });
+
+		await waitUntil('the seek', async () => Number((await deckState()).position) > 30);
+		assert.match(await toastText(), REFUSED, 'the message went before the controls were used');
+	});
+
+	it('opens a long message in full with its arrow at 240x224, and nothing under it moves', async () => {
+		await showDeck(240, 224);
+		await refuseADrop();
+		const before = await deckPlaces();
+		const closed = await place(TOAST);
+		const arrow = `${TOAST} button[aria-label="Show the whole message"]`;
+
+		await app.ui.click(arrow);
+
+		await waitUntil('the message to open', async () => (await place(TOAST)).height > closed.height);
+		const message = await app.ui.executeScript<{ cutOff: boolean; expanded: string }>(
+			`const toast = document.querySelector(arguments[0]);
+			const button = toast.querySelector('button[aria-expanded]');
+			const text = document.getElementById(button.getAttribute('aria-controls'));
+			return {
+				cutOff: text.scrollHeight > text.clientHeight + 1,
+				expanded: button.getAttribute('aria-expanded')
+			};`,
+			TOAST
+		);
+		assert.deepEqual(message, { cutOff: false, expanded: 'true' });
+		assert.deepEqual(await deckPlaces(), before);
+		await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
+		await waitForNoToast();
+		await pause();
+	});
+
+	it('counts a message for each of two broken files, and closes both once a good song gets in', async () => {
+		await showDeck(240, 224);
+		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
+
+		await dropAt(empty, onTheDeck);
+		await waitForToast(/empty\.mp3/);
+		await dropAt(empty, onTheDeck);
+
+		await waitUntil(
+			'the second message to be counted',
+			async () => (await waitingCount()) === '+1'
+		);
+		assert.equal(await shownToasts(), 1);
+
+		await dropAt(other, onTheDeck);
+
+		await waitUntil('the other song', async () => (await currentTitle()) === 'other');
+		await waitForNoToast();
+		assert.equal(await waitingCount(), '');
+	});
+
+	it('closes up at once when the X closes a message, so the next press closes the one that moved there', async () => {
+		await showDeck(480, 320);
+		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
+		const offTheMessages = await middleOf('input[aria-label="Volume"]');
+		for (let drop = 0; drop < 3; drop++) await dropAt(empty, onTheDeck);
+		await waitUntil('the third message to be counted', async () => (await waitingCount()) === '+1');
+		await waitForToast(/empty\.mp3/);
+		const onTheX = await middleOf(`${TOAST} button[aria-label="Dismiss"]`);
+		/** Whether the countdown under the pointer holds, as it does on a hover. */
+		const holdsUnderThePointer = () =>
+			app.ui.executeScript<boolean>(
+				`const toast = document.elementFromPoint(arguments[0], arguments[1])?.closest('[role="alert"]');
+				return toast?.querySelector('.toast-ring')?.style.animationPlayState === 'paused';`,
+				onTheX.x,
+				onTheX.y
+			);
+		const showsAtRest = (count: number) =>
+			waitUntil(`${count} messages at rest`, async () => (await toastsAtRest()) === count);
+		const showsTwo = () => showsAtRest(2);
+
+		// The second press comes while the messages still slide into their new places.
+		await app.ui.doubleClick(onTheX);
+
+		await showsAtRest(1);
+		assert.equal(await waitingCount(), '');
+		await waitUntil('the countdown of the message that moved there to hold', holdsUnderThePointer);
+
+		// The bottom message goes from under the pointer, so the page hears no pointer leave.
+		await app.ui.movePointer(offTheMessages);
+		await dropAt(empty, onTheDeck);
+		await showsTwo();
+		await app.ui.clickAt(
+			await app.ui.executeScript<{ x: number; y: number }>(
+				`const button = document.querySelectorAll('[data-module-toasts] button[aria-label="Dismiss"]')[1];
+				const { x, y, width, height } = button.getBoundingClientRect();
+				return { x: x + width / 2, y: y + height / 2 };`
+			)
+		);
+		await waitUntil('one message', async () => (await shownToasts()) === 1);
+		await app.ui.movePointer(offTheMessages);
+		await dropAt(empty, onTheDeck);
+		await showsTwo();
+		assert.equal(await waitingCount(), '');
+
+		// The second press is held while the message that moves there is still on its way.
+		await app.ui.movePointer(onTheX);
+		await app.ui.clickAt(onTheX);
+		await app.ui.drag(onTheX, onTheX);
+		await waitForNoToast();
+	});
+
+	it('shows the whole of a message that slides up into the place of a closed one', async () => {
+		const long = path.join(app.dataDir, `${'a-very-long-name-'.repeat(6)}.mp3`);
+		await writeFile(long, '');
+		/** Closes the top message, and tells whether the lowest one is painted whole right after. */
+		const lowestIsWholeAfterClosingTheTop = async () => {
+			await waitUntil('the messages at rest', async () => (await toastsAtRest()) !== null);
+			// It is then still painted where it was, and what is cut off cannot be hit.
+			return app.ui.executeScript<boolean>(
+				`const toasts = document.querySelectorAll('[data-module-toasts] [data-toast-id]');
+				const lowest = toasts[toasts.length - 1];
+				toasts[0].querySelector('button[aria-label="Dismiss"]').click();
+				return new Promise((resolve) => setTimeout(() => {
+					const { x, bottom, width } = lowest.getBoundingClientRect();
+					const hit = document.elementFromPoint(x + width / 2, bottom - 2);
+					resolve(hit?.closest('[data-toast-id]') === lowest);
+				}));`
+			);
+		};
+
+		await showDeck(480, 320);
+		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
+		for (let drop = 0; drop < 2; drop++) await dropAt(empty, onTheDeck);
+		await waitUntil('two messages', async () => (await shownToasts()) === 2);
+		assert.ok(await lowestIsWholeAfterClosingTheTop(), 'the sliding message is cut off');
+
+		// Under an opened message the stack can scroll, which cuts off what reaches past it.
+		await showDeck(240, 440);
+		const onTheNarrowDeck = await middleOf('[data-testid="deck-duration"]');
+		for (const file of [empty, long, empty]) await dropAt(file, onTheNarrowDeck);
+		await waitUntil('three messages', async () => (await shownToasts()) === 3);
+		await waitUntil('the arrow', async () =>
+			app.ui.executeScript<boolean>(
+				`const arrow = document.querySelector('[data-module-toasts] [aria-expanded]');
+				arrow?.click();
+				return arrow !== null;`
+			)
+		);
+		assert.ok(await lowestIsWholeAfterClosingTheTop(), 'it is cut off under an opened one');
+	});
+
+	it('closes the messages for a load that reads the same as the song in the deck', async () => {
+		await showDeck(480, 208);
+		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
+		const intros = ['a', 'b'].map((folder) => path.join(app.dataDir, folder, 'intro.wav'));
+		for (const intro of intros) {
+			await mkdir(path.dirname(intro));
+			await writeFile(intro, silentWav(LONG_SONG_SECONDS));
+		}
+		const loadId = async () => (await deckState()).loadId;
+		const loadsAnew = async (song: string) => {
+			const before = await loadId();
+			await dropAt(song, onTheDeck);
+			await waitUntil('the load', async () => (await loadId()) !== before);
+			assert.equal(await currentTitle(), 'intro');
+		};
+		await dropAt(intros[0], onTheDeck);
+		await waitUntil('the first intro', async () => (await currentTitle()) === 'intro');
+
+		await dropAt(empty, onTheDeck);
+		await waitForToast(/empty\.mp3/);
+		await dropAt(empty, onTheDeck);
+		await waitUntil(
+			'the second message to be counted',
+			async () => (await waitingCount()) === '+1'
+		);
+		await loadsAnew(intros[1]);
+		await waitForNoToast();
+		assert.equal(await waitingCount(), '');
+
+		await dropAt(empty, onTheDeck);
+		await waitForToast(/empty\.mp3/);
+		await loadsAnew(intros[1]);
+		await waitForNoToast();
+	});
+
+	it('loads a file dropped on a message into the deck below it, and the message closes', async () => {
+		await showDeck(480, 208);
+		await app.inspect.call('drop_files', { paths: [empty] });
+		await loadFile(empty, false);
+		await waitForToast(/empty\.mp3/);
+
+		await dropAt(other, await middleOf(TOAST));
+
+		await waitUntil('the other song', async () => (await currentTitle()) === 'other');
+		await waitForNoToast();
 	});
 });

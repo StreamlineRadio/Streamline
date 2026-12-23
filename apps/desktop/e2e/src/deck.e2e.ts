@@ -520,10 +520,12 @@ describe('the messages in the deck window', () => {
 			TOAST
 		);
 
-	/** Whether no message is coming in, moving up or down, or leaving. */
+	/** How many messages show while none comes in, moves or leaves, and nothing while one does. */
 	const toastsAtRest = () =>
-		app.ui.executeScript<boolean>(
-			`return [...document.querySelectorAll('[data-module-toasts] [data-toast-id]')].every((toast) => toast.getAnimations().length === 0);`
+		app.ui.executeScript<number | null>(
+			`const toasts = [...document.querySelectorAll('[data-module-toasts] [data-toast-id]')];
+			if (toasts.some((toast) => toast.getAnimations().length > 0)) return null;
+			return toasts.filter((toast) => getComputedStyle(toast).visibility === 'visible').length;`
 		);
 
 	/** Waits until the message shows, and has slid in all the way, so its buttons are in the window. */
@@ -535,7 +537,7 @@ describe('the messages in the deck window', () => {
 				return toast !== null && toast.getBoundingClientRect().x === layer.getBoundingClientRect().x;`,
 				TOAST
 			);
-			return inPlace && (await toastsAtRest()) && expected.test(await toastText());
+			return inPlace && (await toastsAtRest()) !== null && expected.test(await toastText());
 		});
 
 	const waitForNoToast = () =>
@@ -787,10 +789,7 @@ describe('the messages in the deck window', () => {
 				onTheX.y
 			);
 		const showsAtRest = (count: number) =>
-			waitUntil(
-				`${count} messages at rest`,
-				async () => (await toastsAtRest()) && (await shownToasts()) === count
-			);
+			waitUntil(`${count} messages at rest`, async () => (await toastsAtRest()) === count);
 		const showsTwo = () => showsAtRest(2);
 
 		// The second press comes while the messages still slide into their new places.

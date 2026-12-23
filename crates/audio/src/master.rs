@@ -1,23 +1,35 @@
 //! The master bus: master level and mute feeding the limiter. Add it with `add_master_bus` as
 //! the last stage of a graph, so its output is what the sinks and encoders get.
 
-use crate::Block;
+use std::sync::Arc;
+
+use crossbeam_utils::atomic::AtomicCell;
+
 use crate::graph::{GraphBuilder, Node, NodeId};
 use crate::limiter::Limiter;
 use crate::parameter::{Parameter, ParameterHandle};
+use crate::{Block, SILENCE};
 
 /// The control side of the master. Setting either value never locks. It outlives the graphs:
-/// a graph built later takes its own `Master` from it and starts at the level and mute set here.
+/// a graph built later takes its own `Master` from it and starts at the level and mute set here,
+/// and its limiter goes on where the one of the graph before stopped.
 pub struct MasterHandle {
     level: ParameterHandle,
     mute: ParameterHandle,
+    limiter: SharedLimiter,
 }
+
+/// The limiter holds the last 2 ms of the mix, so a new one in every graph would drop them. The
+/// node takes it for the length of a block and puts it back, which hands it from one graph's node
+/// to the next on a swap: the render thread never runs two graphs at once.
+type SharedLimiter = Arc<AtomicCell<Option<Box<Limiter>>>>;
 
 impl Default for MasterHandle {
     fn default() -> Self {
         Self {
             level: ParameterHandle::new(1.0),
             mute: ParameterHandle::new(0.0),
+            limiter: Arc::new(AtomicCell::new(Some(Box::default()))),
         }
     }
 }
@@ -63,6 +75,20 @@ impl Node for Master {
     }
 }
 
+/// The limiter of a `MasterHandle`, as a node in the graph.
+struct MasterLimiter(SharedLimiter);
+
+impl Node for MasterLimiter {
+    fn process(&mut self, input: &Block, output: &mut Block) {
+        let Some(mut limiter) = self.0.take() else {
+            *output = SILENCE;
+            return;
+        };
+        limiter.process(input, output);
+        self.0.store(Some(limiter));
+    }
+}
+
 /// Master, then the limiter, added to a graph.
 pub struct MasterBus {
     /// Connect the mix here.
@@ -72,9 +98,11 @@ pub struct MasterBus {
 }
 
 /// Everything after the bus comes out `LOOKAHEAD_FRAMES` late: that is the limiter's lookahead.
+/// Add one bus per graph, and render one graph of a `MasterHandle` at a time: they share its
+/// limiter.
 pub fn add_master_bus(builder: &mut GraphBuilder, master: &MasterHandle) -> MasterBus {
     let input = builder.add(master.node());
-    let output = builder.add(Limiter::new());
+    let output = builder.add(MasterLimiter(Arc::clone(&master.limiter)));
     builder.connect(input, output);
     MasterBus { input, output }
 }
@@ -82,9 +110,9 @@ pub fn add_master_bus(builder: &mut GraphBuilder, master: &MasterHandle) -> Mast
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::Graph;
+    use crate::BLOCK_FRAMES;
+    use crate::graph::{Graph, swap_channel};
     use crate::test_nodes::{CEILING_WITH_ROUNDING, Constant, Gain, Sine, filled, peak};
-    use crate::{BLOCK_FRAMES, SILENCE};
 
     fn processed(master: &mut Master, input: &Block) -> Block {
         let mut output = SILENCE;
@@ -108,17 +136,55 @@ mod tests {
         builder.compile(bus.output).unwrap()
     }
 
-    fn hot_sine_graph(master: &MasterHandle) -> Graph {
+    /// A sine at `gain` times full scale through the bus, from `start_block` of it on.
+    fn sine_graph(master: &MasterHandle, gain: f32, start_block: usize) -> Graph {
         let mut builder = GraphBuilder::new();
         let bus = add_master_bus(&mut builder, master);
         let sine = builder.add(Sine {
             frequency: 997.0,
-            frame: 0,
+            frame: (start_block * BLOCK_FRAMES) as u64,
         });
-        let hot = builder.add(Gain(4.0));
-        builder.connect(sine, hot);
-        builder.connect(hot, bus.input);
+        let louder = builder.add(Gain(gain));
+        builder.connect(sine, louder);
+        builder.connect(louder, bus.input);
         builder.compile(bus.output).unwrap()
+    }
+
+    const TEST_BLOCKS: usize = 20;
+
+    /// The left channel of `TEST_BLOCKS` blocks of a sine through the bus. With `replaced_at`, a
+    /// graph that goes on with the sine takes over at that block.
+    fn sine_through_the_bus(gain: f32, replaced_at: Option<usize>) -> Vec<f32> {
+        let handle = MasterHandle::default();
+        let mut current = Box::new(sine_graph(&handle, gain, 0));
+        let mut next = replaced_at.map(|block| sine_graph(&handle, gain, block));
+        let (mut sender, mut receiver) = swap_channel();
+        let mut samples = Vec::new();
+        for block in 0..TEST_BLOCKS {
+            if replaced_at == Some(block) {
+                sender.send(next.take().unwrap());
+            }
+            receiver.swap_in(&mut current);
+            current.render();
+            samples.extend(current.output()[0]);
+        }
+        samples
+    }
+
+    fn assert_a_new_graph_changes_nothing(gain: f32) {
+        let expected = sine_through_the_bus(gain, None);
+        let replaced = sine_through_the_bus(gain, Some(TEST_BLOCKS / 2));
+
+        let changed: Vec<usize> = (0..expected.len())
+            .filter(|&frame| replaced[frame].to_bits() != expected[frame].to_bits())
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "{} frames changed, {:?} to {:?}",
+            changed.len(),
+            changed.first(),
+            changed.last()
+        );
     }
 
     #[test]
@@ -234,7 +300,7 @@ mod tests {
     #[test]
     fn a_hot_signal_through_the_bus_is_held_below_the_ceiling() {
         let handle = MasterHandle::default();
-        let mut graph = hot_sine_graph(&handle);
+        let mut graph = sine_graph(&handle, 4.0, 0);
         let mut loudest = 0.0f32;
 
         for block in 0..400 {
@@ -251,5 +317,15 @@ mod tests {
         assert!(loudest <= CEILING_WITH_ROUNDING, "peak {loudest}");
         assert!(loudest > 0.8, "limited too hard: peak {loudest}");
         assert_eq!(*graph.output(), SILENCE);
+    }
+
+    #[test]
+    fn a_new_graph_leaves_a_tone_through_the_bus_as_it_was() {
+        assert_a_new_graph_changes_nothing(0.5);
+    }
+
+    #[test]
+    fn a_new_graph_leaves_a_limited_tone_as_it_was() {
+        assert_a_new_graph_changes_nothing(4.0);
     }
 }

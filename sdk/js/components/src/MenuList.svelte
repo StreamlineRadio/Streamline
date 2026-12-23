@@ -91,7 +91,8 @@
 		const item = items[index];
 		const usable = usableButtons();
 		const position = button ? usable.indexOf(button) : -1;
-		switch (event.key) {
+		// WebKitGTK names Shift+Tab `Unidentified`.
+		switch (event.code === 'Tab' ? 'Tab' : event.key) {
 			case 'ArrowDown':
 				usable[(position + 1) % usable.length]?.focus();
 				break;

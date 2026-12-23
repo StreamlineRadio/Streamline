@@ -172,6 +172,14 @@ describe('ContextMenu', () => {
 		expect(onClose).toHaveBeenCalledOnce();
 	});
 
+	it('closes on Shift+Tab, also where the browser does not name the key', async () => {
+		const { onClose } = renderMenu([{ label: 'One' }]);
+
+		await fireEvent.keyDown(entry('One'), { key: 'Unidentified', code: 'Tab', shiftKey: true });
+
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
 	it('keeps inside the window when it opens near the right or bottom edge', () => {
 		vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
 			width: 200,

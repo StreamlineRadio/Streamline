@@ -49,6 +49,41 @@ describe('ComboField', () => {
 		expect((container.querySelector('input') as HTMLInputElement).value).toBe('64');
 	});
 
+	it.each([
+		['with the mouse, which leaves the focus on the field', false],
+		['with the keyboard, from the option that has the focus', true]
+	])('keeps the focus on the field when an option is picked %s', async (_case, fromOption) => {
+		const { container } = render(ComboField, { label: 'L', value: 128, options: [64, 128, 256] });
+		const input = container.querySelector('input')!;
+		input.focus();
+		await tick();
+		const option = container.querySelector<HTMLButtonElement>('div.absolute button')!;
+		if (fromOption) option.focus();
+
+		await fireEvent.click(option);
+		await tick();
+
+		// The label around the field passes the click on to it, as the option is gone by then.
+		await fireEvent.click(input);
+
+		expect(input).toHaveFocus();
+		expect(input.value).toBe('64');
+		expect(container.querySelectorAll('div.absolute button').length).toBe(0);
+	});
+
+	it('opens the list again on a press on the field that has the focus', async () => {
+		const { container } = render(ComboField, { label: 'L', value: 128, options: [64, 128] });
+		const input = container.querySelector('input')!;
+		input.focus();
+		await tick();
+		await fireEvent.click(container.querySelector('div.absolute button')!);
+
+		await fireEvent.mouseDown(input);
+		await tick();
+
+		expect(container.querySelectorAll('div.absolute button').length).toBe(2);
+	});
+
 	it('closes dropdown on Escape key', async () => {
 		const { container } = render(ComboField, { label: 'L', value: 128, options: [64, 128, 256] });
 		await fireEvent.focus(container.querySelector('input')!);

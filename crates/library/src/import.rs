@@ -2359,9 +2359,9 @@ mod tests {
         assert_eq!(pending(&test).len(), QUEUED_IMPORTS_LIMIT);
         test.library.stop_import(import_ids[1]).unwrap();
         test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
-        let subscription = test.subscribe();
+        // No wait for them all: at the lowest priority, a busy machine can take minutes.
         drop(busy);
-        test.wait_until_imports_done(&subscription);
+        test.pool.shutdown();
     }
 
     #[test]

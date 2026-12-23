@@ -274,7 +274,7 @@
 			}
 		}
 	],
-	"library_delete_in_deck": "{title} staat in het deck, dus het bestand blijft.",
+	"library_delete_in_deck": "{title} staat in een deck, dus het bestand blijft.",
 	"library_delete_gone": "{title} heeft geen bestand meer om te verwijderen.",
 	"library_delete_in_use": "{title} is open in een ander programma, dus het bestand blijft.",
 	"library_delete_no_trash": "De schijf van {title} heeft geen prullenbak, dus het bestand blijft.",

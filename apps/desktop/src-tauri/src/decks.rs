@@ -10,7 +10,7 @@ use streamline_media::{Deck, DeckOutput};
 use tokio::runtime::Handle;
 
 use crate::audio::{AudioEngine, EnginePlayer};
-use crate::deck::{DeckControl, DeckError, DeckShared, LoadRequest};
+use crate::deck::{DeckControl, DeckError, DeckShared, DeckSongs, LoadRequest};
 
 /// The letters from A to Z.
 const ALPHABET: usize = 26;
@@ -86,6 +86,17 @@ impl Decks {
             .or_else(|| open.iter().find(|deck| !deck.control.is_playing()))
             .ok_or(DeckError::Playing)?;
         picked.control.ask(false)
+    }
+
+    /// The songs that are in the decks or on their way into one.
+    pub fn songs(&self) -> DeckSongs {
+        let mut songs = DeckSongs::default();
+        for deck in lock(&self.open).iter() {
+            let in_deck = deck.control.songs();
+            songs.song_ids.extend(in_deck.song_ids);
+            songs.paths.extend(in_deck.paths);
+        }
+        songs
     }
 
     /// Gives every Deck window of the active layout a deck: the decks of the windows that stay play
@@ -235,6 +246,7 @@ pub(crate) mod tests {
     /// layouts they follow.
     pub(crate) struct Rig {
         directory: tempfile::TempDir,
+        database: PathBuf,
         runtime: tokio::runtime::Runtime,
         store: Arc<Store>,
         pub(crate) layouts: Layouts,
@@ -254,15 +266,43 @@ pub(crate) mod tests {
         ) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let database = directory.path().join("streamline.db");
-            let store = Arc::new(Store::new(1));
-            let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+            let writer = Arc::new(Writer::spawn(streamline_db::open(&database).unwrap()));
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_time()
                 .build()
                 .unwrap();
+            Self::open(directory, database, writer, runtime, new_deck)
+        }
+
+        /// Decks on the database of another app. Nothing drives their runtime, so they never look
+        /// at how a load went, and a song stays on its way into its deck.
+        pub(crate) fn that_keeps_loading(database: &Path, writer: Arc<Writer>) -> Self {
+            let read_gate = Arc::new(ReadGate::new());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            Self::open(
+                tempfile::tempdir().unwrap(),
+                database.to_path_buf(),
+                writer,
+                runtime,
+                move || Deck::new(Arc::clone(&read_gate)),
+            )
+        }
+
+        fn open(
+            directory: tempfile::TempDir,
+            database: PathBuf,
+            writer: Arc<Writer>,
+            runtime: tokio::runtime::Runtime,
+            new_deck: impl Fn() -> io::Result<(Deck, DeckOutput)> + Send + Sync + 'static,
+        ) -> Self {
+            let store = Arc::new(Store::new(1));
+            let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
             let layouts = Layouts::open(
-                Arc::new(Writer::spawn(streamline_db::open(&database).unwrap())),
+                writer,
                 streamline_db::open(&database).unwrap(),
                 runtime.handle().clone(),
                 SAVE_DEBOUNCE,
@@ -293,6 +333,7 @@ pub(crate) mod tests {
             let subscription = store.subscribe(QUEUE_CAPACITY);
             Self {
                 directory,
+                database,
                 runtime,
                 store,
                 layouts,
@@ -304,7 +345,7 @@ pub(crate) mod tests {
 
         /// Saves the active layout with these Deck windows, as ids and titles, and a Library, and
         /// lets the decks follow, as `layout_save` does.
-        fn save(&self, deck_windows: &[(&str, &str)]) -> Result<(), LayoutError> {
+        pub(crate) fn save(&self, deck_windows: &[(&str, &str)]) -> Result<(), LayoutError> {
             let saved = self.layouts.save(layout("main", deck_windows));
             self.decks.follow();
             saved
@@ -374,7 +415,7 @@ pub(crate) mod tests {
         }
 
         fn add_song(&self, path: &Path, title: &str) -> String {
-            add_song(&self.directory.path().join("streamline.db"), path, title)
+            add_song(&self.database, path, title)
         }
 
         /// A song of 30 s named `name`, in the library.

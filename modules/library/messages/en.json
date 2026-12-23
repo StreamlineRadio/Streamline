@@ -274,7 +274,7 @@
 			}
 		}
 	],
-	"library_delete_in_deck": "{title} is in the deck, so its file stays.",
+	"library_delete_in_deck": "{title} is in a deck, so its file stays.",
 	"library_delete_gone": "{title} has no file to delete any more.",
 	"library_delete_in_use": "{title} is open in another program, so its file stays.",
 	"library_delete_no_trash": "The drive of {title} has no trash, so its file stays.",

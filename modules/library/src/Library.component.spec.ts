@@ -1473,7 +1473,7 @@ describe('Library', () => {
 			expect(deleteFromDevice).toHaveBeenCalledTimes(1);
 		});
 
-		it('refuses a song in the deck and says so', async () => {
+		it('refuses a song in a deck and says so', async () => {
 			renderLibrary({
 				deleteFromDevice: vi
 					.fn<LibraryHost['deleteFromDevice']>()
@@ -1487,7 +1487,7 @@ describe('Library', () => {
 			await fireEvent.click(inDialog('Delete'));
 
 			await vi.waitFor(() =>
-				expect(messages()).toHaveTextContent('So What is in the deck, so its file stays.')
+				expect(messages()).toHaveTextContent('So What is in a deck, so its file stays.')
 			);
 		});
 

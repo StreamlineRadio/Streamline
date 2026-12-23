@@ -19,8 +19,11 @@ use tokio::task::JoinHandle;
 
 use crate::support::{icecast_config, mp3_source};
 
-/// `dev/docker-compose.test.yml` limits the server to 2 sources. Tests that put sources on it take
-/// turns.
+/// `ICECAST_MAX_SOURCES` in `dev/docker-compose.test.yml`.
+const MAX_SOURCES: usize = 10;
+
+/// One test fills the server, and the others would be refused then. Tests that put sources on it
+/// take turns.
 static SOURCES: Mutex<()> = Mutex::const_new(());
 
 fn mount(name: &str) -> String {
@@ -170,15 +173,19 @@ async fn a_server_with_no_room_for_another_source_refuses_it() {
         return;
     };
     let _turn = SOURCES.lock().await;
-    let (first_mount, second_mount) = (mount("full-1"), mount("full-2"));
-    let first = go_live(&icecast, &source_config(&icecast, &first_mount)).await;
-    let second = go_live(&icecast, &source_config(&icecast, &second_mount)).await;
+    let mut pumps = Vec::new();
+    for index in 1..=MAX_SOURCES {
+        let mount = mount(&format!("full-{index}"));
+        let pump = go_live(&icecast, &source_config(&icecast, &mount)).await;
+        pumps.push((mount, pump));
+    }
 
-    let outcome = IcecastClient::connect(&source_config(&icecast, &mount("full-3"))).await;
+    let outcome = IcecastClient::connect(&source_config(&icecast, &mount("one-too-many"))).await;
 
     assert_eq!(outcome.err(), Some(StreamError::ServerFull));
-    hang_up(&icecast, &first_mount, first).await;
-    hang_up(&icecast, &second_mount, second).await;
+    for (mount, pump) in pumps {
+        hang_up(&icecast, &mount, pump).await;
+    }
 }
 
 /// The part of the admin stats that belongs to one mount.

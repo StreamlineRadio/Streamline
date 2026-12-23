@@ -21,8 +21,12 @@ describe('rowHeightOf', () => {
 
 describe('keepTopRow', () => {
 	it('puts the row that is at the top of the list at the top again, at the other height', () => {
-		expect(keepTopRow(10 * ROW_HEIGHT, ROW_HEIGHT, COMPACT_ROW_HEIGHT)).toBe(10 * COMPACT_ROW_HEIGHT);
-		expect(keepTopRow(10 * COMPACT_ROW_HEIGHT, COMPACT_ROW_HEIGHT, ROW_HEIGHT)).toBe(10 * ROW_HEIGHT);
+		expect(keepTopRow(10 * ROW_HEIGHT, ROW_HEIGHT, COMPACT_ROW_HEIGHT)).toBe(
+			10 * COMPACT_ROW_HEIGHT
+		);
+		expect(keepTopRow(10 * COMPACT_ROW_HEIGHT, COMPACT_ROW_HEIGHT, ROW_HEIGHT)).toBe(
+			10 * ROW_HEIGHT
+		);
 	});
 
 	it('keeps a row that is part way up out of view by the same part of its height', () => {

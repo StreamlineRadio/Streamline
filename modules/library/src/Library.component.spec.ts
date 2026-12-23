@@ -6803,7 +6803,9 @@ describe('Library in the compact view', () => {
 	const rowOf = (title: string | RegExp) => screen.getByText(title).closest('li')!;
 	const songRow = (index: number) => screen.findByRole('button', { name: `Song ${index}` });
 	const selectedTitles = () =>
-		screen.queryAllByRole('button', { pressed: true }).map((selected) => selected.textContent!.trim());
+		screen
+			.queryAllByRole('button', { pressed: true })
+			.map((selected) => selected.textContent!.trim());
 	/** The pointer drag the list asked interact.js for, driven by hand. */
 	function dragBy(allowFrom: string) {
 		const { listeners } = [...interactable.draggable.mock.calls]
@@ -6930,9 +6932,9 @@ describe('Library in the compact view', () => {
 			const gone = await row(/Gone/);
 
 			expect(within(gone).getByText('Someone')).toHaveClass('text-primary-300');
-			expect(within(gone).getByRole('img', { name: "This file can't be found or read." })).toHaveClass(
-				'text-danger-400'
-			);
+			expect(
+				within(gone).getByRole('img', { name: "This file can't be found or read." })
+			).toHaveClass('text-danger-400');
 		});
 	});
 
@@ -6973,7 +6975,11 @@ describe('Library in the compact view', () => {
 			await fireEvent.keyDown(await songRow(lastInView), { key: 'ArrowDown', altKey: true });
 			await pause();
 
-			expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [lastInView + 1], lastInView + 2);
+			expect(host.move).toHaveBeenCalledExactlyOnceWith(
+				'all-media',
+				[lastInView + 1],
+				lastInView + 2
+			);
 			await vi.waitFor(() =>
 				expect(list().scrollTop).toBe((lastInView + 2) * COMPACT - LIST_HEIGHT)
 			);
@@ -7011,7 +7017,9 @@ describe('Library in the compact view', () => {
 
 			expect(menu()).toHaveStyle({ left: '50px', top: '70px' });
 			expect(within(menu()).getByRole('menuitem', { name: 'Copy' })).toBeInTheDocument();
-			expect(within(menu()).getByRole('menuitem', { name: 'Remove from the library' })).toBeInTheDocument();
+			expect(
+				within(menu()).getByRole('menuitem', { name: 'Remove from the library' })
+			).toBeInTheDocument();
 		});
 
 		it('opens the menu of the list where it is clicked, and from the menu key below the row', async () => {
@@ -7122,8 +7130,13 @@ describe('Library in the compact view', () => {
 			});
 			const gone = await row(/Gone/);
 
-			expect(within(gone).getByRole('img', { name: "This file can't be found or read." })).toBeInTheDocument();
-			expect(gone).toHaveAttribute('title', expect.stringContaining("This file can't be found or read."));
+			expect(
+				within(gone).getByRole('img', { name: "This file can't be found or read." })
+			).toBeInTheDocument();
+			expect(gone).toHaveAttribute(
+				'title',
+				expect.stringContaining("This file can't be found or read.")
+			);
 			expect(gone.querySelector('.opacity-50')).not.toBeNull();
 			expect(rowOf('Gone')).toHaveStyle({ top: '0px', height: `${COMPACT}px` });
 			expect(rowOf('So What')).toHaveStyle({ top: `${COMPACT}px`, height: `${COMPACT}px` });
@@ -7150,7 +7163,10 @@ describe('Library in the compact view', () => {
 
 			await view.rerender({ compact: false });
 			await vi.waitFor(() => expect(list().scrollTop).toBe(450 * ROW_HEIGHT));
-			expect(rowOf('Song 450')).toHaveStyle({ top: `${450 * ROW_HEIGHT}px`, height: `${ROW_HEIGHT}px` });
+			expect(rowOf('Song 450')).toHaveStyle({
+				top: `${450 * ROW_HEIGHT}px`,
+				height: `${ROW_HEIGHT}px`
+			});
 		});
 
 		it('asks for no page far from the rows in view while it switches, and does not jump to the start', async () => {

@@ -12,6 +12,7 @@ const item = (id: number, text: string): Item => ({ id, text });
 const first = item(1, 'first');
 const second = item(2, 'second');
 const third = item(3, 'third');
+const fourth = item(4, 'fourth');
 
 /** Draws each toast as its text and an X, and notes which toasts were drawn, in the order they were. */
 const drawn: string[] = [];
@@ -201,15 +202,35 @@ describe('ToastStack', () => {
 			expect(waitingCount()).toHaveTextContent('+1');
 		});
 
-		it('keeps the gap of one that closed by itself', async () => {
+		it('closes the gaps of the ones that closed by themselves too', async () => {
 			const { rerender } = await renderHeld([first, second, third]);
 			await rerender({ toasts: [first, second] });
 
 			await pressX('second');
 			await rerender({ toasts: [first] });
 
+			expect(shownTexts()).toEqual(['first']);
+		});
+
+		it('does not bring back the row of the last one, which closed by itself', async () => {
+			const { rerender } = await renderHeld([first, second, third], 2);
+			await rerender({ toasts: [first, third] });
+			expect(shownTexts()).toEqual(['third']);
+
+			await pressX('third');
+			await rerender({ toasts: [first] });
+
+			expect(shownTexts()).toEqual(['first']);
+		});
+
+		it('leaves no gap between the one that moved up and the one that came in', async () => {
+			const { rerender } = await renderHeld([first, second, third, fourth], 3);
+			await rerender({ toasts: [first, third, fourth] });
+
+			await pressX('fourth');
+			await rerender({ toasts: [first, third] });
+
 			expect(shownTexts()).toEqual(['third', 'first']);
-			expect(screen.getByText('third').parentElement).toHaveClass('invisible');
 		});
 
 		it('ends the hold once the pointer moves outside it, as no pointerleave may come', async () => {
@@ -218,6 +239,17 @@ describe('ToastStack', () => {
 			await rerender({ toasts: [second] });
 
 			await fireEvent.pointerMove(document.body);
+			await rerender({ toasts: [second, third] });
+
+			expect(shownTexts()).toEqual(['third', 'second']);
+		});
+
+		it('ends the hold when the pointer leaves the page without a move in it', async () => {
+			const { rerender } = await renderHeld([first, second]);
+			await pressX('first');
+			await rerender({ toasts: [second] });
+
+			await fireEvent.pointerLeave(document.body);
 			await rerender({ toasts: [second, third] });
 
 			expect(shownTexts()).toEqual(['third', 'second']);

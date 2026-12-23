@@ -21,10 +21,10 @@
 	const newestFirst = $derived([...toasts].reverse());
 
 	// While the pointer is over the stack, a toast that closes by itself leaves a hidden gap and one
-	// that opens waits, so the toasts under the pointer keep their place. A toast the user closes
-	// with its X leaves no gap: that press asks for the others to move up, and for the next one
-	// waiting to come in. The hold ends when the pointer leaves, or when every held toast has
-	// closed, and the next toast under the pointer takes it.
+	// that opens waits, so the toasts under the pointer keep their place. A press on an X asks for
+	// the stack to close up: every gap goes, and the waiting toasts that fit come in. The hold ends
+	// when the pointer leaves, or when every held toast has closed, and the next toast under the
+	// pointer takes it.
 	let held = $state.raw<Item[] | null>(null);
 	const dismissed = new SvelteSet<number>();
 	let stack = $state<HTMLElement>();
@@ -39,12 +39,9 @@
 
 	// Not at the press itself, as the toast only goes once its owner has closed it.
 	$effect.pre(() => {
-		if (!held) return;
-		const kept = held.filter((item) => isOpen(item) || !dismissed.has(item.id));
-		const freed = held.length - kept.length;
-		if (freed === 0) return;
+		if (!held?.some((item) => dismissed.has(item.id) && !isOpen(item))) return;
 		const unheld = newestFirst.filter((open) => !held!.some((item) => item.id === open.id));
-		held = [...kept, ...unheld.slice(0, freed)];
+		held = [...held.filter(isOpen), ...unheld].slice(0, max);
 	});
 
 	function withoutClosedAtTheEnd(heldToasts: Item[]) {
@@ -53,8 +50,8 @@
 		return heldToasts.slice(0, end);
 	}
 
-	// WebKit sends no pointerleave once the element under the pointer is gone, as when the X closed
-	// the bottom toast, so a move anywhere else ends the hold too.
+	// WebKit sends the stack no pointerleave once the element under the pointer is gone, as when the X
+	// closed the bottom toast, so a move anywhere else ends the hold too, and so does leaving the page.
 	function releaseOutside({ target }: PointerEvent) {
 		if (held && !stack?.contains(target as Node)) held = null;
 	}
@@ -68,6 +65,7 @@
 </script>
 
 <svelte:document onpointermove={releaseOutside} />
+<svelte:body onpointerleave={() => (held = null)} />
 
 <div
 	bind:this={stack}

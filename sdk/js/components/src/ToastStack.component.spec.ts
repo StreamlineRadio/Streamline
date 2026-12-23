@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
-import { createRawSnippet } from 'svelte';
-import { describe, expect, it } from 'vitest';
+import { createRawSnippet, tick } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ToastStack from './ToastStack.svelte';
 
 interface Item {
@@ -337,6 +337,153 @@ describe('ToastStack', () => {
 			renderStack([first, second], 1);
 
 			expect(screen.getByText('1 more message')).toBeInTheDocument();
+		});
+	});
+});
+
+describe('ToastStack, closing with a slide', () => {
+	/** The animations Svelte started, which end only when a test says so. */
+	let animations: { onfinish: null | (() => void) }[];
+
+	const finishAnimations = async () => {
+		do {
+			await tick();
+			for (const animation of animations.splice(0)) animation.onfinish?.();
+		} while (animations.length > 0);
+		await tick();
+	};
+
+	const elementOf = (text: string) => screen.queryByText(text)?.parentElement;
+
+	beforeEach(() => {
+		animations = [];
+		vi.spyOn(Element.prototype, 'animate').mockImplementation(() => {
+			const animation = { onfinish: null, cancel() {}, currentTime: 0, playState: 'running' };
+			animations.push(animation);
+			return animation as unknown as Animation;
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
+	});
+
+	it('keeps a closed toast until it has left, inert and out of the flow', async () => {
+		const { rerender } = renderStack([first, second]);
+
+		await rerender({ toasts: [second] });
+		await tick();
+
+		expect(elementOf('first')).toHaveProperty('inert', true);
+		expect(elementOf('first')).toHaveStyle({ position: 'absolute' });
+		await finishAnimations();
+		expect(shownTexts()).toEqual(['second']);
+	});
+
+	it('takes a toast out of the flow that closes while it is still sliding', async () => {
+		const { rerender } = renderStack([first, second]);
+		vi.spyOn(Element.prototype, 'getAnimations').mockReturnValue([{} as Animation]);
+
+		await rerender({ toasts: [second] });
+		await tick();
+
+		expect(elementOf('first')).toHaveStyle({ position: 'absolute' });
+	});
+
+	it('takes a toast that only goes to wait away at once, as it is not closed', async () => {
+		const { rerender } = renderStack([first], 1);
+
+		await rerender({ toasts: [first, second] });
+		await tick();
+
+		expect(shownTexts()).toEqual(['second']);
+	});
+
+	it('takes a closed toast away at once for reduced motion', async () => {
+		vi.stubGlobal('matchMedia', (query: string) => ({
+			matches: query === '(prefers-reduced-motion: reduce)'
+		}));
+		const { rerender } = renderStack([first, second]);
+
+		await rerender({ toasts: [second] });
+		await tick();
+
+		expect(shownTexts()).toEqual(['second']);
+	});
+
+	describe('a press while a toast is still painted away from where it rests', () => {
+		/** Paints the toast that says `text` `down` px below its place, where its X rests at y 0 to
+		 * 20 from the top of the stack. */
+		const slide = (text: string, down: number) => {
+			const toastElement = elementOf(text)!;
+			const button = screen.getByRole('button', { name: `Dismiss ${text}` });
+			vi.spyOn(toastElement, 'getBoundingClientRect').mockReturnValue(
+				new DOMRect(0, down, 300, 20)
+			);
+			vi.spyOn(button, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, down, 20, 20));
+			const pressed = vi.fn();
+			button.addEventListener('click', pressed);
+			return pressed;
+		};
+
+		/** A press and release at x 10, `y`, and the click the page may send after it. */
+		const pressAt = async (target: Element, y: number, { click = true } = {}) => {
+			const at = { button: 0, clientX: 10, clientY: y };
+			await fireEvent.pointerDown(target, at);
+			await fireEvent.pointerUp(target, at);
+			if (click) await fireEvent.click(target, { ...at, detail: 1 });
+		};
+
+		it('goes to the toast that rests under the pointer', async () => {
+			const { container } = renderStack([first]);
+			const pressed = slide('first', 30);
+
+			await pressAt(container.firstElementChild!, 5);
+
+			expect(pressed).toHaveBeenCalledOnce();
+		});
+
+		it('goes there also when the page sends no click, as WebKit may during a slide', async () => {
+			const { container } = renderStack([first]);
+			const pressed = slide('first', 30);
+
+			await pressAt(container.firstElementChild!, 5, { click: false });
+
+			expect(pressed).toHaveBeenCalledOnce();
+		});
+
+		it('goes there also from a button of another toast painted over it', async () => {
+			renderStack([first, second]);
+			const resting = slide('second', 30);
+			const painted = screen.getByRole('button', { name: 'Dismiss first' });
+			const pressedPainted = vi.fn();
+			painted.addEventListener('click', pressedPainted);
+
+			await pressAt(painted, 5);
+
+			expect(resting).toHaveBeenCalledOnce();
+			expect(pressedPainted).not.toHaveBeenCalled();
+		});
+
+		it('leaves a press that is on no resting button alone', async () => {
+			const { container } = renderStack([first]);
+			const pressed = slide('first', 30);
+
+			await pressAt(container.firstElementChild!, 45);
+
+			expect(pressed).not.toHaveBeenCalled();
+		});
+
+		it('does nothing when the pointer is let go off the button', async () => {
+			const { container } = renderStack([first]);
+			const pressed = slide('first', 30);
+			const stack = container.firstElementChild!;
+
+			await fireEvent.pointerDown(stack, { button: 0, clientX: 10, clientY: 5 });
+			await fireEvent.pointerUp(stack, { button: 0, clientX: 10, clientY: 45 });
+
+			expect(pressed).not.toHaveBeenCalled();
 		});
 	});
 });

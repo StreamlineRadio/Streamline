@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { SvelteSet } from 'svelte/reactivity';
 import { describe, expect, it, vi } from 'vitest';
-import type { FolderNode } from './folder-tree';
+import type { FolderLine, FolderNode } from './folder-tree';
 import FolderTree from './FolderTree.svelte';
 import { ALL_MEDIA } from './types';
 
@@ -29,7 +29,12 @@ const folders = [
 ];
 
 function renderTree(
-	props: { openFolderId?: string; highlightId?: string | null; folders?: FolderNode[] } = {}
+	props: {
+		openFolderId?: string;
+		highlightId?: string | null;
+		folders?: FolderNode[];
+		line?: FolderLine | null;
+	} = {}
 ) {
 	const onopen = vi.fn();
 	const onmenu = vi.fn();
@@ -38,6 +43,7 @@ function renderTree(
 		folders: props.folders ?? folders,
 		openFolderId: props.openFolderId ?? ALL_MEDIA,
 		highlightId: props.highlightId ?? null,
+		line: props.line ?? null,
 		outlined: false,
 		expanded: new SvelteSet<string>(),
 		folderDrag: { begin: () => false, move() {}, drop() {}, cancel() {} },
@@ -55,7 +61,7 @@ const shownNames = () =>
 		.map((item) => item.textContent?.trim());
 
 describe('FolderTree', () => {
-	it('shows All media above the folders, each level by name, with the subfolders folded away', () => {
+	it('shows All media above the folders, each level in the order it is given, with the subfolders folded away', () => {
 		renderTree();
 
 		expect(shownNames()).toEqual(['All media', 'Show', 'Pop']);
@@ -176,6 +182,75 @@ describe('FolderTree', () => {
 		expect(screen.getByRole('button', { name: 'Show' }).closest('li')).not.toHaveAttribute(
 			'data-highlighted'
 		);
+	});
+
+	it('keeps the order of the folders it is given, not the order of their names', () => {
+		renderTree({ folders: [node('pop', 'Pop'), node('show', 'Show'), node('a', 'A')] });
+
+		expect(shownNames()).toEqual(['All media', 'Pop', 'Show', 'A']);
+	});
+
+	it('gives the menu a right click on the empty part of the tree, and on the rest of a row, as no folder or that folder', async () => {
+		const { onmenu } = renderTree();
+
+		await fireEvent.contextMenu(screen.getByRole('list'), { clientX: 7, clientY: 8 });
+		await fireEvent.contextMenu(screen.getByRole('button', { name: 'Pop' }).closest('li')!, {
+			clientX: 9,
+			clientY: 10
+		});
+
+		expect(onmenu.mock.calls.map(([folderId, at]) => [folderId, at])).toEqual([
+			[null, { x: 7, y: 8 }],
+			['pop', { x: 9, y: 10 }]
+		]);
+	});
+
+	describe('the line a folder would be dropped at', () => {
+		const line = (overrides: Partial<FolderLine>): FolderLine => ({
+			parentId: null,
+			beforeId: 'pop',
+			rowId: 'pop',
+			edge: 'above',
+			depth: 0,
+			...overrides
+		});
+		const lineOf = () => document.querySelector<HTMLElement>('[data-folder-drop-line]');
+
+		it('draws no line without one', () => {
+			renderTree();
+
+			expect(lineOf()).toBeNull();
+		});
+
+		it('draws it at the top or the bottom of its row, as far in as its level', async () => {
+			const { rerender } = renderTree();
+
+			await rerender({ line: line({ edge: 'above' }) });
+			expect(lineOf()!.closest('li')).toBe(
+				screen.getByRole('button', { name: 'Pop' }).closest('li')
+			);
+			expect(lineOf()).toHaveAttribute('data-edge', 'above');
+			expect(lineOf()).toHaveClass('top-0');
+
+			await rerender({ line: line({ edge: 'below', depth: 2 }) });
+			expect(lineOf()).toHaveAttribute('data-edge', 'below');
+			expect(lineOf()).toHaveClass('bottom-0');
+			expect(lineOf()!.style.left).toBe('24px');
+		});
+
+		it('takes up no room: the rows keep their place and their classes while it shows', async () => {
+			const { rerender } = renderTree();
+			const rowClasses = () =>
+				[...document.querySelectorAll('[data-folder-id]')].map((row) => row.className);
+			const namesBefore = shownNames();
+			const classesBefore = rowClasses();
+
+			await rerender({ line: line({}) });
+
+			expect(shownNames()).toEqual(namesBefore);
+			expect(rowClasses()).toEqual(classesBefore);
+			expect(lineOf()).toHaveClass('absolute', 'pointer-events-none');
+		});
 	});
 
 	it('creates a new folder from its button', async () => {

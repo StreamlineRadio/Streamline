@@ -58,8 +58,10 @@
 		createFolder: (parentId, name) => commands.libraryCreateFolder(parentId, name),
 		renameFolder: (folderId, name, onClash) =>
 			commands.libraryRenameFolder(folderId, name, onClash),
-		moveFolder: (folderId, parentId, onClash) =>
-			commands.libraryMoveFolder(folderId, parentId, onClash),
+		moveFolder: (folderId, parentId, beforeFolderId, onClash) =>
+			commands.libraryMoveFolder(folderId, parentId, beforeFolderId, onClash),
+		sortFolders: (parentId) => commands.librarySortFolders(parentId),
+		undoSortFolders: () => commands.libraryUndoSortFolders(),
 		deleteFolder: (folderId) => commands.libraryDeleteFolder(folderId),
 		loadSong: (songId) => commands.deckLoad(songId),
 		checkFiles: (songIds) => commands.libraryCheck(songIds),
@@ -99,6 +101,7 @@
 	revision={library.revision}
 	imports={library.imports}
 	undoSortFolderId={library.undoSortFolderId}
+	undoSortFolders={library.undoSortFolders}
 	folders={library.folders}
 	{askBeforeRemoving}
 	{startFolderId}

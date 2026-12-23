@@ -4,7 +4,7 @@
 	import { tick } from 'svelte';
 	import { on } from 'svelte/events';
 	import type { SvelteSet } from 'svelte/reactivity';
-	import { ancestorIds, listFolders, type FolderNode } from './folder-tree';
+	import { ancestorIds, listFolders, type FolderLine, type FolderNode } from './folder-tree';
 	import { m } from './paraglide/messages.js';
 	import { dragRows, type RowDragHandlers } from './reorder-drag';
 	import { ALL_MEDIA, type Position } from './types';
@@ -14,6 +14,11 @@
 		openFolderId: string;
 		/** The folder that lights up, because what is dragged would land in it. */
 		highlightId: string | null;
+		/**
+		 * The line between two rows that a folder dragged now, in the tree or from the file manager, would
+		 * land at. It is drawn over the edge of a row, so nothing moves while it shows.
+		 */
+		line: FolderLine | null;
 		/** A folder dragged now, in the tree or from the file manager, would go to the top level. */
 		outlined: boolean;
 		/** The folders whose subfolders show. */
@@ -21,8 +26,8 @@
 		/** Moves folders by dragging them in the tree. */
 		folderDrag: RowDragHandlers;
 		onopen: (folderId: string) => void;
-		/** A right click on a folder, or on All media. */
-		onmenu: (folderId: string, at: Position, opener: HTMLElement) => void;
+		/** A right click on a folder, on All media, or for `null` on the empty part of the tree. */
+		onmenu: (folderId: string | null, at: Position, opener: HTMLElement) => void;
 		onnewfolder: () => void;
 	}
 
@@ -30,6 +35,7 @@
 		folders,
 		openFolderId,
 		highlightId,
+		line,
 		outlined,
 		expanded,
 		folderDrag,
@@ -160,6 +166,16 @@
 		event.stopPropagation();
 		onmenu(folderId, { x: event.clientX, y: event.clientY }, event.currentTarget as HTMLElement);
 	}
+
+	/** A right click that no row button took: on the rest of a row, or on the empty part of the tree. */
+	function openTreeMenu(event: MouseEvent) {
+		event.preventDefault();
+		event.stopPropagation();
+		const row = event.target instanceof Element ? event.target.closest('[data-folder-id]') : null;
+		const opener = document.activeElement instanceof HTMLElement ? document.activeElement : tree;
+		const folderId = row?.getAttribute('data-folder-id') ?? null;
+		if (opener) onmenu(folderId, { x: event.clientX, y: event.clientY }, opener);
+	}
 </script>
 
 <!-- The ::before covers the gaps left, right and below, so a drop there still counts as one in this column. -->
@@ -177,6 +193,7 @@
 		]}
 		{@attach dragRows(folderDrag, '[data-folder-row]')}
 		{@attach (element) => on(element, 'click', focusClicked)}
+		{@attach (element) => on(element, 'contextmenu', openTreeMenu)}
 	>
 		<li
 			data-folder-id={ALL_MEDIA}
@@ -204,7 +221,7 @@
 				data-folder-id={folder.id}
 				data-highlighted={highlightId === folder.id ? '' : undefined}
 				class={[
-					'flex h-7 items-center rounded',
+					'relative flex h-7 items-center rounded',
 					isOpen && 'bg-primary-800',
 					highlightId === folder.id && 'bg-secondary-700/60 ring-2 ring-secondary-500 ring-inset'
 				]}
@@ -239,6 +256,17 @@
 				>
 					{folder.name}
 				</button>
+				{#if line?.rowId === folder.id}
+					<div
+						data-folder-drop-line
+						data-edge={line.edge}
+						class={[
+							'pointer-events-none absolute right-0 z-10 h-0.5 bg-secondary-500',
+							line.edge === 'above' ? 'top-0' : 'bottom-0'
+						]}
+						style:left="{line.depth * INDENT}px"
+					></div>
+				{/if}
 			</li>
 		{/each}
 	</ul>

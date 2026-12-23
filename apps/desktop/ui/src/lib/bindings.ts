@@ -169,10 +169,22 @@ export const commands = {
 	 */
 	libraryRenameFolder: (folderId: string, name: string, onClash: LibraryOnNameClash, options?: InvokeOptions) => __TAURI_INVOKE<string>("library_rename_folder", { folderId, name, onClash }, options),
 	/**
-	 * Moves a folder into `parent_id`, or to the top level without it, and answers with the id of
-	 * the folder that holds its items now: its own, or that of the folder it merged into.
+	 * Moves a folder into `parent_id`, or to the top level without it, above the folder
+	 * `before_folder_id` there or at the bottom without it, and answers with the id of the folder
+	 * that holds its items now: its own, or that of the folder it merged into.
 	 */
-	libraryMoveFolder: (folderId: string, parentId: string | null, onClash: LibraryOnNameClash, options?: InvokeOptions) => __TAURI_INVOKE<string>("library_move_folder", { folderId, parentId, onClash }, options),
+	libraryMoveFolder: (folderId: string, parentId: string | null, beforeFolderId: string | null, onClash: LibraryOnNameClash, options?: InvokeOptions) => __TAURI_INVOKE<string>("library_move_folder", { folderId, parentId, beforeFolderId, onClash }, options),
+	/**
+	 * "Sort folders by name" and "Sort subfolders by name": sorts the folders directly in
+	 * `parent_id`, or at the top level without it, which keeps their old order for
+	 * [`library_undo_sort_folders`]. The folders deeper in the tree keep their order.
+	 */
+	librarySortFolders: (parentId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_sort_folders", { parentId }, options),
+	/**
+	 * "Undo" of the last sort of folders: puts the folders of that level back in the order they had,
+	 * if that level did not change since.
+	 */
+	libraryUndoSortFolders: (options?: InvokeOptions) => __TAURI_INVOKE<null>("library_undo_sort_folders", undefined, options),
 	/**
 	 * Deletes a folder with its subfolders and all their entries. The items stay in the library and
 	 * in All media.
@@ -290,6 +302,13 @@ export const tauriEvents = {
 export type AddCheck = {
 	/**  The paths that are folders, in the order given: the add asks about their subfolders. */
 	folders: string[],
+	/**
+	 *  The paths that are not, in the order given. A path inside a folder that is dropped too is
+	 *  in neither list: the add of that folder holds it.
+	 */
+	files: string[],
+	/**  The paths that can't be added, with why. */
+	skipped: RefusedPath[],
 	/**  One of those folders holds a folder. */
 	hasSubfolders: boolean,
 	/**
@@ -603,6 +622,11 @@ export type LibraryAddRequest_Deserialize = {
 	 *  `keep_subfolders`: it then holds the songs of its subfolders too. Off when left out.
 	 */
 	asFolders?: boolean,
+	/**
+	 *  With `as_folders`: the folder in the list `folder_id` that the new folders land above. The
+	 *  bottom when left out.
+	 */
+	beforeFolderId?: string | null,
 	/**  The answer for each folder that [`library_check_add`] said clashes. */
 	choices: LibraryPathChoice[],
 };
@@ -624,6 +648,11 @@ export type LibraryAddRequest_Serialize = {
 	 *  `keep_subfolders`: it then holds the songs of its subfolders too. Off when left out.
 	 */
 	asFolders: boolean,
+	/**
+	 *  With `as_folders`: the folder in the list `folder_id` that the new folders land above. The
+	 *  bottom when left out.
+	 */
+	beforeFolderId: string | null,
 	/**  The answer for each folder that [`library_check_add`] said clashes. */
 	choices: LibraryPathChoice[],
 };

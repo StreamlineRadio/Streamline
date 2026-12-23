@@ -1,6 +1,7 @@
 //! The `folders` table: the virtual folder tree.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::iter::Peekable;
 use std::str::Chars;
 
@@ -39,8 +40,10 @@ pub fn create(conn: &Connection, folder: &Folder) -> Result<(), Error> {
         return Err(Error::AllMediaFixed);
     }
     conn.execute(
-        "INSERT INTO folders (id, parent_id, name, name_key, created_at)
-         VALUES (:id, :parent_id, :name, :name_key, :created_at)",
+        &format!(
+            "INSERT INTO folders (id, parent_id, name, name_key, created_at, position)
+             VALUES (:id, :parent_id, :name, :name_key, :created_at, {AFTER_LAST})"
+        ),
         named_params! {
             ":id": folder.id,
             ":parent_id": folder.parent_id,
@@ -69,17 +72,20 @@ pub fn rename(conn: &Connection, id: &str, name: &str) -> Result<bool, Error> {
     Ok(renamed > 0)
 }
 
-/// Moves a folder to another parent, or to the top level for `None`. A name that a folder
-/// there has already, ignoring capitals, is refused with [`Error::FolderNameTaken`], and a
-/// folder can't go into itself or its own subfolders ([`Error::FolderIntoItself`]).
-/// [`ALL_MEDIA`] can't be moved and holds no folders. Returns false when there is no folder
-/// with this id.
+/// Moves a folder to another parent, or to the top level for `None`, where it goes to the bottom;
+/// within its own parent it keeps its place. A name that a folder there has already, ignoring
+/// capitals, is refused with [`Error::FolderNameTaken`], and a folder can't go into itself or its
+/// own subfolders ([`Error::FolderIntoItself`]). [`ALL_MEDIA`] can't be moved and holds no
+/// folders. Returns false when there is no folder with this id.
 pub fn move_to(conn: &Connection, id: &str, parent_id: Option<&str>) -> Result<bool, Error> {
     refuse_into_itself(conn, id, parent_id)?;
     let moved = conn
         .execute(
-            "UPDATE folders SET parent_id = ?2 WHERE id = ?1",
-            rusqlite::params![id, parent_id],
+            &format!(
+                "UPDATE folders SET parent_id = :parent_id, position = {KEEP_OR_AFTER_LAST}
+                 WHERE id = :id"
+            ),
+            named_params! { ":id": id, ":parent_id": parent_id },
         )
         .map_err(name_taken)?;
     Ok(moved > 0)
@@ -96,8 +102,17 @@ pub fn move_with_name(
     refuse_into_itself(conn, id, parent_id)?;
     let moved = conn
         .execute(
-            "UPDATE folders SET parent_id = ?2, name = ?3, name_key = ?4 WHERE id = ?1",
-            rusqlite::params![id, parent_id, name, name_key(name)],
+            &format!(
+                "UPDATE folders SET parent_id = :parent_id, name = :name, name_key = :name_key,
+                     position = {KEEP_OR_AFTER_LAST}
+                 WHERE id = :id"
+            ),
+            named_params! {
+                ":id": id,
+                ":parent_id": parent_id,
+                ":name": name,
+                ":name_key": name_key(name),
+            },
         )
         .map_err(name_taken)?;
     Ok(moved > 0)
@@ -161,20 +176,162 @@ pub fn find_child(
         .optional()?)
 }
 
-/// Every folder of the tree, which is every folder but [`ALL_MEDIA`], in [`NameSortKey`] order.
+/// The position that goes after the last folder of the level `:parent_id`.
+const AFTER_LAST: &str = "(SELECT ifnull(max(siblings.position) + 1, 0) FROM folders AS siblings
+     WHERE ifnull(siblings.parent_id, '') = ifnull(:parent_id, '') AND siblings.id != 'all-media')";
+
+/// The position a folder has after it moves to `:parent_id`: the same within its own parent, else
+/// after the last folder there.
+const KEEP_OR_AFTER_LAST: &str = "CASE WHEN ifnull(parent_id, '') = ifnull(:parent_id, '')
+     THEN position ELSE (SELECT ifnull(max(siblings.position) + 1, 0) FROM folders AS siblings
+     WHERE ifnull(siblings.parent_id, '') = ifnull(:parent_id, '') AND siblings.id != 'all-media')
+     END";
+
+/// Every folder of the tree, which is every folder but [`ALL_MEDIA`], in the order of the tree:
+/// each folder is followed by its subfolders, and the folders of each level come in the order the
+/// user gave them. A folder with the position of another comes after it if its id is higher.
 pub fn list(conn: &Connection) -> Result<Vec<Folder>, Error> {
-    let mut statement = conn.prepare("SELECT * FROM folders WHERE id != ?1")?;
-    let mut keyed: Vec<(NameSortKey, Folder)> = statement
-        .query_map([ALL_MEDIA], |row| {
-            let folder = from_row(row)?;
-            Ok((NameSortKey::new(&folder.name), folder))
+    let mut statement =
+        conn.prepare("SELECT * FROM folders WHERE id != ?1 ORDER BY position, id")?;
+    let mut children: HashMap<Option<String>, Vec<Folder>> = HashMap::new();
+    for folder in statement.query_map([ALL_MEDIA], from_row)? {
+        let folder = folder?;
+        children
+            .entry(folder.parent_id.clone())
+            .or_default()
+            .push(folder);
+    }
+    // Last in, first out: a folder goes out and its subfolders come on top of what is left.
+    let mut stack: Vec<Folder> = children.remove(&None).into_iter().flatten().rev().collect();
+    let mut listed = Vec::new();
+    while let Some(folder) = stack.pop() {
+        if let Some(subfolders) = children.remove(&Some(folder.id.clone())) {
+            stack.extend(subfolders.into_iter().rev());
+        }
+        listed.push(folder);
+    }
+    Ok(listed)
+}
+
+/// Moves a folder to a line of a level: into `parent_id` (the top level for `None`), above the
+/// folder `before_id` there, or at the bottom for `None`. A `before_id` that is not in that level
+/// means the bottom too, and the folder itself means that it stays where it is. The folders of
+/// the level keep their order. A name that a folder in another parent has already is refused with
+/// [`Error::FolderNameTaken`], and a folder can't go into itself or its own subfolders
+/// ([`Error::FolderIntoItself`]). [`ALL_MEDIA`] can't be placed and holds no folders. Returns
+/// false when there is no folder with this id.
+pub fn place(
+    conn: &Connection,
+    id: &str,
+    parent_id: Option<&str>,
+    before_id: Option<&str>,
+) -> Result<bool, Error> {
+    place_as(conn, id, parent_id, before_id, None)
+}
+
+/// Places a folder as [`place`] does, and gives it `name` in the same change, so the name only has
+/// to be free in the new parent.
+pub fn place_with_name(
+    conn: &Connection,
+    id: &str,
+    parent_id: Option<&str>,
+    before_id: Option<&str>,
+    name: &str,
+) -> Result<bool, Error> {
+    place_as(conn, id, parent_id, before_id, Some(name))
+}
+
+fn place_as(
+    conn: &Connection,
+    id: &str,
+    parent_id: Option<&str>,
+    before_id: Option<&str>,
+    name: Option<&str>,
+) -> Result<bool, Error> {
+    refuse_into_itself(conn, id, parent_id)?;
+    let Some(folder) = get(conn, id)? else {
+        return Ok(false);
+    };
+    if name.is_some() || folder.parent_id.as_deref() != parent_id {
+        match name {
+            Some(name) => move_with_name(conn, id, parent_id, name)?,
+            None => move_to(conn, id, parent_id)?,
+        };
+    }
+    if before_id == Some(id) {
+        return Ok(true);
+    }
+    let mut order = level_ids(conn, parent_id)?;
+    order.retain(|sibling| sibling != id);
+    let line = before_id
+        .and_then(|before_id| order.iter().position(|sibling| sibling == before_id))
+        .unwrap_or(order.len());
+    order.insert(line, id.to_owned());
+    write_order(conn, &order)?;
+    Ok(true)
+}
+
+/// The folders of a level in the order the tree lists them, without [`ALL_MEDIA`].
+fn level_ids(conn: &Connection, parent_id: Option<&str>) -> Result<Vec<String>, Error> {
+    Ok(conn
+        .prepare(
+            "SELECT id FROM folders
+             WHERE ifnull(parent_id, '') = ifnull(?1, '') AND id != 'all-media'
+             ORDER BY position, id",
+        )?
+        .query_map([parent_id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Gives the folders the positions 0, 1, 2 and on, in this order.
+fn write_order(conn: &Connection, order: &[String]) -> Result<(), Error> {
+    let mut statement =
+        conn.prepare("UPDATE folders SET position = ?2 WHERE id = ?1 AND position != ?2")?;
+    for (position, id) in order.iter().enumerate() {
+        statement.execute(rusqlite::params![id, position as i64])?;
+    }
+    Ok(())
+}
+
+/// The folder ids of a level, as they were listed before and as they are after a sort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortedFolders {
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+}
+
+/// Sorts the folders directly in `parent_id` (the top level for `None`) in [`NameSortKey`] order,
+/// and returns the order before and after. Folders deeper in the tree keep their order.
+pub fn sort_by_name(conn: &Connection, parent_id: Option<&str>) -> Result<SortedFolders, Error> {
+    let before = level_ids(conn, parent_id)?;
+    let mut keyed: Vec<(NameSortKey, String)> = conn
+        .prepare(
+            "SELECT name, id FROM folders
+             WHERE ifnull(parent_id, '') = ifnull(?1, '') AND id != 'all-media'",
+        )?
+        .query_map([parent_id], |row| {
+            Ok((NameSortKey::new(&row.get::<_, String>(0)?), row.get(1)?))
         })?
         .collect::<Result<_, _>>()?;
-    keyed.sort_by(|(key, folder), (other_key, other_folder)| {
-        key.cmp(other_key)
-            .then_with(|| folder.id.cmp(&other_folder.id))
-    });
-    Ok(keyed.into_iter().map(|(_, folder)| folder).collect())
+    keyed.sort();
+    let after: Vec<String> = keyed.into_iter().map(|(_, id)| id).collect();
+    write_order(conn, &after)?;
+    Ok(SortedFolders { before, after })
+}
+
+/// Puts the folders of a level back in the order `before`, if they are still in the order `sorted`
+/// that a sort left them in. Returns false and changes nothing once the level changed.
+pub fn restore_order(
+    conn: &Connection,
+    parent_id: Option<&str>,
+    sorted: &[String],
+    before: &[String],
+) -> Result<bool, Error> {
+    if level_ids(conn, parent_id)? != sorted {
+        return Ok(false);
+    }
+    write_order(conn, before)?;
+    Ok(true)
 }
 
 /// The order names are listed in: folder names, and the text fields "Sort all" sorts by. It
@@ -337,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_lists_every_folder_but_all_media_ordered_by_name() {
+    fn the_tree_lists_every_folder_but_all_media() {
         let (_dir, conn) = test_db();
         assert_eq!(list(&conn).unwrap(), []);
 
@@ -346,12 +503,12 @@ mod tests {
             &[folder("b", None, "B"), folder("a", Some("b"), "A")],
         );
 
-        assert_eq!(ids(list(&conn).unwrap()), ["a", "b"]);
+        assert_eq!(ids(list(&conn).unwrap()), ["b", "a"]);
         assert!(get(&conn, ALL_MEDIA).unwrap().is_some());
     }
 
     #[test]
-    fn the_tree_is_listed_by_name_with_numbers_by_value() {
+    fn sorting_by_name_takes_the_numbers_in_a_name_by_value() {
         let (_dir, conn) = test_db();
         let names = [
             "Hour 10", "hour 2", "Hour", "Hour 1", "Hour 02", "Hour 100", "Hour 9", "Jingles",
@@ -360,6 +517,8 @@ mod tests {
         for (index, name) in names.iter().enumerate() {
             create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
         }
+
+        sort_by_name(&conn, None).unwrap();
 
         let listed: Vec<String> = list(&conn)
             .unwrap()
@@ -390,6 +549,8 @@ mod tests {
         for (index, name) in names.iter().enumerate() {
             create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
         }
+
+        sort_by_name(&conn, None).unwrap();
 
         let listed: Vec<String> = list(&conn)
             .unwrap()
@@ -444,6 +605,8 @@ mod tests {
             create(&conn, &folder(&format!("f{index}"), None, name)).unwrap();
         }
 
+        sort_by_name(&conn, None).unwrap();
+
         let listed: Vec<String> = list(&conn)
             .unwrap()
             .into_iter()
@@ -496,6 +659,8 @@ mod tests {
         )
         .unwrap();
 
+        sort_by_name(&conn, None).unwrap();
+
         let listed: Vec<String> = list(&conn)
             .unwrap()
             .into_iter()
@@ -535,6 +700,8 @@ mod tests {
         create(&conn, &folder("big", None, &format!("Show {bigger}"))).unwrap();
         create(&conn, &folder("small", None, &format!("Show {big}"))).unwrap();
         create(&conn, &folder("none", None, "Show")).unwrap();
+
+        sort_by_name(&conn, None).unwrap();
 
         assert_eq!(ids(list(&conn).unwrap()), ["none", "small", "big"]);
     }
@@ -845,5 +1012,254 @@ mod tests {
 
         assert_eq!(ids(list(&conn).unwrap()), ["keep"]);
         assert!(!delete(&conn, "d0").unwrap());
+    }
+    /// The ids of the folders in `parent_id`, in the order of the tree.
+    fn level(conn: &Connection, parent_id: Option<&str>) -> Vec<String> {
+        ids(list(conn)
+            .unwrap()
+            .into_iter()
+            .filter(|folder| folder.parent_id.as_deref() == parent_id)
+            .collect())
+    }
+
+    fn create_top(conn: &Connection, names: &[&str]) {
+        for name in names {
+            create(conn, &folder(&name.to_lowercase(), None, name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_folder_goes_to_the_bottom_of_its_level_whatever_its_name() {
+        let (_dir, conn) = test_db();
+
+        create_top(&conn, &["Rock", "Pop", "Jazz"]);
+        create_all(
+            &conn,
+            &[
+                folder("zz", Some("pop"), "Zz"),
+                folder("aa", Some("pop"), "Aa"),
+            ],
+        );
+        create_top(&conn, &["Blues"]);
+
+        assert_eq!(level(&conn, None), ["rock", "pop", "jazz", "blues"]);
+        assert_eq!(level(&conn, Some("pop")), ["zz", "aa"]);
+    }
+
+    #[test]
+    fn the_order_of_a_level_survives_closing_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streamline.db");
+        let conn = crate::open(&path).unwrap();
+        create_top(&conn, &["Rock", "Pop", "Jazz"]);
+        place(&conn, "jazz", None, Some("rock")).unwrap();
+        drop(conn);
+
+        let conn = crate::open(&path).unwrap();
+
+        assert_eq!(level(&conn, None), ["jazz", "rock", "pop"]);
+    }
+
+    #[test]
+    fn a_folder_placed_at_a_line_lands_there_and_the_others_keep_their_order() {
+        let (_dir, conn) = test_db();
+        create_top(&conn, &["A", "B", "C", "D", "E"]);
+
+        assert!(place(&conn, "d", None, Some("b")).unwrap());
+        assert_eq!(level(&conn, None), ["a", "d", "b", "c", "e"]);
+        assert!(place(&conn, "a", None, Some("e")).unwrap());
+        assert_eq!(level(&conn, None), ["d", "b", "c", "a", "e"]);
+        assert!(place(&conn, "d", None, None).unwrap());
+        assert_eq!(level(&conn, None), ["b", "c", "a", "e", "d"]);
+        assert!(place(&conn, "d", None, Some("b")).unwrap());
+        assert_eq!(level(&conn, None), ["d", "b", "c", "a", "e"]);
+        assert!(!place(&conn, "nope", None, None).unwrap());
+    }
+
+    #[test]
+    fn a_folder_placed_above_itself_or_above_the_one_after_it_stays_where_it_is() {
+        let (_dir, conn) = test_db();
+        create_top(&conn, &["A", "B", "C"]);
+
+        assert!(place(&conn, "b", None, Some("b")).unwrap());
+        assert!(place(&conn, "b", None, Some("c")).unwrap());
+
+        assert_eq!(level(&conn, None), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_folder_placed_in_another_parent_lands_at_the_line_there() {
+        let (_dir, conn) = test_db();
+        create_top(&conn, &["Pop", "Rock", "Jazz"]);
+        create_all(
+            &conn,
+            &[
+                folder("p1", Some("pop"), "P1"),
+                folder("p2", Some("pop"), "P2"),
+            ],
+        );
+
+        assert!(place(&conn, "jazz", Some("pop"), Some("p2")).unwrap());
+        assert!(place(&conn, "rock", Some("pop"), None).unwrap());
+
+        assert_eq!(level(&conn, Some("pop")), ["p1", "jazz", "p2", "rock"]);
+        assert_eq!(level(&conn, None), ["pop"]);
+        assert!(place(&conn, "p1", None, Some("pop")).unwrap());
+        assert_eq!(level(&conn, None), ["p1", "pop"]);
+    }
+
+    #[test]
+    fn a_line_at_a_folder_of_another_level_means_the_bottom() {
+        let (_dir, conn) = test_db();
+        create_top(&conn, &["Pop", "Rock", "Jazz"]);
+        create_all(&conn, &[folder("p1", Some("pop"), "P1")]);
+
+        place(&conn, "pop", None, Some("p1")).unwrap();
+        assert_eq!(level(&conn, None), ["rock", "jazz", "pop"]);
+        place(&conn, "rock", None, Some("gone")).unwrap();
+        assert_eq!(level(&conn, None), ["jazz", "pop", "rock"]);
+        place(&conn, "jazz", None, Some(ALL_MEDIA)).unwrap();
+        assert_eq!(level(&conn, None), ["pop", "rock", "jazz"]);
+    }
+
+    #[test]
+    fn a_folder_placed_with_a_name_a_folder_there_has_is_refused_and_nothing_moves() {
+        let (_dir, conn) = test_db();
+        create_top(&conn, &["Pop", "Live", "Rock"]);
+        create_all(&conn, &[folder("pop-live", Some("pop"), "live")]);
+
+        let clash = place(&conn, "pop-live", None, Some("rock"));
+
+        assert!(matches!(clash, Err(Error::FolderNameTaken)));
+        assert_eq!(level(&conn, None), ["pop", "live", "rock"]);
+        assert_eq!(level(&conn, Some("pop")), ["pop-live"]);
+        assert!(place_with_name(&conn, "pop-live", None, Some("rock"), "Live (1)").unwrap());
+        assert_eq!(level(&conn, None), ["pop", "live", "pop-live", "rock"]);
+        assert_eq!(get(&conn, "pop-live").unwrap().unwrap().name, "Live (1)");
+    }
+
+    #[test]
+    fn a_folder_cannot_be_placed_in_itself_or_its_own_subfolders_and_all_media_is_fixed() {
+        let (_dir, conn) = test_db();
+        create_all(
+            &conn,
+            &[
+                folder("a", None, "A"),
+                folder("b", Some("a"), "B"),
+                folder("c", Some("b"), "C"),
+                folder("x", None, "X"),
+            ],
+        );
+
+        for parent in ["a", "b", "c"] {
+            assert!(
+                matches!(
+                    place(&conn, "a", Some(parent), None),
+                    Err(Error::FolderIntoItself)
+                ),
+                "a into {parent}"
+            );
+        }
+        assert!(matches!(
+            place(&conn, "x", Some(ALL_MEDIA), None),
+            Err(Error::AllMediaFixed)
+        ));
+        assert!(matches!(
+            place(&conn, ALL_MEDIA, None, Some("x")),
+            Err(Error::AllMediaFixed)
+        ));
+        assert_eq!(level(&conn, None), ["a", "x"]);
+        assert_eq!(level(&conn, Some("a")), ["b"]);
+    }
+
+    #[test]
+    fn moving_to_another_parent_goes_to_the_bottom_and_moving_within_one_keeps_the_place() {
+        let (_dir, conn) = test_db();
+        create_top(&conn, &["Pop", "Rock"]);
+        create_all(
+            &conn,
+            &[
+                folder("z", Some("pop"), "Z"),
+                folder("a", Some("pop"), "A"),
+                folder("r", Some("rock"), "R"),
+            ],
+        );
+
+        assert!(move_to(&conn, "r", Some("pop")).unwrap());
+        assert!(move_to(&conn, "z", Some("pop")).unwrap());
+        assert!(move_with_name(&conn, "a", Some("pop"), "A2").unwrap());
+        assert!(move_to(&conn, "pop", None).unwrap());
+
+        assert_eq!(level(&conn, Some("pop")), ["z", "a", "r"]);
+        assert_eq!(level(&conn, None), ["pop", "rock"]);
+        assert!(move_to(&conn, "a", None).unwrap());
+        assert_eq!(level(&conn, None), ["pop", "rock", "a"]);
+    }
+
+    #[test]
+    fn sorting_a_level_by_name_orders_only_that_level_and_returns_the_order_before_and_after() {
+        let (_dir, conn) = test_db();
+        create_top(&conn, &["Hour 10", "hour 2", "Zouk", "Electro"]);
+        create_all(
+            &conn,
+            &[
+                folder("sb", Some("zouk"), "B"),
+                folder("sa", Some("zouk"), "A"),
+            ],
+        );
+
+        let sorted = sort_by_name(&conn, None).unwrap();
+
+        assert_eq!(sorted.before, ["hour 10", "hour 2", "zouk", "electro"]);
+        assert_eq!(sorted.after, ["electro", "hour 2", "hour 10", "zouk"]);
+        assert_eq!(level(&conn, None), sorted.after);
+        assert_eq!(level(&conn, Some("zouk")), ["sb", "sa"]);
+        let sorted = sort_by_name(&conn, Some("zouk")).unwrap();
+        assert_eq!(sorted.after, ["sa", "sb"]);
+        assert_eq!(level(&conn, None), ["electro", "hour 2", "hour 10", "zouk"]);
+    }
+
+    #[test]
+    fn a_sorted_level_goes_back_while_it_has_not_changed_since() {
+        let (_dir, conn) = test_db();
+        create_top(&conn, &["C", "A", "B"]);
+        let sorted = sort_by_name(&conn, None).unwrap();
+
+        assert!(restore_order(&conn, None, &sorted.after, &sorted.before).unwrap());
+
+        assert_eq!(level(&conn, None), ["c", "a", "b"]);
+        let sorted = sort_by_name(&conn, None).unwrap();
+        place(&conn, "c", None, Some("a")).unwrap();
+        assert!(!restore_order(&conn, None, &sorted.after, &sorted.before).unwrap());
+        assert_eq!(level(&conn, None), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn the_tree_lists_each_folder_with_its_subfolders_below_it_in_the_order_of_each_level() {
+        let (_dir, conn) = test_db();
+        create_top(&conn, &["Rock", "Pop", "Jazz"]);
+        create_all(
+            &conn,
+            &[
+                folder("p2", Some("pop"), "P2"),
+                folder("p1", Some("pop"), "P1"),
+                folder("p2x", Some("p2"), "P2x"),
+            ],
+        );
+        place(&conn, "jazz", None, Some("rock")).unwrap();
+
+        assert_eq!(
+            ids(list(&conn).unwrap()),
+            ["jazz", "rock", "pop", "p2", "p2x", "p1"]
+        );
+    }
+
+    #[test]
+    fn folders_with_the_same_position_are_listed_by_id() {
+        let (_dir, conn) = test_db();
+        create_top(&conn, &["B", "A"]);
+        conn.execute("UPDATE folders SET position = 0", []).unwrap();
+
+        assert_eq!(level(&conn, None), ["a", "b"]);
     }
 }

@@ -82,6 +82,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::library::library_create_folder,
             crate::library::library_rename_folder,
             crate::library::library_move_folder,
+            crate::library::library_sort_folders,
+            crate::library::library_undo_sort_folders,
             crate::library::library_delete_folder,
             crate::library::library_check,
             crate::library::library_locate,

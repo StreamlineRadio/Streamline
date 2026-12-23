@@ -1,12 +1,13 @@
 //! Folder changes: create, rename, move, delete, and merging folders whose names clash.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use streamline_db::folders::{self, ALL_MEDIA, Folder};
 use streamline_db::{Connection, Error, folder_entries, pending_imports};
 use uuid::Uuid;
 
-use crate::{Changed, Library, now_millis};
+use crate::{Changed, FolderSortUndo, Library, UndoChange, now_millis};
 
 /// What a rename or move does when a folder there already has the name, ignoring capitals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,15 +92,23 @@ impl Library {
     }
 
     /// Moves a folder into `parent_id`, or to the top level for `None`, and returns the id of
-    /// the folder that holds its items now: its own, or that of the folder it merged into. A
-    /// folder can't go into itself or its own subfolders ([`Error::FolderIntoItself`]).
+    /// the folder that holds its items now: its own, or that of the folder it merged into. It
+    /// lands above the folder `before_folder_id` of that level, or at the bottom for `None` or a
+    /// folder that is not in that level any more; the other folders keep their order. A folder
+    /// that merges into the one that is there leaves it in its place. A folder can't go into
+    /// itself or its own subfolders ([`Error::FolderIntoItself`]).
     pub fn move_folder(
         &self,
         folder_id: &str,
         parent_id: Option<&str>,
+        before_folder_id: Option<&str>,
         on_clash: OnNameClash,
     ) -> Result<String, Error> {
-        let (folder_id, parent_id) = (folder_id.to_owned(), parent_id.map(str::to_owned));
+        let (folder_id, parent_id, before_folder_id) = (
+            folder_id.to_owned(),
+            parent_id.map(str::to_owned),
+            before_folder_id.map(str::to_owned),
+        );
         self.change(move |conn| {
             if folder_id == ALL_MEDIA || parent_id.as_deref() == Some(ALL_MEDIA) {
                 return Err(Error::AllMediaFixed);
@@ -108,12 +117,19 @@ impl Library {
             if let Some(parent_id) = &parent_id {
                 existing(conn, parent_id)?;
             }
-            match folders::move_to(conn, &folder_id, parent_id.as_deref()) {
+            let before_folder_id = before_folder_id.as_deref();
+            match folders::place(conn, &folder_id, parent_id.as_deref(), before_folder_id) {
                 Ok(_) => Changed::tree(conn, folder_id, Vec::new()),
                 Err(err) if is_clash(&err) && on_clash == OnNameClash::Number => {
                     let parent_id = parent_id.as_deref();
                     let numbered = free_name(conn, parent_id, &folder.name, &mut HashSet::new())?;
-                    folders::move_with_name(conn, &folder_id, parent_id, &numbered)?;
+                    folders::place_with_name(
+                        conn,
+                        &folder_id,
+                        parent_id,
+                        before_folder_id,
+                        &numbered,
+                    )?;
                     Changed::tree(conn, folder_id, Vec::new())
                 }
                 Err(err) => {
@@ -129,6 +145,54 @@ impl Library {
                 }
             }
         })
+    }
+
+    /// "Sort folders by name" and "Sort subfolders by name": sorts the folders directly in
+    /// `parent_id`, or at the top level for `None`, and keeps the order they had for
+    /// [`Library::undo_folder_sort`]. The folders deeper in the tree keep their order. This
+    /// replaces the sort that could be undone before, of songs or of folders.
+    pub fn sort_folders(&self, parent_id: Option<&str>) -> Result<(), Error> {
+        let parent_id = parent_id.map(str::to_owned);
+        self.change(move |conn| {
+            if parent_id.as_deref() == Some(ALL_MEDIA) {
+                return Err(Error::AllMediaFixed);
+            }
+            if let Some(parent_id) = &parent_id {
+                existing(conn, parent_id)?;
+            }
+            let sorted = Arc::new(folders::sort_by_name(conn, parent_id.as_deref())?);
+            Ok(Changed {
+                undo: UndoChange::SetFolders(FolderSortUndo { parent_id, sorted }),
+                ..Changed::tree(conn, (), Vec::new())?
+            })
+        })
+    }
+
+    /// Puts the folders back in the order they had before the last sort of folders. Only until
+    /// that level of the tree changes again, and only while no other sort came after it:
+    /// otherwise this is refused with [`Error::NothingToUndo`].
+    pub fn undo_folder_sort(&self) -> Result<(), Error> {
+        let (parent_id, sorted) = match &self.shared.changes().folder_sort_undo {
+            Some(undo) => (undo.parent_id.clone(), Arc::clone(&undo.sorted)),
+            None => return Err(Error::NothingToUndo),
+        };
+        let restored = self.change(move |conn| {
+            let restored =
+                folders::restore_order(conn, parent_id.as_deref(), &sorted.after, &sorted.before)?;
+            Ok(Changed {
+                tree: if restored {
+                    Some(folders::list(conn)?)
+                } else {
+                    None
+                },
+                undo: UndoChange::ClearFolders(sorted),
+                ..Changed::lists(restored, Vec::new())
+            })
+        })?;
+        if !restored {
+            return Err(Error::NothingToUndo);
+        }
+        Ok(())
     }
 
     /// Deletes a folder with its subfolders and all their entries. The items stay in the
@@ -291,6 +355,7 @@ fn merge(
 mod tests {
     use std::collections::BTreeSet;
 
+    use serde_json::{Value, json};
     use streamline_db::Error;
     use streamline_db::folders::{self, ALL_MEDIA, Folder};
     use streamline_db::pending_imports::{self, ImportedFolder};
@@ -298,6 +363,7 @@ mod tests {
     use super::NameClash;
     use super::OnNameClash::{Merge, Number, Refuse};
     use crate::testing::TestLibrary;
+    use crate::{SortDirection, SortField};
 
     fn folder(test: &TestLibrary, folder_id: &str) -> Option<Folder> {
         folders::get(&test.reader, folder_id).unwrap()
@@ -341,7 +407,7 @@ mod tests {
         assert_eq!(folder(&test, &live).unwrap().name, "On stage");
         assert_eq!(
             test.library
-                .move_folder(&live, Some(&rock), Refuse)
+                .move_folder(&live, Some(&rock), None, Refuse)
                 .unwrap(),
             live
         );
@@ -349,7 +415,10 @@ mod tests {
             folder(&test, &live).unwrap().parent_id.as_deref(),
             Some(rock.as_str())
         );
-        assert_eq!(test.library.move_folder(&live, None, Refuse).unwrap(), live);
+        assert_eq!(
+            test.library.move_folder(&live, None, None, Refuse).unwrap(),
+            live
+        );
         assert_eq!(folder(&test, &live).unwrap().parent_id, None);
         test.library.delete_folder(&pop).unwrap();
 
@@ -414,11 +483,11 @@ mod tests {
             Err(Error::FolderNotFound)
         ));
         assert!(matches!(
-            test.library.move_folder("nope", None, Refuse),
+            test.library.move_folder("nope", None, None, Refuse),
             Err(Error::FolderNotFound)
         ));
         assert!(matches!(
-            test.library.move_folder(&pop, Some("nope"), Refuse),
+            test.library.move_folder(&pop, Some("nope"), None, Refuse),
             Err(Error::FolderNotFound)
         ));
         assert!(matches!(
@@ -443,7 +512,7 @@ mod tests {
             Err(Error::FolderNameTaken)
         ));
         assert!(matches!(
-            test.library.move_folder(&live, None, Refuse),
+            test.library.move_folder(&live, None, None, Refuse),
             Err(Error::FolderNameTaken)
         ));
         assert_eq!(
@@ -467,7 +536,7 @@ mod tests {
         for target in [&a, &b, &inner_a] {
             for on_clash in [Refuse, Merge] {
                 assert!(matches!(
-                    test.library.move_folder(&a, Some(target), on_clash),
+                    test.library.move_folder(&a, Some(target), None, on_clash),
                     Err(Error::FolderIntoItself)
                 ));
             }
@@ -486,7 +555,7 @@ mod tests {
             Err(Error::AllMediaFixed)
         ));
         assert!(matches!(
-            test.library.move_folder(ALL_MEDIA, Some(&pop), Merge),
+            test.library.move_folder(ALL_MEDIA, Some(&pop), None, Merge),
             Err(Error::AllMediaFixed)
         ));
         assert!(matches!(
@@ -498,7 +567,7 @@ mod tests {
             Err(Error::AllMediaFixed)
         ));
         assert!(matches!(
-            test.library.move_folder(&pop, Some(ALL_MEDIA), Merge),
+            test.library.move_folder(&pop, Some(ALL_MEDIA), None, Merge),
             Err(Error::AllMediaFixed)
         ));
         assert_eq!(folder(&test, ALL_MEDIA), before);
@@ -522,7 +591,7 @@ mod tests {
             Err(Error::FolderNameOfAllMedia)
         ));
         assert!(matches!(
-            test.library.move_folder(&inner, None, Merge),
+            test.library.move_folder(&inner, None, None, Merge),
             Err(Error::FolderNameOfAllMedia)
         ));
         assert_eq!(
@@ -639,7 +708,7 @@ mod tests {
 
         let merged_into = test
             .library
-            .move_folder(&shows.old_show, None, Merge)
+            .move_folder(&shows.old_show, None, None, Merge)
             .unwrap();
 
         assert_eq!(merged_into, shows.show);
@@ -663,7 +732,7 @@ mod tests {
         let import_id = receiver.recv().unwrap();
 
         test.library
-            .move_folder(&shows.old_show, None, Merge)
+            .move_folder(&shows.old_show, None, None, Merge)
             .unwrap();
 
         let import = pending_imports::get(&test.reader, import_id)
@@ -693,7 +762,9 @@ mod tests {
         library
             .rename_folder(&shows.old_show, "Earlier", Refuse)
             .unwrap();
-        library.move_folder(&shows.old_show, None, Refuse).unwrap();
+        library
+            .move_folder(&shows.old_show, None, None, Refuse)
+            .unwrap();
         let refused = library.rename_folder(&shows.old_show, "SHOW", Refuse);
 
         let merged_into = library
@@ -712,9 +783,14 @@ mod tests {
         let rock = test.library.create_folder(None, "Rock").unwrap();
 
         assert_eq!(test.library.rename_folder(&pop, "pop", Merge).unwrap(), pop);
-        assert_eq!(test.library.move_folder(&pop, None, Merge).unwrap(), pop);
         assert_eq!(
-            test.library.move_folder(&pop, Some(&rock), Merge).unwrap(),
+            test.library.move_folder(&pop, None, None, Merge).unwrap(),
+            pop
+        );
+        assert_eq!(
+            test.library
+                .move_folder(&pop, Some(&rock), None, Merge)
+                .unwrap(),
             pop
         );
         assert_eq!(tree(&test), folders([(None, "Rock"), (Some(&rock), "pop")]));
@@ -729,7 +805,7 @@ mod tests {
         let inner = test.library.create_folder(Some(&pop), "Music").unwrap();
         test.library.add_entries(&inner, 0, &songs).unwrap();
 
-        let refused = test.library.move_folder(&inner, None, Merge);
+        let refused = test.library.move_folder(&inner, None, None, Merge);
 
         assert!(matches!(refused, Err(Error::MergeIntoOuterFolder)));
         assert_eq!(folder(&test, &inner).unwrap().parent_id, Some(pop));
@@ -749,7 +825,7 @@ mod tests {
         let jazz = test.library.create_folder(None, "Jazz").unwrap();
 
         let renamed = test.library.rename_folder(&rock, " pop ", Number).unwrap();
-        let moved = test.library.move_folder(&live, None, Number).unwrap();
+        let moved = test.library.move_folder(&live, None, None, Number).unwrap();
         let not_all_media = test.library.rename_folder(&jazz, "all media", Number);
 
         assert_eq!(renamed, rock);
@@ -831,7 +907,7 @@ mod tests {
             Err(Error::WriterFull)
         ));
         assert!(matches!(
-            test.library.move_folder(&pop, None, Merge),
+            test.library.move_folder(&pop, None, None, Merge),
             Err(Error::WriterFull)
         ));
         assert!(matches!(
@@ -840,5 +916,282 @@ mod tests {
         ));
         full.release();
         assert_eq!(tree(&test), folders([(None, "Pop")]));
+    }
+    /// The names of the folders directly in `parent_id`, in the order of the tree.
+    fn level(test: &TestLibrary, parent_id: Option<&str>) -> Vec<String> {
+        folders::list(&test.reader)
+            .unwrap()
+            .into_iter()
+            .filter(|folder| folder.parent_id.as_deref() == parent_id)
+            .map(|folder| folder.name)
+            .collect()
+    }
+
+    /// The names of the top level as the published tree lists them.
+    fn published_top_level(test: &TestLibrary) -> Vec<String> {
+        test.library_state()["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn make(test: &TestLibrary, parent_id: Option<&str>, names: &[&str]) -> Vec<String> {
+        names
+            .iter()
+            .map(|name| test.library.create_folder(parent_id, name).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_new_folder_goes_to_the_bottom_of_its_level_and_the_tree_publishes_that_order() {
+        let test = TestLibrary::new();
+
+        let pop = make(&test, None, &["Rock", "Pop"]).pop().unwrap();
+        make(&test, Some(&pop), &["Zz", "Aa"]);
+        make(&test, None, &["Jazz"]);
+
+        assert_eq!(level(&test, None), ["Rock", "Pop", "Jazz"]);
+        assert_eq!(level(&test, Some(&pop)), ["Zz", "Aa"]);
+        assert_eq!(published_top_level(&test), ["Rock", "Pop", "Jazz"]);
+    }
+
+    #[test]
+    fn a_folder_moves_to_a_line_of_its_level_and_of_another_parent() {
+        let test = TestLibrary::new();
+        let ids = make(&test, None, &["A", "B", "C", "D"]);
+        let inner = make(&test, Some(&ids[0]), &["X", "Y"]);
+
+        assert_eq!(
+            test.library
+                .move_folder(&ids[3], None, Some(&ids[1]), Refuse)
+                .unwrap(),
+            ids[3]
+        );
+        assert_eq!(level(&test, None), ["A", "D", "B", "C"]);
+        test.library
+            .move_folder(&ids[2], Some(&ids[0]), Some(&inner[1]), Refuse)
+            .unwrap();
+        assert_eq!(level(&test, Some(&ids[0])), ["X", "C", "Y"]);
+        assert_eq!(published_top_level(&test), ["A", "D", "B"]);
+        test.library
+            .move_folder(&inner[0], None, Some(&ids[0]), Refuse)
+            .unwrap();
+        assert_eq!(level(&test, None), ["X", "A", "D", "B"]);
+    }
+
+    #[test]
+    fn a_folder_cannot_go_to_a_line_inside_itself() {
+        let test = TestLibrary::new();
+        let a = test.library.create_folder(None, "A").unwrap();
+        let b = test.library.create_folder(Some(&a), "B").unwrap();
+        let c = test.library.create_folder(Some(&b), "C").unwrap();
+
+        for parent in [&a, &b, &c] {
+            assert!(matches!(
+                test.library.move_folder(&a, Some(parent), None, Refuse),
+                Err(Error::FolderIntoItself)
+            ));
+        }
+        assert!(matches!(
+            test.library.move_folder(&a, Some(&b), Some(&c), Refuse),
+            Err(Error::FolderIntoItself)
+        ));
+        assert_eq!(level(&test, None), ["A"]);
+    }
+
+    #[test]
+    fn a_folder_at_a_line_of_another_parent_asks_about_a_clash_as_a_move_does() {
+        let test = TestLibrary::new();
+        let ids = make(&test, None, &["Pop", "Rock", "Live"]);
+        let inner = make(&test, Some(&ids[0]), &["One", "live", "Two"]);
+
+        assert!(matches!(
+            test.library
+                .move_folder(&inner[1], None, Some(&ids[1]), Refuse),
+            Err(Error::FolderNameTaken)
+        ));
+        assert_eq!(level(&test, Some(&ids[0])), ["One", "live", "Two"]);
+        assert_eq!(
+            test.library
+                .move_folder(&inner[1], None, Some(&ids[1]), Number)
+                .unwrap(),
+            inner[1]
+        );
+        assert_eq!(level(&test, None), ["Pop", "live (1)", "Rock", "Live"]);
+        assert_eq!(
+            test.library
+                .move_folder(&inner[0], None, Some(&ids[1]), Merge)
+                .unwrap(),
+            inner[0]
+        );
+        assert_eq!(
+            level(&test, None),
+            ["Pop", "live (1)", "One", "Rock", "Live"]
+        );
+        let clash = make(&test, Some(&ids[0]), &["Rock"]).pop().unwrap();
+        assert_eq!(
+            test.library
+                .move_folder(&clash, None, Some(&ids[0]), Merge)
+                .unwrap(),
+            ids[1]
+        );
+        assert_eq!(
+            level(&test, None),
+            ["Pop", "live (1)", "One", "Rock", "Live"]
+        );
+    }
+
+    #[test]
+    fn sorting_the_top_level_by_name_leaves_the_subfolders_alone_and_publishes_the_order() {
+        let test = TestLibrary::new();
+        let ids = make(&test, None, &["Hour 10", "hour 2", "Zouk", "Electro"]);
+        make(&test, Some(&ids[2]), &["B", "A"]);
+
+        test.library.sort_folders(None).unwrap();
+
+        assert_eq!(level(&test, None), ["Electro", "hour 2", "Hour 10", "Zouk"]);
+        assert_eq!(level(&test, Some(&ids[2])), ["B", "A"]);
+        assert_eq!(
+            published_top_level(&test),
+            ["Electro", "hour 2", "Hour 10", "Zouk"]
+        );
+        test.library.sort_folders(Some(&ids[2])).unwrap();
+        assert_eq!(level(&test, Some(&ids[2])), ["A", "B"]);
+        assert_eq!(level(&test, None), ["Electro", "hour 2", "Hour 10", "Zouk"]);
+    }
+
+    #[test]
+    fn sorting_a_folder_that_is_not_there_or_all_media_is_refused() {
+        let test = TestLibrary::new();
+        make(&test, None, &["B", "A"]);
+
+        assert!(matches!(
+            test.library.sort_folders(Some("nope")),
+            Err(Error::FolderNotFound)
+        ));
+        assert!(matches!(
+            test.library.sort_folders(Some(ALL_MEDIA)),
+            Err(Error::AllMediaFixed)
+        ));
+        assert_eq!(level(&test, None), ["B", "A"]);
+    }
+
+    #[test]
+    fn undo_puts_the_order_before_the_sort_back_and_the_store_says_when_it_can() {
+        let test = TestLibrary::new();
+        make(&test, None, &["C", "A", "B"]);
+        assert_eq!(test.library_state()["undoSortFolders"], json!(false));
+
+        test.library.sort_folders(None).unwrap();
+
+        assert_eq!(test.library_state()["undoSortFolders"], json!(true));
+        test.library.undo_folder_sort().unwrap();
+        assert_eq!(level(&test, None), ["C", "A", "B"]);
+        assert_eq!(published_top_level(&test), ["C", "A", "B"]);
+        assert_eq!(test.library_state()["undoSortFolders"], json!(false));
+        assert!(matches!(
+            test.library.undo_folder_sort(),
+            Err(Error::NothingToUndo)
+        ));
+    }
+
+    #[test]
+    fn undo_of_a_sort_that_changed_nothing_still_goes_away() {
+        let test = TestLibrary::new();
+        make(&test, None, &["A", "B"]);
+        test.library.sort_folders(None).unwrap();
+
+        test.library.undo_folder_sort().unwrap();
+
+        assert_eq!(test.library_state()["undoSortFolders"], json!(false));
+        assert_eq!(level(&test, None), ["A", "B"]);
+    }
+
+    #[test]
+    fn undo_stays_while_other_levels_change_and_goes_when_the_sorted_level_changes() {
+        let test = TestLibrary::new();
+        let ids = make(&test, None, &["C", "A", "B"]);
+        test.library.sort_folders(None).unwrap();
+
+        make(&test, Some(&ids[0]), &["Inner"]);
+        test.library.rename_folder(&ids[1], "A2", Refuse).unwrap();
+        assert_eq!(test.library_state()["undoSortFolders"], json!(true));
+        test.library
+            .move_folder(&ids[2], None, Some(&ids[1]), Refuse)
+            .unwrap();
+
+        assert_eq!(test.library_state()["undoSortFolders"], json!(false));
+        assert!(matches!(
+            test.library.undo_folder_sort(),
+            Err(Error::NothingToUndo)
+        ));
+        assert_eq!(level(&test, None), ["B", "A2", "C"]);
+    }
+
+    #[test]
+    fn a_new_or_a_deleted_folder_in_the_sorted_level_takes_the_undo_away() {
+        let test = TestLibrary::new();
+        let ids = make(&test, None, &["C", "A"]);
+        test.library.sort_folders(None).unwrap();
+        make(&test, None, &["New"]);
+        assert_eq!(test.library_state()["undoSortFolders"], json!(false));
+
+        test.library.sort_folders(None).unwrap();
+        test.library.delete_folder(&ids[0]).unwrap();
+
+        assert_eq!(test.library_state()["undoSortFolders"], json!(false));
+    }
+
+    #[test]
+    fn undo_of_a_sort_of_subfolders_goes_when_their_folder_goes() {
+        let test = TestLibrary::new();
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        make(&test, Some(&pop), &["B", "A"]);
+        test.library.sort_folders(Some(&pop)).unwrap();
+        assert_eq!(test.library_state()["undoSortFolders"], json!(true));
+
+        test.library.delete_folder(&pop).unwrap();
+
+        assert_eq!(test.library_state()["undoSortFolders"], json!(false));
+    }
+
+    #[test]
+    fn the_last_sort_is_the_one_that_can_be_undone_whether_of_songs_or_of_folders() {
+        let test = TestLibrary::new();
+        make(&test, None, &["C", "A"]);
+        let songs = test.add_to_library(&["/m/b.mp3", "/m/a.mp3"]);
+        assert_eq!(songs.len(), 2);
+
+        test.library
+            .sort(ALL_MEDIA, SortField::Title, SortDirection::Ascending)
+            .unwrap();
+        assert_eq!(test.library_state()["undoSortFolderId"], json!(ALL_MEDIA));
+        test.library.sort_folders(None).unwrap();
+        assert_eq!(test.library_state()["undoSortFolderId"], Value::Null);
+        assert_eq!(test.library_state()["undoSortFolders"], json!(true));
+        test.library
+            .sort(ALL_MEDIA, SortField::Title, SortDirection::Descending)
+            .unwrap();
+
+        assert_eq!(test.library_state()["undoSortFolderId"], json!(ALL_MEDIA));
+        assert_eq!(test.library_state()["undoSortFolders"], json!(false));
+        assert!(matches!(
+            test.library.undo_folder_sort(),
+            Err(Error::NothingToUndo)
+        ));
+    }
+
+    #[test]
+    fn a_merge_that_moves_subfolders_puts_them_at_the_bottom_of_the_folder_it_merges_into() {
+        let test = TestLibrary::new();
+        let ids = make(&test, None, &["Pop", "Old"]);
+        make(&test, Some(&ids[0]), &["One", "Two"]);
+        make(&test, Some(&ids[1]), &["Zero"]);
+        let rename = test.library.rename_folder(&ids[1], "pop", Merge).unwrap();
+
+        assert_eq!(rename, ids[0]);
+        assert_eq!(level(&test, Some(&ids[0])), ["One", "Two", "Zero"]);
     }
 }

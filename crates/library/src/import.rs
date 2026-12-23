@@ -31,7 +31,7 @@ use uuid::Uuid;
 use crate::folders::{free_name, trimmed_name};
 use crate::{
     Changed, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, ReadGate, Shared, UndoChange, millis,
-    now_millis,
+    next_commit, now_millis,
 };
 
 /// The extensions the decoders play.
@@ -68,6 +68,10 @@ pub struct ImportRequest {
     /// Each picked folder becomes a folder, as a drop in the folder tree does, also without the
     /// checkbox: it then holds the items of its subfolders too.
     pub as_folders: bool,
+    /// With `as_folders`: the folder of the target the new folders land above, in the target's
+    /// subfolders. `None`, or a folder that is not there, means the bottom. Only a folder this
+    /// add makes is placed: one that merges into a folder there stays in its place.
+    pub before_folder_id: Option<String>,
     /// With a choice for each picked folder that [`Library::folder_clashes`] listed.
     pub paths: Vec<PickedPath>,
 }
@@ -253,6 +257,7 @@ impl Library {
                 before_entry_id,
                 keep_subfolders,
                 as_folders,
+                before_folder_id,
                 paths,
             } = request;
             folders::get(conn, &target_folder_id)?.ok_or(Error::FolderNotFound)?;
@@ -290,7 +295,13 @@ impl Library {
                 .zip(&is_folder)
                 .filter(|(_, is_folder)| **is_folder)
             {
-                make_picked_folder(conn, import_id, parent_id, picked)?;
+                make_picked_folder(
+                    conn,
+                    import_id,
+                    parent_id,
+                    before_folder_id.as_deref(),
+                    picked,
+                )?;
             }
             Changed::tree(conn, import_id, Vec::new())
         })?;
@@ -920,12 +931,13 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
     })
 }
 
-/// Makes the folder for a picked folder, unless the add has one for it. A folder on disk without a
-/// name gets none, so its files go into the target.
+/// Makes the folder for a picked folder, unless the add has one for it, and puts a new one above
+/// `before_folder_id`. A folder on disk without a name gets none, so its files go into the target.
 fn make_picked_folder(
     conn: &Connection,
     import_id: i64,
     parent_id: Option<&str>,
+    before_folder_id: Option<&str>,
     picked: &PickedPath,
 ) -> Result<(), Error> {
     let Some(name) = folder_name(Path::new(&picked.path)) else {
@@ -934,7 +946,10 @@ fn make_picked_folder(
     if pending_imports::imported_folder(conn, import_id, &picked.path)?.is_some() {
         return Ok(());
     }
-    let (folder_id, _) = folder_for(conn, parent_id, &name, picked.choice.as_ref(), true)?;
+    let (folder_id, is_new) = folder_for(conn, parent_id, &name, picked.choice.as_ref(), true)?;
+    if is_new && before_folder_id.is_some() {
+        folders::place(conn, &folder_id, parent_id, before_folder_id)?;
+    }
     pending_imports::set_imported_folder(conn, import_id, &picked.path, &folder_id)
 }
 
@@ -1076,7 +1091,7 @@ struct Batches<'a> {
 
 struct InFlight {
     committed: Committed,
-    written: oneshot::Receiver<Written>,
+    written: oneshot::Receiver<(u64, Written)>,
     last: bool,
 }
 
@@ -1166,15 +1181,18 @@ impl<'a> Batches<'a> {
             }
         };
         match written {
-            Some(Written::Added {
-                lists,
-                tree,
-                files,
-                already_there,
-            }) => {
+            Some((
+                commit,
+                Written::Added {
+                    lists,
+                    tree,
+                    files,
+                    already_there,
+                },
+            )) => {
                 self.finished |= in_flight.last;
                 let mut changes = self.shared.changes();
-                let fields = changes.record(UndoChange::Keep, &lists, tree.as_deref());
+                let fields = changes.record(commit, UndoChange::Keep, &lists, tree.as_deref());
                 let mut imports = self.shared.imports();
                 if let Some(progress) = imports.progress(self.import_id) {
                     progress.done += files;
@@ -1182,8 +1200,8 @@ impl<'a> Batches<'a> {
                 }
                 publish(self.shared, &imports, fields);
             }
-            Some(Written::Gone) => self.gone = true,
-            Some(Written::Behind) | None => self.all_written = false,
+            Some((_, Written::Gone)) => self.gone = true,
+            Some((_, Written::Behind)) | None => self.all_written = false,
         }
     }
 
@@ -1199,8 +1217,10 @@ impl<'a> Batches<'a> {
         while !self.halt.is_set() {
             let (sender, written) = oneshot::channel();
             let queued = Arc::clone(batch);
+            let commits = Arc::clone(&self.shared.commits);
             let write = move |conn: &Connection| {
-                let _ = sender.send(write(conn, &queued)?);
+                let commit = next_commit(&commits);
+                let _ = sender.send((commit, write(conn, &queued)?));
                 Ok(())
             };
             match self.shared.writer.write(write) {
@@ -1762,6 +1782,77 @@ mod tests {
         assert_eq!(test.paths_of(ALL_MEDIA), [loose, a]);
     }
 
+    /// The names of the folders directly in `parent_id`, in the order of the tree.
+    fn level_names(test: &TestLibrary, parent_id: Option<&str>) -> Vec<String> {
+        folders::list(&test.reader)
+            .unwrap()
+            .into_iter()
+            .filter(|folder| folder.parent_id.as_deref() == parent_id)
+            .map(|folder| folder.name)
+            .collect()
+    }
+
+    #[test]
+    fn dropped_folders_land_at_the_line_and_a_new_one_at_the_bottom_without_one() {
+        let test = TestLibrary::new();
+        test.create("Fresh/a.mp3", b"audio");
+        test.create("Other/b.mp3", b"audio");
+        test.create("Last/c.mp3", b"audio");
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        test.library.create_folder(None, "Rock").unwrap();
+        test.library.create_folder(None, "Jazz").unwrap();
+
+        test.import(ImportRequest {
+            before_folder_id: Some(pop),
+            ..as_folders(test.request(ALL_MEDIA, &["Fresh", "Other"]))
+        });
+        test.import(as_folders(test.request(ALL_MEDIA, &["Last"])));
+
+        assert_eq!(
+            level_names(&test, None),
+            ["Fresh", "Other", "Pop", "Rock", "Jazz", "Last"]
+        );
+    }
+
+    #[test]
+    fn dropped_folders_land_at_a_line_of_a_subfolder_level() {
+        let test = TestLibrary::new();
+        test.create("Fresh/a.mp3", b"audio");
+        let show = test.library.create_folder(None, "Show").unwrap();
+        test.library.create_folder(Some(&show), "One").unwrap();
+        let two = test.library.create_folder(Some(&show), "Two").unwrap();
+
+        test.import(ImportRequest {
+            before_folder_id: Some(two),
+            ..as_folders(test.request(&show, &["Fresh"]))
+        });
+
+        assert_eq!(level_names(&test, Some(&show)), ["One", "Fresh", "Two"]);
+        assert_eq!(level_names(&test, None), ["Show"]);
+    }
+
+    #[test]
+    fn a_dropped_folder_that_merges_stays_in_its_place_and_a_stale_line_means_the_bottom() {
+        let test = TestLibrary::new();
+        test.create("Pop/a.mp3", b"audio");
+        test.create("New/b.mp3", b"audio");
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        test.library.create_folder(None, "Rock").unwrap();
+        let mut merging = as_folders(test.request(ALL_MEDIA, &["Pop"]));
+        merging.paths[0].choice = Some(FolderChoice::Merge);
+
+        test.import(ImportRequest {
+            before_folder_id: Some(pop.clone()),
+            ..merging
+        });
+        test.import(ImportRequest {
+            before_folder_id: Some("gone".to_owned()),
+            ..as_folders(test.request(ALL_MEDIA, &["New"]))
+        });
+
+        assert_eq!(level_names(&test, None), ["Pop", "Rock", "New"]);
+    }
+
     #[test]
     fn a_folder_dropped_in_the_tree_keeps_its_subfolders_with_the_checkbox() {
         let test = TestLibrary::new();
@@ -2193,7 +2284,7 @@ mod tests {
             .rename_folder(&pop, "Mine", OnNameClash::Refuse)
             .unwrap();
         test.library
-            .move_folder(&pop, Some(&show), OnNameClash::Refuse)
+            .move_folder(&pop, Some(&show), None, OnNameClash::Refuse)
             .unwrap();
         test.library.delete_folder(&rock).unwrap();
 
@@ -2224,7 +2315,7 @@ mod tests {
         save_made_folder(&test, import_id, test.path("Pop"), &pop);
         save_made_folder(&test, import_id, test.path("Pop/Live"), &live);
         test.library
-            .move_folder(&live, None, OnNameClash::Refuse)
+            .move_folder(&live, None, None, OnNameClash::Refuse)
             .unwrap();
         test.library.delete_folder(&pop).unwrap();
 
@@ -2314,6 +2405,71 @@ mod tests {
 
         assert_eq!(test.paths_of(ALL_MEDIA), files);
         assert_eq!(pending(&test), []);
+    }
+
+    /// Adds as `request` says while the writer is stalled, so the batch of the add waits behind
+    /// it, and `change` queues right behind that batch. Both commit together, and `change` is
+    /// counted before the add counts its batch. Returns once the add is done.
+    fn change_right_after_a_batch(
+        test: &TestLibrary,
+        request: ImportRequest,
+        change: impl FnOnce() + Send,
+    ) {
+        let subscription = test.subscribe();
+        let busy = test.read_gate.deck_busy();
+        test.library.import(request).unwrap();
+        let release = test.stall_writer();
+        drop(busy);
+        thread::sleep(Duration::from_millis(100));
+        thread::scope(|scope| {
+            let change = scope.spawn(change);
+            thread::sleep(Duration::from_millis(100));
+            drop(release);
+            change.join().unwrap();
+        });
+        test.wait_until_imports_done(&subscription);
+    }
+
+    #[test]
+    fn a_sort_that_commits_after_a_batch_keeps_its_undo_when_the_batch_is_counted_later() {
+        let test = TestLibrary::new();
+        test.add_to_library(&["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
+        test.create("d.mp3", b"audio");
+
+        change_right_after_a_batch(&test, test.request(ALL_MEDIA, &[""]), || {
+            test.library.shuffle(ALL_MEDIA).unwrap();
+        });
+
+        assert_eq!(test.library_state()["undoSortFolderId"], json!(ALL_MEDIA));
+        test.library.undo_sort(ALL_MEDIA).unwrap();
+    }
+
+    #[test]
+    fn a_folder_sort_that_commits_after_a_batch_keeps_its_undo_and_its_tree_when_the_batch_is_counted_later()
+     {
+        let test = TestLibrary::new();
+        test.library.create_folder(None, "Beta").unwrap();
+        test.library.create_folder(None, "Alpha").unwrap();
+        test.create("Rock/a.mp3", b"audio");
+        let request = ImportRequest {
+            keep_subfolders: true,
+            ..test.request(ALL_MEDIA, &["Rock"])
+        };
+
+        change_right_after_a_batch(&test, request, || {
+            test.library.sort_folders(None).unwrap();
+        });
+
+        let state = test.library_state();
+        assert_eq!(state["undoSortFolders"], json!(true));
+        let names: Vec<&Value> = state["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|folder| &folder["name"])
+            .collect();
+        assert_eq!(names, ["Alpha", "Beta", "Rock"]);
+        test.library.undo_folder_sort().unwrap();
     }
 
     #[test]

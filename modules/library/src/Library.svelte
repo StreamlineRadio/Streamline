@@ -12,7 +12,15 @@
 	import { ContextMenu, IconButton, SongRow, type MenuItem } from '@streamline/components';
 	import { ROW_HEIGHT, edgeSpeed, isNoMove, lineAt } from './drop-spot';
 	import { formatDuration } from './duration';
-	import { isInside as isFolderInside, listFolders, type FolderNode } from './folder-tree';
+	import {
+		isInside as isFolderInside,
+		isSameSpot,
+		lineAtRow,
+		listFolders,
+		rowZone,
+		type FolderLine,
+		type FolderNode
+	} from './folder-tree';
 	import FolderNameDialog from './FolderNameDialog.svelte';
 	import FolderTree from './FolderTree.svelte';
 	import { ImportTracker, type FinishedImport } from './import-tracker';
@@ -34,6 +42,7 @@
 		type CopyWhat,
 		type DeleteItems,
 		type DeleteOutcome,
+		type AddRequest,
 		type DragOver,
 		type Dropped,
 		type FolderChoice,
@@ -66,6 +75,8 @@
 		imports: ImportProgress[];
 		/** The list whose last sort can be undone, if there is one. */
 		undoSortFolderId: string | null;
+		/** The last sort of folders can be undone. This and `undoSortFolderId` are never both set. */
+		undoSortFolders: boolean;
 		/** The folder tree without All media. `undefined` until the host has it. */
 		folders: FolderNode[] | undefined;
 		/** "Remove from this folder" asks first. */
@@ -86,6 +97,7 @@
 		revision,
 		imports,
 		undoSortFolderId,
+		undoSortFolders,
 		folders,
 		askBeforeRemoving,
 		startFolderId,
@@ -135,13 +147,19 @@
 	 * Where what is dragged now would land: at a line of a list, at the bottom of a list (the list
 	 * gets an outline), at the bottom of a folder in the tree (the folder lights up), or on the
 	 * empty part of the tree column, "New folder" included. There, folders become top-level folders
-	 * (the tree gets an outline) and loose files go to All media (which lights up).
+	 * (the tree gets an outline) and loose files go to All media (which lights up). On the edge of a
+	 * folder in the tree, folders become folders at that line of the tree, and loose files go to All
+	 * media as well.
 	 */
 	type Target =
 		| { kind: 'line'; folderId: string; line: number; beforeEntryId: number | null }
 		| { kind: 'outline'; folderId: string }
 		| { kind: 'folder'; folderId: string }
-		| { kind: 'topLevel'; folderId: typeof ALL_MEDIA };
+		| { kind: 'topLevel'; folderId: typeof ALL_MEDIA }
+		| { kind: 'between'; folderId: typeof ALL_MEDIA; line: FolderLine };
+
+	/** Where the folder dragged in the tree would go: into a folder, or to a line between two. */
+	type FolderDrop = { kind: 'into'; parentId: string | null } | { kind: 'line'; line: FolderLine };
 
 	/** A question in a dialog, with the buttons that answer it. */
 	type Asking = {
@@ -211,12 +229,14 @@
 	let hoveredWindow: SongDropTarget | undefined;
 	/** The folder that is dragged in the tree, and where the pointer is. */
 	let folderDragging = $state<{ folderId: string; at: Position }>();
-	/** The menu of a folder in the tree, or of All media there. */
-	let folderMenu = $state<{ at: Position; folderId: string }>();
+	/** The menu of a folder in the tree, of All media there, or of the empty part for `null`. */
+	let folderMenu = $state<{ at: Position; folderId: string | null }>();
 	/** The click that ends a drag is not a click on a row. */
 	let ignoreClick = false;
-	/** A move with the keys is on its way. A key held down must not start the next from rows that have not moved yet. */
+	/** A move with the keys runs or waits. A key held down must not add to them. */
 	let isMovingWithKeys = false;
+	/** The presses of Alt+Up and Down that wait for the move before them, each with the songs selected at the press. */
+	let waitingKeyMoves: { selected: Set<number>; step: 1 | -1; version: number }[] = [];
 	/** The song the user last clicked or moved the focus to, which the arrow keys go on from when no song has the focus. */
 	let lastSongId: number | null = null;
 	/**
@@ -240,6 +260,8 @@
 		hasSearchText && searchScope === 'library' ? ALL_MEDIA : openFolderId
 	);
 	const canUndoSort = $derived(undoSortFolderId !== null && undoSortFolderId === shownFolderId);
+	/** The last sort of folders is undone with the same button and Ctrl+Z as the last sort of a list. */
+	const canUndo = $derived(canUndoSort || undoSortFolders);
 	const firstRow = $derived(Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN));
 	const lastRowInView = $derived(Math.ceil((scrollTop + listHeight) / ROW_HEIGHT) + OVERSCAN);
 	const rows = $derived(
@@ -379,7 +401,18 @@
 			label: m.library_new_folder(),
 			onselect: () => askForNewFolder(folder?.id ?? null)
 		};
-		if (!folder) return [newFolder];
+		const sortable = (parentId: string | null) =>
+			listed.filter((candidate) => candidate.parentId === parentId).length > 1;
+		if (!folder) {
+			return [
+				newFolder,
+				{
+					label: m.library_sort_folders(),
+					disabled: !sortable(null),
+					onselect: () => sortFolders(null)
+				}
+			];
+		}
 		const parents = [
 			...(folder.parentId === null ? [] : [{ id: null, label: m.library_top_level() }]),
 			...listed
@@ -405,6 +438,11 @@
 							}))
 			},
 			{
+				label: m.library_sort_subfolders(),
+				disabled: !sortable(folder.id),
+				onselect: () => sortFolders(folder.id)
+			},
+			{
 				label: m.library_delete(),
 				destructive: true,
 				separator: true,
@@ -425,16 +463,23 @@
 	const folderTarget = $derived(
 		folderDragging ? folderTargetAt(folderDragging.at, folderDragging.folderId) : undefined
 	);
+	/** Over the empty part of the tree or an edge of a folder, loose files would go to All media. */
+	const isOverTreeGap = $derived(target?.kind === 'topLevel' || target?.kind === 'between');
 	const highlightedFolderId = $derived.by(() => {
-		if (folderTarget) return folderTarget.parentId;
-		if (target?.kind === 'topLevel') return dragOver?.dragged?.files ? ALL_MEDIA : null;
+		if (folderTarget) return folderTarget.kind === 'into' ? folderTarget.parentId : null;
+		if (isOverTreeGap) return dragOver?.dragged?.files ? ALL_MEDIA : null;
 		return target?.kind === 'folder' ? target.folderId : null;
 	});
 	const isTopLevelTarget = $derived(
 		folderTarget
-			? folderTarget.parentId === null
+			? folderTarget.kind === 'into' && folderTarget.parentId === null
 			: target?.kind === 'topLevel' && dragOver?.dragged?.folders === true
 	);
+	/** The line between two folders that what is dragged would land at, if it would. */
+	const folderLine = $derived.by(() => {
+		if (folderTarget) return folderTarget.kind === 'line' ? folderTarget.line : null;
+		return target?.kind === 'between' && dragOver?.dragged?.folders === true ? target.line : null;
+	});
 	const scrollSpeed = $derived.by(() => {
 		if (!pointer || !listElement || target === null) return 0;
 		const rect = listElement.getBoundingClientRect();
@@ -473,6 +518,7 @@
 
 	$effect(() => viewChecks.show(songIdsInView));
 	$effect(() => () => viewChecks.stop());
+	$effect(() => () => (waitingKeyMoves = []));
 
 	$effect(() => host.onImports((current) => tracker.update(current)));
 	$effect(() => host.onDrop(handleDrop));
@@ -538,7 +584,9 @@
 			const folderId = treeRow.dataset.folderId ?? ALL_MEDIA;
 			const isRefused =
 				songsFrom !== undefined && (folderId === ALL_MEDIA || folderId === songsFrom);
-			return isRefused ? null : { kind: 'folder', folderId };
+			if (isRefused) return null;
+			const line = songsFrom === undefined ? lineUnder(treeRow, position.y) : undefined;
+			return line ? { kind: 'between', folderId: ALL_MEDIA, line } : { kind: 'folder', folderId };
 		}
 		if (songsFrom === undefined && under.closest('[data-folder-column]')) {
 			return { kind: 'topLevel', folderId: ALL_MEDIA };
@@ -561,21 +609,47 @@
 		};
 	}
 
+	/** The line between rows that the pointer at `y` is at on the row of the tree, or `undefined` in the middle of it. */
+	function lineUnder(treeRow: HTMLElement, y: number) {
+		const { folderId } = treeRow.dataset;
+		if (!folderId || folderId === ALL_MEDIA) return undefined;
+		const { top, height } = treeRow.getBoundingClientRect();
+		const zone = rowZone(y, top, height);
+		return zone === 'inside' ? undefined : lineAtRow(folders ?? [], folderId, zone, expanded);
+	}
+
 	function landingOf(spot: Target | null): Landing | null {
 		if (!spot) return null;
 		return { folderId: spot.folderId, line: spot.kind === 'line' ? spot.line : null };
 	}
 
-	/** Where the folder would go if it were let go at `position`, or nothing when it can't go there. */
-	function folderTargetAt(position: Position, folderId: string) {
+	/**
+	 * Where the folder would go if it were let go at `position`, or nothing when it can't go there:
+	 * onto a line between two folders, into the folder under the pointer, or to the top level from
+	 * the empty part of the tree, where it goes below the last folder. A folder that is where it
+	 * would land stays out of it.
+	 */
+	function folderTargetAt(position: Position, folderId: string): FolderDrop | undefined {
 		const column = root?.querySelector('[data-folder-column]');
 		const under = document.elementFromPoint(position.x, position.y);
 		if (!column || !under || !column.contains(under)) return undefined;
-		const parentId = under.closest<HTMLElement>('[data-folder-id]')?.dataset.folderId ?? null;
+		const treeRow = under.closest<HTMLElement>('[data-folder-id]');
+		const parentId = treeRow?.dataset.folderId ?? null;
 		const folder = listed.find((candidate) => candidate.id === folderId);
-		if (parentId === ALL_MEDIA || folder?.parentId === parentId) return undefined;
+		if (parentId === ALL_MEDIA) return undefined;
+		const line = treeRow ? lineUnder(treeRow, position.y) : undefined;
+		if (line) {
+			const isInsideItself =
+				line.parentId !== null && isFolderInside(folders ?? [], line.parentId, folderId);
+			return isInsideItself || isSameSpot(folders ?? [], line, folderId)
+				? undefined
+				: { kind: 'line', line };
+		}
 		if (parentId !== null && isFolderInside(folders ?? [], parentId, folderId)) return undefined;
-		return { parentId };
+		const isLastAtTopLevel =
+			listed.filter((candidate) => candidate.parentId === null).at(-1)?.id === folderId;
+		if (parentId === null ? isLastAtTopLevel : folder?.parentId === parentId) return undefined;
+		return { kind: 'into', parentId };
 	}
 
 	function say(texts: string[], isError: boolean) {
@@ -587,8 +661,16 @@
 		if (!spot || paths.length === 0) return;
 		messages = [];
 		const asFolders =
-			spot.kind === 'topLevel' || (spot.kind === 'folder' && spot.folderId !== ALL_MEDIA);
-		void add(paths, spot.folderId, spot.kind === 'line' ? spot.beforeEntryId : null, asFolders);
+			spot.kind === 'topLevel' ||
+			spot.kind === 'between' ||
+			(spot.kind === 'folder' && spot.folderId !== ALL_MEDIA);
+		void add(
+			paths,
+			spot.kind === 'between' ? (spot.line.parentId ?? ALL_MEDIA) : spot.folderId,
+			spot.kind === 'line' ? spot.beforeEntryId : null,
+			asFolders,
+			spot.kind === 'between' ? spot.line : undefined
+		);
 	}
 
 	async function pickAndAdd(pick: () => Promise<string[]>) {
@@ -672,12 +754,15 @@
 	 * whether their subfolders become folders, and then about each name that is taken. The spot
 	 * belongs to the entry, so it holds while the questions are open. With `asFolders` each folder
 	 * becomes a folder in the list whatever the answer, so it only asks when there are subfolders.
+	 * With a `line` of the tree, the folders become folders there, in the list `folderId` that the
+	 * line is in, and the loose files go to All media.
 	 */
 	async function add(
 		paths: string[],
 		folderId: string,
 		beforeEntryId: number | null,
-		asFolders = false
+		asFolders = false,
+		line?: FolderLine
 	) {
 		let check;
 		try {
@@ -710,8 +795,37 @@
 		}
 		const choices = asFolders || keepSubfolders ? await chooseForClashes(check.clashes) : [];
 		if (!choices) return;
-		await host
-			.add({ paths, folderId, beforeEntryId, keepSubfolders, asFolders, choices })
+		const splitsLooseFiles = line !== undefined && folderId !== ALL_MEDIA;
+		const folderPaths = splitsLooseFiles ? check.folders : paths;
+		const looseFiles = splitsLooseFiles ? check.files : [];
+		if (splitsLooseFiles) say(skippedTexts(check.skipped), true);
+		if (folderPaths.length > 0) {
+			await addTo({
+				paths: folderPaths,
+				folderId,
+				beforeEntryId,
+				keepSubfolders,
+				asFolders,
+				beforeFolderId: line?.beforeId ?? null,
+				choices
+			});
+		}
+		if (looseFiles.length > 0) {
+			await addTo({
+				paths: looseFiles,
+				folderId: ALL_MEDIA,
+				beforeEntryId: null,
+				keepSubfolders: false,
+				asFolders: false,
+				beforeFolderId: null,
+				choices: []
+			});
+		}
+	}
+
+	function addTo(request: AddRequest) {
+		return host
+			.add(request)
 			.then((skipped) => say(skippedTexts(skipped), true))
 			.catch((err) => say(addErrorTexts(err), true));
 	}
@@ -955,7 +1069,7 @@
 			event.preventDefault();
 			void selectAll();
 		} else if (hasCommandKey && letter === 'z' && !event.shiftKey && !event.altKey) {
-			if (!canUndoSort) return;
+			if (!canUndo) return;
 			event.preventDefault();
 			void undoSort();
 		} else if (event.key === 'Escape') {
@@ -964,7 +1078,7 @@
 			handleFolderArrow(event);
 		} else if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
 			event.preventDefault();
-			void moveSelectionByOne(event.key === 'ArrowDown' ? 1 : -1);
+			pressToMoveByOne(event.key === 'ArrowDown' ? 1 : -1, event.repeat);
 		} else if (step !== 0 && !isInList(event.target)) {
 			startMove(event, lastSongId, step);
 		}
@@ -1036,11 +1150,21 @@
 		});
 	}
 
+	/** "Undo": of the last sort of folders, or else of the last sort of the list that shows. */
 	async function undoSort() {
 		messages = [];
-		await host.undoSort(shownFolderId).catch((err) => {
+		await (undoSortFolders ? host.undoSortFolders() : host.undoSort(shownFolderId)).catch((err) => {
 			say([changeErrorText(err, m.library_undo_failed())], true);
 		});
+	}
+
+	/** Sorts the folders directly in the folder, or at the top level for `null`. */
+	async function sortFolders(parentId: string | null) {
+		messages = [];
+		await host.sortFolders(parentId).catch((err) => {
+			say([folderErrorText(err, m.library_sort_folders_failed())], true);
+		});
+		giveBackFocus();
 	}
 
 	/** Takes the selected songs out of the library, in a folder as well as in All media. */
@@ -1309,9 +1433,14 @@
 		followMerge(folderId, keptId);
 	}
 
-	async function moveFolder(folderId: string, parentId: string | null) {
+	/** Moves the folder into `parentId` (the top level for `null`), above `beforeFolderId` or at the bottom. */
+	async function moveFolder(
+		folderId: string,
+		parentId: string | null,
+		beforeFolderId: string | null = null
+	) {
 		const keptId = await askOnClash(
-			(onClash) => host.moveFolder(folderId, parentId, onClash),
+			(onClash) => host.moveFolder(folderId, parentId, beforeFolderId, onClash),
 			m.library_move_folder_failed()
 		);
 		if (keptId !== undefined && parentId !== null) expanded.add(parentId);
@@ -1335,7 +1464,7 @@
 		giveBackFocus();
 	}
 
-	function openFolderMenu(folderId: string, at: Position, opener: HTMLElement) {
+	function openFolderMenu(folderId: string | null, at: Position, opener: HTMLElement) {
 		menuOpener = opener;
 		folderMenu = { at, folderId };
 	}
@@ -1424,49 +1553,67 @@
 	}
 
 	/**
-	 * Alt+Up or Down moves every selected song one place, so the gaps between them stay. Songs that
-	 * sit next to each other move together, and the songs against the top or bottom stay where they are.
-	 * The host says where each block is: the list may change between two moves, and the rows on screen
-	 * may still be from before the last one.
+	 * Alt+Up or Down moves the selected songs one place. Every press counts: one that comes while songs
+	 * move waits for its turn. A key held down does not, so it stops when it is let go. A move that fails
+	 * drops the presses that wait, and so does closing the library.
 	 */
-	async function moveSelectionByOne(step: 1 | -1) {
-		if (hasSearchText || selection.size === 0 || isMovingWithKeys) return;
+	function pressToMoveByOne(step: 1 | -1, isHeldDown: boolean) {
+		if (hasSearchText || selection.size === 0 || (isHeldDown && isMovingWithKeys)) return;
+		waitingKeyMoves.push({ selected: new Set(selection.ids), step, version: selection.version });
+		if (!isMovingWithKeys) void runKeyMoves();
+	}
+
+	async function runKeyMoves() {
 		isMovingWithKeys = true;
 		try {
-			const version = selection.version;
-			const selected = new Set(selection.ids);
-			const everyEntry = await currentEntryIds();
-			if (!everyEntry) return;
-			const rows = everyEntry.flatMap((entryId, index) =>
-				selected.has(entryId) ? [{ index, entryId }] : []
-			);
-			const groups = groupsOf(rows).filter((group) =>
-				step === -1 ? group[0].index > 0 : group[group.length - 1].index < everyEntry.length - 1
-			);
-			const moved: { first: number; last: number }[] = [];
-			for (const [turn, group] of groups.entries()) {
-				const entryIds = group.map((row) => row.entryId);
-				let span: { first: number; last: number } | undefined = {
-					first: group[0].index,
-					last: group[group.length - 1].index
-				};
-				if (turn > 0) {
-					const current = await currentEntryIds();
-					if (!current) return;
-					span = spanToMove(entryIds, current, selected, step);
-				}
-				if (!span) continue;
-				if (!(await moveSelected(entryIds, step === -1 ? span.first - 1 : span.last + 2))) return;
-				moved.push(span);
+			for (let next = waitingKeyMoves.shift(); next; next = waitingKeyMoves.shift()) {
+				if (!(await moveByOne(next.selected, next.step, next.version))) return;
 			}
-			if (moved.length === 0 || selection.version !== version) return;
-			const movedTo = step === -1 ? moved[0].first - 1 : moved[moved.length - 1].last + 1;
-			revealRow(movedTo);
-			await tick();
-			listElement?.querySelector<HTMLElement>(`li[data-index="${movedTo}"] button`)?.focus();
 		} finally {
+			waitingKeyMoves = [];
 			isMovingWithKeys = false;
 		}
+	}
+
+	/**
+	 * Moves every selected song one place, so the gaps between them stay. Songs that sit next to each
+	 * other move together, and the songs against the top or bottom stay where they are. The host says
+	 * where each block is: the list may change between two moves, and the rows on screen may still be
+	 * from before the last one. False when a move failed, so the presses that wait are dropped.
+	 */
+	async function moveByOne(selected: Set<number>, step: 1 | -1, version: number): Promise<boolean> {
+		const everyEntry = await currentEntryIds();
+		if (!everyEntry) return false;
+		const rows = everyEntry.flatMap((entryId, index) =>
+			selected.has(entryId) ? [{ index, entryId }] : []
+		);
+		const groups = groupsOf(rows).filter((group) =>
+			step === -1 ? group[0].index > 0 : group[group.length - 1].index < everyEntry.length - 1
+		);
+		const moved: { first: number; last: number }[] = [];
+		for (const [turn, group] of groups.entries()) {
+			const entryIds = group.map((row) => row.entryId);
+			let span: { first: number; last: number } | undefined = {
+				first: group[0].index,
+				last: group[group.length - 1].index
+			};
+			if (turn > 0) {
+				const current = await currentEntryIds();
+				if (!current) return false;
+				span = spanToMove(entryIds, current, selected, step);
+			}
+			if (!span) continue;
+			if (!(await moveSelected(entryIds, step === -1 ? span.first - 1 : span.last + 2))) {
+				return false;
+			}
+			moved.push(span);
+		}
+		if (moved.length === 0 || selection.version !== version) return true;
+		const movedTo = step === -1 ? moved[0].first - 1 : moved[moved.length - 1].last + 1;
+		revealRow(movedTo);
+		await tick();
+		listElement?.querySelector<HTMLElement>(`li[data-index="${movedTo}"] button`)?.focus();
+		return true;
 	}
 
 	function noteInput() {
@@ -1559,7 +1706,9 @@
 			const folderId = folderDragging?.folderId;
 			const spot = folderId ? folderTargetAt(at, folderId) : undefined;
 			endDrag();
-			if (folderId && spot) void moveFolder(folderId, spot.parentId);
+			if (!folderId || !spot) return;
+			if (spot.kind === 'line') void moveFolder(folderId, spot.line.parentId, spot.line.beforeId);
+			else void moveFolder(folderId, spot.parentId);
 		},
 		cancel: endDrag
 	};
@@ -1626,6 +1775,7 @@
 			folders={folders ?? []}
 			{openFolderId}
 			highlightId={highlightedFolderId}
+			line={folderLine}
 			outlined={isTopLevelTarget}
 			{expanded}
 			{folderDrag}
@@ -1757,10 +1907,10 @@
 			{/if}
 		</div>
 		<div class="flex h-6 w-16 shrink-0 items-center justify-end">
-			{#if canUndoSort}
+			{#if canUndo}
 				<button
 					type="button"
-					title={m.library_undo_title()}
+					title={undoSortFolders ? m.library_undo_folders_title() : m.library_undo_title()}
 					class="h-6 rounded border border-primary-700 bg-primary-800 px-2 text-xs text-primary-100 hover:bg-primary-700 focus-visible:ring-2 focus-visible:ring-secondary-400 focus-visible:outline-none"
 					onclick={undoSort}
 				>

@@ -69,6 +69,13 @@ const status = () => screen.getByTestId('local-output-status');
 
 const shared: LocalOutputWindows[] = [];
 
+/** How often the host was asked for the devices once the windows that opened have asked. */
+async function listingsOnceOpen() {
+	await vi.waitFor(() => expect(commands.outputDevices).toHaveBeenCalled());
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	return commands.outputDevices.mock.calls.length;
+}
+
 /** One window on its own copy of what the windows share, as the app has one per module. */
 function renderWindow(store: HostStore) {
 	const windows = new LocalOutputWindows(store);
@@ -125,13 +132,13 @@ describe('LocalOutputWindow', () => {
 
 	it('asks for the devices again when the output changes and when the list gets the focus', async () => {
 		renderWindow(await connectedStore());
-		await vi.waitFor(() => expect(commands.outputDevices).toHaveBeenCalledOnce());
+		const opened = await listingsOnceOpen();
 
 		outputChanges({ deviceId: 'pipewire:headphones', deviceName: 'Headphones' });
-		await vi.waitFor(() => expect(commands.outputDevices).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(commands.outputDevices).toHaveBeenCalledTimes(opened + 1));
 		await fireEvent.focus(select());
 
-		expect(commands.outputDevices).toHaveBeenCalledTimes(3);
+		expect(commands.outputDevices).toHaveBeenCalledTimes(opened + 2);
 	});
 
 	it('keeps the device list and the failure when only the volume changes', async () => {
@@ -139,6 +146,7 @@ describe('LocalOutputWindow', () => {
 		commands.outputSelect.mockRejectedValue({ kind: 'unsupported' });
 		renderWindow(await connectedStore());
 		await vi.waitFor(() => expect(select().options).toHaveLength(2));
+		const opened = await listingsOnceOpen();
 		await fireEvent.change(select(), { target: { value: 'pipewire:headphones' } });
 		await vi.waitFor(() => expect(status()).toHaveTextContent("can't play 48 kHz stereo"));
 
@@ -147,7 +155,7 @@ describe('LocalOutputWindow', () => {
 			expect(screen.getByTestId('local-output-volume')).toHaveTextContent('-6.0 dB')
 		);
 
-		expect(commands.outputDevices).toHaveBeenCalledOnce();
+		expect(commands.outputDevices).toHaveBeenCalledTimes(opened);
 		expect(status()).toHaveTextContent("can't play 48 kHz stereo");
 		warn.mockRestore();
 	});
@@ -198,15 +206,30 @@ describe('two Local Output windows', () => {
 		await vi.waitFor(() => expect(selects().map((list) => list.options.length)).toEqual([2, 2]));
 	}
 
-	it('lists the same devices in both, asking the host once', async () => {
+	it('lists the same devices in both', async () => {
 		await renderTwo();
 
 		expect(selects().map((list) => list.value)).toEqual(['pipewire:speakers', 'pipewire:speakers']);
-		expect(commands.outputDevices).toHaveBeenCalledOnce();
+	});
+
+	it('lists the devices again when a window opens, into the list the open windows show', async () => {
+		const windows = new LocalOutputWindows(await connectedStore());
+		shared.push(windows);
+		render(LocalOutputWindow, { windows });
+		await vi.waitFor(() => expect(selects()[0].options).toHaveLength(2));
+		commands.outputDevices.mockResolvedValue([
+			...devices,
+			{ id: 'pipewire:usb', name: 'USB', isDefault: false }
+		]);
+
+		render(LocalOutputWindow, { windows });
+
+		await vi.waitFor(() => expect(selects().map((list) => list.options.length)).toEqual([3, 3]));
 	});
 
 	it('lists the devices once for a device change, and shows the new device in both', async () => {
 		await renderTwo();
+		const opened = await listingsOnceOpen();
 
 		outputChanges({ deviceId: 'pipewire:headphones', deviceName: 'Headphones' });
 		await vi.waitFor(() =>
@@ -217,7 +240,7 @@ describe('two Local Output windows', () => {
 		);
 		await new Promise((resolve) => setTimeout(resolve, 0));
 
-		expect(commands.outputDevices).toHaveBeenCalledTimes(2);
+		expect(commands.outputDevices).toHaveBeenCalledTimes(opened + 1);
 	});
 
 	it('shows in both why a pick failed in one, and clears it at the next pick in the other', async () => {

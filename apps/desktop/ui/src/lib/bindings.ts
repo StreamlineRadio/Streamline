@@ -84,10 +84,11 @@ export const commands = {
 	 */
 	windowDefaults: (options?: InvokeOptions) => __TAURI_INVOKE<{ [key in string]: string }>("window_defaults", undefined, options),
 	/**
-	 * Replaces the defaults of a module, and answers when they are saved. They count for every
-	 * window of the module, in every layout.
+	 * Sets the keys of `changes_json`, a JSON object, in the defaults of a module and leaves its
+	 * other keys as they are, and answers when they are saved. They count for every window of the
+	 * module, in every layout.
 	 */
-	windowDefaultsSet: (moduleId: string, settingsJson: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("window_defaults_set", { moduleId, settingsJson }, options),
+	windowDefaultsMerge: (moduleId: string, changesJson: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("window_defaults_merge", { moduleId, changesJson }, options),
 	/**
 	 * The output devices of the audio host in use. The null backend has none. Call it again to
 	 * refresh: the host tells nobody when a device comes or goes.
@@ -1060,7 +1061,9 @@ export type StreamConfig_Serialize = {
 
 export type ToastKind = "success" | "info" | "warning" | "error";
 
-export type WindowDefaultsError = { kind: "db"; message: string };
+export type WindowDefaultsError = 
+/**  The changes are not a JSON object. */
+{ kind: "invalid"; message: string } | { kind: "db"; message: string };
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

@@ -60,16 +60,17 @@ pub async fn window_defaults(
     blocking(move || defaults.all()).await
 }
 
-/// Replaces the defaults of a module, and answers when they are saved. They count for every
-/// window of the module, in every layout.
+/// Sets the keys of `changes_json`, a JSON object, in the defaults of a module and leaves its
+/// other keys as they are, and answers when they are saved. They count for every window of the
+/// module, in every layout.
 #[tauri::command]
-pub async fn window_defaults_set(
+pub async fn window_defaults_merge(
     defaults: State<'_, WindowDefaults>,
     module_id: String,
-    settings_json: String,
+    changes_json: String,
 ) -> Result<(), WindowDefaultsError> {
     let defaults = defaults.inner().clone();
-    blocking(move || defaults.set(&module_id, &settings_json)).await
+    blocking(move || defaults.merge(&module_id, &changes_json)).await
 }
 
 /// The layout as JSON text, to write to a file.
@@ -280,26 +281,47 @@ mod tests {
     }
 
     #[test]
-    fn the_webview_saves_the_defaults_of_a_module_and_gets_them_back() {
+    fn the_webview_merges_the_defaults_of_a_module_and_gets_them_back() {
         let Fixture { window, .. } = fixture();
         assert_eq!(invoke(&window, "window_defaults", json!({})), json!({}));
 
-        let saved = invoke(
+        let merged = invoke(
             &window,
-            "window_defaults_set",
-            json!({"moduleId": "library", "settingsJson": "{\"compact\":true}"}),
+            "window_defaults_merge",
+            json!({"moduleId": "library", "changesJson": "{\"compact\":true}"}),
         );
         invoke(
             &window,
-            "window_defaults_set",
-            json!({"moduleId": "deck", "settingsJson": "{}"}),
+            "window_defaults_merge",
+            json!({"moduleId": "library", "changesJson": "{\"tips\":false}"}),
+        );
+        invoke(
+            &window,
+            "window_defaults_merge",
+            json!({"moduleId": "deck", "changesJson": "{}"}),
         );
 
-        assert_eq!(saved, Value::Null);
+        assert_eq!(merged, Value::Null);
+        let defaults = invoke(&window, "window_defaults", json!({}));
         assert_eq!(
-            invoke(&window, "window_defaults", json!({})),
-            json!({"library": "{\"compact\":true}", "deck": "{}"})
+            serde_json::from_str::<Value>(defaults["library"].as_str().unwrap()).unwrap(),
+            json!({"compact": true, "tips": false})
         );
+        assert_eq!(defaults["deck"], "{}");
+    }
+
+    #[test]
+    fn the_webview_gets_an_error_it_can_tell_for_changes_that_are_not_an_object() {
+        let Fixture { window, .. } = fixture();
+
+        let refused = invoke(
+            &window,
+            "window_defaults_merge",
+            json!({"moduleId": "library", "changesJson": "[1]"}),
+        );
+
+        assert_eq!(refused, json!({"kind": "invalid", "message": "[1]"}));
+        assert_eq!(invoke(&window, "window_defaults", json!({})), json!({}));
     }
 
     #[test]

@@ -99,10 +99,10 @@ describe('the defaults of the module windows and the values of their own, in the
 				instances: [libraryWindow('library-a', 20, '{}'), libraryWindow('library-b', 540, '{}')]
 			}
 		});
-		await rpc('window_defaults_set', { moduleId: 'library', settingsJson: LIBRARY_DEFAULTS });
-		await rpc('window_defaults_set', {
+		await rpc('window_defaults_merge', { moduleId: 'library', changesJson: LIBRARY_DEFAULTS });
+		await rpc('window_defaults_merge', {
 			moduleId: 'streamline.encoders',
-			settingsJson: ENCODERS_DEFAULTS
+			changesJson: ENCODERS_DEFAULTS
 		});
 		await rpc('layout_update_instance', {
 			instanceId: 'library-a',
@@ -127,10 +127,14 @@ describe('the defaults of the module windows and the values of their own, in the
 		});
 	});
 
-	it('replaces the default of a module without touching those of the others', async () => {
-		await rpc('window_defaults_set', { moduleId: 'library', settingsJson: '{}' });
+	it('changes only the keys a save names, and touches no other module', async () => {
+		await rpc('window_defaults_merge', { moduleId: 'library', changesJson: '{"tips":false}' });
+		await rpc('window_defaults_merge', { moduleId: 'library', changesJson: '{"compact":false}' });
 
-		assert.deepEqual(await defaults(), { library: '{}', 'streamline.encoders': ENCODERS_DEFAULTS });
+		const found = await defaults();
+		assert.deepEqual(Object.keys(found).sort(), ['library', 'streamline.encoders']);
+		assert.deepEqual(JSON.parse(found.library), { compact: false, tips: false });
+		assert.equal(found['streamline.encoders'], ENCODERS_DEFAULTS);
 	});
 
 	describe('the settings dialog of the Library, with settings that all its windows share and a setting of its own', () => {

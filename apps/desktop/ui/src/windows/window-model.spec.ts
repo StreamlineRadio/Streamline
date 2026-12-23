@@ -2,17 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
 import { WindowModel } from './window-model.svelte';
 
-const { layoutActive, layoutUpdateInstance, settingsSet, windowDefaults, windowDefaultsSet } =
+const { layoutActive, layoutUpdateInstance, settingsSet, windowDefaults, windowDefaultsMerge } =
 	vi.hoisted(() => ({
 		layoutActive: vi.fn(),
 		layoutUpdateInstance: vi.fn(),
 		settingsSet: vi.fn(),
 		windowDefaults: vi.fn(),
-		windowDefaultsSet: vi.fn()
+		windowDefaultsMerge: vi.fn()
 	}));
 
 vi.mock('../lib/bindings', () => ({
-	commands: { layoutActive, layoutUpdateInstance, settingsSet, windowDefaults, windowDefaultsSet }
+	commands: { layoutActive, layoutUpdateInstance, settingsSet, windowDefaults, windowDefaultsMerge }
 }));
 
 function instance(id: string, overrides: Partial<ModuleInstance> = {}): ModuleInstance {
@@ -78,8 +78,8 @@ describe('WindowModel', () => {
 		settingsSet.mockResolvedValue(null);
 		windowDefaults.mockReset();
 		windowDefaults.mockResolvedValue({});
-		windowDefaultsSet.mockReset();
-		windowDefaultsSet.mockResolvedValue(null);
+		windowDefaultsMerge.mockReset();
+		windowDefaultsMerge.mockResolvedValue(null);
 	});
 
 	describe('load', () => {
@@ -989,13 +989,13 @@ describe('WindowModel', () => {
 				.filter(([, patch]) => 'settingsJson' in patch)
 				.map(([instanceId]) => instanceId);
 
-		/** The next call to window_defaults_set waits for the answer that the test gives. */
+		/** The next call to window_defaults_merge waits for the answer that the test gives. */
 		function unansweredDefaults() {
 			let answer: { succeed: () => void; fail: () => void } = { succeed() {}, fail() {} };
 			const gate = new Promise<null>((resolve, reject) => {
 				answer = { succeed: () => resolve(null), fail: () => reject(new Error('no IPC')) };
 			});
-			windowDefaultsSet.mockImplementationOnce(() => gate);
+			windowDefaultsMerge.mockImplementationOnce(() => gate);
 			return answer;
 		}
 
@@ -1004,7 +1004,7 @@ describe('WindowModel', () => {
 
 			await model.makeDefault('a', ['showTips', 'askBeforeRemoving'], false);
 
-			expect(windowDefaultsSet).toHaveBeenCalledExactlyOnceWith(
+			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
 				'library',
 				'{"showTips":true,"askBeforeRemoving":false}'
 			);
@@ -1023,7 +1023,7 @@ describe('WindowModel', () => {
 			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ folderId: 'pop' });
 		});
 
-		it('adds to the defaults the module has already, and replaces a default it changes', async () => {
+		it('shows the defaults the module has already with the one it changes, and sends only the change', async () => {
 			const model = await modelWithDefaults(
 				{ library: '{"showTips":false,"askBeforeRemoving":true}' },
 				library('a', '{"showTips":true}')
@@ -1031,10 +1031,22 @@ describe('WindowModel', () => {
 
 			await model.makeDefault('a', ['showTips'], false);
 
-			expect(JSON.parse(windowDefaultsSet.mock.calls[0][1])).toEqual({
+			expect(JSON.parse(model.defaultsOf('library'))).toEqual({
 				showTips: true,
 				askBeforeRemoving: true
 			});
+			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith('library', '{"showTips":true}');
+		});
+
+		it('sends only the keys it changes when the defaults could not be read, so none that are stored are lost', async () => {
+			vi.spyOn(console, 'warn').mockImplementation(() => {});
+			windowDefaults.mockRejectedValue(new Error('no IPC'));
+			const model = await modelWith(library('a', '{"showTips":true,"askBeforeRemoving":false}'));
+
+			await model.makeDefault('a', ['showTips'], false);
+
+			expect(model.defaultsOf('library')).toBe('{"showTips":true}');
+			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith('library', '{"showTips":true}');
 		});
 
 		it('leaves the other windows of the module alone, also those with their own value', async () => {
@@ -1055,7 +1067,7 @@ describe('WindowModel', () => {
 
 			await model.makeDefault('a', ['showTips'], false);
 
-			expect(JSON.parse(windowDefaultsSet.mock.calls[0][1])).toEqual({ showTips: true });
+			expect(JSON.parse(windowDefaultsMerge.mock.calls[0][1])).toEqual({ showTips: true });
 			expect(saved('a')).toEqual({ askBeforeRemoving: false });
 		});
 
@@ -1064,7 +1076,7 @@ describe('WindowModel', () => {
 
 			await model.makeDefault('a', ['showTips'], false);
 
-			expect(windowDefaultsSet).not.toHaveBeenCalled();
+			expect(windowDefaultsMerge).not.toHaveBeenCalled();
 			expect(layoutUpdateInstance).not.toHaveBeenCalled();
 		});
 
@@ -1097,7 +1109,7 @@ describe('WindowModel', () => {
 				library('a', '{"showTips":true}'),
 				library('b', '{"showTips":false}')
 			);
-			windowDefaultsSet.mockRejectedValueOnce(new Error('no IPC'));
+			windowDefaultsMerge.mockRejectedValueOnce(new Error('no IPC'));
 
 			await expect(model.makeDefault('a', ['showTips'], true)).rejects.toThrow('no IPC');
 
@@ -1114,14 +1126,78 @@ describe('WindowModel', () => {
 			const firstMaking = model.makeDefault('a', ['showTips'], false);
 			const secondMaking = model.makeDefault('a', ['askBeforeRemoving'], false);
 			await Promise.resolve();
-			expect(windowDefaultsSet).toHaveBeenCalledTimes(1);
+			expect(windowDefaultsMerge).toHaveBeenCalledTimes(1);
 			first.succeed();
 			await Promise.all([firstMaking, secondMaking]);
 
-			expect(windowDefaultsSet.mock.calls.map(([, json]) => JSON.parse(json))).toEqual([
+			expect(windowDefaultsMerge.mock.calls.map(([, json]) => JSON.parse(json))).toEqual([
 				{ showTips: true },
-				{ showTips: true, askBeforeRemoving: false }
+				{ askBeforeRemoving: false }
 			]);
+			expect(JSON.parse(model.defaultsOf('library'))).toEqual({
+				showTips: true,
+				askBeforeRemoving: false
+			});
+		});
+
+		describe('a change to the window while the default is saved', () => {
+			it('keeps the value the window got meanwhile, and the default is the value that was saved', async () => {
+				const model = await modelWith(library('a', '{"showTips":true}'));
+				const answer = unansweredDefaults();
+
+				const making = model.makeDefault('a', ['showTips'], false);
+				await model.saveSettings(['a'], { showTips: false });
+				answer.succeed();
+				await making;
+
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ showTips: false });
+				expect(JSON.parse(model.defaultsOf('library'))).toEqual({ showTips: true });
+			});
+
+			it('resets the settings that did not change, and only those', async () => {
+				const model = await modelWith(
+					library('a', '{"showTips":true,"askBeforeRemoving":false,"folderId":"pop"}')
+				);
+				const answer = unansweredDefaults();
+
+				const making = model.makeDefault('a', ['showTips', 'askBeforeRemoving'], false);
+				await model.saveSettings(['a'], { showTips: false });
+				answer.succeed();
+				await making;
+
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({
+					showTips: false,
+					folderId: 'pop'
+				});
+				expect(saved('a')).toEqual({ showTips: false, folderId: 'pop' });
+			});
+
+			it('does not save the window again when every setting changed or went already', async () => {
+				const model = await modelWith(library('a', '{"showTips":true,"askBeforeRemoving":false}'));
+				const answer = unansweredDefaults();
+
+				const making = model.makeDefault('a', ['showTips', 'askBeforeRemoving'], false);
+				await model.saveSettings(['a'], { showTips: false, askBeforeRemoving: undefined });
+				layoutUpdateInstance.mockClear();
+				answer.succeed();
+				await making;
+
+				expect(layoutUpdateInstance).not.toHaveBeenCalled();
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ showTips: false });
+			});
+
+			it('counts a value that was changed and changed back as the same', async () => {
+				const model = await modelWith(library('a', '{"showTips":true}'));
+				const answer = unansweredDefaults();
+
+				const making = model.makeDefault('a', ['showTips'], false);
+				await model.saveSettings(['a'], { showTips: false });
+				await model.saveSettings(['a'], { showTips: true });
+				answer.succeed();
+				await making;
+
+				expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({});
+			});
 		});
 
 		describe('for all windows', () => {
@@ -1149,7 +1225,7 @@ describe('WindowModel', () => {
 
 				await model.makeDefault('a', ['showTips'], true);
 
-				expect(windowDefaultsSet).not.toHaveBeenCalled();
+				expect(windowDefaultsMerge).not.toHaveBeenCalled();
 				expect(saved('b')).toEqual({});
 				expect(savedWindows()).toEqual(['b']);
 			});
@@ -1171,7 +1247,7 @@ describe('WindowModel', () => {
 					library('b', '{"showTips":false}')
 				);
 				const order: string[] = [];
-				windowDefaultsSet.mockImplementation(async () => void order.push('default'));
+				windowDefaultsMerge.mockImplementation(async () => void order.push('default'));
 				layoutUpdateInstance.mockImplementation(async (instanceId: string) => {
 					order.push(instanceId);
 				});

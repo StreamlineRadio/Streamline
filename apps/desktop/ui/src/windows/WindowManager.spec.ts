@@ -14,19 +14,19 @@ const {
 	layoutUpdateInstance,
 	settingsSet,
 	windowDefaults,
-	windowDefaultsSet,
+	windowDefaultsMerge,
 	gesturesByElement
 } = vi.hoisted(() => ({
 	layoutActive: vi.fn(),
 	layoutUpdateInstance: vi.fn(),
 	settingsSet: vi.fn(),
 	windowDefaults: vi.fn(),
-	windowDefaultsSet: vi.fn(),
+	windowDefaultsMerge: vi.fn(),
 	gesturesByElement: new Map<HTMLElement, WindowGestures>()
 }));
 
 vi.mock('../lib/bindings', () => ({
-	commands: { layoutActive, layoutUpdateInstance, settingsSet, windowDefaults, windowDefaultsSet }
+	commands: { layoutActive, layoutUpdateInstance, settingsSet, windowDefaults, windowDefaultsMerge }
 }));
 
 vi.mock('./interact-window', () => ({
@@ -108,8 +108,8 @@ describe('WindowManager', () => {
 		settingsSet.mockResolvedValue(null);
 		windowDefaults.mockReset();
 		windowDefaults.mockResolvedValue({});
-		windowDefaultsSet.mockReset();
-		windowDefaultsSet.mockResolvedValue(null);
+		windowDefaultsMerge.mockReset();
+		windowDefaultsMerge.mockResolvedValue(null);
 		gesturesByElement.clear();
 		resizeObservations.length = 0;
 		viewport.width = 1000;
@@ -1171,7 +1171,7 @@ describe('WindowManager', () => {
 					expect(savedSettings('a')).toEqual({ showTips: true });
 					expect(marks()).toHaveLength(1);
 					expect(resetButton('Show tips')).toBeInTheDocument();
-					expect(windowDefaultsSet).not.toHaveBeenCalled();
+					expect(windowDefaultsMerge).not.toHaveBeenCalled();
 					await closeDialog();
 					await openSettingsOf('Window b');
 					expect(tipsSwitch()).not.toBeChecked();
@@ -1206,7 +1206,7 @@ describe('WindowManager', () => {
 					expect(tipsSwitch()).toBeChecked();
 					expect(marks()).toHaveLength(0);
 					expect(resetButton('Show tips')).not.toBeInTheDocument();
-					expect(windowDefaultsSet).not.toHaveBeenCalled();
+					expect(windowDefaultsMerge).not.toHaveBeenCalled();
 				});
 
 				it('goes back to the standard value when the module has no default', async () => {
@@ -1268,7 +1268,10 @@ describe('WindowManager', () => {
 
 					await makeDefault();
 
-					expect(windowDefaultsSet).toHaveBeenCalledExactlyOnceWith('library', '{"showTips":true}');
+					expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
+						'library',
+						'{"showTips":true}'
+					);
 					await waitFor(() => expect(savedSettings('a')).toEqual({}));
 					expect(settingsCalls().map(([instanceId]) => instanceId)).toEqual(['a']);
 					expect(tipsSwitch()).toBeChecked();
@@ -1291,10 +1294,10 @@ describe('WindowManager', () => {
 
 					await makeDefault();
 
-					expect(JSON.parse(windowDefaultsSet.mock.calls[0][1])).toEqual({
-						askBeforeRemoving: false,
-						showTips: true
-					});
+					expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
+						'library',
+						'{"showTips":true}'
+					);
 				});
 
 				it('says so, and changes nothing, when the default cannot be saved', async () => {
@@ -1302,7 +1305,7 @@ describe('WindowManager', () => {
 					bothWindows('{"showTips":true}');
 					render(WindowManager, { windowSettings: settingsOfLibraries });
 					await openSettingsOf('Window a');
-					windowDefaultsSet.mockRejectedValue(new Error('no IPC'));
+					windowDefaultsMerge.mockRejectedValue(new Error('no IPC'));
 
 					await makeDefault();
 
@@ -1333,7 +1336,10 @@ describe('WindowManager', () => {
 
 					await useForAll();
 
-					expect(windowDefaultsSet).toHaveBeenCalledExactlyOnceWith('library', '{"showTips":true}');
+					expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
+						'library',
+						'{"showTips":true}'
+					);
 					await waitFor(() => expect(savedSettings('b')).toEqual({}));
 					expect(savedSettings('a')).toEqual({});
 					expect(
@@ -1422,7 +1428,10 @@ describe('WindowManager', () => {
 
 					await makeDefault();
 
-					expect(windowDefaultsSet).toHaveBeenCalledExactlyOnceWith('library', '{"showTips":true}');
+					expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
+						'library',
+						'{"showTips":true}'
+					);
 				});
 			});
 		});

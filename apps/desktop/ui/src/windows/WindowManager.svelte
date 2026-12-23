@@ -26,6 +26,10 @@
 	/** The toasts of a window go with it. */
 	const forgetToastsWhenGone = (windowId: string) => () => () => windowToasts.forget(windowId);
 
+	export function bringWindowsIntoView() {
+		model.bringIntoView();
+	}
+
 	/** The window the user works in. None when that is another part of the app, such as the header. */
 	let focusedId = $state<string>();
 

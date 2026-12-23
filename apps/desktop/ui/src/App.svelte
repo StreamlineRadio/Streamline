@@ -14,6 +14,7 @@
 	import LibraryWindow from './modules/LibraryWindow.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 
+	let windowManager = $state<WindowManager>();
 	const store = new HostStore();
 	const encoders = encodersHost(store);
 	const openDialogs = $derived(
@@ -44,7 +45,12 @@
 
 <div class="flex h-screen w-screen flex-col overflow-hidden bg-primary-950 text-primary-100">
 	<h1 class="sr-only" translate="no">Streamline</h1>
-	<HostMenuBar {audioHost} {snapWindows} {version} />
+	<HostMenuBar
+		{audioHost}
+		{snapWindows}
+		{version}
+		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
+	/>
 	<main class="[container-type:size] relative isolate flex-1">
 		<img
 			src={logo}
@@ -54,7 +60,7 @@
 			data-testid="background-logo"
 			class="pointer-events-none absolute top-1/2 left-1/2 -z-10 size-[50cqmin] -translate-x-1/2 -translate-y-1/2 opacity-10 brightness-0 invert"
 		/>
-		<WindowManager {snapWindows}>
+		<WindowManager bind:this={windowManager} {snapWindows}>
 			{#snippet content(moduleWindow, inFocus, showToast)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders host={encoders} />

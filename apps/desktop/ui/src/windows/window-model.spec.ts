@@ -121,7 +121,7 @@ describe('WindowModel', () => {
 		});
 	});
 
-	describe('rectOf', () => {
+	describe('the size of the viewport', () => {
 		it('gives the saved geometry as long as the viewport is not measured', async () => {
 			const model = await modelWith(instance('a', { x: 5000, y: 5000 }));
 
@@ -133,23 +133,42 @@ describe('WindowModel', () => {
 			});
 		});
 
-		it('keeps a window that was saved outside the viewport inside it', async () => {
+		it('leaves a window that was saved outside the viewport where it is', async () => {
 			const model = await modelWith(instance('a', { x: 900, y: 500 }));
 			model.viewport = { width: 1000, height: 600 };
 
 			expect(model.rectOf(windowOf(model, 'a'))).toEqual({
-				x: 700,
-				y: 400,
+				x: 900,
+				y: 500,
 				width: 300,
 				height: 200
 			});
 		});
 
-		it('does not change the saved geometry when it fits a smaller viewport', async () => {
-			const model = await modelWith(instance('a', { x: 900, y: 500 }));
+		it('keeps every window in its place and size when the viewport shrinks, and when it grows again', async () => {
+			const model = await modelWith(
+				instance('a', { x: 600, y: 300 }),
+				instance('b', { x: 10, y: 20, width: 800, height: 500 })
+			);
+			const places = () => model.windows.map((entry) => model.rectOf(entry));
+			model.viewport = { width: 1000, height: 600 };
+			const before = places();
+
+			model.viewport = { width: 400, height: 200 };
+			expect(places()).toEqual(before);
+
+			model.viewport = { width: 1000, height: 600 };
+			expect(places()).toEqual(before);
+		});
+
+		it('saves nothing when the viewport changes', async () => {
+			const model = await modelWith(instance('a', { x: 600, y: 300 }));
+
+			model.viewport = { width: 1000, height: 600 };
+			model.viewport = { width: 400, height: 200 };
 			model.viewport = { width: 1000, height: 600 };
 
-			expect(windowOf(model, 'a')).toMatchObject({ x: 900, y: 500 });
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
 		});
 	});
 
@@ -162,24 +181,13 @@ describe('WindowModel', () => {
 			expect(windowOf(model, 'a')).toMatchObject({ x: 125, y: 40, width: 300, height: 200 });
 		});
 
-		it('stops at the edges of the viewport', async () => {
-			const model = await modelWith(instance('a'));
-			model.viewport = { width: 1000, height: 600 };
-
-			model.moveBy('a', 5000, 5000);
-			expect(windowOf(model, 'a')).toMatchObject({ x: 700, y: 400 });
-
-			model.moveBy('a', -5000, -5000);
-			expect(windowOf(model, 'a')).toMatchObject({ x: 0, y: 0 });
-		});
-
-		it('starts from where the window is shown, not from where it was saved', async () => {
+		it('moves a window that sticks out of the viewport from where it is, without a jump', async () => {
 			const model = await modelWith(instance('a', { x: 900, y: 500 }));
 			model.viewport = { width: 1000, height: 600 };
 
 			model.moveBy('a', -10, -10);
 
-			expect(windowOf(model, 'a')).toMatchObject({ x: 690, y: 390 });
+			expect(windowOf(model, 'a')).toMatchObject({ x: 890, y: 490, width: 300, height: 200 });
 		});
 
 		it('leaves the other windows alone', async () => {
@@ -354,14 +362,6 @@ describe('WindowModel', () => {
 
 				expect(model.guides).toEqual([]);
 			});
-
-			it('stays inside the viewport', async () => {
-				const model = await snappingModel();
-
-				model.moveBy('a', 5000, 5000, true);
-
-				expect(windowOf(model, 'a')).toMatchObject({ x: 700, y: 400 });
-			});
 		});
 
 		describe('while resizing', () => {
@@ -478,15 +478,15 @@ describe('WindowModel', () => {
 			});
 		});
 
-		it('saves the geometry as shown when the saved one was outside the viewport', async () => {
+		it('saves a geometry that is outside the viewport as it is', async () => {
 			const model = await modelWith(instance('a', { x: 900, y: 500 }));
 			model.viewport = { width: 1000, height: 600 };
 
 			model.saveGeometry('a');
 
 			expect(layoutUpdateInstance).toHaveBeenCalledWith('a', {
-				x: 700,
-				y: 400,
+				x: 900,
+				y: 500,
 				width: 300,
 				height: 200
 			});
@@ -513,6 +513,87 @@ describe('WindowModel', () => {
 					new Error('ipc failed')
 				)
 			);
+		});
+	});
+
+	describe('bringIntoView', () => {
+		async function smallAppWith(...instances: ModuleInstance[]) {
+			const model = await modelWith(...instances);
+			model.viewport = { width: 500, height: 300 };
+			return model;
+		}
+
+		it('moves a window whose title bar is outside the viewport back inside, to the nearest place', async () => {
+			const model = await smallAppWith(
+				instance('right', { x: 600, y: 50 }),
+				instance('under', { x: 100, y: 400 }),
+				instance('far', { x: -2000, y: 5000 })
+			);
+
+			model.bringIntoView();
+
+			expect(windowOf(model, 'right')).toMatchObject({ x: 200, y: 50, width: 300, height: 200 });
+			expect(windowOf(model, 'under')).toMatchObject({ x: 100, y: 100, width: 300, height: 200 });
+			expect(windowOf(model, 'far')).toMatchObject({ x: 0, y: 100, width: 300, height: 200 });
+		});
+
+		it('leaves the windows alone that are inside, and those that stick out but have a title bar to take hold of', async () => {
+			const model = await smallAppWith(
+				instance('inside', { x: 100, y: 50 }),
+				instance('sticks-out', { x: 400, y: 250 })
+			);
+
+			model.bringIntoView();
+
+			expect(windowOf(model, 'inside')).toMatchObject({ x: 100, y: 50 });
+			expect(windowOf(model, 'sticks-out')).toMatchObject({ x: 400, y: 250 });
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+
+		it('saves the new place of each window it moved, and of no other', async () => {
+			const model = await smallAppWith(
+				instance('lost', { x: 900, y: 50 }),
+				instance('found', { x: 100, y: 50 })
+			);
+
+			model.bringIntoView();
+
+			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('lost', {
+				x: 200,
+				y: 50,
+				width: 300,
+				height: 200
+			});
+		});
+
+		it('does not touch the order of the windows', async () => {
+			const model = await smallAppWith(
+				instance('a', { x: 900, y: 50, zIndex: 1 }),
+				instance('b', { x: 100, y: 50, zIndex: 2 })
+			);
+
+			model.bringIntoView();
+
+			expect(zIndexes(model)).toEqual({ a: 1, b: 2 });
+		});
+
+		it('has nothing left to do when it is used again', async () => {
+			const model = await smallAppWith(instance('a', { x: 900, y: 50 }));
+			model.bringIntoView();
+			layoutUpdateInstance.mockClear();
+
+			model.bringIntoView();
+
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+
+		it('does nothing before the viewport is measured', async () => {
+			const model = await modelWith(instance('a', { x: 900, y: 50 }));
+
+			model.bringIntoView();
+
+			expect(windowOf(model, 'a')).toMatchObject({ x: 900, y: 50 });
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
 		});
 	});
 

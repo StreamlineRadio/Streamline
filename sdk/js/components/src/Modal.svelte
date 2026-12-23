@@ -1,10 +1,32 @@
 <script lang="ts" module>
-	const modalStack: Array<() => void> = [];
+	/** The open dialogs, the top one last. */
+	const openDialogs: HTMLElement[] = [];
+
+	const tabbableIn = (dialog: HTMLElement) =>
+		Array.from(
+			dialog.querySelectorAll<HTMLElement>('a[href], button, input, select, textarea, [tabindex]')
+		).filter((control) => control.tabIndex >= 0 && !control.matches(':disabled'));
+
+	/** The browser moves Tab through the dialog. At its ends, and from outside it, Tab goes round. */
+	function keepTabInside(event: KeyboardEvent, dialog: HTMLElement) {
+		const controls = tabbableIn(dialog);
+		const from = document.activeElement;
+		const onwards = event.shiftKey
+			? Node.DOCUMENT_POSITION_PRECEDING
+			: Node.DOCUMENT_POSITION_FOLLOWING;
+		if (
+			dialog.contains(from) &&
+			controls.some((control) => from!.compareDocumentPosition(control) & onwards)
+		) {
+			return;
+		}
+		event.preventDefault();
+		controls.at(event.shiftKey ? -1 : 0)?.focus();
+	}
 </script>
 
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import { onMount, onDestroy } from 'svelte';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import { faXmark } from '@fortawesome/free-solid-svg-icons';
 	import type { IconDefinition } from '@fortawesome/fontawesome-svg-core';
@@ -25,39 +47,63 @@
 
 	const titleId = `modal-title-${crypto.randomUUID().slice(0, 8)}`;
 
-	onMount(() => {
-		modalStack.push(onClose);
-	});
+	// Read before the dialog or anything in it can take the focus.
+	const opener = document.activeElement;
+	let header: HTMLElement;
+	let openDialog: HTMLElement | undefined;
 
-	onDestroy(() => {
-		const index = modalStack.indexOf(onClose);
-		/* v8 ignore next -- @preserve: onClose is always present in the stack on destroy */
-		if (index !== -1) modalStack.splice(index, 1);
-	});
+	function holdFocus(dialog: HTMLElement) {
+		openDialog = dialog;
+		openDialogs.push(dialog);
+		// Content that has a better place for the focus may have put it there already.
+		if (!dialog.contains(document.activeElement)) {
+			const controls = tabbableIn(dialog);
+			(controls.find((control) => !header.contains(control)) ?? controls[0]).focus();
+		}
+		return () => {
+			openDialogs.splice(openDialogs.indexOf(dialog), 1);
+			const active = document.activeElement;
+			// The user has put the focus elsewhere by now.
+			if (active !== document.body && !dialog.contains(active)) return;
+			if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+			if (document.activeElement === document.body) openDialogs.at(-1)?.focus();
+		};
+	}
 
 	function handleWindowKeydown(event: KeyboardEvent) {
-		if (event.key !== 'Escape') return;
-		// Only the top-most modal responds to ESC so stacked dialogs don't all close.
-		/* v8 ignore next -- @preserve: stacked modal guard; only top-most responds to ESC */
-		if (modalStack[modalStack.length - 1] !== onClose) return;
-		onClose();
+		// Only the top-most modal answers, so stacked dialogs don't all close or share the focus.
+		if (!openDialog || openDialogs.at(-1) !== openDialog) return;
+		if (event.key === 'Escape') onClose();
+		// WebKitGTK names Shift+Tab `Unidentified`, so the key's place on the keyboard counts too.
+		if (event.key === 'Tab' || event.code === 'Tab') keepTabInside(event, openDialog);
 	}
 </script>
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
+<!-- A press beside the dialog would take the focus out of it. -->
 <div
+	role="presentation"
 	class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
 	data-modal
+	onmousedown={(event) => {
+		if (event.target === event.currentTarget) event.preventDefault();
+	}}
 >
+	<!-- The tabindex lets a press on a plain part of the dialog leave the focus in it. -->
 	<div
 		role="dialog"
 		aria-modal="true"
 		aria-labelledby={titleId}
+		tabindex="-1"
 		style:width
-		class="flex max-w-[92vw] flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl"
+		class="flex max-w-[92vw] flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl focus:outline-none"
+		{@attach holdFocus}
 	>
-		<div class="flex items-center gap-3 border-b border-primary-800 bg-primary-900 px-3 py-2.5">
+		<div
+			bind:this={header}
+			class="flex items-center gap-3 border-b border-primary-800 bg-primary-900 px-3 py-2.5"
+		>
 			{#if icon}
 				<div
 					class="flex h-9 w-9 items-center justify-center rounded border border-primary-700 bg-primary-800 text-base text-secondary-400"

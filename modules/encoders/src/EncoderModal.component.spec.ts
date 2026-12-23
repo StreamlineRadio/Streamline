@@ -154,6 +154,41 @@ describe('EncoderModal', () => {
 		expect(await findByRole('alert')).toHaveTextContent("Streamline couldn't save the encoder.");
 	});
 
+	it.each(['65536', '99999', '-1', '0'])(
+		'says at the port field that %s is no port, and saves nothing',
+		async (port) => {
+			const { host } = fakeHost();
+			const { getByText, baseElement } = render(EncoderModal, {
+				host,
+				encoder: savedEncoder(),
+				onClose: vi.fn()
+			});
+
+			await fireEvent.input(input(baseElement, 'Port'), { target: { value: port } });
+			await fireEvent.click(getByText('Save'));
+
+			expect(getByText('Enter a port from 1 to 65535.')).toBeInTheDocument();
+			expect(input(baseElement, 'Port')).toHaveAttribute('aria-invalid', 'true');
+			expect(input(baseElement, 'Port').value).toBe(port);
+			expect(host.save).not.toHaveBeenCalled();
+		}
+	);
+
+	it.each([1, 65535])('saves port %i', async (port) => {
+		const { host } = fakeHost();
+		const { getByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose: vi.fn()
+		});
+
+		await fireEvent.input(input(baseElement, 'Port'), { target: { value: String(port) } });
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() => expect(host.save).toHaveBeenCalled());
+		expect(host.save.mock.calls[0][0].port).toBe(port);
+	});
+
 	it('keeps the stored password of an encoder when the field stays empty', async () => {
 		const { host } = fakeHost();
 		const onClose = vi.fn();
@@ -409,6 +444,34 @@ describe('EncoderModal', () => {
 		expect(input(baseElement, 'Password').value).toBe('');
 		expect(onSaved).not.toHaveBeenCalled();
 		expect(onClose).not.toHaveBeenCalled();
+	});
+});
+
+describe('the focus of the encoder dialog', () => {
+	it.each([
+		['adding', undefined],
+		['editing', savedEncoder()]
+	])('starts in Name when %s an encoder', (_case, encoder) => {
+		const { host } = fakeHost();
+		const { baseElement } = render(EncoderModal, { host, encoder, onClose: vi.fn() });
+
+		expect(input(baseElement, 'Name')).toHaveFocus();
+	});
+
+	it('starts on Cancel when it asks where the password goes', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		const { getByText, findByRole, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose: vi.fn()
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+		const question = await findByRole('dialog', { name: 'There is no keychain' });
+
+		expect(within(question).getByRole('button', { name: 'Cancel' })).toHaveFocus();
 	});
 });
 

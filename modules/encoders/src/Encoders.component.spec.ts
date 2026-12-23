@@ -221,6 +221,33 @@ describe('Encoders', () => {
 		await waitFor(() => expect(host.list).toHaveBeenCalledTimes(2));
 	});
 
+	it('asks to delete with the focus on Cancel, and gives it back to the Delete button', async () => {
+		const { findByTitle, getByRole, queryByRole, host } = await renderWith(savedEncoder());
+		const button = await findByTitle('Delete');
+		button.focus();
+
+		await fireEvent.click(button);
+		expect(within(getByRole('dialog')).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+		await fireEvent.keyDown(window, { key: 'Escape' });
+
+		expect(queryByRole('dialog')).not.toBeInTheDocument();
+		expect(button).toHaveFocus();
+		expect(host.remove).not.toHaveBeenCalled();
+	});
+
+	it('gives the focus back to the button that opened the encoder dialog', async () => {
+		const { findByTitle, queryByRole } = await renderWith();
+		const button = await findByTitle('Add encoder');
+		button.focus();
+
+		await fireEvent.click(button);
+		expect(button).not.toHaveFocus();
+		await fireEvent.keyDown(window, { key: 'Escape' });
+
+		expect(queryByRole('dialog')).not.toBeInTheDocument();
+		expect(button).toHaveFocus();
+	});
+
 	it('opens the modal to add an encoder and lists again when it closes', async () => {
 		const { findByTitle, host, getByRole, getByText } = await renderWith();
 

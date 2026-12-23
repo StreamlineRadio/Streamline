@@ -124,8 +124,12 @@
 	async function save() {
 		fieldErrors = {};
 		formError = '';
-		if (!hasPassword && password === '') {
-			fieldErrors = { password: m.encoders_error_missing_password() };
+		const errors: Record<string, string> = {};
+		// The host reads the port as 16 bits, so past that it can't say which field is wrong.
+		if (port < 1 || port > 65535) errors.port = m.encoders_error_invalid_port();
+		if (!hasPassword && password === '') errors.password = m.encoders_error_missing_password();
+		if (Object.keys(errors).length > 0) {
+			fieldErrors = errors;
 			return;
 		}
 		isBusy = true;
@@ -351,6 +355,7 @@
 				type="button"
 				onclick={cancel}
 				class="rounded border border-primary-700 bg-primary-800 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-100 uppercase transition-colors hover:border-primary-600 hover:bg-primary-700"
+				{@attach (button) => button.focus()}
 			>
 				{m.encoders_cancel()}
 			</button>

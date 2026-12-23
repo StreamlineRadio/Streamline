@@ -97,6 +97,8 @@ function renderLibrary({
 		checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 			folders: [],
 			hasSubfolders: false,
+			files: [],
+			skipped: [],
 			clashes: []
 		})),
 		page: vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) =>
@@ -4886,7 +4888,13 @@ describe('Library', () => {
 				});
 
 			it('asks with "Keep the subfolders as folders" off, and adds as answered', async () => {
-				const { host } = pick({ folders: [showFolder], hasSubfolders: true, clashes: [] });
+				const { host } = pick({
+					folders: [showFolder],
+					hasSubfolders: true,
+					files: [],
+					skipped: [],
+					clashes: []
+				});
 
 				await fireEvent.click(button('Add a folder'));
 
@@ -4908,7 +4916,13 @@ describe('Library', () => {
 			});
 
 			it('adds nothing for Cancel', async () => {
-				const { host } = pick({ folders: [showFolder], hasSubfolders: true, clashes: [] });
+				const { host } = pick({
+					folders: [showFolder],
+					hasSubfolders: true,
+					files: [],
+					skipped: [],
+					clashes: []
+				});
 				await fireEvent.click(button('Add a folder'));
 				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
 
@@ -4922,6 +4936,8 @@ describe('Library', () => {
 				const { host } = pick({
 					folders: [showFolder],
 					hasSubfolders: true,
+					files: [],
+					skipped: [],
 					clashes: [clash(showFolder, 'Show')]
 				});
 				await fireEvent.click(button('Add a folder'));
@@ -4952,6 +4968,8 @@ describe('Library', () => {
 				const { host } = pick({
 					folders: paths,
 					hasSubfolders: true,
+					files: [],
+					skipped: [],
 					clashes: paths.map((path) => clash(path, path.slice(-1)))
 				});
 				await fireEvent.click(button('Add a folder'));
@@ -4993,6 +5011,8 @@ describe('Library', () => {
 				pick({
 					folders: paths,
 					hasSubfolders: true,
+					files: [],
+					skipped: [],
 					clashes: paths.map((path) => clash(path, path.slice(-1)))
 				});
 				await fireEvent.click(button('Add a folder'));
@@ -5012,6 +5032,8 @@ describe('Library', () => {
 					checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 						folders: [showFolder],
 						hasSubfolders: false,
+						files: [],
+						skipped: [],
 						clashes: []
 					}))
 				});
@@ -5615,6 +5637,8 @@ describe('Library', () => {
 						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 							folders: [popFolder],
 							hasSubfolders: false,
+							files: [],
+							skipped: [],
 							clashes: []
 						}))
 					});
@@ -5640,6 +5664,8 @@ describe('Library', () => {
 						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 							folders: [popFolder],
 							hasSubfolders: false,
+							files: [],
+							skipped: [],
 							clashes: []
 						}))
 					});
@@ -5654,23 +5680,27 @@ describe('Library', () => {
 				});
 
 				describe('at a line between subfolders', () => {
-					const checkFolders = (folders: string[]) =>
+					/** What the host says of the drop: the outermost folders and files, and what it refuses. */
+					const checkOf = (check: Partial<Awaited<ReturnType<LibraryHost['checkAdd']>>>) =>
 						vi.fn<LibraryHost['checkAdd']>(async () => ({
-							folders,
+							folders: [],
 							hasSubfolders: false,
-							clashes: []
+							files: [],
+							skipped: [],
+							clashes: [],
+							...check
 						}));
 
-					async function overAlpha(folders: string[]) {
+					async function overAlpha(check: Parameters<typeof checkOf>[0]) {
 						const view = await renderOver(() => button('Alpha'), {
-							checkAdd: checkFolders(folders)
+							checkAdd: checkOf(check)
 						});
 						await fireEvent.click(button('Show the subfolders of Zebra'));
 						return view;
 					}
 
 					it('adds the folder to the folder they are in, above the subfolder at the line', async () => {
-						const { host, dropFiles } = await overAlpha([popFolder]);
+						const { host, dropFiles } = await overAlpha({ folders: [popFolder] });
 
 						dropFiles({ paths: [popFolder], ...at(3, 'above') });
 
@@ -5689,7 +5719,7 @@ describe('Library', () => {
 					});
 
 					it('sends the loose files that come with the folder to All media, not to the folder', async () => {
-						const { host, dropFiles } = await overAlpha([popFolder]);
+						const { host, dropFiles } = await overAlpha({ folders: [popFolder], files: [file] });
 
 						dropFiles({ paths: [popFolder, file], ...at(3, 'above') });
 
@@ -5714,8 +5744,57 @@ describe('Library', () => {
 						});
 					});
 
+					it('takes a path inside a dropped folder in once, with the folder, not as a loose file', async () => {
+						const { host, dropFiles } = await overAlpha({
+							folders: [popFolder],
+							files: [file]
+						});
+
+						dropFiles({
+							paths: [popFolder, `${popFolder}/Live`, `${popFolder}/a.mp3`, file],
+							...at(3, 'above')
+						});
+
+						await vi.waitFor(() => expect(host.add).toHaveBeenCalledTimes(2));
+						expect(host.add).toHaveBeenNthCalledWith(
+							1,
+							expect.objectContaining({ paths: [popFolder], folderId: 'zebra' })
+						);
+						expect(host.add).toHaveBeenNthCalledWith(
+							2,
+							expect.objectContaining({ paths: [file], folderId: 'all-media' })
+						);
+					});
+
+					it('adds nothing to All media when every dropped path is in a dropped folder', async () => {
+						const { host, dropFiles } = await overAlpha({ folders: [popFolder] });
+
+						dropFiles({ paths: [popFolder, `${popFolder}/a.mp3`], ...at(3, 'above') });
+
+						await vi.waitFor(() => expect(host.add).toHaveBeenCalledOnce());
+						expect(host.add).toHaveBeenCalledWith(
+							expect.objectContaining({ paths: [popFolder], folderId: 'zebra' })
+						);
+					});
+
+					it('names a path the host refuses, which no add holds', async () => {
+						const { host, dropFiles } = await overAlpha({
+							folders: [popFolder],
+							skipped: [{ path: '/music/gone.mp3', reason: 'notFound' }]
+						});
+
+						dropFiles({ paths: [popFolder, '/music/gone.mp3'], ...at(3, 'above') });
+
+						await vi.waitFor(() =>
+							expect(messages()).toHaveTextContent('There is nothing at /music/gone.mp3.')
+						);
+						expect(host.add).toHaveBeenCalledExactlyOnceWith(
+							expect.objectContaining({ paths: [popFolder] })
+						);
+					});
+
 					it('sends loose files dropped alone on a line to All media', async () => {
-						const { host, dropFiles } = await overAlpha([]);
+						const { host, dropFiles } = await overAlpha({ files: [file] });
 
 						dropFiles({ paths: [file], ...at(3, 'above') });
 
@@ -5977,6 +6056,8 @@ describe('Library', () => {
 						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 							folders: [popFolder],
 							hasSubfolders: false,
+							files: [],
+							skipped: [],
 							clashes: []
 						}))
 					});
@@ -6022,6 +6103,8 @@ describe('Library', () => {
 					checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 						folders: [popFolder],
 						hasSubfolders: false,
+						files: [],
+						skipped: [],
 						clashes: []
 					}))
 				});
@@ -6053,6 +6136,8 @@ describe('Library', () => {
 						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 							folders: [showFolder],
 							hasSubfolders: true,
+							files: [],
+							skipped: [],
 							clashes: []
 						}))
 					});
@@ -6155,6 +6240,8 @@ describe('Library', () => {
 				const checkAdd = vi.fn<LibraryHost['checkAdd']>(async () => ({
 					folders: [popFolder],
 					hasSubfolders: false,
+					files: [],
+					skipped: [],
 					clashes: [clash(popFolder, 'Pop')]
 				}));
 				const { host, dropFiles } = await renderUnder(() => button('All media'), { checkAdd });

@@ -794,9 +794,8 @@
 		if (!choices) return;
 		const splitsLooseFiles = line !== undefined && folderId !== ALL_MEDIA;
 		const folderPaths = splitsLooseFiles ? check.folders : paths;
-		const looseFiles = splitsLooseFiles
-			? paths.filter((path) => !check.folders.includes(path))
-			: [];
+		const looseFiles = splitsLooseFiles ? check.files : [];
+		if (splitsLooseFiles) say(skippedTexts(check.skipped), true);
 		if (folderPaths.length > 0) {
 			await addTo({
 				paths: folderPaths,

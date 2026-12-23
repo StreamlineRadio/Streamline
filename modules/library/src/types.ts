@@ -90,6 +90,10 @@ export interface FolderClash {
 export interface AddCheck {
 	/** The added paths that are folders. */
 	folders: string[];
+	/** The added paths that are not, but not those inside a folder that is added too. */
+	files: string[];
+	/** The paths that can't be added, with why. */
+	skipped: SkippedPath[];
 	/** One of those folders holds a folder. */
 	hasSubfolders: boolean;
 	/** The folders that clash, for when they become folders in the list. */

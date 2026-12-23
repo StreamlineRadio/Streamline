@@ -302,6 +302,13 @@ export const tauriEvents = {
 export type AddCheck = {
 	/**  The paths that are folders, in the order given: the add asks about their subfolders. */
 	folders: string[],
+	/**
+	 *  The paths that are not, in the order given. A path inside a folder that is dropped too is
+	 *  in neither list: the add of that folder holds it.
+	 */
+	files: string[],
+	/**  The paths that can't be added, with why. */
+	skipped: RefusedPath[],
 	/**  One of those folders holds a folder. */
 	hasSubfolders: boolean,
 	/**

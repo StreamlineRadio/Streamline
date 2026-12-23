@@ -3,6 +3,7 @@ import { chmod, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { silentWav } from './silent-wav.ts';
@@ -86,7 +87,14 @@ describe('the library in the app', () => {
 		app.inspect.call('rpc', {
 			command: 'library_add',
 			args: {
-				request: { paths, folderId: ALL_MEDIA, beforeEntryId, keepSubfolders: false, choices: [] }
+				request: {
+					paths,
+					folderId: ALL_MEDIA,
+					beforeEntryId,
+					keepSubfolders: false,
+					asFolders: false,
+					choices: []
+				}
 			}
 		});
 
@@ -1614,6 +1622,149 @@ describe('the library in the app', () => {
 				async () => (await openFolderName(LIBRARY)) === 'All media'
 			);
 			await waitUntil('Show open', async () => (await openFolderName(LIBRARY_B)) === 'Show');
+		});
+
+		describe('drags from the file manager', () => {
+			let pop: string;
+			let rock: string;
+			let loose: string;
+
+			/** A place on the empty part of the tree. */
+			const emptyPartOf = (libraryWindow: string) =>
+				app.ui.executeScript<{ x: number; y: number }>(
+					`const { x, width, bottom } = document.querySelector(arguments[0]).getBoundingClientRect();
+					return { x: x + width / 2, y: bottom - 10 };`,
+					`${tree(libraryWindow)} [data-folder-tree]`
+				);
+
+			/** What lights up in the window: folders in the tree, the tree itself, and the list. */
+			const targets = (libraryWindow: string) =>
+				app.ui.executeScript<{ folders: string[]; tree: boolean; list: boolean }>(
+					`const libraryWindow = document.querySelector(arguments[0]);
+					const list = libraryWindow.querySelector('[data-library-list]');
+					return {
+						folders: [...libraryWindow.querySelectorAll('[data-highlighted]')]
+							.map((row) => row.textContent.trim()),
+						tree: libraryWindow.querySelector('[data-folder-tree]').classList.contains('ring-2'),
+						list: list.classList.contains('ring-2') || !!list.querySelector('[data-drop-line]')
+					};`,
+					libraryWindow
+				);
+			const NOTHING = { folders: [], tree: false, list: false };
+			const waitForTargets = (libraryWindow: string, expected: object) =>
+				waitUntil(`the targets ${JSON.stringify(expected)} in ${libraryWindow}`, async () =>
+					isDeepStrictEqual(await targets(libraryWindow), expected)
+				);
+
+			const drag = (paths: string[], at: { x: number; y: number }) =>
+				app.inspect.call('drag_files', { paths, x: at.x, y: at.y });
+			const drop = (paths: string[], at: { x: number; y: number }) =>
+				app.inspect.call('drop_files', { paths, at: { x: at.x, y: at.y } });
+			const waitForSongsOf = (folder: string, ...titles: string[]) =>
+				waitUntil(`the songs ${titles.join(', ')}`, async () => {
+					const songs = await songsOf(folder);
+					return isDeepStrictEqual(songs, titles);
+				});
+
+			before(async () => {
+				const from = path.join(path.dirname(music), 'file-manager');
+				pop = path.join(from, 'Pop');
+				rock = path.join(from, 'Rock');
+				loose = path.join(from, 'Loose.wav');
+				await mkdir(path.join(pop, 'Live'), { recursive: true });
+				await mkdir(rock);
+				for (const file of [
+					loose,
+					path.join(pop, 'Angel.wav'),
+					path.join(pop, 'Live', 'Bravo.wav'),
+					path.join(rock, 'Cobra.wav')
+				]) {
+					await writeFile(file, silentWav(SHORT_SONG_SECONDS));
+				}
+				await waitForTree(LIBRARY, 'All media', 'Show');
+				await waitForTree(LIBRARY_B, 'All media', 'Show');
+			});
+
+			it('shows where files and folders would go in the tree, in the window under the pointer only, with nothing moving', async () => {
+				const show = await treeButton(LIBRARY, 'Show');
+				const empty = await emptyPartOf(LIBRARY);
+				const treePlace = () =>
+					app.ui.executeScript<Place[]>(
+						`return [...document.querySelectorAll(arguments[0])].map((element) => {
+							const { x, y, width, height } = element.getBoundingClientRect();
+							return { x, y, width, height };
+						});`,
+						`${tree(LIBRARY)}, ${tree(LIBRARY)} ul, ${tree(LIBRARY)} li, ${tree(LIBRARY)} button`
+					);
+				const before = await places();
+				const treeBefore = await treePlace();
+
+				for (const [paths, at, expected] of [
+					[[pop], show, { ...NOTHING, folders: ['Show'] }],
+					[[loose], show, { ...NOTHING, folders: ['Show'] }],
+					[[pop], empty, { ...NOTHING, tree: true }],
+					[[loose], empty, { ...NOTHING, folders: ['All media'] }],
+					[[pop, loose], empty, { folders: ['All media'], tree: true, list: false }]
+				] as const) {
+					await drag([...paths], at);
+					await waitForTargets(LIBRARY, expected);
+					assert.deepEqual(await targets(LIBRARY_B), NOTHING);
+					assert.deepEqual(await places(), before);
+					assert.deepEqual(await treePlace(), treeBefore);
+				}
+
+				await drag([pop], await emptyPartOf(LIBRARY_B));
+				await waitForTargets(LIBRARY_B, { ...NOTHING, tree: true });
+				assert.deepEqual(await targets(LIBRARY), NOTHING);
+			});
+
+			it('makes a folder dropped on the empty part of the tree a top-level folder, with the songs of its subfolders', async () => {
+				await drop([pop], await emptyPartOf(LIBRARY));
+
+				await waitUntil('the question', async () =>
+					(await dialogText()).includes('Add this folder at the top level?')
+				);
+				assert.deepEqual(await targets(LIBRARY), NOTHING);
+				assert.deepEqual(await targets(LIBRARY_B), NOTHING);
+				await answer('Add');
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Show');
+				await waitForSongsOf(await folderId('Pop'), 'Angel', 'Bravo');
+			});
+
+			it('asks about a name that is taken, and puts the loose file of the same drop in All media', async () => {
+				await drop([pop, loose], await emptyPartOf(LIBRARY));
+
+				await waitUntil('the question', async () =>
+					(await dialogText()).includes('Add this folder at the top level?')
+				);
+				await app.ui.click(`${DIALOG} input[type="checkbox"]`);
+				await answer('Add');
+				await waitUntil('the question about the name', async () =>
+					(await dialogText()).includes('This name is taken')
+				);
+				await answer('Use "Pop (1)"');
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Show');
+				await waitForSongsOf(await folderId('Pop (1)'), 'Angel');
+				await waitUntil(
+					'Live in Pop (1)',
+					async () =>
+						(await songsOf(await folderId('Pop (1)', 'Live').catch(() => ALL_MEDIA))).join() ===
+						'Bravo'
+				);
+				await waitUntil('Loose in All media', async () => (await page('Loose', 0)).total === 1);
+				assert.deepEqual(await songsOf(await folderId('Pop')), ['Angel', 'Bravo']);
+			});
+
+			it('makes a folder dropped on a folder a subfolder of it without a question when it has no subfolders', async () => {
+				const show = await folderId('Show');
+				const before = await songsOf(show);
+
+				await drop([rock, loose], await treeButton(LIBRARY, 'Show'));
+
+				await waitForSongsOf(show, ...before, 'Loose');
+				await waitForSongsOf(await folderId('Show', 'Rock'), 'Cobra');
+				assert.deepEqual(await texts(DIALOG), []);
+			});
 		});
 	});
 });

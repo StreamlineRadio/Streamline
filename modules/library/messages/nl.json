@@ -171,6 +171,32 @@
 			}
 		}
 	],
+	"library_add_folders_into_question": [
+		{
+			"declarations": [
+				"input count",
+				"input total",
+				"input folder",
+				"local countPlural = count: plural"
+			],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Deze map aan \"{folder}\" toevoegen?",
+				"countPlural=*": "Deze {total} mappen aan \"{folder}\" toevoegen?"
+			}
+		}
+	],
+	"library_add_folders_top_level_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Deze map op het bovenste niveau toevoegen?",
+				"countPlural=*": "Deze {total} mappen op het bovenste niveau toevoegen?"
+			}
+		}
+	],
+	"library_keep_subfolders_note": "Als je de submappen niet behoudt, komen hun nummers in de map die je toevoegt.",
 	"library_keep_subfolders": "Submappen als mappen behouden",
 	"library_add": "Toevoegen",
 	"library_sort_date_added_to_list": "Datum toegevoegd aan deze lijst",

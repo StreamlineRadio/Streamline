@@ -171,6 +171,32 @@
 			}
 		}
 	],
+	"library_add_folders_into_question": [
+		{
+			"declarations": [
+				"input count",
+				"input total",
+				"input folder",
+				"local countPlural = count: plural"
+			],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Add this folder to \"{folder}\"?",
+				"countPlural=*": "Add these {total} folders to \"{folder}\"?"
+			}
+		}
+	],
+	"library_add_folders_top_level_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Add this folder at the top level?",
+				"countPlural=*": "Add these {total} folders at the top level?"
+			}
+		}
+	],
+	"library_keep_subfolders_note": "If you don't keep the subfolders, their songs go into the folder you add.",
 	"library_keep_subfolders": "Keep the subfolders as folders",
 	"library_add": "Add",
 	"library_sort_date_added_to_list": "Date added to this list",

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FolderNode } from './folder-tree';
 import Library from './Library.svelte';
 import type {
+	DragOver,
 	Dropped,
 	ImportProgress,
 	ItemPage,
@@ -71,7 +72,7 @@ type RenderOptions = {
 	folders?: FolderNode[];
 	askBeforeRemoving?: boolean;
 	startFolderId?: string;
-	dragOver?: Position | null;
+	dragOver?: DragOver | null;
 } & Partial<LibraryHost>;
 
 function renderLibrary({
@@ -90,7 +91,11 @@ function renderLibrary({
 	const host = {
 		pickFiles: vi.fn<LibraryHost['pickFiles']>(async () => []),
 		pickFolders: vi.fn<LibraryHost['pickFolders']>(async () => []),
-		checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({ folders: [], clashes: [] })),
+		checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+			folders: [],
+			hasSubfolders: false,
+			clashes: []
+		})),
 		page: vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) =>
 			pageAt(offset, total, first)
 		),
@@ -419,6 +424,7 @@ describe('Library', () => {
 					folderId: 'all-media',
 					beforeEntryId: null,
 					keepSubfolders: false,
+					asFolders: false,
 					choices: []
 				})
 			);
@@ -438,6 +444,7 @@ describe('Library', () => {
 					folderId: 'all-media',
 					beforeEntryId: null,
 					keepSubfolders: false,
+					asFolders: false,
 					choices: []
 				})
 			);
@@ -524,6 +531,7 @@ describe('Library', () => {
 				folderId: 'all-media',
 				beforeEntryId: null,
 				keepSubfolders: false,
+				asFolders: false,
 				choices: []
 			});
 			expect(messages()).toHaveTextContent('There is nothing at /music/c.');
@@ -649,6 +657,7 @@ describe('Library', () => {
 					folderId: 'all-media',
 					beforeEntryId: 4,
 					keepSubfolders: false,
+					asFolders: false,
 					choices: []
 				})
 			);
@@ -666,6 +675,7 @@ describe('Library', () => {
 					folderId: 'all-media',
 					beforeEntryId: null,
 					keepSubfolders: false,
+					asFolders: false,
 					choices: []
 				})
 			);
@@ -682,6 +692,7 @@ describe('Library', () => {
 					folderId: 'all-media',
 					beforeEntryId: null,
 					keepSubfolders: false,
+					asFolders: false,
 					choices: []
 				})
 			);
@@ -694,6 +705,7 @@ describe('Library', () => {
 					folderId: 'all-media',
 					beforeEntryId: null,
 					keepSubfolders: false,
+					asFolders: false,
 					choices: []
 				})
 			);
@@ -3489,6 +3501,13 @@ describe('Library', () => {
 			within(screen.getByRole('menu', { name: label }))
 				.getAllByRole('menuitem')
 				.map((entry) => entry.textContent!.trim());
+		const showFolder = '/music/Show';
+		const clash = (path: string, name: string) => ({
+			path,
+			name,
+			newName: `${name} (1)`,
+			canMerge: true
+		});
 		const taken = (name: string, newName: string, canMerge = true) => ({
 			kind: 'folderNameTaken',
 			name,
@@ -3928,22 +3947,15 @@ describe('Library', () => {
 		});
 
 		describe('adding folders from disk', () => {
-			const showFolder = '/music/Show';
 			const pick = (check: Awaited<ReturnType<LibraryHost['checkAdd']>>) =>
 				renderLibrary({
 					folders: folderTree,
 					pickFolders: vi.fn<LibraryHost['pickFolders']>(async () => check.folders),
 					checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => check)
 				});
-			const clash = (path: string, name: string) => ({
-				path,
-				name,
-				newName: `${name} (1)`,
-				canMerge: true
-			});
 
 			it('asks with "Keep the subfolders as folders" off, and adds as answered', async () => {
-				const { host } = pick({ folders: [showFolder], clashes: [] });
+				const { host } = pick({ folders: [showFolder], hasSubfolders: true, clashes: [] });
 
 				await fireEvent.click(button('Add a folder'));
 
@@ -3958,12 +3970,13 @@ describe('Library', () => {
 					folderId: 'all-media',
 					beforeEntryId: null,
 					keepSubfolders: true,
+					asFolders: false,
 					choices: []
 				});
 			});
 
 			it('adds nothing for Cancel', async () => {
-				const { host } = pick({ folders: [showFolder], clashes: [] });
+				const { host } = pick({ folders: [showFolder], hasSubfolders: true, clashes: [] });
 				await fireEvent.click(button('Add a folder'));
 				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
 
@@ -3974,7 +3987,11 @@ describe('Library', () => {
 			});
 
 			it('asks about a taken name: "Merge" or the numbered name, and that merging can\'t be undone', async () => {
-				const { host } = pick({ folders: [showFolder], clashes: [clash(showFolder, 'Show')] });
+				const { host } = pick({
+					folders: [showFolder],
+					hasSubfolders: true,
+					clashes: [clash(showFolder, 'Show')]
+				});
 				await fireEvent.click(button('Add a folder'));
 				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
 				await fireEvent.click(screen.getByRole('checkbox'));
@@ -3992,6 +4009,7 @@ describe('Library', () => {
 					folderId: 'all-media',
 					beforeEntryId: null,
 					keepSubfolders: true,
+					asFolders: false,
 					choices: [{ path: showFolder, choice: { kind: 'name', name: 'Show (1)' } }]
 				});
 			});
@@ -4000,6 +4018,7 @@ describe('Library', () => {
 				const paths = ['/music/A', '/music/B', '/music/C', '/music/D'];
 				const { host } = pick({
 					folders: paths,
+					hasSubfolders: true,
 					clashes: paths.map((path) => clash(path, path.slice(-1)))
 				});
 				await fireEvent.click(button('Add a folder'));
@@ -4025,6 +4044,7 @@ describe('Library', () => {
 					folderId: 'all-media',
 					beforeEntryId: null,
 					keepSubfolders: true,
+					asFolders: false,
 					choices: [
 						{ path: '/music/A', choice: { kind: 'merge' } },
 						{ path: '/music/B', choice: { kind: 'name', name: 'B (1)' } },
@@ -4036,7 +4056,11 @@ describe('Library', () => {
 
 			it('asks the last of several taken names without "Do this for the others too"', async () => {
 				const paths = ['/music/A', '/music/B'];
-				pick({ folders: paths, clashes: paths.map((path) => clash(path, path.slice(-1))) });
+				pick({
+					folders: paths,
+					hasSubfolders: true,
+					clashes: paths.map((path) => clash(path, path.slice(-1)))
+				});
 				await fireEvent.click(button('Add a folder'));
 				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
 				await fireEvent.click(screen.getByRole('checkbox'));
@@ -4053,6 +4077,7 @@ describe('Library', () => {
 					first: [],
 					checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 						folders: [showFolder],
+						hasSubfolders: false,
 						clashes: []
 					}))
 				});
@@ -4172,6 +4197,250 @@ describe('Library', () => {
 				await fireEvent.click(inDialog('Delete'));
 
 				expect(host.deleteFolder).toHaveBeenCalledExactlyOnceWith('show');
+			});
+		});
+
+		describe('files and folders from the file manager over the tree', () => {
+			const popFolder = '/music/Pop';
+			const file = '/music/a.mp3';
+			const FILES = { files: true, folders: false };
+			const FOLDERS = { files: false, folders: true };
+			const BOTH = { files: true, folders: true };
+			const tree = () => document.querySelector<HTMLElement>('[data-folder-tree]')!;
+			const litUp = () =>
+				[...document.querySelectorAll('[data-folder-tree] [data-highlighted]')].map((entry) =>
+					entry.textContent!.trim()
+				);
+			/** What lights up: the folders in the tree, the tree itself, and the list of songs. */
+			const targets = () => ({
+				folders: litUp(),
+				tree: tree().classList.contains('ring-2'),
+				list: list().classList.contains('ring-2') || dropLine() !== null
+			});
+			const NOTHING = { folders: [], tree: false, list: false };
+
+			/** The library with the pointer over the element, where the user drags or drops. */
+			async function renderUnder(under: () => Element, options: RenderOptions = {}) {
+				const view = renderLibrary({ folders: folderTree, startFolderId: 'jingles', ...options });
+				await row(/Help!/);
+				document.elementFromPoint = vi.fn(() => under());
+				return view;
+			}
+
+			it.each([
+				['files', FILES],
+				['a folder', FOLDERS],
+				['files and a folder', BOTH],
+				['what is not known yet', null]
+			])('lights up the folder under %s, and not the list', async (_name, dragged) => {
+				const view = await renderUnder(() => button('Pop'));
+
+				await view.rerender({ dragOver: { ...overTree, dragged } });
+
+				expect(targets()).toEqual({ ...NOTHING, folders: ['Pop'] });
+			});
+
+			it.each([
+				['a folder', FOLDERS, { ...NOTHING, tree: true }],
+				['files', FILES, { ...NOTHING, folders: ['All media'] }],
+				['files and a folder', BOTH, { ...NOTHING, folders: ['All media'], tree: true }],
+				['what is not known yet', null, NOTHING],
+				['what can not be read', { files: false, folders: false }, NOTHING]
+			])(
+				'shows where %s would go from the empty part of the tree',
+				async (_name, dragged, expected) => {
+					const view = await renderUnder(tree);
+
+					await view.rerender({ dragOver: { ...overTree, dragged } });
+					expect(targets()).toEqual(expected);
+
+					await view.rerender({ dragOver: null });
+					expect(targets()).toEqual(NOTHING);
+				}
+			);
+
+			it('shows the target once the host knows what is dragged, without the pointer moving', async () => {
+				const view = await renderUnder(tree);
+				await view.rerender({ dragOver: { ...overTree, dragged: null } });
+
+				await view.rerender({ dragOver: { ...overTree, dragged: FOLDERS } });
+
+				expect(targets()).toEqual({ ...NOTHING, tree: true });
+			});
+
+			it('keeps the list as the target over the list', async () => {
+				const view = await renderUnder(list);
+
+				await view.rerender({ dragOver: { ...atLine(1), dragged: FOLDERS } });
+
+				expect(targets()).toEqual({ ...NOTHING, list: true });
+			});
+
+			it('shows no target in the tree of another Library window', async () => {
+				const view = await renderUnder(tree);
+				const otherTree = document.createElement('ul');
+				otherTree.dataset.folderTree = '';
+				document.elementFromPoint = vi.fn(() => otherTree);
+
+				await view.rerender({ dragOver: { ...overTree, dragged: BOTH } });
+
+				expect(targets()).toEqual(NOTHING);
+			});
+
+			it('makes a dropped folder a subfolder of the folder under it, without a question when it has no subfolders', async () => {
+				const { host, dropFiles } = await renderUnder(() => button('Pop'), {
+					checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+						folders: [popFolder],
+						hasSubfolders: false,
+						clashes: []
+					}))
+				});
+
+				dropFiles({ paths: [popFolder, file], ...overTree });
+
+				await vi.waitFor(() =>
+					expect(host.add).toHaveBeenCalledExactlyOnceWith({
+						paths: [popFolder, file],
+						folderId: 'pop',
+						beforeEntryId: null,
+						keepSubfolders: false,
+						asFolders: true,
+						choices: []
+					})
+				);
+				expect(host.checkAdd).toHaveBeenCalledExactlyOnceWith('pop', [popFolder, file]);
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			});
+
+			it.each([
+				['Pop', () => button('Pop'), 'pop', 'Add this folder to "Pop"?'],
+				['the empty part', tree, 'all-media', 'Add this folder at the top level?']
+			])(
+				'asks about the subfolders of a folder dropped on %s, off at the start',
+				async (_name, under, folderId, text) => {
+					const { host, dropFiles } = await renderUnder(under, {
+						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+							folders: [showFolder],
+							hasSubfolders: true,
+							clashes: []
+						}))
+					});
+					const request = { paths: [showFolder], folderId, beforeEntryId: null, choices: [] };
+
+					dropFiles({ paths: [showFolder], ...overTree });
+					await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('Add a folder'));
+					expect(dialog()).toHaveTextContent(text);
+					expect(dialog()).toHaveTextContent(
+						"If you don't keep the subfolders, their songs go into the folder you add."
+					);
+					const checkbox = screen.getByRole('checkbox', { name: 'Keep the subfolders as folders' });
+					expect(checkbox).not.toBeChecked();
+					await fireEvent.click(inDialog('Add'));
+					expect(host.add).toHaveBeenLastCalledWith({
+						...request,
+						keepSubfolders: false,
+						asFolders: true
+					});
+
+					dropFiles({ paths: [showFolder], ...overTree });
+					await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
+					await fireEvent.click(screen.getByRole('checkbox'));
+					await fireEvent.click(inDialog('Add'));
+					expect(host.add).toHaveBeenLastCalledWith({
+						...request,
+						keepSubfolders: true,
+						asFolders: true
+					});
+
+					dropFiles({ paths: [showFolder], ...overTree });
+					await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
+					await fireEvent.click(inDialog('Cancel'));
+					expect(host.add).toHaveBeenCalledTimes(2);
+				}
+			);
+
+			it('asks about a taken name also when the subfolders are not kept, and when there are none', async () => {
+				const check = { folders: [popFolder], clashes: [clash(popFolder, 'Pop')] };
+				const checkAdd = vi
+					.fn<LibraryHost['checkAdd']>()
+					.mockResolvedValueOnce({ ...check, hasSubfolders: false })
+					.mockResolvedValueOnce({ ...check, hasSubfolders: true })
+					.mockResolvedValue({ ...check, hasSubfolders: false });
+				const { host, dropFiles } = await renderUnder(tree, { checkAdd });
+				const request = {
+					paths: [popFolder],
+					folderId: 'all-media',
+					beforeEntryId: null,
+					keepSubfolders: false,
+					asFolders: true
+				};
+
+				dropFiles({ paths: [popFolder], ...overTree });
+				await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('This name is taken'));
+				await fireEvent.click(inDialog('Merge'));
+				expect(host.add).toHaveBeenLastCalledWith({
+					...request,
+					choices: [{ path: popFolder, choice: { kind: 'merge' } }]
+				});
+
+				dropFiles({ paths: [popFolder], ...overTree });
+				await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('Add a folder'));
+				await fireEvent.click(inDialog('Add'));
+				await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('This name is taken'));
+				await fireEvent.click(inDialog('Use "Pop (1)"'));
+				expect(host.add).toHaveBeenLastCalledWith({
+					...request,
+					choices: [{ path: popFolder, choice: { kind: 'name', name: 'Pop (1)' } }]
+				});
+
+				dropFiles({ paths: [popFolder], ...overTree });
+				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
+				await fireEvent.click(inDialog('Cancel'));
+				expect(host.add).toHaveBeenCalledTimes(2);
+			});
+
+			it('adds loose files from the empty part of the tree to All media, whatever folder is open', async () => {
+				const { host, dropFiles } = await renderUnder(tree);
+
+				dropFiles({ paths: [file], ...overTree });
+
+				await vi.waitFor(() =>
+					expect(host.add).toHaveBeenCalledExactlyOnceWith(
+						expect.objectContaining({ paths: [file], folderId: 'all-media', choices: [] })
+					)
+				);
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			});
+
+			it('still asks to add the songs of a folder on "All media", and in the list', async () => {
+				const checkAdd = vi.fn<LibraryHost['checkAdd']>(async () => ({
+					folders: [popFolder],
+					hasSubfolders: false,
+					clashes: [clash(popFolder, 'Pop')]
+				}));
+				const { host, dropFiles } = await renderUnder(() => button('All media'), { checkAdd });
+				const request = {
+					paths: [popFolder],
+					beforeEntryId: null,
+					keepSubfolders: false,
+					asFolders: false,
+					choices: []
+				};
+
+				dropFiles({ paths: [popFolder], ...overTree });
+				await vi.waitFor(() =>
+					expect(dialog()).toHaveTextContent('Add the songs of this folder to "All media"?')
+				);
+				await fireEvent.click(inDialog('Add'));
+				expect(host.add).toHaveBeenLastCalledWith({ ...request, folderId: 'all-media' });
+
+				document.elementFromPoint = vi.fn(() => list());
+				dropFiles({ paths: [popFolder], ...atLine(8) });
+				await vi.waitFor(() =>
+					expect(dialog()).toHaveTextContent('Add the songs of this folder to "Jingles"?')
+				);
+				await fireEvent.click(inDialog('Add'));
+				expect(host.add).toHaveBeenLastCalledWith({ ...request, folderId: 'jingles' });
 			});
 		});
 

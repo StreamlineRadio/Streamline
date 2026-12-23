@@ -13,7 +13,7 @@
 		openFolderId: string;
 		/** The folder that lights up, because what is dragged would land in it. */
 		highlightId: string | null;
-		/** A folder dragged now would go to the top level. */
+		/** A folder dragged now, in the tree or from the file manager, would go to the top level. */
 		outlined: boolean;
 		/** The folders whose subfolders show. */
 		expanded: SvelteSet<string>;

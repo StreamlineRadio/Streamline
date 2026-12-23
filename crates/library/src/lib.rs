@@ -501,6 +501,7 @@ mod testing {
                 target_folder_id: target_folder_id.to_owned(),
                 before_entry_id: None,
                 keep_subfolders: false,
+                as_folders: false,
                 paths: relative_paths
                     .iter()
                     .map(|relative_path| PickedPath {

@@ -31,6 +31,7 @@
 	} from './song-drop-targets';
 	import {
 		ALL_MEDIA,
+		type DragOver,
 		type Dropped,
 		type FolderChoice,
 		type FolderClash,
@@ -66,7 +67,7 @@
 		/** The folder the window opens on. One that is not there opens All media. */
 		startFolderId: string;
 		/** Where files from the file manager are while they are dragged over the app, if they are. */
-		dragOver: Position | null;
+		dragOver: DragOver | null;
 		/**
 		 * The user works in this window, also in its title bar, a menu or a dialog of it. The keys for
 		 * the selection then work wherever the focus is, so a host with more windows has to say this.
@@ -117,12 +118,15 @@
 
 	/**
 	 * Where what is dragged now would land: at a line of a list, at the bottom of a list (the list
-	 * gets an outline), or at the bottom of a folder in the tree (the folder lights up).
+	 * gets an outline), at the bottom of a folder in the tree (the folder lights up), or on the
+	 * empty part of the tree. There, folders become top-level folders (the tree gets an outline) and
+	 * loose files go to All media (which lights up).
 	 */
 	type Target =
 		| { kind: 'line'; folderId: string; line: number; beforeEntryId: number | null }
 		| { kind: 'outline'; folderId: string }
-		| { kind: 'folder'; folderId: string };
+		| { kind: 'folder'; folderId: string }
+		| { kind: 'topLevel'; folderId: typeof ALL_MEDIA };
 
 	/** A question in a dialog, with the buttons that answer it. */
 	type Asking = {
@@ -361,8 +365,15 @@
 	const folderTarget = $derived(
 		folderDragging ? folderTargetAt(folderDragging.at, folderDragging.folderId) : undefined
 	);
-	const highlightedFolderId = $derived(
-		folderTarget ? folderTarget.parentId : target?.kind === 'folder' ? target.folderId : null
+	const highlightedFolderId = $derived.by(() => {
+		if (folderTarget) return folderTarget.parentId;
+		if (target?.kind === 'topLevel') return dragOver?.dragged?.files ? ALL_MEDIA : null;
+		return target?.kind === 'folder' ? target.folderId : null;
+	});
+	const isTopLevelTarget = $derived(
+		folderTarget
+			? folderTarget.parentId === null
+			: target?.kind === 'topLevel' && dragOver?.dragged?.folders === true
 	);
 	const scrollSpeed = $derived.by(() => {
 		if (!pointer || !listElement || target === null) return 0;
@@ -463,6 +474,9 @@
 				songsFrom !== undefined && (folderId === ALL_MEDIA || folderId === songsFrom);
 			return isRefused ? null : { kind: 'folder', folderId };
 		}
+		if (songsFrom === undefined && under.closest('[data-folder-tree]')) {
+			return { kind: 'topLevel', folderId: ALL_MEDIA };
+		}
 		if (songsFrom !== undefined && songsFrom !== ALL_MEDIA && openFolderId === ALL_MEDIA) {
 			return null;
 		}
@@ -506,7 +520,9 @@
 		const spot = targetAt({ x, y }, undefined);
 		if (!spot || paths.length === 0) return;
 		messages = [];
-		void add(paths, spot.folderId, spot.kind === 'line' ? spot.beforeEntryId : null);
+		const asFolders =
+			spot.kind === 'topLevel' || (spot.kind === 'folder' && spot.folderId !== ALL_MEDIA);
+		void add(paths, spot.folderId, spot.kind === 'line' ? spot.beforeEntryId : null, asFolders);
 	}
 
 	async function pickAndAdd(pick: () => Promise<string[]>) {
@@ -588,9 +604,15 @@
 	/**
 	 * Adds the paths to the list, at the line above the entry or at the bottom. Folders ask first
 	 * whether their subfolders become folders, and then about each name that is taken. The spot
-	 * belongs to the entry, so it holds while the questions are open.
+	 * belongs to the entry, so it holds while the questions are open. With `asFolders` each folder
+	 * becomes a folder in the list whatever the answer, so it only asks when there are subfolders.
 	 */
-	async function add(paths: string[], folderId: string, beforeEntryId: number | null) {
+	async function add(
+		paths: string[],
+		folderId: string,
+		beforeEntryId: number | null,
+		asFolders = false
+	) {
 		let check;
 		try {
 			check = await host.checkAdd(folderId, paths);
@@ -599,26 +621,31 @@
 			return;
 		}
 		let keepSubfolders = false;
-		let choices: { path: string; choice: FolderChoice }[] = [];
-		if (check.folders.length > 0) {
-			const count = check.folders.length;
+		if (asFolders ? check.hasSubfolders : check.folders.length > 0) {
+			const folderCount = check.folders.length;
+			const count = { count: folderCount, total: numbers.format(folderCount) };
 			const list = listed.find((folder) => folder.id === folderId)?.name ?? m.library_all_media();
+			let text = m.library_add_folders_question({ ...count, list });
+			if (asFolders) {
+				text =
+					folderId === ALL_MEDIA
+						? m.library_add_folders_top_level_question(count)
+						: m.library_add_folders_into_question({ ...count, folder: list });
+			}
 			const answer = await ask({
-				title: m.library_add_folders_title({ count, total: numbers.format(count) }),
-				text: m.library_add_folders_question({ count, total: numbers.format(count), list }),
+				title: m.library_add_folders_title(count),
+				text,
+				note: asFolders ? m.library_keep_subfolders_note() : undefined,
 				checkboxLabel: m.library_keep_subfolders(),
 				answers: [{ label: m.library_add(), value: 'add' }]
 			});
 			if (!answer) return;
 			keepSubfolders = answer.checked;
-			if (keepSubfolders) {
-				const chosen = await chooseForClashes(check.clashes);
-				if (!chosen) return;
-				choices = chosen;
-			}
 		}
+		const choices = asFolders || keepSubfolders ? await chooseForClashes(check.clashes) : [];
+		if (!choices) return;
 		await host
-			.add({ paths, folderId, beforeEntryId, keepSubfolders, choices })
+			.add({ paths, folderId, beforeEntryId, keepSubfolders, asFolders, choices })
 			.then((skipped) => say(skippedTexts(skipped), true))
 			.catch((err) => say(addErrorTexts(err), true));
 	}
@@ -1411,7 +1438,7 @@
 			folders={folders ?? []}
 			{openFolderId}
 			highlightId={highlightedFolderId}
-			outlined={folderTarget?.parentId === null}
+			outlined={isTopLevelTarget}
 			{expanded}
 			{folderDrag}
 			onopen={(folderId) => {

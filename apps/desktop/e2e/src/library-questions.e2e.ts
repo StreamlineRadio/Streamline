@@ -195,6 +195,7 @@ for (const language of LANGUAGES) {
 							folderId: ALL_MEDIA,
 							beforeEntryId: null,
 							keepSubfolders: false,
+							asFolders: false,
 							choices: []
 						}
 					}

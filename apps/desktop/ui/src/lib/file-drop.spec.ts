@@ -45,7 +45,23 @@ describe('readDropped', () => {
 
 describe('readOver', () => {
 	it('reads where the cursor is while files are dragged over the window', () => {
-		expect(readOver({ over: { x: 40.5, y: 30 } })).toEqual({ x: 40.5, y: 30 });
+		expect(readOver({ over: { x: 40.5, y: 30, dragged: null } })).toEqual({
+			x: 40.5,
+			y: 30,
+			dragged: null
+		});
+	});
+
+	it('reads whether files and folders are dragged, once the host knows', () => {
+		const dragged = { files: false, folders: true };
+
+		expect(readOver({ over: { x: 1, y: 2, dragged } })?.dragged).toEqual(dragged);
+	});
+
+	it('reads anything else than files and folders as not known', () => {
+		for (const dragged of [undefined, 'files', {}, { files: true }, { files: 1, folders: 0 }]) {
+			expect(readOver({ over: { x: 1, y: 2, dragged } })).toEqual({ x: 1, y: 2, dragged: null });
+		}
 	});
 
 	it('reads no position when no files are over the window', () => {

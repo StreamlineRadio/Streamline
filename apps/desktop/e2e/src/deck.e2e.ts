@@ -324,6 +324,7 @@ describe('the deck in the app', () => {
 						folderId: 'all-media',
 						beforeEntryId: null,
 						keepSubfolders: false,
+						asFolders: false,
 						choices: []
 					}
 				}

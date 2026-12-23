@@ -244,9 +244,11 @@ export const tauriEvents = {
 export type AddCheck = {
 	/**  The paths that are folders, in the order given: the add asks about their subfolders. */
 	folders: string[],
+	/**  One of those folders holds a folder. */
+	hasSubfolders: boolean,
 	/**
 	 *  The folders whose name a folder in the list has already, or an earlier one of them gets,
-	 *  for when their subfolders are kept as folders.
+	 *  for when they become folders in the list.
 	 */
 	clashes: LibraryFolderClash[],
 };
@@ -507,6 +509,11 @@ export type LibraryAddRequest_Deserialize = {
 	 *  subfolders with audio.
 	 */
 	keepSubfolders: boolean,
+	/**
+	 *  Each folder becomes a folder in the list, as a drop in the folder tree does, also without
+	 *  `keep_subfolders`: it then holds the songs of its subfolders too. Off when left out.
+	 */
+	asFolders?: boolean,
 	/**  The answer for each folder that [`library_check_add`] said clashes. */
 	choices: LibraryPathChoice[],
 };
@@ -523,6 +530,11 @@ export type LibraryAddRequest_Serialize = {
 	 *  subfolders with audio.
 	 */
 	keepSubfolders: boolean,
+	/**
+	 *  Each folder becomes a folder in the list, as a drop in the folder tree does, also without
+	 *  `keep_subfolders`: it then holds the songs of its subfolders too. Off when left out.
+	 */
+	asFolders: boolean,
 	/**  The answer for each folder that [`library_check_add`] said clashes. */
 	choices: LibraryPathChoice[],
 };

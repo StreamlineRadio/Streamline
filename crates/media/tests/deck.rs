@@ -256,6 +256,30 @@ fn a_file_without_audio_fails_to_load() {
 }
 
 #[test]
+fn only_a_load_with_metadata_carries_the_tags_of_the_file() {
+    let (deck, mut output) = new_deck();
+    let song = fixture("mp3-cbr-art.mp3");
+
+    deck.load(&song);
+    let event = next_event(&deck, &mut output);
+    assert!(
+        matches!(event, DeckEvent::Loaded { metadata: None, .. }),
+        "{event:?}"
+    );
+
+    let load = deck.load_with_metadata(&song);
+    let event = next_event(&deck, &mut output);
+    let DeckEvent::Loaded {
+        load_id, metadata, ..
+    } = event
+    else {
+        panic!("expected the song to load, got {event:?}");
+    };
+    assert_eq!(load_id, load);
+    assert_eq!(metadata, Some(read_metadata(&song)));
+}
+
+#[test]
 fn a_guessed_mp3_duration_is_not_reported() {
     let (deck, mut output) = new_deck();
     for (name, has_duration) in [("mp3-vbr-notoc.mp3", false), ("mp3-vbr-xing.mp3", true)] {
@@ -469,25 +493,22 @@ fn a_seek_for_the_song_that_plays_does_not_wait_for_the_load_sent_before_it() {
     let song_load = deck.load(&song);
     assert_loaded(next_event(&deck, &mut output), &song);
 
-    // The first seek waits for the engine to sync, so the load and the second seek queue up.
-    let first = Duration::from_secs(4);
-    deck.seek_song(song_load, first, SeekMode::Exact);
+    deck.seek_song(song_load, Duration::from_secs(4), SeekMode::Exact);
     deck.load(directory.path().join("missing.wav"));
-    let second = Duration::from_secs(1);
-    deck.seek_song(song_load, second, SeekMode::Exact);
+    let last = Duration::from_secs(1);
+    deck.seek_song(song_load, last, SeekMode::Exact);
 
-    assert_eq!(
-        next_event(&deck, &mut output),
-        DeckEvent::Seeked { position: first }
-    );
-    assert_eq!(
-        next_event(&deck, &mut output),
-        DeckEvent::Seeked { position: second }
-    );
-    assert!(matches!(
-        next_event(&deck, &mut output),
-        DeckEvent::LoadFailed { .. }
-    ));
+    // The last seek replaces the first one when that has not started yet, and it runs side by side
+    // with the load, so either can be done first.
+    let mut landed = None;
+    let mut failed = false;
+    while landed != Some(last) || !failed {
+        match next_event(&deck, &mut output) {
+            DeckEvent::Seeked { position } => landed = Some(position),
+            DeckEvent::LoadFailed { .. } => failed = true,
+            event => panic!("{event:?}"),
+        }
+    }
     assert_eq!(output.position(), engine_frames(1.0));
 }
 

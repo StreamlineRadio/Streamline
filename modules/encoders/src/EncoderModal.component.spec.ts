@@ -4,7 +4,7 @@ import { fireEvent, render, waitFor, within } from '@testing-library/svelte';
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
 
 import EncoderModal from './EncoderModal.svelte';
-import { fakeHost, savedEncoder } from './fake-host';
+import { fakeHost, places, savedEncoder } from './fake-host';
 
 function input(container: HTMLElement, label: string): HTMLInputElement {
 	const field = within(container).getByText(label).closest('label');
@@ -409,5 +409,107 @@ describe('EncoderModal', () => {
 		expect(input(baseElement, 'Password').value).toBe('');
 		expect(onSaved).not.toHaveBeenCalled();
 		expect(onClose).not.toHaveBeenCalled();
+	});
+});
+
+describe('the layout of the encoder dialog', () => {
+	const RUNNING_NOTE = 'This encoder is running. Saving restarts it with the changes.';
+
+	function dialogOf(baseElement: HTMLElement): HTMLElement {
+		const dialog = baseElement.querySelector<HTMLElement>('[role="dialog"]');
+		if (!dialog) throw new Error('no dialog is open');
+		return dialog;
+	}
+
+	it('has a slot for a message by the buttons and one for the error of every field', () => {
+		const { host } = fakeHost();
+		const { baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose: vi.fn()
+		});
+
+		const slots = places(dialogOf(baseElement)).filter((place) => place.startsWith('slot '));
+
+		expect(slots.filter((place) => place.startsWith('slot message '))).toHaveLength(1);
+		expect(slots.filter((place) => place.startsWith('slot error '))).toHaveLength(13);
+	});
+
+	it('moves nothing when the encoder starts or stops while the dialog is open', async () => {
+		const { host } = fakeHost();
+		const { baseElement, rerender, getByText, queryByText } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			running: false,
+			onClose: vi.fn()
+		});
+		const stopped = places(dialogOf(baseElement));
+
+		await rerender({ running: true });
+
+		expect(getByText(RUNNING_NOTE)).toBeInTheDocument();
+		expect(places(dialogOf(baseElement))).toEqual(stopped);
+		await rerender({ running: false });
+		expect(queryByText(RUNNING_NOTE)).not.toBeInTheDocument();
+		expect(places(dialogOf(baseElement))).toEqual(stopped);
+	});
+
+	it('moves nothing when a save is refused, for a field or for the form', async () => {
+		const { host } = fakeHost();
+		const { baseElement, getByText, findByText, findByRole } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			running: true,
+			onClose: vi.fn()
+		});
+		const before = places(dialogOf(baseElement));
+		host.save.mockRejectedValueOnce({
+			kind: 'invalid',
+			fields: [
+				{ field: 'host', error: { kind: 'invalidHost' } },
+				{ field: 'port', error: { kind: 'invalidPort' } },
+				{ field: 'mount', error: { kind: 'invalidMount' } }
+			]
+		});
+
+		await fireEvent.click(getByText('Save'));
+		await findByText('A mount starts with / and has a name, like /live.');
+		expect(places(dialogOf(baseElement))).toEqual(before);
+
+		host.save.mockRejectedValueOnce({ kind: 'failed', message: 'disk full' });
+		await fireEvent.click(getByText('Save'));
+		expect(await findByRole('alert')).toHaveTextContent("Streamline couldn't save the encoder.");
+		expect(places(dialogOf(baseElement))).toEqual(before);
+	});
+
+	it('keeps the full text of a message readable when it does not fit', async () => {
+		const { host } = fakeHost();
+		const { baseElement, getByText, findByRole } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			running: true,
+			onClose: vi.fn()
+		});
+		const message = baseElement.querySelector('[data-slot="message"]');
+
+		expect(getByText(RUNNING_NOTE)).toHaveAttribute('title', RUNNING_NOTE);
+		host.save.mockRejectedValueOnce({
+			kind: 'invalid',
+			fields: [{ field: 'host', error: { kind: 'invalidHost' } }]
+		});
+		await fireEvent.click(getByText('Save'));
+		const error = getByText('Enter a host name or address, without a port or a slash.');
+
+		expect(error).toHaveAttribute(
+			'title',
+			'Enter a host name or address, without a port or a slash.'
+		);
+		host.save.mockRejectedValueOnce({ kind: 'failed', message: 'disk full' });
+		await fireEvent.click(getByText('Save'));
+		expect(await findByRole('alert')).toHaveAttribute(
+			'title',
+			"Streamline couldn't save the encoder."
+		);
+		expect(message).toContainElement(await findByRole('alert'));
 	});
 });

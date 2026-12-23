@@ -254,9 +254,9 @@ fn ask<R: Runtime>(app: AppHandle<R>, question: Question) {
 mod tests {
     use super::*;
     use std::panic::resume_unwind;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use streamline_core::dialogs::{self, Dialog};
     use streamline_core::lifecycle::{Phase, ShutdownStage};
     use streamline_core::onair::OnAir;
@@ -326,6 +326,9 @@ mod tests {
         /// hanging.
         fn run(self, driver: impl FnOnce(&Driver) + Send + 'static) -> Phase {
             let exited = Arc::new(AtomicBool::new(false));
+            let loop_passes = Arc::new(AtomicU32::new(0));
+            let store = Arc::clone(&self.store);
+            let dialogs = Arc::clone(&self.dialogs);
             let driver_side = Driver {
                 main: self.app.get_webview_window(MAIN_WINDOW).unwrap(),
                 popout: self.app.get_webview_window("module-deck-1").unwrap(),
@@ -333,12 +336,13 @@ mod tests {
                 dialogs: self.dialogs,
                 store: self.store,
                 exited: Arc::clone(&exited),
+                loop_passes: Arc::clone(&loop_passes),
             };
             let handle = self.app.handle().clone();
             let driver = Arc::new(thread::spawn(move || {
                 // The mock runtime sends no event for a window that closes before its loop runs,
                 // and then never exits.
-                driver_side.wait_until("the loop running", || {
+                wait_until("the loop running", || {
                     driver_side.main.state::<Lifecycle>().phase() == Phase::Running
                 });
                 driver(&driver_side);
@@ -346,14 +350,18 @@ mod tests {
             let running_driver = Arc::clone(&driver);
             self.app.run_return(move |app, event| {
                 match event {
-                    RunEvent::MainEventsCleared => assert!(
-                        !running_driver.is_finished(),
-                        "the driver ended before the app did"
-                    ),
+                    RunEvent::MainEventsCleared => {
+                        assert!(
+                            !running_driver.is_finished(),
+                            "the driver ended before the app did"
+                        );
+                        loop_passes.fetch_add(1, Ordering::SeqCst);
+                    }
                     RunEvent::Exit => exited.store(true, Ordering::SeqCst),
                     _ => {}
                 }
                 on_run_event(app, event);
+                show_open_dialogs(&store, &dialogs);
             });
             let driver = Arc::into_inner(driver).expect("the loop dropped its handle");
             if let Err(failure) = driver.join() {
@@ -380,6 +388,26 @@ mod tests {
             .collect()
     }
 
+    /// What the webview does as soon as a dialog opens. It is called where the dialog opens, so
+    /// that no stall can use up `SHOWN_WITHIN` in between and let the native dialog ask.
+    fn show_open_dialogs(store: &Store, dialogs: &Dialogs) {
+        for dialog_id in open_dialog_ids(store) {
+            dialogs.shown(dialog_id);
+        }
+    }
+
+    /// Counts its checks and reads no clock, so a stall of the whole test process costs one check
+    /// and not the whole wait.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{what} did not happen");
+    }
+
     struct Driver {
         main: tauri::WebviewWindow<MockRuntime>,
         popout: tauri::WebviewWindow<MockRuntime>,
@@ -387,6 +415,7 @@ mod tests {
         dialogs: Arc<Dialogs>,
         store: Arc<Store>,
         exited: Arc<AtomicBool>,
+        loop_passes: Arc<AtomicU32>,
     }
 
     impl Driver {
@@ -394,29 +423,34 @@ mod tests {
             open_dialog_ids(&self.store)
         }
 
-        fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !done() {
-                assert!(Instant::now() < deadline, "{what} did not happen");
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-
-        /// The webview shows the dialog as soon as it opens.
         fn wait_for_dialog(&self) -> u32 {
-            self.wait_until("a dialog opening", || !self.open_dialog_ids().is_empty());
-            let dialog_id = self.open_dialog_ids()[0];
-            assert!(self.dialogs.shown(dialog_id));
-            dialog_id
+            wait_until("a dialog opening", || !self.open_dialog_ids().is_empty());
+            self.open_dialog_ids()[0]
         }
 
         fn wait_for_exit(&self) {
-            self.wait_until("the app exiting", || self.exited.load(Ordering::SeqCst));
+            wait_until("the app exiting", || self.exited.load(Ordering::SeqCst));
         }
 
-        /// Gives the loop time to handle the messages sent before.
+        /// Returns once the loop has handled the message sent before. The pass under way may have
+        /// looked for one already, so it takes two.
         fn let_the_loop_run(&self) {
-            thread::sleep(Duration::from_millis(2500));
+            let handled = self.loop_passes.load(Ordering::SeqCst) + 2;
+            wait_until("the loop going on", || {
+                self.loop_passes.load(Ordering::SeqCst) >= handled
+            });
+        }
+
+        /// A cancel lands on the task that waits for the answer, and until then a close is
+        /// ignored. Only a request to quit tells when it has, and off air it opens no dialog, so
+        /// the stream is off air while this waits.
+        fn wait_for_the_cancel(&self) {
+            let quit = self.main.state::<QuitConfirmation>();
+            self.on_air.set("main", false);
+            wait_until("the cancel landing", || {
+                matches!(quit.request(), QuitRequest::Proceed)
+            });
+            self.on_air.set("main", true);
         }
     }
 
@@ -453,13 +487,15 @@ mod tests {
             assert_eq!(driver.open_dialog_ids(), [dialog_id], "one dialog only");
 
             assert!(driver.dialogs.answer(dialog_id, "cancel".into()));
+            driver.wait_for_the_cancel();
             driver.main.close().unwrap();
             let second_dialog_id = driver.wait_for_dialog();
             assert_ne!(second_dialog_id, dialog_id, "the next quit asks again");
             assert!(!driver.exited.load(Ordering::SeqCst));
 
-            driver.on_air.set("main", false);
             assert!(driver.dialogs.answer(second_dialog_id, "cancel".into()));
+            driver.wait_for_the_cancel();
+            driver.on_air.set("main", false);
             driver.popout.close().unwrap();
             driver.main.close().unwrap();
             driver.wait_for_exit();
@@ -477,12 +513,14 @@ mod tests {
 
             on_main_page_load(driver.main.app_handle(), PageLoadEvent::Started);
             assert_eq!(driver.open_dialog_ids(), Vec::<u32>::new());
+            driver.wait_for_the_cancel();
             driver.main.close().unwrap();
             let second_dialog_id = driver.wait_for_dialog();
             assert_ne!(second_dialog_id, dialog_id);
 
-            driver.on_air.set("main", false);
             assert!(driver.dialogs.answer(second_dialog_id, "cancel".into()));
+            driver.wait_for_the_cancel();
+            driver.on_air.set("main", false);
             driver.popout.close().unwrap();
             driver.main.close().unwrap();
             driver.wait_for_exit();
@@ -517,12 +555,14 @@ mod tests {
         quitting.on_air.set("main", true);
         let handle = quitting.app.handle().clone();
 
-        let asking = thread::spawn(move || hold_back(&handle));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !asking.is_finished() {
-            assert!(Instant::now() < deadline, "asking to quit did not return");
-            thread::sleep(Duration::from_millis(50));
-        }
+        let store = Arc::clone(&quitting.store);
+        let dialogs = Arc::clone(&quitting.dialogs);
+        let asking = thread::spawn(move || {
+            let held_back = hold_back(&handle);
+            show_open_dialogs(&store, &dialogs);
+            held_back
+        });
+        wait_until("asking to quit returning", || asking.is_finished());
 
         assert!(asking.join().unwrap());
         let [dialog_id] = open_dialog_ids(&quitting.store)[..] else {
@@ -561,6 +601,30 @@ mod tests {
 
         assert!(!quitting.dialogs.answer(dialog_id, "quit".into()));
         assert!(answer.blocking_recv().is_err());
+    }
+
+    #[test]
+    fn the_main_window_opens_in_the_background_colour_of_the_app() {
+        let tauri_config: tauri::utils::config::Config =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let main_window = tauri_config
+            .app
+            .windows
+            .iter()
+            .find(|window| window.label == MAIN_WINDOW)
+            .expect("tauri.conf.json has no main window");
+        let stylesheet = include_str!("../../ui/src/app.css");
+        let background_hex = stylesheet
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("--color-primary-950:"))
+            .expect("app.css has no --color-primary-950")
+            .trim()
+            .trim_end_matches(';');
+
+        assert_eq!(
+            main_window.background_color,
+            Some(background_hex.parse().unwrap())
+        );
     }
 
     #[test]

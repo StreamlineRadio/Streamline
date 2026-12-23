@@ -150,7 +150,7 @@ for (const language of LANGUAGES) {
 				await writeFile(path.join(music, 'Help.wav'), silentWav(30));
 				await waitUntil(
 					'the heading',
-					async () => (await app.ui.text('h1')) === 'Streamline',
+					async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 					SHELL_TIMEOUT_MS
 				);
 				await app.inspect.call('rpc', {
@@ -179,7 +179,7 @@ for (const language of LANGUAGES) {
 						}
 					}
 				});
-				await app.ui.executeScript('location.reload(); return null;');
+				await app.ui.reload();
 				await waitUntil(
 					'the folders',
 					async () => (await texts(`${FOLDERS} button`)).length > 0,

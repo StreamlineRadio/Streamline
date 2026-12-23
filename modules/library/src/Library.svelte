@@ -426,8 +426,11 @@
 	$effect(() => {
 		const element = listElement;
 		if (scrollSpeed === 0 || !element) return;
+		// The scroll event waits for the next frame, which can come several ticks late. The line
+		// and the rows follow the list right away.
 		const timer = setInterval(() => {
 			element.scrollTop += scrollSpeed;
+			scrollTop = element.scrollTop;
 		}, 16);
 		return () => clearInterval(timer);
 	});
@@ -1159,23 +1162,6 @@
 		}
 	}
 
-	/** The rows of the selected entries from the top down, from the pages when they hold them all, else from the host. */
-	async function rowsOfSelection(): Promise<SelectedRow[] | undefined> {
-		const entryIds = selection.ids;
-		if (entryIds.length <= PAGE_SIZE) {
-			const rows = entryIds.flatMap((entryId) => {
-				const index = pages.indexOf(entryId);
-				return index === undefined ? [] : [{ index, entryId }];
-			});
-			if (rows.length === entryIds.length) return rows.sort((a, b) => a.index - b.index);
-		}
-		const everyEntry = await entryIdsBetween(0, total - 1);
-		const wanted = new Set(entryIds);
-		return everyEntry?.flatMap((entryId, index) =>
-			wanted.has(entryId) ? [{ index, entryId }] : []
-		);
-	}
-
 	/** The rows that sit next to each other, as one group each. */
 	function groupsOf(rows: SelectedRow[]): SelectedRow[][] {
 		const groups: SelectedRow[][] = [];
@@ -1223,6 +1209,7 @@
 			return await host.entryIds(shownFolderId, '', 0, EVERY_ENTRY);
 		} catch (err) {
 			console.warn('cannot read the list', err);
+			messages = [];
 			say([changeErrorText(err, m.library_move_failed())], true);
 			return undefined;
 		}
@@ -1250,18 +1237,22 @@
 	/**
 	 * Alt+Up or Down moves every selected song one place, so the gaps between them stay. Songs that
 	 * sit next to each other move together, and the songs against the top or bottom stay where they are.
-	 * The list may change between two moves, so each block after the first is looked up again.
+	 * The host says where each block is: the list may change between two moves, and the rows on screen
+	 * may still be from before the last one.
 	 */
 	async function moveSelectionByOne(step: 1 | -1) {
 		if (hasSearchText || selection.size === 0 || isMovingWithKeys) return;
 		isMovingWithKeys = true;
 		try {
 			const version = selection.version;
-			const rows = await rowsOfSelection();
-			if (!rows || selection.version !== version) return;
-			const selected = new Set(rows.map((row) => row.entryId));
+			const selected = new Set(selection.ids);
+			const everyEntry = await currentEntryIds();
+			if (!everyEntry) return;
+			const rows = everyEntry.flatMap((entryId, index) =>
+				selected.has(entryId) ? [{ index, entryId }] : []
+			);
 			const groups = groupsOf(rows).filter((group) =>
-				step === -1 ? group[0].index > 0 : group[group.length - 1].index < total - 1
+				step === -1 ? group[0].index > 0 : group[group.length - 1].index < everyEntry.length - 1
 			);
 			const moved: { first: number; last: number }[] = [];
 			for (const [turn, group] of groups.entries()) {
@@ -1279,7 +1270,7 @@
 				if (!(await moveSelected(entryIds, step === -1 ? span.first - 1 : span.last + 2))) return;
 				moved.push(span);
 			}
-			if (moved.length === 0) return;
+			if (moved.length === 0 || selection.version !== version) return;
 			const movedTo = step === -1 ? moved[0].first - 1 : moved[moved.length - 1].last + 1;
 			revealRow(movedTo);
 			await tick();

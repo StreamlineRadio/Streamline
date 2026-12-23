@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-output-select"
+description = "Enables the output_select command without any pre-configured scope."
+commands.allow = ["output_select"]
+
+[[permission]]
+identifier = "deny-output-select"
+description = "Denies the output_select command without any pre-configured scope."
+commands.deny = ["output_select"]

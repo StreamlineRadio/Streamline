@@ -8,9 +8,12 @@ export interface Placement {
 	height: number;
 }
 
+/** The bar and what is in it, not the slots of a module window, which fits itself to the window. */
+export const STATUS_BAR_SLOTS = '[data-slot="status-bar"], [data-slot="status-bar"] [data-slot]';
+
 export const placements = (app: RunningApp): Promise<Placement[]> =>
 	app.ui.executeScript(`
-		return [...document.querySelectorAll('[data-slot]')].map((element) => {
+		return [...document.querySelectorAll(${JSON.stringify(STATUS_BAR_SLOTS)})].map((element) => {
 			const { x, y, width, height } = element.getBoundingClientRect();
 			return { slot: element.dataset.slot, x, y, width, height };
 		});

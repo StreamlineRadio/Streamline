@@ -4,6 +4,7 @@
 @source '../../../../sdk/js/components/src';
 @source '../../../../modules/encoders/src';
 @source '../../../../modules/deck/src';
+@source '../../../../modules/local-output/src';
 @source '../../../../modules/library/src';
 
 @layer base {

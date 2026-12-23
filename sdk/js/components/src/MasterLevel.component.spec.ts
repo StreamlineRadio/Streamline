@@ -64,6 +64,12 @@ describe('MasterLevel', () => {
 		expect(meter).toHaveAttribute('aria-valuetext', '-6 dB');
 	});
 
+	it('is named by the caller when it is not the master level of the status bar', () => {
+		const { getByRole } = render(MasterLevel, { levels: [0.5, 0.5], label: 'Input level' });
+
+		expect(getByRole('meter', { name: 'Input level' })).toHaveAttribute('aria-valuenow', '-6');
+	});
+
 	it('reads -60 dB for silence', () => {
 		const { getByRole } = render(MasterLevel, { levels: [0, 0] });
 

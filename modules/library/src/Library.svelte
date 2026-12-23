@@ -1132,6 +1132,7 @@
 
 	async function sort(field: SortField, direction: SortDirection) {
 		messages = [];
+		dropWaitingKeyMoves(shownFolderId);
 		await host.sort(shownFolderId, field, direction).catch((err) => {
 			say([changeErrorText(err, m.library_sort_failed())], true);
 		});
@@ -1147,6 +1148,7 @@
 
 	async function shuffle() {
 		messages = [];
+		dropWaitingKeyMoves(shownFolderId);
 		await host.shuffle(shownFolderId).catch((err) => {
 			say([changeErrorText(err, m.library_shuffle_failed())], true);
 		});
@@ -1155,6 +1157,7 @@
 	/** "Undo": of the last sort of folders, or else of the last sort of the list that shows. */
 	async function undoSort() {
 		messages = [];
+		if (!undoSortFolders) dropWaitingKeyMoves(shownFolderId);
 		await (undoSortFolders ? host.undoSortFolders() : host.undoSort(shownFolderId)).catch((err) => {
 			say([changeErrorText(err, m.library_undo_failed())], true);
 		});
@@ -1574,6 +1577,11 @@
 		if (!isMovingWithKeys) void runKeyMoves();
 	}
 
+	/** A sort, a shuffle, an undo or a drop that orders a list was meant for the list as it is after the presses before it, so those presses give up. */
+	function dropWaitingKeyMoves(folderId: string) {
+		waitingKeyMoves = waitingKeyMoves.filter((waiting) => waiting.folderId !== folderId);
+	}
+
 	async function runKeyMoves() {
 		isMovingWithKeys = true;
 		try {
@@ -1662,6 +1670,7 @@
 		if (landing.folderId !== fromFolderId) {
 			void transfer(fromFolderId, entryIds, landing.folderId, landing.line, add);
 		} else if (landing.line !== null && !staysInPlace(entryIds, landing.line)) {
+			dropWaitingKeyMoves(fromFolderId);
 			void moveSelected(fromFolderId, entryIds, landing.line);
 		}
 	}

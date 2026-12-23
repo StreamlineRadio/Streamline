@@ -165,6 +165,7 @@
 			<button
 				type="button"
 				onclick={onAction}
+				data-toast-dismiss
 				class="rounded border px-2 py-0.5 text-xs font-medium {style.action}"
 			>
 				{actionLabel}

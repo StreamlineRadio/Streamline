@@ -66,6 +66,21 @@ describe('the focus of a dialog of a module window, in the real app', () => {
 	)`;
 	const focusButton = (label: string) => run(`${BUTTON}.focus(); return null;`, label);
 	const clickByCode = (label: string) => run(`${BUTTON}.click(); return null;`, label);
+	const FIELD = `[...document.querySelectorAll('[role="dialog"] label')].find(
+		(label) => label.firstElementChild.firstElementChild?.textContent.trim() === arguments[0]
+	)`;
+	const focusField = (label: string) =>
+		run(`${FIELD}.querySelector('input, select').focus(); return null;`, label);
+	/** What a field with a list holds, and how many options its open list shows. */
+	const comboOf = (label: string) =>
+		run<{ value: string; options: number }>(
+			`const field = ${FIELD};
+			return {
+				value: field.querySelector('input').value,
+				options: field.querySelectorAll('button:not([aria-label])').length
+			};`,
+			label
+		);
 	const hasDialog = () =>
 		run<boolean>(`return document.querySelector('[role="dialog"]') !== null;`);
 
@@ -194,19 +209,60 @@ describe('the focus of a dialog of a module window, in the real app', () => {
 		});
 	});
 
-	it('stays in the dialog when the host refuses a save', async () => {
-		await app.ui.type('[role="dialog"] input[type="password"]', 'hackme');
-		await focusButton('Save');
-		await app.ui.press(KEYS.enter);
-		await waitUntil('the errors', () =>
-			run<boolean>(
-				`return document.querySelector('[role="dialog"] [aria-invalid="true"]') !== null;`
-			)
+	it('keeps the focus on a field when an option of its list is picked with the mouse', async () => {
+		await focusField('Bitrate');
+		const option = await run<{ x: number; y: number }>(
+			`const option = [...${FIELD}.querySelectorAll('button:not([aria-label])')].find(
+				(candidate) => candidate.textContent.trim().startsWith('192')
+			);
+			option.scrollIntoView({ block: 'nearest' });
+			const { x, y, width, height } = option.getBoundingClientRect();
+			return { x: x + width / 2, y: y + height / 2 };`,
+			'Bitrate'
 		);
 
-		const { name, inDialog, dialogOnTop } = await focus();
-		assert.deepEqual({ inDialog, dialogOnTop }, { inDialog: true, dialogOnTop: true }, name);
+		await app.ui.clickAt(option);
+
+		assert.equal((await focus()).name, 'Bitrate');
+		assert.deepEqual(await comboOf('Bitrate'), { value: '192', options: 0 });
+		await app.ui.press(KEYS.tab);
+		assert.equal((await focus()).name, 'Sample rate');
+	});
+
+	it('keeps the focus on a field when an option of its list is picked with the keyboard', async () => {
+		// The list of Sample rate opened when the field got the focus, and Tab goes into it.
+		await app.ui.press(KEYS.tab);
+		await app.ui.press(KEYS.enter);
+
+		assert.equal((await focus()).name, 'Sample rate');
+		assert.deepEqual(await comboOf('Sample rate'), { value: '22.05', options: 0 });
+		await app.ui.press(KEYS.tab);
+		assert.equal((await focus()).name, 'Channels');
+	});
+
+	it('goes to the first field with an error when the host refuses a save, with every error shown', async () => {
+		await app.ui.type('[role="dialog"] input[type="password"]', 'hackme');
+		await focusField('Port');
+		await run(`document.activeElement.select(); return null;`);
+		await app.ui.typeInFocused('99999');
+		await focusButton('Save');
+
+		await app.ui.press(KEYS.enter);
+		await waitUntil('the focus on the name', async () => (await focus()).name === 'Name');
+
+		const { inDialog, dialogOnTop } = await focus();
+		assert.deepEqual({ inDialog, dialogOnTop }, { inDialog: true, dialogOnTop: true });
+		const shown = await run<string>(
+			`return document.querySelector('[role="dialog"]').textContent;`
+		);
+		for (const error of ['Give the encoder a name.', 'Enter a port from 1 to 65535.']) {
+			assert.ok(shown.includes(error), error);
+		}
 		await closeWithEscape();
+		assert.equal(
+			await run<number>(`return document.querySelectorAll('li[data-encoder-id]').length;`),
+			0
+		);
 	});
 
 	it('starts on Cancel when it asks whether to delete an encoder, and goes back to Delete', async () => {
@@ -260,10 +316,7 @@ describe('the focus of a dialog of a module window, in the real app', () => {
 		await openWithEnter('Add encoder');
 		await app.ui.typeInFocused('Second');
 		await app.ui.type('[role="dialog"] input[type="password"]', 'hackme');
-		const host = `[...document.querySelectorAll('[role="dialog"] label')].find(
-			(label) => label.textContent.trim() === 'Host'
-		).querySelector('input')`;
-		await run(`${host}.focus(); return null;`);
+		await focusField('Host');
 		await app.ui.typeInFocused('127.0.0.1');
 
 		await focusButton('Save');

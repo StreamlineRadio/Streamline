@@ -164,6 +164,18 @@ describe('the focus of a Modal', () => {
 		expect(close).toHaveFocus();
 	});
 
+	it.each(['hidden', 'inert'])(
+		'goes round before a control at the end that is %s',
+		async (state) => {
+			const { close, cancel, save } = renderDialog();
+			save.setAttribute(state, '');
+			cancel.focus();
+
+			expect(await pressTab()).toBe(true);
+			expect(close).toHaveFocus();
+		}
+	);
+
 	it('comes into the dialog with Tab and Shift+Tab from outside it', async () => {
 		const { close, save } = renderDialog();
 

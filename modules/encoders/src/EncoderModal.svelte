@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { faTowerBroadcast } from '@fortawesome/free-solid-svg-icons';
 	import {
 		BitrateField,
@@ -84,6 +84,7 @@
 	let fallbackFor = $state.raw<SavedEncoder | undefined>(undefined);
 	let fieldErrors = $state<Record<string, string>>({});
 	let formError = $state('');
+	let saveButton: HTMLButtonElement | undefined;
 
 	const optional = (text: string) => (text.trim() === '' ? null : text.trim());
 
@@ -95,7 +96,9 @@
 			sampleRate,
 			channels,
 			host: serverHost.trim(),
-			port,
+			// The host reads the port as 16 bits and can't name the field of a number past that, so it
+			// gets 0, which it refuses at the port field.
+			port: port >= 0 && port <= 65535 ? port : 0,
 			tls,
 			mount: mount.trim(),
 			username: optional(username),
@@ -124,12 +127,8 @@
 	async function save() {
 		fieldErrors = {};
 		formError = '';
-		const errors: Record<string, string> = {};
-		// The host reads the port as 16 bits, so past that it can't say which field is wrong.
-		if (port < 1 || port > 65535) errors.port = m.encoders_error_invalid_port();
-		if (!hasPassword && password === '') errors.password = m.encoders_error_missing_password();
-		if (Object.keys(errors).length > 0) {
-			fieldErrors = errors;
+		if (!hasPassword && password === '') {
+			fieldErrors = { password: m.encoders_error_missing_password() };
 			return;
 		}
 		isBusy = true;
@@ -140,8 +139,21 @@
 		} catch (err) {
 			showSaveError(err);
 		} finally {
-			isBusy = false;
+			await endSave();
 		}
+	}
+
+	// A save that was refused leaves the dialog open, and the focus goes to what is wrong. Chromium
+	// drops it from Save once Save is disabled.
+	async function endSave() {
+		isBusy = false;
+		if (formError === '' && Object.keys(fieldErrors).length === 0) return;
+		await tick();
+		const dialog = saveButton?.closest('[role="dialog"]');
+		const active = document.activeElement;
+		// The user has gone to another window meanwhile.
+		if (!dialog || (active !== document.body && !dialog.contains(active))) return;
+		(dialog.querySelector<HTMLElement>('[aria-invalid="true"]') ?? saveButton)?.focus();
 	}
 
 	// A save that is under way can't be undone, so the modal stays until it is done.
@@ -192,7 +204,7 @@
 		try {
 			await keepInMemory(saved);
 		} finally {
-			isBusy = false;
+			await endSave();
 		}
 	}
 
@@ -205,7 +217,7 @@
 		} catch {
 			await keepInMemory(saved);
 		} finally {
-			isBusy = false;
+			await endSave();
 		}
 	}
 </script>
@@ -325,6 +337,7 @@
 			{m.encoders_cancel()}
 		</button>
 		<button
+			bind:this={saveButton}
 			type="button"
 			onclick={save}
 			disabled={isBusy}

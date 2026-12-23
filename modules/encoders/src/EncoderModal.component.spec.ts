@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, waitFor, within } from '@testing-library/svelte';
+import { tick } from 'svelte';
 
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
 
@@ -155,22 +156,33 @@ describe('EncoderModal', () => {
 	});
 
 	it.each(['65536', '99999', '-1', '0'])(
-		'says at the port field that %s is no port, and saves nothing',
+		'shows the error of port %s together with the other errors of the save',
 		async (port) => {
 			const { host } = fakeHost();
-			const { getByText, baseElement } = render(EncoderModal, {
+			host.save.mockRejectedValueOnce({
+				kind: 'invalid',
+				fields: [
+					{ field: 'name', error: { kind: 'missingName' } },
+					{ field: 'port', error: { kind: 'invalidPort' } }
+				]
+			});
+			const { getByText, findByText, baseElement } = render(EncoderModal, {
 				host,
 				encoder: savedEncoder(),
 				onClose: vi.fn()
 			});
 
+			await fireEvent.input(input(baseElement, 'Name'), { target: { value: '' } });
 			await fireEvent.input(input(baseElement, 'Port'), { target: { value: port } });
 			await fireEvent.click(getByText('Save'));
 
-			expect(getByText('Enter a port from 1 to 65535.')).toBeInTheDocument();
+			expect(await findByText('Enter a port from 1 to 65535.')).toBeInTheDocument();
+			expect(getByText('Give the encoder a name.')).toBeInTheDocument();
 			expect(input(baseElement, 'Port')).toHaveAttribute('aria-invalid', 'true');
 			expect(input(baseElement, 'Port').value).toBe(port);
-			expect(host.save).not.toHaveBeenCalled();
+			// The host reads no number past 16 bits, and refuses 0.
+			expect(host.save.mock.calls[0][0].port).toBe(0);
+			expect(host.storePassword).not.toHaveBeenCalled();
 		}
 	);
 
@@ -442,6 +454,7 @@ describe('EncoderModal', () => {
 
 		expect(await findByText("Streamline couldn't store the password.")).toBeInTheDocument();
 		expect(input(baseElement, 'Password').value).toBe('');
+		await waitFor(() => expect(input(baseElement, 'Password')).toHaveFocus());
 		expect(onSaved).not.toHaveBeenCalled();
 		expect(onClose).not.toHaveBeenCalled();
 	});
@@ -472,6 +485,64 @@ describe('the focus of the encoder dialog', () => {
 		const question = await findByRole('dialog', { name: 'There is no keychain' });
 
 		expect(within(question).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+	});
+});
+
+describe('the focus after a save the host refused', () => {
+	/** Refuses the next save. Chromium takes the focus from Save once Save is disabled. */
+	function refuse(host: ReturnType<typeof fakeHost>['host'], err: object, goTo?: HTMLElement) {
+		host.save.mockImplementationOnce(() => {
+			if (goTo) goTo.focus();
+			else (document.activeElement as HTMLElement).blur();
+			return Promise.reject(err);
+		});
+	}
+
+	function renderDialog() {
+		const { host } = fakeHost();
+		const rendered = render(EncoderModal, { host, encoder: savedEncoder(), onClose: vi.fn() });
+		const save = rendered.getByRole('button', { name: 'Save' });
+		save.focus();
+		return { ...rendered, host, save };
+	}
+
+	it('goes to the first field with an error', async () => {
+		const { host, save, baseElement } = renderDialog();
+		refuse(host, {
+			kind: 'invalid',
+			fields: [
+				{ field: 'mount', error: { kind: 'invalidMount' } },
+				{ field: 'host', error: { kind: 'invalidHost' } }
+			]
+		});
+
+		await fireEvent.click(save);
+
+		await waitFor(() => expect(input(baseElement, 'Host')).toHaveFocus());
+	});
+
+	it('goes back to Save when no field is named', async () => {
+		const { host, save, findByRole } = renderDialog();
+		refuse(host, { kind: 'failed', message: 'disk full' });
+
+		await fireEvent.click(save);
+		await findByRole('alert');
+
+		await waitFor(() => expect(save).toHaveFocus());
+	});
+
+	it('stays where the user has gone meanwhile', async () => {
+		const elsewhere = document.createElement('input');
+		document.body.append(elsewhere);
+		const { host, save, findByRole } = renderDialog();
+		refuse(host, { kind: 'failed', message: 'disk full' }, elsewhere);
+
+		await fireEvent.click(save);
+		await findByRole('alert');
+		await tick();
+
+		expect(elsewhere).toHaveFocus();
+		elsewhere.remove();
 	});
 });
 

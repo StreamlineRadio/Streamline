@@ -130,7 +130,8 @@
 			return entries[(position + step + entries.length) % entries.length];
 		};
 
-		switch (event.key) {
+		// WebKitGTK names Shift+Tab `Unidentified`.
+		switch (event.code === 'Tab' ? 'Tab' : event.key) {
 			case 'ArrowRight':
 				if (target.hasAttribute('data-submenu-parent')) target.click();
 				else goTo(neighbour(menuId, 1));

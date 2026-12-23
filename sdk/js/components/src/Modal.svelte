@@ -5,7 +5,11 @@
 	const tabbableIn = (dialog: HTMLElement) =>
 		Array.from(
 			dialog.querySelectorAll<HTMLElement>('a[href], button, input, select, textarea, [tabindex]')
-		).filter((control) => control.tabIndex >= 0 && !control.matches(':disabled'));
+		).filter(
+			(control) =>
+				control.tabIndex >= 0 &&
+				!control.matches(':disabled, [hidden] *, [inert] *, [hidden], [inert]')
+		);
 
 	/** The browser moves Tab through the dialog. At its ends, and from outside it, Tab goes round. */
 	function keepTabInside(event: KeyboardEvent, dialog: HTMLElement) {
@@ -58,7 +62,7 @@
 		// Content that has a better place for the focus may have put it there already.
 		if (!dialog.contains(document.activeElement)) {
 			const controls = tabbableIn(dialog);
-			(controls.find((control) => !header.contains(control)) ?? controls[0]).focus();
+			(controls.find((control) => !header.contains(control)) ?? controls[0])?.focus();
 		}
 		return () => {
 			openDialogs.splice(openDialogs.indexOf(dialog), 1);

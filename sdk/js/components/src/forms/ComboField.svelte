@@ -74,8 +74,9 @@
 		value = option;
 		textOwnsValue = option;
 		text = format(option);
+		// The focus stays with the field, so Tab goes on from there. Taking it opens the list.
+		inputElement?.focus();
 		isOpen = false;
-		inputElement?.blur();
 	}
 
 	function toggleDropdown() {
@@ -115,6 +116,7 @@
 			value={text}
 			oninput={handleInput}
 			onfocus={() => (isOpen = true)}
+			onmousedown={() => (isOpen = true)}
 			onblur={handleBlur}
 			onkeydown={handleKeydown}
 			aria-invalid={error ? true : undefined}

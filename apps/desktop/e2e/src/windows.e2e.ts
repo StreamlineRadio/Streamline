@@ -19,7 +19,7 @@ const VIEW_TITLE = '[data-testid="menu-view"]';
 const BRING_ITEM = '[data-testid="menu-view-bring-windows-into-view"]';
 
 /** What `TITLE_BAR_HEIGHT` of the UI says, which decides what windows can still be reached. */
-const TITLE_BAR_HEIGHT = 32;
+const TITLE_BAR_HEIGHT = 33;
 
 /** More presses of Tab than it takes to get from the menu bar through every window. */
 const MOST_TAB_PRESSES = 60;

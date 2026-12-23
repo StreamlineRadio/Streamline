@@ -89,6 +89,7 @@ fn warnings_have_no_path_of_the_user() {
             before_entry_id: None,
             keep_subfolders: false,
             as_folders: false,
+            before_folder_id: None,
             paths: vec![picked(&music)],
         })
         .unwrap();
@@ -110,6 +111,7 @@ fn warnings_have_no_path_of_the_user() {
         before_entry_id: None,
         keep_subfolders: false,
         as_folders: false,
+        before_folder_id: None,
         paths: vec![picked(&music.join("nowhere"))],
     });
     wait_for_state(&subscription, "diskMissing");

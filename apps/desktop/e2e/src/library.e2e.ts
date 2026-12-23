@@ -15,6 +15,8 @@ const SHORT_SONG_SECONDS = 0.05;
 const ROW_HEIGHT = 44;
 const PAGE_SIZE = 200;
 const STALL_MS = 8_000;
+/** Long enough for the list to scroll several rows before the frame is drawn. */
+const LATE_FRAME_MS = 300;
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null' };
 /** The key code of Enter for WebDriver. */
 const ENTER = '\uE007';
@@ -133,9 +135,11 @@ describe('the library in the app', () => {
 
 	const doubleClickSong = async (title: string) => app.ui.doubleClick(await rowMiddle(title));
 
+	/** Scrolls the list and waits for the next frame, which brings the scroll event and with it the rows. */
 	const scrollListTo = (scrollTop: number) =>
 		app.ui.executeScript(
-			`document.querySelector(arguments[0]).scrollTop = arguments[1]; return null;`,
+			`document.querySelector(arguments[0]).scrollTop = arguments[1];
+			return new Promise((resolve) => requestAnimationFrame(() => resolve(null)));`,
 			`${LIBRARY} [data-library-list]`,
 			scrollTop
 		);
@@ -248,6 +252,30 @@ describe('the library in the app', () => {
 		return () => dispatch({ type: 'pointermove', ...to }, { type: 'pointerup', ...to });
 	};
 
+	/**
+	 * Drags from `from` to `to`, runs `whileHeld` with the pointer held there, and drops. When
+	 * `whileHeld` fails, Escape ends the drag before the pointer goes up, so nothing moves and the
+	 * tests after this one find the list as it was.
+	 */
+	const dragAndHold = async (
+		from: { x: number; y: number },
+		to: { x: number; y: number },
+		whileHeld: () => Promise<void>
+	) => {
+		const drop = await dragTo(from, to);
+		try {
+			await whileHeld();
+		} catch (err) {
+			try {
+				await app.ui.press(KEYS.escape);
+			} finally {
+				await drop();
+			}
+			throw err;
+		}
+		await drop();
+	};
+
 	const listPlace = () =>
 		app.ui.executeScript<Place & { scrollTop: number }>(
 			`const list = document.querySelector(arguments[0]);
@@ -308,6 +336,8 @@ describe('the library in the app', () => {
 
 	after(async () => {
 		await app?.stop();
+		// Since the app was started again on the same data folder, stop leaves that folder.
+		if (app) await rm(app.dataDir, { recursive: true, force: true, maxRetries: 5 });
 	});
 
 	it('refuses a path the user never handed over, whether it is there or not', async () => {
@@ -663,8 +693,7 @@ describe('the library in the app', () => {
 		const below = await rowMiddle('file-0001');
 		const to = { x: below.x, y: below.y + ROW_HEIGHT / 2 };
 
-		const drop = await dragTo(from, to);
-		try {
+		await dragAndHold(from, to, async () => {
 			const line = await waitUntil('the line', lineAt);
 			assert.ok(Math.abs(line.y - to.y) <= 3, `the line is at ${line.y}, not at ${to.y}`);
 			assert.equal(line.top, `${5 * ROW_HEIGHT}px`);
@@ -673,9 +702,7 @@ describe('the library in the app', () => {
 			assert.deepEqual(during.menu, before.menu);
 			assert.deepEqual(during.firstRow, before.firstRow);
 			assert.deepEqual(during.status, before.status);
-		} finally {
-			await drop();
-		}
+		});
 
 		const moved = ['Zebra', 'Yesterday', 'file-0000', 'file-0001', 'Help', 'file-0002'];
 		await waitForFirstSongs(...moved);
@@ -714,19 +741,27 @@ describe('the library in the app', () => {
 		await waitForFirstSongs(...order.slice(0, 6));
 	});
 
-	it('scrolls the list while a song is dragged at its edge, and the line follows', async () => {
+	it('scrolls the list while a song is dragged at its edge, and the line follows, also when the window draws late', async () => {
 		const list = await listPlace();
 		assert.equal(list.scrollTop, 0);
 		const first = (await firstTitles(1))[0];
 		const to = { x: list.x + list.width / 2, y: list.y + list.height - 6 };
+		/** The line between the two rows nearest the pointer is at most half a row from it. */
+		const assertAtPointer = (line: { y: number } | null, when: string) =>
+			assert.ok(
+				line && Math.abs(line.y - to.y) <= ROW_HEIGHT / 2 + 1,
+				`${when}, the line is at ${line?.y}, not at ${to.y}`
+			);
 
-		const drop = await dragTo(await rowMiddle(first), to);
-		try {
+		await dragAndHold(await rowMiddle(first), to, async () => {
 			const firstLine = await waitUntil('the line at the bottom', async () => {
 				const line = await lineAt();
 				return line && (await listPlace()).scrollTop > 0 ? line : null;
 			});
-			assert.ok(Math.abs(firstLine.y - to.y) <= ROW_HEIGHT * 2, `the line is at ${firstLine.y}`);
+			assertAtPointer(firstLine, 'when the list scrolls');
+			// The list goes on scrolling while the main thread holds up the next frame.
+			await app.inspect.call('stall_main_thread', { ms: LATE_FRAME_MS });
+			assertAtPointer(await lineAt(), 'after a late frame');
 			const scrolled = (await listPlace()).scrollTop;
 			await waitUntil(
 				'the line to move on with the list',
@@ -737,9 +772,7 @@ describe('the library in the app', () => {
 				'the list to scroll on',
 				async () => (await listPlace()).scrollTop > scrolled
 			);
-		} finally {
-			await drop();
-		}
+		});
 
 		await waitUntil('the song to be moved down', async () => (await firstTitles(1))[0] !== first);
 		await scrollListTo(0);
@@ -943,8 +976,7 @@ describe('the library in the app', () => {
 		const below = await rowMiddle(order[5]);
 		const to = { x: below.x, y: below.y + ROW_HEIGHT / 2 };
 
-		const drop = await dragTo(await rowMiddle(order[2]), to);
-		try {
+		await dragAndHold(await rowMiddle(order[2]), to, async () => {
 			await waitUntil('the line', lineAt);
 			const { scrollTop } = await listPlace();
 			await app.ui.press(KEYS.ctrl, 'a');
@@ -957,9 +989,7 @@ describe('the library in the app', () => {
 			await waitForSelected(order[2]);
 			assert.deepEqual(await firstTitles(8), order);
 			assert.equal((await listPlace()).scrollTop, scrollTop);
-		} finally {
-			await drop();
-		}
+		});
 
 		await waitForOrder(moved(5));
 		await waitForSelected(order[2]);
@@ -968,14 +998,11 @@ describe('the library in the app', () => {
 			await waitForOrder(moved(index));
 		}
 
-		const cancelled = await dragTo(await rowMiddle(order[2]), to);
-		try {
+		await dragAndHold(await rowMiddle(order[2]), to, async () => {
 			await waitUntil('the line', lineAt);
 			await app.ui.press(KEYS.escape);
 			await waitUntil('the line to go', async () => (await lineAt()) === null);
-		} finally {
-			await cancelled();
-		}
+		});
 		assert.deepEqual(await firstTitles(8), order);
 		await waitForSelected(order[2]);
 

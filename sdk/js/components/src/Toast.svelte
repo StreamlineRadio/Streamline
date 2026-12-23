@@ -189,6 +189,7 @@
 	<button
 		onclick={onClose}
 		aria-label={m.toast_dismiss()}
+		data-toast-dismiss
 		class={[
 			'relative flex shrink-0 items-center justify-center',
 			compact ? 'h-5 w-5' : 'h-6 w-6',

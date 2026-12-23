@@ -943,6 +943,50 @@ describe('the messages in the deck window', () => {
 		assert.equal(await waitingCount(), '');
 	});
 
+	it('closes up at once when the X closes a message, so the next press closes the one that moved there', async () => {
+		await showDeck(480, 320);
+		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
+		const offTheMessages = await middleOf('input[aria-label="Volume"]');
+		for (let drop = 0; drop < 3; drop++) await dropAt(empty, onTheDeck);
+		await waitUntil('the third message to be counted', async () => (await waitingCount()) === '+1');
+		await waitForToast(/empty\.mp3/);
+		const onTheX = await middleOf(`${TOAST} button[aria-label="Dismiss"]`);
+		/** Whether the countdown under the pointer holds, as it does on a hover. */
+		const holdsUnderThePointer = () =>
+			app.ui.executeScript<boolean>(
+				`const toast = document.elementFromPoint(arguments[0], arguments[1])?.closest('[role="alert"]');
+				return toast?.querySelector('.toast-ring')?.style.animationPlayState === 'paused';`,
+				onTheX.x,
+				onTheX.y
+			);
+		const showsTwo = () => waitUntil('two messages', async () => (await shownToasts()) === 2);
+
+		await app.ui.clickAt(onTheX);
+
+		await waitUntil('the waiting message', async () => (await waitingCount()) === '');
+		assert.equal(await shownToasts(), 2);
+		await waitUntil('the countdown of the message that moved there to hold', holdsUnderThePointer);
+		await app.ui.clickAt(onTheX);
+		await waitUntil('one message', async () => (await shownToasts()) === 1);
+
+		// The bottom message goes from under the pointer, so the page hears no pointer leave.
+		await app.ui.movePointer(offTheMessages);
+		await dropAt(empty, onTheDeck);
+		await showsTwo();
+		await app.ui.clickAt(
+			await app.ui.executeScript<{ x: number; y: number }>(
+				`const button = document.querySelectorAll('[data-module-toasts] button[aria-label="Dismiss"]')[1];
+				const { x, y, width, height } = button.getBoundingClientRect();
+				return { x: x + width / 2, y: y + height / 2 };`
+			)
+		);
+		await waitUntil('one message', async () => (await shownToasts()) === 1);
+		await app.ui.movePointer(offTheMessages);
+		await dropAt(empty, onTheDeck);
+		await showsTwo();
+		assert.equal(await waitingCount(), '');
+	});
+
 	it('closes the messages for a load that reads the same as the song in the deck', async () => {
 		await showDeck(480, 208);
 		const onTheDeck = await middleOf('[data-testid="deck-duration"]');

@@ -8,6 +8,7 @@ export const KEYS = {
 	alt: '\uE00A',
 	ctrl: '\uE009',
 	escape: '\uE00C',
+	tab: '\uE004',
 	shift: '\uE008',
 	space: '\uE00D',
 	pageUp: '\uE00E',

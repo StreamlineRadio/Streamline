@@ -147,6 +147,12 @@ describe('App', () => {
 		expect(container.textContent).not.toMatch(/\bv\b/);
 	});
 
+	it('cuts off what sticks out of the app, with nothing that can scroll to it', () => {
+		const { container } = render(App);
+
+		expect(container.firstElementChild).toHaveClass('overflow-clip');
+	});
+
 	it('shows the module windows of the active layout above the status bar', async () => {
 		layoutActive.mockResolvedValue(deckLayout);
 

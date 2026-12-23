@@ -168,6 +168,18 @@ describe('ModuleToasts', () => {
 			]);
 		});
 
+		it('closes up and brings the next one in as soon as the X closed one under the pointer', async () => {
+			contentHeight = 250;
+			const { rerender } = render(ModuleToasts, { toasts: five, onclose: vi.fn() });
+			await fireEvent.pointerOver(screen.getAllByRole('alert')[0]);
+
+			await fireEvent.click(dismiss('message 5'));
+			await rerender({ toasts: five.slice(0, 4) });
+
+			expect(shownTexts()).toEqual(['message 4', 'message 3']);
+			expect(screen.getByText('+2')).toBeInTheDocument();
+		});
+
 		it('counts again when the window gets another size', async () => {
 			contentHeight = 600;
 			render(ModuleToasts, { toasts: five, onclose: vi.fn() });

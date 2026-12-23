@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use streamline_core::pool::BackgroundPool;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_db::folder_entries::Sorted;
-use streamline_db::folders::{ALL_MEDIA, Folder};
+use streamline_db::folders::{ALL_MEDIA, Folder, SortedFolders};
 use streamline_db::{Connection, Error, Writer};
 use tokio::sync::oneshot;
 
@@ -30,8 +30,11 @@ pub use streamline_db::song_search::{Item, PAGE_SIZE, SearchPage, SearchQuery};
 pub use streamline_media::ReadGate;
 
 /// The library in the store: `folders`, the tree without All media, as a list of
-/// `{ id, name, children }` in name order; `revision`, which goes up on every change of a folder
-/// or a list; `undoSortFolderId`, the list whose sort can be undone, if any; and `imports`, the
+/// `{ id, name, children }`, each level in the order the user gave it; `revision`, which goes up
+/// on every change of a folder or a list; `undoSortFolderId`, the list whose sort can be undone,
+/// if any; `undoSortFolders`, whether the last sort of folders can be undone (this and
+/// `undoSortFolderId` are never both set: the last sort is the one that can be undone); and
+/// `imports`, the
 /// adds that run or wait, in the order they run, as
 /// `{ id, state, total, done, alreadyThere, unreadable }`. `state` is `waiting`, `adding`,
 /// `diskMissing` (tried again at the next start) or `failed` (also tried again at the next
@@ -118,12 +121,20 @@ impl Shared {
 struct Changes {
     revision: u64,
     sort_undo: Option<SortUndo>,
+    folder_sort_undo: Option<FolderSortUndo>,
 }
 
 /// The order of the last sorted list before and after the sort.
 struct SortUndo {
     folder_id: String,
     sorted: Arc<Sorted>,
+}
+
+/// The order of the folders of the last sorted level before and after the sort.
+struct FolderSortUndo {
+    /// The parent of the level, or `None` for the top level.
+    parent_id: Option<String>,
+    sorted: Arc<SortedFolders>,
 }
 
 /// What a change did, next to its result.
@@ -144,6 +155,10 @@ enum UndoChange {
     Set(SortUndo),
     /// Forgets this sort, unless another sort came after it.
     Clear(Arc<Sorted>),
+    /// A sort of folders, which replaces the sort of a list that could be undone.
+    SetFolders(FolderSortUndo),
+    /// Forgets this sort of folders, unless another sort came after it.
+    ClearFolders(Arc<SortedFolders>),
 }
 
 impl<T> Changed<T> {
@@ -181,7 +196,13 @@ impl Changes {
         lists: &[String],
         tree: Option<&[Folder]>,
     ) -> Map<String, Value> {
-        let undo_before = self.undo_folder_id();
+        let undo_before = (self.undo_folder_id(), self.folder_sort_undo.is_some());
+        if let Some(undo) = &self.folder_sort_undo
+            && tree
+                .is_some_and(|tree| !level_is(tree, undo.parent_id.as_deref(), &undo.sorted.after))
+        {
+            self.folder_sort_undo = None;
+        }
         if let Some(undo) = &self.sort_undo {
             let list_changed =
                 !matches!(undo_change, UndoChange::Stay) && lists.contains(&undo.folder_id);
@@ -195,7 +216,23 @@ impl Changes {
         }
         match undo_change {
             UndoChange::Keep | UndoChange::Stay => {}
-            UndoChange::Set(undo) => self.sort_undo = Some(undo),
+            UndoChange::Set(undo) => {
+                self.sort_undo = Some(undo);
+                self.folder_sort_undo = None;
+            }
+            UndoChange::SetFolders(undo) => {
+                self.folder_sort_undo = Some(undo);
+                self.sort_undo = None;
+            }
+            UndoChange::ClearFolders(sorted) => {
+                if self
+                    .folder_sort_undo
+                    .as_ref()
+                    .is_some_and(|undo| Arc::ptr_eq(&undo.sorted, &sorted))
+                {
+                    self.folder_sort_undo = None;
+                }
+            }
             UndoChange::Clear(sorted) => {
                 if self
                     .sort_undo
@@ -214,9 +251,12 @@ impl Changes {
         if let Some(tree) = tree {
             fields.insert("folders".to_owned(), tree_json(tree));
         }
-        let undo_after = self.undo_folder_id();
-        if undo_after != undo_before {
-            fields.insert("undoSortFolderId".to_owned(), undo_after.into());
+        let undo_after = (self.undo_folder_id(), self.folder_sort_undo.is_some());
+        if undo_after.0 != undo_before.0 {
+            fields.insert("undoSortFolderId".to_owned(), undo_after.0.into());
+        }
+        if undo_after.1 != undo_before.1 {
+            fields.insert("undoSortFolders".to_owned(), undo_after.1.into());
         }
         fields
     }
@@ -224,6 +264,15 @@ impl Changes {
     fn undo_folder_id(&self) -> Option<String> {
         self.sort_undo.as_ref().map(|undo| undo.folder_id.clone())
     }
+}
+
+/// Whether the folders directly in `parent_id` are these, in this order.
+fn level_is(folders: &[Folder], parent_id: Option<&str>, order: &[String]) -> bool {
+    folders
+        .iter()
+        .filter(|folder| folder.parent_id.as_deref() == parent_id)
+        .map(|folder| &folder.id)
+        .eq(order)
 }
 
 /// The folders as nested `{ id, name, children }`, each level in the order of `folders`.
@@ -257,6 +306,7 @@ fn schema() -> InterfaceSchema {
         .field("folders", FieldType::Json)
         .field("revision", FieldType::Number)
         .field("undoSortFolderId", FieldType::String)
+        .field("undoSortFolders", FieldType::Bool)
         .field("imports", FieldType::Json)
 }
 
@@ -276,6 +326,7 @@ impl Library {
         fields.insert("folders".to_owned(), tree_json(&tree));
         fields.insert("revision".to_owned(), 0.into());
         fields.insert("undoSortFolderId".to_owned(), Value::Null);
+        fields.insert("undoSortFolders".to_owned(), false.into());
         fields.insert("imports".to_owned(), json!([]));
         store
             .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
@@ -502,6 +553,7 @@ mod testing {
                 before_entry_id: None,
                 keep_subfolders: false,
                 as_folders: false,
+                before_folder_id: None,
                 paths: relative_paths
                     .iter()
                     .map(|relative_path| PickedPath {
@@ -749,11 +801,12 @@ mod tests {
         assert_eq!(state["folders"], json!([]));
         assert_eq!(state["revision"], json!(0));
         assert_eq!(state["undoSortFolderId"], Value::Null);
+        assert_eq!(state["undoSortFolders"], json!(false));
         assert_eq!(state["imports"], json!([]));
     }
 
     #[test]
-    fn the_tree_is_nested_and_each_level_is_in_name_order() {
+    fn the_tree_is_nested_and_each_level_is_in_the_order_the_folders_were_made() {
         let test = TestLibrary::new();
         let shows = test.library.create_folder(None, "Shows").unwrap();
         let hour_10 = test.library.create_folder(Some(&shows), "Hour 10").unwrap();
@@ -769,13 +822,13 @@ mod tests {
         assert_eq!(
             state["folders"],
             json!([
-                { "id": ads, "name": "Ads", "children": [] },
                 { "id": shows, "name": "Shows", "children": [
+                    { "id": hour_10, "name": "Hour 10", "children": [] },
                     { "id": hour_2, "name": "Hour 2", "children": [
                         { "id": jingles, "name": "Jingles", "children": [] },
                     ] },
-                    { "id": hour_10, "name": "Hour 10", "children": [] },
                 ] },
+                { "id": ads, "name": "Ads", "children": [] },
             ])
         );
     }

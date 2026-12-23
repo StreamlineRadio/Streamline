@@ -4,6 +4,7 @@ use refinery::{Runner, SchemaVersion};
 use rusqlite::{Connection, MAIN_DB, backup::Progress};
 
 use crate::Error;
+use crate::folders::NameSortKey;
 
 mod embedded {
     refinery::embed_migrations!("migrations");
@@ -30,6 +31,10 @@ pub fn backup(conn: &Connection, destination: &Path) -> Result<(), Error> {
 }
 
 fn run(conn: &mut Connection, runner: Runner) -> Result<Option<PathBuf>, Error> {
+    // The order folder names are listed in, for the migration that numbers the folders.
+    conn.create_collation("folder_name", |left, right| {
+        NameSortKey::new(left).cmp(&NameSortKey::new(right))
+    })?;
     let foreign_keys: bool = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
     // SQLite ignores this pragma inside a transaction, so it has to be off before the run starts.
     // Otherwise dropping a parent table to rebuild it cascade-deletes its child rows.
@@ -163,6 +168,10 @@ mod tests {
     const ENCODER_TLS: (&str, &str) = (
         "V3__encoder_tls",
         include_str!("../migrations/V3__encoder_tls.sql"),
+    );
+    const FOLDER_ORDER: (&str, &str) = (
+        "V5__folder_order",
+        include_str!("../migrations/V5__folder_order.sql"),
     );
 
     fn versions(conn: &Connection) -> Vec<i32> {
@@ -400,5 +409,84 @@ mod tests {
         let result = run(&mut conn, runner(&[SCHEMA, ANALYSIS, ENCODER_TLS, FOLDERS]));
 
         assert!(matches!(result, Err(Error::Migration(_))));
+    }
+
+    fn insert_folder(conn: &Connection, id: &str, parent_id: Option<&str>, name: &str) {
+        conn.execute(
+            "INSERT INTO folders (id, parent_id, name, name_key, created_at)
+             VALUES (?1, ?2, ?3, ?4, 0)",
+            rusqlite::params![id, parent_id, name, crate::folders::name_key(name)],
+        )
+        .unwrap();
+    }
+
+    /// The ids of the folders in `parent_id` by position, then id.
+    fn level(conn: &Connection, parent_id: Option<&str>) -> Vec<String> {
+        conn.prepare(
+            "SELECT id FROM folders
+             WHERE ifnull(parent_id, '') = ifnull(?1, '') AND id != 'all-media'
+             ORDER BY position, id",
+        )
+        .unwrap()
+        .query_map([parent_id], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn v5_puts_the_folders_of_an_existing_library_in_name_order_per_level() {
+        let (_dir, path) = temp_db();
+        let mut conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run(&mut conn, runner(&[SCHEMA, ANALYSIS, FOLDERS])).unwrap();
+        for (id, parent_id, name) in [
+            ("hour-10", None, "Hour 10"),
+            ("zouk", None, "Zouk"),
+            ("hour-2", None, "hour 2"),
+            ("electro-accent", None, "\u{c9}lectro"),
+            ("electro", None, "Electro"),
+            ("sub-b", Some("zouk"), "B"),
+            ("sub-a", Some("zouk"), "A"),
+            ("sub-c", Some("hour-2"), "C"),
+        ] {
+            insert_folder(&conn, id, parent_id, name);
+        }
+
+        run(
+            &mut conn,
+            runner(&[SCHEMA, ANALYSIS, FOLDERS, FOLDER_ORDER]),
+        )
+        .unwrap();
+
+        assert_eq!(
+            level(&conn, None),
+            ["electro", "electro-accent", "hour-2", "hour-10", "zouk"]
+        );
+        assert_eq!(level(&conn, Some("zouk")), ["sub-a", "sub-b"]);
+        assert_eq!(level(&conn, Some("hour-2")), ["sub-c"]);
+        let positions: Vec<i64> = conn
+            .prepare("SELECT position FROM folders WHERE parent_id IS NULL AND id != 'all-media' ORDER BY position")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(positions, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn v5_runs_on_a_db_without_folders_but_all_media() {
+        let (_dir, path) = temp_db();
+        let mut conn = Connection::open(&path).unwrap();
+
+        run(
+            &mut conn,
+            runner(&[SCHEMA, ANALYSIS, FOLDERS, FOLDER_ORDER]),
+        )
+        .unwrap();
+
+        assert_eq!(versions(&conn), [1, 2, 4, 5]);
+        assert_eq!(level(&conn, None), Vec::<String>::new());
     }
 }

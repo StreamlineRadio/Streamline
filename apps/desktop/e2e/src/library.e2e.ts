@@ -1637,6 +1637,26 @@ describe('the library in the app', () => {
 					`${tree(libraryWindow)} [data-folder-tree]`
 				);
 
+			/** The places in the tree column that are not in the tree: "New folder" and the gaps around it. */
+			const besideTree = (libraryWindow: string) =>
+				app.ui.executeScript<Record<string, { x: number; y: number }>>(
+					`const column = document.querySelector(arguments[0]);
+					const tree = column.querySelector('[data-folder-tree]').getBoundingClientRect();
+					const button = column.querySelector(':scope > button').getBoundingClientRect();
+					const x = button.x + button.width / 2;
+					const y = button.y + button.height / 2;
+					return {
+						button: { x, y },
+						above: { x, y: (tree.bottom + button.top) / 2 },
+						below: { x, y: button.bottom + 3 },
+						left: { x: button.left - 3, y },
+						right: { x: button.right + 3, y },
+						leftOfTheTree: { x: tree.left - 3, y: tree.top + 10 },
+						rightOfTheTree: { x: tree.right + 3, y: tree.top + 10 }
+					};`,
+					tree(libraryWindow)
+				);
+
 			/** What lights up in the window: folders in the tree, the tree itself, and the list. */
 			const targets = (libraryWindow: string) =>
 				app.ui.executeScript<{ folders: string[]; tree: boolean; list: boolean }>(
@@ -1651,8 +1671,8 @@ describe('the library in the app', () => {
 					libraryWindow
 				);
 			const NOTHING = { folders: [], tree: false, list: false };
-			const waitForTargets = (libraryWindow: string, expected: object) =>
-				waitUntil(`the targets ${JSON.stringify(expected)} in ${libraryWindow}`, async () =>
+			const waitForTargets = (libraryWindow: string, expected: object, place = 'the pointer') =>
+				waitUntil(`the targets ${JSON.stringify(expected)} at ${place}`, async () =>
 					isDeepStrictEqual(await targets(libraryWindow), expected)
 				);
 
@@ -1685,19 +1705,21 @@ describe('the library in the app', () => {
 				await waitForTree(LIBRARY_B, 'All media', 'Show');
 			});
 
+			/** Where the column of the tree and everything in it is. */
+			const columnPlaces = () =>
+				app.ui.executeScript<Place[]>(
+					`return [...document.querySelectorAll(arguments[0])].map((element) => {
+						const { x, y, width, height } = element.getBoundingClientRect();
+						return { x, y, width, height };
+					});`,
+					`${tree(LIBRARY)}, ${tree(LIBRARY)} ul, ${tree(LIBRARY)} li, ${tree(LIBRARY)} button`
+				);
+
 			it('shows where files and folders would go in the tree, in the window under the pointer only, with nothing moving', async () => {
 				const show = await treeButton(LIBRARY, 'Show');
 				const empty = await emptyPartOf(LIBRARY);
-				const treePlace = () =>
-					app.ui.executeScript<Place[]>(
-						`return [...document.querySelectorAll(arguments[0])].map((element) => {
-							const { x, y, width, height } = element.getBoundingClientRect();
-							return { x, y, width, height };
-						});`,
-						`${tree(LIBRARY)}, ${tree(LIBRARY)} ul, ${tree(LIBRARY)} li, ${tree(LIBRARY)} button`
-					);
 				const before = await places();
-				const treeBefore = await treePlace();
+				const treeBefore = await columnPlaces();
 
 				for (const [paths, at, expected] of [
 					[[pop], show, { ...NOTHING, folders: ['Show'] }],
@@ -1710,7 +1732,7 @@ describe('the library in the app', () => {
 					await waitForTargets(LIBRARY, expected);
 					assert.deepEqual(await targets(LIBRARY_B), NOTHING);
 					assert.deepEqual(await places(), before);
-					assert.deepEqual(await treePlace(), treeBefore);
+					assert.deepEqual(await columnPlaces(), treeBefore);
 				}
 
 				await drag([pop], await emptyPartOf(LIBRARY_B));
@@ -1764,6 +1786,52 @@ describe('the library in the app', () => {
 				await waitForSongsOf(show, ...before, 'Loose');
 				await waitForSongsOf(await folderId('Show', 'Rock'), 'Cobra');
 				assert.deepEqual(await texts(DIALOG), []);
+			});
+
+			it('counts "New folder" and the gaps around it as the empty part of the tree, with nothing moving', async () => {
+				const before = await places();
+				const columnBefore = await columnPlaces();
+				for (const [name, at] of Object.entries(await besideTree(LIBRARY))) {
+					await drag([rock, loose], at);
+					await waitForTargets(LIBRARY, { folders: ['All media'], tree: true, list: false }, name);
+					await drag([rock], at);
+					await waitForTargets(LIBRARY, { ...NOTHING, tree: true }, name);
+					assert.deepEqual(await places(), before);
+					assert.deepEqual(await columnPlaces(), columnBefore);
+				}
+
+				await drop([rock], (await besideTree(LIBRARY)).button);
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show');
+				await waitForSongsOf(await folderId('Rock'), 'Cobra');
+				assert.deepEqual(await texts(DIALOG), []);
+			});
+
+			it('moves a folder of the library to the top level when it is let go on "New folder", which still makes a new folder with a click', async () => {
+				const rockId = await folderId('Rock');
+				await app.inspect.call('rpc', {
+					command: 'library_move_folder',
+					args: { folderId: rockId, parentId: await folderId('Pop'), onClash: 'refuse' }
+				});
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Show');
+				await app.ui.click(`${tree(LIBRARY)} button[aria-label="Show the subfolders of Pop"]`);
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Rock', 'Pop (1)', 'Show');
+
+				const letGo = await dragTo(
+					await treeButton(LIBRARY, 'Rock'),
+					(await besideTree(LIBRARY)).button
+				);
+				try {
+					await waitForTargets(LIBRARY, { ...NOTHING, tree: true });
+				} finally {
+					await letGo();
+				}
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show');
+				assert.equal(await folderId('Rock'), rockId);
+				assert.deepEqual(await texts(DIALOG), []);
+
+				await clickText(`${tree(LIBRARY)} button`, 'New folder');
+				await createFolder('Zulu');
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show', 'Zulu');
 			});
 		});
 	});

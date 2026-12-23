@@ -119,8 +119,8 @@
 	/**
 	 * Where what is dragged now would land: at a line of a list, at the bottom of a list (the list
 	 * gets an outline), at the bottom of a folder in the tree (the folder lights up), or on the
-	 * empty part of the tree. There, folders become top-level folders (the tree gets an outline) and
-	 * loose files go to All media (which lights up).
+	 * empty part of the tree column, "New folder" included. There, folders become top-level folders
+	 * (the tree gets an outline) and loose files go to All media (which lights up).
 	 */
 	type Target =
 		| { kind: 'line'; folderId: string; line: number; beforeEntryId: number | null }
@@ -474,7 +474,7 @@
 				songsFrom !== undefined && (folderId === ALL_MEDIA || folderId === songsFrom);
 			return isRefused ? null : { kind: 'folder', folderId };
 		}
-		if (songsFrom === undefined && under.closest('[data-folder-tree]')) {
+		if (songsFrom === undefined && under.closest('[data-folder-column]')) {
 			return { kind: 'topLevel', folderId: ALL_MEDIA };
 		}
 		if (songsFrom !== undefined && songsFrom !== ALL_MEDIA && openFolderId === ALL_MEDIA) {
@@ -502,9 +502,9 @@
 
 	/** Where the folder would go if it were let go at `position`, or nothing when it can't go there. */
 	function folderTargetAt(position: Position, folderId: string) {
-		const tree = root?.querySelector('[data-folder-tree]');
+		const column = root?.querySelector('[data-folder-column]');
 		const under = document.elementFromPoint(position.x, position.y);
-		if (!tree || !under || !tree.contains(under)) return undefined;
+		if (!column || !under || !column.contains(under)) return undefined;
 		const parentId = under.closest<HTMLElement>('[data-folder-id]')?.dataset.folderId ?? null;
 		const folder = listed.find((candidate) => candidate.id === folderId);
 		if (parentId === ALL_MEDIA || folder?.parentId === parentId) return undefined;

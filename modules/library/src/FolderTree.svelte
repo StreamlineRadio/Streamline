@@ -104,7 +104,12 @@
 	}
 </script>
 
-<nav aria-label={m.library_folders()} class="flex min-h-0 w-2/5 max-w-48 shrink-0 flex-col gap-1">
+<!-- The ::before covers the gaps left, right and below, so a drop there still counts as one in this column. -->
+<nav
+	aria-label={m.library_folders()}
+	data-folder-column
+	class="relative isolate flex min-h-0 w-2/5 max-w-48 shrink-0 flex-col gap-1 before:absolute before:-inset-x-1.5 before:top-0 before:-bottom-1.5 before:-z-10"
+>
 	<ul
 		bind:this={tree}
 		data-folder-tree

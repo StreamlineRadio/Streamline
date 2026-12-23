@@ -4268,6 +4268,48 @@ describe('Library', () => {
 				expect(targets()).toEqual({ ...NOTHING, tree: true });
 			});
 
+			describe.each([
+				['the "New folder" button', () => button('New folder')],
+				['the gap around the "New folder" button', () => button('New folder').parentElement!]
+			])('over %s, which counts as the empty part of the tree', (_spot, under) => {
+				it.each([
+					['a folder', FOLDERS, { ...NOTHING, tree: true }],
+					['files', FILES, { ...NOTHING, folders: ['All media'] }],
+					['files and a folder', BOTH, { ...NOTHING, folders: ['All media'], tree: true }],
+					['what is not known yet', null, NOTHING]
+				])('shows where %s would go, and not the list', async (_name, dragged, expected) => {
+					const view = await renderUnder(under);
+
+					await view.rerender({ dragOver: { ...overTree, dragged } });
+
+					expect(targets()).toEqual(expected);
+				});
+
+				it('adds a dropped folder at the top level and loose files to All media, whatever folder is open', async () => {
+					const { host, dropFiles } = await renderUnder(under, {
+						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+							folders: [popFolder],
+							hasSubfolders: false,
+							clashes: []
+						}))
+					});
+
+					dropFiles({ paths: [popFolder, file], ...overTree });
+
+					await vi.waitFor(() =>
+						expect(host.add).toHaveBeenCalledExactlyOnceWith({
+							paths: [popFolder, file],
+							folderId: 'all-media',
+							beforeEntryId: null,
+							keepSubfolders: false,
+							asFolders: true,
+							choices: []
+						})
+					);
+					expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+				});
+			});
+
 			it('keeps the list as the target over the list', async () => {
 				const view = await renderUnder(list);
 
@@ -4630,23 +4672,40 @@ describe('Library', () => {
 				});
 			});
 
-			it('drags a folder to the top level by letting it go below the folders', async () => {
+			it.each([
+				['below the folders', () => document.querySelector('[data-folder-tree]')!],
+				['on the "New folder" button', () => button('New folder')],
+				['next to the "New folder" button', () => button('New folder').parentElement!]
+			])('drags a folder to the top level by letting it go %s', async (_spot, under) => {
 				const { host } = renderLibrary({ folders: folderTree });
 				await fireEvent.click(button('Show the subfolders of Show'));
 				const pointer = dragBy('[data-folder-row]');
-				const tree = document.querySelector<HTMLElement>('[data-folder-tree]')!;
-				pointAt(
-					() => button('Jingles'),
-					() => tree
-				);
+				pointAt(() => button('Jingles'), under);
 				pointer.start(grabbed);
 
 				pointer.move(over);
 				await tick();
-				expect(tree).toHaveClass('ring-2');
+				expect(document.querySelector('[data-folder-tree]')).toHaveClass('ring-2');
 				pointer.end(over);
 
 				expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('jingles', null, 'refuse');
+			});
+
+			it('puts no song in a folder when it is let go on the "New folder" button', async () => {
+				const { host } = renderLibrary({ folders: folderTree, startFolderId: 'jingles' });
+				await screen.findByRole('button', { name: /Help!/ });
+				const pointer = dragBy('[data-song-row]');
+				document.elementFromPoint = vi.fn(() => button('New folder'));
+				pointer.start(onRow(0));
+
+				pointer.move(overTree);
+				await tick();
+				expect(document.querySelector('[data-highlighted]')).toBeNull();
+				expect(document.querySelector('[data-folder-tree]')).not.toHaveClass('ring-2');
+				pointer.end(overTree);
+
+				expect(host.moveTo).not.toHaveBeenCalled();
+				expect(host.addTo).not.toHaveBeenCalled();
 			});
 		});
 	});

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { open, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
@@ -941,6 +941,41 @@ describe('the messages in the deck window', () => {
 		await waitUntil('the other song', async () => (await currentTitle()) === 'other');
 		await waitForNoToast();
 		assert.equal(await waitingCount(), '');
+	});
+
+	it('closes the messages for a load that reads the same as the song in the deck', async () => {
+		await showDeck(480, 208);
+		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
+		const intros = ['a', 'b'].map((folder) => path.join(app.dataDir, folder, 'intro.wav'));
+		for (const intro of intros) {
+			await mkdir(path.dirname(intro));
+			await writeFile(intro, silentWav(LONG_SONG_SECONDS));
+		}
+		const loadId = async () => (await deckState()).loadId;
+		const loadsAnew = async (song: string) => {
+			const before = await loadId();
+			await dropAt(song, onTheDeck);
+			await waitUntil('the load', async () => (await loadId()) !== before);
+			assert.equal(await currentTitle(), 'intro');
+		};
+		await dropAt(intros[0], onTheDeck);
+		await waitUntil('the first intro', async () => (await currentTitle()) === 'intro');
+
+		await dropAt(empty, onTheDeck);
+		await waitForToast(/empty\.mp3/);
+		await dropAt(empty, onTheDeck);
+		await waitUntil(
+			'the second message to be counted',
+			async () => (await waitingCount()) === '+1'
+		);
+		await loadsAnew(intros[1]);
+		await waitForNoToast();
+		assert.equal(await waitingCount(), '');
+
+		await dropAt(empty, onTheDeck);
+		await waitForToast(/empty\.mp3/);
+		await loadsAnew(intros[1]);
+		await waitForNoToast();
 	});
 
 	it('loads a file dropped on a message into the deck below it, and the message closes', async () => {

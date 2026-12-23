@@ -102,6 +102,30 @@ fn rendering_the_master_bus_does_not_allocate() {
 }
 
 #[test]
+fn handing_the_limiter_to_a_new_graph_does_not_allocate() {
+    let master = MasterHandle::default();
+    let hot_graph = || {
+        let mut builder = GraphBuilder::new();
+        let bus = add_master_bus(&mut builder, &master);
+        let hot = builder.add(Constant(4.0));
+        builder.connect(hot, bus.input);
+        builder.compile(bus.output).unwrap()
+    };
+    let mut current = Box::new(hot_graph());
+    let (mut sender, mut receiver) = swap_channel();
+    sender.send(hot_graph());
+
+    assert_eq!(
+        allocations_in(|| {
+            current.render();
+            receiver.swap_in(&mut current);
+            current.render();
+        }),
+        0
+    );
+}
+
+#[test]
 fn rendering_into_taps_does_not_allocate_even_when_their_rings_overflow() {
     let (tap, mut reader) = tap_ring(2);
     let mut builder = GraphBuilder::new();

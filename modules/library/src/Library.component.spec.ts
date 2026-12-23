@@ -6182,7 +6182,12 @@ describe('Library', () => {
 			);
 
 			it('asks about a taken name also when the subfolders are not kept, and when there are none', async () => {
-				const check = { folders: [popFolder], clashes: [clash(popFolder, 'Pop')] };
+				const check = {
+					folders: [popFolder],
+					files: [],
+					skipped: [],
+					clashes: [clash(popFolder, 'Pop')]
+				};
 				const checkAdd = vi
 					.fn<LibraryHost['checkAdd']>()
 					.mockResolvedValueOnce({ ...check, hasSubfolders: false })

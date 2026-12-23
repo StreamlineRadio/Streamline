@@ -64,7 +64,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::layouts::layout_export,
             crate::layouts::layout_import,
             crate::layouts::window_defaults,
-            crate::layouts::window_defaults_set,
+            crate::layouts::window_defaults_merge,
             crate::local_output::output_devices,
             crate::local_output::output_select,
             crate::local_output::output_set_volume,

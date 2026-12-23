@@ -143,23 +143,25 @@ export class WindowModel {
 
 	/**
 	 * Makes the values the window has of its own for `keys` the default of its module, and takes
-	 * them off the window, which then follows the default. With `everyWindow` the other windows of
-	 * the module lose their own value of `keys` too. The default is saved first: when that fails,
-	 * no window is reset. A window that cannot be reset gets its value back, the others stay
-	 * reset, and the first failure is thrown.
+	 * them off the window, which then follows the default. A value the window got while the default
+	 * was saved stays. With `everyWindow` the other windows of the module lose their own value of
+	 * `keys` too. The default is saved first: when that fails, no window is reset. A window that
+	 * cannot be reset gets its value back, the others stay reset, and the first failure is thrown.
 	 */
 	async makeDefault(instanceId: string, keys: string[], everyWindow: boolean) {
 		const source = this.#find(instanceId);
 		if (!source) return;
-		const ownKeys = keys.filter((key) => savedBoolean(source.settingsJson, key) !== undefined);
-		if (ownKeys.length > 0) {
-			await this.#saveDefaults(
-				source.moduleId,
-				Object.fromEntries(ownKeys.map((key) => [key, savedBoolean(source.settingsJson, key)]))
-			);
+		const made: Record<string, boolean | undefined> = {};
+		for (const key of keys) {
+			const value = savedBoolean(source.settingsJson, key);
+			if (value !== undefined) made[key] = value;
 		}
+		if (Object.keys(made).length > 0) await this.#saveDefaults(source.moduleId, made);
 		const resets = (resetKeys: string[]) =>
 			Object.fromEntries(resetKeys.map((key) => [key, undefined]));
+		const unchanged = Object.keys(made).filter(
+			(key) => savedBoolean(source.settingsJson, key) === made[key]
+		);
 		const others = this.windows.filter(
 			(candidate) =>
 				everyWindow &&
@@ -168,7 +170,7 @@ export class WindowModel {
 				keys.some((key) => savedBoolean(candidate.settingsJson, key) !== undefined)
 		);
 		const saves = await Promise.allSettled([
-			this.saveSettings(ownKeys.length > 0 ? [instanceId] : [], resets(ownKeys)),
+			this.saveSettings(unchanged.length > 0 ? [instanceId] : [], resets(unchanged)),
 			this.saveSettings(
 				others.map(({ id }) => id),
 				resets(keys)
@@ -213,7 +215,7 @@ export class WindowModel {
 					read: () => this.defaultsOf(moduleId),
 					write: (settingsJson) => (this.windowDefaults[moduleId] = settingsJson)
 				},
-				(settingsJson) => commands.windowDefaultsSet(moduleId, settingsJson)
+				() => commands.windowDefaultsMerge(moduleId, JSON.stringify(changes))
 			);
 		} finally {
 			if (saves.idle && this.#defaultsSaves.get(moduleId) === saves) {

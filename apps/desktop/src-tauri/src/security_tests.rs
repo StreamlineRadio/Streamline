@@ -144,7 +144,7 @@ fn popout_window_cannot_reach_the_layouts() {
         "layout_export",
         "layout_import",
         "window_defaults",
-        "window_defaults_set",
+        "window_defaults_merge",
     ] {
         let denied = invoke_from("module-deck-1", command).expect_err(command);
         assert!(

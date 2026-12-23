@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
 
@@ -180,6 +181,7 @@ for (const language of LANGUAGES) {
 					}
 				});
 				await app.ui.reload();
+				await ignoreFocusLossOfTheSystem(app);
 				await waitUntil(
 					'the folders',
 					async () => (await texts(`${FOLDERS} button`)).length > 0,

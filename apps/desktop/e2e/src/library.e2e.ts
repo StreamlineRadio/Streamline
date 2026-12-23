@@ -54,6 +54,7 @@ interface Page {
 }
 
 type Place = { x: number; y: number; width: number; height: number };
+type Cut = { cut: boolean };
 
 describe('the library in the app', () => {
 	let app: RunningApp;
@@ -2656,6 +2657,67 @@ describe('the library in the app', () => {
 				normal.map(({ y, height }) => ({ y, height }))
 			);
 			await setCompact(false);
+		});
+
+		it('cuts a long title and a long artist off with an ellipsis each in a compact row, and the title keeps the larger part, also in the smallest window', async () => {
+			const longFolder = path.join(app.dataDir, 'compact-long');
+			await mkdir(longFolder);
+			await writeFile(
+				path.join(longFolder, 'Long.wav'),
+				taggedSilentWav(SHORT_SONG_SECONDS, `Long title ${'T'.repeat(200)}`, 'A'.repeat(200))
+			);
+			const { total } = await page('', 0);
+			await add([longFolder]);
+			await waitUntil(
+				'the song to be added',
+				async () => (await imports()).length === 0 && (await page('', 0)).total === total + 1,
+				30_000
+			);
+			const parts = () =>
+				app.ui.executeScript<{ title: Place & Cut; artist: Place & Cut; row: Place } | null>(
+					`const row = [...document.querySelectorAll(arguments[0])]
+						.find((candidate) => candidate.textContent.trim().startsWith('Long title'));
+					if (!row) return null;
+					const measure = (element) => {
+						const { x, y, width, height } = element.getBoundingClientRect();
+						return { x, y, width, height, cut: element.scrollWidth > element.clientWidth };
+					};
+					const [title, artist] = row.querySelectorAll('button > span > span');
+					return { row: measure(row), title: measure(title), artist: measure(artist) };`,
+					SONGS
+				);
+			const inWindow = async (width: number) => {
+				await saveLayout({
+					...moduleWindow('library', 20, 1),
+					width,
+					height: 620,
+					settingsJson: '{"compactView":true}'
+				});
+				await reloadPage();
+				await waitUntil('the compact rows', async () => (await rowsInView()).count > 0);
+				await scrollListTo(1_000_000);
+				return waitUntil('the long song', parts);
+			};
+
+			for (const [width, leastArtist] of [
+				[520, 40],
+				[200, 15]
+			]) {
+				const { row, title, artist } = await inWindow(width);
+
+				assert.equal(row.height, COMPACT_ROW_HEIGHT, `in a window of ${width}`);
+				assert.ok(title.cut, `the title is cut off in a window of ${width}`);
+				assert.ok(artist.cut, `the artist is cut off in a window of ${width}`);
+				assert.ok(
+					artist.width >= leastArtist,
+					`the artist is ${artist.width} wide in a window of ${width}`
+				);
+				assert.ok(
+					title.width > artist.width,
+					`the title is ${title.width} and the artist ${artist.width} wide in a window of ${width}`
+				);
+				assert.ok(Math.abs(title.y + title.height / 2 - (artist.y + artist.height / 2)) <= 4);
+			}
 		});
 	});
 });

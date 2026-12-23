@@ -6884,6 +6884,24 @@ describe('Library in the compact view', () => {
 			expect(longRow.closest('li')).toHaveStyle({ height: `${COMPACT}px` });
 		});
 
+		it('lets a long title and a long artist both be cut off, with the artist giving way first but never below a width of its own', async () => {
+			renderLibrary({
+				compact: true,
+				first: [
+					item(0, { title: 'T'.repeat(300), artist: 'A'.repeat(300) }),
+					item(1, { title: 'U'.repeat(300) })
+				]
+			});
+			const withArtist = within(await row(/TTT/));
+
+			const title = withArtist.getByText('T'.repeat(300));
+			expect(title).toHaveClass('truncate');
+			expect(title).not.toHaveClass('shrink-0');
+			const artist = withArtist.getByText('A'.repeat(300));
+			expect(artist).toHaveClass('truncate', 'min-w-[min(3rem,35%)]', 'shrink-2');
+			expect(within(await row(/UUU/)).getByText('U'.repeat(300))).toHaveClass('truncate');
+		});
+
 		it('draws more rows in the same list, and sizes the list to them', async () => {
 			const normal = renderLibrary({ total: 100_000, first: [] });
 			await screen.findByText('Song 0');

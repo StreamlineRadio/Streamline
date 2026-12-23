@@ -1873,12 +1873,16 @@
 										dimmed && 'opacity-50'
 									]}
 								>
-									<span class={['truncate text-sm', compact && 'max-w-full shrink-0']}>
+									<span class="truncate text-sm">
 										{item.title}
 									</span>
 									{#if compact}
 										{#if item.artist}
-											<span class="truncate text-xs text-primary-300">{item.artist}</span>
+											<span
+												class="min-w-[min(3rem,35%)] shrink-2 truncate text-xs text-primary-300"
+											>
+												{item.artist}
+											</span>
 										{/if}
 									{:else if item.artist || item.album}
 										<span class="truncate text-xs text-primary-300">

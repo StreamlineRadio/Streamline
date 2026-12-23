@@ -118,7 +118,7 @@
 	class={[
 		'relative flex items-start overflow-hidden shadow-xl',
 		compact
-			? 'gap-2 border-b py-1 pr-1 pl-2.5 text-xs leading-tight'
+			? 'gap-2 border-b py-1 pr-1 pl-2 text-xs leading-tight'
 			: 'gap-3 rounded-lg border py-3 pr-3 pl-4 text-sm',
 		style.surface
 	]}
@@ -140,7 +140,9 @@
 		resetTimer();
 	}}
 >
-	<span class="absolute inset-y-0 left-0 w-1 {style.accent}" aria-hidden="true"></span>
+	{#if !compact}
+		<span class="absolute inset-y-0 left-0 w-1 {style.accent}" aria-hidden="true"></span>
+	{/if}
 	<span
 		class={['shrink-0', compact ? 'leading-tight' : 'leading-5', style.glyph]}
 		aria-hidden="true"

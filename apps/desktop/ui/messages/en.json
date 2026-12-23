@@ -52,6 +52,7 @@
 	"module_library": "Library",
 	"module_local_output": "Local Output",
 	"module_encoders": "Encoders",
+	"window_title": "{name}: {title}",
 	"window_settings": "Settings",
 	"window_settings_apply": "Apply to all windows of this type",
 	"window_settings_apply_all": "Apply all settings to all windows of this type",

@@ -552,8 +552,9 @@ export type ModuleInstance = {
 	id: string,
 	moduleId: string,
 	/**
-	 *  The title the user or an imported layout gave the window. Empty when it has none: the
-	 *  window then shows the name of its module, in the language of the app.
+	 *  The title the user or an imported layout gave the window, or the letter of a deck. The
+	 *  window shows it after the name of its module, in the language of the app. Empty when it
+	 *  has none: the window then shows that name only.
 	 */
 	title: string,
 	x: number,

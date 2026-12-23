@@ -81,8 +81,11 @@ function activeLayout(...instances: ModuleInstance[]) {
 	layoutActive.mockResolvedValue(layout);
 }
 
+/** The window with this title, or with this name when it has none. */
 async function windowTitled(title: string) {
-	return screen.findByRole('region', { name: title });
+	return screen.findByRole('region', {
+		name: (name) => name === title || name.endsWith(`: ${title}`)
+	});
 }
 
 async function gesturesOf(title: string) {
@@ -122,7 +125,7 @@ describe('WindowManager', () => {
 			expect(await windowTitled('Window b')).toHaveTextContent('Window b');
 		});
 
-		it('shows the name of the module, in the language of the app, for a window with no title', async () => {
+		it('shows the name of the module, in the language of the app, before the title of a window', async () => {
 			activeLayout(
 				instance('a', { moduleId: 'library', title: '' }),
 				instance('b', { moduleId: 'deck', title: 'Studio deck' })
@@ -135,7 +138,9 @@ describe('WindowManager', () => {
 			render(WindowManager);
 
 			expect(await windowTitled('Bibliotheek')).toHaveTextContent('Bibliotheek');
-			expect(await windowTitled('Studio deck')).toHaveTextContent('Studio deck');
+			expect(screen.getByRole('region', { name: 'Deck: Studio deck' })).toHaveTextContent(
+				'Deck: Studio deck'
+			);
 		});
 
 		it('shows no window on a first run, when there is no active layout', async () => {
@@ -281,7 +286,7 @@ describe('WindowManager', () => {
 			const contentArea = layer.parentElement!;
 			expect(contentArea).toHaveClass('relative');
 			expect(contentArea.previousElementSibling).toContainElement(
-				screen.getByText('Window a').closest<HTMLElement>('[data-drag-handle]')
+				screen.getByText('Deck: Window a').closest<HTMLElement>('[data-drag-handle]')
 			);
 			expect(contentArea).toContainElement(screen.getByRole('button', { name: 'Warn a' }));
 			expect(layer).toHaveClass('absolute', 'inset-0');
@@ -310,7 +315,7 @@ describe('WindowManager', () => {
 			activeLayout(instance('a'));
 			render(WindowManager);
 
-			const titleBar = (await screen.findByText('Window a')).closest('[data-drag-handle]');
+			const titleBar = (await screen.findByText('Deck: Window a')).closest('[data-drag-handle]');
 
 			expect(titleBar).toBeInTheDocument();
 			expect(await windowTitled('Window a')).toContainElement(titleBar as HTMLElement);
@@ -320,7 +325,7 @@ describe('WindowManager', () => {
 			activeLayout(instance('a'));
 			render(WindowManager);
 
-			const titleBar = (await screen.findByText('Window a')).closest('[data-drag-handle]');
+			const titleBar = (await screen.findByText('Deck: Window a')).closest('[data-drag-handle]');
 
 			expect(titleBar).not.toHaveClass('cursor-move');
 		});
@@ -679,7 +684,7 @@ describe('WindowManager', () => {
 				const gear = await gearOf('Window a');
 
 				expect(gear.closest('[data-drag-handle]')).toBeNull();
-				expect(screen.getByText('Window a').closest('[data-drag-handle]')).not.toBeNull();
+				expect(screen.getByText('Library: Window a').closest('[data-drag-handle]')).not.toBeNull();
 			});
 
 			it('keeps the gear clear of the margin at the right edge where a resize starts', async () => {
@@ -1272,7 +1277,7 @@ describe('WindowManager', () => {
 			await fireEvent.pointerDown(await play('a'));
 			expect(await inFocus()).toEqual(['Play a']);
 
-			await fireEvent.pointerDown(screen.getByText('Window b'));
+			await fireEvent.pointerDown(screen.getByText('Deck: Window b'));
 			expect(await inFocus()).toEqual(['Play b']);
 
 			await fireEvent.pointerDown(await windowTitled('Window a'));
@@ -1323,14 +1328,14 @@ describe('WindowManager', () => {
 				expect(await withBorder()).toEqual([]);
 
 				await fireEvent.pointerDown(await play('a'));
-				expect(await withBorder()).toEqual(['Window a']);
-				await fireEvent.pointerDown(screen.getByText('Window b'));
-				expect(await withBorder()).toEqual(['Window b']);
+				expect(await withBorder()).toEqual(['Deck: Window a']);
+				await fireEvent.pointerDown(screen.getByText('Deck: Window b'));
+				expect(await withBorder()).toEqual(['Deck: Window b']);
 			});
 
 			it('goes when the pointer goes down on the background, and the window stays in front', async () => {
 				await fireEvent.pointerDown(await play('a'));
-				expect(await withBorder()).toEqual(['Window a']);
+				expect(await withBorder()).toEqual(['Deck: Window a']);
 
 				await fireEvent.pointerDown(document.body);
 
@@ -1344,7 +1349,7 @@ describe('WindowManager', () => {
 
 				await fireEvent.pointerDown(dialogButton);
 
-				expect(await withBorder()).toEqual(['Window a']);
+				expect(await withBorder()).toEqual(['Deck: Window a']);
 			});
 
 			it('changes only its tone, so nothing moves when it comes and goes', async () => {

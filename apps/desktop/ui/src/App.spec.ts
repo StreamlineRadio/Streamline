@@ -69,7 +69,7 @@ const deckLayout = {
 		{
 			id: 'deck-a',
 			moduleId: 'deck',
-			title: 'Deck A',
+			title: 'A',
 			x: 10,
 			y: 10,
 			width: 300,
@@ -158,7 +158,7 @@ describe('App', () => {
 
 		render(App);
 
-		const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
+		const moduleWindow = await screen.findByRole('region', { name: 'Deck: A' });
 		expect(screen.getByRole('main')).toContainElement(moduleWindow);
 	});
 
@@ -192,7 +192,7 @@ describe('App', () => {
 				{
 					id: 'encoders-1',
 					moduleId: 'streamline.encoders',
-					title: 'Encoders',
+					title: '',
 					x: 10,
 					y: 10,
 					width: 400,
@@ -243,7 +243,7 @@ describe('App', () => {
 
 		render(App);
 
-		const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
+		const moduleWindow = await screen.findByRole('region', { name: 'Deck: A' });
 		// The host published no deck, as it does without an audio engine.
 		expect(within(moduleWindow).getByText(/No audio engine/)).toBeInTheDocument();
 	});
@@ -251,7 +251,7 @@ describe('App', () => {
 	it('shows what the deck says in its own window, and not with the toasts of the app', async () => {
 		layoutActive.mockResolvedValue(deckLayout);
 		render(App);
-		const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
+		const moduleWindow = await screen.findByRole('region', { name: 'Deck: A' });
 		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
 
 		subscriptions[0][0].onmessage([
@@ -277,7 +277,7 @@ describe('App', () => {
 		libraryPage.mockResolvedValue({ items: [], total: 0 });
 		layoutActive.mockResolvedValue({
 			...deckLayout,
-			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: 'Library' }]
+			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: '' }]
 		});
 
 		render(App);
@@ -294,7 +294,7 @@ describe('App', () => {
 			layoutActive.mockResolvedValue(deckLayout);
 
 			render(App);
-			const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
+			const moduleWindow = await screen.findByRole('region', { name: 'Deck: A' });
 
 			expect(logo()).toBeInTheDocument();
 			expect(
@@ -359,7 +359,7 @@ describe('App', () => {
 			...deckLayout,
 			instances: [
 				deckLayout.instances[0],
-				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: 'Library' }
+				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: '' }
 			]
 		});
 		render(App);
@@ -368,7 +368,7 @@ describe('App', () => {
 		await fireEvent.click(song);
 		const inFocus = song.className;
 
-		await fireEvent.pointerDown(screen.getByRole('region', { name: 'Deck A' }));
+		await fireEvent.pointerDown(screen.getByRole('region', { name: 'Deck: A' }));
 		expect(song).toHaveAttribute('aria-pressed', 'true');
 		expect(song.className).not.toBe(inFocus);
 
@@ -388,8 +388,8 @@ describe('App', () => {
 			...deckLayout,
 			instances: [
 				deckLayout.instances[0],
-				{ ...deckLayout.instances[0], id: 'deck-b', title: 'Deck B' },
-				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: 'Library' }
+				{ ...deckLayout.instances[0], id: 'deck-b', title: 'B' },
+				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: '' }
 			]
 		});
 		render(App);
@@ -417,7 +417,7 @@ describe('App', () => {
 		]);
 		const titleBar = (name: string) => within(screen.getByRole('region', { name })).getByText(name);
 
-		for (const deck of ['Deck A', 'Deck B']) {
+		for (const deck of ['Deck: A', 'Deck: B']) {
 			deckSeek.mockClear();
 			await fireEvent.pointerDown(titleBar(deck));
 			await fireEvent.keyDown(document.body, { key: 'ArrowRight' });
@@ -677,7 +677,7 @@ describe('App', () => {
 				instances: [{ ...deckLayout.instances[0], x: 900, y: 50 }]
 			});
 			render(App);
-			const deckWindow = await screen.findByRole('region', { name: 'Deck A' });
+			const deckWindow = await screen.findByRole('region', { name: 'Deck: A' });
 			expect(deckWindow).toHaveStyle({ left: '900px' });
 			await openViewMenu();
 

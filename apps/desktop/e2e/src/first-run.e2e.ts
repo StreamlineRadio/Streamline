@@ -12,7 +12,7 @@ const SHELL_TIMEOUT_MS = 30_000;
 /** What the page needs after a resize to move the windows, if it were going to. */
 const SETTLE_MS = 300;
 const WORKSPACE = 'main > div';
-const WINDOWS = `${WORKSPACE} > section[aria-label]`;
+const WINDOWS = `${WORKSPACE} > section[data-window-id]`;
 
 interface Rect {
 	x: number;
@@ -90,7 +90,7 @@ describe('the first run', () => {
 		const { windows } = await fourWindows();
 
 		assert.deepEqual(windows.map(({ title }) => title).sort(), [
-			'Deck',
+			'Deck: A',
 			'Encoders',
 			'Library',
 			'Local Output'
@@ -171,7 +171,7 @@ describe('the first run', () => {
 	});
 });
 
-/** The windows are saved with no title, so they show the name of their module in the app's language. */
+/** Only the deck is saved with a title, its letter: the names of the modules follow the app's language. */
 describe('the first run, and then the app in another language', () => {
 	let dataDir: string;
 	let app: RunningApp | undefined;
@@ -221,7 +221,7 @@ describe('the first run, and then the app in another language', () => {
 
 		assert.deepEqual((await windowTitles()).sort(), [
 			'Bibliotheek',
-			'Deck',
+			'Deck: A',
 			'Encoders',
 			'Lokale uitvoer'
 		]);
@@ -235,7 +235,7 @@ describe('the first run, and then the app in another language', () => {
 		await start('en', 'en_US.UTF-8');
 
 		assert.deepEqual((await windowTitles()).sort(), [
-			'Deck',
+			'Deck: A',
 			'Encoders',
 			'Library',
 			'Local Output'

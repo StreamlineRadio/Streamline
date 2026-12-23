@@ -97,7 +97,7 @@ describe('the library in the app', () => {
 		);
 
 	const MENU_ITEMS = '[role="menu"] [role="menuitem"]';
-	const LIBRARY = '[aria-label="library"]';
+	const LIBRARY = '[data-window-id="library-a"]';
 	const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
 	const MESSAGES = `${LIBRARY} [role="status"]`;
 	const STATUS = `${LIBRARY} [data-library-status]`;
@@ -167,7 +167,7 @@ describe('the library in the app', () => {
 	const SELECTED = `${SONGS} button[aria-pressed="true"]`;
 	const LINE = `${LIBRARY} [data-drop-line]`;
 	const LIBRARY_TITLE = `${LIBRARY} [data-drag-handle]`;
-	const DECK_TITLE = '[aria-label="deck"] [data-drag-handle]';
+	const DECK_TITLE = '[data-window-id="deck-a"] [data-drag-handle]';
 
 	/** The titles of the first `count` songs of the list, as the host has them. */
 	const firstTitles = async (count: number) =>

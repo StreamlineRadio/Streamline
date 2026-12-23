@@ -127,7 +127,7 @@ describe('the deck in the app', () => {
 							{
 								id: 'deck-a',
 								moduleId: 'deck',
-								title: 'Deck',
+								title: 'A',
 								x: 40,
 								y: 40,
 								width: 420,
@@ -674,7 +674,7 @@ describe('the messages in the deck window', () => {
 						{
 							id: 'deck-a',
 							moduleId: 'deck',
-							title: 'Deck',
+							title: 'A',
 							x: 40,
 							y: 40,
 							width,

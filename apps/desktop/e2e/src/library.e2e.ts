@@ -960,7 +960,9 @@ describe('the library in the app', () => {
 
 		assert.deepEqual(await texts(`${STATUS} button`), ['Undo']);
 
-		await app.ui.clickAt(await rowMiddle((await firstTitles(1))[0]));
+		const [top] = await firstTitles(1);
+		await waitForFirstSongs(top);
+		await app.ui.clickAt(await rowMiddle(top));
 		await app.ui.press(KEYS.ctrl, 'z');
 
 		await waitUntil('the old order', async () =>
@@ -1042,7 +1044,9 @@ describe('the library in the app', () => {
 			(await texts(SONGS)).every((row) => !row.startsWith(longest))
 		);
 
-		await app.ui.clickAt(await rowMiddle((await firstTitles(1))[0]), { modifiers: ['shift'] });
+		const [top] = await firstTitles(1);
+		await waitForFirstSongs(top);
+		await app.ui.clickAt(await rowMiddle(top), { modifiers: ['shift'] });
 
 		await waitUntil('the range from the song to the top', async () => {
 			const status = (await texts(STATUS_TEXT))[0] ?? '';
@@ -1196,7 +1200,7 @@ describe('the library in the app', () => {
 				return got === expected;
 			});
 			await emptySearch();
-			await waitUntil('the whole list', async () => (await firstTitles(1))[0] === 'Bohemian');
+			await waitForFirstSongs('Bohemian', first, second);
 		};
 		const copy = async (rowTitle: string, choice: string) => {
 			await app.ui.clickAt(await rowMiddle(rowTitle), { button: 2 });

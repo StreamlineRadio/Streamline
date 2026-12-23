@@ -642,7 +642,7 @@
 		}
 		if (parentId !== null && isFolderInside(folders ?? [], parentId, folderId)) return undefined;
 		const isLastAtTopLevel =
-			listed.findLast((candidate) => candidate.parentId === null)?.id === folderId;
+			listed.filter((candidate) => candidate.parentId === null).at(-1)?.id === folderId;
 		if (parentId === null ? isLastAtTopLevel : folder?.parentId === parentId) return undefined;
 		return { kind: 'into', parentId };
 	}

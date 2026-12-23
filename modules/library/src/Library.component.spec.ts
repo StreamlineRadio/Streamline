@@ -5220,7 +5220,9 @@ describe('Library', () => {
 					await fireEvent.contextMenu(button('All media'));
 					await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort folders by name' }));
 
-					expect(host.sortFolders.mock.calls).toEqual([[null], [null]]);
+					expect(host.sortFolders).toHaveBeenCalledTimes(2);
+					expect(host.sortFolders).toHaveBeenNthCalledWith(1, null);
+					expect(host.sortFolders).toHaveBeenNthCalledWith(2, null);
 				});
 
 				it('creates a top level folder from the empty part of the tree too', async () => {
@@ -5517,26 +5519,24 @@ describe('Library', () => {
 						dropFiles({ paths: [popFolder, file], ...at(3, 'above') });
 
 						await vi.waitFor(() => expect(host.add).toHaveBeenCalledTimes(2));
-						expect(host.add.mock.calls.map(([request]) => request)).toEqual([
-							{
-								paths: [popFolder],
-								folderId: 'zebra',
-								beforeEntryId: null,
-								keepSubfolders: false,
-								asFolders: true,
-								beforeFolderId: 'alpha',
-								choices: []
-							},
-							{
-								paths: [file],
-								folderId: 'all-media',
-								beforeEntryId: null,
-								keepSubfolders: false,
-								asFolders: false,
-								beforeFolderId: null,
-								choices: []
-							}
-						]);
+						expect(host.add).toHaveBeenNthCalledWith(1, {
+							paths: [popFolder],
+							folderId: 'zebra',
+							beforeEntryId: null,
+							keepSubfolders: false,
+							asFolders: true,
+							beforeFolderId: 'alpha',
+							choices: []
+						});
+						expect(host.add).toHaveBeenNthCalledWith(2, {
+							paths: [file],
+							folderId: 'all-media',
+							beforeEntryId: null,
+							keepSubfolders: false,
+							asFolders: false,
+							beforeFolderId: null,
+							choices: []
+						});
 					});
 
 					it('sends loose files dropped alone on a line to All media', async () => {

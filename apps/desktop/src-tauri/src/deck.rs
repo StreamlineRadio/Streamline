@@ -837,9 +837,9 @@ mod tests {
                 &store,
                 &toasts,
                 &health,
-                deck.player(),
             )
             .unwrap();
+            engine.set_players(vec![engine.new_player(DECK_INSTANCE, deck.player())]);
             let subscription = store.subscribe(QUEUE_CAPACITY);
             deck.start(runtime.handle());
             Self {

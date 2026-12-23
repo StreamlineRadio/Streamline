@@ -52,7 +52,7 @@ use streamline_media::ReadGate;
 use tauri::Manager;
 
 use crate::audio::AudioEngine;
-use crate::deck::DeckControl;
+use crate::deck::{DECK_INSTANCE, DeckControl};
 use crate::encoder_configs::EncoderConfigs;
 use crate::encoders::Encoders;
 use crate::file_drop::DroppedFiles;
@@ -162,37 +162,33 @@ fn main() {
         )
         .expect("the library loads"),
     );
-    let deck = DeckControl::new(
-        Arc::clone(&store),
-        Arc::clone(&toasts),
-        streamline_db::open(&paths.db()).expect("the database opens"),
-        paths.cache(),
-        read_gate,
-    )
-    .map(Arc::new)
-    .inspect_err(|err| tracing::error!(?err, "the deck did not start"))
-    .ok();
-    let audio_engine = deck.as_ref().and_then(|deck| {
-        audio::start(
-            Backend::from_env(),
-            settings.audio_host().expect("the settings load"),
-            settings
-                .audio_output_device()
-                .expect("the settings load")
-                .as_deref(),
-            &store,
-            &toasts,
-            &health,
-            deck.player(),
-        )
-    });
+    let audio_engine = audio::start(
+        Backend::from_env(),
+        settings.audio_host().expect("the settings load"),
+        settings
+            .audio_output_device()
+            .expect("the settings load")
+            .as_deref(),
+        &store,
+        &toasts,
+        &health,
+    );
     stop_audio_at_quit(&lifecycle, audio_engine.clone());
     if let Some(audio_engine) = &audio_engine {
         audio::follow_output(&lifecycle, audio_engine, Arc::clone(&settings));
     }
-    let deck = deck
-        .filter(|_| audio_engine.is_some())
-        .map(|deck| start_deck(&lifecycle, deck, runtime.handle()));
+    let deck = audio_engine.as_ref().and_then(|audio_engine| {
+        DeckControl::new(
+            Arc::clone(&store),
+            Arc::clone(&toasts),
+            streamline_db::open(&paths.db()).expect("the database opens"),
+            paths.cache(),
+            read_gate,
+        )
+        .inspect_err(|err| tracing::error!(?err, "the deck did not start"))
+        .ok()
+        .map(|deck| start_deck(&lifecycle, deck, audio_engine, runtime.handle()))
+    });
     let encoders = start_encoders(
         &lifecycle,
         Encoders::new(
@@ -309,12 +305,15 @@ fn stop_audio_at_quit(lifecycle: &Lifecycle, audio_engine: Option<Arc<AudioEngin
     });
 }
 
-/// Starts the deck, and stops it at quit with the modules, after the engine.
+/// Starts the deck in the engine, and stops it at quit with the modules, after the engine.
 fn start_deck(
     lifecycle: &Lifecycle,
-    deck: Arc<DeckControl>,
+    deck: DeckControl,
+    audio_engine: &AudioEngine,
     runtime: &tokio::runtime::Handle,
 ) -> Arc<DeckControl> {
+    let deck = Arc::new(deck);
+    audio_engine.set_players(vec![audio_engine.new_player(DECK_INSTANCE, deck.player())]);
     deck.start(runtime);
     lifecycle.on_shutdown(ShutdownStage::Modules, "deck", {
         let deck = Arc::clone(&deck);
@@ -474,7 +473,6 @@ mod tests {
             &store,
             &Arc::new(Toasts::new(Arc::clone(&store))),
             &Health::new(Arc::clone(&store)),
-            audio::silent_player(),
         )
     }
 

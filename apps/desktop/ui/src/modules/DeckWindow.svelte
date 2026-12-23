@@ -11,7 +11,7 @@
 
 	/** Inc 1 has one deck, which every deck window shows. */
 	const DECK_INSTANCE = 'deck';
-	/** The meter of the deck's player node, `DECK_NODE` in the app's `audio.rs`. */
+	/** The meter of the first player the app gives its audio engine, which is the deck. */
 	const DECK_METER = 'node-1';
 	const FADE_OUT_MS = 3000;
 

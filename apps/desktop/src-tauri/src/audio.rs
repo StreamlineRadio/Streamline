@@ -1,10 +1,13 @@
-//! The app's audio engine: the deck into the master bus on the render thread, played on the
-//! output device, which is the engine's clock. Encoders read taps on the master bus's out. When
-//! the device doesn't open or goes missing, the engine runs on the timer and the encoders go on.
+//! The app's audio engine: the players into the master bus on the render thread, played on the
+//! output device, which is the engine's clock. Players come and go while it runs. Encoders read taps
+//! on the master bus's out. When the device doesn't open or goes missing, the engine runs on the
+//! timer and the encoders go on.
 
 use std::io;
 use std::mem;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
@@ -16,6 +19,7 @@ use streamline_audio::device::{
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
+use streamline_audio::levels::{LevelEntry, LevelWriter};
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::meters::meter_publisher;
 use streamline_audio::player::PlayerHandle;
@@ -29,11 +33,7 @@ use streamline_core::settings::{AudioHost, Settings};
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 
-use crate::deck::DECK_INSTANCE;
 use crate::local_output::{self, LocalOutput, OutputError, VolumeStore, VolumeToStore};
-
-/// The stable id of the deck's node: its meter is `node-1` of `streamline:meters@1`.
-pub const DECK_NODE: u32 = 1;
 
 /// About 2 seconds, like the PCM ring of the encoder it feeds (ENC-01).
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
@@ -46,11 +46,17 @@ const HOST_AT_NEXT_START: &str = "audio_host_next_start";
 /// How often the Local Output looks at the clock: a lost device shows as missing this late, on
 /// top of the clock's own 100 ms watchdog.
 const OUTPUT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// How long players that leave get to ramp to silence. The ramp takes one block, unless the engine
+/// stalls.
+const CLOSE_LIMIT: Duration = Duration::from_millis(100);
 
 pub struct AudioEngine {
     backend: Backend,
+    store: Arc<Store>,
     stats: StatsHandle,
     clock: Arc<ClockState>,
+    /// The node number of the next player.
+    next_node: AtomicU32,
     /// Outside `parts`, so a new volume never waits for a device that opens.
     output_volume: OutputVolume,
     toasts: Arc<Toasts>,
@@ -70,9 +76,25 @@ struct Parts {
     engine: Engine,
     _fan_out: FanOut,
     master: MasterHandle,
-    player: Arc<PlayerHandle>,
+    players: Vec<EnginePlayer>,
+    positions: Positions,
     taps: Vec<(u64, TapHandle)>,
 }
+
+/// A player for `AudioEngine::set_players`. A clone is the same player.
+#[derive(Clone)]
+pub struct EnginePlayer {
+    /// The stable id of its node, which names its meter in `streamline:meters@1`.
+    node: u32,
+    /// Its position goes out under this instance of `streamline:deck@1`.
+    instance: String,
+    player: Arc<PlayerHandle>,
+}
+
+type PositionPublisher = Box<dyn FnMut(&[LevelEntry]) + Send>;
+/// What publishes the position of each player, by its node. Only the fan-out thread and
+/// `set_players` take the lock: no real-time thread does.
+type Positions = Arc<Mutex<Vec<(u32, PositionPublisher)>>>;
 
 /// Why the engine didn't start: the toast that tells the user, and the error for the log. A
 /// device that doesn't open is not one: the engine runs on the timer without it.
@@ -127,9 +149,9 @@ fn look_from(picked: Option<&str>, device_id: Option<&str>, now: Instant) -> Opt
     (picked == device_id).then_some(now)
 }
 
-/// Starts the engine on `backend`, playing the deck's `player`. On the device backend it plays on
-/// `output_device`, or on the default device of `host` for `None` or a device of another host,
-/// and the null backend opens no device. When `host` isn't available, the device opens on the
+/// Starts the engine on `backend`, without players: `set_players` adds them. On the device backend
+/// it plays on `output_device`, or on the default device of `host` for `None` or a device of another
+/// host, and the null backend opens no device. When `host` isn't available, the device opens on the
 /// next host in cpal's order and a toast says so. When the device doesn't open, the engine runs
 /// on the timer and a toast says why. When the engine can't start, the app runs without one:
 /// this logs why, raises a toast and returns `None`.
@@ -140,17 +162,9 @@ pub fn start(
     store: &Arc<Store>,
     toasts: &Arc<Toasts>,
     health: &Health,
-    player: Arc<PlayerHandle>,
 ) -> Option<Arc<AudioEngine>> {
     let started = backend.map_err(StartFailure::from).and_then(|backend| {
-        AudioEngine::start(
-            backend,
-            host,
-            output_device,
-            store,
-            Arc::clone(toasts),
-            player,
-        )
+        AudioEngine::start(backend, host, output_device, store, Arc::clone(toasts))
     });
     report_start(started, toasts, health)
 }
@@ -313,22 +327,13 @@ impl AudioEngine {
         output_device: Option<&str>,
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
-        player: Arc<PlayerHandle>,
     ) -> Result<(Self, Option<HostFallback>), StartFailure> {
         let master = MasterHandle::default();
         let clock = ClockState::new();
-        let mut meters = meter_publisher(Arc::clone(store));
-        let mut position = playhead_publisher(
-            Arc::clone(store),
-            DECK_INSTANCE,
-            player.playhead(Arc::clone(&clock)),
-        );
-        let (fan_out, levels) = FanOut::start(move |entries| {
-            meters(entries);
-            position(entries);
-        })?;
+        let positions = Positions::default();
+        let (fan_out, levels) = start_fan_out(store, &positions)?;
         let mut engine = Engine::start_without_output_ring(
-            graph(&master, &player, &[]),
+            graph(&master, &[], &[]),
             backend.clock(Arc::clone(&clock)),
             levels,
         )?;
@@ -363,8 +368,10 @@ impl AudioEngine {
         tracing::info!(?backend, device = ?sink.device_id(), "the audio engine runs");
         let audio_engine = Self {
             backend,
+            store: Arc::clone(store),
             stats: engine.stats_handle(),
             clock,
+            next_node: AtomicU32::new(1),
             output_volume: sink.volume(),
             toasts,
             parts: Mutex::new(Some(Parts {
@@ -376,11 +383,64 @@ impl AudioEngine {
                 engine,
                 _fan_out: fan_out,
                 master,
-                player,
+                players: Vec::new(),
+                positions,
                 taps: Vec::new(),
             })),
         };
         Ok((audio_engine, host_fallback))
+    }
+
+    /// A player to give to `set_players`, which publishes its position under `instance`. Its node
+    /// number is never used again, so a new player never shows an old one's meter.
+    pub fn new_player(
+        &self,
+        instance: impl Into<String>,
+        player: Arc<PlayerHandle>,
+    ) -> EnginePlayer {
+        EnginePlayer {
+            node: self.next_node.fetch_add(1, Ordering::Relaxed),
+            instance: instance.into(),
+            player,
+        }
+    }
+
+    /// Plays these players and no others, each once in the list, with one new graph. The ones that
+    /// stay play on. The ones that leave ramp to silence first and never play again. That blocks
+    /// for a block or two, and for `CLOSE_LIMIT` at most when the engine stalls.
+    pub fn set_players(&self, players: Vec<EnginePlayer>) {
+        let mut parts = self.lock();
+        let Some(parts) = parts.as_mut() else { return };
+        let leaving: Vec<&EnginePlayer> = parts
+            .players
+            .iter()
+            .filter(|player| !players.iter().any(|kept| kept.node == player.node))
+            .collect();
+        for left in &leaving {
+            left.player.close();
+        }
+        let deadline = Instant::now() + CLOSE_LIMIT;
+        while !leaving.iter().all(|left| left.player.is_closed()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut positions = lock_positions(&parts.positions);
+        positions.retain(|(node, _)| players.iter().any(|kept| kept.node == *node));
+        for added in &players {
+            if !parts.players.iter().any(|player| player.node == added.node) {
+                positions.push((added.node, self.position_publisher(added)));
+            }
+        }
+        drop(positions);
+        parts.players = players;
+        parts.send_graph();
+    }
+
+    fn position_publisher(&self, player: &EnginePlayer) -> PositionPublisher {
+        Box::new(playhead_publisher(
+            Arc::clone(&self.store),
+            player.instance.clone(),
+            player.player.playhead(Arc::clone(&self.clock)),
+        ))
     }
 
     /// Reopens the output on the picked device when it is a device of `host`, and on the
@@ -479,8 +539,9 @@ impl AudioEngine {
         Ok(())
     }
 
-    /// Lets the Local Output follow the clock and the volume. Skips the look while a device
-    /// opens, since that holds the lock for up to seconds.
+    /// Lets the Local Output follow the clock and the volume, and frees the graphs that were
+    /// replaced, with the audio of the players that left. Skips the look while a device opens,
+    /// since that holds the lock for up to seconds.
     fn check_output(&self, now: Instant) -> OutputLook {
         let Some(mut parts) = self.try_lock() else {
             return OutputLook::Fine;
@@ -488,6 +549,7 @@ impl AudioEngine {
         let Some(parts) = parts.as_mut() else {
             return OutputLook::Stopped;
         };
+        parts.engine.collect();
         parts.leave_gone_device(&self.clock, now);
         parts.local_output.check(&self.clock, now);
         parts.local_output.show_volume(self.output_volume.get());
@@ -706,42 +768,57 @@ impl Parts {
 
     fn send_graph(&mut self) {
         self.engine
-            .send_graph(graph(&self.master, &self.player, &self.taps));
+            .send_graph(graph(&self.master, &self.players, &self.taps));
     }
 }
 
-fn graph(master: &MasterHandle, player: &PlayerHandle, taps: &[(u64, TapHandle)]) -> Graph {
+fn lock_positions(positions: &Positions) -> MutexGuard<'_, Vec<(u32, PositionPublisher)>> {
+    positions.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Publishes the meters, and the position of every player in `positions`, 30 times a second.
+fn start_fan_out(store: &Arc<Store>, positions: &Positions) -> io::Result<(FanOut, LevelWriter)> {
+    let mut meters = meter_publisher(Arc::clone(store));
+    let positions = Arc::clone(positions);
+    FanOut::start(move |entries| {
+        meters(entries);
+        for (_, publish_position) in lock_positions(&positions).iter_mut() {
+            publish_position(entries);
+        }
+    })
+}
+
+fn graph(master: &MasterHandle, players: &[EnginePlayer], taps: &[(u64, TapHandle)]) -> Graph {
     let mut builder = GraphBuilder::new();
     let bus = add_master_bus(&mut builder, master);
-    let deck = builder.add_metered(DECK_NODE, player.node());
-    builder.connect(deck, bus.input);
+    for EnginePlayer { node, player, .. } in players {
+        let source = builder.add_metered(*node, player.node());
+        builder.connect(source, bus.input);
+    }
     for (_, tap) in taps {
         builder.tap(bus.output, tap);
     }
     builder
         .compile(bus.output)
-        .expect("the graph has no cycle, every tap is its own and the deck is the one metered node")
-}
-
-/// A player without a song: its deck has stopped, so it plays silence.
-#[cfg(test)]
-pub(crate) fn silent_player() -> Arc<PlayerHandle> {
-    let (_deck, output) =
-        streamline_media::Deck::new(Arc::new(streamline_media::ReadGate::new())).unwrap();
-    Arc::new(PlayerHandle::new(output))
+        .expect("the graph has no cycle, and every tap and every player's node is its own")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
-    use std::time::{Duration, Instant};
+    use std::path::{Path, PathBuf};
+    use std::slice;
+    use std::sync::atomic::AtomicBool;
 
     use serde_json::{Value, json};
     use streamline_audio::clock::{EngineClock, TimerClock};
     use streamline_audio::engine::Clock;
-    use streamline_core::store::{StoreEntry, StoreMessage};
+    use streamline_audio::graph::Node;
+    use streamline_audio::meters::meter_instance;
+    use streamline_audio::playhead::DECK_INTERFACE;
+    use streamline_audio::{Block, SILENCE};
+    use streamline_core::store::{FieldType, InterfaceSchema, StoreEntry, StoreMessage};
     use streamline_core::toasts;
+    use streamline_media::{Deck, DeckEvent, ReadGate};
 
     use super::*;
 
@@ -768,7 +845,6 @@ mod tests {
             &host.store,
             &host.toasts,
             &host.health,
-            silent_player(),
         )
     }
 
@@ -851,14 +927,6 @@ mod tests {
     }
 
     #[test]
-    fn the_deck_meter_is_the_one_the_deck_window_reads() {
-        assert_eq!(
-            streamline_audio::meters::meter_instance(DECK_NODE),
-            "node-1"
-        );
-    }
-
-    #[test]
     fn the_engine_counters_reach_health() {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
@@ -884,7 +952,6 @@ mod tests {
             &host.store,
             &host.toasts,
             &host.health,
-            silent_player(),
         )
         .expect("the engine runs without the device");
 
@@ -911,7 +978,6 @@ mod tests {
             &host.store,
             &host.toasts,
             &host.health,
-            silent_player(),
         )
         .unwrap();
         assert_eq!(open_toasts(&host.store).as_array().unwrap().len(), 1);
@@ -1673,7 +1739,6 @@ mod tests {
             None,
             &host.store,
             Arc::clone(&host.toasts),
-            silent_player(),
         ) else {
             panic!("the null backend starts");
         };
@@ -1806,7 +1871,6 @@ mod tests {
             &host.store,
             &host.toasts,
             &host.health,
-            silent_player(),
         )
         .unwrap();
         let mut tap = audio_engine.add_tap(0).unwrap();
@@ -1889,16 +1953,24 @@ mod tests {
         }
     }
 
-    /// The timer clock, with no block due while `stalled` is set: the render thread then takes no
-    /// graph, like one that gets no CPU time.
+    #[derive(Default)]
+    struct Stall {
+        asked: AtomicBool,
+        /// The clock has seen `asked`, so no block renders until the stall ends.
+        reached: AtomicBool,
+    }
+
+    /// The timer clock, with no block due while `stall` is asked for: the render thread then takes
+    /// no graph, like one that gets no CPU time.
     struct StallableClock {
         timer: TimerClock,
-        stalled: Arc<AtomicBool>,
+        stall: Arc<Stall>,
     }
 
     impl Clock for StallableClock {
         fn wait(&mut self) -> u32 {
-            if self.stalled.load(Ordering::Relaxed) {
+            if self.stall.asked.load(Ordering::Relaxed) {
+                self.stall.reached.store(true, Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(1));
                 return 0;
             }
@@ -1906,25 +1978,27 @@ mod tests {
         }
     }
 
-    /// An engine like the null backend's, on a clock that stalls while `stalled` is set.
-    fn stallable_engine(host: &Host, stalled: &Arc<AtomicBool>) -> AudioEngine {
+    /// An engine like the null backend's, on a clock that stalls while `stall` is asked for.
+    fn stallable_engine(host: &Host, stall: &Arc<Stall>) -> AudioEngine {
         let master = MasterHandle::default();
-        let player = silent_player();
-        let (fan_out, levels) = FanOut::start(|_| {}).unwrap();
+        let positions = Positions::default();
+        let (fan_out, levels) = start_fan_out(&host.store, &positions).unwrap();
         let clock = StallableClock {
             timer: TimerClock::new(),
-            stalled: Arc::clone(stalled),
+            stall: Arc::clone(stall),
         };
         let mut engine =
-            Engine::start_without_output_ring(graph(&master, &player, &[]), clock, levels).unwrap();
+            Engine::start_without_output_ring(graph(&master, &[], &[]), clock, levels).unwrap();
         let clock_state = ClockState::new();
         let sink = engine
             .output_sink(Backend::Null, Arc::clone(&clock_state))
             .unwrap();
         AudioEngine {
             backend: Backend::Null,
+            store: Arc::clone(&host.store),
             stats: engine.stats_handle(),
             clock: clock_state,
+            next_node: AtomicU32::new(1),
             output_volume: sink.volume(),
             toasts: Arc::clone(&host.toasts),
             parts: Mutex::new(Some(Parts {
@@ -1936,7 +2010,8 @@ mod tests {
                 engine,
                 _fan_out: fan_out,
                 master,
-                player,
+                players: Vec::new(),
+                positions,
                 taps: Vec::new(),
             })),
         }
@@ -1945,8 +2020,9 @@ mod tests {
     #[test]
     fn encoders_started_and_restarted_while_the_engine_stalls_get_the_out_once_it_runs_again() {
         let host = host();
-        let stalled = Arc::new(AtomicBool::new(true));
-        let audio_engine = stallable_engine(&host, &stalled);
+        let stall = Arc::new(Stall::default());
+        stall.asked.store(true, Ordering::Relaxed);
+        let audio_engine = stallable_engine(&host, &stall);
 
         // Eight starts and a restart of the first encoder, all while the engine takes no graph.
         let mut taps: Vec<_> = (0..8)
@@ -1955,7 +2031,7 @@ mod tests {
         audio_engine.remove_tap(0);
         let mut removed_tap = taps.remove(0);
         taps.push(audio_engine.add_tap(8).unwrap());
-        stalled.store(false, Ordering::Relaxed);
+        stall.asked.store(false, Ordering::Relaxed);
 
         for tap in &mut taps {
             wait_until("a block on every tap", || tap.pop().is_some());
@@ -1965,9 +2041,335 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_engine_takes_no_taps_and_has_no_device_to_drop() {
+    fn an_engine_without_players_runs_and_its_out_is_silent() {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let mut tap = audio_engine.add_tap(0).unwrap();
+
+        for _ in 0..10 {
+            let mut block = None;
+            wait_until("a block on the tap", || {
+                block = tap.pop();
+                block.is_some()
+            });
+            assert_eq!(block, Some(SILENCE));
+        }
+
+        assert_eq!(open_toasts(&host.store), json!([]));
+    }
+
+    /// Writes 10 s of 48 kHz stereo sound, in which `frame_at` gives the two samples of a frame.
+    fn song(directory: &Path, name: &str, frame_at: impl Fn(u32) -> [i16; 2]) -> PathBuf {
+        const FRAMES: u32 = 10 * SAMPLE_RATE;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + FRAMES * 4).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend(1_u16.to_le_bytes());
+        wav.extend(2_u16.to_le_bytes());
+        wav.extend(SAMPLE_RATE.to_le_bytes());
+        wav.extend((SAMPLE_RATE * 4).to_le_bytes());
+        wav.extend(4_u16.to_le_bytes());
+        wav.extend(16_u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((FRAMES * 4).to_le_bytes());
+        for frame in 0..FRAMES {
+            let [left, right] = frame_at(frame);
+            wav.extend(left.to_le_bytes());
+            wav.extend(right.to_le_bytes());
+        }
+        let path = directory.join(name);
+        std::fs::write(&path, wav).unwrap();
+        path
+    }
+
+    /// The ramp on the left of `ramp_on_the_left` starts over after this many frames.
+    const RAMP_FRAMES: u32 = 16_384;
+
+    /// A song that tells its frames apart: the left goes up by 1 a frame, and is never 0.
+    fn ramp_on_the_left(directory: &Path) -> PathBuf {
+        song(directory, "left.wav", |frame| {
+            [(frame % RAMP_FRAMES + 1) as i16, 0]
+        })
+    }
+
+    /// A quarter of full scale, on the right only.
+    fn level_on_the_right(directory: &Path) -> PathBuf {
+        song(directory, "right.wav", |_| [0, 8_192])
+    }
+
+    /// A player that plays `song` from its first block in the engine on. The song loads in a graph
+    /// that the test renders itself.
+    fn playing_player(
+        audio_engine: &AudioEngine,
+        instance: &str,
+        song: &Path,
+    ) -> (Deck, EnginePlayer) {
+        let (deck, output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        let player = audio_engine.new_player(instance, Arc::new(PlayerHandle::new(output)));
+        let mut loading = graph(&MasterHandle::default(), slice::from_ref(&player), &[]);
+        deck.load(song);
+        let mut event = None;
+        wait_until("the song", || {
+            loading.render();
+            event = deck.events().try_recv().ok();
+            event.is_some()
+        });
+        assert!(matches!(event, Some(DeckEvent::Loaded { .. })), "{event:?}");
+        player.player.play();
+        (deck, player)
+    }
+
+    /// What a tap got since the first sound, without the blocks the engine was late for. Those are
+    /// silent, and the players don't move on in them.
+    struct Recording {
+        tap: TapReader,
+        blocks: Vec<Block>,
+    }
+
+    impl Recording {
+        fn on(audio_engine: &AudioEngine) -> Self {
+            Self {
+                tap: audio_engine.add_tap(0).unwrap(),
+                blocks: Vec::new(),
+            }
+        }
+
+        fn take(&mut self) {
+            while let Some(block) = self.tap.pop() {
+                if block != SILENCE {
+                    self.blocks.push(block);
+                }
+            }
+        }
+
+        fn wait_for_blocks(&mut self, count: usize) {
+            let enough = self.blocks.len() + count;
+            wait_until("sound on the tap", || {
+                self.take();
+                self.blocks.len() >= enough
+            });
+        }
+
+        fn channel(&self, channel: usize) -> Vec<f32> {
+            assert_eq!(
+                self.tap.dropped_blocks(),
+                0,
+                "the test read the tap too late"
+            );
+            self.blocks
+                .iter()
+                .flat_map(|block| block[channel])
+                .collect()
+        }
+    }
+
+    fn first_sound(samples: &[f32]) -> usize {
+        samples.iter().position(|sample| *sample != 0.0).unwrap()
+    }
+
+    #[test]
+    fn players_that_come_at_once_all_reach_the_out_from_the_same_frame_on() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut recording = Recording::on(&audio_engine);
+        let (_left_deck, left) =
+            playing_player(&audio_engine, "left", &ramp_on_the_left(directory.path()));
+        let (_right_deck, right) = playing_player(
+            &audio_engine,
+            "right",
+            &level_on_the_right(directory.path()),
+        );
+
+        audio_engine.set_players(vec![left, right]);
+        recording.wait_for_blocks(3);
+
+        let (left, right) = (recording.channel(0), recording.channel(1));
+        let start = first_sound(&left);
+        assert_eq!(first_sound(&right), start);
+        assert_eq!(left[start], 1.0 / 32_768.0);
+        assert!(right[start..].iter().all(|sample| *sample == 0.25));
+    }
+
+    fn register_positions(host: &Host) {
+        host.store.register_interface(
+            DECK_INTERFACE,
+            InterfaceSchema::new().live_field("position", FieldType::Number),
+        );
+    }
+
+    fn position(host: &Host, instance: &str) -> Option<f64> {
+        entries(&host.store)
+            .into_iter()
+            .find(|entry| entry.instance == instance && entry.interface == DECK_INTERFACE)
+            .and_then(|entry| entry.state["position"].as_f64())
+    }
+
+    #[test]
+    fn a_player_that_comes_and_goes_leaves_the_sound_and_position_of_the_other_and_the_tap_alone() {
+        let host = host();
+        register_positions(&host);
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut recording = Recording::on(&audio_engine);
+        let (_staying_deck, staying) =
+            playing_player(&audio_engine, "stays", &ramp_on_the_left(directory.path()));
+        let (_leaving_deck, leaving) = playing_player(
+            &audio_engine,
+            "leaves",
+            &level_on_the_right(directory.path()),
+        );
+        audio_engine.set_players(vec![staying.clone()]);
+        recording.wait_for_blocks(20);
+        let mut positions = Vec::new();
+        wait_until("a position", || {
+            positions.extend(position(&host, "stays"));
+            !positions.is_empty()
+        });
+
+        audio_engine.set_players(vec![staying.clone(), leaving.clone()]);
+        positions.extend(position(&host, "stays"));
+        recording.wait_for_blocks(20);
+        positions.extend(position(&host, "stays"));
+        audio_engine.set_players(vec![staying]);
+        positions.extend(position(&host, "stays"));
+        recording.wait_for_blocks(20);
+        wait_until("the next position", || {
+            position(&host, "stays") > positions.last().copied()
+        });
+
+        let left = recording.channel(0);
+        let left = &left[first_sound(&left)..];
+        for (frame, sample) in left.iter().enumerate() {
+            let expected = (frame as u32 % RAMP_FRAMES + 1) as f32 / 32_768.0;
+            assert_eq!(*sample, expected, "frame {frame}");
+        }
+        assert!(positions.is_sorted(), "{positions:?}");
+        let right = recording.channel(1);
+        let right = &right[first_sound(&right)..];
+        let steepest = right
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(steepest <= 0.25 / 240.0 + 1e-6, "a step of {steepest}");
+        assert_eq!(right.last(), Some(&0.0));
+        assert!(leaving.player.is_closed());
+        assert_eq!(audio_engine.tap_ids(), [0]);
+    }
+
+    #[test]
+    fn a_player_that_leaves_while_the_engine_stalls_is_gone_soon_and_publishes_no_position() {
+        let host = host();
+        register_positions(&host);
+        let stall = Arc::new(Stall::default());
+        let audio_engine = stallable_engine(&host, &stall);
+        let directory = tempfile::tempdir().unwrap();
+        let (_staying_deck, staying) =
+            playing_player(&audio_engine, "stays", &ramp_on_the_left(directory.path()));
+        let (_leaving_deck, leaving) = playing_player(
+            &audio_engine,
+            "leaves",
+            &level_on_the_right(directory.path()),
+        );
+        audio_engine.set_players(vec![staying.clone(), leaving.clone()]);
+        wait_until("both positions", || {
+            position(&host, "stays").is_some() && position(&host, "leaves").is_some()
+        });
+        stall.asked.store(true, Ordering::Relaxed);
+        wait_until("the stall", || stall.reached.load(Ordering::Relaxed));
+
+        let started = Instant::now();
+        audio_engine.set_players(vec![staying]);
+        let waited = started.elapsed();
+
+        assert!(!leaving.player.is_closed());
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        host.store.remove("leaves", DECK_INTERFACE);
+        // Every round publishes all positions, so after two of them the removed one would be back.
+        for _ in 0..2 {
+            host.store.remove("stays", DECK_INTERFACE);
+            wait_until("the next round", || position(&host, "stays").is_some());
+        }
+        assert_eq!(position(&host, "leaves"), None);
+
+        let mut recording = Recording::on(&audio_engine);
+        stall.asked.store(false, Ordering::Relaxed);
+        recording.wait_for_blocks(5);
+        let last = recording.blocks.last().unwrap();
+        assert!(last[0].iter().all(|sample| *sample != 0.0));
+        assert_eq!(last[1], SILENCE[1]);
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Node for DropFlag {
+        fn process(&mut self, _input: &Block, output: &mut Block) {
+            *output = SILENCE;
+        }
+    }
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_look_at_the_output_frees_the_graph_that_was_replaced() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let freed = Arc::new(AtomicBool::new(false));
+        let mut builder = GraphBuilder::new();
+        let node = builder.add(DropFlag(Arc::clone(&freed)));
+        let old_graph = builder.compile(node).unwrap();
+        let wait_for_the_graph = || {
+            let sent_at = rendered_blocks(&audio_engine);
+            wait_until("the next graph", || {
+                rendered_blocks(&audio_engine) > sent_at + 2
+            });
+        };
+        audio_engine
+            .lock()
+            .as_mut()
+            .unwrap()
+            .engine
+            .send_graph(old_graph);
+        wait_for_the_graph();
+
+        audio_engine.set_players(Vec::new());
+        wait_for_the_graph();
+        assert!(!freed.load(Ordering::Relaxed));
+        audio_engine.check_output(Instant::now());
+
+        assert!(freed.load(Ordering::Relaxed));
+    }
+
+    fn silent_player() -> Arc<PlayerHandle> {
+        let (_deck, output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        Arc::new(PlayerHandle::new(output))
+    }
+
+    #[test]
+    fn every_player_has_a_meter_of_its_own_and_the_first_is_the_one_the_deck_window_reads() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let first = audio_engine.new_player("deck", silent_player());
+        assert_eq!(meter_instance(first.node), "node-1");
+        audio_engine.set_players(vec![first]);
+        audio_engine.set_players(Vec::new());
+
+        let after_it_left = audio_engine.new_player("deck", silent_player());
+
+        assert_eq!(meter_instance(after_it_left.node), "node-2");
+    }
+
+    #[test]
+    fn a_stopped_engine_takes_no_taps_or_players_and_has_no_device_to_drop() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let player = audio_engine.new_player("deck", silent_player());
 
         audio_engine.stop();
         let stopped_at = blocks(&audio_engine);
@@ -1975,6 +2377,8 @@ mod tests {
 
         assert_eq!(blocks(&audio_engine), stopped_at);
         assert_eq!(audio_engine.add_tap(0).err().unwrap(), STOPPED);
+        audio_engine.set_players(vec![player]);
+        assert!(audio_engine.lock().is_none());
         #[cfg(debug_assertions)]
         assert_eq!(
             audio_engine.drop_device("alsa:hw:0,0").unwrap_err(),

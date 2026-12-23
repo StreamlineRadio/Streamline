@@ -34,7 +34,7 @@
 			data-slot="error"
 			title={error}
 			class={[
-				'absolute inset-x-0 top-full flex h-4 items-center text-xs whitespace-nowrap text-danger-300',
+				'absolute inset-x-0 top-full flex h-4 items-center text-xs whitespace-nowrap text-danger-300 select-text',
 				errorBelow === 'end' && 'justify-end'
 			]}
 		>

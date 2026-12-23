@@ -38,16 +38,20 @@ describe('FormField', () => {
 		expect(slot).toHaveAttribute('title', 'A message that does not fit on the line');
 	});
 
-	it('lets the text of the error be selected, and not the label', () => {
-		const { getByText } = render(FormField, {
-			label: 'Server URL',
-			error: 'The port is missing',
-			children: childrenSnippet
-		});
+	it.each([undefined, 'start', 'end'] as const)(
+		'lets the text of the error be selected, and not the label, with the error below at: %s',
+		(errorBelow) => {
+			const { getByText } = render(FormField, {
+				label: 'Server URL',
+				error: 'The port is missing',
+				errorBelow,
+				children: childrenSnippet
+			});
 
-		expect(getByText('The port is missing')).toHaveClass('select-text');
-		expect(getByText('Server URL')).not.toHaveClass('select-text');
-	});
+			expect(getByText('The port is missing')).toHaveClass('select-text');
+			expect(getByText('Server URL')).not.toHaveClass('select-text');
+		}
+	);
 
 	it('keeps the slot after the control when the error goes below it', () => {
 		const { container } = render(FormField, {

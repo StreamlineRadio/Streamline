@@ -852,6 +852,23 @@ describe('two Encoders windows on one state', () => {
 		expect(second.showToast).not.toHaveBeenCalled();
 	});
 
+	it('leaves the focus in the window that deleted the encoder another window edits', async () => {
+		const { windows } = await renderWindows(savedEncoder());
+		const [first, second] = windows;
+		const edit = await first.ui.findByTitle('Edit');
+		edit.focus();
+		await fireEvent.click(edit);
+		expect(first.container).toContainElement(document.activeElement as HTMLElement);
+
+		await fireEvent.click(second.ui.getByTitle('Delete'));
+		await fireEvent.click(within(second.ui.getByRole('dialog')).getByText('Delete'));
+		const add = second.ui.getByTitle('Add encoder');
+		add.focus();
+
+		await waitFor(() => expect(first.ui.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(add).toHaveFocus();
+	});
+
 	it('closes the edit of an encoder that the same window is deleting, when the host answers', async () => {
 		const { windows, host } = await renderWindows(savedEncoder());
 		const [first, second] = windows;

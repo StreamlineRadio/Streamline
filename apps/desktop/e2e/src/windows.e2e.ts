@@ -5,6 +5,7 @@ import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { waitUntil } from './wait.ts';
+import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 /** What the page needs after a resize to move the windows, if it were going to. */
@@ -19,6 +20,9 @@ const BRING_ITEM = '[data-testid="menu-view-bring-windows-into-view"]';
 
 /** What `TITLE_BAR_HEIGHT` of the UI says, which decides what windows can still be reached. */
 const TITLE_BAR_HEIGHT = 32;
+
+/** More presses of Tab than it takes to get from the menu bar through every window. */
+const MOST_TAB_PRESSES = 60;
 
 const BIG_WINDOW = { width: 1280, height: 800 };
 const SMALL_WINDOW = { width: 640, height: 480 };
@@ -78,6 +82,19 @@ describe('the module windows of the real app', () => {
 			`const { width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
 			return { width, height };`,
 			WORKSPACE
+		);
+
+	/** Where the workspace itself is on the screen, which changes when a part around it scrolls. */
+	const workspacePlace = () =>
+		run<Place>(
+			`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
+			return { x, y, width, height };`,
+			WORKSPACE
+		);
+
+	const focusedWindow = () =>
+		run<string | null>(
+			`return document.activeElement.closest('[data-window-id]')?.dataset.windowId ?? null;`
 		);
 
 	/** The places the host has for the windows: the ones that are saved. */
@@ -231,6 +248,40 @@ describe('the module windows of the real app', () => {
 
 			assert.deepEqual(await places(), SAVED);
 			assert.deepEqual(await savedPlaces(), SAVED);
+		});
+	});
+
+	describe('the focus on a control outside a small app', () => {
+		let workspaceBefore: Place;
+
+		before(async () => {
+			await resizeWindowTo(BIG_WINDOW);
+			await showWindows();
+			await resizeWindowTo(SMALL_WINDOW);
+			workspaceBefore = await workspacePlace();
+		});
+
+		after(() => resizeWindowTo(BIG_WINDOW));
+
+		it('leaves every window in its place when Tab goes there', async () => {
+			for (let presses = 0; (await focusedWindow()) !== 'far'; presses++) {
+				assert.ok(presses < MOST_TAB_PRESSES, 'Tab never got to the window outside the app');
+				await app.ui.press(KEYS.tab);
+				assert.deepEqual(await places(), SAVED);
+				assert.deepEqual(await workspacePlace(), workspaceBefore);
+			}
+		});
+
+		it('leaves every window in its place when the focus goes there by code', async () => {
+			await run(
+				`document.activeElement.blur();
+				document.querySelector('[data-window-id="edge"] button').focus();
+				return null;`
+			);
+
+			assert.equal(await focusedWindow(), 'edge');
+			assert.deepEqual(await places(), SAVED);
+			assert.deepEqual(await workspacePlace(), workspaceBefore);
 		});
 	});
 

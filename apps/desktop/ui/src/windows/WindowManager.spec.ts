@@ -225,12 +225,12 @@ describe('WindowManager', () => {
 			expect(layoutUpdateInstance).not.toHaveBeenCalled();
 		});
 
-		it('cuts off what falls outside the workspace, with no scrollbar', async () => {
+		it('cuts off what falls outside the workspace, with nothing that can scroll to it', async () => {
 			activeLayout(instance('a', { x: 900, y: 500 }));
 			const { container } = render(WindowManager);
 			await windowTitled('Window a');
 
-			expect(container.firstElementChild).toHaveClass('overflow-hidden');
+			expect(container.firstElementChild).toHaveClass('overflow-clip');
 		});
 
 		it('puts the module content in the window', async () => {

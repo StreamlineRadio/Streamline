@@ -43,7 +43,8 @@
 		.catch(() => {});
 </script>
 
-<div class="flex h-screen w-screen flex-col overflow-hidden bg-primary-950 text-primary-100">
+<!-- Clipped like the workspace: with `overflow-hidden`, focus scrolls to a part that sticks out. -->
+<div class="flex h-screen w-screen flex-col overflow-clip bg-primary-950 text-primary-100">
 	<h1 class="sr-only" translate="no">Streamline</h1>
 	<HostMenuBar
 		{audioHost}

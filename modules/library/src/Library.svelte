@@ -226,8 +226,11 @@
 	$effect(() => {
 		const element = listElement;
 		if (scrollSpeed === 0 || !element) return;
+		// The scroll event waits for the next frame, which can come several ticks late. The line
+		// and the rows follow the list right away.
 		const timer = setInterval(() => {
 			element.scrollTop += scrollSpeed;
+			scrollTop = element.scrollTop;
 		}, 16);
 		return () => clearInterval(timer);
 	});

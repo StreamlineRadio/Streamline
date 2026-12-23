@@ -15,13 +15,30 @@ function holdsBypassKey({ ctrlKey, metaKey }: { ctrlKey: boolean; metaKey: boole
 
 export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement> {
 	return (element) => {
+		// The workspace, and the place the window had when the gesture began. A window that sticks out
+		// of the workspace may stay where it is: restricting it to the workspace would make it jump.
+		let startPlace: DOMRect | undefined;
+		const reach = () => {
+			startPlace ??= element.getBoundingClientRect();
+			const workspace = element.parentElement!.getBoundingClientRect();
+			return {
+				left: Math.min(workspace.left, startPlace.left),
+				top: Math.min(workspace.top, startPlace.top),
+				right: Math.max(workspace.right, startPlace.right),
+				bottom: Math.max(workspace.bottom, startPlace.bottom)
+			};
+		};
+		const end = () => {
+			startPlace = undefined;
+			gestures.onEnd();
+		};
 		const interactable = interact(element)
 			.draggable({
 				allowFrom: '[data-drag-handle]',
-				modifiers: [interact.modifiers.restrictRect({ restriction: 'parent' })],
+				modifiers: [interact.modifiers.restrictRect({ restriction: reach })],
 				listeners: {
 					move: (event) => gestures.onMove(event.dx, event.dy, holdsBypassKey(event)),
-					end: () => gestures.onEnd()
+					end
 				}
 			})
 			.resizable({
@@ -29,7 +46,7 @@ export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement
 				margin: RESIZE_MARGIN,
 				ignoreFrom: '[data-modal]',
 				modifiers: [
-					interact.modifiers.restrictEdges({ outer: 'parent' }),
+					interact.modifiers.restrictEdges({ outer: reach }),
 					interact.modifiers.restrictSize({ min: MINIMUM_WINDOW_SIZE })
 				],
 				listeners: {
@@ -48,7 +65,7 @@ export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement
 							},
 							holdsBypassKey(event)
 						),
-					end: () => gestures.onEnd()
+					end
 				}
 			});
 		return () => interactable.unset();

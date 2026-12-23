@@ -1,18 +1,20 @@
 <script lang="ts">
 	import { Encoders } from '@streamline/module-encoders';
 	import { onMount } from 'svelte';
-	import AudioHostSetting from './lib/AudioHostSetting.svelte';
+	import logo from './assets/logo.svg';
 	import { commands, type AudioHost, type OpenDialog, type OpenToast } from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
+	import HostMenuBar from './lib/HostMenuBar.svelte';
 	import HostStatusBar from './lib/HostStatusBar.svelte';
 	import { HostStore } from './lib/store.svelte';
 	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
 	import ToastHost from './lib/ToastHost.svelte';
 	import DeckWindow from './modules/DeckWindow.svelte';
+	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
 	import LibraryWindow from './modules/LibraryWindow.svelte';
-	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
 
+	let windowManager = $state<WindowManager>();
 	const store = new HostStore();
 	const encoders = encodersHost(store);
 	const openDialogs = $derived(
@@ -33,13 +35,6 @@
 		store.connect().catch((err) => console.warn('cannot reach the host store', err));
 	});
 
-	function setSnapWindows(snapSwitch: HTMLInputElement) {
-		commands.settingsSet('ui.snapWindows', snapSwitch.checked).catch((err) => {
-			console.warn('cannot save the snap setting', err);
-			snapSwitch.checked = snapWindows;
-		});
-	}
-
 	let version = $state('');
 	// Without Tauri (plain vite) there is no IPC: the status bar then shows no version.
 	commands
@@ -49,34 +44,30 @@
 </script>
 
 <div class="flex h-screen w-screen flex-col overflow-hidden bg-primary-950 text-primary-100">
-	<header class="flex items-center justify-between px-4 py-2">
-		<h1 class="text-lg font-semibold" translate="no">Streamline</h1>
-		<div class="flex items-end gap-6">
-			<!-- Until the Settings window (SHL-06) has an Audio section. -->
-			<AudioHostSetting current={audioHost} />
-			<label class="flex cursor-pointer items-center gap-2 pb-2 text-xs text-primary-200">
-				<input
-					type="checkbox"
-					role="switch"
-					class="peer sr-only"
-					checked={snapWindows}
-					onchange={(event) => setSnapWindows(event.currentTarget)}
-				/>
-				<span
-					class="relative h-4 w-7 rounded-full bg-primary-400 transition-colors peer-checked:bg-secondary-600 peer-focus-visible:ring-2 peer-focus-visible:ring-secondary-300 after:absolute after:top-0.5 after:left-0.5 after:size-3 after:rounded-full after:bg-primary-950 after:transition-transform peer-checked:after:translate-x-3 peer-checked:after:bg-primary-50"
-					aria-hidden="true"
-				></span>
-				{m.snap_windows()}
-			</label>
-		</div>
-	</header>
-	<main class="relative isolate flex-1">
-		<WindowManager {snapWindows}>
+	<h1 class="sr-only" translate="no">Streamline</h1>
+	<HostMenuBar
+		{audioHost}
+		{snapWindows}
+		{version}
+		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
+	/>
+	<main class="[container-type:size] relative isolate flex-1">
+		<img
+			src={logo}
+			alt=""
+			aria-hidden="true"
+			draggable="false"
+			data-testid="background-logo"
+			class="pointer-events-none absolute top-1/2 left-1/2 -z-10 size-[50cqmin] -translate-x-1/2 -translate-y-1/2 opacity-10 brightness-0 invert"
+		/>
+		<WindowManager bind:this={windowManager} {snapWindows}>
 			{#snippet content(moduleWindow, inFocus)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders host={encoders} />
 				{:else if moduleWindow.moduleId === 'deck'}
 					<DeckWindow {store} />
+				{:else if moduleWindow.moduleId === LOCAL_OUTPUT_MODULE_ID}
+					<LocalOutputWindow {store} />
 				{:else if moduleWindow.moduleId === 'library'}
 					<LibraryWindow {store} {inFocus} />
 				{/if}

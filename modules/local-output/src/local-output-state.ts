@@ -1,0 +1,58 @@
+/** The store interface the host publishes the output in. */
+export const LOCAL_OUTPUT_INTERFACE = 'streamline:local-output@1';
+
+/**
+ * `open`: the device plays and is the engine's clock. `missing`: it stopped playing, or the chosen
+ * one didn't open, and the engine runs on the timer. `none`: no device is open and none was asked
+ * for.
+ */
+export type OutputStatus = 'open' | 'missing' | 'none';
+
+/** What the window shows of a `streamline:local-output@1` instance. */
+export type LocalOutputState = {
+	deviceId: string | null;
+	/** `null` when the host never had the device open. */
+	deviceName: string | null;
+	status: OutputStatus;
+	/** Linear gain, from 0 to 1. */
+	volume: number;
+};
+
+export type OutputDevice = { id: string; name: string; isDefault: boolean };
+
+/** Why a pick failed, after the error the host gave. */
+export type PickFailure = 'noEngine' | 'notFound' | 'unsupported' | 'failed' | 'notSaved';
+
+type Fields = Record<string, unknown>;
+
+const isFields = (value: unknown): value is Fields => typeof value === 'object' && value !== null;
+
+const text = (value: unknown) => (typeof value === 'string' ? value : null);
+
+const STATUSES: readonly OutputStatus[] = ['open', 'missing', 'none'];
+
+const PICK_FAILURES: readonly PickFailure[] = [
+	'noEngine',
+	'notFound',
+	'unsupported',
+	'failed',
+	'notSaved'
+];
+
+/** `undefined` until the host has published the output: the app has no audio engine. */
+export function readLocalOutputState(state: Fields | undefined): LocalOutputState | undefined {
+	if (!state) return undefined;
+	const status = STATUSES.find((candidate) => candidate === state.status) ?? 'none';
+	return {
+		deviceId: text(state.deviceId),
+		deviceName: text(state.deviceName),
+		status,
+		volume: typeof state.volume === 'number' ? state.volume : 1
+	};
+}
+
+/** An error the host gave that isn't one of the kinds of `PickFailure` reads as `failed`. */
+export function readPickFailure(err: unknown): PickFailure {
+	const kind = isFields(err) ? err.kind : undefined;
+	return PICK_FAILURES.find((candidate) => candidate === kind) ?? 'failed';
+}

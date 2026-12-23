@@ -13,13 +13,23 @@ export const MINIMUM_WINDOW_SIZE: Size = { width: 200, height: 150 };
 /** How far from its left, right and bottom edge a window starts a resize, in pixels. */
 export const RESIZE_MARGIN = 8;
 
-export function fitInside(rect: Rect, viewport: Size): Rect {
-	const width = Math.min(rect.width, viewport.width);
-	const height = Math.min(rect.height, viewport.height);
+/** The height of the title bar of a window, which is the part of it that takes hold of the window. */
+export const TITLE_BAR_HEIGHT = 32;
+
+/** How much of a title bar has to show, across and down, to take hold of it. */
+const GRAB_SIZE = 16;
+
+export function isReachable(rect: Rect, viewport: Size): boolean {
+	const visibleWidth = Math.min(rect.x + rect.width, viewport.width) - Math.max(rect.x, 0);
+	const visibleHeight = Math.min(rect.y + TITLE_BAR_HEIGHT, viewport.height) - Math.max(rect.y, 0);
+	return visibleWidth >= GRAB_SIZE && visibleHeight >= GRAB_SIZE;
+}
+
+/** Moves the window to the nearest place inside the viewport, and leaves its size alone. */
+export function moveInside(rect: Rect, viewport: Size): Rect {
 	return {
-		x: Math.min(Math.max(rect.x, 0), viewport.width - width),
-		y: Math.min(Math.max(rect.y, 0), viewport.height - height),
-		width,
-		height
+		...rect,
+		x: Math.max(0, Math.min(rect.x, viewport.width - rect.width)),
+		y: Math.max(0, Math.min(rect.y, viewport.height - rect.height))
 	};
 }

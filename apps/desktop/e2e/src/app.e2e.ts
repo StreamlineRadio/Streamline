@@ -30,7 +30,9 @@ describe('the real app', () => {
 	});
 
 	it('shows the shell in the main window', async () => {
-		await waitUntil('the heading', async () => (await app.ui.text('h1')) === 'Streamline');
+		await waitUntil('the menu bar', async () =>
+			(await app.ui.text('[role="menubar"]')).includes('Help')
+		);
 	});
 
 	it('sizes an icon under the release CSP, which refuses injected styles', async () => {

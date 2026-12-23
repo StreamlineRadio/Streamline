@@ -11,7 +11,7 @@ const SHELL_TIMEOUT_MS = 30_000;
 const PUBLISHES_DURING_STALL = 3;
 /** Well inside the stall: three publishes take about 3 s, and a stalled sampler would take the whole stall. */
 const PUBLISHES_TIMEOUT_MS = 6_000;
-const HEADING_TIMEOUT_MS = 2_000;
+const MENU_BAR_TIMEOUT_MS = 2_000;
 
 /** A WebDriver call that waits for a stalled thread would take its own 60 s to fail. */
 const within = async <T>(promise: Promise<T>, timeoutMs: number, what: string): Promise<T> => {
@@ -50,8 +50,8 @@ describe('the app under fault injection', () => {
 			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null' } });
 			probe = await DevInspect.connect(app.dataDir);
 			await waitUntil(
-				'the heading',
-				async () => (await app.ui.text('h1')) === 'Streamline',
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
 		},
@@ -89,7 +89,10 @@ describe('the app under fault injection', () => {
 			});
 
 		await waitForPublishes(probe);
-		assert.equal(await within(app.ui.text('h1'), HEADING_TIMEOUT_MS, 'the window'), 'Streamline');
+		assert.equal(
+			await within(app.ui.text('[role="menubar"]'), MENU_BAR_TIMEOUT_MS, 'the window'),
+			'Settings View Help'
+		);
 
 		assert.equal(answered, false, 'the DB writer was not stalled');
 		await change;

@@ -4,6 +4,7 @@ import { toStore } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
 import { RESIZE_MARGIN } from './geometry';
+import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { WindowGestures } from './interact-window';
 import WindowManager from './WindowManager.svelte';
 import type { WindowSettings } from './window-settings';
@@ -108,6 +109,7 @@ describe('WindowManager', () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
+		overwriteGetLocale(() => 'en');
 	});
 
 	describe('showing the windows', () => {
@@ -117,6 +119,22 @@ describe('WindowManager', () => {
 
 			expect(await windowTitled('Window a')).toHaveTextContent('Window a');
 			expect(await windowTitled('Window b')).toHaveTextContent('Window b');
+		});
+
+		it('shows the name of the module, in the language of the app, for a window with no title', async () => {
+			activeLayout(
+				instance('a', { moduleId: 'library', title: '' }),
+				instance('b', { moduleId: 'deck', title: 'Studio deck' })
+			);
+			const english = render(WindowManager);
+
+			expect(await windowTitled('Library')).toHaveTextContent('Library');
+			english.unmount();
+			overwriteGetLocale(() => 'nl');
+			render(WindowManager);
+
+			expect(await windowTitled('Bibliotheek')).toHaveTextContent('Bibliotheek');
+			expect(await windowTitled('Studio deck')).toHaveTextContent('Studio deck');
 		});
 
 		it('shows no window on a first run, when there is no active layout', async () => {
@@ -162,29 +180,57 @@ describe('WindowManager', () => {
 			expect(await windowTitled('Window b')).toHaveStyle({ zIndex: '1' });
 		});
 
-		it('keeps a window that was saved outside the viewport inside it', async () => {
+		it('leaves a window that was saved outside the viewport where it was saved', async () => {
 			activeLayout(instance('a', { x: 900, y: 500 }));
 			render(WindowManager);
 
-			expect(await windowTitled('Window a')).toHaveStyle({ left: '700px', top: '400px' });
+			expect(await windowTitled('Window a')).toHaveStyle({
+				left: '900px',
+				top: '500px',
+				width: '300px',
+				height: '200px'
+			});
 		});
 
-		it('pulls windows back inside when the viewport shrinks and puts them back when it grows', async () => {
+		it('keeps the windows where they are, as big as they are, when the viewport shrinks and grows', async () => {
 			activeLayout(instance('a', { x: 600, y: 300 }));
 			const { container } = render(WindowManager);
 			const windowElement = await windowTitled('Window a');
 			const workspace = container.firstElementChild as Element;
-			expect(windowElement).toHaveStyle({ left: '600px', top: '300px' });
+			const place = { left: '600px', top: '300px', width: '300px', height: '200px' };
+			expect(windowElement).toHaveStyle(place);
 
 			resizeViewport(workspace, 800, 400);
 			await tick();
 
-			expect(windowElement).toHaveStyle({ left: '500px', top: '200px' });
+			expect(windowElement).toHaveStyle(place);
 
 			resizeViewport(workspace, 1000, 600);
 			await tick();
 
-			expect(windowElement).toHaveStyle({ left: '600px', top: '300px' });
+			expect(windowElement).toHaveStyle(place);
+		});
+
+		it('saves nothing when the viewport changes', async () => {
+			activeLayout(instance('a', { x: 600, y: 300 }));
+			const { container } = render(WindowManager);
+			await windowTitled('Window a');
+			const workspace = container.firstElementChild as Element;
+
+			resizeViewport(workspace, 800, 400);
+			await tick();
+			resizeViewport(workspace, 1000, 600);
+			await tick();
+
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+
+		it('cuts off what falls outside the workspace, with no scrollbar', async () => {
+			activeLayout(instance('a', { x: 900, y: 500 }));
+			const { container } = render(WindowManager);
+			await windowTitled('Window a');
+
+			expect(container.firstElementChild).toHaveClass('overflow-hidden');
 		});
 
 		it('puts the module content in the window', async () => {
@@ -267,15 +313,52 @@ describe('WindowManager', () => {
 			});
 		});
 
-		it('does not let a drag take the window out of the viewport', async () => {
-			activeLayout(instance('a'));
-			render(WindowManager);
+		it('moves a window that sticks out of the viewport along with the pointer, from where it is', async () => {
+			activeLayout(instance('a', { x: 900, y: 500 }));
+			render(WindowManager, { snapWindows: false });
 			const gestures = await gesturesOf('Window a');
 
-			gestures.onMove(5000, -5000, false);
+			gestures.onMove(-10, -5, false);
 			await tick();
 
-			expect(await windowTitled('Window a')).toHaveStyle({ left: '700px', top: '0px' });
+			expect(await windowTitled('Window a')).toHaveStyle({ left: '890px', top: '495px' });
+		});
+	});
+
+	describe('bringing the windows into view', () => {
+		it('moves the windows whose title bar is outside the viewport back inside, and saves where they went', async () => {
+			activeLayout(
+				instance('lost', { x: 600, y: 300, zIndex: 1 }),
+				instance('found', { x: 100, y: 50, zIndex: 2 })
+			);
+			const { container, component } = render(WindowManager);
+			await windowTitled('Window lost');
+			resizeViewport(container.firstElementChild as Element, 500, 280);
+			await tick();
+
+			component.bringWindowsIntoView();
+			await tick();
+
+			expect(await windowTitled('Window lost')).toHaveStyle({ left: '200px', top: '80px' });
+			expect(await windowTitled('Window found')).toHaveStyle({ left: '100px', top: '50px' });
+			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('lost', {
+				x: 200,
+				y: 80,
+				width: 300,
+				height: 200
+			});
+		});
+
+		it('does nothing when every window can be reached', async () => {
+			activeLayout(instance('a'), instance('b', { x: 400, y: 300, zIndex: 2 }));
+			const { component } = render(WindowManager);
+			await windowTitled('Window a');
+
+			component.bringWindowsIntoView();
+			await tick();
+
+			expect(await windowTitled('Window b')).toHaveStyle({ left: '400px', top: '300px' });
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
 		});
 	});
 

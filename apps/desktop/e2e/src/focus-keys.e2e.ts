@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 /** The values WebDriver gives these keys. */
-const KEYS = { space: '\uE00D', f5: '\uE035' };
-const SNAP_SWITCH = 'input[role="switch"]';
+const KEYS = { space: '\uE00D', f5: '\uE035', escape: '\uE00C' };
+const VIEW_MENU = '[data-testid="menu-view"]';
+const SNAP_ITEM = '[data-testid="menu-view-snap-windows"]';
 const DIALOG_INPUT = '[role="dialog"] input[type="text"]';
 
 interface KeyDown {
@@ -41,15 +43,12 @@ describe('the keys the app captures', () => {
 			label
 		);
 
-	const focus = (selector: string) =>
-		run(`document.querySelector(arguments[0]).focus(); return null;`, selector);
-
 	before(
 		async () => {
 			app = await startApp();
 			await waitUntil(
-				'the heading',
-				async () => (await app.ui.text('h1')) === 'Streamline',
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
 			await app.inspect.call('rpc', {
@@ -78,8 +77,9 @@ describe('the keys the app captures', () => {
 					}
 				}
 			});
-			await run('location.reload(); return null;');
+			await app.ui.reload();
 			await waitUntil('the encoders window', () => hasButton('Add encoder'), SHELL_TIMEOUT_MS);
+			await ignoreFocusLossOfTheSystem(app);
 			await run(
 				`window.__keyDowns = [];
 				window.addEventListener('keydown', (event) => {
@@ -97,23 +97,37 @@ describe('the keys the app captures', () => {
 		await app?.stop();
 	});
 
-	it('keeps Space and F5 from the page, so a switch with the focus does not flip and the page does not reload', async () => {
-		await focus(SNAP_SWITCH);
-		const wasChecked = await run<boolean>(
-			`return document.querySelector(arguments[0]).checked;`,
-			SNAP_SWITCH
+	it('keeps Space and F5 from the page, so a menu entry with the focus does not choose and the page does not reload', async () => {
+		await app.ui.click(VIEW_MENU);
+		await waitUntil('the menu entry to have the focus', () =>
+			run<boolean>(
+				`return document.activeElement === document.querySelector(arguments[0]);`,
+				SNAP_ITEM
+			)
+		);
+		const wasChecked = await run<string>(
+			`return document.querySelector(arguments[0]).getAttribute('aria-checked');`,
+			SNAP_ITEM
 		);
 
-		await app.ui.type(SNAP_SWITCH, KEYS.space);
-		await app.ui.type(SNAP_SWITCH, KEYS.f5);
+		await app.ui.typeInFocused(KEYS.space);
+		await app.ui.typeInFocused(KEYS.f5);
 
 		assert.deepEqual(await takeKeyDowns(), [
 			{ code: 'Space', prevented: true },
 			{ code: 'F5', prevented: true }
 		]);
 		assert.equal(
-			await run<boolean>(`return document.querySelector(arguments[0]).checked;`, SNAP_SWITCH),
-			wasChecked
+			await run<string>(
+				`return document.querySelector(arguments[0])?.getAttribute('aria-checked') ?? null;`,
+				SNAP_ITEM
+			),
+			wasChecked,
+			'the menu is still open, and Snap windows is as it was'
+		);
+		await app.ui.typeInFocused(KEYS.escape);
+		await waitUntil('the menu to close', () =>
+			run<boolean>(`return document.querySelector('[role="menu"]') === null;`)
 		);
 	});
 

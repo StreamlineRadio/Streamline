@@ -25,8 +25,7 @@ use crate::support::{
     mp3_codec, spawn_stream, statuses, times_in,
 };
 
-/// `dev/docker-compose.test.yml` limits the server to 2 sources, and Icecast may free a source a
-/// moment after it hangs up. Tests that put sources on it take turns.
+/// Tests that put sources on the server take turns, so there is room for what else streams to it.
 static SOURCES: Mutex<()> = Mutex::const_new(());
 
 fn mount(name: &str) -> String {

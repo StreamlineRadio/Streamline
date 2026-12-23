@@ -12,7 +12,7 @@ describe('isReachable', () => {
 		expect(isReachable({ x: 900, y: 500, width: 300, height: 200 }, viewport)).toBe(true);
 		expect(isReachable({ x: -250, y: 50, width: 300, height: 200 }, viewport)).toBe(true);
 		expect(isReachable({ x: 100, y: 580, width: 300, height: 200 }, viewport)).toBe(true);
-		expect(isReachable({ x: 100, y: -16, width: 300, height: 200 }, viewport)).toBe(true);
+		expect(isReachable({ x: 100, y: -17, width: 300, height: 200 }, viewport)).toBe(true);
 	});
 
 	it('is false for a window right of the viewport, with no title bar showing', () => {

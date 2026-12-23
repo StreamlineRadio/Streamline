@@ -1,20 +1,25 @@
 import type { ShowToast } from '@streamline/components';
-import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { createRawSnippet, tick } from 'svelte';
 import { toStore } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
+import { RESIZE_MARGIN } from './geometry';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { WindowGestures } from './interact-window';
 import WindowManager from './WindowManager.svelte';
+import type { WindowSettings } from './window-settings';
 
-const { layoutActive, layoutUpdateInstance, gesturesByElement } = vi.hoisted(() => ({
+const { layoutActive, layoutUpdateInstance, settingsSet, gesturesByElement } = vi.hoisted(() => ({
 	layoutActive: vi.fn(),
 	layoutUpdateInstance: vi.fn(),
+	settingsSet: vi.fn(),
 	gesturesByElement: new Map<HTMLElement, WindowGestures>()
 }));
 
-vi.mock('../lib/bindings', () => ({ commands: { layoutActive, layoutUpdateInstance } }));
+vi.mock('../lib/bindings', () => ({
+	commands: { layoutActive, layoutUpdateInstance, settingsSet }
+}));
 
 vi.mock('./interact-window', () => ({
 	interactWindow: (gestures: WindowGestures) => (element: HTMLElement) => {
@@ -91,6 +96,8 @@ describe('WindowManager', () => {
 		layoutActive.mockReset();
 		layoutUpdateInstance.mockReset();
 		layoutUpdateInstance.mockResolvedValue(undefined);
+		settingsSet.mockReset();
+		settingsSet.mockResolvedValue(null);
 		gesturesByElement.clear();
 		resizeObservations.length = 0;
 		viewport.width = 1000;
@@ -273,7 +280,9 @@ describe('WindowManager', () => {
 			const layer = screen.getByRole('alert').closest('[data-module-toasts]')!;
 			const contentArea = layer.parentElement!;
 			expect(contentArea).toHaveClass('relative');
-			expect(contentArea.previousElementSibling).toHaveAttribute('data-drag-handle');
+			expect(contentArea.previousElementSibling).toContainElement(
+				screen.getByText('Window a').closest<HTMLElement>('[data-drag-handle]')
+			);
 			expect(contentArea).toContainElement(screen.getByRole('button', { name: 'Warn a' }));
 			expect(layer).toHaveClass('absolute', 'inset-0');
 		});
@@ -606,6 +615,628 @@ describe('WindowManager', () => {
 
 			expect(await windowTitled('Window a')).toHaveAttribute('data-front');
 			expect(await windowTitled('Window b')).not.toHaveAttribute('data-front');
+		});
+	});
+
+	describe('settings', () => {
+		const askBeforeRemoving = {
+			key: 'askBeforeRemoving',
+			label: 'Ask before removing',
+			value: true
+		};
+		const showTips = { key: 'showTips', label: 'Show tips', value: false };
+		const ownSettings: WindowSettings = {
+			singleton: false,
+			settings: [askBeforeRemoving, showTips]
+		};
+		const settingsOfLibraries = (moduleWindow: ModuleInstance) =>
+			moduleWindow.moduleId === 'library' ? ownSettings : undefined;
+
+		const gearOf = async (title: string) =>
+			within(await windowTitled(title)).getByRole('button', { name: 'Settings' });
+
+		const openSettingsOf = async (title: string) => {
+			await fireEvent.click(await gearOf(title));
+			return screen.getByRole('dialog', { name: 'Settings' });
+		};
+
+		const savedSettings = (instanceId: string) => {
+			const call = layoutUpdateInstance.mock.calls
+				.filter(([calledId, patch]) => calledId === instanceId && 'settingsJson' in patch)
+				.at(-1);
+			return call ? JSON.parse(call[1].settingsJson) : undefined;
+		};
+
+		const settingsCalls = () =>
+			layoutUpdateInstance.mock.calls.filter(([, patch]) => 'settingsJson' in patch);
+
+		describe('the gear', () => {
+			it('shows a gear in the title bar of a window that has settings', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+
+				expect(await gearOf('Window a')).toBeInTheDocument();
+			});
+
+			it('shows no gear when the app gives no settings at all', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager);
+				await windowTitled('Window a');
+
+				expect(screen.queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument();
+			});
+
+			it('shows no gear in a window of a module without settings', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }), instance('b', { moduleId: 'deck' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+
+				expect(await gearOf('Window a')).toBeInTheDocument();
+				expect(
+					within(await windowTitled('Window b')).queryByRole('button', { name: 'Settings' })
+				).not.toBeInTheDocument();
+			});
+
+			it('shows no gear for a module whose list of settings is empty', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: () => ({ singleton: false, settings: [] }) });
+				await windowTitled('Window a');
+
+				expect(screen.queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument();
+			});
+
+			it('keeps the gear out of the part of the title bar that drags the window', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+
+				const gear = await gearOf('Window a');
+
+				expect(gear.closest('[data-drag-handle]')).toBeNull();
+				expect(screen.getByText('Window a').closest('[data-drag-handle]')).not.toBeNull();
+			});
+
+			it('keeps the gear clear of the margin at the right edge where a resize starts', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+
+				const holder = (await gearOf('Window a')).parentElement;
+
+				const [, spacingSteps] = /(?:^|\s)pr-(\d+)(?:\s|$)/.exec(holder?.className ?? '') ?? [];
+				const windowBorder = 1;
+				const tailwindSpacingStep = 4;
+				expect(windowBorder + Number(spacingSteps) * tailwindSpacingStep).toBeGreaterThanOrEqual(
+					RESIZE_MARGIN
+				);
+			});
+
+			it('lets a click on the gear neither move nor save the window', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+
+				await fireEvent.click(await gearOf('Window a'));
+
+				expect(await windowTitled('Window a')).toHaveStyle({ left: '100px', top: '50px' });
+				expect(layoutUpdateInstance).not.toHaveBeenCalled();
+			});
+
+			it('gives the title bar the same height with and without the gear, and keeps the title at the left', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }), instance('b', { moduleId: 'deck' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+
+				const titleBarOf = async (title: string) =>
+					(await windowTitled(title)).querySelector('[data-drag-handle]')?.parentElement;
+				const withGear = await titleBarOf('Window a');
+				const withoutGear = await titleBarOf('Window b');
+
+				expect(withGear).toHaveClass('h-8');
+				expect(withoutGear).toHaveClass('h-8');
+				expect(withGear?.firstElementChild).toHaveAttribute('data-drag-handle');
+				expect(withoutGear?.firstElementChild).toHaveAttribute('data-drag-handle');
+			});
+
+			it('shows the gear in a window at the smallest size, and opens the dialog from it', async () => {
+				activeLayout(instance('a', { moduleId: 'library', width: 200, height: 150 }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+
+				const dialog = await openSettingsOf('Window a');
+
+				expect(dialog).toBeVisible();
+				expect(dialog).toHaveTextContent('Ask before removing');
+			});
+		});
+
+		describe('the dialog', () => {
+			it('opens over the whole app, outside the window, so a small window does not clip it', async () => {
+				activeLayout(instance('a', { moduleId: 'library', width: 200, height: 150 }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+
+				const dialog = await openSettingsOf('Window a');
+
+				expect(dialog.closest('section')).toBeNull();
+				expect(dialog.closest('[data-modal]')).toHaveClass('fixed', 'inset-0', 'items-center');
+			});
+
+			it('names the window it was opened from', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library' }),
+					instance('b', { moduleId: 'library' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+
+				expect(await openSettingsOf('Window b')).toHaveTextContent('Window b');
+			});
+
+			it('closes with the close button, and puts focus back on the gear', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				const gear = await gearOf('Window a');
+				await openSettingsOf('Window a');
+
+				await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+				expect(gear).toHaveFocus();
+			});
+
+			it('closes with Escape, and puts focus back on the gear', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				const gear = await gearOf('Window a');
+				await openSettingsOf('Window a');
+
+				await fireEvent.keyDown(window, { key: 'Escape' });
+
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+				expect(gear).toHaveFocus();
+			});
+
+			it('puts focus back on the gear of the window it was opened from', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library' }),
+					instance('b', { moduleId: 'library' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				const gearOfB = await gearOf('Window b');
+				await openSettingsOf('Window b');
+
+				await fireEvent.keyDown(window, { key: 'Escape' });
+
+				expect(gearOfB).toHaveFocus();
+			});
+
+			it('closes when the module has no settings any more', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				const { rerender } = render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+
+				await rerender({ windowSettings: () => undefined });
+
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			});
+		});
+
+		describe('the settings of a window of its own', () => {
+			it('shows each switch as the window saved it, and the standard value for the rest', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library', settingsJson: '{"askBeforeRemoving":false}' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+
+				expect(screen.getByRole('switch', { name: 'Ask before removing' })).not.toBeChecked();
+				expect(screen.getByRole('switch', { name: 'Show tips' })).not.toBeChecked();
+			});
+
+			it('starts a new window with the standard settings, not those of another window', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library', settingsJson: '{"askBeforeRemoving":false}' }),
+					instance('b', { moduleId: 'library' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window b');
+
+				expect(screen.getByRole('switch', { name: 'Ask before removing' })).toBeChecked();
+			});
+
+			it('saves a change in the window it was made in, and in no other window', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library' }),
+					instance('b', { moduleId: 'library' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+
+				await fireEvent.click(screen.getByRole('switch', { name: 'Show tips' }));
+
+				expect(savedSettings('a')).toEqual({ showTips: true });
+				expect(settingsCalls()).toHaveLength(1);
+				expect(settingsSet).not.toHaveBeenCalled();
+			});
+
+			it('keeps what the window saved besides the setting, such as its open folder', async () => {
+				activeLayout(instance('a', { moduleId: 'library', settingsJson: '{"folderId":"pop"}' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+
+				await fireEvent.click(screen.getByRole('switch', { name: 'Show tips' }));
+
+				expect(savedSettings('a')).toEqual({ folderId: 'pop', showTips: true });
+			});
+
+			it('ends with the switch, the window and the disk saying the same after two saves in a row fail', async () => {
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				activeLayout(
+					instance('a', { moduleId: 'library', settingsJson: '{"askBeforeRemoving":false}' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+				let failFirstSave: () => void = () => {};
+				layoutUpdateInstance.mockImplementationOnce(
+					() =>
+						new Promise<void>(
+							(_resolve, reject) => (failFirstSave = () => reject(new Error('no IPC')))
+						)
+				);
+				layoutUpdateInstance.mockRejectedValueOnce(new Error('no IPC'));
+				const askSwitch = screen.getByRole('switch', { name: 'Ask before removing' });
+
+				await fireEvent.click(askSwitch);
+				await fireEvent.click(askSwitch);
+				failFirstSave();
+				await waitFor(() => expect(layoutUpdateInstance).toHaveBeenCalledTimes(2));
+				await new Promise((resolve) => setTimeout(resolve, 0));
+
+				expect(askSwitch).not.toBeChecked();
+				expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting");
+				expect(JSON.parse(layoutUpdateInstance.mock.calls[1][1].settingsJson)).toEqual({
+					askBeforeRemoving: false
+				});
+			});
+
+			it('puts the switch back and says so when the save fails', async () => {
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+				layoutUpdateInstance.mockRejectedValue(new Error('no IPC'));
+
+				await fireEvent.click(screen.getByRole('switch', { name: 'Show tips' }));
+
+				await waitFor(() =>
+					expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting")
+				);
+				expect(screen.getByRole('switch', { name: 'Show tips' })).not.toBeChecked();
+			});
+		});
+
+		describe('the settings of a singleton', () => {
+			const singletonSettings: WindowSettings = {
+				singleton: true,
+				settings: [{ key: 'ui.snapWindows', label: 'Snap windows', value: true }]
+			};
+
+			it('saves a change once for the module, through the app settings, and not in the window', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library' }),
+					instance('b', { moduleId: 'library' })
+				);
+				render(WindowManager, { windowSettings: () => singletonSettings });
+				await openSettingsOf('Window a');
+
+				await fireEvent.click(screen.getByRole('switch', { name: 'Snap windows' }));
+
+				expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.snapWindows', false);
+				expect(settingsCalls()).toHaveLength(0);
+			});
+
+			it('shows the value the app gives, whatever the window saved', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library', settingsJson: '{"ui.snapWindows":false}' })
+				);
+				render(WindowManager, { windowSettings: () => singletonSettings });
+				await openSettingsOf('Window a');
+
+				expect(screen.getByRole('switch', { name: 'Snap windows' })).toBeChecked();
+			});
+
+			it('follows the app when the value changes while the dialog is open', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				const { rerender } = render(WindowManager, { windowSettings: () => singletonSettings });
+				await openSettingsOf('Window a');
+
+				await rerender({
+					windowSettings: () => ({
+						singleton: true,
+						settings: [{ key: 'ui.snapWindows', label: 'Snap windows', value: false }]
+					})
+				});
+
+				expect(screen.getByRole('switch', { name: 'Snap windows' })).not.toBeChecked();
+			});
+
+			it('puts the switch back and says so when the save fails', async () => {
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				settingsSet.mockRejectedValue(new Error('no IPC'));
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: () => singletonSettings });
+				await openSettingsOf('Window a');
+
+				await fireEvent.click(screen.getByRole('switch', { name: 'Snap windows' }));
+
+				await waitFor(() =>
+					expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting")
+				);
+				expect(screen.getByRole('switch', { name: 'Snap windows' })).toBeChecked();
+			});
+
+			it('sends two quick toggles of a setting to Rust one at a time, in the order of the clicks', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: () => singletonSettings });
+				await openSettingsOf('Window a');
+				let answerFirstSave: () => void = () => {};
+				settingsSet.mockImplementationOnce(
+					() => new Promise((resolve) => (answerFirstSave = () => resolve(null)))
+				);
+				const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
+
+				await fireEvent.click(snapSwitch);
+				await fireEvent.click(snapSwitch);
+
+				expect(settingsSet).toHaveBeenCalledTimes(1);
+				expect(snapSwitch).toBeChecked();
+
+				answerFirstSave();
+				await waitFor(() => expect(settingsSet).toHaveBeenCalledTimes(2));
+
+				expect(settingsSet.mock.calls).toEqual([
+					['ui.snapWindows', false],
+					['ui.snapWindows', true]
+				]);
+				expect(snapSwitch).toBeChecked();
+			});
+
+			it('shows the last choice while the app still tells the value of an earlier save', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				const settingsOf = (value: boolean): WindowSettings => ({
+					singleton: true,
+					settings: [{ key: 'ui.snapWindows', label: 'Snap windows', value }]
+				});
+				const { rerender } = render(WindowManager, { windowSettings: () => settingsOf(true) });
+				await openSettingsOf('Window a');
+				let answerSecondSave: () => void = () => {};
+				settingsSet.mockResolvedValueOnce(null);
+				settingsSet.mockImplementationOnce(
+					() => new Promise((resolve) => (answerSecondSave = () => resolve(null)))
+				);
+				const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
+
+				await fireEvent.click(snapSwitch);
+				await fireEvent.click(snapSwitch);
+				await rerender({ windowSettings: () => settingsOf(false) });
+
+				expect(snapSwitch).toBeChecked();
+
+				answerSecondSave();
+				await rerender({ windowSettings: () => settingsOf(true) });
+				await new Promise((resolve) => setTimeout(resolve, 0));
+
+				expect(snapSwitch).toBeChecked();
+			});
+
+			it('keeps the switch where the last click put it while earlier saves fail, and puts the app value back when the last one fails', async () => {
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				activeLayout(instance('a', { moduleId: 'library' }));
+				render(WindowManager, { windowSettings: () => singletonSettings });
+				await openSettingsOf('Window a');
+				const failures: Array<() => void> = [];
+				for (let heldSave = 0; heldSave < 2; heldSave++) {
+					settingsSet.mockImplementationOnce(
+						() =>
+							new Promise((_resolve, reject) => failures.push(() => reject(new Error('no IPC'))))
+					);
+				}
+				settingsSet.mockRejectedValueOnce(new Error('no IPC'));
+				const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
+
+				await fireEvent.click(snapSwitch);
+				await fireEvent.click(snapSwitch);
+				await fireEvent.click(snapSwitch);
+				failures[0]();
+				await waitFor(() => expect(settingsSet).toHaveBeenCalledTimes(2));
+				await new Promise((resolve) => setTimeout(resolve, 0));
+
+				expect(snapSwitch).not.toBeChecked();
+
+				failures[1]();
+				await waitFor(() => expect(settingsSet).toHaveBeenCalledTimes(3));
+				await new Promise((resolve) => setTimeout(resolve, 0));
+
+				expect(snapSwitch).toBeChecked();
+				expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting");
+			});
+
+			it('forgets what was chosen when the dialog is opened again, so a change made elsewhere shows', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }));
+				const settingsOf = (value: boolean): WindowSettings => ({
+					singleton: true,
+					settings: [{ key: 'ui.snapWindows', label: 'Snap windows', value }]
+				});
+				const { rerender } = render(WindowManager, { windowSettings: () => settingsOf(true) });
+				await openSettingsOf('Window a');
+				await fireEvent.click(screen.getByRole('switch', { name: 'Snap windows' }));
+				await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+
+				await rerender({ windowSettings: () => settingsOf(true) });
+				await openSettingsOf('Window a');
+
+				expect(screen.getByRole('switch', { name: 'Snap windows' })).toBeChecked();
+			});
+
+			it('shows no apply buttons, also with several windows', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library' }),
+					instance('b', { moduleId: 'library' })
+				);
+				render(WindowManager, { windowSettings: () => singletonSettings });
+				await openSettingsOf('Window a');
+
+				expect(screen.queryByRole('button', { name: /apply/i })).not.toBeInTheDocument();
+			});
+		});
+
+		describe('applying to the windows of the same type', () => {
+			it('shows no apply buttons for the only window of its type', async () => {
+				activeLayout(instance('a', { moduleId: 'library' }), instance('b', { moduleId: 'deck' }));
+				render(WindowManager, {
+					windowSettings: () => ownSettings
+				});
+				await openSettingsOf('Window a');
+
+				expect(screen.queryByRole('button', { name: /apply/i })).not.toBeInTheDocument();
+			});
+
+			it('shows the apply buttons when another window of the type is open', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library' }),
+					instance('b', { moduleId: 'library' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+
+				expect(
+					screen.getAllByRole('button', { name: 'Apply to all windows of this type' })
+				).toHaveLength(2);
+				expect(
+					screen.getByRole('button', { name: 'Apply all settings to all windows of this type' })
+				).toBeInTheDocument();
+			});
+
+			it('applies one setting to the other windows of the type and to no others', async () => {
+				const sameTypeSettings = (moduleWindow: ModuleInstance) =>
+					moduleWindow.moduleId === 'library' || moduleWindow.moduleId === 'queue'
+						? ownSettings
+						: undefined;
+				activeLayout(
+					instance('a', { moduleId: 'library', settingsJson: '{"askBeforeRemoving":false}' }),
+					instance('b', { moduleId: 'library' }),
+					instance('c', { moduleId: 'library' }),
+					instance('d', { moduleId: 'queue' }),
+					instance('e', { moduleId: 'deck' })
+				);
+				render(WindowManager, { windowSettings: sameTypeSettings });
+				await openSettingsOf('Window a');
+				const [applyAskBeforeRemoving] = screen.getAllByRole('button', {
+					name: 'Apply to all windows of this type'
+				});
+
+				await fireEvent.click(applyAskBeforeRemoving);
+
+				expect(savedSettings('b')).toEqual({ askBeforeRemoving: false });
+				expect(savedSettings('c')).toEqual({ askBeforeRemoving: false });
+				expect(settingsCalls().map(([instanceId]) => instanceId)).toEqual(['b', 'c']);
+			});
+
+			it('applies every setting of the window, also those it only has as the standard', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library', settingsJson: '{"showTips":true}' }),
+					instance('b', { moduleId: 'library', settingsJson: '{"askBeforeRemoving":false}' }),
+					instance('c', { moduleId: 'deck' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+
+				await fireEvent.click(
+					screen.getByRole('button', { name: 'Apply all settings to all windows of this type' })
+				);
+
+				expect(savedSettings('b')).toEqual({ askBeforeRemoving: true, showTips: true });
+				expect(settingsCalls().map(([instanceId]) => instanceId)).toEqual(['b']);
+			});
+
+			it('keeps what each window shows, such as its open folder', async () => {
+				activeLayout(
+					instance('a', {
+						moduleId: 'library',
+						settingsJson: '{"folderId":"pop","showTips":true}'
+					}),
+					instance('b', { moduleId: 'library', settingsJson: '{"folderId":"rock","search":"x"}' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+
+				await fireEvent.click(
+					screen.getByRole('button', { name: 'Apply all settings to all windows of this type' })
+				);
+
+				expect(savedSettings('b')).toEqual({
+					folderId: 'rock',
+					search: 'x',
+					askBeforeRemoving: true,
+					showTips: true
+				});
+			});
+
+			it('leaves the window it was opened from alone', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library' }),
+					instance('b', { moduleId: 'library' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+
+				await fireEvent.click(
+					screen.getByRole('button', { name: 'Apply all settings to all windows of this type' })
+				);
+
+				expect(savedSettings('a')).toBeUndefined();
+			});
+
+			it('applies what the switch shows, also while an earlier save of it waits for its answer', async () => {
+				activeLayout(
+					instance('a', { moduleId: 'library' }),
+					instance('b', { moduleId: 'library' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+				let answerFirstSave: () => void = () => {};
+				layoutUpdateInstance.mockImplementationOnce(
+					() => new Promise<void>((resolve) => (answerFirstSave = resolve))
+				);
+				const askSwitch = screen.getByRole('switch', { name: 'Ask before removing' });
+
+				await fireEvent.click(askSwitch);
+				await fireEvent.click(askSwitch);
+				expect(askSwitch).toBeChecked();
+				const [applyAskBeforeRemoving] = screen.getAllByRole('button', {
+					name: 'Apply to all windows of this type'
+				});
+				await fireEvent.click(applyAskBeforeRemoving);
+				answerFirstSave();
+
+				await waitFor(() => expect(savedSettings('b')).toEqual({ askBeforeRemoving: true }));
+				await waitFor(() => expect(savedSettings('a')).toEqual({ askBeforeRemoving: true }));
+			});
+
+			it('says so when a window cannot be saved, and puts its settings back', async () => {
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				activeLayout(
+					instance('a', { moduleId: 'library' }),
+					instance('b', { moduleId: 'library' })
+				);
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+				layoutUpdateInstance.mockRejectedValue(new Error('no IPC'));
+
+				await fireEvent.click(
+					screen.getByRole('button', { name: 'Apply all settings to all windows of this type' })
+				);
+
+				await waitFor(() =>
+					expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting")
+				);
+				await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+				await openSettingsOf('Window b');
+				expect(screen.getByRole('switch', { name: 'Ask before removing' })).toBeChecked();
+			});
 		});
 	});
 

@@ -600,6 +600,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_deck_whose_window_gets_another_title_plays_on_and_takes_its_new_place_for_the_library() {
+        let rig = Rig::new();
+        rig.save(&[("deck-a", "A"), ("deck-b", "B"), ("deck-c", "C")])
+            .unwrap();
+        rig.play_long_song("deck-a", "stays");
+        let before = rig.state("deck-a");
+        let song = rig.add_song(&fixture("wav.wav"), "Song");
+
+        rig.save(&[("deck-a", "Studio"), ("deck-b", "Jingles"), ("deck-c", "C")])
+            .unwrap();
+        rig.load_from_library(&song).unwrap();
+
+        rig.wait_until_loaded("deck-c", "Song");
+        assert_eq!(rig.state("deck-b")["currentSong"], Value::Null);
+        let position = rig.position("deck-a");
+        let after = rig.wait_for("deck-a", "A to play on", |state| {
+            state["position"].as_f64() > Some(position + 0.05)
+        });
+        assert_eq!(after["loadId"], before["loadId"]);
+        assert_eq!(after["meter"], before["meter"]);
+    }
+
+    #[test]
     fn a_failed_save_keeps_the_decks_of_the_layout_that_is_active() {
         let rig = Rig::new();
         rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
@@ -818,65 +841,133 @@ pub(crate) mod tests {
         }
     }
 
-    /// Opens of `hung.wav` wait until the test ends, like reads at a share that doesn't answer,
-    /// which no load can stop. Once `limit_passed` is set, every load hits its limit at once.
+    /// Reads that hang like those at a share that doesn't answer, which no load can stop.
     mod hanging_reads {
         use super::*;
 
         const MAX_HANGING_READS: usize = 64;
 
-        #[test]
-        fn a_deck_at_its_limit_refuses_loads_and_names_itself_while_the_other_still_loads() {
-            let (release, hold) = mpsc::channel::<()>();
-            let hold = Arc::new(Mutex::new(hold));
-            let limit_passed = Arc::new(AtomicBool::new(false));
-            let readings = Arc::new(AtomicU32::new(0));
-            let start = Instant::now();
-            let clock: Clock = Arc::new({
-                let limit_passed = Arc::clone(&limit_passed);
-                move || match limit_passed.load(Ordering::Relaxed) {
-                    true => {
-                        start + Duration::from_secs(10) * readings.fetch_add(1, Ordering::Relaxed)
+        /// Decks A and B. Opens of `hung.wav` wait until `release` is dropped. Once `limit_passed`
+        /// is set, every load hits its limit at once.
+        struct HangingRig {
+            rig: Rig,
+            hung: PathBuf,
+            limit_passed: Arc<AtomicBool>,
+            release: mpsc::Sender<()>,
+        }
+
+        impl HangingRig {
+            fn new() -> Self {
+                let (release, hold) = mpsc::channel::<()>();
+                let hold = Arc::new(Mutex::new(hold));
+                let limit_passed = Arc::new(AtomicBool::new(false));
+                let readings = Arc::new(AtomicU32::new(0));
+                let start = Instant::now();
+                let clock: Clock = Arc::new({
+                    let limit_passed = Arc::clone(&limit_passed);
+                    move || match limit_passed.load(Ordering::Relaxed) {
+                        true => {
+                            start
+                                + Duration::from_secs(10) * readings.fetch_add(1, Ordering::Relaxed)
+                        }
+                        false => start,
                     }
-                    false => start,
+                });
+                let read_gate = Arc::new(ReadGate::new());
+                let rig = Rig::with_new_deck(move || {
+                    let hold = Arc::clone(&hold);
+                    Deck::with_open_hook(Arc::clone(&read_gate), Arc::clone(&clock), move |path| {
+                        if path.ends_with("hung.wav") {
+                            let _ = hold.lock().unwrap().recv();
+                        }
+                    })
+                });
+                rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+                let hung = rig.directory.path().join("hung.wav");
+                std::fs::copy(fixture("wav.wav"), &hung).unwrap();
+                Self {
+                    rig,
+                    hung,
+                    limit_passed,
+                    release,
                 }
-            });
-            let read_gate = Arc::new(ReadGate::new());
-            let rig = Rig::with_new_deck(move || {
-                let hold = Arc::clone(&hold);
-                Deck::with_open_hook(Arc::clone(&read_gate), Arc::clone(&clock), move |path| {
-                    if path.ends_with("hung.wav") {
-                        let _ = hold.lock().unwrap().recv();
-                    }
-                })
-            });
-            rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
-            let hung = rig.directory.path().join("hung.wav");
-            std::fs::copy(fixture("wav.wav"), &hung).unwrap();
-            limit_passed.store(true, Ordering::Relaxed);
-            for _ in 0..MAX_HANGING_READS {
-                rig.drop_file("deck-a", &hung, false).unwrap();
-                let (instance, payload) = rig.wait_for_event("loadFailed");
-                assert_eq!(
-                    (instance.as_str(), &payload["reason"]),
-                    ("deck-a", &json!("unreadable"))
-                );
             }
 
-            rig.drop_file("deck-a", &fixture("wav.wav"), false).unwrap();
-            let (instance, payload) = rig.wait_for_event("loadFailed");
-            limit_passed.store(false, Ordering::Relaxed);
-            rig.drop_file("deck-b", &fixture("wav.wav"), false).unwrap();
+            /// Hangs as many reads on deck A as it may have, so it refuses the load after them.
+            fn fill_deck_a(&self) {
+                self.limit_passed.store(true, Ordering::Relaxed);
+                for _ in 0..MAX_HANGING_READS {
+                    self.rig.drop_file("deck-a", &self.hung, false).unwrap();
+                    self.expect_failure_on_deck_a("unreadable");
+                }
+                self.rig
+                    .drop_file("deck-a", &fixture("wav.wav"), false)
+                    .unwrap();
+                self.expect_failure_on_deck_a("busy");
+                self.limit_passed.store(false, Ordering::Relaxed);
+            }
 
-            assert_eq!(
-                (instance.as_str(), &payload["reason"]),
-                ("deck-a", &json!("busy"))
-            );
-            let open = rig.open_toasts();
+            fn expect_failure_on_deck_a(&self, reason: &str) {
+                let (instance, payload) = self.rig.wait_for_event("loadFailed");
+                assert_eq!(
+                    (instance.as_str(), &payload["reason"]),
+                    ("deck-a", &json!(reason))
+                );
+            }
+        }
+
+        #[test]
+        fn a_deck_at_its_limit_refuses_loads_and_names_itself_while_the_other_still_loads() {
+            let hanging = HangingRig::new();
+
+            hanging.fill_deck_a();
+            hanging
+                .rig
+                .drop_file("deck-b", &fixture("wav.wav"), false)
+                .unwrap();
+
+            let open = hanging.rig.open_toasts();
             assert_eq!(open[0]["messageKey"], "deck_too_many_hanging", "{open}");
             assert_eq!(open[0]["params"], json!({"deck": "A"}));
-            rig.wait_until_loaded("deck-b", "wav");
-            drop(release);
+            hanging.rig.wait_until_loaded("deck-b", "wav");
+        }
+
+        #[test]
+        fn a_deck_whose_window_got_another_title_names_itself_by_it() {
+            let hanging = HangingRig::new();
+
+            hanging
+                .rig
+                .save(&[("deck-a", "Jingles"), ("deck-b", "B")])
+                .unwrap();
+            hanging.fill_deck_a();
+
+            let open = hanging.rig.open_toasts();
+            assert_eq!(open[0]["params"], json!({"deck": "Jingles"}), "{open}");
+        }
+
+        #[test]
+        fn a_deck_that_leaves_while_its_file_hangs_goes_at_once_and_never_comes_back() {
+            let hanging = HangingRig::new();
+            let rig = &hanging.rig;
+            // The load fails once the file answers, which a deck that still ran would say.
+            std::fs::write(&hanging.hung, b"no audio in here").unwrap();
+            rig.play_long_song("deck-a", "plays");
+            rig.drop_file("deck-b", &hanging.hung, true).unwrap();
+            rig.wait_for("deck-b", "the load", |state| {
+                state["loadingFile"] == "hung.wav"
+            });
+
+            let asked = Instant::now();
+            rig.save(&[("deck-a", "A")]).unwrap();
+
+            assert!(asked.elapsed() < WAIT, "the save waited for the file");
+            assert!(rig.state("deck-b").is_empty());
+            drop(hanging.release);
+            let later = rig.events_within(Duration::from_millis(200));
+            assert!(later.is_empty(), "{later:?}");
+            assert!(rig.state("deck-b").is_empty(), "{:?}", rig.state("deck-b"));
+            assert_eq!(rig.state("deck-a")["isPlaying"], true);
         }
     }
 }

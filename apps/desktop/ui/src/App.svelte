@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Encoders } from '@streamline/module-encoders';
+	import { COMPACT_VIEW } from '@streamline/module-library';
 	import { onMount } from 'svelte';
 	import logo from './assets/logo.svg';
 	import {
@@ -45,7 +46,10 @@
 		store.state('host', 'streamline:settings@1')?.['library.checkAllMediaAtStart'] === true
 	);
 
-	/** The settings of the Library are shared by all its windows, and the app keeps them. */
+	/**
+	 * The first two settings of the Library are shared by all its windows, and the app keeps them.
+	 * The compact view has a default for the Library and may have a value of its own in each window.
+	 */
 	function windowSettings({ moduleId }: ModuleInstance): WindowSetting[] | undefined {
 		if (moduleId !== 'library') return undefined;
 		return [
@@ -60,7 +64,8 @@
 				key: 'library.checkAllMediaAtStart',
 				label: m.library_check_all_media_at_start(),
 				value: checkAllMediaAtStart
-			}
+			},
+			{ key: COMPACT_VIEW, label: m.library_compact_view(), value: false }
 		];
 	}
 

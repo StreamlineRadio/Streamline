@@ -25,6 +25,7 @@ const { interactable, interact } = vi.hoisted(() => {
 vi.mock('interactjs', () => ({ default: interact }));
 
 const ROW_HEIGHT = 44;
+const COMPACT_ROW_HEIGHT = 24;
 const LIST_HEIGHT = 440;
 const LIST_TOP = 100;
 const LIST_LEFT = 10;
@@ -75,6 +76,7 @@ type RenderOptions = {
 	askBeforeRemoving?: boolean;
 	startFolderId?: string;
 	dragOver?: DragOver | null;
+	compact?: boolean;
 } & Partial<LibraryHost>;
 
 function renderLibrary({
@@ -87,6 +89,7 @@ function renderLibrary({
 	askBeforeRemoving = true,
 	startFolderId = 'all-media',
 	dragOver = null,
+	compact = false,
 	...overrides
 }: RenderOptions = {}) {
 	let importsListener: (imports: ImportProgress[]) => void = () => {};
@@ -154,6 +157,7 @@ function renderLibrary({
 		askBeforeRemoving,
 		startFolderId,
 		dragOver,
+		compact,
 		host
 	});
 	return {
@@ -6675,6 +6679,493 @@ describe('Library', () => {
 				expect(host.moveTo).not.toHaveBeenCalled();
 				expect(host.addTo).not.toHaveBeenCalled();
 			});
+		});
+	});
+});
+
+describe('Library in the compact view', () => {
+	const COMPACT = COMPACT_ROW_HEIGHT;
+	const rowOf = (title: string | RegExp) => screen.getByText(title).closest('li')!;
+	const songRow = (index: number) => screen.findByRole('button', { name: `Song ${index}` });
+	const selectedTitles = () =>
+		screen.queryAllByRole('button', { pressed: true }).map((selected) => selected.textContent!.trim());
+	/** The pointer drag the list asked interact.js for, driven by hand. */
+	function dragBy(allowFrom: string) {
+		const { listeners } = [...interactable.draggable.mock.calls]
+			.reverse()
+			.find(([options]: { allowFrom: string }[]) => options.allowFrom === allowFrom)![0];
+		const interaction = { stop: vi.fn() };
+		return {
+			start: (at: Position) => listeners.start({ clientX0: at.x, clientY0: at.y, interaction }),
+			move: (at: Position) => listeners.move({ client: at, interaction }),
+			end: (at: Position, keys: { ctrlKey?: boolean } = {}) =>
+				listeners.end({ client: at, interaction, ...keys })
+		};
+	}
+	/** Where the cursor is in the lower half of `index` at the compact height. */
+	const onRow = (index: number, scrolled = 0): Position => ({
+		x: LIST_LEFT + 20,
+		y: LIST_TOP + index * COMPACT + 10 - scrolled
+	});
+	const atLine = (line: number, scrolled = 0): Position => ({
+		x: LIST_LEFT + 20,
+		y: LIST_TOP + line * COMPACT - scrolled
+	});
+
+	beforeEach(() => {
+		interactable.styleCursor.mockReturnValue(interactable);
+		interactable.draggable.mockReturnValue(interactable);
+	});
+
+	describe('the rows', () => {
+		it('stays the normal view without the setting, with rows of 44 px and a second line', async () => {
+			renderLibrary();
+			await row(/Help!/);
+
+			expect(rowOf('Help!')).toHaveStyle({ top: '0px', height: `${ROW_HEIGHT}px` });
+			expect(rowOf('So What')).toHaveStyle({ top: `${ROW_HEIGHT}px`, height: `${ROW_HEIGHT}px` });
+			expect(screen.getByText('The Beatles · Help!')).toBeInTheDocument();
+			expect(songList()).toHaveStyle({ height: `${LIST_HEIGHT}px` });
+		});
+
+		it('makes a row 24 px high, with the title, then the artist in the muted colour, then the length, on one line', async () => {
+			renderLibrary({ compact: true });
+			const helpRow = await row(/Help!/);
+
+			expect(rowOf('Help!')).toHaveStyle({ top: '0px', height: `${COMPACT}px` });
+			expect(rowOf('So What')).toHaveStyle({ top: `${COMPACT}px`, height: `${COMPACT}px` });
+			const title = within(helpRow).getByText('Help!');
+			const artist = within(helpRow).getByText('The Beatles');
+			const length = within(helpRow).getByText('2:21');
+			expect(title.compareDocumentPosition(artist)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+			expect(artist.compareDocumentPosition(length)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+			expect(artist).toHaveClass('text-primary-300');
+			expect(title).not.toHaveClass('text-primary-300');
+			expect(helpRow.querySelector('.flex-col')).toBeNull();
+			expect(screen.queryByText(/Help! ·|· Help!/)).not.toBeInTheDocument();
+			expect(helpRow).not.toHaveTextContent('The Beatles · ');
+		});
+
+		it('leaves the album out, also for a song with an album only', async () => {
+			renderLibrary({ compact: true, first: [item(0, { title: 'Alone', album: 'The Album' })] });
+			const alone = await row(/Alone/);
+
+			expect(alone).not.toHaveTextContent('The Album');
+			expect(rowOf('Alone')).toHaveStyle({ height: `${COMPACT}px` });
+		});
+
+		it('cuts long titles and artists off in the row instead of wrapping them', async () => {
+			renderLibrary({
+				compact: true,
+				first: [item(0, { title: 'T'.repeat(300), artist: 'A'.repeat(300), durationSec: 61 })]
+			});
+			const longRow = await row(/TTT/);
+
+			expect(within(longRow).getByText('T'.repeat(300))).toHaveClass('truncate');
+			expect(within(longRow).getByText('A'.repeat(300))).toHaveClass('truncate');
+			expect(within(longRow).getByText('1:01')).toHaveClass('shrink-0');
+			expect(longRow.closest('li')).toHaveStyle({ height: `${COMPACT}px` });
+		});
+
+		it('draws more rows in the same list, and sizes the list to them', async () => {
+			const normal = renderLibrary({ total: 100_000, first: [] });
+			await screen.findByText('Song 0');
+			const normalCount = within(songList()).getAllByRole('listitem').length;
+			normal.unmount();
+
+			renderLibrary({ total: 100_000, first: [], compact: true });
+			await screen.findByText('Song 0');
+
+			const count = within(songList()).getAllByRole('listitem').length;
+			expect(count).toBeGreaterThan(normalCount);
+			expect(count).toBeLessThanOrEqual(LIST_HEIGHT / COMPACT + 12);
+			expect(songList()).toHaveStyle({ height: `${100_000 * COMPACT}px` });
+			expect(screen.getByText('Song 18')).toBeInTheDocument();
+		});
+
+		it('asks for the page of the rows in view when the list scrolls, at the compact height', async () => {
+			const { host } = renderLibrary({ total: 1_000, first: [], compact: true });
+			await screen.findByText('Song 0');
+
+			await scrollTo(450 * COMPACT);
+
+			expect(await screen.findByText('Song 450')).toBeInTheDocument();
+			expect(vi.mocked(host.page).mock.calls.map(([, , offset]) => offset)).toEqual([0, 400]);
+			expect(rowOf('Song 450')).toHaveStyle({ top: `${450 * COMPACT}px` });
+			expect(screen.queryByText('Song 0')).not.toBeInTheDocument();
+		});
+
+		it('checks the files of the songs in view, which are more of them', async () => {
+			const { host } = renderLibrary({ total: 1_000, first: [], compact: true });
+			await screen.findByText('Song 0');
+
+			await vi.waitFor(() => expect(host.checkFiles).toHaveBeenCalledTimes(1));
+			const inView = Array.from(
+				{ length: Math.ceil(LIST_HEIGHT / COMPACT) + 6 },
+				(_, index) => `song-${index}`
+			);
+			expect(host.checkFiles).toHaveBeenCalledWith(inView);
+		});
+
+		it('keeps the colour of the artist and the error icon readable on the dark background', async () => {
+			renderLibrary({
+				compact: true,
+				first: [item(0, { title: 'Gone', artist: 'Someone', missing: true })]
+			});
+			const gone = await row(/Gone/);
+
+			expect(within(gone).getByText('Someone')).toHaveClass('text-primary-300');
+			expect(within(gone).getByRole('img', { name: "This file can't be found or read." })).toHaveClass(
+				'text-danger-400'
+			);
+		});
+	});
+
+	describe('selecting and the keys', () => {
+		it('selects with a click, adds and takes out with Ctrl or Cmd, and selects a range with Shift', async () => {
+			renderLibrary({ total: 10, first: [], compact: true });
+			await fireEvent.click(await songRow(2));
+			expect(selectedTitles()).toEqual(['Song 2']);
+
+			await fireEvent.click(await songRow(4), { ctrlKey: true });
+			await fireEvent.click(await songRow(6), { metaKey: true });
+			expect(selectedTitles()).toEqual(['Song 2', 'Song 4', 'Song 6']);
+			await fireEvent.click(await songRow(4), { ctrlKey: true });
+			expect(selectedTitles()).toEqual(['Song 2', 'Song 6']);
+
+			await fireEvent.click(await songRow(3));
+			await fireEvent.click(await songRow(5), { shiftKey: true });
+			expect(selectedTitles()).toEqual(['Song 3', 'Song 4', 'Song 5']);
+		});
+
+		it('goes on with the arrow keys from the song that was clicked, and scrolls to a song out of view', async () => {
+			renderLibrary({ total: 100, first: [], compact: true });
+			await fireEvent.click(await songRow(3));
+			await scrollTo(30 * COMPACT);
+
+			await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+
+			await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 4']));
+			await vi.waitFor(() => expect(list().scrollTop).toBe(4 * COMPACT));
+			await vi.waitFor(async () => expect(await songRow(4)).toHaveFocus());
+		});
+
+		it('moves a selected song down with Alt and the arrow, and scrolls when it reaches the bottom of the view', async () => {
+			const { host } = renderLibrary({ total: 100, first: [], compact: true });
+			const lastInView = Math.floor(LIST_HEIGHT / COMPACT) - 1;
+			await fireEvent.click(await songRow(lastInView));
+
+			await fireEvent.keyDown(await songRow(lastInView), { key: 'ArrowDown', altKey: true });
+			await pause();
+
+			expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [lastInView + 1], lastInView + 2);
+			await vi.waitFor(() =>
+				expect(list().scrollTop).toBe((lastInView + 2) * COMPACT - LIST_HEIGHT)
+			);
+		});
+
+		it('moves a selected song up with Alt and the arrow, and scrolls up to it', async () => {
+			renderLibrary({ total: 100, first: [], compact: true });
+			await scrollTo(10 * COMPACT);
+			await fireEvent.click(await songRow(10));
+
+			await fireEvent.keyDown(await songRow(10), { key: 'ArrowUp', altKey: true });
+			await pause();
+
+			await vi.waitFor(() => expect(list().scrollTop).toBe(9 * COMPACT));
+		});
+
+		it('loads the song with a double click and with Enter', async () => {
+			const { host } = renderLibrary({ compact: true });
+
+			await fireEvent.dblClick(await row(/So What/));
+			await fireEvent.keyDown(await row(/Help!/), { key: 'Enter' });
+
+			expect(host.loadSong).toHaveBeenNthCalledWith(1, 'song-1');
+			expect(host.loadSong).toHaveBeenNthCalledWith(2, 'song-0');
+		});
+	});
+
+	describe('the menus', () => {
+		const menu = () => screen.getByRole('menu', { name: 'Menu' });
+
+		it('opens the menu of a row where it is clicked', async () => {
+			renderLibrary({ compact: true });
+
+			await fireEvent.contextMenu(await row(/So What/), { clientX: 50, clientY: 70 });
+
+			expect(menu()).toHaveStyle({ left: '50px', top: '70px' });
+			expect(within(menu()).getByRole('menuitem', { name: 'Copy' })).toBeInTheDocument();
+			expect(within(menu()).getByRole('menuitem', { name: 'Remove from the library' })).toBeInTheDocument();
+		});
+
+		it('opens the menu of the list where it is clicked, and from the menu key below the row', async () => {
+			renderLibrary({ compact: true });
+			const soWhatRow = await row(/So What/);
+			await fireEvent.contextMenu(list(), { clientX: 20, clientY: 400 });
+			expect(menu()).toHaveStyle({ left: '20px', top: '400px' });
+			await fireEvent.keyDown(within(menu()).getByRole('menuitem', { name: 'Select all' }), {
+				key: 'Escape'
+			});
+
+			soWhatRow.focus();
+			await fireEvent.keyDown(soWhatRow, { key: 'ContextMenu' });
+
+			expect(within(menu()).getByRole('menuitem', { name: 'Copy' })).toHaveFocus();
+		});
+	});
+
+	describe('dragging', () => {
+		it('drags the row under the pointer, which is a row of 24 px', async () => {
+			const { host } = renderLibrary({ total: 10, first: [], compact: true });
+			await screen.findByText('Song 0');
+			const pointer = dragBy('[data-song-row]');
+
+			pointer.start(onRow(3));
+			pointer.move(onRow(7));
+			pointer.end(atLine(8));
+
+			expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [4], 8);
+		});
+
+		it('drags the rows of the selection together, and dims them as in the normal view', async () => {
+			const { host } = renderLibrary({ total: 10, first: [], compact: true });
+			await fireEvent.click(await songRow(1));
+			await fireEvent.click(await songRow(6), { ctrlKey: true });
+			const pointer = dragBy('[data-song-row]');
+
+			pointer.start(onRow(6));
+			pointer.move(onRow(8));
+
+			await vi.waitFor(() => expect(rowOf('Song 1').querySelector('.opacity-50')).not.toBeNull());
+			expect(rowOf('Song 6').querySelector('.opacity-50')).not.toBeNull();
+			expect(rowOf('Song 2').querySelector('.opacity-50')).toBeNull();
+			pointer.end(atLine(9));
+			expect(host.move).toHaveBeenCalledOnce();
+			expect([...vi.mocked(host.move).mock.calls[0][1]].sort()).toEqual([2, 7]);
+			expect(vi.mocked(host.move).mock.calls[0][2]).toBe(9);
+		});
+
+		it('draws the insert line between two rows at the compact height, also when the list is scrolled', async () => {
+			renderLibrary({ total: 1_000, first: [], compact: true });
+			await screen.findByText('Song 0');
+			const pointer = dragBy('[data-song-row]');
+			pointer.start(onRow(1));
+
+			pointer.move(atLine(4));
+			await vi.waitFor(() => expect(dropLine()).toHaveStyle({ top: `${4 * COMPACT}px` }));
+			await scrollTo(100 * COMPACT);
+			pointer.move(atLine(103, 100 * COMPACT));
+
+			await vi.waitFor(() => expect(dropLine()).toHaveStyle({ top: `${103 * COMPACT}px` }));
+			pointer.end(atLine(103, 100 * COMPACT));
+			await vi.waitFor(() => expect(dropLine()).toBeNull());
+		});
+
+		it('draws the line of files from the file manager at the compact height', async () => {
+			const view = renderLibrary({ total: 10, first: [], compact: true, dragOver: atLine(3) });
+			await screen.findByText('Song 0');
+			expect(dropLine()).toHaveStyle({ top: `${3 * COMPACT}px` });
+
+			await view.rerender({ dragOver: atLine(15) });
+			expect(dropLine()).toHaveStyle({ top: `${10 * COMPACT}px` });
+		});
+
+		it('lands a song dragged onto a folder of the tree on that folder', async () => {
+			const folders: FolderNode[] = [
+				{ id: 'show', name: 'Show', children: [] },
+				{ id: 'pop', name: 'Pop', children: [] }
+			];
+			const { host } = renderLibrary({ folders, startFolderId: 'pop', compact: true });
+			await row(/Help!/);
+			const pointer = dragBy('[data-song-row]');
+			pointer.start(onRow(1));
+			document.elementFromPoint = vi.fn(() => button('Show'));
+
+			pointer.move({ x: 1, y: 1 });
+			await tick();
+			expect(button('Show').closest('li')).toHaveAttribute('data-highlighted');
+			pointer.end({ x: 1, y: 1 });
+			await tick();
+
+			expect(host.moveTo).toHaveBeenCalledExactlyOnceWith('pop', [2], 'show', null);
+		});
+
+		it('keeps the rows of the folder tree at 28 px', async () => {
+			renderLibrary({ folders: [{ id: 'show', name: 'Show', children: [] }], compact: true });
+			await row(/Help!/);
+
+			expect(button('Show').closest('[data-folder-id]')).toHaveClass('h-7');
+		});
+	});
+
+	describe('missing songs', () => {
+		it('greys a missing song out with the error icon and its explanation, in a row that stays 24 px', async () => {
+			renderLibrary({
+				compact: true,
+				first: [item(0, { title: 'Gone', artist: 'Someone', missing: true }), soWhat]
+			});
+			const gone = await row(/Gone/);
+
+			expect(within(gone).getByRole('img', { name: "This file can't be found or read." })).toBeInTheDocument();
+			expect(gone).toHaveAttribute('title', expect.stringContaining("This file can't be found or read."));
+			expect(gone.querySelector('.opacity-50')).not.toBeNull();
+			expect(rowOf('Gone')).toHaveStyle({ top: '0px', height: `${COMPACT}px` });
+			expect(rowOf('So What')).toHaveStyle({ top: `${COMPACT}px`, height: `${COMPACT}px` });
+		});
+	});
+
+	describe('switching', () => {
+		const renderScrolled = async (compact: boolean, scrolledRows = 450) => {
+			const view = renderLibrary({ total: 1_000, first: [], compact });
+			await screen.findByText('Song 0');
+			await scrollTo(scrolledRows * rowHeightFor(compact));
+			await screen.findByText(`Song ${scrolledRows}`);
+			return view;
+		};
+		const rowHeightFor = (compact: boolean) => (compact ? COMPACT : ROW_HEIGHT);
+
+		it('keeps the song at the top of the list on the switch to the compact view, and back', async () => {
+			const view = await renderScrolled(false);
+			expect(list().scrollTop).toBe(450 * ROW_HEIGHT);
+
+			await view.rerender({ compact: true });
+			await vi.waitFor(() => expect(list().scrollTop).toBe(450 * COMPACT));
+			expect(rowOf('Song 450')).toHaveStyle({ top: `${450 * COMPACT}px`, height: `${COMPACT}px` });
+
+			await view.rerender({ compact: false });
+			await vi.waitFor(() => expect(list().scrollTop).toBe(450 * ROW_HEIGHT));
+			expect(rowOf('Song 450')).toHaveStyle({ top: `${450 * ROW_HEIGHT}px`, height: `${ROW_HEIGHT}px` });
+		});
+
+		it('asks for no page far from the rows in view while it switches, and does not jump to the start', async () => {
+			const view = await renderScrolled(false, 900);
+			const page = vi.mocked(view.host.page);
+			const asked = page.mock.calls.length;
+
+			await view.rerender({ compact: true });
+			await vi.waitFor(() => expect(list().scrollTop).toBe(900 * COMPACT));
+			await pause();
+
+			expect(page.mock.calls.slice(asked).map(([, , offset]) => offset)).toEqual([]);
+			expect(screen.getByText('Song 900')).toBeInTheDocument();
+			expect(screen.queryByText('Song 0')).not.toBeInTheDocument();
+		});
+
+		it('keeps a row that is part way out of view by the same part of its height', async () => {
+			const view = renderLibrary({ total: 1_000, first: [] });
+			await screen.findByText('Song 0');
+			await scrollTo(450 * ROW_HEIGHT + 22);
+
+			await view.rerender({ compact: true });
+
+			await vi.waitFor(() => expect(list().scrollTop).toBe(450 * COMPACT + 12));
+		});
+
+		it('keeps the selection and the focused row', async () => {
+			const view = renderLibrary({ total: 100, first: [] });
+			await fireEvent.click(await songRow(3));
+			await fireEvent.click(await songRow(5), { ctrlKey: true });
+			(await songRow(5)).focus();
+
+			await view.rerender({ compact: true });
+
+			expect(selectedTitles()).toEqual(['Song 3', 'Song 5']);
+			expect(await songRow(5)).toHaveFocus();
+			expect(list().scrollTop).toBe(0);
+			await view.rerender({ compact: false });
+			expect(selectedTitles()).toEqual(['Song 3', 'Song 5']);
+			expect(await songRow(5)).toHaveFocus();
+		});
+
+		it('lets the arrow keys go on from the last song after the switch, when no song has the focus', async () => {
+			const view = renderLibrary({ total: 100, first: [] });
+			await fireEvent.click(await songRow(3));
+
+			await view.rerender({ compact: true });
+			await fireEvent.keyDown(document.body, { key: 'ArrowDown' });
+
+			await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 4']));
+		});
+
+		it('redraws the rows while songs are added, with the progress line and the buttons where they were', async () => {
+			const view = renderLibrary({ total: 100, first: [], imports: [importing()] });
+			await screen.findByText('Song 0');
+			const statusBefore = document.querySelector('[data-library-status]');
+			const textBefore = statusBefore?.textContent;
+
+			await view.rerender({ compact: true });
+
+			expect(rowOf('Song 1')).toHaveStyle({ top: `${COMPACT}px`, height: `${COMPACT}px` });
+			expect(document.querySelector('[data-library-status]')).toBe(statusBefore);
+			expect(statusBefore?.textContent).toBe(textBefore);
+			expect(button('Stop')).toBeInTheDocument();
+		});
+	});
+
+	describe('nothing jumps', () => {
+		const structure = () => ({
+			toolbar: screen.getByRole('searchbox').parentElement,
+			list: list(),
+			messages: messages(),
+			status: document.querySelector('[data-library-status]')
+		});
+		const places = (titles: string[]) =>
+			titles.map((title) => {
+				const li = rowOf(title);
+				return { top: li.style.top, height: li.style.height, className: li.className };
+			});
+
+		it('keeps every row at 24 px and in its place when the error icon, the artist and the length come and go', async () => {
+			let songs = [
+				item(0, { title: 'Plain' }),
+				item(1, { title: 'Target' }),
+				item(2, { title: 'Other', artist: 'Someone', durationSec: 200 })
+			];
+			const view = renderLibrary({
+				compact: true,
+				total: 3,
+				page: vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) =>
+					pageAt(offset, 3, songs)
+				)
+			});
+			await row(/Target/);
+			const rowsBefore = places(['Plain', 'Target', 'Other']);
+			const before = structure();
+			const classesBefore = Object.values(before).map((element) => element?.className);
+			const targetBefore = rowOf('Target');
+
+			let revision = 1;
+			for (const target of [
+				item(1, { title: 'Target', artist: 'A very long artist name '.repeat(20) }),
+				item(1, { title: 'Target', durationSec: 12_345 }),
+				item(1, { title: 'Target', artist: 'Someone', durationSec: 61, missing: true }),
+				item(1, { title: 'Target', missing: true }),
+				item(1, { title: 'Target' })
+			]) {
+				songs = [songs[0], target, songs[2]];
+				await refreshList(view, ++revision);
+				await row(/Target/);
+				const after = structure();
+				expect(Object.values(after)).toEqual(Object.values(before));
+				expect(Object.values(after).map((element) => element?.className)).toEqual(classesBefore);
+				expect(rowOf('Target')).toBe(targetBefore);
+				expect(places(['Plain', 'Target', 'Other'])).toEqual(rowsBefore);
+			}
+			expect(rowsBefore.map(({ height }) => height)).toEqual(['24px', '24px', '24px']);
+		});
+
+		it('keeps the search box, the buttons, the list and the status where they are on the switch', async () => {
+			const view = renderLibrary();
+			await row(/Help!/);
+			const before = structure();
+			const classesBefore = Object.values(before).map((element) => element?.className);
+
+			await view.rerender({ compact: true });
+
+			const after = structure();
+			expect(Object.values(after)).toEqual(Object.values(before));
+			expect(Object.values(after).map((element) => element?.className)).toEqual(classesBefore);
 		});
 	});
 });

@@ -1,5 +1,19 @@
-/** How tall a row of the list is, in CSS pixels. The list needs it to know which rows are in view. */
+/** How tall a row of the list is in the normal view, in CSS pixels. */
 export const ROW_HEIGHT = 44;
+
+/** How tall a row is in the compact view. */
+export const COMPACT_ROW_HEIGHT = 24;
+
+/** How tall a row of the list is, which the list needs to know which rows are in view. */
+export const rowHeightOf = (compact: boolean) => (compact ? COMPACT_ROW_HEIGHT : ROW_HEIGHT);
+
+/**
+ * Where the list scrolls to so the row at the top stays at the top when the rows go from
+ * `fromHeight` to `toHeight`, as far up the row as it was.
+ */
+export function keepTopRow(scrollTop: number, fromHeight: number, toHeight: number): number {
+	return Math.floor((scrollTop * toHeight) / fromHeight);
+}
 
 /** How close to the top or bottom of the list a drag has to be for the list to scroll. */
 export const EDGE_SIZE = 28;
@@ -12,8 +26,14 @@ export const MAX_EDGE_SPEED = 18;
  * row under the cursor decides whether it is above or below it. `listTop` is the top of the list
  * on the screen, and `scrollTop` how far the rows are scrolled.
  */
-export function lineAt(y: number, listTop: number, scrollTop: number, total: number): number {
-	const line = Math.round((y - listTop + scrollTop) / ROW_HEIGHT);
+export function lineAt(
+	y: number,
+	listTop: number,
+	scrollTop: number,
+	total: number,
+	rowHeight: number
+): number {
+	const line = Math.round((y - listTop + scrollTop) / rowHeight);
 	return Math.min(Math.max(line, 0), total);
 }
 

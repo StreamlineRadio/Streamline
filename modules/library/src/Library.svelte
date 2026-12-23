@@ -10,7 +10,7 @@
 	} from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import { ContextMenu, IconButton, SongRow, type MenuItem } from '@streamline/components';
-	import { ROW_HEIGHT, edgeSpeed, isNoMove, lineAt } from './drop-spot';
+	import { edgeSpeed, isNoMove, keepTopRow, lineAt, rowHeightOf } from './drop-spot';
 	import { formatDuration } from './duration';
 	import {
 		isInside as isFolderInside,
@@ -90,6 +90,8 @@
 		 * the selection then work wherever the focus is, so a host with more windows has to say this.
 		 */
 		inFocus?: boolean;
+		/** A row is one line, without the album, and 24 px high. Else it takes two lines and 44 px. */
+		compact?: boolean;
 		host: LibraryHost;
 	}
 
@@ -103,6 +105,7 @@
 		startFolderId,
 		dragOver,
 		inFocus = true,
+		compact = false,
 		host
 	}: Props = $props();
 
@@ -262,8 +265,10 @@
 	const canUndoSort = $derived(undoSortFolderId !== null && undoSortFolderId === shownFolderId);
 	/** The last sort of folders is undone with the same button and Ctrl+Z as the last sort of a list. */
 	const canUndo = $derived(canUndoSort || undoSortFolders);
-	const firstRow = $derived(Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN));
-	const lastRowInView = $derived(Math.ceil((scrollTop + listHeight) / ROW_HEIGHT) + OVERSCAN);
+	/** The one height every place that works with rows reads: the rows in view, the line and the drag. */
+	const rowHeight = $derived(rowHeightOf(compact));
+	const firstRow = $derived(Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN));
+	const lastRowInView = $derived(Math.ceil((scrollTop + listHeight) / rowHeight) + OVERSCAN);
 	const rows = $derived(
 		Array.from(
 			{ length: Math.max(0, Math.min(lastRowInView, total - 1) - firstRow + 1) },
@@ -277,7 +282,7 @@
 		})
 	);
 	/** At least as tall as the list, so the line at the bottom of a short list is in it. */
-	const contentHeight = $derived(Math.max(total * ROW_HEIGHT, listHeight));
+	const contentHeight = $derived(Math.max(total * rowHeight, listHeight));
 
 	const importShown = $derived(imports.find((add) => add.state === 'adding') ?? imports[0]);
 	const importProblems = $derived(
@@ -516,6 +521,23 @@
 		});
 	});
 
+	// The row at the top of the list stays there when the rows change height. The rows in view are
+	// worked out from the new scroll at once, so no page far from them is asked for meanwhile, and
+	// the list scrolls there when it has its new size.
+	let shownRowHeight = untrack(() => rowHeight);
+	$effect.pre(() => {
+		const height = rowHeight;
+		if (height === shownRowHeight) return;
+		const previousHeight = shownRowHeight;
+		shownRowHeight = height;
+		untrack(() => {
+			scrollTop = keepTopRow(scrollTop, previousHeight, height);
+			void tick().then(() => {
+				if (listElement) listElement.scrollTop = scrollTop;
+			});
+		});
+	});
+
 	$effect(() => viewChecks.show(songIdsInView));
 	$effect(() => () => viewChecks.stop());
 	$effect(() => () => (waitingKeyMoves = []));
@@ -598,7 +620,7 @@
 		const isOverList = isInside(position, rect);
 		if (songsFrom !== undefined && !isOverList) return null;
 		if (hasSearchText || !isOverList) return { kind: 'outline', folderId: openFolderId };
-		const line = lineAt(position.y, rect.top, listElement.scrollTop, total);
+		const line = lineAt(position.y, rect.top, listElement.scrollTop, total, rowHeight);
 		const itemBelow = line < total ? pages.itemAt(line) : undefined;
 		if (line < total && !itemBelow) return { kind: 'outline', folderId: openFolderId };
 		return {
@@ -1493,8 +1515,8 @@
 
 	function revealRow(index: number) {
 		if (!listElement) return;
-		const top = index * ROW_HEIGHT;
-		const bottom = top + ROW_HEIGHT;
+		const top = index * rowHeight;
+		const bottom = top + rowHeight;
 		if (top < listElement.scrollTop) scrollTop = listElement.scrollTop = top;
 		else if (bottom > listElement.scrollTop + listHeight) {
 			scrollTop = listElement.scrollTop = bottom - listHeight;
@@ -1659,7 +1681,7 @@
 		begin(origin) {
 			if (hasSearchText || !listElement) return false;
 			const index = Math.floor(
-				(origin.y - listElement.getBoundingClientRect().top + listElement.scrollTop) / ROW_HEIGHT
+				(origin.y - listElement.getBoundingClientRect().top + listElement.scrollTop) / rowHeight
 			);
 			const item = pages.itemAt(index);
 			if (!item) return false;
@@ -1805,10 +1827,10 @@
 			<ul aria-label={m.library_songs()} class="relative" style:height="{contentHeight}px">
 				{#each rows as index (index)}
 					{@const item = pages.itemAt(index)}
-					<!-- h-11 is ROW_HEIGHT -->
 					<li
-						class="absolute inset-x-0 h-11 [&>button]:h-full"
-						style:top="{index * ROW_HEIGHT}px"
+						class={['absolute inset-x-0 [&>button]:h-full', compact && '[&>button]:py-0']}
+						style:top="{index * rowHeight}px"
+						style:height="{rowHeight}px"
 						data-index={index}
 						aria-setsize={total}
 						aria-posinset={index + 1}
@@ -1824,9 +1846,21 @@
 								onselect={(event) => clickRow(event, index, item)}
 								onmenu={(at) => openRowMenu(index, item, at)}
 							>
-								<span class={['flex min-w-0 flex-1 flex-col', dimmed && 'opacity-50']}>
-									<span class="truncate text-sm">{item.title}</span>
-									{#if item.artist || item.album}
+								<span
+									class={[
+										'flex min-w-0 flex-1',
+										compact ? 'items-baseline gap-2' : 'flex-col',
+										dimmed && 'opacity-50'
+									]}
+								>
+									<span class={['truncate text-sm', compact && 'max-w-full shrink-0']}>
+										{item.title}
+									</span>
+									{#if compact}
+										{#if item.artist}
+											<span class="truncate text-xs text-primary-300">{item.artist}</span>
+										{/if}
+									{:else if item.artist || item.album}
 										<span class="truncate text-xs text-primary-300">
 											{[item.artist, item.album].filter(Boolean).join(' · ')}
 										</span>
@@ -1860,7 +1894,7 @@
 					<div
 						data-drop-line
 						class="pointer-events-none absolute inset-x-0 z-10 h-0.5 -translate-y-1/2 bg-secondary-500"
-						style:top="{target.line * ROW_HEIGHT}px"
+						style:top="{target.line * rowHeight}px"
 					></div>
 				{/if}
 			</ul>

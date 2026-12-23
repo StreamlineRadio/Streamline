@@ -1,27 +1,73 @@
 import { describe, expect, it } from 'vitest';
-import { EDGE_SIZE, MAX_EDGE_SPEED, ROW_HEIGHT, edgeSpeed, isNoMove, lineAt } from './drop-spot';
+import {
+	COMPACT_ROW_HEIGHT,
+	EDGE_SIZE,
+	MAX_EDGE_SPEED,
+	ROW_HEIGHT,
+	edgeSpeed,
+	isNoMove,
+	keepTopRow,
+	lineAt,
+	rowHeightOf
+} from './drop-spot';
 
-describe('lineAt', () => {
+describe('rowHeightOf', () => {
+	it('is 44 px in the normal view and 24 px in the compact view', () => {
+		expect(rowHeightOf(false)).toBe(ROW_HEIGHT);
+		expect(rowHeightOf(true)).toBe(COMPACT_ROW_HEIGHT);
+		expect([ROW_HEIGHT, COMPACT_ROW_HEIGHT]).toEqual([44, 24]);
+	});
+});
+
+describe('keepTopRow', () => {
+	it('puts the row that is at the top of the list at the top again, at the other height', () => {
+		expect(keepTopRow(10 * ROW_HEIGHT, ROW_HEIGHT, COMPACT_ROW_HEIGHT)).toBe(10 * COMPACT_ROW_HEIGHT);
+		expect(keepTopRow(10 * COMPACT_ROW_HEIGHT, COMPACT_ROW_HEIGHT, ROW_HEIGHT)).toBe(10 * ROW_HEIGHT);
+	});
+
+	it('keeps a row that is part way up out of view by the same part of its height', () => {
+		expect(keepTopRow(10 * ROW_HEIGHT + 22, ROW_HEIGHT, COMPACT_ROW_HEIGHT)).toBe(
+			10 * COMPACT_ROW_HEIGHT + 12
+		);
+	});
+
+	it('never moves to the row below the top one, whatever the rounding', () => {
+		for (let scrollTop = 0; scrollTop < 20 * ROW_HEIGHT; scrollTop++) {
+			const row = Math.floor(scrollTop / ROW_HEIGHT);
+			const moved = keepTopRow(scrollTop, ROW_HEIGHT, COMPACT_ROW_HEIGHT);
+			expect(Math.floor(moved / COMPACT_ROW_HEIGHT)).toBe(row);
+		}
+	});
+
+	it('stays at the top of an unscrolled list', () => {
+		expect(keepTopRow(0, ROW_HEIGHT, COMPACT_ROW_HEIGHT)).toBe(0);
+	});
+});
+
+describe.each([
+	['normal', ROW_HEIGHT],
+	['compact', COMPACT_ROW_HEIGHT]
+])('lineAt in the %s view', (_view, rowHeight) => {
 	const listTop = 100;
 
 	it('is the line above the row when the cursor is in its upper half, and the one below in its lower half', () => {
-		expect(lineAt(listTop + ROW_HEIGHT * 2 + 1, listTop, 0, 10)).toBe(2);
-		expect(lineAt(listTop + ROW_HEIGHT * 2.5 - 1, listTop, 0, 10)).toBe(2);
-		expect(lineAt(listTop + ROW_HEIGHT * 2.5 + 1, listTop, 0, 10)).toBe(3);
-		expect(lineAt(listTop + ROW_HEIGHT * 3 - 1, listTop, 0, 10)).toBe(3);
+		expect(lineAt(listTop + rowHeight * 2 + 1, listTop, 0, 10, rowHeight)).toBe(2);
+		expect(lineAt(listTop + rowHeight * 2.5 - 1, listTop, 0, 10, rowHeight)).toBe(2);
+		expect(lineAt(listTop + rowHeight * 2.5 + 1, listTop, 0, 10, rowHeight)).toBe(3);
+		expect(lineAt(listTop + rowHeight * 3 - 1, listTop, 0, 10, rowHeight)).toBe(3);
 	});
 
 	it('counts the rows that are scrolled away', () => {
-		expect(lineAt(listTop + 5, listTop, ROW_HEIGHT * 40, 100)).toBe(40);
+		expect(lineAt(listTop + 5, listTop, rowHeight * 40, 100, rowHeight)).toBe(40);
 	});
 
 	it('is the bottom below the last row, and the top above the first', () => {
-		expect(lineAt(listTop + ROW_HEIGHT * 50, listTop, 0, 10)).toBe(10);
-		expect(lineAt(listTop - 20, listTop, 0, 10)).toBe(0);
+		expect(lineAt(listTop + rowHeight * 50, listTop, 0, 10, rowHeight)).toBe(10);
+		expect(lineAt(listTop - 20, listTop, 0, 10, rowHeight)).toBe(0);
 	});
 
 	it('is at the top and the bottom of an empty list', () => {
-		expect(lineAt(listTop + 70, listTop, 0, 0)).toBe(0);
+		expect(lineAt(listTop + 70, listTop, 0, 0, rowHeight)).toBe(0);
 	});
 });
 

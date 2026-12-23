@@ -625,7 +625,7 @@ describe('the level meter of the Encoders window', () => {
 });
 
 describe('two Encoders windows on one state', () => {
-	const DELETED_TEXT = 'Main stream was deleted in another window. The edit is closed.';
+	const DELETED_TEXT = 'Main stream was deleted. The edit is closed.';
 
 	/** The host keeps its list in `saved`, and answers with a copy of it each time. */
 	async function renderWindows(...initial: SavedEncoder[]) {
@@ -806,6 +806,30 @@ describe('two Encoders windows on one state', () => {
 
 		saved.length = 0;
 		await state.reload();
+
+		await waitFor(() => expect(first.ui.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(first.showToast).toHaveBeenCalledExactlyOnceWith({
+			kind: 'warning',
+			text: DELETED_TEXT
+		});
+		expect(second.showToast).not.toHaveBeenCalled();
+	});
+
+	it('closes the edit of an encoder that the same window is deleting, when the host answers', async () => {
+		const { windows, host } = await renderWindows(savedEncoder());
+		const [first, second] = windows;
+		let answer!: () => void;
+		host.remove.mockImplementationOnce(async () => {
+			await new Promise<void>((resolve) => (answer = resolve));
+			host.list.mockResolvedValue([]);
+			return null;
+		});
+		await fireEvent.click(await first.ui.findByTitle('Delete'));
+		await fireEvent.click(within(first.ui.getByRole('dialog')).getByText('Delete'));
+
+		await fireEvent.click(first.ui.getByTitle('Edit'));
+		expect(first.ui.getByRole('dialog')).toBeInTheDocument();
+		answer();
 
 		await waitFor(() => expect(first.ui.queryByRole('dialog')).not.toBeInTheDocument());
 		expect(first.showToast).toHaveBeenCalledExactlyOnceWith({

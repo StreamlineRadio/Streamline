@@ -2,7 +2,7 @@
 //! through a list with search, add the files and folders the user picked or dropped to a list, at
 //! the bottom or at a spot, stop an add, order a list (move entries to a line, sort all with its
 //! undo), move or add entries to another list, remove entries from a list or the library, create,
-//! rename, move and delete folders, check the files of items, locate a file that moved, and delete
+//! rename, move, order (also sorted by name, with undo) and delete folders, check the files of items, locate a file that moved, and delete
 //! files from the device. An add and a locate only take the paths of the last pick or the last
 //! drop, so the webview can't have the library open a path the user didn't hand it. The folders
 //! and the progress of the adds reach the webview through the store, as `streamline:library@1`.
@@ -283,6 +283,10 @@ pub struct LibraryAddRequest {
     /// `keep_subfolders`: it then holds the songs of its subfolders too. Off when left out.
     #[serde(default)]
     as_folders: bool,
+    /// With `as_folders`: the folder in the list `folder_id` that the new folders land above. The
+    /// bottom when left out.
+    #[serde(default)]
+    before_folder_id: Option<String>,
     /// The answer for each folder that [`library_check_add`] said clashes.
     choices: Vec<LibraryPathChoice>,
 }
@@ -326,6 +330,7 @@ pub async fn library_add(
                 before_entry_id: request.before_entry_id.map(|entry_id| entry_id.0),
                 keep_subfolders: request.keep_subfolders,
                 as_folders: request.as_folders,
+                before_folder_id: request.before_folder_id,
                 paths,
             })
             .map_err(import_error)?;
@@ -613,19 +618,26 @@ pub async fn library_rename_folder(
     .await
 }
 
-/// Moves a folder into `parent_id`, or to the top level without it, and answers with the id of
-/// the folder that holds its items now: its own, or that of the folder it merged into.
+/// Moves a folder into `parent_id`, or to the top level without it, above the folder
+/// `before_folder_id` there or at the bottom without it, and answers with the id of the folder
+/// that holds its items now: its own, or that of the folder it merged into.
 #[tauri::command]
 pub async fn library_move_folder(
     library: State<'_, Arc<Library>>,
     folder_id: String,
     parent_id: Option<String>,
+    before_folder_id: Option<String>,
     on_clash: LibraryOnNameClash,
 ) -> Result<String, LibraryError> {
     let library = Arc::clone(&library);
     blocking(move || {
         library
-            .move_folder(&folder_id, parent_id.as_deref(), on_clash.into())
+            .move_folder(
+                &folder_id,
+                parent_id.as_deref(),
+                before_folder_id.as_deref(),
+                on_clash.into(),
+            )
             .map_err(|err| {
                 let name = library
                     .folder(&folder_id)
@@ -641,6 +653,28 @@ pub async fn library_move_folder(
             })
     })
     .await
+}
+
+/// "Sort folders by name" and "Sort subfolders by name": sorts the folders directly in
+/// `parent_id`, or at the top level without it, which keeps their old order for
+/// [`library_undo_sort_folders`]. The folders deeper in the tree keep their order.
+#[tauri::command]
+pub async fn library_sort_folders(
+    library: State<'_, Arc<Library>>,
+    parent_id: Option<String>,
+) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || library.sort_folders(parent_id.as_deref()).map_err(db_error)).await
+}
+
+/// "Undo" of the last sort of folders: puts the folders of that level back in the order they had,
+/// if that level did not change since.
+#[tauri::command]
+pub async fn library_undo_sort_folders(
+    library: State<'_, Arc<Library>>,
+) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || library.undo_folder_sort().map_err(db_error)).await
 }
 
 /// Deletes a folder with its subfolders and all their entries. The items stay in the library and
@@ -2300,6 +2334,80 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_is_moved_to_a_line_and_the_folders_are_sorted_by_name_and_the_sort_undone() {
+        let app = TestApp::new();
+        let (zulu, mike, alpha) = (
+            app.create_folder(None, "Zulu"),
+            app.create_folder(None, "Mike"),
+            app.create_folder(None, "Alpha"),
+        );
+        let names = |app: &TestApp| app.folder_names();
+
+        app.invoke(
+            "library_move_folder",
+            json!({"folderId": alpha, "parentId": null, "beforeFolderId": mike, "onClash": "refuse"}),
+        );
+        assert_eq!(names(&app), ["Zulu", "Alpha", "Mike"]);
+        app.invoke(
+            "library_move_folder",
+            json!({"folderId": zulu, "parentId": null, "beforeFolderId": null, "onClash": "refuse"}),
+        );
+        assert_eq!(names(&app), ["Alpha", "Mike", "Zulu"]);
+        app.invoke(
+            "library_move_folder",
+            json!({"folderId": zulu, "parentId": null, "beforeFolderId": alpha, "onClash": "refuse"}),
+        );
+        assert_eq!(
+            app.invoke("library_sort_folders", json!({"parentId": null})),
+            Value::Null
+        );
+        assert_eq!(names(&app), ["Alpha", "Mike", "Zulu"]);
+        assert_eq!(
+            app.invoke("library_undo_sort_folders", json!({})),
+            Value::Null
+        );
+
+        assert_eq!(names(&app), ["Zulu", "Alpha", "Mike"]);
+        assert_eq!(
+            app.invoke("library_undo_sort_folders", json!({})),
+            json!({"kind": "nothingToUndo"})
+        );
+        assert_eq!(
+            app.invoke("library_sort_folders", json!({"parentId": "nope"})),
+            json!({"kind": "folderGone"})
+        );
+    }
+
+    #[test]
+    fn a_folder_dropped_in_the_tree_lands_at_the_line_of_the_request() {
+        let app = TestApp::new();
+        let music = app.music(&[]);
+        let fresh = music.join("Fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::write(fresh.join("a.mp3"), b"not really audio").unwrap();
+        app.create_folder(None, "Pop");
+        let rock = app.create_folder(None, "Rock");
+        app.drop_files(&[&fresh]);
+
+        let added = app.invoke(
+            "library_add",
+            json!({"request": {
+                "paths": [fresh],
+                "folderId": ALL_MEDIA,
+                "beforeEntryId": null,
+                "keepSubfolders": false,
+                "asFolders": true,
+                "beforeFolderId": rock,
+                "choices": [],
+            }}),
+        );
+
+        assert_eq!(added, nothing_skipped());
+        app.wait_for_total(1);
+        assert_eq!(app.folder_names(), ["Pop", "Fresh", "Rock"]);
+    }
+
+    #[test]
     fn a_folder_name_is_cut_to_the_cap() {
         let app = TestApp::new();
         let long = "x".repeat(MAX_FOLDER_NAME_CHARS + 10);
@@ -2515,7 +2623,7 @@ mod tests {
         .into_iter()
         .map(|folder| folder.name)
         .collect();
-        assert_eq!(names, ["Live", "Pop", "Rock", "Rock (1)", "Show"]);
+        assert_eq!(names, ["Show", "Pop", "Live", "Rock", "Rock (1)"]);
     }
 
     #[test]
@@ -2558,8 +2666,8 @@ mod tests {
     fn a_dropped_path_inside_another_dropped_folder_is_left_out_whatever_the_order() {
         for (as_folders, keep_subfolders, folders) in [
             (true, false, vec!["Pop"]),
-            (true, true, vec!["Live in Pop", "Pop"]),
-            (false, true, vec!["Live in Pop", "Pop"]),
+            (true, true, vec!["Pop", "Live in Pop"]),
+            (false, true, vec!["Pop", "Live in Pop"]),
         ] {
             for reversed in [false, true] {
                 let app = TestApp::new();

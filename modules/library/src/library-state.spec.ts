@@ -7,6 +7,7 @@ describe('readLibrary', () => {
 			revision: 0,
 			imports: [],
 			undoSortFolderId: null,
+			undoSortFolders: false,
 			folders: undefined
 		});
 	});
@@ -23,6 +24,7 @@ describe('readLibrary', () => {
 		expect(state).toEqual({
 			revision: 3,
 			undoSortFolderId: null,
+			undoSortFolders: false,
 			folders: [],
 			imports: [
 				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1, unreadable: ['/music/a'] },
@@ -53,6 +55,13 @@ describe('readLibrary', () => {
 		expect(readLibrary({ imports: [{ id: 1, state: 'adding' }] }).imports).toEqual([
 			{ id: 1, state: 'adding', total: null, done: 0, alreadyThere: 0, unreadable: [] }
 		]);
+	});
+
+	it('reads whether the last sort of folders can be undone', () => {
+		expect(readLibrary({ undoSortFolders: true }).undoSortFolders).toBe(true);
+		expect(readLibrary({ undoSortFolders: false }).undoSortFolders).toBe(false);
+		expect(readLibrary({ undoSortFolders: 'yes' }).undoSortFolders).toBe(false);
+		expect(readLibrary({}).undoSortFolders).toBe(false);
 	});
 
 	it('reads the list whose sort can be undone, if there is one', () => {

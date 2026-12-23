@@ -66,8 +66,8 @@ describe('the defaults of the module windows and the values of their own, in the
 		);
 	};
 
-	const start = async () => {
-		app = await startApp({ environment: ENVIRONMENT, dataDir });
+	const start = async (environment: Record<string, string> = ENVIRONMENT) => {
+		app = await startApp({ environment, dataDir });
 		await ignoreFocusLossOfTheSystem(app);
 	};
 
@@ -140,9 +140,24 @@ describe('the defaults of the module windows and the values of their own, in the
 	describe('the settings dialog of the Library, with settings that all its windows share and a setting of its own', () => {
 		const LIBRARY_A = 'section[data-window-id="library-a"]';
 		const LIBRARY_B = 'section[data-window-id="library-b"]';
-		const COMPACT_VIEW = 'Compact view';
-		const RESET = `${DIALOG} button[aria-label="Reset to default: ${COMPACT_VIEW}"]`;
-		const OWN_MARK = `${DIALOG} [aria-label="This window has its own value"]`;
+		const ENGLISH = {
+			settings: 'Settings',
+			songs: 'Songs',
+			compactView: 'Compact view',
+			reset: 'Reset to default: Compact view',
+			ownValue: 'This window has its own value'
+		};
+		const DUTCH = {
+			settings: 'Instellingen',
+			songs: 'Nummers',
+			compactView: 'Compacte weergave',
+			reset: 'Terug naar de standaard: Compacte weergave',
+			ownValue: 'Dit venster heeft een eigen waarde'
+		};
+		/** The texts of the language the app runs in. */
+		let words = ENGLISH;
+		const reset = () => `${DIALOG} button[aria-label="${words.reset}"]`;
+		const ownMark = () => `${DIALOG} [aria-label="${words.ownValue}"]`;
 		const NORMAL_ROW = 44;
 		const COMPACT_ROW = 24;
 		const NORMAL_WINDOW = { width: 1280, height: 800 };
@@ -173,7 +188,7 @@ describe('the defaults of the module windows and the values of their own, in the
 				`return [...document.querySelectorAll(arguments[0] + ' label')]
 					.find((label) => label.textContent.trim() === arguments[1]).querySelector('input').checked;`,
 				DIALOG,
-				COMPACT_VIEW
+				words.compactView
 			);
 
 		/** Presses the switch of the setting, or the button, without scrolling to it, so nothing it shows moves for that. */
@@ -187,10 +202,10 @@ describe('the defaults of the module windows and the values of their own, in the
 				text ?? null
 			);
 
-		const pressCompactView = () => press(`${DIALOG} label`, COMPACT_VIEW);
+		const pressCompactView = () => press(`${DIALOG} label`, words.compactView);
 
 		const openDialog = async (windowSelector: string) => {
-			await app!.ui.click(`${windowSelector} button[title="Settings"]`);
+			await app!.ui.click(`${windowSelector} button[title="${words.settings}"]`);
 			await waitUntil('the dialog', () => present(DIALOG));
 		};
 
@@ -201,9 +216,10 @@ describe('the defaults of the module windows and the values of their own, in the
 
 		const rowHeightIn = (windowSelector: string) =>
 			app!.ui.executeScript<number | null>(
-				`const row = document.querySelector(arguments[0] + ' ul[aria-label="Songs"] li');
+				`const row = document.querySelector(arguments[0] + ' ul[aria-label="' + arguments[1] + '"] li');
 				return row ? row.getBoundingClientRect().height : null;`,
-				windowSelector
+				windowSelector,
+				words.songs
 			);
 
 		const waitForRowHeight = (windowSelector: string, height: number) =>
@@ -245,8 +261,13 @@ describe('the defaults of the module windows and the values of their own, in the
 		const resizeApp = async ({ width, height }: { width: number; height: number }) => {
 			await app!.ui.resizeWindow(width, height);
 			await waitUntil(
-				'the window to have its size',
-				async () => (await app!.ui.executeScript<number>(`return window.innerWidth;`)) <= width + 20
+				`the window to be ${width} by ${height}`,
+				async () =>
+					await app!.ui.executeScript<boolean>(
+						`return window.innerWidth === arguments[0] && window.innerHeight === arguments[1];`,
+						width,
+						height
+					)
 			);
 		};
 
@@ -301,14 +322,14 @@ describe('the defaults of the module windows and the values of their own, in the
 			assert.deepEqual(await switchLabels(), [
 				'Ask before removing from a folder',
 				'Check all media when Streamline starts',
-				COMPACT_VIEW
+				words.compactView
 			]);
 			assert.deepEqual(await buttonNames(), [
 				'Close',
 				'Make this the default',
 				'Use for all windows'
 			]);
-			assert.equal(await present(OWN_MARK), false);
+			assert.equal(await present(ownMark()), false);
 			assert.equal(await compactSwitch(), false);
 			assert.equal(await rowHeightIn(LIBRARY_A), NORMAL_ROW);
 		});
@@ -333,11 +354,13 @@ describe('the defaults of the module windows and the values of their own, in the
 			assert.deepEqual(await measureDialog(), before);
 		});
 
-		for (const [size, windowSize] of [
+		const WINDOW_SIZES = [
 			['the window of the app has its usual size', NORMAL_WINDOW],
 			['the window of the app has the smallest size', SMALL_WINDOW]
-		] as const) {
-			it(`moves nothing when the mark and the reset button of the own value come and go, and ${size}`, async () => {
+		] as const;
+
+		const movesNothingWhenTheOwnValueComesAndGoes =
+			(windowSize: typeof NORMAL_WINDOW) => async () => {
 				await openDialog(LIBRARY_A);
 				await resizeApp(windowSize);
 				try {
@@ -346,7 +369,7 @@ describe('the defaults of the module windows and the values of their own, in the
 					await pressCompactView();
 					await waitUntil(
 						'the mark and the reset button',
-						async () => (await present(OWN_MARK)) && (await present(RESET))
+						async () => (await present(ownMark())) && (await present(reset()))
 					);
 					const own = await measureDialog();
 					assert.ok(
@@ -355,17 +378,23 @@ describe('the defaults of the module windows and the values of their own, in the
 					);
 					assertNothingMoved(before, own);
 
-					await press(RESET);
+					await press(reset());
 					await waitUntil(
 						'the mark and the reset button to go',
-						async () => !(await present(OWN_MARK)) && !(await present(RESET))
+						async () => !(await present(ownMark())) && !(await present(reset()))
 					);
 					assert.deepEqual(await measureDialog(), before);
 					await waitForWindowSettings('library-a', '{}');
 				} finally {
 					await resizeApp(NORMAL_WINDOW);
 				}
-			});
+			};
+
+		for (const [size, windowSize] of WINDOW_SIZES) {
+			it(
+				`moves nothing when the mark and the reset button of the own value come and go, and ${size}`,
+				movesNothingWhenTheOwnValueComesAndGoes(windowSize)
+			);
 		}
 
 		it('gives a window its own value, leaves it alone when a new default is made, and has it follow the default again after "Reset"', async () => {
@@ -378,7 +407,7 @@ describe('the defaults of the module windows and the values of their own, in the
 			await waitForRowHeight(LIBRARY_A, NORMAL_ROW);
 			await waitForWindowSettings('library-a', '{"compactView":false}');
 			assert.equal(
-				await present(OWN_MARK),
+				await present(ownMark()),
 				true,
 				'a value of its own that is off is still its own'
 			);
@@ -389,7 +418,7 @@ describe('the defaults of the module windows and the values of their own, in the
 			await waitForRowHeight(LIBRARY_B, COMPACT_ROW);
 			await press(`${DIALOG} button`, 'Make this the default');
 			await waitForCompactDefault(true);
-			await waitUntil('the mark of the window to go', async () => !(await present(OWN_MARK)));
+			await waitUntil('the mark of the window to go', async () => !(await present(ownMark())));
 			assert.equal(await compactSwitch(), true, 'the window follows the default it made');
 			await closeDialog();
 
@@ -401,11 +430,11 @@ describe('the defaults of the module windows and the values of their own, in the
 			assert.equal(await rowHeightIn(LIBRARY_A), NORMAL_ROW, 'the window with a value keeps it');
 
 			await openDialog(LIBRARY_A);
-			assert.equal(await present(OWN_MARK), true);
-			await press(RESET);
+			assert.equal(await present(ownMark()), true);
+			await press(reset());
 			await waitForRowHeight(LIBRARY_A, COMPACT_ROW);
 			assert.equal(await compactSwitch(), true);
-			assert.equal(await present(OWN_MARK), false);
+			assert.equal(await present(ownMark()), false);
 			await waitForWindowSettings('library-a', '{}');
 			assert.equal(await compactDefault(), true);
 			assert.equal((await defaults())['streamline.encoders'], ENCODERS_DEFAULTS);
@@ -453,6 +482,42 @@ describe('the defaults of the module windows and the values of their own, in the
 				'library-b': '{}'
 			});
 			assert.equal(await compactDefault(), false);
+		});
+
+		describe('in Dutch, where the label of the setting is longer', () => {
+			before(async () => {
+				await rpc('layout_update_instance', {
+					instanceId: 'library-a',
+					patch: { settingsJson: '{}' }
+				});
+				await sleep(LAYOUT_SAVED_MS);
+				await app!.stop({ keepData: true });
+				await start({ ...ENVIRONMENT, LC_ALL: 'nl_NL.UTF-8', LANGUAGE: 'nl' });
+				words = DUTCH;
+				await waitUntil(
+					'the songs in both windows',
+					async () =>
+						(await rowHeightIn(LIBRARY_A)) !== null && (await rowHeightIn(LIBRARY_B)) !== null,
+					SHELL_TIMEOUT_MS
+				);
+			});
+
+			after(() => {
+				words = ENGLISH;
+			});
+
+			it('shows the setting in Dutch', async () => {
+				await openDialog(LIBRARY_A);
+
+				assert.ok((await switchLabels()).includes(DUTCH.compactView));
+			});
+
+			for (const [size, windowSize] of WINDOW_SIZES) {
+				it(
+					`moves nothing when the mark and the reset button of the own value come and go, and ${size}`,
+					movesNothingWhenTheOwnValueComesAndGoes(windowSize)
+				);
+			}
 		});
 	});
 });

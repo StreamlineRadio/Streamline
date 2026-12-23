@@ -112,8 +112,10 @@
 	const EVERY_ENTRY = 2 ** 32 - 1;
 	/** How often a move looks again at the list after waiting for the host, as the list may change while it waits. */
 	const MOVE_ATTEMPTS = 3;
-	/** The keys that scroll the list or press a row, which do nothing while songs are dragged. */
-	const KEYS_PAUSED_BY_DRAG = ['ArrowDown', 'ArrowUp', 'PageUp', 'PageDown', 'Home', 'End', ' '];
+	/** The keys that go through the folder tree: up and down by folder, right and left in and out. */
+	const FOLDER_ARROWS = ['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft'];
+	/** The keys that scroll the list, go through the folder tree or press a row, which do nothing while songs are dragged. */
+	const KEYS_PAUSED_BY_DRAG = [...FOLDER_ARROWS, 'PageUp', 'PageDown', 'Home', 'End', ' '];
 
 	/** The fields "Sort all" sorts by, in the order of the menu, that every list has. */
 	const SORT_FIELDS: { field: SortField; label: () => string }[] = [
@@ -1016,17 +1018,20 @@
 	}
 
 	/**
-	 * Goes one row up or down in the folder tree from the row that has the focus. With Shift, Ctrl,
-	 * Cmd or Alt it does nothing. WebKit would scroll the tree for those, past the row that has the
-	 * focus, so they are stopped too.
+	 * Goes one row up or down in the folder tree from the row that has the focus. Right unfolds the
+	 * folder or goes in to its first subfolder, and Left folds it or goes out to the folder that holds
+	 * it. With Shift, Ctrl, Cmd or Alt it does nothing. WebKit would scroll the tree for those, past
+	 * the row that has the focus, so they are stopped too.
 	 */
 	function handleFolderArrow(event: KeyboardEvent) {
-		if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+		if (!FOLDER_ARROWS.includes(event.key)) return;
 		const row = (event.target as Element).closest<HTMLElement>('[data-folder-id]');
 		if (!row) return;
 		event.preventDefault();
 		if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
-		folderTree?.openBeside(row, event.key === 'ArrowDown' ? 1 : -1);
+		if (event.key === 'ArrowRight') folderTree?.goIn(row);
+		else if (event.key === 'ArrowLeft') folderTree?.goOut(row);
+		else folderTree?.openBeside(row, event.key === 'ArrowDown' ? 1 : -1);
 	}
 
 	const isInList = (target: EventTarget | null) =>

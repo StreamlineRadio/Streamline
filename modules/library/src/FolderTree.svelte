@@ -107,9 +107,37 @@
 	export function openBeside(row: HTMLElement, step: 1 | -1) {
 		const shownRows = rows();
 		const nextRow = shownRows[shownRows.indexOf(row) + step];
-		if (!nextRow) return;
-		onopen(nextRow.dataset.folderId ?? ALL_MEDIA);
-		focusRow(nextRow);
+		if (nextRow) openRow(nextRow);
+	}
+
+	function openRow(row: HTMLElement) {
+		onopen(row.dataset.folderId ?? ALL_MEDIA);
+		focusRow(row);
+	}
+
+	/**
+	 * Unfolds the folder in `row` when it has folded subfolders, and goes to its first subfolder when
+	 * they show already. Does nothing for a folder without subfolders. The open folder stays the same
+	 * when it unfolds.
+	 */
+	export function goIn(row: HTMLElement) {
+		const { folderId } = row.dataset;
+		if (!folderId || !hasChildren.has(folderId)) return;
+		if (expanded.has(folderId)) openBeside(row, 1);
+		else expanded.add(folderId);
+	}
+
+	/**
+	 * Folds the folder in `row` when its subfolders show, and otherwise goes to the folder that holds
+	 * it. Does nothing at the top level. The open folder stays the same when it folds.
+	 */
+	export function goOut(row: HTMLElement) {
+		const { folderId } = row.dataset;
+		if (!folderId) return;
+		if (hasChildren.has(folderId) && expanded.delete(folderId)) return;
+		const parentId = listed.find((folder) => folder.id === folderId)?.parentId;
+		const parentRow = rows().find((candidate) => candidate.dataset.folderId === parentId);
+		if (parentRow) openRow(parentRow);
 	}
 
 	/** Scrolls the tree just far enough to show the row. The browser would also scroll what is around the tree. */

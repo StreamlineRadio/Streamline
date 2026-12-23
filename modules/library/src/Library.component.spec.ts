@@ -3160,12 +3160,14 @@ describe('Library', () => {
 				['Cmd+Down', { key: 'ArrowDown', metaKey: true }, 'stopped'],
 				['Alt+Up', { key: 'ArrowUp', altKey: true }, 'stopped'],
 				['Alt+Down', { key: 'ArrowDown', altKey: true }, 'stopped'],
-				['Left', { key: 'ArrowLeft' }, 'left alone'],
-				['Right', { key: 'ArrowRight' }, 'left alone']
+				['Shift+Left', { key: 'ArrowLeft', shiftKey: true }, 'stopped'],
+				['Ctrl+Right', { key: 'ArrowRight', ctrlKey: true }, 'stopped'],
+				['Alt+Left', { key: 'ArrowLeft', altKey: true }, 'stopped'],
+				['Cmd+Right', { key: 'ArrowRight', metaKey: true }, 'stopped']
 			])('does nothing with %s in the folder tree', async (_name, key, scroll) => {
 				const { host } = await withFolder();
 
-				expect(await fireEvent.keyDown(button('Pop'), key)).toBe(scroll === 'left alone');
+				expect(await fireEvent.keyDown(button('Pop'), key)).toBe(scroll !== 'stopped');
 
 				await expectUntouched(host);
 				expect(button('Pop')).toHaveAttribute('aria-current', 'true');
@@ -3174,7 +3176,9 @@ describe('Library', () => {
 
 			it.each([
 				['Down', { key: 'ArrowDown' }],
-				['Up', { key: 'ArrowUp' }]
+				['Up', { key: 'ArrowUp' }],
+				['Left', { key: 'ArrowLeft' }],
+				['Right', { key: 'ArrowRight' }]
 			])('does nothing with %s on the "New folder" button', async (_name, key) => {
 				const { host } = await withFolder();
 
@@ -4452,10 +4456,181 @@ describe('Library', () => {
 				await fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
 				const nameBox = screen.getByRole('textbox', { name: 'Name' });
 
-				expect(await fireEvent.keyDown(nameBox, { key: 'ArrowDown' })).toBe(true);
+				for (const key of ['ArrowDown', 'ArrowLeft', 'ArrowRight']) {
+					expect(await fireEvent.keyDown(nameBox, { key })).toBe(true);
+				}
 
 				expect(openName()).toBe('All media');
+				expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
 				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+			});
+
+			describe('Left and Right', () => {
+				const deepTree: FolderNode[] = [
+					{
+						id: 'show',
+						name: 'Show',
+						children: [
+							{
+								id: 'jingles',
+								name: 'Jingles',
+								children: [{ id: 'short', name: 'Short', children: [] }]
+							},
+							{ id: 'news', name: 'News', children: [] }
+						]
+					},
+					{ id: 'pop', name: 'Pop', children: [] }
+				];
+				const renderDeep = async (startFolderId?: string) => {
+					const view = renderLibrary({ folders: deepTree, startFolderId });
+					await row(/Help!/);
+					return view;
+				};
+
+				it('unfolds a folded folder with Right, then goes to its first subfolder, and Left folds it again', async () => {
+					const { host } = await renderDeep();
+					button('Show').focus();
+
+					expect(await press('ArrowRight')).toBe(false);
+
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'News', 'Pop']);
+					expect(openName()).toBe('All media');
+					expect(button('Show')).toHaveFocus();
+					expect(host.saveOpenFolder).not.toHaveBeenCalled();
+
+					await press('ArrowRight');
+					expect(openName()).toBe('Jingles');
+					expect(button('Jingles')).toHaveFocus();
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'News', 'Pop']);
+
+					await press('ArrowLeft');
+					expect(openName()).toBe('Show');
+					expect(button('Show')).toHaveFocus();
+					await press('ArrowLeft');
+					expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+					expect(openName()).toBe('Show');
+					expect(button('Show')).toHaveFocus();
+				});
+
+				it('goes to the folder that holds a folder, then folds that folder, then goes up again, and stops at the top level', async () => {
+					const { host } = await renderDeep('short');
+					button('Short').focus();
+					const all = ['All media', 'Show', 'Jingles', 'Short', 'News', 'Pop'];
+
+					await press('ArrowLeft');
+					expect(openName()).toBe('Jingles');
+					expect(button('Jingles')).toHaveFocus();
+					expect(treeNames()).toEqual(all);
+
+					await press('ArrowLeft');
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'News', 'Pop']);
+					expect(openName()).toBe('Jingles');
+					expect(button('Jingles')).toHaveFocus();
+
+					await press('ArrowLeft');
+					expect(openName()).toBe('Show');
+					expect(button('Show')).toHaveFocus();
+
+					await press('ArrowLeft');
+					expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+					expect(openName()).toBe('Show');
+
+					expect(await press('ArrowLeft')).toBe(false);
+					expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+					expect(openName()).toBe('Show');
+					expect(vi.mocked(host.saveOpenFolder).mock.calls.flat()).toEqual(['jingles', 'show']);
+				});
+
+				it('goes to the folder that holds a folder without subfolders', async () => {
+					await renderDeep('news');
+					button('News').focus();
+
+					await press('ArrowLeft');
+
+					expect(openName()).toBe('Show');
+					expect(button('Show')).toHaveFocus();
+				});
+
+				it('keeps the folder open that goes out of sight when its folder is folded', async () => {
+					const { host } = await renderDeep('short');
+					await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('short', '', 0));
+					button('Show').focus();
+
+					await press('ArrowLeft');
+
+					expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+					expect(button('Show')).toHaveFocus();
+					expect(host.page).toHaveBeenLastCalledWith('short', '', 0);
+					expect(host.saveOpenFolder).not.toHaveBeenCalled();
+				});
+
+				it.each([
+					['Right', 'Pop', 'ArrowRight'],
+					['Left', 'Pop', 'ArrowLeft'],
+					['Right', 'News', 'ArrowRight'],
+					['Right', 'All media', 'ArrowRight'],
+					['Left', 'All media', 'ArrowLeft']
+				])('does nothing with %s on "%s"', async (_name, name, key) => {
+					const { host } = await renderDeep('news');
+					button(name).focus();
+
+					expect(await press(key)).toBe(false);
+
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'News', 'Pop']);
+					expect(openName()).toBe('News');
+					expect(button(name)).toHaveFocus();
+					expect(host.saveOpenFolder).not.toHaveBeenCalled();
+				});
+
+				it('works from the arrow of a folder too', async () => {
+					await renderDeep();
+					button('Show the subfolders of Show').focus();
+
+					await press('ArrowRight');
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'News', 'Pop']);
+					expect(button('Hide the subfolders of Show')).toHaveFocus();
+
+					await press('ArrowLeft');
+					expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+					expect(button('Show the subfolders of Show')).toHaveFocus();
+				});
+
+				it.each([
+					['Shift+Right', { key: 'ArrowRight', shiftKey: true }],
+					['Ctrl+Right', { key: 'ArrowRight', ctrlKey: true }],
+					['Cmd+Left', { key: 'ArrowLeft', metaKey: true }],
+					['Alt+Left', { key: 'ArrowLeft', altKey: true }]
+				])('does nothing and is stopped with %s', async (_name, key) => {
+					const { host } = await renderDeep('short');
+					button('Jingles').focus();
+
+					expect(await fireEvent.keyDown(button('Jingles'), key)).toBe(false);
+
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'Short', 'News', 'Pop']);
+					expect(openName()).toBe('Short');
+					expect(host.saveOpenFolder).not.toHaveBeenCalled();
+				});
+
+				it.each(['ArrowRight', 'ArrowLeft'])(
+					'does nothing with %s while a folder is dragged',
+					async (key) => {
+						const { host } = renderLibrary({ folders: deepTree });
+						await row(/Help!/);
+						const pointer = dragBy('[data-folder-row]');
+						document.elementFromPoint = vi.fn(() => button('Show'));
+						button('Show').focus();
+						pointer.start(overTree);
+						pointer.move({ x: 1, y: 50 });
+
+						expect(await press(key)).toBe(false);
+
+						expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+						expect(openName()).toBe('All media');
+						expect(button('Show')).toHaveFocus();
+						expect(host.saveOpenFolder).not.toHaveBeenCalled();
+						pointer.end(overTree);
+					}
+				);
 			});
 
 			it('opens nothing while a folder is dragged', async () => {

@@ -9,8 +9,8 @@ import { waitUntil } from './wait.ts';
 const SHELL_TIMEOUT_MS = 30_000;
 const STREAM_TIMEOUT_MS = 20_000;
 /**
- * The test server takes 2 sources, and the other streaming suites run next to this one. A full
- * server is retried with a backoff of up to 30 s, so an answer can wait for one of them to end.
+ * The Rust streaming tests can fill the test server while they run next to this one. A full server
+ * is retried with a backoff of up to 30 s, so an answer can wait for them to end.
  */
 const ANSWER_TIMEOUT_MS = 120_000;
 const MOUNT = uniqueMount('encoders');

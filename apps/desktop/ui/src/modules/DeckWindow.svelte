@@ -17,20 +17,22 @@
 
 	let { store, showToast }: { store: HostStore; showToast: ShowToast } = $props();
 
-	/** What the deck said in its window, each with what was in the deck when it came up. */
-	let messages: { close: () => void; song: unknown }[] = [];
+	/** What the deck said in its window, each with the load that was in the deck when it came up. */
+	let messages: { close: () => void; loadId: number | null }[] = [];
 
-	const deck = $derived(readDeckState(store.state(DECK_INSTANCE, DECK_INTERFACE)));
+	const readDeck = () => readDeckState(store.state(DECK_INSTANCE, DECK_INTERFACE));
+	const deck = $derived(readDeck());
 	const deckMeter = $derived(store.state(DECK_METER, 'streamline:meters@1'));
-	const currentSong = $derived(store.state(DECK_INSTANCE, DECK_INTERFACE)?.currentSong);
+	const loadId = $derived(deck?.loadId ?? null);
 
-	// A message is about an earlier load once another song, such as one of the library, is in.
+	// A message is about an earlier load once a later one has put its song in. The song alone can't
+	// tell: the same file, or another one with the same title and tags, reads the same.
 	$effect(() => {
-		if (!currentSong) return;
+		if (loadId === null) return;
 		for (const message of messages) {
-			if (message.song !== currentSong) message.close();
+			if (message.loadId !== loadId) message.close();
 		}
-		messages = messages.filter((message) => message.song === currentSong);
+		messages = messages.filter((message) => message.loadId === loadId);
 	});
 
 	const levels = (value: unknown): [number, number] =>
@@ -49,8 +51,8 @@
 		});
 
 	function showMessage(toast: ModuleToast) {
-		const song = store.state(DECK_INSTANCE, DECK_INTERFACE)?.currentSong;
-		messages.push({ close: showToast(toast), song });
+		// Read anew: `deck` only follows once the store has taken in all of its messages.
+		messages.push({ close: showToast(toast), loadId: readDeck()?.loadId ?? null });
 	}
 
 	onMount(() =>

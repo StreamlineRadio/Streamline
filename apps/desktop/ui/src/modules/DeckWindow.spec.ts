@@ -41,6 +41,7 @@ const deckState = {
 	volume: 1,
 	acceptsFromQueue: false,
 	lastStartedAt: null,
+	loadId: 1,
 	position: 0
 };
 
@@ -265,57 +266,72 @@ describe('DeckWindow', () => {
 	describe('the messages of failed loads', () => {
 		const patch = (changes: Record<string, unknown>) =>
 			sequenced({ kind: 'patch', instance: 'deck', interface: DECK, changes });
-		const patchSong = (currentSong: unknown) => patch({ currentSong });
 		const songNamed = (title: string) => ({ id: title, title, artist: null, album: null });
+		/** What the host sends when a load has put its song in. */
+		const loaded = (loadId: number, title: string) =>
+			patch({ loadId, currentSong: songNamed(title) });
 
-		it('all close once another song is in the deck, each only once', async () => {
+		it('all close once a load puts a song in, each only once', async () => {
 			render(DeckWindow, { store: await connectedStore(), showToast });
 			hostSends([loadFailed('missing', 'gone.mp3')]);
 			hostSends([loadFailed('empty', 'broken.mp3')]);
 			await tick();
 			expect(closed()).toEqual([0, 0]);
 
-			hostSends([patchSong(songNamed('From the library'))]);
+			hostSends([loaded(2, 'From the library')]);
 			await tick();
 			expect(closed()).toEqual([1, 1]);
 
-			hostSends([patchSong(songNamed('The next one'))]);
+			hostSends([loaded(3, 'The next one')]);
 			await tick();
+			expect(closed()).toEqual([1, 1]);
+		});
+
+		// The host leaves out a `currentSong` that reads the same as the one it sent before.
+		it('all close for the same file again, or another one with the same title and tags', async () => {
+			render(DeckWindow, { store: await connectedStore(), showToast });
+			hostSends([loadFailed('missing', 'gone.mp3')]);
+			hostSends([loadFailed('empty', 'broken.mp3')]);
+			await tick();
+
+			hostSends([patch({ loadId: 2 })]);
+			await tick();
+
 			expect(closed()).toEqual([1, 1]);
 		});
 
 		it('stay when the song that was in the deck ends, and close with the next one', async () => {
 			render(DeckWindow, { store: await connectedStore(), showToast });
 
-			hostSends([loadFailed('missing', 'gone.mp3'), patchSong(null)]);
+			hostSends([loadFailed('missing', 'gone.mp3'), patch({ loadId: null, currentSong: null })]);
 			await tick();
 			hostSends([loadFailed('empty', 'broken.mp3')]);
 			await tick();
 			expect(closed()).toEqual([0, 0]);
 
-			hostSends([patchSong(songNamed('The next one'))]);
+			hostSends([loaded(2, 'The next one')]);
 			await tick();
 			expect(closed()).toEqual([1, 1]);
 		});
 
-		it('stay while the same song is in, whatever else changes on the deck', async () => {
+		it('stay while no load succeeds, whatever else changes on the deck', async () => {
 			render(DeckWindow, { store: await connectedStore(), showToast });
 			hostSends([loadFailed('missing', 'gone.mp3')]);
 			await tick();
 
-			hostSends([patch({ isPlaying: true, volume: 0.5 })]);
+			hostSends([patch({ isPlaying: true, volume: 0.5 }), loadFailed('empty', 'broken.mp3')]);
 			channels
 				.at(-1)
 				?.onmessage([{ instance: 'deck', interface: DECK, field: 'position', value: 1.2 }]);
 			await tick();
 
-			expect(closed()).toEqual([0]);
+			expect(closed()).toEqual([0, 0]);
 		});
 
-		it('shows when an earlier song got into the deck right before it', async () => {
+		it('shows when an earlier load put its song in right before it', async () => {
 			render(DeckWindow, { store: await connectedStore(), showToast });
 
-			hostSends([patchSong(songNamed('Earlier')), loadFailed('missing', 'gone.mp3')]);
+			hostSends([loaded(2, 'Earlier'), loadFailed('missing', 'gone.mp3')]);
 			await tick();
 
 			expect(shown[0].toast.text).toMatch(/gone\.mp3/);
@@ -327,7 +343,7 @@ describe('DeckWindow', () => {
 			hostSends([loadFailed('missing', 'before.mp3')]);
 			await tick();
 
-			hostSends([patchSong(songNamed('Another')), loadFailed('missing', 'after.mp3')]);
+			hostSends([loaded(2, 'Another'), loadFailed('missing', 'after.mp3')]);
 			await tick();
 
 			expect(closed()).toEqual([1, 0]);
@@ -341,7 +357,7 @@ describe('DeckWindow', () => {
 			await tick();
 			expect(closed()).toEqual([0, 0]);
 
-			hostSends([patchSong(songNamed('From the library'))]);
+			hostSends([loaded(2, 'From the library')]);
 			await tick();
 
 			expect(closed()).toEqual([1, 1]);

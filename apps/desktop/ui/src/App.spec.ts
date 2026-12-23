@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 import logoSource from './assets/logo.svg?raw';
 
@@ -562,6 +562,51 @@ describe('App', () => {
 
 			await fireEvent.click(snapItem());
 			expect(settingsSet).toHaveBeenLastCalledWith('ui.snapWindows', true);
+		});
+	});
+
+	describe('the bring windows into view item', () => {
+		const viewport = { width: 500, height: 280 };
+
+		const openViewMenu = () => fireEvent.click(screen.getByRole('menuitem', { name: 'View' }));
+
+		beforeEach(() => {
+			vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(() => viewport.width);
+			vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(() => viewport.height);
+			vi.stubGlobal(
+				'ResizeObserver',
+				class {
+					observe() {}
+					unobserve() {}
+					disconnect() {}
+				}
+			);
+		});
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+			vi.unstubAllGlobals();
+		});
+
+		it('moves the window that sticks out of the app back inside, and saves its new place', async () => {
+			layoutActive.mockResolvedValue({
+				...deckLayout,
+				instances: [{ ...deckLayout.instances[0], x: 900, y: 50 }]
+			});
+			render(App);
+			const deckWindow = await screen.findByRole('region', { name: 'Deck A' });
+			expect(deckWindow).toHaveStyle({ left: '900px' });
+			await openViewMenu();
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Bring windows into view' }));
+
+			await vi.waitFor(() => expect(deckWindow).toHaveStyle({ left: '200px', top: '50px' }));
+			expect(layoutUpdateInstance).toHaveBeenCalledWith('deck-a', {
+				x: 200,
+				y: 50,
+				width: 300,
+				height: 200
+			});
 		});
 	});
 

@@ -43,6 +43,7 @@
 	"settings_audio_host_alsa": "ALSA",
 	"settings_audio_host_hint": "Automatisch gebruikt PipeWire, dan PulseAudio, dan ALSA.",
 	"snap_windows": "Vensters laten vastklikken",
+	"bring_windows_into_view": "Vensters in beeld brengen",
 	"library_song_files": "Nummers",
 	"first_run_layout_name": "Standaard",
 	"module_deck": "Deck",

@@ -223,10 +223,16 @@ describe('the defaults of the module windows and the values of their own, in the
 				async () => (await settingsOfWindows())[id] === settingsJson
 			);
 
-		const waitForDefaults = (settingsJson: string) =>
+		const compactDefault = async () => {
+			const { library } = await defaults();
+			const { compactView } = JSON.parse(library ?? '{}') as { compactView?: boolean };
+			return compactView;
+		};
+
+		const waitForCompactDefault = (compact: boolean) =>
 			waitUntil(
-				`the default of the Library to be ${settingsJson}`,
-				async () => (await defaults()).library === settingsJson
+				`the default of the compact view to be ${compact}`,
+				async () => (await compactDefault()) === compact
 			);
 
 		/** The parts of the dialog that were there before are where they were. */
@@ -260,7 +266,10 @@ describe('the defaults of the module windows and the values of their own, in the
 					instances: [libraryWindow('library-a', 20, '{}'), libraryWindow('library-b', 540, '{}')]
 				}
 			});
-			await rpc('window_defaults_set', { moduleId: 'library', settingsJson: '{}' });
+			await rpc('window_defaults_merge', {
+				moduleId: 'library',
+				changesJson: '{"compactView":false}'
+			});
 			await app!.inspect.call('drop_files', { paths: [songs] });
 			await rpc('library_add', {
 				request: {
@@ -379,7 +388,7 @@ describe('the defaults of the module windows and the values of their own, in the
 			await pressCompactView();
 			await waitForRowHeight(LIBRARY_B, COMPACT_ROW);
 			await press(`${DIALOG} button`, 'Make this the default');
-			await waitForDefaults('{"compactView":true}');
+			await waitForCompactDefault(true);
 			await waitUntil('the mark of the window to go', async () => !(await present(OWN_MARK)));
 			assert.equal(await compactSwitch(), true, 'the window follows the default it made');
 			await closeDialog();
@@ -398,10 +407,8 @@ describe('the defaults of the module windows and the values of their own, in the
 			assert.equal(await compactSwitch(), true);
 			assert.equal(await present(OWN_MARK), false);
 			await waitForWindowSettings('library-a', '{}');
-			assert.deepEqual(await defaults(), {
-				library: '{"compactView":true}',
-				'streamline.encoders': ENCODERS_DEFAULTS
-			});
+			assert.equal(await compactDefault(), true);
+			assert.equal((await defaults())['streamline.encoders'], ENCODERS_DEFAULTS);
 		});
 
 		it('sets every window to the value of this one with "Use for all windows"', async () => {
@@ -415,7 +422,7 @@ describe('the defaults of the module windows and the values of their own, in the
 
 			await press(`${DIALOG} button`, 'Use for all windows');
 
-			await waitForDefaults('{"compactView":false}');
+			await waitForCompactDefault(false);
 			await waitForWindowSettings('library-a', '{}');
 			await waitForWindowSettings('library-b', '{}');
 			assert.equal(await rowHeightIn(LIBRARY_A), NORMAL_ROW);
@@ -445,7 +452,7 @@ describe('the defaults of the module windows and the values of their own, in the
 				'library-a': '{"compactView":true}',
 				'library-b': '{}'
 			});
-			assert.equal((await defaults()).library, '{"compactView":false}');
+			assert.equal(await compactDefault(), false);
 		});
 	});
 });

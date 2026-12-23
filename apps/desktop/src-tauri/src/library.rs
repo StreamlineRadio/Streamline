@@ -98,6 +98,11 @@ pub struct AddOutcome {
 pub struct AddCheck {
     /// The paths that are folders, in the order given: the add asks about their subfolders.
     folders: Vec<String>,
+    /// The paths that are not, in the order given. A path inside a folder that is dropped too is
+    /// in neither list: the add of that folder holds it.
+    files: Vec<String>,
+    /// The paths that can't be added, with why.
+    skipped: Vec<RefusedPath>,
     /// One of those folders holds a folder.
     has_subfolders: bool,
     /// The folders whose name a folder in the list has already, or an earlier one of them gets,
@@ -250,17 +255,18 @@ pub async fn library_check_add(
     refuse_not_handed_over(&paths, &picked_paths, &dropped_files)?;
     let library = Arc::clone(&library);
     blocking(move || {
-        let (paths, _) = checked_paths(paths);
-        let folders: Vec<String> = paths
+        let (paths, skipped) = checked_paths(paths);
+        let (folders, files): (Vec<String>, Vec<String>) = paths
             .into_iter()
-            .filter(|path| Path::new(path).is_dir())
-            .collect();
+            .partition(|path| Path::new(path).is_dir());
         let clashes = library
             .folder_clashes(&folder_id, &folders)
             .map_err(db_error)?;
         Ok(AddCheck {
             has_subfolders: folders.iter().any(|folder| has_subfolder(folder)),
             folders,
+            files,
+            skipped,
             clashes: clashes.into_iter().map(LibraryFolderClash::from).collect(),
         })
     })
@@ -2562,13 +2568,15 @@ mod tests {
             checked,
             json!({
                 "folders": [rock, pop],
+                "files": [song],
+                "skipped": [],
                 "hasSubfolders": true,
                 "clashes": [{"path": pop, "name": "pop", "newName": "Pop (1)", "canMerge": true}],
             })
         );
         assert_eq!(
             at_the_top,
-            json!({"folders": [pop], "hasSubfolders": false, "clashes": []})
+            json!({"folders": [pop], "files": [], "skipped": [], "hasSubfolders": false, "clashes": []})
         );
         assert_eq!(
             not_handed_over,
@@ -2720,7 +2728,39 @@ mod tests {
 
         assert_eq!(
             checked,
-            json!({"folders": [pop], "hasSubfolders": true, "clashes": []})
+            json!({"folders": [pop], "files": [], "skipped": [], "hasSubfolders": true, "clashes": []})
+        );
+    }
+
+    #[test]
+    fn the_check_of_an_add_names_the_loose_files_once_and_the_paths_it_cannot_read() {
+        let app = TestApp::new();
+        let music = app.music(&["loose"]);
+        let pop = music.join("Pop");
+        let live = pop.join("Live");
+        fs::create_dir_all(&live).unwrap();
+        let (inside, deeper) = (pop.join("a.mp3"), live.join("b.mp3"));
+        fs::write(&inside, b"not really audio").unwrap();
+        fs::write(&deeper, b"not really audio").unwrap();
+        let loose = music.join("loose.mp3");
+        let gone = music.join("gone.mp3");
+        let dropped = [&inside, &live, &gone, &pop, &loose, &deeper];
+        app.drop_files(&dropped.map(PathBuf::as_path));
+
+        let checked = app.invoke(
+            "library_check_add",
+            json!({"folderId": ALL_MEDIA, "paths": dropped}),
+        );
+
+        assert_eq!(
+            checked,
+            json!({
+                "folders": [pop],
+                "files": [loose],
+                "skipped": [{"path": gone, "reason": "notFound"}],
+                "hasSubfolders": true,
+                "clashes": [],
+            })
         );
     }
 

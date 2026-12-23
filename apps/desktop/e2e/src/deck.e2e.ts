@@ -583,6 +583,14 @@ describe('the messages in the deck window', () => {
 			TOAST
 		);
 
+	/** How many messages show while none comes in, moves or leaves, and nothing while one does. */
+	const toastsAtRest = () =>
+		app.ui.executeScript<number | null>(
+			`const toasts = [...document.querySelectorAll('[data-module-toasts] [data-toast-id]')];
+			if (toasts.some((toast) => toast.getAnimations().length > 0)) return null;
+			return toasts.filter((toast) => getComputedStyle(toast).visibility === 'visible').length;`
+		);
+
 	/** Waits until the message shows, and has slid in all the way, so its buttons are in the window. */
 	const waitForToast = (expected: RegExp) =>
 		waitUntil(`the message ${expected}`, async () => {
@@ -592,7 +600,7 @@ describe('the messages in the deck window', () => {
 				return toast !== null && toast.getBoundingClientRect().x === layer.getBoundingClientRect().x;`,
 				TOAST
 			);
-			return inPlace && expected.test(await toastText());
+			return inPlace && (await toastsAtRest()) !== null && expected.test(await toastText());
 		});
 
 	const waitForNoToast = () =>
@@ -959,15 +967,16 @@ describe('the messages in the deck window', () => {
 				onTheX.x,
 				onTheX.y
 			);
-		const showsTwo = () => waitUntil('two messages', async () => (await shownToasts()) === 2);
+		const showsAtRest = (count: number) =>
+			waitUntil(`${count} messages at rest`, async () => (await toastsAtRest()) === count);
+		const showsTwo = () => showsAtRest(2);
 
-		await app.ui.clickAt(onTheX);
+		// The second press comes while the messages still slide into their new places.
+		await app.ui.doubleClick(onTheX);
 
-		await waitUntil('the waiting message', async () => (await waitingCount()) === '');
-		assert.equal(await shownToasts(), 2);
+		await showsAtRest(1);
+		assert.equal(await waitingCount(), '');
 		await waitUntil('the countdown of the message that moved there to hold', holdsUnderThePointer);
-		await app.ui.clickAt(onTheX);
-		await waitUntil('one message', async () => (await shownToasts()) === 1);
 
 		// The bottom message goes from under the pointer, so the page hears no pointer leave.
 		await app.ui.movePointer(offTheMessages);
@@ -985,6 +994,52 @@ describe('the messages in the deck window', () => {
 		await dropAt(empty, onTheDeck);
 		await showsTwo();
 		assert.equal(await waitingCount(), '');
+
+		// The second press is held while the message that moves there is still on its way.
+		await app.ui.movePointer(onTheX);
+		await app.ui.clickAt(onTheX);
+		await app.ui.drag(onTheX, onTheX);
+		await waitForNoToast();
+	});
+
+	it('shows the whole of a message that slides up into the place of a closed one', async () => {
+		const long = path.join(app.dataDir, `${'a-very-long-name-'.repeat(6)}.mp3`);
+		await writeFile(long, '');
+		/** Closes the top message, and tells whether the lowest one is painted whole right after. */
+		const lowestIsWholeAfterClosingTheTop = async () => {
+			await waitUntil('the messages at rest', async () => (await toastsAtRest()) !== null);
+			// It is then still painted where it was, and what is cut off cannot be hit.
+			return app.ui.executeScript<boolean>(
+				`const toasts = document.querySelectorAll('[data-module-toasts] [data-toast-id]');
+				const lowest = toasts[toasts.length - 1];
+				toasts[0].querySelector('button[aria-label="Dismiss"]').click();
+				return new Promise((resolve) => setTimeout(() => {
+					const { x, bottom, width } = lowest.getBoundingClientRect();
+					const hit = document.elementFromPoint(x + width / 2, bottom - 2);
+					resolve(hit?.closest('[data-toast-id]') === lowest);
+				}));`
+			);
+		};
+
+		await showDeck(480, 320);
+		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
+		for (let drop = 0; drop < 2; drop++) await dropAt(empty, onTheDeck);
+		await waitUntil('two messages', async () => (await shownToasts()) === 2);
+		assert.ok(await lowestIsWholeAfterClosingTheTop(), 'the sliding message is cut off');
+
+		// Under an opened message the stack can scroll, which cuts off what reaches past it.
+		await showDeck(240, 440);
+		const onTheNarrowDeck = await middleOf('[data-testid="deck-duration"]');
+		for (const file of [empty, long, empty]) await dropAt(file, onTheNarrowDeck);
+		await waitUntil('three messages', async () => (await shownToasts()) === 3);
+		await waitUntil('the arrow', async () =>
+			app.ui.executeScript<boolean>(
+				`const arrow = document.querySelector('[data-module-toasts] [aria-expanded]');
+				arrow?.click();
+				return arrow !== null;`
+			)
+		);
+		assert.ok(await lowestIsWholeAfterClosingTheTop(), 'it is cut off under an opened one');
 	});
 
 	it('closes the messages for a load that reads the same as the song in the deck', async () => {

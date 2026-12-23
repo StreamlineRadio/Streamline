@@ -5,12 +5,15 @@ use std::io;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use streamline_core::layouts::{DECK_MODULE_ID, Layout, Layouts};
+use streamline_core::layouts::{DECK_MODULE_ID, Layout, Layouts, deck_letter};
 use streamline_media::{Deck, DeckOutput};
 use tokio::runtime::Handle;
 
 use crate::audio::{AudioEngine, EnginePlayer};
 use crate::deck::{DeckControl, DeckError, DeckShared, LoadRequest};
+
+/// The letters from A to Z.
+const ALPHABET: usize = 26;
 
 type NewDeck = Box<dyn Fn() -> io::Result<(Deck, DeckOutput)> + Send + Sync>;
 
@@ -185,17 +188,18 @@ fn deck_windows(layout: Option<Layout>) -> Vec<DeckWindow> {
         .collect()
 }
 
-/// The letters first, in the order A to Z, then AA. The other titles after them, in the order
-/// of `windows`, which is that of the layout.
+/// The letters first, in the order A to Z, then AA. The other titles after them, in the order of
+/// `windows`, which is that of the layout. A layout never gives out a letter past the number of its
+/// Deck windows, so FX is a name like any other unless there are that many. One up to Z always
+/// counts: the deck keeps it when others leave.
 fn sort_for_library(decks: &mut [OpenDeck], windows: &[DeckWindow]) {
+    let letters: Vec<String> = (1..=windows.len().max(ALPHABET)).map(deck_letter).collect();
     decks.sort_by_cached_key(|deck| {
-        let is_letter =
-            !deck.title.is_empty() && deck.title.bytes().all(|byte| byte.is_ascii_uppercase());
-        let letter_order = is_letter.then(|| (deck.title.len(), deck.title.clone()));
+        let letter_order = letters.iter().position(|letter| *letter == deck.title);
         let layout_order = windows
             .iter()
             .position(|window| window.id == deck.window_id);
-        (!is_letter, letter_order, layout_order)
+        (letter_order.unwrap_or(letters.len()), layout_order)
     });
 }
 
@@ -748,28 +752,39 @@ pub(crate) mod tests {
             let rig = Rig::new();
             rig.save(&[
                 ("jingles", "Jingles"),
-                ("deck-aa", "AA"),
-                ("aux", "Aux"),
-                ("deck-b", "B"),
                 ("deck-z", "Z"),
+                ("main", "MAIN"),
+                ("deck-b", "B"),
+                ("fx", "FX"),
             ])
             .unwrap();
-            let names = ["b", "z", "aa", "jingles", "aux"];
-            let songs = names.map(|name| rig.long_library_song(name));
+            let windows = ["deck-b", "deck-z", "jingles", "main", "fx"];
+            let songs = windows.map(|window| rig.long_library_song(window));
 
             for song in &songs {
                 rig.load_from_library(song).unwrap();
             }
 
-            for (instance, name) in [
-                ("deck-b", "b"),
-                ("deck-z", "z"),
-                ("deck-aa", "aa"),
-                ("jingles", "jingles"),
-                ("aux", "aux"),
-            ] {
-                rig.wait_until_loaded(instance, name);
+            for window in windows {
+                rig.wait_until_loaded(window, window);
             }
+        }
+
+        #[test]
+        fn picks_aa_as_a_letter_in_a_layout_with_more_decks_than_the_alphabet() {
+            let rig = Rig::new();
+            let ids: Vec<String> = (0..27).map(|index| format!("deck-{index}")).collect();
+            let mut windows = vec![("fx", "FX")];
+            windows.extend(ids.iter().map(|id| (id.as_str(), "")));
+
+            rig.save(&windows).unwrap();
+
+            let picked_from: Vec<String> = lock(&rig.decks.open)
+                .iter()
+                .map(|deck| deck.title.clone())
+                .collect();
+            assert_eq!([&picked_from[0], &picked_from[25]], ["A", "Z"]);
+            assert_eq!(picked_from[26..], ["AA", "FX"]);
         }
     }
 

@@ -588,8 +588,9 @@ fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
-/// A to Z, then AA, AB and so on, as the columns of a spreadsheet are named. 1 is A.
-fn deck_letter(mut number: usize) -> String {
+/// The title of the `number`th Deck window of a layout that has no titles: A to Z, then AA, AB and
+/// so on, as the columns of a spreadsheet are named. 1 is A.
+pub fn deck_letter(mut number: usize) -> String {
     let mut letters = String::new();
     while number > 0 {
         number -= 1;

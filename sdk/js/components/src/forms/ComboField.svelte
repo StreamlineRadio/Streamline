@@ -67,7 +67,17 @@
 		commitText((event.target as HTMLInputElement).value);
 	}
 
+	// When the window gets its focus back, the field that had the focus gets a focus event too.
+	let hadFocus = false;
+
+	function handleFocus() {
+		if (!hadFocus) isOpen = true;
+		hadFocus = true;
+	}
+
 	function handleBlur() {
+		// Still the active element: the window lost the focus, not the field.
+		hadFocus = document.activeElement === inputElement;
 		// Snap display back to canonical formatting if user left an unparsable value
 		text = format(value);
 	}
@@ -117,7 +127,7 @@
 			pattern={decimal ? '[0-9.]*' : '[0-9]*'}
 			value={text}
 			oninput={handleInput}
-			onfocus={() => (isOpen = true)}
+			onfocus={handleFocus}
 			onmousedown={() => (isOpen = true)}
 			onblur={handleBlur}
 			onkeydown={handleKeydown}

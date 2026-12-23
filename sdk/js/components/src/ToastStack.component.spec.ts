@@ -391,6 +391,43 @@ describe('ToastStack, closing with a slide', () => {
 		expect(elementOf('first')).toHaveStyle({ position: 'absolute' });
 	});
 
+	it('keeps two closing toasts where they were while the lower one still slides', async () => {
+		const { rerender } = renderStack([first, second]);
+		const lower = elementOf('first')!;
+		// Each toast is painted 30 px below the ones before it that are still in the flow.
+		vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (
+			this: Element
+		) {
+			const siblings = [...(this.parentElement?.children ?? [])] as HTMLElement[];
+			const above = siblings.slice(0, siblings.indexOf(this as HTMLElement));
+			const inFlow = above.filter((sibling) => sibling.style.position !== 'absolute');
+			const out = (this as HTMLElement).style.position === 'absolute';
+			return new DOMRect(0, out ? 0 : 30 * inFlow.length, 300, 29);
+		});
+		// Svelte leaves a toast that still runs an animation in the flow.
+		vi.spyOn(Element.prototype, 'getAnimations').mockImplementation(function (this: Element) {
+			return this === lower ? [{} as Animation] : [];
+		});
+
+		await rerender({ toasts: [] });
+		await tick();
+
+		expect(lower.style.translate).toBe('0px 30px');
+	});
+
+	it('keeps its height until a closed toast has left, so none slides past its end', async () => {
+		vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(120);
+		const { container, rerender } = renderStack([first, second]);
+		const stack = container.firstElementChild as HTMLElement;
+
+		await rerender({ toasts: [second] });
+		await tick();
+
+		expect(stack.style.minHeight).toBe('120px');
+		await finishAnimations();
+		expect(stack.style.minHeight).toBe('');
+	});
+
 	it('takes a toast that only goes to wait away at once, as it is not closed', async () => {
 		const { rerender } = renderStack([first], 1);
 
@@ -413,6 +450,23 @@ describe('ToastStack, closing with a slide', () => {
 	});
 
 	describe('a press while a toast is still painted away from where it rests', () => {
+		// jsdom has no layout, so it knows no offset parent.
+		beforeEach(() => {
+			vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockImplementation(function (
+				this: HTMLElement
+			) {
+				return this.parentElement;
+			});
+		});
+
+		/** Shows `open` under one more toast, which is then closed and still on its way out. */
+		const renderClosing = async (...open: Item[]) => {
+			const rendered = renderStack([...open, third]);
+			await rendered.rerender({ toasts: open });
+			await tick();
+			return rendered;
+		};
+
 		/** Paints the toast that says `text` `down` px below its place, where its X rests at y 0 to
 		 * 20 from the top of the stack. */
 		const slide = (text: string, down: number) => {
@@ -436,7 +490,7 @@ describe('ToastStack, closing with a slide', () => {
 		};
 
 		it('goes to the toast that rests under the pointer', async () => {
-			const { container } = renderStack([first]);
+			const { container } = await renderClosing(first);
 			const pressed = slide('first', 30);
 
 			await pressAt(container.firstElementChild!, 5);
@@ -445,7 +499,7 @@ describe('ToastStack, closing with a slide', () => {
 		});
 
 		it('goes there also when the page sends no click, as WebKit may during a slide', async () => {
-			const { container } = renderStack([first]);
+			const { container } = await renderClosing(first);
 			const pressed = slide('first', 30);
 
 			await pressAt(container.firstElementChild!, 5, { click: false });
@@ -454,7 +508,7 @@ describe('ToastStack, closing with a slide', () => {
 		});
 
 		it('goes there also from a button of another toast painted over it', async () => {
-			renderStack([first, second]);
+			await renderClosing(first, second);
 			const resting = slide('second', 30);
 			const painted = screen.getByRole('button', { name: 'Dismiss first' });
 			const pressedPainted = vi.fn();
@@ -467,7 +521,7 @@ describe('ToastStack, closing with a slide', () => {
 		});
 
 		it('leaves a press that is on no resting button alone', async () => {
-			const { container } = renderStack([first]);
+			const { container } = await renderClosing(first);
 			const pressed = slide('first', 30);
 
 			await pressAt(container.firstElementChild!, 45);
@@ -475,8 +529,48 @@ describe('ToastStack, closing with a slide', () => {
 			expect(pressed).not.toHaveBeenCalled();
 		});
 
+		it('goes there too when the close is over before the pointer is let go', async () => {
+			const { container } = await renderClosing(first);
+			const pressed = slide('first', 30);
+			const stack = container.firstElementChild!;
+			const at = { button: 0, clientX: 10, clientY: 5 };
+
+			await fireEvent.pointerDown(stack, at);
+			await finishAnimations();
+			await fireEvent.pointerUp(stack, at);
+
+			expect(pressed).toHaveBeenCalledOnce();
+		});
+
+		it('leaves a press alone while the toasts slide for a new one', async () => {
+			const { container, rerender } = renderStack([first]);
+			await rerender({ toasts: [first, second] });
+			const pressed = slide('first', 30);
+
+			await pressAt(container.firstElementChild!, 5);
+
+			expect(pressed).not.toHaveBeenCalled();
+		});
+
+		it.each(['pointerUp', 'pointerCancel'] as const)(
+			'forgets the press after a %s outside the stack',
+			async (ending) => {
+				const { container } = await renderClosing(first);
+				const pressed = slide('first', 30);
+				const stack = container.firstElementChild!;
+				const at = { button: 0, clientX: 10, clientY: 5 };
+
+				await fireEvent.pointerDown(stack, at);
+				await fireEvent[ending](document.body, { button: 0, clientX: 500, clientY: 500 });
+				// A drag that began elsewhere ends on the message.
+				await fireEvent.pointerUp(stack, at);
+
+				expect(pressed).not.toHaveBeenCalled();
+			}
+		);
+
 		it('does nothing when the pointer is let go off the button', async () => {
-			const { container } = renderStack([first]);
+			const { container } = await renderClosing(first);
 			const pressed = slide('first', 30);
 			const stack = container.firstElementChild!;
 

@@ -13,10 +13,11 @@ const first = item(1, 'first');
 const second = item(2, 'second');
 const third = item(3, 'third');
 
-/** Draws each toast as its text, and notes which toasts were drawn, in the order they were. */
+/** Draws each toast as its text and an X, and notes which toasts were drawn, in the order they were. */
 const drawn: string[] = [];
 const toast = createRawSnippet((shown: () => Item) => ({
-	render: () => `<p role="alert">${shown().text}</p>`,
+	render: () =>
+		`<p role="alert">${shown().text}<button data-toast-dismiss aria-label="Dismiss ${shown().text}"><svg></svg></button></p>`,
 	setup: () => {
 		drawn.push(shown().text);
 	}
@@ -28,6 +29,9 @@ const renderStack = (toasts: Item[], max?: number) => {
 };
 
 const shownTexts = () => screen.queryAllByRole('alert').map((alert) => alert.textContent?.trim());
+/** A press on the X of the toast that says `text`, on the icon in it as a mouse would land. */
+const pressX = (text: string) =>
+	fireEvent.click(screen.getByRole('button', { name: `Dismiss ${text}` }).firstElementChild!);
 
 describe('ToastStack', () => {
 	it('puts the newest toast on top and the older ones below it', () => {
@@ -120,6 +124,123 @@ describe('ToastStack', () => {
 
 			await fireEvent.pointerLeave(container.firstElementChild!);
 			expect(shownTexts()).toEqual(['third', 'second', 'first']);
+		});
+	});
+
+	describe('a toast closed with its X while the pointer is over the stack', () => {
+		const waitingCount = () => screen.queryByText(/^\+\d+$/);
+
+		const renderHeld = async (toasts: Item[], max?: number) => {
+			const rendered = renderStack(toasts, max);
+			await fireEvent.pointerOver(rendered.container.firstElementChild!);
+			return rendered;
+		};
+
+		it('leaves no gap, so the ones below move up at once', async () => {
+			const { rerender } = await renderHeld([first, second, third]);
+
+			await pressX('third');
+			await rerender({ toasts: [first, second] });
+
+			expect(shownTexts()).toEqual(['second', 'first']);
+		});
+
+		it('keeps showing until it has closed, as the close may take a moment', async () => {
+			await renderHeld([first, second]);
+
+			await pressX('second');
+
+			expect(shownTexts()).toEqual(['second', 'first']);
+		});
+
+		it('brings the next one waiting in at the end, and counts it off', async () => {
+			const { rerender } = await renderHeld([first, second, third], 2);
+
+			await pressX('third');
+			await rerender({ toasts: [first, second] });
+
+			expect(shownTexts()).toEqual(['second', 'first']);
+			expect(waitingCount()).toBeNull();
+		});
+
+		it('brings the next one in where only one shows', async () => {
+			const { rerender } = await renderHeld([first, second, third], 1);
+
+			await pressX('third');
+			await rerender({ toasts: [first, second] });
+
+			expect(shownTexts()).toEqual(['second']);
+			expect(waitingCount()).toHaveTextContent('+1');
+
+			await pressX('second');
+			await rerender({ toasts: [first] });
+
+			expect(shownTexts()).toEqual(['first']);
+			expect(waitingCount()).toBeNull();
+		});
+
+		it('brings a toast that opened under the pointer in at the end too', async () => {
+			const { rerender } = await renderHeld([first, second]);
+			await rerender({ toasts: [first, second, third] });
+			expect(shownTexts()).toEqual(['second', 'first']);
+
+			await pressX('second');
+			await rerender({ toasts: [first, third] });
+
+			expect(shownTexts()).toEqual(['first', 'third']);
+		});
+
+		it('still holds a toast that opens after the press', async () => {
+			const { rerender } = await renderHeld([first, second]);
+			await pressX('second');
+			await rerender({ toasts: [first] });
+
+			await rerender({ toasts: [first, third] });
+
+			expect(shownTexts()).toEqual(['first']);
+			expect(waitingCount()).toHaveTextContent('+1');
+		});
+
+		it('keeps the gap of one that closed by itself', async () => {
+			const { rerender } = await renderHeld([first, second, third]);
+			await rerender({ toasts: [first, second] });
+
+			await pressX('second');
+			await rerender({ toasts: [first] });
+
+			expect(shownTexts()).toEqual(['third', 'first']);
+			expect(screen.getByText('third').parentElement).toHaveClass('invisible');
+		});
+
+		it('ends the hold once the pointer moves outside it, as no pointerleave may come', async () => {
+			const { rerender } = await renderHeld([first, second]);
+			await pressX('first');
+			await rerender({ toasts: [second] });
+
+			await fireEvent.pointerMove(document.body);
+			await rerender({ toasts: [second, third] });
+
+			expect(shownTexts()).toEqual(['third', 'second']);
+		});
+
+		it('keeps the hold while the pointer moves over it', async () => {
+			const { rerender } = await renderHeld([first]);
+
+			await fireEvent.pointerMove(screen.getByRole('alert'));
+			await rerender({ toasts: [first, second] });
+
+			expect(shownTexts()).toEqual(['first']);
+		});
+
+		it('keeps the place of one that came in once that closes by itself', async () => {
+			const { rerender } = await renderHeld([first, second, third], 2);
+			await pressX('third');
+			await rerender({ toasts: [first, second] });
+
+			await rerender({ toasts: [first] });
+
+			expect(shownTexts()).toEqual(['second', 'first']);
+			expect(screen.getByText('second').parentElement).toHaveClass('invisible');
 		});
 	});
 

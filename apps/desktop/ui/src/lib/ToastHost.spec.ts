@@ -116,6 +116,21 @@ describe('ToastHost', () => {
 		);
 	});
 
+	it('leaves no gap for a toast closed with its X while the pointer is over the stack', async () => {
+		const first = toast({ id: 1, messageKey: 'first', params: {} });
+		const second = toast({ id: 2, messageKey: 'second', params: {} });
+		const { rerender } = render(ToastHost, { toasts: [first, second] });
+		const [newest] = screen.getAllByRole('alert');
+		await fireEvent.pointerOver(newest);
+
+		await fireEvent.click(within(newest).getByRole('button', { name: 'Dismiss' }));
+		await rerender({ toasts: [first] });
+
+		expect(screen.getAllByRole('alert').map((alert) => alert.textContent?.trim())).toEqual([
+			'first'
+		]);
+	});
+
 	describe('closing', () => {
 		it('tells the host the toast is dismissed when its close button is clicked', async () => {
 			render(ToastHost, { toasts: [toast({ id: 7 })] });

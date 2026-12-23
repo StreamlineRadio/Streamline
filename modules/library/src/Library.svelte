@@ -233,8 +233,10 @@
 	let folderMenu = $state<{ at: Position; folderId: string | null }>();
 	/** The click that ends a drag is not a click on a row. */
 	let ignoreClick = false;
-	/** A move with the keys is on its way. A key held down must not start the next from rows that have not moved yet. */
+	/** A move with the keys runs or waits. A key held down must not add to them. */
 	let isMovingWithKeys = false;
+	/** The presses of Alt+Up and Down that wait for the move before them, each with the songs selected at the press. */
+	let waitingKeyMoves: { selected: Set<number>; step: 1 | -1; version: number }[] = [];
 	/** The song the user last clicked or moved the focus to, which the arrow keys go on from when no song has the focus. */
 	let lastSongId: number | null = null;
 	/**
@@ -516,6 +518,7 @@
 
 	$effect(() => viewChecks.show(songIdsInView));
 	$effect(() => () => viewChecks.stop());
+	$effect(() => () => (waitingKeyMoves = []));
 
 	$effect(() => host.onImports((current) => tracker.update(current)));
 	$effect(() => host.onDrop(handleDrop));
@@ -1075,7 +1078,7 @@
 			handleFolderArrow(event);
 		} else if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
 			event.preventDefault();
-			void moveSelectionByOne(event.key === 'ArrowDown' ? 1 : -1);
+			pressToMoveByOne(event.key === 'ArrowDown' ? 1 : -1, event.repeat);
 		} else if (step !== 0 && !isInList(event.target)) {
 			startMove(event, lastSongId, step);
 		}
@@ -1550,49 +1553,67 @@
 	}
 
 	/**
-	 * Alt+Up or Down moves every selected song one place, so the gaps between them stay. Songs that
-	 * sit next to each other move together, and the songs against the top or bottom stay where they are.
-	 * The host says where each block is: the list may change between two moves, and the rows on screen
-	 * may still be from before the last one.
+	 * Alt+Up or Down moves the selected songs one place. Every press counts: one that comes while songs
+	 * move waits for its turn. A key held down does not, so it stops when it is let go. A move that fails
+	 * drops the presses that wait, and so does closing the library.
 	 */
-	async function moveSelectionByOne(step: 1 | -1) {
-		if (hasSearchText || selection.size === 0 || isMovingWithKeys) return;
+	function pressToMoveByOne(step: 1 | -1, isHeldDown: boolean) {
+		if (hasSearchText || selection.size === 0 || (isHeldDown && isMovingWithKeys)) return;
+		waitingKeyMoves.push({ selected: new Set(selection.ids), step, version: selection.version });
+		if (!isMovingWithKeys) void runKeyMoves();
+	}
+
+	async function runKeyMoves() {
 		isMovingWithKeys = true;
 		try {
-			const version = selection.version;
-			const selected = new Set(selection.ids);
-			const everyEntry = await currentEntryIds();
-			if (!everyEntry) return;
-			const rows = everyEntry.flatMap((entryId, index) =>
-				selected.has(entryId) ? [{ index, entryId }] : []
-			);
-			const groups = groupsOf(rows).filter((group) =>
-				step === -1 ? group[0].index > 0 : group[group.length - 1].index < everyEntry.length - 1
-			);
-			const moved: { first: number; last: number }[] = [];
-			for (const [turn, group] of groups.entries()) {
-				const entryIds = group.map((row) => row.entryId);
-				let span: { first: number; last: number } | undefined = {
-					first: group[0].index,
-					last: group[group.length - 1].index
-				};
-				if (turn > 0) {
-					const current = await currentEntryIds();
-					if (!current) return;
-					span = spanToMove(entryIds, current, selected, step);
-				}
-				if (!span) continue;
-				if (!(await moveSelected(entryIds, step === -1 ? span.first - 1 : span.last + 2))) return;
-				moved.push(span);
+			for (let next = waitingKeyMoves.shift(); next; next = waitingKeyMoves.shift()) {
+				if (!(await moveByOne(next.selected, next.step, next.version))) return;
 			}
-			if (moved.length === 0 || selection.version !== version) return;
-			const movedTo = step === -1 ? moved[0].first - 1 : moved[moved.length - 1].last + 1;
-			revealRow(movedTo);
-			await tick();
-			listElement?.querySelector<HTMLElement>(`li[data-index="${movedTo}"] button`)?.focus();
 		} finally {
+			waitingKeyMoves = [];
 			isMovingWithKeys = false;
 		}
+	}
+
+	/**
+	 * Moves every selected song one place, so the gaps between them stay. Songs that sit next to each
+	 * other move together, and the songs against the top or bottom stay where they are. The host says
+	 * where each block is: the list may change between two moves, and the rows on screen may still be
+	 * from before the last one. False when a move failed, so the presses that wait are dropped.
+	 */
+	async function moveByOne(selected: Set<number>, step: 1 | -1, version: number): Promise<boolean> {
+		const everyEntry = await currentEntryIds();
+		if (!everyEntry) return false;
+		const rows = everyEntry.flatMap((entryId, index) =>
+			selected.has(entryId) ? [{ index, entryId }] : []
+		);
+		const groups = groupsOf(rows).filter((group) =>
+			step === -1 ? group[0].index > 0 : group[group.length - 1].index < everyEntry.length - 1
+		);
+		const moved: { first: number; last: number }[] = [];
+		for (const [turn, group] of groups.entries()) {
+			const entryIds = group.map((row) => row.entryId);
+			let span: { first: number; last: number } | undefined = {
+				first: group[0].index,
+				last: group[group.length - 1].index
+			};
+			if (turn > 0) {
+				const current = await currentEntryIds();
+				if (!current) return false;
+				span = spanToMove(entryIds, current, selected, step);
+			}
+			if (!span) continue;
+			if (!(await moveSelected(entryIds, step === -1 ? span.first - 1 : span.last + 2))) {
+				return false;
+			}
+			moved.push(span);
+		}
+		if (moved.length === 0 || selection.version !== version) return true;
+		const movedTo = step === -1 ? moved[0].first - 1 : moved[moved.length - 1].last + 1;
+		revealRow(movedTo);
+		await tick();
+		listElement?.querySelector<HTMLElement>(`li[data-index="${movedTo}"] button`)?.focus();
+		return true;
 	}
 
 	function noteInput() {

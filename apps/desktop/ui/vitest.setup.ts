@@ -7,8 +7,8 @@ globalThis.ResizeObserver ??= class {
 	disconnect() {}
 };
 
-// jsdom lacks the Web Animations API that Svelte 5 transitions use; a no-op stub keeps
-// `in:`/`out:` transitions from throwing during component tests.
+// jsdom lacks the Web Animations API that Svelte 5 transitions use. This stub ends every animation
+// at once, so what `out:` takes away is gone in component tests.
 if (!Element.prototype.animate) {
 	Element.prototype.animate = () =>
 		({
@@ -18,6 +18,9 @@ if (!Element.prototype.animate) {
 			pause() {},
 			finish() {},
 			commitStyles() {},
-			onfinish: null
+			set onfinish(finish: () => void) {
+				finish();
+			}
 		}) as unknown as Animation;
 }
+Element.prototype.getAnimations ??= () => [];

@@ -583,6 +583,14 @@ describe('the messages in the deck window', () => {
 			TOAST
 		);
 
+	/** How many messages show while none comes in, moves or leaves, and nothing while one does. */
+	const toastsAtRest = () =>
+		app.ui.executeScript<number | null>(
+			`const toasts = [...document.querySelectorAll('[data-module-toasts] [data-toast-id]')];
+			if (toasts.some((toast) => toast.getAnimations().length > 0)) return null;
+			return toasts.filter((toast) => getComputedStyle(toast).visibility === 'visible').length;`
+		);
+
 	/** Waits until the message shows, and has slid in all the way, so its buttons are in the window. */
 	const waitForToast = (expected: RegExp) =>
 		waitUntil(`the message ${expected}`, async () => {
@@ -592,7 +600,7 @@ describe('the messages in the deck window', () => {
 				return toast !== null && toast.getBoundingClientRect().x === layer.getBoundingClientRect().x;`,
 				TOAST
 			);
-			return inPlace && expected.test(await toastText());
+			return inPlace && (await toastsAtRest()) !== null && expected.test(await toastText());
 		});
 
 	const waitForNoToast = () =>
@@ -959,15 +967,16 @@ describe('the messages in the deck window', () => {
 				onTheX.x,
 				onTheX.y
 			);
-		const showsTwo = () => waitUntil('two messages', async () => (await shownToasts()) === 2);
+		const showsAtRest = (count: number) =>
+			waitUntil(`${count} messages at rest`, async () => (await toastsAtRest()) === count);
+		const showsTwo = () => showsAtRest(2);
 
-		await app.ui.clickAt(onTheX);
+		// The second press comes while the messages still slide into their new places.
+		await app.ui.doubleClick(onTheX);
 
-		await waitUntil('the waiting message', async () => (await waitingCount()) === '');
-		assert.equal(await shownToasts(), 2);
+		await showsAtRest(1);
+		assert.equal(await waitingCount(), '');
 		await waitUntil('the countdown of the message that moved there to hold', holdsUnderThePointer);
-		await app.ui.clickAt(onTheX);
-		await waitUntil('one message', async () => (await shownToasts()) === 1);
 
 		// The bottom message goes from under the pointer, so the page hears no pointer leave.
 		await app.ui.movePointer(offTheMessages);
@@ -985,6 +994,12 @@ describe('the messages in the deck window', () => {
 		await dropAt(empty, onTheDeck);
 		await showsTwo();
 		assert.equal(await waitingCount(), '');
+
+		// The second press is held while the message that moves there is still on its way.
+		await app.ui.movePointer(onTheX);
+		await app.ui.clickAt(onTheX);
+		await app.ui.drag(onTheX, onTheX);
+		await waitForNoToast();
 	});
 
 	it('closes the messages for a load that reads the same as the song in the deck', async () => {

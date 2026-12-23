@@ -72,7 +72,7 @@ describe('ModuleToasts', () => {
 		expect(zIndex).toBeLessThan(40);
 	});
 
-	it('scrolls its toasts inside the window, so an opened one under another never runs past it', () => {
+	it('scrolls its toasts inside the window only while one is opened, so a slide never scrolls them', () => {
 		const { container } = render(ModuleToasts, {
 			toasts: [toast(1), toast(2), toast(3)],
 			onclose: vi.fn()
@@ -83,7 +83,8 @@ describe('ModuleToasts', () => {
 		// A flex column no taller than the window, so the stack in it shrinks and scrolls.
 		expect(stack.parentElement!.parentElement).toBe(layer);
 		expect(stack.parentElement).toHaveClass('flex', 'flex-col', 'max-h-full');
-		expect(stack).toHaveClass('min-h-0', 'overflow-y-auto', 'overflow-x-hidden');
+		expect(stack).toHaveClass('min-h-0', 'overflow-clip', 'has-aria-expanded:overflow-y-auto');
+		expect(stack).not.toHaveClass('overflow-y-auto', 'overflow-x-hidden');
 		// The count of waiting toasts goes under the stack, out of its scroll box.
 		expect(screen.getByText('+2').parentElement!.parentElement).toBe(stack);
 		expect(stack).not.toHaveClass('relative');

@@ -1,27 +1,51 @@
 //! Files the user drops on a window from the file manager. A command that opens a file the webview
 //! names only takes one of the last drop, so the webview can't open a path the user didn't hand
 //! it. The webview hears of a drop through the store, as a `dropped` event of the `host` instance,
-//! and of the cursor while files are dragged over the window, as the live field `over`: `{x, y}`,
-//! or null when no files are over the window. Only drops and drags on the main window count: the
-//! position is in that window, and the event reaches every subscriber of the store, so a pop-out
-//! would hit-test it in the wrong window.
+//! and of the cursor while files are dragged over the window, as the live field `over`:
+//! `{x, y, dragged}`, or null when no files are over the window. `dragged` is `{files, folders}`:
+//! whether there are files and folders among them, or null until the disk has said so. Only drops
+//! and drags on the main window count: the position is in that window, and the event reaches every
+//! subscriber of the store, so a pop-out would hit-test it in the wrong window.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use tauri::{
     DragDropEvent, LogicalPosition, Manager, PhysicalPosition, Runtime, Window, WindowEvent,
 };
 
 use crate::lifecycle::MAIN_WINDOW;
+use crate::system::is_network_path;
 
 pub const INTERFACE: &str = "streamline:file-drop@1";
 
 pub struct DroppedFiles {
     store: Arc<Store>,
     paths: Mutex<Vec<PathBuf>>,
+    /// Held while it is published, so the webview gets the changes in order.
+    drag: Mutex<Drag>,
+}
+
+/// The files that are dragged over the window now.
+#[derive(Default)]
+struct Drag {
+    /// Goes up at the start and the end of a drag, so what the disk says about an earlier one is
+    /// not taken for this one.
+    number: u64,
+    /// The cursor in CSS pixels of the window, or `None` when no files are over it.
+    at: Option<(f64, f64)>,
+    /// `None` until the disk has said so.
+    kinds: Option<Kinds>,
+}
+
+/// What is among the files that are dragged. A path that is not there or can't be read is neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Kinds {
+    files: bool,
+    folders: bool,
 }
 
 impl DroppedFiles {
@@ -35,23 +59,73 @@ impl DroppedFiles {
         let this = Self {
             store,
             paths: Mutex::new(Vec::new()),
+            drag: Mutex::new(Drag::default()),
         };
-        this.publish_over(Value::Null);
+        this.publish(&this.drag());
         this
     }
 
-    /// Files are dragged over the window, at `x`, `y` in CSS pixels of it.
+    /// The user drags `paths` onto the window, at `x`, `y` in CSS pixels of it. Which of them are
+    /// folders is looked up on another thread, as a slow drive can take long to say so.
+    pub fn enter(self: &Arc<Self>, paths: Vec<PathBuf>, x: f64, y: f64) {
+        let number = self.start_drag(x, y);
+        let this = Arc::clone(self);
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Some(kinds) = kinds_of(&paths, || this.drag().number == number) {
+                this.found(number, kinds);
+            }
+        });
+    }
+
+    /// The files are dragged over the window, at `x`, `y` in CSS pixels of it.
     pub fn over(&self, x: f64, y: f64) {
-        self.publish_over(json!({"x": x, "y": y}));
+        let mut drag = self.drag();
+        drag.at = Some((x, y));
+        self.publish(&drag);
     }
 
     /// The files left the window, or were dropped.
     pub fn left(&self) {
-        self.publish_over(Value::Null);
+        self.renew_drag(None);
     }
 
-    fn publish_over(&self, over: Value) {
-        let changes = Map::from_iter([("over".to_owned(), over)]);
+    /// Starts a drag, and returns its number.
+    fn start_drag(&self, x: f64, y: f64) -> u64 {
+        self.renew_drag(Some((x, y)))
+    }
+
+    fn renew_drag(&self, at: Option<(f64, f64)>) -> u64 {
+        let mut drag = self.drag();
+        *drag = Drag {
+            number: drag.number + 1,
+            at,
+            kinds: None,
+        };
+        self.publish(&drag);
+        drag.number
+    }
+
+    /// The disk said what is dragged, if that drag still goes on.
+    fn found(&self, number: u64, kinds: Kinds) {
+        let mut drag = self.drag();
+        if drag.number == number {
+            drag.kinds = Some(kinds);
+            self.publish(&drag);
+        }
+    }
+
+    fn drag(&self) -> MutexGuard<'_, Drag> {
+        self.drag.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn publish(&self, drag: &Drag) {
+        let dragged = drag
+            .kinds
+            .map(|kinds| json!({"files": kinds.files, "folders": kinds.folders}));
+        let over = drag
+            .at
+            .map(|(x, y)| json!({"x": x, "y": y, "dragged": dragged}));
+        let changes = Map::from_iter([("over".to_owned(), over.into())]);
         if let Err(err) = self.store.publish("host", INTERFACE, changes) {
             tracing::error!(?err, "the drag position did not reach the webview");
         }
@@ -83,6 +157,51 @@ impl DroppedFiles {
     }
 }
 
+/// The paths without the ones inside a folder that is also among them, whose add holds them
+/// already. One behind a link in that folder stays, as an add doesn't follow the link. This asks
+/// the disk about links, so it is not for the main thread, nor for network paths.
+pub fn outermost<P: AsRef<Path>>(paths: Vec<P>) -> Vec<P> {
+    let all: HashSet<PathBuf> = paths
+        .iter()
+        .map(|path| path.as_ref().to_path_buf())
+        .collect();
+    let is_in_another = |path: &Path| {
+        path.ancestors()
+            .skip(1)
+            .position(|folder| all.contains(folder))
+            .is_some_and(|between| !path.ancestors().take(between + 1).any(Path::is_symlink))
+    };
+    paths
+        .into_iter()
+        .filter(|path| !is_in_another(path.as_ref()))
+        .collect()
+}
+
+/// Asks the disk what is among the paths, until it knows there are both. `None` once they are not
+/// dragged any more. A network path is left out: opening one would send the user's Windows
+/// credentials to its server, and an add refuses it. So is a path that isn't UTF-8, which the
+/// webview doesn't get, and one that is in a dragged folder already.
+fn kinds_of(paths: &[PathBuf], still_dragged: impl Fn() -> bool) -> Option<Kinds> {
+    let mut kinds = Kinds::default();
+    let readable = paths
+        .iter()
+        .filter(|path| !is_network_path(path) && path.to_str().is_some())
+        .collect();
+    for path in outermost::<&PathBuf>(readable) {
+        if !still_dragged() {
+            return None;
+        }
+        if let Ok(metadata) = path.metadata() {
+            kinds.files |= metadata.is_file();
+            kinds.folders |= metadata.is_dir();
+        }
+        if kinds.files && kinds.folders {
+            break;
+        }
+    }
+    Some(kinds)
+}
+
 /// Tauri runs this on the main thread, before the webview can call back with one of the paths.
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     if window.label() != MAIN_WINDOW {
@@ -94,7 +213,11 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     let dropped_files = window.state::<Arc<DroppedFiles>>();
     let scale_factor = window.scale_factor().unwrap_or(1.0);
     match event {
-        DragDropEvent::Enter { position, .. } | DragDropEvent::Over { position } => {
+        DragDropEvent::Enter { paths, position } => {
+            let position = css_position(*position, scale_factor);
+            dropped_files.enter(paths.clone(), position.x, position.y);
+        }
+        DragDropEvent::Over { position } => {
             let position = css_position(*position, scale_factor);
             dropped_files.over(position.x, position.y);
         }
@@ -150,6 +273,9 @@ fn shift_held() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use serde_json::Value;
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage};
     use tauri::WebviewWindowBuilder;
@@ -250,8 +376,146 @@ mod tests {
         let live = tauri::async_runtime::block_on(subscription.live_values());
         assert_eq!(live.len(), 1, "only the latest position goes out");
         assert_eq!(live[0].field, "over");
-        assert_eq!(live[0].value, json!({"x": 120.5, "y": 80.0}));
-        assert_eq!(over_in_store(&store), json!({"x": 120.5, "y": 80.0}));
+        let over = json!({"x": 120.5, "y": 80.0, "dragged": null});
+        assert_eq!(live[0].value, over);
+        assert_eq!(over_in_store(&store), over);
+    }
+
+    /// Waits until the webview hears what is in the files that are dragged.
+    fn dragged_in_store(store: &Store) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let dragged = over_in_store(store)["dragged"].clone();
+            if !dragged.is_null() {
+                return dragged;
+            }
+            assert!(Instant::now() < deadline, "nobody looked at the files");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_webview_hears_whether_files_and_folders_are_dragged_over_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (song, folder) = (dir.path().join("a.mp3"), dir.path().join("Pop"));
+        std::fs::write(&song, b"audio").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let song_in_folder = folder.join("b.mp3");
+        std::fs::write(&song_in_folder, b"audio").unwrap();
+        let gone = dir.path().join("gone.mp3");
+        let store = Arc::new(Store::new(1));
+        let dropped = Arc::new(DroppedFiles::new(Arc::clone(&store)));
+
+        for (paths, files, folders) in [
+            (vec![song.clone()], true, false),
+            (vec![folder.clone()], false, true),
+            (vec![folder.clone(), song.clone()], true, true),
+            (vec![gone.clone()], false, false),
+            (vec![song_in_folder, folder], false, true),
+            (vec![gone, song], true, false),
+        ] {
+            dropped.enter(paths, 10.0, 20.0);
+            assert_eq!(
+                dragged_in_store(&store),
+                json!({"files": files, "folders": folders})
+            );
+        }
+
+        dropped.over(30.0, 40.0);
+        assert_eq!(
+            over_in_store(&store),
+            json!({"x": 30.0, "y": 40.0, "dragged": {"files": true, "folders": false}})
+        );
+        dropped.left();
+        dropped.over(1.0, 2.0);
+        assert_eq!(over_in_store(&store)["dragged"], Value::Null);
+    }
+
+    #[test]
+    fn a_disk_that_answers_after_the_files_left_says_nothing_about_the_next_drag() {
+        let store = Arc::new(Store::new(1));
+        let dropped = Arc::new(DroppedFiles::new(Arc::clone(&store)));
+        let slow = dropped.start_drag(10.0, 20.0);
+        dropped.left();
+        dropped.found(slow, Kinds::default());
+        assert_eq!(over_in_store(&store), Value::Null);
+
+        let next = dropped.start_drag(30.0, 40.0);
+        dropped.found(slow, Kinds::default());
+        assert_eq!(over_in_store(&store)["dragged"], Value::Null);
+
+        let song_only = Kinds {
+            files: true,
+            folders: false,
+        };
+        dropped.found(next, song_only);
+        assert_eq!(
+            over_in_store(&store)["dragged"],
+            json!({"files": true, "folders": false})
+        );
+    }
+
+    #[test]
+    fn the_files_are_only_looked_at_while_they_are_dragged() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().to_path_buf()];
+
+        assert_eq!(kinds_of(&paths, || false), None);
+        assert_eq!(
+            kinds_of(&paths, || true),
+            Some(Kinds {
+                files: false,
+                folders: true
+            })
+        );
+    }
+
+    #[test]
+    fn paths_inside_another_of_the_paths_are_left_out() {
+        let paths = |names: &[&str]| -> Vec<PathBuf> {
+            names.iter().map(|name| Path::new(name).into()).collect()
+        };
+
+        assert_eq!(
+            outermost(paths(&[
+                "Pop/Live/Deeper",
+                "Popular",
+                "Pop",
+                "Rock/a.mp3",
+                "Pop/Live"
+            ])),
+            paths(&["Popular", "Pop", "Rock/a.mp3"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_behind_a_link_stays_because_an_add_of_the_folder_skips_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pop, elsewhere) = (dir.path().join("Pop"), dir.path().join("elsewhere"));
+        std::fs::create_dir(&pop).unwrap();
+        std::fs::create_dir_all(elsewhere.join("Live")).unwrap();
+        let link = pop.join("link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let behind_link = link.join("Live");
+
+        assert_eq!(
+            outermost(vec![pop.clone(), link.clone()]),
+            [pop.clone(), link.clone()]
+        );
+        assert_eq!(
+            outermost(vec![behind_link.clone(), pop.clone()]),
+            [behind_link.clone(), pop]
+        );
+        assert_eq!(outermost(vec![behind_link, link.clone()]), [link]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_network_path_is_not_looked_at_during_a_drag() {
+        let share = [PathBuf::from(r"\\server\share\Pop")];
+
+        assert_eq!(kinds_of(&share, || true), Some(Kinds::default()));
     }
 
     #[test]
@@ -298,7 +562,8 @@ mod tests {
             DragDropEvent::Over { position },
         ] {
             on_window_event(&window(MAIN_WINDOW), &WindowEvent::DragDrop(event));
-            assert_eq!(over_in_store(&store), json!({"x": 10.0, "y": 20.0}));
+            let over = over_in_store(&store);
+            assert_eq!((&over["x"], &over["y"]), (&json!(10.0), &json!(20.0)));
         }
         on_window_event(
             &window(MAIN_WINDOW),

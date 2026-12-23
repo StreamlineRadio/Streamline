@@ -226,6 +226,23 @@ describe('ItemPages', () => {
 		expect(pages.itemAt(205)?.title).toBe('song 205');
 	});
 
+	it('goes on to the list that shows when a page of the list before it could not be read', async () => {
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const host = slowHost();
+		const pages = new ItemPages(host.fetchPage);
+		pages.show(0, 20);
+		pages.reopen();
+
+		host.asked[0].fail();
+		await settle();
+
+		expect(pages.failed).toBe(false);
+		expect(host.asked).toHaveLength(2);
+		host.asked[1].answer();
+		await settle();
+		expect(pages.itemAt(0)?.title).toBe('song 0');
+	});
+
 	it('keeps no more than a few pages, the ones nearest the rows', async () => {
 		const host = slowHost(100_000);
 		const pages = new ItemPages(host.fetchPage);

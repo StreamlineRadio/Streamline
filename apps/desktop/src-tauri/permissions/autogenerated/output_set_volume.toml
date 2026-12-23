@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-output-set-volume"
+description = "Enables the output_set_volume command without any pre-configured scope."
+commands.allow = ["output_set_volume"]
+
+[[permission]]
+identifier = "deny-output-set-volume"
+description = "Denies the output_set_volume command without any pre-configured scope."
+commands.deny = ["output_set_volume"]

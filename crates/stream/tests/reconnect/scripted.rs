@@ -17,7 +17,8 @@ use streamline_stream::{IcecastConfig, StreamError, StreamState};
 use tokio::task::JoinHandle;
 use tokio::time::advance;
 
-use crate::server::{Server, Step, free_port};
+use crate::ports::ClosedPort;
+use crate::server::{Server, Step};
 use crate::support::{
     FRAME_NUMBERS_BYTES_PER_SECOND, FRAME_NUMBERS_KBPS, FrameNumbers, PASSWORD, Recorded, Source,
     frame_numbers, icecast_config, mp3_codec, settle, spawn_stream, statuses, times_in, until,
@@ -182,12 +183,12 @@ async fn the_other_errors_are_retried() {
 
 #[tokio::test(start_paused = true)]
 async fn a_dead_port_is_retried_like_any_network_error() {
-    let port = free_port();
+    let closed_port = ClosedPort::new().await;
     let (_source, reader) = Source::start(FrameNumbers::default());
-    let (stream, recorded) = spawn_stream(stream_config(port), reader);
+    let (stream, recorded) = spawn_stream(stream_config(closed_port.port), reader);
     until_waiting(&recorded, 1).await;
 
-    let server = Server::start_on(port, vec![Step::Accept(None)]).await;
+    let server = Server::start_on(&closed_port, vec![Step::Accept(None)]);
     advance(seconds(1)).await;
 
     until("the stream to go live", || {
@@ -244,12 +245,12 @@ async fn connect_after_an_outage(
     reader: ByteReader,
     total_bytes: usize,
 ) -> (Server, Vec<u8>, u64, JoinHandle<StreamError>) {
-    let port = free_port();
-    let (stream, recorded) = spawn_stream(stream_config(port), reader);
+    let closed_port = ClosedPort::new().await;
+    let (stream, recorded) = spawn_stream(stream_config(closed_port.port), reader);
     until_waiting(&recorded, 1).await;
     advance(seconds(1)).await;
     until_waiting(&recorded, 2).await;
-    let server = Server::start_on(port, vec![Step::Accept(None)]).await;
+    let server = Server::start_on(&closed_port, vec![Step::Accept(None)]);
     advance(seconds(2)).await;
     until("the stream to go live", || {
         times_in(&recorded, StreamState::Live) == 1

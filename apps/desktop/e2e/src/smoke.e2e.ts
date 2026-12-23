@@ -48,8 +48,8 @@ describe('the app', () => {
 
 	it('shows the shell in the main window', async () => {
 		await waitUntil(
-			'the heading',
-			async () => (await app.ui.text('h1')) === 'Streamline',
+			'the menu bar',
+			async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 			SHELL_TIMEOUT_MS
 		);
 	});

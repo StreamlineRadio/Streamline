@@ -6,6 +6,7 @@ import type { EncoderStatus, EncodersHost, SavedEncoder } from './types';
 /** An `EncodersHost` for the component tests, with a reactive status per encoder. */
 export function fakeHost(saved: SavedEncoder[] = []) {
 	const statuses = new SvelteMap<string, EncoderStatus>();
+	const levels = new SvelteMap<'master', readonly [number, number]>();
 	const host = {
 		list: vi.fn<EncodersHost['list']>(async () => saved),
 		save: vi.fn<EncodersHost['save']>(async () => null),
@@ -15,9 +16,10 @@ export function fakeHost(saved: SavedEncoder[] = []) {
 		storePassword: vi.fn<EncodersHost['storePassword']>(async () => 'keychain'),
 		chooseFallback: vi.fn<EncodersHost['chooseFallback']>(async () => null),
 		keepPasswordInMemory: vi.fn<EncodersHost['keepPasswordInMemory']>(async () => null),
-		status: (encoderId: string) => statuses.get(encoderId)
+		status: (encoderId: string) => statuses.get(encoderId),
+		masterLevel: () => levels.get('master') ?? ([0, 0] as const)
 	} satisfies EncodersHost;
-	return { host, statuses };
+	return { host, statuses, levels };
 }
 
 export function savedEncoder(overrides: Partial<SavedEncoder> = {}): SavedEncoder {
@@ -46,6 +48,7 @@ export function liveStatus(overrides: Partial<EncoderStatus> = {}): EncoderStatu
 	return {
 		state: 'live',
 		lastError: null,
+		hasBeenLive: true,
 		bytes: 1536,
 		secondsEncoded: 3725,
 		bitrateKbps: 128,
@@ -61,4 +64,22 @@ export function fieldInput(container: HTMLElement, label: string): HTMLInputElem
 	const element = within(container).getByText(label).closest('label')?.querySelector('input');
 	if (!element) throw new Error(`no input labelled ${label}`);
 	return element;
+}
+
+/**
+ * Where each element sits in the markup, as the path of child indexes from `root`, apart from what
+ * is inside a `data-slot` or a button: a slot is where a message, a count or a badge comes and goes. jsdom has
+ * no layout, so this is what a state change can move; the e2e of the app measures the real
+ * positions. An element that is pushed along, appears or goes shows up as a difference.
+ */
+export function places(root: HTMLElement): string[] {
+	const found: string[] = [];
+	const walk = (element: Element, path: number[]) => {
+		const slot = element.getAttribute('data-slot');
+		found.push(`${slot ? `slot ${slot}` : element.tagName.toLowerCase()} ${path.join('.')}`);
+		if (slot || element.tagName === 'BUTTON') return;
+		[...element.children].forEach((child, index) => walk(child, [...path, index]));
+	};
+	[...root.children].forEach((child, index) => walk(child, [index]));
+	return found;
 }

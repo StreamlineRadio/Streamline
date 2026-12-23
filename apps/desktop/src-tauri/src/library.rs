@@ -25,7 +25,7 @@ use streamline_library::{
 use tauri::State;
 
 use crate::deck::{DeckControl, file_name};
-use crate::file_drop::DroppedFiles;
+use crate::file_drop::{DroppedFiles, outermost};
 use crate::system::{PickedPaths, is_network_path};
 
 /// Search text is cut to this many characters: more than fits in a search box, and about what
@@ -93,11 +93,14 @@ pub struct AddOutcome {
 
 /// What an add would run into, so the window can ask before it starts.
 #[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct AddCheck {
     /// The paths that are folders, in the order given: the add asks about their subfolders.
     folders: Vec<String>,
+    /// One of those folders holds a folder.
+    has_subfolders: bool,
     /// The folders whose name a folder in the list has already, or an earlier one of them gets,
-    /// for when their subfolders are kept as folders.
+    /// for when they become folders in the list.
     clashes: Vec<LibraryFolderClash>,
 }
 
@@ -255,6 +258,7 @@ pub async fn library_check_add(
             .folder_clashes(&folder_id, &folders)
             .map_err(db_error)?;
         Ok(AddCheck {
+            has_subfolders: folders.iter().any(|folder| has_subfolder(folder)),
             folders,
             clashes: clashes.into_iter().map(LibraryFolderClash::from).collect(),
         })
@@ -274,6 +278,10 @@ pub struct LibraryAddRequest {
     /// "Keep the subfolders as folders": each folder becomes a folder in the list, as do its
     /// subfolders with audio.
     keep_subfolders: bool,
+    /// Each folder becomes a folder in the list, as a drop in the folder tree does, also without
+    /// `keep_subfolders`: it then holds the songs of its subfolders too. Off when left out.
+    #[serde(default)]
+    as_folders: bool,
     /// The answer for each folder that [`library_check_add`] said clashes.
     choices: Vec<LibraryPathChoice>,
 }
@@ -316,6 +324,7 @@ pub async fn library_add(
                 target_folder_id: request.folder_id,
                 before_entry_id: request.before_entry_id.map(|entry_id| entry_id.0),
                 keep_subfolders: request.keep_subfolders,
+                as_folders: request.as_folders,
                 paths,
             })
             .map_err(import_error)?;
@@ -920,7 +929,8 @@ fn refuse_not_handed_over(
 }
 
 /// The paths that can be added, in the one spelling the library keeps so a file can't be in there
-/// twice, and each path that can't be, with why.
+/// twice, and each path that can't be, with why. A path inside a folder that is added too is left
+/// out, so the order they were dropped in makes no difference.
 fn checked_paths(paths: Vec<PathBuf>) -> (Vec<String>, Vec<RefusedPath>) {
     let mut addable = Vec::new();
     let mut skipped = Vec::new();
@@ -933,7 +943,16 @@ fn checked_paths(paths: Vec<PathBuf>) -> (Vec<String>, Vec<RefusedPath>) {
             None => addable.push(spelling(&path)),
         }
     }
-    (addable, skipped)
+    (outermost(addable), skipped)
+}
+
+/// Whether the folder holds a folder that an add would look into. An add skips links.
+fn has_subfolder(folder: &str) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_dir()))
+    })
 }
 
 /// The one spelling of a path that the library keeps, so a file can't be in there twice.
@@ -1215,6 +1234,20 @@ mod tests {
                 json!({"parentId": parent_id, "name": name}),
             );
             created.as_str().expect("a folder id").to_owned()
+        }
+
+        /// The folders as "name" or "name in parent".
+        fn folder_names(&self) -> Vec<String> {
+            let db = streamline_db::open(&self.dir.path().join("streamline.db")).unwrap();
+            let folders = streamline_db::folders::list(&db).unwrap();
+            let name_of = |id: &str| &folders.iter().find(|folder| folder.id == id).unwrap().name;
+            folders
+                .iter()
+                .map(|folder| match &folder.parent_id {
+                    Some(parent_id) => format!("{} in {}", folder.name, name_of(parent_id)),
+                    None => folder.name.clone(),
+                })
+                .collect()
         }
 
         /// Adds what the user just dropped on the window.
@@ -1559,19 +1592,12 @@ mod tests {
         let app = TestApp::new();
         let music = app.music(&["Help"]);
 
-        let (spellings, skipped) = checked_paths(vec![
-            music.join(""),
-            music.join("."),
-            music.join("Help.mp3"),
-        ]);
+        let (folders, skipped_folders) = checked_paths(vec![music.join(""), music.join(".")]);
+        let (songs, skipped_songs) = checked_paths(vec![music.join(".").join("Help.mp3")]);
 
-        assert!(skipped.is_empty());
-        let music = music.to_str().unwrap();
-        assert_eq!(spellings[..2], [music, music]);
-        assert_eq!(
-            Path::new(&spellings[2]),
-            Path::new(music).join("Help.mp3").as_path()
-        );
+        assert!(skipped_folders.is_empty() && skipped_songs.is_empty());
+        assert_eq!(folders, [music.to_str().unwrap(); 2]);
+        assert_eq!(songs, [music.join("Help.mp3").to_str().unwrap()]);
     }
 
     #[test]
@@ -2089,17 +2115,17 @@ mod tests {
     fn the_check_of_an_add_names_its_folders_and_their_clashes() {
         let app = TestApp::new();
         let music = app.music(&["a"]);
-        let pop = music.join("Pop");
+        let (pop, rock) = (music.join("Pop"), music.join("Rock"));
         fs::create_dir(&pop).unwrap();
-        fs::write(pop.join("b.mp3"), b"not really audio").unwrap();
+        fs::create_dir_all(rock.join("Live")).unwrap();
         let song = music.join("a.mp3");
         let show = app.create_folder(None, "Show");
         app.create_folder(Some(&show), "pop");
-        app.drop_files(&[&music, &pop, &song]);
+        app.drop_files(&[&rock, &pop, &song]);
 
         let checked = app.invoke(
             "library_check_add",
-            json!({"folderId": show, "paths": [music, pop, song]}),
+            json!({"folderId": show, "paths": [rock, pop, song]}),
         );
         let at_the_top = app.invoke(
             "library_check_add",
@@ -2113,11 +2139,15 @@ mod tests {
         assert_eq!(
             checked,
             json!({
-                "folders": [music, pop],
+                "folders": [rock, pop],
+                "hasSubfolders": true,
                 "clashes": [{"path": pop, "name": "pop", "newName": "Pop (1)", "canMerge": true}],
             })
         );
-        assert_eq!(at_the_top, json!({"folders": [pop], "clashes": []}));
+        assert_eq!(
+            at_the_top,
+            json!({"folders": [pop], "hasSubfolders": false, "clashes": []})
+        );
         assert_eq!(
             not_handed_over,
             json!({"kind": "pathsRefused", "paths": [{"path": app.dir.path(), "reason": "notHandedOver"}]})
@@ -2172,6 +2202,104 @@ mod tests {
         .map(|folder| folder.name)
         .collect();
         assert_eq!(names, ["Live", "Pop", "Rock", "Rock (1)", "Show"]);
+    }
+
+    #[test]
+    fn a_folder_dropped_in_the_tree_becomes_one_folder_and_the_choice_for_its_name_counts() {
+        let app = TestApp::new();
+        let music = app.music(&["loose"]);
+        for path in ["Pop/a.mp3", "Pop/Live/b.mp3"] {
+            let path = music.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"not really audio").unwrap();
+        }
+        app.create_folder(None, "Pop");
+        let (pop, loose) = (music.join("Pop"), music.join("loose.mp3"));
+        app.drop_files(&[&pop, &loose]);
+
+        let added = app.invoke(
+            "library_add",
+            json!({"request": {
+                "paths": [pop, loose],
+                "folderId": ALL_MEDIA,
+                "beforeEntryId": null,
+                "keepSubfolders": false,
+                "asFolders": true,
+                "choices": [{"path": pop, "choice": {"kind": "name", "name": "Pop (1)"}}],
+            }}),
+        );
+
+        assert_eq!(added, nothing_skipped());
+        app.wait_for_total(3);
+        let folders = streamline_db::folders::list(
+            &streamline_db::open(&app.dir.path().join("streamline.db")).unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = folders.iter().map(|folder| folder.name.as_str()).collect();
+        assert_eq!(names, ["Pop", "Pop (1)"]);
+        assert_eq!(app.titles_of(&folders[1].id), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_dropped_path_inside_another_dropped_folder_is_left_out_whatever_the_order() {
+        for (as_folders, keep_subfolders, folders) in [
+            (true, false, vec!["Pop"]),
+            (true, true, vec!["Live in Pop", "Pop"]),
+            (false, true, vec!["Live in Pop", "Pop"]),
+        ] {
+            for reversed in [false, true] {
+                let app = TestApp::new();
+                let music = app.music(&[]);
+                let (pop, live) = (music.join("Pop"), music.join("Pop").join("Live"));
+                fs::create_dir_all(&live).unwrap();
+                let (song, live_song) = (pop.join("a.mp3"), live.join("b.mp3"));
+                for path in [&song, &live_song] {
+                    fs::write(path, b"not really audio").unwrap();
+                }
+                let mut paths = [&live, &song, &pop, &live_song].map(PathBuf::as_path);
+                if reversed {
+                    paths.reverse();
+                }
+                app.drop_files(&paths);
+
+                let added = app.invoke(
+                    "library_add",
+                    json!({"request": {
+                        "paths": paths,
+                        "folderId": ALL_MEDIA,
+                        "beforeEntryId": null,
+                        "keepSubfolders": keep_subfolders,
+                        "asFolders": as_folders,
+                        "choices": [],
+                    }}),
+                );
+
+                assert_eq!(added, nothing_skipped());
+                app.wait_for_total(2);
+                assert_eq!(app.folder_names(), folders, "{as_folders} {reversed}");
+                assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b"]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_check_of_an_add_asks_nothing_about_a_folder_inside_another_dropped_folder() {
+        let app = TestApp::new();
+        let pop = app.music(&[]).join("Pop");
+        let live = pop.join("Live");
+        fs::create_dir_all(&live).unwrap();
+        app.create_folder(None, "Live");
+        app.drop_files(&[&live, &pop]);
+
+        let checked = app.invoke(
+            "library_check_add",
+            json!({"folderId": ALL_MEDIA, "paths": [live, pop]}),
+        );
+
+        assert_eq!(
+            checked,
+            json!({"folders": [pop], "hasSubfolders": true, "clashes": []})
+        );
     }
 
     #[test]

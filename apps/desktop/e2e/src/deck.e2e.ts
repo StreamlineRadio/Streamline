@@ -108,8 +108,8 @@ describe('the deck in the app', () => {
 		async () => {
 			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null' } });
 			await waitUntil(
-				'the heading',
-				async () => (await app.ui.text('h1')) === 'Streamline',
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
 			await app.inspect.call('rpc', {
@@ -138,7 +138,7 @@ describe('the deck in the app', () => {
 					}
 				}
 			});
-			await app.ui.executeScript('location.reload(); return null;');
+			await app.ui.reload();
 			await waitUntil(
 				'the deck window',
 				async () => (await text('deck-duration')) !== '',
@@ -324,6 +324,7 @@ describe('the deck in the app', () => {
 						folderId: 'all-media',
 						beforeEntryId: null,
 						keepSubfolders: false,
+						asFolders: false,
 						choices: []
 					}
 				}

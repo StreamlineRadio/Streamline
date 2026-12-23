@@ -19,7 +19,8 @@
 //! | `stall_db_writer` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the DB writer together |
 //! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
 //! | `slow_sink` | `{kbps}` | null: needs `Hooks::slow_sink`. `null` lifts the limit |
-//! | `drop_files` | `{paths}` | null: needs `Hooks::drop_files`. The app takes the paths as files the user dropped on a window; the webview hears of no drop |
+//! | `drag_files` | `{paths, x, y}` | null: needs `Hooks::drag_files`. The user drags the paths over the main window, at `x`, `y` in CSS pixels of it |
+//! | `drop_files` | `{paths, at}` | null: needs `Hooks::drop_files`. The app takes the paths as files the user dropped on a window. With `at`, `{x, y}` in CSS pixels, the webview hears of the drop there, and without it of none |
 //! | `set_on_air` | `{encoderId, onAir}` | null: reports the encoder as streaming or not, as a real encoder would |
 //! | `close_main_window` | | null: asks the main window to close, as its close button does |
 //!
@@ -85,7 +86,15 @@ const MAX_REQUEST_BYTES: usize = 1 << 20;
 type EngineStatsHook = Box<dyn Fn() -> Value + Send + Sync>;
 type DropDeviceHook = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 type SlowSinkHook = Box<dyn Fn(Option<u32>) -> Result<(), String> + Send + Sync>;
-type DropFilesHook = Box<dyn Fn(Vec<PathBuf>) + Send + Sync>;
+type DragFilesHook = Box<dyn Fn(Vec<PathBuf>, WindowPosition) + Send + Sync>;
+type DropFilesHook = Box<dyn Fn(Vec<PathBuf>, Option<WindowPosition>) + Send + Sync>;
+
+/// A place in the main window, in CSS pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct WindowPosition {
+    pub x: f64,
+    pub y: f64,
+}
 
 /// What the app plugs into the bridge: the parts it inspects or breaks that this crate can't
 /// reach itself, because they live in crates it doesn't depend on. A method whose hook is `None`
@@ -100,8 +109,10 @@ pub struct Hooks {
     pub drop_device: Option<DropDeviceHook>,
     /// Limits the stream sinks to `kbps`, or lifts the limit on `None`. `Some(0)` stops them.
     pub slow_sink: Option<SlowSinkHook>,
+    /// Drags the paths from the file manager over the main window.
+    pub drag_files: Option<DragFilesHook>,
     /// Takes the paths as the files the user last dropped on a window, which the app's commands
-    /// then open.
+    /// then open. With a position, the webview hears of the drop too.
     pub drop_files: Option<DropFilesHook>,
 }
 
@@ -351,8 +362,16 @@ struct DropDevice {
 }
 
 #[derive(Deserialize)]
+struct DragFiles {
+    paths: Vec<PathBuf>,
+    #[serde(flatten)]
+    at: WindowPosition,
+}
+
+#[derive(Deserialize)]
 struct DropFiles {
     paths: Vec<PathBuf>,
+    at: Option<WindowPosition>,
 }
 
 #[derive(Deserialize)]
@@ -490,14 +509,24 @@ impl<R: Runtime> Bridge<R> {
                 slow_sink(kbps)?;
                 Ok(Value::Null)
             }
+            "drag_files" => {
+                let DragFiles { paths, at } = parse(params)?;
+                let drag_files = self
+                    .hooks
+                    .drag_files
+                    .as_ref()
+                    .ok_or_else(|| missing_hook(method))?;
+                drag_files(paths, at);
+                Ok(Value::Null)
+            }
             "drop_files" => {
-                let DropFiles { paths } = parse(params)?;
+                let DropFiles { paths, at } = parse(params)?;
                 let drop_files = self
                     .hooks
                     .drop_files
                     .as_ref()
                     .ok_or_else(|| missing_hook(method))?;
-                drop_files(paths);
+                drop_files(paths, at);
                 Ok(Value::Null)
             }
             "set_on_air" => {
@@ -1655,8 +1684,8 @@ mod tests {
     fn drop_files_hands_the_paths_to_its_hook_as_if_the_user_dropped_them() {
         let drops = Arc::new(Mutex::new(Vec::new()));
         let hook_drops = Arc::clone(&drops);
-        let drop_files: DropFilesHook = Box::new(move |paths| {
-            hook_drops.lock().unwrap().push(paths);
+        let drop_files: DropFilesHook = Box::new(move |paths, at| {
+            hook_drops.lock().unwrap().push((paths, at));
         });
         let running = start_bridge_with(
             deck_store(),
@@ -1668,17 +1697,57 @@ mod tests {
         let mut client = Client::connect(running.data_dir.path());
 
         let response = client.call("drop_files", json!({"paths": ["/music/a.wav"]}));
+        client.call(
+            "drop_files",
+            json!({"paths": ["/music/b.wav"], "at": {"x": 1.5, "y": 2}}),
+        );
 
         assert_eq!(response, json!({"id": 1, "result": null}));
         assert_eq!(
             *drops.lock().unwrap(),
-            [vec![PathBuf::from("/music/a.wav")]]
+            [
+                (vec![PathBuf::from("/music/a.wav")], None),
+                (
+                    vec![PathBuf::from("/music/b.wav")],
+                    Some(WindowPosition { x: 1.5, y: 2.0 })
+                ),
+            ]
         );
         assert_eq!(
             Client::connect(running.data_dir.path()).call("drop_files", json!({}))["error"]
                 .as_str()
                 .map(|error| error.starts_with("bad params: missing field `paths`")),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn drag_files_hands_the_paths_and_the_place_to_its_hook() {
+        let drags = Arc::new(Mutex::new(Vec::new()));
+        let hook_drags = Arc::clone(&drags);
+        let drag_files: DragFilesHook = Box::new(move |paths, at| {
+            hook_drags.lock().unwrap().push((paths, at));
+        });
+        let running = start_bridge_with(
+            deck_store(),
+            with_hooks(Hooks {
+                drag_files: Some(drag_files),
+                ..Hooks::default()
+            }),
+        );
+
+        let response = Client::connect(running.data_dir.path()).call(
+            "drag_files",
+            json!({"paths": ["/music/Pop"], "x": 10, "y": 20.5}),
+        );
+
+        assert_eq!(response, json!({"id": 1, "result": null}));
+        assert_eq!(
+            *drags.lock().unwrap(),
+            [(
+                vec![PathBuf::from("/music/Pop")],
+                WindowPosition { x: 10.0, y: 20.5 }
+            )]
         );
     }
 

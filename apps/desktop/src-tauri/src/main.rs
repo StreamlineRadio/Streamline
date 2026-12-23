@@ -5,10 +5,12 @@ mod deck;
 mod encoder_configs;
 mod encoders;
 mod file_drop;
+mod first_run;
 mod ipc;
 mod layouts;
 mod library;
 mod lifecycle;
+mod local_output;
 mod native_quit;
 mod plugins;
 mod secrets;
@@ -19,6 +21,7 @@ mod settings;
 mod slow_sink;
 mod state;
 mod system;
+mod ui_messages;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -27,7 +30,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use streamline_audio::backend::{Backend, UnknownBackend};
+use streamline_audio::backend::Backend;
 use streamline_core::dialogs::Dialogs;
 use streamline_core::health::Health;
 use streamline_core::layouts::{Layouts, SAVE_DEBOUNCE};
@@ -39,7 +42,7 @@ use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::quit::QuitConfirmation;
 use streamline_core::secrets::{OsKeychain, Secrets};
-use streamline_core::settings::{AudioHost, Settings};
+use streamline_core::settings::Settings;
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_db::Writer;
@@ -101,6 +104,11 @@ fn main() {
         SAVE_DEBOUNCE,
     )
     .expect("the layouts load");
+    if let Err(err) = layouts.create_first_run_layout(&first_run::layout_name(
+        &sys_locale::get_locales().collect::<Vec<_>>(),
+    )) {
+        tracing::warn!(%err, "cannot make the first-run layout");
+    }
     lifecycle.on_shutdown(ShutdownStage::Modules, "layouts", {
         let layouts = layouts.clone();
         move || layouts.flush()
@@ -164,16 +172,23 @@ fn main() {
     .inspect_err(|err| tracing::error!(?err, "the deck did not start"))
     .ok();
     let audio_engine = deck.as_ref().and_then(|deck| {
-        start_audio(
+        audio::start(
             Backend::from_env(),
             settings.audio_host().expect("the settings load"),
-            &lifecycle,
+            settings
+                .audio_output_device()
+                .expect("the settings load")
+                .as_deref(),
             &store,
             &toasts,
             &health,
             deck.player(),
         )
     });
+    stop_audio_at_quit(&lifecycle, audio_engine.clone());
+    if let Some(audio_engine) = &audio_engine {
+        audio::follow_output(&lifecycle, audio_engine, Arc::clone(&settings));
+    }
     let deck = deck
         .filter(|_| audio_engine.is_some())
         .map(|deck| start_deck(&lifecycle, deck, runtime.handle()));
@@ -286,26 +301,13 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-/// Starts the engine on the chosen audio host, and stops it at quit, after the encoders.
-fn start_audio(
-    backend: Result<Backend, UnknownBackend>,
-    host: AudioHost,
-    lifecycle: &Lifecycle,
-    store: &Arc<Store>,
-    toasts: &Arc<Toasts>,
-    health: &Health,
-    player: Arc<streamline_audio::player::PlayerHandle>,
-) -> Option<Arc<AudioEngine>> {
-    let audio_engine = audio::start(backend, host, None, store, toasts, health, player);
-    lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", {
-        let audio_engine = audio_engine.clone();
-        move || {
-            if let Some(audio_engine) = audio_engine {
-                audio_engine.stop();
-            }
+/// Stops the engine at quit, after the encoders.
+fn stop_audio_at_quit(lifecycle: &Lifecycle, audio_engine: Option<Arc<AudioEngine>>) {
+    lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", move || {
+        if let Some(audio_engine) = audio_engine {
+            audio_engine.stop();
         }
     });
-    audio_engine
 }
 
 /// Starts the deck, and stops it at quit with the modules, after the engine.
@@ -340,6 +342,7 @@ fn dev_inspect_hooks(
     dropped_files: Arc<DroppedFiles>,
 ) -> streamline_dev_inspect::Hooks {
     let stats_engine = audio_engine.clone();
+    let dragged_files = Arc::clone(&dropped_files);
     streamline_dev_inspect::Hooks {
         engine_stats: Some(Box::new(move || {
             stats_engine
@@ -356,7 +359,13 @@ fn dev_inspect_hooks(
             slow_sink.set(kbps);
             Ok(())
         })),
-        drop_files: Some(Box::new(move |paths| dropped_files.set(paths))),
+        drag_files: Some(Box::new(move |paths, at| {
+            dragged_files.enter(paths, at.x, at.y);
+        })),
+        drop_files: Some(Box::new(move |paths, at| match at {
+            Some(at) => dropped_files.dropped(paths, at.x, at.y, false),
+            None => dropped_files.set(paths),
+        })),
         ..streamline_dev_inspect::Hooks::default()
     }
 }
@@ -463,7 +472,7 @@ mod tests {
         let store = Arc::new(Store::new(1));
         audio::start(
             Ok(Backend::Null),
-            AudioHost::Auto,
+            streamline_core::settings::AudioHost::Auto,
             None,
             &store,
             &Arc::new(Toasts::new(Arc::clone(&store))),
@@ -515,7 +524,7 @@ mod tests {
         let dropped_files = dropped_files();
         let hooks = dev_inspect_hooks(None, SlowSink::default(), Arc::clone(&dropped_files));
 
-        hooks.drop_files.unwrap()(vec!["/music/a.wav".into()]);
+        hooks.drop_files.unwrap()(vec!["/music/a.wav".into()], None);
 
         assert!(dropped_files.contains(std::path::Path::new("/music/a.wav")));
     }

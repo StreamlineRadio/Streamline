@@ -13,15 +13,24 @@ export function readDropped(payload: unknown): Dropped | null {
 	return Number.isFinite(x) && Number.isFinite(y) ? { paths, x, y, shift } : null;
 }
 
-/** Where the cursor is while files are dragged over the window, in CSS pixels. */
-export type Over = { x: number; y: number };
+/** Whether there are files and folders among what is dragged. */
+export type Dragged = { files: boolean; folders: boolean };
 
-/** The position in the `over` field of the drop interface, or `null` when no files are over the window. */
+/** Where the cursor is while files are dragged over the window, in CSS pixels. `dragged` is `null` until the host knows. */
+export type Over = { x: number; y: number; dragged: Dragged | null };
+
+/** The `over` field of the drop interface, or `null` when no files are over the window. */
 export function readOver(state: Record<string, unknown> | undefined): Over | null {
 	const over = state?.over;
 	if (typeof over !== 'object' || over === null) return null;
-	const { x, y } = over as Record<string, unknown>;
+	const { x, y, dragged } = over as Record<string, unknown>;
 	return typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)
-		? { x, y }
+		? { x, y, dragged: readDragged(dragged) }
 		: null;
+}
+
+function readDragged(dragged: unknown): Dragged | null {
+	if (typeof dragged !== 'object' || dragged === null) return null;
+	const { files, folders } = dragged as Record<string, unknown>;
+	return typeof files === 'boolean' && typeof folders === 'boolean' ? { files, folders } : null;
 }

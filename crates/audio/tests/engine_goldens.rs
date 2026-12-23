@@ -3,7 +3,7 @@
 //! do to a signal shows up here as a failing test.
 //!
 //! The sources are synthetic and generated here. A graph with a player node would depend on the
-//! deck's decode thread, which offline render does not wait for.
+//! deck's read-ahead, which offline render does not wait for.
 //!
 //! After a change that is meant to alter the output, rewrite the references. The WAV files have no
 //! diff in a PR, so the run prints the largest change per file:

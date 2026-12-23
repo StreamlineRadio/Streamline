@@ -143,7 +143,7 @@ describe('LibraryWindow', () => {
 			command.mockResolvedValue(null);
 		}
 		commands.libraryAdd.mockResolvedValue({ skipped: [] });
-		commands.libraryCheckAdd.mockResolvedValue({ folders: [], clashes: [] });
+		commands.libraryCheckAdd.mockResolvedValue({ folders: [], hasSubfolders: false, clashes: [] });
 		commands.storeSubscribe.mockImplementation(async (onMessage, onLive) => {
 			subscriptions.push({ onMessage, onLive });
 		});
@@ -233,6 +233,7 @@ describe('LibraryWindow', () => {
 				folderId: 'all-media',
 				beforeEntryId: null,
 				keepSubfolders: false,
+				asFolders: false,
 				choices: []
 			})
 		);
@@ -267,6 +268,7 @@ describe('LibraryWindow', () => {
 				folderId: 'all-media',
 				beforeEntryId: null,
 				keepSubfolders: false,
+				asFolders: false,
 				choices: []
 			})
 		);
@@ -335,6 +337,7 @@ describe('LibraryWindow', () => {
 				folderId: 'all-media',
 				beforeEntryId: 2,
 				keepSubfolders: false,
+				asFolders: false,
 				choices: []
 			})
 		);
@@ -355,6 +358,66 @@ describe('LibraryWindow', () => {
 		live([{ instance: 'host', interface: FILE_DROP, field: 'over', value: null }]);
 		await tick();
 		expect(document.querySelector('[data-drop-line]')).toBeNull();
+	});
+
+	it('shows where dragged folders and files go in the tree of the window under the pointer only', async () => {
+		const { store, live } = await connectedStore();
+		renderWindow(store);
+		renderWindow(store);
+		await screen.findAllByRole('button', { name: /So What/ });
+		const trees = [...document.querySelectorAll<HTMLElement>('[data-folder-tree]')];
+		const allMedia = trees.map((tree) => tree.querySelector('[data-folder-id="all-media"]'));
+		const over = (dragged: unknown) => {
+			live([
+				{ instance: 'host', interface: FILE_DROP, field: 'over', value: { x: 5, y: 5, dragged } }
+			]);
+			return tick();
+		};
+		document.elementFromPoint = vi.fn(() => trees[1]);
+
+		await over(null);
+		expect(trees[1]).not.toHaveClass('ring-2');
+		expect(allMedia[1]).not.toHaveAttribute('data-highlighted');
+
+		await over({ files: true, folders: true });
+		expect(trees[1]).toHaveClass('ring-2');
+		expect(allMedia[1]).toHaveAttribute('data-highlighted');
+		expect(trees[0]).not.toHaveClass('ring-2');
+		expect(allMedia[0]).not.toHaveAttribute('data-highlighted');
+		for (const list of document.querySelectorAll('[data-library-list]')) {
+			expect(list).not.toHaveClass('ring-2');
+		}
+	});
+
+	it('makes a folder dropped on the empty part of the tree a top-level folder', async () => {
+		commands.libraryCheckAdd.mockResolvedValue({
+			folders: ['/music/Pop'],
+			hasSubfolders: false,
+			clashes: []
+		});
+		const { store, send } = await connectedStore();
+		renderWindow(store);
+		await screen.findByRole('button', { name: /So What/ });
+		document.elementFromPoint = vi.fn(() => document.querySelector('[data-folder-tree]'));
+
+		send({
+			kind: 'event',
+			instance: 'host',
+			interface: FILE_DROP,
+			event: 'dropped',
+			payload: { paths: ['/music/Pop'], x: 5, y: 5, shift: false }
+		});
+
+		await vi.waitFor(() =>
+			expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith({
+				paths: ['/music/Pop'],
+				folderId: 'all-media',
+				beforeEntryId: null,
+				keepSubfolders: false,
+				asFolders: true,
+				choices: []
+			})
+		);
 	});
 
 	it('ignores a drop that is not what the host sends', async () => {
@@ -599,7 +662,11 @@ describe('LibraryWindow', () => {
 
 		it('asks whether to keep the subfolders of an added folder, and adds as answered', async () => {
 			commands.pickFolders.mockResolvedValue(['/music/Show']);
-			commands.libraryCheckAdd.mockResolvedValue({ folders: ['/music/Show'], clashes: [] });
+			commands.libraryCheckAdd.mockResolvedValue({
+				folders: ['/music/Show'],
+				hasSubfolders: true,
+				clashes: []
+			});
 			renderWindow((await connectedStore({ folders })).store);
 
 			await fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
@@ -619,6 +686,7 @@ describe('LibraryWindow', () => {
 					folderId: 'all-media',
 					beforeEntryId: null,
 					keepSubfolders: true,
+					asFolders: false,
 					choices: []
 				})
 			);

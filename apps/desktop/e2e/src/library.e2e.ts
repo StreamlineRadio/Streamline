@@ -3,6 +3,7 @@ import { chmod, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { silentWav } from './silent-wav.ts';
@@ -15,6 +16,8 @@ const SHORT_SONG_SECONDS = 0.05;
 const ROW_HEIGHT = 44;
 const PAGE_SIZE = 200;
 const STALL_MS = 8_000;
+/** Long enough for the list to scroll several rows before the frame is drawn. */
+const LATE_FRAME_MS = 300;
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null' };
 /** The key codes of Enter and Escape for WebDriver. */
 const ENTER = '\uE007';
@@ -88,7 +91,14 @@ describe('the library in the app', () => {
 		app.inspect.call('rpc', {
 			command: 'library_add',
 			args: {
-				request: { paths, folderId: ALL_MEDIA, beforeEntryId, keepSubfolders: false, choices: [] }
+				request: {
+					paths,
+					folderId: ALL_MEDIA,
+					beforeEntryId,
+					keepSubfolders: false,
+					asFolders: false,
+					choices: []
+				}
 			}
 		});
 
@@ -105,6 +115,7 @@ describe('the library in the app', () => {
 			selector
 		);
 
+	const MENU_ITEMS = '[role="menu"] [role="menuitem"]';
 	const LIBRARY = '[aria-label="library"]';
 	const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
 	const MESSAGES = `${LIBRARY} [role="status"]`;
@@ -143,9 +154,11 @@ describe('the library in the app', () => {
 
 	const doubleClickSong = async (title: string) => app.ui.doubleClick(await rowMiddle(title));
 
+	/** Scrolls the list and waits for the next frame, which brings the scroll event and with it the rows. */
 	const scrollListTo = (scrollTop: number) =>
 		app.ui.executeScript(
-			`document.querySelector(arguments[0]).scrollTop = arguments[1]; return null;`,
+			`document.querySelector(arguments[0]).scrollTop = arguments[1];
+			return new Promise((resolve) => requestAnimationFrame(() => resolve(null)));`,
 			`${LIBRARY} [data-library-list]`,
 			scrollTop
 		);
@@ -259,6 +272,30 @@ describe('the library in the app', () => {
 			dispatch({ type: 'pointermove', ...to }, { type: 'pointerup', ...to, ctrlKey });
 	};
 
+	/**
+	 * Drags from `from` to `to`, runs `whileHeld` with the pointer held there, and drops. When
+	 * `whileHeld` fails, Escape ends the drag before the pointer goes up, so nothing moves and the
+	 * tests after this one find the list as it was.
+	 */
+	const dragAndHold = async (
+		from: { x: number; y: number },
+		to: { x: number; y: number },
+		whileHeld: () => Promise<void>
+	) => {
+		const drop = await dragTo(from, to);
+		try {
+			await whileHeld();
+		} catch (err) {
+			try {
+				await app.ui.press(KEYS.escape);
+			} finally {
+				await drop();
+			}
+			throw err;
+		}
+		await drop();
+	};
+
 	const listPlace = () =>
 		app.ui.executeScript<Place & { scrollTop: number }>(
 			`const list = document.querySelector(arguments[0]);
@@ -282,16 +319,6 @@ describe('the library in the app', () => {
 			}
 		});
 
-	/** A check right after `location.reload()` can still see the old page, which the reload has not replaced yet. */
-	const reloadPage = async () => {
-		await app.ui.executeScript('window.beforeReload = true; location.reload(); return null;');
-		await waitUntil(
-			'the page to load again',
-			() => app.ui.executeScript<boolean>('return window.beforeReload === undefined'),
-			SHELL_TIMEOUT_MS
-		);
-	};
-
 	const writeSongs = async (folder: string, count: number) => {
 		await mkdir(folder);
 		const song = silentWav(SHORT_SONG_SECONDS);
@@ -312,12 +339,12 @@ describe('the library in the app', () => {
 			await writeSongs(many, PAGE_SIZE + 50);
 			await writeSongs(bulk, 1_000);
 			await waitUntil(
-				'the heading',
-				async () => (await app.ui.text('h1')) === 'Streamline',
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
 			await saveLayout(moduleWindow('deck', 20, 1), moduleWindow('library', 420, 2));
-			await app.ui.executeScript('location.reload(); return null;');
+			await app.ui.reload();
 			await waitUntil(
 				'the empty library',
 				async () => (await texts(LIBRARY))[0]?.includes('No songs yet'),
@@ -329,6 +356,8 @@ describe('the library in the app', () => {
 
 	after(async () => {
 		await app?.stop();
+		// Since the app was started again on the same data folder, stop leaves that folder.
+		if (app) await rm(app.dataDir, { recursive: true, force: true, maxRetries: 5 });
 	});
 
 	it('refuses a path the user never handed over, whether it is there or not', async () => {
@@ -557,7 +586,7 @@ describe('the library in the app', () => {
 
 	it('keeps the search, the buttons and the status row in view in a small window, and the list takes what is left', async () => {
 		await saveLayout({ ...moduleWindow('library', 20, 1), width: 240, height: 224 });
-		await reloadPage();
+		await app.ui.reload();
 		await waitUntil('the library', async () => (await texts(SONGS)).length > 0, SHELL_TIMEOUT_MS);
 
 		const { window, parts } = await app.ui.executeScript<{
@@ -605,7 +634,7 @@ describe('the library in the app', () => {
 			{ ...moduleWindow('library', 20, 1), height: 520 },
 			moduleWindow('deck', 420, 2)
 		);
-		await reloadPage();
+		await app.ui.reload();
 		await waitForFirstSongs('Help', 'Zebra', 'Yesterday', 'file-0000', 'file-0001');
 
 		await app.ui.clickAt(await rowMiddle('Zebra'));
@@ -644,11 +673,11 @@ describe('the library in the app', () => {
 		await app.ui.click(LIBRARY_TITLE);
 		await waitForRing(inFocus);
 
-		await app.ui.click('h1');
+		await app.ui.click('[role="menubar"]');
 		await waitForOtherRing(inFocus);
 
 		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
-		await waitUntil('the menu', async () => (await texts('[role="menuitem"]')).length > 0);
+		await waitUntil('the menu', async () => (await texts(MENU_ITEMS)).length > 0);
 		await waitForRing(inFocus);
 
 		await app.ui.click(DECK_TITLE);
@@ -662,8 +691,8 @@ describe('the library in the app', () => {
 
 		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
 
-		await waitUntil('the menu', async () => (await texts('[role="menuitem"]')).length > 0);
-		assert.deepEqual(await texts('[role="menuitem"]'), ['Select all', 'Sort all']);
+		await waitUntil('the menu', async () => (await texts(MENU_ITEMS)).length > 0);
+		assert.deepEqual(await texts(MENU_ITEMS), ['Select all', 'Sort all']);
 		assert.deepEqual(await places(), before);
 
 		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
@@ -672,7 +701,7 @@ describe('the library in the app', () => {
 		assert.deepEqual(await places(), before);
 
 		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
-		await waitUntil('the menu again', async () => (await texts('[role="menuitem"]')).length > 0);
+		await waitUntil('the menu again', async () => (await texts(MENU_ITEMS)).length > 0);
 		await app.ui.press(KEYS.escape);
 		await waitUntil(
 			'Escape to close the menu',
@@ -687,8 +716,7 @@ describe('the library in the app', () => {
 		const below = await rowMiddle('file-0001');
 		const to = { x: below.x, y: below.y + ROW_HEIGHT / 2 };
 
-		const drop = await dragTo(from, to);
-		try {
+		await dragAndHold(from, to, async () => {
 			const line = await waitUntil('the line', lineAt);
 			assert.ok(Math.abs(line.y - to.y) <= 3, `the line is at ${line.y}, not at ${to.y}`);
 			assert.equal(line.top, `${5 * ROW_HEIGHT}px`);
@@ -697,9 +725,7 @@ describe('the library in the app', () => {
 			assert.deepEqual(during.menu, before.menu);
 			assert.deepEqual(during.firstRow, before.firstRow);
 			assert.deepEqual(during.status, before.status);
-		} finally {
-			await drop();
-		}
+		});
 
 		const moved = ['Zebra', 'Yesterday', 'file-0000', 'file-0001', 'Help', 'file-0002'];
 		await waitForFirstSongs(...moved);
@@ -738,19 +764,27 @@ describe('the library in the app', () => {
 		await waitForFirstSongs(...order.slice(0, 6));
 	});
 
-	it('scrolls the list while a song is dragged at its edge, and the line follows', async () => {
+	it('scrolls the list while a song is dragged at its edge, and the line follows, also when the window draws late', async () => {
 		const list = await listPlace();
 		assert.equal(list.scrollTop, 0);
 		const first = (await firstTitles(1))[0];
 		const to = { x: list.x + list.width / 2, y: list.y + list.height - 6 };
+		/** The line between the two rows nearest the pointer is at most half a row from it. */
+		const assertAtPointer = (line: { y: number } | null, when: string) =>
+			assert.ok(
+				line && Math.abs(line.y - to.y) <= ROW_HEIGHT / 2 + 1,
+				`${when}, the line is at ${line?.y}, not at ${to.y}`
+			);
 
-		const drop = await dragTo(await rowMiddle(first), to);
-		try {
+		await dragAndHold(await rowMiddle(first), to, async () => {
 			const firstLine = await waitUntil('the line at the bottom', async () => {
 				const line = await lineAt();
 				return line && (await listPlace()).scrollTop > 0 ? line : null;
 			});
-			assert.ok(Math.abs(firstLine.y - to.y) <= ROW_HEIGHT * 2, `the line is at ${firstLine.y}`);
+			assertAtPointer(firstLine, 'when the list scrolls');
+			// The list goes on scrolling while the main thread holds up the next frame.
+			await app.inspect.call('stall_main_thread', { ms: LATE_FRAME_MS });
+			assertAtPointer(await lineAt(), 'after a late frame');
 			const scrolled = (await listPlace()).scrollTop;
 			await waitUntil(
 				'the line to move on with the list',
@@ -761,9 +795,7 @@ describe('the library in the app', () => {
 				'the list to scroll on',
 				async () => (await listPlace()).scrollTop > scrolled
 			);
-		} finally {
-			await drop();
-		}
+		});
 
 		await waitUntil('the song to be moved down', async () => (await firstTitles(1))[0] !== first);
 		await scrollListTo(0);
@@ -967,8 +999,7 @@ describe('the library in the app', () => {
 		const below = await rowMiddle(order[5]);
 		const to = { x: below.x, y: below.y + ROW_HEIGHT / 2 };
 
-		const drop = await dragTo(await rowMiddle(order[2]), to);
-		try {
+		await dragAndHold(await rowMiddle(order[2]), to, async () => {
 			await waitUntil('the line', lineAt);
 			const { scrollTop } = await listPlace();
 			await app.ui.press(KEYS.ctrl, 'a');
@@ -981,9 +1012,7 @@ describe('the library in the app', () => {
 			await waitForSelected(order[2]);
 			assert.deepEqual(await firstTitles(8), order);
 			assert.equal((await listPlace()).scrollTop, scrollTop);
-		} finally {
-			await drop();
-		}
+		});
 
 		await waitForOrder(moved(5));
 		await waitForSelected(order[2]);
@@ -992,14 +1021,11 @@ describe('the library in the app', () => {
 			await waitForOrder(moved(index));
 		}
 
-		const cancelled = await dragTo(await rowMiddle(order[2]), to);
-		try {
+		await dragAndHold(await rowMiddle(order[2]), to, async () => {
 			await waitUntil('the line', lineAt);
 			await app.ui.press(KEYS.escape);
 			await waitUntil('the line to go', async () => (await lineAt()) === null);
-		} finally {
-			await cancelled();
-		}
+		});
 		assert.deepEqual(await firstTitles(8), order);
 		await waitForSelected(order[2]);
 
@@ -1023,11 +1049,8 @@ describe('the library in the app', () => {
 		const inFocus = await selectedRing();
 
 		await app.ui.clickAt(await rowMiddle('Zebra'), { button: 2 });
-		await waitUntil(
-			'the menu of the song',
-			async () => (await texts('[role="menuitem"]')).length > 0
-		);
-		assert.deepEqual(await texts('[role="menuitem"]'), [
+		await waitUntil('the menu of the song', async () => (await texts(MENU_ITEMS)).length > 0);
+		assert.deepEqual(await texts(MENU_ITEMS), [
 			'Add to folder',
 			'Remove from the library',
 			'Delete from device',
@@ -1140,13 +1163,10 @@ describe('the library in the app', () => {
 			await app.ui.clickAt(await rowMiddle('Away 2'), { button: 2 });
 			await waitUntil(
 				'the menu of the song',
-				async () => (await texts('[role="menuitem"]'))[0] === 'Locate file'
+				async () => (await texts(MENU_ITEMS))[0] === 'Locate file'
 			);
 			await app.ui.press(ESCAPE);
-			await waitUntil(
-				'the menu to close',
-				async () => (await texts('[role="menuitem"]')).length === 0
-			);
+			await waitUntil('the menu to close', async () => (await texts(MENU_ITEMS)).length === 0);
 			// The menu item opens the system's file picker, which WebDriver can't reach, so the
 			// file comes as a drop.
 			const entryId = (await page('', 0)).items.find((item) =>
@@ -1349,6 +1369,22 @@ describe('the library in the app', () => {
 				name
 			);
 
+		/** Unfolds or folds a folder with its chevron, once the middle of that is in view. */
+		const toggleFolder = async (name: string, action: 'Show' | 'Hide') => {
+			const label = `${action} the subfolders of ${name}`;
+			const middle = await waitUntil(`the button "${label}"`, () =>
+				app.ui.executeScript<{ x: number; y: number } | null>(
+					`const button = document.querySelector(arguments[0]);
+					if (!button) return null;
+					const { x, y, width, height } = button.getBoundingClientRect();
+					const middle = { x: x + width / 2, y: y + height / 2 };
+					return button.contains(document.elementFromPoint(middle.x, middle.y)) ? middle : null;`,
+					`${tree(LIBRARY)} button[aria-label="${label}"]`
+				)
+			);
+			await app.ui.clickAt(middle);
+		};
+
 		const treeButton = (libraryWindow: string, name: string) =>
 			waitUntil(`${name} in the tree`, () => middleOfText(`${tree(libraryWindow)} button`, name));
 
@@ -1378,7 +1414,7 @@ describe('the library in the app', () => {
 					height: 560
 				}
 			);
-			await reloadPage();
+			await app.ui.reload();
 			await waitForTree(LIBRARY, 'All media');
 			await waitForTree(LIBRARY_B, 'All media');
 		});
@@ -1508,6 +1544,108 @@ describe('the library in the app', () => {
 			assert.deepEqual(await songsOf(jingles), ['Help']);
 		});
 
+		it('goes through the folders that show with Up and Down, folds and selects nothing, and keeps the row in view with nothing moving', async () => {
+			const longList = Array.from(
+				{ length: 20 },
+				(_, index) => `Zone ${String(index + 1).padStart(2, '0')}`
+			);
+			for (const name of longList) {
+				await app.inspect.call('rpc', {
+					command: 'library_create_folder',
+					args: { parentId: null, name }
+				});
+			}
+			const waitForOpen = (name: string) =>
+				waitUntil(`${name} to open with the focus`, () =>
+					app.ui.executeScript<boolean>(
+						`const open = document.querySelector(arguments[0]);
+							return open === document.activeElement && open.textContent.trim() === arguments[1];`,
+						`${tree(LIBRARY)} [aria-current="true"]`,
+						name
+					)
+				);
+			/** WebKit scrolls smoothly on a key, in about 100 ms. */
+			const SCROLLED_MS = 300;
+			const press = async (key: string, times: number) => {
+				for (let i = 0; i < times; i++) await app.ui.press(key);
+			};
+			/** Where the parts of the folder tree are, and whether the open folder is in view in it. */
+			const treePlaces = () =>
+				app.ui.executeScript<{ places: Place[]; openInView: boolean; scrollTop: number }>(
+					`const nav = document.querySelector(arguments[0]);
+					const list = nav.querySelector('ul');
+					const places = [nav, list, nav.querySelector(':scope > button')].map((element) => {
+						const { x, y, width, height } = element.getBoundingClientRect();
+						return { x, y, width, height };
+					});
+					const row = nav.querySelector('[aria-current="true"]').getBoundingClientRect();
+					const view = list.getBoundingClientRect();
+					return {
+						places,
+						openInView: row.top >= view.top && row.bottom <= view.bottom,
+						scrollTop: list.scrollTop
+					};`,
+					tree(LIBRARY)
+				);
+			const folded = ['All media', 'Show', ...longList];
+			const unfolded = ['All media', 'Show', 'Jingles', ...longList];
+			await waitForTree(LIBRARY, ...unfolded);
+			await openFolder(LIBRARY, 'All media');
+			await waitUntil('the songs of All media', async () => (await texts(SONGS)).length > 2);
+			const before = await places();
+			const { places: treeBefore } = await treePlaces();
+
+			await app.ui.press(KEYS.down);
+			await waitForOpen('Show');
+			await waitForRows(SONGS, 'Yesterday', 'Help');
+			await app.ui.press(KEYS.down);
+			await waitForOpen('Jingles');
+			await waitForRows(SONGS, 'Help');
+			for (const modifier of [KEYS.alt, KEYS.shift, KEYS.ctrl]) {
+				await app.ui.press(modifier, KEYS.down);
+			}
+			await sleep(SCROLLED_MS);
+			assert.equal((await treePlaces()).scrollTop, 0, 'a key that does nothing scrolls nothing');
+			await waitForOpen('Jingles');
+			await app.ui.press(KEYS.up);
+			await waitForOpen('Show');
+			await press(KEYS.up, 2);
+			await waitForOpen('All media');
+
+			await toggleFolder('Show', 'Hide');
+			await waitForTree(LIBRARY, ...folded);
+			await app.ui.press(KEYS.down);
+			await waitForOpen('Zone 01');
+			await app.ui.press(KEYS.up);
+			await waitForOpen('Show');
+			assert.deepEqual(await treeNames(LIBRARY), folded);
+
+			await press(KEYS.down, longList.length + 3);
+			await waitForOpen('Zone 20');
+			const atTheEnd = await treePlaces();
+			assert.ok(atTheEnd.scrollTop > 0, 'the tree scrolls to the last folder');
+			assert.ok(atTheEnd.openInView, 'the last folder is in view');
+			assert.deepEqual(atTheEnd.places, treeBefore);
+
+			await press(KEYS.up, folded.length + 2);
+			await waitForOpen('All media');
+			await waitUntil('the songs of All media', async () => (await texts(SONGS)).length > 2);
+			const atTheTop = await treePlaces();
+			assert.ok(atTheTop.openInView, 'All media is in view');
+			assert.deepEqual(atTheTop.places, treeBefore);
+			assert.deepEqual(await places(), before);
+			assert.deepEqual(await texts(SELECTED), []);
+
+			await toggleFolder('Show', 'Show');
+			for (const name of longList) {
+				await app.inspect.call('rpc', {
+					command: 'library_delete_folder',
+					args: { folderId: await folderId(name) }
+				});
+			}
+			await waitForTree(LIBRARY, 'All media', 'Show', 'Jingles');
+		});
+
 		it('searches the open folder or the whole library, and the switch hides in All media with nothing moving', async () => {
 			const scopeShown = () =>
 				app.ui.executeScript<boolean>(
@@ -1635,6 +1773,257 @@ describe('the library in the app', () => {
 				async () => (await openFolderName(LIBRARY)) === 'All media'
 			);
 			await waitUntil('Show open', async () => (await openFolderName(LIBRARY_B)) === 'Show');
+		});
+
+		describe('drags from the file manager', () => {
+			let pop: string;
+			let rock: string;
+			let loose: string;
+
+			/** A place on the empty part of the tree. */
+			const emptyPartOf = (libraryWindow: string) =>
+				app.ui.executeScript<{ x: number; y: number }>(
+					`const { x, width, bottom } = document.querySelector(arguments[0]).getBoundingClientRect();
+					return { x: x + width / 2, y: bottom - 10 };`,
+					`${tree(libraryWindow)} [data-folder-tree]`
+				);
+
+			/** The places in the tree column that are not in the tree: "New folder" and the gaps around it. */
+			const besideTree = (libraryWindow: string) =>
+				app.ui.executeScript<Record<string, { x: number; y: number }>>(
+					`const column = document.querySelector(arguments[0]);
+					const tree = column.querySelector('[data-folder-tree]').getBoundingClientRect();
+					const button = column.querySelector(':scope > button').getBoundingClientRect();
+					const x = button.x + button.width / 2;
+					const y = button.y + button.height / 2;
+					return {
+						button: { x, y },
+						above: { x, y: (tree.bottom + button.top) / 2 },
+						below: { x, y: button.bottom + 3 },
+						left: { x: button.left - 3, y },
+						right: { x: button.right + 3, y },
+						leftOfTheTree: { x: tree.left - 3, y: tree.top + 10 },
+						rightOfTheTree: { x: tree.right + 3, y: tree.top + 10 }
+					};`,
+					tree(libraryWindow)
+				);
+
+			/** What lights up in the window: folders in the tree, the tree itself, and the list. */
+			const targets = (libraryWindow: string) =>
+				app.ui.executeScript<{ folders: string[]; tree: boolean; list: boolean }>(
+					`const libraryWindow = document.querySelector(arguments[0]);
+					const list = libraryWindow.querySelector('[data-library-list]');
+					return {
+						folders: [...libraryWindow.querySelectorAll('[data-highlighted]')]
+							.map((row) => row.textContent.trim()),
+						tree: libraryWindow.querySelector('[data-folder-tree]').classList.contains('ring-2'),
+						list: list.classList.contains('ring-2') || !!list.querySelector('[data-drop-line]')
+					};`,
+					libraryWindow
+				);
+			const NOTHING = { folders: [], tree: false, list: false };
+			const waitForTargets = (libraryWindow: string, expected: object, place = 'the pointer') =>
+				waitUntil(`the targets ${JSON.stringify(expected)} at ${place}`, async () =>
+					isDeepStrictEqual(await targets(libraryWindow), expected)
+				);
+
+			const drag = (paths: string[], at: { x: number; y: number }) =>
+				app.inspect.call('drag_files', { paths, x: at.x, y: at.y });
+			const drop = (paths: string[], at: { x: number; y: number }) =>
+				app.inspect.call('drop_files', { paths, at: { x: at.x, y: at.y } });
+			const waitForSongsOf = (folder: string, ...titles: string[]) =>
+				waitUntil(`the songs ${titles.join(', ')}`, async () => {
+					const songs = await songsOf(folder);
+					return isDeepStrictEqual(songs, titles);
+				});
+
+			before(async () => {
+				const from = path.join(path.dirname(music), 'file-manager');
+				pop = path.join(from, 'Pop');
+				rock = path.join(from, 'Rock');
+				loose = path.join(from, 'Loose.wav');
+				await mkdir(path.join(pop, 'Live'), { recursive: true });
+				await mkdir(rock);
+				for (const file of [
+					loose,
+					path.join(pop, 'Angel.wav'),
+					path.join(pop, 'Live', 'Bravo.wav'),
+					path.join(rock, 'Cobra.wav')
+				]) {
+					await writeFile(file, silentWav(SHORT_SONG_SECONDS));
+				}
+				await waitForTree(LIBRARY, 'All media', 'Show');
+				await waitForTree(LIBRARY_B, 'All media', 'Show');
+			});
+
+			/** Where the column of the tree and everything in it is. */
+			const columnPlaces = () =>
+				app.ui.executeScript<Place[]>(
+					`return [...document.querySelectorAll(arguments[0])].map((element) => {
+						const { x, y, width, height } = element.getBoundingClientRect();
+						return { x, y, width, height };
+					});`,
+					`${tree(LIBRARY)}, ${tree(LIBRARY)} ul, ${tree(LIBRARY)} li, ${tree(LIBRARY)} button`
+				);
+
+			it('shows where files and folders would go in the tree, in the window under the pointer only, with nothing moving', async () => {
+				const show = await treeButton(LIBRARY, 'Show');
+				const empty = await emptyPartOf(LIBRARY);
+				const before = await places();
+				const treeBefore = await columnPlaces();
+
+				for (const [paths, at, expected] of [
+					[[pop], show, { ...NOTHING, folders: ['Show'] }],
+					[[loose], show, { ...NOTHING, folders: ['Show'] }],
+					[[pop], empty, { ...NOTHING, tree: true }],
+					[[loose], empty, { ...NOTHING, folders: ['All media'] }],
+					[[pop, loose], empty, { folders: ['All media'], tree: true, list: false }]
+				] as const) {
+					await drag([...paths], at);
+					await waitForTargets(LIBRARY, expected);
+					assert.deepEqual(await targets(LIBRARY_B), NOTHING);
+					assert.deepEqual(await places(), before);
+					assert.deepEqual(await columnPlaces(), treeBefore);
+				}
+
+				await drag([pop], await emptyPartOf(LIBRARY_B));
+				await waitForTargets(LIBRARY_B, { ...NOTHING, tree: true });
+				assert.deepEqual(await targets(LIBRARY), NOTHING);
+			});
+
+			it('makes a folder dropped on the empty part of the tree a top-level folder, with the songs of its subfolders', async () => {
+				await drop([pop], await emptyPartOf(LIBRARY));
+
+				await waitUntil('the question', async () =>
+					(await dialogText()).includes('Add this folder at the top level?')
+				);
+				assert.deepEqual(await targets(LIBRARY), NOTHING);
+				assert.deepEqual(await targets(LIBRARY_B), NOTHING);
+				await answer('Add');
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Show');
+				await waitForSongsOf(await folderId('Pop'), 'Angel', 'Bravo');
+			});
+
+			it('asks about a name that is taken, and puts the loose file of the same drop in All media', async () => {
+				await drop([pop, loose], await emptyPartOf(LIBRARY));
+
+				await waitUntil('the question', async () =>
+					(await dialogText()).includes('Add this folder at the top level?')
+				);
+				await app.ui.click(`${DIALOG} input[type="checkbox"]`);
+				await answer('Add');
+				await waitUntil('the question about the name', async () =>
+					(await dialogText()).includes('This name is taken')
+				);
+				await answer('Use "Pop (1)"');
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Show');
+				await waitForSongsOf(await folderId('Pop (1)'), 'Angel');
+				await waitUntil(
+					'Live in Pop (1)',
+					async () =>
+						(await songsOf(await folderId('Pop (1)', 'Live').catch(() => ALL_MEDIA))).join() ===
+						'Bravo'
+				);
+				await waitUntil('Loose in All media', async () => (await page('Loose', 0)).total === 1);
+				assert.deepEqual(await songsOf(await folderId('Pop')), ['Angel', 'Bravo']);
+			});
+
+			it('makes a folder dropped on a folder a subfolder of it without a question when it has no subfolders', async () => {
+				const show = await folderId('Show');
+				const before = await songsOf(show);
+
+				await drop([rock, loose], await treeButton(LIBRARY, 'Show'));
+
+				await waitForSongsOf(show, ...before, 'Loose');
+				await waitForSongsOf(await folderId('Show', 'Rock'), 'Cobra');
+				assert.deepEqual(await texts(DIALOG), []);
+			});
+
+			it('counts "New folder" and the gaps around it as the empty part of the tree, with nothing moving', async () => {
+				const before = await places();
+				const columnBefore = await columnPlaces();
+				for (const [name, at] of Object.entries(await besideTree(LIBRARY))) {
+					await drag([rock, loose], at);
+					await waitForTargets(LIBRARY, { folders: ['All media'], tree: true, list: false }, name);
+					await drag([rock], at);
+					await waitForTargets(LIBRARY, { ...NOTHING, tree: true }, name);
+					assert.deepEqual(await places(), before);
+					assert.deepEqual(await columnPlaces(), columnBefore);
+				}
+
+				await drop([rock], (await besideTree(LIBRARY)).button);
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show');
+				await waitForSongsOf(await folderId('Rock'), 'Cobra');
+				assert.deepEqual(await texts(DIALOG), []);
+			});
+
+			it('moves a folder of the library to the top level when it is let go on "New folder", which still makes a new folder with a click', async () => {
+				const rockId = await folderId('Rock');
+				await app.inspect.call('rpc', {
+					command: 'library_move_folder',
+					args: { folderId: rockId, parentId: await folderId('Pop'), onClash: 'refuse' }
+				});
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Show');
+				await toggleFolder('Pop', 'Show');
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Rock', 'Pop (1)', 'Show');
+
+				const letGo = await dragTo(
+					await treeButton(LIBRARY, 'Rock'),
+					(await besideTree(LIBRARY)).button
+				);
+				try {
+					await waitForTargets(LIBRARY, { ...NOTHING, tree: true });
+				} finally {
+					await letGo();
+				}
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show');
+				assert.equal(await folderId('Rock'), rockId);
+				assert.deepEqual(await texts(DIALOG), []);
+
+				await clickText(`${tree(LIBRARY)} button`, 'New folder');
+				await createFolder('Zulu');
+				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show', 'Zulu');
+			});
+		});
+
+		it('gives the focus to the open folder when the folder that has it is deleted, so Down goes on in the tree and selects no song', async () => {
+			const waitForFocus = (name: string) =>
+				waitUntil(`${name} to have the focus`, () =>
+					app.ui.executeScript<boolean>(
+						`const tree = document.querySelector(arguments[0]);
+						const { activeElement } = document;
+						return tree.contains(activeElement) && activeElement.textContent.trim() === arguments[1];`,
+						tree(LIBRARY),
+						name
+					)
+				);
+			await openFolder(LIBRARY, 'Zulu');
+			await waitForFocus('Zulu');
+
+			await folderMenu(LIBRARY, 'Zulu', 'Delete');
+			await answer('Delete');
+			await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Rock', 'Show');
+			await waitForFocus('All media');
+			await app.ui.press(KEYS.down);
+			await waitForFocus('Pop');
+			assert.equal(await openFolderName(LIBRARY), 'Pop');
+
+			await app.ui.executeScript(
+				`[...document.querySelectorAll(arguments[0])]
+					.find((button) => button.textContent.trim() === 'Rock').focus();
+				return null;`,
+				`${tree(LIBRARY)} button`
+			);
+			await app.inspect.call('rpc', {
+				command: 'library_delete_folder',
+				args: { folderId: await folderId('Rock') }
+			});
+			await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Show');
+			await waitForFocus('Pop');
+			await app.ui.press(KEYS.down);
+			await waitForFocus('Pop (1)');
+			assert.equal(await openFolderName(LIBRARY), 'Pop (1)');
+			assert.deepEqual(await texts(SELECTED), []);
 		});
 	});
 });

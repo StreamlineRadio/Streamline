@@ -2389,4 +2389,273 @@ describe('the library in the app', () => {
 			assert.deepEqual(await texts(SELECTED), []);
 		});
 	});
+
+	describe('the compact view', () => {
+		const COMPACT_ROW_HEIGHT = 24;
+		const COMPACT_SONGS = 260;
+		const DIALOG = '[role="dialog"]';
+		const GEAR = `${LIBRARY} button[title="Settings"]`;
+		const MISSING = "This file can't be found or read.";
+		let songsFolder: string;
+		let movedFolder: string;
+
+		const compactTitle = (index: number) => `Compact ${String(index).padStart(3, '0')}`;
+
+		const waitForNoDialog = () =>
+			waitUntil('the dialog to close', async () => (await texts(DIALOG)).length === 0);
+
+		const compactSwitch = () =>
+			app.ui.executeScript<boolean>(
+				`return [...document.querySelectorAll(arguments[0] + ' label')]
+					.find((label) => label.textContent.trim() === 'Compact view')
+					.querySelector('input').checked;`,
+				DIALOG
+			);
+
+		/** Turns "Compact view" on or off in the settings dialog of the window, as the user does. */
+		const setCompact = async (on: boolean) => {
+			await app.ui.click(GEAR);
+			await waitUntil('the settings dialog', async () => (await texts(DIALOG)).length > 0);
+			if ((await compactSwitch()) !== on) {
+				await clickText(`${DIALOG} label`, 'Compact view');
+			}
+			await waitUntil(
+				`the switch to be ${on ? 'on' : 'off'}`,
+				async () => (await compactSwitch()) === on
+			);
+			await app.ui.press(ESCAPE);
+			await waitForNoDialog();
+		};
+
+		/** The rows that are in view as a whole, and the heights they have. */
+		const rowsInView = () =>
+			app.ui.executeScript<{ count: number; heights: number[] }>(
+				`const list = document.querySelector(arguments[0] + ' [data-library-list]').getBoundingClientRect();
+				const inView = [...document.querySelectorAll(arguments[0] + ' ul[aria-label="Songs"] li')]
+					.map((row) => row.getBoundingClientRect())
+					.filter((rect) => rect.top >= list.top - 0.5 && rect.bottom <= list.bottom + 0.5);
+				return { count: inView.length, heights: [...new Set(inView.map((rect) => rect.height))] };`,
+				LIBRARY
+			);
+
+		const waitForRowHeight = (height: number) =>
+			waitUntil(`rows of ${height}px`, async () => {
+				const { count, heights } = await rowsInView();
+				return count > 0 && heights.length === 1 && heights[0] === height && count;
+			});
+
+		/** The song at the top of the list: the first row that is in view at all. */
+		const topTitle = () =>
+			app.ui.executeScript<string>(
+				`const list = document.querySelector(arguments[0] + ' [data-library-list]').getBoundingClientRect();
+				const row = [...document.querySelectorAll(arguments[0] + ' ul[aria-label="Songs"] li')]
+					.find((candidate) => candidate.getBoundingClientRect().bottom > list.top + 1);
+				return row.textContent.trim().slice(0, 11);`,
+				LIBRARY
+			);
+
+		/** Where the controls are, which a switch of the view must not move. The first row is the one that gets another height. */
+		const controls = async () => {
+			const { search, addFiles, addFolder, menu, list, messages, status } = await places();
+			return { search, addFiles, addFolder, menu, list, messages, status };
+		};
+
+		/** Whether each row of the songs that moved shows the error icon, from the top, and where it is. */
+		const movedRows = () =>
+			app.ui.executeScript<{ missing: boolean; y: number; height: number }[]>(
+				`return [...document.querySelectorAll(arguments[0])]
+					.filter((row) => row.textContent.trim().startsWith('Compact 00'))
+					.map((row) => {
+						const { y, height } = row.getBoundingClientRect();
+						const icon = row.querySelector('[role="img"]');
+						return { missing: icon?.getAttribute('aria-label') === arguments[1], y, height };
+					});`,
+				SONGS,
+				MISSING
+			);
+
+		const waitForMovedRows = (missing: boolean) =>
+			waitUntil(
+				`the songs that moved to be ${missing ? 'grey' : 'normal'}`,
+				async () => {
+					const rows = await movedRows();
+					return rows.length >= 5 && rows.every((row) => row.missing === missing) && rows;
+				},
+				15_000
+			);
+
+		before(async () => {
+			songsFolder = path.join(app.dataDir, 'compact');
+			movedFolder = path.join(app.dataDir, 'compact-moved');
+			await mkdir(songsFolder);
+			for (let index = 0; index < COMPACT_SONGS; index++) {
+				await writeFile(
+					path.join(songsFolder, `${compactTitle(index)}.wav`),
+					taggedSilentWav(SHORT_SONG_SECONDS, compactTitle(index), 'Queen')
+				);
+			}
+			await saveLayout({ ...moduleWindow('library', 20, 1), width: 520, height: 620 });
+			await reloadPage();
+			await waitUntil(
+				'the library',
+				async () =>
+					(await texts(SONGS)).length > 0 || (await texts(LIBRARY))[0]?.includes('No songs yet'),
+				SHELL_TIMEOUT_MS
+			);
+			const { items, total } = await page('', 0);
+			await add([songsFolder], items[0]?.entryId ?? null);
+			await waitUntil(
+				'the songs to be added',
+				async () =>
+					(await imports()).length === 0 && (await page('', 0)).total === total + COMPACT_SONGS,
+				30_000
+			);
+			await scrollListTo(0);
+			await waitForFirstSongs(compactTitle(0), compactTitle(1));
+		});
+
+		it('draws about 1.8 times as many rows of 24 px in the same list, and goes back to rows of 44 px, with nothing moving', async () => {
+			const normal = await waitForRowHeight(ROW_HEIGHT);
+			const before = await controls();
+
+			await setCompact(true);
+			const compact = await waitForRowHeight(COMPACT_ROW_HEIGHT);
+
+			assert.ok(compact / normal >= 1.6, `${compact} rows in view, against ${normal}`);
+			assert.deepEqual(await controls(), before);
+			await setCompact(false);
+			assert.equal(await waitForRowHeight(ROW_HEIGHT), normal);
+			assert.deepEqual(await controls(), before);
+		});
+
+		it('shows the title, then the artist and the length, on one line of 24 px in a compact row, and the artist under the title in a normal one', async () => {
+			const parts = () =>
+				app.ui.executeScript<Record<string, Place> & { artistClass: string }>(
+					`const place = (element) => {
+						const { x, y, width, height } = element.getBoundingClientRect();
+						return { x, y, width, height };
+					};
+					const row = document.querySelector(arguments[0]);
+					const [title, artist] = row.querySelectorAll('button > span > span');
+					const length = row.querySelector('button > span:last-child');
+					return {
+						row: place(row),
+						title: place(title),
+						artist: place(artist),
+						length: place(length),
+						artistClass: artist.className
+					};`,
+					SONGS
+				);
+
+			const normal = await parts();
+			assert.ok(normal.artist.y >= normal.title.y + normal.title.height - 1, 'under the title');
+			assert.equal(normal.row.height, ROW_HEIGHT);
+
+			await setCompact(true);
+			await waitForRowHeight(COMPACT_ROW_HEIGHT);
+			const compact = await parts();
+
+			assert.equal(compact.row.height, COMPACT_ROW_HEIGHT);
+			const middle = (place: Place) => place.y + place.height / 2;
+			assert.ok(Math.abs(middle(compact.artist) - middle(compact.title)) <= 4, 'on the line');
+			assert.ok(Math.abs(middle(compact.length) - middle(compact.title)) <= 4, 'on the line');
+			assert.ok(compact.artist.x >= compact.title.x + compact.title.width - 1, 'after the title');
+			assert.ok(compact.length.x >= compact.artist.x + compact.artist.width - 1, 'before the end');
+			assert.ok(compact.artistClass.includes('text-primary-300'), 'in the muted colour');
+			assert.ok(
+				compact.title.y >= compact.row.y &&
+					compact.title.y + compact.title.height <= compact.row.y + compact.row.height
+			);
+			await setCompact(false);
+		});
+
+		it('keeps the song at the top of the list, and the selection, on a switch of the view and back', async () => {
+			await scrollListTo(30 * ROW_HEIGHT);
+			await waitUntil('the songs in view', async () => (await topTitle()) === compactTitle(30));
+			await app.ui.clickAt(await rowMiddle(compactTitle(32)));
+			await waitForSelected(compactTitle(32));
+
+			await setCompact(true);
+			await waitForRowHeight(COMPACT_ROW_HEIGHT);
+			assert.equal(await topTitle(), compactTitle(30));
+			assert.equal((await listPlace()).scrollTop, 30 * COMPACT_ROW_HEIGHT);
+			await waitForSelected(compactTitle(32));
+
+			await setCompact(false);
+			await waitForRowHeight(ROW_HEIGHT);
+			assert.equal(await topTitle(), compactTitle(30));
+			assert.equal((await listPlace()).scrollTop, 30 * ROW_HEIGHT);
+			await waitForSelected(compactTitle(32));
+			await scrollListTo(0);
+		});
+
+		it('selects songs and drags them to a line between compact rows, which shows the line, and switches back', async () => {
+			await setCompact(true);
+			await waitForRowHeight(COMPACT_ROW_HEIGHT);
+			await app.ui.clickAt(await rowMiddle(compactTitle(2)));
+			await app.ui.clickAt(await rowMiddle(compactTitle(4)), { modifiers: ['ctrl'] });
+			await waitForSelected(compactTitle(2), compactTitle(4));
+			const before = await controls();
+			const below = await rowMiddle(compactTitle(8));
+			const to = { x: below.x, y: below.y + COMPACT_ROW_HEIGHT / 2 };
+
+			await dragAndHold(await rowMiddle(compactTitle(4)), to, async () => {
+				const line = await waitUntil('the line', lineAt);
+				assert.ok(Math.abs(line.y - to.y) <= 3, `the line is at ${line.y}, not at ${to.y}`);
+				assert.equal(line.top, `${9 * COMPACT_ROW_HEIGHT}px`);
+				assert.deepEqual(await controls(), before);
+				const dimmed = await app.ui.executeScript<number>(
+					`return [...document.querySelectorAll(arguments[0])].filter((row) => row.querySelector('.opacity-50')).length;`,
+					SONGS
+				);
+				assert.equal(dimmed, 2);
+			});
+
+			const moved = [0, 1, 3, 5, 6, 7, 8, 2, 4, 9].map(compactTitle);
+			await waitForFirstSongs(...moved);
+			assert.deepEqual(await firstTitles(10), moved);
+			assert.equal(await lineAt(), null);
+			await waitForSelected(compactTitle(2), compactTitle(4));
+
+			await setCompact(false);
+			await waitForRowHeight(ROW_HEIGHT);
+			await waitForSelected(compactTitle(2), compactTitle(4));
+			assert.deepEqual(await firstTitles(10), moved);
+		});
+
+		it('turns songs that moved grey with the error icon in compact rows, which keep their height and place', async () => {
+			await setCompact(true);
+			await waitForRowHeight(COMPACT_ROW_HEIGHT);
+			await scrollListTo(0);
+			const normal = await waitForMovedRows(false);
+			const before = await controls();
+			const scrollAwayAndBack = async () => {
+				await scrollListTo(PAGE_SIZE * COMPACT_ROW_HEIGHT);
+				await waitUntil('other songs in view', async () => (await movedRows()).length === 0);
+				await sleep(500);
+				await scrollListTo(0);
+			};
+
+			await rename(songsFolder, movedFolder);
+			await scrollAwayAndBack();
+
+			const grey = await waitForMovedRows(true);
+			assert.deepEqual(
+				grey.map(({ y, height }) => ({ y, height })),
+				normal.map(({ y, height }) => ({ y, height }))
+			);
+			assert.ok(grey.every(({ height }) => height === COMPACT_ROW_HEIGHT));
+			assert.deepEqual(await controls(), before);
+
+			await rename(movedFolder, songsFolder);
+			await scrollAwayAndBack();
+			const back = await waitForMovedRows(false);
+			assert.deepEqual(
+				back.map(({ y, height }) => ({ y, height })),
+				normal.map(({ y, height }) => ({ y, height }))
+			);
+			await setCompact(false);
+		});
+	});
 });

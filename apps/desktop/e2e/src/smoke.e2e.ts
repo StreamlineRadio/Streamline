@@ -11,7 +11,7 @@ const FIXTURES_DIR = path.resolve(import.meta.dirname, '../../../../fixtures/aud
 const FIXTURE = 'wav.wav';
 const STORE_TIMEOUT_MS = 10_000;
 const SHELL_TIMEOUT_MS = 30_000;
-const DECK = { instance: 'deck', interface: 'streamline:deck@1' };
+const DECK_INTERFACE = 'streamline:deck@1';
 
 const isFixtureCopies = (value: unknown): value is { files: string[] } =>
 	isRecord(value) &&
@@ -21,6 +21,8 @@ const isFixtureCopies = (value: unknown): value is { files: string[] } =>
 describe('the app', () => {
 	let app: RunningApp;
 	let fixtureCopy: string;
+	/** The Deck window of the first-run layout, whose id is that of its deck. */
+	let deck: { instance: string; interface: string };
 
 	const deckState = async (): Promise<Record<string, unknown>> => {
 		const entries = await app.inspect.call<unknown>('store_dump');
@@ -28,8 +30,8 @@ describe('the app', () => {
 			? entries.find(
 					(candidate) =>
 						isRecord(candidate) &&
-						candidate.instance === DECK.instance &&
-						candidate.interface === DECK.interface
+						candidate.instance === deck.instance &&
+						candidate.interface === deck.interface
 				)
 			: undefined;
 		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
@@ -88,24 +90,31 @@ describe('the app', () => {
 		assert.ok(copy.equals(await readFile(path.join(FIXTURES_DIR, FIXTURE))));
 	});
 
-	it('plays the fixture on the deck', async () => {
+	it('plays the fixture on the deck of the first-run layout', async () => {
+		const layout = await app.inspect.call<unknown>('rpc', { command: 'layout_active', args: {} });
+		const deckWindow =
+			isRecord(layout) && Array.isArray(layout.instances)
+				? layout.instances.find((instance) => isRecord(instance) && instance.moduleId === 'deck')
+				: undefined;
+		assert.ok(isRecord(deckWindow) && typeof deckWindow.id === 'string', JSON.stringify(layout));
+		deck = { instance: deckWindow.id, interface: DECK_INTERFACE };
 		await app.inspect.call('drop_files', { paths: [fixtureCopy] });
 		await app.inspect.call('rpc', {
 			command: 'deck_load_file',
-			args: { path: fixtureCopy, playNow: false }
+			args: { deckId: deck.instance, path: fixtureCopy, playNow: false }
 		});
 		await app.inspect.call('wait_for', {
-			...DECK,
+			...deck,
 			field: 'isReady',
 			equals: true,
 			timeoutMs: STORE_TIMEOUT_MS
 		});
 		assert.equal((await deckState()).isPlaying, false);
 
-		await app.inspect.call('rpc', { command: 'deck_play', args: {} });
+		await app.inspect.call('rpc', { command: 'deck_play', args: { deckId: deck.instance } });
 
 		await app.inspect.call('wait_for', {
-			...DECK,
+			...deck,
 			field: 'isPlaying',
 			equals: true,
 			timeoutMs: STORE_TIMEOUT_MS

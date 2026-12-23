@@ -21,7 +21,7 @@ use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
 use streamline_audio::levels::{LevelEntry, LevelWriter};
 use streamline_audio::master::{MasterHandle, add_master_bus};
-use streamline_audio::meters::meter_publisher;
+use streamline_audio::meters::{meter_instance, meter_publisher};
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::playhead::playhead_publisher;
 use streamline_audio::sink::{OutputSink, OutputVolume, SinkError};
@@ -47,8 +47,9 @@ const HOST_AT_NEXT_START: &str = "audio_host_next_start";
 /// top of the clock's own 100 ms watchdog.
 const OUTPUT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// How long players that leave get to ramp to silence. The ramp takes one block, unless the engine
-/// stalls.
-const CLOSE_LIMIT: Duration = Duration::from_millis(100);
+/// stalls. Some devices ask for sound less often than every 100 ms, and a stalled one gives way to
+/// the timer only after the clock's watchdog.
+const CLOSE_LIMIT: Duration = Duration::from_millis(300);
 
 pub struct AudioEngine {
     backend: Backend,
@@ -89,6 +90,13 @@ pub struct EnginePlayer {
     /// Its position goes out under this instance of `streamline:deck@1`.
     instance: String,
     player: Arc<PlayerHandle>,
+}
+
+impl EnginePlayer {
+    /// Its instance in `streamline:meters@1`.
+    pub fn meter(&self) -> String {
+        meter_instance(self.node)
+    }
 }
 
 type PositionPublisher = Box<dyn FnMut(&[LevelEntry]) + Send>;
@@ -813,7 +821,6 @@ mod tests {
     use streamline_audio::clock::{EngineClock, TimerClock};
     use streamline_audio::engine::Clock;
     use streamline_audio::graph::Node;
-    use streamline_audio::meters::meter_instance;
     use streamline_audio::playhead::DECK_INTERFACE;
     use streamline_audio::{Block, SILENCE};
     use streamline_core::store::{FieldType, InterfaceSchema, StoreEntry, StoreMessage};
@@ -2352,17 +2359,17 @@ mod tests {
     }
 
     #[test]
-    fn every_player_has_a_meter_of_its_own_and_the_first_is_the_one_the_deck_window_reads() {
+    fn every_player_has_a_meter_of_its_own_that_is_never_used_again() {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
-        let first = audio_engine.new_player("deck", silent_player());
-        assert_eq!(meter_instance(first.node), "node-1");
+        let first = audio_engine.new_player("deck-a", silent_player());
+        assert_eq!(first.meter(), "node-1");
         audio_engine.set_players(vec![first]);
         audio_engine.set_players(Vec::new());
 
-        let after_it_left = audio_engine.new_player("deck", silent_player());
+        let after_it_left = audio_engine.new_player("deck-a", silent_player());
 
-        assert_eq!(meter_instance(after_it_left.node), "node-2");
+        assert_eq!(after_it_left.meter(), "node-2");
     }
 
     #[test]

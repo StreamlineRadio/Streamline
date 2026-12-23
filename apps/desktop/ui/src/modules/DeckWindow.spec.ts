@@ -1,5 +1,5 @@
 import type { ModuleToast } from '@streamline/components';
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { StoreMessage } from '../lib/bindings';
@@ -31,6 +31,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 const DECK = 'streamline:deck@1';
+const METERS = 'streamline:meters@1';
 
 const deckState = {
 	currentSong: { id: null, title: 'Fixture', artist: null, album: null },
@@ -42,6 +43,8 @@ const deckState = {
 	acceptsFromQueue: false,
 	lastStartedAt: null,
 	loadId: 1,
+	loadingFile: null,
+	meter: 'node-3',
 	position: 0
 };
 
@@ -52,7 +55,7 @@ const sequenced = (message: Record<string, unknown>) =>
 type Entry = { instance: string; interface: string; state: Record<string, unknown> };
 
 async function connectedStore(
-	entries: Entry[] = [{ instance: 'deck', interface: DECK, state: deckState }]
+	entries: Entry[] = [{ instance: 'deck-a', interface: DECK, state: deckState }]
 ) {
 	const store = new HostStore();
 	await store.connect();
@@ -81,10 +84,10 @@ function drop(paths: string[], x: number, y: number, shift = false) {
 	dropPayload({ paths, x, y, shift });
 }
 
-const loadFailed = (reason: string, file: string) =>
+const loadFailed = (reason: string, file: string, instance = 'deck-a') =>
 	sequenced({
 		kind: 'event',
-		instance: 'deck',
+		instance,
 		interface: DECK,
 		event: 'loadFailed',
 		payload: { reason, file }
@@ -110,7 +113,9 @@ const onTheDeck = (container: HTMLElement) =>
 	atThePoint(container.querySelector('[data-deck-window] div'));
 
 const playingDeck = () =>
-	connectedStore([{ instance: 'deck', interface: DECK, state: { ...deckState, isPlaying: true } }]);
+	connectedStore([
+		{ instance: 'deck-a', interface: DECK, state: { ...deckState, isPlaying: true } }
+	]);
 
 describe('DeckWindow', () => {
 	beforeEach(() => {
@@ -124,20 +129,20 @@ describe('DeckWindow', () => {
 	});
 
 	it('shows the deck the host published', async () => {
-		render(DeckWindow, { store: await connectedStore(), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 
 		expect(screen.getByText('Fixture')).toBeInTheDocument();
 		expect(screen.getByTestId('deck-duration')).toHaveTextContent('0:03.0');
 	});
 
 	it('says there is no engine when the host published no deck', async () => {
-		render(DeckWindow, { store: await connectedStore([]), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore([]), showToast });
 
 		expect(screen.getByText("No audio engine, so the deck can't play")).toBeInTheDocument();
 	});
 
 	it('drives the deck through the host commands', async () => {
-		render(DeckWindow, { store: await connectedStore(), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Play' }));
 		await fireEvent.change(screen.getByRole('slider', { name: 'Position in the song' }), {
@@ -147,13 +152,14 @@ describe('DeckWindow', () => {
 			target: { value: '1' }
 		});
 
-		expect(commands.deckPlay).toHaveBeenCalledOnce();
-		expect(commands.deckSeek).toHaveBeenCalledExactlyOnceWith(1.5);
-		expect(commands.deckSetVolume).toHaveBeenCalledExactlyOnceWith(10 ** (3 / 20));
+		expect(commands.deckPlay).toHaveBeenCalledExactlyOnceWith('deck-a');
+		expect(commands.deckSeek).toHaveBeenCalledExactlyOnceWith('deck-a', 1.5);
+		expect(commands.deckSetVolume).toHaveBeenCalledExactlyOnceWith('deck-a', 10 ** (3 / 20));
 	});
 
 	it('seeks with the arrow keys only while its window is in focus', async () => {
 		const { rerender } = render(DeckWindow, {
+			deckId: 'deck-a',
 			store: await connectedStore(),
 			showToast,
 			inFocus: false
@@ -164,13 +170,13 @@ describe('DeckWindow', () => {
 
 		await rerender({ inFocus: true });
 		await fireEvent.keyDown(document.body, { key: 'ArrowRight', shiftKey: true });
-		expect(commands.deckSeek).toHaveBeenCalledExactlyOnceWith(1);
+		expect(commands.deckSeek).toHaveBeenCalledExactlyOnceWith('deck-a', 1);
 	});
 
 	it('shows the position of the deck again when the host refuses a seek', async () => {
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		commands.deckSeek.mockRejectedValue('refused');
-		render(DeckWindow, { store: await connectedStore(), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });
 		await fireEvent.input(slider, { target: { value: '1.5' } });
 
@@ -182,7 +188,7 @@ describe('DeckWindow', () => {
 	});
 
 	it('keeps showing where a seek was asked when a load fails, which leaves the seek alone', async () => {
-		render(DeckWindow, { store: await connectedStore(), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });
 		await fireEvent.input(slider, { target: { value: '1.5' } });
 		await fireEvent.change(slider, { target: { value: '1.5' } });
@@ -197,8 +203,9 @@ describe('DeckWindow', () => {
 
 	it('pauses and fades out a playing song over 3 seconds', async () => {
 		render(DeckWindow, {
+			deckId: 'deck-a',
 			store: await connectedStore([
-				{ instance: 'deck', interface: DECK, state: { ...deckState, isPlaying: true } }
+				{ instance: 'deck-a', interface: DECK, state: { ...deckState, isPlaying: true } }
 			]),
 			showToast
 		});
@@ -206,30 +213,28 @@ describe('DeckWindow', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
 
-		expect(commands.deckFadeOut).toHaveBeenCalledExactlyOnceWith(3000);
-		expect(commands.deckPause).toHaveBeenCalledOnce();
+		expect(commands.deckFadeOut).toHaveBeenCalledExactlyOnceWith('deck-a', 3000);
+		expect(commands.deckPause).toHaveBeenCalledExactlyOnceWith('deck-a');
 	});
 
 	it('moves the position as the host plays the song', async () => {
-		render(DeckWindow, { store: await connectedStore(), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 
 		channels
 			.at(-1)
-			?.onmessage([{ instance: 'deck', interface: DECK, field: 'position', value: 1.2 }]);
+			?.onmessage([{ instance: 'deck-a', interface: DECK, field: 'position', value: 1.2 }]);
 		await tick();
 
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:01.2');
 	});
 
-	it('shows the level of the deck in its meter', async () => {
+	it('shows the level of the meter its deck names', async () => {
 		const { container } = render(DeckWindow, {
+			deckId: 'deck-a',
 			store: await connectedStore([
-				{ instance: 'deck', interface: DECK, state: deckState },
-				{
-					instance: 'node-1',
-					interface: 'streamline:meters@1',
-					state: { peak: [1, 1], rms: [0.1, 0] }
-				}
+				{ instance: 'deck-a', interface: DECK, state: deckState },
+				{ instance: 'node-1', interface: METERS, state: { peak: [0, 0], rms: [0, 0] } },
+				{ instance: 'node-3', interface: METERS, state: { peak: [1, 1], rms: [0.1, 0] } }
 			]),
 			showToast
 		});
@@ -248,7 +253,7 @@ describe('DeckWindow', () => {
 		['no_audio', "Couldn't load a.mp3: there is no audio in the file."],
 		['corrupt', "Couldn't load a.mp3: the file is damaged."]
 	])('shows a load that failed as %s as an error toast in its window', async (reason, text) => {
-		render(DeckWindow, { store: await connectedStore(), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 
 		hostSends([loadFailed(reason, 'a.mp3')]);
 		await tick();
@@ -257,7 +262,7 @@ describe('DeckWindow', () => {
 	});
 
 	it('warns that a load is refused while too many reads hang, and leaves the file out of it', async () => {
-		render(DeckWindow, { store: await connectedStore(), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 
 		hostSends([loadFailed('busy', 'a.mp3')]);
 		await tick();
@@ -269,7 +274,7 @@ describe('DeckWindow', () => {
 	});
 
 	it('has no message line of its own, which would push the controls down', async () => {
-		render(DeckWindow, { store: await connectedStore(), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 
 		hostSends([loadFailed('empty', 'empty.mp3')]);
 		await tick();
@@ -279,7 +284,7 @@ describe('DeckWindow', () => {
 	});
 
 	it('adds a message for every failed load, also with the same text, and closes none', async () => {
-		render(DeckWindow, { store: await connectedStore(), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 
 		hostSends([loadFailed('empty', 'broken.mp3')]);
 		hostSends([loadFailed('empty', 'broken.mp3')]);
@@ -292,14 +297,14 @@ describe('DeckWindow', () => {
 
 	describe('the messages of failed loads', () => {
 		const patch = (changes: Record<string, unknown>) =>
-			sequenced({ kind: 'patch', instance: 'deck', interface: DECK, changes });
+			sequenced({ kind: 'patch', instance: 'deck-a', interface: DECK, changes });
 		const songNamed = (title: string) => ({ id: title, title, artist: null, album: null });
 		/** What the host sends when a load has put its song in. */
 		const loaded = (loadId: number, title: string) =>
 			patch({ loadId, currentSong: songNamed(title) });
 
 		it('all close once a load puts a song in, each only once', async () => {
-			render(DeckWindow, { store: await connectedStore(), showToast });
+			render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 			hostSends([loadFailed('missing', 'gone.mp3')]);
 			hostSends([loadFailed('empty', 'broken.mp3')]);
 			await tick();
@@ -316,7 +321,7 @@ describe('DeckWindow', () => {
 
 		// The host leaves out a `currentSong` that reads the same as the one it sent before.
 		it('all close for the same file again, or another one with the same title and tags', async () => {
-			render(DeckWindow, { store: await connectedStore(), showToast });
+			render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 			hostSends([loadFailed('missing', 'gone.mp3')]);
 			hostSends([loadFailed('empty', 'broken.mp3')]);
 			await tick();
@@ -328,7 +333,7 @@ describe('DeckWindow', () => {
 		});
 
 		it('stay when the song that was in the deck ends, and close with the next one', async () => {
-			render(DeckWindow, { store: await connectedStore(), showToast });
+			render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 
 			hostSends([loadFailed('missing', 'gone.mp3'), patch({ loadId: null, currentSong: null })]);
 			await tick();
@@ -342,21 +347,21 @@ describe('DeckWindow', () => {
 		});
 
 		it('stay while no load succeeds, whatever else changes on the deck', async () => {
-			render(DeckWindow, { store: await connectedStore(), showToast });
+			render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 			hostSends([loadFailed('missing', 'gone.mp3')]);
 			await tick();
 
 			hostSends([patch({ isPlaying: true, volume: 0.5 }), loadFailed('empty', 'broken.mp3')]);
 			channels
 				.at(-1)
-				?.onmessage([{ instance: 'deck', interface: DECK, field: 'position', value: 1.2 }]);
+				?.onmessage([{ instance: 'deck-a', interface: DECK, field: 'position', value: 1.2 }]);
 			await tick();
 
 			expect(closed()).toEqual([0, 0]);
 		});
 
 		it('shows when an earlier load put its song in right before it', async () => {
-			render(DeckWindow, { store: await connectedStore(), showToast });
+			render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 
 			hostSends([loaded(2, 'Earlier'), loadFailed('missing', 'gone.mp3')]);
 			await tick();
@@ -366,7 +371,7 @@ describe('DeckWindow', () => {
 		});
 
 		it('keeps the one that came after the new song, and closes the ones from before it', async () => {
-			render(DeckWindow, { store: await connectedStore(), showToast });
+			render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 			hostSends([loadFailed('missing', 'before.mp3')]);
 			await tick();
 
@@ -376,33 +381,49 @@ describe('DeckWindow', () => {
 			expect(closed()).toEqual([1, 0]);
 		});
 
-		it('close in every deck window', async () => {
-			const store = await connectedStore();
-			render(DeckWindow, { store, showToast });
-			render(DeckWindow, { store, showToast });
+		it('stay when another deck puts a song in', async () => {
+			const store = await connectedStore([
+				{ instance: 'deck-a', interface: DECK, state: deckState },
+				{ instance: 'deck-b', interface: DECK, state: deckState }
+			]);
+			render(DeckWindow, { deckId: 'deck-a', store, showToast });
 			hostSends([loadFailed('empty', 'broken.mp3')]);
 			await tick();
-			expect(closed()).toEqual([0, 0]);
 
-			hostSends([loaded(2, 'From the library')]);
+			hostSends([
+				sequenced({
+					kind: 'patch',
+					instance: 'deck-b',
+					interface: DECK,
+					changes: { loadId: 2, currentSong: songNamed('On B') }
+				})
+			]);
 			await tick();
 
-			expect(closed()).toEqual([1, 1]);
+			expect(closed()).toEqual([0]);
 		});
 	});
 
 	it('loads the first file dropped on it', async () => {
-		const { container } = render(DeckWindow, { store: await connectedStore(), showToast });
+		const { container } = render(DeckWindow, {
+			deckId: 'deck-a',
+			store: await connectedStore(),
+			showToast
+		});
 		onTheDeck(container);
 
 		drop(['/music/a.wav', '/music/b.wav'], 40, 30);
 
 		expect(document.elementsFromPoint).toHaveBeenCalledWith(40, 30);
-		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', false);
+		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('deck-a', '/music/a.wav', false);
 	});
 
 	it('loads a file dropped on its toast, as on the deck below it', async () => {
-		const { container } = render(DeckWindow, { store: await connectedStore(), showToast });
+		const { container } = render(DeckWindow, {
+			deckId: 'deck-a',
+			store: await connectedStore(),
+			showToast
+		});
 		const toastLayer = document.createElement('div');
 		toastLayer.dataset.moduleToasts = '';
 		toastLayer.innerHTML = '<div role="alert"><span>Couldn&apos;t load</span></div>';
@@ -415,30 +436,42 @@ describe('DeckWindow', () => {
 
 		drop(['/music/a.wav'], 40, 12);
 
-		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', false);
+		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('deck-a', '/music/a.wav', false);
 	});
 
 	it('replaces the song when a file is dropped with Shift held', async () => {
-		const { container } = render(DeckWindow, { store: await playingDeck(), showToast });
+		const { container } = render(DeckWindow, {
+			deckId: 'deck-a',
+			store: await playingDeck(),
+			showToast
+		});
 		onTheDeck(container);
 
 		drop(['/music/a.wav'], 40, 30, true);
 
-		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', true);
+		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('deck-a', '/music/a.wav', true);
 		expect(showToast).not.toHaveBeenCalled();
 	});
 
 	it('asks a paused deck to play a file dropped with Shift held at once', async () => {
-		const { container } = render(DeckWindow, { store: await connectedStore(), showToast });
+		const { container } = render(DeckWindow, {
+			deckId: 'deck-a',
+			store: await connectedStore(),
+			showToast
+		});
 		onTheDeck(container);
 
 		drop(['/music/a.wav'], 40, 30, true);
 
-		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('/music/a.wav', true);
+		expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith('deck-a', '/music/a.wav', true);
 	});
 
 	it('keeps the song and says in its window why a replacement failed to load', async () => {
-		const { container } = render(DeckWindow, { store: await playingDeck(), showToast });
+		const { container } = render(DeckWindow, {
+			deckId: 'deck-a',
+			store: await playingDeck(),
+			showToast
+		});
 		onTheDeck(container);
 
 		drop(['/music/empty.mp3'], 40, 30, true);
@@ -455,7 +488,11 @@ describe('DeckWindow', () => {
 
 	it('warns in its window why a file dropped on a playing deck did not load', async () => {
 		commands.deckLoadFile.mockRejectedValue({ kind: 'playing' });
-		const { container } = render(DeckWindow, { store: await playingDeck(), showToast });
+		const { container } = render(DeckWindow, {
+			deckId: 'deck-a',
+			store: await playingDeck(),
+			showToast
+		});
 		onTheDeck(container);
 
 		drop(['/music/a.wav'], 40, 30);
@@ -472,7 +509,11 @@ describe('DeckWindow', () => {
 	it('warns in the console, not in its window, when the host refuses a drop for another reason', async () => {
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		commands.deckLoadFile.mockRejectedValue({ kind: 'notDropped' });
-		const { container } = render(DeckWindow, { store: await connectedStore(), showToast });
+		const { container } = render(DeckWindow, {
+			deckId: 'deck-a',
+			store: await connectedStore(),
+			showToast
+		});
 		onTheDeck(container);
 
 		drop(['/music/a.wav'], 40, 30);
@@ -485,7 +526,11 @@ describe('DeckWindow', () => {
 	});
 
 	it('keeps the message of an earlier load when another file is dropped', async () => {
-		const { container } = render(DeckWindow, { store: await connectedStore(), showToast });
+		const { container } = render(DeckWindow, {
+			deckId: 'deck-a',
+			store: await connectedStore(),
+			showToast
+		});
 		onTheDeck(container);
 		hostSends([loadFailed('empty', 'empty.mp3')]);
 		await tick();
@@ -498,7 +543,11 @@ describe('DeckWindow', () => {
 
 	it('adds a warning for every drop a playing deck refuses, and keeps them all', async () => {
 		commands.deckLoadFile.mockRejectedValue({ kind: 'playing' });
-		const { container } = render(DeckWindow, { store: await playingDeck(), showToast });
+		const { container } = render(DeckWindow, {
+			deckId: 'deck-a',
+			store: await playingDeck(),
+			showToast
+		});
 		onTheDeck(container);
 
 		drop(['/music/a.wav'], 40, 30);
@@ -510,7 +559,7 @@ describe('DeckWindow', () => {
 	});
 
 	it('leaves a drop alone when its payload is not what the host sends', async () => {
-		render(DeckWindow, { store: await connectedStore(), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 		atThePoint(document.body);
 
 		for (const payload of [
@@ -529,8 +578,95 @@ describe('DeckWindow', () => {
 		expect(commands.deckLoadFile).not.toHaveBeenCalled();
 	});
 
+	describe('two deck windows', () => {
+		const otherDeck = {
+			...deckState,
+			currentSong: { id: null, title: 'Other', artist: null, album: null },
+			loadId: 7,
+			meter: 'node-4'
+		};
+
+		/** Deck A and deck B, each in a window of its own with its own toasts. */
+		async function twoWindows(deckB: Record<string, unknown> = otherDeck) {
+			const store = await connectedStore([
+				{ instance: 'deck-a', interface: DECK, state: deckState },
+				{ instance: 'deck-b', interface: DECK, state: deckB },
+				{ instance: 'node-3', interface: METERS, state: { peak: [0, 0], rms: [0, 0] } },
+				{ instance: 'node-4', interface: METERS, state: { peak: [1, 1], rms: [0.1, 0] } }
+			]);
+			const toastsOfB = vi.fn(() => vi.fn());
+			const windowA = render(DeckWindow, { deckId: 'deck-a', store, showToast }).container;
+			const windowB = render(DeckWindow, {
+				deckId: 'deck-b',
+				store,
+				showToast: toastsOfB
+			}).container;
+			return { windowA, windowB, toastsOfB };
+		}
+
+		const meterTop = (container: HTMLElement) =>
+			(container.querySelector('[data-channel="0"] .meter-fill') as HTMLElement).getAttribute(
+				'style'
+			);
+
+		it('each show the song and the meter of their own deck', async () => {
+			const { windowA, windowB } = await twoWindows();
+
+			expect(within(windowA).getByText('Fixture')).toBeInTheDocument();
+			expect(within(windowA).queryByText('Other')).toBeNull();
+			expect(within(windowB).getByText('Other')).toBeInTheDocument();
+			expect(meterTop(windowA)).toMatch(/inset\(100% /);
+			expect(meterTop(windowB)).toMatch(/inset\(33\.3\d*% /);
+		});
+
+		it('each show the message of their own deck', async () => {
+			const { toastsOfB } = await twoWindows();
+
+			hostSends([loadFailed('empty', 'broken.mp3', 'deck-b')]);
+			await tick();
+
+			expect(showToast).not.toHaveBeenCalled();
+			expect(toastsOfB).toHaveBeenCalledExactlyOnceWith({
+				kind: 'error',
+				text: "Couldn't load broken.mp3: the file is empty."
+			});
+		});
+
+		it('each show the file their own deck loads', async () => {
+			const { windowA, windowB } = await twoWindows({ ...otherDeck, loadingFile: 'next.wav' });
+
+			await vi.waitFor(() =>
+				expect(within(windowB).getByTestId('deck-loading-next')).toHaveTextContent(
+					'Loading next: next.wav'
+				)
+			);
+			expect(within(windowA).getByTestId('deck-loading-next')).toHaveTextContent(/^\s*$/);
+		});
+
+		it('each drive their own deck', async () => {
+			const { windowB } = await twoWindows();
+
+			await fireEvent.click(within(windowB).getByRole('button', { name: 'Play' }));
+
+			expect(commands.deckPlay).toHaveBeenCalledExactlyOnceWith('deck-b');
+		});
+
+		it('load a file into the deck of the window it was dropped on only', async () => {
+			const { windowB } = await twoWindows();
+			onTheDeck(windowB);
+
+			drop(['/music/a.wav'], 40, 30);
+
+			expect(commands.deckLoadFile).toHaveBeenCalledExactlyOnceWith(
+				'deck-b',
+				'/music/a.wav',
+				false
+			);
+		});
+	});
+
 	it('leaves a file dropped somewhere else alone', async () => {
-		render(DeckWindow, { store: await connectedStore(), showToast });
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 		atThePoint(document.body);
 
 		drop(['/music/a.wav'], 900, 30);

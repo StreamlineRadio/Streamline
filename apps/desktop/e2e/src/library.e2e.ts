@@ -67,7 +67,7 @@ describe('the library in the app', () => {
 		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
 	};
 
-	const deckState = () => storeState('deck', 'streamline:deck@1');
+	const deckState = () => storeState('deck-a', 'streamline:deck@1');
 	const imports = async () => {
 		const { imports: running } = await storeState('library', 'streamline:library@1');
 		return Array.isArray(running) ? running : [];
@@ -469,7 +469,7 @@ describe('the library in the app', () => {
 		await doubleClickSong('Yesterday');
 
 		await waitUntil('the refusal', async () =>
-			(await texts(MESSAGES))[0]?.includes('The deck is playing')
+			(await texts(MESSAGES))[0]?.includes('Every deck is playing')
 		);
 		assert.deepEqual(await places(), before);
 		assert.equal((await deckState()).isPlaying, true);

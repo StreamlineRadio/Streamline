@@ -248,10 +248,13 @@ describe('App', () => {
 		expect(within(moduleWindow).getByText(/No audio engine/)).toBeInTheDocument();
 	});
 
-	it('shows what the deck says in its own window, and not with the toasts of the app', async () => {
-		layoutActive.mockResolvedValue(deckLayout);
+	it('shows what a deck says in its own window only, and not with the toasts of the app', async () => {
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [deckLayout.instances[0], { ...deckLayout.instances[0], id: 'deck-b', title: 'B' }]
+		});
 		render(App);
-		const moduleWindow = await screen.findByRole('region', { name: 'Deck: A' });
+		const windowB = await screen.findByRole('region', { name: 'Deck: B' });
 		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
 
 		subscriptions[0][0].onmessage([
@@ -260,14 +263,14 @@ describe('App', () => {
 				kind: 'event',
 				epoch: 1,
 				seq: 2,
-				instance: 'deck',
+				instance: 'deck-b',
 				interface: 'streamline:deck@1',
 				event: 'loadFailed',
 				payload: { reason: 'missing', file: 'jingle.mp3' }
 			}
 		]);
 
-		expect(await within(moduleWindow).findByRole('alert')).toHaveTextContent(
+		expect(await within(windowB).findByRole('alert')).toHaveTextContent(
 			"Couldn't load jingle.mp3: the file is missing."
 		);
 		expect(screen.getAllByRole('alert')).toHaveLength(1);
@@ -400,28 +403,29 @@ describe('App', () => {
 				kind: 'snapshot',
 				epoch: 1,
 				seq: 1,
-				entries: [
-					{
-						instance: 'deck',
-						interface: 'streamline:deck@1',
-						state: {
-							currentSong: { title: 'Help!', artist: null },
-							duration: 139,
-							position: 20,
-							isReady: true,
-							loadId: 1
-						}
+				entries: ['deck-a', 'deck-b'].map((instance) => ({
+					instance,
+					interface: 'streamline:deck@1',
+					state: {
+						currentSong: { title: 'Help!', artist: null },
+						duration: 139,
+						position: 20,
+						isReady: true,
+						loadId: 1
 					}
-				]
+				}))
 			}
 		]);
 		const titleBar = (name: string) => within(screen.getByRole('region', { name })).getByText(name);
 
-		for (const deck of ['Deck: A', 'Deck: B']) {
+		for (const [deck, deckId] of [
+			['Deck: A', 'deck-a'],
+			['Deck: B', 'deck-b']
+		]) {
 			deckSeek.mockClear();
 			await fireEvent.pointerDown(titleBar(deck));
 			await fireEvent.keyDown(document.body, { key: 'ArrowRight' });
-			expect(deckSeek, deck).toHaveBeenCalledExactlyOnceWith(25);
+			expect(deckSeek, deck).toHaveBeenCalledExactlyOnceWith(deckId, 25);
 		}
 
 		deckSeek.mockClear();

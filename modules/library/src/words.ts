@@ -51,11 +51,13 @@ export function addErrorTexts(err: unknown): string[] {
 	return [kindOf(err) === 'busy' ? m.library_busy() : m.library_add_failed()];
 }
 
-/** Why the deck didn't take a song. A file that can't be played is for the deck to tell. */
+/** Why no deck took a song. A file that can't be played is for its deck to tell. */
 export function loadErrorText(err: unknown, title: string): string {
 	switch (kindOf(err)) {
 		case 'playing':
 			return m.library_load_playing();
+		case 'noDeck':
+			return m.library_load_no_deck();
 		case 'noEngine':
 			return m.library_load_no_engine();
 		case 'unknownSong':

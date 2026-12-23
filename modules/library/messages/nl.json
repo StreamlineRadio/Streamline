@@ -58,7 +58,8 @@
 		}
 	],
 	"library_nothing_found": "Er staan geen nummers in wat je toevoegde.",
-	"library_load_playing": "Het deck speelt, dus er wordt geen ander nummer geladen. Pauzeer het nummer of fade het eerst uit.",
+	"library_load_playing": "Alle decks spelen, dus geen van hen laadt een ander nummer. Pauzeer een nummer of fade het eerst uit.",
+	"library_load_no_deck": "Er is geen deck in deze layout, dus er kan geen nummer laden.",
 	"library_load_no_engine": "Er is geen audio-engine, dus het deck kan geen nummer laden.",
 	"library_load_unknown_song": "{title} staat niet meer in de bibliotheek.",
 	"library_load_failed": "Kan {title} niet laden.",

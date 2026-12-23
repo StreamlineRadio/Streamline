@@ -9,24 +9,27 @@
 	import type { HostStore } from '../lib/store.svelte';
 	import { m } from '../paraglide/messages.js';
 
-	/** Inc 1 has one deck, which every deck window shows. */
-	const DECK_INSTANCE = 'deck';
-	/** The meter of the first player the app gives its audio engine, which is the deck. */
-	const DECK_METER = 'node-1';
 	const FADE_OUT_MS = 3000;
 
+	/** `deckId` is the id of the window, which is the instance of its deck in the store. */
 	let {
+		deckId,
 		store,
 		showToast,
 		inFocus = true
-	}: { store: HostStore; showToast: ShowToast; inFocus?: boolean } = $props();
+	}: { deckId: string; store: HostStore; showToast: ShowToast; inFocus?: boolean } = $props();
 
 	/** What the deck said in its window, each with the load that was in the deck when it came up. */
 	let messages: { close: () => void; loadId: number | null }[] = [];
 
-	const readDeck = () => readDeckState(store.state(DECK_INSTANCE, DECK_INTERFACE));
+	const readDeck = () => readDeckState(store.state(deckId, DECK_INTERFACE));
 	const deck = $derived(readDeck());
-	const deckMeter = $derived(store.state(DECK_METER, 'streamline:meters@1'));
+	const meterInstance = $derived(store.state(deckId, DECK_INTERFACE)?.meter);
+	const deckMeter = $derived(
+		typeof meterInstance === 'string'
+			? store.state(meterInstance, 'streamline:meters@1')
+			: undefined
+	);
 	const loadId = $derived(deck?.loadId ?? null);
 
 	// A message is about an earlier load once a later one has put its song in. The song alone can't
@@ -49,7 +52,7 @@
 
 	/** Rejects when the host refuses, so the deck stops showing where the seek was to go. */
 	const seek = (seconds: number) =>
-		commands.deckSeek(seconds).catch((err) => {
+		commands.deckSeek(deckId, seconds).catch((err) => {
 			console.warn('the deck refused', err);
 			throw err;
 		});
@@ -60,7 +63,7 @@
 	}
 
 	onMount(() =>
-		store.onEvent(DECK_INSTANCE, DECK_INTERFACE, 'loadFailed', (payload) => {
+		store.onEvent(deckId, DECK_INTERFACE, 'loadFailed', (payload) => {
 			const { reason, file } = readLoadFailed(payload);
 			// The deck didn't try the file: nothing is wrong with it.
 			const kind = reason === 'busy' ? 'warning' : 'error';
@@ -72,7 +75,7 @@
 		typeof err === 'object' && err !== null && 'kind' in err && err.kind === 'playing';
 
 	function loadDroppedFile(path: string, playNow: boolean) {
-		commands.deckLoadFile(path, playNow).catch((err) => {
+		commands.deckLoadFile(deckId, path, playNow).catch((err) => {
 			if (isPlayingRefusal(err)) {
 				showMessage({ kind: 'warning', text: m.deck_load_refused_playing() });
 			} else {
@@ -98,11 +101,11 @@
 		{deck}
 		fadeOutMs={FADE_OUT_MS}
 		{inFocus}
-		onplay={() => warnIfRefused(commands.deckPlay())}
-		onpause={() => warnIfRefused(commands.deckPause())}
+		onplay={() => warnIfRefused(commands.deckPlay(deckId))}
+		onpause={() => warnIfRefused(commands.deckPause(deckId))}
 		onseek={seek}
-		onvolume={(volume) => warnIfRefused(commands.deckSetVolume(volume))}
-		onfadeout={() => warnIfRefused(commands.deckFadeOut(FADE_OUT_MS))}
+		onvolume={(volume) => warnIfRefused(commands.deckSetVolume(deckId, volume))}
+		onfadeout={() => warnIfRefused(commands.deckFadeOut(deckId, FADE_OUT_MS))}
 	>
 		{#snippet meter()}
 			<DbMeter peak={levels(deckMeter?.peak)} rmsLevels={levels(deckMeter?.rms)} />

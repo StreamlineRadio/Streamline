@@ -1,9 +1,9 @@
-//! The deck (DECK-01): the one deck of Inc 1, played by the player node into the master bus. Its
-//! state is the `deck` instance of `streamline:deck@1` in the store, and the commands here drive
-//! it. It loads library songs by id, and other files only when the user dropped them on a window.
+//! A deck (DECK-01), played by its player node into the master bus. Every Deck window has one, and
+//! `Decks` keeps them. Its state is the instance of `streamline:deck@1` with the id of its window,
+//! and the commands here drive it. It loads library songs by id, and other files only when the user
+//! dropped them on its window.
 
 use std::collections::VecDeque;
-use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -17,16 +17,15 @@ use streamline_audio::playhead::DECK_INTERFACE;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::{Connection, songs};
-use streamline_media::{Deck, DeckEvent, DeckOutput, LoadError, ReadGate, SeekMode, SeekPoints};
+use streamline_media::{Deck, DeckEvent, DeckOutput, LoadError, SeekMode, SeekPoints};
 use tauri::State;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use crate::decks::Decks;
 use crate::file_drop::DroppedFiles;
 
-/// The deck's instance in the store.
-pub const DECK_INSTANCE: &str = "deck";
 /// How often the deck's events and state are looked at: a load that is ready starts playing at
 /// most this late.
 const PUMP_INTERVAL: Duration = Duration::from_millis(10);
@@ -45,11 +44,14 @@ const TOO_MANY_HANGING: &str = "deck_too_many_hanging";
 pub enum DeckError {
     /// The app runs without an audio engine, so it has no deck.
     NoEngine,
+    /// No Deck window of the active layout has this id, or the layout has no Deck window.
+    NoDeck,
     /// No song in the library has this id.
     UnknownSong,
     /// The path is not one of the files the user last dropped on a window.
     NotDropped,
-    /// The deck is playing, and a load would cut the song that is on air.
+    /// The deck is playing, and a load would cut the song that is on air. For a library song: every
+    /// deck is.
     Playing,
     Invalid {
         message: String,
@@ -63,32 +65,35 @@ pub enum DeckError {
     },
 }
 
-/// Loads the library song with this id. It waits at its start. A deck that is playing refuses the
-/// load with `Playing`, so a song that is on air is never cut by accident.
+/// Loads the library song with this id into the deck the Library picks: the first empty one, else
+/// the first one that isn't playing, letters first. It waits at its start. When every deck plays,
+/// the load is refused with `Playing`, so a song that is on air is never cut by accident.
 #[tauri::command]
 pub async fn deck_load(
-    deck: State<'_, Option<Arc<DeckControl>>>,
+    decks: State<'_, Option<Arc<Decks>>>,
     song_id: String,
 ) -> Result<(), DeckError> {
-    let deck = engine_deck(&deck)?;
+    let decks = engine_decks(&decks)?;
     if song_id.len() > MAX_SONG_ID_LENGTH {
         return Err(DeckError::UnknownSong);
     }
-    let request = deck.ask(false)?;
+    let request = decks.ask_for_library()?;
     blocking(move || request.load_song(&song_id)).await
 }
 
-/// Loads a file the user dropped on a window, like `deck_load` does a library song. With
-/// `play_now`, the new song plays as soon as it is ready, and a deck that is playing doesn't
-/// refuse: its song plays until then. If the new one fails to load, the deck keeps what it had.
+/// Loads a file the user dropped on a Deck window into its deck, like `deck_load` does a library
+/// song. With `play_now`, the new song plays as soon as it is ready, and a deck that is playing
+/// doesn't refuse: its song plays until then. If the new one fails to load, the deck keeps what it
+/// had.
 #[tauri::command]
 pub async fn deck_load_file(
-    deck: State<'_, Option<Arc<DeckControl>>>,
+    decks: State<'_, Option<Arc<Decks>>>,
     dropped: State<'_, Arc<DroppedFiles>>,
+    deck_id: String,
     path: PathBuf,
     play_now: bool,
 ) -> Result<(), DeckError> {
-    let deck = engine_deck(&deck)?;
+    let deck = engine_decks(&decks)?.deck(&deck_id)?;
     if !dropped.contains(&path) {
         return Err(DeckError::NotDropped);
     }
@@ -98,24 +103,31 @@ pub async fn deck_load_file(
 
 /// Plays the song. While a song loads, it plays once it is ready.
 #[tauri::command]
-pub async fn deck_play(deck: State<'_, Option<Arc<DeckControl>>>) -> Result<(), DeckError> {
-    engine_deck(&deck)?.play();
+pub async fn deck_play(
+    decks: State<'_, Option<Arc<Decks>>>,
+    deck_id: String,
+) -> Result<(), DeckError> {
+    engine_decks(&decks)?.deck(&deck_id)?.play();
     Ok(())
 }
 
 #[tauri::command]
-pub async fn deck_pause(deck: State<'_, Option<Arc<DeckControl>>>) -> Result<(), DeckError> {
-    engine_deck(&deck)?.pause();
+pub async fn deck_pause(
+    decks: State<'_, Option<Arc<Decks>>>,
+    deck_id: String,
+) -> Result<(), DeckError> {
+    engine_decks(&decks)?.deck(&deck_id)?.pause();
     Ok(())
 }
 
 /// Moves to `seconds` into the song, exactly. Past the end, the song ends.
 #[tauri::command]
 pub async fn deck_seek(
-    deck: State<'_, Option<Arc<DeckControl>>>,
+    decks: State<'_, Option<Arc<Decks>>>,
+    deck_id: String,
     seconds: f64,
 ) -> Result<(), DeckError> {
-    let deck = engine_deck(&deck)?;
+    let deck = engine_decks(&decks)?.deck(&deck_id)?;
     deck.seek(seek_position(seconds)?);
     Ok(())
 }
@@ -123,10 +135,11 @@ pub async fn deck_seek(
 /// Linear gain, from 0 to 1.4125 (+3 dB). 1 is 0 dB.
 #[tauri::command]
 pub async fn deck_set_volume(
-    deck: State<'_, Option<Arc<DeckControl>>>,
+    decks: State<'_, Option<Arc<Decks>>>,
+    deck_id: String,
     volume: f64,
 ) -> Result<(), DeckError> {
-    let deck = engine_deck(&deck)?;
+    let deck = engine_decks(&decks)?.deck(&deck_id)?;
     deck.set_volume(checked_volume(volume)?);
     Ok(())
 }
@@ -134,16 +147,17 @@ pub async fn deck_set_volume(
 /// Fades the playing song out over `duration_ms`, then empties the deck.
 #[tauri::command]
 pub async fn deck_fade_out(
-    deck: State<'_, Option<Arc<DeckControl>>>,
+    decks: State<'_, Option<Arc<Decks>>>,
+    deck_id: String,
     duration_ms: u32,
 ) -> Result<(), DeckError> {
-    let deck = engine_deck(&deck)?;
+    let deck = engine_decks(&decks)?.deck(&deck_id)?;
     deck.fade_out(fade_length(duration_ms)?);
     Ok(())
 }
 
-fn engine_deck(deck: &Option<Arc<DeckControl>>) -> Result<Arc<DeckControl>, DeckError> {
-    deck.clone().ok_or(DeckError::NoEngine)
+fn engine_decks(decks: &Option<Arc<Decks>>) -> Result<&Decks, DeckError> {
+    decks.as_deref().ok_or(DeckError::NoEngine)
 }
 
 fn seek_position(seconds: f64) -> Result<Duration, DeckError> {
@@ -225,19 +239,32 @@ struct LoadedSong {
     plays_if_loads_fail: bool,
 }
 
+/// What every deck of the app shares.
+pub struct DeckShared {
+    pub store: Arc<Store>,
+    pub toasts: Arc<Toasts>,
+    /// A connection of its own to the database, for the song lookups of every deck.
+    pub library: Mutex<Connection>,
+    /// Holds the seek points of the analysed songs.
+    pub cache_dir: PathBuf,
+}
+
 pub struct DeckControl {
-    store: Arc<Store>,
-    toasts: Arc<Toasts>,
+    shared: Arc<DeckShared>,
+    /// The id of its Deck window, which is its instance in the store.
+    instance: String,
     player: Arc<PlayerHandle>,
-    library: Mutex<Connection>,
-    cache_dir: PathBuf,
     inner: Mutex<Inner>,
     pump: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct Inner {
-    /// `None` once the deck has stopped.
+    /// `None` once the deck has stopped. A stopped deck publishes nothing.
     deck: Option<Deck>,
+    /// The title of its Deck window, which the toast of the app names.
+    title: String,
+    /// Its level in `streamline:meters@1`, once it plays in the engine.
+    meter: Option<String>,
     /// The loads that are on their way, oldest first. A newer load cancels an older one that is
     /// still reading its file, and a cancelled load is never answered: the answer to a newer load
     /// drops it.
@@ -257,13 +284,13 @@ struct Inner {
 /// The deck's place for a load, taken when the user asks for it. Looking the song up can take a while
 /// on a slow disk, and what the user does meanwhile counts for the load like it does for one that
 /// the deck has. Dropping the request gives the place up.
-struct LoadRequest {
+pub struct LoadRequest {
     control: Arc<DeckControl>,
     id: u64,
 }
 
 impl LoadRequest {
-    fn load_song(self, song_id: &str) -> Result<(), DeckError> {
+    pub fn load_song(self, song_id: &str) -> Result<(), DeckError> {
         let song = songs::get(&self.control.library(), song_id)
             .map_err(db_error)?
             .ok_or(DeckError::UnknownSong)?;
@@ -272,7 +299,7 @@ impl LoadRequest {
 
     /// A dropped file that is in the library loads as that song, with its tags and seek points. The
     /// deck reads the tags of another one, so a file that hangs has one limit for its tags and audio.
-    fn load_file(self, path: &Path) -> Result<(), DeckError> {
+    pub fn load_file(self, path: &Path) -> Result<(), DeckError> {
         let library_song = match path.to_str() {
             Some(path) => songs::get_by_path(&self.control.library(), path).map_err(db_error)?,
             None => None,
@@ -290,7 +317,8 @@ impl LoadRequest {
 
     fn load_library_song(self, song: songs::Song) -> Result<(), DeckError> {
         let path = PathBuf::from(&song.path);
-        let seek_points = streamline_media::read_seek_points(&self.control.cache_dir, &song.id);
+        let seek_points =
+            streamline_media::read_seek_points(&self.control.shared.cache_dir, &song.id);
         let title = song.title.unwrap_or_else(|| file_name(&path));
         let load = Load {
             song: Some(CurrentSong {
@@ -305,11 +333,14 @@ impl LoadRequest {
         self.send(load, seek_points)
     }
 
-    /// Hands the load to the deck, unless a newer one was faster: then this one is cancelled.
+    /// Hands the load to the deck, unless a newer one was faster: then this one is cancelled, and
+    /// so is one for a deck that stopped meanwhile.
     fn send(self, load: Load, seek_points: Option<SeekPoints>) -> Result<(), DeckError> {
         let mut inner = self.control.lock();
         let Inner { deck, loads, .. } = &mut *inner;
-        let deck = deck.as_ref().ok_or(DeckError::NoEngine)?;
+        let Some(deck) = deck.as_ref() else {
+            return Ok(());
+        };
         let Some(pending) = loads.iter_mut().find(|load| load.request_id == self.id) else {
             return Ok(());
         };
@@ -349,40 +380,29 @@ fn schema() -> InterfaceSchema {
         .field("lastStartedAt", FieldType::Number)
         .field("loadId", FieldType::Number)
         .field("loadingFile", FieldType::String)
+        .field("meter", FieldType::String)
         .live_field("position", FieldType::Number)
         .event("ended")
         .event("loadFailed")
 }
 
 impl DeckControl {
-    /// Starts the deck's thread. `library` is a connection of its own to the database, and
-    /// `cache_dir` holds the seek points of the analysed songs. The engine plays `player()`.
+    /// A deck for the Deck window with the id `instance` and `title`, on a deck whose thread has
+    /// started. The engine plays `player()`.
     pub fn new(
-        store: Arc<Store>,
-        toasts: Arc<Toasts>,
-        library: Connection,
-        cache_dir: PathBuf,
-        read_gate: Arc<ReadGate>,
-    ) -> io::Result<Self> {
-        let deck = Deck::new(read_gate)?;
-        Ok(Self::with_deck(store, toasts, library, cache_dir, deck))
-    }
-
-    fn with_deck(
-        store: Arc<Store>,
-        toasts: Arc<Toasts>,
-        library: Connection,
-        cache_dir: PathBuf,
+        shared: Arc<DeckShared>,
+        instance: impl Into<String>,
+        title: impl Into<String>,
         (deck, output): (Deck, DeckOutput),
     ) -> Self {
         Self {
-            store,
-            toasts,
+            shared,
+            instance: instance.into(),
             player: Arc::new(PlayerHandle::new(output)),
-            library: Mutex::new(library),
-            cache_dir,
             inner: Mutex::new(Inner {
                 deck: Some(deck),
+                title: title.into(),
+                meter: None,
                 loads: VecDeque::new(),
                 loads_asked: 0,
                 song: None,
@@ -399,11 +419,18 @@ impl DeckControl {
         Arc::clone(&self.player)
     }
 
-    /// Puts the deck in the store, and looks at it every `PUMP_INTERVAL` from then on.
-    pub fn start(self: &Arc<Self>, runtime: &Handle) {
-        self.store.register_interface(DECK_INTERFACE, schema());
-        self.publish_position(0.0);
-        self.publish_changes(&mut self.lock());
+    /// Puts the deck in the store with `meter`, the meter of its player in the engine, and looks
+    /// at it every `PUMP_INTERVAL` from then on.
+    pub fn start(self: &Arc<Self>, runtime: &Handle, meter: String) {
+        self.shared
+            .store
+            .register_interface(DECK_INTERFACE, schema());
+        {
+            let mut inner = self.lock();
+            inner.meter = Some(meter);
+            self.publish_position(&inner, 0.0);
+            self.publish_changes(&mut inner);
+        }
         let control = Arc::clone(self);
         let pump = runtime.spawn(async move {
             let mut interval = tokio::time::interval(PUMP_INTERVAL);
@@ -416,8 +443,23 @@ impl DeckControl {
         *self.pump.lock().unwrap_or_else(PoisonError::into_inner) = Some(pump);
     }
 
-    /// Stops looking at the deck and stops its thread.
+    /// Stops looking at the deck and stops its thread. It publishes nothing from then on.
     pub fn stop(&self) {
+        self.stop_pump();
+        self.lock().deck = None;
+    }
+
+    /// Stops the deck and takes its state out of the store, for a Deck window that left the
+    /// layout. Its player must have left the engine first, which publishes its position until then.
+    /// A command or a lookup that still runs finds a stopped deck, so the state never comes back.
+    pub fn remove(&self) {
+        self.stop_pump();
+        let mut inner = self.lock();
+        inner.deck = None;
+        self.shared.store.remove(&self.instance, DECK_INTERFACE);
+    }
+
+    fn stop_pump(&self) {
         if let Some(pump) = self
             .pump
             .lock()
@@ -426,16 +468,30 @@ impl DeckControl {
         {
             pump.abort();
         }
-        self.lock().deck = None;
+    }
+
+    pub fn set_title(&self, title: &str) {
+        title.clone_into(&mut self.lock().title);
+    }
+
+    /// No song, and no load on its way.
+    pub fn is_empty(&self) -> bool {
+        let inner = self.lock();
+        inner.song.is_none() && inner.loads.is_empty()
+    }
+
+    /// Also while it fades out.
+    pub fn is_playing(&self) -> bool {
+        self.player.is_playing()
     }
 
     /// Takes a place for a load. A deck that is playing refuses it, unless it is to `play_now`:
     /// then the song plays on until the new one is ready. A load to `play_now` plays as soon as it
     /// is ready, and so does one that comes while the song before it was still to do so.
-    fn ask(self: &Arc<Self>, play_now: bool) -> Result<LoadRequest, DeckError> {
+    pub fn ask(self: &Arc<Self>, play_now: bool) -> Result<LoadRequest, DeckError> {
         let mut inner = self.lock();
         if inner.deck.is_none() {
-            return Err(DeckError::NoEngine);
+            return Err(DeckError::NoDeck);
         }
         if self.player.is_playing() && !play_now {
             return Err(DeckError::Playing);
@@ -456,7 +512,7 @@ impl DeckControl {
 
     /// Plays the song. While loads are on their way the newest one plays once it is ready, and the
     /// song the deck has only when they all fail.
-    fn play(&self) {
+    pub fn play(&self) {
         let mut inner = self.lock();
         for load in &mut inner.loads {
             load.plays = true;
@@ -471,7 +527,7 @@ impl DeckControl {
         self.publish_changes(&mut inner);
     }
 
-    fn pause(&self) {
+    pub fn pause(&self) {
         let mut inner = self.lock();
         cancel_starts(&mut inner);
         self.player.pause();
@@ -480,7 +536,7 @@ impl DeckControl {
 
     /// Moves the song the deck has, which is the one the user sees and hears, also while it fades
     /// out: a song on its way starts at its beginning. An empty deck moves the song on its way.
-    fn seek(&self, position: Duration) {
+    pub fn seek(&self, position: Duration) {
         let inner = self.lock();
         let Some(deck) = &inner.deck else { return };
         if let Some(song) = &inner.song {
@@ -490,7 +546,7 @@ impl DeckControl {
         }
     }
 
-    fn set_volume(&self, volume: f32) {
+    pub fn set_volume(&self, volume: f32) {
         let mut inner = self.lock();
         self.player.set_volume(volume);
         inner.volume = volume;
@@ -499,7 +555,7 @@ impl DeckControl {
 
     /// Fades the song out. A song on its way waits at its start, once the fade is over: the deck has
     /// the audio of one song, so the new one would cut the fade off.
-    fn fade_out(&self, length: Duration) {
+    pub fn fade_out(&self, length: Duration) {
         let mut inner = self.lock();
         if inner.song.is_some() && self.player.is_playing() {
             cancel_starts(&mut inner);
@@ -537,10 +593,10 @@ impl DeckControl {
         if endings != inner.endings_seen {
             inner.endings_seen = endings;
             inner.song = None;
-            self.publish_position(0.0);
+            self.publish_position(&inner, 0.0);
             // The queue answers `ended` with the next song, so the deck is empty first.
             self.publish_changes(&mut inner);
-            self.emit("ended", Value::Null);
+            self.emit(&inner, "ended", Value::Null);
         }
         for event in events {
             self.take_in(&mut inner, event);
@@ -579,7 +635,7 @@ impl DeckControl {
                         .or(metadata.duration_sec),
                     plays_if_loads_fail: plays,
                 });
-                self.publish_position(0.0);
+                self.publish_position(inner, 0.0);
                 if !plays {
                     // Only a fade-out that came in as the songs switched leaves it playing.
                     self.player.pause();
@@ -596,13 +652,16 @@ impl DeckControl {
                 // Besides the deck's own message: no song loads now, also one from the library
                 // with no deck window open.
                 if reason == LoadError::Busy {
-                    self.toasts.raise(Toast::warning(TOO_MANY_HANGING));
+                    self.shared
+                        .toasts
+                        .raise(Toast::warning(TOO_MANY_HANGING).param("deck", inner.title.clone()));
                 }
                 self.play_if_loads_failed(inner);
                 // An earlier load may just have put its song in. It goes out first, so it doesn't
                 // pass for a song that came after the failure.
                 self.publish_changes(inner);
                 self.emit(
+                    inner,
                     "loadFailed",
                     json!({"reason": reason.reason(), "file": file_name(&path)}),
                 );
@@ -610,14 +669,16 @@ impl DeckControl {
             // A seek that lands as the song ends, or after it, is for a song the deck no longer has.
             DeckEvent::Seeked { position } => {
                 if inner.song.is_some() {
-                    self.publish_position(position.as_secs_f64());
+                    self.publish_position(inner, position.as_secs_f64());
                 }
             }
         }
     }
 
     fn publish_changes(&self, inner: &mut Inner) {
-        let deck = inner.deck.as_ref();
+        let Some(deck) = inner.deck.as_ref() else {
+            return;
+        };
         let loaded = inner.song.as_ref();
         let state = [
             ("currentSong", json!(loaded.map(|loaded| &loaded.song))),
@@ -625,20 +686,18 @@ impl DeckControl {
                 "duration",
                 json!(loaded.and_then(|loaded| loaded.duration_sec)),
             ),
-            (
-                "isReady",
-                json!(loaded.is_some() && deck.is_some_and(Deck::is_ready)),
-            ),
+            ("isReady", json!(loaded.is_some() && deck.is_ready())),
             ("isPlaying", json!(self.player.is_playing())),
             (
                 "isBuffering",
-                json!(loaded.is_some() && deck.is_some_and(Deck::is_buffering)),
+                json!(loaded.is_some() && deck.is_buffering()),
             ),
             ("volume", json!(inner.volume)),
             ("acceptsFromQueue", json!(false)),
             ("lastStartedAt", json!(inner.last_started_at)),
             ("loadId", json!(loaded.map(|loaded| loaded.load_id))),
             ("loadingFile", json!(loading_file(&inner.loads))),
+            ("meter", json!(inner.meter)),
         ];
         let mut changes = Map::new();
         for (field, value) in state {
@@ -650,32 +709,50 @@ impl DeckControl {
         if changes.is_empty() {
             return;
         }
-        if let Err(err) = self.store.publish(DECK_INSTANCE, DECK_INTERFACE, changes) {
+        if let Err(err) = self
+            .shared
+            .store
+            .publish(&self.instance, DECK_INTERFACE, changes)
+        {
             tracing::error!(?err, "the deck state was not published");
         }
     }
 
     /// While the song plays, the playhead publishes the position. A load or a seek while it is
     /// paused move it here, and so does an end, which the playhead also rests at 0.
-    fn publish_position(&self, seconds: f64) {
+    fn publish_position(&self, inner: &Inner, seconds: f64) {
+        if inner.deck.is_none() {
+            return;
+        }
         let mut changes = Map::new();
         changes.insert("position".to_owned(), json!(seconds));
-        if let Err(err) = self.store.publish(DECK_INSTANCE, DECK_INTERFACE, changes) {
+        if let Err(err) = self
+            .shared
+            .store
+            .publish(&self.instance, DECK_INTERFACE, changes)
+        {
             tracing::error!(?err, "the deck position was not published");
         }
     }
 
-    fn emit(&self, event: &str, payload: Value) {
+    fn emit(&self, inner: &Inner, event: &str, payload: Value) {
+        if inner.deck.is_none() {
+            return;
+        }
         if let Err(err) = self
+            .shared
             .store
-            .emit(DECK_INSTANCE, DECK_INTERFACE, event, payload)
+            .emit(&self.instance, DECK_INTERFACE, event, payload)
         {
             tracing::error!(?err, event, "a deck event was not sent");
         }
     }
 
     fn library(&self) -> MutexGuard<'_, Connection> {
-        self.library.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shared
+            .library
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -734,7 +811,7 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Instant;
 
     use streamline_audio::backend::Backend;
@@ -742,10 +819,13 @@ mod tests {
     use streamline_core::settings::AudioHost;
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
-    use streamline_media::Clock;
+    use streamline_media::{Clock, ReadGate};
 
     use super::*;
     use crate::audio::{self, AudioEngine};
+
+    /// The id of the deck's window, which is its instance in the store.
+    const INSTANCE: &str = "deck-a";
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../fixtures/audio");
     const WAIT: Duration = Duration::from_secs(10);
@@ -754,15 +834,15 @@ mod tests {
     /// both.
     const REST: Duration = Duration::from_millis(500);
 
-    fn fixture(name: &str) -> PathBuf {
+    pub(crate) fn fixture(name: &str) -> PathBuf {
         Path::new(FIXTURES).join(name)
     }
 
-    /// Writes 30 s of silence as a WAV file, for the tests in which the song must not end.
-    fn long_song(directory: &Path) -> PathBuf {
+    /// Writes 30 s of silence as `{name}.wav`, for the tests in which the song must not end.
+    pub(crate) fn long_song(directory: &Path, name: &str) -> PathBuf {
         const RATE: u32 = 8_000;
         const DATA_BYTES: u32 = 30 * RATE * 2;
-        let path = directory.join("long.wav");
+        let path = directory.join(format!("{name}.wav"));
         let mut wav = Vec::new();
         wav.extend(b"RIFF");
         wav.extend((36 + DATA_BYTES).to_le_bytes());
@@ -794,6 +874,33 @@ mod tests {
         }
     }
 
+    /// Puts the file in the library of the database at `database`, and returns its song id.
+    pub(crate) fn add_song(database: &Path, path: &Path, title: &str) -> String {
+        let path = path.to_str().unwrap();
+        let song = songs::Song {
+            id: streamline_db::song_id(path, 1, 1),
+            path: path.to_owned(),
+            file_size: 1,
+            file_mtime: 1,
+            title: Some(title.to_owned()),
+            artist: Some("The Artist".to_owned()),
+            album: None,
+            duration_sec: Some(99.0),
+            sample_rate: None,
+            channels: None,
+            bitrate_kbps: None,
+            codec: None,
+            added_at: 1,
+            last_played_at: None,
+            play_count: 0,
+            missing: false,
+            peaks_key: None,
+            analyzed_at: None,
+        };
+        songs::upsert(&streamline_db::open(database).unwrap(), &song).unwrap();
+        song.id
+    }
+
     /// A deck in an engine on the null backend, which plays in real time without a device.
     struct Rig {
         directory: tempfile::TempDir,
@@ -823,13 +930,15 @@ mod tests {
                 .enable_time()
                 .build()
                 .unwrap();
-            let deck = Arc::new(DeckControl::with_deck(
-                Arc::clone(&store),
-                Arc::clone(&toasts),
-                streamline_db::open(&directory.path().join("streamline.db")).unwrap(),
-                directory.path().join("cache"),
-                media_deck,
-            ));
+            let shared = Arc::new(DeckShared {
+                store: Arc::clone(&store),
+                toasts: Arc::clone(&toasts),
+                library: Mutex::new(
+                    streamline_db::open(&directory.path().join("streamline.db")).unwrap(),
+                ),
+                cache_dir: directory.path().join("cache"),
+            });
+            let deck = Arc::new(DeckControl::new(shared, INSTANCE, "A", media_deck));
             let engine = audio::start(
                 Ok(Backend::Null),
                 AudioHost::Auto,
@@ -839,9 +948,10 @@ mod tests {
                 &health,
             )
             .unwrap();
-            engine.set_players(vec![engine.new_player(DECK_INSTANCE, deck.player())]);
+            let player = engine.new_player(INSTANCE, deck.player());
+            engine.set_players(vec![player.clone()]);
             let subscription = store.subscribe(QUEUE_CAPACITY);
-            deck.start(runtime.handle());
+            deck.start(runtime.handle(), player.meter());
             Self {
                 directory,
                 runtime,
@@ -854,31 +964,7 @@ mod tests {
 
         /// Puts the file in the library, and returns its song id.
         fn add_song(&self, path: &Path, title: &str) -> String {
-            let path = path.to_str().unwrap();
-            let song = songs::Song {
-                id: streamline_db::song_id(path, 1, 1),
-                path: path.to_owned(),
-                file_size: 1,
-                file_mtime: 1,
-                title: Some(title.to_owned()),
-                artist: Some("The Artist".to_owned()),
-                album: None,
-                duration_sec: Some(99.0),
-                sample_rate: None,
-                channels: None,
-                bitrate_kbps: None,
-                codec: None,
-                added_at: 1,
-                last_played_at: None,
-                play_count: 0,
-                missing: false,
-                peaks_key: None,
-                analyzed_at: None,
-            };
-            let library =
-                streamline_db::open(&self.directory.path().join("streamline.db")).unwrap();
-            songs::upsert(&library, &song).unwrap();
-            song.id
+            add_song(&self.directory.path().join("streamline.db"), path, title)
         }
 
         fn entries(&self) -> Vec<streamline_core::store::StoreEntry> {
@@ -900,7 +986,7 @@ mod tests {
         fn state(&self) -> Map<String, Value> {
             self.entries()
                 .into_iter()
-                .find(|entry| entry.instance == DECK_INSTANCE && entry.interface == DECK_INTERFACE)
+                .find(|entry| entry.instance == INSTANCE && entry.interface == DECK_INTERFACE)
                 .map(|entry| entry.state)
                 .unwrap_or_default()
         }
@@ -980,7 +1066,7 @@ mod tests {
 
         /// Plays a 30 s song from 10 s, further than a fixture that starts after it can get.
         fn play_long_song_from_ten_seconds(&self) {
-            self.drop_file(&long_song(self.directory.path()), false)
+            self.drop_file(&long_song(self.directory.path(), "long"), false)
                 .unwrap();
             self.wait_until_loaded("long");
             self.deck.seek(Duration::from_secs(10));
@@ -1067,7 +1153,7 @@ mod tests {
                     let found = matches!(
                         &message,
                         StoreMessage::Event { instance, event, .. }
-                            if instance == DECK_INSTANCE && event == name
+                            if instance == INSTANCE && event == name
                     );
                     seen.push(message);
                     if found {
@@ -2111,16 +2197,18 @@ mod tests {
         assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
         assert_eq!(open[0]["kind"], "warning");
         assert_eq!(open[0]["messageKey"], "deck_too_many_hanging");
+        assert_eq!(open[0]["params"], json!({"deck": "A"}));
     }
 
     #[test]
-    fn the_toast_for_reads_that_hang_has_its_text_in_every_language() {
+    fn the_toast_for_reads_that_hang_names_the_deck_in_every_language() {
         for messages in [
             include_str!("../../ui/messages/en.json"),
             include_str!("../../ui/messages/nl.json"),
         ] {
             let messages: Value = serde_json::from_str(messages).unwrap();
-            assert!(messages["deck_too_many_hanging"].is_string());
+            let text = messages["deck_too_many_hanging"].as_str().unwrap();
+            assert!(text.contains("{deck}"), "{text}");
         }
     }
 
@@ -2205,6 +2293,37 @@ mod tests {
 
     #[test]
     fn without_an_engine_there_is_no_deck() {
-        assert!(matches!(engine_deck(&None), Err(DeckError::NoEngine)));
+        assert!(matches!(engine_decks(&None), Err(DeckError::NoEngine)));
+    }
+
+    #[test]
+    fn the_state_names_the_meter_of_the_deck() {
+        let rig = Rig::new();
+
+        let state = rig.wait_for("the deck", |state| !state.is_empty());
+
+        let meter = state["meter"].as_str().unwrap();
+        assert!(meter.starts_with("node-"), "{meter}");
+    }
+
+    #[test]
+    fn a_removed_deck_leaves_the_store_and_never_comes_back() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.wait_until_loaded("wav");
+        let looking_up = rig.deck.ask(false).unwrap();
+        rig.engine.set_players(Vec::new());
+
+        rig.deck.remove();
+        rig.deck.play();
+        rig.deck.set_volume(0.5);
+        rig.deck.tick();
+        let late_load = looking_up.load_file(&fixture("opus.opus"));
+
+        assert_eq!(late_load, Ok(()));
+        assert!(rig.state().is_empty(), "{:?}", rig.state());
+        assert_eq!(rig.deck.ask(false).err(), Some(DeckError::NoDeck));
+        let events = rig.events_within(Duration::from_millis(100));
+        assert!(events.is_empty(), "{events:?}");
     }
 }

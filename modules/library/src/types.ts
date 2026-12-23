@@ -98,7 +98,7 @@ export interface LibraryHost {
 	undoSort(): Promise<unknown>;
 	/** Takes the songs of the entries out of the library. Their files stay on disk. */
 	remove(entryIds: number[]): Promise<unknown>;
-	/** Loads the song into the deck. */
+	/** Loads the song into the deck the host picks. */
 	loadSong(songId: string): Promise<unknown>;
 	/**
 	 * Calls `listener` with the adds that run or wait as they are now, and again at every change

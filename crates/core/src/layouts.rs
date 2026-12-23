@@ -33,7 +33,7 @@ pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const FIRST_RUN_KEY: &str = "layouts.firstRun";
 
 /// The module whose windows are decks, which get a letter as their title.
-const DECK_MODULE_ID: &str = "deck";
+pub const DECK_MODULE_ID: &str = "deck";
 
 /// A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which
 /// a JS number holds exactly.

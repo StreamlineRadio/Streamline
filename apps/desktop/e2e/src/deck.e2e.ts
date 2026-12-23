@@ -57,7 +57,7 @@ describe('the deck in the app', () => {
 			? entries.find(
 					(candidate) =>
 						isRecord(candidate) &&
-						candidate.instance === 'deck' &&
+						candidate.instance === 'deck-a' &&
 						candidate.interface === DECK_INTERFACE
 				)
 			: undefined;
@@ -74,7 +74,10 @@ describe('the deck in the app', () => {
 
 	/** `playNow` is what a drop with Shift held asks for. */
 	const loadFile = (song: string, playNow: boolean) =>
-		app.inspect.call('rpc', { command: 'deck_load_file', args: { path: song, playNow } });
+		app.inspect.call('rpc', {
+			command: 'deck_load_file',
+			args: { deckId: 'deck-a', path: song, playNow }
+		});
 
 	const currentTitle = async () => {
 		const { currentSong } = await deckState();
@@ -558,7 +561,7 @@ describe('the messages in the deck window', () => {
 			? entries.find(
 					(candidate) =>
 						isRecord(candidate) &&
-						candidate.instance === 'deck' &&
+						candidate.instance === 'deck-a' &&
 						candidate.interface === DECK_INTERFACE
 				)
 			: undefined;
@@ -571,7 +574,10 @@ describe('the messages in the deck window', () => {
 	};
 
 	const loadFile = (song: string, playNow: boolean) =>
-		app.inspect.call('rpc', { command: 'deck_load_file', args: { path: song, playNow } });
+		app.inspect.call('rpc', {
+			command: 'deck_load_file',
+			args: { deckId: 'deck-a', path: song, playNow }
+		});
 
 	/** A drop of `song` the deck window hears of, at `at` in the page. */
 	const dropAt = (song: string, at: { x: number; y: number }, shift = false) =>

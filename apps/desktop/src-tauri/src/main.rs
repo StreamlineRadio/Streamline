@@ -2,6 +2,7 @@
 
 mod audio;
 mod deck;
+mod decks;
 mod encoder_configs;
 mod encoders;
 mod file_drop;
@@ -26,7 +27,7 @@ mod ui_messages;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -47,12 +48,13 @@ use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_db::Writer;
 use streamline_library::Library;
-use streamline_media::ReadGate;
+use streamline_media::{Deck, ReadGate};
 #[cfg(debug_assertions)]
 use tauri::Manager;
 
 use crate::audio::AudioEngine;
-use crate::deck::{DECK_INSTANCE, DeckControl};
+use crate::deck::DeckShared;
+use crate::decks::Decks;
 use crate::encoder_configs::EncoderConfigs;
 use crate::encoders::Encoders;
 use crate::file_drop::DroppedFiles;
@@ -150,7 +152,7 @@ fn main() {
         health_task.abort()
     });
 
-    // The deck and the library share the gate, so scans yield to the deck.
+    // The decks and the library share the gate, so scans yield to any deck.
     let read_gate = Arc::new(ReadGate::new());
     let library = Arc::new(
         Library::new(
@@ -177,17 +179,23 @@ fn main() {
     if let Some(audio_engine) = &audio_engine {
         audio::follow_output(&lifecycle, audio_engine, Arc::clone(&settings));
     }
-    let deck = audio_engine.as_ref().and_then(|audio_engine| {
-        DeckControl::new(
-            Arc::clone(&store),
-            Arc::clone(&toasts),
-            streamline_db::open(&paths.db()).expect("the database opens"),
-            paths.cache(),
-            read_gate,
+    let decks = audio_engine.as_ref().map(|audio_engine| {
+        let shared = Arc::new(DeckShared {
+            store: Arc::clone(&store),
+            toasts: Arc::clone(&toasts),
+            library: Mutex::new(streamline_db::open(&paths.db()).expect("the database opens")),
+            cache_dir: paths.cache(),
+        });
+        start_decks(
+            &lifecycle,
+            Decks::new(
+                shared,
+                Arc::clone(audio_engine),
+                layouts.clone(),
+                runtime.handle().clone(),
+                move || Deck::new(Arc::clone(&read_gate)),
+            ),
         )
-        .inspect_err(|err| tracing::error!(?err, "the deck did not start"))
-        .ok()
-        .map(|deck| start_deck(&lifecycle, deck, audio_engine, runtime.handle()))
     });
     let encoders = start_encoders(
         &lifecycle,
@@ -253,7 +261,7 @@ fn main() {
         .manage(encoders)
         .manage(audio_engine)
         .manage(encoder_configs)
-        .manage(deck)
+        .manage(decks)
         .manage(dropped_files)
         .manage(Arc::new(system::PickedPaths::default()))
         .manage(settings)
@@ -305,21 +313,16 @@ fn stop_audio_at_quit(lifecycle: &Lifecycle, audio_engine: Option<Arc<AudioEngin
     });
 }
 
-/// Starts the deck in the engine, and stops it at quit with the modules, after the engine.
-fn start_deck(
-    lifecycle: &Lifecycle,
-    deck: DeckControl,
-    audio_engine: &AudioEngine,
-    runtime: &tokio::runtime::Handle,
-) -> Arc<DeckControl> {
-    let deck = Arc::new(deck);
-    audio_engine.set_players(vec![audio_engine.new_player(DECK_INSTANCE, deck.player())]);
-    deck.start(runtime);
-    lifecycle.on_shutdown(ShutdownStage::Modules, "deck", {
-        let deck = Arc::clone(&deck);
-        move || deck.stop()
+/// Starts the decks of the active layout, and stops them at quit with the modules, after the
+/// engine.
+fn start_decks(lifecycle: &Lifecycle, decks: Decks) -> Arc<Decks> {
+    let decks = Arc::new(decks);
+    decks.follow();
+    lifecycle.on_shutdown(ShutdownStage::Modules, "decks", {
+        let decks = Arc::clone(&decks);
+        move || decks.stop()
     });
-    deck
+    decks
 }
 
 /// Stops the encoders at quit, before the engine.

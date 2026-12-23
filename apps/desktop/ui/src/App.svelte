@@ -66,7 +66,7 @@
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders host={encoders} />
 				{:else if moduleWindow.moduleId === 'deck'}
-					<DeckWindow {store} {inFocus} {showToast} />
+					<DeckWindow deckId={moduleWindow.id} {store} {inFocus} {showToast} />
 				{:else if moduleWindow.moduleId === LOCAL_OUTPUT_MODULE_ID}
 					<LocalOutputWindow {store} />
 				{:else if moduleWindow.moduleId === 'library'}

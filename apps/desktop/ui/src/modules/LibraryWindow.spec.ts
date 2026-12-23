@@ -162,7 +162,7 @@ describe('LibraryWindow', () => {
 		await vi.waitFor(() => expect(commands.libraryPage).toHaveBeenCalledTimes(2));
 	});
 
-	it('loads a double-clicked item into the deck', async () => {
+	it('loads a double-clicked item into the deck the host picks, without naming one', async () => {
 		render(LibraryWindow, { store: (await connectedStore()).store });
 
 		await fireEvent.dblClick(await screen.findByRole('button', { name: /So What/ }));
@@ -170,13 +170,16 @@ describe('LibraryWindow', () => {
 		expect(commands.deckLoad).toHaveBeenCalledExactlyOnceWith('song-1');
 	});
 
-	it('says in the library that a playing deck does not load the item', async () => {
-		commands.deckLoad.mockRejectedValue({ kind: 'playing' });
+	it.each([
+		['playing', /Every deck is playing/],
+		['noDeck', /There is no deck in this layout/]
+	])('says in the library why no deck loads the item: %s', async (kind, expected) => {
+		commands.deckLoad.mockRejectedValue({ kind });
 		render(LibraryWindow, { store: (await connectedStore()).store });
 
 		await fireEvent.dblClick(await screen.findByRole('button', { name: /So What/ }));
 
-		expect(await screen.findByRole('status')).toHaveTextContent(/The deck is playing/);
+		expect(await screen.findByRole('status')).toHaveTextContent(expected);
 	});
 
 	it('adds the files the user picks at the bottom, and asks the picker for songs only', async () => {

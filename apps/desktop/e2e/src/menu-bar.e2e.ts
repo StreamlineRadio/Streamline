@@ -82,7 +82,7 @@ describe('the menu bar of the real app', () => {
 				}
 			}
 		});
-		await run('location.reload(); return null;');
+		await app.ui.reload();
 		await waitUntil(
 			'the menu bar',
 			async () => (await app.ui.text(BAR)).includes('Help'),

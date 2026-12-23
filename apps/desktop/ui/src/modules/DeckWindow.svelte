@@ -17,18 +17,20 @@
 
 	let { store, showToast }: { store: HostStore; showToast: ShowToast } = $props();
 
-	/** Closes what the deck last said in its window. The deck says one thing at a time. */
-	let closeMessage: (() => void) | null = null;
-	/** What was in the deck when its last message came up. */
-	let songAtMessage = $state.raw<unknown>(null);
+	/** What the deck said in its window, each with what was in the deck when it came up. */
+	let messages: { close: () => void; song: unknown }[] = [];
 
 	const deck = $derived(readDeckState(store.state(DECK_INSTANCE, DECK_INTERFACE)));
 	const deckMeter = $derived(store.state(DECK_METER, 'streamline:meters@1'));
 	const currentSong = $derived(store.state(DECK_INSTANCE, DECK_INTERFACE)?.currentSong);
 
-	// The message is about an earlier load once another song, such as one of the library, is in.
+	// A message is about an earlier load once another song, such as one of the library, is in.
 	$effect(() => {
-		if (currentSong && currentSong !== songAtMessage) closeLastMessage();
+		if (!currentSong) return;
+		for (const message of messages) {
+			if (message.song !== currentSong) message.close();
+		}
+		messages = messages.filter((message) => message.song === currentSong);
 	});
 
 	const levels = (value: unknown): [number, number] =>
@@ -47,14 +49,8 @@
 		});
 
 	function showMessage(toast: ModuleToast) {
-		closeLastMessage();
-		closeMessage = showToast(toast);
-		songAtMessage = store.state(DECK_INSTANCE, DECK_INTERFACE)?.currentSong;
-	}
-
-	function closeLastMessage() {
-		closeMessage?.();
-		closeMessage = null;
+		const song = store.state(DECK_INSTANCE, DECK_INTERFACE)?.currentSong;
+		messages.push({ close: showToast(toast), song });
 	}
 
 	onMount(() =>
@@ -69,9 +65,7 @@
 	const isPlayingRefusal = (err: unknown) =>
 		typeof err === 'object' && err !== null && 'kind' in err && err.kind === 'playing';
 
-	/** Whatever the deck said about an earlier load is not about this one. */
 	function loadDroppedFile(path: string, playNow: boolean) {
-		closeLastMessage();
 		commands.deckLoadFile(path, playNow).catch((err) => {
 			if (isPlayingRefusal(err)) {
 				showMessage({ kind: 'warning', text: m.deck_load_refused_playing() });

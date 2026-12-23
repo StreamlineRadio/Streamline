@@ -14,6 +14,7 @@
 		format?: (value: number) => string;
 		parse?: (text: string) => number | null;
 		error?: string;
+		errorBelow?: 'start' | 'end';
 	}
 
 	const defaultFormat = (value: number) => String(value);
@@ -32,7 +33,8 @@
 		decimal = false,
 		format = defaultFormat,
 		parse = defaultParse,
-		error
+		error,
+		errorBelow
 	}: Props = $props();
 
 	let text = $state(untrack(() => format(value)));
@@ -106,7 +108,7 @@
 -->
 <svelte:window onmousedown={handleWindowMousedown} />
 
-<FormField {label} {error}>
+<FormField {label} {error} {errorBelow}>
 	<div bind:this={wrapperElement} class="relative">
 		<input
 			bind:this={inputElement}
@@ -144,7 +146,11 @@
 		</button>
 		{#if isOpen}
 			<div
-				class="absolute inset-x-0 top-full z-30 mt-1 max-h-48 overflow-y-auto rounded border border-primary-700 bg-primary-950 shadow-xl"
+				class={[
+					'absolute inset-x-0 top-full z-30 max-h-48 overflow-y-auto rounded border border-primary-700 bg-primary-950 shadow-xl',
+					// The list opens with the focus, which a refused save puts here.
+					error && errorBelow ? 'mt-5' : 'mt-1'
+				]}
 			>
 				{#each options as option (option)}
 					<button

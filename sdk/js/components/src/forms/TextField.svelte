@@ -8,6 +8,7 @@
 		type?: 'text' | 'password';
 		mono?: boolean;
 		error?: string;
+		errorBelow?: 'start' | 'end';
 	}
 	let {
 		label,
@@ -15,11 +16,12 @@
 		placeholder = '',
 		type = 'text',
 		mono = false,
-		error
+		error,
+		errorBelow
 	}: Props = $props();
 </script>
 
-<FormField {label} {error}>
+<FormField {label} {error} {errorBelow}>
 	{#if type === 'password'}
 		<input
 			type="password"

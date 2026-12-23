@@ -7,8 +7,9 @@
 		value: number;
 		options?: number[];
 		error?: string;
+		errorBelow?: 'start' | 'end';
 	}
-	let { label, value = $bindable(), options = [44100, 48000], error }: Props = $props();
+	let { label, value = $bindable(), options = [44100, 48000], error, errorBelow }: Props = $props();
 </script>
 
 <ComboField
@@ -20,4 +21,5 @@
 	format={formatSampleRateKhz}
 	parse={parseSampleRateKhz}
 	{error}
+	{errorBelow}
 />

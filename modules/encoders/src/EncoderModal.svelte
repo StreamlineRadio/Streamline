@@ -226,7 +226,7 @@
 	title={name.trim() || m.encoders_modal_untitled()}
 	eyebrow={initial ? m.encoders_modal_edit() : m.encoders_modal_new()}
 	icon={faTowerBroadcast}
-	width="30rem"
+	width="34rem"
 	onClose={close}
 >
 	<TextField
@@ -238,9 +238,14 @@
 
 	<section class="flex flex-col gap-2">
 		<span class="form-section-label">{m.encoders_section_server()}</span>
-		<div class="grid grid-cols-[1fr_5.5rem] gap-2">
+		<div class="grid grid-cols-[minmax(0,1fr)_5.5rem] gap-2">
 			<TextField label={m.encoders_field_host()} bind:value={serverHost} error={fieldErrors.host} />
-			<NumberField label={m.encoders_field_port()} bind:value={port} error={fieldErrors.port} />
+			<NumberField
+				label={m.encoders_field_port()}
+				bind:value={port}
+				error={fieldErrors.port}
+				errorBelow="end"
+			/>
 		</div>
 		<label class="flex items-center gap-2 text-xs text-primary-200">
 			<input
@@ -263,6 +268,7 @@
 				bind:value={password}
 				placeholder={hasPassword ? m.encoders_field_password_unchanged() : ''}
 				error={fieldErrors.password}
+				errorBelow="end"
 			/>
 		</div>
 	</section>
@@ -274,17 +280,20 @@
 				label={m.encoders_field_bitrate()}
 				bind:value={bitrateKbps}
 				error={fieldErrors.bitrateKbps}
+				errorBelow="start"
 			/>
 			<SampleRateField
 				label={m.encoders_field_sample_rate()}
 				bind:value={sampleRate}
 				options={MP3_SAMPLE_RATES}
 				error={fieldErrors.sampleRate}
+				errorBelow="end"
 			/>
 			<SelectField
 				label={m.encoders_field_channels()}
 				bind:value={channels}
 				error={fieldErrors.channels}
+				errorBelow="end"
 			>
 				<option value={1}>{m.encoders_mono()}</option>
 				<option value={2}>{m.encoders_stereo()}</option>

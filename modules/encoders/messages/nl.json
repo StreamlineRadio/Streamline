@@ -79,7 +79,7 @@
 	"encoders_error_unsupported_bitrate": "MP3 kan {kbps} kbps niet gebruiken bij deze samplerate.",
 	"encoders_error_unsupported_sample_rate": "Gebruik 22,05, 32, 44,1 of 48 kHz.",
 	"encoders_error_unsupported_channels": "Gebruik mono of stereo.",
-	"encoders_error_control_character": "Haal de regelovergang of het andere stuurteken weg.",
+	"encoders_error_control_character": "Haal stuurtekens weg.",
 	"encoders_error_unsupported": "Streamline kan deze waarde niet gebruiken.",
 	"encoders_error_not_saved": "Streamline kon de encoder niet opslaan.",
 	"encoders_error_password_not_saved": "Streamline kon het wachtwoord niet opslaan.",

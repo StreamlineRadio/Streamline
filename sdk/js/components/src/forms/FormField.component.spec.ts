@@ -37,4 +37,18 @@ describe('FormField', () => {
 		expect(container.querySelector('[data-slot="error"]')).toBe(slot);
 		expect(slot).toHaveAttribute('title', 'A message that does not fit on the line');
 	});
+
+	it('keeps the slot after the control when the error goes below it', () => {
+		const { container } = render(FormField, {
+			label: 'Port',
+			error: 'Enter a port from 1 to 65535.',
+			errorBelow: 'end',
+			children: childrenSnippet
+		});
+
+		const slots = container.querySelectorAll('[data-slot="error"]');
+		expect(slots).toHaveLength(1);
+		expect(slots[0]).toHaveTextContent('Enter a port from 1 to 65535.');
+		expect(slots[0]?.previousElementSibling).toBe(container.querySelector('input'));
+	});
 });

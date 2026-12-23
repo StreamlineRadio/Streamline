@@ -131,7 +131,7 @@ describe('EncoderModal', () => {
 		expect(await findByText('Give the encoder a name.')).toBeInTheDocument();
 		expect(getByText("MP3 can't use 33 kbps at this sample rate.")).toBeInTheDocument();
 		expect(getByText('A mount starts with / and has a name, like /live.')).toBeInTheDocument();
-		expect(getByText('Remove the line break or other control character.')).toBeInTheDocument();
+		expect(getByText('Remove control characters.')).toBeInTheDocument();
 		expect(input(baseElement, 'Mount')).toHaveAttribute('aria-invalid', 'true');
 		expect(input(baseElement, 'Host')).not.toHaveAttribute('aria-invalid');
 		expect(host.storePassword).not.toHaveBeenCalled();

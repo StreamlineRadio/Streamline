@@ -1,6 +1,7 @@
 //! The `folders` table: the virtual folder tree.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::iter::Peekable;
 use std::str::Chars;
 
@@ -187,15 +188,29 @@ const KEEP_OR_AFTER_LAST: &str = "CASE WHEN ifnull(parent_id, '') = ifnull(:pare
      END";
 
 /// Every folder of the tree, which is every folder but [`ALL_MEDIA`], in the order of the tree:
-/// the folders of each level in the order the user gave them. A folder with the position of
-/// another comes after it if its id is higher.
+/// each folder is followed by its subfolders, and the folders of each level come in the order the
+/// user gave them. A folder with the position of another comes after it if its id is higher.
 pub fn list(conn: &Connection) -> Result<Vec<Folder>, Error> {
     let mut statement =
         conn.prepare("SELECT * FROM folders WHERE id != ?1 ORDER BY position, id")?;
-    let folders = statement
-        .query_map([ALL_MEDIA], from_row)?
-        .collect::<Result<_, _>>()?;
-    Ok(folders)
+    let mut children: HashMap<Option<String>, Vec<Folder>> = HashMap::new();
+    for folder in statement.query_map([ALL_MEDIA], from_row)? {
+        let folder = folder?;
+        children
+            .entry(folder.parent_id.clone())
+            .or_default()
+            .push(folder);
+    }
+    // Last in, first out: a folder goes out and its subfolders come on top of what is left.
+    let mut stack: Vec<Folder> = children.remove(&None).into_iter().flatten().rev().collect();
+    let mut listed = Vec::new();
+    while let Some(folder) = stack.pop() {
+        if let Some(subfolders) = children.remove(&Some(folder.id.clone())) {
+            stack.extend(subfolders.into_iter().rev());
+        }
+        listed.push(folder);
+    }
+    Ok(listed)
 }
 
 /// Moves a folder to a line of a level: into `parent_id` (the top level for `None`), above the
@@ -488,7 +503,7 @@ mod tests {
             &[folder("b", None, "B"), folder("a", Some("b"), "A")],
         );
 
-        assert_eq!(ids(list(&conn).unwrap()), ["a", "b"]);
+        assert_eq!(ids(list(&conn).unwrap()), ["b", "a"]);
         assert!(get(&conn, ALL_MEDIA).unwrap().is_some());
     }
 
@@ -1217,6 +1232,26 @@ mod tests {
         place(&conn, "c", None, Some("a")).unwrap();
         assert!(!restore_order(&conn, None, &sorted.after, &sorted.before).unwrap());
         assert_eq!(level(&conn, None), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn the_tree_lists_each_folder_with_its_subfolders_below_it_in_the_order_of_each_level() {
+        let (_dir, conn) = test_db();
+        create_top(&conn, &["Rock", "Pop", "Jazz"]);
+        create_all(
+            &conn,
+            &[
+                folder("p2", Some("pop"), "P2"),
+                folder("p1", Some("pop"), "P1"),
+                folder("p2x", Some("p2"), "P2x"),
+            ],
+        );
+        place(&conn, "jazz", None, Some("rock")).unwrap();
+
+        assert_eq!(
+            ids(list(&conn).unwrap()),
+            ["jazz", "rock", "pop", "p2", "p2x", "p1"]
+        );
     }
 
     #[test]

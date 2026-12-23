@@ -90,5 +90,6 @@
 	"encoders_no_keychain_local_file": "In een lokaal bestand opslaan",
 	"encoders_no_keychain_local_file_hint": "Iedereen met toegang tot dit account kan het bestand lezen.",
 	"encoders_delete_title": "{name} verwijderen?",
-	"encoders_delete_message": "Dit verwijdert de encoder en het opgeslagen wachtwoord."
+	"encoders_delete_message": "Dit verwijdert de encoder en het opgeslagen wachtwoord.",
+	"encoders_edit_deleted": "{name} is in een ander venster verwijderd. De bewerking is gesloten."
 }

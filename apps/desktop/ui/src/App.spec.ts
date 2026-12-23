@@ -9,6 +9,8 @@ const {
 	layoutActive,
 	layoutUpdateInstance,
 	encoderList,
+	encoderStart,
+	outputDevices,
 	dialogAnswer,
 	dialogShown,
 	toastClose,
@@ -24,6 +26,8 @@ const {
 	layoutActive: vi.fn(),
 	layoutUpdateInstance: vi.fn(),
 	encoderList: vi.fn(),
+	encoderStart: vi.fn(),
+	outputDevices: vi.fn(),
 	dialogAnswer: vi.fn(),
 	dialogShown: vi.fn(),
 	toastClose: vi.fn(),
@@ -42,6 +46,8 @@ vi.mock('./lib/bindings', () => ({
 		layoutActive,
 		layoutUpdateInstance,
 		encoderList,
+		encoderStart,
+		outputDevices,
 		dialogAnswer,
 		dialogShown,
 		toastClose,
@@ -236,6 +242,105 @@ describe('App', () => {
 		expect(
 			await within(moduleWindow).findByText('The server refused the user name or password.')
 		).toBeInTheDocument();
+	});
+
+	describe('windows of one module', () => {
+		const window = (id: string, moduleId: string, title: string) => ({
+			...deckLayout.instances[0],
+			id,
+			moduleId,
+			title,
+			width: 400,
+			height: 300
+		});
+
+		it('show the same encoders and start errors in every Encoders window', async () => {
+			encoderList.mockResolvedValue([
+				{
+					name: 'Main stream',
+					encoderId: 'main',
+					bitrateKbps: 128,
+					sampleRate: 44100,
+					channels: 2,
+					host: 'radio.example',
+					port: 8000,
+					mount: '/live',
+					username: null,
+					passwordRef: 'encoder:main',
+					publicListing: false,
+					streamName: null,
+					description: null,
+					genre: null,
+					url: null
+				}
+			]);
+			encoderStart.mockRejectedValue({ kind: 'noEngine' });
+			layoutActive.mockResolvedValue({
+				...deckLayout,
+				instances: [
+					window('encoders-a', 'streamline.encoders', 'A'),
+					{ ...window('encoders-b', 'streamline.encoders', 'B'), x: 450 }
+				]
+			});
+			render(App);
+			const first = await screen.findByRole('region', { name: 'Encoders: A' });
+			const second = await screen.findByRole('region', { name: 'Encoders: B' });
+			expect(await within(first).findByText('Main stream')).toBeInTheDocument();
+
+			await fireEvent.click(within(first).getByTitle('Start'));
+
+			const text = 'Streamline runs without audio, so no encoder can start.';
+			expect(await within(first).findByText(text)).toBeInTheDocument();
+			expect(await within(second).findByText(text)).toBeInTheDocument();
+			expect(within(second).getByText('Main stream')).toBeInTheDocument();
+		});
+
+		it('show the same devices in every Local Output window, listed once', async () => {
+			outputDevices.mockResolvedValue([
+				{ id: 'pipewire:speakers', name: 'Speakers', isDefault: true },
+				{ id: 'pipewire:headphones', name: 'Headphones', isDefault: false }
+			]);
+			layoutActive.mockResolvedValue({
+				...deckLayout,
+				instances: [
+					window('output-a', 'streamline.local-output', 'A'),
+					{ ...window('output-b', 'streamline.local-output', 'B'), x: 450 }
+				]
+			});
+			render(App);
+			const first = await screen.findByRole('region', { name: 'Local Output: A' });
+			const second = await screen.findByRole('region', { name: 'Local Output: B' });
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'snapshot',
+					epoch: 1,
+					seq: 1,
+					entries: [
+						{
+							instance: 'local-output',
+							interface: 'streamline:local-output@1',
+							state: {
+								deviceId: 'pipewire:speakers',
+								deviceName: 'Speakers',
+								status: 'open',
+								volume: 1
+							}
+						}
+					]
+				}
+			]);
+
+			for (const moduleWindow of [first, second]) {
+				await vi.waitFor(() =>
+					expect(
+						within(moduleWindow).getByRole('combobox').querySelectorAll('option')
+					).toHaveLength(2)
+				);
+			}
+			expect(outputDevices).toHaveBeenCalledOnce();
+		});
 	});
 
 	it('shows the deck in a deck window', async () => {

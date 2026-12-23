@@ -4,13 +4,20 @@ import { flushSync } from 'svelte';
 
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
 
+import type { ShowToast } from '@streamline/components';
 import Encoders from './Encoders.svelte';
+import { EncodersState } from './encoders-state.svelte';
 import { fakeHost, fieldInput, liveStatus, places, savedEncoder } from './fake-host';
-import type { EncoderFailure, EncoderStatus } from './types';
+import type { EncoderFailure, EncoderStatus, SavedEncoder } from './types';
+
+const noToast: ShowToast = () => () => {};
 
 async function renderWith(...saved: ReturnType<typeof savedEncoder>[]) {
 	const fake = fakeHost(saved);
-	const view = render(Encoders, { host: fake.host });
+	const view = render(Encoders, {
+		encodersState: new EncodersState(fake.host),
+		showToast: noToast
+	});
 	await waitFor(() => expect(fake.host.list).toHaveBeenCalled());
 	return { ...fake, ...view };
 }
@@ -614,5 +621,240 @@ describe('the level meter of the Encoders window', () => {
 		flushSync();
 
 		expect(places(container)).toEqual(silent);
+	});
+});
+
+describe('two Encoders windows on one state', () => {
+	const DELETED_TEXT = 'Main stream was deleted in another window. The edit is closed.';
+
+	/** The host keeps its list in `saved`, and answers with a copy of it each time. */
+	async function renderWindows(...initial: SavedEncoder[]) {
+		const saved = [...initial];
+		const fake = fakeHost();
+		fake.host.list.mockImplementation(async () => [...saved]);
+		fake.host.save.mockImplementation(async (encoder) => {
+			const index = saved.findIndex(({ encoderId }) => encoderId === encoder.encoderId);
+			if (index === -1) saved.push(encoder);
+			else saved[index] = encoder;
+			return null;
+		});
+		fake.host.remove.mockImplementation(async (encoderId) => {
+			saved.splice(
+				saved.findIndex((encoder) => encoder.encoderId === encoderId),
+				1
+			);
+			return null;
+		});
+		const state = new EncodersState(fake.host);
+		const windows = [0, 1].map(() => {
+			const showToast = vi.fn<ShowToast>(() => () => {});
+			const { container } = render(Encoders, { encodersState: state, showToast });
+			return { container, ui: within(container), showToast };
+		});
+		await waitFor(() => expect(fake.host.list).toHaveBeenCalledTimes(2));
+		return { ...fake, saved, state, windows: windows as [Window, Window] };
+	}
+	type Window = {
+		container: HTMLElement;
+		ui: ReturnType<typeof within>;
+		showToast: ReturnType<typeof vi.fn<ShowToast>>;
+	};
+
+	it('shows the same encoders in both', async () => {
+		const { windows } = await renderWindows(savedEncoder());
+
+		for (const { ui } of windows) expect(await ui.findByText('Main stream')).toBeInTheDocument();
+	});
+
+	it('shows an encoder that one window adds in the other', async () => {
+		const { windows } = await renderWindows();
+		const [first, second] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Add encoder'));
+		const dialog = first.ui.getByRole('dialog');
+
+		await fireEvent.input(fieldInput(dialog, 'Name'), { target: { value: 'New' } });
+		await fireEvent.input(fieldInput(dialog, 'Host'), { target: { value: 'radio.example' } });
+		await fireEvent.input(fieldInput(dialog, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(first.ui.getByText('Save'));
+
+		expect(await first.ui.findByText('New')).toBeInTheDocument();
+		expect(await second.ui.findByText('New')).toBeInTheDocument();
+		expect(second.ui.queryByText('No encoders yet')).not.toBeInTheDocument();
+	});
+
+	it('shows an edit that one window saves in the other', async () => {
+		const { windows } = await renderWindows(savedEncoder());
+		const [first, second] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Edit'));
+
+		await fireEvent.input(fieldInput(first.ui.getByRole('dialog'), 'Name'), {
+			target: { value: 'Renamed' }
+		});
+		await fireEvent.click(first.ui.getByText('Save'));
+
+		expect(await second.ui.findByText('Renamed')).toBeInTheDocument();
+		expect(second.ui.queryByText('Main stream')).not.toBeInTheDocument();
+	});
+
+	it('removes an encoder that one window deletes from the other', async () => {
+		const { windows, host } = await renderWindows(savedEncoder());
+		const [first, second] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Delete'));
+
+		await fireEvent.click(within(first.ui.getByRole('dialog')).getByText('Delete'));
+
+		await waitFor(() => expect(second.ui.queryByText('Main stream')).not.toBeInTheDocument());
+		expect(host.remove).toHaveBeenCalledExactlyOnceWith('main');
+		expect(second.ui.getByText('No encoders yet')).toBeInTheDocument();
+	});
+
+	it('shows in both that an encoder started in one window runs, and stops from the other', async () => {
+		const { windows, host, statuses } = await renderWindows(savedEncoder());
+		const [first, second] = windows;
+
+		await fireEvent.click(await first.ui.findByTitle('Start'));
+		statuses.set('main', liveStatus({ state: 'connecting' }));
+		flushSync();
+		expect(first.ui.getByText('Connecting')).toBeInTheDocument();
+		expect(second.ui.getByText('Connecting')).toBeInTheDocument();
+		await fireEvent.click(second.ui.getByTitle('Stop'));
+		statuses.set('main', liveStatus({ state: 'stopped' }));
+		flushSync();
+
+		expect(host.start).toHaveBeenCalledOnce();
+		expect(host.stop).toHaveBeenCalledExactlyOnceWith('main');
+		expect(first.ui.getByText('Stopped')).toBeInTheDocument();
+		expect(second.ui.getByText('Stopped')).toBeInTheDocument();
+	});
+
+	it('shows why an encoder did not start in both windows, and clears it in both when it starts again', async () => {
+		const { windows, host, statuses } = await renderWindows(savedEncoder());
+		const [first, second] = windows;
+		host.start.mockRejectedValueOnce({ kind: 'tooMany', max: 16 });
+		const text = 'Streamline runs at most 16 encoders. Stop one to start another.';
+
+		await fireEvent.click(await first.ui.findByTitle('Start'));
+		expect(await first.ui.findByText(text)).toBeInTheDocument();
+		expect(await second.ui.findByText(text)).toBeInTheDocument();
+		await fireEvent.click(second.ui.getByTitle('Start'));
+		statuses.set('main', liveStatus({ state: 'connecting' }));
+		flushSync();
+
+		expect(first.ui.queryByText(text)).not.toBeInTheDocument();
+		expect(second.ui.queryByText(text)).not.toBeInTheDocument();
+	});
+
+	it('clears why an encoder did not start in both windows when one stops it', async () => {
+		const { windows, host, statuses } = await renderWindows(savedEncoder());
+		const [first, second] = windows;
+		host.start.mockRejectedValueOnce({ kind: 'noEngine' });
+		const text = 'Streamline runs without audio, so no encoder can start.';
+		await fireEvent.click(await first.ui.findByTitle('Start'));
+		expect(await second.ui.findByText(text)).toBeInTheDocument();
+		statuses.set('main', liveStatus({ state: 'connecting' }));
+		flushSync();
+		await fireEvent.click(second.ui.getByTitle('Stop'));
+		statuses.delete('main');
+		flushSync();
+
+		expect(first.ui.queryByText(text)).not.toBeInTheDocument();
+		expect(second.ui.queryByText(text)).not.toBeInTheDocument();
+	});
+
+	it('moves nothing in the other window when an encoder starts, fails and stops in one', async () => {
+		const { windows, host, statuses } = await renderWindows(savedEncoder());
+		const [first, second] = windows;
+		await first.ui.findByText('Main stream');
+		const list = second.container.querySelector('ul') as HTMLElement;
+		const off = places(list);
+		host.start.mockRejectedValueOnce({ kind: 'tooMany', max: 16 });
+
+		await fireEvent.click(first.ui.getByTitle('Start'));
+		await second.ui.findByText('Streamline runs at most 16 encoders. Stop one to start another.');
+		expect(places(list)).toEqual(off);
+		statuses.set('main', liveStatus());
+		flushSync();
+		expect(places(list)).toEqual(off);
+		statuses.set('main', liveStatus({ state: 'failed', lastError: 'auth' }));
+		flushSync();
+		expect(places(list)).toEqual(off);
+		statuses.delete('main');
+		flushSync();
+
+		expect(places(list)).toEqual(off);
+	});
+
+	it('opens a dialog in the window it was asked in only', async () => {
+		const { windows } = await renderWindows(savedEncoder());
+		const [first, second] = windows;
+
+		await fireEvent.click(await first.ui.findByTitle('Add encoder'));
+
+		expect(first.ui.getByRole('dialog')).toBeInTheDocument();
+		expect(second.ui.queryByRole('dialog')).not.toBeInTheDocument();
+		await fireEvent.click(first.ui.getByText('Cancel'));
+		await fireEvent.click(second.ui.getByTitle('Delete'));
+		expect(second.ui.getByRole('dialog')).toBeInTheDocument();
+		expect(first.ui.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('closes the edit of an encoder that another window deleted, and says so in that window only', async () => {
+		const { windows, saved, state } = await renderWindows(savedEncoder());
+		const [first, second] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Edit'));
+		expect(first.ui.getByRole('dialog')).toBeInTheDocument();
+
+		saved.length = 0;
+		await state.reload();
+
+		await waitFor(() => expect(first.ui.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(first.showToast).toHaveBeenCalledExactlyOnceWith({
+			kind: 'warning',
+			text: DELETED_TEXT
+		});
+		expect(second.showToast).not.toHaveBeenCalled();
+	});
+
+	it('keeps the edit open when another encoder is deleted', async () => {
+		const { windows, saved, state } = await renderWindows(
+			savedEncoder(),
+			savedEncoder({ encoderId: 'second', name: 'Second' })
+		);
+		const [first] = windows;
+		await fireEvent.click((await first.ui.findAllByTitle('Edit'))[0]);
+
+		saved.pop();
+		await state.reload();
+
+		await waitFor(() => expect(first.ui.queryByText('Second')).not.toBeInTheDocument());
+		expect(first.ui.getByRole('dialog')).toBeInTheDocument();
+		expect(first.showToast).not.toHaveBeenCalled();
+	});
+
+	it('keeps the dialog for a new encoder open when the list changes', async () => {
+		const { windows, saved, state } = await renderWindows(savedEncoder());
+		const [first] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Add encoder'));
+
+		saved.length = 0;
+		await state.reload();
+
+		await waitFor(() => expect(first.ui.queryByText('Main stream')).not.toBeInTheDocument());
+		expect(first.ui.getByRole('dialog')).toBeInTheDocument();
+		expect(first.showToast).not.toHaveBeenCalled();
+	});
+
+	it('closes the question to delete an encoder that another window deleted, without a message', async () => {
+		const { windows, saved, state } = await renderWindows(savedEncoder());
+		const [first, second] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Delete'));
+		expect(first.ui.getByText('Delete Main stream?')).toBeInTheDocument();
+
+		saved.length = 0;
+		await state.reload();
+
+		await waitFor(() => expect(first.ui.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(first.showToast).not.toHaveBeenCalled();
+		expect(second.showToast).not.toHaveBeenCalled();
 	});
 });

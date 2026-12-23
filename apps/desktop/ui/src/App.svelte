@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { Encoders } from '@streamline/module-encoders';
-	import { onMount } from 'svelte';
+	import { Encoders, EncodersState } from '@streamline/module-encoders';
+	import { onDestroy, onMount } from 'svelte';
 	import logo from './assets/logo.svg';
 	import { commands, type AudioHost, type OpenDialog, type OpenToast } from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
@@ -11,12 +11,16 @@
 	import ToastHost from './lib/ToastHost.svelte';
 	import DeckWindow from './modules/DeckWindow.svelte';
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
+	import { LocalOutputWindows } from './modules/local-output-windows.svelte';
 	import LibraryWindow from './modules/LibraryWindow.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 
 	let windowManager = $state<WindowManager>();
 	const store = new HostStore();
-	const encoders = encodersHost(store);
+	// One of each, so that every window of the module shows the same.
+	const encodersState = new EncodersState(encodersHost(store));
+	const localOutputWindows = new LocalOutputWindows(store);
+	onDestroy(() => localOutputWindows.destroy());
 	const openDialogs = $derived(
 		(store.state('host', 'streamline:dialogs@1')?.open ?? []) as OpenDialog[]
 	);
@@ -64,11 +68,11 @@
 		<WindowManager bind:this={windowManager} {snapWindows}>
 			{#snippet content(moduleWindow, inFocus, showToast)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
-					<Encoders host={encoders} />
+					<Encoders {encodersState} {showToast} />
 				{:else if moduleWindow.moduleId === 'deck'}
 					<DeckWindow deckId={moduleWindow.id} {store} {inFocus} {showToast} />
 				{:else if moduleWindow.moduleId === LOCAL_OUTPUT_MODULE_ID}
-					<LocalOutputWindow {store} />
+					<LocalOutputWindow windows={localOutputWindows} />
 				{:else if moduleWindow.moduleId === 'library'}
 					<LibraryWindow {store} {inFocus} />
 				{/if}

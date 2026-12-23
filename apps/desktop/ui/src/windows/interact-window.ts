@@ -1,6 +1,6 @@
 import interact from 'interactjs';
 import type { Attachment } from 'svelte/attachments';
-import { MINIMUM_WINDOW_SIZE, type Rect } from './geometry';
+import { MINIMUM_WINDOW_SIZE, RESIZE_MARGIN, type Rect } from './geometry';
 import type { ResizeEdges } from './snap';
 
 export interface WindowGestures {
@@ -8,8 +8,6 @@ export interface WindowGestures {
 	onResize: (delta: Rect, edges: ResizeEdges, bypassSnap: boolean) => void;
 	onEnd: () => void;
 }
-
-const RESIZE_MARGIN = 8;
 
 function holdsBypassKey({ ctrlKey, metaKey }: { ctrlKey: boolean; metaKey: boolean }) {
 	return ctrlKey || metaKey;

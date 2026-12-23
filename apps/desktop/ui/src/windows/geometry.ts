@@ -13,8 +13,8 @@ export const MINIMUM_WINDOW_SIZE: Size = { width: 200, height: 150 };
 /** How far from its left, right and bottom edge a window starts a resize, in pixels. */
 export const RESIZE_MARGIN = 8;
 
-/** The height of the title bar of a window, which is the part of it that takes hold of the window. */
-export const TITLE_BAR_HEIGHT = 32;
+/** From the top of a window, its border included, to the bottom of the title bar that takes hold of it. */
+export const TITLE_BAR_HEIGHT = 33;
 
 /** How much of a title bar has to show, across and down, to take hold of it. */
 const GRAB_SIZE = 16;

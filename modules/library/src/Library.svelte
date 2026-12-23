@@ -142,6 +142,8 @@
 	];
 	/** A selected song and the row it is in. */
 	type SelectedRow = { index: number; entryId: number };
+	/** A press of Alt+Up or Down, with the list and the songs selected at the press. */
+	type KeyMove = { folderId: string; selected: Set<number>; step: 1 | -1; version: number };
 
 	/**
 	 * Where what is dragged now would land: at a line of a list, at the bottom of a list (the list
@@ -235,8 +237,8 @@
 	let ignoreClick = false;
 	/** A move with the keys runs or waits. A key held down must not add to them. */
 	let isMovingWithKeys = false;
-	/** The presses of Alt+Up and Down that wait for the move before them, each with the songs selected at the press. */
-	let waitingKeyMoves: { selected: Set<number>; step: 1 | -1; version: number }[] = [];
+	/** The presses of Alt+Up and Down that wait for the move before them. */
+	let waitingKeyMoves: KeyMove[] = [];
 	/** The song the user last clicked or moved the focus to, which the arrow keys go on from when no song has the focus. */
 	let lastSongId: number | null = null;
 	/**
@@ -1130,6 +1132,7 @@
 
 	async function sort(field: SortField, direction: SortDirection) {
 		messages = [];
+		dropWaitingKeyMoves(shownFolderId);
 		await host.sort(shownFolderId, field, direction).catch((err) => {
 			say([changeErrorText(err, m.library_sort_failed())], true);
 		});
@@ -1145,6 +1148,7 @@
 
 	async function shuffle() {
 		messages = [];
+		dropWaitingKeyMoves(shownFolderId);
 		await host.shuffle(shownFolderId).catch((err) => {
 			say([changeErrorText(err, m.library_shuffle_failed())], true);
 		});
@@ -1153,6 +1157,7 @@
 	/** "Undo": of the last sort of folders, or else of the last sort of the list that shows. */
 	async function undoSort() {
 		messages = [];
+		if (!undoSortFolders) dropWaitingKeyMoves(shownFolderId);
 		await (undoSortFolders ? host.undoSortFolders() : host.undoSort(shownFolderId)).catch((err) => {
 			say([changeErrorText(err, m.library_undo_failed())], true);
 		});
@@ -1469,10 +1474,14 @@
 		folderMenu = { at, folderId };
 	}
 
-	async function moveSelected(entryIds: number[], line: number): Promise<boolean> {
+	async function moveSelected(
+		folderId: string,
+		entryIds: number[],
+		line: number
+	): Promise<boolean> {
 		messages = [];
 		try {
-			await host.move(shownFolderId, entryIds, line);
+			await host.move(folderId, entryIds, line);
 			return true;
 		} catch (err) {
 			say([changeErrorText(err, m.library_move_failed())], true);
@@ -1522,9 +1531,9 @@
 	}
 
 	/** The list as the host has it right now. */
-	async function currentEntryIds(): Promise<number[] | undefined> {
+	async function currentEntryIds(folderId: string): Promise<number[] | undefined> {
 		try {
-			return await host.entryIds(shownFolderId, '', 0, EVERY_ENTRY);
+			return await host.entryIds(folderId, '', 0, EVERY_ENTRY);
 		} catch (err) {
 			console.warn('cannot read the list', err);
 			messages = [];
@@ -1559,15 +1568,25 @@
 	 */
 	function pressToMoveByOne(step: 1 | -1, isHeldDown: boolean) {
 		if (hasSearchText || selection.size === 0 || (isHeldDown && isMovingWithKeys)) return;
-		waitingKeyMoves.push({ selected: new Set(selection.ids), step, version: selection.version });
+		waitingKeyMoves.push({
+			folderId: shownFolderId,
+			selected: new Set(selection.ids),
+			step,
+			version: selection.version
+		});
 		if (!isMovingWithKeys) void runKeyMoves();
+	}
+
+	/** A sort, a shuffle, an undo or a drop that orders a list was meant for the list as it is after the presses before it, so those presses give up. */
+	function dropWaitingKeyMoves(folderId: string) {
+		waitingKeyMoves = waitingKeyMoves.filter((waiting) => waiting.folderId !== folderId);
 	}
 
 	async function runKeyMoves() {
 		isMovingWithKeys = true;
 		try {
 			for (let next = waitingKeyMoves.shift(); next; next = waitingKeyMoves.shift()) {
-				if (!(await moveByOne(next.selected, next.step, next.version))) return;
+				if (!(await moveByOne(next))) return;
 			}
 		} finally {
 			waitingKeyMoves = [];
@@ -1581,8 +1600,8 @@
 	 * where each block is: the list may change between two moves, and the rows on screen may still be
 	 * from before the last one. False when a move failed, so the presses that wait are dropped.
 	 */
-	async function moveByOne(selected: Set<number>, step: 1 | -1, version: number): Promise<boolean> {
-		const everyEntry = await currentEntryIds();
+	async function moveByOne({ folderId, selected, step, version }: KeyMove): Promise<boolean> {
+		const everyEntry = await currentEntryIds(folderId);
 		if (!everyEntry) return false;
 		const rows = everyEntry.flatMap((entryId, index) =>
 			selected.has(entryId) ? [{ index, entryId }] : []
@@ -1598,12 +1617,12 @@
 				last: group[group.length - 1].index
 			};
 			if (turn > 0) {
-				const current = await currentEntryIds();
+				const current = await currentEntryIds(folderId);
 				if (!current) return false;
 				span = spanToMove(entryIds, current, selected, step);
 			}
 			if (!span) continue;
-			if (!(await moveSelected(entryIds, step === -1 ? span.first - 1 : span.last + 2))) {
+			if (!(await moveSelected(folderId, entryIds, step === -1 ? span.first - 1 : span.last + 2))) {
 				return false;
 			}
 			moved.push(span);
@@ -1651,7 +1670,8 @@
 		if (landing.folderId !== fromFolderId) {
 			void transfer(fromFolderId, entryIds, landing.folderId, landing.line, add);
 		} else if (landing.line !== null && !staysInPlace(entryIds, landing.line)) {
-			void moveSelected(entryIds, landing.line);
+			dropWaitingKeyMoves(fromFolderId);
+			void moveSelected(fromFolderId, entryIds, landing.line);
 		}
 	}
 

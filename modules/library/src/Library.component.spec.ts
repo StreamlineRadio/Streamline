@@ -201,6 +201,39 @@ const atLine = (line: number, scrolled = 0): Position => ({
 /** The top of the line under a cursor `y` pixels below the top of the list, as it is scrolled now. */
 const lineUnder = (y: number) => Math.round((y + list().scrollTop) / ROW_HEIGHT) * ROW_HEIGHT;
 
+/** A library of 10 songs whose host moves the songs at once but answers late, while the rows on the page stay as they were. */
+function renderWithSlowMoves(options: RenderOptions = {}) {
+	const list = Array.from({ length: 10 }, (_, index) => index + 1);
+	const answers: { finish: () => void; fail: (error: unknown) => void }[] = [];
+	const move = vi.fn<LibraryHost['move']>((_folderId, entryIds, line) => {
+		const moved = new Set(entryIds);
+		const above = list.slice(0, line).filter((entryId) => !moved.has(entryId));
+		const below = list.slice(line).filter((entryId) => !moved.has(entryId));
+		list.splice(0, list.length, ...above, ...entryIds, ...below);
+		return new Promise<null>((resolve, reject) =>
+			answers.push({ finish: () => resolve(null), fail: reject })
+		);
+	});
+	const entryIds = vi.fn<LibraryHost['entryIds']>(async (_folderId, _text, offset, count) =>
+		list.slice(offset, offset + count)
+	);
+	const view = renderLibrary({ total: 10, first: [], move, entryIds, ...options });
+	const answerMove = async (turn: number, outcome: 'finish' | 'fail') => {
+		await vi.waitFor(() => expect(answers.length).toBeGreaterThanOrEqual(turn));
+		if (outcome === 'finish') answers[turn - 1].finish();
+		else answers[turn - 1].fail({ kind: 'listChanged' });
+		await pause();
+	};
+	return {
+		...view,
+		move,
+		entryIds,
+		list,
+		finishMove: (turn: number) => answerMove(turn, 'finish'),
+		failMove: (turn: number) => answerMove(turn, 'fail')
+	};
+}
+
 beforeEach(() => {
 	const rect = (top: number, height: number, left: number, width: number) =>
 		({
@@ -2879,39 +2912,6 @@ describe('Library', () => {
 		describe('when a key is pressed while songs are moving', () => {
 			const LIST_CHANGED = 'The list changed while you did that. Try again.';
 
-			/** A host that moves the songs at once but answers late, while the rows on the page stay as they were. */
-			function renderWithSlowMoves() {
-				const list = Array.from({ length: 10 }, (_, index) => index + 1);
-				const answers: { finish: () => void; fail: (error: unknown) => void }[] = [];
-				const move = vi.fn<LibraryHost['move']>((_folderId, entryIds, line) => {
-					const moved = new Set(entryIds);
-					const above = list.slice(0, line).filter((entryId) => !moved.has(entryId));
-					const below = list.slice(line).filter((entryId) => !moved.has(entryId));
-					list.splice(0, list.length, ...above, ...entryIds, ...below);
-					return new Promise<null>((resolve, reject) =>
-						answers.push({ finish: () => resolve(null), fail: reject })
-					);
-				});
-				const entryIds = vi.fn<LibraryHost['entryIds']>(async (_folderId, _text, offset, count) =>
-					list.slice(offset, offset + count)
-				);
-				const view = renderLibrary({ total: 10, first: [], move, entryIds });
-				const answerMove = async (turn: number, outcome: 'finish' | 'fail') => {
-					await vi.waitFor(() => expect(answers).toHaveLength(turn));
-					if (outcome === 'finish') answers[turn - 1].finish();
-					else answers[turn - 1].fail({ kind: 'listChanged' });
-					await pause();
-				};
-				return {
-					...view,
-					move,
-					entryIds,
-					list,
-					finishMove: (turn: number) => answerMove(turn, 'finish'),
-					failMove: (turn: number) => answerMove(turn, 'fail')
-				};
-			}
-
 			it('moves the songs one place for every press, in the order of the presses', async () => {
 				const { move, finishMove, list } = renderWithSlowMoves();
 				await select(2);
@@ -2984,7 +2984,7 @@ describe('Library', () => {
 				expect(list).toEqual([1, 2, 4, 3, 5, 6, 8, 7, 9, 10]);
 			});
 
-			it('moves the songs one place from where they are when it is their turn, after the list was sorted', async () => {
+			it('moves the songs one place from where they are when it is their turn, after the list was sorted in another window', async () => {
 				const { move, finishMove, list } = renderWithSlowMoves();
 				await select(2);
 
@@ -3043,6 +3043,97 @@ describe('Library', () => {
 				expect(entryIds).toHaveBeenCalledOnce();
 				expect(host.move).not.toHaveBeenCalled();
 				expect(screen.getAllByText(LIST_CHANGED)).toHaveLength(1);
+			});
+
+			it('moves the songs in the folder where the press was made, after another folder was opened', async () => {
+				const { move, entryIds, finishMove } = renderWithSlowMoves({
+					folders: [{ id: 'pop', name: 'Pop', children: [] }]
+				});
+				await select(2);
+
+				await altArrow(await songRow(2), 'ArrowDown');
+				await altArrow(await songRow(2), 'ArrowDown');
+				await fireEvent.click(button('Pop'));
+				await finishMove(1);
+				await finishMove(2);
+
+				expect(move).toHaveBeenNthCalledWith(2, 'all-media', [3], 5);
+				expect(entryIds).toHaveBeenLastCalledWith('all-media', '', 0, 2 ** 32 - 1);
+			});
+
+			describe('when the user changes the order of the list after the press', () => {
+				const openSort = async () => {
+					await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort all' }));
+				};
+
+				async function pressTwiceThen(reorder: () => Promise<void>, options: RenderOptions = {}) {
+					const view = renderWithSlowMoves(options);
+					await select(2);
+					await altArrow(await songRow(2), 'ArrowDown');
+					await altArrow(await songRow(2), 'ArrowDown');
+					await reorder();
+					await view.finishMove(1);
+					await pause();
+					return view;
+				}
+
+				it('drops the presses that wait when the list is sorted, and the move that runs ends', async () => {
+					const { move, entryIds } = await pressTwiceThen(async () => {
+						await openSort();
+						await fireEvent.click(screen.getByRole('menuitem', { name: 'Title' }));
+						await fireEvent.click(screen.getByRole('menuitem', { name: 'Ascending' }));
+					});
+
+					expect(move).toHaveBeenCalledOnce();
+					expect(entryIds).toHaveBeenCalledOnce();
+				});
+
+				it('drops the presses that wait when the list is shuffled', async () => {
+					const { move } = await pressTwiceThen(async () => {
+						await openSort();
+						await fireEvent.click(screen.getByRole('menuitem', { name: 'Shuffle' }));
+					});
+
+					expect(move).toHaveBeenCalledOnce();
+				});
+
+				it('drops the presses that wait when a sort is undone', async () => {
+					const { move } = await pressTwiceThen(
+						async () => {
+							await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+						},
+						{ canUndoSort: true }
+					);
+
+					expect(move).toHaveBeenCalledOnce();
+				});
+
+				it('keeps the presses that wait when the user undoes a sort of the folders', async () => {
+					const { move, finishMove } = await pressTwiceThen(
+						async () => {
+							await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+						},
+						{ canUndoFolderSort: true }
+					);
+					await finishMove(2);
+
+					expect(move).toHaveBeenCalledTimes(2);
+				});
+
+				it('keeps the presses that wait in a folder when another folder is sorted', async () => {
+					const { move, finishMove } = await pressTwiceThen(
+						async () => {
+							await fireEvent.click(button('Pop'));
+							await openSort();
+							await fireEvent.click(screen.getByRole('menuitem', { name: 'Shuffle' }));
+						},
+						{ folders: [{ id: 'pop', name: 'Pop', children: [] }] }
+					);
+					await finishMove(2);
+
+					expect(move).toHaveBeenCalledTimes(2);
+				});
 			});
 
 			it('drops the presses that wait when the library closes', async () => {
@@ -3986,6 +4077,30 @@ describe('Library', () => {
 			pointer.end(atLine(6));
 
 			expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [2], 6);
+		});
+
+		it('drops the presses of Alt+Up and Down that wait for a move, when songs are dropped at a line', async () => {
+			const { move, entryIds, finishMove } = renderWithSlowMoves();
+			const press = async () => {
+				await fireEvent.keyDown(await screen.findByRole('button', { name: /Song 2/ }), {
+					key: 'ArrowDown',
+					altKey: true
+				});
+				await pause();
+			};
+			await fireEvent.click(await screen.findByRole('button', { name: /Song 2/ }));
+			await press();
+			await press();
+			const pointer = drag();
+
+			pointer.start(onRow(7));
+			pointer.move(onRow(8));
+			pointer.end(atLine(9));
+			await finishMove(1);
+			await finishMove(2);
+
+			expect(move).toHaveBeenCalledTimes(2);
+			expect(entryIds).toHaveBeenCalledOnce();
 		});
 
 		it('selects the row it drags when that row was not selected', async () => {

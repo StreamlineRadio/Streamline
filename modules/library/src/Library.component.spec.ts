@@ -2398,17 +2398,32 @@ describe('Library', () => {
 			});
 
 			it.each([
-				['Down', { key: 'ArrowDown' }],
 				['Shift+Up', { key: 'ArrowUp', shiftKey: true }],
+				['Ctrl+Up', { key: 'ArrowUp', ctrlKey: true }],
 				['Alt+Up', { key: 'ArrowUp', altKey: true }],
-				['Alt+Down', { key: 'ArrowDown', altKey: true }]
-			])('leaves %s to the folder tree', async (_name, key) => {
+				['Alt+Down', { key: 'ArrowDown', altKey: true }],
+				['Left', { key: 'ArrowLeft' }],
+				['Right', { key: 'ArrowRight' }]
+			])('does nothing with %s in the folder tree', async (_name, key) => {
 				const { host } = await withFolder();
 
 				expect(await fireEvent.keyDown(button('Pop'), key)).toBe(true);
+
+				await expectUntouched(host);
+				expect(button('Pop')).toHaveAttribute('aria-current', 'true');
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+			});
+
+			it.each([
+				['Down', { key: 'ArrowDown' }],
+				['Up', { key: 'ArrowUp' }]
+			])('does nothing with %s on the "New folder" button', async (_name, key) => {
+				const { host } = await withFolder();
+
 				expect(await fireEvent.keyDown(button('New folder'), key)).toBe(true);
 
 				await expectUntouched(host);
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
 			});
 
 			it('still takes Escape, Ctrl+A and Ctrl+Z from the folder tree', async () => {
@@ -3537,6 +3552,241 @@ describe('Library', () => {
 			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('pop', '', 0));
 			expect(host.saveOpenFolder).toHaveBeenCalledExactlyOnceWith('pop');
 			expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'false');
+		});
+
+		describe('the arrow keys in the tree', () => {
+			const openName = () =>
+				document.querySelector('[data-folder-tree] [aria-current="true"]')!.textContent!.trim();
+			const treeNames = () =>
+				[...document.querySelectorAll('[data-folder-tree] li')].map((entry) =>
+					entry.textContent!.trim()
+				);
+			/** Presses the key on what has the focus, as the browser does. */
+			const press = (key: string, extra: { repeat?: boolean } = {}) =>
+				fireEvent.keyDown(document.activeElement!, { key, ...extra });
+
+			it('opens the folder in the row below or above, and takes the focus along', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await row(/Help!/);
+				await fireEvent.click(button('Show the subfolders of Show'));
+				button('All media').focus();
+
+				const opened: string[] = [];
+				for (const key of [
+					'ArrowDown',
+					'ArrowDown',
+					'ArrowDown',
+					'ArrowUp',
+					'ArrowUp',
+					'ArrowUp'
+				]) {
+					expect(await press(key)).toBe(false);
+					opened.push(openName());
+					expect(button(openName())).toHaveFocus();
+				}
+
+				expect(opened).toEqual(['Show', 'Jingles', 'Pop', 'Jingles', 'Show', 'All media']);
+				expect(vi.mocked(host.saveOpenFolder).mock.calls.flat()).toEqual([
+					'show',
+					'jingles',
+					'pop',
+					'jingles',
+					'show',
+					'all-media'
+				]);
+				expect(host.page).toHaveBeenLastCalledWith('all-media', '', 0);
+			});
+
+			it('skips the subfolders of a folded folder, and folds or unfolds none', async () => {
+				renderLibrary({ folders: folderTree, startFolderId: 'jingles' });
+				await row(/Help!/);
+				await fireEvent.click(button('Hide the subfolders of Show'));
+				button('Show').focus();
+
+				await press('ArrowDown');
+				expect(openName()).toBe('Pop');
+				expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+				await press('ArrowUp');
+				expect(openName()).toBe('Show');
+				expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+
+				await fireEvent.click(button('Show the subfolders of Show'));
+				button('Jingles').focus();
+				await press('ArrowDown');
+				expect(openName()).toBe('Pop');
+				expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'Pop']);
+			});
+
+			it.each([
+				['ArrowUp', 'All media', 'all-media'],
+				['ArrowDown', 'Pop', 'pop']
+			])('does nothing with %s on "%s"', async (key, name, startFolderId) => {
+				const { host } = renderLibrary({ folders: folderTree, startFolderId });
+				await fireEvent.click(await row(/So What/));
+				button(name).focus();
+
+				expect(await press(key)).toBe(false);
+
+				expect(openName()).toBe(name);
+				expect(button(name)).toHaveFocus();
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+				expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'true');
+			});
+
+			it('goes on from the row that has the focus, also when that is not the open folder', async () => {
+				renderLibrary({ folders: folderTree });
+				await row(/Help!/);
+
+				await fireEvent.click(button('Show the subfolders of Show'));
+				expect(button('Hide the subfolders of Show')).toHaveFocus();
+				await press('ArrowDown');
+
+				expect(openName()).toBe('Jingles');
+				expect(button('Jingles')).toHaveFocus();
+			});
+
+			// WebKit on a Mac gives a clicked button no focus.
+			it('gives the folder that is clicked the focus', async () => {
+				renderLibrary({ folders: folderTree });
+				await row(/Help!/);
+
+				await fireEvent.click(button('Pop'));
+				expect(button('Pop')).toHaveFocus();
+				await press('ArrowUp');
+
+				expect(openName()).toBe('Show');
+			});
+
+			it('selects and moves no song', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await fireEvent.click(await row(/So What/));
+				button('All media').focus();
+
+				await press('ArrowDown');
+
+				await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('show', '', 0));
+				expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'false');
+				expect(screen.queryAllByRole('button', { pressed: true })).toHaveLength(0);
+				expect(host.move).not.toHaveBeenCalled();
+			});
+
+			it('leaves the arrows to the name box while a folder name is typed', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await row(/Help!/);
+				await fireEvent.contextMenu(button('Show'));
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
+				const nameBox = screen.getByRole('textbox', { name: 'Name' });
+
+				expect(await fireEvent.keyDown(nameBox, { key: 'ArrowDown' })).toBe(true);
+
+				expect(openName()).toBe('All media');
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+			});
+
+			it('opens nothing while a folder is dragged', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await row(/Help!/);
+				const pointer = dragBy('[data-folder-row]');
+				document.elementFromPoint = vi.fn(() => button('Show'));
+				button('Show').focus();
+				pointer.start(overTree);
+				pointer.move({ x: 1, y: 50 });
+
+				expect(await press('ArrowDown')).toBe(false);
+
+				expect(openName()).toBe('All media');
+				expect(button('Show')).toHaveFocus();
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+				pointer.end(overTree);
+			});
+
+			it('goes on row by row while the key is held, and a list that loads late never shows', async () => {
+				const answers = new Map<string, (page: ItemPage) => void>();
+				const page = vi.fn<LibraryHost['page']>((folderId) =>
+					folderId === 'all-media'
+						? Promise.resolve(pageAt(0, 2, [help, soWhat]))
+						: new Promise((resolve) => answers.set(folderId, resolve))
+				);
+				renderLibrary({ folders: folderTree, page });
+				await row(/Help!/);
+				await fireEvent.click(button('Show the subfolders of Show'));
+				button('All media').focus();
+
+				await press('ArrowDown');
+				await press('ArrowDown', { repeat: true });
+				await press('ArrowDown', { repeat: true });
+				expect(openName()).toBe('Pop');
+				answers.get('show')!(pageAt(0, 1, [item(7, { title: 'Of Show' })]));
+				await vi.waitFor(() => expect(answers.has('pop')).toBe(true));
+				expect(screen.queryByText('Of Show')).not.toBeInTheDocument();
+				answers.get('pop')!(pageAt(0, 1, [item(8, { title: 'Of Pop' })]));
+
+				expect(await screen.findByText('Of Pop')).toBeInTheDocument();
+				expect(screen.queryByText('Of Show')).not.toBeInTheDocument();
+				expect(answers.has('jingles')).toBe(false);
+			});
+
+			describe('in a tree that scrolls', () => {
+				const FOLDER_HEIGHT = 28;
+				const VIEW_HEIGHT = 100;
+				const TREE_TOP = 50;
+				const names = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+
+				async function renderScrolling() {
+					renderLibrary({ folders: names.map((name) => ({ id: name, name, children: [] })) });
+					await row(/Help!/);
+					const tree = document.querySelector<HTMLElement>('[data-folder-tree]')!;
+					const box = (top: number, height: number) =>
+						({ top, bottom: top + height, height }) as DOMRect;
+					vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (
+						this: HTMLElement
+					) {
+						if (this === tree) return box(TREE_TOP, VIEW_HEIGHT);
+						const index = [...tree.querySelectorAll('li')].indexOf(this as HTMLLIElement);
+						return index === -1
+							? box(0, 0)
+							: box(TREE_TOP + index * FOLDER_HEIGHT - tree.scrollTop, FOLDER_HEIGHT);
+					});
+					const isInView = () => {
+						const { top, bottom } = document.activeElement!.closest('li')!.getBoundingClientRect();
+						return top >= TREE_TOP && bottom <= TREE_TOP + VIEW_HEIGHT;
+					};
+					return { tree, isInView };
+				}
+
+				it('scrolls the row into view, and only when it is out of sight', async () => {
+					const { tree, isInView } = await renderScrolling();
+					button('All media').focus();
+
+					await press('ArrowDown');
+					expect(tree.scrollTop).toBe(0);
+					for (let i = 0; i < names.length - 1; i++) {
+						await press('ArrowDown');
+						expect(isInView()).toBe(true);
+					}
+					expect(openName()).toBe('H');
+					const atTheEnd = tree.scrollTop;
+					expect(atTheEnd).toBeGreaterThan(0);
+					await press('ArrowUp');
+					expect(tree.scrollTop).toBe(atTheEnd);
+					for (let i = 0; i < names.length - 1; i++) {
+						await press('ArrowUp');
+						expect(isInView()).toBe(true);
+					}
+					expect(openName()).toBe('All media');
+				});
+
+				it('leaves the scrolling around the tree alone', async () => {
+					await renderScrolling();
+					button('All media').focus();
+					const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+
+					await press('ArrowDown');
+
+					expect(button('A')).toHaveFocus();
+					expect(focus.mock.calls).toEqual([[{ preventScroll: true }]]);
+				});
+			});
 		});
 
 		it('shows the empty state of a folder', async () => {

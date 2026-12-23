@@ -1392,6 +1392,101 @@ describe('the library in the app', () => {
 			assert.deepEqual(await songsOf(jingles), ['Help']);
 		});
 
+		it('goes through the folders that show with Up and Down, folds and selects nothing, and keeps the row in view with nothing moving', async () => {
+			const longList = Array.from(
+				{ length: 20 },
+				(_, index) => `Zone ${String(index + 1).padStart(2, '0')}`
+			);
+			for (const name of longList) {
+				await app.inspect.call('rpc', {
+					command: 'library_create_folder',
+					args: { parentId: null, name }
+				});
+			}
+			const waitForOpen = (name: string) =>
+				waitUntil(`${name} to open with the focus`, () =>
+					app.ui.executeScript<boolean>(
+						`const open = document.querySelector(arguments[0]);
+							return open === document.activeElement && open.textContent.trim() === arguments[1];`,
+						`${tree(LIBRARY)} [aria-current="true"]`,
+						name
+					)
+				);
+			const press = async (key: string, times: number) => {
+				for (let i = 0; i < times; i++) await app.ui.press(key);
+			};
+			/** Where the parts of the folder tree are, and whether the open folder is in view in it. */
+			const treePlaces = () =>
+				app.ui.executeScript<{ places: Place[]; openInView: boolean; scrollTop: number }>(
+					`const nav = document.querySelector(arguments[0]);
+					const list = nav.querySelector('ul');
+					const places = [nav, list, nav.querySelector(':scope > button')].map((element) => {
+						const { x, y, width, height } = element.getBoundingClientRect();
+						return { x, y, width, height };
+					});
+					const row = nav.querySelector('[aria-current="true"]').getBoundingClientRect();
+					const view = list.getBoundingClientRect();
+					return {
+						places,
+						openInView: row.top >= view.top && row.bottom <= view.bottom,
+						scrollTop: list.scrollTop
+					};`,
+					tree(LIBRARY)
+				);
+			const folded = ['All media', 'Show', ...longList];
+			const unfolded = ['All media', 'Show', 'Jingles', ...longList];
+			await waitForTree(LIBRARY, ...unfolded);
+			await openFolder(LIBRARY, 'All media');
+			await waitUntil('the songs of All media', async () => (await texts(SONGS)).length > 2);
+			const before = await places();
+			const { places: treeBefore } = await treePlaces();
+
+			await app.ui.press(KEYS.down);
+			await waitForOpen('Show');
+			await waitForRows(SONGS, 'Yesterday', 'Help');
+			await app.ui.press(KEYS.down);
+			await waitForOpen('Jingles');
+			await waitForRows(SONGS, 'Help');
+			await app.ui.press(KEYS.alt, KEYS.down);
+			await app.ui.press(KEYS.up);
+			await waitForOpen('Show');
+			await press(KEYS.up, 2);
+			await waitForOpen('All media');
+
+			await app.ui.click(`${tree(LIBRARY)} button[aria-label="Hide the subfolders of Show"]`);
+			await waitForTree(LIBRARY, ...folded);
+			await app.ui.press(KEYS.down);
+			await waitForOpen('Zone 01');
+			await app.ui.press(KEYS.up);
+			await waitForOpen('Show');
+			assert.deepEqual(await treeNames(LIBRARY), folded);
+
+			await press(KEYS.down, longList.length + 3);
+			await waitForOpen('Zone 20');
+			const atTheEnd = await treePlaces();
+			assert.ok(atTheEnd.scrollTop > 0, 'the tree scrolls to the last folder');
+			assert.ok(atTheEnd.openInView, 'the last folder is in view');
+			assert.deepEqual(atTheEnd.places, treeBefore);
+
+			await press(KEYS.up, folded.length + 2);
+			await waitForOpen('All media');
+			await waitUntil('the songs of All media', async () => (await texts(SONGS)).length > 2);
+			const atTheTop = await treePlaces();
+			assert.ok(atTheTop.openInView, 'All media is in view');
+			assert.deepEqual(atTheTop.places, treeBefore);
+			assert.deepEqual(await places(), before);
+			assert.deepEqual(await texts(SELECTED), []);
+
+			await app.ui.click(`${tree(LIBRARY)} button[aria-label="Show the subfolders of Show"]`);
+			for (const name of longList) {
+				await app.inspect.call('rpc', {
+					command: 'library_delete_folder',
+					args: { folderId: await folderId(name) }
+				});
+			}
+			await waitForTree(LIBRARY, 'All media', 'Show', 'Jingles');
+		});
+
 		it('searches the open folder or the whole library, and the switch hides in All media with nothing moving', async () => {
 			const scopeShown = () =>
 				app.ui.executeScript<boolean>(

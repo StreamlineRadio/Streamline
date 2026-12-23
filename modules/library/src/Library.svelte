@@ -163,6 +163,7 @@
 	let isPicking = $state(false);
 	let root = $state<HTMLElement>();
 	let listElement = $state<HTMLElement>();
+	let folderTree = $state<FolderTree>();
 	let scrollTop = $state(0);
 	let listHeight = $state(0);
 	let shownRevision = untrack(() => revision);
@@ -812,22 +813,30 @@
 		if (focusedItem) startMove(event, focusedItem.entryId, step);
 	}
 
+	/** Goes one row up or down in the folder tree from the row that has the focus. */
+	function goToFolderBeside(event: KeyboardEvent, step: 1 | -1) {
+		const row = (event.target as Element).closest<HTMLElement>('[data-folder-id]');
+		if (!row) return;
+		event.preventDefault();
+		folderTree?.openBeside(row, step);
+	}
+
 	const isInList = (target: EventTarget | null) =>
 		target instanceof Node && listElement !== undefined && listElement.contains(target);
 
 	/**
 	 * The keys for the selection, the arrows and Ctrl+Z work wherever the focus is while this is the
 	 * window in focus: a press on a plain part of it, such as the title bar, leaves nothing in it with
-	 * the focus. A song that has the focus takes its own arrow keys. A text field, the "Search in" list
-	 * and the folder tree keep their arrow keys, and nothing gets through an open menu or dialog, or
-	 * while songs or a folder are dragged.
+	 * the focus. A song that has the focus takes its own arrow keys. In the folder tree they go through
+	 * the folders and never through the songs. A text field and the "Search in" list keep their keys,
+	 * and nothing gets through an open menu or dialog, or while songs or a folder are dragged.
 	 */
 	function handleWindowKeydown(event: KeyboardEvent) {
 		// Escape closes the menu before it gets here, so the menu it came from counts too.
 		const isInFieldOrMenu =
 			event.target instanceof Element &&
 			event.target.closest('input, textarea, select, [role="menu"]');
-		const isInFolderTree = event.target instanceof Element && event.target.closest('nav') !== null;
+		const isInFolders = event.target instanceof Element && event.target.closest('nav') !== null;
 		const isMenuOrDialogOpen =
 			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
 		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
@@ -847,14 +856,12 @@
 			void undoSort();
 		} else if (event.key === 'Escape') {
 			selection.clear();
-		} else if (
-			event.altKey &&
-			(event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
-			!isInFolderTree
-		) {
+		} else if (isInFolders) {
+			if (step !== 0 && !hasCommandKey && !event.shiftKey) goToFolderBeside(event, step);
+		} else if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
 			event.preventDefault();
 			void moveSelectionByOne(event.key === 'ArrowDown' ? 1 : -1);
-		} else if (step !== 0 && !isInList(event.target) && !isInFolderTree) {
+		} else if (step !== 0 && !isInList(event.target)) {
 			startMove(event, lastSongId, step);
 		}
 	}
@@ -1400,6 +1407,7 @@
 
 	<div class="flex min-h-0 flex-1 gap-1.5">
 		<FolderTree
+			bind:this={folderTree}
 			folders={folders ?? []}
 			{openFolderId}
 			highlightId={highlightedFolderId}

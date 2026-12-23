@@ -111,6 +111,7 @@ export class ItemPages {
 					answer = await this.#fetchPage(this.#text, page * PAGE_SIZE);
 				} catch (err) {
 					console.warn('the library could not list its items', err);
+					if (generation !== this.#generation) continue;
 					this.failed = true;
 					return;
 				}

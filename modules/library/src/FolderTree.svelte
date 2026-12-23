@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { faChevronDown, faChevronRight, faPlus } from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
+	import { on } from 'svelte/events';
 	import type { SvelteSet } from 'svelte/reactivity';
 	import { ancestorIds, listFolders, type FolderNode } from './folder-tree';
 	import { m } from './paraglide/messages.js';
@@ -38,6 +39,10 @@
 
 	/** One step in, per level of the tree. */
 	const INDENT = 12;
+	/** How far the focus ring sticks out of a row, in pixels. */
+	const FOCUS_RING = 2;
+
+	let tree = $state<HTMLElement>();
 
 	const listed = $derived(listFolders(folders));
 	const hasChildren = $derived(new Set(listed.flatMap((folder) => folder.parentId ?? [])));
@@ -58,6 +63,36 @@
 		for (const id of ancestorIds(folders, openFolderId)) expanded.add(id);
 	});
 
+	/**
+	 * Opens the folder in the row below or above `row` and moves the focus there, if there is such a
+	 * row. The rows are the ones that show, so it skips folded subfolders and unfolds nothing.
+	 */
+	export function openBeside(row: HTMLElement, step: 1 | -1) {
+		const rows = [...(tree?.querySelectorAll<HTMLElement>('[data-folder-id]') ?? [])];
+		const nextRow = rows[rows.indexOf(row) + step];
+		if (!nextRow) return;
+		onopen(nextRow.dataset.folderId ?? ALL_MEDIA);
+		reveal(nextRow);
+		nextRow.querySelector<HTMLElement>('button:last-of-type')?.focus({ preventScroll: true });
+	}
+
+	/** Scrolls the tree just far enough to show the row. The browser would also scroll what is around the tree. */
+	function reveal(row: HTMLElement) {
+		if (!tree) return;
+		const { top, bottom } = row.getBoundingClientRect();
+		const view = tree.getBoundingClientRect();
+		if (top - FOCUS_RING < view.top) tree.scrollTop -= view.top - top + FOCUS_RING;
+		else if (bottom + FOCUS_RING > view.bottom) {
+			tree.scrollTop += bottom - view.bottom + FOCUS_RING;
+		}
+	}
+
+	/** WebKit on a Mac gives a clicked button no focus, and the arrow keys go on from the focus. */
+	function focusClicked({ target }: MouseEvent) {
+		if (!(target instanceof Element)) return;
+		target.closest('button')?.focus({ preventScroll: true });
+	}
+
 	function toggle(folderId: string) {
 		if (!expanded.delete(folderId)) expanded.add(folderId);
 	}
@@ -71,12 +106,14 @@
 
 <nav aria-label={m.library_folders()} class="flex min-h-0 w-2/5 max-w-48 shrink-0 flex-col gap-1">
 	<ul
+		bind:this={tree}
 		data-folder-tree
 		class={[
 			'min-h-0 flex-1 overflow-y-auto rounded bg-primary-900 p-0.5',
 			outlined && 'ring-2 ring-secondary-500'
 		]}
 		{@attach dragRows(folderDrag, '[data-folder-row]')}
+		{@attach (element) => on(element, 'click', focusClicked)}
 	>
 		<li
 			data-folder-id={ALL_MEDIA}

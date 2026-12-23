@@ -22,6 +22,9 @@ const LATE_FRAME_MS = 300;
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null' };
 /** The key code of Enter for WebDriver. */
 const ENTER = '\uE007';
+/** The key codes of Left and Right for WebDriver. */
+const ARROW_LEFT = '\uE012';
+const ARROW_RIGHT = '\uE014';
 const ALL_MEDIA = 'all-media';
 
 const moduleWindow = (moduleId: string, x: number, zIndex: number) => ({
@@ -1449,7 +1452,7 @@ describe('the library in the app', () => {
 			assert.deepEqual(await songsOf(jingles), ['Help']);
 		});
 
-		it('goes through the folders that show with Up and Down, folds and selects nothing, and keeps the row in view with nothing moving', async () => {
+		it('goes through the folders that show with Up and Down, folds and unfolds with Left and Right, selects nothing, and keeps the row in view with nothing moving', async () => {
 			const longList = Array.from(
 				{ length: 20 },
 				(_, index) => `Zone ${String(index + 1).padStart(2, '0')}`
@@ -1515,6 +1518,21 @@ describe('the library in the app', () => {
 			await app.ui.press(KEYS.up);
 			await waitForOpen('Show');
 			await press(KEYS.up, 2);
+			await waitForOpen('All media');
+
+			await app.ui.press(KEYS.down);
+			await waitForOpen('Show');
+			await app.ui.press(ARROW_LEFT);
+			await waitForTree(LIBRARY, ...folded);
+			await waitForOpen('Show');
+			await app.ui.press(ARROW_RIGHT);
+			await waitForTree(LIBRARY, ...unfolded);
+			await waitForOpen('Show');
+			await app.ui.press(ARROW_RIGHT);
+			await waitForOpen('Jingles');
+			await app.ui.press(ARROW_LEFT);
+			await waitForOpen('Show');
+			await app.ui.press(KEYS.up);
 			await waitForOpen('All media');
 
 			await toggleFolder('Show', 'Hide');

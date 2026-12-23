@@ -2409,17 +2409,19 @@ describe('Library', () => {
 				await expectUntouched(host);
 			});
 
+			// WebKit scrolls the tree for Up and Down with one of these keys, unless the page stops it.
 			it.each([
-				['Shift+Up', { key: 'ArrowUp', shiftKey: true }],
-				['Ctrl+Up', { key: 'ArrowUp', ctrlKey: true }],
-				['Alt+Up', { key: 'ArrowUp', altKey: true }],
-				['Alt+Down', { key: 'ArrowDown', altKey: true }],
-				['Left', { key: 'ArrowLeft' }],
-				['Right', { key: 'ArrowRight' }]
-			])('does nothing with %s in the folder tree', async (_name, key) => {
+				['Shift+Up', { key: 'ArrowUp', shiftKey: true }, 'stopped'],
+				['Ctrl+Up', { key: 'ArrowUp', ctrlKey: true }, 'stopped'],
+				['Cmd+Down', { key: 'ArrowDown', metaKey: true }, 'stopped'],
+				['Alt+Up', { key: 'ArrowUp', altKey: true }, 'stopped'],
+				['Alt+Down', { key: 'ArrowDown', altKey: true }, 'stopped'],
+				['Left', { key: 'ArrowLeft' }, 'left alone'],
+				['Right', { key: 'ArrowRight' }, 'left alone']
+			])('does nothing with %s in the folder tree', async (_name, key, scroll) => {
 				const { host } = await withFolder();
 
-				expect(await fireEvent.keyDown(button('Pop'), key)).toBe(true);
+				expect(await fireEvent.keyDown(button('Pop'), key)).toBe(scroll === 'left alone');
 
 				await expectUntouched(host);
 				expect(button('Pop')).toHaveAttribute('aria-current', 'true');

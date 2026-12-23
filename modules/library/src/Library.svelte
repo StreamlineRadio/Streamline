@@ -840,12 +840,18 @@
 		if (focusedItem) startMove(event, focusedItem.entryId, step);
 	}
 
-	/** Goes one row up or down in the folder tree from the row that has the focus. */
-	function goToFolderBeside(event: KeyboardEvent, step: 1 | -1) {
+	/**
+	 * Goes one row up or down in the folder tree from the row that has the focus. With Shift, Ctrl,
+	 * Cmd or Alt it does nothing. WebKit would scroll the tree for those, past the row that has the
+	 * focus, so they are stopped too.
+	 */
+	function handleFolderArrow(event: KeyboardEvent) {
+		if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
 		const row = (event.target as Element).closest<HTMLElement>('[data-folder-id]');
 		if (!row) return;
 		event.preventDefault();
-		folderTree?.openBeside(row, step);
+		if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+		folderTree?.openBeside(row, event.key === 'ArrowDown' ? 1 : -1);
 	}
 
 	const isInList = (target: EventTarget | null) =>
@@ -884,7 +890,7 @@
 		} else if (event.key === 'Escape') {
 			selection.clear();
 		} else if (isInFolders) {
-			if (step !== 0 && !hasCommandKey && !event.shiftKey) goToFolderBeside(event, step);
+			handleFolderArrow(event);
 		} else if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
 			event.preventDefault();
 			void moveSelectionByOne(event.key === 'ArrowDown' ? 1 : -1);

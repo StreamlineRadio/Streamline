@@ -1241,6 +1241,22 @@ describe('the library in the app', () => {
 				name
 			);
 
+		/** Unfolds or folds a folder with its chevron, once the middle of that is in view. */
+		const toggleFolder = async (name: string, action: 'Show' | 'Hide') => {
+			const label = `${action} the subfolders of ${name}`;
+			const middle = await waitUntil(`the button "${label}"`, () =>
+				app.ui.executeScript<{ x: number; y: number } | null>(
+					`const button = document.querySelector(arguments[0]);
+					if (!button) return null;
+					const { x, y, width, height } = button.getBoundingClientRect();
+					const middle = { x: x + width / 2, y: y + height / 2 };
+					return button.contains(document.elementFromPoint(middle.x, middle.y)) ? middle : null;`,
+					`${tree(LIBRARY)} button[aria-label="${label}"]`
+				)
+			);
+			await app.ui.clickAt(middle);
+		};
+
 		const treeButton = (libraryWindow: string, name: string) =>
 			waitUntil(`${name} in the tree`, () => middleOfText(`${tree(libraryWindow)} button`, name));
 
@@ -1420,6 +1436,8 @@ describe('the library in the app', () => {
 						name
 					)
 				);
+			/** WebKit scrolls smoothly on a key, in about 100 ms. */
+			const SCROLLED_MS = 300;
 			const press = async (key: string, times: number) => {
 				for (let i = 0; i < times; i++) await app.ui.press(key);
 			};
@@ -1455,13 +1473,18 @@ describe('the library in the app', () => {
 			await app.ui.press(KEYS.down);
 			await waitForOpen('Jingles');
 			await waitForRows(SONGS, 'Help');
-			await app.ui.press(KEYS.alt, KEYS.down);
+			for (const modifier of [KEYS.alt, KEYS.shift, KEYS.ctrl]) {
+				await app.ui.press(modifier, KEYS.down);
+			}
+			await sleep(SCROLLED_MS);
+			assert.equal((await treePlaces()).scrollTop, 0, 'a key that does nothing scrolls nothing');
+			await waitForOpen('Jingles');
 			await app.ui.press(KEYS.up);
 			await waitForOpen('Show');
 			await press(KEYS.up, 2);
 			await waitForOpen('All media');
 
-			await app.ui.click(`${tree(LIBRARY)} button[aria-label="Hide the subfolders of Show"]`);
+			await toggleFolder('Show', 'Hide');
 			await waitForTree(LIBRARY, ...folded);
 			await app.ui.press(KEYS.down);
 			await waitForOpen('Zone 01');
@@ -1485,7 +1508,7 @@ describe('the library in the app', () => {
 			assert.deepEqual(await places(), before);
 			assert.deepEqual(await texts(SELECTED), []);
 
-			await app.ui.click(`${tree(LIBRARY)} button[aria-label="Show the subfolders of Show"]`);
+			await toggleFolder('Show', 'Show');
 			for (const name of longList) {
 				await app.inspect.call('rpc', {
 					command: 'library_delete_folder',
@@ -1813,7 +1836,7 @@ describe('the library in the app', () => {
 					args: { folderId: rockId, parentId: await folderId('Pop'), onClash: 'refuse' }
 				});
 				await waitForTree(LIBRARY, 'All media', 'Pop', 'Pop (1)', 'Show');
-				await app.ui.click(`${tree(LIBRARY)} button[aria-label="Show the subfolders of Pop"]`);
+				await toggleFolder('Pop', 'Show');
 				await waitForTree(LIBRARY, 'All media', 'Pop', 'Rock', 'Pop (1)', 'Show');
 
 				const letGo = await dragTo(

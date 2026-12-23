@@ -47,6 +47,8 @@
 		"allow-library-create-folder",
 		"allow-library-rename-folder",
 		"allow-library-move-folder",
+		"allow-library-sort-folders",
+		"allow-library-undo-sort-folders",
 		"allow-library-delete-folder",
 		"allow-library-check",
 		"allow-library-locate",

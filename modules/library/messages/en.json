@@ -84,6 +84,10 @@
 	"library_copy_failed": "Couldn't copy.",
 	"library_undo": "Undo",
 	"library_undo_title": "Put the list back in the order it had before the sort or shuffle",
+	"library_undo_folders_title": "Put the folders back in the order they had before the sort",
+	"library_sort_folders": "Sort folders by name",
+	"library_sort_subfolders": "Sort subfolders by name",
+	"library_sort_folders_failed": "Couldn't sort the folders.",
 	"library_remove": "Remove from the library",
 	"library_remove_question": [
 		{

@@ -12,6 +12,8 @@ export type LibraryState = {
 	imports: ImportProgress[];
 	/** The list whose last sort can be undone, if there is one. */
 	undoSortFolderId: string | null;
+	/** The last sort of folders can be undone. This and `undoSortFolderId` are never both set. */
+	undoSortFolders: boolean;
 	/** The folder tree without All media. `undefined` until the host has published the library. */
 	folders: FolderNode[] | undefined;
 };
@@ -59,6 +61,7 @@ export function readLibrary(state: Fields | undefined): LibraryState {
 	return {
 		revision: count(state?.revision),
 		undoSortFolderId: typeof state?.undoSortFolderId === 'string' ? state.undoSortFolderId : null,
+		undoSortFolders: state?.undoSortFolders === true,
 		folders: state ? readFolders(state.folders) : undefined,
 		imports: imports.map(readImport).filter((progress) => progress !== undefined)
 	};

@@ -28,6 +28,8 @@ const { commands, subscriptions } = vi.hoisted(() => ({
 		libraryCreateFolder: vi.fn(),
 		libraryRenameFolder: vi.fn(),
 		libraryMoveFolder: vi.fn(),
+		librarySortFolders: vi.fn(),
+		libraryUndoSortFolders: vi.fn(),
 		libraryDeleteFolder: vi.fn(),
 		libraryCheck: vi.fn(),
 		libraryLocate: vi.fn(),
@@ -236,6 +238,7 @@ describe('LibraryWindow', () => {
 				beforeEntryId: null,
 				keepSubfolders: false,
 				asFolders: false,
+				beforeFolderId: null,
 				choices: []
 			})
 		);
@@ -271,6 +274,7 @@ describe('LibraryWindow', () => {
 				beforeEntryId: null,
 				keepSubfolders: false,
 				asFolders: false,
+				beforeFolderId: null,
 				choices: []
 			})
 		);
@@ -340,6 +344,7 @@ describe('LibraryWindow', () => {
 				beforeEntryId: 2,
 				keepSubfolders: false,
 				asFolders: false,
+				beforeFolderId: null,
 				choices: []
 			})
 		);
@@ -417,6 +422,7 @@ describe('LibraryWindow', () => {
 				beforeEntryId: null,
 				keepSubfolders: false,
 				asFolders: true,
+				beforeFolderId: null,
 				choices: []
 			})
 		);
@@ -453,6 +459,45 @@ describe('LibraryWindow', () => {
 		await vi.waitFor(() =>
 			expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
 		);
+	});
+
+	it('shows "Undo" while the host says the folders have a sort to undo, and undoes that sort', async () => {
+		const { store, send, libraryPatch } = await connectedStore();
+		renderWindow(store);
+		await screen.findByRole('button', { name: /So What/ });
+
+		send(libraryPatch({ undoSortFolders: true }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
+		expect(commands.libraryUndoSortFolders).toHaveBeenCalledOnce();
+		expect(commands.libraryUndoSort).not.toHaveBeenCalled();
+		send(libraryPatch({ undoSortFolders: false }));
+
+		await vi.waitFor(() =>
+			expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
+		);
+	});
+
+	it('sorts the folders by name in the host, for the top level and for one folder', async () => {
+		commands.librarySortFolders.mockResolvedValue(null);
+		const folders = [
+			{ id: 'pop', name: 'Pop', children: [] },
+			{
+				id: 'show',
+				name: 'Show',
+				children: [
+					{ id: 'a', name: 'A', children: [] },
+					{ id: 'b', name: 'B', children: [] }
+				]
+			}
+		];
+		renderWindow((await connectedStore({ folders })).store);
+
+		await fireEvent.contextMenu(screen.getByRole('button', { name: 'All media' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort folders by name' }));
+		await fireEvent.contextMenu(screen.getByRole('button', { name: 'Show' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort subfolders by name' }));
+
+		expect(commands.librarySortFolders.mock.calls).toEqual([[null], ['show']]);
 	});
 
 	it('shows no "Undo" for the sort of another list', async () => {
@@ -630,7 +675,12 @@ describe('LibraryWindow', () => {
 
 			expect(commands.libraryCreateFolder).toHaveBeenCalledExactlyOnceWith(null, 'Ads');
 			expect(commands.libraryRenameFolder).toHaveBeenCalledExactlyOnceWith('pop', 'Rock', 'refuse');
-			expect(commands.libraryMoveFolder).toHaveBeenCalledExactlyOnceWith('pop', 'show', 'refuse');
+			expect(commands.libraryMoveFolder).toHaveBeenCalledExactlyOnceWith(
+				'pop',
+				'show',
+				null,
+				'refuse'
+			);
 			expect(commands.libraryDeleteFolder).toHaveBeenCalledExactlyOnceWith('pop');
 		});
 
@@ -714,6 +764,7 @@ describe('LibraryWindow', () => {
 					beforeEntryId: null,
 					keepSubfolders: true,
 					asFolders: false,
+					beforeFolderId: null,
 					choices: []
 				})
 			);

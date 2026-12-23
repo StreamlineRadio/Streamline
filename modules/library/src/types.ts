@@ -90,6 +90,10 @@ export interface FolderClash {
 export interface AddCheck {
 	/** The added paths that are folders. */
 	folders: string[];
+	/** The added paths that are not, but not those inside a folder that is added too. */
+	files: string[];
+	/** The paths that can't be added, with why. */
+	skipped: SkippedPath[];
 	/** One of those folders holds a folder. */
 	hasSubfolders: boolean;
 	/** The folders that clash, for when they become folders in the list. */
@@ -112,6 +116,8 @@ export interface AddRequest {
 	 * songs of its subfolders too.
 	 */
 	asFolders: boolean;
+	/** With `asFolders`: the folder of the list the new folders land above, or the bottom for `null`. */
+	beforeFolderId: string | null;
 	choices: { path: string; choice: FolderChoice }[];
 }
 
@@ -199,8 +205,23 @@ export interface LibraryHost {
 	createFolder(parentId: string | null, name: string): Promise<string>;
 	/** Answers with the id of the folder that holds its songs now: its own, or the one it merged into. */
 	renameFolder(folderId: string, name: string, onClash: OnNameClash): Promise<string>;
-	/** Moves the folder to the top level for `null`. Answers as `renameFolder` does. */
-	moveFolder(folderId: string, parentId: string | null, onClash: OnNameClash): Promise<string>;
+	/**
+	 * Moves the folder to the top level for `null`, above the folder `beforeFolderId` of that level or
+	 * at its bottom for `null`. Answers as `renameFolder` does.
+	 */
+	moveFolder(
+		folderId: string,
+		parentId: string | null,
+		beforeFolderId: string | null,
+		onClash: OnNameClash
+	): Promise<string>;
+	/**
+	 * Sorts the folders directly in the folder by name, or those at the top level for `null`. The host
+	 * keeps the old order for `undoSortFolders`.
+	 */
+	sortFolders(parentId: string | null): Promise<unknown>;
+	/** Puts the folders back in the order they had before the last sort of folders. */
+	undoSortFolders(): Promise<unknown>;
 	/** Deletes the folder with its subfolders. Their songs stay in the library. */
 	deleteFolder(folderId: string): Promise<unknown>;
 	/** Loads the song into the deck. The host checks its file too. */

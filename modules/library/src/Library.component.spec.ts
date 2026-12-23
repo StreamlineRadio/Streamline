@@ -70,6 +70,7 @@ type RenderOptions = {
 	first?: LibraryItem[];
 	imports?: ImportProgress[];
 	canUndoSort?: boolean;
+	canUndoFolderSort?: boolean;
 	folders?: FolderNode[];
 	askBeforeRemoving?: boolean;
 	startFolderId?: string;
@@ -81,6 +82,7 @@ function renderLibrary({
 	first = [help, soWhat],
 	imports = [],
 	canUndoSort = false,
+	canUndoFolderSort = false,
 	folders = [],
 	askBeforeRemoving = true,
 	startFolderId = 'all-media',
@@ -95,6 +97,8 @@ function renderLibrary({
 		checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 			folders: [],
 			hasSubfolders: false,
+			files: [],
+			skipped: [],
 			clashes: []
 		})),
 		page: vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) =>
@@ -126,6 +130,8 @@ function renderLibrary({
 		createFolder: vi.fn<LibraryHost['createFolder']>(async () => 'new-folder'),
 		renameFolder: vi.fn<LibraryHost['renameFolder']>(async (folderId) => folderId),
 		moveFolder: vi.fn<LibraryHost['moveFolder']>(async (folderId) => folderId),
+		sortFolders: vi.fn<LibraryHost['sortFolders']>(async () => null),
+		undoSortFolders: vi.fn<LibraryHost['undoSortFolders']>(async () => null),
 		deleteFolder: vi.fn<LibraryHost['deleteFolder']>(async () => null),
 		saveOpenFolder: vi.fn<LibraryHost['saveOpenFolder']>(),
 		stopAskingBeforeRemoving: vi.fn<LibraryHost['stopAskingBeforeRemoving']>(async () => null),
@@ -143,6 +149,7 @@ function renderLibrary({
 		revision: 1,
 		imports,
 		undoSortFolderId: canUndoSort ? startFolderId : null,
+		undoSortFolders: canUndoFolderSort,
 		folders,
 		askBeforeRemoving,
 		startFolderId,
@@ -439,6 +446,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
+					beforeFolderId: null,
 					choices: []
 				})
 			);
@@ -459,6 +467,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
+					beforeFolderId: null,
 					choices: []
 				})
 			);
@@ -546,6 +555,7 @@ describe('Library', () => {
 				beforeEntryId: null,
 				keepSubfolders: false,
 				asFolders: false,
+				beforeFolderId: null,
 				choices: []
 			});
 			expect(messages()).toHaveTextContent('There is nothing at /music/c.');
@@ -672,6 +682,7 @@ describe('Library', () => {
 					beforeEntryId: 4,
 					keepSubfolders: false,
 					asFolders: false,
+					beforeFolderId: null,
 					choices: []
 				})
 			);
@@ -690,6 +701,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
+					beforeFolderId: null,
 					choices: []
 				})
 			);
@@ -707,6 +719,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
+					beforeFolderId: null,
 					choices: []
 				})
 			);
@@ -720,6 +733,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
+					beforeFolderId: null,
 					choices: []
 				})
 			);
@@ -4874,7 +4888,13 @@ describe('Library', () => {
 				});
 
 			it('asks with "Keep the subfolders as folders" off, and adds as answered', async () => {
-				const { host } = pick({ folders: [showFolder], hasSubfolders: true, clashes: [] });
+				const { host } = pick({
+					folders: [showFolder],
+					hasSubfolders: true,
+					files: [],
+					skipped: [],
+					clashes: []
+				});
 
 				await fireEvent.click(button('Add a folder'));
 
@@ -4890,12 +4910,19 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: true,
 					asFolders: false,
+					beforeFolderId: null,
 					choices: []
 				});
 			});
 
 			it('adds nothing for Cancel', async () => {
-				const { host } = pick({ folders: [showFolder], hasSubfolders: true, clashes: [] });
+				const { host } = pick({
+					folders: [showFolder],
+					hasSubfolders: true,
+					files: [],
+					skipped: [],
+					clashes: []
+				});
 				await fireEvent.click(button('Add a folder'));
 				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
 
@@ -4909,6 +4936,8 @@ describe('Library', () => {
 				const { host } = pick({
 					folders: [showFolder],
 					hasSubfolders: true,
+					files: [],
+					skipped: [],
 					clashes: [clash(showFolder, 'Show')]
 				});
 				await fireEvent.click(button('Add a folder'));
@@ -4929,6 +4958,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: true,
 					asFolders: false,
+					beforeFolderId: null,
 					choices: [{ path: showFolder, choice: { kind: 'name', name: 'Show (1)' } }]
 				});
 			});
@@ -4938,6 +4968,8 @@ describe('Library', () => {
 				const { host } = pick({
 					folders: paths,
 					hasSubfolders: true,
+					files: [],
+					skipped: [],
 					clashes: paths.map((path) => clash(path, path.slice(-1)))
 				});
 				await fireEvent.click(button('Add a folder'));
@@ -4964,6 +4996,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: true,
 					asFolders: false,
+					beforeFolderId: null,
 					choices: [
 						{ path: '/music/A', choice: { kind: 'merge' } },
 						{ path: '/music/B', choice: { kind: 'name', name: 'B (1)' } },
@@ -4978,6 +5011,8 @@ describe('Library', () => {
 				pick({
 					folders: paths,
 					hasSubfolders: true,
+					files: [],
+					skipped: [],
 					clashes: paths.map((path) => clash(path, path.slice(-1)))
 				});
 				await fireEvent.click(button('Add a folder'));
@@ -4997,6 +5032,8 @@ describe('Library', () => {
 					checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 						folders: [showFolder],
 						hasSubfolders: false,
+						files: [],
+						skipped: [],
 						clashes: []
 					}))
 				});
@@ -5145,13 +5182,19 @@ describe('Library', () => {
 				renderLibrary({ folders: folderTree });
 
 				await fireEvent.contextMenu(button('Pop'));
-				expect(menuNames('Folders')).toEqual(['New folder', 'Rename', 'Move to', 'Delete']);
+				expect(menuNames('Folders')).toEqual([
+					'New folder',
+					'Rename',
+					'Move to',
+					'Sort subfolders by name',
+					'Delete'
+				]);
 				await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'New folder' }), {
 					key: 'Escape'
 				});
 
 				await fireEvent.contextMenu(button('All media'));
-				expect(menuNames('Folders')).toEqual(['New folder']);
+				expect(menuNames('Folders')).toEqual(['New folder', 'Sort folders by name']);
 			});
 
 			it('creates a folder, and offers the free numbered name when the name is taken', async () => {
@@ -5228,7 +5271,7 @@ describe('Library', () => {
 				expect(screen.queryByRole('menuitem', { name: 'Top level' })).not.toBeInTheDocument();
 				await fireEvent.click(screen.getByRole('menuitem', { name: 'Pop' }));
 
-				expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('show', 'pop', 'refuse');
+				expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('show', 'pop', null, 'refuse');
 			});
 
 			it('deletes a folder after asking, every time', async () => {
@@ -5243,6 +5286,683 @@ describe('Library', () => {
 				await fireEvent.click(inDialog('Delete'));
 
 				expect(host.deleteFolder).toHaveBeenCalledExactlyOnceWith('show');
+			});
+		});
+
+		describe('the order of the folders', () => {
+			const orderTree: FolderNode[] = [
+				{
+					id: 'zebra',
+					name: 'Zebra',
+					children: [
+						{ id: 'zulu', name: 'Zulu', children: [] },
+						{ id: 'alpha', name: 'Alpha', children: [] }
+					]
+				},
+				{ id: 'apple', name: 'Apple', children: [] },
+				{ id: 'mango', name: 'Mango', children: [] }
+			];
+			const TREE_ROW = 28;
+			const FILES = { files: true, folders: false };
+			const FOLDERS = { files: false, folders: true };
+			const BOTH = { files: true, folders: true };
+			const popFolder = '/music/Pop';
+			const file = '/music/a.mp3';
+			/** The row at `index` of the tree, from All media at 0, and where on it the pointer is. */
+			const at = (index: number, part: 'above' | 'inside' | 'below'): Position => ({
+				x: 5,
+				y: index * TREE_ROW + { above: 3, inside: 14, below: 25 }[part]
+			});
+			const treeLine = () => document.querySelector<HTMLElement>('[data-folder-drop-line]');
+			const lit = () =>
+				[...document.querySelectorAll('[data-folder-tree] [data-highlighted]')].map((entry) =>
+					entry.textContent!.trim()
+				);
+			const rowNames = () =>
+				[...document.querySelectorAll('[data-folder-tree] > li')].map((entry) =>
+					entry.textContent!.trim()
+				);
+
+			/** Lays the rows of the tree out, so a pointer is at the top, the middle or the bottom of one. */
+			function layOutTree() {
+				const rectOf = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+				const other = rectOf.getMockImplementation()!;
+				rectOf.mockImplementation(function (this: HTMLElement) {
+					const tree = this.parentElement;
+					if (!tree?.matches('[data-folder-tree]')) return other.call(this);
+					const top = [...tree.children].indexOf(this) * TREE_ROW;
+					return {
+						top,
+						bottom: top + TREE_ROW,
+						left: 0,
+						right: 120,
+						height: TREE_ROW,
+						width: 120,
+						x: 0,
+						y: top,
+						toJSON: () => ({})
+					} as DOMRect;
+				});
+			}
+
+			async function renderOver(under: () => Element, options: RenderOptions = {}) {
+				const view = renderLibrary({ folders: orderTree, startFolderId: 'mango', ...options });
+				await row(/Help!/);
+				layOutTree();
+				document.elementFromPoint = vi.fn(() => under());
+				return view;
+			}
+
+			describe('the order in the menus', () => {
+				it('lists "Move to folder" and "Add to folder" in the order of the tree, not by name', async () => {
+					renderLibrary({ folders: orderTree, startFolderId: 'mango' });
+					await fireEvent.contextMenu(await row(/So What/));
+
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'Move to folder' }));
+					expect(menuNames('Move to folder')).toEqual([
+						'Zebra',
+						'Zebra / Zulu',
+						'Zebra / Alpha',
+						'Apple'
+					]);
+					await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Apple' }), {
+						key: 'Escape'
+					});
+					await fireEvent.contextMenu(await row(/So What/));
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'Add to folder' }));
+
+					expect(menuNames('Add to folder')).toEqual([
+						'Zebra',
+						'Zebra / Zulu',
+						'Zebra / Alpha',
+						'Apple',
+						'Mango'
+					]);
+				});
+
+				it('lists the folders of "Move to" in the menu of a folder in the order of the tree', async () => {
+					renderLibrary({ folders: orderTree });
+
+					await fireEvent.contextMenu(button('Mango'));
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'Move to' }));
+
+					expect(menuNames('Move to')).toEqual(['Zebra', 'Zebra / Zulu', 'Zebra / Alpha', 'Apple']);
+				});
+			});
+
+			describe('the menu to sort', () => {
+				it('sorts the subfolders of a folder by name, from its menu', async () => {
+					const { host } = renderLibrary({ folders: orderTree });
+
+					await fireEvent.contextMenu(button('Zebra'));
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort subfolders by name' }));
+
+					expect(host.sortFolders).toHaveBeenCalledExactlyOnceWith('zebra');
+				});
+
+				it('leaves "Sort subfolders by name" off for a folder with fewer than two subfolders', async () => {
+					renderLibrary({ folders: orderTree });
+
+					await fireEvent.contextMenu(button('Apple'));
+
+					expect(screen.getByRole('menuitem', { name: 'Sort subfolders by name' })).toBeDisabled();
+				});
+
+				it('sorts the top level from the empty part of the tree, and from All media', async () => {
+					const { host } = renderLibrary({ folders: orderTree });
+
+					await fireEvent.contextMenu(document.querySelector('[data-folder-tree]')!);
+					expect(menuNames('Folders')).toEqual(['New folder', 'Sort folders by name']);
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort folders by name' }));
+					await fireEvent.contextMenu(button('All media'));
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort folders by name' }));
+
+					expect(host.sortFolders).toHaveBeenCalledTimes(2);
+					expect(host.sortFolders).toHaveBeenNthCalledWith(1, null);
+					expect(host.sortFolders).toHaveBeenNthCalledWith(2, null);
+				});
+
+				it('creates a top level folder from the empty part of the tree too', async () => {
+					renderLibrary({ folders: orderTree });
+
+					await fireEvent.contextMenu(document.querySelector('[data-folder-tree]')!);
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'New folder' }));
+
+					expect(dialog()).toHaveAccessibleName('New folder');
+				});
+
+				it('takes a right click beside a folder name for the menu of that folder', async () => {
+					renderLibrary({ folders: orderTree });
+
+					await fireEvent.contextMenu(treeRow('Zebra'));
+
+					expect(menuNames('Folders')).toContain('Sort subfolders by name');
+				});
+
+				it('leaves "Sort folders by name" off with fewer than two folders', async () => {
+					renderLibrary({ folders: [orderTree[1]] });
+
+					await fireEvent.contextMenu(button('All media'));
+
+					expect(screen.getByRole('menuitem', { name: 'Sort folders by name' })).toBeDisabled();
+				});
+
+				it('says when the folders could not be sorted', async () => {
+					renderLibrary({
+						folders: orderTree,
+						sortFolders: vi.fn<LibraryHost['sortFolders']>(async () => {
+							throw { kind: 'unknown' };
+						})
+					});
+
+					await fireEvent.contextMenu(button('All media'));
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort folders by name' }));
+
+					expect(await screen.findByText(/sort the folders/)).toBeInTheDocument();
+				});
+			});
+
+			describe('"Undo" of a sort of folders', () => {
+				it('shows in every folder, and undoes the sort of folders and not that of a list', async () => {
+					const { host } = renderLibrary({ folders: orderTree, canUndoFolderSort: true });
+					await row(/Help!/);
+
+					await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+
+					expect(host.undoSortFolders).toHaveBeenCalledOnce();
+					expect(host.undoSort).not.toHaveBeenCalled();
+					expect(screen.getByRole('button', { name: 'Undo' })).toHaveAttribute(
+						'title',
+						'Put the folders back in the order they had before the sort'
+					);
+				});
+
+				it('undoes it with Ctrl+Z, in the folder tree too', async () => {
+					const { host } = renderLibrary({ folders: orderTree, canUndoFolderSort: true });
+					await row(/Help!/);
+
+					const allowed = await fireEvent.keyDown(button('Zebra'), { key: 'z', ctrlKey: true });
+
+					expect(host.undoSortFolders).toHaveBeenCalledOnce();
+					expect(host.undoSort).not.toHaveBeenCalled();
+					expect(allowed).toBe(false);
+				});
+
+				it('is not there when nothing can be undone', async () => {
+					const { host } = renderLibrary({ folders: orderTree });
+					await row(/Help!/);
+
+					await fireEvent.keyDown(button('Zebra'), { key: 'z', ctrlKey: true });
+
+					expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
+					expect(host.undoSortFolders).not.toHaveBeenCalled();
+				});
+
+				it('still undoes the sort of a list when no sort of folders can be undone', async () => {
+					const { host } = renderLibrary({ folders: orderTree, canUndoSort: true });
+					await row(/Help!/);
+
+					await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+
+					expect(host.undoSort).toHaveBeenCalledExactlyOnceWith('all-media');
+					expect(host.undoSortFolders).not.toHaveBeenCalled();
+				});
+			});
+
+			describe('files and folders from the file manager at a line of the tree', () => {
+				it.each([
+					['the top of a row', 3, 'above'],
+					['the bottom of a row', 3, 'below']
+				] as const)(
+					'draws a line at %s for a folder, and lights up no folder',
+					async (_name, index, edge) => {
+						const view = await renderOver(() => button('Mango'));
+
+						await view.rerender({ dragOver: { ...at(index, edge), dragged: FOLDERS } });
+
+						expect(treeLine()).toHaveAttribute('data-edge', edge);
+						expect(treeLine()!.closest('li')).toBe(treeRow('Mango'));
+						expect(lit()).toEqual([]);
+						expect(document.querySelector('[data-folder-tree]')).not.toHaveClass('ring-2');
+					}
+				);
+
+				it('means into the folder in the middle of a row, with no line', async () => {
+					const view = await renderOver(() => button('Mango'));
+
+					await view.rerender({ dragOver: { ...at(3, 'inside'), dragged: FOLDERS } });
+
+					expect(treeLine()).toBeNull();
+					expect(lit()).toEqual(['Mango']);
+				});
+
+				it('starts the line a level further in below a folder whose subfolders show', async () => {
+					const view = await renderOver(() => button('Zebra'));
+					await fireEvent.click(button('Show the subfolders of Zebra'));
+
+					await view.rerender({ dragOver: { ...at(1, 'below'), dragged: FOLDERS } });
+
+					expect(treeLine()!.closest('li')).toBe(treeRow('Zebra'));
+					expect(treeLine()!.style.left).toBe('12px');
+				});
+
+				it('starts the line at the level of the folder below a folder whose subfolders are folded', async () => {
+					const view = await renderOver(() => button('Zebra'));
+
+					await view.rerender({ dragOver: { ...at(1, 'below'), dragged: FOLDERS } });
+
+					expect(treeLine()!.style.left).toBe('0px');
+				});
+
+				it('sends loose files to All media, which lights up, and draws no line', async () => {
+					const view = await renderOver(() => button('Mango'));
+
+					await view.rerender({ dragOver: { ...at(3, 'above'), dragged: FILES } });
+
+					expect(treeLine()).toBeNull();
+					expect(lit()).toEqual(['All media']);
+				});
+
+				it('draws the line for the folder and lights up All media for the files that come with it', async () => {
+					const view = await renderOver(() => button('Mango'));
+
+					await view.rerender({ dragOver: { ...at(3, 'above'), dragged: BOTH } });
+
+					expect(treeLine()).not.toBeNull();
+					expect(lit()).toEqual(['All media']);
+				});
+
+				it('shows nothing at an edge while the host does not know what is dragged', async () => {
+					const view = await renderOver(() => button('Mango'));
+
+					await view.rerender({ dragOver: { ...at(3, 'above'), dragged: null } });
+
+					expect(treeLine()).toBeNull();
+					expect(lit()).toEqual([]);
+				});
+
+				it('shows no line over All media, which has no edges', async () => {
+					const view = await renderOver(() => button('All media'));
+
+					await view.rerender({ dragOver: { ...at(0, 'below'), dragged: FOLDERS } });
+
+					expect(treeLine()).toBeNull();
+					expect(lit()).toEqual(['All media']);
+				});
+
+				it('moves nothing in the window while the line shows', async () => {
+					const view = await renderOver(() => button('Mango'));
+					const snapshot = () => ({
+						rows: [...document.querySelectorAll('[data-folder-tree] > li')].map((entry) => [
+							entry,
+							entry.className,
+							entry.getAttribute('style')
+						]),
+						buttons: screen.getAllByRole('button').map((entry) => [entry, entry.className]),
+						list: songList().outerHTML,
+						status: document.querySelector('[data-library-status]')!.outerHTML
+					});
+					const before = snapshot();
+
+					await view.rerender({ dragOver: { ...at(3, 'above'), dragged: FOLDERS } });
+
+					const line = treeLine()!;
+					expect(line).toHaveClass('absolute', 'pointer-events-none');
+					expect(snapshot()).toEqual(before);
+					expect(rowNames()).toEqual(['All media', 'Zebra', 'Apple', 'Mango']);
+				});
+
+				it('takes the line away when the drag ends', async () => {
+					const view = await renderOver(() => button('Mango'));
+					await view.rerender({ dragOver: { ...at(3, 'above'), dragged: FOLDERS } });
+
+					await view.rerender({ dragOver: null });
+
+					expect(treeLine()).toBeNull();
+				});
+
+				it('shows no line in the tree of another Library window', async () => {
+					const view = await renderOver(() => button('Mango'));
+					const otherTree = document.createElement('ul');
+					otherTree.dataset.folderTree = '';
+					document.elementFromPoint = vi.fn(() => otherTree);
+
+					await view.rerender({ dragOver: { ...at(3, 'above'), dragged: FOLDERS } });
+
+					expect(treeLine()).toBeNull();
+				});
+
+				it('adds a dropped folder as a top level folder above the folder at the line', async () => {
+					const { host, dropFiles } = await renderOver(() => button('Mango'), {
+						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+							folders: [popFolder],
+							hasSubfolders: false,
+							files: [],
+							skipped: [],
+							clashes: []
+						}))
+					});
+
+					dropFiles({ paths: [popFolder, file], ...at(3, 'above') });
+
+					await vi.waitFor(() =>
+						expect(host.add).toHaveBeenCalledExactlyOnceWith({
+							paths: [popFolder, file],
+							folderId: 'all-media',
+							beforeEntryId: null,
+							keepSubfolders: false,
+							asFolders: true,
+							beforeFolderId: 'mango',
+							choices: []
+						})
+					);
+					expect(host.checkAdd).toHaveBeenCalledExactlyOnceWith('all-media', [popFolder, file]);
+				});
+
+				it('adds a dropped folder at the bottom of the top level from the bottom of the last folder', async () => {
+					const { host, dropFiles } = await renderOver(() => button('Mango'), {
+						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+							folders: [popFolder],
+							hasSubfolders: false,
+							files: [],
+							skipped: [],
+							clashes: []
+						}))
+					});
+
+					dropFiles({ paths: [popFolder], ...at(3, 'below') });
+
+					await vi.waitFor(() =>
+						expect(host.add).toHaveBeenCalledExactlyOnceWith(
+							expect.objectContaining({ folderId: 'all-media', beforeFolderId: null })
+						)
+					);
+				});
+
+				describe('at a line between subfolders', () => {
+					/** What the host says of the drop: the outermost folders and files, and what it refuses. */
+					const checkOf = (check: Partial<Awaited<ReturnType<LibraryHost['checkAdd']>>>) =>
+						vi.fn<LibraryHost['checkAdd']>(async () => ({
+							folders: [],
+							hasSubfolders: false,
+							files: [],
+							skipped: [],
+							clashes: [],
+							...check
+						}));
+
+					async function overAlpha(check: Parameters<typeof checkOf>[0]) {
+						const view = await renderOver(() => button('Alpha'), {
+							checkAdd: checkOf(check)
+						});
+						await fireEvent.click(button('Show the subfolders of Zebra'));
+						return view;
+					}
+
+					it('adds the folder to the folder they are in, above the subfolder at the line', async () => {
+						const { host, dropFiles } = await overAlpha({ folders: [popFolder] });
+
+						dropFiles({ paths: [popFolder], ...at(3, 'above') });
+
+						await vi.waitFor(() =>
+							expect(host.add).toHaveBeenCalledExactlyOnceWith({
+								paths: [popFolder],
+								folderId: 'zebra',
+								beforeEntryId: null,
+								keepSubfolders: false,
+								asFolders: true,
+								beforeFolderId: 'alpha',
+								choices: []
+							})
+						);
+						expect(host.checkAdd).toHaveBeenCalledExactlyOnceWith('zebra', [popFolder]);
+					});
+
+					it('sends the loose files that come with the folder to All media, not to the folder', async () => {
+						const { host, dropFiles } = await overAlpha({ folders: [popFolder], files: [file] });
+
+						dropFiles({ paths: [popFolder, file], ...at(3, 'above') });
+
+						await vi.waitFor(() => expect(host.add).toHaveBeenCalledTimes(2));
+						expect(host.add).toHaveBeenNthCalledWith(1, {
+							paths: [popFolder],
+							folderId: 'zebra',
+							beforeEntryId: null,
+							keepSubfolders: false,
+							asFolders: true,
+							beforeFolderId: 'alpha',
+							choices: []
+						});
+						expect(host.add).toHaveBeenNthCalledWith(2, {
+							paths: [file],
+							folderId: 'all-media',
+							beforeEntryId: null,
+							keepSubfolders: false,
+							asFolders: false,
+							beforeFolderId: null,
+							choices: []
+						});
+					});
+
+					it('takes a path inside a dropped folder in once, with the folder, not as a loose file', async () => {
+						const { host, dropFiles } = await overAlpha({
+							folders: [popFolder],
+							files: [file]
+						});
+
+						dropFiles({
+							paths: [popFolder, `${popFolder}/Live`, `${popFolder}/a.mp3`, file],
+							...at(3, 'above')
+						});
+
+						await vi.waitFor(() => expect(host.add).toHaveBeenCalledTimes(2));
+						expect(host.add).toHaveBeenNthCalledWith(
+							1,
+							expect.objectContaining({ paths: [popFolder], folderId: 'zebra' })
+						);
+						expect(host.add).toHaveBeenNthCalledWith(
+							2,
+							expect.objectContaining({ paths: [file], folderId: 'all-media' })
+						);
+					});
+
+					it('adds nothing to All media when every dropped path is in a dropped folder', async () => {
+						const { host, dropFiles } = await overAlpha({ folders: [popFolder] });
+
+						dropFiles({ paths: [popFolder, `${popFolder}/a.mp3`], ...at(3, 'above') });
+
+						await vi.waitFor(() => expect(host.add).toHaveBeenCalledOnce());
+						expect(host.add).toHaveBeenCalledWith(
+							expect.objectContaining({ paths: [popFolder], folderId: 'zebra' })
+						);
+					});
+
+					it('names a path the host refuses, which no add holds', async () => {
+						const { host, dropFiles } = await overAlpha({
+							folders: [popFolder],
+							skipped: [{ path: '/music/gone.mp3', reason: 'notFound' }]
+						});
+
+						dropFiles({ paths: [popFolder, '/music/gone.mp3'], ...at(3, 'above') });
+
+						await vi.waitFor(() =>
+							expect(messages()).toHaveTextContent('There is nothing at /music/gone.mp3.')
+						);
+						expect(host.add).toHaveBeenCalledExactlyOnceWith(
+							expect.objectContaining({ paths: [popFolder] })
+						);
+					});
+
+					it('sends loose files dropped alone on a line to All media', async () => {
+						const { host, dropFiles } = await overAlpha({ files: [file] });
+
+						dropFiles({ paths: [file], ...at(3, 'above') });
+
+						await vi.waitFor(() =>
+							expect(host.add).toHaveBeenCalledExactlyOnceWith({
+								paths: [file],
+								folderId: 'all-media',
+								beforeEntryId: null,
+								keepSubfolders: false,
+								asFolders: false,
+								beforeFolderId: null,
+								choices: []
+							})
+						);
+					});
+				});
+			});
+
+			describe('folders of the tree dragged to a line', () => {
+				const grabbed: Position = { x: 1, y: 1 };
+				const pointAt = (grabbedElement: () => Element, overElement: () => Element) => {
+					document.elementFromPoint = vi.fn((_x: number, y: number) =>
+						y === grabbed.y ? grabbedElement() : overElement()
+					);
+				};
+
+				/** Grabs the folder, and drags it to the part of a row. */
+				async function drag(
+					grab: string,
+					overButton: string,
+					over: Position,
+					options: { unfold?: string } = {}
+				) {
+					const view = renderLibrary({ folders: orderTree, startFolderId: 'mango' });
+					await row(/Help!/);
+					layOutTree();
+					if (options.unfold) {
+						await fireEvent.click(button(`Show the subfolders of ${options.unfold}`));
+					}
+					const pointer = dragBy('[data-folder-row]');
+					pointAt(
+						() => button(grab),
+						() => button(overButton)
+					);
+					pointer.start(grabbed);
+					pointer.move(over);
+					await tick();
+					return { ...view, pointer, over };
+				}
+
+				it('shows the line and moves the folder there, above the folder at the line', async () => {
+					const { host, pointer, over } = await drag('Mango', 'Zebra', at(1, 'above'));
+
+					expect(treeLine()!.closest('li')).toBe(treeRow('Zebra'));
+					expect(lit()).toEqual([]);
+					pointer.end(over);
+
+					expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('mango', null, 'zebra', 'refuse');
+				});
+
+				it('moves a folder to the bottom of its level from the bottom of the last folder', async () => {
+					const { host, pointer, over } = await drag('Apple', 'Mango', at(3, 'below'));
+
+					pointer.end(over);
+
+					expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('apple', null, null, 'refuse');
+				});
+
+				it('moves a folder to the first place of the subfolders of a folder that shows them', async () => {
+					const { host, pointer, over } = await drag('Mango', 'Zebra', at(1, 'below'), {
+						unfold: 'Zebra'
+					});
+
+					expect(treeLine()!.style.left).toBe('12px');
+					pointer.end(over);
+
+					expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith(
+						'mango',
+						'zebra',
+						'zulu',
+						'refuse'
+					);
+				});
+
+				it('keeps the middle of a row as "into this folder"', async () => {
+					const { host, pointer, over } = await drag('Mango', 'Apple', at(2, 'inside'));
+
+					expect(treeLine()).toBeNull();
+					expect(lit()).toEqual(['Apple']);
+					pointer.end(over);
+
+					expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('mango', 'apple', null, 'refuse');
+				});
+
+				it.each([
+					['above itself', 'Apple', 'Apple', 2, 'above'],
+					['below itself', 'Apple', 'Apple', 2, 'below'],
+					['above the folder after it', 'Apple', 'Mango', 3, 'above'],
+					['below the folder before it', 'Apple', 'Zebra', 1, 'below']
+				] as const)(
+					'shows no line and does nothing for a folder let go %s',
+					async (_name, grab, overButton, index, part) => {
+						const { host, pointer, over } = await drag(grab, overButton, at(index, part));
+
+						expect(treeLine()).toBeNull();
+						pointer.end(over);
+
+						expect(host.moveFolder).not.toHaveBeenCalled();
+					}
+				);
+
+				it('refuses a line inside the folder that is dragged', async () => {
+					const { host, pointer, over } = await drag('Zebra', 'Alpha', at(3, 'above'), {
+						unfold: 'Zebra'
+					});
+
+					expect(treeLine()).toBeNull();
+					pointer.end(over);
+
+					expect(host.moveFolder).not.toHaveBeenCalled();
+				});
+
+				it('moves a top level folder to the bottom of the top level from the empty part of the tree', async () => {
+					const { host, pointer } = await drag('Apple', 'Apple', at(2, 'inside'));
+					const tree = document.querySelector<HTMLElement>('[data-folder-tree]')!;
+					pointAt(
+						() => button('Apple'),
+						() => tree
+					);
+					pointer.move({ x: 1, y: 300 });
+					await tick();
+					expect(tree).toHaveClass('ring-2');
+					pointer.end({ x: 1, y: 300 });
+
+					expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('apple', null, null, 'refuse');
+				});
+
+				it('does nothing for the last top level folder let go on the empty part of the tree', async () => {
+					const { host, pointer } = await drag('Mango', 'Mango', at(3, 'inside'));
+					const tree = document.querySelector<HTMLElement>('[data-folder-tree]')!;
+					pointAt(
+						() => button('Mango'),
+						() => tree
+					);
+					pointer.move({ x: 1, y: 300 });
+					await tick();
+					expect(tree).not.toHaveClass('ring-2');
+					pointer.end({ x: 1, y: 300 });
+
+					expect(host.moveFolder).not.toHaveBeenCalled();
+				});
+
+				it('drags songs to the folder at the edge of its row, with no line', async () => {
+					const { host } = await renderOver(() => button('Mango'), {
+						startFolderId: 'apple'
+					});
+					const pointer = dragBy('[data-song-row]');
+					pointer.start(onRow(0));
+					pointer.move(at(3, 'above'));
+					await tick();
+
+					expect(treeLine()).toBeNull();
+					expect(lit()).toEqual(['Mango']);
+					pointer.end(at(3, 'above'));
+					await tick();
+
+					expect(host.moveTo).toHaveBeenCalledExactlyOnceWith('apple', [1], 'mango', null);
+				});
 			});
 		});
 
@@ -5336,6 +6056,8 @@ describe('Library', () => {
 						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 							folders: [popFolder],
 							hasSubfolders: false,
+							files: [],
+							skipped: [],
 							clashes: []
 						}))
 					});
@@ -5349,6 +6071,7 @@ describe('Library', () => {
 							beforeEntryId: null,
 							keepSubfolders: false,
 							asFolders: true,
+							beforeFolderId: null,
 							choices: []
 						})
 					);
@@ -5380,6 +6103,8 @@ describe('Library', () => {
 					checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 						folders: [popFolder],
 						hasSubfolders: false,
+						files: [],
+						skipped: [],
 						clashes: []
 					}))
 				});
@@ -5393,6 +6118,7 @@ describe('Library', () => {
 						beforeEntryId: null,
 						keepSubfolders: false,
 						asFolders: true,
+						beforeFolderId: null,
 						choices: []
 					})
 				);
@@ -5410,10 +6136,18 @@ describe('Library', () => {
 						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
 							folders: [showFolder],
 							hasSubfolders: true,
+							files: [],
+							skipped: [],
 							clashes: []
 						}))
 					});
-					const request = { paths: [showFolder], folderId, beforeEntryId: null, choices: [] };
+					const request = {
+						paths: [showFolder],
+						folderId,
+						beforeEntryId: null,
+						beforeFolderId: null,
+						choices: []
+					};
 
 					dropFiles({ paths: [showFolder], ...overTree });
 					await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('Add a folder'));
@@ -5448,7 +6182,12 @@ describe('Library', () => {
 			);
 
 			it('asks about a taken name also when the subfolders are not kept, and when there are none', async () => {
-				const check = { folders: [popFolder], clashes: [clash(popFolder, 'Pop')] };
+				const check = {
+					folders: [popFolder],
+					files: [],
+					skipped: [],
+					clashes: [clash(popFolder, 'Pop')]
+				};
 				const checkAdd = vi
 					.fn<LibraryHost['checkAdd']>()
 					.mockResolvedValueOnce({ ...check, hasSubfolders: false })
@@ -5468,6 +6207,7 @@ describe('Library', () => {
 				await fireEvent.click(inDialog('Merge'));
 				expect(host.add).toHaveBeenLastCalledWith({
 					...request,
+					beforeFolderId: null,
 					choices: [{ path: popFolder, choice: { kind: 'merge' } }]
 				});
 
@@ -5478,6 +6218,7 @@ describe('Library', () => {
 				await fireEvent.click(inDialog('Use "Pop (1)"'));
 				expect(host.add).toHaveBeenLastCalledWith({
 					...request,
+					beforeFolderId: null,
 					choices: [{ path: popFolder, choice: { kind: 'name', name: 'Pop (1)' } }]
 				});
 
@@ -5504,6 +6245,8 @@ describe('Library', () => {
 				const checkAdd = vi.fn<LibraryHost['checkAdd']>(async () => ({
 					folders: [popFolder],
 					hasSubfolders: false,
+					files: [],
+					skipped: [],
 					clashes: [clash(popFolder, 'Pop')]
 				}));
 				const { host, dropFiles } = await renderUnder(() => button('All media'), { checkAdd });
@@ -5512,6 +6255,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
+					beforeFolderId: null,
 					choices: []
 				};
 
@@ -5653,7 +6397,7 @@ describe('Library', () => {
 				expect(treeRow('Pop')).toHaveAttribute('data-highlighted');
 				pointer.end(over);
 
-				expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('show', 'pop', 'refuse');
+				expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('show', 'pop', null, 'refuse');
 			});
 
 			describe('the keys while a folder is dragged', () => {
@@ -5744,7 +6488,7 @@ describe('Library', () => {
 				expect(document.querySelector('[data-folder-tree]')).toHaveClass('ring-2');
 				pointer.end(over);
 
-				expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('jingles', null, 'refuse');
+				expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('jingles', null, null, 'refuse');
 			});
 
 			it('puts no song in a folder when it is let go on the "New folder" button', async () => {

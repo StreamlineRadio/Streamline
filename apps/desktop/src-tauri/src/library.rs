@@ -256,9 +256,8 @@ pub async fn library_check_add(
     let library = Arc::clone(&library);
     blocking(move || {
         let (paths, skipped) = checked_paths(paths);
-        let (folders, files): (Vec<String>, Vec<String>) = paths
-            .into_iter()
-            .partition(|path| Path::new(path).is_dir());
+        let (folders, files): (Vec<String>, Vec<String>) =
+            paths.into_iter().partition(|path| Path::new(path).is_dir());
         let clashes = library
             .folder_clashes(&folder_id, &folders)
             .map_err(db_error)?;

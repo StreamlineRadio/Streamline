@@ -7,7 +7,7 @@ import { RESIZE_MARGIN } from './geometry';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { WindowGestures } from './interact-window';
 import WindowManager from './WindowManager.svelte';
-import type { WindowSettings } from './window-settings';
+import type { WindowSaves, WindowSettings } from './window-settings';
 
 const { layoutActive, layoutUpdateInstance, settingsSet, gesturesByElement } = vi.hoisted(() => ({
 	layoutActive: vi.fn(),
@@ -241,6 +241,40 @@ describe('WindowManager', () => {
 			render(WindowManager, { content });
 
 			expect(await screen.findByText('content of queue')).toBeInTheDocument();
+		});
+
+		it('lets the content save what its window shows, and a setting all windows of its module share', async () => {
+			activeLayout(instance('a', { moduleId: 'library', settingsJson: '{"sort":"title"}' }));
+			const content = createRawSnippet(
+				(
+					_moduleWindow: () => ModuleInstance,
+					_inFocus: () => boolean,
+					saves: () => WindowSaves
+				) => ({
+					render: () => '<div><button>Open Pop</button><button>Stop asking</button></div>',
+					setup: (element) => {
+						const [open, stop] = element.querySelectorAll('button');
+						open.addEventListener('click', () => saves().saveSettings({ folderId: 'pop' }));
+						stop.addEventListener('click', () =>
+							saves().saveSingletonSetting('library.askBeforeRemovingFromFolder', false)
+						);
+					}
+				})
+			);
+			render(WindowManager, { content });
+
+			await fireEvent.click(await screen.findByRole('button', { name: 'Open Pop' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Stop asking' }));
+
+			await waitFor(() =>
+				expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('a', {
+					settingsJson: '{"sort":"title","folderId":"pop"}'
+				})
+			);
+			expect(settingsSet).toHaveBeenCalledExactlyOnceWith(
+				'library.askBeforeRemovingFromFolder',
+				false
+			);
 		});
 	});
 

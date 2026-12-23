@@ -3,7 +3,12 @@ import { readLibrary } from './library-state';
 
 describe('readLibrary', () => {
 	it('is empty until the host has published the library', () => {
-		expect(readLibrary(undefined)).toEqual({ revision: 0, imports: [], undoSortFolderId: null });
+		expect(readLibrary(undefined)).toEqual({
+			revision: 0,
+			imports: [],
+			undoSortFolderId: null,
+			folders: undefined
+		});
 	});
 
 	it('reads the revision and the adds in the order they run', () => {
@@ -18,6 +23,7 @@ describe('readLibrary', () => {
 		expect(state).toEqual({
 			revision: 3,
 			undoSortFolderId: null,
+			folders: [],
 			imports: [
 				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1, unreadable: ['/music/a'] },
 				{ id: 5, state: 'waiting', total: null, done: 0, alreadyThere: 0, unreadable: [] }
@@ -65,5 +71,29 @@ describe('readLibrary', () => {
 		expect(
 			readLibrary({ imports: [{ id: 1, state: 'adding', unreadable: 'x' }] }).imports[0].unreadable
 		).toEqual([]);
+	});
+
+	it('reads the folder tree, and leaves out what is no folder', () => {
+		const { folders } = readLibrary({
+			folders: [
+				{
+					id: 'show',
+					name: 'Show',
+					children: [{ id: 'jingles', name: 'Jingles', children: [] }, { id: 3 }, 'x']
+				},
+				{ id: 'pop', name: 'Pop' },
+				null
+			]
+		});
+
+		expect(folders).toEqual([
+			{
+				id: 'show',
+				name: 'Show',
+				children: [{ id: 'jingles', name: 'Jingles', children: [] }]
+			},
+			{ id: 'pop', name: 'Pop', children: [] }
+		]);
+		expect(readLibrary({ folders: 'x' }).folders).toEqual([]);
 	});
 });

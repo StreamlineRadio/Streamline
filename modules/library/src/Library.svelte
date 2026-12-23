@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
 	import { on } from 'svelte/events';
+	import { SvelteSet } from 'svelte/reactivity';
 	import {
 		faCircleExclamation,
 		faEllipsisVertical,
@@ -8,29 +9,45 @@
 		faFolderPlus
 	} from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
-	import { ContextMenu, IconButton, Modal, SongRow, type MenuItem } from '@streamline/components';
+	import { ContextMenu, IconButton, SongRow, type MenuItem } from '@streamline/components';
 	import { ROW_HEIGHT, edgeSpeed, isNoMove, lineAt } from './drop-spot';
 	import { formatDuration } from './duration';
+	import { isInside as isFolderInside, listFolders, type FolderNode } from './folder-tree';
+	import FolderNameDialog from './FolderNameDialog.svelte';
+	import FolderTree from './FolderTree.svelte';
 	import { ImportTracker, type FinishedImport } from './import-tracker';
 	import { ItemPages, PAGE_SIZE } from './item-pages.svelte';
 	import Messages from './Messages.svelte';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
+	import Question from './Question.svelte';
 	import { dragRows, type RowDragHandlers } from './reorder-drag';
 	import { Selection } from './selection.svelte';
-	import type {
-		Dropped,
-		ImportProgress,
-		LibraryHost,
-		LibraryItem,
-		Notice,
-		Position,
-		SortDirection,
-		SortField
+	import {
+		addSongDropTarget,
+		songDropTargetAt,
+		type Landing,
+		type SongDropTarget
+	} from './song-drop-targets';
+	import {
+		ALL_MEDIA,
+		type DragOver,
+		type Dropped,
+		type FolderChoice,
+		type FolderClash,
+		type ImportProgress,
+		type LibraryHost,
+		type LibraryItem,
+		type Notice,
+		type Position,
+		type SortDirection,
+		type SortField
 	} from './types';
 	import {
 		addErrorTexts,
 		changeErrorText,
+		folderErrorText,
+		freeName,
 		loadErrorText,
 		skippedTexts,
 		unreadableText
@@ -41,10 +58,16 @@
 		revision: number;
 		/** The adds that run or wait. */
 		imports: ImportProgress[];
-		/** The last sort of the list can be undone. */
-		canUndoSort: boolean;
+		/** The list whose last sort can be undone, if there is one. */
+		undoSortFolderId: string | null;
+		/** The folder tree without All media. `undefined` until the host has it. */
+		folders: FolderNode[] | undefined;
+		/** "Remove from this folder" asks first. */
+		askBeforeRemoving: boolean;
+		/** The folder the window opens on. One that is not there opens All media. */
+		startFolderId: string;
 		/** Where files from the file manager are while they are dragged over the app, if they are. */
-		dragOver: Position | null;
+		dragOver: DragOver | null;
 		/**
 		 * The user works in this window, also in its title bar, a menu or a dialog of it. The keys for
 		 * the selection then work wherever the focus is, so a host with more windows has to say this.
@@ -53,7 +76,17 @@
 		host: LibraryHost;
 	}
 
-	const { revision, imports, canUndoSort, dragOver, inFocus = true, host }: Props = $props();
+	const {
+		revision,
+		imports,
+		undoSortFolderId,
+		folders,
+		askBeforeRemoving,
+		startFolderId,
+		dragOver,
+		inFocus = true,
+		host
+	}: Props = $props();
 
 	/** Rows drawn above and below the ones in view, so a scroll shows no gaps before the rows fill in. */
 	const OVERSCAN = 5;
@@ -61,36 +94,82 @@
 	const EVERY_ENTRY = 2 ** 32 - 1;
 	/** How often a move looks again at the list after waiting for the host, as the list may change while it waits. */
 	const MOVE_ATTEMPTS = 3;
-	/** The keys that scroll the list or press a row, which do nothing while songs are dragged. */
-	const KEYS_PAUSED_BY_DRAG = ['ArrowDown', 'ArrowUp', 'PageUp', 'PageDown', 'Home', 'End', ' '];
+	/** The keys that go through the folder tree: up and down by folder, right and left in and out. */
+	const FOLDER_ARROWS = ['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft'];
+	/** The keys that scroll the list, go through the folder tree or press a row, which do nothing while songs are dragged. */
+	const KEYS_PAUSED_BY_DRAG = [...FOLDER_ARROWS, 'PageUp', 'PageDown', 'Home', 'End', ' '];
 
-	/** The fields "Sort all" sorts by, in the order of the menu. In All media both dates are one, so it has one "Date added". */
+	/** The fields "Sort all" sorts by, in the order of the menu, that every list has. */
 	const SORT_FIELDS: { field: SortField; label: () => string }[] = [
 		{ field: 'title', label: () => m.library_sort_title() },
 		{ field: 'artist', label: () => m.library_sort_artist() },
 		{ field: 'album', label: () => m.library_sort_album() },
 		{ field: 'length', label: () => m.library_sort_length() },
-		{ field: 'fileName', label: () => m.library_sort_file_name() },
+		{ field: 'fileName', label: () => m.library_sort_file_name() }
+	];
+	/** In All media both dates are one, so it has one "Date added". A folder has both. */
+	const ALL_MEDIA_DATES: typeof SORT_FIELDS = [
 		{ field: 'dateAddedToLibrary', label: () => m.library_sort_date_added() }
+	];
+	const FOLDER_DATES: typeof SORT_FIELDS = [
+		{ field: 'dateAddedToList', label: () => m.library_sort_date_added_to_list() },
+		{ field: 'dateAddedToLibrary', label: () => m.library_sort_date_added_to_library() }
 	];
 	/** A selected song and the row it is in. */
 	type SelectedRow = { index: number; entryId: number };
 
-	/** Where files dropped now would land: at a line of the list, or at the bottom of it. */
-	type Target = { kind: 'line'; line: number; beforeEntryId: number | null } | { kind: 'outline' };
+	/**
+	 * Where what is dragged now would land: at a line of a list, at the bottom of a list (the list
+	 * gets an outline), at the bottom of a folder in the tree (the folder lights up), or on the
+	 * empty part of the tree column, "New folder" included. There, folders become top-level folders
+	 * (the tree gets an outline) and loose files go to All media (which lights up).
+	 */
+	type Target =
+		| { kind: 'line'; folderId: string; line: number; beforeEntryId: number | null }
+		| { kind: 'outline'; folderId: string }
+		| { kind: 'folder'; folderId: string }
+		| { kind: 'topLevel'; folderId: typeof ALL_MEDIA };
 
-	const pages = new ItemPages((text, offset) => host.page(text, offset));
+	/** A question in a dialog, with the buttons that answer it. */
+	type Asking = {
+		title: string;
+		text: string;
+		note?: string;
+		checkboxLabel?: string;
+		answers: { label: string; destructive?: boolean; onselect: (checked: boolean) => void }[];
+		oncancel: () => void;
+	};
+
+	/** The dialog that names a new folder or renames one. */
+	type NameDialog = {
+		parentId: string | null;
+		/** The folder that is renamed. A new folder has none. */
+		folderId?: string;
+		name: string;
+		error: { text: string; newName?: string } | null;
+	};
+
+	const pages = new ItemPages((text, offset) => host.page(shownFolderId, text, offset));
 	const tracker = new ImportTracker(showFinished, showUnreadable);
 	const selection = new Selection();
 	const numbers = new Intl.NumberFormat(getLocale());
 
 	let searchText = $state('');
+	/** The folder the user opened last. */
+	let chosenFolderId = $state(untrack(() => startFolderId));
+	/** What the search looks through while a folder is open. */
+	let searchScope = $state<'list' | 'library'>('list');
+	/** The folders whose subfolders show in the tree. */
+	const expanded = new SvelteSet<string>();
+	let asking = $state<Asking>();
+	let nameDialog = $state<NameDialog>();
 	/** What the last thing the user did said, until they dismiss it or do the next thing. */
 	let messages = $state<Notice[]>([]);
 	let nextNoticeId = 0;
 	let isPicking = $state(false);
 	let root = $state<HTMLElement>();
 	let listElement = $state<HTMLElement>();
+	let folderTree = $state<FolderTree>();
 	let scrollTop = $state(0);
 	let listHeight = $state(0);
 	let shownRevision = untrack(() => revision);
@@ -100,10 +179,16 @@
 	let menuOpener: Element | null = null;
 	/** The menu was open when the pointer went down on its button, which closed it. */
 	let menuWasOpenAtPress = false;
-	/** The entries the user is asked about removing. */
-	let removing = $state<number[]>();
-	/** The songs that are dragged, as selected when the drag started, and where the pointer is. */
-	let dragging = $state.raw<{ at: Position; entryIds: number[] }>();
+	/** The songs that are dragged from this window, as selected when the drag started, from which list, and where the pointer is. */
+	let dragging = $state.raw<{ at: Position; entryIds: number[]; fromFolderId: string }>();
+	/** Songs dragged from another Library window over this one. */
+	let draggedIn = $state<{ at: Position; fromFolderId: string }>();
+	/** The other Library window the songs dragged from this one are over. */
+	let hoveredWindow: SongDropTarget | undefined;
+	/** The folder that is dragged in the tree, and where the pointer is. */
+	let folderDragging = $state<{ folderId: string; at: Position }>();
+	/** The menu of a folder in the tree, or of All media there. */
+	let folderMenu = $state<{ at: Position; folderId: string }>();
 	/** The click that ends a drag is not a click on a row. */
 	let ignoreClick = false;
 	/** A move with the keys is on its way. A key held down must not start the next from rows that have not moved yet. */
@@ -116,8 +201,21 @@
 	 */
 	let inputCount = 0;
 
+	const listed = $derived(listFolders(folders ?? []));
+	/** A folder that went, such as one that was deleted, leaves All media open. */
+	const openFolderId = $derived(
+		folders === undefined || listed.some((folder) => folder.id === chosenFolderId)
+			? chosenFolderId
+			: ALL_MEDIA
+	);
+	const openFolder = $derived(listed.find((folder) => folder.id === openFolderId));
 	const total = $derived(pages.total ?? 0);
 	const hasSearchText = $derived(searchText.trim() !== '');
+	/** The list the rows are of: the open one, or All media for a search of the whole library. */
+	const shownFolderId = $derived(
+		hasSearchText && searchScope === 'library' ? ALL_MEDIA : openFolderId
+	);
+	const canUndoSort = $derived(undoSortFolderId !== null && undoSortFolderId === shownFolderId);
 	const firstRow = $derived(Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN));
 	const lastRowInView = $derived(Math.ceil((scrollTop + listHeight) / ROW_HEIGHT) + OVERSCAN);
 	const rows = $derived(
@@ -170,12 +268,16 @@
 			: listStatus
 	);
 	const menuItems = $derived.by<MenuItem[]>(() => {
+		const sortFields = [
+			...SORT_FIELDS,
+			...(shownFolderId === ALL_MEDIA ? ALL_MEDIA_DATES : FOLDER_DATES)
+		];
 		const listItems: MenuItem[] = [
 			{ label: m.library_select_all(), disabled: total === 0, onselect: selectAll },
 			{
 				label: m.library_sort_all(),
 				disabled: total === 0 || hasSearchText,
-				items: SORT_FIELDS.map(({ field, label }) => ({
+				items: sortFields.map(({ field, label }) => ({
 					label: label(),
 					items: [
 						{ label: m.library_sort_ascending(), onselect: () => sort(field, 'ascending') },
@@ -185,19 +287,96 @@
 			}
 		];
 		if (!menu?.ofRow) return listItems;
+		const inFolder = shownFolderId !== ALL_MEDIA;
+		const folderTargets = (add: boolean): MenuItem => {
+			const targets = listed.filter((folder) => add || folder.id !== shownFolderId);
+			return {
+				label: add ? m.library_add_to_folder() : m.library_move_to_folder(),
+				disabled: targets.length === 0,
+				items:
+					targets.length === 0
+						? undefined
+						: targets.map((folder) => ({
+								label: folder.path,
+								onselect: () => sendSelected(folder.id, add)
+							}))
+			};
+		};
 		return [
-			{ label: m.library_remove(), destructive: true, onselect: askToRemove },
+			...(inFolder ? [folderTargets(false)] : []),
+			folderTargets(true),
+			...(inFolder
+				? [{ label: m.library_remove_from_folder(), onselect: askToRemoveFromFolder }]
+				: []),
+			{ label: m.library_remove(), destructive: true, onselect: askToRemoveFromLibrary },
 			{ ...listItems[0], separator: true },
 			...listItems.slice(1)
 		];
 	});
 
-	/** Where the files from the file manager or the songs of the list are dragged now, if they are. */
-	const pointer = $derived(dragging?.at ?? dragOver);
+	const folderMenuItems = $derived.by<MenuItem[]>(() => {
+		const folderId = folderMenu?.folderId;
+		const folder = listed.find((candidate) => candidate.id === folderId);
+		const newFolder: MenuItem = {
+			label: m.library_new_folder(),
+			onselect: () => askForNewFolder(folder?.id ?? null)
+		};
+		if (!folder) return [newFolder];
+		const parents = [
+			...(folder.parentId === null ? [] : [{ id: null, label: m.library_top_level() }]),
+			...listed
+				.filter(
+					(candidate) =>
+						candidate.id !== folder.parentId &&
+						!isFolderInside(folders ?? [], candidate.id, folder.id)
+				)
+				.map((candidate) => ({ id: candidate.id, label: candidate.path }))
+		];
+		return [
+			newFolder,
+			{ label: m.library_rename(), onselect: () => askForNewName(folder.id) },
+			{
+				label: m.library_move_folder_to(),
+				disabled: parents.length === 0,
+				items:
+					parents.length === 0
+						? undefined
+						: parents.map((parent) => ({
+								label: parent.label,
+								onselect: () => moveFolder(folder.id, parent.id)
+							}))
+			},
+			{
+				label: m.library_delete(),
+				destructive: true,
+				separator: true,
+				onselect: () => askToDeleteFolder(folder.id)
+			}
+		];
+	});
+
+	/** Where the files from the file manager or the songs of a list are dragged now, if they are. */
+	const pointer = $derived(dragging?.at ?? draggedIn?.at ?? dragOver);
+	/** The list the dragged songs are from. `undefined` for files from the file manager. */
+	const songsFrom = $derived(dragging?.fromFolderId ?? draggedIn?.fromFolderId);
 	const target = $derived.by<Target | null>(() => {
 		void scrollTop;
-		return pointer ? targetAt(pointer) : null;
+		return pointer ? targetAt(pointer, songsFrom) : null;
 	});
+	/** Where the folder dragged in the tree would go: into a folder, or to the top level for `null`. */
+	const folderTarget = $derived(
+		folderDragging ? folderTargetAt(folderDragging.at, folderDragging.folderId) : undefined
+	);
+	const highlightedFolderId = $derived.by(() => {
+		if (folderTarget) return folderTarget.parentId;
+		if (target?.kind === 'topLevel') return dragOver?.dragged?.files ? ALL_MEDIA : null;
+		return target?.kind === 'folder' ? target.folderId : null;
+	});
+	const isTopLevelTarget = $derived(
+		folderTarget
+			? folderTarget.parentId === null
+			: target?.kind === 'topLevel' && dragOver?.dragged?.folders === true
+	);
 	const scrollSpeed = $derived.by(() => {
 		if (!pointer || !listElement || target === null) return 0;
 		const rect = listElement.getBoundingClientRect();
@@ -220,8 +399,31 @@
 		untrack(() => pages.refresh());
 	});
 
+	// Another list shows, such as another folder: its rows are not those of the list before.
+	let listedFolderId = untrack(() => shownFolderId);
+	$effect(() => {
+		const folderId = shownFolderId;
+		if (folderId === listedFolderId) return;
+		listedFolderId = folderId;
+		untrack(() => {
+			selection.clear();
+			pages.reopen();
+			if (listElement) listElement.scrollTop = 0;
+			scrollTop = 0;
+		});
+	});
+
 	$effect(() => host.onImports((current) => tracker.update(current)));
 	$effect(() => host.onDrop(handleDrop));
+
+	const asDropTarget: SongDropTarget = {
+		holds: (element) => root?.contains(element) ?? false,
+		hover(at, fromFolderId) {
+			draggedIn = at ? { at, fromFolderId } : undefined;
+			return at ? landingOf(targetAt(at, fromFolderId)) : null;
+		}
+	};
+	$effect(() => addSongDropTarget(asDropTarget));
 
 	$effect(() => {
 		const element = listElement;
@@ -243,10 +445,17 @@
 	}
 
 	function search() {
+		listedFolderId = shownFolderId;
 		selection.clear();
 		pages.search(searchText);
 		if (listElement) listElement.scrollTop = 0;
 		scrollTop = 0;
+	}
+
+	function openFolderAt(folderId: string) {
+		if (folderId === openFolderId) return;
+		chosenFolderId = folderId;
+		host.saveOpenFolder(folderId);
 	}
 
 	const isInside = (position: Position, rect: DOMRect) =>
@@ -255,16 +464,57 @@
 		position.y >= rect.top &&
 		position.y < rect.bottom;
 
-	/** What dropping files at `position` does, or `null` when it is not over this window. */
-	function targetAt(position: Position): Target | null {
+	/**
+	 * What dropping at `position` does, or `null` when nothing lands there or it is not over this
+	 * window. `songsFrom` is the list of dragged songs, and `undefined` for files from the file manager.
+	 * Songs are in All media already, so they never land there from a folder.
+	 */
+	function targetAt(position: Position, songsFrom: string | undefined): Target | null {
 		const under = document.elementFromPoint(position.x, position.y);
 		if (!root || !listElement || !under || !root.contains(under)) return null;
+		const treeRow = under.closest<HTMLElement>('[data-folder-tree] [data-folder-id]');
+		if (treeRow) {
+			const folderId = treeRow.dataset.folderId ?? ALL_MEDIA;
+			const isRefused =
+				songsFrom !== undefined && (folderId === ALL_MEDIA || folderId === songsFrom);
+			return isRefused ? null : { kind: 'folder', folderId };
+		}
+		if (songsFrom === undefined && under.closest('[data-folder-column]')) {
+			return { kind: 'topLevel', folderId: ALL_MEDIA };
+		}
+		if (songsFrom !== undefined && songsFrom !== ALL_MEDIA && openFolderId === ALL_MEDIA) {
+			return null;
+		}
 		const rect = listElement.getBoundingClientRect();
-		if (hasSearchText || !isInside(position, rect)) return { kind: 'outline' };
+		const isOverList = isInside(position, rect);
+		if (songsFrom !== undefined && !isOverList) return null;
+		if (hasSearchText || !isOverList) return { kind: 'outline', folderId: openFolderId };
 		const line = lineAt(position.y, rect.top, listElement.scrollTop, total);
 		const itemBelow = line < total ? pages.itemAt(line) : undefined;
-		if (line < total && !itemBelow) return { kind: 'outline' };
-		return { kind: 'line', line, beforeEntryId: itemBelow?.entryId ?? null };
+		if (line < total && !itemBelow) return { kind: 'outline', folderId: openFolderId };
+		return {
+			kind: 'line',
+			folderId: openFolderId,
+			line,
+			beforeEntryId: itemBelow?.entryId ?? null
+		};
+	}
+
+	function landingOf(spot: Target | null): Landing | null {
+		if (!spot) return null;
+		return { folderId: spot.folderId, line: spot.kind === 'line' ? spot.line : null };
+	}
+
+	/** Where the folder would go if it were let go at `position`, or nothing when it can't go there. */
+	function folderTargetAt(position: Position, folderId: string) {
+		const column = root?.querySelector('[data-folder-column]');
+		const under = document.elementFromPoint(position.x, position.y);
+		if (!column || !under || !column.contains(under)) return undefined;
+		const parentId = under.closest<HTMLElement>('[data-folder-id]')?.dataset.folderId ?? null;
+		const folder = listed.find((candidate) => candidate.id === folderId);
+		if (parentId === ALL_MEDIA || folder?.parentId === parentId) return undefined;
+		if (parentId !== null && isFolderInside(folders ?? [], parentId, folderId)) return undefined;
+		return { parentId };
 	}
 
 	function say(texts: string[], isError: boolean) {
@@ -272,10 +522,12 @@
 	}
 
 	function handleDrop({ paths, x, y }: Dropped) {
-		const spot = targetAt({ x, y });
+		const spot = targetAt({ x, y }, undefined);
 		if (!spot || paths.length === 0) return;
 		messages = [];
-		void add(paths, spot.kind === 'line' ? spot.beforeEntryId : null);
+		const asFolders =
+			spot.kind === 'topLevel' || (spot.kind === 'folder' && spot.folderId !== ALL_MEDIA);
+		void add(paths, spot.folderId, spot.kind === 'line' ? spot.beforeEntryId : null, asFolders);
 	}
 
 	async function pickAndAdd(pick: () => Promise<string[]>) {
@@ -290,14 +542,118 @@
 		} finally {
 			isPicking = false;
 		}
-		if (paths.length > 0) await add(paths, null);
+		if (paths.length > 0) await add(paths, openFolderId, null);
 	}
 
-	const add = (paths: string[], beforeEntryId: number | null) =>
-		host
-			.add(paths, beforeEntryId)
+	/** Shows the question, and answers with the value of the button and the checkbox, or `null` for "Cancel". */
+	function ask<Value>(
+		question: Omit<Asking, 'answers' | 'oncancel'> & {
+			answers: { label: string; destructive?: boolean; value: Value }[];
+		}
+	): Promise<{ value: Value; checked: boolean } | null> {
+		return new Promise((resolve) => {
+			const answer = (given: { value: Value; checked: boolean } | null) => {
+				asking = undefined;
+				resolve(given);
+			};
+			asking = {
+				...question,
+				answers: question.answers.map(({ label, destructive, value }) => ({
+					label,
+					destructive,
+					onselect: (checked) => answer({ value, checked })
+				})),
+				oncancel: () => answer(null)
+			};
+		});
+	}
+
+	/** "Merge", or the free numbered name. `others` is how many clashes wait after this one. */
+	const askAboutClash = (clash: Omit<FolderClash, 'path'>, others = 0) =>
+		ask<'merge' | 'number'>({
+			title: m.library_name_taken_title(),
+			text: clash.canMerge
+				? m.library_name_taken({ name: clash.name })
+				: m.library_name_of_all_media(),
+			note: clash.canMerge ? m.library_merge_note() : undefined,
+			checkboxLabel: others > 0 ? m.library_for_the_others() : undefined,
+			answers: [
+				...(clash.canMerge ? [{ label: m.library_merge(), value: 'merge' as const }] : []),
+				{ label: m.library_use_name({ name: clash.newName }), value: 'number' as const }
+			]
+		});
+
+	/** The answer for each clash, one by one, or `null` when the user cancels. */
+	async function chooseForClashes(clashes: FolderClash[]) {
+		const choices: { path: string; choice: FolderChoice }[] = [];
+		let forTheRest: 'merge' | 'number' | undefined;
+		for (const [index, clash] of clashes.entries()) {
+			let chosen = forTheRest;
+			if (!chosen) {
+				const answer = await askAboutClash(clash, clashes.length - index - 1);
+				if (!answer) return null;
+				chosen = answer.value;
+				if (answer.checked) forTheRest = chosen;
+			}
+			choices.push({
+				path: clash.path,
+				choice:
+					chosen === 'merge' && clash.canMerge
+						? { kind: 'merge' }
+						: { kind: 'name', name: clash.newName }
+			});
+		}
+		return choices;
+	}
+
+	/**
+	 * Adds the paths to the list, at the line above the entry or at the bottom. Folders ask first
+	 * whether their subfolders become folders, and then about each name that is taken. The spot
+	 * belongs to the entry, so it holds while the questions are open. With `asFolders` each folder
+	 * becomes a folder in the list whatever the answer, so it only asks when there are subfolders.
+	 */
+	async function add(
+		paths: string[],
+		folderId: string,
+		beforeEntryId: number | null,
+		asFolders = false
+	) {
+		let check;
+		try {
+			check = await host.checkAdd(folderId, paths);
+		} catch (err) {
+			say(addErrorTexts(err), true);
+			return;
+		}
+		let keepSubfolders = false;
+		if (asFolders ? check.hasSubfolders : check.folders.length > 0) {
+			const folderCount = check.folders.length;
+			const count = { count: folderCount, total: numbers.format(folderCount) };
+			const list = listed.find((folder) => folder.id === folderId)?.name ?? m.library_all_media();
+			let text = m.library_add_folders_question({ ...count, list });
+			if (asFolders) {
+				text =
+					folderId === ALL_MEDIA
+						? m.library_add_folders_top_level_question(count)
+						: m.library_add_folders_into_question({ ...count, folder: list });
+			}
+			const answer = await ask({
+				title: m.library_add_folders_title(count),
+				text,
+				note: asFolders ? m.library_keep_subfolders_note() : undefined,
+				checkboxLabel: m.library_keep_subfolders(),
+				answers: [{ label: m.library_add(), value: 'add' }]
+			});
+			if (!answer) return;
+			keepSubfolders = answer.checked;
+		}
+		const choices = asFolders || keepSubfolders ? await chooseForClashes(check.clashes) : [];
+		if (!choices) return;
+		await host
+			.add({ paths, folderId, beforeEntryId, keepSubfolders, asFolders, choices })
 			.then((skipped) => say(skippedTexts(skipped), true))
 			.catch((err) => say(addErrorTexts(err), true));
+	}
 
 	function stop(importId: number) {
 		tracker.stopped(importId);
@@ -346,7 +702,7 @@
 		const known = knownEntryIds(first, last);
 		if (known) return known;
 		try {
-			return await host.entryIds(searchText, first, last - first + 1);
+			return await host.entryIds(shownFolderId, searchText, first, last - first + 1);
 		} catch (err) {
 			console.warn('cannot select the songs', err);
 			say([changeErrorText(err, m.library_select_failed())], true);
@@ -489,23 +845,43 @@
 		if (focusedItem) startMove(event, focusedItem.entryId, step);
 	}
 
+	/**
+	 * Goes one row up or down in the folder tree from the row that has the focus. Right unfolds the
+	 * folder or goes in to its first subfolder, and Left folds it or goes out to the folder that holds
+	 * it. With Shift, Ctrl, Cmd or Alt it does nothing. WebKit would scroll the tree for those, past
+	 * the row that has the focus, so they are stopped too.
+	 */
+	function handleFolderArrow(event: KeyboardEvent) {
+		if (!FOLDER_ARROWS.includes(event.key)) return;
+		const row = (event.target as Element).closest<HTMLElement>('[data-folder-id]');
+		if (!row) return;
+		event.preventDefault();
+		if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+		if (event.key === 'ArrowRight') folderTree?.goIn(row);
+		else if (event.key === 'ArrowLeft') folderTree?.goOut(row);
+		else folderTree?.openBeside(row, event.key === 'ArrowDown' ? 1 : -1);
+	}
+
 	const isInList = (target: EventTarget | null) =>
 		target instanceof Node && listElement !== undefined && listElement.contains(target);
 
 	/**
 	 * The keys for the selection, the arrows and Ctrl+Z work wherever the focus is while this is the
 	 * window in focus: a press on a plain part of it, such as the title bar, leaves nothing in it with
-	 * the focus. A song that has the focus takes its own arrow keys. A text field keeps its keys, and
-	 * nothing gets through an open menu or dialog, or while songs are dragged.
+	 * the focus. A song that has the focus takes its own arrow keys. In the folder tree they go through
+	 * the folders and never through the songs. A text field and the "Search in" list keep their keys,
+	 * and nothing gets through an open menu or dialog, or while songs or a folder are dragged.
 	 */
 	function handleWindowKeydown(event: KeyboardEvent) {
 		// Escape closes the menu before it gets here, so the menu it came from counts too.
 		const isInFieldOrMenu =
-			event.target instanceof Element && event.target.closest('input, textarea, [role="menu"]');
+			event.target instanceof Element &&
+			event.target.closest('input, textarea, select, [role="menu"]');
+		const isInFolders = event.target instanceof Element && event.target.closest('nav') !== null;
 		const isMenuOrDialogOpen =
 			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
 		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
-		if (dragging) {
+		if (dragging || folderDragging) {
 			if (KEYS_PAUSED_BY_DRAG.includes(event.key)) event.preventDefault();
 			return;
 		}
@@ -521,6 +897,8 @@
 			void undoSort();
 		} else if (event.key === 'Escape') {
 			selection.clear();
+		} else if (isInFolders) {
+			handleFolderArrow(event);
 		} else if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
 			event.preventDefault();
 			void moveSelectionByOne(event.key === 'ArrowDown' ? 1 : -1);
@@ -558,50 +936,230 @@
 	}
 
 	function giveBackFocus() {
-		if (menuOpener?.isConnected && menuOpener instanceof HTMLElement) menuOpener.focus();
+		if (!(menuOpener instanceof HTMLElement)) return;
+		if (menuOpener.isConnected) menuOpener.focus();
+		else if (menuOpener.matches('[data-folder-row]')) folderTree?.takeLostFocus();
 	}
 
 	async function sort(field: SortField, direction: SortDirection) {
 		messages = [];
-		await host.sort(field, direction).catch((err) => {
+		await host.sort(shownFolderId, field, direction).catch((err) => {
 			say([changeErrorText(err, m.library_sort_failed())], true);
 		});
 	}
 
 	async function undoSort() {
 		messages = [];
-		await host.undoSort().catch((err) => {
+		await host.undoSort(shownFolderId).catch((err) => {
 			say([changeErrorText(err, m.library_undo_failed())], true);
 		});
 	}
 
-	function askToRemove() {
-		removing = selection.ids;
-	}
-
-	function cancelRemoving() {
-		removing = undefined;
-		giveBackFocus();
-	}
-
-	async function confirmRemoving() {
-		const entryIds = removing;
-		removing = undefined;
-		if (!entryIds) return;
-		messages = [];
-		try {
-			await host.remove(entryIds);
-			selection.clear();
-		} catch (err) {
-			say([changeErrorText(err, m.library_remove_failed())], true);
+	/** Takes the selected songs out of the library, in a folder as well as in All media. */
+	async function askToRemoveFromLibrary() {
+		const folderId = shownFolderId;
+		const entryIds = selection.ids;
+		const count = entryIds.length;
+		const answer = await ask({
+			title: m.library_remove(),
+			text: m.library_remove_question({ count, total: numbers.format(count) }),
+			note: m.library_remove_note(),
+			answers: [{ label: m.library_remove(), destructive: true, value: true }]
+		});
+		if (answer) {
+			messages = [];
+			try {
+				await (folderId === ALL_MEDIA
+					? host.remove(ALL_MEDIA, entryIds)
+					: host.removeFromLibrary(folderId, entryIds));
+				selection.clear();
+			} catch (err) {
+				say([changeErrorText(err, m.library_remove_failed())], true);
+			}
 		}
 		giveBackFocus();
+	}
+
+	/** Takes the selected songs out of the open folder. They stay in the library. */
+	async function askToRemoveFromFolder() {
+		const folderId = shownFolderId;
+		const entryIds = selection.ids;
+		const count = entryIds.length;
+		if (askBeforeRemoving) {
+			const answer = await ask({
+				title: m.library_remove_from_folder(),
+				text: m.library_remove_from_folder_question({
+					count,
+					total: numbers.format(count),
+					folder: openFolder?.name ?? ''
+				}),
+				note: m.library_remove_from_folder_note(),
+				checkboxLabel: m.library_dont_ask_again(),
+				answers: [{ label: m.library_remove_from_folder(), destructive: true, value: true }]
+			});
+			if (!answer) {
+				giveBackFocus();
+				return;
+			}
+			if (answer.checked) {
+				host.stopAskingBeforeRemoving().catch((err) => {
+					console.warn('cannot save "Don\'t ask again"', err);
+					say([m.library_dont_ask_failed()], true);
+				});
+			}
+		}
+		messages = [];
+		try {
+			await host.remove(folderId, entryIds);
+			selection.clear();
+		} catch (err) {
+			say([changeErrorText(err, m.library_remove_from_folder_failed())], true);
+		}
+		giveBackFocus();
+	}
+
+	/** Moves the songs of the entries to a spot in another list, or adds them there. */
+	async function transfer(
+		fromFolderId: string,
+		entryIds: number[],
+		toFolderId: string,
+		line: number | null,
+		add: boolean
+	) {
+		messages = [];
+		try {
+			if (add) {
+				await host.addTo(fromFolderId, entryIds, toFolderId, line);
+			} else {
+				await host.moveTo(fromFolderId, entryIds, toFolderId, line);
+				if (fromFolderId !== ALL_MEDIA && fromFolderId === shownFolderId) selection.clear();
+			}
+		} catch (err) {
+			const fallback = add ? m.library_add_to_failed() : m.library_move_failed();
+			say([changeErrorText(err, fallback)], true);
+		}
+	}
+
+	/** "Move to folder" or "Add to folder": the selected songs go to the bottom of the folder. */
+	function sendSelected(folderId: string, add: boolean) {
+		void transfer(shownFolderId, selection.ids, folderId, null, add);
+	}
+
+	function askForNewFolder(parentId: string | null) {
+		nameDialog = { parentId, name: '', error: null };
+	}
+
+	function askForNewName(folderId: string) {
+		const folder = listed.find((candidate) => candidate.id === folderId);
+		if (folder)
+			nameDialog = { parentId: folder.parentId, folderId, name: folder.name, error: null };
+	}
+
+	function closeNameDialog() {
+		nameDialog = undefined;
+		giveBackFocus();
+	}
+
+	async function submitName(name: string) {
+		const dialog = nameDialog;
+		if (!dialog) return;
+		if (dialog.folderId === undefined) {
+			await createFolder(dialog, name);
+			return;
+		}
+		nameDialog = undefined;
+		await renameFolder(dialog.folderId, name);
+		giveBackFocus();
+	}
+
+	async function createFolder(dialog: NameDialog, name: string) {
+		try {
+			await host.createFolder(dialog.parentId, name);
+			if (dialog.parentId !== null) expanded.add(dialog.parentId);
+			closeNameDialog();
+		} catch (err) {
+			if (nameDialog !== dialog) return;
+			const text = folderErrorText(err, m.library_create_folder_failed());
+			nameDialog = { ...dialog, error: { text, newName: freeName(err) } };
+		}
+	}
+
+	/** The id of the folder that holds the songs after a rename or a move, or nothing when it didn't happen. */
+	async function askOnClash(
+		change: (onClash: 'refuse' | 'merge' | 'number') => Promise<string>,
+		fallback: string
+	): Promise<string | undefined> {
+		messages = [];
+		try {
+			return await change('refuse');
+		} catch (err) {
+			const newName = freeName(err);
+			if (newName === undefined) {
+				say([folderErrorText(err, fallback)], true);
+				return undefined;
+			}
+			const { name, canMerge } = err as { name: string; canMerge: boolean };
+			const answer = await askAboutClash({ name, newName, canMerge });
+			if (!answer) return undefined;
+			try {
+				return await change(answer.value);
+			} catch (secondErr) {
+				say([folderErrorText(secondErr, fallback)], true);
+				return undefined;
+			}
+		}
+	}
+
+	/** A merged folder goes: a window that had it open opens the folder it merged into. */
+	function followMerge(folderId: string, keptId: string | undefined) {
+		if (keptId !== undefined && keptId !== folderId && chosenFolderId === folderId) {
+			openFolderAt(keptId);
+		}
+	}
+
+	async function renameFolder(folderId: string, name: string) {
+		const keptId = await askOnClash(
+			(onClash) => host.renameFolder(folderId, name, onClash),
+			m.library_rename_folder_failed()
+		);
+		followMerge(folderId, keptId);
+	}
+
+	async function moveFolder(folderId: string, parentId: string | null) {
+		const keptId = await askOnClash(
+			(onClash) => host.moveFolder(folderId, parentId, onClash),
+			m.library_move_folder_failed()
+		);
+		if (keptId !== undefined && parentId !== null) expanded.add(parentId);
+		followMerge(folderId, keptId);
+	}
+
+	async function askToDeleteFolder(folderId: string) {
+		const name = listed.find((folder) => folder.id === folderId)?.name ?? '';
+		const answer = await ask({
+			title: m.library_delete_folder(),
+			text: m.library_delete_folder_question({ name }),
+			note: m.library_delete_folder_note(),
+			answers: [{ label: m.library_delete(), destructive: true, value: true }]
+		});
+		if (answer) {
+			messages = [];
+			await host.deleteFolder(folderId).catch((err) => {
+				say([folderErrorText(err, m.library_delete_folder_failed())], true);
+			});
+		}
+		giveBackFocus();
+	}
+
+	function openFolderMenu(folderId: string, at: Position, opener: HTMLElement) {
+		menuOpener = opener;
+		folderMenu = { at, folderId };
 	}
 
 	async function moveSelected(entryIds: number[], line: number): Promise<boolean> {
 		messages = [];
 		try {
-			await host.move(entryIds, line);
+			await host.move(shownFolderId, entryIds, line);
 			return true;
 		} catch (err) {
 			say([changeErrorText(err, m.library_move_failed())], true);
@@ -653,7 +1211,7 @@
 	/** The list as the host has it right now. */
 	async function currentEntryIds(): Promise<number[] | undefined> {
 		try {
-			return await host.entryIds('', 0, EVERY_ENTRY);
+			return await host.entryIds(shownFolderId, '', 0, EVERY_ENTRY);
 		} catch (err) {
 			console.warn('cannot read the list', err);
 			messages = [];
@@ -734,6 +1292,9 @@
 	/** The click that follows the end of a drag is not meant for a row. */
 	function endDrag() {
 		dragging = undefined;
+		folderDragging = undefined;
+		hoveredWindow?.hover(null, '');
+		hoveredWindow = undefined;
 		ignoreClick = true;
 		setTimeout(() => (ignoreClick = false), 0);
 	}
@@ -751,6 +1312,18 @@
 		);
 	}
 
+	/**
+	 * Drops the songs where they land. In their own list they move to the line, also with Ctrl. In
+	 * another list they move, or with Ctrl they are added.
+	 */
+	function dropSongs(fromFolderId: string, entryIds: number[], landing: Landing, add: boolean) {
+		if (landing.folderId !== fromFolderId) {
+			void transfer(fromFolderId, entryIds, landing.folderId, landing.line, add);
+		} else if (landing.line !== null && !staysInPlace(entryIds, landing.line)) {
+			void moveSelected(entryIds, landing.line);
+		}
+	}
+
 	const rowDrag: RowDragHandlers = {
 		begin(origin) {
 			if (hasSearchText || !listElement) return false;
@@ -761,19 +1334,48 @@
 			if (!item) return false;
 			lastSongId = item.entryId;
 			if (!selection.has(item.entryId)) selection.only(item.entryId);
-			dragging = { at: origin, entryIds: selection.ids };
+			dragging = { at: origin, entryIds: selection.ids, fromFolderId: shownFolderId };
 			return true;
 		},
 		move(at) {
-			if (dragging) dragging = { ...dragging, at };
+			if (!dragging) return;
+			const { fromFolderId } = dragging;
+			dragging = { ...dragging, at };
+			const other = songDropTargetAt(at, asDropTarget);
+			if (other !== hoveredWindow) hoveredWindow?.hover(null, fromFolderId);
+			hoveredWindow = other;
+			other?.hover(at, fromFolderId);
+		},
+		drop(at, { add }) {
+			if (!dragging) return;
+			const { fromFolderId, entryIds } = dragging;
+			const landing = hoveredWindow
+				? hoveredWindow.hover(at, fromFolderId)
+				: landingOf(targetAt(at, fromFolderId));
+			endDrag();
+			if (landing) dropSongs(fromFolderId, entryIds, landing, add);
+		},
+		cancel: endDrag
+	};
+
+	const folderDrag: RowDragHandlers = {
+		begin(origin) {
+			const row = document
+				.elementFromPoint(origin.x, origin.y)
+				?.closest<HTMLElement>('[data-folder-id]');
+			const folderId = row?.dataset.folderId;
+			if (!folderId || folderId === ALL_MEDIA) return false;
+			folderDragging = { folderId, at: origin };
+			return true;
+		},
+		move(at) {
+			if (folderDragging) folderDragging = { ...folderDragging, at };
 		},
 		drop(at) {
-			if (!dragging) return;
-			const spot = targetAt(at);
-			const { entryIds } = dragging;
+			const folderId = folderDragging?.folderId;
+			const spot = folderId ? folderTargetAt(at, folderId) : undefined;
 			endDrag();
-			if (spot?.kind !== 'line' || staysInPlace(entryIds, spot.line)) return;
-			void moveSelected(entryIds, spot.line);
+			if (folderId && spot) void moveFolder(folderId, spot.parentId);
 		},
 		cancel: endDrag
 	};
@@ -800,6 +1402,17 @@
 			bind:value={searchText}
 			oninput={search}
 		/>
+		<div class={['w-32 min-w-0 shrink', openFolderId === ALL_MEDIA && 'invisible']}>
+			<select
+				aria-label={m.library_search_in()}
+				class="form-input truncate"
+				bind:value={searchScope}
+				disabled={openFolderId === ALL_MEDIA}
+			>
+				<option value="list">{m.library_this_list()}</option>
+				<option value="library">{m.library_whole_library()}</option>
+			</select>
+		</div>
 		<IconButton
 			icon={faFileCirclePlus}
 			title={m.library_add_files()}
@@ -823,91 +1436,119 @@
 		/>
 	</div>
 
-	<div
-		bind:this={listElement}
-		data-library-list
-		class={[
-			'relative min-h-0 flex-1 overflow-y-auto rounded',
-			target?.kind === 'outline' && !dragging && 'ring-2 ring-secondary-500',
-			dragging && 'cursor-grabbing select-none'
-		]}
-		onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
-		{@attach observeHeight}
-		{@attach dragRows(rowDrag)}
-		{@attach (element) => on(element, 'keydown', handleListKeydown)}
-		{@attach (element) => on(element, 'contextmenu', handleListContextmenu)}
-	>
-		<ul aria-label={m.library_songs()} class="relative" style:height="{contentHeight}px">
-			{#each rows as index (index)}
-				{@const item = pages.itemAt(index)}
-				<!-- h-11 is ROW_HEIGHT -->
-				<li
-					class="absolute inset-x-0 h-11 [&>button]:h-full"
-					style:top="{index * ROW_HEIGHT}px"
-					data-index={index}
-					aria-setsize={total}
-					aria-posinset={index + 1}
-				>
-					{#if item}
-						{@const dimmed =
-							item.missing || (dragging !== undefined && selection.has(item.entryId))}
-						<SongRow
-							title={item.missing ? missingTitle(item) : item.path}
-							selected={selection.has(item.entryId)}
-							{inFocus}
-							onactivate={() => load(item)}
-							onselect={(event) => clickRow(event, index, item)}
-							onmenu={(at) => openRowMenu(index, item, at)}
-						>
-							<span class={['flex min-w-0 flex-1 flex-col', dimmed && 'opacity-50']}>
-								<span class="truncate text-sm">{item.title}</span>
-								{#if item.artist || item.album}
-									<span class="truncate text-xs text-primary-300">
-										{[item.artist, item.album].filter(Boolean).join(' · ')}
+	<div class="flex min-h-0 flex-1 gap-1.5">
+		<FolderTree
+			bind:this={folderTree}
+			folders={folders ?? []}
+			{openFolderId}
+			highlightId={highlightedFolderId}
+			outlined={isTopLevelTarget}
+			{expanded}
+			{folderDrag}
+			onopen={(folderId) => {
+				if (!ignoreClick) openFolderAt(folderId);
+			}}
+			onmenu={openFolderMenu}
+			onnewfolder={() => {
+				menuOpener = document.activeElement;
+				askForNewFolder(null);
+			}}
+		/>
+		<div
+			bind:this={listElement}
+			data-library-list
+			class={[
+				'relative min-h-0 min-w-0 flex-1 overflow-y-auto rounded',
+				target?.kind === 'outline' && target.folderId !== songsFrom && 'ring-2 ring-secondary-500',
+				(dragging || folderDragging) && 'cursor-grabbing select-none'
+			]}
+			onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
+			{@attach observeHeight}
+			{@attach dragRows(rowDrag)}
+			{@attach (element) => on(element, 'keydown', handleListKeydown)}
+			{@attach (element) => on(element, 'contextmenu', handleListContextmenu)}
+		>
+			<ul aria-label={m.library_songs()} class="relative" style:height="{contentHeight}px">
+				{#each rows as index (index)}
+					{@const item = pages.itemAt(index)}
+					<!-- h-11 is ROW_HEIGHT -->
+					<li
+						class="absolute inset-x-0 h-11 [&>button]:h-full"
+						style:top="{index * ROW_HEIGHT}px"
+						data-index={index}
+						aria-setsize={total}
+						aria-posinset={index + 1}
+					>
+						{#if item}
+							{@const dimmed =
+								item.missing || (dragging !== undefined && selection.has(item.entryId))}
+							<SongRow
+								title={item.missing ? missingTitle(item) : item.path}
+								selected={selection.has(item.entryId)}
+								{inFocus}
+								onactivate={() => load(item)}
+								onselect={(event) => clickRow(event, index, item)}
+								onmenu={(at) => openRowMenu(index, item, at)}
+							>
+								<span class={['flex min-w-0 flex-1 flex-col', dimmed && 'opacity-50']}>
+									<span class="truncate text-sm">{item.title}</span>
+									{#if item.artist || item.album}
+										<span class="truncate text-xs text-primary-300">
+											{[item.artist, item.album].filter(Boolean).join(' · ')}
+										</span>
+									{/if}
+								</span>
+								{#if item.missing}
+									<span
+										role="img"
+										aria-label={m.library_missing()}
+										class="shrink-0 text-danger-400"
+									>
+										<FontAwesomeIcon icon={faCircleExclamation} />
 									</span>
 								{/if}
-							</span>
-							{#if item.missing}
-								<span role="img" aria-label={m.library_missing()} class="shrink-0 text-danger-400">
-									<FontAwesomeIcon icon={faCircleExclamation} />
-								</span>
-							{/if}
-							{#if item.durationSec != null}
-								<span
-									class={[
-										'shrink-0 font-mono text-xs text-primary-200 tabular-nums',
-										dimmed && 'opacity-50'
-									]}
-								>
-									{formatDuration(item.durationSec)}
-								</span>
-							{/if}
-						</SongRow>
-					{/if}
-				</li>
-			{/each}
-			{#if target?.kind === 'line'}
-				<div
-					data-drop-line
-					class="pointer-events-none absolute inset-x-0 z-10 h-0.5 -translate-y-1/2 bg-secondary-500"
-					style:top="{target.line * ROW_HEIGHT}px"
-				></div>
-			{/if}
-		</ul>
-		{#if pages.total === 0}
-			<div
-				class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 p-2 text-center"
-			>
-				{#if hasSearchText}
-					<p class="text-xs text-primary-300">{m.library_no_matches()}</p>
-				{:else}
-					<p class="text-sm font-medium text-primary-200">{m.library_empty_title()}</p>
-					<p class="text-xs text-primary-300">
-						{imports.length > 0 ? m.library_empty_adding() : m.library_empty_hint()}
-					</p>
+								{#if item.durationSec != null}
+									<span
+										class={[
+											'shrink-0 font-mono text-xs text-primary-200 tabular-nums',
+											dimmed && 'opacity-50'
+										]}
+									>
+										{formatDuration(item.durationSec)}
+									</span>
+								{/if}
+							</SongRow>
+						{/if}
+					</li>
+				{/each}
+				{#if target?.kind === 'line'}
+					<div
+						data-drop-line
+						class="pointer-events-none absolute inset-x-0 z-10 h-0.5 -translate-y-1/2 bg-secondary-500"
+						style:top="{target.line * ROW_HEIGHT}px"
+					></div>
 				{/if}
-			</div>
-		{/if}
+			</ul>
+			{#if pages.total === 0}
+				<div
+					class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 p-2 text-center"
+				>
+					{#if hasSearchText}
+						<p class="text-xs text-primary-300">{m.library_no_matches()}</p>
+					{:else if shownFolderId !== ALL_MEDIA}
+						<p class="text-sm font-medium text-primary-200">{m.library_folder_empty_title()}</p>
+						<p class="text-xs text-primary-300">
+							{imports.length > 0 ? m.library_empty_adding() : m.library_folder_empty_hint()}
+						</p>
+					{:else}
+						<p class="text-sm font-medium text-primary-200">{m.library_empty_title()}</p>
+						<p class="text-xs text-primary-300">
+							{imports.length > 0 ? m.library_empty_adding() : m.library_empty_hint()}
+						</p>
+					{/if}
+				</div>
+			{/if}
+		</div>
 	</div>
 
 	<Messages
@@ -954,32 +1595,33 @@
 		/>
 	{/if}
 
-	{#if removing}
-		<Modal title={m.library_remove()} onClose={cancelRemoving} width="22rem">
-			<p class="text-primary-100">
-				{m.library_remove_question({
-					count: removing.length,
-					total: numbers.format(removing.length)
-				})}
-			</p>
-			<p class="text-primary-300">{m.library_remove_note()}</p>
-			{#snippet actions()}
-				<button
-					type="button"
-					class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
-					onclick={cancelRemoving}
-					{@attach (button) => button.focus()}
-				>
-					{m.library_cancel()}
-				</button>
-				<button
-					type="button"
-					class="rounded border border-danger-500 bg-danger-700 px-3 py-1.5 text-primary-50 hover:bg-danger-600 focus:border-secondary-500 focus:outline-none"
-					onclick={confirmRemoving}
-				>
-					{m.library_remove()}
-				</button>
-			{/snippet}
-		</Modal>
+	{#if folderMenu}
+		<ContextMenu
+			items={folderMenuItems}
+			label={m.library_folders()}
+			x={folderMenu.at.x}
+			y={folderMenu.at.y}
+			onClose={() => (folderMenu = undefined)}
+		/>
+	{/if}
+
+	{#if asking}
+		{#key asking}
+			<Question {...asking} />
+		{/key}
+	{/if}
+
+	{#if nameDialog}
+		<FolderNameDialog
+			title={nameDialog.folderId === undefined
+				? m.library_new_folder_title()
+				: m.library_rename_folder()}
+			name={nameDialog.name}
+			submitLabel={nameDialog.folderId === undefined ? m.library_create() : m.library_rename()}
+			error={nameDialog.error}
+			onsubmit={submitName}
+			onusenumbered={submitName}
+			oncancel={closeNameDialog}
+		/>
 	{/if}
 </div>

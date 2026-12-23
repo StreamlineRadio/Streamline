@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LiveValue, StoreMessage } from '../lib/bindings';
+import type { LiveValue, ModuleInstance, StoreMessage } from '../lib/bindings';
 import { HostStore } from '../lib/store.svelte';
+import type { WindowSaves } from '../windows/window-settings';
 import LibraryWindow from './LibraryWindow.svelte';
 
 const { commands, subscriptions } = vi.hoisted(() => ({
@@ -19,6 +20,13 @@ const { commands, subscriptions } = vi.hoisted(() => ({
 		librarySort: vi.fn(),
 		libraryUndoSort: vi.fn(),
 		libraryRemove: vi.fn(),
+		libraryCheckAdd: vi.fn(),
+		libraryAddTo: vi.fn(),
+		libraryRemoveFromLibrary: vi.fn(),
+		libraryCreateFolder: vi.fn(),
+		libraryRenameFolder: vi.fn(),
+		libraryMoveFolder: vi.fn(),
+		libraryDeleteFolder: vi.fn(),
 		deckLoad: vi.fn()
 	},
 	subscriptions: [] as {
@@ -35,6 +43,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 const LIBRARY = 'streamline:library@1';
+const SETTINGS = 'streamline:settings@1';
 const FILE_DROP = 'streamline:file-drop@1';
 const ROW_HEIGHT = 44;
 const LIST_TOP = 100;
@@ -63,7 +72,10 @@ const importing = (extra: Record<string, unknown> = {}) => ({
 
 let seq = 0;
 
-async function connectedStore(libraryState: Record<string, unknown> = {}) {
+async function connectedStore(
+	libraryState: Record<string, unknown> = {},
+	settings: Record<string, unknown> = { 'library.askBeforeRemovingFromFolder': true }
+) {
 	const store = new HostStore();
 	await store.connect();
 	const { onMessage, onLive } = subscriptions.at(-1)!;
@@ -80,7 +92,8 @@ async function connectedStore(libraryState: Record<string, unknown> = {}) {
 				interface: LIBRARY,
 				state: { folders: [], revision: 0, imports: [], ...libraryState }
 			},
-			{ instance: 'host', interface: FILE_DROP, state: { over: null } }
+			{ instance: 'host', interface: FILE_DROP, state: { over: null } },
+			{ instance: 'host', interface: SETTINGS, state: settings }
 		]
 	});
 	return {
@@ -96,6 +109,29 @@ async function connectedStore(libraryState: Record<string, unknown> = {}) {
 	};
 }
 
+const libraryWindow = (settingsJson = '{}'): ModuleInstance => ({
+	id: 'library-1',
+	moduleId: 'library',
+	title: 'Library',
+	x: 0,
+	y: 0,
+	width: 400,
+	height: 300,
+	zIndex: 1,
+	minimized: false,
+	settingsJson
+});
+
+/** Renders the window as the window manager does, with the saves it hands over. */
+function renderWindow(store: HostStore, settingsJson = '{}') {
+	const saves = {
+		saveSettings: vi.fn<WindowSaves['saveSettings']>(async () => {}),
+		saveSingletonSetting: vi.fn<WindowSaves['saveSingletonSetting']>(async () => {})
+	};
+	render(LibraryWindow, { store, moduleWindow: libraryWindow(settingsJson), saves });
+	return saves;
+}
+
 describe('LibraryWindow', () => {
 	beforeEach(() => {
 		subscriptions.length = 0;
@@ -104,13 +140,16 @@ describe('LibraryWindow', () => {
 			command.mockResolvedValue(null);
 		}
 		commands.libraryAdd.mockResolvedValue({ skipped: [] });
+		commands.libraryCheckAdd.mockResolvedValue({ folders: [], hasSubfolders: false, clashes: [] });
 		commands.storeSubscribe.mockImplementation(async (onMessage, onLive) => {
 			subscriptions.push({ onMessage, onLive });
 		});
-		commands.libraryPage.mockImplementation(async (_text: string, offset: number) => ({
-			items: [entry(offset), entry(offset + 1, { title: 'So What', artist: 'Miles Davis' })],
-			total: 2
-		}));
+		commands.libraryPage.mockImplementation(
+			async (_folderId: string, _text: string, offset: number) => ({
+				items: [entry(offset), entry(offset + 1, { title: 'So What', artist: 'Miles Davis' })],
+				total: 2
+			})
+		);
 		const rect = (top: number, height: number) =>
 			({
 				top,
@@ -141,16 +180,16 @@ describe('LibraryWindow', () => {
 	});
 
 	it('lists the items of the library the host pages through', async () => {
-		render(LibraryWindow, { store: (await connectedStore()).store });
+		renderWindow((await connectedStore()).store);
 
 		expect(await screen.findByRole('button', { name: /So What/ })).toHaveTextContent('Miles Davis');
 
-		expect(commands.libraryPage).toHaveBeenCalledExactlyOnceWith('', 0);
+		expect(commands.libraryPage).toHaveBeenCalledExactlyOnceWith('all-media', '', 0);
 	});
 
 	it('lists again when the host says the library changed, and not for every store message', async () => {
 		const { store, send, libraryPatch } = await connectedStore();
-		render(LibraryWindow, { store });
+		renderWindow(store);
 		await screen.findByRole('button', { name: /So What/ });
 
 		send(libraryPatch({ imports: [importing()] }));
@@ -163,7 +202,7 @@ describe('LibraryWindow', () => {
 	});
 
 	it('loads a double-clicked item into the deck', async () => {
-		render(LibraryWindow, { store: (await connectedStore()).store });
+		renderWindow((await connectedStore()).store);
 
 		await fireEvent.dblClick(await screen.findByRole('button', { name: /So What/ }));
 
@@ -172,7 +211,7 @@ describe('LibraryWindow', () => {
 
 	it('says in the library that a playing deck does not load the item', async () => {
 		commands.deckLoad.mockRejectedValue({ kind: 'playing' });
-		render(LibraryWindow, { store: (await connectedStore()).store });
+		renderWindow((await connectedStore()).store);
 
 		await fireEvent.dblClick(await screen.findByRole('button', { name: /So What/ }));
 
@@ -181,12 +220,19 @@ describe('LibraryWindow', () => {
 
 	it('adds the files the user picks at the bottom, and asks the picker for songs only', async () => {
 		commands.pickFiles.mockResolvedValue(['/music/a.mp3']);
-		render(LibraryWindow, { store: (await connectedStore()).store });
+		renderWindow((await connectedStore()).store);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Add files' }));
 
 		await vi.waitFor(() =>
-			expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith(['/music/a.mp3'], null)
+			expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith({
+				paths: ['/music/a.mp3'],
+				folderId: 'all-media',
+				beforeEntryId: null,
+				keepSubfolders: false,
+				asFolders: false,
+				choices: []
+			})
 		);
 		const [filters, multiple] = commands.pickFiles.mock.calls[0];
 		expect(multiple).toBe(true);
@@ -200,7 +246,7 @@ describe('LibraryWindow', () => {
 		commands.libraryAdd.mockResolvedValue({
 			skipped: [{ path: '/music/b', reason: 'unreadable' }]
 		});
-		render(LibraryWindow, { store: (await connectedStore()).store });
+		renderWindow((await connectedStore()).store);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
 
@@ -209,19 +255,26 @@ describe('LibraryWindow', () => {
 
 	it('adds the folders the user picks at the bottom', async () => {
 		commands.pickFolders.mockResolvedValue(['/music/a', '/music/b']);
-		render(LibraryWindow, { store: (await connectedStore()).store });
+		renderWindow((await connectedStore()).store);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
 
 		await vi.waitFor(() =>
-			expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith(['/music/a', '/music/b'], null)
+			expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith({
+				paths: ['/music/a', '/music/b'],
+				folderId: 'all-media',
+				beforeEntryId: null,
+				keepSubfolders: false,
+				asFolders: false,
+				choices: []
+			})
 		);
 		expect(commands.pickFolders).toHaveBeenCalledExactlyOnceWith(true);
 	});
 
 	it('shows how far an add is that the host publishes, and stops it', async () => {
 		const { store } = await connectedStore({ imports: [importing({ id: 5 })] });
-		render(LibraryWindow, { store });
+		renderWindow(store);
 
 		expect(await screen.findByText('Adding 10 of 100')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
@@ -231,7 +284,7 @@ describe('LibraryWindow', () => {
 
 	it('says how many songs of an add were there already, also when the whole add came in one batch of messages', async () => {
 		const { store, send, libraryPatch } = await connectedStore();
-		render(LibraryWindow, { store });
+		renderWindow(store);
 		await screen.findByRole('button', { name: /So What/ });
 
 		send(
@@ -249,7 +302,7 @@ describe('LibraryWindow', () => {
 
 	it('names the folders of an add that could not be read, also when the whole add came in one batch of messages', async () => {
 		const { store, send, libraryPatch } = await connectedStore();
-		render(LibraryWindow, { store });
+		renderWindow(store);
 		await screen.findByRole('button', { name: /So What/ });
 
 		send(
@@ -264,7 +317,7 @@ describe('LibraryWindow', () => {
 
 	it('adds dropped files at the line above the item they are dropped on', async () => {
 		const { store, send } = await connectedStore();
-		render(LibraryWindow, { store });
+		renderWindow(store);
 		await screen.findByRole('button', { name: /So What/ });
 
 		send({
@@ -275,12 +328,21 @@ describe('LibraryWindow', () => {
 			payload: { paths: ['/music/a.mp3'], x: 20, y: LIST_TOP + ROW_HEIGHT + 3, shift: false }
 		});
 
-		expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith(['/music/a.mp3'], 2);
+		await vi.waitFor(() =>
+			expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith({
+				paths: ['/music/a.mp3'],
+				folderId: 'all-media',
+				beforeEntryId: 2,
+				keepSubfolders: false,
+				asFolders: false,
+				choices: []
+			})
+		);
 	});
 
 	it('shows the line where the host says the files are dragged', async () => {
 		const { store, live } = await connectedStore();
-		render(LibraryWindow, { store });
+		renderWindow(store);
 		await screen.findByRole('button', { name: /So What/ });
 
 		live([
@@ -295,9 +357,69 @@ describe('LibraryWindow', () => {
 		expect(document.querySelector('[data-drop-line]')).toBeNull();
 	});
 
+	it('shows where dragged folders and files go in the tree of the window under the pointer only', async () => {
+		const { store, live } = await connectedStore();
+		renderWindow(store);
+		renderWindow(store);
+		await screen.findAllByRole('button', { name: /So What/ });
+		const trees = [...document.querySelectorAll<HTMLElement>('[data-folder-tree]')];
+		const allMedia = trees.map((tree) => tree.querySelector('[data-folder-id="all-media"]'));
+		const over = (dragged: unknown) => {
+			live([
+				{ instance: 'host', interface: FILE_DROP, field: 'over', value: { x: 5, y: 5, dragged } }
+			]);
+			return tick();
+		};
+		document.elementFromPoint = vi.fn(() => trees[1]);
+
+		await over(null);
+		expect(trees[1]).not.toHaveClass('ring-2');
+		expect(allMedia[1]).not.toHaveAttribute('data-highlighted');
+
+		await over({ files: true, folders: true });
+		expect(trees[1]).toHaveClass('ring-2');
+		expect(allMedia[1]).toHaveAttribute('data-highlighted');
+		expect(trees[0]).not.toHaveClass('ring-2');
+		expect(allMedia[0]).not.toHaveAttribute('data-highlighted');
+		for (const list of document.querySelectorAll('[data-library-list]')) {
+			expect(list).not.toHaveClass('ring-2');
+		}
+	});
+
+	it('makes a folder dropped on the empty part of the tree a top-level folder', async () => {
+		commands.libraryCheckAdd.mockResolvedValue({
+			folders: ['/music/Pop'],
+			hasSubfolders: false,
+			clashes: []
+		});
+		const { store, send } = await connectedStore();
+		renderWindow(store);
+		await screen.findByRole('button', { name: /So What/ });
+		document.elementFromPoint = vi.fn(() => document.querySelector('[data-folder-tree]'));
+
+		send({
+			kind: 'event',
+			instance: 'host',
+			interface: FILE_DROP,
+			event: 'dropped',
+			payload: { paths: ['/music/Pop'], x: 5, y: 5, shift: false }
+		});
+
+		await vi.waitFor(() =>
+			expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith({
+				paths: ['/music/Pop'],
+				folderId: 'all-media',
+				beforeEntryId: null,
+				keepSubfolders: false,
+				asFolders: true,
+				choices: []
+			})
+		);
+	});
+
 	it('ignores a drop that is not what the host sends', async () => {
 		const { store, send } = await connectedStore();
-		render(LibraryWindow, { store });
+		renderWindow(store);
 		await screen.findByRole('button', { name: /So What/ });
 
 		send({
@@ -313,14 +435,14 @@ describe('LibraryWindow', () => {
 
 	it('shows "Undo" while the host says the list has a sort to undo, and takes it away again', async () => {
 		const { store, send, libraryPatch } = await connectedStore();
-		render(LibraryWindow, { store });
+		renderWindow(store);
 		await screen.findByRole('button', { name: /So What/ });
 		expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
 
 		send(libraryPatch({ undoSortFolderId: 'all-media' }));
 		expect(await screen.findByRole('button', { name: 'Undo' })).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
-		expect(commands.libraryUndoSort).toHaveBeenCalledOnce();
+		expect(commands.libraryUndoSort).toHaveBeenCalledExactlyOnceWith('all-media');
 		send(libraryPatch({ undoSortFolderId: null }));
 
 		await vi.waitFor(() =>
@@ -330,14 +452,14 @@ describe('LibraryWindow', () => {
 
 	it('shows no "Undo" for the sort of another list', async () => {
 		const { store } = await connectedStore({ undoSortFolderId: 'pop' });
-		render(LibraryWindow, { store });
+		renderWindow(store);
 		await screen.findByRole('button', { name: /So What/ });
 
 		expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
 	});
 
 	it('sorts the list the way the menu says', async () => {
-		render(LibraryWindow, { store: (await connectedStore()).store });
+		renderWindow((await connectedStore()).store);
 		await screen.findByRole('button', { name: /So What/ });
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
@@ -345,11 +467,15 @@ describe('LibraryWindow', () => {
 		await fireEvent.click(screen.getByRole('menuitem', { name: 'File name' }));
 		await fireEvent.click(screen.getByRole('menuitem', { name: 'Descending' }));
 
-		expect(commands.librarySort).toHaveBeenCalledExactlyOnceWith('fileName', 'descending');
+		expect(commands.librarySort).toHaveBeenCalledExactlyOnceWith(
+			'all-media',
+			'fileName',
+			'descending'
+		);
 	});
 
 	it('removes the selected entries from the library after asking', async () => {
-		render(LibraryWindow, { store: (await connectedStore()).store });
+		renderWindow((await connectedStore()).store);
 		await screen.findByRole('button', { name: /So What/ });
 
 		await fireEvent.keyDown(screen.getByRole('button', { name: /So What/ }), {
@@ -362,6 +488,150 @@ describe('LibraryWindow', () => {
 			within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove from the library' })
 		);
 
-		await vi.waitFor(() => expect(commands.libraryRemove).toHaveBeenCalledExactlyOnceWith([1, 2]));
+		await vi.waitFor(() =>
+			expect(commands.libraryRemove).toHaveBeenCalledExactlyOnceWith('all-media', [1, 2])
+		);
+	});
+	describe('folders', () => {
+		const folders = [
+			{ id: 'show', name: 'Show', children: [] },
+			{ id: 'pop', name: 'Pop', children: [] }
+		];
+
+		it('opens on the folder the window had, and keeps the one the user opens', async () => {
+			const saves = renderWindow((await connectedStore({ folders })).store, '{"folderId":"pop"}');
+			await screen.findByRole('button', { name: /So What/ });
+			expect(commands.libraryPage).toHaveBeenCalledWith('pop', '', 0);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Show' }));
+
+			await vi.waitFor(() => expect(commands.libraryPage).toHaveBeenLastCalledWith('show', '', 0));
+			expect(saves.saveSettings).toHaveBeenCalledExactlyOnceWith({ folderId: 'show' });
+		});
+
+		it('opens All media when the folder the window had is gone', async () => {
+			renderWindow((await connectedStore({ folders })).store, '{"folderId":"gone"}');
+			await screen.findByRole('button', { name: /So What/ });
+
+			expect(commands.libraryPage).toHaveBeenCalledExactlyOnceWith('all-media', '', 0);
+		});
+
+		it('creates, renames, moves and deletes folders in the host', async () => {
+			commands.libraryCreateFolder.mockResolvedValue('new');
+			commands.libraryRenameFolder.mockResolvedValue('pop');
+			commands.libraryMoveFolder.mockResolvedValue('pop');
+			renderWindow((await connectedStore({ folders })).store);
+			const folderMenu = async (name: string, item: string) => {
+				await fireEvent.contextMenu(screen.getByRole('button', { name }));
+				await fireEvent.click(screen.getByRole('menuitem', { name: item }));
+			};
+
+			await fireEvent.click(screen.getByRole('button', { name: 'New folder' }));
+			await fireEvent.input(screen.getByRole('textbox', { name: 'Name' }), {
+				target: { value: 'Ads' }
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+			await folderMenu('Pop', 'Rename');
+			await fireEvent.input(screen.getByRole('textbox', { name: 'Name' }), {
+				target: { value: 'Rock' }
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
+			await folderMenu('Pop', 'Move to');
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Show' }));
+			await folderMenu('Pop', 'Delete');
+			await fireEvent.click(
+				within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' })
+			);
+
+			expect(commands.libraryCreateFolder).toHaveBeenCalledExactlyOnceWith(null, 'Ads');
+			expect(commands.libraryRenameFolder).toHaveBeenCalledExactlyOnceWith('pop', 'Rock', 'refuse');
+			expect(commands.libraryMoveFolder).toHaveBeenCalledExactlyOnceWith('pop', 'show', 'refuse');
+			expect(commands.libraryDeleteFolder).toHaveBeenCalledExactlyOnceWith('pop');
+		});
+
+		it('moves and adds songs to a folder, and removes them from it or from the library', async () => {
+			renderWindow((await connectedStore({ folders })).store, '{"folderId":"pop"}');
+			const songMenu = async (...items: string[]) => {
+				await fireEvent.contextMenu(await screen.findByRole('button', { name: /So What/ }));
+				for (const item of items) {
+					await fireEvent.click(screen.getByRole('menuitem', { name: item }));
+				}
+			};
+
+			await songMenu('Move to folder', 'Show');
+			await songMenu('Add to folder', 'Pop');
+			await songMenu('Remove from the library');
+			await fireEvent.click(
+				within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove from the library' })
+			);
+
+			expect(commands.libraryMove).toHaveBeenCalledExactlyOnceWith('pop', [2], 'show', null);
+			expect(commands.libraryAddTo).toHaveBeenCalledExactlyOnceWith('pop', [2], 'pop', null);
+			await vi.waitFor(() =>
+				expect(commands.libraryRemoveFromLibrary).toHaveBeenCalledExactlyOnceWith('pop', [2])
+			);
+		});
+
+		it('stops asking before "Remove from this folder" in the setting all Library windows share', async () => {
+			const saves = renderWindow((await connectedStore({ folders })).store, '{"folderId":"pop"}');
+			await fireEvent.contextMenu(await screen.findByRole('button', { name: /So What/ }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from this folder' }));
+
+			await fireEvent.click(screen.getByRole('checkbox', { name: "Don't ask again" }));
+			await fireEvent.click(
+				within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove from this folder' })
+			);
+
+			expect(saves.saveSingletonSetting).toHaveBeenCalledExactlyOnceWith(
+				'library.askBeforeRemovingFromFolder',
+				false
+			);
+			expect(commands.libraryRemove).toHaveBeenCalledExactlyOnceWith('pop', [2]);
+		});
+
+		it('removes from a folder without asking while the setting is off', async () => {
+			const { store } = await connectedStore(
+				{ folders },
+				{ 'library.askBeforeRemovingFromFolder': false }
+			);
+			renderWindow(store, '{"folderId":"pop"}');
+			await fireEvent.contextMenu(await screen.findByRole('button', { name: /So What/ }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from this folder' }));
+
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			expect(commands.libraryRemove).toHaveBeenCalledExactlyOnceWith('pop', [2]);
+		});
+
+		it('asks whether to keep the subfolders of an added folder, and adds as answered', async () => {
+			commands.pickFolders.mockResolvedValue(['/music/Show']);
+			commands.libraryCheckAdd.mockResolvedValue({
+				folders: ['/music/Show'],
+				hasSubfolders: true,
+				clashes: []
+			});
+			renderWindow((await connectedStore({ folders })).store);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
+			await fireEvent.click(
+				await screen.findByRole('checkbox', { name: 'Keep the subfolders as folders' })
+			);
+			await fireEvent.click(
+				within(screen.getByRole('dialog')).getByRole('button', { name: 'Add' })
+			);
+
+			expect(commands.libraryCheckAdd).toHaveBeenCalledExactlyOnceWith('all-media', [
+				'/music/Show'
+			]);
+			await vi.waitFor(() =>
+				expect(commands.libraryAdd).toHaveBeenCalledExactlyOnceWith({
+					paths: ['/music/Show'],
+					folderId: 'all-media',
+					beforeEntryId: null,
+					keepSubfolders: true,
+					asFolders: false,
+					choices: []
+				})
+			);
+		});
 	});
 });

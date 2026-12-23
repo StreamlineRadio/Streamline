@@ -75,26 +75,7 @@ pub fn rename(conn: &Connection, id: &str, name: &str) -> Result<bool, Error> {
 /// [`ALL_MEDIA`] can't be moved and holds no folders. Returns false when there is no folder
 /// with this id.
 pub fn move_to(conn: &Connection, id: &str, parent_id: Option<&str>) -> Result<bool, Error> {
-    if id == ALL_MEDIA || parent_id == Some(ALL_MEDIA) {
-        return Err(Error::AllMediaFixed);
-    }
-    if let Some(parent_id) = parent_id {
-        // The new parent and the folders above it: the folder must not be one of them.
-        let inside_itself: bool = conn.query_row(
-            "WITH RECURSIVE ancestors (id) AS (
-                 SELECT ?2
-                 UNION ALL
-                 SELECT folders.parent_id FROM folders JOIN ancestors ON folders.id = ancestors.id
-                 WHERE folders.parent_id IS NOT NULL
-             )
-             SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = ?1)",
-            rusqlite::params![id, parent_id],
-            |row| row.get(0),
-        )?;
-        if inside_itself {
-            return Err(Error::FolderIntoItself);
-        }
-    }
+    refuse_into_itself(conn, id, parent_id)?;
     let moved = conn
         .execute(
             "UPDATE folders SET parent_id = ?2 WHERE id = ?1",
@@ -102,6 +83,49 @@ pub fn move_to(conn: &Connection, id: &str, parent_id: Option<&str>) -> Result<b
         )
         .map_err(name_taken)?;
     Ok(moved > 0)
+}
+
+/// Moves a folder as [`move_to`] does, and gives it `name` in the same change, so the name only
+/// has to be free in the new parent.
+pub fn move_with_name(
+    conn: &Connection,
+    id: &str,
+    parent_id: Option<&str>,
+    name: &str,
+) -> Result<bool, Error> {
+    refuse_into_itself(conn, id, parent_id)?;
+    let moved = conn
+        .execute(
+            "UPDATE folders SET parent_id = ?2, name = ?3, name_key = ?4 WHERE id = ?1",
+            rusqlite::params![id, parent_id, name, name_key(name)],
+        )
+        .map_err(name_taken)?;
+    Ok(moved > 0)
+}
+
+fn refuse_into_itself(conn: &Connection, id: &str, parent_id: Option<&str>) -> Result<(), Error> {
+    if id == ALL_MEDIA || parent_id == Some(ALL_MEDIA) {
+        return Err(Error::AllMediaFixed);
+    }
+    let Some(parent_id) = parent_id else {
+        return Ok(());
+    };
+    // The new parent and the folders above it: the folder must not be one of them.
+    let inside_itself: bool = conn.query_row(
+        "WITH RECURSIVE ancestors (id) AS (
+             SELECT ?2
+             UNION ALL
+             SELECT folders.parent_id FROM folders JOIN ancestors ON folders.id = ancestors.id
+             WHERE folders.parent_id IS NOT NULL
+         )
+         SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = ?1)",
+        rusqlite::params![id, parent_id],
+        |row| row.get(0),
+    )?;
+    if inside_itself {
+        return Err(Error::FolderIntoItself);
+    }
+    Ok(())
 }
 
 /// Deletes a folder with its subfolders and all their entries. The songs stay. [`ALL_MEDIA`]
@@ -710,6 +734,42 @@ mod tests {
                 .as_deref(),
             Some("pop")
         );
+    }
+
+    #[test]
+    fn a_folder_moves_with_a_new_name_that_only_has_to_be_free_in_the_new_parent() {
+        let (_dir, conn) = test_db();
+        create_all(
+            &conn,
+            &[
+                folder("pop", None, "Pop"),
+                folder("live", None, "Live"),
+                folder("pop-live", Some("pop"), "live"),
+                folder("pop-live-1", Some("pop"), "Live (1)"),
+                folder("top-live-2", None, "Live (2)"),
+            ],
+        );
+
+        assert!(move_with_name(&conn, "pop-live", None, "Live (1)").unwrap());
+        let moved = get(&conn, "pop-live").unwrap().unwrap();
+        assert_eq!((moved.parent_id, moved.name.as_str()), (None, "Live (1)"));
+        assert!(matches!(
+            move_with_name(&conn, "pop-live-1", None, "live (2)"),
+            Err(Error::FolderNameTaken)
+        ));
+        assert!(matches!(
+            move_with_name(&conn, "pop", Some("pop"), "Other"),
+            Err(Error::FolderIntoItself)
+        ));
+        assert_eq!(
+            get(&conn, "pop-live-1")
+                .unwrap()
+                .unwrap()
+                .parent_id
+                .as_deref(),
+            Some("pop")
+        );
+        assert!(!move_with_name(&conn, "nope", None, "Nope").unwrap());
     }
 
     #[test]

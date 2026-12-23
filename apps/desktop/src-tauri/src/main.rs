@@ -340,6 +340,7 @@ fn dev_inspect_hooks(
     dropped_files: Arc<DroppedFiles>,
 ) -> streamline_dev_inspect::Hooks {
     let stats_engine = audio_engine.clone();
+    let dragged_files = Arc::clone(&dropped_files);
     streamline_dev_inspect::Hooks {
         engine_stats: Some(Box::new(move || {
             stats_engine
@@ -356,7 +357,13 @@ fn dev_inspect_hooks(
             slow_sink.set(kbps);
             Ok(())
         })),
-        drop_files: Some(Box::new(move |paths| dropped_files.set(paths))),
+        drag_files: Some(Box::new(move |paths, at| {
+            dragged_files.enter(paths, at.x, at.y);
+        })),
+        drop_files: Some(Box::new(move |paths, at| match at {
+            Some(at) => dropped_files.dropped(paths, at.x, at.y, false),
+            None => dropped_files.set(paths),
+        })),
         ..streamline_dev_inspect::Hooks::default()
     }
 }
@@ -515,7 +522,7 @@ mod tests {
         let dropped_files = dropped_files();
         let hooks = dev_inspect_hooks(None, SlowSink::default(), Arc::clone(&dropped_files));
 
-        hooks.drop_files.unwrap()(vec!["/music/a.wav".into()]);
+        hooks.drop_files.unwrap()(vec!["/music/a.wav".into()], None);
 
         assert!(dropped_files.contains(std::path::Path::new("/music/a.wav")));
     }

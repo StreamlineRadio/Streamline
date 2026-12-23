@@ -2,7 +2,13 @@
 	import { Encoders } from '@streamline/module-encoders';
 	import { onMount } from 'svelte';
 	import logo from './assets/logo.svg';
-	import { commands, type AudioHost, type OpenDialog, type OpenToast } from './lib/bindings';
+	import {
+		commands,
+		type AudioHost,
+		type ModuleInstance,
+		type OpenDialog,
+		type OpenToast
+	} from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
 	import HostMenuBar from './lib/HostMenuBar.svelte';
 	import HostStatusBar from './lib/HostStatusBar.svelte';
@@ -12,7 +18,9 @@
 	import DeckWindow from './modules/DeckWindow.svelte';
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
 	import LibraryWindow from './modules/LibraryWindow.svelte';
+	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
+	import type { WindowSettings } from './windows/window-settings';
 
 	let windowManager = $state<WindowManager>();
 	const store = new HostStore();
@@ -30,6 +38,24 @@
 	const snapWindows = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.snapWindows'] !== false
 	);
+	const askBeforeRemovingFromFolder = $derived(
+		store.state('host', 'streamline:settings@1')?.['library.askBeforeRemovingFromFolder'] !== false
+	);
+
+	/** The Library is a singleton: its windows share one set of settings, which the app keeps. */
+	function windowSettings({ moduleId }: ModuleInstance): WindowSettings | undefined {
+		if (moduleId !== 'library') return undefined;
+		return {
+			singleton: true,
+			settings: [
+				{
+					key: 'library.askBeforeRemovingFromFolder',
+					label: m.library_ask_before_removing_from_folder(),
+					value: askBeforeRemovingFromFolder
+				}
+			]
+		};
+	}
 
 	onMount(() => {
 		store.connect().catch((err) => console.warn('cannot reach the host store', err));
@@ -61,8 +87,8 @@
 			data-testid="background-logo"
 			class="pointer-events-none absolute top-1/2 left-1/2 -z-10 size-[50cqmin] -translate-x-1/2 -translate-y-1/2 opacity-10 brightness-0 invert"
 		/>
-		<WindowManager bind:this={windowManager} {snapWindows}>
-			{#snippet content(moduleWindow, inFocus)}
+		<WindowManager bind:this={windowManager} {snapWindows} {windowSettings}>
+			{#snippet content(moduleWindow, inFocus, saves)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders host={encoders} />
 				{:else if moduleWindow.moduleId === 'deck'}
@@ -70,7 +96,7 @@
 				{:else if moduleWindow.moduleId === LOCAL_OUTPUT_MODULE_ID}
 					<LocalOutputWindow {store} />
 				{:else if moduleWindow.moduleId === 'library'}
-					<LibraryWindow {store} {inFocus} />
+					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} />
 				{/if}
 			{/snippet}
 		</WindowManager>

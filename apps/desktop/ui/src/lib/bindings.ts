@@ -90,45 +90,82 @@ export const commands = {
 	/** Linear gain, from 0 to 1. Only the device gets it: the encoders don't. */
 	outputSetVolume: (volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_set_volume", { volume }, options),
 	/**
-	 * A page of All media, `PAGE_SIZE` items from `offset` on. With search text, the items that
-	 * have every word of it in their title, artist, album or path, in the order of the list.
+	 * A page of the list `folder_id` (All media for the whole library), `PAGE_SIZE` items from
+	 * `offset` on. With search text, the items that have every word of it in their title, artist,
+	 * album or path, in the order of the list.
 	 */
-	libraryPage: (text: string, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<LibraryPage_Serialize>("library_page", { text, offset }, options),
+	libraryPage: (folderId: string, text: string, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<LibraryPage_Serialize>("library_page", { folderId, text, offset }, options),
 	/**
-	 * Adds the songs of the files and folders to All media, in path order: at the line above the
-	 * entry `before_entry_id`, or at the bottom without it. The add runs on the background pool, and
-	 * its progress is in the store. A path that can't be read is left out and named in the answer,
-	 * and the rest is added. A path that the last pick and the last drop don't hold refuses the whole
-	 * add, and so does an add where no path can be added.
+	 * Adds the songs of the files and folders of the request, in path order. The add runs on the
+	 * background pool, and its progress is in the store. A path that can't be read is left out and
+	 * named in the answer, and the rest is added. A path that the last pick and the last drop don't
+	 * hold refuses the whole add, and so does an add where no path can be added.
 	 */
-	libraryAdd: (paths: string[], beforeEntryId: LibraryId | null, options?: InvokeOptions) => __TAURI_INVOKE<AddOutcome>("library_add", { paths, beforeEntryId }, options),
+	libraryAdd: (request: LibraryAddRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AddOutcome>("library_add", { request }, options),
 	/** "Stop": ends the add, also one that waits for its disk. What it already added stays. */
 	libraryStopImport: (importId: LibraryId, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_stop_import", { importId }, options),
 	/**
-	 * The ids of the entries at the positions `offset` to `offset + count` of the items that match
-	 * the text, in the order of the list. This is how the webview selects a whole range, or all of
-	 * the list, without having every page.
+	 * The ids of the entries at the positions `offset` to `offset + count` of the items of the list
+	 * `folder_id` that match the text, in the order of the list. This is how the webview selects a
+	 * whole range, or all of the list, without having every page.
 	 */
-	libraryEntryIds: (text: string, offset: number, count: number, options?: InvokeOptions) => __TAURI_INVOKE<LibraryId[]>("library_entry_ids", { text, offset, count }, options),
+	libraryEntryIds: (folderId: string, text: string, offset: number, count: number, options?: InvokeOptions) => __TAURI_INVOKE<LibraryId[]>("library_entry_ids", { folderId, text, offset, count }, options),
 	/**
-	 * Moves the entries to the line of All media: 0 is above the first item and the number of items
-	 * is below the last, as the list was when the webview drew it. The entries keep their order
-	 * among themselves. An id that is not an entry any more is skipped.
+	 * Moves the entries of the list `from_folder_id` to the list `to_folder_id`: to a line, where 0
+	 * is above the first item and the number of items is below the last, as the list was when the
+	 * webview drew it, or to the bottom without a line. Inside one list this orders it. Out of All
+	 * media the items are added, since they stay in the library. The entries keep their order among
+	 * themselves. An id that is not an entry of that list any more is skipped.
 	 */
-	libraryMove: (entryIds: LibraryId[], line: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_move", { entryIds, line }, options),
+	libraryMove: (fromFolderId: string, entryIds: LibraryId[], toFolderId: string, line: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_move", { fromFolderId, entryIds, toFolderId, line }, options),
 	/** "Sort all": sorts the whole list at once, which keeps its old order for [`library_undo_sort`]. */
-	librarySort: (field: LibrarySortField, direction: LibrarySortDirection, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_sort", { field, direction }, options),
+	librarySort: (folderId: string, field: LibrarySortField, direction: LibrarySortDirection, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_sort", { folderId, field, direction }, options),
 	/**
 	 * "Undo": puts the list back in the order it had before the last sort, if it did not change
 	 * since.
 	 */
-	libraryUndoSort: (options?: InvokeOptions) => __TAURI_INVOKE<null>("library_undo_sort", undefined, options),
+	libraryUndoSort: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_undo_sort", { folderId }, options),
 	/**
-	 * "Remove from the library": takes the songs of the entries out of every list. Their files stay
-	 * on disk, and their rows stay, so they come back with their play counts when added again. An
-	 * id that is not an entry any more is skipped.
+	 * "Remove from this folder": takes the entries out of the list. The items stay in the library,
+	 * except when the list is All media: there this is "Remove from the library". An id that is not
+	 * an entry any more is skipped.
 	 */
-	libraryRemove: (entryIds: LibraryId[], options?: InvokeOptions) => __TAURI_INVOKE<null>("library_remove", { entryIds }, options),
+	libraryRemove: (folderId: string, entryIds: LibraryId[], options?: InvokeOptions) => __TAURI_INVOKE<null>("library_remove", { folderId, entryIds }, options),
+	/**
+	 * Which of the paths are folders, and which of those clash with a folder in the list
+	 * `folder_id`, for the questions before an add. Only the paths of the last pick or the last
+	 * drop are looked at, as [`library_add`] does.
+	 */
+	libraryCheckAdd: (folderId: string, paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<AddCheck>("library_check_add", { folderId, paths }, options),
+	/**
+	 * Adds the items of the entries of the list `from_folder_id` to the list `to_folder_id`, at a
+	 * line or at the bottom as [`library_move`] does, and leaves the entries where they are. A list
+	 * may then hold an item more than once.
+	 */
+	libraryAddTo: (fromFolderId: string, entryIds: LibraryId[], toFolderId: string, line: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_add_to", { fromFolderId, entryIds, toFolderId, line }, options),
+	/**
+	 * "Remove from the library": takes the songs of the entries of the list out of every list.
+	 * Their files stay on disk, and their rows stay, so they come back with their play counts when
+	 * added again. An id that is not an entry any more is skipped.
+	 */
+	libraryRemoveFromLibrary: (folderId: string, entryIds: LibraryId[], options?: InvokeOptions) => __TAURI_INVOKE<null>("library_remove_from_library", { folderId, entryIds }, options),
+	/** Creates a folder in `parent_id`, or at the top level without it, and answers with its id. */
+	libraryCreateFolder: (parentId: string | null, name: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("library_create_folder", { parentId, name }, options),
+	/**
+	 * Renames a folder, and answers with the id of the folder that holds its items now: its own, or
+	 * that of the folder it merged into.
+	 */
+	libraryRenameFolder: (folderId: string, name: string, onClash: LibraryOnNameClash, options?: InvokeOptions) => __TAURI_INVOKE<string>("library_rename_folder", { folderId, name, onClash }, options),
+	/**
+	 * Moves a folder into `parent_id`, or to the top level without it, and answers with the id of
+	 * the folder that holds its items now: its own, or that of the folder it merged into.
+	 */
+	libraryMoveFolder: (folderId: string, parentId: string | null, onClash: LibraryOnNameClash, options?: InvokeOptions) => __TAURI_INVOKE<string>("library_move_folder", { folderId, parentId, onClash }, options),
+	/**
+	 * Deletes a folder with its subfolders and all their entries. The items stay in the library and
+	 * in All media.
+	 */
+	libraryDeleteFolder: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_delete_folder", { folderId }, options),
 	/**
 	 * Stores a stream password under `secret_ref`, the key the encoder config refers to. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
@@ -217,6 +254,19 @@ export const tauriEvents = {
 };
 
 /* Types */
+/**  What an add would run into, so the window can ask before it starts. */
+export type AddCheck = {
+	/**  The paths that are folders, in the order given: the add asks about their subfolders. */
+	folders: string[],
+	/**  One of those folders holds a folder. */
+	hasSubfolders: boolean,
+	/**
+	 *  The folders whose name a folder in the list has already, or an earlier one of them gets,
+	 *  for when they become folders in the list.
+	 */
+	clashes: LibraryFolderClash[],
+};
+
 /**  What an add did: it added every path but these. */
 export type AddOutcome = {
 	/**  The paths that can't be added, each with why. Empty when the whole add went in. */
@@ -471,6 +521,51 @@ export type LayoutSummary = {
 	updatedAt: number,
 };
 
+/**  An add of files and folders to a list. */
+export type LibraryAddRequest = LibraryAddRequest_Serialize | LibraryAddRequest_Deserialize;
+
+/**  An add of files and folders to a list. */
+export type LibraryAddRequest_Deserialize = {
+	paths: string[],
+	/**  The list the songs land in. Songs added to a folder also go to the bottom of All media. */
+	folderId: string,
+	/**  The entry below the line the songs land above, or the bottom without it. */
+	beforeEntryId?: LibraryId | null,
+	/**
+	 *  "Keep the subfolders as folders": each folder becomes a folder in the list, as do its
+	 *  subfolders with audio.
+	 */
+	keepSubfolders: boolean,
+	/**
+	 *  Each folder becomes a folder in the list, as a drop in the folder tree does, also without
+	 *  `keep_subfolders`: it then holds the songs of its subfolders too. Off when left out.
+	 */
+	asFolders?: boolean,
+	/**  The answer for each folder that [`library_check_add`] said clashes. */
+	choices: LibraryPathChoice[],
+};
+
+/**  An add of files and folders to a list. */
+export type LibraryAddRequest_Serialize = {
+	paths: string[],
+	/**  The list the songs land in. Songs added to a folder also go to the bottom of All media. */
+	folderId: string,
+	/**  The entry below the line the songs land above, or the bottom without it. */
+	beforeEntryId: LibraryId | null,
+	/**
+	 *  "Keep the subfolders as folders": each folder becomes a folder in the list, as do its
+	 *  subfolders with audio.
+	 */
+	keepSubfolders: boolean,
+	/**
+	 *  Each folder becomes a folder in the list, as a drop in the folder tree does, also without
+	 *  `keep_subfolders`: it then holds the songs of its subfolders too. Off when left out.
+	 */
+	asFolders: boolean,
+	/**  The answer for each folder that [`library_check_add`] said clashes. */
+	choices: LibraryPathChoice[],
+};
+
 export type LibraryError = 
 /**  Nothing was added, because these paths can't be: each says why. */
 { kind: "pathsRefused"; paths: RefusedPath[] } | 
@@ -482,9 +577,40 @@ export type LibraryError =
  */
 { kind: "listChanged" } | 
 /**  The list was not the last one sorted, or it changed since. */
-{ kind: "nothingToUndo" } | { kind: "db"; message: string } | 
+{ kind: "nothingToUndo" } | 
+/**  A folder there has this name already, ignoring capitals. Nothing changed. */
+{ kind: "folderNameTaken"; 
+/**  The name of the folder that is there. */
+name: string; 
+/**  The first free numbered name, such as `Pop (1)`. */
+newName: string; 
+/**  False when the folder there is All media, which is never merged into. */
+canMerge: boolean } | { kind: "folderNameEmpty" } | 
+/**  The folder, or the one it would go into, is not there any more. */
+{ kind: "folderGone" } | 
+/**  A folder can't go into itself or one of its own subfolders. */
+{ kind: "folderIntoItself" } | 
+/**  A folder can't merge into a folder it is in. */
+{ kind: "mergeIntoOuterFolder" } | { kind: "db"; message: string } | 
 /**  The work stopped on a bug. */
 { kind: "failed"; message: string };
+
+/**  The answer to the question about a folder whose name is taken. */
+export type LibraryFolderChoice = 
+/**  Add to the folder that is there. */
+{ kind: "merge" } | 
+/**  Make a new folder with this name, such as `Pop (1)`. */
+{ kind: "name"; name: string };
+
+export type LibraryFolderClash = {
+	path: string,
+	/**  The name of the folder that is there, or of the earlier added folder. */
+	name: string,
+	/**  The first free numbered name, such as `Pop (1)`. */
+	newName: string,
+	/**  False when the folder there is All media, which is never merged into. */
+	canMerge: boolean,
+};
 
 /**
  *  A row id of the library: an entry of a list, or an add. Ids count up from 1, far below what a
@@ -518,6 +644,15 @@ export type LibraryItem_Serialize = {
 	missing: boolean,
 };
 
+/**  What a rename or move does when a folder there has the name already. */
+export type LibraryOnNameClash = 
+/**  Refuse with [`LibraryError::FolderNameTaken`]. */
+"refuse" | 
+/**  Merge into the folder that is there. This can't be undone. */
+"merge" | 
+/**  Take the first free numbered name, such as `Pop (1)`. */
+"number";
+
 export type LibraryPage = LibraryPage_Serialize | LibraryPage_Deserialize;
 
 export type LibraryPage_Deserialize = {
@@ -530,6 +665,11 @@ export type LibraryPage_Serialize = {
 	items: LibraryItem_Serialize[],
 	/**  How many items match, over all pages. */
 	total: number,
+};
+
+export type LibraryPathChoice = {
+	path: string,
+	choice: LibraryFolderChoice,
 };
 
 export type LibrarySortDirection = "ascending" | "descending";
@@ -717,7 +857,12 @@ export type SettingKey =
  *  Whether module windows snap to each other, the workspace edges and the grid while they
  *  are dragged or resized.
  */
-"ui.snapWindows";
+"ui.snapWindows" | 
+/**
+ *  Whether "Remove from this folder" in the Library asks first. "Don't ask again" turns it
+ *  off, and the settings of a Library window turn it back on.
+ */
+"library.askBeforeRemovingFromFolder";
 
 export type SettingValue = boolean | number | string;
 

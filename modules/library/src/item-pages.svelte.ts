@@ -76,6 +76,18 @@ export class ItemPages {
 		this.#changed();
 	}
 
+	/**
+	 * Another list shows, such as another folder: lists it from the top. Its items are not those of
+	 * the list before, so none of those show meanwhile. The count stays until the answer, so the
+	 * list keeps its size.
+	 */
+	reopen() {
+		this.#pages = [];
+		this.#replaceAll = true;
+		this.#wanted = [0];
+		this.#changed();
+	}
+
 	/** The library changed: asks again for the pages in view, and shows the old ones until then. */
 	refresh() {
 		this.#pages = this.#pages.filter(({ page }) => this.#wanted.includes(page));
@@ -99,6 +111,7 @@ export class ItemPages {
 					answer = await this.#fetchPage(this.#text, page * PAGE_SIZE);
 				} catch (err) {
 					console.warn('the library could not list its items', err);
+					if (generation !== this.#generation) continue;
 					this.failed = true;
 					return;
 				}

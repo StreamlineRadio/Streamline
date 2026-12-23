@@ -20,7 +20,7 @@ export interface ItemPage {
 	total: number;
 }
 
-/** The id of the list with every item, which is the only list the window shows for now. */
+/** The id of the fixed list with every item. */
 export const ALL_MEDIA = 'all-media';
 
 /** What "Sort all" sorts by. */
@@ -44,7 +44,6 @@ export interface ImportProgress {
 	unreadable: string[];
 }
 
-/** Where files from the file manager are, in CSS pixels of the window. */
 /** A path that an add left out. `reason` is why, as the host says it. */
 export interface SkippedPath {
 	path: string;
@@ -67,39 +66,121 @@ export interface Dropped extends Position {
 	paths: string[];
 }
 
+/** Where files from the file manager are dragged over the app. */
+export interface DragOver extends Position {
+	/** Whether there are files and folders among them. Not there until the host knows. */
+	dragged?: { files: boolean; folders: boolean } | null;
+}
+
+/** A folder that is added whose name a folder in the list has already, or an earlier added folder gets. */
+export interface FolderClash {
+	path: string;
+	/** The name of the folder that is there. */
+	name: string;
+	/** The first free numbered name, such as `Pop (1)`. */
+	newName: string;
+	/** False when the folder there is All media, which is never merged into. */
+	canMerge: boolean;
+}
+
+/** What an add would run into, so the window can ask before it starts. */
+export interface AddCheck {
+	/** The added paths that are folders. */
+	folders: string[];
+	/** One of those folders holds a folder. */
+	hasSubfolders: boolean;
+	/** The folders that clash, for when they become folders in the list. */
+	clashes: FolderClash[];
+}
+
+/** The answer to the question about a folder whose name is taken. */
+export type FolderChoice = { kind: 'merge' } | { kind: 'name'; name: string };
+
+export interface AddRequest {
+	paths: string[];
+	/** The list the songs land in. */
+	folderId: string;
+	/** The entry below the line the songs land above, or the bottom for `null`. */
+	beforeEntryId: number | null;
+	/** "Keep the subfolders as folders". */
+	keepSubfolders: boolean;
+	/**
+	 * Each folder becomes a folder in the list, also without `keepSubfolders`: it then holds the
+	 * songs of its subfolders too.
+	 */
+	asFolders: boolean;
+	choices: { path: string; choice: FolderChoice }[];
+}
+
+/** What a rename or move of a folder does when a folder there has the name already. */
+export type OnNameClash = 'refuse' | 'merge' | 'number';
+
 /** What the module needs from the host. The promises reject with the command's error. */
 export interface LibraryHost {
 	/** Opens the file picker for songs. Empty when the user cancels. */
 	pickFiles(): Promise<string[]>;
 	/** Opens the folder picker. Empty when the user cancels. */
 	pickFolders(): Promise<string[]>;
-	/** The page of All media that starts at `offset`. Blank text matches every item. */
-	page(text: string, offset: number): Promise<ItemPage>;
+	/** The page of the list that starts at `offset`. Blank text matches every item. */
+	page(folderId: string, text: string, offset: number): Promise<ItemPage>;
+	/** Which of the paths are folders, and which of those clash with a folder in the list. */
+	checkAdd(folderId: string, paths: string[]): Promise<AddCheck>;
 	/**
-	 * Adds the songs of the paths at the line above the entry, or at the bottom without one. Answers
-	 * with the paths it left out because they can't be added, each with why: the rest went in.
+	 * Adds the songs of the paths. Answers with the paths it left out because they can't be added,
+	 * each with why: the rest went in.
 	 */
-	add(paths: string[], beforeEntryId: number | null): Promise<SkippedPath[]>;
+	add(request: AddRequest): Promise<SkippedPath[]>;
 	/** Ends the add. What it already added stays. */
 	stopImport(importId: number): Promise<unknown>;
 	/**
-	 * The ids of the entries at the positions `offset` to `offset + count` of the items that match
-	 * the text, in the order of the list. It is how a range, or all of the list, gets selected.
+	 * The ids of the entries at the positions `offset` to `offset + count` of the items of the list
+	 * that match the text, in the order of the list. It is how a range, or all of a list, gets selected.
 	 */
-	entryIds(text: string, offset: number, count: number): Promise<number[]>;
+	entryIds(folderId: string, text: string, offset: number, count: number): Promise<number[]>;
 	/**
-	 * Moves the entries to the line, in order, where 0 is above the first item and the number of
-	 * items is below the last, as the list is drawn now.
+	 * Moves the entries to the line of their list, in order, where 0 is above the first item and the
+	 * number of items is below the last, as the list is drawn now.
 	 */
-	move(entryIds: number[], line: number): Promise<unknown>;
+	move(folderId: string, entryIds: number[], line: number): Promise<unknown>;
+	/**
+	 * Moves the entries to the line of another list, or to its bottom for `null`. Out of All media
+	 * the songs are added, since they stay in it.
+	 */
+	moveTo(
+		fromFolderId: string,
+		entryIds: number[],
+		toFolderId: string,
+		line: number | null
+	): Promise<unknown>;
+	/** Adds the songs of the entries to the line of a list, or to its bottom for `null`. */
+	addTo(
+		fromFolderId: string,
+		entryIds: number[],
+		toFolderId: string,
+		line: number | null
+	): Promise<unknown>;
 	/** Sorts the whole list at once. The host keeps the old order for `undoSort`. */
-	sort(field: SortField, direction: SortDirection): Promise<unknown>;
+	sort(folderId: string, field: SortField, direction: SortDirection): Promise<unknown>;
 	/** Puts the list back in the order it had before the last sort. */
-	undoSort(): Promise<unknown>;
+	undoSort(folderId: string): Promise<unknown>;
+	/** Takes the entries out of the list. In All media that takes the songs out of the library. */
+	remove(folderId: string, entryIds: number[]): Promise<unknown>;
 	/** Takes the songs of the entries out of the library. Their files stay on disk. */
-	remove(entryIds: number[]): Promise<unknown>;
+	removeFromLibrary(folderId: string, entryIds: number[]): Promise<unknown>;
+	/** Creates a folder at the top level for `null`, and answers with its id. */
+	createFolder(parentId: string | null, name: string): Promise<string>;
+	/** Answers with the id of the folder that holds its songs now: its own, or the one it merged into. */
+	renameFolder(folderId: string, name: string, onClash: OnNameClash): Promise<string>;
+	/** Moves the folder to the top level for `null`. Answers as `renameFolder` does. */
+	moveFolder(folderId: string, parentId: string | null, onClash: OnNameClash): Promise<string>;
+	/** Deletes the folder with its subfolders. Their songs stay in the library. */
+	deleteFolder(folderId: string): Promise<unknown>;
 	/** Loads the song into the deck. */
 	loadSong(songId: string): Promise<unknown>;
+	/** Keeps the folder the window has open, so it opens there the next time. */
+	saveOpenFolder(folderId: string): void;
+	/** "Don't ask again": "Remove from this folder" stops asking first, in every Library window. */
+	stopAskingBeforeRemoving(): Promise<unknown>;
 	/**
 	 * Calls `listener` with the adds that run or wait as they are now, and again at every change
 	 * of them, also when the next change comes right after. Returns the function that stops

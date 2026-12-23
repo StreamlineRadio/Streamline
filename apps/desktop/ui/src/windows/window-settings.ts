@@ -19,6 +19,14 @@ export type WindowSettings =
 	| { singleton: false; settings: WindowSetting[] }
 	| { singleton: true; settings: WindowSetting<SettingKey>[] };
 
+/** What the content of a module window can save. */
+export interface WindowSaves {
+	/** Merges the changes into the settings of this window, such as what it shows. */
+	saveSettings(changes: Record<string, unknown>): Promise<void>;
+	/** Saves a setting that all windows of a singleton share, as the settings dialog does. */
+	saveSingletonSetting(key: SettingKey, value: boolean): Promise<void>;
+}
+
 export function parseSettings(settingsJson: string): Record<string, unknown> {
 	try {
 		const settings: unknown = JSON.parse(settingsJson);

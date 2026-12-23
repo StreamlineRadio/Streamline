@@ -130,6 +130,28 @@ describe('ItemPages', () => {
 		expect(pages.itemAt(400)).toBeUndefined();
 	});
 
+	it('forgets the items of another list at once, lists it from the top, and drops an answer for the old list', async () => {
+		const host = slowHost(1_000);
+		const pages = new ItemPages(host.fetchPage);
+		pages.show(0, 20);
+		host.asked[0].answer();
+		await settle();
+		pages.show(400, 420);
+
+		pages.reopen();
+
+		expect(pages.itemAt(0)).toBeUndefined();
+		expect(pages.total).toBe(1_000);
+		host.asked[1].answer();
+		await settle();
+		expect(pages.itemAt(400)).toBeUndefined();
+		expect(host.asked.at(-1)).toMatchObject({ text: '', offset: 0 });
+		host.asked.at(-1)?.answer(pageAt(0, 3, 'other '));
+		await settle();
+		expect(pages.total).toBe(3);
+		expect(pages.itemAt(0)?.title).toBe('other song 0');
+	});
+
 	it('drops the answer to a text that was changed while it was asked', async () => {
 		const host = slowHost(1_000);
 		const pages = new ItemPages(host.fetchPage);
@@ -202,6 +224,23 @@ describe('ItemPages', () => {
 		await settle();
 		expect(pages.failed).toBe(false);
 		expect(pages.itemAt(205)?.title).toBe('song 205');
+	});
+
+	it('goes on to the list that shows when a page of the list before it could not be read', async () => {
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const host = slowHost();
+		const pages = new ItemPages(host.fetchPage);
+		pages.show(0, 20);
+		pages.reopen();
+
+		host.asked[0].fail();
+		await settle();
+
+		expect(pages.failed).toBe(false);
+		expect(host.asked).toHaveLength(2);
+		host.asked[1].answer();
+		await settle();
+		expect(pages.itemAt(0)?.title).toBe('song 0');
 	});
 
 	it('keeps no more than a few pages, the ones nearest the rows', async () => {

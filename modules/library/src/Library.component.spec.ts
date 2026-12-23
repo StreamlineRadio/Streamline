@@ -1,8 +1,10 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { FolderNode } from './folder-tree';
 import Library from './Library.svelte';
 import type {
+	DragOver,
 	Dropped,
 	ImportProgress,
 	ItemPage,
@@ -67,7 +69,10 @@ type RenderOptions = {
 	first?: LibraryItem[];
 	imports?: ImportProgress[];
 	canUndoSort?: boolean;
-	dragOver?: Position | null;
+	folders?: FolderNode[];
+	askBeforeRemoving?: boolean;
+	startFolderId?: string;
+	dragOver?: DragOver | null;
 } & Partial<LibraryHost>;
 
 function renderLibrary({
@@ -75,6 +80,9 @@ function renderLibrary({
 	first = [help, soWhat],
 	imports = [],
 	canUndoSort = false,
+	folders = [],
+	askBeforeRemoving = true,
+	startFolderId = 'all-media',
 	dragOver = null,
 	...overrides
 }: RenderOptions = {}) {
@@ -83,17 +91,33 @@ function renderLibrary({
 	const host = {
 		pickFiles: vi.fn<LibraryHost['pickFiles']>(async () => []),
 		pickFolders: vi.fn<LibraryHost['pickFolders']>(async () => []),
-		page: vi.fn<LibraryHost['page']>(async (_text, offset) => pageAt(offset, total, first)),
+		checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+			folders: [],
+			hasSubfolders: false,
+			clashes: []
+		})),
+		page: vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) =>
+			pageAt(offset, total, first)
+		),
 		add: vi.fn<LibraryHost['add']>(async () => []),
 		stopImport: vi.fn<LibraryHost['stopImport']>(async () => null),
 		loadSong: vi.fn<LibraryHost['loadSong']>(async () => null),
-		entryIds: vi.fn<LibraryHost['entryIds']>(async (_text, offset, count) =>
+		entryIds: vi.fn<LibraryHost['entryIds']>(async (_folderId, _text, offset, count) =>
 			Array.from({ length: Math.max(0, Math.min(count, total - offset)) }, (_, i) => offset + i + 1)
 		),
 		move: vi.fn<LibraryHost['move']>(async () => null),
 		sort: vi.fn<LibraryHost['sort']>(async () => null),
 		undoSort: vi.fn<LibraryHost['undoSort']>(async () => null),
 		remove: vi.fn<LibraryHost['remove']>(async () => null),
+		moveTo: vi.fn<LibraryHost['moveTo']>(async () => null),
+		addTo: vi.fn<LibraryHost['addTo']>(async () => null),
+		removeFromLibrary: vi.fn<LibraryHost['removeFromLibrary']>(async () => null),
+		createFolder: vi.fn<LibraryHost['createFolder']>(async () => 'new-folder'),
+		renameFolder: vi.fn<LibraryHost['renameFolder']>(async (folderId) => folderId),
+		moveFolder: vi.fn<LibraryHost['moveFolder']>(async (folderId) => folderId),
+		deleteFolder: vi.fn<LibraryHost['deleteFolder']>(async () => null),
+		saveOpenFolder: vi.fn<LibraryHost['saveOpenFolder']>(),
+		stopAskingBeforeRemoving: vi.fn<LibraryHost['stopAskingBeforeRemoving']>(async () => null),
 		onImports: vi.fn<LibraryHost['onImports']>((listener) => {
 			importsListener = listener;
 			return () => {};
@@ -104,7 +128,16 @@ function renderLibrary({
 		}),
 		...overrides
 	};
-	const rendered = render(Library, { revision: 1, imports, canUndoSort, dragOver, host });
+	const rendered = render(Library, {
+		revision: 1,
+		imports,
+		undoSortFolderId: canUndoSort ? startFolderId : null,
+		folders,
+		askBeforeRemoving,
+		startFolderId,
+		dragOver,
+		host
+	});
 	return {
 		...rendered,
 		host,
@@ -116,6 +149,12 @@ function renderLibrary({
 const button = (name: string) => screen.getByRole('button', { name });
 const row = (title: RegExp) => screen.findByRole('button', { name: title });
 const list = () => document.querySelector<HTMLElement>('[data-library-list]')!;
+const songList = () => screen.getByRole('list', { name: 'Songs' });
+/** The pointer drag the song list asked interact.js for. */
+const songDrag = () =>
+	[...interactable.draggable.mock.calls]
+		.reverse()
+		.find(([options]: { allowFrom: string }[]) => options.allowFrom === '[data-song-row]')![0];
 const dropLine = () => document.querySelector('[data-drop-line]');
 const messages = () => screen.getByRole('status');
 
@@ -183,7 +222,7 @@ describe('Library', () => {
 
 			const helpRow = await row(/Help!/);
 
-			expect(host.page).toHaveBeenCalledExactlyOnceWith('', 0);
+			expect(host.page).toHaveBeenCalledExactlyOnceWith('all-media', '', 0);
 			expect(helpRow).toHaveTextContent('The Beatles · Help!');
 			expect(helpRow).toHaveTextContent('2:21');
 			expect(helpRow).toHaveAttribute('title', '/music/0.mp3');
@@ -201,17 +240,17 @@ describe('Library', () => {
 			renderLibrary({ total: 100_000, first: [] });
 			await screen.findByText('Song 0');
 
-			expect(within(screen.getByRole('list')).getAllByRole('listitem').length).toBeLessThanOrEqual(
+			expect(within(songList()).getAllByRole('listitem').length).toBeLessThanOrEqual(
 				LIST_HEIGHT / ROW_HEIGHT + 12
 			);
-			expect(screen.getByRole('list')).toHaveStyle({ height: `${100_000 * ROW_HEIGHT}px` });
+			expect(songList()).toHaveStyle({ height: `${100_000 * ROW_HEIGHT}px` });
 			expect(screen.getByText('100,000 songs')).toBeInTheDocument();
 
 			await scrollTo(60_000 * ROW_HEIGHT);
 
 			expect(await screen.findByText('Song 60000')).toBeInTheDocument();
 			expect(screen.queryByText('Song 0')).not.toBeInTheDocument();
-			expect(within(screen.getByRole('list')).getAllByRole('listitem').length).toBeLessThanOrEqual(
+			expect(within(songList()).getAllByRole('listitem').length).toBeLessThanOrEqual(
 				LIST_HEIGHT / ROW_HEIGHT + 12
 			);
 		});
@@ -223,7 +262,7 @@ describe('Library', () => {
 			await scrollTo(450 * ROW_HEIGHT);
 
 			expect(await screen.findByText('Song 450')).toBeInTheDocument();
-			expect(vi.mocked(host.page).mock.calls.map(([, offset]) => offset)).toEqual([0, 400]);
+			expect(vi.mocked(host.page).mock.calls.map(([, , offset]) => offset)).toEqual([0, 400]);
 			const placed = screen.getByText('Song 450').closest('li')!;
 			expect(placed).toHaveStyle({ top: `${450 * ROW_HEIGHT}px` });
 			expect(placed).toHaveAttribute('aria-posinset', '451');
@@ -235,7 +274,7 @@ describe('Library', () => {
 			const { host } = renderLibrary({
 				total: 1_000,
 				first: [],
-				page: vi.fn<LibraryHost['page']>((_text, offset) =>
+				page: vi.fn<LibraryHost['page']>((_folderId, _text, offset) =>
 					offset === 0
 						? Promise.resolve(pageAt(0, 1_000))
 						: new Promise((resolve) => (answer = resolve))
@@ -246,7 +285,7 @@ describe('Library', () => {
 			await scrollTo(450 * ROW_HEIGHT);
 
 			await vi.waitFor(() => expect(host.page).toHaveBeenCalledTimes(2));
-			const rows = within(screen.getByRole('list')).getAllByRole('listitem');
+			const rows = within(songList()).getAllByRole('listitem');
 			expect(rows.length).toBeGreaterThan(5);
 			expect(within(rows[5]).queryByRole('button')).not.toBeInTheDocument();
 			answer(pageAt(400, 1_000));
@@ -301,7 +340,7 @@ describe('Library', () => {
 
 	describe('search', () => {
 		it('lists the items that match while the user types, from the top', async () => {
-			const page = vi.fn<LibraryHost['page']>(async (text, offset) =>
+			const page = vi.fn<LibraryHost['page']>(async (_folderId, text, offset) =>
 				text === 'miles' ? pageAt(offset, 1, [soWhat]) : pageAt(offset, 1_000, [help, soWhat])
 			);
 			renderLibrary({ page });
@@ -315,7 +354,7 @@ describe('Library', () => {
 			await vi.waitFor(() =>
 				expect(screen.queryByRole('button', { name: /Help!/ })).not.toBeInTheDocument()
 			);
-			expect(page).toHaveBeenLastCalledWith('miles', 0);
+			expect(page).toHaveBeenLastCalledWith('all-media', 'miles', 0);
 			expect(list().scrollTop).toBe(0);
 			expect(screen.getByText('1 song')).toBeInTheDocument();
 			expect(await row(/So What/)).toBeInTheDocument();
@@ -323,7 +362,7 @@ describe('Library', () => {
 
 		it('asks one search at a time, and only for the text it ends with', async () => {
 			const answers: (() => void)[] = [];
-			const page = vi.fn<LibraryHost['page']>((text, offset) =>
+			const page = vi.fn<LibraryHost['page']>((_folderId, text, offset) =>
 				text === ''
 					? Promise.resolve(pageAt(offset, 2, [help, soWhat]))
 					: new Promise((resolve) => answers.push(() => resolve(pageAt(offset, 1, [soWhat]))))
@@ -339,11 +378,11 @@ describe('Library', () => {
 			expect(page).toHaveBeenCalledTimes(2);
 			answers[0]();
 			await vi.waitFor(() => expect(page).toHaveBeenCalledTimes(3));
-			expect(page).toHaveBeenLastCalledWith('miles', 0);
+			expect(page).toHaveBeenLastCalledWith('all-media', 'miles', 0);
 		});
 
 		it('says that nothing matches', async () => {
-			const page = vi.fn<LibraryHost['page']>(async (text, offset) =>
+			const page = vi.fn<LibraryHost['page']>(async (_folderId, text, offset) =>
 				text === '' ? pageAt(offset, 2, [help, soWhat]) : pageAt(offset, 0)
 			);
 			renderLibrary({ page });
@@ -383,7 +422,14 @@ describe('Library', () => {
 			await fireEvent.click(button('Add files'));
 
 			await vi.waitFor(() =>
-				expect(host.add).toHaveBeenCalledExactlyOnceWith(['/music/a.mp3', '/music/b.mp3'], null)
+				expect(host.add).toHaveBeenCalledExactlyOnceWith({
+					paths: ['/music/a.mp3', '/music/b.mp3'],
+					folderId: 'all-media',
+					beforeEntryId: null,
+					keepSubfolders: false,
+					asFolders: false,
+					choices: []
+				})
 			);
 			expect(host.pickFolders).not.toHaveBeenCalled();
 		});
@@ -396,7 +442,14 @@ describe('Library', () => {
 			await fireEvent.click(button('Add a folder'));
 
 			await vi.waitFor(() =>
-				expect(host.add).toHaveBeenCalledExactlyOnceWith(['/music/a', '/music/b'], null)
+				expect(host.add).toHaveBeenCalledExactlyOnceWith({
+					paths: ['/music/a', '/music/b'],
+					folderId: 'all-media',
+					beforeEntryId: null,
+					keepSubfolders: false,
+					asFolders: false,
+					choices: []
+				})
 			);
 		});
 
@@ -476,7 +529,14 @@ describe('Library', () => {
 			await fireEvent.click(button('Add a folder'));
 
 			await vi.waitFor(() => expect(messages()).toHaveTextContent("/music/a can't be read."));
-			expect(add).toHaveBeenCalledExactlyOnceWith(['/music/a', '/music/b', '/music/c'], null);
+			expect(add).toHaveBeenCalledExactlyOnceWith({
+				paths: ['/music/a', '/music/b', '/music/c'],
+				folderId: 'all-media',
+				beforeEntryId: null,
+				keepSubfolders: false,
+				asFolders: false,
+				choices: []
+			});
 			expect(messages()).toHaveTextContent('There is nothing at /music/c.');
 			expect(messages()).not.toHaveTextContent('/music/b');
 			expect(messages().querySelectorAll('.text-danger-300')).toHaveLength(2);
@@ -594,7 +654,16 @@ describe('Library', () => {
 
 			dropFiles({ paths: ['/music/a.mp3', '/music/b.mp3'], ...atLine(3) });
 
-			expect(host.add).toHaveBeenCalledExactlyOnceWith(['/music/a.mp3', '/music/b.mp3'], 4);
+			await vi.waitFor(() =>
+				expect(host.add).toHaveBeenCalledExactlyOnceWith({
+					paths: ['/music/a.mp3', '/music/b.mp3'],
+					folderId: 'all-media',
+					beforeEntryId: 4,
+					keepSubfolders: false,
+					asFolders: false,
+					choices: []
+				})
+			);
 		});
 
 		it('adds at the bottom when the files are dropped below the last row', async () => {
@@ -603,7 +672,16 @@ describe('Library', () => {
 
 			dropFiles({ paths: ['/music/a.mp3'], ...atLine(8) });
 
-			expect(host.add).toHaveBeenCalledExactlyOnceWith(['/music/a.mp3'], null);
+			await vi.waitFor(() =>
+				expect(host.add).toHaveBeenCalledExactlyOnceWith({
+					paths: ['/music/a.mp3'],
+					folderId: 'all-media',
+					beforeEntryId: null,
+					keepSubfolders: false,
+					asFolders: false,
+					choices: []
+				})
+			);
 		});
 
 		it('adds at the bottom when the files are dropped elsewhere in the window, or while there is search text', async () => {
@@ -611,11 +689,29 @@ describe('Library', () => {
 			await screen.findByText('Song 0');
 
 			dropFiles({ paths: ['/music/a.mp3'], x: LIST_LEFT + 20, y: LIST_TOP - 30 });
-			expect(host.add).toHaveBeenLastCalledWith(['/music/a.mp3'], null);
+			await vi.waitFor(() =>
+				expect(host.add).toHaveBeenLastCalledWith({
+					paths: ['/music/a.mp3'],
+					folderId: 'all-media',
+					beforeEntryId: null,
+					keepSubfolders: false,
+					asFolders: false,
+					choices: []
+				})
+			);
 
 			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'song' } });
 			dropFiles({ paths: ['/music/b.mp3'], ...atLine(3) });
-			expect(host.add).toHaveBeenLastCalledWith(['/music/b.mp3'], null);
+			await vi.waitFor(() =>
+				expect(host.add).toHaveBeenLastCalledWith({
+					paths: ['/music/b.mp3'],
+					folderId: 'all-media',
+					beforeEntryId: null,
+					keepSubfolders: false,
+					asFolders: false,
+					choices: []
+				})
+			);
 		});
 
 		it('adds nothing when the files are dropped on another window', async () => {
@@ -1219,7 +1315,7 @@ describe('Library', () => {
 			await fireEvent.click(last, { shiftKey: true });
 
 			await vi.waitFor(() => expect(last).toHaveAttribute('aria-pressed', 'true'));
-			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('', 0, 1_000);
+			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, 1_000);
 		});
 
 		it('selects the whole list with Ctrl+A, also the rows that are not in view', async () => {
@@ -1231,7 +1327,7 @@ describe('Library', () => {
 			});
 
 			await vi.waitFor(() => expect(screen.getByText(/^1,000 selected/)).toBeInTheDocument());
-			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('', 0, 1_000);
+			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, 1_000);
 			expect(await screen.findByRole('button', { name: /Song 0/ })).toHaveAttribute(
 				'aria-pressed',
 				'true'
@@ -1248,7 +1344,7 @@ describe('Library', () => {
 		});
 
 		it('selects the list of the search with Select all, and says how many are selected', async () => {
-			const page = vi.fn<LibraryHost['page']>(async (text, offset) =>
+			const page = vi.fn<LibraryHost['page']>(async (_folderId, text, offset) =>
 				text === 'miles' ? pageAt(offset, 1, [soWhat]) : pageAt(offset, 2, [help, soWhat])
 			);
 			renderLibrary({ page });
@@ -1267,7 +1363,7 @@ describe('Library', () => {
 			const { host } = renderLibrary({
 				total: 1_000,
 				first: [],
-				page: vi.fn<LibraryHost['page']>(async (_text, offset) => pageAt(offset, 1_000))
+				page: vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) => pageAt(offset, 1_000))
 			});
 			await screen.findByText('Song 0');
 			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'song' } });
@@ -1279,7 +1375,7 @@ describe('Library', () => {
 			});
 
 			await vi.waitFor(() =>
-				expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('song', 0, 1_000)
+				expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', 'song', 0, 1_000)
 			);
 		});
 
@@ -1528,7 +1624,7 @@ describe('Library', () => {
 				within(menu())
 					.getAllByRole('menuitem')
 					.map((entry) => entry.textContent!.trim())
-			).toEqual(['Remove from the library', 'Select all', 'Sort all']);
+			).toEqual(['Add to folder', 'Remove from the library', 'Select all', 'Sort all']);
 			expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(1);
 			expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'true');
 		});
@@ -1629,7 +1725,7 @@ describe('Library', () => {
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Artist' }));
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Descending' }));
 
-			expect(host.sort).toHaveBeenCalledExactlyOnceWith('artist', 'descending');
+			expect(host.sort).toHaveBeenCalledExactlyOnceWith('all-media', 'artist', 'descending');
 			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
 		});
 
@@ -1648,7 +1744,7 @@ describe('Library', () => {
 			await fireEvent.click(screen.getByRole('menuitem', { name }));
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Ascending' }));
 
-			expect(host.sort).toHaveBeenCalledExactlyOnceWith(field, 'ascending');
+			expect(host.sort).toHaveBeenCalledExactlyOnceWith('all-media', field, 'ascending');
 		});
 
 		it('is off while there is search text, and back when it is cleared', async () => {
@@ -1684,9 +1780,9 @@ describe('Library', () => {
 			await row(/Help!/);
 			expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
 
-			await view.rerender({ canUndoSort: true });
+			await view.rerender({ undoSortFolderId: 'all-media' });
 			expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument();
-			await view.rerender({ canUndoSort: false });
+			await view.rerender({ undoSortFolderId: null });
 
 			expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
 		});
@@ -1836,7 +1932,7 @@ describe('Library', () => {
 				})
 			);
 
-			expect(host.remove).toHaveBeenCalledExactlyOnceWith([1, 2]);
+			expect(host.remove).toHaveBeenCalledExactlyOnceWith('all-media', [1, 2]);
 			await vi.waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 			expect(screen.queryAllByRole('button', { pressed: true })).toHaveLength(0);
 		});
@@ -1898,7 +1994,7 @@ describe('Library', () => {
 
 			const allowed = await altArrow(await songRow(3), 'ArrowUp');
 
-			expect(host.move).toHaveBeenCalledExactlyOnceWith([4], 2);
+			expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [4], 2);
 			expect(allowed).toBe(false);
 		});
 
@@ -1908,7 +2004,7 @@ describe('Library', () => {
 
 			await altArrow(await songRow(3), 'ArrowDown');
 
-			expect(host.move).toHaveBeenCalledExactlyOnceWith([4], 5);
+			expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [4], 5);
 		});
 
 		it('moves songs that sit together as one block', async () => {
@@ -1919,8 +2015,10 @@ describe('Library', () => {
 			await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(1));
 			await altArrow(await songRow(3), 'ArrowDown');
 
-			expect(host.move).toHaveBeenNthCalledWith(1, [3, 4, 5], 1);
-			await vi.waitFor(() => expect(host.move).toHaveBeenNthCalledWith(2, [3, 4, 5], 6));
+			expect(host.move).toHaveBeenNthCalledWith(1, 'all-media', [3, 4, 5], 1);
+			await vi.waitFor(() =>
+				expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [3, 4, 5], 6)
+			);
 		});
 
 		it('moves songs that are apart each one place, and keeps the gaps between them', async () => {
@@ -1930,8 +2028,8 @@ describe('Library', () => {
 			await altArrow(await songRow(2), 'ArrowDown');
 
 			await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
-			expect(host.move).toHaveBeenNthCalledWith(1, [3], 4);
-			expect(host.move).toHaveBeenNthCalledWith(2, [7], 8);
+			expect(host.move).toHaveBeenNthCalledWith(1, 'all-media', [3], 4);
+			expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [7], 8);
 		});
 
 		it('moves each block of songs one place up on its own, with the gaps kept', async () => {
@@ -1941,9 +2039,9 @@ describe('Library', () => {
 			await altArrow(await songRow(2), 'ArrowUp');
 
 			await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(3));
-			expect(host.move).toHaveBeenNthCalledWith(1, [3, 4], 1);
-			expect(host.move).toHaveBeenNthCalledWith(2, [6], 4);
-			expect(host.move).toHaveBeenNthCalledWith(3, [9, 10], 7);
+			expect(host.move).toHaveBeenNthCalledWith(1, 'all-media', [3, 4], 1);
+			expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [6], 4);
+			expect(host.move).toHaveBeenNthCalledWith(3, 'all-media', [9, 10], 7);
 		});
 
 		it('leaves the songs at the top where they are and moves the others up', async () => {
@@ -1952,7 +2050,9 @@ describe('Library', () => {
 
 			await altArrow(await songRow(0), 'ArrowUp');
 
-			await vi.waitFor(() => expect(host.move).toHaveBeenCalledExactlyOnceWith([5], 3));
+			await vi.waitFor(() =>
+				expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [5], 3)
+			);
 		});
 
 		it('leaves the songs at the bottom where they are and moves the others down', async () => {
@@ -1961,7 +2061,9 @@ describe('Library', () => {
 
 			await altArrow(await songRow(5), 'ArrowDown');
 
-			await vi.waitFor(() => expect(host.move).toHaveBeenCalledExactlyOnceWith([6], 7));
+			await vi.waitFor(() =>
+				expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [6], 7)
+			);
 		});
 
 		it('moves nothing when every selected song is at the top', async () => {
@@ -2033,11 +2135,12 @@ describe('Library', () => {
 
 			await vi.waitFor(() =>
 				expect(host.move).toHaveBeenCalledExactlyOnceWith(
+					'all-media',
 					Array.from({ length: 451 }, (_, index) => index + 1),
 					452
 				)
 			);
-			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('', 0, 2 ** 32 - 1);
+			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, 2 ** 32 - 1);
 		});
 
 		it('moves the song back when the list does not show the first move yet', async () => {
@@ -2053,8 +2156,8 @@ describe('Library', () => {
 			await altArrow(await songRow(2), 'ArrowUp');
 
 			expect(move).toHaveBeenCalledTimes(2);
-			expect(move).toHaveBeenNthCalledWith(1, [3], 4);
-			expect(move).toHaveBeenNthCalledWith(2, [3], 2);
+			expect(move).toHaveBeenNthCalledWith(1, 'all-media', [3], 4);
+			expect(move).toHaveBeenNthCalledWith(2, 'all-media', [3], 2);
 		});
 
 		it('moves the songs that were selected at the press, and leaves the focus on a song that was clicked since', async () => {
@@ -2071,7 +2174,7 @@ describe('Library', () => {
 			answer(Array.from({ length: 10 }, (_, index) => index + 1));
 			await pause();
 
-			expect(host.move).toHaveBeenCalledExactlyOnceWith([4], 5);
+			expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [4], 5);
 			expect(await songRow(7)).toHaveFocus();
 		});
 
@@ -2162,7 +2265,7 @@ describe('Library', () => {
 					if (++moves === 1) change(list);
 					return null;
 				});
-				const entryIds = vi.fn<LibraryHost['entryIds']>(async (_text, offset, count) =>
+				const entryIds = vi.fn<LibraryHost['entryIds']>(async (_folderId, _text, offset, count) =>
 					list.slice(offset, offset + count)
 				);
 				return renderLibrary({ total: 100, first: [], move, entryIds });
@@ -2177,8 +2280,8 @@ describe('Library', () => {
 				await altArrow(await songRow(3), 'ArrowDown');
 
 				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
-				expect(host.move).toHaveBeenNthCalledWith(1, [4], 5);
-				expect(host.move).toHaveBeenNthCalledWith(2, [7], 28);
+				expect(host.move).toHaveBeenNthCalledWith(1, 'all-media', [4], 5);
+				expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [7], 28);
 			});
 
 			it('moves the next block one place from where it is now, after the list was sorted', async () => {
@@ -2188,7 +2291,7 @@ describe('Library', () => {
 				await altArrow(await songRow(3), 'ArrowDown');
 
 				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
-				expect(host.move).toHaveBeenNthCalledWith(2, [7], 95);
+				expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [7], 95);
 			});
 
 			it('leaves a block where it is when its songs are no longer next to each other', async () => {
@@ -2199,7 +2302,7 @@ describe('Library', () => {
 
 				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(2));
 				await tick();
-				expect(host.move).toHaveBeenCalledExactlyOnceWith([3], 1);
+				expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [3], 1);
 			});
 
 			it('leaves a block where it is when one of its songs left the list', async () => {
@@ -2210,7 +2313,7 @@ describe('Library', () => {
 
 				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(2));
 				await tick();
-				expect(host.move).toHaveBeenCalledExactlyOnceWith([3], 1);
+				expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [3], 1);
 			});
 
 			it('leaves a block where it is when the song it would pass is selected too', async () => {
@@ -2221,8 +2324,8 @@ describe('Library', () => {
 
 				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(3));
 				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
-				expect(host.move).toHaveBeenNthCalledWith(1, [4], 5);
-				expect(host.move).toHaveBeenNthCalledWith(2, [8], 8);
+				expect(host.move).toHaveBeenNthCalledWith(1, 'all-media', [4], 5);
+				expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [8], 8);
 			});
 
 			it('stops when the list can not be read again, and says so', async () => {
@@ -2239,7 +2342,7 @@ describe('Library', () => {
 				await vi.waitFor(() =>
 					expect(messages()).toHaveTextContent('The list changed while you did that. Try again.')
 				);
-				expect(move).toHaveBeenCalledExactlyOnceWith([4], 5);
+				expect(move).toHaveBeenCalledExactlyOnceWith('all-media', [4], 5);
 			});
 		});
 
@@ -2325,7 +2428,7 @@ describe('Library', () => {
 				await fireEvent.keyDown(document.body, { key, altKey: true });
 
 				await vi.waitFor(() => expect(host.move).toHaveBeenCalled());
-				expect(host.move).toHaveBeenCalledExactlyOnceWith([4], line);
+				expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [4], line);
 			}
 		);
 
@@ -2352,6 +2455,68 @@ describe('Library', () => {
 			expect(await fireEvent.keyDown(screen.getByRole('searchbox'), key)).toBe(true);
 
 			await expectUntouched(host);
+		});
+
+		describe('with a folder open', () => {
+			const withFolder = () =>
+				renderWithSelection({
+					folders: [{ id: 'pop', name: 'Pop', children: [] }],
+					startFolderId: 'pop'
+				});
+
+			it.each(KEYS)('leaves %s to the "Search in" list', async (_name, key) => {
+				const { host } = await withFolder();
+
+				expect(await fireEvent.keyDown(screen.getByLabelText('Search in'), key)).toBe(true);
+
+				await expectUntouched(host);
+			});
+
+			// WebKit scrolls the tree for Up and Down with one of these keys, unless the page stops it.
+			it.each([
+				['Shift+Up', { key: 'ArrowUp', shiftKey: true }, 'stopped'],
+				['Ctrl+Up', { key: 'ArrowUp', ctrlKey: true }, 'stopped'],
+				['Cmd+Down', { key: 'ArrowDown', metaKey: true }, 'stopped'],
+				['Alt+Up', { key: 'ArrowUp', altKey: true }, 'stopped'],
+				['Alt+Down', { key: 'ArrowDown', altKey: true }, 'stopped'],
+				['Shift+Left', { key: 'ArrowLeft', shiftKey: true }, 'stopped'],
+				['Ctrl+Right', { key: 'ArrowRight', ctrlKey: true }, 'stopped'],
+				['Alt+Left', { key: 'ArrowLeft', altKey: true }, 'stopped'],
+				['Cmd+Right', { key: 'ArrowRight', metaKey: true }, 'stopped']
+			])('does nothing with %s in the folder tree', async (_name, key, scroll) => {
+				const { host } = await withFolder();
+
+				expect(await fireEvent.keyDown(button('Pop'), key)).toBe(scroll !== 'stopped');
+
+				await expectUntouched(host);
+				expect(button('Pop')).toHaveAttribute('aria-current', 'true');
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+			});
+
+			it.each([
+				['Down', { key: 'ArrowDown' }],
+				['Up', { key: 'ArrowUp' }],
+				['Left', { key: 'ArrowLeft' }],
+				['Right', { key: 'ArrowRight' }]
+			])('does nothing with %s on the "New folder" button', async (_name, key) => {
+				const { host } = await withFolder();
+
+				expect(await fireEvent.keyDown(button('New folder'), key)).toBe(true);
+
+				await expectUntouched(host);
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+			});
+
+			it('still takes Escape, Ctrl+A and Ctrl+Z from the folder tree', async () => {
+				const { host } = await withFolder();
+
+				await fireEvent.keyDown(button('Pop'), { key: 'z', ctrlKey: true });
+				expect(host.undoSort).toHaveBeenCalledOnce();
+				await fireEvent.keyDown(button('Pop'), { key: 'a', ctrlKey: true });
+				await vi.waitFor(() => expect(selectedRows()).toHaveLength(10));
+				await fireEvent.keyDown(button('Pop'), { key: 'Escape' });
+				expect(selectedRows()).toHaveLength(0);
+			});
 		});
 
 		it.each(KEYS)('leaves %s to the open menu', async (_name, key) => {
@@ -2623,11 +2788,11 @@ describe('Library', () => {
 				return renderLibrary({
 					total,
 					first: [],
-					page: vi.fn<LibraryHost['page']>(async (_text, offset) => ({
+					page: vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) => ({
 						items: songs.slice(offset, offset + 200),
 						total: songs.length
 					})),
-					entryIds: vi.fn<LibraryHost['entryIds']>(async (_text, offset, count) =>
+					entryIds: vi.fn<LibraryHost['entryIds']>(async (_folderId, _text, offset, count) =>
 						songs.slice(offset, offset + count).map((song) => song.entryId)
 					)
 				});
@@ -2715,7 +2880,7 @@ describe('Library', () => {
 
 				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 200']));
 				await vi.waitFor(async () => expect(await songRow(200)).toHaveFocus());
-				expect(host.page).toHaveBeenCalledWith('', 200);
+				expect(host.page).toHaveBeenCalledWith('all-media', '', 200);
 				expect(list().scrollTop).toBeGreaterThan(0);
 				expect(allowed).toBe(false);
 			});
@@ -2723,7 +2888,7 @@ describe('Library', () => {
 			it('leaves what the user clicked meanwhile', async () => {
 				let holding = false;
 				let letThrough: () => void = () => {};
-				const page = vi.fn<LibraryHost['page']>(async (_text, offset) => {
+				const page = vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) => {
 					if (holding && offset >= 200)
 						await new Promise<void>((resolve) => (letThrough = resolve));
 					return pageAt(offset, 500, []);
@@ -2740,7 +2905,7 @@ describe('Library', () => {
 			});
 
 			it('does nothing, and leaves the selection, when the page does not come', async () => {
-				const page = vi.fn<LibraryHost['page']>(async (_text, offset) => {
+				const page = vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) => {
 					if (offset >= 200 && page.mock.calls.length > 3) throw new Error('no page');
 					return pageAt(offset, 500, []);
 				});
@@ -2815,7 +2980,7 @@ describe('Library', () => {
 			async function renderWaiting() {
 				let holding = false;
 				let letThrough: () => void = () => {};
-				const page = vi.fn<LibraryHost['page']>(async (_text, offset) => {
+				const page = vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) => {
 					if (holding && offset >= 200)
 						await new Promise<void>((resolve) => (letThrough = resolve));
 					return pageAt(offset, 500, []);
@@ -2873,11 +3038,11 @@ describe('Library', () => {
 				return renderLibrary({
 					total,
 					first: [],
-					page: vi.fn<LibraryHost['page']>(async (_text, offset) => ({
+					page: vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) => ({
 						items: songs.slice(offset, offset + 200),
 						total: songs.length
 					})),
-					entryIds: vi.fn<LibraryHost['entryIds']>(async (_text, offset, count) =>
+					entryIds: vi.fn<LibraryHost['entryIds']>(async (_folderId, _text, offset, count) =>
 						songs.slice(offset, offset + count).map((song) => song.entryId)
 					)
 				});
@@ -2922,7 +3087,7 @@ describe('Library', () => {
 			it('ends the range at the song that was clicked, also when the list changed while the host answered', async () => {
 				const view = await renderWithAnchorOutOfPages();
 				const newcomers = Array.from({ length: 10 }, (_, index) => item(2_000 + index));
-				vi.mocked(view.host.entryIds).mockImplementation(async (_text, offset, count) =>
+				vi.mocked(view.host.entryIds).mockImplementation(async (_folderId, _text, offset, count) =>
 					[...newcomers, ...songs].slice(offset, offset + count).map((song) => song.entryId)
 				);
 
@@ -2936,7 +3101,7 @@ describe('Library', () => {
 	describe('moving songs by dragging', () => {
 		/** The pointer drag the list asked interact.js for, driven by hand. */
 		function drag() {
-			const { listeners } = interactable.draggable.mock.calls.at(-1)![0];
+			const { listeners } = songDrag();
 			const interaction = { stop: vi.fn() };
 			return {
 				interaction,
@@ -2959,7 +3124,7 @@ describe('Library', () => {
 			renderLibrary();
 			await row(/Help!/);
 
-			expect(interactable.draggable.mock.calls.at(-1)![0].allowFrom).toBe('[data-song-row]');
+			expect(songDrag().allowFrom).toBe('[data-song-row]');
 		});
 
 		it('moves the row that is dragged to the line where it is let go', async () => {
@@ -2971,7 +3136,7 @@ describe('Library', () => {
 			pointer.move(onRow(5));
 			pointer.end(atLine(6));
 
-			expect(host.move).toHaveBeenCalledExactlyOnceWith([2], 6);
+			expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [2], 6);
 		});
 
 		it('selects the row it drags when that row was not selected', async () => {
@@ -3022,7 +3187,7 @@ describe('Library', () => {
 			pointer.end(atLine(9));
 
 			expect(host.move).toHaveBeenCalledOnce();
-			const [entryIds, line] = vi.mocked(host.move).mock.calls[0];
+			const [, entryIds, line] = vi.mocked(host.move).mock.calls[0];
 			expect([...entryIds].sort()).toEqual([2, 7]);
 			expect(line).toBe(9);
 		});
@@ -3118,7 +3283,7 @@ describe('Library', () => {
 			const { host } = renderLibrary({
 				total: 1_000,
 				first: [],
-				page: vi.fn<LibraryHost['page']>((_text, offset) =>
+				page: vi.fn<LibraryHost['page']>((_folderId, _text, offset) =>
 					offset === 0 ? Promise.resolve(pageAt(0, 1_000)) : new Promise(() => {})
 				)
 			});
@@ -3259,7 +3424,7 @@ describe('Library', () => {
 				await fireEvent.click(await screen.findByRole('button', { name: 'Song 6' }));
 				pointer.end(atLine(8));
 
-				expect(host.move).toHaveBeenCalledExactlyOnceWith([4], 8);
+				expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [4], 8);
 			});
 		});
 
@@ -3352,7 +3517,7 @@ describe('Library', () => {
 			await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Select all' }), {
 				key: 'Escape'
 			});
-			await view.rerender({ canUndoSort: true });
+			await view.rerender({ undoSortFolderId: 'all-media' });
 			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'so' } });
 
 			const after = structure();
@@ -3370,7 +3535,7 @@ describe('Library', () => {
 				);
 			const idle = slots();
 
-			await view.rerender({ canUndoSort: true, imports: [importing()] });
+			await view.rerender({ undoSortFolderId: 'all-media', imports: [importing()] });
 			expect(button('Undo')).toBeInTheDocument();
 			expect(button('Stop')).toBeInTheDocument();
 
@@ -3391,6 +3556,1524 @@ describe('Library', () => {
 			expect(
 				soWhatRow.className.split(' ').filter((name) => /^(p|m|border|w|h)-/.test(name))
 			).toEqual(classesBefore);
+		});
+	});
+	describe('folders', () => {
+		const folderTree: FolderNode[] = [
+			{ id: 'show', name: 'Show', children: [{ id: 'jingles', name: 'Jingles', children: [] }] },
+			{ id: 'pop', name: 'Pop', children: [] }
+		];
+		const treeRow = (name: string) => button(name).closest('li')!;
+		const dialog = () => screen.getByRole('dialog');
+		const inDialog = (name: string) => within(dialog()).getByRole('button', { name });
+		const menuNames = (label: string) =>
+			within(screen.getByRole('menu', { name: label }))
+				.getAllByRole('menuitem')
+				.map((entry) => entry.textContent!.trim());
+		const showFolder = '/music/Show';
+		const clash = (path: string, name: string) => ({
+			path,
+			name,
+			newName: `${name} (1)`,
+			canMerge: true
+		});
+		const taken = (name: string, newName: string, canMerge = true) => ({
+			kind: 'folderNameTaken',
+			name,
+			newName,
+			canMerge
+		});
+
+		/** The pointer drag that interact.js was asked for by the rows that match `allowFrom`. */
+		function dragBy(allowFrom: string, calls = interactable.draggable.mock.calls) {
+			const { listeners } = [...calls]
+				.reverse()
+				.find(([options]: { allowFrom: string }[]) => options.allowFrom === allowFrom)![0];
+			const interaction = { stop: vi.fn() };
+			return {
+				start: (at: Position) => listeners.start({ clientX0: at.x, clientY0: at.y, interaction }),
+				move: (at: Position) => listeners.move({ client: at, interaction }),
+				end: (at: Position, keys: { ctrlKey?: boolean } = {}) =>
+					listeners.end({ client: at, interaction, ...keys })
+			};
+		}
+		const onRow = (index: number): Position => ({
+			x: LIST_LEFT + 20,
+			y: LIST_TOP + index * ROW_HEIGHT + 10
+		});
+		const overTree: Position = { x: 1, y: 1 };
+
+		beforeEach(() => {
+			interactable.styleCursor.mockReturnValue(interactable);
+			interactable.draggable.mockReturnValue(interactable);
+		});
+
+		it('opens on the folder it had, lists it, and marks it in the tree', async () => {
+			const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+			await row(/Help!/);
+
+			expect(host.page).toHaveBeenCalledExactlyOnceWith('pop', '', 0);
+			expect(button('Pop')).toHaveAttribute('aria-current', 'true');
+		});
+
+		it('opens All media when the folder it had is gone, and when its folder is deleted', async () => {
+			const first = renderLibrary({ folders: folderTree, startFolderId: 'gone' });
+			await row(/Help!/);
+			expect(first.host.page).toHaveBeenCalledExactlyOnceWith('all-media', '', 0);
+			first.unmount();
+
+			const { host, rerender } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+			await row(/Help!/);
+			await rerender({ folders: [folderTree[0]] });
+
+			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('all-media', '', 0));
+			expect(button('All media')).toHaveAttribute('aria-current', 'true');
+			expect(host.saveOpenFolder).not.toHaveBeenCalled();
+		});
+
+		it('opens a folder from the tree and keeps it for the next time, from the top and without a selection', async () => {
+			const { host } = renderLibrary({ folders: folderTree });
+			await fireEvent.click(await row(/So What/));
+
+			await fireEvent.click(button('Pop'));
+
+			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('pop', '', 0));
+			expect(host.saveOpenFolder).toHaveBeenCalledExactlyOnceWith('pop');
+			expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'false');
+		});
+
+		describe('the arrow keys in the tree', () => {
+			const openName = () =>
+				document.querySelector('[data-folder-tree] [aria-current="true"]')!.textContent!.trim();
+			const treeNames = () =>
+				[...document.querySelectorAll('[data-folder-tree] li')].map((entry) =>
+					entry.textContent!.trim()
+				);
+			/** Presses the key on what has the focus, as the browser does. */
+			const press = (key: string, extra: { repeat?: boolean } = {}) =>
+				fireEvent.keyDown(document.activeElement!, { key, ...extra });
+
+			it('opens the folder in the row below or above, and takes the focus along', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await row(/Help!/);
+				await fireEvent.click(button('Show the subfolders of Show'));
+				button('All media').focus();
+
+				const opened: string[] = [];
+				for (const key of [
+					'ArrowDown',
+					'ArrowDown',
+					'ArrowDown',
+					'ArrowUp',
+					'ArrowUp',
+					'ArrowUp'
+				]) {
+					expect(await press(key)).toBe(false);
+					opened.push(openName());
+					expect(button(openName())).toHaveFocus();
+				}
+
+				expect(opened).toEqual(['Show', 'Jingles', 'Pop', 'Jingles', 'Show', 'All media']);
+				expect(vi.mocked(host.saveOpenFolder).mock.calls.flat()).toEqual([
+					'show',
+					'jingles',
+					'pop',
+					'jingles',
+					'show',
+					'all-media'
+				]);
+				expect(host.page).toHaveBeenLastCalledWith('all-media', '', 0);
+			});
+
+			it('skips the subfolders of a folded folder, and folds or unfolds none', async () => {
+				renderLibrary({ folders: folderTree, startFolderId: 'jingles' });
+				await row(/Help!/);
+				await fireEvent.click(button('Hide the subfolders of Show'));
+				button('Show').focus();
+
+				await press('ArrowDown');
+				expect(openName()).toBe('Pop');
+				expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+				await press('ArrowUp');
+				expect(openName()).toBe('Show');
+				expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+
+				await fireEvent.click(button('Show the subfolders of Show'));
+				button('Jingles').focus();
+				await press('ArrowDown');
+				expect(openName()).toBe('Pop');
+				expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'Pop']);
+			});
+
+			it.each([
+				['ArrowUp', 'All media', 'all-media'],
+				['ArrowDown', 'Pop', 'pop']
+			])('does nothing with %s on "%s"', async (key, name, startFolderId) => {
+				const { host } = renderLibrary({ folders: folderTree, startFolderId });
+				await fireEvent.click(await row(/So What/));
+				button(name).focus();
+
+				expect(await press(key)).toBe(false);
+
+				expect(openName()).toBe(name);
+				expect(button(name)).toHaveFocus();
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+				expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'true');
+			});
+
+			it('goes on from the row that has the focus, also when that is not the open folder', async () => {
+				renderLibrary({ folders: folderTree });
+				await row(/Help!/);
+
+				await fireEvent.click(button('Show the subfolders of Show'));
+				expect(button('Hide the subfolders of Show')).toHaveFocus();
+				await press('ArrowDown');
+
+				expect(openName()).toBe('Jingles');
+				expect(button('Jingles')).toHaveFocus();
+			});
+
+			// WebKit on a Mac gives a clicked button no focus.
+			it('gives the folder that is clicked the focus', async () => {
+				renderLibrary({ folders: folderTree });
+				await row(/Help!/);
+
+				await fireEvent.click(button('Pop'));
+				expect(button('Pop')).toHaveFocus();
+				await press('ArrowUp');
+
+				expect(openName()).toBe('Show');
+			});
+
+			it('selects and moves no song', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await fireEvent.click(await row(/So What/));
+				button('All media').focus();
+
+				await press('ArrowDown');
+
+				await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('show', '', 0));
+				expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'false');
+				expect(screen.queryAllByRole('button', { pressed: true })).toHaveLength(0);
+				expect(host.move).not.toHaveBeenCalled();
+			});
+
+			it('leaves the arrows to the name box while a folder name is typed', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await row(/Help!/);
+				await fireEvent.contextMenu(button('Show'));
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
+				const nameBox = screen.getByRole('textbox', { name: 'Name' });
+
+				for (const key of ['ArrowDown', 'ArrowLeft', 'ArrowRight']) {
+					expect(await fireEvent.keyDown(nameBox, { key })).toBe(true);
+				}
+
+				expect(openName()).toBe('All media');
+				expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+			});
+
+			describe('Left and Right', () => {
+				const deepTree: FolderNode[] = [
+					{
+						id: 'show',
+						name: 'Show',
+						children: [
+							{
+								id: 'jingles',
+								name: 'Jingles',
+								children: [{ id: 'short', name: 'Short', children: [] }]
+							},
+							{ id: 'news', name: 'News', children: [] }
+						]
+					},
+					{ id: 'pop', name: 'Pop', children: [] }
+				];
+				const renderDeep = async (startFolderId?: string) => {
+					const view = renderLibrary({ folders: deepTree, startFolderId });
+					await row(/Help!/);
+					return view;
+				};
+
+				it('unfolds a folded folder with Right, then goes to its first subfolder, and Left folds it again', async () => {
+					const { host } = await renderDeep();
+					button('Show').focus();
+
+					expect(await press('ArrowRight')).toBe(false);
+
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'News', 'Pop']);
+					expect(openName()).toBe('All media');
+					expect(button('Show')).toHaveFocus();
+					expect(host.saveOpenFolder).not.toHaveBeenCalled();
+
+					await press('ArrowRight');
+					expect(openName()).toBe('Jingles');
+					expect(button('Jingles')).toHaveFocus();
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'News', 'Pop']);
+
+					await press('ArrowLeft');
+					expect(openName()).toBe('Show');
+					expect(button('Show')).toHaveFocus();
+					await press('ArrowLeft');
+					expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+					expect(openName()).toBe('Show');
+					expect(button('Show')).toHaveFocus();
+				});
+
+				it('goes to the folder that holds a folder, then folds that folder, then goes up again, and stops at the top level', async () => {
+					const { host } = await renderDeep('short');
+					button('Short').focus();
+					const all = ['All media', 'Show', 'Jingles', 'Short', 'News', 'Pop'];
+
+					await press('ArrowLeft');
+					expect(openName()).toBe('Jingles');
+					expect(button('Jingles')).toHaveFocus();
+					expect(treeNames()).toEqual(all);
+
+					await press('ArrowLeft');
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'News', 'Pop']);
+					expect(openName()).toBe('Jingles');
+					expect(button('Jingles')).toHaveFocus();
+
+					await press('ArrowLeft');
+					expect(openName()).toBe('Show');
+					expect(button('Show')).toHaveFocus();
+
+					await press('ArrowLeft');
+					expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+					expect(openName()).toBe('Show');
+
+					expect(await press('ArrowLeft')).toBe(false);
+					expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+					expect(openName()).toBe('Show');
+					expect(vi.mocked(host.saveOpenFolder).mock.calls.flat()).toEqual(['jingles', 'show']);
+				});
+
+				it('goes to the folder that holds a folder without subfolders', async () => {
+					await renderDeep('news');
+					button('News').focus();
+
+					await press('ArrowLeft');
+
+					expect(openName()).toBe('Show');
+					expect(button('Show')).toHaveFocus();
+				});
+
+				it('keeps the folder open that goes out of sight when its folder is folded', async () => {
+					const { host } = await renderDeep('short');
+					await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('short', '', 0));
+					button('Show').focus();
+
+					await press('ArrowLeft');
+
+					expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+					expect(button('Show')).toHaveFocus();
+					expect(host.page).toHaveBeenLastCalledWith('short', '', 0);
+					expect(host.saveOpenFolder).not.toHaveBeenCalled();
+				});
+
+				it.each([
+					['Right', 'Pop', 'ArrowRight'],
+					['Left', 'Pop', 'ArrowLeft'],
+					['Right', 'News', 'ArrowRight'],
+					['Right', 'All media', 'ArrowRight'],
+					['Left', 'All media', 'ArrowLeft']
+				])('does nothing with %s on "%s"', async (_name, name, key) => {
+					const { host } = await renderDeep('news');
+					button(name).focus();
+
+					expect(await press(key)).toBe(false);
+
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'News', 'Pop']);
+					expect(openName()).toBe('News');
+					expect(button(name)).toHaveFocus();
+					expect(host.saveOpenFolder).not.toHaveBeenCalled();
+				});
+
+				it('works from the arrow of a folder too', async () => {
+					await renderDeep();
+					button('Show the subfolders of Show').focus();
+
+					await press('ArrowRight');
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'News', 'Pop']);
+					expect(button('Hide the subfolders of Show')).toHaveFocus();
+
+					await press('ArrowLeft');
+					expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+					expect(button('Show the subfolders of Show')).toHaveFocus();
+				});
+
+				it.each([
+					['Shift+Right', { key: 'ArrowRight', shiftKey: true }],
+					['Ctrl+Right', { key: 'ArrowRight', ctrlKey: true }],
+					['Cmd+Left', { key: 'ArrowLeft', metaKey: true }],
+					['Alt+Left', { key: 'ArrowLeft', altKey: true }]
+				])('does nothing and is stopped with %s', async (_name, key) => {
+					const { host } = await renderDeep('short');
+					button('Jingles').focus();
+
+					expect(await fireEvent.keyDown(button('Jingles'), key)).toBe(false);
+
+					expect(treeNames()).toEqual(['All media', 'Show', 'Jingles', 'Short', 'News', 'Pop']);
+					expect(openName()).toBe('Short');
+					expect(host.saveOpenFolder).not.toHaveBeenCalled();
+				});
+
+				it.each(['ArrowRight', 'ArrowLeft'])(
+					'does nothing with %s while a folder is dragged',
+					async (key) => {
+						const { host } = renderLibrary({ folders: deepTree });
+						await row(/Help!/);
+						const pointer = dragBy('[data-folder-row]');
+						document.elementFromPoint = vi.fn(() => button('Show'));
+						button('Show').focus();
+						pointer.start(overTree);
+						pointer.move({ x: 1, y: 50 });
+
+						expect(await press(key)).toBe(false);
+
+						expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
+						expect(openName()).toBe('All media');
+						expect(button('Show')).toHaveFocus();
+						expect(host.saveOpenFolder).not.toHaveBeenCalled();
+						pointer.end(overTree);
+					}
+				);
+			});
+
+			it('opens nothing while a folder is dragged', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await row(/Help!/);
+				const pointer = dragBy('[data-folder-row]');
+				document.elementFromPoint = vi.fn(() => button('Show'));
+				button('Show').focus();
+				pointer.start(overTree);
+				pointer.move({ x: 1, y: 50 });
+
+				expect(await press('ArrowDown')).toBe(false);
+
+				expect(openName()).toBe('All media');
+				expect(button('Show')).toHaveFocus();
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+				pointer.end(overTree);
+			});
+
+			it('goes on row by row while the key is held, and a list that loads late never shows', async () => {
+				const answers = new Map<string, (page: ItemPage) => void>();
+				const page = vi.fn<LibraryHost['page']>((folderId) =>
+					folderId === 'all-media'
+						? Promise.resolve(pageAt(0, 2, [help, soWhat]))
+						: new Promise((resolve) => answers.set(folderId, resolve))
+				);
+				renderLibrary({ folders: folderTree, page });
+				await row(/Help!/);
+				await fireEvent.click(button('Show the subfolders of Show'));
+				button('All media').focus();
+
+				await press('ArrowDown');
+				await press('ArrowDown', { repeat: true });
+				await press('ArrowDown', { repeat: true });
+				expect(openName()).toBe('Pop');
+				answers.get('show')!(pageAt(0, 1, [item(7, { title: 'Of Show' })]));
+				await vi.waitFor(() => expect(answers.has('pop')).toBe(true));
+				expect(screen.queryByText('Of Show')).not.toBeInTheDocument();
+				answers.get('pop')!(pageAt(0, 1, [item(8, { title: 'Of Pop' })]));
+
+				expect(await screen.findByText('Of Pop')).toBeInTheDocument();
+				expect(screen.queryByText('Of Show')).not.toBeInTheDocument();
+				expect(answers.has('jingles')).toBe(false);
+			});
+
+			describe('in a tree that scrolls', () => {
+				const FOLDER_HEIGHT = 28;
+				const VIEW_HEIGHT = 100;
+				const TREE_TOP = 50;
+				const names = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+
+				async function renderScrolling() {
+					renderLibrary({ folders: names.map((name) => ({ id: name, name, children: [] })) });
+					await row(/Help!/);
+					const tree = document.querySelector<HTMLElement>('[data-folder-tree]')!;
+					const box = (top: number, height: number) =>
+						({ top, bottom: top + height, height }) as DOMRect;
+					vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (
+						this: HTMLElement
+					) {
+						if (this === tree) return box(TREE_TOP, VIEW_HEIGHT);
+						const index = [...tree.querySelectorAll('li')].indexOf(this as HTMLLIElement);
+						return index === -1
+							? box(0, 0)
+							: box(TREE_TOP + index * FOLDER_HEIGHT - tree.scrollTop, FOLDER_HEIGHT);
+					});
+					const isInView = () => {
+						const { top, bottom } = document.activeElement!.closest('li')!.getBoundingClientRect();
+						return top >= TREE_TOP && bottom <= TREE_TOP + VIEW_HEIGHT;
+					};
+					return { tree, isInView };
+				}
+
+				it('scrolls the row into view, and only when it is out of sight', async () => {
+					const { tree, isInView } = await renderScrolling();
+					button('All media').focus();
+
+					await press('ArrowDown');
+					expect(tree.scrollTop).toBe(0);
+					for (let i = 0; i < names.length - 1; i++) {
+						await press('ArrowDown');
+						expect(isInView()).toBe(true);
+					}
+					expect(openName()).toBe('H');
+					const atTheEnd = tree.scrollTop;
+					expect(atTheEnd).toBeGreaterThan(0);
+					await press('ArrowUp');
+					expect(tree.scrollTop).toBe(atTheEnd);
+					for (let i = 0; i < names.length - 1; i++) {
+						await press('ArrowUp');
+						expect(isInView()).toBe(true);
+					}
+					expect(openName()).toBe('All media');
+				});
+
+				it('leaves the scrolling around the tree alone', async () => {
+					await renderScrolling();
+					button('All media').focus();
+					const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+
+					await press('ArrowDown');
+
+					expect(button('A')).toHaveFocus();
+					expect(focus.mock.calls).toEqual([[{ preventScroll: true }]]);
+				});
+			});
+		});
+
+		it('shows the empty state of a folder', async () => {
+			renderLibrary({ folders: folderTree, startFolderId: 'pop', total: 0, first: [] });
+
+			expect(await screen.findByText('This folder is empty')).toBeInTheDocument();
+		});
+
+		it('searches the open folder or, with the switch, the whole library; the switch hides in All media without moving a thing', async () => {
+			const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+			await row(/Help!/);
+			const scope = screen.getByRole('combobox', { name: 'Search in' });
+			const place = scope.parentElement!;
+			const shownClasses = place.className;
+			expect(scope).toHaveValue('list');
+
+			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'miles' } });
+			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('pop', 'miles', 0));
+			await fireEvent.change(scope, { target: { value: 'library' } });
+			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('all-media', 'miles', 0));
+
+			await fireEvent.click(button('All media'));
+			expect(place).toHaveClass('invisible');
+			expect(place.className.replace(' invisible', '')).toBe(shownClasses);
+			expect(scope).toBeDisabled();
+		});
+
+		it('moves the selected songs to a folder from the menu, or adds them to any folder', async () => {
+			const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+			await fireEvent.contextMenu(await row(/So What/));
+
+			expect(menuNames('Menu')).toEqual([
+				'Move to folder',
+				'Add to folder',
+				'Remove from this folder',
+				'Remove from the library',
+				'Select all',
+				'Sort all'
+			]);
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Move to folder' }));
+			expect(screen.queryByRole('menuitem', { name: 'Pop' })).not.toBeInTheDocument();
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Show / Jingles' }));
+			expect(host.moveTo).toHaveBeenCalledExactlyOnceWith('pop', [2], 'jingles', null);
+
+			await fireEvent.contextMenu(await row(/Help!/));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Add to folder' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Pop' }));
+			expect(host.addTo).toHaveBeenCalledExactlyOnceWith('pop', [1], 'pop', null);
+		});
+
+		it('sorts a folder by the date added to it or to the library', async () => {
+			const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+			await fireEvent.contextMenu(await row(/So What/));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort all' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Date added to this list' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Ascending' }));
+
+			expect(host.sort).toHaveBeenCalledExactlyOnceWith('pop', 'dateAddedToList', 'ascending');
+			expect(screen.queryByRole('menuitem', { name: 'Date added' })).not.toBeInTheDocument();
+		});
+
+		describe('"Remove from this folder"', () => {
+			const removeFromFolder = async () => {
+				await fireEvent.contextMenu(await row(/So What/));
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from this folder' }));
+			};
+
+			it('asks first, with "Don\'t ask again" off', async () => {
+				const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+
+				await removeFromFolder();
+
+				expect(dialog()).toHaveAccessibleName('Remove from this folder');
+				expect(dialog()).toHaveTextContent('Remove 1 song from "Pop"?');
+				expect(dialog()).toHaveTextContent('They stay in the library and in All media.');
+				expect(screen.getByRole('checkbox', { name: "Don't ask again" })).not.toBeChecked();
+				await fireEvent.click(inDialog('Remove from this folder'));
+				expect(host.remove).toHaveBeenCalledExactlyOnceWith('pop', [2]);
+				expect(host.stopAskingBeforeRemoving).not.toHaveBeenCalled();
+			});
+
+			it('stops asking with "Don\'t ask again"', async () => {
+				const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+				await removeFromFolder();
+
+				await fireEvent.click(screen.getByRole('checkbox', { name: "Don't ask again" }));
+				await fireEvent.click(inDialog('Remove from this folder'));
+
+				expect(host.stopAskingBeforeRemoving).toHaveBeenCalledOnce();
+				expect(host.remove).toHaveBeenCalledExactlyOnceWith('pop', [2]);
+			});
+
+			it('says so when "Don\'t ask again" is not saved, and still removes', async () => {
+				const { host } = renderLibrary({
+					folders: folderTree,
+					startFolderId: 'pop',
+					stopAskingBeforeRemoving: vi
+						.fn<LibraryHost['stopAskingBeforeRemoving']>()
+						.mockRejectedValue({ kind: 'busy' })
+				});
+				await removeFromFolder();
+
+				await fireEvent.click(screen.getByRole('checkbox', { name: "Don't ask again" }));
+				await fireEvent.click(inDialog('Remove from this folder'));
+
+				expect(host.remove).toHaveBeenCalledExactlyOnceWith('pop', [2]);
+				await vi.waitFor(() =>
+					expect(messages()).toHaveTextContent('Couldn\'t save "Don\'t ask again".')
+				);
+			});
+
+			it('removes at once while the setting is off, and keeps nothing for Cancel', async () => {
+				const off = renderLibrary({
+					folders: folderTree,
+					startFolderId: 'pop',
+					askBeforeRemoving: false
+				});
+				await removeFromFolder();
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+				expect(off.host.remove).toHaveBeenCalledExactlyOnceWith('pop', [2]);
+				off.unmount();
+
+				const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+				await removeFromFolder();
+				await fireEvent.click(inDialog('Cancel'));
+				expect(host.remove).not.toHaveBeenCalled();
+			});
+		});
+
+		it('takes the songs of a folder out of the library after asking', async () => {
+			const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+			await fireEvent.contextMenu(await row(/So What/));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from the library' }));
+
+			await fireEvent.click(inDialog('Remove from the library'));
+
+			expect(host.removeFromLibrary).toHaveBeenCalledExactlyOnceWith('pop', [2]);
+			expect(host.remove).not.toHaveBeenCalled();
+		});
+
+		describe('adding folders from disk', () => {
+			const pick = (check: Awaited<ReturnType<LibraryHost['checkAdd']>>) =>
+				renderLibrary({
+					folders: folderTree,
+					pickFolders: vi.fn<LibraryHost['pickFolders']>(async () => check.folders),
+					checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => check)
+				});
+
+			it('asks with "Keep the subfolders as folders" off, and adds as answered', async () => {
+				const { host } = pick({ folders: [showFolder], hasSubfolders: true, clashes: [] });
+
+				await fireEvent.click(button('Add a folder'));
+
+				await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('Add a folder'));
+				expect(dialog()).toHaveTextContent('Add the songs of this folder to "All media"?');
+				const checkbox = screen.getByRole('checkbox', { name: 'Keep the subfolders as folders' });
+				expect(checkbox).not.toBeChecked();
+				await fireEvent.click(checkbox);
+				await fireEvent.click(inDialog('Add'));
+				expect(host.add).toHaveBeenCalledExactlyOnceWith({
+					paths: [showFolder],
+					folderId: 'all-media',
+					beforeEntryId: null,
+					keepSubfolders: true,
+					asFolders: false,
+					choices: []
+				});
+			});
+
+			it('adds nothing for Cancel', async () => {
+				const { host } = pick({ folders: [showFolder], hasSubfolders: true, clashes: [] });
+				await fireEvent.click(button('Add a folder'));
+				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
+
+				await fireEvent.click(inDialog('Cancel'));
+
+				expect(host.add).not.toHaveBeenCalled();
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			});
+
+			it('asks about a taken name: "Merge" or the numbered name, and that merging can\'t be undone', async () => {
+				const { host } = pick({
+					folders: [showFolder],
+					hasSubfolders: true,
+					clashes: [clash(showFolder, 'Show')]
+				});
+				await fireEvent.click(button('Add a folder'));
+				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
+				await fireEvent.click(screen.getByRole('checkbox'));
+				await fireEvent.click(inDialog('Add'));
+
+				expect(dialog()).toHaveAccessibleName('This name is taken');
+				expect(dialog()).toHaveTextContent('A folder named "Show" is already there.');
+				expect(dialog()).toHaveTextContent("Merging can't be undone.");
+				expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+				expect(inDialog('Merge')).toBeInTheDocument();
+				await fireEvent.click(inDialog('Use "Show (1)"'));
+
+				expect(host.add).toHaveBeenCalledExactlyOnceWith({
+					paths: [showFolder],
+					folderId: 'all-media',
+					beforeEntryId: null,
+					keepSubfolders: true,
+					asFolders: false,
+					choices: [{ path: showFolder, choice: { kind: 'name', name: 'Show (1)' } }]
+				});
+			});
+
+			it('asks about several taken names one by one, with "Do this for the others too"', async () => {
+				const paths = ['/music/A', '/music/B', '/music/C', '/music/D'];
+				const { host } = pick({
+					folders: paths,
+					hasSubfolders: true,
+					clashes: paths.map((path) => clash(path, path.slice(-1)))
+				});
+				await fireEvent.click(button('Add a folder'));
+				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
+				await fireEvent.click(screen.getByRole('checkbox'));
+				await fireEvent.click(inDialog('Add'));
+
+				const forTheOthers = () =>
+					screen.getByRole('checkbox', { name: 'Do this for the others too' });
+				expect(dialog()).toHaveTextContent('A folder named "A" is already there.');
+				expect(forTheOthers()).not.toBeChecked();
+				await fireEvent.click(inDialog('Merge'));
+				expect(dialog()).toHaveTextContent('A folder named "B" is already there.');
+				expect(forTheOthers()).not.toBeChecked();
+				await fireEvent.click(inDialog('Use "B (1)"'));
+				expect(dialog()).toHaveTextContent('A folder named "C" is already there.');
+				await fireEvent.click(forTheOthers());
+				await fireEvent.click(inDialog('Use "C (1)"'));
+
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+				expect(host.add).toHaveBeenCalledExactlyOnceWith({
+					paths,
+					folderId: 'all-media',
+					beforeEntryId: null,
+					keepSubfolders: true,
+					asFolders: false,
+					choices: [
+						{ path: '/music/A', choice: { kind: 'merge' } },
+						{ path: '/music/B', choice: { kind: 'name', name: 'B (1)' } },
+						{ path: '/music/C', choice: { kind: 'name', name: 'C (1)' } },
+						{ path: '/music/D', choice: { kind: 'name', name: 'D (1)' } }
+					]
+				});
+			});
+
+			it('asks the last of several taken names without "Do this for the others too"', async () => {
+				const paths = ['/music/A', '/music/B'];
+				pick({
+					folders: paths,
+					hasSubfolders: true,
+					clashes: paths.map((path) => clash(path, path.slice(-1)))
+				});
+				await fireEvent.click(button('Add a folder'));
+				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
+				await fireEvent.click(screen.getByRole('checkbox'));
+				await fireEvent.click(inDialog('Add'));
+				await fireEvent.click(inDialog('Merge'));
+
+				expect(dialog()).toHaveTextContent('A folder named "B" is already there.');
+				expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+			});
+
+			it('keeps the spot of a drop while it asks', async () => {
+				const { host, dropFiles } = renderLibrary({
+					total: 10,
+					first: [],
+					checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+						folders: [showFolder],
+						hasSubfolders: false,
+						clashes: []
+					}))
+				});
+				await screen.findByText('Song 0');
+				dropFiles({ paths: [showFolder], ...atLine(3) });
+				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
+
+				await scrollTo(5 * ROW_HEIGHT);
+				await fireEvent.click(inDialog('Add'));
+
+				expect(host.add).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining({ folderId: 'all-media', beforeEntryId: 4 })
+				);
+			});
+		});
+
+		describe('the focus when the folder that has it goes', () => {
+			const withoutPop = [folderTree[0]];
+			/** Opens the menu of the folder and deletes it, up to the answer of the host. */
+			async function deleteFolder(name: string) {
+				button(name).focus();
+				await fireEvent.contextMenu(button(name));
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+				await fireEvent.click(inDialog('Delete'));
+			}
+
+			it('goes to All media when the open folder is deleted, and Down goes on from there', async () => {
+				const { rerender } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+				await row(/Help!/);
+				button('Pop').focus();
+
+				await rerender({ folders: withoutPop });
+
+				await vi.waitFor(() => expect(button('All media')).toHaveFocus());
+				expect(button('All media')).toHaveAttribute('aria-current', 'true');
+				await fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+				expect(button('Show')).toHaveFocus();
+				expect(button('Show')).toHaveAttribute('aria-current', 'true');
+				expect(screen.queryAllByRole('button', { pressed: true })).toEqual([]);
+			});
+
+			it('goes to the open folder when another folder is deleted, and opens nothing', async () => {
+				const { host, rerender } = renderLibrary({ folders: folderTree, startFolderId: 'show' });
+				await row(/Help!/);
+				button('Pop').focus();
+
+				await rerender({ folders: withoutPop });
+
+				await vi.waitFor(() => expect(button('Show')).toHaveFocus());
+				expect(host.saveOpenFolder).not.toHaveBeenCalled();
+			});
+
+			it('goes to the folder that shows around the open one when that is folded away', async () => {
+				const { rerender } = renderLibrary({ folders: folderTree, startFolderId: 'jingles' });
+				await row(/Help!/);
+				await fireEvent.click(button('Hide the subfolders of Show'));
+				button('Pop').focus();
+
+				await rerender({ folders: withoutPop });
+
+				await vi.waitFor(() => expect(button('Show')).toHaveFocus());
+			});
+
+			it.each([
+				['before', true],
+				['after', false]
+			])(
+				'goes to the open folder after "Delete" in the menu, when the tree changes %s the host answers',
+				async (_name, changesFirst) => {
+					let answerHost: (value: unknown) => void = () => {};
+					const { rerender } = renderLibrary({
+						folders: folderTree,
+						startFolderId: 'show',
+						deleteFolder: vi.fn<LibraryHost['deleteFolder']>(
+							() => new Promise((resolve) => (answerHost = resolve))
+						)
+					});
+					await row(/Help!/);
+					await deleteFolder('Pop');
+
+					if (changesFirst) await rerender({ folders: withoutPop });
+					answerHost(null);
+					await tick();
+					if (!changesFirst) await rerender({ folders: withoutPop });
+
+					await vi.waitFor(() => expect(button('Show')).toHaveFocus());
+				}
+			);
+
+			it('stays where it is when it is not on the folder that goes', async () => {
+				const { rerender } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+				await row(/Help!/);
+
+				await rerender({ folders: withoutPop });
+				await tick();
+				expect(document.body).toHaveFocus();
+
+				await rerender({ folders: folderTree });
+				screen.getByRole('searchbox').focus();
+				await rerender({ folders: withoutPop });
+				await tick();
+				expect(screen.getByRole('searchbox')).toHaveFocus();
+
+				await rerender({ folders: folderTree });
+				button('Show').focus();
+				await rerender({ folders: withoutPop });
+				await tick();
+				expect(button('Show')).toHaveFocus();
+			});
+
+			it('is not taken from the search box when the user went there before the host answered', async () => {
+				let answerHost: (value: unknown) => void = () => {};
+				const { rerender } = renderLibrary({
+					folders: folderTree,
+					deleteFolder: vi.fn<LibraryHost['deleteFolder']>(
+						() => new Promise((resolve) => (answerHost = resolve))
+					)
+				});
+				await row(/Help!/);
+				await deleteFolder('Pop');
+				screen.getByRole('searchbox').focus();
+
+				await rerender({ folders: withoutPop });
+				answerHost(null);
+				await tick();
+				await tick();
+
+				expect(screen.getByRole('searchbox')).toHaveFocus();
+			});
+
+			it('stays on the folder when a new name moves its row', async () => {
+				const { rerender } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+				await row(/Help!/);
+				button('Pop').focus();
+
+				await rerender({ folders: [{ ...folderTree[1], name: 'Zoo' }, folderTree[0]] });
+				await tick();
+				await rerender({ folders: [folderTree[0], { ...folderTree[1], name: 'Zoo' }] });
+
+				await vi.waitFor(() => expect(button('Zoo')).toHaveFocus());
+			});
+		});
+
+		describe('the folder menu in the tree', () => {
+			it('has what changes the folder, and only "New folder" on All media', async () => {
+				renderLibrary({ folders: folderTree });
+
+				await fireEvent.contextMenu(button('Pop'));
+				expect(menuNames('Folders')).toEqual(['New folder', 'Rename', 'Move to', 'Delete']);
+				await fireEvent.keyDown(screen.getByRole('menuitem', { name: 'New folder' }), {
+					key: 'Escape'
+				});
+
+				await fireEvent.contextMenu(button('All media'));
+				expect(menuNames('Folders')).toEqual(['New folder']);
+			});
+
+			it('creates a folder, and offers the free numbered name when the name is taken', async () => {
+				const createFolder = vi
+					.fn<LibraryHost['createFolder']>()
+					.mockRejectedValueOnce(taken('Pop', 'Pop (1)'))
+					.mockResolvedValue('pop-1');
+				renderLibrary({ folders: folderTree, createFolder });
+				await row(/Help!/);
+
+				await fireEvent.click(button('New folder'));
+				expect(dialog()).toHaveAccessibleName('New folder');
+				await fireEvent.input(screen.getByRole('textbox', { name: 'Name' }), {
+					target: { value: 'pop' }
+				});
+				await fireEvent.click(inDialog('Create'));
+
+				await vi.waitFor(() =>
+					expect(dialog()).toHaveTextContent('A folder named "Pop" is already there.')
+				);
+				await fireEvent.click(inDialog('Use "Pop (1)"'));
+				expect(createFolder.mock.calls).toEqual([
+					[null, 'pop'],
+					[null, 'Pop (1)']
+				]);
+				await vi.waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+			});
+
+			it('creates a subfolder from the menu of a folder, which unfolds to show it', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await fireEvent.contextMenu(button('Show'));
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'New folder' }));
+				await fireEvent.input(screen.getByRole('textbox', { name: 'Name' }), {
+					target: { value: 'Ads' }
+				});
+
+				await fireEvent.click(inDialog('Create'));
+
+				expect(host.createFolder).toHaveBeenCalledExactlyOnceWith('show', 'Ads');
+				await vi.waitFor(() => expect(button('Jingles')).toBeInTheDocument());
+			});
+
+			it('renames a folder, and asks to merge or number on a taken name, then follows the merge', async () => {
+				const renameFolder = vi
+					.fn<LibraryHost['renameFolder']>()
+					.mockRejectedValueOnce(taken('Show', 'Show (1)'))
+					.mockResolvedValue('show');
+				const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop', renameFolder });
+				await fireEvent.contextMenu(button('Pop'));
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
+				expect(screen.getByRole('textbox', { name: 'Name' })).toHaveValue('Pop');
+				await fireEvent.input(screen.getByRole('textbox', { name: 'Name' }), {
+					target: { value: 'Show' }
+				});
+
+				await fireEvent.click(inDialog('Rename'));
+				await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('This name is taken'));
+				expect(dialog()).toHaveTextContent("Merging can't be undone.");
+				await fireEvent.click(inDialog('Merge'));
+
+				expect(renameFolder.mock.calls).toEqual([
+					['pop', 'Show', 'refuse'],
+					['pop', 'Show', 'merge']
+				]);
+				await vi.waitFor(() => expect(host.saveOpenFolder).toHaveBeenCalledWith('show'));
+			});
+
+			it('moves a folder from its menu, never into itself or a folder of its own', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await fireEvent.contextMenu(button('Show'));
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Move to' }));
+
+				expect(screen.queryByRole('menuitem', { name: 'Show / Jingles' })).not.toBeInTheDocument();
+				expect(screen.queryByRole('menuitem', { name: 'Top level' })).not.toBeInTheDocument();
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Pop' }));
+
+				expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('show', 'pop', 'refuse');
+			});
+
+			it('deletes a folder after asking, every time', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await fireEvent.contextMenu(button('Show'));
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+
+				expect(dialog()).toHaveAccessibleName('Delete folder');
+				expect(dialog()).toHaveTextContent('Delete "Show" and its subfolders?');
+				expect(dialog()).toHaveTextContent('The songs stay in the library and in All media.');
+				expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+				await fireEvent.click(inDialog('Delete'));
+
+				expect(host.deleteFolder).toHaveBeenCalledExactlyOnceWith('show');
+			});
+		});
+
+		describe('files and folders from the file manager over the tree', () => {
+			const popFolder = '/music/Pop';
+			const file = '/music/a.mp3';
+			const FILES = { files: true, folders: false };
+			const FOLDERS = { files: false, folders: true };
+			const BOTH = { files: true, folders: true };
+			const tree = () => document.querySelector<HTMLElement>('[data-folder-tree]')!;
+			const litUp = () =>
+				[...document.querySelectorAll('[data-folder-tree] [data-highlighted]')].map((entry) =>
+					entry.textContent!.trim()
+				);
+			/** What lights up: the folders in the tree, the tree itself, and the list of songs. */
+			const targets = () => ({
+				folders: litUp(),
+				tree: tree().classList.contains('ring-2'),
+				list: list().classList.contains('ring-2') || dropLine() !== null
+			});
+			const NOTHING = { folders: [], tree: false, list: false };
+
+			/** The library with the pointer over the element, where the user drags or drops. */
+			async function renderUnder(under: () => Element, options: RenderOptions = {}) {
+				const view = renderLibrary({ folders: folderTree, startFolderId: 'jingles', ...options });
+				await row(/Help!/);
+				document.elementFromPoint = vi.fn(() => under());
+				return view;
+			}
+
+			it.each([
+				['files', FILES],
+				['a folder', FOLDERS],
+				['files and a folder', BOTH],
+				['what is not known yet', null]
+			])('lights up the folder under %s, and not the list', async (_name, dragged) => {
+				const view = await renderUnder(() => button('Pop'));
+
+				await view.rerender({ dragOver: { ...overTree, dragged } });
+
+				expect(targets()).toEqual({ ...NOTHING, folders: ['Pop'] });
+			});
+
+			it.each([
+				['a folder', FOLDERS, { ...NOTHING, tree: true }],
+				['files', FILES, { ...NOTHING, folders: ['All media'] }],
+				['files and a folder', BOTH, { ...NOTHING, folders: ['All media'], tree: true }],
+				['what is not known yet', null, NOTHING],
+				['what can not be read', { files: false, folders: false }, NOTHING]
+			])(
+				'shows where %s would go from the empty part of the tree',
+				async (_name, dragged, expected) => {
+					const view = await renderUnder(tree);
+
+					await view.rerender({ dragOver: { ...overTree, dragged } });
+					expect(targets()).toEqual(expected);
+
+					await view.rerender({ dragOver: null });
+					expect(targets()).toEqual(NOTHING);
+				}
+			);
+
+			it('shows the target once the host knows what is dragged, without the pointer moving', async () => {
+				const view = await renderUnder(tree);
+				await view.rerender({ dragOver: { ...overTree, dragged: null } });
+
+				await view.rerender({ dragOver: { ...overTree, dragged: FOLDERS } });
+
+				expect(targets()).toEqual({ ...NOTHING, tree: true });
+			});
+
+			describe.each([
+				['the "New folder" button', () => button('New folder')],
+				['the gap around the "New folder" button', () => button('New folder').parentElement!]
+			])('over %s, which counts as the empty part of the tree', (_spot, under) => {
+				it.each([
+					['a folder', FOLDERS, { ...NOTHING, tree: true }],
+					['files', FILES, { ...NOTHING, folders: ['All media'] }],
+					['files and a folder', BOTH, { ...NOTHING, folders: ['All media'], tree: true }],
+					['what is not known yet', null, NOTHING]
+				])('shows where %s would go, and not the list', async (_name, dragged, expected) => {
+					const view = await renderUnder(under);
+
+					await view.rerender({ dragOver: { ...overTree, dragged } });
+
+					expect(targets()).toEqual(expected);
+				});
+
+				it('adds a dropped folder at the top level and loose files to All media, whatever folder is open', async () => {
+					const { host, dropFiles } = await renderUnder(under, {
+						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+							folders: [popFolder],
+							hasSubfolders: false,
+							clashes: []
+						}))
+					});
+
+					dropFiles({ paths: [popFolder, file], ...overTree });
+
+					await vi.waitFor(() =>
+						expect(host.add).toHaveBeenCalledExactlyOnceWith({
+							paths: [popFolder, file],
+							folderId: 'all-media',
+							beforeEntryId: null,
+							keepSubfolders: false,
+							asFolders: true,
+							choices: []
+						})
+					);
+					expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+				});
+			});
+
+			it('keeps the list as the target over the list', async () => {
+				const view = await renderUnder(list);
+
+				await view.rerender({ dragOver: { ...atLine(1), dragged: FOLDERS } });
+
+				expect(targets()).toEqual({ ...NOTHING, list: true });
+			});
+
+			it('shows no target in the tree of another Library window', async () => {
+				const view = await renderUnder(tree);
+				const otherTree = document.createElement('ul');
+				otherTree.dataset.folderTree = '';
+				document.elementFromPoint = vi.fn(() => otherTree);
+
+				await view.rerender({ dragOver: { ...overTree, dragged: BOTH } });
+
+				expect(targets()).toEqual(NOTHING);
+			});
+
+			it('makes a dropped folder a subfolder of the folder under it, without a question when it has no subfolders', async () => {
+				const { host, dropFiles } = await renderUnder(() => button('Pop'), {
+					checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+						folders: [popFolder],
+						hasSubfolders: false,
+						clashes: []
+					}))
+				});
+
+				dropFiles({ paths: [popFolder, file], ...overTree });
+
+				await vi.waitFor(() =>
+					expect(host.add).toHaveBeenCalledExactlyOnceWith({
+						paths: [popFolder, file],
+						folderId: 'pop',
+						beforeEntryId: null,
+						keepSubfolders: false,
+						asFolders: true,
+						choices: []
+					})
+				);
+				expect(host.checkAdd).toHaveBeenCalledExactlyOnceWith('pop', [popFolder, file]);
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			});
+
+			it.each([
+				['Pop', () => button('Pop'), 'pop', 'Add this folder to "Pop"?'],
+				['the empty part', tree, 'all-media', 'Add this folder at the top level?']
+			])(
+				'asks about the subfolders of a folder dropped on %s, off at the start',
+				async (_name, under, folderId, text) => {
+					const { host, dropFiles } = await renderUnder(under, {
+						checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+							folders: [showFolder],
+							hasSubfolders: true,
+							clashes: []
+						}))
+					});
+					const request = { paths: [showFolder], folderId, beforeEntryId: null, choices: [] };
+
+					dropFiles({ paths: [showFolder], ...overTree });
+					await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('Add a folder'));
+					expect(dialog()).toHaveTextContent(text);
+					expect(dialog()).toHaveTextContent(
+						"If you don't keep the subfolders, their songs go into the folder you add."
+					);
+					const checkbox = screen.getByRole('checkbox', { name: 'Keep the subfolders as folders' });
+					expect(checkbox).not.toBeChecked();
+					await fireEvent.click(inDialog('Add'));
+					expect(host.add).toHaveBeenLastCalledWith({
+						...request,
+						keepSubfolders: false,
+						asFolders: true
+					});
+
+					dropFiles({ paths: [showFolder], ...overTree });
+					await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
+					await fireEvent.click(screen.getByRole('checkbox'));
+					await fireEvent.click(inDialog('Add'));
+					expect(host.add).toHaveBeenLastCalledWith({
+						...request,
+						keepSubfolders: true,
+						asFolders: true
+					});
+
+					dropFiles({ paths: [showFolder], ...overTree });
+					await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
+					await fireEvent.click(inDialog('Cancel'));
+					expect(host.add).toHaveBeenCalledTimes(2);
+				}
+			);
+
+			it('asks about a taken name also when the subfolders are not kept, and when there are none', async () => {
+				const check = { folders: [popFolder], clashes: [clash(popFolder, 'Pop')] };
+				const checkAdd = vi
+					.fn<LibraryHost['checkAdd']>()
+					.mockResolvedValueOnce({ ...check, hasSubfolders: false })
+					.mockResolvedValueOnce({ ...check, hasSubfolders: true })
+					.mockResolvedValue({ ...check, hasSubfolders: false });
+				const { host, dropFiles } = await renderUnder(tree, { checkAdd });
+				const request = {
+					paths: [popFolder],
+					folderId: 'all-media',
+					beforeEntryId: null,
+					keepSubfolders: false,
+					asFolders: true
+				};
+
+				dropFiles({ paths: [popFolder], ...overTree });
+				await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('This name is taken'));
+				await fireEvent.click(inDialog('Merge'));
+				expect(host.add).toHaveBeenLastCalledWith({
+					...request,
+					choices: [{ path: popFolder, choice: { kind: 'merge' } }]
+				});
+
+				dropFiles({ paths: [popFolder], ...overTree });
+				await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('Add a folder'));
+				await fireEvent.click(inDialog('Add'));
+				await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('This name is taken'));
+				await fireEvent.click(inDialog('Use "Pop (1)"'));
+				expect(host.add).toHaveBeenLastCalledWith({
+					...request,
+					choices: [{ path: popFolder, choice: { kind: 'name', name: 'Pop (1)' } }]
+				});
+
+				dropFiles({ paths: [popFolder], ...overTree });
+				await vi.waitFor(() => expect(dialog()).toBeInTheDocument());
+				await fireEvent.click(inDialog('Cancel'));
+				expect(host.add).toHaveBeenCalledTimes(2);
+			});
+
+			it('adds loose files from the empty part of the tree to All media, whatever folder is open', async () => {
+				const { host, dropFiles } = await renderUnder(tree);
+
+				dropFiles({ paths: [file], ...overTree });
+
+				await vi.waitFor(() =>
+					expect(host.add).toHaveBeenCalledExactlyOnceWith(
+						expect.objectContaining({ paths: [file], folderId: 'all-media', choices: [] })
+					)
+				);
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			});
+
+			it('still asks to add the songs of a folder on "All media", and in the list', async () => {
+				const checkAdd = vi.fn<LibraryHost['checkAdd']>(async () => ({
+					folders: [popFolder],
+					hasSubfolders: false,
+					clashes: [clash(popFolder, 'Pop')]
+				}));
+				const { host, dropFiles } = await renderUnder(() => button('All media'), { checkAdd });
+				const request = {
+					paths: [popFolder],
+					beforeEntryId: null,
+					keepSubfolders: false,
+					asFolders: false,
+					choices: []
+				};
+
+				dropFiles({ paths: [popFolder], ...overTree });
+				await vi.waitFor(() =>
+					expect(dialog()).toHaveTextContent('Add the songs of this folder to "All media"?')
+				);
+				await fireEvent.click(inDialog('Add'));
+				expect(host.add).toHaveBeenLastCalledWith({ ...request, folderId: 'all-media' });
+
+				document.elementFromPoint = vi.fn(() => list());
+				dropFiles({ paths: [popFolder], ...atLine(8) });
+				await vi.waitFor(() =>
+					expect(dialog()).toHaveTextContent('Add the songs of this folder to "Jingles"?')
+				);
+				await fireEvent.click(inDialog('Add'));
+				expect(host.add).toHaveBeenLastCalledWith({ ...request, folderId: 'jingles' });
+			});
+		});
+
+		describe('dragging', () => {
+			it('moves songs to a folder in the tree, which lights up, and adds them with Ctrl', async () => {
+				const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+				await row(/Help!/);
+				const pointer = dragBy('[data-song-row]');
+				pointer.start(onRow(1));
+				document.elementFromPoint = vi.fn(() => button('Show'));
+
+				pointer.move(overTree);
+				await tick();
+				expect(treeRow('Show')).toHaveAttribute('data-highlighted');
+				pointer.end(overTree);
+				await tick();
+
+				expect(treeRow('Show')).not.toHaveAttribute('data-highlighted');
+				expect(host.moveTo).toHaveBeenCalledExactlyOnceWith('pop', [2], 'show', null);
+
+				document.elementFromPoint = vi.fn(() => list());
+				pointer.start(onRow(0));
+				document.elementFromPoint = vi.fn(() => button('Show'));
+				pointer.move(overTree);
+				pointer.end(overTree, { ctrlKey: true });
+				expect(host.addTo).toHaveBeenCalledExactlyOnceWith('pop', [1], 'show', null);
+			});
+
+			it('refuses songs on All media in the tree, and the songs of a folder in the list of All media', async () => {
+				const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+				await row(/Help!/);
+				const pointer = dragBy('[data-song-row]');
+				pointer.start(onRow(1));
+				document.elementFromPoint = vi.fn(() => button('All media'));
+
+				pointer.move(overTree);
+				await tick();
+				expect(treeRow('All media')).not.toHaveAttribute('data-highlighted');
+				pointer.end(overTree);
+
+				expect(host.moveTo).not.toHaveBeenCalled();
+				expect(host.addTo).not.toHaveBeenCalled();
+			});
+
+			it('adds files from the file manager to the bottom of a folder in the tree, or of All media', async () => {
+				const { host, dropFiles } = renderLibrary({ folders: folderTree });
+				await row(/Help!/);
+
+				document.elementFromPoint = vi.fn(() => button('Pop'));
+				dropFiles({ paths: ['/music/a.mp3'], ...overTree });
+				await vi.waitFor(() =>
+					expect(host.add).toHaveBeenLastCalledWith(
+						expect.objectContaining({ folderId: 'pop', beforeEntryId: null })
+					)
+				);
+				document.elementFromPoint = vi.fn(() => button('All media'));
+				dropFiles({ paths: ['/music/b.mp3'], ...overTree });
+				await vi.waitFor(() =>
+					expect(host.add).toHaveBeenLastCalledWith(
+						expect.objectContaining({ folderId: 'all-media', beforeEntryId: null })
+					)
+				);
+			});
+
+			it('drags songs to the line in another Library window', async () => {
+				const from = renderLibrary({ folders: folderTree, total: 10, first: [] });
+				await screen.findByText('Song 0');
+				const pointer = dragBy('[data-song-row]');
+				const to = renderLibrary({
+					folders: folderTree,
+					startFolderId: 'pop',
+					total: 10,
+					first: []
+				});
+				await vi.waitFor(() => expect(screen.getAllByText('Song 0')).toHaveLength(2));
+				const otherList = to.container.querySelector<HTMLElement>('[data-library-list]')!;
+
+				pointer.start(onRow(1));
+				document.elementFromPoint = vi.fn(() => otherList);
+				pointer.move(atLine(3));
+				await tick();
+				expect(to.container.querySelector('[data-drop-line]')).toHaveStyle({
+					top: `${3 * ROW_HEIGHT}px`
+				});
+				expect(from.container.querySelector('[data-drop-line]')).toBeNull();
+				pointer.end(atLine(3));
+				await tick();
+
+				expect(to.container.querySelector('[data-drop-line]')).toBeNull();
+				expect(from.host.moveTo).toHaveBeenCalledExactlyOnceWith('all-media', [2], 'pop', 3);
+				expect(to.host.moveTo).not.toHaveBeenCalled();
+			});
+
+			/** Where a folder is grabbed, and where it is dragged to. */
+			const grabbed: Position = { x: 1, y: 1 };
+			const over: Position = { x: 1, y: 100 };
+			const pointAt = (grabbedElement: () => Element, overElement: () => Element) => {
+				document.elementFromPoint = vi.fn((_x: number, y: number) =>
+					y === grabbed.y ? grabbedElement() : overElement()
+				);
+			};
+
+			it('drags a folder into another folder, and never into a folder of its own', async () => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await fireEvent.click(button('Show the subfolders of Show'));
+				const pointer = dragBy('[data-folder-row]');
+				pointAt(
+					() => button('Show'),
+					() => button('Jingles')
+				);
+				pointer.start(grabbed);
+
+				pointer.move(over);
+				await tick();
+				expect(treeRow('Jingles')).not.toHaveAttribute('data-highlighted');
+				pointAt(
+					() => button('Show'),
+					() => button('Pop')
+				);
+				pointer.move(over);
+				await tick();
+				expect(treeRow('Pop')).toHaveAttribute('data-highlighted');
+				pointer.end(over);
+
+				expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('show', 'pop', 'refuse');
+			});
+
+			describe('the keys while a folder is dragged', () => {
+				const KEYS = [
+					['Ctrl+A', { key: 'a', ctrlKey: true }],
+					['Ctrl+Z', { key: 'z', ctrlKey: true }],
+					['Down', { key: 'ArrowDown' }],
+					['Alt+Down', { key: 'ArrowDown', altKey: true }]
+				] as const;
+				const pressedNames = () =>
+					screen
+						.queryAllByRole('button', { pressed: true })
+						.map((pressed) => pressed.textContent!.trim());
+
+				/** Song 3 is selected, and the folder Show is dragged over Pop. */
+				async function startFolderDrag() {
+					const view = renderLibrary({
+						folders: folderTree,
+						total: 10,
+						first: [],
+						canUndoSort: true
+					});
+					await fireEvent.click(await screen.findByRole('button', { name: 'Song 3' }));
+					const pointer = dragBy('[data-folder-row]');
+					pointAt(
+						() => button('Show'),
+						() => button('Pop')
+					);
+					pointer.start(grabbed);
+					pointer.move(over);
+					await tick();
+					return { ...view, pointer };
+				}
+
+				it.each(KEYS)('leaves %s alone until the drop', async (_name, key) => {
+					const { host, pointer } = await startFolderDrag();
+
+					await fireEvent.keyDown(document.body, key);
+
+					await tick();
+					expect(pressedNames()).toEqual(['Song 3']);
+					expect(host.move).not.toHaveBeenCalled();
+					expect(host.undoSort).not.toHaveBeenCalled();
+					pointer.end(over);
+				});
+
+				it('keeps the keys that scroll from scrolling the list under the dragged folder', async () => {
+					const { pointer } = await startFolderDrag();
+
+					expect(await fireEvent.keyDown(document.body, { key: 'PageDown' })).toBe(false);
+					expect(await fireEvent.keyDown(document.body, { key: 'Tab' })).toBe(true);
+					pointer.end(over);
+				});
+
+				it('takes the keys again right after the drop', async () => {
+					const { pointer } = await startFolderDrag();
+					pointer.end(over);
+
+					await fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true });
+
+					await vi.waitFor(() => expect(pressedNames()).toHaveLength(10));
+				});
+			});
+
+			it.each([
+				['below the folders', () => document.querySelector('[data-folder-tree]')!],
+				['on the "New folder" button', () => button('New folder')],
+				['next to the "New folder" button', () => button('New folder').parentElement!]
+			])('drags a folder to the top level by letting it go %s', async (_spot, under) => {
+				const { host } = renderLibrary({ folders: folderTree });
+				await fireEvent.click(button('Show the subfolders of Show'));
+				const pointer = dragBy('[data-folder-row]');
+				pointAt(() => button('Jingles'), under);
+				pointer.start(grabbed);
+
+				pointer.move(over);
+				await tick();
+				expect(document.querySelector('[data-folder-tree]')).toHaveClass('ring-2');
+				pointer.end(over);
+
+				expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('jingles', null, 'refuse');
+			});
+
+			it('puts no song in a folder when it is let go on the "New folder" button', async () => {
+				const { host } = renderLibrary({ folders: folderTree, startFolderId: 'jingles' });
+				await screen.findByRole('button', { name: /Help!/ });
+				const pointer = dragBy('[data-song-row]');
+				document.elementFromPoint = vi.fn(() => button('New folder'));
+				pointer.start(onRow(0));
+
+				pointer.move(overTree);
+				await tick();
+				expect(document.querySelector('[data-highlighted]')).toBeNull();
+				expect(document.querySelector('[data-folder-tree]')).not.toHaveClass('ring-2');
+				pointer.end(overTree);
+
+				expect(host.moveTo).not.toHaveBeenCalled();
+				expect(host.addTo).not.toHaveBeenCalled();
+			});
 		});
 	});
 });

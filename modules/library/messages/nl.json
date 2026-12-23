@@ -96,5 +96,109 @@
 	"library_move_failed": "Kan de nummers niet verplaatsen.",
 	"library_sort_failed": "Kan de lijst niet sorteren.",
 	"library_undo_failed": "Kan het sorteren niet ongedaan maken.",
-	"library_remove_failed": "Kan de nummers niet uit de bibliotheek halen."
+	"library_remove_failed": "Kan de nummers niet uit de bibliotheek halen.",
+	"library_folders": "Mappen",
+	"library_all_media": "Alle media",
+	"library_show_subfolders": "Submappen van {name} tonen",
+	"library_hide_subfolders": "Submappen van {name} verbergen",
+	"library_new_folder": "Nieuwe map",
+	"library_folder_name": "Naam",
+	"library_use_name": "\"{name}\" gebruiken",
+	"library_search_in": "Zoeken in",
+	"library_this_list": "Deze lijst",
+	"library_whole_library": "Hele bibliotheek",
+	"library_folder_empty_title": "Deze map is leeg",
+	"library_folder_empty_hint": "Sleep nummers hierheen, of voeg bestanden of een map toe.",
+	"library_move_to_folder": "Naar map verplaatsen",
+	"library_add_to_folder": "Aan map toevoegen",
+	"library_move_folder_to": "Verplaatsen naar",
+	"library_top_level": "Bovenste niveau",
+	"library_remove_from_folder": "Uit deze map halen",
+	"library_remove_from_folder_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} nummer uit \"{folder}\" halen?",
+				"countPlural=*": "{total} nummers uit \"{folder}\" halen?"
+			}
+		}
+	],
+	"library_remove_from_folder_note": "Ze blijven in de bibliotheek en in Alle media.",
+	"library_dont_ask_again": "Niet meer vragen",
+	"library_remove_from_folder_failed": "Kan de nummers niet uit deze map halen.",
+	"library_dont_ask_failed": "Kan \"Niet meer vragen\" niet opslaan. Streamline vraagt het de volgende keer weer.",
+	"library_add_to_failed": "Kan de nummers niet aan de map toevoegen.",
+	"library_new_folder_title": "Nieuwe map",
+	"library_create": "Maken",
+	"library_rename": "Naam wijzigen",
+	"library_rename_folder": "Naam van map wijzigen",
+	"library_delete_folder": "Map verwijderen",
+	"library_delete": "Verwijderen",
+	"library_delete_folder_question": "\"{name}\" en de submappen verwijderen?",
+	"library_delete_folder_note": "De nummers blijven in de bibliotheek en in Alle media.",
+	"library_name_taken_title": "Deze naam is al in gebruik",
+	"library_name_taken": "Er is al een map met de naam \"{name}\".",
+	"library_name_of_all_media": "\"Alle media\" is de naam van de lijst met alle nummers.",
+	"library_merge_note": "Samenvoegen kan niet ongedaan worden gemaakt.",
+	"library_merge": "Samenvoegen",
+	"library_for_the_others": "Ook voor de andere doen",
+	"library_folder_name_empty": "Een map heeft een naam nodig.",
+	"library_folder_gone": "Die map is er niet meer.",
+	"library_folder_into_itself": "Een map kan niet in zichzelf of in een eigen submap.",
+	"library_merge_into_outer_folder": "Een map kan niet samengaan met een map waar hij in zit.",
+	"library_create_folder_failed": "Kan de map niet maken.",
+	"library_rename_folder_failed": "Kan de naam van de map niet wijzigen.",
+	"library_move_folder_failed": "Kan de map niet verplaatsen.",
+	"library_delete_folder_failed": "Kan de map niet verwijderen.",
+	"library_add_folders_title": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Een map toevoegen",
+				"countPlural=*": "{total} mappen toevoegen"
+			}
+		}
+	],
+	"library_add_folders_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "De nummers van deze map aan \"{list}\" toevoegen?",
+				"countPlural=*": "De nummers van deze {total} mappen aan \"{list}\" toevoegen?"
+			}
+		}
+	],
+	"library_add_folders_into_question": [
+		{
+			"declarations": [
+				"input count",
+				"input total",
+				"input folder",
+				"local countPlural = count: plural"
+			],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Deze map aan \"{folder}\" toevoegen?",
+				"countPlural=*": "Deze {total} mappen aan \"{folder}\" toevoegen?"
+			}
+		}
+	],
+	"library_add_folders_top_level_question": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Deze map op het bovenste niveau toevoegen?",
+				"countPlural=*": "Deze {total} mappen op het bovenste niveau toevoegen?"
+			}
+		}
+	],
+	"library_keep_subfolders_note": "Als je de submappen niet behoudt, komen hun nummers in de map die je toevoegt.",
+	"library_keep_subfolders": "Submappen als mappen behouden",
+	"library_add": "Toevoegen",
+	"library_sort_date_added_to_list": "Datum toegevoegd aan deze lijst",
+	"library_sort_date_added_to_library": "Datum toegevoegd aan de bibliotheek"
 }

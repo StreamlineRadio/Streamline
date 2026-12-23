@@ -318,12 +318,21 @@ describe('the deck in the app', () => {
 			const hung = await dropSong('hung.wav', 1);
 			await app.inspect.call('rpc', {
 				command: 'library_add',
-				args: { paths: [hung], beforeEntryId: null }
+				args: {
+					request: {
+						paths: [hung],
+						folderId: 'all-media',
+						beforeEntryId: null,
+						keepSubfolders: false,
+						asFolders: false,
+						choices: []
+					}
+				}
 			});
 			await waitUntil('the song in the library', async () => {
 				const songs = await app.inspect.call<{ total: number }>('rpc', {
 					command: 'library_page',
-					args: { text: 'hung', offset: 0 }
+					args: { folderId: 'all-media', text: 'hung', offset: 0 }
 				});
 				return songs.total === 1;
 			});

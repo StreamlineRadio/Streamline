@@ -12,7 +12,7 @@ vi.mock('interactjs', () => ({ default: interact }));
 
 type Mocks = { [Name in keyof RowDragHandlers]: Mock<RowDragHandlers[Name]> };
 
-function attach(overrides: Partial<Mocks> = {}) {
+function attach(overrides: Partial<Mocks> = {}, allowFrom?: string) {
 	const handlers: Mocks = {
 		begin: vi.fn(() => true),
 		move: vi.fn(),
@@ -21,7 +21,7 @@ function attach(overrides: Partial<Mocks> = {}) {
 		...overrides
 	};
 	const element = document.createElement('div');
-	const cleanup = dragRows(handlers)(element);
+	const cleanup = dragRows(handlers, allowFrom)(element);
 	const listeners = interactable.draggable.mock.calls.at(-1)![0].listeners;
 	const interaction = { stop: vi.fn() };
 	return {
@@ -31,7 +31,8 @@ function attach(overrides: Partial<Mocks> = {}) {
 		interaction,
 		start: (x: number, y: number) => listeners.start({ clientX0: x, clientY0: y, interaction }),
 		move: (x: number, y: number) => listeners.move({ client: { x, y }, interaction }),
-		end: (x: number, y: number) => listeners.end({ client: { x, y }, interaction })
+		end: (x: number, y: number, keys: { ctrlKey?: boolean; altKey?: boolean } = {}) =>
+			listeners.end({ client: { x, y }, interaction, ...keys })
 	};
 }
 
@@ -74,7 +75,25 @@ describe('dragRows', () => {
 
 		expect(handlers.begin).toHaveBeenCalledOnce();
 		expect(handlers.move.mock.calls).toEqual([[{ x: 10, y: 40 }], [{ x: 12, y: 70 }]]);
-		expect(handlers.drop).toHaveBeenCalledExactlyOnceWith({ x: 15, y: 80 });
+		expect(handlers.drop).toHaveBeenCalledExactlyOnceWith({ x: 15, y: 80 }, { add: false });
+	});
+
+	it('tells that the songs are to be added when Ctrl, or Option on a Mac, is held as the pointer is let go', () => {
+		for (const keys of [{ ctrlKey: true }, { altKey: true }]) {
+			const { handlers, start, move, end } = attach();
+			start(10, 10);
+			move(10, 40);
+
+			end(15, 80, keys);
+
+			expect(handlers.drop).toHaveBeenCalledExactlyOnceWith({ x: 15, y: 80 }, { add: true });
+		}
+	});
+
+	it('drags by other rows when it is told which', () => {
+		attach({}, '[data-folder-row]');
+
+		expect(interactable.draggable.mock.calls[0][0].allowFrom).toBe('[data-folder-row]');
 	});
 
 	it('drops nothing when the pointer never went far enough, which is a click', () => {

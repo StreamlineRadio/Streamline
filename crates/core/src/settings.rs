@@ -67,6 +67,10 @@ pub enum SettingKey {
     /// are dragged or resized.
     #[serde(rename = "ui.snapWindows")]
     UiSnapWindows,
+    /// Whether "Remove from this folder" in the Library asks first. "Don't ask again" turns it
+    /// off, and the settings of a Library window turn it back on.
+    #[serde(rename = "library.askBeforeRemovingFromFolder")]
+    LibraryAskBeforeRemovingFromFolder,
 }
 
 /// The values of `audio.host`. Auto is cpal's order: PipeWire when its daemon runs, then
@@ -148,7 +152,7 @@ impl From<streamline_db::Error> for SettingsError {
 }
 
 impl SettingKey {
-    const ALL: [SettingKey; 8] = [
+    const ALL: [SettingKey; 9] = [
         SettingKey::AudioClock,
         SettingKey::AudioBufferFrames,
         SettingKey::AudioHost,
@@ -157,6 +161,7 @@ impl SettingKey {
         SettingKey::SecretsFileFallback,
         SettingKey::UpdatesAutoCheck,
         SettingKey::UiSnapWindows,
+        SettingKey::LibraryAskBeforeRemovingFromFolder,
     ];
 
     /// The name the key has in the database, the store and the UI.
@@ -170,6 +175,7 @@ impl SettingKey {
             SettingKey::SecretsFileFallback => "secrets.fileFallback",
             SettingKey::UpdatesAutoCheck => "updates.autoCheck",
             SettingKey::UiSnapWindows => "ui.snapWindows",
+            SettingKey::LibraryAskBeforeRemovingFromFolder => "library.askBeforeRemovingFromFolder",
         }
     }
 
@@ -181,7 +187,8 @@ impl SettingKey {
             SettingKey::AudioBufferFrames | SettingKey::AudioOutputVolume => FieldType::Number,
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
-            | SettingKey::UiSnapWindows => FieldType::Bool,
+            | SettingKey::UiSnapWindows
+            | SettingKey::LibraryAskBeforeRemovingFromFolder => FieldType::Bool,
         }
     }
 
@@ -195,9 +202,9 @@ impl SettingKey {
             }
             SettingKey::AudioOutputVolume => Some(SettingValue::Real(*OUTPUT_VOLUME.end())),
             SettingKey::AudioOutputDevice | SettingKey::SecretsFileFallback => None,
-            SettingKey::UpdatesAutoCheck | SettingKey::UiSnapWindows => {
-                Some(SettingValue::Bool(true))
-            }
+            SettingKey::UpdatesAutoCheck
+            | SettingKey::UiSnapWindows
+            | SettingKey::LibraryAskBeforeRemovingFromFolder => Some(SettingValue::Bool(true)),
         }
     }
 
@@ -246,13 +253,15 @@ impl SettingKey {
             (
                 SettingKey::SecretsFileFallback
                 | SettingKey::UpdatesAutoCheck
-                | SettingKey::UiSnapWindows,
+                | SettingKey::UiSnapWindows
+                | SettingKey::LibraryAskBeforeRemovingFromFolder,
                 SettingValue::Bool(_),
             ) => Ok(()),
             (
                 SettingKey::SecretsFileFallback
                 | SettingKey::UpdatesAutoCheck
-                | SettingKey::UiSnapWindows,
+                | SettingKey::UiSnapWindows
+                | SettingKey::LibraryAskBeforeRemovingFromFolder,
                 _,
             ) => invalid("true or false"),
         }
@@ -268,7 +277,10 @@ impl SettingKey {
             SettingKey::AudioOutputVolume => SettingValue::Real(stored.parse().ok()?),
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
-            | SettingKey::UiSnapWindows => SettingValue::Bool(stored.parse().ok()?),
+            | SettingKey::UiSnapWindows
+            | SettingKey::LibraryAskBeforeRemovingFromFolder => {
+                SettingValue::Bool(stored.parse().ok()?)
+            }
         };
         self.check(&value).ok()?;
         Some(value)
@@ -559,7 +571,8 @@ mod tests {
                 "audio.outputVolume": 1.0,
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
-                "ui.snapWindows": true
+                "ui.snapWindows": true,
+                "library.askBeforeRemovingFromFolder": true
             })
             .as_object()
             .unwrap()
@@ -633,6 +646,13 @@ mod tests {
             .settings
             .set(SettingKey::UiSnapWindows, SettingValue::Bool(false))
             .unwrap();
+        fixture
+            .settings
+            .set(
+                SettingKey::LibraryAskBeforeRemovingFromFolder,
+                SettingValue::Bool(false),
+            )
+            .unwrap();
 
         let (store, settings) = fixture.restart();
 
@@ -644,6 +664,10 @@ mod tests {
         assert_eq!(
             settings.get(SettingKey::UiSnapWindows).unwrap(),
             Some(SettingValue::Bool(false))
+        );
+        assert_eq!(
+            published(&store)["library.askBeforeRemovingFromFolder"],
+            json!(false)
         );
         assert_eq!(
             fixture.stored("updates.autoCheck").as_deref(),
@@ -675,6 +699,14 @@ mod tests {
             (SettingKey::AudioHost, SettingValue::Integer(1)),
             (SettingKey::UiSnapWindows, text("true")),
             (SettingKey::UiSnapWindows, SettingValue::Integer(1)),
+            (
+                SettingKey::LibraryAskBeforeRemovingFromFolder,
+                text("false"),
+            ),
+            (
+                SettingKey::LibraryAskBeforeRemovingFromFolder,
+                SettingValue::Integer(0),
+            ),
         ];
 
         for (key, value) in refused {
@@ -869,6 +901,7 @@ mod tests {
         fixture.write_row("audio.bufferFrames", "5000");
         fixture.write_row("updates.autoCheck", "maybe");
         fixture.write_row("ui.snapWindows", "2");
+        fixture.write_row("library.askBeforeRemovingFromFolder", "no");
         fixture.write_row("audio.clock", "");
         fixture.write_row("audio.host", "jack");
         fixture.write_row("audio.outputDevice", "");
@@ -888,7 +921,8 @@ mod tests {
                 "audio.outputVolume": 1.0,
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
-                "ui.snapWindows": true
+                "ui.snapWindows": true,
+                "library.askBeforeRemovingFromFolder": true
             })
             .as_object()
             .unwrap()

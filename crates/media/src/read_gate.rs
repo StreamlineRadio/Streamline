@@ -1,5 +1,7 @@
 //! Background reads yield to decks (ADR 0001, decision 2): they don't start while a deck loads or
-//! seeks. Reads already running finish, and while no deck is busy reads run side by side.
+//! seeks. Reads already running finish, and while no deck is busy reads run side by side. A deck
+//! holds it for 10 seconds at most per load or seek, so a file that hangs doesn't stop them for
+//! good.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 

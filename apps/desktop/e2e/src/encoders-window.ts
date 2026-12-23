@@ -10,6 +10,7 @@ const MAY_CHANGE: Array<{ slot: string; keys: Array<keyof Rect> }> = [
 
 /** Every element that is not in a slot or a button, and each slot and button itself, by its path, with where it is. */
 const MEASURE = `
+	const scope = arguments[0] ? document.querySelector('[data-window-id="' + arguments[0] + '"]') : document;
 	const rectOf = (element) => {
 		const { x, y, width, height } = element.getBoundingClientRect();
 		return { x, y, width, height };
@@ -24,13 +25,13 @@ const MEASURE = `
 	};
 	const walkChildren = (prefix, root) =>
 		[...root.children].forEach((child, index) => walk(prefix, child, [index]));
-	const list = document.querySelector('ul');
+	const list = scope.querySelector('ul');
 	walkChildren('header', list.previousElementSibling);
 	for (const card of list.querySelectorAll('li[data-encoder-id]')) {
 		found['card ' + card.dataset.encoderId] = rectOf(card);
 		walkChildren('card ' + card.dataset.encoderId, card);
 	}
-	const dialog = document.querySelector('[role="dialog"]');
+	const dialog = scope.querySelector('[role="dialog"]');
 	if (dialog) walkChildren('dialog', dialog);
 	return found;
 `;
@@ -49,8 +50,12 @@ export const moved = (before: Rects, after: Rects): string[] =>
 			: [];
 	});
 
-/** Where every part of the encoders window, and of a dialog over it, is. */
-export const measure = (app: RunningApp): Promise<Rects> => app.ui.executeScript<Rects>(MEASURE);
+/**
+ * Where every part of the encoders window, and of a dialog over it, is. With several Encoders
+ * windows, say which one by its `data-window-id`.
+ */
+export const measure = (app: RunningApp, windowId?: string): Promise<Rects> =>
+	app.ui.executeScript<Rects>(MEASURE, windowId);
 
 /**
  * The live badge of the header, and how far it is from showing in full: it must lie inside the room

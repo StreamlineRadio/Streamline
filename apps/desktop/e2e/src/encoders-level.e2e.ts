@@ -35,8 +35,9 @@ await describeWithIcecast('the level meter of the encoders window in the real ap
 				`return document.querySelector('li[data-encoder-id="main"]')?.dataset.state ?? null;`
 			);
 
+		/** The deck of the Deck window in the layout. */
 		const callDeck = (command: string, args: object = {}) =>
-			app.inspect.call('rpc', { command, args });
+			app.inspect.call('rpc', { command, args: { deckId: 'deck-a', ...args } });
 
 		/** Plays the song, then pauses it: the meter follows both, and nothing in the window moves. */
 		const playAndPause = async (baseline: Rects) => {
@@ -84,6 +85,18 @@ await describeWithIcecast('the level meter of the encoders window in the real ap
 									width: 560,
 									height: 420,
 									zIndex: 1,
+									minimized: false,
+									settingsJson: '{}'
+								},
+								{
+									id: 'deck-a',
+									moduleId: 'deck',
+									title: 'A',
+									x: 600,
+									y: 40,
+									width: 420,
+									height: 208,
+									zIndex: 2,
 									minimized: false,
 									settingsJson: '{}'
 								}

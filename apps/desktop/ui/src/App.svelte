@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { Encoders } from '@streamline/module-encoders';
+	import { Encoders, EncodersState } from '@streamline/module-encoders';
 	import { COMPACT_VIEW } from '@streamline/module-library';
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import logo from './assets/logo.svg';
 	import {
 		commands,
@@ -18,6 +18,7 @@
 	import ToastHost from './lib/ToastHost.svelte';
 	import DeckWindow from './modules/DeckWindow.svelte';
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
+	import { LocalOutputWindows } from './modules/local-output-windows.svelte';
 	import LibraryWindow from './modules/LibraryWindow.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
@@ -25,7 +26,10 @@
 
 	let windowManager = $state<WindowManager>();
 	const store = new HostStore();
-	const encoders = encodersHost(store);
+	// One of each, so that every window of the module shows the same.
+	const encodersState = new EncodersState(encodersHost(store));
+	const localOutputWindows = new LocalOutputWindows(store);
+	onDestroy(() => localOutputWindows.destroy());
 	const openDialogs = $derived(
 		(store.state('host', 'streamline:dialogs@1')?.open ?? []) as OpenDialog[]
 	);
@@ -100,13 +104,13 @@
 			class="pointer-events-none absolute top-1/2 left-1/2 -z-10 size-[50cqmin] -translate-x-1/2 -translate-y-1/2 opacity-10 brightness-0 invert"
 		/>
 		<WindowManager bind:this={windowManager} {snapWindows} {windowSettings}>
-			{#snippet content(moduleWindow, inFocus, saves)}
+			{#snippet content(moduleWindow, inFocus, showToast, saves)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
-					<Encoders host={encoders} />
+					<Encoders {encodersState} {showToast} />
 				{:else if moduleWindow.moduleId === 'deck'}
-					<DeckWindow {store} />
+					<DeckWindow deckId={moduleWindow.id} {store} {inFocus} {showToast} />
 				{:else if moduleWindow.moduleId === LOCAL_OUTPUT_MODULE_ID}
-					<LocalOutputWindow {store} />
+					<LocalOutputWindow windows={localOutputWindows} />
 				{:else if moduleWindow.moduleId === 'library'}
 					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} />
 				{/if}

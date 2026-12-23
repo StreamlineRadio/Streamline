@@ -8,6 +8,8 @@ const {
 	audioHosts,
 	layoutActive,
 	encoderList,
+	encoderStart,
+	outputDevices,
 	dialogAnswer,
 	dialogShown,
 	toastClose,
@@ -18,12 +20,15 @@ const {
 	libraryCheck,
 	layoutUpdateInstance,
 	windowDefaults,
+	deckSeek,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
 	audioHosts: vi.fn(),
 	layoutActive: vi.fn(),
 	encoderList: vi.fn(),
+	encoderStart: vi.fn(),
+	outputDevices: vi.fn(),
 	dialogAnswer: vi.fn(),
 	dialogShown: vi.fn(),
 	toastClose: vi.fn(),
@@ -34,6 +39,7 @@ const {
 	libraryCheck: vi.fn(async () => null),
 	layoutUpdateInstance: vi.fn(async () => null),
 	windowDefaults: vi.fn(async () => ({})),
+	deckSeek: vi.fn(),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -43,6 +49,8 @@ vi.mock('./lib/bindings', () => ({
 		audioHosts,
 		layoutActive,
 		encoderList,
+		encoderStart,
+		outputDevices,
 		dialogAnswer,
 		dialogShown,
 		toastClose,
@@ -52,7 +60,8 @@ vi.mock('./lib/bindings', () => ({
 		libraryPage,
 		libraryCheck,
 		layoutUpdateInstance,
-		windowDefaults
+		windowDefaults,
+		deckSeek
 	}
 }));
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
@@ -72,7 +81,7 @@ const deckLayout = {
 		{
 			id: 'deck-a',
 			moduleId: 'deck',
-			title: 'Deck A',
+			title: 'A',
 			x: 10,
 			y: 10,
 			width: 300,
@@ -160,7 +169,7 @@ describe('App', () => {
 
 		render(App);
 
-		const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
+		const moduleWindow = await screen.findByRole('region', { name: 'Deck: A' });
 		expect(screen.getByRole('main')).toContainElement(moduleWindow);
 	});
 
@@ -194,7 +203,7 @@ describe('App', () => {
 				{
 					id: 'encoders-1',
 					moduleId: 'streamline.encoders',
-					title: 'Encoders',
+					title: '',
 					x: 10,
 					y: 10,
 					width: 400,
@@ -240,21 +249,148 @@ describe('App', () => {
 		).toBeInTheDocument();
 	});
 
+	describe('windows of one module', () => {
+		const window = (id: string, moduleId: string, title: string) => ({
+			...deckLayout.instances[0],
+			id,
+			moduleId,
+			title,
+			width: 400,
+			height: 300
+		});
+
+		it('show the same encoders and start errors in every Encoders window', async () => {
+			encoderList.mockResolvedValue([
+				{
+					name: 'Main stream',
+					encoderId: 'main',
+					bitrateKbps: 128,
+					sampleRate: 44100,
+					channels: 2,
+					host: 'radio.example',
+					port: 8000,
+					mount: '/live',
+					username: null,
+					passwordRef: 'encoder:main',
+					publicListing: false,
+					streamName: null,
+					description: null,
+					genre: null,
+					url: null
+				}
+			]);
+			encoderStart.mockRejectedValue({ kind: 'noEngine' });
+			layoutActive.mockResolvedValue({
+				...deckLayout,
+				instances: [
+					window('encoders-a', 'streamline.encoders', 'A'),
+					{ ...window('encoders-b', 'streamline.encoders', 'B'), x: 450 }
+				]
+			});
+			render(App);
+			const first = await screen.findByRole('region', { name: 'Encoders: A' });
+			const second = await screen.findByRole('region', { name: 'Encoders: B' });
+			expect(await within(first).findByText('Main stream')).toBeInTheDocument();
+
+			await fireEvent.click(within(first).getByTitle('Start'));
+
+			const text = 'Streamline runs without audio, so no encoder can start.';
+			expect(await within(first).findByText(text)).toBeInTheDocument();
+			expect(await within(second).findByText(text)).toBeInTheDocument();
+			expect(within(second).getByText('Main stream')).toBeInTheDocument();
+		});
+
+		it('show the same devices in every Local Output window, listed once', async () => {
+			outputDevices.mockResolvedValue([
+				{ id: 'pipewire:speakers', name: 'Speakers', isDefault: true },
+				{ id: 'pipewire:headphones', name: 'Headphones', isDefault: false }
+			]);
+			layoutActive.mockResolvedValue({
+				...deckLayout,
+				instances: [
+					window('output-a', 'streamline.local-output', 'A'),
+					{ ...window('output-b', 'streamline.local-output', 'B'), x: 450 }
+				]
+			});
+			render(App);
+			const first = await screen.findByRole('region', { name: 'Local Output: A' });
+			const second = await screen.findByRole('region', { name: 'Local Output: B' });
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'snapshot',
+					epoch: 1,
+					seq: 1,
+					entries: [
+						{
+							instance: 'local-output',
+							interface: 'streamline:local-output@1',
+							state: {
+								deviceId: 'pipewire:speakers',
+								deviceName: 'Speakers',
+								status: 'open',
+								volume: 1
+							}
+						}
+					]
+				}
+			]);
+
+			for (const moduleWindow of [first, second]) {
+				await vi.waitFor(() =>
+					expect(
+						within(moduleWindow).getByRole('combobox').querySelectorAll('option')
+					).toHaveLength(2)
+				);
+			}
+			expect(outputDevices).toHaveBeenCalledOnce();
+		});
+	});
+
 	it('shows the deck in a deck window', async () => {
 		layoutActive.mockResolvedValue(deckLayout);
 
 		render(App);
 
-		const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
+		const moduleWindow = await screen.findByRole('region', { name: 'Deck: A' });
 		// The host published no deck, as it does without an audio engine.
 		expect(within(moduleWindow).getByText(/No audio engine/)).toBeInTheDocument();
+	});
+
+	it('shows what a deck says in its own window only, and not with the toasts of the app', async () => {
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [deckLayout.instances[0], { ...deckLayout.instances[0], id: 'deck-b', title: 'B' }]
+		});
+		render(App);
+		const windowB = await screen.findByRole('region', { name: 'Deck: B' });
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+
+		subscriptions[0][0].onmessage([
+			{ kind: 'snapshot', epoch: 1, seq: 1, entries: [] },
+			{
+				kind: 'event',
+				epoch: 1,
+				seq: 2,
+				instance: 'deck-b',
+				interface: 'streamline:deck@1',
+				event: 'loadFailed',
+				payload: { reason: 'missing', file: 'jingle.mp3' }
+			}
+		]);
+
+		expect(await within(windowB).findByRole('alert')).toHaveTextContent(
+			"Couldn't load jingle.mp3: the file is missing."
+		);
+		expect(screen.getAllByRole('alert')).toHaveLength(1);
 	});
 
 	it('shows the library in a library window', async () => {
 		libraryPage.mockResolvedValue({ items: [], total: 0 });
 		layoutActive.mockResolvedValue({
 			...deckLayout,
-			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: 'Library' }]
+			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: '' }]
 		});
 
 		render(App);
@@ -268,8 +404,8 @@ describe('App', () => {
 		layoutActive.mockResolvedValue({
 			...deckLayout,
 			instances: [
-				{ ...deckLayout.instances[0], moduleId: 'library', title: 'Library' },
-				{ ...deckLayout.instances[0], id: 'deck-b', title: 'Deck B' }
+				{ ...deckLayout.instances[0], moduleId: 'library', title: '' },
+				{ ...deckLayout.instances[0], id: 'deck-b', title: 'B' }
 			]
 		});
 		render(App);
@@ -289,7 +425,7 @@ describe('App', () => {
 			}
 		]);
 		const libraryWindow = await screen.findByRole('region', { name: 'Library' });
-		const deckWindow = screen.getByRole('region', { name: 'Deck B' });
+		const deckWindow = screen.getByRole('region', { name: 'Deck: B' });
 
 		expect(within(deckWindow).queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument();
 		await fireEvent.click(within(libraryWindow).getByRole('button', { name: 'Settings' }));
@@ -308,7 +444,7 @@ describe('App', () => {
 		settingsSet.mockRejectedValue({ kind: 'db', message: 'the disk is full' });
 		layoutActive.mockResolvedValue({
 			...deckLayout,
-			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: 'Library' }]
+			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: '' }]
 		});
 		render(App);
 		const libraryWindow = await screen.findByRole('region', { name: 'Library' });
@@ -344,12 +480,12 @@ describe('App', () => {
 		const libraryLayout = {
 			...deckLayout,
 			instances: [
-				{ ...deckLayout.instances[0], moduleId: 'library', title: 'Library' },
+				{ ...deckLayout.instances[0], moduleId: 'library', title: '' },
 				{
 					...deckLayout.instances[0],
 					id: 'library-b',
 					moduleId: 'library',
-					title: 'Library 2',
+					title: '2',
 					x: 400
 				}
 			]
@@ -388,7 +524,7 @@ describe('App', () => {
 
 		it('makes the rows of that window 24 px, and saves the value with the window, and not for the other window', async () => {
 			render(App);
-			await screen.findByRole('region', { name: 'Library 2' });
+			await screen.findByRole('region', { name: 'Library: 2' });
 			const setting = await openSettings('Library');
 
 			await fireEvent.click(setting);
@@ -398,7 +534,7 @@ describe('App', () => {
 				settingsJson: JSON.stringify({ compactView: true })
 			});
 			await vi.waitFor(() => expect(rowOf('Library')).toHaveStyle({ height: '24px' }));
-			expect(rowOf('Library 2')).toHaveStyle({ height: '44px' });
+			expect(rowOf('Library: 2')).toHaveStyle({ height: '44px' });
 		});
 
 		it('follows the default of the library windows, and a window with a value of its own keeps it', async () => {
@@ -414,10 +550,10 @@ describe('App', () => {
 				]
 			});
 			render(App);
-			await screen.findByRole('region', { name: 'Library 2' });
+			await screen.findByRole('region', { name: 'Library: 2' });
 
 			await vi.waitFor(() => expect(rowOf('Library')).toHaveStyle({ height: '24px' }));
-			expect(rowOf('Library 2')).toHaveStyle({ height: '44px' });
+			expect(rowOf('Library: 2')).toHaveStyle({ height: '44px' });
 			expect(await openSettings('Library')).toBeChecked();
 		});
 	});
@@ -430,7 +566,7 @@ describe('App', () => {
 			layoutActive.mockResolvedValue(deckLayout);
 
 			render(App);
-			const moduleWindow = await screen.findByRole('region', { name: 'Deck A' });
+			const moduleWindow = await screen.findByRole('region', { name: 'Deck: A' });
 
 			expect(logo()).toBeInTheDocument();
 			expect(
@@ -495,7 +631,7 @@ describe('App', () => {
 			...deckLayout,
 			instances: [
 				deckLayout.instances[0],
-				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: 'Library' }
+				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: '' }
 			]
 		});
 		render(App);
@@ -504,7 +640,7 @@ describe('App', () => {
 		await fireEvent.click(song);
 		const inFocus = song.className;
 
-		await fireEvent.pointerDown(screen.getByRole('region', { name: 'Deck A' }));
+		await fireEvent.pointerDown(screen.getByRole('region', { name: 'Deck: A' }));
 		expect(song).toHaveAttribute('aria-pressed', 'true');
 		expect(song.className).not.toBe(inFocus);
 
@@ -515,6 +651,56 @@ describe('App', () => {
 		expect(song.className).toBe(inFocus);
 		await fireEvent.keyDown(document.body, { key: 'Escape' });
 		expect(song).toHaveAttribute('aria-pressed', 'false');
+	});
+
+	it('seeks with the arrow keys in the deck whose window was clicked last, and not in another window', async () => {
+		deckSeek.mockReset().mockResolvedValue(null);
+		libraryPage.mockResolvedValue({ items: [], total: 0 });
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [
+				deckLayout.instances[0],
+				{ ...deckLayout.instances[0], id: 'deck-b', title: 'B' },
+				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: '' }
+			]
+		});
+		render(App);
+		await screen.findByRole('region', { name: 'Library' });
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+		subscriptions[0][0].onmessage([
+			{
+				kind: 'snapshot',
+				epoch: 1,
+				seq: 1,
+				entries: ['deck-a', 'deck-b'].map((instance) => ({
+					instance,
+					interface: 'streamline:deck@1',
+					state: {
+						currentSong: { title: 'Help!', artist: null },
+						duration: 139,
+						position: 20,
+						isReady: true,
+						loadId: 1
+					}
+				}))
+			}
+		]);
+		const titleBar = (name: string) => within(screen.getByRole('region', { name })).getByText(name);
+
+		for (const [deck, deckId] of [
+			['Deck: A', 'deck-a'],
+			['Deck: B', 'deck-b']
+		]) {
+			deckSeek.mockClear();
+			await fireEvent.pointerDown(titleBar(deck));
+			await fireEvent.keyDown(document.body, { key: 'ArrowRight' });
+			expect(deckSeek, deck).toHaveBeenCalledExactlyOnceWith(deckId, 25);
+		}
+
+		deckSeek.mockClear();
+		await fireEvent.pointerDown(titleBar('Library'));
+		await fireEvent.keyDown(document.body, { key: 'ArrowRight' });
+		expect(deckSeek).not.toHaveBeenCalled();
 	});
 
 	it('fills the window with the theme background', () => {
@@ -764,7 +950,7 @@ describe('App', () => {
 				instances: [{ ...deckLayout.instances[0], x: 900, y: 50 }]
 			});
 			render(App);
-			const deckWindow = await screen.findByRole('region', { name: 'Deck A' });
+			const deckWindow = await screen.findByRole('region', { name: 'Deck: A' });
 			expect(deckWindow).toHaveStyle({ left: '900px' });
 			await openViewMenu();
 

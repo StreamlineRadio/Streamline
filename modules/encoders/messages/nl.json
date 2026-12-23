@@ -79,7 +79,7 @@
 	"encoders_error_unsupported_bitrate": "MP3 kan {kbps} kbps niet gebruiken bij deze samplerate.",
 	"encoders_error_unsupported_sample_rate": "Gebruik 22,05, 32, 44,1 of 48 kHz.",
 	"encoders_error_unsupported_channels": "Gebruik mono of stereo.",
-	"encoders_error_control_character": "Haal de regelovergang of het andere stuurteken weg.",
+	"encoders_error_control_character": "Haal stuurtekens weg.",
 	"encoders_error_unsupported": "Streamline kan deze waarde niet gebruiken.",
 	"encoders_error_not_saved": "Streamline kon de encoder niet opslaan.",
 	"encoders_error_password_not_saved": "Streamline kon het wachtwoord niet opslaan.",
@@ -90,5 +90,6 @@
 	"encoders_no_keychain_local_file": "In een lokaal bestand opslaan",
 	"encoders_no_keychain_local_file_hint": "Iedereen met toegang tot dit account kan het bestand lezen.",
 	"encoders_delete_title": "{name} verwijderen?",
-	"encoders_delete_message": "Dit verwijdert de encoder en het opgeslagen wachtwoord."
+	"encoders_delete_message": "Dit verwijdert de encoder en het opgeslagen wachtwoord.",
+	"encoders_edit_deleted": "{name} is verwijderd. De bewerking is gesloten."
 }

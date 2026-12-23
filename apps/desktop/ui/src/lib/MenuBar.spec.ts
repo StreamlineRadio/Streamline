@@ -408,6 +408,21 @@ describe('MenuBar', () => {
 			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
 			expect(title('File')).toHaveFocus();
 		});
+
+		it('closes on Shift+Tab the same, also where the browser does not name the key', async () => {
+			render(MenuBar, { menus: menus() });
+			await open('File');
+
+			const notCancelled = await fireEvent.keyDown(item('Open'), {
+				key: 'Unidentified',
+				code: 'Tab',
+				shiftKey: true
+			});
+
+			expect(notCancelled).toBe(true);
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			expect(title('File')).toHaveFocus();
+		});
 	});
 
 	describe('a menu in a small window', () => {

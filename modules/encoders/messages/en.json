@@ -79,7 +79,7 @@
 	"encoders_error_unsupported_bitrate": "MP3 can't use {kbps} kbps at this sample rate.",
 	"encoders_error_unsupported_sample_rate": "Use 22.05, 32, 44.1 or 48 kHz.",
 	"encoders_error_unsupported_channels": "Use mono or stereo.",
-	"encoders_error_control_character": "Remove the line break or other control character.",
+	"encoders_error_control_character": "Remove control characters.",
 	"encoders_error_unsupported": "Streamline can't use this value.",
 	"encoders_error_not_saved": "Streamline couldn't save the encoder.",
 	"encoders_error_password_not_saved": "Streamline couldn't store the password.",
@@ -90,5 +90,6 @@
 	"encoders_no_keychain_local_file": "Store in a local file",
 	"encoders_no_keychain_local_file_hint": "Anyone with access to this account can read the file.",
 	"encoders_delete_title": "Delete {name}?",
-	"encoders_delete_message": "This removes the encoder and its stored password."
+	"encoders_delete_message": "This removes the encoder and its stored password.",
+	"encoders_edit_deleted": "{name} was deleted. The edit is closed."
 }

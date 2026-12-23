@@ -1,6 +1,8 @@
 {
 	"$schema": "https://inlang.com/schema/inlang-message-format",
 	"deck_empty": "Sleep hier een nummer heen",
+	"deck_loading": "{file} wordt geladen",
+	"deck_loading_next": "Volgende wordt geladen: {file}",
 	"deck_no_engine": "Geen audio-engine, dus het deck kan niet spelen",
 	"deck_buffering": "Bufferen",
 	"deck_play": "Afspelen",
@@ -15,6 +17,5 @@
 	"deck_volume_silent": "-inf",
 	"deck_volume_reset": "Volume terugzetten op 0 dB",
 	"deck_volume_short": "Vol",
-	"deck_level_short": "dB",
-	"deck_dismiss_error": "Sluiten"
+	"deck_level_short": "dB"
 }

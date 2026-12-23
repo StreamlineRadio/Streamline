@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { faTowerBroadcast } from '@fortawesome/free-solid-svg-icons';
 	import {
 		BitrateField,
@@ -84,6 +84,7 @@
 	let fallbackFor = $state.raw<SavedEncoder | undefined>(undefined);
 	let fieldErrors = $state<Record<string, string>>({});
 	let formError = $state('');
+	let saveButton: HTMLButtonElement | undefined;
 
 	const optional = (text: string) => (text.trim() === '' ? null : text.trim());
 
@@ -95,7 +96,9 @@
 			sampleRate,
 			channels,
 			host: serverHost.trim(),
-			port,
+			// The host reads the port as 16 bits and can't name the field of a number past that, so it
+			// gets 0, which it refuses at the port field.
+			port: port >= 0 && port <= 65535 ? port : 0,
 			tls,
 			mount: mount.trim(),
 			username: optional(username),
@@ -136,8 +139,21 @@
 		} catch (err) {
 			showSaveError(err);
 		} finally {
-			isBusy = false;
+			await endSave();
 		}
+	}
+
+	// A save that was refused leaves the dialog open, and the focus goes to what is wrong. Chromium
+	// drops it from Save once Save is disabled.
+	async function endSave() {
+		isBusy = false;
+		if (formError === '' && Object.keys(fieldErrors).length === 0) return;
+		await tick();
+		const dialog = saveButton?.closest('[role="dialog"]');
+		const active = document.activeElement;
+		// The user has gone to another window meanwhile.
+		if (!dialog || (active !== document.body && !dialog.contains(active))) return;
+		(dialog.querySelector<HTMLElement>('[aria-invalid="true"]') ?? saveButton)?.focus();
 	}
 
 	// A save that is under way can't be undone, so the modal stays until it is done.
@@ -188,7 +204,7 @@
 		try {
 			await keepInMemory(saved);
 		} finally {
-			isBusy = false;
+			await endSave();
 		}
 	}
 
@@ -201,7 +217,7 @@
 		} catch {
 			await keepInMemory(saved);
 		} finally {
-			isBusy = false;
+			await endSave();
 		}
 	}
 </script>
@@ -210,7 +226,7 @@
 	title={name.trim() || m.encoders_modal_untitled()}
 	eyebrow={initial ? m.encoders_modal_edit() : m.encoders_modal_new()}
 	icon={faTowerBroadcast}
-	width="30rem"
+	width="34rem"
 	onClose={close}
 >
 	<TextField
@@ -222,9 +238,14 @@
 
 	<section class="flex flex-col gap-2">
 		<span class="form-section-label">{m.encoders_section_server()}</span>
-		<div class="grid grid-cols-[1fr_5.5rem] gap-2">
+		<div class="grid grid-cols-[minmax(0,1fr)_5.5rem] gap-2">
 			<TextField label={m.encoders_field_host()} bind:value={serverHost} error={fieldErrors.host} />
-			<NumberField label={m.encoders_field_port()} bind:value={port} error={fieldErrors.port} />
+			<NumberField
+				label={m.encoders_field_port()}
+				bind:value={port}
+				error={fieldErrors.port}
+				errorBelow="end"
+			/>
 		</div>
 		<label class="flex items-center gap-2 text-xs text-primary-200">
 			<input
@@ -247,6 +268,7 @@
 				bind:value={password}
 				placeholder={hasPassword ? m.encoders_field_password_unchanged() : ''}
 				error={fieldErrors.password}
+				errorBelow="end"
 			/>
 		</div>
 	</section>
@@ -258,17 +280,20 @@
 				label={m.encoders_field_bitrate()}
 				bind:value={bitrateKbps}
 				error={fieldErrors.bitrateKbps}
+				errorBelow="start"
 			/>
 			<SampleRateField
 				label={m.encoders_field_sample_rate()}
 				bind:value={sampleRate}
 				options={MP3_SAMPLE_RATES}
 				error={fieldErrors.sampleRate}
+				errorBelow="end"
 			/>
 			<SelectField
 				label={m.encoders_field_channels()}
 				bind:value={channels}
 				error={fieldErrors.channels}
+				errorBelow="end"
 			>
 				<option value={1}>{m.encoders_mono()}</option>
 				<option value={2}>{m.encoders_stereo()}</option>
@@ -323,6 +348,7 @@
 			{m.encoders_cancel()}
 		</button>
 		<button
+			bind:this={saveButton}
 			type="button"
 			onclick={save}
 			disabled={isBusy}
@@ -353,6 +379,7 @@
 				type="button"
 				onclick={cancel}
 				class="rounded border border-primary-700 bg-primary-800 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-100 uppercase transition-colors hover:border-primary-600 hover:bg-primary-700"
+				{@attach (button) => button.focus()}
 			>
 				{m.encoders_cancel()}
 			</button>

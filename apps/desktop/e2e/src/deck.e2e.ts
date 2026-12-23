@@ -598,6 +598,15 @@ describe('the messages in the deck window', () => {
 	const waitForNoToast = () =>
 		waitUntil('no message', async () => (await toastText()) === '', STATE_TIMEOUT_MS);
 
+	/** The "+1" under the messages, for those that have no room to show yet. */
+	const waitingCount = () =>
+		app.ui.executeScript<string>(
+			`return document.querySelector('[data-module-toasts] [role="presentation"] > span > [aria-hidden="true"]')?.textContent ?? '';`
+		);
+
+	const shownToasts = () =>
+		app.ui.executeScript<number>('return document.querySelectorAll(arguments[0]).length', TOAST);
+
 	const place = (selector: string) =>
 		app.ui.executeScript<Place>(
 			`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
@@ -911,6 +920,27 @@ describe('the messages in the deck window', () => {
 		await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
 		await waitForNoToast();
 		await pause();
+	});
+
+	it('counts a message for each of two broken files, and closes both once a good song gets in', async () => {
+		await showDeck(240, 224);
+		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
+
+		await dropAt(empty, onTheDeck);
+		await waitForToast(/empty\.mp3/);
+		await dropAt(empty, onTheDeck);
+
+		await waitUntil(
+			'the second message to be counted',
+			async () => (await waitingCount()) === '+1'
+		);
+		assert.equal(await shownToasts(), 1);
+
+		await dropAt(other, onTheDeck);
+
+		await waitUntil('the other song', async () => (await currentTitle()) === 'other');
+		await waitForNoToast();
+		assert.equal(await waitingCount(), '');
 	});
 
 	it('loads a file dropped on a message into the deck below it, and the message closes', async () => {

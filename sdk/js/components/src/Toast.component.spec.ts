@@ -312,6 +312,7 @@ describe('Toast', () => {
 			"Couldn't load Evening_Show_Opening_Jingle_Final_Master_2026-12-15_v22.flac: the file is not a song the app can read.";
 		const message = () => screen.getByText(longText);
 		const arrow = () => screen.queryByRole('button', { name: 'Show the whole message' });
+		const stripe = () => screen.getByRole('alert').querySelector('.bg-danger-500');
 
 		/** jsdom has no layout: the message is as tall as the lines it has, and shows `shownLines`. */
 		function layOut(lines: number, shownLines: number) {
@@ -361,6 +362,15 @@ describe('Toast', () => {
 			expect(message()).toHaveClass('line-clamp-2');
 			expect(screen.getByRole('alert')).toHaveClass('text-xs');
 			expect(screen.getByRole('alert')).not.toHaveClass('text-sm');
+		});
+
+		it('has a border at the bottom only, without the stripe on the left', () => {
+			layOut(1, 2);
+			renderCompact();
+
+			expect(screen.getByRole('alert')).toHaveClass('border-b');
+			expect(screen.getByRole('alert')).not.toHaveClass('border');
+			expect(stripe()).toBeNull();
 		});
 
 		it('has no arrow while the whole message fits in its 2 lines', () => {
@@ -439,7 +449,8 @@ describe('Toast', () => {
 
 			expect(message()).not.toHaveClass('line-clamp-2');
 			expect(arrow()).toBeNull();
-			expect(screen.getByRole('alert')).toHaveClass('text-sm', 'rounded-lg');
+			expect(screen.getByRole('alert')).toHaveClass('text-sm', 'rounded-lg', 'border', 'pl-4');
+			expect(stripe()).toHaveClass('w-1');
 		});
 	});
 

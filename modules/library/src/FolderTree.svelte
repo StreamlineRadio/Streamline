@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { faChevronDown, faChevronRight, faPlus } from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
+	import { tick } from 'svelte';
+	import { on } from 'svelte/events';
 	import type { SvelteSet } from 'svelte/reactivity';
 	import { ancestorIds, listFolders, type FolderNode } from './folder-tree';
 	import { m } from './paraglide/messages.js';
@@ -12,7 +14,7 @@
 		openFolderId: string;
 		/** The folder that lights up, because what is dragged would land in it. */
 		highlightId: string | null;
-		/** A folder dragged now would go to the top level. */
+		/** A folder dragged now, in the tree or from the file manager, would go to the top level. */
 		outlined: boolean;
 		/** The folders whose subfolders show. */
 		expanded: SvelteSet<string>;
@@ -38,6 +40,10 @@
 
 	/** One step in, per level of the tree. */
 	const INDENT = 12;
+	/** How far the focus ring sticks out of a row, in pixels. */
+	const FOCUS_RING = 2;
+
+	let tree = $state<HTMLElement>();
 
 	const listed = $derived(listFolders(folders));
 	const hasChildren = $derived(new Set(listed.flatMap((folder) => folder.parentId ?? [])));
@@ -58,6 +64,65 @@
 		for (const id of ancestorIds(folders, openFolderId)) expanded.add(id);
 	});
 
+	// The browser takes the focus from a row that goes or gets another place. This runs before the
+	// rows change, and what comes after `tick` once they have.
+	$effect.pre(() => {
+		void shown;
+		const row = document.activeElement?.closest<HTMLElement>('[data-folder-id]');
+		if (!row || !tree?.contains(row)) return;
+		const { folderId } = row.dataset;
+		void tick().then(() => takeLostFocus(folderId));
+	});
+
+	/**
+	 * Gives the focus to `folderId` when its row still shows, or else to the open folder, or to the
+	 * nearest folder around that one that shows. Only when nothing has the focus.
+	 */
+	export function takeLostFocus(folderId?: string) {
+		if (document.activeElement && document.activeElement !== document.body) return;
+		const aroundOpen = ancestorIds(folders, openFolderId).reverse();
+		const row = [folderId, openFolderId, ...aroundOpen]
+			.map((id) => rows().find((candidate) => candidate.dataset.folderId === id))
+			.find((candidate) => candidate !== undefined);
+		if (row) focusRow(row);
+	}
+
+	const rows = () => [...(tree?.querySelectorAll<HTMLElement>('[data-folder-id]') ?? [])];
+
+	function focusRow(row: HTMLElement) {
+		reveal(row);
+		row.querySelector<HTMLElement>('button:last-of-type')?.focus({ preventScroll: true });
+	}
+
+	/**
+	 * Opens the folder in the row below or above `row` and moves the focus there, if there is such a
+	 * row. The rows are the ones that show, so it skips folded subfolders and unfolds nothing.
+	 */
+	export function openBeside(row: HTMLElement, step: 1 | -1) {
+		const shownRows = rows();
+		const nextRow = shownRows[shownRows.indexOf(row) + step];
+		if (!nextRow) return;
+		onopen(nextRow.dataset.folderId ?? ALL_MEDIA);
+		focusRow(nextRow);
+	}
+
+	/** Scrolls the tree just far enough to show the row. The browser would also scroll what is around the tree. */
+	function reveal(row: HTMLElement) {
+		if (!tree) return;
+		const { top, bottom } = row.getBoundingClientRect();
+		const view = tree.getBoundingClientRect();
+		if (top - FOCUS_RING < view.top) tree.scrollTop -= view.top - top + FOCUS_RING;
+		else if (bottom + FOCUS_RING > view.bottom) {
+			tree.scrollTop += bottom - view.bottom + FOCUS_RING;
+		}
+	}
+
+	/** WebKit on a Mac gives a clicked button no focus, and the arrow keys go on from the focus. */
+	function focusClicked({ target }: MouseEvent) {
+		if (!(target instanceof Element)) return;
+		target.closest('button')?.focus({ preventScroll: true });
+	}
+
 	function toggle(folderId: string) {
 		if (!expanded.delete(folderId)) expanded.add(folderId);
 	}
@@ -69,14 +134,21 @@
 	}
 </script>
 
-<nav aria-label={m.library_folders()} class="flex min-h-0 w-2/5 max-w-48 shrink-0 flex-col gap-1">
+<!-- The ::before covers the gaps left, right and below, so a drop there still counts as one in this column. -->
+<nav
+	aria-label={m.library_folders()}
+	data-folder-column
+	class="relative isolate flex min-h-0 w-2/5 max-w-48 shrink-0 flex-col gap-1 before:absolute before:-inset-x-1.5 before:top-0 before:-bottom-1.5 before:-z-10"
+>
 	<ul
+		bind:this={tree}
 		data-folder-tree
 		class={[
 			'min-h-0 flex-1 overflow-y-auto rounded bg-primary-900 p-0.5',
 			outlined && 'ring-2 ring-secondary-500'
 		]}
 		{@attach dragRows(folderDrag, '[data-folder-row]')}
+		{@attach (element) => on(element, 'click', focusClicked)}
 	>
 		<li
 			data-folder-id={ALL_MEDIA}

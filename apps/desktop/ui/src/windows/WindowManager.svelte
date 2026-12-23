@@ -2,6 +2,7 @@
 	import { IconButton } from '@streamline/components';
 	import { faGear } from '@fortawesome/free-solid-svg-icons';
 	import { onMount, type Snippet } from 'svelte';
+	import { windowTitle } from '../modules/window-title';
 	import type { ModuleInstance, SettingKey } from '../lib/bindings';
 	import { m } from '../paraglide/messages.js';
 	import { interactWindow } from './interact-window';
@@ -82,6 +83,10 @@
 		);
 	}
 
+	export function bringWindowsIntoView() {
+		model.bringIntoView();
+	}
+
 	/** The window the user works in. None when that is another part of the app, such as the header. */
 	let focusedId = $state<string>();
 
@@ -102,13 +107,15 @@
 
 <svelte:window onpointerdowncapture={followFocus} onfocusincapture={followFocus} />
 
+<!-- Not `overflow-hidden`: that still scrolls to a focused control, so all windows seem to move. -->
 <div
-	class="absolute inset-0 overflow-hidden"
+	class="absolute inset-0 overflow-clip"
 	bind:clientWidth={model.viewport.width}
 	bind:clientHeight={model.viewport.height}
 >
 	{#each model.windows as moduleWindow (moduleWindow.id)}
 		{@const rect = model.rectOf(moduleWindow)}
+		{@const title = windowTitle(moduleWindow)}
 		<section
 			class="absolute flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-900 shadow-xl data-front:border-secondary-600"
 			style:left="{rect.x}px"
@@ -116,7 +123,7 @@
 			style:width="{rect.width}px"
 			style:height="{rect.height}px"
 			style:z-index={moduleWindow.zIndex}
-			aria-label={moduleWindow.title}
+			aria-label={title}
 			data-window-id={moduleWindow.id}
 			data-front={moduleWindow.id === model.frontId ? '' : undefined}
 			onpointerdowncapture={() => model.bringToFront(moduleWindow.id)}
@@ -134,7 +141,7 @@
 					class="min-w-0 flex-1 truncate px-3 text-xs leading-8 font-medium text-primary-100"
 					data-drag-handle
 				>
-					{moduleWindow.title}
+					{title}
 				</div>
 				{#if declaredSettings(moduleWindow)}
 					<div class="shrink-0 pr-2">
@@ -156,7 +163,7 @@
 		{@const moduleWindow = settingsWindow}
 		{@const declared = settingsDeclared}
 		<WindowSettings
-			windowTitle={moduleWindow.title}
+			windowTitle={windowTitle(moduleWindow)}
 			settings={currentSettings(
 				declared.singleton ? model.singletonChoicesJson : moduleWindow.settingsJson,
 				declared

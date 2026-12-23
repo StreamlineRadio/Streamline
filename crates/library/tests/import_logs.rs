@@ -88,6 +88,7 @@ fn warnings_have_no_path_of_the_user() {
             target_folder_id: ALL_MEDIA.to_owned(),
             before_entry_id: None,
             keep_subfolders: false,
+            as_folders: false,
             paths: vec![picked(&music)],
         })
         .unwrap();
@@ -108,6 +109,7 @@ fn warnings_have_no_path_of_the_user() {
         target_folder_id: ALL_MEDIA.to_owned(),
         before_entry_id: None,
         keep_subfolders: false,
+        as_folders: false,
         paths: vec![picked(&music.join("nowhere"))],
     });
     wait_for_state(&subscription, "diskMissing");

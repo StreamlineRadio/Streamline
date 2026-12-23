@@ -57,6 +57,15 @@ fn main_window_calls_the_system_commands() {
 }
 
 #[test]
+fn main_window_may_open_a_help_link() {
+    let refused = invoke_from("main", "open_help_link").expect_err("no link is named");
+    assert!(
+        !refused.to_string().contains("not allowed"),
+        "the main window is not granted open_help_link: {refused}"
+    );
+}
+
+#[test]
 fn popout_window_cannot_call_shell_commands() {
     assert!(invoke_from("module-deck-1", "app_version").is_err());
 }
@@ -65,6 +74,7 @@ fn popout_window_cannot_call_shell_commands() {
 fn popout_window_cannot_call_system_commands() {
     for command in [
         "open_url",
+        "open_help_link",
         "reveal_path",
         "open_logs_folder",
         "os_info",
@@ -164,6 +174,28 @@ fn main_window_drives_the_deck() {
 #[test]
 fn popout_window_cannot_drive_the_deck_yet() {
     for command in DECK_COMMANDS {
+        let denied = invoke_from("module-deck-1", command).expect_err(command);
+        assert!(
+            denied.to_string().contains("not allowed"),
+            "{command}: {denied}"
+        );
+    }
+}
+
+const OUTPUT_COMMANDS: [&str; 3] = ["output_devices", "output_select", "output_set_volume"];
+
+#[test]
+fn main_window_drives_the_local_output() {
+    for command in OUTPUT_COMMANDS {
+        // The mock app has no engine, so the command itself fails, but the ACL lets it in.
+        let refused = invoke_from("main", command).expect_err(command);
+        assert!(!refused.to_string().contains("not allowed"), "{refused}");
+    }
+}
+
+#[test]
+fn popout_window_cannot_drive_the_local_output_yet() {
+    for command in OUTPUT_COMMANDS {
         let denied = invoke_from("module-deck-1", command).expect_err(command);
         assert!(
             denied.to_string().contains("not allowed"),

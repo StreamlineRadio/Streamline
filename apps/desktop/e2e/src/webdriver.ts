@@ -1,3 +1,5 @@
+import { waitUntil } from './wait.ts';
+
 const ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
 const MODIFIER_KEYS = { ctrl: '\uE009', shift: '\uE008' };
 
@@ -6,6 +8,7 @@ export const KEYS = {
 	alt: '\uE00A',
 	ctrl: '\uE009',
 	escape: '\uE00C',
+	tab: '\uE004',
 	shift: '\uE008',
 	space: '\uE00D',
 	pageUp: '\uE00E',
@@ -17,6 +20,7 @@ export const KEYS = {
 	f10: '\uE03A'
 };
 const REQUEST_TIMEOUT_MS = 60_000;
+const RELOAD_TIMEOUT_MS = 30_000;
 
 interface ErrorValue {
 	error: string;
@@ -91,6 +95,22 @@ export class Session {
 	async typeInFocused(text: string): Promise<void> {
 		const element = await send<Record<string, string>>('GET', `${this.#url}/element/active`);
 		await send('POST', `${this.#url}/element/${element[ELEMENT_KEY]}/value`, { text });
+	}
+
+	/** Moves the mouse pointer to `to`, in viewport pixels, in steps and with no button pressed. */
+	async movePointer(to: { x: number; y: number }): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'pointer',
+					id: 'mouse',
+					parameters: { pointerType: 'mouse' },
+					actions: [
+						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) }
+					]
+				}
+			]
+		});
 	}
 
 	/** Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. */
@@ -201,6 +221,19 @@ export class Session {
 
 	executeScript<T>(script: string, ...args: unknown[]): Promise<T> {
 		return send('POST', `${this.#url}/execute/sync`, { script, args });
+	}
+
+	/**
+	 * Reloads the page and returns once the new page is there. The old page keeps answering until
+	 * the new one takes over, so waiting for what the page shows can match the old one.
+	 */
+	async reload(): Promise<void> {
+		await this.executeScript('window.pageBeforeReload = true; location.reload(); return null;');
+		await waitUntil(
+			'the page to reload',
+			async () => !(await this.executeScript<boolean>('return window.pageBeforeReload === true;')),
+			RELOAD_TIMEOUT_MS
+		);
 	}
 
 	async #find(selector: string): Promise<string> {

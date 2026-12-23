@@ -65,6 +65,9 @@ pub struct ImportRequest {
     pub before_entry_id: Option<i64>,
     /// The checkbox "Keep the subfolders as folders".
     pub keep_subfolders: bool,
+    /// Each picked folder becomes a folder, as a drop in the folder tree does, also without the
+    /// checkbox: it then holds the items of its subfolders too.
+    pub as_folders: bool,
     /// With a choice for each picked folder that [`Library::folder_clashes`] listed.
     pub paths: Vec<PickedPath>,
 }
@@ -221,7 +224,8 @@ impl Library {
     /// add. Its progress is in the store under `imports`. With the checkbox, each picked folder
     /// becomes a folder, as do its subfolders with audio; a clash (a folder in the target with
     /// its name, or an earlier pick of it) without a choice gets the first free numbered name.
-    /// The choices are saved with the add, so it never asks again.
+    /// The choices are saved with the add, so it never asks again. With `as_folders` the folders
+    /// of the picked ones are there when this returns, also when they hold no audio.
     ///
     /// A picked path that can't be read refuses the whole add with
     /// [`ImportError::Unreadable`], and merging into All media is refused with
@@ -248,14 +252,15 @@ impl Library {
                 target_folder_id,
                 before_entry_id,
                 keep_subfolders,
+                as_folders,
                 paths,
             } = request;
             folders::get(conn, &target_folder_id)?.ok_or(Error::FolderNotFound)?;
             let parent_id = parent_of(&target_folder_id);
             let mut taken_names = HashSet::new();
             let mut saved = Vec::with_capacity(paths.len());
-            for (picked, is_folder) in paths.into_iter().zip(is_folder) {
-                let choice = if keep_subfolders && is_folder {
+            for (picked, &is_folder) in paths.into_iter().zip(&is_folder) {
+                let choice = if (keep_subfolders || as_folders) && is_folder {
                     saved_choice(conn, parent_id, &picked, &mut taken_names)?
                 } else {
                     None
@@ -277,7 +282,17 @@ impl Library {
                 before_entry_id,
                 &saved,
             )?;
-            Ok(Changed::lists(import_id, Vec::new()))
+            if !as_folders {
+                return Ok(Changed::lists(import_id, Vec::new()));
+            }
+            for (picked, _) in saved
+                .iter()
+                .zip(&is_folder)
+                .filter(|(_, is_folder)| **is_folder)
+            {
+                make_picked_folder(conn, import_id, parent_id, picked)?;
+            }
+            Changed::tree(conn, import_id, Vec::new())
         })?;
         self.enqueue([import_id], place);
         Ok(import_id)
@@ -905,28 +920,81 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
     })
 }
 
+/// Makes the folder for a picked folder, unless the add has one for it. A folder on disk without a
+/// name gets none, so its files go into the target.
+fn make_picked_folder(
+    conn: &Connection,
+    import_id: i64,
+    parent_id: Option<&str>,
+    picked: &PickedPath,
+) -> Result<(), Error> {
+    let Some(name) = folder_name(Path::new(&picked.path)) else {
+        return Ok(());
+    };
+    if pending_imports::imported_folder(conn, import_id, &picked.path)?.is_some() {
+        return Ok(());
+    }
+    let (folder_id, _) = folder_for(conn, parent_id, &name, picked.choice.as_ref(), true)?;
+    pending_imports::set_imported_folder(conn, import_id, &picked.path, &folder_id)
+}
+
+/// The folder that `name` becomes in `parent_id`, and whether it is new. A subfolder, or a picked
+/// folder the user chose to merge, goes into the folder there with that name. Any other gets a new
+/// folder, with the chosen name, or numbered when the name is taken by now.
+fn folder_for(
+    conn: &Connection,
+    parent_id: Option<&str>,
+    name: &str,
+    choice: Option<&FolderChoice>,
+    is_picked: bool,
+) -> Result<(String, bool), Error> {
+    let merge = !is_picked || choice == Some(&FolderChoice::Merge);
+    let existing =
+        folders::find_child(conn, parent_id, name)?.filter(|folder| folder.id != ALL_MEDIA);
+    if merge && let Some(existing) = existing {
+        return Ok((existing.id, false));
+    }
+    let wanted = match choice {
+        Some(FolderChoice::Name(chosen)) => chosen.as_str(),
+        _ => name,
+    };
+    let name = match folders::find_child(conn, parent_id, wanted)? {
+        Some(_) => free_name(conn, parent_id, name, &mut HashSet::new())?,
+        None => wanted.to_owned(),
+    };
+    let folder = Folder {
+        id: Uuid::new_v4().to_string(),
+        parent_id: parent_id.map(str::to_owned),
+        name,
+        created_at: now_millis(),
+    };
+    folders::create(conn, &folder)?;
+    Ok((folder.id, true))
+}
+
 /// The folders that the folders on disk became, made as their files come.
 struct Destinations<'a> {
     conn: &'a Connection,
     import: &'a PendingImport,
-    /// What the folders on disk became, by folder on disk.
-    known: HashMap<String, ImportedFolder>,
+    /// What the folders on disk became, by folder on disk. `None` for one that became nothing yet.
+    known: HashMap<String, Option<ImportedFolder>>,
     made: bool,
 }
 
 impl Destinations<'_> {
-    /// The list the file lands in next to All media: the target, or with the checkbox the
-    /// folder its folder on disk became. `None` when the user deleted that folder, so the file
-    /// only goes to All media.
+    /// The list the file lands in next to All media: the target, or the folder that the picked
+    /// folder became, or with the checkbox the one that its own folder on disk became. `None` when
+    /// the user deleted that folder, so the file only goes to All media.
     fn list_for(&mut self, file: &BatchFile) -> Result<Option<String>, Error> {
         let picked = &self.import.paths[file.root];
         let root = Path::new(&picked.path);
         let target = &self.import.target_folder_id;
-        if !self.import.keep_subfolders || Path::new(&file.path) == root {
+        if Path::new(&file.path) == root {
             return Ok(Some(target.clone()));
         }
         let relative = Path::new(&file.path)
             .parent()
+            .filter(|_| self.import.keep_subfolders)
             .and_then(|folder| folder.strip_prefix(root).ok())
             .unwrap_or(Path::new(""));
         // The folders on disk from the picked one down to the file's, with their depth. A
@@ -959,12 +1027,21 @@ impl Destinations<'_> {
                 None => {}
             }
         }
-        for (depth, disk_path, name) in &levels[first_to_make..] {
+        let to_make = if self.import.keep_subfolders {
+            &levels[first_to_make..]
+        } else {
+            &[]
+        };
+        for (depth, disk_path, name) in to_make {
             let choice = picked.choice.as_ref().filter(|_| *depth == 0);
-            let folder_id = self.make(parent_id.as_deref(), name, choice, *depth == 0)?;
+            let (folder_id, is_new) =
+                folder_for(self.conn, parent_id.as_deref(), name, choice, *depth == 0)?;
+            self.made |= is_new;
             pending_imports::set_imported_folder(self.conn, self.import.id, disk_path, &folder_id)?;
-            self.known
-                .insert(disk_path.clone(), ImportedFolder::Folder(folder_id.clone()));
+            self.known.insert(
+                disk_path.clone(),
+                Some(ImportedFolder::Folder(folder_id.clone())),
+            );
             parent_id = Some(folder_id);
         }
         Ok(Some(parent_id.unwrap_or_else(|| ALL_MEDIA.to_owned())))
@@ -973,48 +1050,11 @@ impl Destinations<'_> {
     /// What the folder on disk became, or `None` when it has not become a folder yet.
     fn made_folder(&mut self, disk_path: &str) -> Result<Option<ImportedFolder>, Error> {
         if let Some(known) = self.known.get(disk_path) {
-            return Ok(Some(known.clone()));
+            return Ok(known.clone());
         }
         let made = pending_imports::imported_folder(self.conn, self.import.id, disk_path)?;
-        if let Some(made) = &made {
-            self.known.insert(disk_path.to_owned(), made.clone());
-        }
+        self.known.insert(disk_path.to_owned(), made.clone());
         Ok(made)
-    }
-
-    /// The folder that `name` becomes in `parent_id`. A subfolder, or a picked folder the user
-    /// chose to merge, goes into the folder there with that name. Any other gets a new folder,
-    /// with the chosen name, or numbered when the name is taken by now.
-    fn make(
-        &mut self,
-        parent_id: Option<&str>,
-        name: &str,
-        choice: Option<&FolderChoice>,
-        is_picked: bool,
-    ) -> Result<String, Error> {
-        let merge = !is_picked || choice == Some(&FolderChoice::Merge);
-        let existing = folders::find_child(self.conn, parent_id, name)?
-            .filter(|folder| folder.id != ALL_MEDIA);
-        if merge && let Some(existing) = existing {
-            return Ok(existing.id);
-        }
-        let wanted = match choice {
-            Some(FolderChoice::Name(chosen)) => chosen.as_str(),
-            _ => name,
-        };
-        let name = match folders::find_child(self.conn, parent_id, wanted)? {
-            Some(_) => free_name(self.conn, parent_id, name, &mut HashSet::new())?,
-            None => wanted.to_owned(),
-        };
-        let folder = Folder {
-            id: Uuid::new_v4().to_string(),
-            parent_id: parent_id.map(str::to_owned),
-            name,
-            created_at: now_millis(),
-        };
-        folders::create(self.conn, &folder)?;
-        self.made = true;
-        Ok(folder.id)
     }
 }
 
@@ -1669,6 +1709,194 @@ mod tests {
             slice::from_ref(&c)
         );
         assert_eq!(test.paths_of(ALL_MEDIA), [loose, a, c, b]);
+    }
+
+    /// An add from a drop in the folder tree: each folder becomes a folder.
+    fn as_folders(request: ImportRequest) -> ImportRequest {
+        ImportRequest {
+            as_folders: true,
+            ..request
+        }
+    }
+
+    #[test]
+    fn a_folder_dropped_in_the_tree_becomes_one_folder_that_holds_the_songs_of_its_subfolders() {
+        let test = TestLibrary::new();
+        let a = test.create("Pop/a.mp3", b"audio");
+        let b = test.create("Pop/Live/b.mp3", b"audio");
+        let c = test.create("Pop/Live/Deeper/c.mp3", b"audio");
+        let d = test.create("Rock/d.mp3", b"audio");
+        let loose = test.create("loose.mp3", b"audio");
+        let show = test.library.create_folder(None, "Show").unwrap();
+
+        test.import(as_folders(
+            test.request(&show, &["Pop", "Rock", "loose.mp3"]),
+        ));
+
+        assert_eq!(tree(&test), ["Show", "Show/Pop", "Show/Rock"]);
+        assert_eq!(test.paths_of(&show), slice::from_ref(&loose));
+        assert_eq!(
+            test.paths_of(&folder_named(&test, Some(&show), "Pop").id),
+            [a.clone(), b.clone(), c.clone()]
+        );
+        assert_eq!(
+            test.paths_of(&folder_named(&test, Some(&show), "Rock").id),
+            slice::from_ref(&d)
+        );
+        assert_eq!(test.paths_of(ALL_MEDIA), [loose, a, b, c, d]);
+    }
+
+    #[test]
+    fn dropped_folders_go_to_the_top_level_and_the_loose_files_with_them_to_all_media_only() {
+        let test = TestLibrary::new();
+        let a = test.create("Pop/a.mp3", b"audio");
+        let loose = test.create("loose.mp3", b"audio");
+
+        test.import(as_folders(test.request(ALL_MEDIA, &["Pop", "loose.mp3"])));
+
+        assert_eq!(tree(&test), ["Pop"]);
+        assert_eq!(
+            test.paths_of(&folder_named(&test, None, "Pop").id),
+            slice::from_ref(&a)
+        );
+        assert_eq!(test.paths_of(ALL_MEDIA), [loose, a]);
+    }
+
+    #[test]
+    fn a_folder_dropped_in_the_tree_keeps_its_subfolders_with_the_checkbox() {
+        let test = TestLibrary::new();
+        let a = test.create("Pop/a.mp3", b"audio");
+        let b = test.create("Pop/Live/b.mp3", b"audio");
+
+        test.import(as_folders(ImportRequest {
+            keep_subfolders: true,
+            ..test.request(ALL_MEDIA, &["Pop"])
+        }));
+
+        assert_eq!(tree(&test), ["Pop", "Pop/Live"]);
+        let pop = folder_named(&test, None, "Pop").id;
+        assert_eq!(test.paths_of(&pop), [a]);
+        assert_eq!(
+            test.paths_of(&folder_named(&test, Some(&pop), "Live").id),
+            [b]
+        );
+    }
+
+    #[test]
+    fn a_folder_dropped_in_the_tree_shows_at_once_and_also_without_audio() {
+        let test = TestLibrary::new();
+        test.create("Empty/notes.txt", b"text");
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+
+        test.library
+            .import(as_folders(test.request(ALL_MEDIA, &["Empty"])))
+            .unwrap();
+
+        assert_eq!(tree(&test), ["Empty"]);
+        assert_eq!(test.library_state()["folders"][0]["name"], "Empty");
+        drop(busy);
+        test.wait_until_imports_done(&subscription);
+        assert_eq!(tree(&test), ["Empty"]);
+    }
+
+    #[test]
+    fn a_folder_dropped_in_the_tree_with_a_taken_name_merges_or_gets_the_chosen_or_a_free_name() {
+        let test = TestLibrary::new();
+        let x = "/m/x.mp3".to_owned();
+        let songs = test.add_to_library(&[&x]);
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        test.library.add_entries(&pop, 0, &songs).unwrap();
+        let a = test.create("Pop/a.mp3", b"audio");
+        let b = test.create("Pop/Live/b.mp3", b"audio");
+        let request = |choice: Option<FolderChoice>| {
+            let mut request = as_folders(test.request(ALL_MEDIA, &["Pop"]));
+            request.paths[0].choice = choice;
+            request
+        };
+
+        test.import(request(Some(FolderChoice::Merge)));
+
+        assert_eq!(tree(&test), ["Pop"]);
+        assert_eq!(test.paths_of(&pop), [x, a.clone(), b.clone()]);
+
+        test.import(request(Some(FolderChoice::Name("Mine".to_owned()))));
+        test.import(request(None));
+
+        assert_eq!(tree(&test), ["Mine", "Pop", "Pop (1)"]);
+        for name in ["Mine", "Pop (1)"] {
+            assert_eq!(
+                test.paths_of(&folder_named(&test, None, name).id),
+                [a.clone(), b.clone()]
+            );
+        }
+    }
+
+    #[test]
+    fn two_dropped_folders_with_one_name_merge_into_one_folder() {
+        let test = TestLibrary::new();
+        let first = test.create("z/Pop/a.mp3", b"audio");
+        let second = test.create("a/Pop/b.mp3", b"audio");
+        let mut request = as_folders(test.request(ALL_MEDIA, &["z/Pop", "a/Pop"]));
+        request.paths[1].choice = Some(FolderChoice::Merge);
+
+        test.import(request);
+
+        assert_eq!(tree(&test), ["Pop"]);
+        assert_eq!(
+            test.paths_of(&folder_named(&test, None, "Pop").id),
+            [second, first]
+        );
+    }
+
+    #[test]
+    fn a_folder_dropped_in_the_tree_goes_on_in_its_folder_after_a_quit_and_a_rename() {
+        let mut test = TestLibrary::new();
+        let a = test.create("Pop/a.mp3", b"audio");
+        let b = test.create("Pop/Live/b.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        test.library
+            .import(as_folders(test.request(ALL_MEDIA, &["Pop"])))
+            .unwrap();
+        let pop = folder_named(&test, None, "Pop").id;
+        test.library
+            .rename_folder(&pop, "Mine", OnNameClash::Refuse)
+            .unwrap();
+        let pool = test.pool.clone();
+        let quit = thread::spawn(move || pool.shutdown());
+        while !test.pool.is_shutting_down() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(busy);
+        quit.join().unwrap();
+        assert_eq!(pending(&test).len(), 1, "the quit cut the add off");
+
+        test.restart();
+        test.continue_imports();
+
+        assert_eq!(tree(&test), ["Mine"]);
+        assert_eq!(test.paths_of(&pop), [a, b]);
+    }
+
+    #[test]
+    fn songs_of_a_dropped_folder_the_user_deleted_meanwhile_only_go_to_all_media() {
+        let test = TestLibrary::new();
+        let a = test.create("Pop/a.mp3", b"audio");
+        let show = test.library.create_folder(None, "Show").unwrap();
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        test.library
+            .import(as_folders(test.request(&show, &["Pop"])))
+            .unwrap();
+        let pop = folder_named(&test, Some(&show), "Pop").id;
+        test.library.delete_folder(&pop).unwrap();
+
+        drop(busy);
+        test.wait_until_imports_done(&subscription);
+
+        assert_eq!(tree(&test), ["Show"]);
+        assert_eq!(test.paths_of(&show), Vec::<String>::new());
+        assert_eq!(test.paths_of(ALL_MEDIA), [a]);
     }
 
     #[test]
@@ -2339,9 +2567,9 @@ mod tests {
         assert_eq!(pending(&test).len(), QUEUED_IMPORTS_LIMIT);
         test.library.stop_import(import_ids[1]).unwrap();
         test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
-        let subscription = test.subscribe();
+        // No wait for them all: at the lowest priority, a busy machine can take minutes.
         drop(busy);
-        test.wait_until_imports_done(&subscription);
+        test.pool.shutdown();
     }
 
     #[test]

@@ -69,6 +69,12 @@ export interface Dropped extends Position {
 	paths: string[];
 }
 
+/** Where files from the file manager are dragged over the app. */
+export interface DragOver extends Position {
+	/** Whether there are files and folders among them. Not there until the host knows. */
+	dragged?: { files: boolean; folders: boolean } | null;
+}
+
 /** A folder that is added whose name a folder in the list has already, or an earlier added folder gets. */
 export interface FolderClash {
 	path: string;
@@ -84,7 +90,9 @@ export interface FolderClash {
 export interface AddCheck {
 	/** The added paths that are folders. */
 	folders: string[];
-	/** The folders that clash, for when their subfolders are kept as folders. */
+	/** One of those folders holds a folder. */
+	hasSubfolders: boolean;
+	/** The folders that clash, for when they become folders in the list. */
 	clashes: FolderClash[];
 }
 
@@ -99,6 +107,11 @@ export interface AddRequest {
 	beforeEntryId: number | null;
 	/** "Keep the subfolders as folders". */
 	keepSubfolders: boolean;
+	/**
+	 * Each folder becomes a folder in the list, also without `keepSubfolders`: it then holds the
+	 * songs of its subfolders too.
+	 */
+	asFolders: boolean;
 	choices: { path: string; choice: FolderChoice }[];
 }
 

@@ -5,7 +5,8 @@ import { flushSync } from 'svelte';
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
 
 import Encoders from './Encoders.svelte';
-import { fakeHost, fieldInput, liveStatus, savedEncoder } from './fake-host';
+import { fakeHost, fieldInput, liveStatus, places, savedEncoder } from './fake-host';
+import type { EncoderFailure, EncoderStatus } from './types';
 
 async function renderWith(...saved: ReturnType<typeof savedEncoder>[]) {
 	const fake = fakeHost(saved);
@@ -21,14 +22,22 @@ describe('Encoders', () => {
 		expect(await findByText('No encoders yet')).toBeInTheDocument();
 	});
 
-	it('lists each encoder with its format and target, off until it starts', async () => {
+	it('lists each encoder with its format, off until it starts', async () => {
 		const { findByText, getByText } = await renderWith(savedEncoder({ channels: 1 }));
 
 		expect(await findByText('Main stream')).toBeInTheDocument();
-		expect(getByText('radio.example:8000/live')).toBeInTheDocument();
-		expect(getByText(/MP3 · 128 kbps · 44.1 kHz/)).toBeInTheDocument();
-		expect(getByText('Mono')).toBeInTheDocument();
+		expect(getByText('MP3 · 128 kbps · 44.1 kHz · Mono')).toBeInTheDocument();
 		expect(getByText('Off')).toBeInTheDocument();
+	});
+
+	it('keeps the server address off the card, and gives it and the format in the tooltip of the name', async () => {
+		const { findByText, queryByText } = await renderWith(savedEncoder());
+
+		expect(await findByText('Main stream')).toHaveAttribute(
+			'title',
+			'MP3 · 128 kbps · 44.1 kHz · Stereo\nradio.example:8000/live'
+		);
+		expect(queryByText(/radio\.example/)).not.toBeInTheDocument();
 	});
 
 	it('shows the time, data, listeners and dropped audio of a live encoder', async () => {
@@ -51,14 +60,35 @@ describe('Encoders', () => {
 		const { findByText, statuses, getByText, queryByText } = await renderWith(savedEncoder());
 		await findByText('Main stream');
 
-		statuses.set('main', { state: 'connecting', lastError: null, bitrateKbps: 128 });
+		statuses.set('main', {
+			state: 'live',
+			lastError: null,
+			hasBeenLive: true,
+			bitrateKbps: 128
+		});
 		flushSync();
 
-		expect(getByText('Connecting')).toBeInTheDocument();
 		expect(getByText('00:00:00')).toBeInTheDocument();
 		expect(getByText('0 B')).toBeInTheDocument();
 		expect(getByText('0.0 s')).toBeInTheDocument();
 		expect(queryByText(/NaN/)).not.toBeInTheDocument();
+	});
+
+	it('keeps the format in view while an encoder connects, as it has no counts yet', async () => {
+		const { findByText, statuses, getByText, queryByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set('main', {
+			state: 'connecting',
+			lastError: null,
+			hasBeenLive: false,
+			bitrateKbps: 128
+		});
+		flushSync();
+
+		expect(getByText('Connecting')).toBeInTheDocument();
+		expect(getByText('MP3 · 128 kbps · 44.1 kHz · Stereo')).toBeInTheDocument();
+		expect(queryByText('Time')).not.toBeInTheDocument();
 	});
 
 	it('shows why a failed encoder stopped, like a refused password', async () => {
@@ -110,6 +140,52 @@ describe('Encoders', () => {
 		flushSync();
 
 		expect(await findByText("Can't reach the server.")).toHaveClass('select-text');
+	});
+
+	it('says the server still holds the old connection when a stream that was live finds its mount taken', async () => {
+		const { findByText, statuses, getByText, queryByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set(
+			'main',
+			liveStatus({ state: 'reconnecting', lastError: 'mountInUse', hasBeenLive: true })
+		);
+		flushSync();
+
+		expect(getByText('Reconnecting')).toBeInTheDocument();
+		expect(
+			getByText('The server still holds the old connection. Trying again.')
+		).toBeInTheDocument();
+		expect(queryByText('Another source is already on this mount.')).not.toBeInTheDocument();
+	});
+
+	it('says another source is on the mount when a stream that never was live finds it taken', async () => {
+		const { findByText, statuses, getByText, queryByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set(
+			'main',
+			liveStatus({ state: 'reconnecting', lastError: 'mountInUse', hasBeenLive: false })
+		);
+		flushSync();
+
+		expect(getByText('Another source is already on this mount.')).toBeInTheDocument();
+		expect(
+			queryByText('The server still holds the old connection. Trying again.')
+		).not.toBeInTheDocument();
+	});
+
+	it('only changes the text of the mount being in use, and only while reconnecting after it was live', async () => {
+		const { findByText, statuses, getByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set(
+			'main',
+			liveStatus({ state: 'reconnecting', lastError: 'network', hasBeenLive: true })
+		);
+		flushSync();
+
+		expect(getByText("Can't reach the server.")).toBeInTheDocument();
 	});
 
 	it('starts an encoder with its config, TLS included, and stops a running one', async () => {
@@ -332,5 +408,221 @@ describe('Encoders', () => {
 		expect(
 			await findByText('Streamline runs without audio, so no encoder can start.')
 		).toBeInTheDocument();
+	});
+});
+
+describe('the layout of the Encoders window', () => {
+	const ALL_FAILURES: EncoderFailure[] = [
+		'auth',
+		'forbidden',
+		'mountNotFound',
+		'mountInUse',
+		'serverFull',
+		'network',
+		'certificate',
+		'tls',
+		'protocol',
+		'noPassword',
+		'codec'
+	];
+
+	function find(container: HTMLElement, selector: string): HTMLElement {
+		const element = container.querySelector<HTMLElement>(selector);
+		if (!element) throw new Error(`nothing matches ${selector}`);
+		return element;
+	}
+
+	const slot = (container: HTMLElement, name: string) =>
+		find(container, `[data-encoder-id="main"] [data-slot="${name}"]`);
+
+	async function renderTwo() {
+		const view = await renderWith(
+			savedEncoder(),
+			savedEncoder({ encoderId: 'second', name: 'Second' })
+		);
+		await view.findByText('Second');
+		return view;
+	}
+
+	it('gives every card one slot under its name for the counts, the message or the format, from the start', async () => {
+		const { container } = await renderTwo();
+		const card = places(find(container, '[data-encoder-id="main"]'));
+
+		expect(card).toEqual(expect.arrayContaining([expect.stringMatching(/^slot detail /)]));
+		expect(card.filter((place) => place.startsWith('slot '))).toHaveLength(2);
+	});
+
+	it('fills the one slot with the message first, then the counts, then the format', async () => {
+		const { container, statuses } = await renderTwo();
+		const detail = () => slot(container, 'detail').textContent?.replace(/\s+/g, ' ').trim();
+		expect(detail()).toBe('MP3 · 128 kbps · 44.1 kHz · Stereo');
+
+		statuses.set('main', liveStatus());
+		flushSync();
+		expect(detail()).toMatch(/^Time 01:02:05\s*Data 1\.5 KB\s*Listeners –\s*Dropped 0\.5 s$/);
+		statuses.set('main', liveStatus({ state: 'reconnecting', lastError: 'network' }));
+		flushSync();
+		expect(detail()).toBe("Can't reach the server.");
+		statuses.set('main', liveStatus({ state: 'connecting' }));
+		flushSync();
+		expect(detail()).toBe('MP3 · 128 kbps · 44.1 kHz · Stereo');
+		statuses.set('main', liveStatus({ state: 'failed', lastError: 'auth' }));
+		flushSync();
+		expect(detail()).toBe('The server refused the user name or password.');
+		statuses.set('main', liveStatus({ state: 'stopped', lastError: 'auth' }));
+		flushSync();
+		expect(detail()).toBe('MP3 · 128 kbps · 44.1 kHz · Stereo');
+	});
+
+	it('moves no control or slot of any card while an encoder starts, reconnects, fails and stops', async () => {
+		const { container, statuses } = await renderTwo();
+		const list = find(container, 'ul');
+		const off = places(list);
+		const steps: Array<EncoderStatus | undefined> = [
+			{ state: 'connecting', lastError: null, hasBeenLive: false, bitrateKbps: 128 },
+			liveStatus(),
+			liveStatus({ state: 'reconnecting', lastError: 'network' }),
+			liveStatus({ state: 'reconnecting', lastError: 'mountInUse' }),
+			liveStatus({ state: 'live', lastError: 'mountInUse' }),
+			liveStatus({ state: 'failed', lastError: 'auth' }),
+			liveStatus({ state: 'stopped', lastError: 'auth' }),
+			undefined
+		];
+
+		for (const step of steps) {
+			if (step) statuses.set('main', step);
+			else statuses.delete('main');
+			flushSync();
+
+			expect(places(list), JSON.stringify(step)).toEqual(off);
+		}
+	});
+
+	it('moves nothing when the counts get longer than they ever were', async () => {
+		const { container, statuses } = await renderTwo();
+		const list = find(container, 'ul');
+		statuses.set('main', liveStatus());
+		flushSync();
+		const short = places(list);
+
+		statuses.set(
+			'main',
+			liveStatus({
+				secondsEncoded: 360_000,
+				bytes: 1100 * 1024 ** 3,
+				listeners: 123_456,
+				dropoutsPcm: 48_000 * 12_345
+			})
+		);
+		flushSync();
+
+		expect(places(list)).toEqual(short);
+		expect(slot(container, 'detail')).toHaveAttribute(
+			'title',
+			expect.stringContaining('100:00:00')
+		);
+		expect(slot(container, 'detail')).toHaveAttribute('title', expect.stringContaining('123456'));
+	});
+
+	it.each(ALL_FAILURES)(
+		'keeps the full text of the %s message readable and in its slot',
+		async (failure) => {
+			const { container, statuses } = await renderTwo();
+			const list = find(container, 'ul');
+			const off = places(list);
+
+			statuses.set('main', liveStatus({ state: 'failed', lastError: failure }));
+			flushSync();
+
+			const message = slot(container, 'detail');
+			expect(message.textContent?.trim()).not.toBe('');
+			expect(message).toHaveAttribute('title', message.textContent?.trim());
+			expect(places(list)).toEqual(off);
+		}
+	);
+
+	it('shows why an encoder did not start in the slot of the card, and clears it there', async () => {
+		const { container, host, findAllByTitle, statuses } = await renderTwo();
+		const list = find(container, 'ul');
+		const off = places(list);
+		host.start.mockRejectedValueOnce({ kind: 'tooMany', max: 16 });
+
+		await fireEvent.click((await findAllByTitle('Start'))[0]);
+		await waitFor(() =>
+			expect(slot(container, 'detail')).toHaveTextContent('Streamline runs at most 16 encoders.')
+		);
+		expect(places(list)).toEqual(off);
+		await fireEvent.click((await findAllByTitle('Start'))[0]);
+		statuses.set('main', liveStatus({ state: 'connecting' }));
+		flushSync();
+
+		expect(slot(container, 'detail')).not.toHaveTextContent('Streamline runs at most 16 encoders.');
+		expect(places(list)).toEqual(off);
+	});
+
+	it('moves nothing in the header when the live count comes, grows and goes', async () => {
+		const { container, statuses } = await renderTwo();
+		const header = find(container, 'ul').previousElementSibling as HTMLElement;
+		const none = places(header);
+
+		statuses.set('main', liveStatus());
+		flushSync();
+		expect(places(header)).toEqual(none);
+		statuses.set('second', liveStatus());
+		flushSync();
+		expect(places(header)).toEqual(none);
+		statuses.delete('main');
+		statuses.delete('second');
+		flushSync();
+
+		expect(places(header)).toEqual(none);
+	});
+});
+
+describe('the level meter of the Encoders window', () => {
+	const meter = (container: HTMLElement) =>
+		within(container).getByRole('meter', { name: 'Input level' });
+
+	it('is a stereo meter named for the sound that comes in, silent until there is some', async () => {
+		const { container } = await renderWith();
+
+		expect(meter(container)).toHaveAttribute('aria-valuenow', '-60');
+		expect(container.querySelectorAll('[role="meter"] [data-channel]')).toHaveLength(2);
+	});
+
+	it('follows the master level of the host with every encoder off', async () => {
+		const { container, levels } = await renderWith(savedEncoder());
+
+		levels.set('master', [0.5, 0.1]);
+		flushSync();
+		expect(meter(container)).toHaveAttribute('aria-valuenow', '-6');
+		levels.set('master', [0, 0]);
+		flushSync();
+
+		expect(meter(container)).toHaveAttribute('aria-valuenow', '-60');
+	});
+
+	it('follows it just the same with an encoder on', async () => {
+		const { container, levels, statuses, findByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+		statuses.set('main', liveStatus());
+		levels.set('master', [0.1, 0.5]);
+		flushSync();
+
+		expect(meter(container)).toHaveAttribute('aria-valuenow', '-6');
+	});
+
+	it('moves nothing in the header or the cards when the sound comes and goes', async () => {
+		const { container, levels, findByText } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+		const silent = places(container);
+
+		levels.set('master', [1, 0.3]);
+		flushSync();
+		expect(places(container)).toEqual(silent);
+		levels.set('master', [0, 0]);
+		flushSync();
+
+		expect(places(container)).toEqual(silent);
 	});
 });

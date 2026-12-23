@@ -213,14 +213,6 @@
 	width="30rem"
 	onClose={close}
 >
-	{#if running}
-		<p
-			class="rounded border border-warning-700 bg-warning-950 px-2 py-1.5 text-xs text-warning-200"
-		>
-			{m.encoders_modal_running_note()}
-		</p>
-	{/if}
-
 	<TextField
 		label={m.encoders_field_name()}
 		bind:value={name}
@@ -310,11 +302,18 @@
 		</label>
 	</section>
 
-	{#if formError}
-		<p class="text-xs text-danger-300 select-text" role="alert">{formError}</p>
-	{/if}
-
 	{#snippet actions()}
+		<div data-slot="message" class="mr-auto flex h-8 min-w-0 flex-1 items-center text-xs">
+			{#if formError}
+				<p role="alert" title={formError} class="line-clamp-2 text-danger-300 select-text">
+					{formError}
+				</p>
+			{:else if running}
+				<p title={m.encoders_modal_running_note()} class="line-clamp-2 text-warning-200">
+					{m.encoders_modal_running_note()}
+				</p>
+			{/if}
+		</div>
 		<button
 			type="button"
 			onclick={close}

@@ -34,6 +34,7 @@
 		type CopyWhat,
 		type DeleteItems,
 		type DeleteOutcome,
+		type DragOver,
 		type Dropped,
 		type FolderChoice,
 		type FolderClash,
@@ -72,7 +73,7 @@
 		/** The folder the window opens on. One that is not there opens All media. */
 		startFolderId: string;
 		/** Where files from the file manager are while they are dragged over the app, if they are. */
-		dragOver: Position | null;
+		dragOver: DragOver | null;
 		/**
 		 * The user works in this window, also in its title bar, a menu or a dialog of it. The keys for
 		 * the selection then work wherever the focus is, so a host with more windows has to say this.
@@ -130,12 +131,15 @@
 
 	/**
 	 * Where what is dragged now would land: at a line of a list, at the bottom of a list (the list
-	 * gets an outline), or at the bottom of a folder in the tree (the folder lights up).
+	 * gets an outline), at the bottom of a folder in the tree (the folder lights up), or on the
+	 * empty part of the tree column, "New folder" included. There, folders become top-level folders
+	 * (the tree gets an outline) and loose files go to All media (which lights up).
 	 */
 	type Target =
 		| { kind: 'line'; folderId: string; line: number; beforeEntryId: number | null }
 		| { kind: 'outline'; folderId: string }
-		| { kind: 'folder'; folderId: string };
+		| { kind: 'folder'; folderId: string }
+		| { kind: 'topLevel'; folderId: typeof ALL_MEDIA };
 
 	/** A question in a dialog, with the buttons that answer it. */
 	type Asking = {
@@ -178,6 +182,7 @@
 	let isPicking = $state(false);
 	let root = $state<HTMLElement>();
 	let listElement = $state<HTMLElement>();
+	let folderTree = $state<FolderTree>();
 	let scrollTop = $state(0);
 	let listHeight = $state(0);
 	let shownRevision = untrack(() => revision);
@@ -418,8 +423,15 @@
 	const folderTarget = $derived(
 		folderDragging ? folderTargetAt(folderDragging.at, folderDragging.folderId) : undefined
 	);
-	const highlightedFolderId = $derived(
-		folderTarget ? folderTarget.parentId : target?.kind === 'folder' ? target.folderId : null
+	const highlightedFolderId = $derived.by(() => {
+		if (folderTarget) return folderTarget.parentId;
+		if (target?.kind === 'topLevel') return dragOver?.dragged?.files ? ALL_MEDIA : null;
+		return target?.kind === 'folder' ? target.folderId : null;
+	});
+	const isTopLevelTarget = $derived(
+		folderTarget
+			? folderTarget.parentId === null
+			: target?.kind === 'topLevel' && dragOver?.dragged?.folders === true
 	);
 	const scrollSpeed = $derived.by(() => {
 		if (!pointer || !listElement || target === null) return 0;
@@ -475,8 +487,11 @@
 	$effect(() => {
 		const element = listElement;
 		if (scrollSpeed === 0 || !element) return;
+		// The scroll event waits for the next frame, which can come several ticks late. The line
+		// and the rows follow the list right away.
 		const timer = setInterval(() => {
 			element.scrollTop += scrollSpeed;
+			scrollTop = element.scrollTop;
 		}, 16);
 		return () => clearInterval(timer);
 	});
@@ -523,6 +538,9 @@
 				songsFrom !== undefined && (folderId === ALL_MEDIA || folderId === songsFrom);
 			return isRefused ? null : { kind: 'folder', folderId };
 		}
+		if (songsFrom === undefined && under.closest('[data-folder-column]')) {
+			return { kind: 'topLevel', folderId: ALL_MEDIA };
+		}
 		if (songsFrom !== undefined && songsFrom !== ALL_MEDIA && openFolderId === ALL_MEDIA) {
 			return null;
 		}
@@ -548,9 +566,9 @@
 
 	/** Where the folder would go if it were let go at `position`, or nothing when it can't go there. */
 	function folderTargetAt(position: Position, folderId: string) {
-		const tree = root?.querySelector('[data-folder-tree]');
+		const column = root?.querySelector('[data-folder-column]');
 		const under = document.elementFromPoint(position.x, position.y);
-		if (!tree || !under || !tree.contains(under)) return undefined;
+		if (!column || !under || !column.contains(under)) return undefined;
 		const parentId = under.closest<HTMLElement>('[data-folder-id]')?.dataset.folderId ?? null;
 		const folder = listed.find((candidate) => candidate.id === folderId);
 		if (parentId === ALL_MEDIA || folder?.parentId === parentId) return undefined;
@@ -566,7 +584,9 @@
 		const spot = targetAt({ x, y }, undefined);
 		if (!spot || paths.length === 0) return;
 		messages = [];
-		void add(paths, spot.folderId, spot.kind === 'line' ? spot.beforeEntryId : null);
+		const asFolders =
+			spot.kind === 'topLevel' || (spot.kind === 'folder' && spot.folderId !== ALL_MEDIA);
+		void add(paths, spot.folderId, spot.kind === 'line' ? spot.beforeEntryId : null, asFolders);
 	}
 
 	async function pickAndAdd(pick: () => Promise<string[]>) {
@@ -648,9 +668,15 @@
 	/**
 	 * Adds the paths to the list, at the line above the entry or at the bottom. Folders ask first
 	 * whether their subfolders become folders, and then about each name that is taken. The spot
-	 * belongs to the entry, so it holds while the questions are open.
+	 * belongs to the entry, so it holds while the questions are open. With `asFolders` each folder
+	 * becomes a folder in the list whatever the answer, so it only asks when there are subfolders.
 	 */
-	async function add(paths: string[], folderId: string, beforeEntryId: number | null) {
+	async function add(
+		paths: string[],
+		folderId: string,
+		beforeEntryId: number | null,
+		asFolders = false
+	) {
 		let check;
 		try {
 			check = await host.checkAdd(folderId, paths);
@@ -659,26 +685,31 @@
 			return;
 		}
 		let keepSubfolders = false;
-		let choices: { path: string; choice: FolderChoice }[] = [];
-		if (check.folders.length > 0) {
-			const count = check.folders.length;
+		if (asFolders ? check.hasSubfolders : check.folders.length > 0) {
+			const folderCount = check.folders.length;
+			const count = { count: folderCount, total: numbers.format(folderCount) };
 			const list = listed.find((folder) => folder.id === folderId)?.name ?? m.library_all_media();
+			let text = m.library_add_folders_question({ ...count, list });
+			if (asFolders) {
+				text =
+					folderId === ALL_MEDIA
+						? m.library_add_folders_top_level_question(count)
+						: m.library_add_folders_into_question({ ...count, folder: list });
+			}
 			const answer = await ask({
-				title: m.library_add_folders_title({ count, total: numbers.format(count) }),
-				text: m.library_add_folders_question({ count, total: numbers.format(count), list }),
+				title: m.library_add_folders_title(count),
+				text,
+				note: asFolders ? m.library_keep_subfolders_note() : undefined,
 				checkboxLabel: m.library_keep_subfolders(),
 				answers: [{ label: m.library_add(), value: 'add' }]
 			});
 			if (!answer) return;
 			keepSubfolders = answer.checked;
-			if (keepSubfolders) {
-				const chosen = await chooseForClashes(check.clashes);
-				if (!chosen) return;
-				choices = chosen;
-			}
 		}
+		const choices = asFolders || keepSubfolders ? await chooseForClashes(check.clashes) : [];
+		if (!choices) return;
 		await host
-			.add({ paths, folderId, beforeEntryId, keepSubfolders, choices })
+			.add({ paths, folderId, beforeEntryId, keepSubfolders, asFolders, choices })
 			.then((skipped) => say(skippedTexts(skipped), true))
 			.catch((err) => say(addErrorTexts(err), true));
 	}
@@ -873,22 +904,36 @@
 		if (focusedItem) startMove(event, focusedItem.entryId, step);
 	}
 
+	/**
+	 * Goes one row up or down in the folder tree from the row that has the focus. With Shift, Ctrl,
+	 * Cmd or Alt it does nothing. WebKit would scroll the tree for those, past the row that has the
+	 * focus, so they are stopped too.
+	 */
+	function handleFolderArrow(event: KeyboardEvent) {
+		if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+		const row = (event.target as Element).closest<HTMLElement>('[data-folder-id]');
+		if (!row) return;
+		event.preventDefault();
+		if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+		folderTree?.openBeside(row, event.key === 'ArrowDown' ? 1 : -1);
+	}
+
 	const isInList = (target: EventTarget | null) =>
 		target instanceof Node && listElement !== undefined && listElement.contains(target);
 
 	/**
 	 * The keys for the selection, the arrows and Ctrl+Z work wherever the focus is while this is the
 	 * window in focus: a press on a plain part of it, such as the title bar, leaves nothing in it with
-	 * the focus. A song that has the focus takes its own arrow keys. A text field, the "Search in" list
-	 * and the folder tree keep their arrow keys, and nothing gets through an open menu or dialog, or
-	 * while songs or a folder are dragged.
+	 * the focus. A song that has the focus takes its own arrow keys. In the folder tree they go through
+	 * the folders and never through the songs. A text field and the "Search in" list keep their keys,
+	 * and nothing gets through an open menu or dialog, or while songs or a folder are dragged.
 	 */
 	function handleWindowKeydown(event: KeyboardEvent) {
 		// Escape closes the menu before it gets here, so the menu it came from counts too.
 		const isInFieldOrMenu =
 			event.target instanceof Element &&
 			event.target.closest('input, textarea, select, [role="menu"]');
-		const isInFolderTree = event.target instanceof Element && event.target.closest('nav') !== null;
+		const isInFolders = event.target instanceof Element && event.target.closest('nav') !== null;
 		const isMenuOrDialogOpen =
 			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
 		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
@@ -910,14 +955,12 @@
 			void undoSort();
 		} else if (event.key === 'Escape') {
 			selection.clear();
-		} else if (
-			event.altKey &&
-			(event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
-			!isInFolderTree
-		) {
+		} else if (isInFolders) {
+			handleFolderArrow(event);
+		} else if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
 			event.preventDefault();
 			void moveSelectionByOne(event.key === 'ArrowDown' ? 1 : -1);
-		} else if (step !== 0 && !isInList(event.target) && !isInFolderTree) {
+		} else if (step !== 0 && !isInList(event.target)) {
 			startMove(event, lastSongId, step);
 		}
 	}
@@ -961,7 +1004,9 @@
 	}
 
 	function giveBackFocus() {
-		if (menuOpener?.isConnected && menuOpener instanceof HTMLElement) menuOpener.focus();
+		if (!(menuOpener instanceof HTMLElement)) return;
+		if (menuOpener.isConnected) menuOpener.focus();
+		else if (menuOpener.matches('[data-folder-row]')) folderTree?.takeLostFocus();
 	}
 
 	async function sort(field: SortField, direction: SortDirection) {
@@ -1301,23 +1346,6 @@
 		}
 	}
 
-	/** The rows of the selected entries from the top down, from the pages when they hold them all, else from the host. */
-	async function rowsOfSelection(): Promise<SelectedRow[] | undefined> {
-		const entryIds = selection.ids;
-		if (entryIds.length <= PAGE_SIZE) {
-			const rows = entryIds.flatMap((entryId) => {
-				const index = pages.indexOf(entryId);
-				return index === undefined ? [] : [{ index, entryId }];
-			});
-			if (rows.length === entryIds.length) return rows.sort((a, b) => a.index - b.index);
-		}
-		const everyEntry = await entryIdsBetween(0, total - 1);
-		const wanted = new Set(entryIds);
-		return everyEntry?.flatMap((entryId, index) =>
-			wanted.has(entryId) ? [{ index, entryId }] : []
-		);
-	}
-
 	/** The rows that sit next to each other, as one group each. */
 	function groupsOf(rows: SelectedRow[]): SelectedRow[][] {
 		const groups: SelectedRow[][] = [];
@@ -1365,6 +1393,7 @@
 			return await host.entryIds(shownFolderId, '', 0, EVERY_ENTRY);
 		} catch (err) {
 			console.warn('cannot read the list', err);
+			messages = [];
 			say([changeErrorText(err, m.library_move_failed())], true);
 			return undefined;
 		}
@@ -1392,18 +1421,22 @@
 	/**
 	 * Alt+Up or Down moves every selected song one place, so the gaps between them stay. Songs that
 	 * sit next to each other move together, and the songs against the top or bottom stay where they are.
-	 * The list may change between two moves, so each block after the first is looked up again.
+	 * The host says where each block is: the list may change between two moves, and the rows on screen
+	 * may still be from before the last one.
 	 */
 	async function moveSelectionByOne(step: 1 | -1) {
 		if (hasSearchText || selection.size === 0 || isMovingWithKeys) return;
 		isMovingWithKeys = true;
 		try {
 			const version = selection.version;
-			const rows = await rowsOfSelection();
-			if (!rows || selection.version !== version) return;
-			const selected = new Set(rows.map((row) => row.entryId));
+			const selected = new Set(selection.ids);
+			const everyEntry = await currentEntryIds();
+			if (!everyEntry) return;
+			const rows = everyEntry.flatMap((entryId, index) =>
+				selected.has(entryId) ? [{ index, entryId }] : []
+			);
 			const groups = groupsOf(rows).filter((group) =>
-				step === -1 ? group[0].index > 0 : group[group.length - 1].index < total - 1
+				step === -1 ? group[0].index > 0 : group[group.length - 1].index < everyEntry.length - 1
 			);
 			const moved: { first: number; last: number }[] = [];
 			for (const [turn, group] of groups.entries()) {
@@ -1421,7 +1454,7 @@
 				if (!(await moveSelected(entryIds, step === -1 ? span.first - 1 : span.last + 2))) return;
 				moved.push(span);
 			}
-			if (moved.length === 0) return;
+			if (moved.length === 0 || selection.version !== version) return;
 			const movedTo = step === -1 ? moved[0].first - 1 : moved[moved.length - 1].last + 1;
 			revealRow(movedTo);
 			await tick();
@@ -1584,10 +1617,11 @@
 
 	<div class="flex min-h-0 flex-1 gap-1.5">
 		<FolderTree
+			bind:this={folderTree}
 			folders={folders ?? []}
 			{openFolderId}
 			highlightId={highlightedFolderId}
-			outlined={folderTarget?.parentId === null}
+			outlined={isTopLevelTarget}
 			{expanded}
 			{folderDrag}
 			onopen={(folderId) => {

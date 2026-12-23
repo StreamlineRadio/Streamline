@@ -1,0 +1,17 @@
+{
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"local_output_device": "Uitvoerapparaat",
+	"local_output_device_default": "{device} (standaard)",
+	"local_output_device_missing": "{device} (ontbreekt)",
+	"local_output_device_none": "Geen uitvoerapparaat",
+	"local_output_no_engine": "Geen audio-engine, dus hier speelt niets af.",
+	"local_output_status_missing": "Apparaat ontbreekt. De stream gaat door.",
+	"local_output_status_none": "Geen uitvoerapparaat. De stream gaat door.",
+	"local_output_pick_not_found": "Dat apparaat is er niet meer.",
+	"local_output_pick_unsupported": "Dat apparaat kan geen 48 kHz stereo afspelen.",
+	"local_output_pick_failed": "Dat apparaat is niet geopend.",
+	"local_output_pick_not_saved": "Speelt af, maar Streamline kon de keuze niet bewaren voor de volgende start.",
+	"local_output_volume": "Volume",
+	"local_output_volume_db": "{decibels} dB",
+	"local_output_volume_silent": "-inf"
+}

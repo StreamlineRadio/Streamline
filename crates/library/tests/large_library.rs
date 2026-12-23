@@ -161,6 +161,7 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
                     target_folder_id: ALL_MEDIA.to_owned(),
                     before_entry_id: Some(top),
                     keep_subfolders: false,
+                    as_folders: false,
                     paths: vec![PickedPath {
                         path: music.to_str().unwrap().to_owned(),
                         choice: None,

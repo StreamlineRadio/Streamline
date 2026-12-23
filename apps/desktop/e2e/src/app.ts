@@ -22,7 +22,11 @@ const OUTPUT_KEPT_CHARS = 20_000;
 export interface StartOptions {
 	/** More variables for the app, on top of the ones of this process. */
 	environment?: Record<string, string>;
-	/** The data folder of an app that was stopped with `keepData`, to start the app on again. */
+	/**
+	 * A data folder of the caller's, for a run that starts on the data of an earlier one. `stop`
+	 * leaves it, and its data, where they are. Without one the run gets a new folder, which `stop`
+	 * removes, unless it is called with `keepData`.
+	 */
 	dataDir?: string;
 }
 
@@ -31,9 +35,9 @@ export interface RunningApp {
 	ui: Session;
 	/** The dev-inspect bridge of the app. */
 	inspect: DevInspect;
-	/** The folder the app keeps all its data in. It is new for every run, unless the run was started on one. */
+	/** The folder the app keeps all its data in. It is new for every run, unless the caller gave one. */
 	dataDir: string;
-	/** Closes the app and removes its data, or with `keepData` leaves it for the next start. */
+	/** Closes the app and removes its data, unless the caller gave the data folder or `keepData` is set. */
 	stop: (options?: { keepData?: boolean }) => Promise<void>;
 }
 
@@ -181,16 +185,14 @@ const startDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
  */
 export const startApp = async ({
 	environment,
-	dataDir: earlierDataDir
+	dataDir: givenDataDir
 }: StartOptions = {}): Promise<RunningApp> => {
 	if (!existsSync(appPath)) {
 		throw new Error(
 			`${appPath} does not exist: build it with pnpm --filter @streamline/desktop-e2e build-app`
 		);
 	}
-	const dataDir = earlierDataDir ?? (await mkdtemp(path.join(tmpdir(), 'streamline-e2e-')));
-	// The app of the earlier run left its port and token behind.
-	if (earlierDataDir) await rm(path.join(dataDir, DISCOVERY_FILE), { force: true });
+	const dataDir = givenDataDir ?? (await mkdtemp(path.join(tmpdir(), 'streamline-e2e-')));
 	let driver: Driver | undefined;
 	let ui: Session | undefined;
 	let inspect: DevInspect | undefined;
@@ -198,9 +200,12 @@ export const startApp = async ({
 		inspect?.close();
 		await ui?.close().catch(() => {});
 		await driver?.stop();
-		if (!keepData) await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
+		if (givenDataDir === undefined && !keepData) {
+			await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
+		}
 	};
 	try {
+		await rm(path.join(dataDir, DISCOVERY_FILE), { force: true });
 		driver = await startDriver(appEnvironment(dataDir, environment));
 		ui = await Session.create(driver.url, appPath);
 		inspect = await DevInspect.connect(dataDir);

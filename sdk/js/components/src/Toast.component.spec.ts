@@ -376,6 +376,23 @@ describe('Toast', () => {
 			expect(screen.getByRole('alert')).not.toHaveClass('text-sm');
 		});
 
+		it('lets its error be selected, also when the whole message is open', async () => {
+			layOut(4, 2);
+			renderCompact();
+			await tick();
+			expect(message()).toHaveClass('select-text');
+
+			await fireEvent.click(arrow()!);
+			expect(message()).toHaveClass('select-text');
+		});
+
+		it('keeps an info message unselectable', () => {
+			layOut(1, 2);
+			render(Toast, { message: longText, type: 'info', onClose: vi.fn(), compact: true });
+
+			expect(message()).not.toHaveClass('select-text');
+		});
+
 		it('has a border at the bottom only, without the stripe on the left', () => {
 			layOut(1, 2);
 			renderCompact();

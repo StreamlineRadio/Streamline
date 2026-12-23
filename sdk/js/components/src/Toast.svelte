@@ -67,6 +67,7 @@
 		}
 	} as const;
 	const style = $derived(styles[type]);
+	const selectable = $derived((type === 'error' || type === 'warning') && 'select-text');
 
 	// `cycle` re-keys the countdown ring so its CSS animation restarts from full. The ring takes no
 	// pointer events: replaced between a press and its release, it would lose the click.
@@ -153,15 +154,16 @@
 		{#if compact}
 			<span
 				id={messageId}
-				class={opened ? 'max-h-[calc(100cqh-0.5rem-1px)] overflow-y-auto' : 'line-clamp-2'}
+				class={[
+					opened ? 'max-h-[calc(100cqh-0.5rem-1px)] overflow-y-auto' : 'line-clamp-2',
+					selectable
+				]}
 				{@attach watchCutOff}
 			>
 				{message}
 			</span>
 		{:else}
-			<span class={['leading-5', (type === 'error' || type === 'warning') && 'select-text']}>
-				{message}
-			</span>
+			<span class={['leading-5', selectable]}>{message}</span>
 		{/if}
 		{#if actionLabel}
 			<button

@@ -107,11 +107,22 @@ fn source_config(icecast: &Icecast, mount: &str) -> IcecastConfig {
     icecast_config(icecast.port, mount, &icecast.source_password)
 }
 
-/// Connects, then sends a second of MP3 and goes on sending until aborted.
+/// The server drops a source that sends nothing for 10 s.
+const FEED_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Connects, then sends a second of MP3 every [`FEED_INTERVAL`] until aborted, so the server keeps
+/// the source however long the test takes.
 async fn go_live(icecast: &Icecast, icecast_config: &IcecastConfig) -> JoinHandle<StreamError> {
     let mut client = IcecastClient::connect(icecast_config).await.unwrap();
-    let mut source = mp3_source();
-    let pump = tokio::spawn(async move { client.send_from(&mut source.reader).await });
+    let pump = tokio::spawn(async move {
+        loop {
+            let mut source = mp3_source();
+            let sending = client.send_from(&mut source.reader);
+            if let Ok(failure) = tokio::time::timeout(FEED_INTERVAL, sending).await {
+                return failure;
+            }
+        }
+    });
     wait_for_mount(icecast, &icecast_config.mount, true).await;
     pump
 }

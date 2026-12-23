@@ -83,7 +83,7 @@ pub enum SeekMode {
 }
 
 /// Opens the file of a load. The flag is set once the deck lets go of the file: the load is
-/// cancelled, or its song left the deck.
+/// cancelled, its song left the deck, or the deck stopped.
 type Opener =
     Arc<dyn Fn(&Path, &Arc<AtomicBool>) -> io::Result<Box<dyn MediaSource>> + Send + Sync>;
 
@@ -670,6 +670,9 @@ impl DeckThread {
                 Some(load) => self.load(load),
                 None => self.play_on(),
             }
+        }
+        if let Some(playing) = self.playing.take() {
+            playing.leave(&self.shared);
         }
     }
 
@@ -1852,22 +1855,23 @@ mod tests {
         ));
     }
 
+    /// Loads the pipe and plays until the song waits for more of it. Its writer has sent a third of a
+    /// second of the 20, which fits in the pipe, and sends nothing more.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_song_that_leaves_the_deck_stops_its_read_that_waits_on_a_pipe() {
+    fn play_until_the_pipe_is_silent(
+        directory: &Path,
+        deck: &Deck,
+        output: &mut DeckOutput,
+        pipe: &Path,
+    ) -> File {
         use std::io::Write;
 
-        let directory = tempfile::tempdir().unwrap();
-        let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
-        let wav = std::fs::read(long_wav(directory.path(), "long.wav", 20)).unwrap();
-        let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), Arc::new(Instant::now));
-        let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
-        let pipe_load = deck.load(&pipe);
-        let mut writer = File::options().write(true).open(&pipe).unwrap();
-        // A third of a second of the 20, which fits in the pipe, and then nothing more.
+        let wav = std::fs::read(long_wav(directory, "long.wav", 20)).unwrap();
+        let pipe_load = deck.load(pipe);
+        let mut writer = File::options().write(true).open(pipe).unwrap();
         writer.write_all(&wav[..60_000]).unwrap();
         assert!(matches!(
-            next_event(&deck, &mut output),
+            next_event(deck, output),
             DeckEvent::Loaded { load_id, .. } if load_id == pipe_load
         ));
         let mut block = [0.0; 2 * 256];
@@ -1877,6 +1881,17 @@ mod tests {
             output.read(&mut block);
             thread::sleep(Duration::from_millis(5));
         }
+        writer
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_song_that_leaves_the_deck_stops_its_read_that_waits_on_a_pipe() {
+        let directory = tempfile::tempdir().unwrap();
+        let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
+        let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), Arc::new(Instant::now));
+        let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
+        let writer = play_until_the_pipe_is_silent(directory.path(), &deck, &mut output, &pipe);
 
         let fine_load = deck.load(&fine);
 
@@ -1889,6 +1904,28 @@ mod tests {
             "the read of the song that left still waits",
         );
         drop(writer);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_deck_that_stops_stops_the_read_of_its_song_that_waits_on_a_pipe() {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), Arc::new(Instant::now));
+        let writer = play_until_the_pipe_is_silent(directory.path(), &deck, &mut output, &pipe);
+
+        drop(deck);
+
+        wait_until(
+            || {
+                let mut polled = [PollFd::new(&writer, PollFlags::empty())];
+                poll(&mut polled, Some(&Timespec::default())).unwrap();
+                // Linux reports an error to the writer of a pipe once its last reader closed it.
+                polled[0].revents().contains(PollFlags::ERR)
+            },
+            "the song still has the pipe open",
+        );
     }
 
     /// Takes a write lease on the file, as a Samba server does with kernel oplocks: another open of

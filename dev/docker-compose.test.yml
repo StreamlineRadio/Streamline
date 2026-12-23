@@ -13,8 +13,9 @@ services:
       ICECAST_SOURCE_PASSWORD: hackme
       ICECAST_ADMIN_PASSWORD: hackme
       ICECAST_RELAY_PASSWORD: hackme
-      # The Icecast client tests fill this limit to see the server-full answer.
-      ICECAST_MAX_SOURCES: 2
+      # Room for all the test files that stream side by side. The Icecast client tests fill this
+      # limit to see the server-full answer, so keep MAX_SOURCES in their local_icecast.rs the same.
+      ICECAST_MAX_SOURCES: 10
     healthcheck:
       test: ['CMD', 'bash', '-c', '</dev/tcp/127.0.0.1/8000']
       interval: 1s

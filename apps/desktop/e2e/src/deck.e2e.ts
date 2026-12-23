@@ -940,6 +940,46 @@ describe('the messages in the deck window', () => {
 		await waitForNoToast();
 	});
 
+	it('shows the whole of a message that slides up into the place of a closed one', async () => {
+		const long = path.join(app.dataDir, `${'a-very-long-name-'.repeat(6)}.mp3`);
+		await writeFile(long, '');
+		/** Closes the top message, and tells whether the lowest one is painted whole right after. */
+		const lowestIsWholeAfterClosingTheTop = async () => {
+			await waitUntil('the messages at rest', async () => (await toastsAtRest()) !== null);
+			// It is then still painted where it was, and what is cut off cannot be hit.
+			return app.ui.executeScript<boolean>(
+				`const toasts = document.querySelectorAll('[data-module-toasts] [data-toast-id]');
+				const lowest = toasts[toasts.length - 1];
+				toasts[0].querySelector('button[aria-label="Dismiss"]').click();
+				return new Promise((resolve) => setTimeout(() => {
+					const { x, bottom, width } = lowest.getBoundingClientRect();
+					const hit = document.elementFromPoint(x + width / 2, bottom - 2);
+					resolve(hit?.closest('[data-toast-id]') === lowest);
+				}));`
+			);
+		};
+
+		await showDeck(480, 320);
+		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
+		for (let drop = 0; drop < 2; drop++) await dropAt(empty, onTheDeck);
+		await waitUntil('two messages', async () => (await shownToasts()) === 2);
+		assert.ok(await lowestIsWholeAfterClosingTheTop(), 'the sliding message is cut off');
+
+		// Under an opened message the stack can scroll, which cuts off what reaches past it.
+		await showDeck(240, 440);
+		const onTheNarrowDeck = await middleOf('[data-testid="deck-duration"]');
+		for (const file of [empty, long, empty]) await dropAt(file, onTheNarrowDeck);
+		await waitUntil('three messages', async () => (await shownToasts()) === 3);
+		await waitUntil('the arrow', async () =>
+			app.ui.executeScript<boolean>(
+				`const arrow = document.querySelector('[data-module-toasts] [aria-expanded]');
+				arrow?.click();
+				return arrow !== null;`
+			)
+		);
+		assert.ok(await lowestIsWholeAfterClosingTheTop(), 'it is cut off under an opened one');
+	});
+
 	it('closes the messages for a load that reads the same as the song in the deck', async () => {
 		await showDeck(480, 208);
 		const onTheDeck = await middleOf('[data-testid="deck-duration"]');

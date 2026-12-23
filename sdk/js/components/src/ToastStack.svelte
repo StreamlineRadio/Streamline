@@ -63,13 +63,18 @@
 		if (held && !stack?.contains(target as Node)) held = null;
 	}
 
-	// While toasts slide, a press means the button that will be under the pointer, not what is
-	// painted there now. WebKit may send no click for such a press, so it is pressed on release.
+	// While toasts slide up after a close, a press means the button that will be under the pointer,
+	// not what is painted there now. WebKit may send no click for such a press, so it is pressed on
+	// release.
 	let missed: HTMLButtonElement | undefined;
 	let pressedForThem = false;
+	const forgetPress = () => (missed = undefined);
 
 	function pressStart({ button, clientX, clientY, target }: PointerEvent) {
-		const resting = button === 0 ? buttonRestingAt(clientX, clientY) : undefined;
+		// Only a close moves what the pointer is after. What a new toast pushes away is pressed where
+		// it shows.
+		const closing = button === 0 && stack!.querySelector(':scope > [data-leaving]');
+		const resting = closing ? buttonRestingAt(clientX, clientY) : undefined;
 		missed = resting?.contains(target as Node) ? undefined : resting;
 		pressedForThem = false;
 	}
@@ -79,7 +84,7 @@
 			missed.click();
 			pressedForThem = true;
 		}
-		missed = undefined;
+		forgetPress();
 	}
 
 	// The layout of a toast leaves the slide out, and its button keeps its place in it. The rects
@@ -88,23 +93,13 @@
 		const buttons = stack!.querySelectorAll<HTMLButtonElement>(
 			':scope > [data-toast-id]:not([inert]) button'
 		);
-		const stackRect = stack!.getBoundingClientRect();
 		return [...buttons].find((button) => {
 			const toastElement = button.closest<HTMLElement>('[data-toast-id]')!;
-			const inStack = toastElement.offsetParent === stack;
+			const origin = toastElement.offsetParent!.getBoundingClientRect();
 			const painted = toastElement.getBoundingClientRect();
 			const { left, top, width, height } = button.getBoundingClientRect();
-			const restingLeft =
-				stackRect.left +
-				toastElement.offsetLeft -
-				(inStack ? 0 : stack!.offsetLeft) +
-				(left - painted.left);
-			const restingTop =
-				stackRect.top +
-				toastElement.offsetTop -
-				(inStack ? 0 : stack!.offsetTop) -
-				stack!.scrollTop +
-				(top - painted.top);
+			const restingLeft = origin.left + toastElement.offsetLeft + left - painted.left;
+			const restingTop = origin.top + toastElement.offsetTop - stack!.scrollTop + top - painted.top;
 			return (
 				x >= restingLeft && x < restingLeft + width && y >= restingTop && y < restingTop + height
 			);
@@ -123,16 +118,35 @@
 		if (toastElement) dismissed.add(Number(toastElement.dataset.toastId));
 	}
 
+	// Where each toast is painted and how tall the stack is before it changes, as the first ones to
+	// leave the flow move the rest.
+	const places = new WeakMap<Element, DOMRect>();
+	let heightBefore = 0;
+	$effect.pre(() => {
+		void shown;
+		heightBefore = stack?.offsetHeight ?? 0;
+		for (const toastElement of stack?.children ?? [])
+			places.set(toastElement, toastElement.getBoundingClientRect());
+	});
+
 	function leave(toastElement: HTMLElement, item: Item) {
 		// One that only goes back to wait is not closed, so it does not show itself out.
 		if (isOpen(item)) return { duration: 0 };
+		toastElement.dataset.leaving = '';
+		// The others slide up from past the new end, where a stack that scrolls would cut them off.
+		stack!.style.minHeight = `${heightBefore}px`;
 		// Svelte takes a leaving toast out of the flow itself, but not one that is still moving.
 		if (getComputedStyle(toastElement).position !== 'absolute') takeOutOfFlow(toastElement);
 		return fly(toastElement, { x: 24, duration: motion(LEAVE_MS) });
 	}
 
+	function hasLeft({ currentTarget }: Event) {
+		delete (currentTarget as HTMLElement).dataset.leaving;
+		if (!stack!.querySelector(':scope > [data-leaving]')) stack!.style.minHeight = '';
+	}
+
 	function takeOutOfFlow(element: HTMLElement) {
-		const before = element.getBoundingClientRect();
+		const before = places.get(element)!;
 		const { width, height } = getComputedStyle(element);
 		Object.assign(element.style, { position: 'absolute', width, height });
 		const after = element.getBoundingClientRect();
@@ -140,7 +154,11 @@
 	}
 </script>
 
-<svelte:document onpointermove={releaseOutside} />
+<svelte:document
+	onpointermove={releaseOutside}
+	onpointerup={forgetPress}
+	onpointercancel={forgetPress}
+/>
 <svelte:body onpointerleave={() => (held = null)} />
 
 <div
@@ -158,6 +176,7 @@
 		<div
 			in:fly={{ x: 24, duration: motion(200) }}
 			out:leave={item}
+			onoutroend={hasLeft}
 			animate:flip={{ duration: motion(SLIDE_MS) }}
 			class={{ invisible: closed }}
 			inert={closed}

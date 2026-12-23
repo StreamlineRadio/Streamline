@@ -28,10 +28,33 @@ function gestures(): { onMove: Mock; onResize: Mock; onEnd: Mock } {
 	return { onMove: vi.fn(), onResize: vi.fn(), onEnd: vi.fn() };
 }
 
+interface Place {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+function placeAt(element: HTMLElement, { x, y, width, height }: Place) {
+	element.getBoundingClientRect = () =>
+		({ x, y, width, height, left: x, top: y, right: x + width, bottom: y + height }) as DOMRect;
+}
+
 function attach(handlers = gestures()) {
+	const workspace = document.createElement('div');
 	const element = document.createElement('div');
+	workspace.append(element);
+	placeAt(workspace, { x: 0, y: 40, width: 1000, height: 600 });
+	placeAt(element, { x: 100, y: 90, width: 300, height: 200 });
 	const cleanup = interactWindow(handlers)(element);
-	return { element, handlers, cleanup };
+	return { element, workspace, handlers, cleanup };
+}
+
+/** What interact.js asks for while the window is dragged or resized. */
+function reach(options: { restriction?: unknown; outer?: unknown }) {
+	const area = options.restriction ?? options.outer;
+	if (typeof area !== 'function') throw new Error('the reach is not asked for when it is needed');
+	return area();
 }
 
 function dragOptions() {
@@ -64,11 +87,11 @@ describe('interactWindow', () => {
 		expect(dragOptions().allowFrom).toBe('[data-drag-handle]');
 	});
 
-	it('keeps a dragged window inside its parent', () => {
+	it('restricts a dragged window to what it can reach', () => {
 		attach();
 
 		expect(dragOptions().modifiers).toEqual([
-			{ modifier: 'restrictRect', options: { restriction: 'parent' } }
+			{ modifier: 'restrictRect', options: { restriction: expect.any(Function) } }
 		]);
 	});
 
@@ -114,13 +137,74 @@ describe('interactWindow', () => {
 		expect(resizeOptions().ignoreFrom).toBe('[data-modal]');
 	});
 
-	it('keeps a resized window inside its parent and above a minimum size', () => {
+	it('restricts a resized window to what it can reach, and to a minimum size', () => {
 		attach();
 
 		expect(resizeOptions().modifiers).toEqual([
-			{ modifier: 'restrictEdges', options: { outer: 'parent' } },
+			{ modifier: 'restrictEdges', options: { outer: expect.any(Function) } },
 			{ modifier: 'restrictSize', options: { min: { width: 200, height: 150 } } }
 		]);
+	});
+
+	describe('what a window can reach', () => {
+		const wholeParent = { left: 0, top: 40, right: 1000, bottom: 640 };
+
+		it.each([
+			['dragged', () => dragOptions().modifiers[0].options],
+			['resized', () => resizeOptions().modifiers[0].options]
+		])('is the whole parent for a window that is inside it, when it is %s', (_gesture, options) => {
+			attach();
+
+			expect(reach(options())).toEqual(wholeParent);
+		});
+
+		it('includes the place of a window that sticks out of its parent, so it does not jump when taken hold of', () => {
+			const { element } = attach();
+			placeAt(element, { x: 900, y: 500, width: 300, height: 200 });
+
+			expect(reach(dragOptions().modifiers[0].options)).toEqual({
+				left: 0,
+				top: 40,
+				right: 1200,
+				bottom: 700
+			});
+		});
+
+		it('includes a window that sticks out to the left and the top', () => {
+			const { element } = attach();
+			placeAt(element, { x: -50, y: 10, width: 300, height: 200 });
+
+			expect(reach(resizeOptions().modifiers[0].options)).toEqual({
+				left: -50,
+				top: 10,
+				right: 1000,
+				bottom: 640
+			});
+		});
+
+		it('stays what it was when the gesture began, also when the window moves', () => {
+			const { element } = attach();
+			placeAt(element, { x: 900, y: 500, width: 300, height: 200 });
+			reach(dragOptions().modifiers[0].options);
+
+			placeAt(element, { x: 100, y: 90, width: 300, height: 200 });
+
+			expect(reach(dragOptions().modifiers[0].options)).toMatchObject({ right: 1200, bottom: 700 });
+		});
+
+		it.each([
+			['a drag', () => dragOptions().listeners.end()],
+			['a resize', () => resizeOptions().listeners.end()]
+		])('is taken again when %s has ended', (_gesture, end) => {
+			const { element } = attach();
+			placeAt(element, { x: 900, y: 500, width: 300, height: 200 });
+			reach(dragOptions().modifiers[0].options);
+			end();
+
+			placeAt(element, { x: 100, y: 90, width: 300, height: 200 });
+
+			expect(reach(dragOptions().modifiers[0].options)).toEqual(wholeParent);
+		});
 	});
 
 	it('reports how the window changed when it is resized, and by which edges', () => {

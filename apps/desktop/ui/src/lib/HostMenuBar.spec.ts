@@ -20,6 +20,7 @@ const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => (
 	audioHost: 'auto' as const,
 	snapWindows: true,
 	version: '1.2.3',
+	onbringwindowsintoview: vi.fn(),
 	...overrides
 });
 
@@ -423,13 +424,53 @@ describe('HostMenuBar', () => {
 			expect(
 				screen.getByRole('menuitemcheckbox', { name: 'Vensters laten vastklikken' })
 			).toBeInTheDocument();
+			expect(
+				screen.getByRole('menuitem', { name: 'Vensters in beeld brengen' })
+			).toBeInTheDocument();
+		});
+
+		describe('Bring windows into view', () => {
+			it('comes after Snap windows, set apart from it', async () => {
+				render(HostMenuBar, props());
+
+				await openMenu('View');
+
+				const entries = screen.getByRole('menu').querySelectorAll('button');
+				expect([...entries].map((entry) => entry.textContent?.trim())).toEqual([
+					'Snap windows',
+					'Bring windows into view'
+				]);
+				expect(within(screen.getByRole('menu')).getByRole('separator')).toBeInTheDocument();
+			});
+
+			it('asks for the windows to be brought into view, and closes the menu', async () => {
+				const onbringwindowsintoview = vi.fn();
+				render(HostMenuBar, props({ onbringwindowsintoview }));
+				await openMenu('View');
+
+				await fireEvent.click(item('Bring windows into view'));
+
+				expect(onbringwindowsintoview).toHaveBeenCalledOnce();
+				expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			});
+
+			it('changes no setting', async () => {
+				render(HostMenuBar, props());
+				await openMenu('View');
+
+				await fireEvent.click(item('Bring windows into view'));
+
+				expect(settingsSet).not.toHaveBeenCalled();
+			});
 		});
 	});
 
 	it('has a Dutch text for every English one of the menus', () => {
 		const menuKeys = (messages: Record<string, unknown>) =>
 			Object.keys(messages)
-				.filter((key) => /^(help|menu|settings_audio_host|snap_windows)/.test(key))
+				.filter((key) =>
+					/^(help|menu|settings_audio_host|snap_windows|bring_windows_into_view)/.test(key)
+				)
 				.sort();
 
 		expect(menuKeys(english).length).toBeGreaterThan(0);

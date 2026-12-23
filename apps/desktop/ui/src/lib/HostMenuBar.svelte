@@ -6,8 +6,14 @@
 	let {
 		audioHost,
 		snapWindows,
-		version
-	}: { audioHost: AudioHost; snapWindows: boolean; version: string } = $props();
+		version,
+		onbringwindowsintoview
+	}: {
+		audioHost: AudioHost;
+		snapWindows: boolean;
+		version: string;
+		onbringwindowsintoview: () => void;
+	} = $props();
 
 	const hostLabels: Record<AudioHost, () => string> = {
 		auto: m.settings_audio_host_auto,
@@ -87,6 +93,12 @@
 					kind: 'check',
 					checked: snapWindows,
 					onchoose: chooseSnapWindows
+				},
+				{
+					id: 'bring-windows-into-view',
+					label: m.bring_windows_into_view(),
+					apart: true,
+					onchoose: onbringwindowsintoview
 				}
 			]
 		},

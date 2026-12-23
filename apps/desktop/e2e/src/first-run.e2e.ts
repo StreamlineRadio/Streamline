@@ -3,11 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
+/** What the page needs after a resize to move the windows, if it were going to. */
+const SETTLE_MS = 300;
 const WORKSPACE = 'main > div';
 const WINDOWS = `${WORKSPACE} > section[aria-label]`;
 
@@ -135,23 +138,36 @@ describe('the first run', () => {
 		}
 	});
 
-	it('keeps every window inside a small window', async () => {
+	it('keeps every window where it is, and as big, in a small window, and when the window is big again', async () => {
+		const placed = ({ windows }: { windows: Place[] }) =>
+			windows
+				.map(({ title, x, y, width, height }) => ({ title, x, y, width, height }))
+				.sort((first, second) => first.title.localeCompare(second.title));
+		const before = placed(await fourWindows());
+
 		await app.ui.resizeWindow(800, 560);
-		const { workspace, windows } = await waitUntil(
-			'every window inside the small workspace',
+		await waitUntil(
+			'the small workspace',
 			async () => {
 				const found = await places();
-				return (
-					found.workspace.width <= 800 &&
-					found.windows.every((place) => isInside(place, found.workspace)) &&
-					found
-				);
+				return found.workspace.width <= 800 && found;
 			},
 			SHELL_TIMEOUT_MS
 		);
+		await sleep(SETTLE_MS);
+		assert.deepEqual(placed(await places()), before);
 
-		assert.equal(windows.length, 4);
-		assert.ok(workspace.width <= 800);
+		await app.ui.resizeWindow(1280, 800);
+		await waitUntil(
+			'the big workspace',
+			async () => {
+				const found = await places();
+				return found.workspace.width > 800 && found;
+			},
+			SHELL_TIMEOUT_MS
+		);
+		await sleep(SETTLE_MS);
+		assert.deepEqual(placed(await places()), before);
 	});
 });
 

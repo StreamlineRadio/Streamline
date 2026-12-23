@@ -1,5 +1,5 @@
 import { commands, type ModuleInstance } from '../lib/bindings';
-import { fitInside, MINIMUM_WINDOW_SIZE, type Rect, type Size } from './geometry';
+import { isReachable, MINIMUM_WINDOW_SIZE, moveInside, type Rect, type Size } from './geometry';
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
 
 export class WindowModel {
@@ -23,14 +23,14 @@ export class WindowModel {
 	}
 
 	rectOf({ x, y, width, height }: Rect): Rect {
-		return this.#fit({ x, y, width, height });
+		return { x, y, width, height };
 	}
 
 	moveBy(instanceId: string, dx: number, dy: number, snapping = false) {
 		const moduleWindow = this.#find(instanceId);
 		if (!moduleWindow) return;
 		const { x, y, width, height } = this.#pointerRect(moduleWindow);
-		const rect = this.#fit({ x: x + dx, y: y + dy, width, height });
+		const rect = { x: x + dx, y: y + dy, width, height };
 		this.#pointer = { instanceId, rect };
 		this.#show(
 			moduleWindow,
@@ -44,12 +44,12 @@ export class WindowModel {
 		const moduleWindow = this.#find(instanceId);
 		if (!moduleWindow) return;
 		const { x, y, width, height } = this.#pointerRect(moduleWindow);
-		const rect = this.#fit({
+		const rect = {
 			x: x + delta.x,
 			y: y + delta.y,
 			width: width + delta.width,
 			height: height + delta.height
-		});
+		};
 		this.#pointer = { instanceId, rect };
 		this.#show(
 			moduleWindow,
@@ -77,6 +77,16 @@ export class WindowModel {
 		commands
 			.layoutUpdateInstance(instanceId, this.rectOf(moduleWindow))
 			.catch((err) => console.warn('cannot save the window geometry', err));
+	}
+
+	// A window the user can't take hold of any more is moved back inside. The others stay where they are.
+	bringIntoView() {
+		if (!this.#measured) return;
+		for (const moduleWindow of this.windows) {
+			if (isReachable(moduleWindow, this.viewport)) continue;
+			Object.assign(moduleWindow, moveInside(this.rectOf(moduleWindow), this.viewport));
+			this.saveGeometry(moduleWindow.id);
+		}
 	}
 
 	bringToFront(instanceId: string) {
@@ -124,12 +134,8 @@ export class WindowModel {
 		return this.windows.find((candidate) => candidate.id === instanceId);
 	}
 
-	// Until the workspace is measured there is nothing to stay inside of or to snap to.
+	// Until the workspace is measured there is nothing to snap to or to bring a window into.
 	get #measured() {
 		return this.viewport.width > 0 && this.viewport.height > 0;
-	}
-
-	#fit(rect: Rect): Rect {
-		return this.#measured ? fitInside(rect, this.viewport) : rect;
 	}
 }

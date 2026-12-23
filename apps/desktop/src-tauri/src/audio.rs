@@ -180,14 +180,19 @@ fn report_start(
     }
 }
 
-/// A failed reopen leaves the output on the device that was open.
-fn report_reopen(toasts: &Toasts, reopened: Result<Option<HostFallback>, SinkError>) {
+/// A failed reopen leaves the output on the device that was open. The Local Output keeps the
+/// toast for that and closes it once that device is gone.
+fn report_reopen(
+    local_output: &mut LocalOutput,
+    toasts: &Toasts,
+    reopened: Result<Option<HostFallback>, SinkError>,
+) {
     match reopened {
         Ok(Some(host_fallback)) => raise_host_fallback(toasts, host_fallback),
         Ok(None) => {}
         Err(err) => {
             tracing::error!(%err, "the output stays on the device that was open");
-            toasts.raise(Toast::error(REOPEN_FAILED));
+            local_output.host_change_failed(Toast::error(REOPEN_FAILED));
         }
     }
 }
@@ -434,7 +439,7 @@ impl AudioEngine {
                 }
             }
         }
-        report_reopen(&self.toasts, reopened);
+        report_reopen(&mut parts.local_output, &self.toasts, reopened);
         true
     }
 
@@ -765,6 +770,10 @@ mod tests {
             &host.health,
             silent_player(),
         )
+    }
+
+    fn local_output(host: &Host) -> LocalOutput {
+        LocalOutput::new(Arc::clone(&host.store), Arc::clone(&host.toasts))
     }
 
     fn output_device(audio_engine: &AudioEngine) -> Option<String> {
@@ -1249,6 +1258,100 @@ mod tests {
         }
     }
 
+    fn open_message_keys(store: &Store) -> Vec<String> {
+        open_toasts(store)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|toast| toast["messageKey"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn the_toast_that_a_host_change_failed_closes_once_the_device_that_plays_on_is_gone() {
+        for picked in [None, Some(GONE_CARD)] {
+            let host = host();
+            let audio_engine = engine_with_a_playing_headset(&host);
+            let changed_at = Instant::now();
+            if let Some(device_id) = picked {
+                pick(&audio_engine, device_id);
+            }
+            audio_engine.reopen(
+                AudioHost::Alsa,
+                picked,
+                Err(picked.map_or(DeviceError::NoDefault, |device_id| {
+                    DeviceError::NotFound(device_id.to_owned())
+                })),
+                changed_at,
+            );
+            assert_eq!(open_message_keys(&host.store), [REOPEN_FAILED]);
+
+            audio_engine.clock.lose();
+            audio_engine.check_output(changed_at + Duration::from_secs(60));
+
+            let not_found = if picked.is_some() {
+                "audio_output_not_found"
+            } else {
+                "audio_output_no_device"
+            };
+            assert_eq!(open_message_keys(&host.store), [not_found], "{picked:?}");
+        }
+    }
+
+    #[test]
+    fn the_toast_that_a_host_change_failed_closes_once_the_device_that_plays_on_goes_quiet() {
+        let host = host();
+        let audio_engine = engine_with_a_stalled_device(&host);
+        audio_engine.reopen(
+            AudioHost::Alsa,
+            None,
+            Err(DeviceError::NoDefault),
+            Instant::now(),
+        );
+        assert_eq!(open_message_keys(&host.store), [REOPEN_FAILED]);
+
+        audio_engine.check_output(Instant::now());
+
+        assert_eq!(open_message_keys(&host.store), ["output_device_missing"]);
+    }
+
+    #[test]
+    fn the_toast_that_a_host_change_failed_closes_once_another_device_plays() {
+        let host = host();
+        let audio_engine = engine_with_a_playing_headset(&host);
+        audio_engine.reopen(
+            AudioHost::Alsa,
+            None,
+            Err(DeviceError::NoDefault),
+            Instant::now(),
+        );
+
+        audio_engine
+            .lock()
+            .as_mut()
+            .unwrap()
+            .local_output
+            .opened(GONE_CARD, "USB headset");
+
+        assert_eq!(open_message_keys(&host.store), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_second_failed_host_change_replaces_the_toast_of_the_first() {
+        let host = host();
+        let audio_engine = engine_with_a_playing_headset(&host);
+        for host_to_try in [AudioHost::Alsa, AudioHost::PulseAudio] {
+            audio_engine.reopen(
+                host_to_try,
+                None,
+                Err(DeviceError::NoDefault),
+                Instant::now(),
+            );
+        }
+
+        assert_eq!(open_message_keys(&host.store), [REOPEN_FAILED]);
+    }
+
     #[test]
     fn a_device_that_opens_after_a_failed_host_change_is_followed_on_its_own_host() {
         let host = host();
@@ -1604,8 +1707,13 @@ mod tests {
     fn an_output_that_does_not_reopen_on_the_new_host_raises_an_error_with_text_in_every_language()
     {
         let host = host();
+        let mut local_output = local_output(&host);
 
-        report_reopen(&host.toasts, Err(SinkError::EngineBehind));
+        report_reopen(
+            &mut local_output,
+            &host.toasts,
+            Err(SinkError::EngineBehind),
+        );
 
         let open = open_toasts(&host.store);
         assert_eq!(open[0]["kind"], "error");
@@ -1618,10 +1726,12 @@ mod tests {
     #[test]
     fn an_output_that_reopens_on_another_host_raises_the_warning_and_on_the_chosen_one_nothing() {
         let host = host();
+        let mut local_output = local_output(&host);
 
-        report_reopen(&host.toasts, Ok(None));
+        report_reopen(&mut local_output, &host.toasts, Ok(None));
         let after_the_chosen_host = open_toasts(&host.store);
         report_reopen(
+            &mut local_output,
             &host.toasts,
             Ok(Some(HostFallback {
                 chosen: "PulseAudio",

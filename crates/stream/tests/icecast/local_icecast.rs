@@ -19,8 +19,11 @@ use tokio::task::JoinHandle;
 
 use crate::support::{icecast_config, mp3_source};
 
-/// `dev/docker-compose.test.yml` limits the server to 2 sources. Tests that put sources on it take
-/// turns.
+/// `ICECAST_MAX_SOURCES` in `dev/docker-compose.test.yml`.
+const MAX_SOURCES: usize = 10;
+
+/// One test fills the server, and the others would be refused then. Tests that put sources on it
+/// take turns.
 static SOURCES: Mutex<()> = Mutex::const_new(());
 
 fn mount(name: &str) -> String {
@@ -104,11 +107,22 @@ fn source_config(icecast: &Icecast, mount: &str) -> IcecastConfig {
     icecast_config(icecast.port, mount, &icecast.source_password)
 }
 
-/// Connects, then sends a second of MP3 and goes on sending until aborted.
+/// The server drops a source that sends nothing for 10 s.
+const FEED_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Connects, then sends a second of MP3 every [`FEED_INTERVAL`] until aborted, so the server keeps
+/// the source however long the test takes.
 async fn go_live(icecast: &Icecast, icecast_config: &IcecastConfig) -> JoinHandle<StreamError> {
     let mut client = IcecastClient::connect(icecast_config).await.unwrap();
-    let mut source = mp3_source();
-    let pump = tokio::spawn(async move { client.send_from(&mut source.reader).await });
+    let pump = tokio::spawn(async move {
+        loop {
+            let mut source = mp3_source();
+            let sending = client.send_from(&mut source.reader);
+            if let Ok(failure) = tokio::time::timeout(FEED_INTERVAL, sending).await {
+                return failure;
+            }
+        }
+    });
     wait_for_mount(icecast, &icecast_config.mount, true).await;
     pump
 }
@@ -170,15 +184,19 @@ async fn a_server_with_no_room_for_another_source_refuses_it() {
         return;
     };
     let _turn = SOURCES.lock().await;
-    let (first_mount, second_mount) = (mount("full-1"), mount("full-2"));
-    let first = go_live(&icecast, &source_config(&icecast, &first_mount)).await;
-    let second = go_live(&icecast, &source_config(&icecast, &second_mount)).await;
+    let mut pumps = Vec::new();
+    for index in 1..=MAX_SOURCES {
+        let mount = mount(&format!("full-{index}"));
+        let pump = go_live(&icecast, &source_config(&icecast, &mount)).await;
+        pumps.push((mount, pump));
+    }
 
-    let outcome = IcecastClient::connect(&source_config(&icecast, &mount("full-3"))).await;
+    let outcome = IcecastClient::connect(&source_config(&icecast, &mount("one-too-many"))).await;
 
     assert_eq!(outcome.err(), Some(StreamError::ServerFull));
-    hang_up(&icecast, &first_mount, first).await;
-    hang_up(&icecast, &second_mount, second).await;
+    for (mount, pump) in pumps {
+        hang_up(&icecast, &mount, pump).await;
+    }
 }
 
 /// The part of the admin stats that belongs to one mount.

@@ -32,6 +32,9 @@ pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// changes it but [`Layouts::create_first_run_layout`].
 const FIRST_RUN_KEY: &str = "layouts.firstRun";
 
+/// The module whose windows are decks, which get a letter as their title.
+pub const DECK_MODULE_ID: &str = "deck";
+
 /// A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which
 /// a JS number holds exactly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -125,12 +128,13 @@ impl Layout {
     /// A Deck, the Library, the Local Output and the Encoders, laid out for a workspace of
     /// 1000 by 640 pixels and up: the Deck above the Local Output and the Encoders on the left,
     /// the Library as tall as them on the right. Each is tall enough to show its module whole
-    /// while it is empty. The windows have no title of their own, so they show the name of their
-    /// module in the language of the app. Active, and made now. The caller saves it.
+    /// while it is empty. The windows are made with no title, so they show the name of their
+    /// module in the language of the app; saving gives the Deck its letter. Active, and made now.
+    /// The caller saves it.
     fn first_run(layout_name: &str) -> Layout {
         let now = now_millis();
         let places = [
-            ("deck", 16.0, 16.0, 480.0, 208.0),
+            (DECK_MODULE_ID, 16.0, 16.0, 480.0, 208.0),
             ("library", 512.0, 16.0, 472.0, 608.0),
             ("streamline.local-output", 16.0, 240.0, 480.0, 168.0),
             ("streamline.encoders", 16.0, 424.0, 480.0, 200.0),
@@ -159,6 +163,28 @@ impl Layout {
                     },
                 )
                 .collect(),
+        }
+    }
+
+    /// Gives every Deck window without a title the first letter that no other Deck window of the
+    /// layout has as its title, in the order of the layout.
+    fn letter_decks(&mut self) {
+        let is_deck = |instance: &ModuleInstance| instance.module_id == DECK_MODULE_ID;
+        let deck_titles: HashSet<String> = self
+            .instances
+            .iter()
+            .filter(|instance| is_deck(instance))
+            .map(|deck| deck.title.clone())
+            .collect();
+        let mut free_letters = (1..)
+            .map(deck_letter)
+            .filter(|letter| !deck_titles.contains(letter));
+        for deck in self
+            .instances
+            .iter_mut()
+            .filter(|instance| is_deck(instance) && instance.title.is_empty())
+        {
+            deck.title = free_letters.next().expect("the letters never run out");
         }
     }
 
@@ -333,7 +359,7 @@ impl Layouts {
     /// Writes the layout and replaces its module windows, and waits for the commit. The host
     /// sets `updated_at` and keeps the `created_at` of the stored layout. A layout whose module
     /// windows share an id, or use the id of a window in another layout, is refused: those ids
-    /// are unique across all layouts.
+    /// are unique across all layouts. A Deck window without a title is saved with a letter.
     ///
     /// Saving an active layout makes it the active one in memory as soon as the write is
     /// queued, so changes made while it commits land on it. When another layout takes over, the
@@ -343,6 +369,7 @@ impl Layouts {
         if let Some(created_at) = self.inner.check_before_save(&layout)? {
             layout.created_at = created_at;
         }
+        layout.letter_decks();
         layout.updated_at = now_millis();
         let (old_active_write, committed, replaced) = {
             let mut state = lock(&self.inner.state);
@@ -544,18 +571,33 @@ fn committed_result(
     Ok(received.map_err(|_| streamline_db::Error::WriterStopped)??)
 }
 
-/// A layout and its module windows, read in one transaction so they belong together.
+/// A layout and its module windows, read in one transaction so they belong together. A Deck
+/// window stored without a title, as an older version left it, reads with a letter.
 fn read(conn: &mut Connection, id: &str) -> Result<Option<Layout>, LayoutError> {
     let transaction = conn.transaction().map_err(streamline_db::Error::from)?;
     let Some(row) = streamline_db::layouts::get(&transaction, id)? else {
         return Ok(None);
     };
     let instances = streamline_db::module_instances::list(&transaction, id)?;
-    Ok(Some(Layout::from_rows(row, instances)))
+    let mut layout = Layout::from_rows(row, instances);
+    layout.letter_decks();
+    Ok(Some(layout))
 }
 
 fn new_id() -> String {
     Uuid::new_v4().to_string()
+}
+
+/// The title of the `number`th Deck window of a layout that has no titles: A to Z, then AA, AB and
+/// so on, as the columns of a spreadsheet are named. 1 is A.
+pub fn deck_letter(mut number: usize) -> String {
+    let mut letters = String::new();
+    while number > 0 {
+        number -= 1;
+        letters.insert(0, char::from(b'A' + (number % 26) as u8));
+        number /= 26;
+    }
+    letters
 }
 
 /// Settings may hold the id of another window of the layout, such as the decks a queue follows.
@@ -692,6 +734,25 @@ mod tests {
                 .unwrap();
         }
 
+        /// Writes the layout just as it is, as a version without deck letters left it.
+        fn write_as_it_is(&self, layout: &Layout) {
+            let row = layout.row();
+            let instances = layout.instances.clone();
+            self.db_writer
+                .write(move |conn| {
+                    layouts::save(conn, &row)?;
+                    module_instances::replace(conn, &row.id, &instances)
+                })
+                .unwrap()
+                .blocking_recv()
+                .unwrap()
+                .unwrap();
+        }
+
+        fn stored_titles(&self, id: &str) -> Vec<String> {
+            titles(&self.stored(id).unwrap().0)
+        }
+
         fn stored_instance(&self, layout_id: &str, instance_id: &str) -> Option<ModuleInstance> {
             let (instances, _) = self.stored(layout_id)?;
             instances
@@ -745,6 +806,36 @@ mod tests {
             updated_at: 1000,
             instances: vec![instance(&format!("{id}-deck"), "deck", "A")],
         }
+    }
+
+    /// A layout with a Deck window for every title, in this order.
+    fn deck_layout(id: &str, is_active: bool, deck_titles: &[&str]) -> Layout {
+        let mut layout = layout(id, is_active);
+        layout.instances = deck_titles
+            .iter()
+            .enumerate()
+            .map(|(index, title)| instance(&format!("{id}-{index}"), "deck", title))
+            .collect();
+        layout
+    }
+
+    fn titles(instances: &[ModuleInstance]) -> Vec<String> {
+        instances
+            .iter()
+            .map(|instance| instance.title.clone())
+            .collect()
+    }
+
+    /// The titles after a save of a layout with Deck windows that have these titles.
+    fn titles_once_saved(deck_titles: &[&str]) -> Vec<String> {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts
+            .save(deck_layout("main", true, deck_titles))
+            .unwrap();
+        let loaded = layouts.load("main").unwrap().unwrap();
+        assert_eq!(fixture.stored_titles("main"), titles(&loaded.instances));
+        titles(&loaded.instances)
     }
 
     fn move_to(x: f64) -> InstancePatch {
@@ -1590,7 +1681,93 @@ mod tests {
     const SMALL_WORKSPACE: (f64, f64) = (1000.0, 640.0);
 
     #[test]
-    fn a_fresh_profile_gets_the_four_windows_with_no_title_of_their_own() {
+    fn decks_without_a_title_get_the_letters_in_the_order_they_were_saved() {
+        assert_eq!(titles_once_saved(&["", "", ""]), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn a_gap_in_the_letters_is_filled_first() {
+        assert_eq!(titles_once_saved(&["", "C", "A", ""]), ["B", "C", "A", "D"]);
+    }
+
+    #[test]
+    fn after_z_comes_aa() {
+        let titles = titles_once_saved(&[""; 28]);
+
+        assert_eq!([&titles[0], &titles[25]], ["A", "Z"]);
+        assert_eq!(titles[26..], ["AA", "AB"]);
+    }
+
+    #[test]
+    fn titles_that_are_set_stay_also_when_two_decks_have_the_same() {
+        assert_eq!(
+            titles_once_saved(&["A", "A", "Studio deck", ""]),
+            ["A", "A", "Studio deck", "B"]
+        );
+    }
+
+    #[test]
+    fn only_decks_get_a_letter_and_only_their_titles_take_one() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        let mut saved = layout("main", true);
+        saved.instances = vec![
+            instance("library", "library", ""),
+            instance("jingles", "library", "A"),
+            instance("deck", "deck", ""),
+        ];
+
+        layouts.save(saved).unwrap();
+
+        assert_eq!(fixture.stored_titles("main"), ["", "A", "A"]);
+    }
+
+    #[test]
+    fn two_layouts_each_have_their_own_a() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+
+        layouts.save(deck_layout("main", true, &[""])).unwrap();
+        layouts.save(deck_layout("other", false, &[""])).unwrap();
+
+        assert_eq!(fixture.stored_titles("main"), ["A"]);
+        assert_eq!(fixture.stored_titles("other"), ["A"]);
+    }
+
+    #[test]
+    fn a_layout_from_before_opens_with_a_letter_and_the_next_save_stores_it() {
+        let fixture = running();
+        fixture.write_as_it_is(&deck_layout("main", true, &["", ""]));
+        fixture.write_as_it_is(&deck_layout("other", false, &[""]));
+
+        let layouts = fixture.open(Duration::from_secs(3600));
+
+        assert_eq!(titles(&layouts.active().unwrap().instances), ["A", "B"]);
+        let other = layouts.load("other").unwrap().unwrap();
+        assert_eq!(titles(&other.instances), ["A"]);
+        assert_eq!(fixture.stored_titles("main"), ["", ""]);
+
+        layouts.update_instance("main-0", move_to(99.0));
+        layouts.flush();
+
+        assert_eq!(fixture.stored_titles("main"), ["A", "B"]);
+    }
+
+    #[test]
+    fn an_imported_layout_keeps_its_titles_and_gets_the_missing_ones_when_saved() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        let exported = serde_json::to_string(&deck_layout("main", true, &["", "A"])).unwrap();
+
+        let imported = Layout::import(&exported).unwrap();
+        assert_eq!(titles(&imported.instances), ["", "A"]);
+        layouts.save(imported.clone()).unwrap();
+
+        assert_eq!(fixture.stored_titles(&imported.id), ["B", "A"]);
+    }
+
+    #[test]
+    fn a_fresh_profile_gets_the_four_windows_with_a_letter_as_the_only_title() {
         let fixture = running();
         let layouts = fixture.open(SAVE_DEBOUNCE);
 
@@ -1606,7 +1783,7 @@ mod tests {
         assert_eq!(
             windows,
             [
-                ("deck", ""),
+                ("deck", "A"),
                 ("library", ""),
                 ("streamline.local-output", ""),
                 ("streamline.encoders", ""),

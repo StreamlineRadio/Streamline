@@ -6,12 +6,13 @@
 		label: string;
 		value: T;
 		error?: string;
+		errorBelow?: 'start' | 'end';
 		children: Snippet;
 	}
-	let { label, value = $bindable(), error, children }: Props = $props();
+	let { label, value = $bindable(), error, errorBelow, children }: Props = $props();
 </script>
 
-<FormField {label} {error}>
+<FormField {label} {error} {errorBelow}>
 	<select
 		bind:value
 		aria-invalid={error ? true : undefined}

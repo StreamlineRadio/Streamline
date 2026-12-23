@@ -12,13 +12,14 @@ const MODULE_NAMES: Record<string, () => string> = {
 
 /**
  * What every place that shows a window shows for it: its title bar, its accessible name, a
- * dialog about it. A title the window was given is shown as it is. Without one, the window shows
- * the name of its module in the language of the app, so a layout made on a first start in one
- * language reads right in another.
+ * dialog about it. The name of its module in the language of the app, followed by the title of
+ * the window when it has one, such as "Deck: A". The name is not stored, so a layout made on a
+ * first start in one language reads right in another.
  */
 export function windowTitle({
 	title,
 	moduleId
 }: Pick<ModuleInstance, 'title' | 'moduleId'>): string {
-	return title || MODULE_NAMES[moduleId]?.() || moduleId;
+	const name = MODULE_NAMES[moduleId]?.() || moduleId;
+	return title ? m.window_title({ name, title }) : name;
 }

@@ -4,8 +4,7 @@
 		faArrowTrendDown,
 		faPause,
 		faPlay,
-		faRotateLeft,
-		faXmark
+		faRotateLeft
 	} from '@fortawesome/free-solid-svg-icons';
 	import { IconButton } from '@streamline/components';
 	import { m } from './paraglide/messages.js';
@@ -17,8 +16,6 @@
 	interface Props {
 		/** `undefined` while the app has no audio engine. */
 		deck: DeckState | undefined;
-		/** Why the last load failed, until it is dismissed. */
-		loadError?: string | null;
 		/** How long the fade-out lasts, which `onfadeout` asks the host for. */
 		fadeOutMs: number;
 		/** The level meter of the deck. */
@@ -29,12 +26,15 @@
 		onseek: (seconds: number) => void | Promise<unknown>;
 		onvolume: (volume: number) => void;
 		onfadeout: () => void;
-		ondismisserror?: () => void;
+		/**
+		 * The user works in the window of the deck, also in its title bar. The arrow keys then seek
+		 * wherever the focus is, so a host with more windows has to say this.
+		 */
+		inFocus?: boolean;
 	}
 
 	const {
 		deck,
-		loadError = null,
 		fadeOutMs,
 		meter,
 		onplay,
@@ -42,11 +42,16 @@
 		onseek,
 		onvolume,
 		onfadeout,
-		ondismisserror
+		inFocus = true
 	}: Props = $props();
 
 	/** How close the deck has to come to where a seek was asked for, in seconds, to have landed. */
 	const SEEK_LANDED_WITHIN = 0.25;
+	/**
+	 * How long a seek may take while a load runs, in seconds. The deck is not ready during a load,
+	 * also once its seeks have landed, so a deck that plays on for longer has landed them.
+	 */
+	const SEEK_DURING_LOAD_TAKES = 0.5;
 	const FADE_TICK_MS = 50;
 	/** How long after the end of a fade the deck may keep playing before it is shown playing on. */
 	const FADE_GRACE_MS = 1000;
@@ -54,6 +59,8 @@
 	const KEY_SEEK_FINE_SECONDS = 1;
 	const KEY_SEEK_COARSE_SECONDS = 30;
 	const KEY_SEEK_SECONDS = 5;
+	/** How long a load runs before the deck shows it, so a quick one doesn't flicker. */
+	const LOADING_SHOWN_AFTER_MS = 500;
 
 	/** Where the position slider is dragged to, until it is let go. */
 	let dragPosition = $state<number | null>(null);
@@ -64,6 +71,8 @@
 	 * was. The deck goes to the earlier one first, so it has to leave before the last one can land.
 	 */
 	let leavesFirst = false;
+	/** When the deck was last where a seek that leaves first was asked to go, as `Date.now()`. */
+	let lastThereAt = 0;
 	/** The `loadId` of the song the seek was asked in: a load that takes its place drops the seek. */
 	let seekLoadId: number | null = null;
 	let volumeTrackHeight = $state(0);
@@ -72,8 +81,12 @@
 	/** The `startedAt` of the song that fades out. */
 	let fadingStartedAt: number | null = null;
 	let now = $state(Date.now());
+	/** The file of a load that has run for `LOADING_SHOWN_AFTER_MS`, which the deck shows. */
+	let shownLoadingFile = $state<string | null>(null);
 
 	const song = $derived(deck?.song ?? null);
+	// A string, so a new position doesn't start the wait again.
+	const loadingFile = $derived(deck?.loadingFile ?? null);
 	const position = $derived(dragPosition ?? askedPosition ?? deck?.position ?? 0);
 	const duration = $derived(deck?.duration ?? 0);
 	const isPlaying = $derived(deck?.isPlaying === true);
@@ -122,11 +135,23 @@
 			if (isThere) askedPosition = null;
 			return;
 		}
-		if (isThere) return;
-		leavesFirst = false;
-		// This close, the deck only played on. When no seek runs any more, both have landed unseen.
-		const hasPlayedOn = distanceTo(askedPosition) <= 2 * SEEK_LANDED_WITHIN;
-		if (hasPlayedOn && deck.isReady) askedPosition = null;
+		if (isThere) {
+			lastThereAt = Date.now();
+			return;
+		}
+		const secondsAway = (Date.now() - lastThereAt) / 1000;
+		// This close, the deck only played on since it was there. Further away, the earlier seek has
+		// landed, and the last one lands once the deck is back.
+		const hasPlayedOn = distanceTo(askedPosition) <= 2 * SEEK_LANDED_WITHIN + secondsAway;
+		if (!hasPlayedOn) {
+			leavesFirst = false;
+			return;
+		}
+		// When no seek runs any more, both have landed unseen.
+		const isLoading = deck.loadingFile !== null;
+		if (deck.isReady || (isLoading && secondsAway >= SEEK_DURING_LOAD_TAKES)) {
+			askedPosition = null;
+		}
 	});
 
 	$effect(() => {
@@ -144,6 +169,14 @@
 		return () => clearInterval(timer);
 	});
 
+	$effect(() => {
+		const file = loadingFile;
+		shownLoadingFile = null;
+		if (file === null) return;
+		const timer = setTimeout(() => (shownLoadingFile = file), LOADING_SHOWN_AFTER_MS);
+		return () => clearTimeout(timer);
+	});
+
 	function fadeOut() {
 		now = Date.now();
 		fadeEndsAt = now + fadeOutMs;
@@ -153,6 +186,7 @@
 
 	function seek(seconds: number) {
 		leavesFirst = askedPosition !== null && distanceTo(seconds) <= SEEK_LANDED_WITHIN;
+		lastThereAt = Date.now();
 		dragPosition = null;
 		askedPosition = seconds;
 		seekLoadId = deck?.loadId ?? null;
@@ -169,8 +203,19 @@
 		return KEY_SEEK_SECONDS;
 	}
 
+	/**
+	 * ArrowLeft and ArrowRight seek wherever the focus is while this is the window in focus, also on
+	 * the volume fader, which keeps ArrowUp and ArrowDown. A text field keeps its keys, and nothing
+	 * gets through an open menu or dialog.
+	 */
 	function seekByKey(event: KeyboardEvent) {
 		if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+		const isInTextField =
+			event.target instanceof Element &&
+			event.target.closest('input:not([type="range"]), textarea, select') !== null;
+		const isMenuOrDialogOpen =
+			document.querySelector('[role="menu"], [aria-modal="true"]') !== null;
+		if (!inFocus || isInTextField || isMenuOrDialogOpen || song === null || duration === 0) return;
 		event.preventDefault();
 		const seconds = keySeekSeconds(event);
 		const step = event.key === 'ArrowRight' ? seconds : -seconds;
@@ -181,6 +226,8 @@
 		dragPosition = seconds;
 	}
 </script>
+
+<svelte:window onkeydown={seekByKey} />
 
 {#if deck === undefined}
 	<div
@@ -206,34 +253,24 @@
 						data-testid="deck-title"
 						class="truncate text-sm leading-tight font-semibold select-text"
 					>
-						{song?.title ?? m.deck_empty()}
+						{#if song === null && shownLoadingFile !== null}
+							{@render spinner()}{m.deck_loading({ file: shownLoadingFile })}
+						{:else}
+							{song?.title ?? m.deck_empty()}
+						{/if}
 					</div>
 					<div
 						data-testid="deck-artist"
 						class="truncate text-xs leading-tight text-primary-300 select-text"
 					>
-						{song?.artist ?? ' '}
+						<!-- A plain space would collapse, and take the line with it. -->
+						{song?.artist ?? '\u00a0'}
 					</div>
 				</div>
 				{#if song && deck.isBuffering}
 					<span class="shrink-0 text-xs text-warning-400">{m.deck_buffering()}</span>
 				{/if}
 			</div>
-
-			{#if loadError}
-				<div
-					role="alert"
-					class="flex items-center gap-1 rounded border border-danger-800 bg-danger-950 py-0.5 pl-1.5 text-xs leading-tight text-danger-200"
-				>
-					<span class="min-w-0 flex-1 select-text">{loadError}</span>
-					<IconButton
-						icon={faXmark}
-						title={m.deck_dismiss_error()}
-						size="xs"
-						onclick={ondismisserror}
-					/>
-				</div>
-			{/if}
 
 			<div
 				class="flex flex-wrap justify-between gap-x-0.5 rounded border border-primary-800 bg-primary-900 px-0.5 py-0.5"
@@ -274,10 +311,21 @@
 					disabled={song === null || duration === 0}
 					aria-label={m.deck_seek()}
 					class="min-w-0 flex-1 accent-secondary-500 disabled:opacity-40"
-					onkeydown={seekByKey}
 					oninput={(event) => preview(sliderValue(event))}
 					onchange={(event) => seek(sliderValue(event))}
 				/>
+			</div>
+
+			<!-- Always there, so the deck keeps its height when the line comes and goes. -->
+			<div
+				class="truncate text-[0.6rem] leading-tight text-primary-300"
+				data-testid="deck-loading-next"
+			>
+				{#if song !== null && shownLoadingFile !== null}
+					{@render spinner()}{m.deck_loading_next({ file: shownLoadingFile })}
+				{:else}
+					&nbsp;
+				{/if}
 			</div>
 		</div>
 
@@ -325,6 +373,30 @@
 		</div>
 	</div>
 {/if}
+
+<!-- Smaller than the text, so its line keeps its height. The circle turns inside the SVG: a turning
+box with a border is painted on whole pixels but turns around its exact centre, so it wobbles. -->
+{#snippet spinner()}
+	<svg
+		aria-hidden="true"
+		data-testid="deck-spinner"
+		viewBox="0 0 12 12"
+		class="mr-1 inline-block size-[0.75em] overflow-visible align-baseline"
+	>
+		<circle
+			class="origin-center animate-spin motion-reduce:animate-none"
+			cx="6"
+			cy="6"
+			r="5.25"
+			fill="none"
+			stroke="currentColor"
+			stroke-width="1.5"
+			pathLength="4"
+			stroke-dasharray="3 1"
+			stroke-dashoffset="0.5"
+		/>
+	</svg>
+{/snippet}
 
 {#snippet time(label: string, value: string, testId: string, valueClass: string)}
 	<div class="flex flex-col items-center">

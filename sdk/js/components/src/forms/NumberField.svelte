@@ -10,8 +10,18 @@
 		max?: number;
 		decimal?: boolean;
 		error?: string;
+		errorBelow?: 'start' | 'end';
 	}
-	let { label, value = $bindable(), unit, min, max, decimal = false, error }: Props = $props();
+	let {
+		label,
+		value = $bindable(),
+		unit,
+		min,
+		max,
+		decimal = false,
+		error,
+		errorBelow
+	}: Props = $props();
 
 	let text = $state(untrack(() => String(value)));
 	// Tracks which value the displayed text reflects so an externally re-bound
@@ -43,7 +53,7 @@
 	}
 </script>
 
-<FormField {label} {error}>
+<FormField {label} {error} {errorBelow}>
 	<div class="relative">
 		<input
 			type="text"

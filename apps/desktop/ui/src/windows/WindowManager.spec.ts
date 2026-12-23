@@ -1,3 +1,4 @@
+import type { ShowToast } from '@streamline/components';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { createRawSnippet, tick } from 'svelte';
 import { toStore } from 'svelte/store';
@@ -89,8 +90,11 @@ function activeLayout(...instances: ModuleInstance[]) {
 	layoutActive.mockResolvedValue(layout);
 }
 
+/** The window with this title, or with this name when it has none. */
 async function windowTitled(title: string) {
-	return screen.findByRole('region', { name: title });
+	return screen.findByRole('region', {
+		name: (name) => name === title || name.endsWith(`: ${title}`)
+	});
 }
 
 async function gesturesOf(title: string) {
@@ -134,7 +138,7 @@ describe('WindowManager', () => {
 			expect(await windowTitled('Window b')).toHaveTextContent('Window b');
 		});
 
-		it('shows the name of the module, in the language of the app, for a window with no title', async () => {
+		it('shows the name of the module, in the language of the app, before the title of a window', async () => {
 			activeLayout(
 				instance('a', { moduleId: 'library', title: '' }),
 				instance('b', { moduleId: 'deck', title: 'Studio deck' })
@@ -147,7 +151,9 @@ describe('WindowManager', () => {
 			render(WindowManager);
 
 			expect(await windowTitled('Bibliotheek')).toHaveTextContent('Bibliotheek');
-			expect(await windowTitled('Studio deck')).toHaveTextContent('Studio deck');
+			expect(screen.getByRole('region', { name: 'Deck: Studio deck' })).toHaveTextContent(
+				'Deck: Studio deck'
+			);
 		});
 
 		it('shows no window on a first run, when there is no active layout', async () => {
@@ -262,6 +268,7 @@ describe('WindowManager', () => {
 				(
 					_moduleWindow: () => ModuleInstance,
 					_inFocus: () => boolean,
+					_showToast: () => ShowToast,
 					saves: () => WindowSaves
 				) => ({
 					render: () => '<div><button>Open Pop</button><button>Stop asking</button></div>',
@@ -291,12 +298,72 @@ describe('WindowManager', () => {
 		});
 	});
 
+	describe('the toasts of a module', () => {
+		/** A button per window whose module shows a warning in its window, and keeps how to close it. */
+		const closers = new Map<string, () => void>();
+		const content = createRawSnippet<[ModuleInstance, boolean, ShowToast]>(
+			(moduleWindow, _inFocus, showToast) => ({
+				render: () => `<button>Warn ${moduleWindow().id}</button>`,
+				setup: (button) => {
+					button.addEventListener('click', () => {
+						const id = moduleWindow().id;
+						closers.set(id, showToast()({ kind: 'warning', text: `Careful in ${id}` }));
+					});
+				}
+			})
+		);
+
+		beforeEach(() => {
+			closers.clear();
+			activeLayout(instance('a'), instance('b'));
+			render(WindowManager, { content });
+		});
+
+		it('shows a toast in the window of the module that showed it, and in no other', async () => {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Warn a' }));
+
+			const windowA = await windowTitled('Window a');
+			expect(within(windowA).getByRole('alert')).toHaveTextContent('Careful in a');
+			expect(within(await windowTitled('Window b')).queryByRole('alert')).toBeNull();
+		});
+
+		it('lays the toasts over the content, right below the title bar', async () => {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Warn a' }));
+
+			const layer = screen.getByRole('alert').closest('[data-module-toasts]')!;
+			const contentArea = layer.parentElement!;
+			expect(contentArea).toHaveClass('relative');
+			expect(contentArea.previousElementSibling).toContainElement(
+				screen.getByText('Deck: Window a').closest<HTMLElement>('[data-drag-handle]')
+			);
+			expect(contentArea).toContainElement(screen.getByRole('button', { name: 'Warn a' }));
+			expect(layer).toHaveClass('absolute', 'inset-0');
+		});
+
+		it('closes the toast with the function the module got back', async () => {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Warn a' }));
+
+			closers.get('a')!();
+			await tick();
+
+			expect(screen.queryByRole('alert')).toBeNull();
+		});
+
+		it('closes the toast with its X', async () => {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Warn b' }));
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+
+			expect(screen.queryByRole('alert')).toBeNull();
+		});
+	});
+
 	describe('moving and resizing', () => {
 		it('lets the window be dragged by its title bar', async () => {
 			activeLayout(instance('a'));
 			render(WindowManager);
 
-			const titleBar = (await screen.findByText('Window a')).closest('[data-drag-handle]');
+			const titleBar = (await screen.findByText('Deck: Window a')).closest('[data-drag-handle]');
 
 			expect(titleBar).toBeInTheDocument();
 			expect(await windowTitled('Window a')).toContainElement(titleBar as HTMLElement);
@@ -306,7 +373,7 @@ describe('WindowManager', () => {
 			activeLayout(instance('a'));
 			render(WindowManager);
 
-			const titleBar = (await screen.findByText('Window a')).closest('[data-drag-handle]');
+			const titleBar = (await screen.findByText('Deck: Window a')).closest('[data-drag-handle]');
 
 			expect(titleBar).not.toHaveClass('cursor-move');
 		});
@@ -590,18 +657,6 @@ describe('WindowManager', () => {
 
 			expect(layoutUpdateInstance).not.toHaveBeenCalled();
 		});
-
-		it('marks only the front window', async () => {
-			render(WindowManager);
-
-			expect(await windowTitled('Window b')).toHaveAttribute('data-front');
-			expect(await windowTitled('Window a')).not.toHaveAttribute('data-front');
-
-			await fireEvent.pointerDown(await windowTitled('Window a'));
-
-			expect(await windowTitled('Window a')).toHaveAttribute('data-front');
-			expect(await windowTitled('Window b')).not.toHaveAttribute('data-front');
-		});
 	});
 
 	describe('settings', () => {
@@ -674,7 +729,7 @@ describe('WindowManager', () => {
 				const gear = await gearOf('Window a');
 
 				expect(gear.closest('[data-drag-handle]')).toBeNull();
-				expect(screen.getByText('Window a').closest('[data-drag-handle]')).not.toBeNull();
+				expect(screen.getByText('Library: Window a').closest('[data-drag-handle]')).not.toBeNull();
 			});
 
 			it('keeps the gear clear of the margin at the right edge where a resize starts', async () => {
@@ -1127,6 +1182,7 @@ describe('WindowManager', () => {
 						(
 							moduleWindow: () => ModuleInstance,
 							_inFocus: () => boolean,
+							_showToast: () => ShowToast,
 							saves: () => WindowSaves
 						) => ({
 							render: () =>
@@ -1145,6 +1201,7 @@ describe('WindowManager', () => {
 						(
 							_moduleWindow: () => ModuleInstance,
 							_inFocus: () => boolean,
+							_showToast: () => ShowToast,
 							saves: () => WindowSaves
 						) => ({ render: () => `<p>${saves().settingValue('ui.snapWindows')}</p>` })
 					);
@@ -1481,7 +1538,7 @@ describe('WindowManager', () => {
 			await fireEvent.pointerDown(await play('a'));
 			expect(await inFocus()).toEqual(['Play a']);
 
-			await fireEvent.pointerDown(screen.getByText('Window b'));
+			await fireEvent.pointerDown(screen.getByText('Deck: Window b'));
 			expect(await inFocus()).toEqual(['Play b']);
 
 			await fireEvent.pointerDown(await windowTitled('Window a'));
@@ -1516,6 +1573,54 @@ describe('WindowManager', () => {
 			await fireEvent.pointerDown(dialogButton);
 
 			expect(await inFocus()).toEqual(['Play a']);
+		});
+
+		describe('its border', () => {
+			/** The windows that have the border of the window in focus. */
+			const withBorder = async () => {
+				await tick();
+				return screen
+					.getAllByRole('region')
+					.filter((section) => section.hasAttribute('data-in-focus'))
+					.map((section) => section.getAttribute('aria-label'));
+			};
+
+			it('is on the window in focus only, also when that is not the one in front', async () => {
+				expect(await withBorder()).toEqual([]);
+
+				await fireEvent.pointerDown(await play('a'));
+				expect(await withBorder()).toEqual(['Deck: Window a']);
+				await fireEvent.pointerDown(screen.getByText('Deck: Window b'));
+				expect(await withBorder()).toEqual(['Deck: Window b']);
+			});
+
+			it('goes when the pointer goes down on the background, and the window stays in front', async () => {
+				await fireEvent.pointerDown(await play('a'));
+				expect(await withBorder()).toEqual(['Deck: Window a']);
+
+				await fireEvent.pointerDown(document.body);
+
+				expect(await withBorder()).toEqual([]);
+				expect(await windowTitled('Window a')).toHaveStyle({ zIndex: '2' });
+			});
+
+			it('stays while a dialog of the app is over the windows', async () => {
+				const dialogButton = addOutside('<div data-modal><button>Cancel</button></div>');
+				await fireEvent.pointerDown(await play('a'));
+
+				await fireEvent.pointerDown(dialogButton);
+
+				expect(await withBorder()).toEqual(['Deck: Window a']);
+			});
+
+			it('changes only its tone, so nothing moves when it comes and goes', async () => {
+				const section = await windowTitled('Window a');
+				const classes = section.getAttribute('class');
+
+				await fireEvent.pointerDown(await play('a'));
+				expect(section).toHaveClass('border', 'data-in-focus:border-secondary-600');
+				expect(section.getAttribute('class')).toBe(classes);
+			});
 		});
 
 		it('stays the same when the app loses the focus to another app', async () => {

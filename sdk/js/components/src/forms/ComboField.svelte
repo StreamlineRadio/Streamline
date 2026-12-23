@@ -14,6 +14,7 @@
 		format?: (value: number) => string;
 		parse?: (text: string) => number | null;
 		error?: string;
+		errorBelow?: 'start' | 'end';
 	}
 
 	const defaultFormat = (value: number) => String(value);
@@ -32,7 +33,8 @@
 		decimal = false,
 		format = defaultFormat,
 		parse = defaultParse,
-		error
+		error,
+		errorBelow
 	}: Props = $props();
 
 	let text = $state(untrack(() => format(value)));
@@ -65,7 +67,17 @@
 		commitText((event.target as HTMLInputElement).value);
 	}
 
+	// When the window gets its focus back, the field that had the focus gets a focus event too.
+	let hadFocus = false;
+
+	function handleFocus() {
+		if (!hadFocus) isOpen = true;
+		hadFocus = true;
+	}
+
 	function handleBlur() {
+		// Still the active element: the window lost the focus, not the field.
+		hadFocus = document.activeElement === inputElement;
 		// Snap display back to canonical formatting if user left an unparsable value
 		text = format(value);
 	}
@@ -74,8 +86,9 @@
 		value = option;
 		textOwnsValue = option;
 		text = format(option);
+		// The focus stays with the field, so Tab goes on from there. Taking it opens the list.
+		inputElement?.focus();
 		isOpen = false;
-		inputElement?.blur();
 	}
 
 	function toggleDropdown() {
@@ -105,7 +118,7 @@
 -->
 <svelte:window onmousedown={handleWindowMousedown} />
 
-<FormField {label} {error}>
+<FormField {label} {error} {errorBelow}>
 	<div bind:this={wrapperElement} class="relative">
 		<input
 			bind:this={inputElement}
@@ -114,7 +127,8 @@
 			pattern={decimal ? '[0-9.]*' : '[0-9]*'}
 			value={text}
 			oninput={handleInput}
-			onfocus={() => (isOpen = true)}
+			onfocus={handleFocus}
+			onmousedown={() => (isOpen = true)}
 			onblur={handleBlur}
 			onkeydown={handleKeydown}
 			aria-invalid={error ? true : undefined}
@@ -142,7 +156,11 @@
 		</button>
 		{#if isOpen}
 			<div
-				class="absolute inset-x-0 top-full z-30 mt-1 max-h-48 overflow-y-auto rounded border border-primary-700 bg-primary-950 shadow-xl"
+				class={[
+					'absolute inset-x-0 top-full z-30 max-h-48 overflow-y-auto rounded border border-primary-700 bg-primary-950 shadow-xl',
+					// The list opens with the focus, which a refused save puts here.
+					error && errorBelow ? 'mt-5' : 'mt-1'
+				]}
 			>
 				{#each options as option (option)}
 					<button

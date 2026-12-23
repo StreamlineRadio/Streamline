@@ -1,6 +1,7 @@
 //! The first-run layout is made here, before the webview exists, so the window opens with it.
 //! Its name comes from the message files the UI compiles from, in the language of the OS. Its
-//! windows have no title of their own: the UI shows the name of each module in its own language.
+//! windows get no name as their title: the UI shows the name of each module in its own language.
+//! The Deck's title is its letter, which saving the layout gives it.
 
 use crate::ui_messages;
 

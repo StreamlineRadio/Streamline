@@ -989,8 +989,9 @@ describe('Library', () => {
 		it.each([
 			[
 				{ kind: 'playing' },
-				"The deck is playing, so it won't load another song. Pause the song or fade it out first."
+				'Every deck is playing, so none of them will load another song. Pause a song or fade it out first.'
 			],
+			[{ kind: 'noDeck' }, 'There is no deck in this layout, so no song can load.'],
 			[{ kind: 'noEngine' }, "There is no audio engine, so the deck can't load a song."],
 			[{ kind: 'unknownSong' }, 'So What is no longer in the library.'],
 			[{ kind: 'db', message: 'disk error' }, "Couldn't load So What."]
@@ -1193,10 +1194,10 @@ describe('Library', () => {
 
 			await fireEvent.dblClick(await row(/So What/));
 			await settle();
-			expect(messages()).toHaveTextContent('The deck is playing');
+			expect(messages()).toHaveTextContent('Every deck is playing');
 
 			await vi.advanceTimersByTimeAsync(14_999);
-			expect(messages()).toHaveTextContent('The deck is playing');
+			expect(messages()).toHaveTextContent('Every deck is playing');
 			await vi.advanceTimersByTimeAsync(1);
 
 			expect(messages()).toHaveTextContent(/^\s*$/);
@@ -1505,7 +1506,7 @@ describe('Library', () => {
 			expect(deleteFromDevice).toHaveBeenCalledTimes(1);
 		});
 
-		it('refuses a song in the deck and says so', async () => {
+		it('refuses a song in a deck and says so', async () => {
 			renderLibrary({
 				deleteFromDevice: vi
 					.fn<LibraryHost['deleteFromDevice']>()
@@ -1519,7 +1520,7 @@ describe('Library', () => {
 			await fireEvent.click(inDialog('Delete'));
 
 			await vi.waitFor(() =>
-				expect(messages()).toHaveTextContent('So What is in the deck, so its file stays.')
+				expect(messages()).toHaveTextContent('So What is in a deck, so its file stays.')
 			);
 		});
 

@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
 
+use flate2::CrcReader;
 use sha2::{Digest, Sha256};
 use streamline_plugin_api::{Kind, MAX_MANIFEST_BYTES, Manifest, ManifestError, is_windows_device};
 use zip::read::{Config, OwnedZipFileEntry};
@@ -145,20 +146,21 @@ impl Package {
             }
             let mut file = File::create_new(path).map_err(PackageError::Unpack)?;
             entry.copy_content(&self.bytes, &mut file)?;
+            // Without it a power cut can leave the file with its full size and other content.
+            file.sync_all().map_err(PackageError::Unpack)?;
         }
         Ok(())
     }
 
-    /// Whether everything in the package is in the folder, by the names and the sizes.
+    /// Whether everything in the package is in the folder, with the content it had.
     pub(crate) fn is_unpacked_in(&self, folder: &Path) -> bool {
         self.entries.iter().all(|entry| {
-            fs::metadata(folder.join(&entry.name)).is_ok_and(|found| {
-                if entry.is_folder() {
-                    found.is_dir()
-                } else {
-                    found.is_file() && found.len() == entry.zipped.size()
-                }
-            })
+            let path = folder.join(&entry.name);
+            if entry.is_folder() {
+                path.is_dir()
+            } else {
+                entry.is_content_of(&path).unwrap_or(false)
+            }
         })
     }
 }
@@ -260,6 +262,16 @@ impl Entry {
 
     fn is_folder(&self) -> bool {
         self.name.ends_with('/')
+    }
+
+    fn is_content_of(&self, path: &Path) -> io::Result<bool> {
+        let found = fs::metadata(path)?;
+        if !found.is_file() || found.len() != self.zipped.size() {
+            return Ok(false);
+        }
+        let mut content = CrcReader::new(File::open(path)?);
+        io::copy(&mut content, &mut io::sink())?;
+        Ok(content.crc().sum() == self.zipped.crc32())
     }
 
     /// Writes what the file holds, and stops as soon as that is not what the package says.

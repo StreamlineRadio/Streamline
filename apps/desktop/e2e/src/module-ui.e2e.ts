@@ -7,6 +7,7 @@ import { after, afterEach, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { moduleScript, packModule } from './module-package.ts';
+import { readLogs } from './stream.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -133,7 +134,8 @@ const NOTHING_OF_VALUE = {
 
 	'its own frame at http://the server': 'still here',
 	'its own frame at tauri://localhost/index.html': 'still here',
-	'its own frame at data:text/html,hello': 'still here'
+	'its own frame at data:text/html,hello': 'still here',
+	'its own frame at a file of its own': 'still here'
 };
 
 interface Shown {
@@ -323,6 +325,10 @@ describe('the web UI of a module, in the real app', () => {
 
 		assert.deepEqual(outcomes, NOTHING_OF_VALUE);
 		await assertThatNothingGotOut();
+		const refusals = (await readLogs(app.dataDir))
+			.split('\n')
+			.filter((line) => line.includes('refused to'));
+		assert.deepEqual(refusals, [], 'a module can try for ever, and would fill the log');
 		assert.equal((await shown()).overheard, 'nothing');
 		assert.equal((await app.ui.windows()).length, 1);
 	});

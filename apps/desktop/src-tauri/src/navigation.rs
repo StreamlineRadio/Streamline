@@ -21,7 +21,7 @@ pub fn guard<R: Runtime>() -> TauriPlugin<R> {
         .on_navigation(|webview, address| {
             let may_open = is_own_page(address, webview.config().build.dev_url.as_ref())
                 || is_page_of_a_module(address);
-            if !may_open {
+            if !may_open && !is_in_reach_of_a_module(address) {
                 tracing::warn!(
                     webview = webview.label(),
                     scheme = address.scheme(),
@@ -68,6 +68,12 @@ fn is_page_of_a_module(address: &Url) -> bool {
             .strip_prefix('/')
             .and_then(|path| path.strip_suffix('/'))
             .is_some_and(|module_id| !module_id.is_empty() && !module_id.contains('/'))
+}
+
+/// The frame of a module can ask for these as often as it likes, and would fill the log. The policy
+/// of the page (`frame-src`) stops it from asking for any other address.
+fn is_in_reach_of_a_module(address: &Url) -> bool {
+    matches!(address.scheme(), "about" | ui_protocol::SCHEME)
 }
 
 #[cfg(test)]

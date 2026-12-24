@@ -2,15 +2,51 @@ import type { RunningApp } from './app.ts';
 
 export type Rect = { x: number; y: number; width: number; height: number };
 export type Rects = Record<string, Rect>;
+export type Measured = { found: Rects; wrapped: string[] };
 
-/** What may change by itself, and in which way: the text of a state is longer or shorter. What is around it stays. */
+/**
+ * What may change by itself, and in which way: the text of a state is longer or shorter, and the
+ * error of a field is where it comes and goes. What is around it stays.
+ */
 const MAY_CHANGE: Array<{ slot: string; keys: Array<keyof Rect> }> = [
-	{ slot: 'state', keys: ['width'] }
+	{ slot: 'state', keys: ['width'] },
+	{ slot: 'error', keys: ['x', 'y', 'width', 'height'] }
 ];
 
+/**
+ * The longest values a card and the live badge can take: hours past 99, terabytes, 5 digits of
+ * listeners, a count of two digits, and a message much longer than any card is wide. A stream can
+ * not run that long in a test, so while the window is measured they stand in the text of the card,
+ * and the real ones come back after.
+ */
+const GROW = `
+	const message = 'This message is far longer than any card can show. '.repeat(8);
+	for (const line of document.querySelectorAll('li[data-encoder-id] [data-slot="detail"] > p')) {
+		const was = line.lastChild.nodeValue;
+		line.lastChild.nodeValue = message;
+		restore.push(() => (line.lastChild.nodeValue = was));
+	}
+	const biggest = ['100:00:00', '10,000.0 GB', '12345', '12,345.6 s'];
+	for (const row of document.querySelectorAll('li[data-encoder-id] [data-slot="detail"] dl')) {
+		row.querySelectorAll('dd').forEach((value, index) => {
+			const was = value.firstChild.nodeValue;
+			value.firstChild.nodeValue = biggest[index];
+			restore.push(() => (value.firstChild.nodeValue = was));
+		});
+	}
+	const badge = document.querySelector('[data-slot="live-count"] > span');
+	if (badge) {
+		const was = badge.firstChild.nodeValue;
+		badge.firstChild.nodeValue = was.replace(/\\d+/, '16');
+		restore.push(() => (badge.firstChild.nodeValue = was));
+	}
+`;
+
 /** Every element that is not in a slot or a button, and each slot and button itself, by its path, with where it is. */
-const MEASURE = `
+const measureScript = (grow: boolean) => `
 	const scope = arguments[0] ? document.querySelector('[data-window-id="' + arguments[0] + '"]') : document;
+	const restore = [];
+	${grow ? GROW : ''}
 	const rectOf = (element) => {
 		const { x, y, width, height } = element.getBoundingClientRect();
 		return { x, y, width, height };
@@ -35,7 +71,11 @@ const MEASURE = `
 		(arguments[0] ? '[data-dialog-of="' + arguments[0] + '"] ' : '') + '[role="dialog"]'
 	);
 	if (dialog) walkChildren('dialog', dialog);
-	return found;
+	const wrapped = [...scope.querySelectorAll('li[data-encoder-id] [data-slot="detail"]')]
+		.filter((detail) => detail.scrollHeight > detail.clientHeight)
+		.map((detail) => detail.closest('li').dataset.encoderId);
+	restore.forEach((undo) => undo());
+	return { found, wrapped };
 `;
 
 /** Everything in `before` that is not where it was, or not the size it was, apart from what may change. */
@@ -56,8 +96,15 @@ export const moved = (before: Rects, after: Rects): string[] =>
  * Where every part of the encoders window, and of its dialog, is. With several Encoders
  * windows, say which one by its `data-window-id`.
  */
-export const measure = (app: RunningApp, windowId?: string): Promise<Rects> =>
-	app.ui.executeScript<Rects>(MEASURE, windowId);
+export const measure = async (app: RunningApp, windowId?: string): Promise<Rects> =>
+	(await app.ui.executeScript<Measured>(measureScript(false), windowId)).found;
+
+/**
+ * The same, with the longest values in the cards and the live badge: what is where then, and the
+ * cards whose second row wraps to a second line.
+ */
+export const measureGrown = (app: RunningApp, windowId?: string): Promise<Measured> =>
+	app.ui.executeScript<Measured>(measureScript(true), windowId);
 
 /**
  * The live badge of the header, and how far it is from showing in full: it must lie inside the room
@@ -84,8 +131,9 @@ export const liveBadgeCutOff = (app: RunningApp): Promise<string | null> =>
 	`);
 
 /**
- * What is cut off on a card: a button that is not inside it, and a second row that does not fit on
- * its one line (it wraps, and the rest is hidden).
+ * What is cut off on a card: a button that is not inside it, a second row that does not fit on its
+ * one line (it wraps, and the rest is hidden), and a second row that is cut short without its
+ * tooltip having all of it.
  */
 export const cardPartsCutOff = (app: RunningApp): Promise<string[]> =>
 	app.ui.executeScript<string[]>(`
@@ -101,6 +149,12 @@ export const cardPartsCutOff = (app: RunningApp): Promise<string[]> =>
 			}
 			const detail = card.querySelector('[data-slot="detail"]');
 			if (detail.scrollHeight > detail.clientHeight) cut.push(id + ': the second row is on two lines');
+			// What does not fit is read in full in the tooltip of the row.
+			const plain = (text) => text.replace(/[\\s·]/g, '');
+			const line = detail.firstElementChild;
+			if (line.scrollWidth > line.clientWidth + 0.5 && !plain(detail.title).includes(plain(line.textContent))) {
+				cut.push(id + ': the second row is cut off, and its tooltip does not have all of it');
+			}
 		}
 		return cut;
 	`);

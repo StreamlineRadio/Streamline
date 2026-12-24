@@ -19,7 +19,7 @@ const instance = (
 /** The library lies over a part of the encoders window, where its dialogs are. */
 const WINDOWS = [
 	instance('encoders', 'streamline.encoders', { x: 20, y: 20, width: 560, height: 420 }, 1),
-	instance('library', 'library', { x: 420, y: 140, width: 480, height: 420 }, 2)
+	instance('library', 'streamline.library', { x: 420, y: 140, width: 480, height: 420 }, 2)
 ];
 
 interface Focus {

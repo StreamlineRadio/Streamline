@@ -1,3 +1,8 @@
+<script module lang="ts">
+	/** The module id of a Library window in a layout. */
+	export const LIBRARY_MODULE_ID = 'streamline.library';
+</script>
+
 <script lang="ts">
 	import type { ShowToast } from '@streamline/components';
 	import {

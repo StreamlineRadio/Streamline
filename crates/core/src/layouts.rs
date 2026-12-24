@@ -33,7 +33,20 @@ pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const FIRST_RUN_KEY: &str = "layouts.firstRun";
 
 /// The module whose windows are decks, which get a letter as their title.
-pub const DECK_MODULE_ID: &str = "deck";
+pub const DECK_MODULE_ID: &str = "streamline.deck";
+
+/// The module whose windows are libraries.
+pub const LIBRARY_MODULE_ID: &str = "streamline.library";
+
+/// The id a built-in module has now, for the id it had in layouts of older versions. Any other id
+/// is already current.
+fn current_module_id(older_id: &str) -> Option<&'static str> {
+    match older_id {
+        "deck" => Some(DECK_MODULE_ID),
+        "library" => Some(LIBRARY_MODULE_ID),
+        _ => None,
+    }
+}
 
 /// A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which
 /// a JS number holds exactly.
@@ -104,8 +117,8 @@ impl From<streamline_db::Error> for LayoutError {
 impl Layout {
     /// Reads a layout export and gives the layout and every module window a new id, so the copy
     /// can be saved next to the original. Ids of module windows in their settings, such as the
-    /// decks a queue follows, become the new ids. It is inactive, and made now. The caller saves
-    /// it.
+    /// decks a queue follows, become the new ids. An export of an older version gets the module
+    /// ids of now. It is inactive, and made now. The caller saves it.
     pub fn import(json: &str) -> Result<Layout, LayoutError> {
         let mut layout: Layout =
             serde_json::from_str(json).map_err(|err| LayoutError::InvalidJson(err.to_string()))?;
@@ -118,6 +131,9 @@ impl Layout {
         for instance in &mut layout.instances {
             let old_id = mem::replace(&mut instance.id, new_id());
             new_id_by_old_id.insert(old_id, instance.id.clone());
+            if let Some(module_id) = current_module_id(&instance.module_id) {
+                module_id.clone_into(&mut instance.module_id);
+            }
         }
         for instance in &mut layout.instances {
             replace_instance_ids(&mut instance.settings_json, &new_id_by_old_id);
@@ -135,7 +151,7 @@ impl Layout {
         let now = now_millis();
         let places = [
             (DECK_MODULE_ID, 16.0, 16.0, 480.0, 208.0),
-            ("library", 512.0, 16.0, 472.0, 608.0),
+            (LIBRARY_MODULE_ID, 512.0, 16.0, 472.0, 608.0),
             ("streamline.local-output", 16.0, 240.0, 480.0, 168.0),
             ("streamline.encoders", 16.0, 424.0, 480.0, 200.0),
         ];
@@ -804,7 +820,7 @@ mod tests {
             is_active,
             created_at: 1000,
             updated_at: 1000,
-            instances: vec![instance(&format!("{id}-deck"), "deck", "A")],
+            instances: vec![instance(&format!("{id}-deck"), DECK_MODULE_ID, "A")],
         }
     }
 
@@ -814,7 +830,7 @@ mod tests {
         layout.instances = deck_titles
             .iter()
             .enumerate()
-            .map(|(index, title)| instance(&format!("{id}-{index}"), "deck", title))
+            .map(|(index, title)| instance(&format!("{id}-{index}"), DECK_MODULE_ID, title))
             .collect();
         layout
     }
@@ -1040,14 +1056,18 @@ mod tests {
                     updated_at: 1,
                 };
                 layouts::save(conn, &row)?;
-                module_instances::replace(conn, "rival", &[instance("new-deck", "deck", "B")])
+                module_instances::replace(
+                    conn,
+                    "rival",
+                    &[instance("new-deck", DECK_MODULE_ID, "B")],
+                )
             })
             .unwrap();
         let saving = {
             let layouts = layouts.clone();
             std::thread::spawn(move || {
                 let mut other = layout("other", true);
-                other.instances = vec![instance("new-deck", "deck", "C")];
+                other.instances = vec![instance("new-deck", DECK_MODULE_ID, "C")];
                 layouts.save(other)
             })
         };
@@ -1112,7 +1132,7 @@ mod tests {
         assert_eq!(exported["id"], "main");
         assert_eq!(exported["isActive"], false);
         assert_eq!(exported["instances"].as_array().unwrap().len(), 1);
-        assert_eq!(exported["instances"][0]["moduleId"], "deck");
+        assert_eq!(exported["instances"][0]["moduleId"], "streamline.deck");
         assert_eq!(exported["instances"][0]["zIndex"], 1);
         assert_eq!(exported["instances"][0]["settingsJson"], "{}");
     }
@@ -1147,6 +1167,187 @@ mod tests {
         assert_ne!(Layout::import(&json).unwrap().id, imported.id);
     }
 
+    /// An export of the app before the Deck and the Library got an id in `streamline.*`: two
+    /// decks, the Library, the Local Output, the Encoders and a window of a module the app does
+    /// not know.
+    const EXPORT_BEFORE_MODULE_IDS: &str = r#"{
+        "id": "main", "name": "Main", "isActive": true, "createdAt": 1, "updatedAt": 2,
+        "instances": [
+            {"id": "deck-a", "moduleId": "deck", "title": "A", "x": 20.0, "y": 20.0,
+             "width": 420.0, "height": 260.0, "zIndex": 1, "minimized": false,
+             "settingsJson": "{\"tips\":false}"},
+            {"id": "deck-b", "moduleId": "deck", "title": "Jingles", "x": 460.0, "y": 20.0,
+             "width": 420.0, "height": 260.0, "zIndex": 2, "minimized": false,
+             "settingsJson": "{}"},
+            {"id": "library-a", "moduleId": "library", "title": "", "x": 20.0, "y": 300.0,
+             "width": 520.0, "height": 420.0, "zIndex": 3, "minimized": true,
+             "settingsJson": "{\"compact\":true}"},
+            {"id": "output-a", "moduleId": "streamline.local-output", "title": "", "x": 560.0,
+             "y": 300.0, "width": 420.0, "height": 200.0, "zIndex": 4, "minimized": false,
+             "settingsJson": "{}"},
+            {"id": "encoders-a", "moduleId": "streamline.encoders", "title": "", "x": 560.0,
+             "y": 520.0, "width": 520.0, "height": 420.0, "zIndex": 5, "minimized": false,
+             "settingsJson": "{}"},
+            {"id": "plugin-a", "moduleId": "acme.thing", "title": "Plugin", "x": 900.0,
+             "y": 20.0, "width": 300.0, "height": 200.0, "zIndex": 6, "minimized": false,
+             "settingsJson": "{\"keep\":\"me\"}"}
+        ]
+    }"#;
+
+    fn modules_and_titles(layout: &Layout) -> Vec<(&str, &str)> {
+        layout
+            .instances
+            .iter()
+            .map(|instance| (instance.module_id.as_str(), instance.title.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn import_gives_an_export_from_before_the_new_module_ids_the_new_ids() {
+        let imported = Layout::import(EXPORT_BEFORE_MODULE_IDS).unwrap();
+
+        assert_eq!(
+            modules_and_titles(&imported),
+            [
+                ("streamline.deck", "A"),
+                ("streamline.deck", "Jingles"),
+                ("streamline.library", ""),
+                ("streamline.local-output", ""),
+                ("streamline.encoders", ""),
+                ("acme.thing", "Plugin"),
+            ]
+        );
+        let library = &imported.instances[2];
+        assert_eq!(
+            (
+                library.x,
+                library.y,
+                library.width,
+                library.height,
+                library.z_index
+            ),
+            (20.0, 300.0, 520.0, 420.0, 3)
+        );
+        assert!(library.minimized);
+        assert_eq!(library.settings_json, r#"{"compact":true}"#);
+    }
+
+    #[test]
+    fn import_changes_no_module_id_of_an_export_that_has_the_new_ones() {
+        let exported = EXPORT_BEFORE_MODULE_IDS
+            .replace(r#""deck""#, r#""streamline.deck""#)
+            .replace(r#""library""#, r#""streamline.library""#);
+
+        let imported = Layout::import(&exported).unwrap();
+
+        assert_eq!(
+            modules_and_titles(&imported),
+            modules_and_titles(&Layout::import(EXPORT_BEFORE_MODULE_IDS).unwrap())
+        );
+    }
+
+    #[test]
+    fn import_keeps_the_id_of_a_module_that_only_looks_like_the_deck_or_the_library() {
+        let imported = import_instances(
+            ["acme.deck", "deck-plus", "Deck", "library.old", "queue", ""]
+                .map(|module_id| instance("window", module_id, ""))
+                .to_vec(),
+        );
+
+        let module_ids: Vec<_> = imported
+            .iter()
+            .map(|instance| instance.module_id.as_str())
+            .collect();
+        assert_eq!(
+            module_ids,
+            ["acme.deck", "deck-plus", "Deck", "library.old", "queue", ""]
+        );
+    }
+
+    #[test]
+    fn import_changes_only_the_module_id_of_a_layout_that_says_deck_and_library_elsewhere() {
+        let mut original = layout("deck", true);
+        original.name = "deck".to_string();
+        original.instances = vec![
+            with_settings(
+                instance("deck", "deck", "deck"),
+                r#"{"folderId":"library","linkedDeckIds":["deck"]}"#,
+            ),
+            instance("library-a", "library", "library"),
+        ];
+
+        let imported = Layout::import(&serde_json::to_string(&original).unwrap()).unwrap();
+
+        assert_eq!(imported.name, "deck");
+        assert_eq!(
+            modules_and_titles(&imported),
+            [
+                ("streamline.deck", "deck"),
+                ("streamline.library", "library")
+            ]
+        );
+        assert_eq!(
+            settings_of(&imported.instances[0]),
+            json!({ "folderId": "library", "linkedDeckIds": [imported.instances[0].id] })
+        );
+    }
+
+    /// Puts a profile back to how the app before the new module ids left it: Deck and Library
+    /// windows with the old ids, in more than one layout, and the version of the schema before
+    /// the migration that renames them.
+    const PROFILE_BEFORE_MODULE_IDS: &str = "
+        INSERT INTO layouts (id, name, is_active, created_at, updated_at)
+            VALUES ('main', 'Main', 1, 1, 1), ('deck', 'deck', 0, 1, 1);
+        INSERT INTO module_instances (id, layout_id, module_id, title, x, y, width, height, z_index, settings_json)
+            VALUES ('deck-a', 'main', 'deck', '', 20, 20, 420, 260, 1, '{\"tips\":false}'),
+                   ('library-a', 'main', 'library', '', 20, 300, 520, 420, 2, '{\"compact\":true}'),
+                   ('encoders-a', 'main', 'streamline.encoders', '', 560, 300, 520, 420, 3, '{}'),
+                   ('plugin-a', 'main', 'acme.thing', 'Plugin', 900, 20, 300, 200, 4, '{}'),
+                   ('deck', 'deck', 'deck', 'deck', 10, 10, 400, 300, 1, '{}');
+        DELETE FROM refinery_schema_history WHERE version = 6;
+    ";
+
+    #[test]
+    fn a_layout_saved_before_the_new_module_ids_opens_with_them_and_keeps_its_places() {
+        let fixture = running();
+        fixture.run_sql(PROFILE_BEFORE_MODULE_IDS);
+
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+
+        let active = layouts.active().unwrap();
+        assert_eq!(
+            modules_and_titles(&active),
+            [
+                ("streamline.deck", "A"),
+                ("streamline.library", ""),
+                ("streamline.encoders", ""),
+                ("acme.thing", "Plugin"),
+            ]
+        );
+        let library = &active.instances[1];
+        assert_eq!(
+            (
+                library.id.as_str(),
+                library.x,
+                library.y,
+                library.width,
+                library.height
+            ),
+            ("library-a", 20.0, 300.0, 520.0, 420.0)
+        );
+        assert_eq!(library.settings_json, r#"{"compact":true}"#);
+        let other = fixture.stored("deck").unwrap().0;
+        assert_eq!(other[0].module_id, "streamline.deck");
+        assert_eq!(layouts.list().unwrap().len(), 2);
+        assert!(
+            layouts
+                .list()
+                .unwrap()
+                .iter()
+                .any(|layout| layout.name == "deck")
+        );
+    }
+
     fn with_settings(mut instance: ModuleInstance, settings: &str) -> ModuleInstance {
         instance.settings_json = settings.to_string();
         instance
@@ -1170,8 +1371,8 @@ mod tests {
         let layouts = fixture.open(SAVE_DEBOUNCE);
         let mut original = layout("main", true);
         original.instances = vec![
-            instance("deck-a", "deck", "A"),
-            instance("deck-b", "deck", "B"),
+            instance("deck-a", DECK_MODULE_ID, "A"),
+            instance("deck-b", DECK_MODULE_ID, "B"),
             with_settings(
                 instance("queue", "queue", "Queue"),
                 r#"{"linkedDeckIds":["deck-a","deck-b"]}"#,
@@ -1198,8 +1399,8 @@ mod tests {
     #[test]
     fn import_replaces_an_instance_id_wherever_it_sits_in_the_settings() {
         let imported = import_instances(vec![
-            instance("deck-a", "deck", "A"),
-            instance("deck-b", "deck", "B"),
+            instance("deck-a", DECK_MODULE_ID, "A"),
+            instance("deck-b", DECK_MODULE_ID, "B"),
             with_settings(
                 instance("mixer", "mixer", "Mixer"),
                 r#"{"main":"deck-a","groups":[{"members":["deck-b",["deck-a"]]}],"label":"deck-a 2","volume":0.5,"muted":false,"next":null}"#,
@@ -1222,7 +1423,7 @@ mod tests {
     #[test]
     fn import_leaves_a_reference_to_an_id_outside_the_layout_as_it_is() {
         let imported = import_instances(vec![
-            instance("deck-a", "deck", "A"),
+            instance("deck-a", DECK_MODULE_ID, "A"),
             with_settings(
                 instance("queue", "queue", "Queue"),
                 r#"{"linkedDeckIds":["deleted-deck","deck-a"]}"#,
@@ -1238,7 +1439,7 @@ mod tests {
     #[test]
     fn import_leaves_settings_that_are_not_json_as_they_are_and_remaps_the_rest() {
         let imported = import_instances(vec![
-            instance("deck-a", "deck", "A"),
+            instance("deck-a", DECK_MODULE_ID, "A"),
             with_settings(
                 instance("queue", "queue", "Queue"),
                 r#"{"linkedDeckIds": ["deck-a""#,
@@ -1261,7 +1462,7 @@ mod tests {
         let settings = "{ \"volume\": 0.50,\n  \"label\": \"deck-z\" }";
 
         let imported = import_instances(vec![
-            instance("deck-a", "deck", "A"),
+            instance("deck-a", DECK_MODULE_ID, "A"),
             with_settings(instance("mixer", "mixer", "Mixer"), settings),
         ]);
 
@@ -1320,7 +1521,7 @@ mod tests {
             ModuleInstance {
                 x: 99.0,
                 title: "B".to_string(),
-                ..instance("main-deck", "deck", "A")
+                ..instance("main-deck", DECK_MODULE_ID, "A")
             }
         );
         assert_eq!(active.instances[1], instance("other", "queue", "Queue"));
@@ -1712,9 +1913,9 @@ mod tests {
         let layouts = fixture.open(SAVE_DEBOUNCE);
         let mut saved = layout("main", true);
         saved.instances = vec![
-            instance("library", "library", ""),
-            instance("jingles", "library", "A"),
-            instance("deck", "deck", ""),
+            instance("library", LIBRARY_MODULE_ID, ""),
+            instance("jingles", LIBRARY_MODULE_ID, "A"),
+            instance("deck", DECK_MODULE_ID, ""),
         ];
 
         layouts.save(saved).unwrap();
@@ -1783,8 +1984,8 @@ mod tests {
         assert_eq!(
             windows,
             [
-                ("deck", "A"),
-                ("library", ""),
+                ("streamline.deck", "A"),
+                ("streamline.library", ""),
                 ("streamline.local-output", ""),
                 ("streamline.encoders", ""),
             ]

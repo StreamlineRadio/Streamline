@@ -119,7 +119,7 @@ async function connectedStore(
 
 const libraryWindow = (settingsJson = '{}'): ModuleInstance => ({
 	id: 'library-1',
-	moduleId: 'library',
+	moduleId: 'streamline.library',
 	title: 'Library',
 	x: 0,
 	y: 0,

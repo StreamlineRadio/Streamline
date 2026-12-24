@@ -251,7 +251,7 @@ pub(crate) mod tests {
     use serde_json::{Map, Value, json};
     use streamline_audio::backend::Backend;
     use streamline_core::health::Health;
-    use streamline_core::layouts::{LayoutError, ModuleInstance, SAVE_DEBOUNCE};
+    use streamline_core::layouts::{LIBRARY_MODULE_ID, LayoutError, ModuleInstance, SAVE_DEBOUNCE};
     use streamline_core::settings::AudioHost;
     use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
@@ -534,8 +534,8 @@ pub(crate) mod tests {
         let library_id = format!("{id}-library");
         let windows = deck_windows
             .iter()
-            .map(|(id, title)| (*id, "deck", *title))
-            .chain([(library_id.as_str(), "library", "")]);
+            .map(|(id, title)| (*id, DECK_MODULE_ID, *title))
+            .chain([(library_id.as_str(), LIBRARY_MODULE_ID, "")]);
         Layout {
             id: id.to_owned(),
             name: id.to_owned(),

@@ -173,6 +173,19 @@ mod tests {
         "V5__folder_order",
         include_str!("../migrations/V5__folder_order.sql"),
     );
+    const MODULE_IDS: (&str, &str) = (
+        "V6__module_ids",
+        include_str!("../migrations/V6__module_ids.sql"),
+    );
+    const BEFORE_V6: [(&str, &str); 5] = [SCHEMA, ANALYSIS, ENCODER_TLS, FOLDERS, FOLDER_ORDER];
+    const WITH_V6: [(&str, &str); 6] = [
+        SCHEMA,
+        ANALYSIS,
+        ENCODER_TLS,
+        FOLDERS,
+        FOLDER_ORDER,
+        MODULE_IDS,
+    ];
 
     fn versions(conn: &Connection) -> Vec<i32> {
         conn.prepare("SELECT version FROM refinery_schema_history ORDER BY version")
@@ -488,5 +501,209 @@ mod tests {
 
         assert_eq!(versions(&conn), [1, 2, 4, 5]);
         assert_eq!(level(&conn, None), Vec::<String>::new());
+    }
+
+    fn insert_window(
+        conn: &Connection,
+        id: &str,
+        layout_id: &str,
+        module_id: &str,
+        settings: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO module_instances (id, layout_id, module_id, title, settings_json)
+             VALUES (?1, ?2, ?3, ?1, ?4)",
+            [id, layout_id, module_id, settings],
+        )
+        .unwrap();
+    }
+
+    fn module_ids(conn: &Connection) -> Vec<(String, String)> {
+        conn.prepare("SELECT id, module_id FROM module_instances ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn settings(conn: &Connection) -> Vec<(String, String)> {
+        conn.prepare("SELECT key, value FROM settings ORDER BY key")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|(first, second)| (first.to_string(), second.to_string()))
+            .collect()
+    }
+
+    /// What the app before V6 saved: windows of the four built-in modules and of one it doesn't
+    /// know, and the texts "deck" and "library" in places that are no module id.
+    fn a_db_from_before_v6(path: &Path) -> Connection {
+        let mut conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run(&mut conn, runner(&BEFORE_V6)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO layouts (id, name, is_active, created_at, updated_at)
+                 VALUES ('main', 'Main', 1, 1, 1), ('deck', 'deck', 0, 1, 1), ('library', 'library', 0, 1, 1);
+             INSERT INTO folders (id, parent_id, name, name_key, created_at)
+                 VALUES ('deck', NULL, 'deck', 'deck', 0), ('library', NULL, 'library', 'library', 0);",
+        )
+        .unwrap();
+        for (id, layout_id, module_id, settings) in [
+            ("deck-a", "main", "deck", r#"{"tips":false}"#),
+            (
+                "library-a",
+                "main",
+                "library",
+                r#"{"compact":true,"folderId":"library"}"#,
+            ),
+            ("output-a", "main", "streamline.local-output", "{}"),
+            ("encoders-a", "main", "streamline.encoders", "{}"),
+            ("plugin-a", "main", "acme.thing", r#"{"deck":"deck"}"#),
+            ("acme-deck", "main", "acme.deck", "{}"),
+            ("deck", "deck", "deck", r#"{"linkedDeckIds":["deck"]}"#),
+            ("library", "library", "library", "{}"),
+        ] {
+            insert_window(&conn, id, layout_id, module_id, settings);
+        }
+        for (key, value) in [
+            ("layouts.firstRun", "1"),
+            ("library.askBeforeRemovingFromFolder", "false"),
+            ("windowDefaults.deck", r#"{"tips":false}"#),
+            ("windowDefaults.library", r#"{"compact":false}"#),
+            (
+                "windowDefaults.streamline.encoders",
+                r#"{"showMeters":false}"#,
+            ),
+            ("windowDefaults.acme.thing", r#"{"deck":"deck"}"#),
+            ("windowDefaults.acme.deck", "{}"),
+        ] {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                [key, value],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn v6_gives_the_deck_and_library_windows_their_new_module_ids_and_nothing_else_changes() {
+        let (_dir, path) = temp_db();
+        let mut conn = a_db_from_before_v6(&path);
+        let windows_before = module_ids(&conn);
+        assert_eq!(windows_before.len(), 8);
+
+        let backup_path = run(&mut conn, runner(&WITH_V6)).unwrap();
+
+        assert!(backup_path.is_some());
+        assert_eq!(versions(&conn), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            module_ids(&conn),
+            pairs(&[
+                ("acme-deck", "acme.deck"),
+                ("deck", "streamline.deck"),
+                ("deck-a", "streamline.deck"),
+                ("encoders-a", "streamline.encoders"),
+                ("library", "streamline.library"),
+                ("library-a", "streamline.library"),
+                ("output-a", "streamline.local-output"),
+                ("plugin-a", "acme.thing"),
+            ])
+        );
+        let layout_names: Vec<String> = conn
+            .prepare("SELECT name FROM layouts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(layout_names, ["deck", "library", "Main"]);
+        let folder_names: Vec<String> = conn
+            .prepare("SELECT name FROM folders WHERE id != 'all-media' ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(folder_names, ["deck", "library"]);
+        let texts: Vec<(String, String, String)> = conn
+            .prepare("SELECT id, title, settings_json FROM module_instances ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            texts[0],
+            ("acme-deck".into(), "acme-deck".into(), "{}".into())
+        );
+        assert_eq!(
+            texts[1],
+            (
+                "deck".into(),
+                "deck".into(),
+                r#"{"linkedDeckIds":["deck"]}"#.into()
+            )
+        );
+        assert_eq!(
+            texts[5],
+            (
+                "library-a".into(),
+                "library-a".into(),
+                r#"{"compact":true,"folderId":"library"}"#.into()
+            )
+        );
+        assert_eq!(
+            texts[7],
+            (
+                "plugin-a".into(),
+                "plugin-a".into(),
+                r#"{"deck":"deck"}"#.into()
+            )
+        );
+    }
+
+    #[test]
+    fn v6_moves_the_window_defaults_of_deck_and_library_to_the_new_module_ids() {
+        let (_dir, path) = temp_db();
+        let mut conn = a_db_from_before_v6(&path);
+
+        run(&mut conn, runner(&WITH_V6)).unwrap();
+
+        assert_eq!(
+            settings(&conn),
+            pairs(&[
+                ("layouts.firstRun", "1"),
+                ("library.askBeforeRemovingFromFolder", "false"),
+                ("windowDefaults.acme.deck", "{}"),
+                ("windowDefaults.acme.thing", r#"{"deck":"deck"}"#),
+                ("windowDefaults.streamline.deck", r#"{"tips":false}"#),
+                (
+                    "windowDefaults.streamline.encoders",
+                    r#"{"showMeters":false}"#
+                ),
+                ("windowDefaults.streamline.library", r#"{"compact":false}"#),
+            ])
+        );
+    }
+
+    #[test]
+    fn v6_runs_on_a_db_without_windows_or_defaults() {
+        let (_dir, path) = temp_db();
+        let mut conn = Connection::open(&path).unwrap();
+        run(&mut conn, runner(&BEFORE_V6)).unwrap();
+
+        run(&mut conn, runner(&WITH_V6)).unwrap();
+
+        assert_eq!(versions(&conn), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(module_ids(&conn), pairs(&[]));
+        assert_eq!(settings(&conn), pairs(&[]));
     }
 }

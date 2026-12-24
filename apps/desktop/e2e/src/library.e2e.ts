@@ -29,10 +29,10 @@ const ARROW_LEFT = '\uE012';
 const ARROW_RIGHT = '\uE014';
 const ALL_MEDIA = 'all-media';
 
-const moduleWindow = (moduleId: string, x: number, zIndex: number) => ({
-	id: `${moduleId}-a`,
-	moduleId,
-	title: moduleId,
+const moduleWindow = (name: string, x: number, zIndex: number) => ({
+	id: `${name}-a`,
+	moduleId: `streamline.${name}`,
+	title: name,
 	x,
 	y: 20,
 	width: 380,

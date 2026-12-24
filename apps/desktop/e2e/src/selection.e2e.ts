@@ -14,10 +14,17 @@ const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null' };
 const ALL_MEDIA = 'all-media';
 const SONG_NAMES = ['Alpha', 'Bravo', 'Charlie'];
 
-const moduleWindow = (moduleId: string, x: number, y: number, height: number, zIndex: number) => ({
-	id: `${moduleId}-a`,
+const moduleWindow = (
+	id: string,
+	moduleId: string,
+	x: number,
+	y: number,
+	height: number,
+	zIndex: number
+) => ({
+	id,
 	moduleId,
-	title: moduleId,
+	title: id,
 	x,
 	y,
 	width: 380,
@@ -124,9 +131,9 @@ describe('selecting text in the app', () => {
 						createdAt: 0,
 						updatedAt: 0,
 						instances: [
-							moduleWindow('library', 20, 20, 420, 1),
-							moduleWindow('deck', 420, 20, 200, 2),
-							moduleWindow('streamline.encoders', 420, 240, 200, 3)
+							moduleWindow('library-a', 'streamline.library', 20, 20, 420, 1),
+							moduleWindow('deck-a', 'streamline.deck', 420, 20, 200, 2),
+							moduleWindow('streamline.encoders-a', 'streamline.encoders', 420, 240, 200, 3)
 						]
 					}
 				}

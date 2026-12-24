@@ -24,3 +24,6 @@ if (!Element.prototype.animate) {
 		}) as unknown as Animation;
 }
 Element.prototype.getAnimations ??= () => [];
+
+// jsdom has no layout, so there is nothing to scroll.
+Element.prototype.scrollIntoView ??= () => {};

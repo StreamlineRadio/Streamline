@@ -2,7 +2,6 @@
 //! pickers. They never run on the main thread. The calls that can block (the file manager, the
 //! OS lookups) go to the blocking pool, so they never hold up a worker of the shared runtime.
 
-use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -58,20 +57,35 @@ fn report_open(toasts: &Toasts, failed: Toast, opened: Result<(), String>) -> Re
 }
 
 async fn open_web_url(url: Url) -> Result<(), String> {
-    blocking(move || open_in_default_program(url.as_str())).await?
+    blocking(move || open_link(&url)).await?
 }
 
+/// A web link in the default browser. A link is not a path: the opener's `open_path` asks for the
+/// metadata of the file first, so it has its own function here.
+///
 /// On Linux the program that opens it does not get the variable the app set for its own web view
 /// (see `graphics`).
 #[cfg(target_os = "linux")]
-fn open_in_default_program(target: impl AsRef<OsStr>) -> Result<(), String> {
-    crate::graphics::open(target).map_err(|err| err.to_string())
+fn open_link(url: &Url) -> Result<(), String> {
+    crate::graphics::open(url.as_str()).map_err(|err| err.to_string())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_in_default_program(target: impl AsRef<OsStr>) -> Result<(), String> {
-    tauri_plugin_opener::open_path(Path::new(target.as_ref()), None::<&str>)
-        .map_err(|err| err.to_string())
+fn open_link(url: &Url) -> Result<(), String> {
+    tauri_plugin_opener::open_url(url.as_str(), None::<&str>).map_err(|err| err.to_string())
+}
+
+/// A folder in the default file manager. It has to be there, on every platform, so a missing one
+/// is an error and not a file manager that shows an error of its own.
+#[cfg(target_os = "linux")]
+fn open_folder(path: &Path) -> Result<(), String> {
+    path.metadata().map_err(|err| err.to_string())?;
+    crate::graphics::open(path).map_err(|err| err.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_folder(path: &Path) -> Result<(), String> {
+    tauri_plugin_opener::open_path(path, None::<&str>).map_err(|err| err.to_string())
 }
 
 /// Shows a file or folder in the system file manager.
@@ -93,7 +107,7 @@ pub async fn open_logs_folder(
 ) -> Result<(), String> {
     let logs = paths.logs();
     let opened = blocking(move || {
-        open_in_default_program(&logs)
+        open_folder(&logs)
             .map_err(|err| format!("cannot open the logs folder {}: {err}", logs.display()))
     })
     .await?;
@@ -382,6 +396,16 @@ mod tests {
 
         let open = open_toasts(&store);
         assert_eq!(open[0]["messageKey"], "help_open_logs_failed");
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("logs");
+
+        let opened = open_folder(&missing);
+
+        assert!(opened.is_err(), "{opened:?}");
     }
 
     #[test]

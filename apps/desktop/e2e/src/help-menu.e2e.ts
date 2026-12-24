@@ -198,4 +198,25 @@ describe('the Help menu of the real app', () => {
 			assert.deepEqual(await opened(), openedBefore);
 		}
 	);
+
+	it(
+		'warns in a message, and asks no launcher, when the logs folder is not there',
+		OPENER_ON_LINUX_ONLY,
+		async () => {
+			const openedBefore = await opened();
+			await rm(path.join(app.dataDir, 'logs'), { recursive: true, force: true });
+
+			await openMenu();
+			await app.ui.click('[data-testid="menu-help-logs"]');
+
+			await waitUntil('the warning about the folder', async () =>
+				(
+					await app.ui.executeScript<string>(
+						`return document.querySelector('[role="alert"]')?.textContent ?? ''`
+					)
+				).includes("Couldn't open the logs folder in your file manager.")
+			);
+			assert.deepEqual(await opened(), openedBefore);
+		}
+	);
 });

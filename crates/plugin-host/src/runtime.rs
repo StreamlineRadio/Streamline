@@ -214,11 +214,13 @@ impl ModuleRuntime {
     pub async fn instantiate(&self, logic: &Logic) -> Result<Instance, CallError> {
         let (calls, queue) = async_mpsc::channel(QUEUE_CAPACITY);
         let (started, has_started) = oneshot::channel();
+        let (running, ended) = watch::channel(());
         let task = self
             .tasks
-            .spawn(run(logic.clone(), self.limits, started, queue));
+            .spawn(run(logic.clone(), self.limits, started, queue, running));
         let instance = Instance {
             calls,
+            ended,
             task: task.abort_handle(),
             refused_calls: Arc::clone(&self.refused_calls),
         };
@@ -272,6 +274,8 @@ fn start_ticker(engine: Engine) -> mpsc::Sender<()> {
 /// and calls that wait get [`CallError::Unavailable`].
 pub struct Instance {
     calls: async_mpsc::Sender<Call>,
+    /// Changes when the task has ended.
+    ended: watch::Receiver<()>,
     task: AbortHandle,
     refused_calls: Arc<AtomicU64>,
 }
@@ -280,7 +284,7 @@ struct Call {
     interface: String,
     function: String,
     arguments: Vec<Val>,
-    reply: oneshot::Sender<Result<Option<Val>, CallError>>,
+    reply: oneshot::Sender<Answer>,
 }
 
 impl Instance {
@@ -294,7 +298,7 @@ impl Instance {
         interface: &str,
         function: &str,
         arguments: Vec<Val>,
-    ) -> impl Future<Output = Result<Option<Val>, CallError>> + Send + use<> {
+    ) -> impl Future<Output = Answer> + Send + use<> {
         let (reply, answer) = oneshot::channel();
         let queued = self
             .calls
@@ -311,9 +315,10 @@ impl Instance {
                 }
                 TrySendError::Closed(_) => CallError::Unavailable,
             });
+        let ended = self.ended.clone();
         async move {
             queued?;
-            answer.await.unwrap_or(Err(CallError::Unavailable))
+            answer_of(answer, ended).await
         }
     }
 
@@ -329,12 +334,29 @@ impl Drop for Instance {
     }
 }
 
+type Answer = Result<Option<Val>, CallError>;
+
+/// Waits for the answer of a call, and not longer than its instance lives. A call that went into
+/// the queue just after a crash stays there, and its answer never comes.
+async fn answer_of(
+    mut answer: oneshot::Receiver<Answer>,
+    mut ended: watch::Receiver<()>,
+) -> Answer {
+    tokio::select! {
+        biased;
+        answer = &mut answer => answer.unwrap_or(Err(CallError::Unavailable)),
+        // The answer of the call that crashed comes just before the end.
+        _ = ended.changed() => answer.try_recv().unwrap_or(Err(CallError::Unavailable)),
+    }
+}
+
 /// The task of an instance.
 async fn run(
     logic: Logic,
     limits: Limits,
     started: oneshot::Sender<Result<(), CallError>>,
     mut queue: async_mpsc::Receiver<Call>,
+    _running: watch::Sender<()>,
 ) {
     let mut guest = match Guest::start(&logic, limits).await {
         Ok(guest) => guest,
@@ -439,4 +461,49 @@ fn store_limits(memory_bytes: usize) -> StoreLimits {
         .table_elements(TABLE_ELEMENTS)
         .instances(PARTS)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use streamline_test_module::{COMMANDS, GATE, WASM};
+
+    /// A call takes its place in the queue first and then goes in. An instance can crash in
+    /// between, and then nobody takes the call out anymore.
+    #[test]
+    fn a_call_that_is_too_late_for_a_crashed_instance_gets_an_answer() {
+        let waiting = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        waiting.block_on(async {
+            let runtime = ModuleRuntime::start(Limits::default());
+            let host_functions = |linker: &mut Linker<InstanceState>| {
+                let mut gate = linker.instance(GATE)?;
+                gate.func_wrap("wait", |_, ()| Ok(()))?;
+                gate.func_wrap("who-am-i", |_, ()| Ok((String::new(),)))
+            };
+            let id = "com.alice.jingles".parse().unwrap();
+            let logic = runtime.load(id, WASM, host_functions).await.unwrap();
+            let instance = runtime.instantiate(&logic).await.unwrap();
+            let place = instance.calls.try_reserve().unwrap();
+            instance.call(COMMANDS, "trap", vec![]).await.unwrap_err();
+            let (reply, answer) = oneshot::channel();
+
+            place.send(Call {
+                interface: COMMANDS.to_owned(),
+                function: "count".to_owned(),
+                arguments: vec![],
+                reply,
+            });
+
+            let answer = answer_of(answer, instance.ended.clone());
+            let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+            assert_eq!(
+                answer.expect("it waits forever").unwrap_err(),
+                CallError::Unavailable
+            );
+        });
+    }
 }

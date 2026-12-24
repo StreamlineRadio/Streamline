@@ -419,6 +419,25 @@ fn a_crashed_instance_answers_nobody_anymore() {
 }
 
 #[test]
+fn every_call_during_a_crash_gets_an_answer() {
+    let host = Host::new(NO_LIMITS);
+    for _ in 0..200 {
+        let instance = host.instance();
+        let crash = instance.call(COMMANDS, "trap", vec![]);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while instance.is_available() {
+                        let _ = count(&instance);
+                    }
+                });
+            }
+        });
+        trap_text(within_time(crash));
+    }
+}
+
+#[test]
 fn hung_modules_dont_hold_up_the_others() {
     let host = Host::new(NO_LIMITS);
     let (hung, hung_too, other) = (host.instance(), host.instance(), host.instance());

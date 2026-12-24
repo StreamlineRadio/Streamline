@@ -12,11 +12,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  # The tests only need the file and line of a panic, so the debug build of the app skips the rest of the debug info.
-  # That builds and links faster and makes the cache smaller.
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
-
 jobs:
   # tauri-driver has no macOS WebDriver to talk to. The Windows runner has WebView2 but needs a matching msedgedriver,
   # which this job doesn't set up yet.

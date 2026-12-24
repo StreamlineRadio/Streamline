@@ -5,12 +5,13 @@ use std::io;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use streamline_audio::playhead::DECK_INTERFACE;
 use streamline_core::layouts::{DECK_MODULE_ID, Layout, Layouts, deck_letter};
 use streamline_media::{Deck, DeckOutput};
 use tokio::runtime::Handle;
 
 use crate::audio::{AudioEngine, EnginePlayer};
-use crate::deck::{DeckControl, DeckError, DeckShared, DeckSongs, LoadRequest};
+use crate::deck::{self, DeckControl, DeckError, DeckShared, DeckSongs, LoadRequest};
 
 /// The letters from A to Z.
 const ALPHABET: usize = 26;
@@ -23,10 +24,18 @@ pub struct Decks {
     layouts: Layouts,
     runtime: Handle,
     new_deck: NewDeck,
-    /// Held for all of `follow` and `stop`, so they run one at a time. True once the app quits.
-    stopped: Mutex<bool>,
+    /// Held for all of `follow` and `stop`, so they run one at a time.
+    following: Mutex<Following>,
     /// The decks in the engine, in the order the Library picks from.
     open: Mutex<Vec<OpenDeck>>,
+}
+
+#[derive(Default)]
+struct Following {
+    /// True once the app quits.
+    stopped: bool,
+    /// The ids of the Deck windows whose deck couldn't start. The store says so.
+    not_started: Vec<String>,
 }
 
 struct OpenDeck {
@@ -57,7 +66,7 @@ impl Decks {
             layouts,
             runtime,
             new_deck: Box::new(new_deck),
-            stopped: Mutex::new(false),
+            following: Mutex::new(Following::default()),
             open: Mutex::new(Vec::new()),
         }
     }
@@ -102,13 +111,21 @@ impl Decks {
     /// Gives every Deck window of the active layout a deck: the decks of the windows that stay play
     /// on, a window that comes gets a new, empty one, and the deck of one that left stops with a
     /// ramp of 5 ms, so it doesn't click. Blocks for a block or two, longer when the engine stalls
-    /// or a device opens, so it runs off the async threads.
+    /// or a device opens, so it runs off the async threads. A deck that can't start says so in its
+    /// window, and gets another try at the next change of the layout.
     pub fn follow(&self) {
-        let stopped = lock(&self.stopped);
-        if *stopped {
+        let mut following = lock(&self.following);
+        if following.stopped {
             return;
         }
         let windows = deck_windows(self.layouts.active());
+        following.not_started.retain(|window_id| {
+            let stays = windows.iter().any(|window| window.id == *window_id);
+            if !stays {
+                self.shared.store.remove(window_id, DECK_INTERFACE);
+            }
+            stays
+        });
         // New commands for a deck that leaves find no deck from here on.
         let (leaving, missing) = {
             let mut open = lock(&self.open);
@@ -131,10 +148,18 @@ impl Decks {
             *open = staying;
             (leaving, missing)
         };
-        let added: Vec<OpenDeck> = missing
-            .into_iter()
-            .filter_map(|window| self.open_deck(window))
-            .collect();
+        let mut added = Vec::new();
+        for window in missing {
+            following.not_started.retain(|id| *id != window.id);
+            match self.open_deck(window) {
+                Ok(deck) => added.push(deck),
+                Err(err) => {
+                    tracing::error!(?err, deck = window.title, "the deck did not start");
+                    deck::publish_start_failed(&self.shared.store, &window.id);
+                    following.not_started.push(window.id.clone());
+                }
+            }
+        }
         if leaving.is_empty() && added.is_empty() {
             return;
         }
@@ -159,17 +184,15 @@ impl Decks {
 
     /// Stops every deck, at quit. No deck starts after it.
     pub fn stop(&self) {
-        let mut stopped = lock(&self.stopped);
-        *stopped = true;
+        let mut following = lock(&self.following);
+        following.stopped = true;
         for deck in mem::take(&mut *lock(&self.open)) {
             deck.control.stop();
         }
     }
 
-    fn open_deck(&self, window: &DeckWindow) -> Option<OpenDeck> {
-        let media_deck = (self.new_deck)()
-            .inspect_err(|err| tracing::error!(?err, deck = window.title, "the deck did not start"))
-            .ok()?;
+    fn open_deck(&self, window: &DeckWindow) -> io::Result<OpenDeck> {
+        let media_deck = (self.new_deck)()?;
         let control = Arc::new(DeckControl::new(
             Arc::clone(&self.shared),
             &window.id,
@@ -177,7 +200,7 @@ impl Decks {
             media_deck,
         ));
         let player = self.audio_engine.new_player(&window.id, control.player());
-        Some(OpenDeck {
+        Ok(OpenDeck {
             window_id: window.id.clone(),
             title: window.title.clone(),
             control,
@@ -227,7 +250,6 @@ pub(crate) mod tests {
 
     use serde_json::{Map, Value, json};
     use streamline_audio::backend::Backend;
-    use streamline_audio::playhead::DECK_INTERFACE;
     use streamline_core::health::Health;
     use streamline_core::layouts::{LayoutError, ModuleInstance, SAVE_DEBOUNCE};
     use streamline_core::settings::AudioHost;
@@ -235,6 +257,7 @@ pub(crate) mod tests {
     use streamline_core::toasts::{self, Toasts};
     use streamline_db::Writer;
     use streamline_media::{Clock, ReadGate};
+    use tokio::sync::oneshot::{self, error::RecvError};
 
     use super::*;
     use crate::audio;
@@ -741,11 +764,50 @@ pub(crate) mod tests {
             .unwrap();
 
         assert_eq!(rig.decks.deck("deck-b").err(), Some(DeckError::NoDeck));
-        assert!(rig.state("deck-b").is_empty());
+        assert_eq!(rig.state("deck-b")["startFailed"], true);
         for instance in ["deck-a", "deck-c"] {
             rig.drop_file(instance, &fixture("wav.wav"), false).unwrap();
-            rig.wait_until_loaded(instance, "wav");
+            let state = rig.wait_until_loaded(instance, "wav");
+            assert_eq!(state["startFailed"], false);
         }
+    }
+
+    /// Decks A and B, where the threads with these numbers, counted from 0, don't start.
+    fn rig_without_threads(refused: &'static [u32]) -> Rig {
+        let read_gate = Arc::new(ReadGate::new());
+        let starts = AtomicU32::new(0);
+        let rig = Rig::with_new_deck(move || {
+            match refused.contains(&starts.fetch_add(1, Ordering::Relaxed)) {
+                true => Err(io::Error::other("no thread")),
+                false => Deck::new(Arc::clone(&read_gate)),
+            }
+        });
+        rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+        rig
+    }
+
+    #[test]
+    fn a_deck_that_did_not_start_is_tried_again_when_the_layout_changes() {
+        let rig = rig_without_threads(&[1, 2]);
+        assert_eq!(rig.state("deck-b")["startFailed"], true);
+
+        rig.save(&[("deck-a", "A"), ("deck-b", "Jingles")]).unwrap();
+        assert_eq!(rig.state("deck-b")["startFailed"], true);
+        rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+
+        rig.drop_file("deck-b", &fixture("wav.wav"), false).unwrap();
+        let state = rig.wait_until_loaded("deck-b", "wav");
+        assert_eq!(state["startFailed"], false);
+    }
+
+    #[test]
+    fn a_window_whose_deck_did_not_start_leaves_nothing_in_the_store() {
+        let rig = rig_without_threads(&[1]);
+        assert_eq!(rig.state("deck-b")["startFailed"], true);
+
+        rig.save(&[("deck-a", "A")]).unwrap();
+
+        assert!(rig.state("deck-b").is_empty(), "{:?}", rig.state("deck-b"));
     }
 
     mod the_library {
@@ -779,6 +841,63 @@ pub(crate) mod tests {
 
             rig.wait_until_loaded("deck-a", "three");
             rig.wait_until_loaded("deck-b", "two");
+        }
+
+        /// What the watcher of a load gets: `Ok` when its deck went away first.
+        fn deck_gone(rig: &Rig, watcher: oneshot::Receiver<()>) -> Result<(), RecvError> {
+            let answer = async { tokio::time::timeout(WAIT, watcher).await };
+            rig.runtime.block_on(answer).expect("timed out")
+        }
+
+        #[test]
+        fn hears_that_the_deck_went_away_while_the_song_was_looked_up() {
+            let rig = Rig::new();
+            rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+            let song = rig.add_song(&fixture("wav.wav"), "Song");
+            let request = rig.decks.ask_for_library().unwrap();
+            let watcher = request.watch_deck();
+
+            rig.save(&[("deck-b", "B")]).unwrap();
+            request.load_song(&song).unwrap();
+
+            assert_eq!(deck_gone(&rig, watcher), Ok(()));
+            assert!(rig.state("deck-a").is_empty());
+            // The song doesn't go to the deck that is free.
+            assert_eq!(rig.state("deck-b")["currentSong"], Value::Null);
+            assert!(rig.decks.deck("deck-b").unwrap().is_empty());
+        }
+
+        #[test]
+        fn hears_that_the_deck_went_away_right_after_it_was_picked() {
+            let rig = Rig::new();
+            rig.save(&[("deck-a", "A")]).unwrap();
+            let request = rig.decks.ask_for_library().unwrap();
+
+            rig.save(&[]).unwrap();
+
+            assert_eq!(deck_gone(&rig, request.watch_deck()), Ok(()));
+        }
+
+        #[test]
+        fn hears_nothing_of_a_deck_that_loaded_failed_or_got_a_newer_song() {
+            let rig = Rig::new();
+            rig.save(&[("deck-a", "A")]).unwrap();
+            let load = |path: &Path| {
+                let song = rig.add_song(path, "Song");
+                let request = rig.decks.ask_for_library().unwrap();
+                let watcher = request.watch_deck();
+                request.load_song(&song).unwrap();
+                watcher
+            };
+
+            assert!(deck_gone(&rig, load(&fixture("wav.wav"))).is_err());
+            assert!(deck_gone(&rig, load(Path::new("/music/gone.wav"))).is_err());
+            let older = rig.decks.ask_for_library().unwrap();
+            let older_watcher = older.watch_deck();
+            assert!(deck_gone(&rig, load(&fixture("opus.opus"))).is_err());
+            assert!(deck_gone(&rig, older_watcher).is_err());
+
+            rig.save(&[]).unwrap();
         }
 
         #[test]

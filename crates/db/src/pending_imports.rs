@@ -7,6 +7,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::Error;
+use crate::folder_entries::MovedEntry;
 
 /// What the user chose for a picked folder whose name a folder in the target already has.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,21 +168,111 @@ pub fn spot_position(conn: &Connection, import: &PendingImport) -> Result<i64, E
     crate::folder_entries::count(conn, &import.target_folder_id)
 }
 
+/// Where an import into a folder goes on in its list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportSpot {
+    pub(crate) import_id: i64,
+    before_entry_id: Option<i64>,
+    last_entry_id: Option<i64>,
+}
+
+/// The spots of the imports into this folder.
+pub fn spots(conn: &Connection, target_folder_id: &str) -> Result<Vec<ImportSpot>, Error> {
+    let spots = conn
+        .prepare(
+            "SELECT id, before_entry_id, last_entry_id FROM pending_imports
+             WHERE target_folder_id = ?1",
+        )?
+        .query_map([target_folder_id], |row| {
+            Ok(ImportSpot {
+                import_id: row.get("id")?,
+                before_entry_id: row.get("before_entry_id")?,
+                last_entry_id: row.get("last_entry_id")?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(spots)
+}
+
+/// The imports that went on in another folder when theirs merged into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowedImports {
+    /// The imports into the folder, with the spots they had there.
+    pub(crate) target_of: Vec<ImportSpot>,
+    /// The folders on disk that had become the folder, each with its import.
+    pub(crate) made_from: Vec<(i64, String)>,
+}
+
 /// Points the imports into `from_folder_id`, and the folders on disk that became it, at
-/// `to_folder_id`, for a merge that is about to delete `from_folder_id`.
+/// `to_folder_id`, for a merge that is about to delete `from_folder_id`. `spots` are its [`spots`]
+/// from before its entries moved, and each goes along with its entry in `moved`. Returns what it
+/// pointed there, for [`follow_back`].
 pub fn follow_merge(
     conn: &Connection,
     from_folder_id: &str,
     to_folder_id: &str,
+    spots: Vec<ImportSpot>,
+    moved: &[MovedEntry],
+) -> Result<FollowedImports, Error> {
+    let moved_to = |entry_id: Option<i64>| {
+        let entry = moved.iter().find(|entry| Some(entry.before) == entry_id)?;
+        Some(entry.after)
+    };
+    for spot in &spots {
+        conn.execute(
+            "UPDATE pending_imports
+             SET target_folder_id = ?2, before_entry_id = ?3, last_entry_id = ?4 WHERE id = ?1",
+            params![
+                spot.import_id,
+                to_folder_id,
+                moved_to(spot.before_entry_id),
+                moved_to(spot.last_entry_id)
+            ],
+        )?;
+    }
+    let made_from = conn
+        .prepare(
+            "UPDATE pending_import_folders SET folder_id = ?2 WHERE folder_id = ?1
+             RETURNING import_id, disk_path",
+        )?
+        .query_map(params![from_folder_id, to_folder_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(FollowedImports {
+        target_of: spots,
+        made_from,
+    })
+}
+
+/// Points what [`follow_merge`] took along back at `folder_id`, once that has its entries back, for a
+/// merge that is undone. An import that is gone is skipped, and so is an entry of a spot.
+pub fn follow_back(
+    conn: &Connection,
+    imports: &FollowedImports,
+    folder_id: &str,
 ) -> Result<(), Error> {
-    conn.execute(
-        "UPDATE pending_imports SET target_folder_id = ?2 WHERE target_folder_id = ?1",
-        params![from_folder_id, to_folder_id],
-    )?;
-    conn.execute(
-        "UPDATE pending_import_folders SET folder_id = ?2 WHERE folder_id = ?1",
-        params![from_folder_id, to_folder_id],
-    )?;
+    for spot in &imports.target_of {
+        conn.execute(
+            "UPDATE pending_imports SET target_folder_id = ?2,
+                 before_entry_id = (SELECT id FROM folder_entries WHERE id = ?3),
+                 last_entry_id = (SELECT id FROM folder_entries WHERE id = ?4)
+             WHERE id = ?1",
+            params![
+                spot.import_id,
+                folder_id,
+                spot.before_entry_id,
+                spot.last_entry_id
+            ],
+        )?;
+    }
+    for (import_id, disk_path) in &imports.made_from {
+        conn.execute(
+            "UPDATE pending_import_folders SET folder_id = ?3
+             WHERE import_id = ?1 AND disk_path = ?2",
+            params![import_id, disk_path, folder_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -540,7 +631,8 @@ mod tests {
         set_imported_folder(&conn, into_other, "/disk/old", "old").unwrap();
         set_imported_folder(&conn, into_other, "/disk/other", "other").unwrap();
 
-        follow_merge(&conn, "old", "merged").unwrap();
+        let spots = spots(&conn, "old").unwrap();
+        follow_merge(&conn, "old", "merged", spots, &[]).unwrap();
         crate::folders::delete(&conn, "old").unwrap();
 
         assert_eq!(

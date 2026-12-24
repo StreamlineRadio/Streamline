@@ -59,6 +59,7 @@
 	"library_nothing_found": "There are no songs in what you added.",
 	"library_load_playing": "Every deck is playing, so none of them will load another song. Pause a song or fade it out first.",
 	"library_load_no_deck": "There is no deck in this layout, so no song can load.",
+	"library_load_deck_gone": "The deck went away before {title} was in it, so the song didn't load.",
 	"library_load_no_engine": "There is no audio engine, so the deck can't load a song.",
 	"library_load_unknown_song": "{title} is no longer in the library.",
 	"library_load_failed": "Couldn't load {title}.",
@@ -85,6 +86,7 @@
 	"library_undo": "Undo",
 	"library_undo_title": "Put the list back in the order it had before the sort or shuffle",
 	"library_undo_folders_title": "Put the folders back in the order they had before the sort",
+	"library_undo_folder_move_title": "Put the folder back where it was",
 	"library_sort_folders": "Sort folders by name",
 	"library_sort_subfolders": "Sort subfolders by name",
 	"library_sort_folders_failed": "Couldn't sort the folders.",
@@ -153,15 +155,37 @@
 	"library_name_taken": "A folder named \"{name}\" is already there.",
 	"library_name_of_all_media": "\"All media\" is the name of the list with every song.",
 	"library_merge_note": "Merging can't be undone.",
+	"library_merge_move_note": "You can split them again with Undo.",
 	"library_merge": "Merge",
 	"library_for_the_others": "Do this for the others too",
 	"library_folder_name_empty": "A folder needs a name.",
 	"library_folder_gone": "That folder isn't there any more.",
 	"library_folder_into_itself": "A folder can't go into itself or one of its own subfolders.",
 	"library_merge_into_outer_folder": "A folder can't merge into a folder it is in.",
+	"library_folder_back_gone": "\"{name}\" can't go back, because it isn't there any more.",
+	"library_folder_back_parent_gone": "\"{name}\" can't go back, because the folder it was in isn't there any more.",
+	"library_folder_back_name_taken": "\"{name}\" can't go back, because another folder in its old place has that name now.",
+	"library_folder_back_not_all_there": "\"{name}\" can't be split off again, because the merged folder or a subfolder of it was moved, renamed or deleted.",
+	"library_folder_back_still_adding": "\"{name}\" can't be split off again, because more songs were added to it after the merge.",
 	"library_create_folder_failed": "Couldn't create the folder.",
 	"library_rename_folder_failed": "Couldn't rename the folder.",
 	"library_move_folder_failed": "Couldn't move the folder.",
+	"library_folder_back_without": [
+		{
+			"declarations": [
+				"input name",
+				"input count",
+				"input total",
+				"local countPlural = count: plural"
+			],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "\"{name}\" is back without 1 song that isn't in the merged folder any more.",
+				"countPlural=*": "\"{name}\" is back without {total} songs that aren't in the merged folder any more."
+			}
+		}
+	],
+	"library_undo_folder_move_failed": "Couldn't put the folder back.",
 	"library_delete_folder_failed": "Couldn't delete the folder.",
 	"library_add_folders_title": [
 		{

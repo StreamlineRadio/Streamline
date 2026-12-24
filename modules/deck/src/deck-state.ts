@@ -20,6 +20,8 @@ export type DeckState = {
 	loadId: number | null;
 	/** The name of the file the deck loads. `null` while it loads none. */
 	loadingFile: string | null;
+	/** The deck couldn't start, so it has nothing else to say. */
+	startFailed: boolean;
 };
 
 export type LoadFailed = { reason: string; file: string };
@@ -48,7 +50,8 @@ export function readDeckState(state: Fields | undefined): DeckState | undefined 
 		volume: typeof state.volume === 'number' ? state.volume : 1,
 		startedAt: typeof state.lastStartedAt === 'number' ? state.lastStartedAt : null,
 		loadId: typeof state.loadId === 'number' ? state.loadId : null,
-		loadingFile: typeof state.loadingFile === 'string' ? state.loadingFile : null
+		loadingFile: typeof state.loadingFile === 'string' ? state.loadingFile : null,
+		startFailed: state.startFailed === true
 	};
 }
 

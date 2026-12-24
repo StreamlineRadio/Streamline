@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	ancestorIds,
+	depthAt,
 	isInside,
 	isSameSpot,
 	lineAtRow,
@@ -59,14 +60,14 @@ describe('the folder tree', () => {
 		const none = new Set<string>();
 
 		it('lands above a row, in the level of that row', () => {
-			expect(lineAtRow(tree, 'Jingles', 'above', none)).toEqual({
+			expect(lineAtRow(tree, 'Jingles', 'above', none, 0)).toEqual({
 				parentId: 'Show',
 				beforeId: 'Jingles',
 				rowId: 'Jingles',
 				edge: 'above',
 				depth: 1
 			});
-			expect(lineAtRow(tree, 'Show', 'above', none)).toMatchObject({
+			expect(lineAtRow(tree, 'Show', 'above', none, 0)).toMatchObject({
 				parentId: null,
 				beforeId: 'Show',
 				depth: 0
@@ -74,17 +75,17 @@ describe('the folder tree', () => {
 		});
 
 		it('lands below a row, above the next folder in its level or at the bottom of it', () => {
-			expect(lineAtRow(tree, 'Jingles', 'below', none)).toMatchObject({
+			expect(lineAtRow(tree, 'Jingles', 'below', none, 1)).toMatchObject({
 				parentId: 'Show',
 				beforeId: 'News',
 				depth: 1
 			});
-			expect(lineAtRow(tree, 'News', 'below', none)).toMatchObject({
+			expect(lineAtRow(tree, 'News', 'below', none, 1)).toMatchObject({
 				parentId: 'Show',
 				beforeId: null,
 				depth: 1
 			});
-			expect(lineAtRow(tree, 'Pop', 'below', none)).toMatchObject({
+			expect(lineAtRow(tree, 'Pop', 'below', none, 1)).toMatchObject({
 				parentId: null,
 				beforeId: null,
 				depth: 0
@@ -92,23 +93,98 @@ describe('the folder tree', () => {
 		});
 
 		it('lands above the first subfolder when it is the bottom edge of a folder that shows them', () => {
-			expect(lineAtRow(tree, 'Show', 'below', new Set(['Show']))).toEqual({
+			expect(lineAtRow(tree, 'Show', 'below', new Set(['Show']), 1)).toEqual({
 				parentId: 'Show',
 				beforeId: 'Jingles',
 				rowId: 'Show',
 				edge: 'below',
 				depth: 1
 			});
-			expect(lineAtRow(tree, 'Show', 'below', none)).toMatchObject({
+			expect(lineAtRow(tree, 'Show', 'below', none, 1)).toMatchObject({
 				parentId: null,
 				beforeId: 'Pop',
 				depth: 0
 			});
-			expect(lineAtRow(tree, 'Pop', 'below', new Set(['Pop']))).toMatchObject({ beforeId: null });
+			expect(lineAtRow(tree, 'Pop', 'below', new Set(['Pop']), 0)).toMatchObject({
+				beforeId: null
+			});
 		});
 
+		describe('below the last subfolders of unfolded folders, where more levels end', () => {
+			const nested = [
+				node('Show', [node('Jingles', [node('Morning')]), node('News')]),
+				node('Pop', [node('Live')])
+			];
+			const all = new Set(['Show', 'Jingles', 'Pop']);
+
+			it('lands after the folder of the level the pointer is at', () => {
+				expect(lineAtRow(nested, 'Morning', 'below', all, 2)).toEqual({
+					parentId: 'Jingles',
+					beforeId: null,
+					rowId: 'Morning',
+					edge: 'below',
+					depth: 2
+				});
+				expect(lineAtRow(nested, 'Morning', 'below', all, 1)).toEqual({
+					parentId: 'Show',
+					beforeId: 'News',
+					rowId: 'Morning',
+					edge: 'below',
+					depth: 1
+				});
+				expect(lineAtRow(nested, 'News', 'below', all, 0)).toMatchObject({
+					parentId: null,
+					beforeId: 'Pop',
+					depth: 0
+				});
+				expect(lineAtRow(nested, 'Live', 'below', all, 0)).toMatchObject({
+					parentId: null,
+					beforeId: null,
+					depth: 0
+				});
+			});
+
+			it('goes no further out than the next row that shows, and no further in than the row', () => {
+				expect(lineAtRow(nested, 'Morning', 'below', all, 0)).toMatchObject({ depth: 1 });
+				expect(lineAtRow(nested, 'Morning', 'below', all, 9)).toMatchObject({ depth: 2 });
+				expect(lineAtRow(nested, 'News', 'below', all, -1)).toMatchObject({ depth: 0 });
+			});
+
+			it('counts folded subfolders out: the next row is the one below them', () => {
+				const showOnly = new Set(['Show']);
+				expect(lineAtRow(nested, 'Jingles', 'below', showOnly, 0)).toMatchObject({
+					parentId: 'Show',
+					beforeId: 'News',
+					depth: 1
+				});
+				expect(lineAtRow(nested, 'Pop', 'below', showOnly, 0)).toMatchObject({ depth: 0 });
+			});
+
+			it('leaves the top edge of a row at the level of that row', () => {
+				expect(lineAtRow(nested, 'Morning', 'above', all, 0)).toMatchObject({
+					parentId: 'Jingles',
+					beforeId: 'Morning',
+					depth: 2
+				});
+			});
+		});
+
+		it.each([
+			[-5, 0],
+			[0, 0],
+			[31, 0],
+			[32, 1],
+			[43, 1],
+			[44, 2]
+		])(
+			'has the pointer at %i px of a row at level %i: left of a name is a level out',
+			(x, level) => {
+				expect(depthAt(x)).toBe(level);
+			}
+		);
+
 		it('is nowhere for a row that is not there', () => {
-			expect(lineAtRow(tree, 'gone', 'above', none)).toBeUndefined();
+			expect(lineAtRow(tree, 'gone', 'above', none, 0)).toBeUndefined();
 		});
 
 		it('says that a folder dropped right above or below itself stays where it is', () => {

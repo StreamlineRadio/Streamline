@@ -6,6 +6,7 @@
 	import type { SvelteSet } from 'svelte/reactivity';
 	import {
 		ancestorIds,
+		INDENT,
 		listFolders,
 		shownFolders,
 		type FolderLine,
@@ -50,8 +51,6 @@
 		onnewfolder
 	}: Props = $props();
 
-	/** One step in, per level of the tree. */
-	const INDENT = 12;
 	/** How far the focus ring sticks out of a row, in pixels. */
 	const FOCUS_RING = 2;
 

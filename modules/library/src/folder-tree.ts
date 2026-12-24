@@ -82,6 +82,17 @@ export interface FolderLine {
 	depth: number;
 }
 
+/** One step in, in pixels, per level of the tree. */
+export const INDENT = 12;
+/** The arrow before the name of a folder, or the space for it, in pixels. */
+const ARROW_WIDTH = 20;
+
+/**
+ * The level of the tree the pointer is at, `x` pixels from the left of a row: the deepest one whose
+ * names start left of the pointer, so left of the name in a row is a level further out.
+ */
+export const depthAt = (x: number) => Math.max(0, Math.floor((x - ARROW_WIDTH) / INDENT));
+
 /** How much of a row, from its top and from its bottom, counts as its edge. The middle is "into". */
 const EDGE_SHARE = 0.25;
 
@@ -98,13 +109,16 @@ export function rowZone(y: number, top: number, height: number): 'above' | 'insi
 
 /**
  * The line at the top or bottom edge of a row. The bottom edge of a row whose subfolders show is
- * the line above its first subfolder, and else the line below the row, in its own level.
+ * the line above its first subfolder, and else the line below the row, in its own level. Below the
+ * last subfolder of an unfolded folder, that folder ends too, and maybe the ones around it: there
+ * `depth`, the level the pointer is at, picks after which of them the line goes.
  */
 export function lineAtRow(
 	tree: FolderNode[],
 	rowId: string,
 	edge: 'above' | 'below',
-	expanded: ReadonlySet<string>
+	expanded: ReadonlySet<string>,
+	depth: number
 ): FolderLine | undefined {
 	const listed = listFolders(tree);
 	const row = listed.find((folder) => folder.id === rowId);
@@ -116,9 +130,15 @@ export function lineAtRow(
 	if (firstSubfolder && expanded.has(row.id)) {
 		return { parentId: row.id, beforeId: firstSubfolder.id, rowId, edge, depth: row.depth + 1 };
 	}
-	const siblings = listed.filter((folder) => folder.parentId === row.parentId);
-	const next = siblings[siblings.indexOf(row) + 1];
-	return { parentId: row.parentId, beforeId: next?.id ?? null, rowId, edge, depth: row.depth };
+	const rowBelow = listed
+		.slice(listed.indexOf(row) + 1)
+		.find((folder) => folder.depth <= row.depth);
+	const lineDepth = Math.min(row.depth, Math.max(rowBelow?.depth ?? 0, depth));
+	const above = [...ancestorIds(tree, row.id), row.id][lineDepth];
+	const { parentId } = listed.find((folder) => folder.id === above) ?? row;
+	const siblings = listed.filter((folder) => folder.parentId === parentId);
+	const next = siblings[siblings.findIndex((folder) => folder.id === above) + 1];
+	return { parentId, beforeId: next?.id ?? null, rowId, edge, depth: lineDepth };
 }
 
 /** Whether dropping the folder on the line leaves it where it is. */

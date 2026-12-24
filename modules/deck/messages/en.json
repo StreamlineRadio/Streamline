@@ -4,6 +4,7 @@
 	"deck_loading": "Loading {file}",
 	"deck_loading_next": "Loading next: {file}",
 	"deck_no_engine": "No audio engine, so the deck can't play",
+	"deck_start_failed": "This deck couldn't start, so it can't play",
 	"deck_buffering": "Buffering",
 	"deck_play": "Play",
 	"deck_pause": "Pause",

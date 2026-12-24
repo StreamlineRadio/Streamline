@@ -426,6 +426,56 @@ describe('WindowManager', () => {
 			vi.useRealTimers();
 		});
 
+		it('shows the hidden problem when its icon is clicked, in front of a newer problem that came meanwhile', async () => {
+			viewport.height = 120;
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(hide('Disk is gone in a'));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break twice a' }));
+			await tick();
+			expect(screen.getByRole('alert')).toHaveTextContent('List failed in a');
+
+			await fireEvent.click((await iconOf('Window a'))!);
+			await tick();
+
+			expect(screen.getByRole('alert')).toHaveTextContent('Disk is gone in a');
+			expect(screen.getByText('+1')).toBeInTheDocument();
+			expect(await iconOf('Window a')).toBeNull();
+		});
+
+		it('shows as many hidden problems as fit when its icon is clicked, and counts the rest', async () => {
+			viewport.height = 120;
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(hide('Disk is gone in a'));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break twice a' }));
+			await fireEvent.click(hide('List failed in a'));
+			await tick();
+			expect(screen.queryByRole('alert')).toBeNull();
+
+			await fireEvent.click((await iconOf('Window a'))!);
+			await tick();
+
+			expect(screen.getAllByRole('alert')).toHaveLength(1);
+			expect(screen.getByText('+1')).toBeInTheDocument();
+		});
+
+		it('brings a problem that is said again to the front while it waits undrawn, so it shows', async () => {
+			viewport.height = 120;
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break twice a' }));
+			await tick();
+			expect(screen.getByRole('alert')).toHaveTextContent('List failed in a');
+			expect(screen.getByText('+1')).toBeInTheDocument();
+
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await tick();
+
+			expect(screen.getByRole('alert')).toHaveTextContent('Disk is gone in a');
+			expect(screen.getByText('+1')).toBeInTheDocument();
+		});
+
 		it('has no icon in the title bar while the toast shows', async () => {
 			render(WindowManager, { content });
 			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));

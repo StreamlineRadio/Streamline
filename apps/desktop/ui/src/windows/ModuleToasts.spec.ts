@@ -13,7 +13,8 @@ const toast = (
 	kind,
 	text,
 	lasting: false,
-	folded: false
+	folded: false,
+	repeats: 0
 });
 
 const lastingToast = (id: number, text = `problem ${id}`): WindowToast => ({
@@ -61,7 +62,8 @@ describe('ModuleToasts', () => {
 		render(ModuleToasts, {
 			toasts: [toast(1, "Couldn't load a.mp3")],
 			onclose: vi.fn(),
-			onfold: vi.fn()
+			onfold: vi.fn(),
+			onfit: vi.fn()
 		});
 
 		expect(screen.getByRole('alert')).toHaveTextContent("Couldn't load a.mp3");
@@ -69,7 +71,12 @@ describe('ModuleToasts', () => {
 	});
 
 	it('shows the text of a module as text, never as HTML', () => {
-		render(ModuleToasts, { toasts: [toast(1, '<b>bold</b>')], onclose: vi.fn(), onfold: vi.fn() });
+		render(ModuleToasts, {
+			toasts: [toast(1, '<b>bold</b>')],
+			onclose: vi.fn(),
+			onfold: vi.fn(),
+			onfit: vi.fn()
+		});
 
 		expect(screen.getByRole('alert')).toHaveTextContent('<b>bold</b>');
 		expect(screen.getByRole('alert').querySelector('b')).toBeNull();
@@ -79,7 +86,8 @@ describe('ModuleToasts', () => {
 		const { container } = render(ModuleToasts, {
 			toasts: [toast(1)],
 			onclose: vi.fn(),
-			onfold: vi.fn()
+			onfold: vi.fn(),
+			onfit: vi.fn()
 		});
 		const layer = container.querySelector('[data-module-toasts]')!;
 
@@ -95,7 +103,8 @@ describe('ModuleToasts', () => {
 		const { container } = render(ModuleToasts, {
 			toasts: [toast(1), toast(2), toast(3)],
 			onclose: vi.fn(),
-			onfold: vi.fn()
+			onfold: vi.fn(),
+			onfit: vi.fn()
 		});
 		const layer = container.querySelector('[data-module-toasts]')!;
 		const stack = layer.querySelector('[role="presentation"]')!;
@@ -112,7 +121,7 @@ describe('ModuleToasts', () => {
 
 	it('closes a toast when its X is clicked', async () => {
 		const onclose = vi.fn();
-		render(ModuleToasts, { toasts: [toast(7)], onclose, onfold: vi.fn() });
+		render(ModuleToasts, { toasts: [toast(7)], onclose, onfold: vi.fn(), onfit: vi.fn() });
 
 		await fireEvent.click(dismiss('message 7'));
 
@@ -131,7 +140,12 @@ describe('ModuleToasts', () => {
 			['error', 15_000]
 		])('closes a %s toast after %i ms', (kind, countdownMs) => {
 			const onclose = vi.fn();
-			render(ModuleToasts, { toasts: [toast(3, 'Done', kind)], onclose, onfold: vi.fn() });
+			render(ModuleToasts, {
+				toasts: [toast(3, 'Done', kind)],
+				onclose,
+				onfold: vi.fn(),
+				onfit: vi.fn()
+			});
 
 			vi.advanceTimersByTime(countdownMs - 1);
 			expect(onclose).not.toHaveBeenCalled();
@@ -145,7 +159,8 @@ describe('ModuleToasts', () => {
 			const { rerender } = render(ModuleToasts, {
 				toasts: [toast(1, 'older'), toast(2, 'newer')],
 				onclose,
-				onfold: vi.fn()
+				onfold: vi.fn(),
+				onfit: vi.fn()
 			});
 			vi.advanceTimersByTime(10_000);
 
@@ -155,6 +170,36 @@ describe('ModuleToasts', () => {
 			vi.advanceTimersByTime(1);
 
 			expect(onclose).toHaveBeenCalledWith(1);
+		});
+	});
+
+	describe('a message that is said again while it is open', () => {
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+
+		it('starts its countdown again from the full time, and stays in its place', async () => {
+			contentHeight = 400;
+			const onclose = vi.fn();
+			const { rerender } = render(ModuleToasts, {
+				toasts: [toast(1, 'Try again in a moment.'), toast(2, 'other')],
+				onclose,
+				onfold: vi.fn(),
+				onfit: vi.fn()
+			});
+			vi.advanceTimersByTime(14_000);
+
+			await rerender({
+				toasts: [{ ...toast(1, 'Try again in a moment.'), repeats: 1 }, toast(2, 'other')]
+			});
+			vi.advanceTimersByTime(1_000);
+
+			expect(onclose).toHaveBeenCalledExactlyOnceWith(2);
+			vi.advanceTimersByTime(13_999);
+			expect(onclose).not.toHaveBeenCalledWith(1);
+			vi.advanceTimersByTime(1);
+			expect(onclose).toHaveBeenCalledWith(1);
+			expect(shownTexts()).toEqual(['other', 'Try again in a moment.']);
 		});
 	});
 
@@ -168,7 +213,12 @@ describe('ModuleToasts', () => {
 			vi.useFakeTimers();
 			const onclose = vi.fn();
 			const onfold = vi.fn();
-			const { container } = render(ModuleToasts, { toasts: [lastingToast(1)], onclose, onfold });
+			const { container } = render(ModuleToasts, {
+				toasts: [lastingToast(1)],
+				onclose,
+				onfold,
+				onfit: vi.fn()
+			});
 
 			vi.advanceTimersByTime(24 * 60 * 60 * 1000);
 
@@ -181,7 +231,7 @@ describe('ModuleToasts', () => {
 		it('has an X that says Hide, and folds the toast instead of closing it', async () => {
 			const onclose = vi.fn();
 			const onfold = vi.fn();
-			render(ModuleToasts, { toasts: [lastingToast(4)], onclose, onfold });
+			render(ModuleToasts, { toasts: [lastingToast(4)], onclose, onfold, onfit: vi.fn() });
 
 			await fireEvent.click(hide('problem 4'));
 
@@ -191,7 +241,12 @@ describe('ModuleToasts', () => {
 		});
 
 		it('is red, like any other error', () => {
-			render(ModuleToasts, { toasts: [lastingToast(1)], onclose: vi.fn(), onfold: vi.fn() });
+			render(ModuleToasts, {
+				toasts: [lastingToast(1)],
+				onclose: vi.fn(),
+				onfold: vi.fn(),
+				onfit: vi.fn()
+			});
 
 			expect(screen.getByRole('alert')).toHaveClass('bg-danger-950');
 		});
@@ -201,7 +256,8 @@ describe('ModuleToasts', () => {
 			render(ModuleToasts, {
 				toasts: [{ ...lastingToast(1), folded: true }, toast(2), toast(3)],
 				onclose: vi.fn(),
-				onfold: vi.fn()
+				onfold: vi.fn(),
+				onfit: vi.fn()
 			});
 
 			expect(shownTexts()).toEqual(['message 3']);
@@ -214,7 +270,8 @@ describe('ModuleToasts', () => {
 			const { rerender } = render(ModuleToasts, {
 				toasts: [folded, toast(2)],
 				onclose: vi.fn(),
-				onfold: vi.fn()
+				onfold: vi.fn(),
+				onfit: vi.fn()
 			});
 
 			await rerender({ toasts: [{ ...folded, folded: false }, toast(2)] });
@@ -225,7 +282,7 @@ describe('ModuleToasts', () => {
 		it('leaves a toast with a countdown on its X that closes it', async () => {
 			const onclose = vi.fn();
 			const onfold = vi.fn();
-			render(ModuleToasts, { toasts: [toast(5)], onclose, onfold });
+			render(ModuleToasts, { toasts: [toast(5)], onclose, onfold, onfit: vi.fn() });
 
 			await fireEvent.click(dismiss('message 5'));
 
@@ -245,6 +302,7 @@ describe('ModuleToasts', () => {
 				toasts: [toast(1)],
 				onclose,
 				onfold: vi.fn(),
+				onfit: vi.fn(),
 				paused: true
 			});
 
@@ -264,7 +322,7 @@ describe('ModuleToasts', () => {
 
 		it('shows one at 240x224, the newest, and how many more wait', () => {
 			contentHeight = 192;
-			render(ModuleToasts, { toasts: five, onclose: vi.fn(), onfold: vi.fn() });
+			render(ModuleToasts, { toasts: five, onclose: vi.fn(), onfold: vi.fn(), onfit: vi.fn() });
 
 			expect(shownTexts()).toEqual(['message 5']);
 			expect(screen.getByText('+4')).toBeInTheDocument();
@@ -272,14 +330,14 @@ describe('ModuleToasts', () => {
 
 		it('shows one in the smallest window, where not even one fits in a third of it', () => {
 			contentHeight = 118;
-			render(ModuleToasts, { toasts: five, onclose: vi.fn(), onfold: vi.fn() });
+			render(ModuleToasts, { toasts: five, onclose: vi.fn(), onfold: vi.fn(), onfit: vi.fn() });
 
 			expect(shownTexts()).toEqual(['message 5']);
 		});
 
 		it('shows as many as fit in the top third of a tall window', () => {
 			contentHeight = 600;
-			render(ModuleToasts, { toasts: five, onclose: vi.fn(), onfold: vi.fn() });
+			render(ModuleToasts, { toasts: five, onclose: vi.fn(), onfold: vi.fn(), onfit: vi.fn() });
 
 			expect(shownTexts()).toEqual([
 				'message 5',
@@ -295,7 +353,8 @@ describe('ModuleToasts', () => {
 			const { rerender } = render(ModuleToasts, {
 				toasts: five,
 				onclose: vi.fn(),
-				onfold: vi.fn()
+				onfold: vi.fn(),
+				onfit: vi.fn()
 			});
 			await fireEvent.pointerOver(screen.getAllByRole('alert')[0]);
 
@@ -306,9 +365,24 @@ describe('ModuleToasts', () => {
 			expect(screen.getByText('+2')).toBeInTheDocument();
 		});
 
+		it('tells how many it draws at once, and again when the window gets another size', async () => {
+			contentHeight = 600;
+			const onfit = vi.fn();
+			render(ModuleToasts, { toasts: five, onclose: vi.fn(), onfold: vi.fn(), onfit });
+			expect(onfit).toHaveBeenLastCalledWith(5);
+
+			contentHeight = 250;
+			for (const { callback, target } of resizeObservations) {
+				callback([{ target } as ResizeObserverEntry], {} as ResizeObserver);
+			}
+			await tick();
+
+			expect(onfit).toHaveBeenLastCalledWith(2);
+		});
+
 		it('counts again when the window gets another size', async () => {
 			contentHeight = 600;
-			render(ModuleToasts, { toasts: five, onclose: vi.fn(), onfold: vi.fn() });
+			render(ModuleToasts, { toasts: five, onclose: vi.fn(), onfold: vi.fn(), onfit: vi.fn() });
 
 			contentHeight = 250;
 			for (const { callback, target } of resizeObservations) {
@@ -330,7 +404,7 @@ describe('ModuleToasts', () => {
 			document.body.append(moduleWindow);
 			const rendered = render(ModuleToasts, {
 				target: moduleWindow,
-				props: { toasts, onclose: vi.fn(), onfold: vi.fn() }
+				props: { toasts, onclose: vi.fn(), onfold: vi.fn(), onfit: vi.fn() }
 			});
 			return { ...rendered, play: screen.getByRole('button', { name: 'Play' }) };
 		}

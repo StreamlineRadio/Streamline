@@ -7,12 +7,15 @@
 		toasts,
 		onclose,
 		onfold,
+		onfit,
 		paused = false
 	}: {
 		toasts: WindowToast[];
 		onclose: (toastId: number) => void;
 		/** The X of a toast that lasts. The window then shows the toast as an icon in its title bar. */
 		onfold: (toastId: number) => void;
+		/** How many toasts fit at once, when the window gets its size. The owner brings a repeat of a waiting one to the front. */
+		onfit: (fits: number) => void;
 		/** The countdowns hold, as while a dialog of the window dims it, and start over once it is gone. */
 		paused?: boolean;
 	} = $props();
@@ -30,6 +33,7 @@
 	const unfolded = $derived(toasts.filter((windowToast) => !windowToast.folded));
 	/** The toasts take the top third of the window, and at least one shows. */
 	const max = $derived(Math.max(1, Math.floor(height / 3 / TOAST_HEIGHT)));
+	$effect(() => onfit(max));
 
 	/** Where the keyboard focus was in the window before it went into a toast. */
 	let focusBefore: HTMLElement | null = null;
@@ -78,6 +82,7 @@
 					durationMs={windowToast.lasting ? null : countdownMs(windowToast.kind)}
 					closeLabel={windowToast.lasting ? m.window_toast_hide() : undefined}
 					hold={paused}
+					renewed={windowToast.repeats}
 					onClose={() => (windowToast.lasting ? onfold(windowToast.id) : onclose(windowToast.id))}
 				/>
 			{/snippet}

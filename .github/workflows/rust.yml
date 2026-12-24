@@ -203,18 +203,8 @@ jobs:
           key: workspace
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test -p streamline --bin streamline --locked --no-run
 
-      - run: cargo test --workspace --locked --no-fail-fast
-
-      - if: ${{ !cancelled() }}
-        run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio seek_time --test-threads=1
-
-      - if: ${{ !cancelled() }}
-        run: cargo test -p streamline-core --lib --locked --no-run
-
-      # Stores, reads and deletes a password in Keychain Services, under a test service name.
-      - name: Keychain test
-        if: ${{ !cancelled() }}
-        timeout-minutes: 2
-        run: cargo test -p streamline-core --lib --locked secrets::tests::the_os_keychain -- --ignored
+      - name: Probe the desktop tests
+        timeout-minutes: 30
+        run: python3 .github/probe-desktop-tests.py

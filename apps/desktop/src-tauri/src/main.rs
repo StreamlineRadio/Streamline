@@ -313,7 +313,9 @@ fn main() {
             app.manage(Arc::new(clipboard::SystemClipboard(app.handle().clone()))
                 as Arc<dyn clipboard::TextClipboard>);
             lifecycle::start(app, in_background)?;
-            second_launch::listen(&instance_at_start, app.handle(), &launch_requests_at_start)?;
+            second_launch::listen(&instance_at_start, app.handle(), move |handover| {
+                launch_requests_at_start.receive(&handover);
+            })?;
             if let Err(err) = plugin_discovery.scan() {
                 tracing::warn!(%err, "can't look for plugins");
             }

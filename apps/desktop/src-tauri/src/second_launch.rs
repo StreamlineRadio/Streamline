@@ -1,11 +1,12 @@
 //! The app's side of single instance, see `streamline_core::single_instance`: the first launch of
-//! a data folder keeps it, a later one hands over its arguments, which land in `LaunchRequests`,
-//! and the main window comes to the front.
+//! a data folder keeps it, a later one hands over its arguments, and the main window comes to the
+//! front. The arguments go to `check` on a thread of their own, after the second launch has its
+//! confirmation.
 
 use std::io;
 use std::sync::Arc;
 
-use streamline_core::launch::LaunchRequests;
+use streamline_core::launch::LaunchIntake;
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::paths::AppPaths;
 use streamline_core::single_instance::{self, Claim, Handover, Instance};
@@ -37,13 +38,13 @@ pub fn claim_data_folder(paths: &AppPaths) -> Arc<Instance> {
 pub fn listen<R: Runtime>(
     instance: &Arc<Instance>,
     app: &AppHandle<R>,
-    requests: &Arc<LaunchRequests>,
+    check: impl Fn(Handover) + Send + 'static,
 ) -> io::Result<()> {
     let app_handle = app.clone();
-    let requests = Arc::clone(requests);
+    let intake = LaunchIntake::start(check)?;
     instance.listen(move |handover| {
-        requests.receive(&handover);
         bring_to_front(&app_handle);
+        intake.push(handover);
     })?;
     app.state::<Lifecycle>()
         .on_shutdown(ShutdownStage::Jobs, "single instance", {
@@ -72,6 +73,11 @@ fn bring_to_front<R: Runtime>(app: &AppHandle<R>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use streamline_core::launch::LaunchRequests;
     use streamline_core::lifecycle::Lifecycle;
     use streamline_core::single_instance::{self, Claim, ENDPOINT_FILE, Handover};
     use tauri::Manager;
@@ -79,15 +85,16 @@ mod tests {
 
     use super::*;
 
+    const PROMPTLY: Duration = Duration::from_secs(1);
+
     struct RunningApp {
         app: tauri::App<MockRuntime>,
         _instance: Arc<Instance>,
-        requests: Arc<LaunchRequests>,
         folder: tempfile::TempDir,
     }
 
     impl RunningApp {
-        fn start() -> Self {
+        fn start(check: impl Fn(Handover) + Send + 'static) -> Self {
             let folder = tempfile::tempdir().unwrap();
             let app = tauri::test::mock_builder()
                 .manage(Lifecycle::new())
@@ -99,33 +106,47 @@ mod tests {
                 Claim::First(instance) => Arc::new(instance),
                 Claim::HandedOver => panic!("the folder was empty"),
             };
-            let requests = Arc::new(LaunchRequests::default());
-            listen(&instance, app.handle(), &requests).unwrap();
+            listen(&instance, app.handle(), check).unwrap();
             Self {
                 app,
                 _instance: instance,
-                requests,
                 folder,
             }
+        }
+
+        fn second_launch(&self, arguments: &[&str]) -> Claim {
+            let second_launch = Handover {
+                arguments: arguments
+                    .iter()
+                    .map(|argument| (*argument).to_owned())
+                    .collect(),
+                working_dir: self.folder.path().to_string_lossy().into_owned(),
+            };
+            single_instance::claim(self.folder.path(), &second_launch).unwrap()
         }
     }
 
     #[test]
     fn what_a_second_launch_hands_over_lands_in_the_launch_requests() {
-        let running = RunningApp::start();
-        let second_launch = Handover {
-            arguments: vec![
-                "streamline".to_owned(),
-                "streamline://add-repo?url=https://example.com/index.json".to_owned(),
-                "--not-a-file".to_owned(),
-            ],
-            working_dir: running.folder.path().to_string_lossy().into_owned(),
-        };
+        let requests = Arc::new(LaunchRequests::default());
+        let running = RunningApp::start({
+            let requests = Arc::clone(&requests);
+            move |handover| requests.receive(&handover)
+        });
 
-        let claim = single_instance::claim(running.folder.path(), &second_launch).unwrap();
+        let claim = running.second_launch(&[
+            "streamline",
+            "streamline://add-repo?url=https://example.com/index.json",
+            "--not-a-file",
+        ]);
 
         assert!(matches!(claim, Claim::HandedOver));
-        let pending = running.requests.pending();
+        let started = Instant::now();
+        while requests.pending().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "nothing landed");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pending = requests.pending();
         assert_eq!(pending.len(), 1);
         assert_eq!(
             pending[0].links,
@@ -135,8 +156,34 @@ mod tests {
     }
 
     #[test]
+    fn a_check_that_hangs_holds_up_neither_the_second_launch_nor_the_shutdown() {
+        let (release, released) = mpsc::channel::<()>();
+        let (holding_sender, holding) = mpsc::channel();
+        let running = RunningApp::start(move |_| {
+            let _ = holding_sender.send(());
+            let _ = released.recv_timeout(Duration::from_secs(5));
+        });
+        assert!(matches!(
+            running.second_launch(&["streamline", "a.wav"]),
+            Claim::HandedOver
+        ));
+        holding.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let started = Instant::now();
+        let claim = running.second_launch(&["streamline", "b.wav"]);
+        running.app.state::<Lifecycle>().shutdown();
+
+        assert!(matches!(claim, Claim::HandedOver));
+        assert!(
+            started.elapsed() < PROMPTLY,
+            "something waited for the check"
+        );
+        let _ = release.send(());
+    }
+
+    #[test]
     fn the_start_of_the_shutdown_ends_the_listening() {
-        let running = RunningApp::start();
+        let running = RunningApp::start(|_| {});
         assert!(running.folder.path().join(ENDPOINT_FILE).exists());
 
         running.app.state::<Lifecycle>().shutdown();

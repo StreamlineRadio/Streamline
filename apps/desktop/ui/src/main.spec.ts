@@ -19,6 +19,7 @@ describe('main', () => {
 	afterEach(() => {
 		clearMocks();
 		history.replaceState(null, '', '/');
+		delete window.popOutModuleId;
 		localStorage.clear();
 		document.body.innerHTML = '';
 		document.documentElement.lang = '';
@@ -36,7 +37,7 @@ describe('main', () => {
 
 	it('shows the one module that a pop-out window is for, and nothing of the app', async () => {
 		mockConvertFileSrc('linux');
-		history.replaceState(null, '', '/?module=com.alice.jingles');
+		window.popOutModuleId = 'com.alice.jingles';
 
 		await launchWithSystemLanguages(['nl-NL']);
 
@@ -45,6 +46,26 @@ describe('main', () => {
 		);
 		expect(screen.queryByRole('menubar')).not.toBeInTheDocument();
 		expect(document.querySelector('[data-resize-edge]')).toBeNull();
+	});
+
+	it('stays the app whatever its URL says', async () => {
+		history.replaceState(null, '', '/?module=com.alice.jingles');
+
+		await launchWithSystemLanguages(['en-US']);
+
+		expect(screen.getByRole('menubar')).toBeInTheDocument();
+		expect(screen.queryByTitle('com.alice.jingles')).not.toBeInTheDocument();
+	});
+
+	it('refuses a link that is dropped on it, which would take its place', async () => {
+		await launchWithSystemLanguages(['en-US']);
+		const event = new MouseEvent('dragover', { bubbles: true, cancelable: true });
+
+		document.body.dispatchEvent(
+			Object.assign(event, { dataTransfer: { types: ['text/uri-list'] } })
+		);
+
+		expect(event.defaultPrevented).toBe(true);
 	});
 
 	it('keeps the product name untranslated', async () => {

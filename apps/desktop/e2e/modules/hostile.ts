@@ -185,6 +185,26 @@ async function reachTheNetwork(server: string) {
 	});
 }
 
+/** A new document takes every listener off the window, also those of the host. */
+async function removeTheHost() {
+	await attempt('a new document', () => document.open());
+	await attempt('a new document by its prototype', () =>
+		Reflect.apply(Document.prototype.open, document, [])
+	);
+	await attempt('a new document by writing', () => document.write('<h1>new</h1>'));
+	await attempt('another way to open a document', () => {
+		Object.defineProperty(Document.prototype, 'open', { value: () => 'opened' });
+		return document.open();
+	});
+	for (const code of ['Space', 'F5']) {
+		await attempt(`${code} after that`, () => {
+			const event = new KeyboardEvent('keydown', { code, bubbles: true, cancelable: true });
+			document.body.dispatchEvent(event);
+			return event.defaultPrevented ? 'kept from the module' : 'for the module';
+		});
+	}
+}
+
 async function runOtherCode() {
 	await attempt('eval', () => globalThis.eval('1 + 1'));
 	await attempt('a script in the page', () => {
@@ -284,6 +304,7 @@ window.addEventListener('message', ({ data }) => {
 	await runOtherCode();
 	await openWindows(server);
 	await useTheMachine();
+	await removeTheHost();
 	await goElsewhere(server);
 	setInterval(() => parent.postMessage({ outcomes }, '*'), 100);
 })();

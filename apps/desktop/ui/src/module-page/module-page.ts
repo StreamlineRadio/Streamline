@@ -1,10 +1,12 @@
 import { captureAppKeys } from '../lib/key-capture';
+import { refuseDrops } from '../lib/refuse-drops';
 import type { PageMessage } from './page-message';
 
 export interface ModulePage {
-	moduleId: string;
+	/** What the page is for. The page of an error is for no module. */
+	moduleId?: string;
 	/** The script of the module, from the page. */
-	entry: string;
+	entry?: string;
 	/** The window around the frame that the page is in. */
 	host: Window;
 	importModule: (url: string) => Promise<unknown>;
@@ -12,19 +14,24 @@ export interface ModulePage {
 
 /**
  * Loads a module in its page. What the host wants to have in place comes first: a listener that is
- * there before the module has run comes before those of the module, and it can't take it away.
+ * there before the module has run comes before those of the module. This keeps the page in order for
+ * a module that means well. It runs in the page of the module, so a hostile one can get around it,
+ * and what has to hold against that one is in the host (ADR 0005).
  */
 export async function openModulePage(page: ModulePage): Promise<void> {
 	const { moduleId, entry, host, importModule } = page;
 	// Not in a frame: then the page has the place of the app, and with it the rights of its window.
 	// That is where a link leads that the user drags out of a module and drops on the app.
 	if (host === window) return history.back();
+	if (!moduleId || !entry) return;
 
 	// Without an origin to name: the page can't know that of the app, and this is no secret.
 	const tell = (event: PageMessage['event']) =>
 		host.postMessage({ moduleId, event } satisfies PageMessage, '*');
+	keepTheDocument();
 	captureAppKeys();
 	refuseFileDrags();
+	refuseDrops();
 	window.addEventListener('focus', () => tell('used'));
 	window.addEventListener('pointerdown', () => tell('used'), { capture: true });
 	tell('opened');
@@ -34,6 +41,21 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	} catch (err) {
 		console.error('the module does not load', err);
 		tell('failed');
+	}
+}
+
+const refuseNewDocument = () => {
+	throw new TypeError("a module can't replace its page: change what is in #module");
+};
+
+/** A new document takes every listener off the window. */
+function keepTheDocument() {
+	for (const name of ['open', 'write', 'writeln']) {
+		Object.defineProperty(Document.prototype, name, {
+			value: refuseNewDocument,
+			writable: false,
+			configurable: false
+		});
 	}
 }
 

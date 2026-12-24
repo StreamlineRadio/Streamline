@@ -57,6 +57,9 @@ Other things I found:
 - No policy covers `preconnect` and `dns-prefetch`. A module can put data in a host name, and the lookup takes it out of the app. WebKitGTK has two switches for this, `LinkPreconnect` and `LinkDNSPrefetch`. With both off there is no connection and no lookup (I checked with `strace`).
 - Eight frames cost about 15 MiB more than none (86 against 71 MiB for the web process). All eight had run their script within 35 ms.
 - WebKitGTK gives a frame no `load` event for an answer without a content type.
+- A link that is dragged out of a module, and dropped on the app or on the module itself, opens nothing on Linux. I tried eight kinds of links with a simulated mouse. The likely reason is that wry takes every dropped address for the path of a file, and WebKit then doesn't hear of the drop.
+- When the page of a module opens in the place of the app and goes back, WebKit brings the app back as it was, but the host no longer talks to that page. It went on showing "OFF AIR" while the app was on air.
+- An answer of a protocol stays in the memory of the app until the webview has taken it. With a thread from the shared pool for each request, 300 requests for a file of 16 MB took a debug build of the app past 8.5 GB, and then I stopped it.
 
 ## Decision
 
@@ -69,7 +72,7 @@ The sandbox is `allow-scripts allow-forms`, never with `allow-same-origin`. It i
 | Path                                    | What it gives                                                     |
 | --------------------------------------- | ----------------------------------------------------------------- |
 | `/<module id>/`                         | The page, which the host writes                                   |
-| `/<module id>/page.js`                  | The script of the host in that page (`ui/src/module-page/`)       |
+| `/page.js`                              | The script of the host in that page (`ui/src/module-page/`)       |
 | `/<module id>/<package SHA-256>/<path>` | A file from `ui/` in the package. The module starts at `index.js` |
 
 The id is not in the host name, so the `frame-src` of the app is one exact address on Windows. A module id can also be longer than a part of a host name may be.
@@ -79,15 +82,45 @@ The id is not in the host name, so the `frame-src` of the app is one exact addre
 - A file has to be a regular file with the size and the CRC from the package. A link to something else is an error.
 - The hash is in the URL and nothing is cached, so a frame can't mix two versions.
 - The page may load the files of its own module, inline styles, `data:` and `blob:` images and `data:` fonts. It has no `eval`, no workers and no frames. A module can't change that, because it doesn't write the page.
-- Every other answer has the policy `default-src 'none'; sandbox`. An HTML or SVG file from a package never runs a script as a page of its own.
+- A file has the policy `default-src 'none'; sandbox`. An HTML or SVG file from a package never runs a script as a page of its own.
+- An error is a page with only the script of the host.
+
+### A module can't load without end
+
+| What                        | Limit                                       | Why                                                                                         |
+| --------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| What a module loads at once | 200 MB                                      | It is the most that a package may hold, so a module can always load all of its files once   |
+| After that                  | 1 MB per second, saved up to 200 MB again   | Enough for a module that shows the same images again and again                              |
+| Files at the same time      | One per module, on a thread that is its own | The encoders use the shared pool for passwords and connections. A module can't fill that up |
+| Files that wait             | 5,000, as many as a package can have        | The queue has to end somewhere                                                              |
+
+Past a limit the module gets the status 429. All windows of a module share the limit. There is no limit on the size of one file: the 200 MB counts for it too. A limit on simultaneous reads alone does not help, because it is the answers that pile up and not the reads.
+
+With this, 20 requests for a file of 16 MB get 12 answers, and the app goes from 222 MB to 295 MB at most.
 
 ### The script of the host runs first
 
-It keeps Space and the F-keys from the module like the app does (`captureAppKeys`), and refuses files that are dragged over it. It tells the window around it whether the module loaded, and when the user presses in it. Then it imports the module. The call of `mount()` (#299) and the port for hostApi (#300) go there.
+It keeps Space and the F-keys from the module like the app does (`captureAppKeys`), and refuses files and links that are dragged over it. It tells the window around it whether the module loaded, and when the user presses in it. Then it imports the module. The call of `mount()` (#299) and the port for hostApi (#300) go there.
+
+`document.open()`, `write()` and `writeln()` throw an error in a module, because a new document takes the listeners of the host off the window.
+
+This keeps the page in order for a module that means well, and it is not a wall. The script of the host runs in the same page as the module, so a hostile one can still get around it, for example with a `preventDefault` of its own on `Event.prototype`. It then has this:
+
+- Space and the F-keys while it has the focus. On Windows, F5 can then reload the page of the app. The audio goes on.
+- The contents of files that the user drops on it, as with `<input type="file">`, and not their paths.
+- Links that are dropped on it, so the webview may open them in the place of the app. The next part is what holds then.
 
 ### The windows of the app stay on the app
 
-They open no other page and no new window. The sandbox blocks both for a module already, but a user can drag a link out of a module and drop it on the app. On Linux and macOS wry doesn't say if it asks about a frame or about the window, so there the page of a module can open in the place of the app. Its script then goes back to the app and doesn't import the module.
+They open one page, that of the app, and no new window. The sandbox already keeps a module from doing either, but a user can drag a link out of a module and drop it on a window. On Windows and macOS we don't know yet what the webview does with that. So:
+
+- The page of the app refuses links that are dropped on it.
+- A window refuses every address but the page of the app: the network, the other files of the app, and the files of a module. A picture of a module could look like the app.
+- On Linux and macOS wry asks about frames and windows alike and doesn't say which. So the page of a module, or the error in its place, gets past that check. On Linux, WebKitGTK does say it once the answer is there, and we refuse it then. On macOS the script of the host goes back to the app at once, and doesn't import the module.
+- A page of the app that the webview brings back loads again, so it never shows an old state.
+- The host tells a pop-out which module it is for, with a script before the page. It is not in the URL, or a link could turn the window of the app into a pop-out.
+
+What stays possible: a link to the page of the app itself reloads that page.
 
 ### WebKitGTK has both link switches off
 
@@ -101,8 +134,16 @@ This needs WebKitGTK 2.42 or newer.
 - The meters stay on one canvas per window that the host owns (ADR 0004). A module says where its meters are (#361).
 - `streamline-media://` refuses the origin `null`, so a module can't show cover art yet. #300 has to settle that.
 - Dragging a song in or out of a frame (#302) is not measured.
-- A module can still hang the window it is in with an endless loop. WebKit runs the frames in the process of the page. The audio is not in that process.
 - `<input type="file">` works. The module gets the contents of what the user picks, and not the path.
+- Taking a module out of `ModuleUis` stops new requests only. A frame that is open goes on with what it has, so the lifecycle (#261) has to close it.
+
+## Known limit: a module can flood the app
+
+A module can hang the window it is in with an endless loop, because WebKit runs the frames in the process of the page. The audio is not in that process.
+
+An endless loop that also sends something does more. WebKit queues what a frame sends in the process of the app, where the audio is, and nothing of ours comes before that queue. On Linux the app grew by about 170 MB per second when a module kept sending small messages to the handler of Tauri, and by about 500 MB per second when it kept asking for a file that doesn't exist. The web process grew as well, to several GB. In the end the system has no memory left, and it can stop the app while it is on air.
+
+The limits above don't help here, because they are about files. What could help is a watch in the host that ends a web process that no longer answers. WebKitGTK tells when that is (`is-web-process-responsive`). That is not built. It has to be there, or be decided against, before modules of others can be installed.
 
 ## Not measured
 
@@ -112,5 +153,7 @@ This needs WebKitGTK 2.42 or newer.
 - WebView2: messages from a frame, with and without files, don't reach the listeners of the app.
 - WebView2: `preconnect` and `dns-prefetch`. I found no switch for them.
 - WebView2: WebRTC. Our policy doesn't stop it. WebKitGTK here has no WebRTC. Chrome 152 has a [`Connection-Allowlist`](https://developer.chrome.com/blog/connection-allowlist-announcement) header that blocks WebRTC by default, so try that first.
-- WebView2: whether a frame can take the focus from a text field of the app, and what a file does that is dropped on a frame.
+- WebView2: whether a frame can take the focus from a text field of the app, and what a file or a link does that is dropped on a frame.
+- WebView2 and WKWebView: a link from a module that is dropped on the app, and on the module itself.
+- WebView2 and WKWebView: what a flood does there.
 - WKWebView: all of it. Start with the sandbox and the policy on a custom protocol, then `preconnect` and `dns-prefetch`.

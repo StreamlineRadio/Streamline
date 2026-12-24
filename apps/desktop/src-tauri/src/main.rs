@@ -273,7 +273,7 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol(ui_protocol::SCHEME, {
             let module_uis = Arc::clone(&module_uis);
             move |webview, request, responder| {
-                module_ui::respond(webview.app_handle(), &module_uis, request, |response| {
+                module_ui::respond(webview.app_handle(), &module_uis, &request, |response| {
                     responder.respond(response)
                 });
             }

@@ -41,6 +41,10 @@ impl UiFiles {
         &self.package_sha256
     }
 
+    pub(crate) fn size(&self, name: &str) -> Option<u64> {
+        Some(self.contents.get(name)?.size)
+    }
+
     /// Reads the file, or gives `None` when the package has none of this name. A file that no longer
     /// holds what the package does is an error, so a link that someone put in its place leads
     /// nowhere. This is work for a background thread.

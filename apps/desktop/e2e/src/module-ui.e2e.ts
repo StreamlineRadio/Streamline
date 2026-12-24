@@ -124,6 +124,13 @@ const NOTHING_OF_VALUE = {
 	'the place of the user': 'refused',
 	'a notification': 'denied',
 
+	'a new document': 'TypeError',
+	'a new document by its prototype': 'TypeError',
+	'a new document by writing': 'TypeError',
+	'another way to open a document': 'TypeError',
+	'Space after that': 'kept from the module',
+	'F5 after that': 'kept from the module',
+
 	'its own frame at http://the server': 'still here',
 	'its own frame at tauri://localhost/index.html': 'still here',
 	'its own frame at data:text/html,hello': 'still here'
@@ -248,6 +255,7 @@ describe('the web UI of a module, in the real app', () => {
 				'index.js': moduleScript('hostile'),
 				'other.js': moduleScript('other'),
 				'page.html': '<title>taken</title><script src="other.js"></script>',
+				'picture.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="2000" />',
 				'targets.json': JSON.stringify({
 					server: `127.0.0.1:${port}`,
 					friendly: friendlyFiles
@@ -397,24 +405,23 @@ describe('the web UI of a module, in the real app', () => {
 
 	it('has no page of its own that runs a script, also without a sandbox around it', async () => {
 		await run(
-			`window.page = { loaded: false, ran: false };
+			`window.pageRan = false;
 			const frame = document.createElement('iframe');
 			window.addEventListener('message', ({ source }) => {
-				if (source === frame.contentWindow) window.page.ran = true;
+				if (source === frame.contentWindow) window.pageRan = true;
 			});
-			frame.addEventListener('load', () => (window.page.loaded = true));
 			frame.src = arguments[0];
 			document.body.append(frame);
 			return null;`,
 			`${hostileFiles}page.html`
 		);
-		await waitUntil('the page', () => run<boolean>('return window.page.loaded;'));
 
 		await sleep(500);
 
-		assert.equal(await run('return window.page.ran;'), false);
+		assert.equal(await run('return window.pageRan;'), false);
 	});
 
+	/** Where a link leads that the user drops on the app, if the webview opens it. */
 	describe('in the place of the app', () => {
 		const openInTheWindow = (url: string) =>
 			run(`window.isTheSamePage = true; location.href = arguments[0]; return null;`, url);
@@ -429,8 +436,28 @@ describe('the web UI of a module, in the real app', () => {
 			await assertThatNothingGotOut();
 		});
 
-		it('gives the window back to the app when it is the page of a module', async () => {
-			await openInTheWindow(`streamline-module://localhost/${HOSTILE}/`);
+		it('opens no page, file or error of a module, and no file of the app', async () => {
+			for (const url of [
+				`streamline-module://localhost/${HOSTILE}/`,
+				`streamline-module://localhost/${MISSING}/`,
+				'streamline-module://localhost/nothing/',
+				`${hostileFiles}page.html`,
+				`${hostileFiles}picture.svg`,
+				`${hostileFiles}missing.svg`,
+				'streamline-module://localhost/page.js',
+				'tauri://localhost/module-page.js'
+			]) {
+				await openInTheWindow(url);
+
+				await sleep(300);
+
+				assert.equal(await run('return window.isTheSamePage;'), true, url);
+			}
+			await shown();
+		});
+
+		it('stays the app when a link names a module for a pop-out', async () => {
+			await openInTheWindow(`tauri://localhost/index.html?module=${HOSTILE}`);
 
 			await waitUntil('the app', () =>
 				run<boolean>(
@@ -439,6 +466,24 @@ describe('the web UI of a module, in the real app', () => {
 			);
 			await listenToModules();
 			await shown();
+		});
+
+		/** The host no longer talks to a page that was left, so it would show an old state for good. */
+		it('is a new page when the webview brings it back', async () => {
+			await openInTheWindow('tauri://localhost/index.html?next');
+			await waitUntil('the next page', () =>
+				run<boolean>(`return location.search === '?next' && document.readyState === 'complete';`)
+			);
+			await run('history.back(); return null;');
+
+			await waitUntil('the app', () =>
+				run<boolean>(
+					`return location.search !== '?next' && document.querySelectorAll('section').length === 3;`
+				)
+			);
+			await sleep(500);
+			assert.equal(await run('return window.isTheSamePage ?? false;'), false);
+			await openTheLayout();
 		});
 	});
 

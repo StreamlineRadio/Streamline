@@ -84,7 +84,10 @@ pub(crate) fn open<R: Runtime, M: Manager<R>>(
         builder.build()?
     };
     #[cfg(target_os = "linux")]
-    module_ui::turn_off_link_hints(&window)?;
+    {
+        module_ui::keep_modules_in_frames(&window)?;
+        module_ui::turn_off_link_hints(&window)?;
+    }
     Ok(window)
 }
 

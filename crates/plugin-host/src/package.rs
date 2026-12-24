@@ -22,10 +22,10 @@ const LOGIC: &str = "logic.wasm";
 const UI: &str = "ui/";
 
 /// The most a package may be, and the most that may come out of it.
-const MAX_PACKAGE_BYTES: u64 = 200 * 1024 * 1024;
+pub(crate) const MAX_PACKAGE_BYTES: u64 = 200 * 1024 * 1024;
 
 /// Files and folders, with the folders around them.
-const MAX_ENTRIES: usize = 5_000;
+pub(crate) const MAX_ENTRIES: usize = 5_000;
 
 /// Of the whole path of a file in the package.
 const MAX_NAME_LENGTH: usize = 255;

@@ -27,6 +27,7 @@ mod test_package;
 mod thread_time;
 mod ui_files;
 pub mod ui_protocol;
+mod ui_reader;
 mod unpack_cache;
 
 pub use bundled::{Bundled, BundledError};

@@ -78,6 +78,51 @@ describe('openModulePage', () => {
 		expect(importModule).not.toHaveBeenCalled();
 	});
 
+	it('does nothing in a frame when there is no module', async () => {
+		const back = vi.spyOn(history, 'back').mockReturnValue();
+		const postMessage = vi.fn();
+		const importModule = vi.fn();
+
+		await openModulePage({ host: { postMessage } as unknown as Window, importModule });
+
+		expect(back).not.toHaveBeenCalled();
+		expect(postMessage).not.toHaveBeenCalled();
+		expect(importModule).not.toHaveBeenCalled();
+	});
+
+	it('goes back to the app from the page of an error too', async () => {
+		const back = vi.spyOn(history, 'back').mockReturnValue();
+
+		await openModulePage({ host: window, importModule: vi.fn() });
+
+		expect(back).toHaveBeenCalledOnce();
+	});
+
+	it.each(['open', 'write', 'writeln'] as const)(
+		'has no document.%s for the module, which would take the listeners of the host away',
+		async (name) => {
+			const attempts = [
+				() => document[name]('new'),
+				() => Reflect.apply(Document.prototype[name], document, ['new']),
+				() => (Document.prototype[name] = vi.fn()),
+				() => Object.defineProperty(Document.prototype, name, { value: vi.fn() })
+			];
+			const thrown: unknown[] = [];
+
+			await openPage(async () => {
+				for (const attempt of attempts) {
+					try {
+						attempt();
+					} catch (err) {
+						thrown.push(err);
+					}
+				}
+			}).opened;
+
+			expect(thrown).toEqual(attempts.map(() => expect.any(TypeError)));
+		}
+	);
+
 	it('tells it that the user works in the module, by a press and by the focus', async () => {
 		const { opened, told } = openPage();
 		await opened;
@@ -124,17 +169,23 @@ describe('openModulePage', () => {
 		expect(heard).not.toHaveBeenCalled();
 	});
 
-	it('leaves what the module itself lets the user drag alone', () => {
-		const heard = vi.fn();
+	it('leaves what the module itself lets the user drag to the module', () => {
 		openPage(() => {
-			window.addEventListener('dragover', heard, true);
+			document.body.addEventListener('dragover', (event) => event.preventDefault(), {
+				once: true
+			});
 			return Promise.resolve();
 		});
 
-		const { prevented, dataTransfer } = dragFiles('dragover', ['text/plain']);
+		expect(dragFiles('dragover', ['text/plain']).dataTransfer.dropEffect).toBe('copy');
+	});
 
-		expect(prevented).toBe(false);
-		expect(dataTransfer.dropEffect).toBe('copy');
-		expect(heard).toHaveBeenCalledOnce();
+	it('refuses a link that the module does not take', () => {
+		openPage();
+
+		const { prevented, dataTransfer } = dragFiles('dragover', ['text/uri-list']);
+
+		expect(prevented).toBe(true);
+		expect(dataTransfer.dropEffect).toBe('none');
 	});
 });

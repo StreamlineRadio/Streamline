@@ -559,6 +559,9 @@ describe('the messages in the deck window', () => {
 	let steady: string;
 	let other: string;
 	let empty: string;
+	/** More files that fail to load, as a message that says the same as an open one is not shown twice. */
+	let emptyTwo: string;
+	let emptyThree: string;
 
 	type Place = { x: number; y: number; width: number; height: number };
 	const TOAST = '[data-module-toasts] [role="alert"]';
@@ -806,9 +809,11 @@ describe('the messages in the deck window', () => {
 			steady = path.join(app.dataDir, 'steady.wav');
 			other = path.join(app.dataDir, 'other.wav');
 			empty = path.join(app.dataDir, 'empty.mp3');
+			emptyTwo = path.join(app.dataDir, 'empty-two.mp3');
+			emptyThree = path.join(app.dataDir, 'empty-three.mp3');
 			await writeFile(steady, silentWav(LONG_SONG_SECONDS));
 			await writeFile(other, silentWav(LONG_SONG_SECONDS));
-			await writeFile(empty, '');
+			for (const file of [empty, emptyTwo, emptyThree]) await writeFile(file, '');
 		},
 		{ timeout: 120_000 }
 	);
@@ -951,7 +956,7 @@ describe('the messages in the deck window', () => {
 
 		await dropAt(empty, onTheDeck);
 		await waitForToast(/empty\.mp3/);
-		await dropAt(empty, onTheDeck);
+		await dropAt(emptyTwo, onTheDeck);
 
 		await waitUntil(
 			'the second message to be counted',
@@ -970,9 +975,9 @@ describe('the messages in the deck window', () => {
 		await showDeck(480, 320);
 		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
 		const offTheMessages = await middleOf('input[aria-label="Volume"]');
-		for (let drop = 0; drop < 3; drop++) await dropAt(empty, onTheDeck);
+		for (const file of [empty, emptyTwo, emptyThree]) await dropAt(file, onTheDeck);
 		await waitUntil('the third message to be counted', async () => (await waitingCount()) === '+1');
-		await waitForToast(/empty\.mp3/);
+		await waitForToast(/empty-three\.mp3/);
 		const onTheX = await middleOf(`${TOAST} button[aria-label="Dismiss"]`);
 		/** Whether the countdown under the pointer holds, as it does on a hover. */
 		const holdsUnderThePointer = () =>
@@ -995,7 +1000,7 @@ describe('the messages in the deck window', () => {
 
 		// The bottom message goes from under the pointer, so the page hears no pointer leave.
 		await app.ui.movePointer(offTheMessages);
-		await dropAt(empty, onTheDeck);
+		await dropAt(emptyTwo, onTheDeck);
 		await showsTwo();
 		await app.ui.clickAt(
 			await app.ui.executeScript<{ x: number; y: number }>(
@@ -1006,7 +1011,7 @@ describe('the messages in the deck window', () => {
 		);
 		await waitUntil('one message', async () => (await shownToasts()) === 1);
 		await app.ui.movePointer(offTheMessages);
-		await dropAt(empty, onTheDeck);
+		await dropAt(emptyThree, onTheDeck);
 		await showsTwo();
 		assert.equal(await waitingCount(), '');
 
@@ -1038,14 +1043,14 @@ describe('the messages in the deck window', () => {
 
 		await showDeck(480, 320);
 		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
-		for (let drop = 0; drop < 2; drop++) await dropAt(empty, onTheDeck);
+		for (const file of [empty, emptyTwo]) await dropAt(file, onTheDeck);
 		await waitUntil('two messages', async () => (await shownToasts()) === 2);
 		assert.ok(await lowestIsWholeAfterClosingTheTop(), 'the sliding message is cut off');
 
 		// Under an opened message the stack can scroll, which cuts off what reaches past it.
 		await showDeck(240, 440);
 		const onTheNarrowDeck = await middleOf('[data-testid="deck-duration"]');
-		for (const file of [empty, long, empty]) await dropAt(file, onTheNarrowDeck);
+		for (const file of [empty, long, emptyTwo]) await dropAt(file, onTheNarrowDeck);
 		await waitUntil('three messages', async () => (await shownToasts()) === 3);
 		await waitUntil('the arrow', async () =>
 			app.ui.executeScript<boolean>(
@@ -1077,7 +1082,7 @@ describe('the messages in the deck window', () => {
 
 		await dropAt(empty, onTheDeck);
 		await waitForToast(/empty\.mp3/);
-		await dropAt(empty, onTheDeck);
+		await dropAt(emptyTwo, onTheDeck);
 		await waitUntil(
 			'the second message to be counted',
 			async () => (await waitingCount()) === '+1'

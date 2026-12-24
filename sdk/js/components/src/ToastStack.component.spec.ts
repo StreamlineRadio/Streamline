@@ -212,6 +212,21 @@ describe('ToastStack', () => {
 			expect(shownTexts()).toEqual(['first']);
 		});
 
+		it('keeps the place of a toast that closes by itself after it was closed with its X and came back', async () => {
+			const { container, rerender } = await renderHeld([first, second, third]);
+			await pressX('second');
+			await rerender({ toasts: [first, third] });
+			await fireEvent.pointerLeave(container.firstElementChild!);
+			await rerender({ toasts: [first, second, third] });
+			await fireEvent.pointerOver(container.firstElementChild!);
+			expect(shownTexts()).toEqual(['third', 'second', 'first']);
+
+			await rerender({ toasts: [first, third] });
+
+			expect(shownTexts()).toEqual(['third', 'second', 'first']);
+			expect(screen.getByText('second').parentElement).toHaveClass('invisible');
+		});
+
 		it('does not bring back the row of the last one, which closed by itself', async () => {
 			const { rerender } = await renderHeld([first, second, third], 2);
 			await rerender({ toasts: [first, third] });

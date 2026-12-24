@@ -19,7 +19,6 @@
 	"library_empty_hint": "Add files or a folder with music to fill the library, or drop them here.",
 	"library_no_matches": "No songs match this search.",
 	"library_list_failed": "The songs didn't load. Scroll or change the search to try again.",
-	"library_dismiss": "Dismiss",
 	"library_missing": "This file can't be found or read.",
 	"library_pick_failed": "The file picker didn't open.",
 	"library_not_handed_over": "{path} wasn't picked or dropped, so it isn't added.",
@@ -280,5 +279,17 @@
 	"library_delete_no_trash": "The drive of {title} has no trash, so its file stays.",
 	"library_delete_file_failed": "Couldn't delete the file of {title}.",
 	"library_delete_not_removed": "The files are deleted, but their songs are still in the library. Remove them from the library.",
-	"library_delete_failed": "Couldn't delete the files."
+	"library_delete_failed": "Couldn't delete the files.",
+	"library_names_and": "{names} and {last}",
+	"library_names_more": "{names} and {total} more",
+	"library_many_not_handed_over": "{total} paths weren't picked or dropped, so they aren't added: {names}.",
+	"library_many_network_path": "{total} paths are on the network. Give them a drive letter first, then add those: {names}.",
+	"library_many_not_found": "There is nothing at {total} paths: {names}.",
+	"library_many_not_audio": "{total} paths aren't audio files: {names}.",
+	"library_many_unreadable": "{total} paths can't be read. Check that you are allowed to open them: {names}.",
+	"library_many_delete_in_deck": "{total} songs are in a deck, so their files stay: {names}.",
+	"library_many_delete_gone": "{total} songs have no file to delete any more: {names}.",
+	"library_many_delete_in_use": "{total} songs are open in another program, so their files stay: {names}.",
+	"library_many_delete_no_trash": "The drives of {total} songs have no trash, so their files stay: {names}.",
+	"library_many_delete_file_failed": "Couldn't delete the files of {total} songs: {names}."
 }

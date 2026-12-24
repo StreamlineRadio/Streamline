@@ -1,8 +1,24 @@
 <script lang="ts">
 	import { Toast, ToastStack } from '@streamline/components';
+	import { m } from '../paraglide/messages.js';
 	import type { WindowToast } from './window-toasts.svelte';
 
-	let { toasts, onclose }: { toasts: WindowToast[]; onclose: (toastId: number) => void } = $props();
+	let {
+		toasts,
+		onclose,
+		onfold,
+		onfit,
+		paused = false
+	}: {
+		toasts: WindowToast[];
+		onclose: (toastId: number) => void;
+		/** The X of a toast that lasts. The window then shows the toast as an icon in its title bar. */
+		onfold: (toastId: number) => void;
+		/** How many toasts fit at once, when the window gets its size. The owner brings a repeat of a waiting one to the front. */
+		onfit: (fits: number) => void;
+		/** The countdowns hold, as while a dialog of the window dims it, and start over once it is gone. */
+		paused?: boolean;
+	} = $props();
 
 	/** A compact toast of 2 lines with the gap below it, in px. */
 	const TOAST_HEIGHT = 40;
@@ -13,8 +29,11 @@
 
 	let layer = $state<HTMLElement>();
 	let height = $state(0);
+	/** A folded toast is not drawn and does not wait: it is in the icon of the title bar. */
+	const unfolded = $derived(toasts.filter((windowToast) => !windowToast.folded));
 	/** The toasts take the top third of the window, and at least one shows. */
 	const max = $derived(Math.max(1, Math.floor(height / 3 / TOAST_HEIGHT)));
+	$effect(() => onfit(max));
 
 	/** Where the keyboard focus was in the window before it went into a toast. */
 	let focusBefore: HTMLElement | null = null;
@@ -28,7 +47,7 @@
 	// Runs before the toast that has the focus goes, or turns into a gap that keeps its place, so the
 	// focus stays in the window and the module keeps its keys.
 	$effect.pre(() => {
-		const openIds = toasts.map((toast) => String(toast.id));
+		const openIds = unfolded.map((toast) => String(toast.id));
 		const focusedToast = document.activeElement?.closest<HTMLElement>('[data-toast-id]');
 		if (!focusedToast || !layer?.contains(focusedToast)) return;
 		if (openIds.includes(focusedToast.dataset.toastId ?? '')) return;
@@ -51,7 +70,7 @@
 	bottom. The count of waiting toasts is placed by this box, outside the scroll box. -->
 	<div class="relative flex max-h-full flex-col">
 		<ToastStack
-			{toasts}
+			toasts={unfolded}
 			{max}
 			class="pointer-events-auto flex min-h-0 flex-col gap-px overflow-x-hidden overflow-y-auto"
 		>
@@ -60,8 +79,11 @@
 					compact
 					message={windowToast.text}
 					type={windowToast.kind}
-					durationMs={countdownMs(windowToast.kind)}
-					onClose={() => onclose(windowToast.id)}
+					durationMs={windowToast.lasting ? null : countdownMs(windowToast.kind)}
+					closeLabel={windowToast.lasting ? m.window_toast_hide() : undefined}
+					hold={paused}
+					renewed={windowToast.repeats}
+					onClose={() => (windowToast.lasting ? onfold(windowToast.id) : onclose(windowToast.id))}
 				/>
 			{/snippet}
 		</ToastStack>

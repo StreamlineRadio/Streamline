@@ -32,6 +32,7 @@ describe('passFileDragsToHost', () => {
 	afterEach(() => {
 		stop();
 		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
 		vi.clearAllMocks();
 	});
 
@@ -68,6 +69,18 @@ describe('passFileDragsToHost', () => {
 			'{"fileDrag":"dropped","x":40,"y":30,"shift":true}',
 			files.files
 		);
+		expect(event.defaultPrevented).toBe(true);
+	});
+
+	it('ends the drag when WebView2 refuses to hand over what is dropped', () => {
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		webview.postMessageWithAdditionalObjects.mockImplementationOnce(() => {
+			throw new Error('unsupported object');
+		});
+
+		const event = drag('drop', filesOfTypes('message/rfc822'));
+
+		expect(webview.postMessage).toHaveBeenCalledExactlyOnceWith('{"fileDrag":"left"}');
 		expect(event.defaultPrevented).toBe(true);
 	});
 

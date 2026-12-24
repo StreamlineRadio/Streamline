@@ -70,7 +70,13 @@ export function passFileDragsToHost(): () => void {
 		event.preventDefault();
 		const { clientX: x, clientY: y, shiftKey: shift } = event;
 		const message = asText({ fileDrag: 'dropped', x, y, shift });
-		webview.postMessageWithAdditionalObjects(message, files);
+		try {
+			webview.postMessageWithAdditionalObjects(message, files);
+		} catch (err) {
+			// It throws on an object that it can't hand over as a file, and posts nothing.
+			console.warn('WebView2 did not take the dropped files', err);
+			webview.postMessage(asText({ fileDrag: 'left' }));
+		}
 	});
 	return () => stopping.abort();
 }

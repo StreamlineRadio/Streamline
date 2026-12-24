@@ -6,10 +6,7 @@ import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
-/**
- * More presses than there are controls in any dialog, the open lists of its combo boxes included,
- * so Tab goes round.
- */
+/** More presses than there are controls in any dialog, so Tab goes round. */
 const ROUND_PRESSES = 48;
 
 const instance = (
@@ -230,14 +227,54 @@ describe('the focus of a dialog of a module window, in the real app', () => {
 	});
 
 	it('keeps the focus on a field when an option of its list is picked with the keyboard', async () => {
-		// The list of Sample rate opened when the field got the focus, and Tab goes into it.
-		await app.ui.press(KEYS.tab);
+		// The list of Sample rate opened when the field got the focus, and the arrow keys go into it.
+		await app.ui.press(KEYS.down);
 		await app.ui.press(KEYS.enter);
 
 		assert.equal((await focus()).name, 'Sample rate');
 		assert.deepEqual(await comboOf('Sample rate'), { value: '22.05', options: 0 });
 		await app.ui.press(KEYS.tab);
 		assert.equal((await focus()).name, 'Channels');
+	});
+
+	it('goes to the next and the previous field with Tab at once, and closes the list it leaves', async () => {
+		await focusField('Bitrate');
+		assert.ok((await comboOf('Bitrate')).options > 0);
+
+		await app.ui.press(KEYS.tab);
+
+		assert.equal((await focus()).name, 'Sample rate');
+		assert.equal((await comboOf('Bitrate')).options, 0);
+
+		await app.ui.press(KEYS.shift, KEYS.tab);
+
+		assert.equal((await focus()).name, 'Bitrate');
+		assert.equal((await comboOf('Sample rate')).options, 0);
+		await app.ui.press(KEYS.shift, KEYS.tab);
+		assert.equal((await focus()).name, 'Password');
+		assert.equal((await comboOf('Bitrate')).options, 0);
+	});
+
+	it('chooses the option that the arrow keys highlighted when Tab leaves the list', async () => {
+		await focusField('Bitrate');
+
+		await app.ui.press(KEYS.down);
+		await app.ui.press(KEYS.down);
+		await app.ui.press(KEYS.tab);
+
+		assert.equal((await focus()).name, 'Sample rate');
+		assert.deepEqual(await comboOf('Bitrate'), { value: '96', options: 0 });
+	});
+
+	it('keeps what was typed when Tab leaves the list and no option is highlighted', async () => {
+		await focusField('Bitrate');
+		await run(`document.activeElement.select(); return null;`);
+		await app.ui.typeInFocused('100');
+
+		await app.ui.press(KEYS.tab);
+
+		assert.equal((await focus()).name, 'Sample rate');
+		assert.deepEqual(await comboOf('Bitrate'), { value: '100', options: 0 });
 	});
 
 	it('goes to the first field with an error when the host refuses a save, with every error shown', async () => {

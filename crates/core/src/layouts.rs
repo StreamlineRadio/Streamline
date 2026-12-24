@@ -666,7 +666,7 @@ fn now_millis() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::time::Instant;
 
@@ -686,9 +686,16 @@ mod tests {
 
     impl Fixture {
         fn new(runtime: tokio::runtime::Runtime) -> Self {
+            Fixture::with_database(runtime, |path| streamline_db::open(path).unwrap())
+        }
+
+        fn with_database(
+            runtime: tokio::runtime::Runtime,
+            open: impl FnOnce(&Path) -> streamline_db::Connection,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("streamline.db");
-            let db_writer = Arc::new(Writer::spawn(streamline_db::open(&path).unwrap()));
+            let db_writer = Arc::new(Writer::spawn(open(&path)));
             Fixture {
                 _dir: dir,
                 path,
@@ -1292,10 +1299,11 @@ mod tests {
         );
     }
 
-    /// Puts a profile back to how the app before the new module ids left it: Deck and Library
-    /// windows with the old ids, in more than one layout, and the version of the schema before
-    /// the migration that renames them. The migrations after it run again, so the tables they
-    /// made go too.
+    /// The version of the schema before the migration that renames the Deck and the Library.
+    const SCHEMA_BEFORE_MODULE_IDS: i32 = 5;
+
+    /// What the app before the new module ids left in the database: Deck and Library windows
+    /// with the old ids, in more than one layout.
     const PROFILE_BEFORE_MODULE_IDS: &str = "
         INSERT INTO layouts (id, name, is_active, created_at, updated_at)
             VALUES ('main', 'Main', 1, 1, 1), ('deck', 'deck', 0, 1, 1);
@@ -1305,15 +1313,23 @@ mod tests {
                    ('encoders-a', 'main', 'streamline.encoders', '', 560, 300, 520, 420, 3, '{}'),
                    ('plugin-a', 'main', 'acme.thing', 'Plugin', 900, 20, 300, 200, 4, '{}'),
                    ('deck', 'deck', 'deck', 'deck', 10, 10, 400, 300, 1, '{}');
-        DELETE FROM refinery_schema_history WHERE version >= 6;
-        DROP TABLE plugins;
-        DROP TABLE module_storage;
     ";
 
     #[test]
     fn a_layout_saved_before_the_new_module_ids_opens_with_them_and_keeps_its_places() {
-        let fixture = running();
-        fixture.run_sql(PROFILE_BEFORE_MODULE_IDS);
+        let fixture = Fixture::with_database(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+            |path| {
+                let database =
+                    streamline_db::open_at_version(path, SCHEMA_BEFORE_MODULE_IDS).unwrap();
+                database.execute_batch(PROFILE_BEFORE_MODULE_IDS).unwrap();
+                database
+            },
+        );
 
         let layouts = fixture.open(SAVE_DEBOUNCE);
 

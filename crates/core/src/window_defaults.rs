@@ -100,6 +100,9 @@ mod tests {
 
     use super::*;
 
+    /// The version of the schema before the migration that renames the Deck and the Library.
+    const SCHEMA_BEFORE_MODULE_IDS: i32 = 5;
+
     fn open(path: &Path) -> WindowDefaults {
         WindowDefaults::new(
             Arc::new(Writer::spawn(streamline_db::open(path).unwrap())),
@@ -306,17 +309,14 @@ mod tests {
     fn defaults_saved_before_the_new_module_ids_are_found_under_them_and_merge_with_new_ones() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("streamline.db");
-        let before = streamline_db::open(&path).unwrap();
+        let before = streamline_db::open_at_version(&path, SCHEMA_BEFORE_MODULE_IDS).unwrap();
         before
             .execute_batch(
                 r#"INSERT INTO settings (key, value) VALUES
                        ('windowDefaults.library', '{"compact":true}'),
                        ('windowDefaults.deck', '{"tips":false}'),
                        ('windowDefaults.streamline.encoders', '{"meters":false}'),
-                       ('windowDefaults.acme.thing', '{"deck":"deck"}');
-                   DELETE FROM refinery_schema_history WHERE version >= 6;
-                   DROP TABLE plugins;
-                   DROP TABLE module_storage;"#,
+                       ('windowDefaults.acme.thing', '{"deck":"deck"}');"#,
             )
             .unwrap();
         drop(before);

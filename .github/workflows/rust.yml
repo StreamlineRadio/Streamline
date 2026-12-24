@@ -12,12 +12,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # A panic only needs the file and line of each frame, so the debug builds skip the rest of the debug info. That makes
+  # the builds and links faster and the caches smaller. Release builds are not affected.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 # The branch ruleset requires `Rust (Linux)` and `Rust (Windows)` by name. Each of them is a small closing job at the
 # end of this file that needs the parts of its platform and fails unless every one succeeded, so a part that fails or is
 # skipped can't leave the required check green. Don't give a job any of these two names.
 jobs:
-  # The job id stays `linux`: Swatinem/rust-cache puts it in the cache key, so the Linux cache that main saved keeps
-  # working.
+  # Swatinem/rust-cache puts the job id in the cache key, so renaming the job or changing its id starts a new cache.
   linux:
     name: Rust (Linux, tests)
     runs-on: ubuntu-latest
@@ -123,8 +127,6 @@ jobs:
 
   # The runner image has the MSVC build tools and the WebView2 runtime. STREAMLINE_TEST_SERVERS stays unset: the test
   # servers are Linux containers, so the streaming tests skip here.
-  # The job id stays `windows`: Swatinem/rust-cache puts it in the cache key, so the Windows cache that main saved keeps
-  # working.
   windows:
     name: Rust (Windows, tests)
     runs-on: windows-latest

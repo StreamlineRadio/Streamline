@@ -54,6 +54,7 @@
 	"settings_audio_host_hint": "Auto uses PipeWire, then PulseAudio, then ALSA.",
 	"settings_dmabuf_renderer": "Share graphics memory with the GPU (DMABUF)",
 	"settings_dmabuf_renderer_hint": "Uses more memory and can show blank windows on some graphics drivers. Takes effect after you restart Streamline.",
+	"settings_graphics": "Graphics",
 	"snap_windows": "Snap windows",
 	"bring_windows_into_view": "Bring windows into view",
 	"library_song_files": "Songs",

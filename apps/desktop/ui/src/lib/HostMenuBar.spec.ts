@@ -241,39 +241,74 @@ describe('HostMenuBar', () => {
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
 				).toEqual(['Audio host']);
+				expect(screen.queryByRole('menuitem', { name: 'Graphics' })).not.toBeInTheDocument();
 				expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
 				expect(screen.queryByRole('separator')).not.toBeInTheDocument();
 			}
 		);
 
-		describe('the DMABUF renderer item, on Linux', () => {
+		describe('the Graphics submenu, on Linux', () => {
+			const graphicsItem = () => screen.getByRole('menuitem', { name: 'Graphics' });
+			const openGraphics = async () => {
+				await openMenu('Settings');
+				await fireEvent.click(graphicsItem());
+				return screen.findByRole('menu', { name: 'Graphics' });
+			};
 			const dmabufItem = () =>
-				screen.getByRole('menuitemcheckbox', {
+				within(screen.getByRole('menu', { name: 'Graphics' })).getByRole('menuitemcheckbox', {
 					name: 'Share graphics memory with the GPU (DMABUF)'
 				});
 
-			it('comes above Audio host, with a note under it that says what it costs and that it needs a restart', async () => {
+			it('is a submenu above Audio host, and the DMABUF renderer item is not in the Settings menu itself', async () => {
 				render(HostMenuBar, props());
 				await hostsAreKnown();
 
 				await openMenu('Settings');
 
 				const menu = screen.getByRole('menu', { name: 'Settings' });
-				const entries = [...menu.querySelectorAll('[role^="menuitem"]')];
+				expect(
+					within(menu)
+						.getAllByRole('menuitem')
+						.map((entry) => entry.textContent?.trim())
+				).toEqual(['Graphics', 'Audio host']);
+				expect(graphicsItem()).toHaveAttribute('aria-haspopup', 'menu');
+				expect(graphicsItem()).toBeEnabled();
+				expect(within(menu).queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
+				expect(within(menu).queryByRole('separator')).not.toBeInTheDocument();
+			});
+
+			it('holds the item, with a note under it that says what it costs and that it needs a restart', async () => {
+				render(HostMenuBar, props());
+				await hostsAreKnown();
+
+				const submenu = await openGraphics();
+
+				const entries = [...submenu.querySelectorAll('[role^="menuitem"]')];
 				expect(entries.map((entry) => entry.textContent?.trim())).toEqual([
 					'Share graphics memory with the GPU (DMABUF)',
-					'Uses more memory and can show blank windows on some graphics drivers. Takes effect after you restart Streamline.',
-					'Audio host'
+					'Uses more memory and can show blank windows on some graphics drivers. Takes effect after you restart Streamline.'
 				]);
 				expect(entries[1]).toHaveAttribute('aria-disabled', 'true');
-				expect(entries[2].previousElementSibling).toHaveAttribute('role', 'separator');
+				expect(entries[1].previousElementSibling).toHaveAttribute('role', 'separator');
+			});
+
+			it('puts the focus on the item when it opens with the keyboard', async () => {
+				render(HostMenuBar, props());
+				await hostsAreKnown();
+				await openMenu('Settings');
+				await waitFor(() => expect(graphicsItem()).toHaveFocus());
+
+				await fireEvent.keyDown(graphicsItem(), { key: 'ArrowRight' });
+
+				await screen.findByRole('menu', { name: 'Graphics' });
+				await waitFor(() => expect(dmabufItem()).toHaveFocus());
 			});
 
 			it('is off while the setting is off, which is how the app starts', async () => {
 				render(HostMenuBar, props({ dmabufRenderer: false }));
 				await hostsAreKnown();
 
-				await openMenu('Settings');
+				await openGraphics();
 
 				expect(dmabufItem()).not.toBeChecked();
 			});
@@ -282,7 +317,7 @@ describe('HostMenuBar', () => {
 				render(HostMenuBar, props({ dmabufRenderer: true }));
 				await hostsAreKnown();
 
-				await openMenu('Settings');
+				await openGraphics();
 
 				expect(dmabufItem()).toBeChecked();
 			});
@@ -290,7 +325,7 @@ describe('HostMenuBar', () => {
 			it('turns the setting on, and closes', async () => {
 				render(HostMenuBar, props({ dmabufRenderer: false }));
 				await hostsAreKnown();
-				await openMenu('Settings');
+				await openGraphics();
 
 				await fireEvent.click(dmabufItem());
 
@@ -301,7 +336,7 @@ describe('HostMenuBar', () => {
 			it('turns the setting off', async () => {
 				render(HostMenuBar, props({ dmabufRenderer: true }));
 				await hostsAreKnown();
-				await openMenu('Settings');
+				await openGraphics();
 
 				await fireEvent.click(dmabufItem());
 
@@ -311,7 +346,7 @@ describe('HostMenuBar', () => {
 			it('keeps showing the stored value, since the change only applies at the next start', async () => {
 				const { rerender } = render(HostMenuBar, props({ dmabufRenderer: false }));
 				await hostsAreKnown();
-				await openMenu('Settings');
+				await openGraphics();
 
 				await rerender(props({ dmabufRenderer: true }));
 
@@ -323,7 +358,7 @@ describe('HostMenuBar', () => {
 				settingsSet.mockRejectedValue(new Error('no IPC'));
 				render(HostMenuBar, props());
 				await hostsAreKnown();
-				await openMenu('Settings');
+				await openGraphics();
 
 				await fireEvent.click(dmabufItem());
 
@@ -342,15 +377,89 @@ describe('HostMenuBar', () => {
 				await hostsAreKnown();
 
 				await fireEvent.click(title('Instellingen'));
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Grafisch' }));
 
+				const submenu = await screen.findByRole('menu', { name: 'Grafisch' });
 				expect(
-					screen.getByRole('menuitemcheckbox', {
+					within(submenu).getByRole('menuitemcheckbox', {
 						name: 'Grafisch geheugen delen met de GPU (DMABUF)'
 					})
 				).toBeInTheDocument();
 				expect(
-					screen.getByRole('menuitem', { name: /Werkt pas na een herstart van Streamline/ })
+					within(submenu).getByRole('menuitem', {
+						name: /Werkt pas na een herstart van Streamline/
+					})
 				).toBeInTheDocument();
+			});
+
+			describe('with Audio host under it', () => {
+				it('opens the submenu of the one the pointer is on, and closes the other', async () => {
+					render(HostMenuBar, props());
+					await hostsAreKnown();
+					await openMenu('Settings');
+
+					await fireEvent.pointerEnter(graphicsItem());
+					await screen.findByRole('menu', { name: 'Graphics' });
+					expect(screen.queryByRole('menu', { name: 'Audio host' })).not.toBeInTheDocument();
+
+					await fireEvent.pointerEnter(audioHostItem());
+					await screen.findByRole('menu', { name: 'Audio host' });
+					expect(screen.queryByRole('menu', { name: 'Graphics' })).not.toBeInTheDocument();
+
+					await fireEvent.pointerEnter(graphicsItem());
+					await screen.findByRole('menu', { name: 'Graphics' });
+					expect(screen.queryByRole('menu', { name: 'Audio host' })).not.toBeInTheDocument();
+				});
+
+				it('leaves the submenu of Graphics open while the pointer goes to its item', async () => {
+					render(HostMenuBar, props());
+					await hostsAreKnown();
+					await openMenu('Settings');
+					await fireEvent.pointerEnter(graphicsItem());
+					await screen.findByRole('menu', { name: 'Graphics' });
+
+					await fireEvent.pointerLeave(graphicsItem());
+					await fireEvent.pointerEnter(dmabufItem());
+
+					expect(screen.getByRole('menu', { name: 'Graphics' })).toBeInTheDocument();
+					expect(screen.queryByRole('menu', { name: 'Audio host' })).not.toBeInTheDocument();
+				});
+
+				it('goes from one to the other and into both with the keys', async () => {
+					render(HostMenuBar, props());
+					await hostsAreKnown();
+					await openMenu('Settings');
+					await waitFor(() => expect(graphicsItem()).toHaveFocus());
+
+					await fireEvent.keyDown(graphicsItem(), { key: 'ArrowDown' });
+					await waitFor(() => expect(audioHostItem()).toHaveFocus());
+					await fireEvent.keyDown(audioHostItem(), { key: 'ArrowRight' });
+					await screen.findByRole('menu', { name: 'Audio host' });
+					await waitFor(() => expect(radio('Auto')).toHaveFocus());
+
+					await fireEvent.keyDown(radio('Auto'), { key: 'ArrowLeft' });
+					await waitFor(() => expect(audioHostItem()).toHaveFocus());
+					await fireEvent.keyDown(audioHostItem(), { key: 'ArrowUp' });
+					await waitFor(() => expect(graphicsItem()).toHaveFocus());
+					await fireEvent.keyDown(graphicsItem(), { key: 'ArrowRight' });
+
+					await screen.findByRole('menu', { name: 'Graphics' });
+					await waitFor(() => expect(dmabufItem()).toHaveFocus());
+					expect(screen.queryByRole('menu', { name: 'Audio host' })).not.toBeInTheDocument();
+				});
+
+				it('stores the host that is picked in the other submenu, and closes everything', async () => {
+					render(HostMenuBar, props());
+					await hostsAreKnown();
+					await openGraphics();
+					await fireEvent.pointerEnter(audioHostItem());
+					await screen.findByRole('menu', { name: 'Audio host' });
+
+					await fireEvent.click(radio('ALSA'));
+
+					expect(settingsSet).toHaveBeenCalledExactlyOnceWith('audio.host', 'alsa');
+					expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+				});
 			});
 		});
 

@@ -16,6 +16,7 @@ mod library;
 mod lifecycle;
 mod local_output;
 mod native_quit;
+mod navigation;
 mod plugin_discovery;
 mod plugins;
 mod second_launch;
@@ -243,6 +244,7 @@ fn main() {
         .plugin(plugins::opener())
         .plugin(plugins::dialog())
         .plugin(plugins::clipboard())
+        .plugin(navigation::guard())
         .register_asynchronous_uri_scheme_protocol(
             media_protocol::SCHEME,
             move |_app, request, responder| {

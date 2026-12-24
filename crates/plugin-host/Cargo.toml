@@ -19,12 +19,25 @@ streamline-db = { path = "../db" }
 streamline-plugin-api = { path = "../plugin-api" }
 tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1"
+# Only what ADR 0002 needs. Without `wat` a package can't hold a module as text, and without
+# `threads` no module gets shared memory, which the memory limit doesn't count.
+wasmtime = { version = "52.0.1", default-features = false, features = [
+	"async",
+	"component-model",
+	"cranelift",
+	"parallel-compilation",
+	"runtime",
+	"std",
+] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+streamline-test-module = { path = "../../dev/test-module" }
 tokio = { version = "1", features = ["macros", "rt", "time"] }
+wat = "1"
 
 [lints]
 workspace = true

@@ -1,0 +1,668 @@
+//! The runtime with a real module, the one in `dev/test-module`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use streamline_plugin_host::{
+    CallError, Crash, Instance, InstanceState, Limits, Linker, LoadError, Logic, ModuleRuntime,
+    QUEUE_CAPACITY, Val,
+};
+use streamline_test_module::{COMMANDS, GATE, WASM};
+use tokio::sync::Notify;
+
+/// Nothing in a test takes this long, unless it hangs.
+const WAIT: Duration = Duration::from_secs(20);
+
+/// Far more than any test needs, so whatever ends a call here, it is not its own limits.
+const NO_LIMITS: Limits = Limits {
+    time: Duration::from_secs(3600),
+    fuel: u64::MAX,
+    memory_bytes: 16 << 20,
+};
+
+fn within_time<T>(future: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async { tokio::time::timeout(WAIT, future).await })
+        .expect("it hangs")
+}
+
+/// Runs what blocks on a thread of its own, so a test fails when it never comes back.
+fn returns_within(limit: Duration, blocks: impl FnOnce() + Send + 'static) {
+    let (done, is_done) = mpsc::channel();
+    thread::spawn(move || {
+        blocks();
+        let _ = done.send(());
+    });
+    is_done.recv_timeout(limit).expect("it takes too long");
+}
+
+/// The functions that the test module gets from the host.
+fn gate(open: Arc<Notify>) -> impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> {
+    move |linker| {
+        let mut gate = linker.instance(GATE)?;
+        gate.func_wrap_async("wait", move |_, ()| {
+            let open = Arc::clone(&open);
+            Box::new(async move {
+                open.notified().await;
+                Ok(())
+            })
+        })?;
+        gate.func_wrap("who-am-i", |state, ()| {
+            Ok((state.data().module().to_string(),))
+        })
+    }
+}
+
+struct Host {
+    runtime: ModuleRuntime,
+    logic: Logic,
+    gate: Arc<Notify>,
+}
+
+impl Host {
+    fn new(limits: Limits) -> Self {
+        let runtime = ModuleRuntime::start(limits);
+        let open = Arc::new(Notify::new());
+        let logic = runtime
+            .load(
+                "com.alice.jingles".parse().unwrap(),
+                WASM,
+                gate(Arc::clone(&open)),
+            )
+            .unwrap();
+        Host {
+            runtime,
+            logic,
+            gate: open,
+        }
+    }
+
+    fn instance(&self) -> Instance {
+        within_time(self.runtime.instantiate(&self.logic)).unwrap()
+    }
+}
+
+fn run(instance: &Instance, function: &str, arguments: Vec<Val>) -> Result<Option<Val>, CallError> {
+    within_time(instance.call(COMMANDS, function, arguments))
+}
+
+fn count(instance: &Instance) -> Result<u32, CallError> {
+    match run(instance, "count", vec![])? {
+        Some(Val::U32(count)) => Ok(count),
+        other => panic!("{other:?} is not a count"),
+    }
+}
+
+fn song(id: u64, title: &str) -> Val {
+    Val::Record(vec![
+        ("id".to_owned(), Val::U64(id)),
+        ("title".to_owned(), Val::String(title.to_owned())),
+    ])
+}
+
+/// What a crash that is not about time or fuel says.
+fn trap_text(result: Result<Option<Val>, CallError>) -> String {
+    match result {
+        Err(CallError::Crashed(Crash::Trapped(problem))) => problem,
+        other => panic!("{other:?} is not a trap"),
+    }
+}
+
+/// Whether a hung or crashed instance left the runtime and the other instances alone.
+fn assert_others_go_on(host: &Host, other: &Instance) {
+    assert_eq!(count(other), Ok(1));
+    assert_eq!(count(&host.instance()), Ok(1));
+}
+
+#[test]
+fn a_module_answers_a_call() {
+    let host = Host::new(Limits::default());
+    let instance = host.instance();
+
+    let shouted = run(&instance, "shout", vec![song(7, "Intro")]).unwrap();
+    let refused = run(&instance, "shout", vec![song(7, "")]).unwrap();
+
+    let Some(Val::Result(Ok(Some(shouted)))) = shouted else {
+        panic!("{shouted:?}");
+    };
+    assert_eq!(format!("{shouted:?}"), format!("{:?}", song(7, "INTRO")));
+    let Some(Val::Result(Err(Some(reason)))) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(matches!(*reason, Val::String(text) if text == "song 7 has no title"));
+}
+
+#[test]
+fn every_instance_has_a_state_of_its_own() {
+    let host = Host::new(Limits::default());
+    let (one, two) = (host.instance(), host.instance());
+
+    assert_eq!(count(&one), Ok(1));
+    assert_eq!(count(&one), Ok(2));
+    assert_eq!(count(&two), Ok(1));
+}
+
+#[test]
+fn calls_run_in_the_order_they_were_made() {
+    let host = Host::new(NO_LIMITS);
+    let instance = host.instance();
+    let waiting = instance.call(COMMANDS, "wait", vec![]);
+    let calls: Vec<_> = (0..QUEUE_CAPACITY / 2)
+        .map(|_| instance.call(COMMANDS, "count", vec![]))
+        .collect();
+
+    host.gate.notify_one();
+
+    within_time(waiting).unwrap();
+    for (index, call) in calls.into_iter().enumerate().rev() {
+        let Ok(Some(Val::U32(number))) = within_time(call) else {
+            panic!("no count");
+        };
+        assert_eq!(number as usize, index + 1);
+    }
+}
+
+#[test]
+fn a_host_function_knows_which_module_calls_it() {
+    let host = Host::new(Limits::default());
+
+    let answer = run(&host.instance(), "who-am-i", vec![]).unwrap();
+
+    assert!(matches!(answer, Some(Val::String(id)) if id == "com.alice.jingles"));
+}
+
+#[test]
+fn a_call_that_never_ends_runs_out_of_time() {
+    let host = Host::new(Limits {
+        time: Duration::from_millis(100),
+        ..NO_LIMITS
+    });
+    let (instance, other) = (host.instance(), host.instance());
+    let started = Instant::now();
+
+    let result = run(&instance, "spin", vec![]);
+
+    assert_eq!(result.unwrap_err(), CallError::Crashed(Crash::OutOfTime));
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    assert!(!instance.is_available());
+    assert_others_go_on(&host, &other);
+}
+
+#[test]
+fn a_call_that_never_ends_runs_out_of_fuel() {
+    let host = Host::new(Limits {
+        fuel: 10_000_000,
+        ..NO_LIMITS
+    });
+    let (instance, other) = (host.instance(), host.instance());
+
+    let result = run(&instance, "spin", vec![]);
+
+    assert_eq!(result.unwrap_err(), CallError::Crashed(Crash::OutOfFuel));
+    assert!(!instance.is_available());
+    assert_others_go_on(&host, &other);
+}
+
+/// Fuel and time are per call, so a module that runs for days doesn't use them up.
+#[test]
+fn every_call_gets_the_limits_again() {
+    let fill = || vec![Val::U32(1 << 20)];
+    let one_call = Limits {
+        fuel: 20_000_000,
+        ..NO_LIMITS
+    };
+    let host = Host::new(one_call);
+    let instance = host.instance();
+
+    for _ in 0..50 {
+        run(&instance, "fill", fill()).unwrap();
+    }
+}
+
+/// A dialog can be open for an hour.
+#[test]
+fn waiting_in_a_host_function_costs_no_time() {
+    let host = Host::new(Limits {
+        time: Duration::from_millis(100),
+        ..NO_LIMITS
+    });
+    let instance = host.instance();
+    let waiting = instance.call(COMMANDS, "wait", vec![]);
+
+    thread::sleep(Duration::from_millis(300));
+    host.gate.notify_one();
+
+    within_time(waiting).unwrap();
+    assert_eq!(count(&instance), Ok(1));
+}
+
+#[test]
+fn a_module_gets_no_more_memory_than_the_limit() {
+    let host = Host::new(NO_LIMITS);
+    let instance = host.instance();
+    let pages = |megabytes: u32| vec![Val::U32(megabytes * 16)];
+
+    let too_much = run(&instance, "grow", pages(16)).unwrap();
+    let fits = run(&instance, "grow", pages(8)).unwrap();
+    let too_much_together = run(&instance, "grow", pages(8)).unwrap();
+
+    assert!(matches!(too_much, Some(Val::Bool(false))));
+    assert!(matches!(fits, Some(Val::Bool(true))));
+    assert!(matches!(too_much_together, Some(Val::Bool(false))));
+    assert_eq!(count(&instance), Ok(1), "a refusal is not a crash");
+}
+
+/// Rust gives up when it gets no memory, as most languages do.
+#[test]
+fn a_module_that_cant_do_without_more_memory_crashes() {
+    let host = Host::new(NO_LIMITS);
+    let (instance, other) = (host.instance(), host.instance());
+
+    trap_text(run(&instance, "fill", vec![Val::U32(64 << 20)]));
+
+    assert!(!instance.is_available());
+    assert_others_go_on(&host, &other);
+}
+
+#[test]
+fn a_call_that_calls_itself_forever_runs_out_of_stack() {
+    let host = Host::new(NO_LIMITS);
+    let (instance, other) = (host.instance(), host.instance());
+
+    let problem = trap_text(run(&instance, "recurse", vec![]));
+
+    assert!(problem.contains("stack"), "{problem}");
+    assert!(!instance.is_available());
+    assert_others_go_on(&host, &other);
+}
+
+#[test]
+fn a_trap_ends_the_instance_and_nothing_else() {
+    let host = Host::new(NO_LIMITS);
+    let (instance, other) = (host.instance(), host.instance());
+
+    let problem = trap_text(run(&instance, "trap", vec![]));
+
+    assert!(problem.contains("unreachable"), "{problem}");
+    assert!(!instance.is_available());
+    assert_others_go_on(&host, &other);
+}
+
+/// Rust prints the message of a panic first, and there is nothing to print to.
+#[test]
+fn a_panic_ends_the_instance_and_nothing_else() {
+    let host = Host::new(NO_LIMITS);
+    let (instance, other) = (host.instance(), host.instance());
+
+    let problem = trap_text(run(&instance, "panic", vec![]));
+
+    assert!(problem.contains("wasi:cli/"), "{problem}");
+    assert!(!instance.is_available());
+    assert_others_go_on(&host, &other);
+}
+
+#[test]
+fn a_crashed_instance_answers_nobody_anymore() {
+    let host = Host::new(NO_LIMITS);
+    let instance = host.instance();
+    let waiting = instance.call(COMMANDS, "wait", vec![]);
+    let crash = instance.call(COMMANDS, "trap", vec![]);
+    let behind_the_crash = instance.call(COMMANDS, "count", vec![]);
+
+    host.gate.notify_one();
+
+    within_time(waiting).unwrap();
+    trap_text(within_time(crash));
+    assert_eq!(
+        within_time(behind_the_crash).unwrap_err(),
+        CallError::Unavailable
+    );
+    assert_eq!(count(&instance), Err(CallError::Unavailable));
+    assert!(!instance.is_available());
+}
+
+#[test]
+fn hung_modules_dont_hold_up_the_others() {
+    let host = Host::new(NO_LIMITS);
+    let (hung, hung_too, other) = (host.instance(), host.instance(), host.instance());
+    let spins = [&hung, &hung_too].map(|instance| instance.call(COMMANDS, "spin", vec![]));
+
+    let mut waits: Vec<_> = (1..=21)
+        .map(|number| {
+            let called = Instant::now();
+            assert_eq!(count(&other), Ok(number));
+            called.elapsed()
+        })
+        .collect();
+    waits.sort();
+
+    assert!(hung.is_available() && hung_too.is_available(), "both spin");
+    // One turn takes 10 ms. The middle one of the waits, because a busy computer has slow ones.
+    assert!(waits[10] < Duration::from_millis(100), "{waits:?}");
+    drop((hung, hung_too));
+    for spin in spins {
+        assert_eq!(within_time(spin).unwrap_err(), CallError::Unavailable);
+    }
+}
+
+#[test]
+fn a_full_queue_refuses_the_next_call() {
+    let host = Host::new(NO_LIMITS);
+    let (instance, other) = (host.instance(), host.instance());
+    let running = instance.call(COMMANDS, "wait", vec![]);
+    // The queue has a place again as soon as the instance takes the first call out of it.
+    let mut queued = Vec::new();
+    let started = Instant::now();
+    while queued.len() < QUEUE_CAPACITY {
+        assert!(started.elapsed() < WAIT, "it hangs");
+        let refused_before = host.runtime.refused_calls();
+        let call = instance.call(COMMANDS, "count", vec![]);
+        if host.runtime.refused_calls() == refused_before {
+            queued.push(call);
+        }
+    }
+    let refused_before = host.runtime.refused_calls();
+
+    let refused = run(&instance, "count", vec![]);
+
+    assert_eq!(refused.unwrap_err(), CallError::Busy);
+    assert_eq!(host.runtime.refused_calls(), refused_before + 1);
+    assert!(instance.is_available());
+    assert_others_go_on(&host, &other);
+    host.gate.notify_one();
+    within_time(running).unwrap();
+    for call in queued {
+        within_time(call).unwrap();
+    }
+}
+
+#[test]
+fn dropping_an_instance_ends_its_calls() {
+    let host = Host::new(NO_LIMITS);
+    for running in ["spin", "wait"] {
+        let instance = host.instance();
+        let calls: Vec<_> = [running, "count", "count"]
+            .map(|function| instance.call(COMMANDS, function, vec![]))
+            .into();
+
+        drop(instance);
+
+        for call in calls {
+            assert_eq!(within_time(call).unwrap_err(), CallError::Unavailable);
+        }
+        assert_eq!(count(&host.instance()), Ok(1));
+    }
+}
+
+#[test]
+fn quitting_ends_every_call() {
+    let host = Host::new(NO_LIMITS);
+    let (spinning, spinning_too) = (host.instance(), host.instance());
+    let (waiting, idle) = (host.instance(), host.instance());
+    let calls: Vec<_> = [
+        (&spinning, "spin"),
+        (&spinning, "count"),
+        (&spinning_too, "spin"),
+        (&waiting, "wait"),
+        (&waiting, "count"),
+    ]
+    .map(|(instance, function)| instance.call(COMMANDS, function, vec![]))
+    .into();
+    assert_eq!(count(&idle), Ok(1));
+    let runtime = Arc::new(host.runtime);
+
+    returns_within(Duration::from_millis(500), {
+        let runtime = Arc::clone(&runtime);
+        move || runtime.shutdown()
+    });
+
+    for call in calls {
+        assert_eq!(within_time(call).unwrap_err(), CallError::Unavailable);
+    }
+    assert!(!idle.is_available());
+    assert_eq!(count(&idle), Err(CallError::Unavailable));
+    let too_late = within_time(runtime.instantiate(&host.logic));
+    assert_eq!(too_late.err(), Some(CallError::Unavailable));
+    returns_within(WAIT, move || runtime.shutdown());
+}
+
+#[test]
+fn a_function_that_is_not_there_is_unsupported() {
+    let host = Host::new(NO_LIMITS);
+    let instance = host.instance();
+    let call =
+        |interface: &str, function: &str| within_time(instance.call(interface, function, vec![]));
+
+    for (interface, function) in [
+        (COMMANDS, "eject"),
+        (COMMANDS, ""),
+        ("test:module/commands@2.0.0", "count"),
+        ("test:module/other@1.0.0", "count"),
+        (GATE, "wait"),
+        ("", "count"),
+    ] {
+        assert_eq!(
+            call(interface, function).unwrap_err(),
+            CallError::Unsupported,
+            "{interface} {function}"
+        );
+    }
+    // Interfaces only grow, so a caller that knows a later version may ask for that.
+    call("test:module/commands@1.3.0", "count").unwrap();
+}
+
+/// Another module may be the one that calls, so it must not be able to crash this one.
+#[test]
+fn arguments_that_dont_fit_are_refused_and_the_instance_goes_on() {
+    let host = Host::new(NO_LIMITS);
+    let instance = host.instance();
+
+    for arguments in [
+        vec![],
+        vec![song(1, "one"), song(2, "two")],
+        vec![Val::U32(1)],
+        vec![Val::Record(vec![("id".to_owned(), Val::U64(1))])],
+        vec![Val::Record(vec![
+            ("id".to_owned(), Val::U64(1)),
+            ("title".to_owned(), Val::U64(1)),
+        ])],
+        vec![Val::Record(vec![
+            ("title".to_owned(), Val::String("one".to_owned())),
+            ("id".to_owned(), Val::U64(1)),
+        ])],
+    ] {
+        assert_eq!(
+            run(&instance, "shout", arguments).unwrap_err(),
+            CallError::WrongArguments
+        );
+    }
+    assert_eq!(count(&instance), Ok(1));
+}
+
+#[test]
+fn a_host_function_that_fails_or_panics_ends_only_its_caller() {
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let host_functions = |linker: &mut Linker<InstanceState>| {
+        let mut gate = linker.instance(GATE)?;
+        gate.func_wrap("wait", |_, ()| -> wasmtime::Result<()> {
+            panic!("a bug in the host")
+        })?;
+        gate.func_wrap("who-am-i", |_, ()| -> wasmtime::Result<(String,)> {
+            Err(wasmtime::Error::msg("the disk is gone"))
+        })
+    };
+    let logic = runtime
+        .load("com.alice.jingles".parse().unwrap(), WASM, host_functions)
+        .unwrap();
+    let instance = || within_time(runtime.instantiate(&logic)).unwrap();
+    let (fails, panics, other) = (instance(), instance(), instance());
+
+    let problem = trap_text(run(&fails, "who-am-i", vec![]));
+    assert_eq!(problem, "the disk is gone");
+    for function in ["wait", "count"] {
+        assert_eq!(
+            run(&panics, function, vec![]).unwrap_err(),
+            CallError::Unavailable
+        );
+    }
+    assert!(!fails.is_available());
+    assert_eq!(count(&other), Ok(1));
+}
+
+#[test]
+fn a_host_function_that_waits_is_dropped_with_its_instance() {
+    struct SetOnDrop(Arc<AtomicBool>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (entered, has_entered) = mpsc::channel();
+    let in_host = Arc::clone(&dropped);
+    let logic = runtime
+        .load("com.alice.jingles".parse().unwrap(), WASM, move |linker| {
+            let mut gate = linker.instance(GATE)?;
+            gate.func_wrap_async("wait", move |_, ()| {
+                let guard = SetOnDrop(Arc::clone(&in_host));
+                let entered = entered.clone();
+                Box::new(async move {
+                    let _guard = guard;
+                    entered.send(()).unwrap();
+                    std::future::pending::<wasmtime::Result<()>>().await
+                })
+            })?;
+            gate.func_wrap("who-am-i", |_, ()| Ok((String::new(),)))
+        })
+        .unwrap();
+    let instance = within_time(runtime.instantiate(&logic)).unwrap();
+    let waiting = instance.call(COMMANDS, "wait", vec![]);
+    has_entered.recv_timeout(WAIT).unwrap();
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    drop(instance);
+
+    assert_eq!(within_time(waiting).unwrap_err(), CallError::Unavailable);
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+fn load_text(runtime: &ModuleRuntime, text: &str) -> Result<Logic, LoadError> {
+    let wasm = wat::parse_str(text).unwrap();
+    runtime.load("com.alice.jingles".parse().unwrap(), &wasm, |_| Ok(()))
+}
+
+#[test]
+fn a_file_that_is_not_a_component_is_refused() {
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let core_module = wat::parse_str("(module)").unwrap();
+    let whole = WASM;
+
+    for wasm in [
+        &b""[..],
+        b"the logic",
+        b"(component)",
+        &core_module,
+        &whole[..whole.len() / 2],
+    ] {
+        let refused = runtime.load("com.alice.jingles".parse().unwrap(), wasm, |_| Ok(()));
+
+        assert!(matches!(refused, Err(LoadError::Compile(_))));
+    }
+}
+
+#[test]
+fn a_module_that_needs_what_the_host_doesnt_have_is_refused() {
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+
+    let unknown = load_text(
+        &runtime,
+        r#"(component
+            (import "wasi:cli/exit@0.2.0" (instance (export "exit" (func))))
+            (import "streamline:later/news@1.0.0" (instance (export "read" (func)))))"#,
+    );
+    let without_gate = runtime.load("com.alice.jingles".parse().unwrap(), WASM, |_| Ok(()));
+
+    for (refused, missing) in [(unknown, "streamline:later/news"), (without_gate, GATE)] {
+        let Err(LoadError::Unsatisfied(problem)) = refused else {
+            panic!("it loads without {missing}");
+        };
+        assert!(problem.contains(missing), "{problem}");
+    }
+}
+
+#[test]
+fn a_module_that_hangs_or_wants_too_much_as_it_starts_doesnt_start() {
+    let runtime = ModuleRuntime::start(Limits {
+        time: Duration::from_millis(50),
+        ..NO_LIMITS
+    });
+    let start = |text: &str| {
+        let logic = load_text(&runtime, text).unwrap();
+        match within_time(runtime.instantiate(&logic)) {
+            Err(CallError::Crashed(crash)) => crash,
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("it starts"),
+        }
+    };
+
+    let hangs = start(
+        "(component
+            (core module $m (func $start (loop br 0)) (start $start))
+            (core instance (instantiate $m)))",
+    );
+    assert_eq!(hangs, Crash::OutOfTime);
+
+    for greedy in [
+        "(core module $m (memory 257)) (core instance (instantiate $m))",
+        "(core module $m (memory 1)) (core instance (instantiate $m))
+         (core instance (instantiate $m))",
+        "(core module $m (table 100001 funcref)) (core instance (instantiate $m))",
+    ] {
+        let crash = start(&format!("(component {greedy})"));
+        assert!(matches!(&crash, Crash::Trapped(_)), "{crash}");
+    }
+    let many = "(core instance (instantiate $m))".repeat(11);
+    let crash = start(&format!("(component (core module $m) {many})"));
+    assert!(matches!(&crash, Crash::Trapped(_)), "{crash}");
+}
+
+/// A small list can point at the same megabyte many times.
+#[test]
+fn an_answer_that_is_far_bigger_than_the_module_is_refused() {
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let logic = load_text(
+        &runtime,
+        r#"(component
+            (core module $m
+                (memory (export "memory") 32)
+                (func (export "answer") (result i32)
+                    (local $at i32)
+                    (loop $next
+                        ;; Every string is the first MiB of the memory.
+                        (i32.store offset=1048576 (local.get $at) (i32.const 0))
+                        (i32.store offset=1048580 (local.get $at) (i32.const 1048576))
+                        (br_if $next (i32.lt_u
+                            (local.tee $at (i32.add (local.get $at) (i32.const 8)))
+                            (i32.const 256))))
+                    (i32.store (i32.const 2000000) (i32.const 1048576))
+                    (i32.store (i32.const 2000004) (i32.const 32))
+                    (i32.const 2000000)))
+            (core instance $i (instantiate $m))
+            (func $answer (result (list string))
+                (canon lift (core func $i "answer") (memory (core memory $i "memory"))))
+            (instance $commands (export "answer" (func $answer)))
+            (export "test:module/commands@1.0.0" (instance $commands)))"#,
+    )
+    .unwrap();
+    let instance = within_time(runtime.instantiate(&logic)).unwrap();
+
+    let problem = trap_text(run(&instance, "answer", vec![]));
+
+    assert!(problem.contains("fuel"), "{problem}");
+}

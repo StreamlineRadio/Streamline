@@ -1,0 +1,39 @@
+package test:module@1.0.0;
+
+/// What a module does in the tests of the plugin host, the bad things too.
+interface commands {
+	record song {
+		id: u64,
+		title: string,
+	}
+
+	/// Gives the song back with its title in capitals.
+	shout: func(song: song) -> result<song, string>;
+	/// How often this was called in this instance.
+	count: func() -> u32;
+	/// Never comes back.
+	spin: func();
+	/// Asks for this many pages of 64 KiB, and says whether it got them.
+	grow: func(pages: u32) -> bool;
+	/// Fills this many bytes of a list, the way most code asks for memory.
+	fill: func(bytes: u32) -> u32;
+	/// Calls itself until something stops it.
+	recurse: func() -> u32;
+	trap: func();
+	panic: func();
+	/// Waits in the host until the gate opens.
+	wait: func();
+	/// Who the host says it is.
+	who-am-i: func() -> string;
+}
+
+/// What the tests give the module.
+interface gate {
+	wait: func();
+	who-am-i: func() -> string;
+}
+
+world module {
+	import gate;
+	export commands;
+}

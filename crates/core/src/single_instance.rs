@@ -16,6 +16,9 @@
 //! debug run with its own `STREAMLINE_DATA_DIR` would be turned away. And on Linux it lets a
 //! second app start when there is no D-Bus session bus.
 
+mod ending;
+mod owner;
+
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
@@ -32,6 +35,9 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
+
+pub use ending::{EndError, Ended, NotAnswering};
+pub use owner::{OWNER_FILE, on_stop_request};
 
 /// Locked by the running app, in the data folder.
 pub const LOCK_FILE: &str = "instance.lock";
@@ -122,7 +128,7 @@ pub enum ClaimError {
         "Streamline already runs on this data folder but did not take the arguments in time. It \
          may be starting, closing or stuck"
     )]
-    NotAnswering,
+    NotAnswering(NotAnswering),
 }
 
 /// What a launch sends first.
@@ -162,14 +168,23 @@ pub fn claim(root: &Path, handover: &Handover) -> Result<Claim, ClaimError> {
     claim_within(root, handover, GIVE_UP_AFTER)
 }
 
-/// A launch that finds the folder locked tries the first app's port. That fails while the first
-/// one is still starting or already closing, and then it tries again until the lock is free or
-/// `give_up_after` is over. Once the arguments were sent it never sends them again: they may have
-/// arrived.
 fn claim_within(
     root: &Path,
     handover: &Handover,
     give_up_after: Duration,
+) -> Result<Claim, ClaimError> {
+    try_claim(root, handover, give_up_after, ANSWER_TIMEOUT)
+}
+
+/// A launch that finds the folder locked tries the first app's port. That fails while the first
+/// one is still starting or already closing, and then it tries again until the lock is free or
+/// `give_up_after` is over. Once the arguments were sent it never sends them again: they may have
+/// arrived. `answer_timeout` is how long the first app gets for each of its answers.
+fn try_claim(
+    root: &Path,
+    handover: &Handover,
+    give_up_after: Duration,
+    answer_timeout: Duration,
 ) -> Result<Claim, ClaimError> {
     fs::create_dir_all(root).map_err(ClaimError::Lock)?;
     let lock = OpenOptions::new()
@@ -187,21 +202,28 @@ fn claim_within(
                     root: root.to_owned(),
                     answering: Mutex::new(None),
                     stale_endpoint: remove_stale_endpoint(root).err(),
+                    owner_file: owner::hold(root),
                     _lock: lock,
                 }));
             }
-            Err(TryLockError::WouldBlock) => match hand_over(root, handover) {
+            Err(TryLockError::WouldBlock) => match hand_over(root, handover, answer_timeout) {
                 Delivery::Confirmed => return Ok(Claim::HandedOver),
-                Delivery::NotAnswering => return Err(ClaimError::NotAnswering),
+                Delivery::NotAnswering {
+                    may_have_the_arguments,
+                } => return Err(not_answering(root, may_have_the_arguments)),
                 Delivery::NotListening => {}
             },
             Err(TryLockError::Error(err)) => return Err(ClaimError::Lock(err)),
         }
         if started.elapsed() >= give_up_after {
-            return Err(ClaimError::NotAnswering);
+            return Err(not_answering(root, false));
         }
         thread::sleep(POLL);
     }
+}
+
+fn not_answering(root: &Path, may_have_the_arguments: bool) -> ClaimError {
+    ClaimError::NotAnswering(NotAnswering::new(root, may_have_the_arguments))
 }
 
 /// A launch that reads what a gone app left only finds a port that nothing, or another program,
@@ -222,13 +244,15 @@ fn remove_stale_endpoint(root: &Path) -> io::Result<()> {
 enum Delivery {
     Confirmed,
     /// The first app took the connection and went quiet. It is not tried again: the arguments
-    /// may be there.
-    NotAnswering,
+    /// may be there, when it had proved it knows the token.
+    NotAnswering {
+        may_have_the_arguments: bool,
+    },
     /// Nothing to talk to yet or any more, or not the app: no arguments were sent.
     NotListening,
 }
 
-fn hand_over(root: &Path, handover: &Handover) -> Delivery {
+fn hand_over(root: &Path, handover: &Handover, answer_timeout: Duration) -> Delivery {
     let Some(endpoint) = fs::read(root.join(ENDPOINT_FILE))
         .ok()
         .and_then(|contents| serde_json::from_slice::<Endpoint>(&contents).ok())
@@ -239,8 +263,8 @@ fn hand_over(root: &Path, handover: &Handover) -> Delivery {
     let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
         return Delivery::NotListening;
     };
-    if stream.set_read_timeout(Some(ANSWER_TIMEOUT)).is_err()
-        || stream.set_write_timeout(Some(ANSWER_TIMEOUT)).is_err()
+    if stream.set_read_timeout(Some(answer_timeout)).is_err()
+        || stream.set_write_timeout(Some(answer_timeout)).is_err()
     {
         return Delivery::NotListening;
     }
@@ -254,11 +278,15 @@ fn hand_over(root: &Path, handover: &Handover) -> Delivery {
     let answer = read_message(
         &stream,
         SMALL_MESSAGE_BYTES,
-        Instant::now() + ANSWER_TIMEOUT,
+        Instant::now() + answer_timeout,
     );
     let (shown, app_challenge) = match answer {
         Ok(Answer::Proof { proof, challenge }) => (proof, challenge),
-        Err(err) if is_timeout(&err) => return Delivery::NotAnswering,
+        Err(err) if is_timeout(&err) => {
+            return Delivery::NotAnswering {
+                may_have_the_arguments: false,
+            };
+        }
         Ok(Answer::Closing) | Err(_) => return Delivery::NotListening,
     };
     if !same(&shown, &proof(&endpoint.token, SERVER, &challenge)) {
@@ -268,19 +296,22 @@ fn hand_over(root: &Path, handover: &Handover) -> Delivery {
         proof: proof(&endpoint.token, CLIENT, &app_challenge),
         handover: handover.clone(),
     };
+    let not_confirmed = Delivery::NotAnswering {
+        may_have_the_arguments: true,
+    };
     if write_message(&stream, &request).is_err() {
-        return Delivery::NotAnswering;
+        return not_confirmed;
     }
     let confirmed = read_line(
         &stream,
         CONFIRMATION.len() + 1,
-        Instant::now() + ANSWER_TIMEOUT,
+        Instant::now() + answer_timeout,
     )
     .is_ok_and(|reply| reply == format!("{CONFIRMATION}\n").as_bytes());
     if confirmed {
         Delivery::Confirmed
     } else {
-        Delivery::NotAnswering
+        not_confirmed
     }
 }
 
@@ -365,6 +396,8 @@ pub struct Instance {
     answering: Mutex<Option<Answering>>,
     /// Why the endpoint file of an app that is gone could not be removed.
     stale_endpoint: Option<io::Error>,
+    /// Lets a later launch find this process, see `owner`.
+    owner_file: io::Result<File>,
     _lock: File,
 }
 
@@ -380,6 +413,9 @@ impl Instance {
     pub fn listen(&self, on_handover: impl Fn(Handover) + Send + 'static) -> io::Result<()> {
         if let Some(err) = &self.stale_endpoint {
             tracing::warn!(%err, "cannot remove the endpoint file of an app that is gone");
+        }
+        if let Err(err) = &self.owner_file {
+            tracing::warn!(%err, "a later launch cannot end this app when it hangs");
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
@@ -700,7 +736,7 @@ mod tests {
 
         let claim = claim_within(folder.path(), &handover(&["streamline"]), SHORT);
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
     }
 
     #[test]
@@ -711,7 +747,7 @@ mod tests {
 
         let claim = claim_within(folder.path(), &handover(&["streamline", "a.wav"]), LONG);
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
         let connections = app.finish();
         assert_eq!(connections.len(), 1);
         assert_eq!(connections[0].lines().count(), 2, "{}", connections[0]);
@@ -728,7 +764,7 @@ mod tests {
 
         let claim = claim_within(folder.path(), &handover(&["streamline", "evil.wav"]), SHORT);
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
         assert_nothing_but_a_nonce(&program.finish());
     }
 
@@ -745,7 +781,7 @@ mod tests {
             Duration::from_secs(10),
         );
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "{:?}",
@@ -762,7 +798,7 @@ mod tests {
 
         let claim = claim_within(folder.path(), &handover(&["streamline", "evil.wav"]), SHORT);
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
         assert_nothing_but_a_nonce(&program.finish());
     }
 
@@ -778,7 +814,7 @@ mod tests {
 
         let claim = claim_within(folder.path(), &handover(&["streamline", "evil.wav"]), SHORT);
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
         assert_nothing_but_a_nonce(&program.finish());
     }
 

@@ -2,8 +2,9 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
 use std::time::Duration;
 
 use tempfile::TempDir;
@@ -14,6 +15,16 @@ const TEMPORARY_PREFIX: &str = "unpacking-";
 
 /// Unpacking takes seconds, so nobody is busy with a temporary folder of this age.
 const LEFTOVER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Between the tries to rename a folder: 1.6 seconds together.
+const RENAME_WAITS: [Duration; 6] = [
+    Duration::from_millis(20),
+    Duration::from_millis(60),
+    Duration::from_millis(120),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+];
 
 /// A folder with one folder per unpacked package, named after the SHA-256 of the package. An
 /// update is another package and gets another folder, so the files under a running module stay as
@@ -31,9 +42,9 @@ impl UnpackCache {
         }
     }
 
-    /// Gives the folder with the files of the package, and unpacks them if they aren't there. A
-    /// package that turns out to be damaged leaves nothing behind. Like [`Package::read`] this is
-    /// work for the background pool.
+    /// Gives the folder with the files of the package, and unpacks them unless they are all there
+    /// as they should be. A package that turns out to be damaged leaves nothing behind. Like
+    /// [`Package::read`] this is work for the background pool.
     pub fn unpack(&self, package: &Package) -> Result<PathBuf, PackageError> {
         let folder = self.folder.join(package.sha256());
         if package.is_unpacked_in(&folder) {
@@ -52,11 +63,11 @@ impl UnpackCache {
         // Another load of the same package may have been first.
         if !package.is_unpacked_in(&folder) {
             // What is there is damaged. It goes away together with the temporary folder.
-            match fs::rename(&folder, temporary.path().join("damaged")) {
+            match rename(&folder, &temporary.path().join("damaged")) {
                 Err(err) if err.kind() != io::ErrorKind::NotFound => {
                     return Err(PackageError::Unpack(err));
                 }
-                _ => fs::rename(&unpacked, &folder).map_err(PackageError::Unpack)?,
+                _ => rename(&unpacked, &folder).map_err(PackageError::Unpack)?,
             }
         }
         Ok(folder)
@@ -89,11 +100,25 @@ impl UnpackCache {
     }
 }
 
+/// On Windows a folder can't be renamed while anyone has a file in it open, and a virus scanner
+/// opens every new file for a moment.
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    retry_while_denied(|| fs::rename(from, to))
+}
+
+fn retry_while_denied(mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for wait in RENAME_WAITS {
+        match rename() {
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => thread::sleep(wait),
+            done => return done,
+        }
+    }
+    rename()
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Read;
-    use std::path::Path;
-    use std::thread;
 
     use super::*;
     use crate::test_package::*;
@@ -291,15 +316,16 @@ mod tests {
         assert_eq!(test.cached().len(), 2);
     }
 
-    /// A cleaner, a virus scanner or a power cut can do this, and installing the module again has
-    /// to help.
+    /// A cleaner or a virus scanner can take a file away, and a power cut or a bad disk can leave
+    /// one with other bytes in it. The next time the module loads has to repair that.
     #[test]
     fn a_damaged_folder_is_replaced() {
         let test = Test::new();
         let package = read(&window_module());
-        let damages: [fn(&Path); 5] = [
+        let damages: [fn(&Path); 6] = [
             |folder| fs::remove_file(folder.join("logic.wasm")).unwrap(),
             |folder| set_length(folder.join("ui/index.js"), 0),
+            |folder| fs::write(folder.join("logic.wasm"), [0; "the logic".len()]).unwrap(),
             |folder| fs::remove_dir_all(folder.join("ui")).unwrap(),
             |folder| fs::remove_dir_all(folder).unwrap(),
             |folder| {
@@ -316,6 +342,52 @@ mod tests {
             assert_eq!(text(folder.join("ui/index.js")), "the window");
             assert_eq!(test.cached(), [package.sha256()]);
         }
+    }
+
+    #[test]
+    fn a_rename_that_is_denied_is_tried_again_and_not_forever() {
+        let tries_until = |results: &[io::ErrorKind]| {
+            let mut tries = 0;
+            let renamed = retry_while_denied(|| {
+                tries += 1;
+                results
+                    .get(tries - 1)
+                    .map_or(Ok(()), |kind| Err((*kind).into()))
+            });
+            (tries, renamed.map_err(|err| err.kind()))
+        };
+        let denied = io::ErrorKind::PermissionDenied;
+
+        assert_eq!(tries_until(&[]), (1, Ok(())));
+        assert_eq!(tries_until(&[denied, denied]), (3, Ok(())));
+        let missing = io::ErrorKind::NotFound;
+        assert_eq!(tries_until(&[missing]), (1, Err(missing)));
+        assert_eq!(
+            tries_until(&[denied; 100]),
+            (RENAME_WAITS.len() + 1, Err(denied))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_with_an_open_file_is_renamed_once_the_file_is_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let (from, to) = (directory.path().join("from"), directory.path().join("to"));
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("logic.wasm"), "the logic").unwrap();
+        let scanned = fs::File::open(from.join("logic.wasm")).unwrap();
+
+        let refused = fs::rename(&from, &to).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                drop(scanned);
+            });
+            rename(&from, &to).unwrap();
+        });
+
+        assert_eq!(text(to.join("logic.wasm")), "the logic");
     }
 
     #[test]

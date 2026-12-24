@@ -519,8 +519,8 @@
 		pages.show(firstRow, Math.max(firstRow, lastRow));
 	});
 
-	// The host store changes many times a second, and a prop of it tells so even when its value is
-	// the same. Only a real change of the revision lists again.
+	// The library of the host store also changes for the progress of an add, and a prop of it tells
+	// so even when its value is the same. Only a real change of the revision lists again.
 	$effect(() => {
 		if (revision === shownRevision) return;
 		shownRevision = revision;

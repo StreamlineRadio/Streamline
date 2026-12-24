@@ -37,6 +37,22 @@ export function listFolders(tree: FolderNode[]): ListedFolder[] {
 	return listed;
 }
 
+/**
+ * The folders of `listed` that show: those whose folders above them are all in `expanded`. One
+ * pass, since `listed` has every folder after the one that holds it.
+ */
+export function shownFolders(
+	listed: ListedFolder[],
+	expanded: ReadonlySet<string>
+): ListedFolder[] {
+	const unfolded = new Set<string>();
+	return listed.filter(({ id, parentId }) => {
+		const isShown = parentId === null || unfolded.has(parentId);
+		if (isShown && expanded.has(id)) unfolded.add(id);
+		return isShown;
+	});
+}
+
 /** The ids of the folders that hold this one, from the top down. Empty for a folder that is not there. */
 export function ancestorIds(tree: FolderNode[], folderId: string): string[] {
 	const byId = new Map(listFolders(tree).map((folder) => [folder.id, folder]));

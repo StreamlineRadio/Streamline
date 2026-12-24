@@ -8,6 +8,7 @@
 		ancestorIds,
 		INDENT,
 		listFolders,
+		shownFolders,
 		type FolderLine,
 		type FolderNode
 	} from './folder-tree';
@@ -57,9 +58,7 @@
 
 	const listed = $derived(listFolders(folders));
 	const hasChildren = $derived(new Set(listed.flatMap((folder) => folder.parentId ?? [])));
-	const shown = $derived(
-		listed.filter((folder) => ancestorIds(folders, folder.id).every((id) => expanded.has(id)))
-	);
+	const shown = $derived(shownFolders(listed, expanded));
 
 	/** The open folder the tree unfolded to last, so a change in the library keeps what the user folded. */
 	let unfoldedFor: string | undefined;

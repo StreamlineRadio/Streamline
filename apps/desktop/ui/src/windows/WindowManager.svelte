@@ -205,6 +205,7 @@
 						paused={dialogLayer.has(moduleWindow.id)}
 						onclose={(toastId) => windowToasts.close(moduleWindow.id, toastId)}
 						onfold={(toastId) => windowToasts.fold(moduleWindow.id, toastId)}
+						onfit={(fits) => windowToasts.setFit(moduleWindow.id, fits)}
 					/>
 				</div>
 				{#if declared && settingsOpenIn.has(moduleWindow.id)}

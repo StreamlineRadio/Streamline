@@ -156,15 +156,58 @@ describe('WindowToasts', () => {
 			expect(windowToasts.in('library')[0].repeats).toBe(0);
 		});
 
-		it('closes the open toast with the function of the repeat too', () => {
+		it('closes the open toast only once every call that showed it has closed it', () => {
 			const windowToasts = new WindowToasts();
-			const showToast = windowToasts.showIn('library');
-			showToast({ kind: 'warning', text: 'Try again in a moment.' });
-			const closeRepeat = showToast({ kind: 'warning', text: 'Try again in a moment.' });
+			const showToast = windowToasts.showIn('deck-a');
+			const closeFirst = showToast({ kind: 'error', text: "Couldn't load a.mp3" });
+			const closeSecond = showToast({ kind: 'error', text: "Couldn't load a.mp3" });
 
-			closeRepeat();
+			closeFirst();
+			expect(texts(windowToasts, 'deck-a')).toEqual(["Couldn't load a.mp3"]);
+			closeSecond();
 
-			expect(windowToasts.in('library')).toEqual([]);
+			expect(windowToasts.in('deck-a')).toEqual([]);
+		});
+
+		it('counts a call that closes twice once', () => {
+			const windowToasts = new WindowToasts();
+			const showToast = windowToasts.showIn('deck-a');
+			const closeFirst = showToast({ kind: 'error', text: "Couldn't load a.mp3" });
+			showToast({ kind: 'error', text: "Couldn't load a.mp3" });
+
+			closeFirst();
+			closeFirst();
+
+			expect(texts(windowToasts, 'deck-a')).toEqual(["Couldn't load a.mp3"]);
+		});
+
+		it('closes it for every call with the X, and leaves a newer toast with the same text alone', () => {
+			const windowToasts = new WindowToasts();
+			const showToast = windowToasts.showIn('deck-a');
+			const closeFirst = showToast({ kind: 'error', text: "Couldn't load a.mp3" });
+			showToast({ kind: 'error', text: "Couldn't load a.mp3" });
+
+			windowToasts.close('deck-a', windowToasts.in('deck-a')[0].id);
+			expect(windowToasts.in('deck-a')).toEqual([]);
+			const closeNewer = showToast({ kind: 'error', text: "Couldn't load a.mp3" });
+			closeFirst();
+
+			expect(texts(windowToasts, 'deck-a')).toEqual(["Couldn't load a.mp3"]);
+			closeNewer();
+			expect(windowToasts.in('deck-a')).toEqual([]);
+		});
+
+		it('does not close the message of a later load when an earlier load with the same text ends', () => {
+			const windowToasts = new WindowToasts();
+			const showToast = windowToasts.showIn('deck-a');
+			const endOfLoadOne = showToast({ kind: 'error', text: "Couldn't load a.mp3" });
+			const endOfLoadTwo = showToast({ kind: 'error', text: "Couldn't load a.mp3" });
+
+			endOfLoadOne();
+
+			expect(texts(windowToasts, 'deck-a')).toEqual(["Couldn't load a.mp3"]);
+			endOfLoadTwo();
+			expect(windowToasts.in('deck-a')).toEqual([]);
 		});
 
 		it('keeps the toasts of two windows apart', () => {
@@ -187,6 +230,84 @@ describe('WindowToasts', () => {
 
 			expect(windowToasts.in('library')).toHaveLength(1);
 			expect(windowToasts.foldedIn('library')).toBe(1);
+		});
+	});
+
+	describe('the same message said again while it waits undrawn', () => {
+		const sayThree = (windowToasts: WindowToasts, fits: number) => {
+			windowToasts.setFit('library', fits);
+			const showToast = windowToasts.showIn('library');
+			showToast({ kind: 'warning', text: 'first' });
+			showToast({ kind: 'warning', text: 'second' });
+			showToast({ kind: 'warning', text: 'third' });
+			return showToast;
+		};
+
+		it('moves it to the front, so it shows', () => {
+			const windowToasts = new WindowToasts();
+			const showToast = sayThree(windowToasts, 2);
+
+			showToast({ kind: 'warning', text: 'first' });
+
+			expect(texts(windowToasts, 'library')).toEqual(['second', 'third', 'first']);
+			expect(windowToasts.in('library')[2].repeats).toBe(1);
+		});
+
+		it('leaves one that is drawn where it is', () => {
+			const windowToasts = new WindowToasts();
+			const showToast = sayThree(windowToasts, 2);
+
+			showToast({ kind: 'warning', text: 'second' });
+
+			expect(texts(windowToasts, 'library')).toEqual(['first', 'second', 'third']);
+		});
+
+		it('leaves all of them where they are while none waits', () => {
+			const windowToasts = new WindowToasts();
+			const showToast = sayThree(windowToasts, 3);
+
+			showToast({ kind: 'warning', text: 'first' });
+
+			expect(texts(windowToasts, 'library')).toEqual(['first', 'second', 'third']);
+		});
+
+		it('leaves them where they are when it is not known how many fit', () => {
+			const windowToasts = new WindowToasts();
+			const showToast = windowToasts.showIn('library');
+			showToast({ kind: 'warning', text: 'first' });
+			showToast({ kind: 'warning', text: 'second' });
+
+			showToast({ kind: 'warning', text: 'first' });
+
+			expect(texts(windowToasts, 'library')).toEqual(['first', 'second']);
+		});
+
+		it('counts only the toasts that are not folded as drawn, and leaves a folded one folded', () => {
+			const windowToasts = new WindowToasts();
+			windowToasts.setFit('library', 1);
+			const showToast = windowToasts.showIn('library');
+			showToast({ kind: 'error', text: 'problem', lasting: true });
+			windowToasts.fold('library', windowToasts.in('library')[0].id);
+			showToast({ kind: 'warning', text: 'first' });
+			showToast({ kind: 'warning', text: 'second' });
+
+			showToast({ kind: 'error', text: 'problem', lasting: true });
+			expect(texts(windowToasts, 'library')).toEqual(['problem', 'first', 'second']);
+			expect(windowToasts.foldedIn('library')).toBe(1);
+			showToast({ kind: 'warning', text: 'first' });
+
+			expect(texts(windowToasts, 'library')).toEqual(['problem', 'second', 'first']);
+		});
+
+		it('is a matter of each window', () => {
+			const windowToasts = new WindowToasts();
+			windowToasts.setFit('library', 1);
+			windowToasts.showIn('deck-a')({ kind: 'warning', text: 'first' });
+			windowToasts.showIn('deck-a')({ kind: 'warning', text: 'second' });
+
+			windowToasts.showIn('deck-a')({ kind: 'warning', text: 'first' });
+
+			expect(texts(windowToasts, 'deck-a')).toEqual(['first', 'second']);
 		});
 	});
 

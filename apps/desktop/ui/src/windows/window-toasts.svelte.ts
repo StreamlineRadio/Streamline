@@ -13,6 +13,10 @@ export interface WindowToast extends Required<ModuleToast> {
 export class WindowToasts {
 	#open = $state.raw<Record<string, WindowToast[]>>({});
 	#nextId = 1;
+	/** How many toasts each window draws at once. The rest wait in its "+N". */
+	#fits: Record<string, number> = {};
+	/** How many calls of `showToast` hold each toast open, which then closes with the last of them. */
+	#holders: Record<number, number> = {};
 
 	in(windowId: string): WindowToast[] {
 		return this.#open[windowId] ?? [];
@@ -23,10 +27,17 @@ export class WindowToasts {
 		return this.in(windowId).filter((toast) => toast.folded).length;
 	}
 
+	/** Tells how many toasts the window draws at once, as it gets its size. */
+	setFit(windowId: string, fits: number) {
+		this.#fits[windowId] = fits;
+	}
+
 	/**
 	 * The `showToast` the module in the window gets. The same kind and text as a toast that is open
 	 * adds no toast: the open one keeps its place and its countdown starts again, so a key held
-	 * down that is refused at every repeat stays one toast. Another text stacks.
+	 * down that is refused at every repeat stays one toast. One that waits undrawn comes to the
+	 * front, or the repeat would show nothing. Another text stacks. The toast closes with the last
+	 * call that showed it, or with its X.
 	 */
 	showIn(windowId: string): ShowToast {
 		return ({ kind, text, lasting = false }) => {
@@ -35,18 +46,29 @@ export class WindowToasts {
 				const same = open.find((toast) => toast.kind === kind && toast.text === text);
 				if (same) {
 					toastId = same.id;
-					return open.map((toast) =>
-						toast === same ? { ...toast, repeats: toast.repeats + 1 } : toast
-					);
+					this.#holders[same.id] = (this.#holders[same.id] ?? 0) + 1;
+					const repeated = { ...same, repeats: same.repeats + 1 };
+					return this.#waitsUndrawn(windowId, open, same)
+						? [...open.filter((toast) => toast !== same), repeated]
+						: open.map((toast) => (toast === same ? repeated : toast));
 				}
 				this.#nextId++;
+				this.#holders[toastId] = 1;
 				return [...open, { id: toastId, kind, text, lasting, folded: false, repeats: 0 }];
 			});
-			return () => this.close(windowId, toastId);
+			let released = false;
+			return () => {
+				if (released) return;
+				released = true;
+				const holders = (this.#holders[toastId] ?? 0) - 1;
+				if (holders > 0) this.#holders[toastId] = holders;
+				else this.close(windowId, toastId);
+			};
 		};
 	}
 
 	close(windowId: string, toastId: number) {
+		delete this.#holders[toastId];
 		this.#change(windowId, (open) =>
 			open.some((toast) => toast.id === toastId)
 				? open.filter((toast) => toast.id !== toastId)
@@ -76,7 +98,17 @@ export class WindowToasts {
 	}
 
 	forget(windowId: string) {
+		for (const { id } of this.in(windowId)) delete this.#holders[id];
+		delete this.#fits[windowId];
 		this.#open = Object.fromEntries(Object.entries(this.#open).filter(([id]) => id !== windowId));
+	}
+
+	/** Whether the toast is past the ones the window draws, counting the newest first and not the folded. */
+	#waitsUndrawn(windowId: string, open: WindowToast[], toast: WindowToast) {
+		const drawn = open.filter((candidate) => !candidate.folded);
+		return (
+			!toast.folded && drawn.length - 1 - drawn.indexOf(toast) >= (this.#fits[windowId] ?? Infinity)
+		);
 	}
 
 	/**

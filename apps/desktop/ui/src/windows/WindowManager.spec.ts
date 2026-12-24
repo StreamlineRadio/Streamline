@@ -460,6 +460,22 @@ describe('WindowManager', () => {
 			expect(screen.getByText('+1')).toBeInTheDocument();
 		});
 
+		it('brings a problem that is said again to the front while it waits undrawn, so it shows', async () => {
+			viewport.height = 120;
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break twice a' }));
+			await tick();
+			expect(screen.getByRole('alert')).toHaveTextContent('List failed in a');
+			expect(screen.getByText('+1')).toBeInTheDocument();
+
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await tick();
+
+			expect(screen.getByRole('alert')).toHaveTextContent('Disk is gone in a');
+			expect(screen.getByText('+1')).toBeInTheDocument();
+		});
+
 		it('has no icon in the title bar while the toast shows', async () => {
 			render(WindowManager, { content });
 			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));

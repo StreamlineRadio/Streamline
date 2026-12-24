@@ -1,2 +1,8 @@
 # Reference renders are binary on every platform.
 crates/audio/tests/goldens/*.wav binary
+
+# Refinery keeps the checksum of the text of each migration in the history of a database, and an app
+# refuses a database whose checksums are not its own. So a migration has the same bytes on every
+# platform, and so does the schema file of the e2e tests, which has those checksums.
+crates/db/migrations/*.sql text eol=lf
+apps/desktop/e2e/fixtures/schema-v5.sql text eol=lf

@@ -371,6 +371,246 @@ describe('WindowManager', () => {
 		});
 	});
 
+	describe('the problems that last in a module window', () => {
+		const solvers = new Map<string, () => void>();
+		/** Buttons that show a problem that lasts in the window of the module, and solve it. */
+		const content = createRawSnippet<[ModuleInstance, boolean, ShowToast]>(
+			(moduleWindow, _inFocus, showToast) => ({
+				render: () =>
+					`<div><button>Break ${moduleWindow().id}</button><button>Break twice ${moduleWindow().id}</button><button>Solve ${moduleWindow().id}</button></div>`,
+				setup: (element) => {
+					const [breakOnce, breakTwice, solve] = element.querySelectorAll('button');
+					const id = moduleWindow().id;
+					const show = (text: string) =>
+						showToast()({ kind: 'error', text: `${text} in ${id}`, lasting: true });
+					breakOnce.addEventListener('click', () => {
+						solvers.set(`disk ${id}`, show('Disk is gone'));
+					});
+					breakTwice.addEventListener('click', () => {
+						solvers.set(`list ${id}`, show('List failed'));
+					});
+					solve.addEventListener('click', () => {
+						for (const [key, solved] of solvers) {
+							if (key.endsWith(` ${id}`)) solved();
+						}
+					});
+				}
+			})
+		);
+		const ownSettings: WindowSetting[] = [{ key: 'showTips', label: 'Show tips', value: false }];
+
+		const iconOf = async (title: string) =>
+			within(await windowTitled(title)).queryByRole('button', {
+				name: /^Show the .*hidden problem/
+			});
+		const hide = (text: string) =>
+			within(screen.getByText(text).closest<HTMLElement>('[role="alert"]')!).getByRole('button', {
+				name: 'Hide'
+			});
+
+		beforeEach(() => {
+			solvers.clear();
+			activeLayout(instance('a'), instance('b'));
+		});
+
+		it('shows a problem as a toast that stays, with an X that says Hide', async () => {
+			vi.useFakeTimers({ shouldAdvanceTime: true });
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+
+			vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+			await tick();
+
+			expect(screen.getByRole('alert')).toHaveTextContent('Disk is gone in a');
+			expect(within(screen.getByRole('alert')).getByRole('button', { name: 'Hide' })).toBeVisible();
+			vi.useRealTimers();
+		});
+
+		it('shows the hidden problem when its icon is clicked, in front of a newer problem that came meanwhile', async () => {
+			viewport.height = 120;
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(hide('Disk is gone in a'));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break twice a' }));
+			await tick();
+			expect(screen.getByRole('alert')).toHaveTextContent('List failed in a');
+
+			await fireEvent.click((await iconOf('Window a'))!);
+			await tick();
+
+			expect(screen.getByRole('alert')).toHaveTextContent('Disk is gone in a');
+			expect(screen.getByText('+1')).toBeInTheDocument();
+			expect(await iconOf('Window a')).toBeNull();
+		});
+
+		it('shows as many hidden problems as fit when its icon is clicked, and counts the rest', async () => {
+			viewport.height = 120;
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(hide('Disk is gone in a'));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break twice a' }));
+			await fireEvent.click(hide('List failed in a'));
+			await tick();
+			expect(screen.queryByRole('alert')).toBeNull();
+
+			await fireEvent.click((await iconOf('Window a'))!);
+			await tick();
+
+			expect(screen.getAllByRole('alert')).toHaveLength(1);
+			expect(screen.getByText('+1')).toBeInTheDocument();
+		});
+
+		it('brings a problem that is said again to the front while it waits undrawn, so it shows', async () => {
+			viewport.height = 120;
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break twice a' }));
+			await tick();
+			expect(screen.getByRole('alert')).toHaveTextContent('List failed in a');
+			expect(screen.getByText('+1')).toBeInTheDocument();
+
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await tick();
+
+			expect(screen.getByRole('alert')).toHaveTextContent('Disk is gone in a');
+			expect(screen.getByText('+1')).toBeInTheDocument();
+		});
+
+		it('has no icon in the title bar while the toast shows', async () => {
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+
+			expect(await iconOf('Window a')).toBeNull();
+		});
+
+		it('folds the toast into a red icon in the title bar with its X', async () => {
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+
+			await fireEvent.click(hide('Disk is gone in a'));
+			await tick();
+
+			expect(screen.queryByRole('alert')).toBeNull();
+			const icon = (await iconOf('Window a'))!;
+			expect(icon).toHaveAccessibleName('Show the hidden problem');
+			expect(icon).toHaveClass('bg-danger-700');
+			const titleBar = screen
+				.getByText('Deck: Window a')
+				.closest('[data-drag-handle]')!.parentElement;
+			expect(titleBar).toContainElement(icon);
+		});
+
+		it('shows the toast again with a click on the icon, and the icon goes', async () => {
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(hide('Disk is gone in a'));
+
+			await fireEvent.click((await iconOf('Window a'))!);
+
+			expect(screen.getByRole('alert')).toHaveTextContent('Disk is gone in a');
+			expect(await iconOf('Window a')).toBeNull();
+		});
+
+		it('puts two problems of a window behind one icon, and a click shows both', async () => {
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Break twice a' }));
+			await fireEvent.click(hide('List failed in a'));
+			await fireEvent.click(hide('Disk is gone in a'));
+
+			const window = await windowTitled('Window a');
+			const icons = within(window).getAllByRole('button', { name: /hidden problem/ });
+			expect(icons).toHaveLength(1);
+			expect(icons[0]).toHaveAccessibleName('Show the 2 hidden problems');
+			await fireEvent.click(icons[0]);
+
+			expect(screen.getAllByRole('alert').map((alert) => alert.textContent?.trim())).toEqual(
+				expect.arrayContaining([expect.stringContaining('List failed in a')])
+			);
+			expect(await iconOf('Window a')).toBeNull();
+		});
+
+		it('takes the icon away when the problem is solved while it is folded, and shows nothing', async () => {
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(hide('Disk is gone in a'));
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Solve a' }));
+			await tick();
+
+			expect(await iconOf('Window a')).toBeNull();
+			expect(screen.queryByRole('alert')).toBeNull();
+		});
+
+		it('shows a problem that comes back open, also after the earlier one was folded and solved', async () => {
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(hide('Disk is gone in a'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Solve a' }));
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Break a' }));
+
+			expect(screen.getByRole('alert')).toHaveTextContent('Disk is gone in a');
+			expect(await iconOf('Window a')).toBeNull();
+		});
+
+		it('keeps the icon to the window whose problem it is', async () => {
+			render(WindowManager, { content });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(hide('Disk is gone in a'));
+
+			expect(await iconOf('Window a')).not.toBeNull();
+			expect(await iconOf('Window b')).toBeNull();
+		});
+
+		it('puts the icon before the gear, after the title, so the title shortens and the gear stays', async () => {
+			render(WindowManager, { content, windowSettings: () => ownSettings });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Break a' }));
+			await fireEvent.click(hide('Disk is gone in a'));
+
+			const icon = (await iconOf('Window a'))!;
+			const gear = within(await windowTitled('Window a')).getByRole('button', { name: 'Settings' });
+			const title = screen.getByText('Deck: Window a').closest<HTMLElement>('[data-drag-handle]')!;
+			expect(title.compareDocumentPosition(icon)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+			expect(icon.compareDocumentPosition(gear)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+			expect(title).toHaveClass('min-w-0', 'flex-1', 'truncate');
+			expect(icon.closest('.shrink-0')).not.toContainElement(gear);
+		});
+
+		it('keeps a countdown from running out behind a dialog of the window, and counts it again once the dialog is gone', async () => {
+			vi.useFakeTimers({ shouldAdvanceTime: true });
+			const warn = createRawSnippet<[ModuleInstance, boolean, ShowToast]>(
+				(_moduleWindow, _inFocus, showToast) => ({
+					render: () => '<button>Warn</button>',
+					setup: (button) =>
+						button.addEventListener('click', () => {
+							showToast()({ kind: 'warning', text: 'Careful' });
+						})
+				})
+			);
+			render(WindowManager, { content: warn, windowSettings: () => ownSettings });
+			await fireEvent.click((await screen.findAllByRole('button', { name: 'Warn' }))[0]);
+			await press(within(await windowTitled('Window a')).getByRole('button', { name: 'Settings' }));
+			await screen.findByRole('dialog', { name: 'Settings' });
+
+			const windowA = await windowTitled('Window a');
+			const careful = () => within(windowA).queryByRole('alert');
+
+			vi.advanceTimersByTime(60_000);
+			await tick();
+			expect(careful()).toHaveTextContent('Careful');
+			await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+			vi.advanceTimersByTime(14_000);
+			await tick();
+			expect(careful()).toHaveTextContent('Careful');
+			vi.advanceTimersByTime(1_500);
+			await tick();
+
+			expect(careful()).toBeNull();
+			vi.useRealTimers();
+		});
+	});
+
 	describe('moving and resizing', () => {
 		it('lets the window be dragged by its title bar', async () => {
 			activeLayout(instance('a'));

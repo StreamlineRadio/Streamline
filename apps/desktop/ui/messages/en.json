@@ -61,6 +61,17 @@
 	"window_settings_make_default": "Make this the default",
 	"window_settings_use_for_all": "Use for all windows",
 	"window_settings_save_failed": "Couldn't save the setting. Try again.",
+	"window_toast_hide": "Hide",
+	"window_problems_show": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Show the hidden problem",
+				"countPlural=*": "Show the {count} hidden problems"
+			}
+		}
+	],
 	"library_ask_before_removing_from_folder": "Ask before removing from a folder",
 	"library_check_all_media_at_start": "Check all media when Streamline starts",
 	"library_compact_view": "Compact view"

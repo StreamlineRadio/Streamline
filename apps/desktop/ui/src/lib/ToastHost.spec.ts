@@ -183,6 +183,29 @@ describe('ToastHost', () => {
 		});
 	});
 
+	describe('closing with the keyboard', () => {
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		it('logs nothing when the page takes the focus off the closing toast, which is inert while it slides out', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+			vi.spyOn(Element.prototype, 'animate').mockImplementation(
+				() => ({ onfinish: null, cancel() {}, currentTime: 0 }) as unknown as Animation
+			);
+			const { rerender } = render(ToastHost, { toasts: [toast({ countdownMs: 15_000 })] });
+			const dismiss = screen.getByRole('button', { name: 'Dismiss' });
+			dismiss.focus();
+
+			await rerender({ toasts: [] });
+			await fireEvent.focusOut(dismiss);
+
+			expect(warn).not.toHaveBeenCalled();
+			expect(error).not.toHaveBeenCalled();
+		});
+	});
+
 	describe('the countdown', () => {
 		beforeEach(() => {
 			vi.useFakeTimers();

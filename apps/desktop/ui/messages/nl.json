@@ -61,6 +61,17 @@
 	"window_settings_make_default": "Maak dit de standaard",
 	"window_settings_use_for_all": "Gebruik voor alle vensters",
 	"window_settings_save_failed": "De instelling kon niet worden opgeslagen. Probeer het opnieuw.",
+	"window_toast_hide": "Verberg",
+	"window_problems_show": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Toon het verborgen probleem",
+				"countPlural=*": "Toon de {count} verborgen problemen"
+			}
+		}
+	],
 	"library_ask_before_removing_from_folder": "Vragen voor het uit een map halen",
 	"library_check_all_media_at_start": "Alle media controleren als Streamline start",
 	"library_compact_view": "Compacte weergave"

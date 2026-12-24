@@ -52,6 +52,11 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     close_dialogs_when_the_web_process_ends(app)?;
+    #[cfg(target_os = "linux")]
+    crate::select_popup::watch(
+        &app.get_webview_window(MAIN_WINDOW)
+            .ok_or("the main window is gone")?,
+    )?;
     Ok(())
 }
 

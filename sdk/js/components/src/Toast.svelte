@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { m } from './paraglide/messages.js';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import {
@@ -21,6 +21,12 @@
 		onAction?: () => void;
 		/** Small text over the full width, at most 2 lines, with an arrow that opens the rest. */
 		compact?: boolean;
+		/** What the close button is called, for a toast whose X does something other than dismiss. */
+		closeLabel?: string;
+		/** The owner holds the countdown, as the pointer does. It starts over from the full time when it lets go. */
+		hold?: boolean;
+		/** Changes when the owner says the same thing again: the countdown starts over from the full time. */
+		renewed?: number;
 	}
 	const {
 		message,
@@ -29,7 +35,10 @@
 		durationMs = 8000,
 		actionLabel,
 		onAction,
-		compact = false
+		compact = false,
+		closeLabel,
+		hold = false,
+		renewed = 0
 	}: Props = $props();
 
 	const styles = {
@@ -75,27 +84,42 @@
 	let timer: ReturnType<typeof setTimeout>;
 	let pointerOver = $state(false);
 	let focusInside = $state(false);
-	const held = $derived(pointerOver || focusInside);
-	const ringPlayState = $derived(held ? 'paused' : 'running');
+	// Not a `$derived`: the page sends a focusout when it makes a toast that slides out inert, after
+	// the toast is gone, and a handler may not read a derived of a destroyed toast.
+	const isHeld = () => pointerOver || focusInside || hold;
+	const ringPlayState = $derived(isHeld() ? 'paused' : 'running');
+	let isGone = false;
 
 	// A toast that expires in a hidden window would go unseen, so it counts down only while shown.
 	// While the pointer is over it or the keyboard focus is inside it, it must not close under the
 	// user, so it holds, and starts over from the full time once both have left.
 	function startTimer() {
 		clearTimeout(timer);
-		if (durationMs !== null && document.visibilityState === 'visible' && !held) {
+		if (durationMs !== null && document.visibilityState === 'visible' && !isHeld()) {
 			timer = setTimeout(onClose, durationMs);
 		}
 	}
 
 	function resetTimer() {
+		if (isGone) return;
 		cycle++;
 		startTimer();
 	}
 
 	onMount(() => {
 		startTimer();
-		return () => clearTimeout(timer);
+		return () => {
+			isGone = true;
+			clearTimeout(timer);
+		};
+	});
+
+	// Skips the first run, as the toast has started its countdown by then.
+	let ownerState = untrack(() => [hold, renewed]);
+	$effect(() => {
+		if (hold === ownerState[0] && renewed === ownerState[1]) return;
+		ownerState = [hold, renewed];
+		untrack(resetTimer);
 	});
 
 	const messageId = $props.id();
@@ -193,7 +217,7 @@
 	{/if}
 	<button
 		onclick={onClose}
-		aria-label={m.toast_dismiss()}
+		aria-label={closeLabel ?? m.toast_dismiss()}
 		data-toast-dismiss
 		class={[
 			'relative flex shrink-0 items-center justify-center',

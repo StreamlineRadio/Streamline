@@ -17,7 +17,7 @@ const ANSWER_TIMEOUT_MS = 120_000;
 const MOUNT = uniqueMount('encoder-password');
 const FIRST = 'password-a';
 const SECOND = 'password-b';
-const NO_PASSWORD = 'There is no password. Press Start to enter it.';
+const NO_PASSWORD = 'The encoder needs its password. Press Start to enter it.';
 /** The server takes only its own password, so it refuses this one. No other text looks like it. */
 const REFUSED_PASSWORD = `hackme-${process.pid}-${randomBytes(4).toString('hex')}`;
 
@@ -81,6 +81,15 @@ await describeWithIcecast('the password of an encoder that has none stored', (ic
 			)
 		);
 		await dialogsArePlaced(app.ui);
+	};
+
+	const tickRemember = async (windowId: string) => {
+		const checkbox = `${dialogsOf(windowId)} input[type="checkbox"]`;
+		await app.ui.click(checkbox);
+		assert.equal(
+			await run<boolean>(`return document.querySelector(arguments[0]).checked;`, checkbox),
+			true
+		);
 	};
 
 	const waitForState = (state: string, timeoutMs = ANSWER_TIMEOUT_MS) =>
@@ -202,7 +211,7 @@ await describeWithIcecast('the password of an encoder that has none stored', (ic
 		await waitUntil('the question to close', async () => !(await hasDialog(FIRST)));
 		await waitUntil('the message', async () =>
 			(await textOf(`[data-window-id="${FIRST}"] [data-module-toasts]`)).includes(
-				"Main didn't start, because it has no password."
+				"Main didn't start. It needs the source password."
 			)
 		);
 		assert.equal(await textOf(`[data-window-id="${SECOND}"] [data-module-toasts]`), '');
@@ -216,12 +225,13 @@ await describeWithIcecast('the password of an encoder that has none stored', (ic
 	});
 
 	it(
-		'asks again after the server refused what was entered, which shows nowhere',
+		'asks again after the server refused what was entered, remembered or not, which shows nowhere',
 		{ timeout: ANSWER_TIMEOUT_MS + 60_000 },
 		async () => {
 			await startAndGetAsked(FIRST);
 			await app.ui.typeInFocused(REFUSED_PASSWORD);
-			await app.ui.press(KEYS.enter);
+			await tickRemember(FIRST);
+			await clickButton(dialogsOf(FIRST), 'Start');
 
 			await waitForState('failed');
 			assert.equal(await hasDialog(FIRST), false);
@@ -305,4 +315,29 @@ await describeWithIcecast('the password of an encoder that has none stored', (ic
 		await app.ui.press(KEYS.escape);
 		await waitUntil('the question to close', async () => !(await hasDialog(FIRST)));
 	});
+
+	it(
+		'starts again without asking when the user had it remembered',
+		{ timeout: 2 * ANSWER_TIMEOUT_MS + 60_000 },
+		async () => {
+			await startAndGetAsked(FIRST);
+			await tickRemember(FIRST);
+			await run(
+				`document.querySelector(arguments[0] + ' input[type="password"]').focus(); return null;`,
+				dialogsOf(FIRST)
+			);
+			await app.ui.typeInFocused(icecast.sourcePassword);
+			await app.ui.press(KEYS.enter);
+			await waitUntilLive();
+
+			await clickButton(cardOf(FIRST), 'Stop');
+			await waitForState('stopped');
+			await clickButton(cardOf(SECOND), 'Start');
+
+			await waitUntilLive();
+			assert.equal(await hasDialog(FIRST), false);
+			assert.equal(await hasDialog(SECOND), false);
+			await showsNowhere(icecast.sourcePassword);
+		}
+	);
 });

@@ -1,6 +1,11 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { m } from './paraglide/messages.js';
-import { isEncoderError, type EncodersHost, type SavedEncoder } from './types';
+import {
+	isEncoderError,
+	type EncodersHost,
+	type EnteredPassword,
+	type SavedEncoder
+} from './types';
 import { startErrorText } from './words';
 
 /**
@@ -13,7 +18,7 @@ export class EncodersState {
 	encoders = $state<SavedEncoder[]>([]);
 	/** The text of why an encoder did not start, by encoder id, until it starts or stops. */
 	readonly startErrors = new SvelteMap<string, string>();
-	/** The ids of the encoders that did not start for want of a password, until they start with one. */
+	/** The ids of the encoders that did not start for want of a password, until they start. */
 	readonly awaitingPassword = new SvelteSet<string>();
 	#listsAsked = 0;
 	#listsTaken = 0;
@@ -36,15 +41,15 @@ export class EncodersState {
 	}
 
 	/**
-	 * `password` is one the user entered for this run: it goes to the host, and nothing keeps it here.
+	 * `entered` is what the user entered for it: it goes to the host, and nothing keeps it here.
 	 * Resolves to whether the user has to enter one first, so the window that asked for the start can
 	 * ask for it.
 	 */
-	async start(encoder: SavedEncoder, password?: string): Promise<boolean> {
+	async start(encoder: SavedEncoder, entered?: EnteredPassword): Promise<boolean> {
 		this.startErrors.delete(encoder.encoderId);
 		try {
-			await this.host.start($state.snapshot(encoder), password);
-			this.awaitingPassword.delete(encoder.encoderId);
+			const started = await this.host.start($state.snapshot(encoder), entered);
+			if (started) this.awaitingPassword.delete(encoder.encoderId);
 		} catch (err) {
 			if (isEncoderError(err) && err.kind === 'noPassword') {
 				this.awaitingPassword.add(encoder.encoderId);

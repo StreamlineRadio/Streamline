@@ -37,8 +37,13 @@
 		errorBelow
 	}: Props = $props();
 
+	const instanceId = $props.id();
+	const listId = `${instanceId}-list`;
+
 	let text = $state(untrack(() => format(value)));
 	let isOpen = $state(false);
+	/** The option the arrow keys are on, which Tab or Enter chooses. The focus stays on the input. */
+	let highlighted: number | null = $state(null);
 	let wrapperElement: HTMLDivElement | undefined;
 	let inputElement: HTMLInputElement | undefined;
 
@@ -64,7 +69,13 @@
 	}
 
 	function handleInput(event: Event) {
+		highlighted = null;
 		commitText((event.target as HTMLInputElement).value);
+	}
+
+	function closeList() {
+		isOpen = false;
+		highlighted = null;
 	}
 
 	// When the window gets its focus back, the field that had the focus gets a focus event too.
@@ -88,25 +99,46 @@
 		text = format(option);
 		// The focus stays with the field, so Tab goes on from there. Taking it opens the list.
 		inputElement?.focus();
-		isOpen = false;
+		closeList();
 	}
 
 	function toggleDropdown() {
-		isOpen = !isOpen;
-		if (isOpen) inputElement?.focus();
+		if (isOpen) closeList();
+		else {
+			isOpen = true;
+			inputElement?.focus();
+		}
 	}
 
 	function handleWindowMousedown(event: MouseEvent) {
 		if (!isOpen) return;
 		if (wrapperElement && !wrapperElement.contains(event.target as Node)) {
-			isOpen = false;
+			closeList();
 		}
 	}
 
+	function moveHighlight(step: 1 | -1) {
+		const last = options.length - 1;
+		isOpen = true;
+		if (highlighted === null) highlighted = step === 1 ? 0 : last;
+		else highlighted = Math.min(Math.max(highlighted + step, 0), last);
+	}
+
 	function handleKeydown(event: KeyboardEvent) {
-		if (event.key !== 'Escape' || !isOpen) return;
-		isOpen = false;
-		event.stopPropagation();
+		// WebKitGTK names Shift+Tab `Unidentified`, so the key's place on the keyboard counts too.
+		if (event.key === 'Tab' || event.code === 'Tab') {
+			if (highlighted !== null) pickOption(options[highlighted]);
+			else closeList();
+		} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+			event.preventDefault();
+			moveHighlight(event.key === 'ArrowDown' ? 1 : -1);
+		} else if (event.key === 'Enter' && isOpen && highlighted !== null) {
+			event.preventDefault();
+			pickOption(options[highlighted]);
+		} else if (event.key === 'Escape' && isOpen) {
+			closeList();
+			event.stopPropagation();
+		}
 	}
 </script>
 
@@ -131,6 +163,11 @@
 			onmousedown={() => (isOpen = true)}
 			onblur={handleBlur}
 			onkeydown={handleKeydown}
+			role="combobox"
+			aria-expanded={isOpen}
+			aria-controls={isOpen ? listId : undefined}
+			aria-autocomplete="list"
+			aria-activedescendant={highlighted === null ? undefined : `${listId}-${highlighted}`}
 			aria-invalid={error ? true : undefined}
 			class={['form-input aria-invalid:border-danger-400', suffix ? 'pr-16' : 'pr-9']}
 		/>
@@ -156,22 +193,33 @@
 		</button>
 		{#if isOpen}
 			<div
+				id={listId}
+				role="listbox"
 				class={[
 					'absolute inset-x-0 top-full z-30 max-h-48 overflow-y-auto rounded border border-primary-700 bg-primary-950 shadow-xl',
 					// The list opens with the focus, which a refused save puts here.
 					error && errorBelow ? 'mt-5' : 'mt-1'
 				]}
 			>
-				{#each options as option (option)}
+				{#each options as option, index (option)}
 					<button
+						id="{listId}-{index}"
 						type="button"
+						role="option"
+						tabindex="-1"
+						aria-selected={highlighted === index}
 						onmousedown={(event) => event.preventDefault()}
 						onclick={() => pickOption(option)}
+						{@attach (element) => {
+							if (highlighted === index) element.scrollIntoView({ block: 'nearest' });
+						}}
 						class={[
 							'flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-sm transition-colors',
-							value === option
-								? 'bg-primary-800 text-secondary-300'
-								: 'text-primary-100 hover:bg-primary-800 hover:text-primary-50'
+							highlighted === index
+								? 'bg-primary-700 text-primary-50'
+								: value === option
+									? 'bg-primary-800 text-secondary-300'
+									: 'text-primary-100 hover:bg-primary-800 hover:text-primary-50'
 						]}
 					>
 						<span class="font-mono">{format(option)}</span>

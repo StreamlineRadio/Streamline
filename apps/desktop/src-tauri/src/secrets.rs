@@ -9,21 +9,31 @@ use streamline_core::settings::{SettingKey, Settings};
 use streamline_core::toasts::{Toast, Toasts};
 use tauri::State;
 
+use crate::encoders::Encoders;
+
 /// Stores a stream password under `secret_ref`, the key the encoder config refers to. On
 /// `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
 /// then store again. On `keychainLocked` the password is in memory only, like after
 /// `secret_keep_in_memory`, and the same toast says so. The keychain's own older copy stays, so
-/// a locked keychain isn't asked to unlock again.
+/// a locked keychain isn't asked to unlock again. A restart of an encoder that runs on a password
+/// the user entered at its start uses the stored one from then on.
 #[tauri::command]
 pub async fn secret_store(
     secrets: State<'_, Arc<Secrets>>,
+    encoders: State<'_, Arc<Encoders>>,
     toasts: State<'_, Arc<Toasts>>,
     secret_ref: String,
     password: String,
 ) -> Result<SecretStorage, SecretError> {
     let secrets = Arc::clone(&secrets);
+    let encoders = Arc::clone(&encoders);
     let password = SecretString::from(password);
-    let storage = blocking(move || secrets.store(&secret_ref, password)).await?;
+    let storage = blocking(move || {
+        secrets
+            .store(&secret_ref, password)
+            .inspect(|_| encoders.forget_entered_password(&secret_ref))
+    })
+    .await?;
     if storage == SecretStorage::KeychainLocked {
         toasts.raise(Toast::warning("secret_not_stored"));
     }
@@ -55,13 +65,20 @@ pub async fn secret_choose_fallback(
 #[tauri::command]
 pub async fn secret_keep_in_memory(
     secrets: State<'_, Arc<Secrets>>,
+    encoders: State<'_, Arc<Encoders>>,
     toasts: State<'_, Arc<Toasts>>,
     secret_ref: String,
     password: String,
 ) -> Result<(), SecretError> {
     let secrets = Arc::clone(&secrets);
+    let encoders = Arc::clone(&encoders);
     let password = SecretString::from(password);
-    blocking(move || secrets.keep_in_memory_only(&secret_ref, password)).await?;
+    blocking(move || {
+        secrets
+            .keep_in_memory_only(&secret_ref, password)
+            .inspect(|()| encoders.forget_entered_password(&secret_ref))
+    })
+    .await?;
     toasts.raise(Toast::warning("secret_not_stored"));
     Ok(())
 }
@@ -87,6 +104,8 @@ mod tests {
     use std::sync::Arc;
 
     use secrecy::SecretString;
+    use streamline_core::health::Health;
+    use streamline_core::onair::OnAir;
     use streamline_core::secrets::{Keychain, KeychainError, Secrets};
     use streamline_core::settings::Settings;
     use streamline_core::store::Store;
@@ -98,6 +117,7 @@ mod tests {
     use tauri::{WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
 
+    use crate::encoders::Encoders;
     use crate::encoders::tests::open_toasts;
     use crate::ipc::WEBVIEW_ORIGIN;
 
@@ -155,10 +175,21 @@ mod tests {
         let secrets = Arc::new(
             Secrets::open(keychain, db_writer, streamline_db::open(&db_path).unwrap()).unwrap(),
         );
+        let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+        let encoders = Encoders::new(
+            None,
+            Arc::clone(&secrets),
+            Arc::new(Health::new(Arc::clone(&store))),
+            Arc::clone(&toasts),
+            Arc::new(OnAir::new(Arc::clone(&store))),
+            Arc::clone(&store),
+            tauri::async_runtime::handle().inner().clone(),
+        );
         let app = mock_builder()
             .manage(Arc::clone(&secrets))
+            .manage(Arc::new(encoders))
             .manage(settings)
-            .manage(Arc::new(Toasts::new(Arc::clone(&store))))
+            .manage(toasts)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");

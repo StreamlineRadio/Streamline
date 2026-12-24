@@ -20,6 +20,8 @@ mod plugins;
 mod secrets;
 #[cfg(test)]
 mod security_tests;
+#[cfg(target_os = "linux")]
+mod select_popup;
 mod settings;
 #[cfg(debug_assertions)]
 mod slow_sink;

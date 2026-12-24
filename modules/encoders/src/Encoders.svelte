@@ -17,7 +17,7 @@
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
 	import PasswordModal from './PasswordModal.svelte';
-	import type { EncoderStatus, SavedEncoder } from './types';
+	import type { EncoderStatus, EnteredPassword, SavedEncoder } from './types';
 	import { failureText, stateText } from './words';
 
 	/** `encodersState` is the same object in every Encoders window, so they all show the same. */
@@ -72,8 +72,8 @@
 		if (needsPassword && !hasDialog) asking = encoder.encoderId;
 	}
 
-	async function startWithPassword(encoder: SavedEncoder, password: string) {
-		const needsPassword = await encodersState.start(encoder, password);
+	async function startWithPassword(encoder: SavedEncoder, entered: EnteredPassword) {
+		const needsPassword = await encodersState.start(encoder, entered);
 		if (!needsPassword) asking = undefined;
 		return needsPassword;
 	}
@@ -286,7 +286,7 @@
 	{@const encoder = asked}
 	<PasswordModal
 		encoderName={encoder.name}
-		onStart={(password) => startWithPassword(encoder, password)}
+		onStart={(entered) => startWithPassword(encoder, entered)}
 		onCancel={() => cancelStart(encoder)}
 	/>
 {/if}

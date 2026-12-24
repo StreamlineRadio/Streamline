@@ -146,14 +146,27 @@ describe('EncodersState', () => {
 		const state = new EncodersState(host);
 		await state.reload();
 		host.start.mockRejectedValueOnce({ kind: 'noPassword' });
+		const entered = { password: 'hackme', remember: false };
 
 		expect(await state.start(state.encoders[0])).toBe(true);
 		expect(state.awaitingPassword.has('main')).toBe(true);
 		expect(state.startErrors.has('main')).toBe(false);
-		expect(await state.start(state.encoders[0], 'hackme')).toBe(false);
+		expect(await state.start(state.encoders[0], entered)).toBe(false);
 
 		expect(state.awaitingPassword.has('main')).toBe(false);
-		expect(host.start).toHaveBeenLastCalledWith(savedEncoder(), 'hackme');
+		expect(host.start).toHaveBeenLastCalledWith(savedEncoder(), entered);
+	});
+
+	it('still needs a password after a start that was stopped before it got one', async () => {
+		const { host } = fakeHost([savedEncoder()]);
+		const state = new EncodersState(host);
+		await state.reload();
+		host.start.mockRejectedValueOnce({ kind: 'noPassword' }).mockResolvedValueOnce(false);
+		await state.start(state.encoders[0]);
+
+		expect(await state.start(state.encoders[0])).toBe(false);
+
+		expect(state.awaitingPassword.has('main')).toBe(true);
 	});
 
 	it('needs no password when the start failed for another reason', async () => {

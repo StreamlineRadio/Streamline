@@ -46,9 +46,13 @@
 
 	// Not at the press itself, as the toast only goes once its owner has closed it.
 	$effect.pre(() => {
-		if (!held?.some((item) => dismissed.has(item.id) && !isOpen(item))) return;
-		const unheld = newestFirst.filter((open) => !held!.some((item) => item.id === open.id));
-		held = [...held.filter(isOpen), ...unheld].slice(0, max);
+		if (held?.some((item) => dismissed.has(item.id) && !isOpen(item))) {
+			const unheld = newestFirst.filter((open) => !held!.some((item) => item.id === open.id));
+			held = [...held.filter(isOpen), ...unheld].slice(0, max);
+		}
+		// A toast that comes back was not pressed this time, so it keeps its place when it closes.
+		for (const toastId of dismissed)
+			if (!toasts.some((open) => open.id === toastId)) dismissed.delete(toastId);
 	});
 
 	function withoutClosedAtTheEnd(heldToasts: Item[]) {

@@ -116,7 +116,7 @@
 				{:else if moduleWindow.moduleId === LOCAL_OUTPUT_MODULE_ID}
 					<LocalOutputWindow windows={localOutputWindows} />
 				{:else if moduleWindow.moduleId === 'library'}
-					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} />
+					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} {showToast} />
 				{/if}
 			{/snippet}
 		</WindowManager>

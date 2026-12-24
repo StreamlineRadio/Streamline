@@ -41,7 +41,8 @@ pub struct Manifest {
     pub author: String,
     #[serde(default, deserialize_with = "web_address")]
     pub homepage: Option<Url>,
-    /// The versions of the host API it works with. The one of this host is among them.
+    /// The versions of the host API it works with. The one of this host is among them, and the
+    /// next major version is not.
     #[serde(deserialize_with = "version_range")]
     pub host_api: VersionReq,
     pub kind: Kind,
@@ -149,6 +150,14 @@ impl Manifest {
         let NeededHostApi { host_api } = read(text)?;
         if !host_api.matches(&HOST_API_VERSION) {
             return Err(ManifestError::HostApi { needed: host_api });
+        }
+        // No author can have tried the next major version yet, and it may take things away.
+        let next_major = Version::new(HOST_API_VERSION.major + 1, 0, 0);
+        if host_api.matches(&next_major) {
+            return Err(invalid(format!(
+                "`hostApi` is \"{host_api}\", which goes on to host API {next_major}, and that one \
+                 may break the module: write a range such as \"^{HOST_API_VERSION}\""
+            )));
         }
         let manifest: Manifest = read(text)?;
         manifest.check().map_err(invalid)?;
@@ -632,6 +641,35 @@ default = false
             &WINDOW.replace("^1.0.0", "^2.0.0"),
             &["host API ^2.0.0", "1.0.0"],
         );
+    }
+
+    #[test]
+    fn a_range_that_reaches_the_next_major_host_api_is_refused() {
+        for range in ["*", ">=1.0.0", ">0.9", "<=2", ">=1.0.0, <3.0.0", "<2.0.1"] {
+            let manifest = WINDOW.replace("^1.0.0", range);
+            for text in [
+                &manifest,
+                &format!("{manifest}\n[[ports]]\nname = \"out\"\n"),
+            ] {
+                assert_refused(text, &["`hostApi`", range, "2.0.0", "such as \"^1.0.0\""]);
+            }
+        }
+        for range in [
+            "1",
+            "1.*",
+            "~1.0",
+            "=1.0.0",
+            "<=1",
+            "<2",
+            ">=1.0.0, <2.0.0",
+            ">=0.9.0, <2.0.0",
+        ] {
+            assert_eq!(
+                Manifest::parse(&WINDOW.replace("^1.0.0", range)).err(),
+                None,
+                "{range}"
+            );
+        }
     }
 
     #[test]

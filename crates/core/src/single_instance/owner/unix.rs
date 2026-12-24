@@ -2,13 +2,15 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::thread;
 use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FlockOperation, fcntl_lock};
-use rustix::process::{Flock, FlockType, Pid, Signal, fcntl_getlk};
-use tokio::runtime::Handle;
-use tokio::signal::unix::{SignalKind, signal};
+use rustix::process::{Flock, FlockType, Pid, Signal, fcntl_getlk, getpid, kill_process};
+use tokio::runtime::{Builder, Runtime};
+use tokio::signal::unix::{self, SignalKind, signal};
+use tokio::time::timeout;
 
 use super::{OWNER_FILE, read_process_number, write_process_number};
 
@@ -25,20 +27,43 @@ pub fn hold(root: &Path) -> io::Result<File> {
     Ok(owner_file)
 }
 
-/// Calls `on_stop` when the app is asked to stop with SIGTERM: by a later launch, or by the
-/// system.
-pub fn on_stop_request(
-    runtime: &Handle,
-    on_stop: impl FnOnce() + Send + 'static,
-) -> io::Result<()> {
-    let _in_runtime = runtime.enter();
-    let mut requests = signal(SignalKind::terminate())?;
-    runtime.spawn(async move {
-        if requests.recv().await.is_some() {
-            on_stop();
-        }
-    });
-    Ok(())
+/// Each SIGTERM. The runtime is their own, as the workers of the app's can be what hangs.
+pub struct StopRequests {
+    runtime: Runtime,
+    signals: unix::Signal,
+}
+
+impl StopRequests {
+    pub fn new() -> io::Result<Self> {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let signals = {
+            let _in_runtime = runtime.enter();
+            signal(SignalKind::terminate())?
+        };
+        Ok(Self { runtime, signals })
+    }
+
+    /// Waits for as long as it takes without `at_most`. False when no request came.
+    pub fn next_within(&mut self, at_most: Option<Duration>) -> bool {
+        let next = self.signals.recv();
+        self.runtime
+            .block_on(async {
+                match at_most {
+                    Some(at_most) => timeout(at_most, next).await.ok().flatten(),
+                    None => next.await,
+                }
+            })
+            .is_some()
+    }
+}
+
+/// Not `process::exit`, which first runs the exit handlers of the libraries. Those can hang, and a
+/// second call waits for the one that does.
+pub fn end_this_process() -> ! {
+    let _ = kill_process(getpid(), Signal::KILL);
+    loop {
+        thread::park();
+    }
 }
 
 #[derive(Debug)]

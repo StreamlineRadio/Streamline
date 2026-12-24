@@ -29,6 +29,16 @@ pub enum ShutdownStage {
 }
 
 impl ShutdownStage {
+    pub const ALL: [Self; 7] = [
+        Self::Jobs,
+        Self::BackgroundWork,
+        Self::Encoders,
+        Self::EngineAndDevices,
+        Self::Modules,
+        Self::Db,
+        Self::AppUpdate,
+    ];
+
     /// How long shutdown waits for the stage before it logs what is still running and moves on.
     pub const fn timeout(self) -> Duration {
         Duration::from_secs(match self {

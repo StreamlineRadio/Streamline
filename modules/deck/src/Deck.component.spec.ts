@@ -15,7 +15,8 @@ const loaded: DeckState = {
 	volume: 1,
 	startedAt: 1000,
 	loadId: 1,
-	loadingFile: null
+	loadingFile: null,
+	startFailed: false
 };
 
 const empty: DeckState = {
@@ -709,7 +710,8 @@ describe('Deck', () => {
 		it.each([
 			['an empty deck', empty],
 			['a deck without the length of its song', { ...loaded, duration: 0 }],
-			['a deck without an audio engine', undefined]
+			['a deck without an audio engine', undefined],
+			['a deck that could not start', { ...empty, startFailed: true }]
 		])('does nothing on %s', async (_name, deck) => {
 			const { onseek } = renderDeck(deck);
 
@@ -1111,5 +1113,17 @@ describe('Deck', () => {
 
 		expect(screen.getByText("No audio engine, so the deck can't play")).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Play' })).toBeNull();
+	});
+
+	it('says so when only this deck could not start, until it does', async () => {
+		const { rerender } = renderDeck({ ...empty, startFailed: true });
+
+		expect(screen.getByText("This deck couldn't start, so it can't play")).toBeInTheDocument();
+		expect(screen.queryByText("No audio engine, so the deck can't play")).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Play' })).toBeNull();
+		await rerender({ deck: empty });
+
+		expect(screen.queryByText("This deck couldn't start, so it can't play")).toBeNull();
+		expect(screen.getByRole('button', { name: 'Play' })).toBeInTheDocument();
 	});
 });

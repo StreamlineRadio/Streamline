@@ -4,6 +4,7 @@
 	"deck_loading": "{file} wordt geladen",
 	"deck_loading_next": "Volgende wordt geladen: {file}",
 	"deck_no_engine": "Geen audio-engine, dus het deck kan niet spelen",
+	"deck_start_failed": "Dit deck kon niet starten, dus het kan niet spelen",
 	"deck_buffering": "Bufferen",
 	"deck_play": "Afspelen",
 	"deck_pause": "Pauzeren",

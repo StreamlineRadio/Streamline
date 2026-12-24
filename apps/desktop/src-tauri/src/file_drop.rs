@@ -1,5 +1,5 @@
 //! Files the user drops on a window from the file manager. A command that opens a file the webview
-//! names only takes one of the last drop, so the webview can't open a path the user didn't hand
+//! names only takes one of the last few drops, so the webview can't open a path the user didn't hand
 //! it. The webview hears of a drop through the store, as a `dropped` event of the `host` instance,
 //! and of the cursor while files are dragged over the window, as the live field `over`:
 //! `{x, y, dragged}`, or null when no files are over the window. `dragged` is `{files, folders}`:
@@ -7,24 +7,36 @@
 //! and drags on the main window count: the position is in that window, and the event reaches every
 //! subscriber of the store, so a pop-out would hit-test it in the wrong window.
 
-use std::collections::HashSet;
+#[cfg(not(target_os = "windows"))]
+mod native;
+#[cfg(any(target_os = "windows", test))]
+mod webview2;
+
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use serde::Deserialize;
 use serde_json::{Map, json};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
-use tauri::{
-    DragDropEvent, LogicalPosition, Manager, PhysicalPosition, Runtime, Window, WindowEvent,
-};
 
-use crate::lifecycle::MAIN_WINDOW;
+#[cfg(not(target_os = "windows"))]
+pub use native::on_window_event;
+#[cfg(target_os = "windows")]
+pub use webview2::listen;
+
 use crate::system::is_network_path;
 
 pub const INTERFACE: &str = "streamline:file-drop@1";
 
+/// How many drops count. The user can drop again before the webview has taken the drop before, and
+/// it can take one twice: the Library checks the paths, asks a question and then adds them.
+const KEPT_DROPS: usize = 8;
+
 pub struct DroppedFiles {
     store: Arc<Store>,
-    paths: Mutex<Vec<PathBuf>>,
+    /// The paths of the last [`KEPT_DROPS`] drops, the newest last.
+    drops: Mutex<VecDeque<Vec<PathBuf>>>,
     /// Held while it is published, so the webview gets the changes in order.
     drag: Mutex<Drag>,
 }
@@ -42,7 +54,8 @@ struct Drag {
 }
 
 /// What is among the files that are dragged. A path that is not there or can't be read is neither.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// On Windows the page says it, and goes by the extensions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 struct Kinds {
     files: bool,
     folders: bool,
@@ -58,7 +71,7 @@ impl DroppedFiles {
         );
         let this = Self {
             store,
-            paths: Mutex::new(Vec::new()),
+            drops: Mutex::default(),
             drag: Mutex::new(Drag::default()),
         };
         this.publish(&this.drag());
@@ -67,7 +80,17 @@ impl DroppedFiles {
 
     /// The user drags `paths` onto the window, at `x`, `y` in CSS pixels of it. Which of them are
     /// folders is looked up on another thread, as a slow drive can take long to say so.
+    #[cfg_attr(
+        all(target_os = "windows", not(debug_assertions)),
+        expect(
+            dead_code,
+            reason = "the page says it there, and dev-inspect is not in a release"
+        )
+    )]
     pub fn enter(self: &Arc<Self>, paths: Vec<PathBuf>, x: f64, y: f64) {
+        if paths.is_empty() {
+            return;
+        }
         let number = self.start_drag(x, y);
         let this = Arc::clone(self);
         tauri::async_runtime::spawn_blocking(move || {
@@ -75,13 +98,6 @@ impl DroppedFiles {
                 this.found(number, kinds);
             }
         });
-    }
-
-    /// The files are dragged over the window, at `x`, `y` in CSS pixels of it.
-    pub fn over(&self, x: f64, y: f64) {
-        let mut drag = self.drag();
-        drag.at = Some((x, y));
-        self.publish(&drag);
     }
 
     /// The files left the window, or were dropped.
@@ -131,30 +147,50 @@ impl DroppedFiles {
         }
     }
 
-    /// Takes the files of a new drop in place of the last one's, without telling the webview.
+    /// Takes the files of a new drop, in place of the oldest one's when there are too many, without
+    /// telling the webview.
     pub fn set(&self, paths: Vec<PathBuf>) {
-        *self.paths.lock().unwrap_or_else(PoisonError::into_inner) = paths;
+        let mut drops = self.drops.lock().unwrap_or_else(PoisonError::into_inner);
+        if drops.len() == KEPT_DROPS {
+            drops.pop_front();
+        }
+        drops.push_back(paths);
     }
 
     /// The user dropped `paths` at `x`, `y` in CSS pixels of the window, with Shift held or not. A
     /// path that isn't UTF-8 can't come back as a command argument, so the webview doesn't get it.
+    /// Without paths it only ends the drag.
     pub fn dropped(&self, paths: Vec<PathBuf>, x: f64, y: f64, shift: bool) {
+        self.left();
+        if paths.is_empty() {
+            return;
+        }
         let names: Vec<&str> = paths.iter().filter_map(|path| path.to_str()).collect();
         let payload = json!({"paths": names, "x": x, "y": y, "shift": shift});
         self.set(paths);
-        self.left();
         if let Err(err) = self.store.emit("host", INTERFACE, "dropped", payload) {
             tracing::error!(?err, "the drop did not reach the webview");
         }
     }
 
     pub fn contains(&self, path: &Path) -> bool {
-        self.paths
+        self.drops
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
+            .flatten()
             .any(|dropped| dropped == path)
     }
+}
+
+/// The dragged items that are a file or a folder of the system. Any other URI, such as a link from a
+/// browser, comes as if it were a path too, but only a real one is absolute.
+fn files_and_folders(items: &[PathBuf]) -> Vec<PathBuf> {
+    items
+        .iter()
+        .filter(|path| path.is_absolute())
+        .cloned()
+        .collect()
 }
 
 /// The paths without the ones inside a folder that is also among them, whose add holds them
@@ -202,75 +238,6 @@ fn kinds_of(paths: &[PathBuf], still_dragged: impl Fn() -> bool) -> Option<Kinds
     Some(kinds)
 }
 
-/// Tauri runs this on the main thread, before the webview can call back with one of the paths.
-pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
-    if window.label() != MAIN_WINDOW {
-        return;
-    }
-    let WindowEvent::DragDrop(event) = event else {
-        return;
-    };
-    let dropped_files = window.state::<Arc<DroppedFiles>>();
-    let scale_factor = window.scale_factor().unwrap_or(1.0);
-    match event {
-        DragDropEvent::Enter { paths, position } => {
-            let position = css_position(*position, scale_factor);
-            dropped_files.enter(paths.clone(), position.x, position.y);
-        }
-        DragDropEvent::Over { position } => {
-            let position = css_position(*position, scale_factor);
-            dropped_files.over(position.x, position.y);
-        }
-        DragDropEvent::Leave => dropped_files.left(),
-        DragDropEvent::Drop { paths, position } => {
-            let position = css_position(*position, scale_factor);
-            dropped_files.dropped(paths.clone(), position.x, position.y, shift_held());
-        }
-        _ => {}
-    }
-}
-
-/// Where in the webview a drop landed, in CSS pixels. wry hands on the position as the system gives
-/// it, and tauri calls it physical everywhere. Only Windows gives screen pixels: GTK and AppKit
-/// have already taken the scale out.
-fn css_position(position: PhysicalPosition<f64>, scale_factor: f64) -> LogicalPosition<f64> {
-    if cfg!(target_os = "windows") {
-        position.to_logical(scale_factor)
-    } else {
-        LogicalPosition::new(position.x, position.y)
-    }
-}
-
-/// Whether Shift is down right now. The drop event doesn't say, and the webview hears of no key
-/// while the program the files come from holds the drag, so the keyboard is asked.
-///
-/// On Wayland, GDK only hears of modifier keys while the window has the keyboard focus, and during
-/// a drag from another program that program has it. Shift then reads as it was when the window
-/// lost the focus, which is nearly always up, so a drop with Shift held acts like a plain drop.
-#[cfg(target_os = "linux")]
-fn shift_held() -> bool {
-    use gtk::gdk::{Display, Keymap, ModifierType};
-
-    gtk::is_initialized_main_thread()
-        && Display::default()
-            .and_then(|display| Keymap::for_display(&display))
-            .is_some_and(|keymap| keymap.modifier_state() & ModifierType::SHIFT_MASK.bits() != 0)
-}
-
-/// The key as it is now, not as the messages to this window last had it: during the drag they go
-/// to the program the files come from.
-#[cfg(target_os = "windows")]
-fn shift_held() -> bool {
-    winsafe::GetAsyncKeyState(winsafe::co::VK::SHIFT)
-}
-
-#[cfg(target_os = "macos")]
-fn shift_held() -> bool {
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags};
-
-    NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Shift)
-}
-
 #[cfg(test)]
 mod tests {
     use std::thread;
@@ -278,12 +245,10 @@ mod tests {
 
     use serde_json::Value;
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage};
-    use tauri::WebviewWindowBuilder;
-    use tauri::test::{mock_builder, mock_context, noop_assets};
 
     use super::*;
 
-    fn dropped_payload(store: &Store, drop: impl FnOnce()) -> Option<Value> {
+    pub(super) fn dropped_payload(store: &Store, drop: impl FnOnce()) -> Option<Value> {
         let subscription = store.subscribe(QUEUE_CAPACITY);
         drop();
         let messages = tauri::async_runtime::block_on(subscription.messages());
@@ -296,21 +261,31 @@ mod tests {
     }
 
     #[test]
-    fn only_the_files_of_the_last_drop_count() {
+    fn the_files_of_a_drop_still_count_after_the_next_one() {
         let dropped = DroppedFiles::new(Arc::new(Store::new(1)));
-        assert!(!dropped.contains(Path::new("/music/a.mp3")));
+        let songs = ["/music/a.mp3", "/music/b.mp3"].map(PathBuf::from);
+        assert!(!dropped.contains(&songs[0]));
 
-        dropped.dropped(
-            vec!["/music/a.mp3".into(), "/music/b.mp3".into()],
-            0.0,
-            0.0,
-            false,
-        );
-        assert!(dropped.contains(Path::new("/music/b.mp3")));
+        dropped.dropped(songs.to_vec(), 0.0, 0.0, false);
+        dropped.dropped(vec!["/music/c.mp3".into()], 0.0, 0.0, false);
 
-        dropped.set(vec!["/music/c.mp3".into()]);
-        assert!(!dropped.contains(Path::new("/music/a.mp3")));
+        assert!(songs.iter().all(|song| dropped.contains(song)));
         assert!(dropped.contains(Path::new("/music/c.mp3")));
+        assert!(!dropped.contains(Path::new("/music/d.mp3")));
+        assert!(!dropped.contains(Path::new("/music")));
+    }
+
+    #[test]
+    fn the_oldest_drop_no_longer_counts_once_there_are_too_many() {
+        let dropped = DroppedFiles::new(Arc::new(Store::new(1)));
+        let song = |number: usize| PathBuf::from(format!("/music/{number}.mp3"));
+
+        for number in 0..=KEPT_DROPS {
+            dropped.dropped(vec![song(number)], 0.0, 0.0, false);
+        }
+
+        assert!(!dropped.contains(&song(0)));
+        assert!((1..=KEPT_DROPS).all(|number| dropped.contains(&song(number))));
     }
 
     #[test]
@@ -341,7 +316,7 @@ mod tests {
     }
 
     /// What the webview has as the latest cursor position, from the snapshot a new subscriber gets.
-    fn over_in_store(store: &Store) -> Value {
+    pub(super) fn over_in_store(store: &Store) -> Value {
         let subscription = store.subscribe(QUEUE_CAPACITY);
         let messages = tauri::async_runtime::block_on(subscription.messages());
         messages
@@ -370,8 +345,8 @@ mod tests {
         let dropped = DroppedFiles::new(Arc::clone(&store));
         let subscription = store.subscribe(QUEUE_CAPACITY);
 
-        dropped.over(10.0, 20.0);
-        dropped.over(120.5, 80.0);
+        dropped.start_drag(10.0, 20.0);
+        dropped.start_drag(120.5, 80.0);
 
         let live = tauri::async_runtime::block_on(subscription.live_values());
         assert_eq!(live.len(), 1, "only the latest position goes out");
@@ -382,7 +357,7 @@ mod tests {
     }
 
     /// Waits until the webview hears what is in the files that are dragged.
-    fn dragged_in_store(store: &Store) -> Value {
+    pub(super) fn dragged_in_store(store: &Store) -> Value {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let dragged = over_in_store(store)["dragged"].clone();
@@ -420,15 +395,6 @@ mod tests {
                 json!({"files": files, "folders": folders})
             );
         }
-
-        dropped.over(30.0, 40.0);
-        assert_eq!(
-            over_in_store(&store),
-            json!({"x": 30.0, "y": 40.0, "dragged": {"files": true, "folders": false}})
-        );
-        dropped.left();
-        dropped.over(1.0, 2.0);
-        assert_eq!(over_in_store(&store)["dragged"], Value::Null);
     }
 
     #[test]
@@ -523,129 +489,13 @@ mod tests {
         let store = Arc::new(Store::new(1));
         let dropped = DroppedFiles::new(Arc::clone(&store));
 
-        dropped.over(10.0, 20.0);
+        dropped.start_drag(10.0, 20.0);
         dropped.left();
         assert_eq!(over_in_store(&store), Value::Null);
 
-        dropped.over(10.0, 20.0);
+        dropped.start_drag(10.0, 20.0);
         dropped.dropped(vec!["/music/a.mp3".into()], 10.0, 20.0, false);
         assert_eq!(over_in_store(&store), Value::Null);
-    }
-
-    #[test]
-    fn only_a_drag_over_the_main_window_has_a_cursor() {
-        let store = Arc::new(Store::new(1));
-        let dropped = Arc::new(DroppedFiles::new(Arc::clone(&store)));
-        let app = mock_builder()
-            .manage(Arc::clone(&dropped))
-            .build(mock_context(noop_assets()))
-            .expect("mock app builds");
-        for label in [MAIN_WINDOW, "module-deck-1"] {
-            WebviewWindowBuilder::new(&app, label, Default::default())
-                .build()
-                .expect("mock window builds");
-        }
-        let window = |label: &str| app.get_webview_window(label).unwrap().as_ref().window();
-        let position = PhysicalPosition::new(10.0, 20.0);
-
-        on_window_event(
-            &window("module-deck-1"),
-            &WindowEvent::DragDrop(DragDropEvent::Over { position }),
-        );
-        assert_eq!(over_in_store(&store), Value::Null);
-
-        for event in [
-            DragDropEvent::Enter {
-                paths: vec!["/music/a.mp3".into()],
-                position,
-            },
-            DragDropEvent::Over { position },
-        ] {
-            on_window_event(&window(MAIN_WINDOW), &WindowEvent::DragDrop(event));
-            let over = over_in_store(&store);
-            assert_eq!((&over["x"], &over["y"]), (&json!(10.0), &json!(20.0)));
-        }
-        on_window_event(
-            &window(MAIN_WINDOW),
-            &WindowEvent::DragDrop(DragDropEvent::Leave),
-        );
-        assert_eq!(over_in_store(&store), Value::Null);
-    }
-
-    #[test]
-    fn a_drop_on_the_main_window_ends_the_drag() {
-        let store = Arc::new(Store::new(1));
-        let dropped = Arc::new(DroppedFiles::new(Arc::clone(&store)));
-        let app = mock_builder()
-            .manage(Arc::clone(&dropped))
-            .build(mock_context(noop_assets()))
-            .expect("mock app builds");
-        let window = WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
-            .build()
-            .expect("mock window builds");
-        let window = window.as_ref().window();
-        let position = PhysicalPosition::new(10.0, 20.0);
-        on_window_event(
-            &window,
-            &WindowEvent::DragDrop(DragDropEvent::Over { position }),
-        );
-
-        on_window_event(
-            &window,
-            &WindowEvent::DragDrop(DragDropEvent::Drop {
-                paths: vec!["/music/a.mp3".into()],
-                position,
-            }),
-        );
-
-        assert_eq!(over_in_store(&store), Value::Null);
-    }
-
-    #[test]
-    fn the_screen_scale_is_taken_out_of_the_position_on_windows_only() {
-        let position = PhysicalPosition::new(120.0, 80.0);
-
-        assert_eq!(
-            css_position(position, 1.0),
-            LogicalPosition::new(120.0, 80.0)
-        );
-        let at_scale_2 = if cfg!(target_os = "windows") {
-            LogicalPosition::new(60.0, 40.0)
-        } else {
-            LogicalPosition::new(120.0, 80.0)
-        };
-        assert_eq!(css_position(position, 2.0), at_scale_2);
-    }
-
-    #[test]
-    fn only_a_drop_on_the_main_window_counts() {
-        let store = Arc::new(Store::new(1));
-        let dropped = Arc::new(DroppedFiles::new(Arc::clone(&store)));
-        let app = mock_builder()
-            .manage(Arc::clone(&dropped))
-            .build(mock_context(noop_assets()))
-            .expect("mock app builds");
-        for label in [MAIN_WINDOW, "module-deck-1"] {
-            WebviewWindowBuilder::new(&app, label, Default::default())
-                .build()
-                .expect("mock window builds");
-        }
-        let drop_on = |label: &str, path: &str| {
-            let event = WindowEvent::DragDrop(DragDropEvent::Drop {
-                paths: vec![path.into()],
-                position: PhysicalPosition::new(10.0, 20.0),
-            });
-            let window = app.get_webview_window(label).unwrap().as_ref().window();
-            dropped_payload(&store, || on_window_event(&window, &event))
-        };
-
-        assert_eq!(drop_on("module-deck-1", "/music/popout.mp3"), None);
-        assert!(!dropped.contains(Path::new("/music/popout.mp3")));
-
-        let payload = drop_on(MAIN_WINDOW, "/music/main.mp3").unwrap();
-        assert_eq!(payload["paths"], json!(["/music/main.mp3"]));
-        assert_eq!(payload["shift"], false);
-        assert!(dropped.contains(Path::new("/music/main.mp3")));
     }
 
     #[cfg(unix)]

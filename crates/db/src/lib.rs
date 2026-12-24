@@ -6,6 +6,7 @@ pub mod encoder_configs;
 pub mod folder_entries;
 pub mod folders;
 pub mod layouts;
+pub mod merged_adds;
 mod migrate;
 pub mod module_instances;
 pub mod pending_imports;
@@ -63,6 +64,27 @@ pub enum Error {
     NotInLibrary,
     #[error("there is no sort to undo: the list was not the last one sorted, or changed since")]
     NothingToUndo,
+    #[error("the folder \"{name}\" cannot go back to its old place: {problem:?}")]
+    FolderCannotGoBack {
+        name: String,
+        problem: GoBackProblem,
+    },
+}
+
+/// Why a folder that was moved can't go back to where it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoBackProblem {
+    /// The folder is not there any more.
+    FolderGone,
+    /// The folder it was in is not there any more.
+    ParentGone,
+    /// Its old place has another folder with its name now.
+    NameTaken,
+    /// It merged, and the folder it merged into or a subfolder that came from it is gone, moved or
+    /// has a name in the way.
+    NotAllThere,
+    /// It merged while songs were being added to it, and the merged folder got more of them since.
+    StillAdding,
 }
 
 /// Opens (or creates) the database file with WAL and foreign keys on, and migrates it.
@@ -71,6 +93,7 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
     migrate(&mut conn)?;
+    conn.execute_batch(merged_adds::TABLES)?;
     Ok(conn)
 }
 

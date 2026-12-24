@@ -1,0 +1,13 @@
+id = "streamline.local-output"
+name = { en = "Local Output", nl = "Lokale uitvoer" }
+version = "1.0.0"
+author = "Streamline"
+homepage = "https://github.com/StreamlineRadio/Streamline"
+hostApi = "^1.0.0"
+kind = "window"
+singleton = true
+implements = ["streamline:local-output@1"]
+capabilities = ["audio.devices", "notify"]
+
+[ui]
+defaultSize = { width = 480, height = 168 }

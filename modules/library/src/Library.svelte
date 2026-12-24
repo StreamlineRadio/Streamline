@@ -20,6 +20,7 @@
 	import { edgeSpeed, isNoMove, keepTopRow, lineAt, rowHeightOf } from './drop-spot';
 	import { formatDuration } from './duration';
 	import {
+		depthAt,
 		isInside as isFolderInside,
 		isSameSpot,
 		lineAtRow,
@@ -32,6 +33,7 @@
 	import FolderTree from './FolderTree.svelte';
 	import { ImportTracker, type FinishedImport } from './import-tracker';
 	import { ItemPages, PAGE_SIZE } from './item-pages.svelte';
+	import type { FolderChange } from './library-state';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
 	import Question from './Question.svelte';
@@ -50,6 +52,7 @@
 		type DeleteOutcome,
 		type AddRequest,
 		type DragOver,
+		type DropLine,
 		type Dropped,
 		type FolderChoice,
 		type FolderClash,
@@ -84,8 +87,8 @@
 		imports: ImportProgress[];
 		/** The list whose last sort can be undone, if there is one. */
 		undoSortFolderId: string | null;
-		/** The last sort of folders can be undone. This and `undoSortFolderId` are never both set. */
-		undoSortFolders: boolean;
+		/** The last change of the folders that can be undone. This and `undoSortFolderId` are never both set. */
+		undoFolders: FolderChange | null;
 		/** The folder tree without All media. `undefined` until the host has it. */
 		folders: FolderNode[] | undefined;
 		/** "Remove from this folder" asks first. */
@@ -110,7 +113,7 @@
 		revision,
 		imports,
 		undoSortFolderId,
-		undoSortFolders,
+		undoFolders,
 		folders,
 		askBeforeRemoving,
 		startFolderId,
@@ -274,8 +277,12 @@
 		hasSearchText && searchScope === 'library' ? ALL_MEDIA : openFolderId
 	);
 	const canUndoSort = $derived(undoSortFolderId !== null && undoSortFolderId === shownFolderId);
-	/** The last sort of folders is undone with the same button and Ctrl+Z as the last sort of a list. */
-	const canUndo = $derived(canUndoSort || undoSortFolders);
+	/** One button and Ctrl+Z undo the last sort or move of folders, or else the last sort of this list. */
+	const canUndo = $derived(canUndoSort || undoFolders !== null);
+	const undoTitle = $derived.by(() => {
+		if (undoFolders === 'move') return m.library_undo_folder_move_title();
+		return undoFolders === 'sort' ? m.library_undo_folders_title() : m.library_undo_title();
+	});
 	/** The one height every place that works with rows reads: the rows in view, the line and the drag. */
 	const rowHeight = $derived(rowHeightOf(compact));
 	const firstRow = $derived(Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN));
@@ -512,8 +519,8 @@
 		pages.show(firstRow, Math.max(firstRow, lastRow));
 	});
 
-	// The host store changes many times a second, and a prop of it tells so even when its value is
-	// the same. Only a real change of the revision lists again.
+	// The library of the host store also changes for the progress of an add, and a prop of it tells
+	// so even when its value is the same. Only a real change of the revision lists again.
 	$effect(() => {
 		if (revision === shownRevision) return;
 		shownRevision = revision;
@@ -643,7 +650,7 @@
 			const isRefused =
 				songsFrom !== undefined && (folderId === ALL_MEDIA || folderId === songsFrom);
 			if (isRefused) return null;
-			const line = songsFrom === undefined ? lineUnder(treeRow, position.y) : undefined;
+			const line = songsFrom === undefined ? lineUnder(treeRow, position) : undefined;
 			return line ? { kind: 'between', folderId: ALL_MEDIA, line } : { kind: 'folder', folderId };
 		}
 		if (songsFrom === undefined && under.closest('[data-folder-column]')) {
@@ -667,13 +674,14 @@
 		};
 	}
 
-	/** The line between rows that the pointer at `y` is at on the row of the tree, or `undefined` in the middle of it. */
-	function lineUnder(treeRow: HTMLElement, y: number) {
+	/** The line between rows that the pointer is at on the row of the tree, or `undefined` in the middle of it. */
+	function lineUnder(treeRow: HTMLElement, { x, y }: Position) {
 		const { folderId } = treeRow.dataset;
 		if (!folderId || folderId === ALL_MEDIA) return undefined;
-		const { top, height } = treeRow.getBoundingClientRect();
+		const { left, top, height } = treeRow.getBoundingClientRect();
 		const zone = rowZone(y, top, height);
-		return zone === 'inside' ? undefined : lineAtRow(folders ?? [], folderId, zone, expanded);
+		if (zone === 'inside') return undefined;
+		return lineAtRow(folders ?? [], folderId, zone, expanded, depthAt(x - left));
 	}
 
 	function landingOf(spot: Target | null): Landing | null {
@@ -695,7 +703,7 @@
 		const parentId = treeRow?.dataset.folderId ?? null;
 		const folder = listed.find((candidate) => candidate.id === folderId);
 		if (parentId === ALL_MEDIA) return undefined;
-		const line = treeRow ? lineUnder(treeRow, position.y) : undefined;
+		const line = treeRow ? lineUnder(treeRow, position) : undefined;
 		if (line) {
 			const isInsideItself =
 				line.parentId !== null && isFolderInside(folders ?? [], line.parentId, folderId);
@@ -769,13 +777,13 @@
 	}
 
 	/** "Merge", or the free numbered name. `others` is how many clashes wait after this one. */
-	const askAboutClash = (clash: Omit<FolderClash, 'path'>, others = 0) =>
+	const askAboutClash = (clash: Omit<FolderClash, 'path'>, mergeNote: string, others = 0) =>
 		ask<'merge' | 'number'>({
 			title: m.library_name_taken_title(),
 			text: clash.canMerge
 				? m.library_name_taken({ name: clash.name })
 				: m.library_name_of_all_media(),
-			note: clash.canMerge ? m.library_merge_note() : undefined,
+			note: clash.canMerge ? mergeNote : undefined,
 			checkboxLabel: others > 0 ? m.library_for_the_others() : undefined,
 			answers: [
 				...(clash.canMerge ? [{ label: m.library_merge(), value: 'merge' as const }] : []),
@@ -790,7 +798,8 @@
 		for (const [index, clash] of clashes.entries()) {
 			let chosen = forTheRest;
 			if (!chosen) {
-				const answer = await askAboutClash(clash, clashes.length - index - 1);
+				const others = clashes.length - index - 1;
+				const answer = await askAboutClash(clash, m.library_merge_note(), others);
 				if (!answer) return null;
 				chosen = answer.value;
 				if (answer.checked) forTheRest = chosen;
@@ -863,7 +872,7 @@
 				beforeEntryId,
 				keepSubfolders,
 				asFolders,
-				beforeFolderId: line?.beforeId ?? null,
+				folderLine: line ? { beforeFolderId: line.beforeId } : null,
 				choices
 			});
 		}
@@ -874,7 +883,7 @@
 				beforeEntryId: null,
 				keepSubfolders: false,
 				asFolders: false,
-				beforeFolderId: null,
+				folderLine: null,
 				choices: []
 			});
 		}
@@ -1127,7 +1136,7 @@
 		} else if (hasCommandKey && letter === 'z' && !event.shiftKey && !event.altKey) {
 			if (!canUndo) return;
 			event.preventDefault();
-			void undoSort();
+			void undo();
 		} else if (event.key === 'Escape') {
 			selection.clear();
 		} else if (isInFolders) {
@@ -1209,12 +1218,28 @@
 		});
 	}
 
-	/** "Undo": of the last sort of folders, or else of the last sort of the list that shows. */
-	async function undoSort() {
-		if (!undoSortFolders) dropWaitingKeyMoves(shownFolderId);
-		await (undoSortFolders ? host.undoSortFolders() : host.undoSort(shownFolderId)).catch((err) => {
-			say([changeErrorToast(err, m.library_undo_failed())]);
-		});
+	/** "Undo": of the last sort or move of folders, or else of the last sort of the list that shows. */
+	async function undo() {
+		const change = undoFolders;
+		if (change === null) {
+			dropWaitingKeyMoves(shownFolderId);
+			await host.undoSort(shownFolderId).catch((err) => {
+				say([changeErrorToast(err, m.library_undo_failed())]);
+			});
+			return;
+		}
+		const fallback =
+			change === 'move' ? m.library_undo_folder_move_failed() : m.library_undo_failed();
+		try {
+			const missing = await host.undoFolders();
+			if (!missing) return;
+			const { folderName: name, count } = missing;
+			say([
+				information(m.library_folder_back_without({ name, count, total: numbers.format(count) }))
+			]);
+		} catch (err) {
+			say([folderErrorToast(err, fallback)]);
+		}
 	}
 
 	/** Sorts the folders directly in the folder, or at the top level for `null`. */
@@ -1449,6 +1474,7 @@
 	/** The id of the folder that holds the songs after a rename or a move, or nothing when it didn't happen. */
 	async function askOnClash(
 		change: (onClash: 'refuse' | 'merge' | 'number') => Promise<string>,
+		mergeNote: string,
 		fallback: string
 	): Promise<string | undefined> {
 		try {
@@ -1460,7 +1486,7 @@
 				return undefined;
 			}
 			const { name, canMerge } = err as { name: string; canMerge: boolean };
-			const answer = await askAboutClash({ name, newName, canMerge });
+			const answer = await askAboutClash({ name, newName, canMerge }, mergeNote);
 			if (!answer) return undefined;
 			try {
 				return await change(answer.value);
@@ -1481,19 +1507,21 @@
 	async function renameFolder(folderId: string, name: string) {
 		const keptId = await askOnClash(
 			(onClash) => host.renameFolder(folderId, name, onClash),
+			m.library_merge_note(),
 			m.library_rename_folder_failed()
 		);
 		followMerge(folderId, keptId);
 	}
 
-	/** Moves the folder into `parentId` (the top level for `null`), above `beforeFolderId` or at the bottom. */
+	/** Moves the folder into `parentId` (the top level for `null`), to the line there or to the bottom. */
 	async function moveFolder(
 		folderId: string,
 		parentId: string | null,
-		beforeFolderId: string | null = null
+		line: DropLine | null = null
 	) {
 		const keptId = await askOnClash(
-			(onClash) => host.moveFolder(folderId, parentId, beforeFolderId, onClash),
+			(onClash) => host.moveFolder(folderId, parentId, line, onClash),
+			m.library_merge_move_note(),
 			m.library_move_folder_failed()
 		);
 		if (keptId !== undefined && parentId !== null) expanded.add(parentId);
@@ -1772,8 +1800,12 @@
 			const spot = folderId ? folderTargetAt(at, folderId) : undefined;
 			endDrag();
 			if (!folderId || !spot) return;
-			if (spot.kind === 'line') void moveFolder(folderId, spot.line.parentId, spot.line.beforeId);
-			else void moveFolder(folderId, spot.parentId);
+			if (spot.kind === 'into') {
+				void moveFolder(folderId, spot.parentId);
+				return;
+			}
+			const { parentId, beforeId } = spot.line;
+			void moveFolder(folderId, parentId, { beforeFolderId: beforeId });
 		},
 		cancel: endDrag
 	};
@@ -1984,9 +2016,9 @@
 			{#if canUndo}
 				<button
 					type="button"
-					title={undoSortFolders ? m.library_undo_folders_title() : m.library_undo_title()}
+					title={undoTitle}
 					class="h-6 rounded border border-primary-700 bg-primary-800 px-2 text-xs text-primary-100 hover:bg-primary-700 focus-visible:ring-2 focus-visible:ring-secondary-400 focus-visible:outline-none"
-					onclick={undoSort}
+					onclick={undo}
 				>
 					{m.library_undo()}
 				</button>

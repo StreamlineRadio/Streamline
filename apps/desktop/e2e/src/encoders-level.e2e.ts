@@ -90,7 +90,7 @@ await describeWithIcecast('the level meter of the encoders window in the real ap
 								},
 								{
 									id: 'deck-a',
-									moduleId: 'deck',
+									moduleId: 'streamline.deck',
 									title: 'A',
 									x: 600,
 									y: 40,

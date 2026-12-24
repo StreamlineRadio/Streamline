@@ -137,7 +137,7 @@ pub async fn os_info() -> OsInfo {
 }
 
 /// What the last file or folder dialog returned. A command that opens a path the webview names
-/// takes one of these or of the last drop, so the webview can't open a path the user didn't hand
+/// takes one of these or of the last drops, so the webview can't open a path the user didn't hand
 /// it.
 #[derive(Default)]
 pub struct PickedPaths(Mutex<Vec<PathBuf>>);

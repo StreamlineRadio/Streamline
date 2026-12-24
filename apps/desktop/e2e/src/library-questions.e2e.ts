@@ -169,7 +169,7 @@ for (const language of LANGUAGES) {
 							instances: [
 								{
 									id: 'library-a',
-									moduleId: 'library',
+									moduleId: 'streamline.library',
 									title: 'library',
 									x: 20,
 									y: 20,

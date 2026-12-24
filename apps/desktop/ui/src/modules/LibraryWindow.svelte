@@ -1,3 +1,8 @@
+<script module lang="ts">
+	/** The module id of a Library window in a layout. */
+	export const LIBRARY_MODULE_ID = 'streamline.library';
+</script>
+
 <script lang="ts">
 	import type { ShowToast } from '@streamline/components';
 	import {
@@ -62,10 +67,10 @@
 		createFolder: (parentId, name) => commands.libraryCreateFolder(parentId, name),
 		renameFolder: (folderId, name, onClash) =>
 			commands.libraryRenameFolder(folderId, name, onClash),
-		moveFolder: (folderId, parentId, beforeFolderId, onClash) =>
-			commands.libraryMoveFolder(folderId, parentId, beforeFolderId, onClash),
+		moveFolder: (folderId, parentId, line, onClash) =>
+			commands.libraryMoveFolder(folderId, parentId, line, onClash),
 		sortFolders: (parentId) => commands.librarySortFolders(parentId),
-		undoSortFolders: () => commands.libraryUndoSortFolders(),
+		undoFolders: () => commands.libraryUndoFolders(),
 		deleteFolder: (folderId) => commands.libraryDeleteFolder(folderId),
 		loadSong: (songId) => commands.deckLoad(songId),
 		checkFiles: (songIds) => commands.libraryCheck(songIds),
@@ -106,7 +111,7 @@
 	revision={library.revision}
 	imports={library.imports}
 	undoSortFolderId={library.undoSortFolderId}
-	undoSortFolders={library.undoSortFolders}
+	undoFolders={library.undoFolders}
 	folders={library.folders}
 	{askBeforeRemoving}
 	{startFolderId}

@@ -1,0 +1,33 @@
+id = "streamline.library"
+name = { en = "Library", nl = "Bibliotheek" }
+version = "1.0.0"
+author = "Streamline"
+homepage = "https://github.com/StreamlineRadio/Streamline"
+hostApi = "^1.0.0"
+kind = "window"
+singleton = true
+implements = ["streamline:library@1"]
+capabilities = ["library.read", "library.write", "fs.user-picked", "dialogs", "notify"]
+
+[ui]
+defaultSize = { width = 472, height = 608 }
+
+[[settings]]
+key = "askBeforeRemovingFromFolder"
+label = { en = "Ask before removing from a folder", nl = "Vragen voor het uit een map halen" }
+type = "switch"
+default = true
+
+[[settings]]
+key = "checkAllMediaAtStart"
+label = { en = "Check all media when Streamline starts", nl = "Alle media controleren als Streamline start" }
+type = "switch"
+default = false
+
+# The windows share one library, and each has its own view of it.
+[[settings]]
+key = "compactView"
+label = { en = "Compact view", nl = "Compacte weergave" }
+type = "switch"
+default = false
+shared = false

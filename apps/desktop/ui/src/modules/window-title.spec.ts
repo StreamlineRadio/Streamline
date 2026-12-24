@@ -8,20 +8,27 @@ describe('windowTitle', () => {
 	afterEach(() => overwriteGetLocale(() => 'en'));
 
 	it('shows a title the window was given after the name of its module', () => {
-		expect(windowTitle({ moduleId: 'deck', title: 'A' })).toBe('Deck: A');
-		expect(windowTitle({ moduleId: 'library', title: 'Jingles' })).toBe('Library: Jingles');
+		expect(windowTitle({ moduleId: 'streamline.deck', title: 'A' })).toBe('Deck: A');
+		expect(windowTitle({ moduleId: 'streamline.library', title: 'Jingles' })).toBe(
+			'Library: Jingles'
+		);
 	});
 
 	it('shows the name in the language of the app before a title, and the title as it is', () => {
 		overwriteGetLocale(() => 'nl');
 
-		expect(windowTitle({ moduleId: 'library', title: 'Jingles' })).toBe('Bibliotheek: Jingles');
+		expect(windowTitle({ moduleId: 'streamline.library', title: 'Jingles' })).toBe(
+			'Bibliotheek: Jingles'
+		);
 	});
 
 	it('shows the name of the module for a window with no title', () => {
-		const names = ['deck', 'library', 'streamline.local-output', 'streamline.encoders'].map(
-			(moduleId) => windowTitle({ moduleId, title: NO_TITLE })
-		);
+		const names = [
+			'streamline.deck',
+			'streamline.library',
+			'streamline.local-output',
+			'streamline.encoders'
+		].map((moduleId) => windowTitle({ moduleId, title: NO_TITLE }));
 
 		expect(names).toEqual(['Deck', 'Library', 'Local Output', 'Encoders']);
 	});
@@ -29,9 +36,12 @@ describe('windowTitle', () => {
 	it('shows that name in the language of the app', () => {
 		overwriteGetLocale(() => 'nl');
 
-		const names = ['deck', 'library', 'streamline.local-output', 'streamline.encoders'].map(
-			(moduleId) => windowTitle({ moduleId, title: NO_TITLE })
-		);
+		const names = [
+			'streamline.deck',
+			'streamline.library',
+			'streamline.local-output',
+			'streamline.encoders'
+		].map((moduleId) => windowTitle({ moduleId, title: NO_TITLE }));
 
 		expect(names).toEqual(['Deck', 'Bibliotheek', 'Lokale uitvoer', 'Encoders']);
 	});

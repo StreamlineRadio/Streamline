@@ -6,14 +6,17 @@ export const LIBRARY_INTERFACE = 'streamline:library@1';
 /** The store instance of the one library. */
 export const LIBRARY_INSTANCE = 'library';
 
+/** A sort of the folders of a level, or the move of one folder. */
+export type FolderChange = 'sort' | 'move';
+
 export type LibraryState = {
 	/** Changes whenever a list may hold other items than before. */
 	revision: number;
 	imports: ImportProgress[];
 	/** The list whose last sort can be undone, if there is one. */
 	undoSortFolderId: string | null;
-	/** The last sort of folders can be undone. This and `undoSortFolderId` are never both set. */
-	undoSortFolders: boolean;
+	/** The last change of the folders that can be undone. This and `undoSortFolderId` are never both set. */
+	undoFolders: FolderChange | null;
 	/** The folder tree without All media. `undefined` until the host has published the library. */
 	folders: FolderNode[] | undefined;
 };
@@ -61,7 +64,8 @@ export function readLibrary(state: Fields | undefined): LibraryState {
 	return {
 		revision: count(state?.revision),
 		undoSortFolderId: typeof state?.undoSortFolderId === 'string' ? state.undoSortFolderId : null,
-		undoSortFolders: state?.undoSortFolders === true,
+		undoFolders:
+			state?.undoFolders === 'sort' || state?.undoFolders === 'move' ? state.undoFolders : null,
 		folders: state ? readFolders(state.folders) : undefined,
 		imports: imports.map(readImport).filter((progress) => progress !== undefined)
 	};

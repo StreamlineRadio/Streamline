@@ -215,7 +215,7 @@ mod tests {
             "createdAt": 1000,
             "updatedAt": 1000,
             "instances": [{
-                "id": "deck-a", "moduleId": "deck", "title": "A",
+                "id": "deck-a", "moduleId": "streamline.deck", "title": "A",
                 "x": 20.0, "y": 60.0, "width": 420.0, "height": 280.0,
                 "zIndex": 1, "minimized": false, "settingsJson": "{\"sendMetadata\":true}"
             }]
@@ -312,26 +312,27 @@ mod tests {
         let merged = invoke(
             &window,
             "window_defaults_merge",
-            json!({"moduleId": "library", "changesJson": "{\"compact\":true}"}),
+            json!({"moduleId": "streamline.library", "changesJson": "{\"compact\":true}"}),
         );
         invoke(
             &window,
             "window_defaults_merge",
-            json!({"moduleId": "library", "changesJson": "{\"tips\":false}"}),
+            json!({"moduleId": "streamline.library", "changesJson": "{\"tips\":false}"}),
         );
         invoke(
             &window,
             "window_defaults_merge",
-            json!({"moduleId": "deck", "changesJson": "{}"}),
+            json!({"moduleId": "streamline.deck", "changesJson": "{}"}),
         );
 
         assert_eq!(merged, Value::Null);
         let defaults = invoke(&window, "window_defaults", json!({}));
         assert_eq!(
-            serde_json::from_str::<Value>(defaults["library"].as_str().unwrap()).unwrap(),
+            serde_json::from_str::<Value>(defaults["streamline.library"].as_str().unwrap())
+                .unwrap(),
             json!({"compact": true, "tips": false})
         );
-        assert_eq!(defaults["deck"], "{}");
+        assert_eq!(defaults["streamline.deck"], "{}");
     }
 
     #[test]
@@ -341,7 +342,7 @@ mod tests {
         let refused = invoke(
             &window,
             "window_defaults_merge",
-            json!({"moduleId": "library", "changesJson": "[1]"}),
+            json!({"moduleId": "streamline.library", "changesJson": "[1]"}),
         );
 
         assert_eq!(refused, json!({"kind": "invalid", "message": "[1]"}));

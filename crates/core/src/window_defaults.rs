@@ -132,12 +132,17 @@ mod tests {
     fn it_stores_the_defaults_of_each_module_apart() {
         let (_dir, defaults) = fixture();
 
-        defaults.merge("library", r#"{"compact":true}"#).unwrap();
+        defaults
+            .merge("streamline.library", r#"{"compact":true}"#)
+            .unwrap();
         defaults
             .merge("streamline.encoders", r#"{"meters":false}"#)
             .unwrap();
 
-        assert_eq!(stored(&defaults, "library"), json(r#"{"compact":true}"#));
+        assert_eq!(
+            stored(&defaults, "streamline.library"),
+            json(r#"{"compact":true}"#)
+        );
         assert_eq!(
             stored(&defaults, "streamline.encoders"),
             json(r#"{"meters":false}"#)
@@ -149,29 +154,39 @@ mod tests {
     fn a_merge_sets_the_keys_it_names_and_keeps_the_other_keys_of_the_module() {
         let (_dir, defaults) = fixture();
         defaults
-            .merge("library", r#"{"compact":true,"tips":false}"#)
+            .merge("streamline.library", r#"{"compact":true,"tips":false}"#)
             .unwrap();
-        defaults.merge("deck", r#"{"tips":true}"#).unwrap();
+        defaults
+            .merge("streamline.deck", r#"{"tips":true}"#)
+            .unwrap();
 
         defaults
-            .merge("library", r#"{"compact":false,"sort":true}"#)
+            .merge("streamline.library", r#"{"compact":false,"sort":true}"#)
             .unwrap();
 
         assert_eq!(
-            stored(&defaults, "library"),
+            stored(&defaults, "streamline.library"),
             json(r#"{"compact":false,"tips":false,"sort":true}"#)
         );
-        assert_eq!(stored(&defaults, "deck"), json(r#"{"tips":true}"#));
+        assert_eq!(
+            stored(&defaults, "streamline.deck"),
+            json(r#"{"tips":true}"#)
+        );
     }
 
     #[test]
     fn a_merge_of_nothing_leaves_the_defaults_as_they_are() {
         let (_dir, defaults) = fixture();
-        defaults.merge("library", r#"{"compact":true}"#).unwrap();
+        defaults
+            .merge("streamline.library", r#"{"compact":true}"#)
+            .unwrap();
 
-        defaults.merge("library", "{}").unwrap();
+        defaults.merge("streamline.library", "{}").unwrap();
 
-        assert_eq!(stored(&defaults, "library"), json(r#"{"compact":true}"#));
+        assert_eq!(
+            stored(&defaults, "streamline.library"),
+            json(r#"{"compact":true}"#)
+        );
     }
 
     #[test]
@@ -181,32 +196,42 @@ mod tests {
         for broken in ["not json", "[1]", "null"] {
             db_writer
                 .write(move |conn| {
-                    streamline_db::settings::set(conn, "windowDefaults.library", broken)
+                    streamline_db::settings::set(conn, "windowDefaults.streamline.library", broken)
                 })
                 .unwrap()
                 .blocking_recv()
                 .unwrap()
                 .unwrap();
 
-            defaults.merge("library", r#"{"compact":true}"#).unwrap();
+            defaults
+                .merge("streamline.library", r#"{"compact":true}"#)
+                .unwrap();
 
-            assert_eq!(stored(&defaults, "library"), json(r#"{"compact":true}"#));
+            assert_eq!(
+                stored(&defaults, "streamline.library"),
+                json(r#"{"compact":true}"#)
+            );
         }
     }
 
     #[test]
     fn changes_that_are_not_an_object_are_refused_and_change_nothing() {
         let (_dir, defaults) = fixture();
-        defaults.merge("library", r#"{"compact":true}"#).unwrap();
+        defaults
+            .merge("streamline.library", r#"{"compact":true}"#)
+            .unwrap();
 
         for refused in ["not json", "[1]", "null", "true", ""] {
             assert_eq!(
-                defaults.merge("library", refused),
+                defaults.merge("streamline.library", refused),
                 Err(WindowDefaultsError::Invalid(refused.to_owned()))
             );
         }
 
-        assert_eq!(stored(&defaults, "library"), json(r#"{"compact":true}"#));
+        assert_eq!(
+            stored(&defaults, "streamline.library"),
+            json(r#"{"compact":true}"#)
+        );
     }
 
     #[test]
@@ -218,7 +243,7 @@ mod tests {
                 let defaults = defaults.clone();
                 std::thread::spawn(move || {
                     defaults
-                        .merge("library", &format!(r#"{{"key{index}":true}}"#))
+                        .merge("streamline.library", &format!(r#"{{"key{index}":true}}"#))
                         .unwrap();
                 })
             })
@@ -227,7 +252,7 @@ mod tests {
             thread.join().unwrap();
         }
 
-        let Value::Object(merged) = stored(&defaults, "library") else {
+        let Value::Object(merged) = stored(&defaults, "streamline.library") else {
             panic!("the defaults are an object");
         };
         assert_eq!(merged.len(), 8);
@@ -238,14 +263,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("streamline.db");
         let defaults = open(&path);
-        defaults.merge("library", r#"{"compact":true}"#).unwrap();
+        defaults
+            .merge("streamline.library", r#"{"compact":true}"#)
+            .unwrap();
         drop(defaults);
 
         let restarted = open(&path);
-        restarted.merge("library", r#"{"tips":false}"#).unwrap();
+        restarted
+            .merge("streamline.library", r#"{"tips":false}"#)
+            .unwrap();
 
         assert_eq!(
-            stored(&restarted, "library"),
+            stored(&restarted, "streamline.library"),
             json(r#"{"compact":true,"tips":false}"#)
         );
     }
@@ -261,7 +290,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        defaults.merge("library", "{}").unwrap();
+        defaults.merge("streamline.library", "{}").unwrap();
 
         assert_eq!(defaults.all().unwrap().len(), 1);
         let reader = lock(&defaults.db_reader);
@@ -271,5 +300,45 @@ mod tests {
                 .as_deref(),
             Some("false")
         );
+    }
+
+    #[test]
+    fn defaults_saved_before_the_new_module_ids_are_found_under_them_and_merge_with_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streamline.db");
+        let before = streamline_db::open(&path).unwrap();
+        before
+            .execute_batch(
+                r#"INSERT INTO settings (key, value) VALUES
+                       ('windowDefaults.library', '{"compact":true}'),
+                       ('windowDefaults.deck', '{"tips":false}'),
+                       ('windowDefaults.streamline.encoders', '{"meters":false}'),
+                       ('windowDefaults.acme.thing', '{"deck":"deck"}');
+                   DELETE FROM refinery_schema_history WHERE version = 6;"#,
+            )
+            .unwrap();
+        drop(before);
+
+        let defaults = open(&path);
+
+        let mut modules: Vec<_> = defaults.all().unwrap().into_keys().collect();
+        modules.sort();
+        assert_eq!(
+            modules,
+            [
+                "acme.thing",
+                "streamline.deck",
+                "streamline.encoders",
+                "streamline.library"
+            ]
+        );
+        defaults
+            .merge("streamline.library", r#"{"tips":false}"#)
+            .unwrap();
+        assert_eq!(
+            stored(&defaults, "streamline.library"),
+            json(r#"{"compact":true,"tips":false}"#)
+        );
+        assert_eq!(stored(&defaults, "acme.thing"), json(r#"{"deck":"deck"}"#));
     }
 }

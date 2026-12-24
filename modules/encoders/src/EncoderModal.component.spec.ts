@@ -19,6 +19,7 @@ const SERVER = { host: 'radio.example', port: 8000, tls: false };
 const ASKED_AT_START = 'Empty: asked at the start';
 const UNCHANGED = 'Leave empty to keep it';
 const USE_STORED = 'Use the stored password for this server too';
+const WILL_BE_USED = 'The stored password will be used for this server.';
 
 /** Waits until the host has said which server the stored password is for. */
 async function storedPasswordKnown(baseElement: HTMLElement) {
@@ -26,6 +27,9 @@ async function storedPasswordKnown(baseElement: HTMLElement) {
 		expect(input(baseElement, 'Password').getAttribute('placeholder')).not.toBe('')
 	);
 }
+
+/** Waits for the line that says the stored password will be used. */
+const findUsed = (baseElement: HTMLElement) => within(baseElement).findByText(WILL_BE_USED);
 
 describe('EncoderModal', () => {
 	it('saves a new encoder without a password, which the host then asks for at its start', async () => {
@@ -846,7 +850,13 @@ describe('using the stored password for another server', () => {
 
 	it('asks the host for the server of the form, and after a yes saves without typing the password', async () => {
 		const { host } = fakeHost();
-		const { baseElement, getByText, queryByText } = await editOther(host);
+		const onClose = vi.fn();
+		const { baseElement, getByText, queryByText } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose
+		});
+		await storedPasswordKnown(baseElement);
 		await fireEvent.input(input(baseElement, 'Host'), { target: { value: ' other.example ' } });
 
 		await fireEvent.click(getByText(USE_STORED));
@@ -854,10 +864,154 @@ describe('using the stored password for another server', () => {
 		await waitFor(() => expect(queryByText(USE_STORED)).not.toBeInTheDocument());
 		expect(host.usePasswordForServer).toHaveBeenCalledExactlyOnceWith('main', OTHER);
 		expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', UNCHANGED);
+		expect(host.save).not.toHaveBeenCalled();
 		await fireEvent.click(getByText('Save'));
-		await waitFor(() => expect(host.save).toHaveBeenCalledOnce());
+		await waitFor(() => expect(onClose).toHaveBeenCalled());
 		expect(host.save.mock.calls[0][0]).toMatchObject({ host: 'other.example' });
 		expect(host.storePassword).not.toHaveBeenCalled();
+		expect(host.cancelPasswordForServer).not.toHaveBeenCalled();
+	});
+
+	it('says the stored password will be used after a yes, and nothing moves or is stored yet', async () => {
+		const { host } = fakeHost();
+		const { baseElement, getByText, queryByText } = await editOther(host);
+		await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'other.example' } });
+		expect(queryByText(WILL_BE_USED)).not.toBeInTheDocument();
+		const before = places(baseElement);
+
+		await fireEvent.click(getByText(USE_STORED));
+
+		expect(await findUsed(baseElement)).toBeInTheDocument();
+		expect(queryByText(USE_STORED)).not.toBeInTheDocument();
+		expect(places(baseElement)).toEqual(before);
+		expect(host.save).not.toHaveBeenCalled();
+		expect(host.storePassword).not.toHaveBeenCalled();
+		expect(host.cancelPasswordForServer).not.toHaveBeenCalled();
+	});
+
+	it('lets the host drop the yes, and offers the button again, once the server changes', async () => {
+		const { host } = fakeHost();
+		const { baseElement, getByText, queryByText } = await editOther(host);
+		await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'other.example' } });
+		await fireEvent.click(getByText(USE_STORED));
+		await findUsed(baseElement);
+
+		await fireEvent.input(input(baseElement, 'Port'), { target: { value: '8001' } });
+
+		await waitFor(() =>
+			expect(host.cancelPasswordForServer).toHaveBeenCalledExactlyOnceWith('main')
+		);
+		expect(queryByText(WILL_BE_USED)).not.toBeInTheDocument();
+		expect(getByText(USE_STORED)).toBeEnabled();
+		expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', ASKED_AT_START);
+		// Back at the server of the yes: the yes is gone, and the user is asked again.
+		await fireEvent.input(input(baseElement, 'Port'), { target: { value: '8000' } });
+		expect(queryByText(WILL_BE_USED)).not.toBeInTheDocument();
+		expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', ASKED_AT_START);
+		expect(getByText(USE_STORED)).toBeEnabled();
+		expect(host.cancelPasswordForServer).toHaveBeenCalledOnce();
+	});
+
+	it('tells the host to drop the yes when the dialog is closed without a save, once', async () => {
+		const { host } = fakeHost();
+		const onClose = vi.fn();
+		const view = render(EncoderModal, { host, encoder: savedEncoder(), onClose });
+		await storedPasswordKnown(view.baseElement);
+		await fireEvent.input(input(view.baseElement, 'Host'), { target: { value: 'other.example' } });
+		await fireEvent.click(view.getByText(USE_STORED));
+		await findUsed(view.baseElement);
+
+		await fireEvent.click(view.getByText('Cancel'));
+		view.unmount();
+
+		expect(onClose).toHaveBeenCalledOnce();
+		expect(host.save).not.toHaveBeenCalled();
+		expect(host.cancelPasswordForServer).toHaveBeenCalledExactlyOnceWith('main');
+	});
+
+	it('tells the host that the yes is dropped when the dialog goes away', async () => {
+		const { host } = fakeHost();
+		const onClose = vi.fn();
+		const view = render(EncoderModal, { host, encoder: savedEncoder(), onClose });
+		await storedPasswordKnown(view.baseElement);
+		await fireEvent.input(input(view.baseElement, 'Host'), { target: { value: 'other.example' } });
+		await fireEvent.click(view.getByText(USE_STORED));
+		await findUsed(view.baseElement);
+
+		view.unmount();
+
+		expect(host.cancelPasswordForServer).toHaveBeenCalledExactlyOnceWith('main');
+		expect(host.save).not.toHaveBeenCalled();
+	});
+
+	it('does not tell the host anything when the dialog goes away without a yes', async () => {
+		const { host } = fakeHost();
+		const view = await editOther(host);
+		await fireEvent.input(input(view.baseElement, 'Host'), { target: { value: 'other.example' } });
+
+		view.unmount();
+
+		expect(host.cancelPasswordForServer).not.toHaveBeenCalled();
+	});
+
+	it('does not mind that the host can not drop the yes', async () => {
+		const { host } = fakeHost();
+		host.cancelPasswordForServer.mockRejectedValue({ kind: 'invalid', message: 'gone' });
+		const view = await editOther(host);
+		await fireEvent.input(input(view.baseElement, 'Host'), { target: { value: 'other.example' } });
+		await fireEvent.click(view.getByText(USE_STORED));
+		await findUsed(view.baseElement);
+
+		await fireEvent.input(input(view.baseElement, 'Host'), { target: { value: 'third.example' } });
+		view.unmount();
+
+		expect(host.cancelPasswordForServer).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps the yes while a save is refused, and a save that is under way keeps it too', async () => {
+		const { host } = fakeHost();
+		host.save.mockRejectedValueOnce({
+			kind: 'invalid',
+			fields: [{ field: 'name', error: { kind: 'missingName' } }]
+		});
+		const onClose = vi.fn();
+		const { baseElement, getByText } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose
+		});
+		await storedPasswordKnown(baseElement);
+		await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'other.example' } });
+		await fireEvent.click(getByText(USE_STORED));
+		await findUsed(baseElement);
+
+		await fireEvent.click(getByText('Save'));
+		await waitFor(() => expect(host.save).toHaveBeenCalledOnce());
+
+		expect(onClose).not.toHaveBeenCalled();
+		expect(getByText(WILL_BE_USED)).toBeInTheDocument();
+		expect(host.cancelPasswordForServer).not.toHaveBeenCalled();
+		await fireEvent.click(getByText('Save'));
+		await waitFor(() => expect(onClose).toHaveBeenCalled());
+		expect(host.cancelPasswordForServer).not.toHaveBeenCalled();
+	});
+
+	it('takes the earlier yes away while it asks again', async () => {
+		const { host } = fakeHost();
+		host.usePasswordForServer.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+		const { baseElement, getByText, queryByText } = await editOther(host);
+		await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'other.example' } });
+		await fireEvent.click(getByText(USE_STORED));
+		await findUsed(baseElement);
+		await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'third.example' } });
+
+		await fireEvent.click(getByText(USE_STORED));
+
+		await waitFor(() => expect(host.usePasswordForServer).toHaveBeenCalledTimes(2));
+		expect(queryByText(WILL_BE_USED)).not.toBeInTheDocument();
+		await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'other.example' } });
+		expect(queryByText(WILL_BE_USED)).not.toBeInTheDocument();
+		expect(getByText(USE_STORED)).toBeInTheDocument();
 	});
 
 	it('changes nothing after a no', async () => {
@@ -912,8 +1066,13 @@ describe('using the stored password for another server', () => {
 		expect(host.usePasswordForServer).toHaveBeenCalledExactlyOnceWith('main', OTHER);
 		expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', ASKED_AT_START);
 		expect(getByText(USE_STORED)).toBeEnabled();
+		// The host got the yes for the first server while the form was on the third: it drops it.
+		await waitFor(() =>
+			expect(host.cancelPasswordForServer).toHaveBeenCalledExactlyOnceWith('main')
+		);
 		await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'other.example' } });
-		expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', UNCHANGED);
+		expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', ASKED_AT_START);
+		expect(getByText(USE_STORED)).toBeEnabled();
 	});
 
 	it('never has the password in a call to the host', async () => {

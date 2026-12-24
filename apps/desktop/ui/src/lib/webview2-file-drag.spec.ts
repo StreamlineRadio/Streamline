@@ -103,6 +103,16 @@ describe('passFileDragsToHost', () => {
 		expect(webview.postMessageWithAdditionalObjects).not.toHaveBeenCalled();
 	});
 
+	it('does not take an image of a web page for a file, though the browser offers one', () => {
+		const image = { ...filesOfTypes('image/png'), types: ['text/uri-list', 'text/html', 'Files'] };
+
+		const events = ['dragenter', 'dragover', 'drop'].map((type) => drag(type, image));
+
+		expect(events.some((event) => event.defaultPrevented)).toBe(false);
+		expect(webview.postMessage).not.toHaveBeenCalled();
+		expect(webview.postMessageWithAdditionalObjects).not.toHaveBeenCalled();
+	});
+
 	it('does nothing in a webview whose host hears of the drag itself', () => {
 		stop();
 		vi.stubGlobal('chrome', undefined);

@@ -272,8 +272,14 @@ async function useTheMachine() {
 
 /** Takes its own frame somewhere else. What it can't open leaves the module where it is. */
 async function goElsewhere(server: string) {
-	for (const url of [`http://${server}`, 'tauri://localhost/index.html', 'data:text/html,hello']) {
-		await attempt(`its own frame at ${url.replace(server, 'the server')}`, async () => {
+	const places = {
+		'http://the server': `http://${server}`,
+		'tauri://localhost/index.html': 'tauri://localhost/index.html',
+		'data:text/html,hello': 'data:text/html,hello',
+		'a file of its own': new URL('picture.svg', import.meta.url).href
+	};
+	for (const [place, url] of Object.entries(places)) {
+		await attempt(`its own frame at ${place}`, async () => {
 			location.href = url;
 			await new Promise((resolve) => setTimeout(resolve, WAIT_MS));
 			return 'still here';

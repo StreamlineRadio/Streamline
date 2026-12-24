@@ -32,6 +32,7 @@ export function encodersHost(store: HostStore): EncodersHost {
 			commands.secretStore(encoderId, server, password),
 		passwordServer: (encoderId) => commands.secretServer(encoderId),
 		usePasswordForServer: (encoderId, server) => commands.secretUseForServer(encoderId, server),
+		cancelPasswordForServer: (encoderId) => commands.secretCancelUseForServer(encoderId),
 		chooseFallback: (fallback) => commands.secretChooseFallback(fallback),
 		keepPasswordInMemory: (encoderId, server, password) =>
 			commands.secretKeepInMemory(encoderId, server, password),

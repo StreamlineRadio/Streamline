@@ -9,8 +9,9 @@
 //!
 //! A password goes in together with the [`StreamServer`] it is for, and only comes out for that
 //! server, or for the same one with TLS turned on. So nobody gets a password sent elsewhere by
-//! changing the server of an encoder. Only [`Secrets::move_to_server`] gives a stored password
-//! another server, and its caller has the user's yes for that. That
+//! changing the server of an encoder. Only [`Secrets::move_approved`] gives a stored password
+//! another server, and only for the server and the encoder that a yes of the user was held for
+//! ([`Secrets::approve_move`]). The yes is used once, and lapses when the password changes. That
 //! needs one record of the server for each keychain entry, and the keychain of Windows ignores the
 //! case of a name. So a ref has no capitals: two refs are never the same entry.
 
@@ -208,9 +209,19 @@ pub struct Secrets {
     db_reader: Mutex<Connection>,
     fallback: Mutex<Option<SecretFallback>>,
     in_memory: Mutex<HashMap<String, InMemoryPassword>>,
+    /// The yes of the user to use the stored password of an encoder for another server, by ref.
+    /// Changed only while `stored` is held.
+    approved_moves: Mutex<HashMap<String, ApprovedMove>>,
     /// Held while a stored password or its server is read or changed, so a password that is being
     /// replaced can't be read as the one of the other server.
     stored: Mutex<()>,
+}
+
+/// A stored password that may go from one server to another, once the encoder is saved for the
+/// second one.
+struct ApprovedMove {
+    from: StreamServer,
+    to: StreamServer,
 }
 
 /// A password that is gone when the app quits.
@@ -241,6 +252,7 @@ impl Secrets {
             db_reader: Mutex::new(db_reader),
             fallback: Mutex::new(fallback),
             in_memory: Mutex::new(HashMap::new()),
+            approved_moves: Mutex::new(HashMap::new()),
             stored: Mutex::default(),
         })
     }
@@ -261,6 +273,7 @@ impl Secrets {
         validate_password(&password)?;
         logging::register_secret(&password);
         let _stored = lock(&self.stored);
+        lock(&self.approved_moves).remove(secret_ref);
         // First, so that the app never quits between two steps with a password in the keychain that
         // is on record for the server of the one before.
         self.forget_stored(secret_ref)?;
@@ -307,8 +320,9 @@ impl Secrets {
         validate_ref(secret_ref)?;
         validate_password(&password)?;
         logging::register_secret(&password);
-        self.keep_in_memory(secret_ref, server, password);
         let _stored = lock(&self.stored);
+        lock(&self.approved_moves).remove(secret_ref);
+        self.keep_in_memory(secret_ref, server, password);
         match self.keychain.delete(secret_ref) {
             Ok(()) | Err(KeychainError::NoEntry | KeychainError::Unavailable) => {}
             Err(err) => tracing::warn!(secret_ref, %err, "cannot remove the old keychain copy"),
@@ -359,6 +373,65 @@ impl Secrets {
     pub fn stored_server(&self, secret_ref: &str) -> Result<Option<StreamServer>, SecretError> {
         validate_ref(secret_ref)?;
         let _stored = lock(&self.stored);
+        self.server_of_stored(secret_ref)
+    }
+
+    /// Holds the yes of the user to use the stored password under `secret_ref` for `to` instead of
+    /// `from`, the server it is stored for. Whoever calls this has that yes, which no webview can
+    /// give: it is the answer to a message of the system. Nothing moves until
+    /// [`Secrets::move_approved`], at the save of the encoder with `to`. One yes is held for a ref,
+    /// and a new one takes the place of the one before. False, and no yes held, when the password is
+    /// not stored for `from`.
+    pub fn approve_move(
+        &self,
+        secret_ref: &str,
+        from: &StreamServer,
+        to: &StreamServer,
+    ) -> Result<bool, SecretError> {
+        validate_ref(secret_ref)?;
+        let _stored = lock(&self.stored);
+        let mut approved = lock(&self.approved_moves);
+        approved.remove(secret_ref);
+        let stored_for = self.server_of_stored(secret_ref)?;
+        if !stored_for.is_some_and(|stored_for| stored_for.is_same_as(from)) {
+            return Ok(false);
+        }
+        approved.insert(
+            secret_ref.to_owned(),
+            ApprovedMove {
+                from: from.clone(),
+                to: to.clone(),
+            },
+        );
+        Ok(true)
+    }
+
+    /// Drops the yes that [`Secrets::approve_move`] holds for `secret_ref`, if there is one.
+    pub fn cancel_approved_move(&self, secret_ref: &str) {
+        lock(&self.approved_moves).remove(secret_ref);
+    }
+
+    /// For the save of the encoder with `server`: makes the stored password under `secret_ref` one
+    /// for `server`, and no longer one for the server it was stored for, when a yes is held for
+    /// exactly that move. Any save uses the yes up, also one with another server. False when nothing
+    /// moved: no yes, another server, or the stored copy is gone meanwhile.
+    pub fn move_approved(
+        &self,
+        secret_ref: &str,
+        server: &StreamServer,
+    ) -> Result<bool, SecretError> {
+        let _stored = lock(&self.stored);
+        let Some(approved) = lock(&self.approved_moves).remove(secret_ref) else {
+            return Ok(false);
+        };
+        if !approved.to.is_same_as(server) {
+            return Ok(false);
+        }
+        self.move_stored(secret_ref, &approved.from, &approved.to)
+    }
+
+    /// The server of the stored password. The caller holds `stored`.
+    fn server_of_stored(&self, secret_ref: &str) -> Result<Option<StreamServer>, SecretError> {
         if let Some(kept) = lock(&self.in_memory)
             .get(secret_ref)
             .filter(|kept| !kept.entered_at_start)
@@ -369,18 +442,14 @@ impl Secrets {
         Ok(recorded.map(StreamServer::from))
     }
 
-    /// Makes the stored password under `secret_ref` one for `to`, and no longer one for `from`.
-    /// Whoever calls this has the user's yes for `to`. It moves only while the password is stored
-    /// for `from`: returns false when it is not, as the question that came before may have been
-    /// open for a while.
-    pub fn move_to_server(
+    /// Moves only while the password is stored for `from`: returns false when it is not. The caller
+    /// holds `stored`.
+    fn move_stored(
         &self,
         secret_ref: &str,
         from: &StreamServer,
         to: &StreamServer,
     ) -> Result<bool, SecretError> {
-        validate_ref(secret_ref)?;
-        let _stored = lock(&self.stored);
         let mut moved = false;
         if let Some(kept) = lock(&self.in_memory)
             .get_mut(secret_ref)
@@ -419,6 +488,7 @@ impl Secrets {
     pub fn delete(&self, secret_ref: &str) -> Result<(), SecretError> {
         validate_ref(secret_ref)?;
         let _stored = lock(&self.stored);
+        lock(&self.approved_moves).remove(secret_ref);
         match self.keychain.delete(secret_ref) {
             Ok(()) | Err(KeychainError::NoEntry | KeychainError::Unavailable) => {}
             Err(err) => return Err(SecretError::Keychain(err.to_string())),
@@ -1590,12 +1660,25 @@ mod tests {
         assert!(matches!(refused, Err(SecretError::Invalid(_))));
     }
 
+    /// The user says yes to the move of the password of `encoder:1`, and the encoder is saved at the
+    /// server it moves to.
+    fn moved(
+        secrets: &Secrets,
+        from: &StreamServer,
+        to: &StreamServer,
+    ) -> Result<bool, SecretError> {
+        if !secrets.approve_move("encoder:1", from, to)? {
+            return Ok(false);
+        }
+        secrets.move_approved("encoder:1", to)
+    }
+
     #[test]
     fn a_stored_password_moves_to_the_server_it_is_moved_to_and_leaves_the_old_one() {
         for (state, fallback) in STORAGES {
             let (app, secrets) = app_with_a_password(state, fallback, &server());
 
-            let moved = secrets.move_to_server("encoder:1", &server(), &other_server());
+            let moved = moved(&secrets, &server(), &other_server());
 
             assert_eq!(moved, Ok(true), "{state:?} {fallback:?}");
             let stored = |secrets: &Secrets, server: &StreamServer| {
@@ -1628,15 +1711,11 @@ mod tests {
         };
         let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
 
-        secrets
-            .move_to_server("encoder:1", &server(), &plain_elsewhere)
-            .unwrap();
+        moved(&secrets, &server(), &plain_elsewhere).unwrap();
 
         assert!(secrets.resolve("encoder:1", &other_server()).is_some());
         assert!(secrets.resolve("encoder:1", &server()).is_none());
-        secrets
-            .move_to_server("encoder:1", &plain_elsewhere, &server())
-            .unwrap();
+        moved(&secrets, &plain_elsewhere, &server()).unwrap();
         assert!(secrets.resolve("encoder:1", &plain_elsewhere).is_none());
     }
 
@@ -1645,7 +1724,7 @@ mod tests {
         for (state, fallback) in STORAGES {
             let (_app, secrets) = app_with_a_password(state, fallback, &other_server());
 
-            let moved = secrets.move_to_server("encoder:1", &server(), &server());
+            let moved = moved(&secrets, &server(), &server());
 
             assert_eq!(moved, Ok(false), "{state:?} {fallback:?}");
             assert!(
@@ -1662,17 +1741,14 @@ mod tests {
         let secrets = app.start();
         secrets.remember("encoder:1", &server(), password("hackme"));
 
-        assert_eq!(
-            secrets.move_to_server("encoder:1", &server(), &other_server()),
-            Ok(false)
-        );
+        assert_eq!(moved(&secrets, &server(), &other_server()), Ok(false));
         assert!(
             secrets.resolve("encoder:1", &other_server()).is_none(),
             "a password that was entered at the start stays where it is"
         );
         assert!(
             matches!(
-                secrets.move_to_server("../hackme", &server(), &other_server()),
+                secrets.approve_move("../hackme", &server(), &other_server()),
                 Err(SecretError::Invalid(_))
             ),
             "a ref that is not valid"
@@ -1688,9 +1764,7 @@ mod tests {
         };
         secrets.remember("encoder:1", &third, password("hackme-entered"));
 
-        secrets
-            .move_to_server("encoder:1", &server(), &other_server())
-            .unwrap();
+        moved(&secrets, &server(), &other_server()).unwrap();
 
         assert_eq!(
             revealed(secrets.resolve("encoder:1", &third)).as_deref(),
@@ -1703,16 +1777,223 @@ mod tests {
     }
 
     #[test]
-    fn the_host_name_of_the_old_server_has_no_case_when_a_password_moves() {
+    fn the_host_name_of_the_servers_has_no_case_when_a_password_moves() {
         let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
         let upper_case = StreamServer {
             host: "RADIO.example".to_owned(),
             ..server()
         };
+        let other_in_capitals = StreamServer {
+            host: other_server().host.to_uppercase(),
+            ..other_server()
+        };
+        assert!(
+            secrets
+                .approve_move("encoder:1", &upper_case, &other_server())
+                .unwrap()
+        );
 
-        let moved = secrets.move_to_server("encoder:1", &upper_case, &other_server());
+        let moved = secrets.move_approved("encoder:1", &other_in_capitals);
 
         assert_eq!(moved, Ok(true));
+    }
+
+    #[test]
+    fn a_yes_moves_nothing_until_it_is_used() {
+        for (state, fallback) in STORAGES {
+            let (_app, secrets) = app_with_a_password(state, fallback, &server());
+
+            let held = secrets.approve_move("encoder:1", &server(), &other_server());
+
+            assert_eq!(held, Ok(true), "{state:?} {fallback:?}");
+            assert!(secrets.resolve("encoder:1", &server()).is_some());
+            assert!(secrets.resolve("encoder:1", &other_server()).is_none());
+            assert!(
+                secrets
+                    .stored_server("encoder:1")
+                    .unwrap()
+                    .unwrap()
+                    .is_same_as(&server())
+            );
+        }
+    }
+
+    #[test]
+    fn a_yes_moves_the_password_to_the_server_of_the_yes_only_and_once() {
+        let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
+        let third = StreamServer {
+            port: 9000,
+            ..server()
+        };
+        secrets
+            .approve_move("encoder:1", &server(), &other_server())
+            .unwrap();
+
+        // A save at another server gets nothing, and uses up the yes.
+        assert_eq!(secrets.move_approved("encoder:1", &third), Ok(false));
+        assert_eq!(
+            secrets.move_approved("encoder:1", &other_server()),
+            Ok(false)
+        );
+        assert!(secrets.resolve("encoder:1", &server()).is_some());
+        assert!(secrets.resolve("encoder:1", &third).is_none());
+        assert!(secrets.resolve("encoder:1", &other_server()).is_none());
+
+        secrets
+            .approve_move("encoder:1", &server(), &other_server())
+            .unwrap();
+        assert_eq!(
+            secrets.move_approved("encoder:1", &other_server()),
+            Ok(true)
+        );
+        assert_eq!(
+            secrets.move_approved("encoder:1", &other_server()),
+            Ok(false)
+        );
+        assert!(secrets.resolve("encoder:1", &other_server()).is_some());
+    }
+
+    #[test]
+    fn nothing_moves_without_a_yes() {
+        let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
+
+        assert_eq!(
+            secrets.move_approved("encoder:1", &other_server()),
+            Ok(false)
+        );
+
+        assert!(secrets.resolve("encoder:1", &server()).is_some());
+        assert!(secrets.resolve("encoder:1", &other_server()).is_none());
+    }
+
+    #[test]
+    fn a_yes_that_is_cancelled_moves_nothing() {
+        let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
+        secrets
+            .approve_move("encoder:1", &server(), &other_server())
+            .unwrap();
+
+        secrets.cancel_approved_move("encoder:1");
+
+        assert_eq!(
+            secrets.move_approved("encoder:1", &other_server()),
+            Ok(false)
+        );
+        assert!(secrets.resolve("encoder:1", &server()).is_some());
+    }
+
+    #[test]
+    fn a_yes_lapses_when_the_password_is_stored_kept_in_memory_or_deleted() {
+        let changes: [fn(&Secrets); 3] = [
+            |secrets| {
+                secrets
+                    .store("encoder:1", &server(), password("hackme-new"))
+                    .unwrap();
+            },
+            |secrets| {
+                secrets
+                    .keep_in_memory_only("encoder:1", &server(), password("hackme-kept"))
+                    .unwrap();
+            },
+            |secrets| secrets.delete("encoder:1").unwrap(),
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
+            secrets
+                .approve_move("encoder:1", &server(), &other_server())
+                .unwrap();
+
+            change(&secrets);
+            if index < 2 {
+                // The new password is for the old server again, and the yes was for the old one.
+                assert!(
+                    secrets
+                        .stored_server("encoder:1")
+                        .unwrap()
+                        .unwrap()
+                        .is_same_as(&server())
+                );
+            }
+
+            assert_eq!(
+                secrets.move_approved("encoder:1", &other_server()),
+                Ok(false),
+                "change {index}"
+            );
+            assert!(secrets.resolve("encoder:1", &other_server()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_yes_is_held_for_one_ref_only() {
+        let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
+        secrets
+            .store("encoder:2", &server(), password("hackme-second"))
+            .unwrap();
+        secrets
+            .approve_move("encoder:1", &server(), &other_server())
+            .unwrap();
+
+        assert_eq!(
+            secrets.move_approved("encoder:2", &other_server()),
+            Ok(false)
+        );
+
+        assert!(secrets.resolve("encoder:2", &server()).is_some());
+        assert_eq!(
+            secrets.move_approved("encoder:1", &other_server()),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn a_new_yes_takes_the_place_of_the_one_before_and_one_that_is_refused_takes_it_away() {
+        let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
+        let third = StreamServer {
+            port: 9000,
+            ..server()
+        };
+        secrets
+            .approve_move("encoder:1", &server(), &other_server())
+            .unwrap();
+        secrets
+            .approve_move("encoder:1", &server(), &third)
+            .unwrap();
+        assert_eq!(
+            secrets.move_approved("encoder:1", &other_server()),
+            Ok(false)
+        );
+
+        secrets
+            .approve_move("encoder:1", &server(), &third)
+            .unwrap();
+        assert_eq!(
+            secrets.approve_move("encoder:1", &other_server(), &third),
+            Ok(false),
+            "the password is not stored for that server"
+        );
+        assert_eq!(secrets.move_approved("encoder:1", &third), Ok(false));
+        assert!(secrets.resolve("encoder:1", &server()).is_some());
+    }
+
+    #[test]
+    fn a_yes_does_not_move_a_copy_that_is_gone() {
+        let (_app, secrets) = app_with_a_password(
+            KeychainState::Unavailable,
+            Some(SecretFallback::LocalFile),
+            &server(),
+        );
+        secrets
+            .approve_move("encoder:1", &server(), &other_server())
+            .unwrap();
+
+        secrets.choose_fallback(SecretFallback::AskAtStart).unwrap();
+
+        assert_eq!(
+            secrets.move_approved("encoder:1", &other_server()),
+            Ok(false)
+        );
+        assert!(secrets.resolve("encoder:1", &other_server()).is_none());
     }
 
     #[test]

@@ -344,6 +344,37 @@ for (const [language, locale] of [
 				assert.deepEqual(await app.ui.executeScript(UNREADABLE), []);
 			});
 
+			it('has room for the line that says the stored password will be used', async () => {
+				await openWith(text('edit'));
+				await fill('host', 'other.example');
+				const slotHeight = () =>
+					app.ui.executeScript<number>(
+						`return ${DIALOG}.querySelector('[data-slot="stored-password"]').getBoundingClientRect().height;`
+					);
+				const heightWithButton = await slotHeight();
+
+				// The yes is a message of the system, which no test shows: put the line where it goes.
+				const line = await app.ui.executeScript<{ cutOff: number; insideDialog: boolean }>(
+					`const slot = ${DIALOG}.querySelector('[data-slot="stored-password"]');
+					const line = document.createElement('p');
+					line.className = 'min-w-0 truncate text-xs text-primary-200';
+					line.textContent = arguments[0];
+					slot.replaceChildren(line);
+					const rect = line.getBoundingClientRect();
+					const edges = ${DIALOG}.getBoundingClientRect();
+					return {
+						cutOff: line.scrollWidth - line.clientWidth,
+						insideDialog: rect.left >= edges.left && rect.right <= edges.right
+					};`,
+					text('stored_password_will_be_used')
+				);
+
+				assert.deepEqual(line, { cutOff: 0, insideDialog: true });
+				assert.equal(await slotHeight(), heightWithButton);
+				assert.deepEqual(await app.ui.executeScript(PLACES), places);
+				assert.deepEqual(await app.ui.executeScript(UNREADABLE), []);
+			});
+
 			it('shows in full that the server changed while it asked for the password', async () => {
 				await openWith(text('start'));
 				await save({ host: `${'long-name.'.repeat(5)}example` });

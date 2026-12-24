@@ -61,6 +61,7 @@
 	"encoders_field_username": "Gebruikersnaam",
 	"encoders_field_password": "Wachtwoord",
 	"encoders_use_stored_password": "Het opgeslagen wachtwoord ook voor deze server gebruiken",
+	"encoders_stored_password_will_be_used": "Het opgeslagen wachtwoord wordt voor deze server gebruikt.",
 	"encoders_field_password_unchanged": "Laat leeg om het te houden",
 	"encoders_field_password_asked_at_start": "Leeg: gevraagd bij de start",
 	"encoders_field_bitrate": "Bitrate",

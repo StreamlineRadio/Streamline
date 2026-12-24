@@ -57,17 +57,6 @@ describe('main', () => {
 		expect(screen.queryByTitle('com.alice.jingles')).not.toBeInTheDocument();
 	});
 
-	it('refuses a link that is dropped on it, which would take its place', async () => {
-		await launchWithSystemLanguages(['en-US']);
-		const event = new MouseEvent('dragover', { bubbles: true, cancelable: true });
-
-		document.body.dispatchEvent(
-			Object.assign(event, { dataTransfer: { types: ['text/uri-list'] } })
-		);
-
-		expect(event.defaultPrevented).toBe(true);
-	});
-
 	it('keeps the product name untranslated', async () => {
 		await launchWithSystemLanguages(['nl-NL']);
 
@@ -102,6 +91,19 @@ describe('main', () => {
 		expect(press(document.body, 'F5')).toBe(true);
 		expect(press(searchField, 'Space')).toBe(false);
 		expect(press(searchField, 'F5')).toBe(false);
+	});
+
+	it('refuses a link dropped on the window', async () => {
+		await launchWithSystemLanguages(['en-US']);
+		const drop = new MouseEvent('drop', { bubbles: true, cancelable: true });
+
+		const dataTransfer = {
+			types: ['text/plain', 'text/html', 'text/uri-list'],
+			dropEffect: 'copy'
+		};
+		document.body.dispatchEvent(Object.assign(drop, { dataTransfer }));
+
+		expect(drop.defaultPrevented).toBe(true);
 	});
 
 	it('passes files dragged over the window on to WebView2', async () => {

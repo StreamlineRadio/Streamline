@@ -188,7 +188,7 @@ fn claim_within(
             }
             Err(TryLockError::WouldBlock) => match hand_over(root, handover) {
                 Delivery::Confirmed => return Ok(Claim::HandedOver),
-                Delivery::Unconfirmed => return Err(ClaimError::NotAnswering),
+                Delivery::NotAnswering => return Err(ClaimError::NotAnswering),
                 Delivery::NotListening => {}
             },
             Err(TryLockError::Error(err)) => return Err(ClaimError::Lock(err)),
@@ -202,8 +202,9 @@ fn claim_within(
 
 enum Delivery {
     Confirmed,
-    /// The first app took the arguments but did not confirm, so they may be there.
-    Unconfirmed,
+    /// The first app took the connection and went quiet. It is not tried again: the arguments
+    /// may be there.
+    NotAnswering,
     /// Nothing to talk to yet or any more, or not the app: no arguments were sent.
     NotListening,
 }
@@ -236,12 +237,10 @@ fn hand_over(root: &Path, handover: &Handover) -> Delivery {
         SMALL_MESSAGE_BYTES,
         Instant::now() + ANSWER_TIMEOUT,
     );
-    let Ok(Answer::Proof {
-        proof: shown,
-        challenge: app_challenge,
-    }) = answer
-    else {
-        return Delivery::NotListening;
+    let (shown, app_challenge) = match answer {
+        Ok(Answer::Proof { proof, challenge }) => (proof, challenge),
+        Err(err) if is_timeout(&err) => return Delivery::NotAnswering,
+        Ok(Answer::Closing) | Err(_) => return Delivery::NotListening,
     };
     if !same(&shown, &proof(&endpoint.token, SERVER, &challenge)) {
         return Delivery::NotListening;
@@ -251,7 +250,7 @@ fn hand_over(root: &Path, handover: &Handover) -> Delivery {
         handover: handover.clone(),
     };
     if write_message(&stream, &request).is_err() {
-        return Delivery::Unconfirmed;
+        return Delivery::NotAnswering;
     }
     let confirmed = read_line(
         &stream,
@@ -262,8 +261,15 @@ fn hand_over(root: &Path, handover: &Handover) -> Delivery {
     if confirmed {
         Delivery::Confirmed
     } else {
-        Delivery::Unconfirmed
+        Delivery::NotAnswering
     }
+}
+
+fn is_timeout(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
 }
 
 fn nonce() -> String {
@@ -700,6 +706,28 @@ mod tests {
 
         assert!(matches!(claim, Err(ClaimError::NotAnswering)));
         assert_nothing_but_a_nonce(&program.finish());
+    }
+
+    #[test]
+    fn a_launch_does_not_wait_for_long_on_an_app_that_takes_the_connection_and_does_not_answer() {
+        let folder = tempfile::tempdir().unwrap();
+        let _instance = first_instance(folder.path());
+        let program = Impostor::start(folder.path(), "t", Behaviour::Silent);
+        let started = Instant::now();
+
+        let claim = claim_within(
+            folder.path(),
+            &handover(&["streamline"]),
+            Duration::from_secs(10),
+        );
+
+        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(program.finish().len(), 1, "it asked once and gave up");
     }
 
     #[test]

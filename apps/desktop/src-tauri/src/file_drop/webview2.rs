@@ -360,19 +360,23 @@ mod host {
             assert!(dropped.contains(&song) && dropped.contains(&folder));
             assert_eq!(over_in_store(&store), Value::Null);
 
-            // A file that the page makes up brings no path, whatever its name says.
+            // A file that the page makes up brings no path, whatever its name says. WebView2 throws on
+            // an object it has no native form of, so the message may not even be posted.
             let made_up = r"C:\Windows\win.ini";
             let made_up_name = json!(made_up);
             let script = format!(
-                "chrome.webview.postMessageWithAdditionalObjects(
-                    JSON.stringify({{ fileDrag: 'dropped', x: 1, y: 2, shift: false }}),
-                    [new File(['x'], {made_up_name})]
-                );
+                "try {{
+                    chrome.webview.postMessageWithAdditionalObjects(
+                        JSON.stringify({{ fileDrag: 'dropped', x: 1, y: 2, shift: false }}),
+                        [new File(['x'], {made_up_name})]
+                    );
+                }} catch {{}}
                 chrome.webview.postMessage(
                     JSON.stringify({{ fileDrag: 'over', x: 70, y: 80, dragged }})
                 );"
             );
-            call_devtools(&window, "Runtime.evaluate", &json!({"expression": script}));
+            let answer = call_devtools(&window, "Runtime.evaluate", &json!({"expression": script}));
+            assert!(!answer.contains("exceptionDetails"), "{answer}");
             wait_for_cursor(70, 80);
             assert!(!dropped.contains(Path::new(made_up)));
             assert!(dropped.contains(&song), "the last real drop still counts");

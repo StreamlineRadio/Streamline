@@ -5,14 +5,11 @@
 //! dropped. Here Tab and Shift+Tab choose the highlighted item, like Enter does, and go on to the
 //! page, which moves the focus and closes the list if it is still open.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use gtk::gdk::keys::constants::{ISO_Left_Tab, Tab};
-use gtk::glib::{self, Propagation, WeakRef};
+use gtk::glib::{self, Propagation};
 use gtk::prelude::*;
 use tauri::{Runtime, WebviewWindow};
-use webkit2gtk::{WebView, WebViewExt};
+use webkit2gtk::WebView;
 
 /// The tree view in the list's window. The window is the one popup that belongs to the app window.
 fn list_in_popup(webview: &WebView) -> Option<gtk::TreeView> {
@@ -52,27 +49,23 @@ fn tab_leaves_the_list(list: &gtk::TreeView, webview: &WebView) {
     });
 }
 
-/// WebKitGTK shows one list window per webview and shows it again for every box, so the key
-/// handler goes on it once.
+/// Every opening of a list has a new tree view, so every opening gets the key handler.
 pub fn watch<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
     window.with_webview(|platform_webview| {
-        let watched_list = Rc::new(RefCell::new(WeakRef::<gtk::TreeView>::new()));
-        platform_webview.inner().connect_show_option_menu(
-            move |webview, _menu, _event, _rectangle| {
-                let webview = webview.clone();
-                let watched_list = Rc::clone(&watched_list);
-                // The window exists once the default handler has shown it.
-                glib::idle_add_local_once(move || {
-                    let Some(list) = list_in_popup(&webview) else {
-                        return;
-                    };
-                    if watched_list.borrow().upgrade().as_ref() != Some(&list) {
-                        watched_list.borrow().set(Some(&list));
-                        tab_leaves_the_list(&list, &webview);
-                    }
-                });
-                false
-            },
-        );
+        // By name, so the event isn't converted: it is NULL when the keyboard opens the list, and
+        // the typed `connect_show_option_menu` makes a GdkEvent of it and aborts.
+        platform_webview
+            .inner()
+            .connect_local("show-option-menu", false, |arguments| {
+                if let Ok(webview) = arguments[0].get::<WebView>() {
+                    // The window has its tree view once the default handler has shown the list.
+                    glib::idle_add_local_once(move || {
+                        if let Some(list) = list_in_popup(&webview) {
+                            tab_leaves_the_list(&list, &webview);
+                        }
+                    });
+                }
+                Some(false.to_value())
+            });
     })
 }

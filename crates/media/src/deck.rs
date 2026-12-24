@@ -1821,7 +1821,7 @@ mod tests {
         assert!(deck.is_buffering());
     }
 
-    /// Windows says that a pipe is 0 bytes long, and a load refuses an empty file.
+    /// Windows takes the bytes that wait in a pipe for its length, and a load refuses an empty file.
     #[cfg(windows)]
     struct OfUnknownLength(Box<dyn MediaSource>);
 
@@ -1834,8 +1834,8 @@ mod tests {
 
     #[cfg(windows)]
     impl Seek for OfUnknownLength {
-        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
-            Err(io::ErrorKind::Unsupported.into())
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
         }
     }
 
@@ -1855,7 +1855,7 @@ mod tests {
         let opener: Opener = Arc::new(|path, cancelled| {
             let media = open_song_file(path, cancelled)?;
             #[cfg(windows)]
-            if media.byte_len() == Some(0) {
+            if path.starts_with(r"\\.\pipe") {
                 return Ok(Box::new(OfUnknownLength(media)));
             }
             Ok(media)
@@ -1966,6 +1966,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(played, 48_000);
+        wait_until(|| writer.is_finished(), "the writer still waits");
         writer.join().unwrap();
     }
 
@@ -1980,7 +1981,12 @@ mod tests {
         let wav = std::fs::read(long_wav(directory, "long.wav", 20)).unwrap();
         let pipe_load = deck.load(&pipe.path);
         let mut writer = pipe.writer();
-        writer.write_all(&wav[..60_000]).unwrap();
+        // On a thread of its own: a pipe on macOS holds less than this, and the deck reads on only
+        // once the output below is in step with it.
+        let writer = thread::spawn(move || {
+            writer.write_all(&wav[..60_000]).unwrap();
+            writer
+        });
         assert!(matches!(
             next_event(deck, output),
             DeckEvent::Loaded { load_id, .. } if load_id == pipe_load
@@ -1992,7 +1998,11 @@ mod tests {
             output.read(&mut block);
             thread::sleep(Duration::from_millis(5));
         }
-        writer
+        wait_until(
+            || writer.is_finished(),
+            "the deck did not read all that was sent",
+        );
+        writer.join().unwrap()
     }
 
     #[test]

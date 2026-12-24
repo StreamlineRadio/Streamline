@@ -52,6 +52,7 @@ mod tests {
     use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
 
     use super::*;
+    use crate::test_files::{wait_until, within_limit};
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -99,12 +100,12 @@ mod tests {
     #[test]
     fn cancelling_a_thread_that_has_ended_ends_at_once() {
         let thread = thread::spawn(|| {});
-        while !thread.is_finished() {
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait_until(|| thread.is_finished(), "the thread did not end");
 
-        cancel_call(&thread);
-        keep_cancelling(&thread);
+        within_limit("cancelling goes on after the end", move || {
+            cancel_call(&thread);
+            keep_cancelling(&thread);
+        });
     }
 
     #[test]

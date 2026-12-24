@@ -1,6 +1,7 @@
 //! Files for the tests whose open or read waits until the test ends the wait: a named pipe that
 //! nothing writes to, and a file that another program holds a write lease on.
 
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,8 +12,20 @@ pub(crate) use unix::SilentPipe;
 #[cfg(windows)]
 pub(crate) use windows::{SilentPipe, WriteLease};
 
+const LIMIT: Duration = Duration::from_secs(5);
+
+/// Runs what can hang on a thread of its own, so a test that hangs fails with `failure`.
+pub(crate) fn within_limit<T: Send + 'static>(
+    failure: &str,
+    can_hang: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || done.send(can_hang()));
+    finished.recv_timeout(LIMIT).expect(failure)
+}
+
 pub(crate) fn wait_until(condition: impl Fn() -> bool, failure: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + LIMIT;
     while !condition() {
         assert!(Instant::now() < deadline, "{failure}");
         thread::sleep(Duration::from_millis(1));
@@ -24,6 +37,8 @@ mod unix {
     use std::fs::File;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    use super::within_limit;
 
     pub(crate) struct SilentPipe {
         pub(crate) path: PathBuf,
@@ -39,7 +54,9 @@ mod unix {
 
         /// The end that writes, once something has opened the pipe to read it.
         pub(crate) fn writer(self) -> File {
-            File::options().write(true).open(self.path).unwrap()
+            within_limit("nothing opened the pipe to read it", || {
+                File::options().write(true).open(self.path).unwrap()
+            })
         }
     }
 }
@@ -108,7 +125,7 @@ mod windows {
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
-    use super::wait_until;
+    use super::{wait_until, within_limit};
 
     /// Enough for what a test writes ahead of its reader.
     const PIPE_BUFFER_BYTES: u32 = 65_536;
@@ -149,15 +166,18 @@ mod windows {
 
         /// The end that writes, once something has opened the pipe to read it.
         pub(crate) fn writer(self) -> File {
-            // SAFETY: the handle is open, and one that is not overlapped takes no `OVERLAPPED`.
-            let connected =
-                unsafe { ConnectNamedPipe(self.server.as_raw_handle(), ptr::null_mut()) };
-            let err = io::Error::last_os_error();
-            assert!(
-                connected != 0 || err.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32),
-                "{err}"
-            );
-            self.server
+            within_limit("nothing opened the pipe to read it", || {
+                // SAFETY: the handle is open, and one that is not overlapped takes no
+                // `OVERLAPPED`.
+                let connected =
+                    unsafe { ConnectNamedPipe(self.server.as_raw_handle(), ptr::null_mut()) };
+                let err = io::Error::last_os_error();
+                assert!(
+                    connected != 0 || err.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32),
+                    "{err}"
+                );
+                self.server
+            })
         }
     }
 

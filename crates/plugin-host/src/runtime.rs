@@ -26,6 +26,7 @@ use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, Upd
 use crate::arguments::fits;
 use crate::compiler::Compiler;
 use crate::logic::{InstanceState, LoadError, Logic};
+use crate::one_line::one_line;
 use crate::thread_time::ThreadTime;
 
 /// How many calls can wait for one instance. When they do, the next call is refused right away
@@ -104,9 +105,11 @@ impl Crash {
         let crash = match err.downcast_ref() {
             Some(Trap::Interrupt) => Crash::OutOfTime,
             Some(Trap::OutOfFuel) => Crash::OutOfFuel,
-            _ => Crash::Trapped(err.root_cause().to_string()),
+            _ => Crash::Trapped(one_line(err.root_cause())),
         };
-        tracing::warn!(%module, function, %crash, "a module crashed: {err:#}");
+        let function = one_line(function);
+        let trace = one_line(format_args!("{err:#}"));
+        tracing::warn!(%module, function, %crash, "a module crashed: {trace}");
         crash
     }
 }

@@ -8,6 +8,7 @@ use wasmtime::component::{Component, InstancePre, Linker, ResourceType};
 use wasmtime::{Engine, StoreLimits};
 
 use crate::compile_cost;
+use crate::one_line::one_line;
 use crate::thread_time::ThreadTime;
 
 /// The largest logic that the app compiles. This much takes 3 seconds on 4 threads, 10 on one, and
@@ -66,12 +67,12 @@ impl Logic {
         }
         compile_cost::check(wasm)?;
         let component = Component::from_binary(engine, wasm)
-            .map_err(|err| LoadError::Compile(format!("{err:#}")))?;
+            .map_err(|err| LoadError::Compile(one_line(format_args!("{err:#}"))))?;
         let mut linker = Linker::new(engine);
         let component = host_functions(&mut linker)
             .and_then(|()| refuse_wasi_calls(&mut linker, &component))
             .and_then(|()| linker.instantiate_pre(&component))
-            .map_err(|err| LoadError::Unsatisfied(format!("{err:#}")))?;
+            .map_err(|err| LoadError::Unsatisfied(one_line(format_args!("{err:#}"))))?;
         Ok(Logic { module, component })
     }
 }

@@ -23,6 +23,7 @@ use wasmtime::wasmparser::{
 };
 
 use crate::logic::LoadError;
+use crate::one_line::one_line;
 
 /// The most that wasmtime may have to write out. A module with 9 functions has 350, so there is
 /// room for a few thousand.
@@ -124,7 +125,7 @@ fn count(wasm: &[u8]) -> Result<Cost, LoadError> {
 }
 
 fn unreadable(err: BinaryReaderError) -> LoadError {
-    LoadError::Compile(err.to_string())
+    LoadError::Compile(one_line(err))
 }
 
 /// The branches of a function times the values that there can be at one: its variables, and what

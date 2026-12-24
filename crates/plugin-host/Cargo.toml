@@ -41,6 +41,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 [dev-dependencies]
 streamline-test-module = { path = "../../dev/test-module" }
 tokio = { version = "1", features = ["time"] }
+tracing-subscriber = "0.3"
 wat = "1"
 
 [lints]

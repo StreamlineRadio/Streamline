@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,26 @@ use streamline_plugin_host::{
 };
 use streamline_test_module::{COMMANDS, GATE, WASM};
 use tokio::sync::Notify;
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Nothing in a test takes this long, unless it hangs.
 const WAIT: Duration = Duration::from_secs(20);
@@ -296,6 +316,73 @@ fn a_trap_ends_the_instance_and_nothing_else() {
     assert!(problem.contains("unreachable"), "{problem}");
     assert!(!instance.is_available());
     assert_others_go_on(&host, &other);
+}
+
+/// The names of functions are in what a crash says, and a module chooses them. It could write a
+/// line of its own in the log, or fill the disk.
+#[test]
+fn what_a_module_says_in_a_crash_is_short_and_on_one_line() {
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer({
+            let captured = captured.clone();
+            move || captured.clone()
+        })
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let name = format!(
+        "a\\n2026-12-24 ERROR all is lost\\u{{202e}}{}",
+        "b".repeat(50_000)
+    );
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let text = format!(
+        r#"(component
+            (core module $m (func $inner (@name "{name}") unreachable)
+                (func (export "crash") (call $inner)))
+            (core instance $i (instantiate $m))
+            (func $crash (canon lift (core func $i "crash")))
+            (instance $commands (export "crash" (func $crash)))
+            (export "test:module/commands@1.0.0" (instance $commands)))"#
+    );
+    let logic = load_text(&runtime, &text).unwrap();
+    let instance = within_time(runtime.instantiate(&logic)).unwrap();
+
+    trap_text(run(&instance, "crash", vec![]));
+
+    let log = captured.text();
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("all is lost"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log:.3000}");
+    assert!(lines[0].contains("a module crashed"), "{log:.3000}");
+    assert!(lines[0].len() < 5_000, "{} bytes", lines[0].len());
+    assert!(!log.contains('\u{202e}'));
+}
+
+/// The names of what a module imports are in the reason too, and the app shows that.
+#[test]
+fn what_a_module_says_when_it_doesnt_load_is_short_and_on_one_line() {
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let name = format!("a\\n{}", "b".repeat(50_000));
+
+    let refused = load_text(
+        &runtime,
+        &format!(
+            r#"(component (core module $m (import "{name}" "c" (func))) (core instance (instantiate $m)))"#
+        ),
+    );
+    let unknown = load_text(
+        &runtime,
+        &format!(r#"(component (import "{}" (func)))"#, "b".repeat(50_000)),
+    );
+
+    for refused in [refused, unknown] {
+        let reason = refused.err().unwrap().to_string();
+        assert!(reason.len() < 5_000, "{} bytes", reason.len());
+        assert!(!reason.contains('\n'), "{reason}");
+    }
 }
 
 /// Rust prints the message of a panic first, and there is nothing to print to.

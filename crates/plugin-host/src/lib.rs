@@ -11,6 +11,7 @@ mod compile_cost;
 mod compiler;
 mod discovery;
 mod logic;
+mod one_line;
 mod package;
 mod runtime;
 mod storage;

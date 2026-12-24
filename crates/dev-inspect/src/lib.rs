@@ -21,6 +21,7 @@
 //! | `slow_sink` | `{kbps}` | null: needs `Hooks::slow_sink`. `null` lifts the limit |
 //! | `drag_files` | `{paths, x, y}` | null: needs `Hooks::drag_files`. The user drags the paths over the main window, at `x`, `y` in CSS pixels of it |
 //! | `drop_files` | `{paths, at}` | null: needs `Hooks::drop_files`. The app takes the paths as files the user dropped on a window. With `at`, `{x, y, shift}` in CSS pixels of the main window (no `shift` is no Shift), the webview hears of a drop there; without it, of none |
+//! | `launch_requests` | | the files and links that second launches handed over and nothing has acted on yet, oldest first: needs `Hooks::launch_requests` |
 //! | `set_on_air` | `{encoderId, onAir}` | null: reports the encoder as streaming or not, as a real encoder would |
 //! | `close_main_window` | | null: asks the main window to close, as its close button does |
 //!
@@ -88,6 +89,7 @@ type DropDeviceHook = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 type SlowSinkHook = Box<dyn Fn(Option<u32>) -> Result<(), String> + Send + Sync>;
 type DragFilesHook = Box<dyn Fn(Vec<PathBuf>, WindowPosition) + Send + Sync>;
 type DropFilesHook = Box<dyn Fn(Vec<PathBuf>, Option<DropAt>) + Send + Sync>;
+type LaunchRequestsHook = Box<dyn Fn() -> Value + Send + Sync>;
 
 /// A place in the main window, in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -124,6 +126,8 @@ pub struct Hooks {
     /// Takes the paths as the files the user last dropped on a window, which the app's commands
     /// then open. With a place, the webview hears of the drop there.
     pub drop_files: Option<DropFilesHook>,
+    /// What second launches handed over, for `launch_requests`.
+    pub launch_requests: Option<LaunchRequestsHook>,
 }
 
 /// How long the main webview took to load its page the last time, from the page load events of
@@ -539,6 +543,14 @@ impl<R: Runtime> Bridge<R> {
                     .ok_or_else(|| missing_hook(method))?;
                 drop_files(paths, at);
                 Ok(Value::Null)
+            }
+            "launch_requests" => {
+                let launch_requests = self
+                    .hooks
+                    .launch_requests
+                    .as_ref()
+                    .ok_or_else(|| missing_hook(method))?;
+                Ok(launch_requests())
             }
             "set_on_air" => {
                 let SetOnAir { encoder_id, on_air } = parse(params)?;
@@ -1640,6 +1652,40 @@ mod tests {
         let response = client.call("drop_device", json!({"id": "hw:9,9"}));
 
         assert_eq!(response["error"], "no device hw:9,9");
+    }
+
+    #[test]
+    fn launch_requests_answers_what_its_hook_reports() {
+        let launch_requests: LaunchRequestsHook =
+            Box::new(|| json!([{"files": ["/music/a.wav"], "links": []}]));
+        let running = start_bridge_with(
+            deck_store(),
+            with_hooks(Hooks {
+                launch_requests: Some(launch_requests),
+                ..Hooks::default()
+            }),
+        );
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("launch_requests", json!({}));
+
+        assert_eq!(
+            response["result"],
+            json!([{"files": ["/music/a.wav"], "links": []}])
+        );
+    }
+
+    #[test]
+    fn launch_requests_is_an_error_where_the_app_has_no_hook() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("launch_requests", json!({}));
+
+        assert_eq!(
+            response["error"],
+            "launch_requests is not available: the app has not plugged it in"
+        );
     }
 
     #[test]

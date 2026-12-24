@@ -5130,6 +5130,7 @@ dependencies = [
  "specta",
  "specta-typescript",
  "streamline-db",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "thread-priority",

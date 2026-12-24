@@ -229,6 +229,42 @@ describe('Toast', () => {
 			}
 		});
 
+		it('holds the countdown while its owner asks for it, and starts over from the full time when it lets go', async () => {
+			const onClose = vi.fn();
+			const { rerender } = render(Toast, {
+				message: 'Test',
+				type: 'warning',
+				onClose,
+				durationMs: 15_000,
+				hold: true
+			});
+
+			vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+			expect(onClose).not.toHaveBeenCalled();
+			await rerender({ hold: false });
+			vi.advanceTimersByTime(14_999);
+			expect(onClose).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+
+			expect(onClose).toHaveBeenCalledOnce();
+		});
+
+		it('holds the countdown from the moment its owner asks for it', async () => {
+			const onClose = vi.fn();
+			const { rerender } = render(Toast, {
+				message: 'Test',
+				type: 'warning',
+				onClose,
+				durationMs: 15_000
+			});
+
+			vi.advanceTimersByTime(14_000);
+			await rerender({ hold: true });
+			vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+
+			expect(onClose).not.toHaveBeenCalled();
+		});
+
 		it('stays open without a countdown, even when the keyboard focus enters', () => {
 			const onClose = vi.fn();
 			const { getByRole } = render(Toast, {
@@ -316,6 +352,21 @@ describe('Toast', () => {
 				durationMs: null
 			});
 			expect(withoutCountdown.container.querySelector('.toast-ring')).toBeNull();
+		});
+	});
+
+	describe('the label of the close button', () => {
+		it('says Dismiss unless the owner gives it another word', () => {
+			render(Toast, { message: 'Test', type: 'info', onClose: vi.fn() });
+
+			expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
+		});
+
+		it('says what the owner gives it', () => {
+			render(Toast, { message: 'Test', type: 'error', onClose: vi.fn(), closeLabel: 'Hide' });
+
+			expect(screen.getByRole('button', { name: 'Hide' })).toBeInTheDocument();
+			expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
 		});
 	});
 

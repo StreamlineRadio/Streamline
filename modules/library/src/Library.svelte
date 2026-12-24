@@ -9,7 +9,14 @@
 		faFolderPlus
 	} from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
-	import { ContextMenu, IconButton, SongRow, type MenuItem } from '@streamline/components';
+	import {
+		ContextMenu,
+		elementUnderToasts,
+		IconButton,
+		SongRow,
+		type MenuItem,
+		type ShowToast
+	} from '@streamline/components';
 	import { edgeSpeed, isNoMove, keepTopRow, lineAt, rowHeightOf } from './drop-spot';
 	import { formatDuration } from './duration';
 	import {
@@ -25,7 +32,6 @@
 	import FolderTree from './FolderTree.svelte';
 	import { ImportTracker, type FinishedImport } from './import-tracker';
 	import { ItemPages, PAGE_SIZE } from './item-pages.svelte';
-	import Messages from './Messages.svelte';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
 	import Question from './Question.svelte';
@@ -50,22 +56,25 @@
 		type ImportProgress,
 		type LibraryHost,
 		type LibraryItem,
-		type Notice,
 		type Position,
 		type SortDirection,
 		type SortField
 	} from './types';
 	import { ViewChecks } from './view-checks';
 	import {
-		addErrorTexts,
-		changeErrorText,
-		deleteFailureTexts,
-		folderErrorText,
+		addErrorToasts,
+		changeErrorToast,
+		deleteFailureToasts,
+		failure,
+		folderErrorToast,
 		freeName,
-		loadErrorText,
-		locateErrorTexts,
-		skippedTexts,
-		unreadableText
+		information,
+		loadErrorToast,
+		locateErrorToasts,
+		skippedToasts,
+		success,
+		unreadableToast,
+		type Said
 	} from './words';
 
 	interface Props {
@@ -93,6 +102,8 @@
 		/** A row is one line, without the album, and 24 px high. Else it takes two lines and 44 px. */
 		compact?: boolean;
 		host: LibraryHost;
+		/** Shows a message in the window, and answers with the function that closes it. */
+		showToast: ShowToast;
 	}
 
 	const {
@@ -106,7 +117,8 @@
 		dragOver,
 		inFocus = true,
 		compact = false,
-		host
+		host,
+		showToast
 	}: Props = $props();
 
 	/** Rows drawn above and below the ones in view, so a scroll shows no gaps before the rows fill in. */
@@ -201,9 +213,6 @@
 	const expanded = new SvelteSet<string>();
 	let asking = $state<Asking>();
 	let nameDialog = $state<NameDialog>();
-	/** What the last thing the user did said, until they dismiss it or do the next thing. */
-	let messages = $state<Notice[]>([]);
-	let nextNoticeId = 0;
 	let isPicking = $state(false);
 	let root = $state<HTMLElement>();
 	let listElement = $state<HTMLElement>();
@@ -300,6 +309,8 @@
 		...(pages.failed ? [m.library_list_failed()] : []),
 		...new Set(importProblems)
 	]);
+	/** How to close the toast of each problem that shows now. */
+	const closeProblems = new Map<string, () => void>();
 	const listStatus = $derived.by(() => {
 		if (!importShown) {
 			return pages.total === undefined
@@ -547,6 +558,29 @@
 	$effect(() => host.onImports((current) => tracker.update(current)));
 	$effect(() => host.onDrop(handleDrop));
 
+	// A problem that lasts shows once, as a toast that stays, and the toast goes when its cause does.
+	// The window takes care of the icon that holds it when the user folds it. Two adds that run into
+	// the same problem say the same text, so they share one toast.
+	$effect(() => {
+		const current = new Set<string>(problems);
+		untrack(() => {
+			for (const text of current) {
+				if (!closeProblems.has(text)) {
+					closeProblems.set(text, showToast({ kind: 'error', text, lasting: true }));
+				}
+			}
+			for (const [text, close] of closeProblems) {
+				if (current.has(text)) continue;
+				close();
+				closeProblems.delete(text);
+			}
+		});
+	});
+	$effect(() => () => {
+		for (const close of closeProblems.values()) close();
+		closeProblems.clear();
+	});
+
 	const asDropTarget: SongDropTarget = {
 		holds: (element) => root?.contains(element) ?? false,
 		hover(at, fromFolderId) {
@@ -601,7 +635,7 @@
 	 * Songs are in All media already, so they never land there from a folder.
 	 */
 	function targetAt(position: Position, songsFrom: string | undefined): Target | null {
-		const under = document.elementFromPoint(position.x, position.y);
+		const under = elementUnderToasts(position.x, position.y);
 		if (!root || !listElement || !under || !root.contains(under)) return null;
 		const treeRow = under.closest<HTMLElement>('[data-folder-tree] [data-folder-id]');
 		if (treeRow) {
@@ -655,7 +689,7 @@
 	 */
 	function folderTargetAt(position: Position, folderId: string): FolderDrop | undefined {
 		const column = root?.querySelector('[data-folder-column]');
-		const under = document.elementFromPoint(position.x, position.y);
+		const under = elementUnderToasts(position.x, position.y);
 		if (!column || !under || !column.contains(under)) return undefined;
 		const treeRow = under.closest<HTMLElement>('[data-folder-id]');
 		const parentId = treeRow?.dataset.folderId ?? null;
@@ -676,14 +710,14 @@
 		return { kind: 'into', parentId };
 	}
 
-	function say(texts: string[], isError: boolean) {
-		messages = [...messages, ...texts.map((text) => ({ id: nextNoticeId++, text, isError }))];
+	/** Shows each message as a toast of its own, which closes by itself or with its X. */
+	function say(toasts: Said[]) {
+		for (const toast of toasts) showToast(toast);
 	}
 
 	function handleDrop({ paths, x, y }: Dropped) {
 		const spot = targetAt({ x, y }, undefined);
 		if (!spot || paths.length === 0) return;
-		messages = [];
 		const asFolders =
 			spot.kind === 'topLevel' ||
 			spot.kind === 'between' ||
@@ -698,14 +732,13 @@
 	}
 
 	async function pickAndAdd(pick: () => Promise<string[]>) {
-		messages = [];
 		isPicking = true;
 		let paths: string[] = [];
 		try {
 			paths = await pick();
 		} catch (err) {
 			console.warn('cannot pick files', err);
-			say([m.library_pick_failed()], true);
+			say([failure(m.library_pick_failed())]);
 		} finally {
 			isPicking = false;
 		}
@@ -792,7 +825,7 @@
 		try {
 			check = await host.checkAdd(folderId, paths);
 		} catch (err) {
-			say(addErrorTexts(err), true);
+			say(addErrorToasts(err));
 			return;
 		}
 		let keepSubfolders = false;
@@ -822,7 +855,7 @@
 		const splitsLooseFiles = line !== undefined && folderId !== ALL_MEDIA;
 		const folderPaths = splitsLooseFiles ? check.folders : paths;
 		const looseFiles = splitsLooseFiles ? check.files : [];
-		if (splitsLooseFiles) say(skippedTexts(check.skipped), true);
+		if (splitsLooseFiles) say(skippedToasts(check.skipped));
 		if (folderPaths.length > 0) {
 			await addTo({
 				paths: folderPaths,
@@ -850,36 +883,35 @@
 	function addTo(request: AddRequest) {
 		return host
 			.add(request)
-			.then((skipped) => say(skippedTexts(skipped), true))
-			.catch((err) => say(addErrorTexts(err), true));
+			.then((skipped) => say(skippedToasts(skipped)))
+			.catch((err) => say(addErrorToasts(err)));
 	}
 
 	function stop(importId: number) {
 		tracker.stopped(importId);
 		host.stopImport(importId).catch((err) => {
 			tracker.notStopped(importId);
-			say(addErrorTexts(err), true);
+			say(addErrorToasts(err));
 		});
 	}
 
 	function showUnreadable(folders: string[]) {
-		say([unreadableText(folders)], true);
+		say([unreadableToast(folders)]);
 	}
 
 	function showFinished({ total: added, alreadyThere }: FinishedImport) {
 		if (added === 0) {
-			say([m.library_nothing_found()], false);
+			say([information(m.library_nothing_found())]);
 		} else if (alreadyThere > 0 && added !== null) {
 			const wording =
 				alreadyThere === added ? m.library_all_already_there : m.library_already_there;
-			say([wording({ count: alreadyThere, total: numbers.format(added) })], false);
+			say([information(wording({ count: alreadyThere, total: numbers.format(added) }))]);
 		}
 	}
 
 	async function load(item: LibraryItem) {
-		messages = [];
 		await host.loadSong(item.songId).catch((err) => {
-			say([loadErrorText(err, item.title)], true);
+			say([loadErrorToast(err, item.title)]);
 		});
 	}
 
@@ -904,7 +936,7 @@
 			return await host.entryIds(shownFolderId, searchText, first, last - first + 1);
 		} catch (err) {
 			console.warn('cannot select the songs', err);
-			say([changeErrorText(err, m.library_select_failed())], true);
+			say([changeErrorToast(err, m.library_select_failed())]);
 			return undefined;
 		}
 	}
@@ -1157,43 +1189,38 @@
 	}
 
 	async function sort(field: SortField, direction: SortDirection) {
-		messages = [];
 		dropWaitingKeyMoves(shownFolderId);
 		await host.sort(shownFolderId, field, direction).catch((err) => {
-			say([changeErrorText(err, m.library_sort_failed())], true);
+			say([changeErrorToast(err, m.library_sort_failed())]);
 		});
 	}
 
 	/** "Copy": the text of every selected song, also of the songs whose page is not loaded. */
 	async function copy(what: CopyWhat) {
-		messages = [];
 		await host.copy(shownFolderId, selection.ids, what).catch((err) => {
-			say([changeErrorText(err, m.library_copy_failed())], true);
+			say([changeErrorToast(err, m.library_copy_failed())]);
 		});
 	}
 
 	async function shuffle() {
-		messages = [];
 		dropWaitingKeyMoves(shownFolderId);
 		await host.shuffle(shownFolderId).catch((err) => {
-			say([changeErrorText(err, m.library_shuffle_failed())], true);
+			say([changeErrorToast(err, m.library_shuffle_failed())]);
 		});
 	}
 
 	/** "Undo": of the last sort of folders, or else of the last sort of the list that shows. */
 	async function undoSort() {
-		messages = [];
 		if (!undoSortFolders) dropWaitingKeyMoves(shownFolderId);
 		await (undoSortFolders ? host.undoSortFolders() : host.undoSort(shownFolderId)).catch((err) => {
-			say([changeErrorText(err, m.library_undo_failed())], true);
+			say([changeErrorToast(err, m.library_undo_failed())]);
 		});
 	}
 
 	/** Sorts the folders directly in the folder, or at the top level for `null`. */
 	async function sortFolders(parentId: string | null) {
-		messages = [];
 		await host.sortFolders(parentId).catch((err) => {
-			say([folderErrorText(err, m.library_sort_folders_failed())], true);
+			say([folderErrorToast(err, m.library_sort_folders_failed())]);
 		});
 		giveBackFocus();
 	}
@@ -1210,14 +1237,13 @@
 			answers: [{ label: m.library_remove(), destructive: true, value: true }]
 		});
 		if (answer) {
-			messages = [];
 			try {
 				await (folderId === ALL_MEDIA
 					? host.remove(ALL_MEDIA, entryIds)
 					: host.removeFromLibrary(folderId, entryIds));
 				selection.clear();
 			} catch (err) {
-				say([changeErrorText(err, m.library_remove_failed())], true);
+				say([changeErrorToast(err, m.library_remove_failed())]);
 			}
 		}
 		giveBackFocus();
@@ -1229,30 +1255,26 @@
 	 */
 	async function locate(entryId: number) {
 		const folderId = shownFolderId;
-		messages = [];
 		isPicking = true;
 		let paths: string[] = [];
 		try {
 			paths = await host.pickFile();
 		} catch (err) {
 			console.warn('cannot pick a file', err);
-			say([m.library_pick_failed()], true);
+			say([failure(m.library_pick_failed())]);
 		} finally {
 			isPicking = false;
 		}
 		if (paths.length > 0) {
 			try {
 				const fixed = await host.locate(folderId, entryId, paths[0]);
-				say(
-					[
-						fixed === 0
-							? m.library_located_none()
-							: m.library_located({ count: fixed, total: numbers.format(fixed) })
-					],
-					false
-				);
+				say([
+					fixed === 0
+						? information(m.library_located_none())
+						: success(m.library_located({ count: fixed, total: numbers.format(fixed) }))
+				]);
 			} catch (err) {
-				say(locateErrorTexts(err), true);
+				say(locateErrorToasts(err));
 			}
 		}
 		giveBackFocus();
@@ -1275,7 +1297,6 @@
 			answers: [{ label: m.library_delete(), destructive: true, value: true }]
 		});
 		if (answer) {
-			messages = [];
 			await deleteFiles(items, answer.checked);
 		}
 		giveBackFocus();
@@ -1283,39 +1304,43 @@
 
 	/**
 	 * Deletes the files and says what happened to them. The files on a drive without a trash can
-	 * only go for good, so that is asked once more.
+	 * only go for good, so that is asked once more, before anything is said: the messages would show
+	 * behind that question.
 	 */
 	async function deleteFiles(items: DeleteItems, permanently: boolean) {
 		let outcome: DeleteOutcome;
 		try {
 			outcome = await host.deleteFromDevice(items, permanently);
 		} catch (err) {
-			say([changeErrorText(err, m.library_delete_failed())], true);
+			say([changeErrorToast(err, m.library_delete_failed())]);
 			return;
 		}
 		const { deleted } = outcome;
-		if (deleted > 0) {
-			selection.clear();
-			const wording = permanently ? m.library_deleted_permanently : m.library_deleted_to_trash;
-			say([wording({ count: deleted, total: numbers.format(deleted) })], false);
-		}
-		if (outcome.removalFailed) say([m.library_delete_not_removed()], true);
+		if (deleted > 0) selection.clear();
 		const noTrash = outcome.failed.filter((failed) => failed.reason === 'noTrash');
-		say(deleteFailureTexts(outcome.failed.filter((failed) => failed.reason !== 'noTrash')), true);
+		const answer =
+			noTrash.length === 0
+				? null
+				: await ask({
+						title: m.library_no_trash_title(),
+						text: m.library_no_trash_question({
+							count: noTrash.length,
+							total: numbers.format(noTrash.length)
+						}),
+						note: m.library_no_trash_note(),
+						answers: [{ label: m.library_delete_permanently(), destructive: true, value: true }]
+					});
+		if (deleted > 0) {
+			const wording = permanently ? m.library_deleted_permanently : m.library_deleted_to_trash;
+			say([success(wording({ count: deleted, total: numbers.format(deleted) }))]);
+		}
+		if (outcome.removalFailed) say([failure(m.library_delete_not_removed())]);
+		say(deleteFailureToasts(outcome.failed.filter((failed) => failed.reason !== 'noTrash')));
 		if (noTrash.length === 0) return;
-		const answer = await ask({
-			title: m.library_no_trash_title(),
-			text: m.library_no_trash_question({
-				count: noTrash.length,
-				total: numbers.format(noTrash.length)
-			}),
-			note: m.library_no_trash_note(),
-			answers: [{ label: m.library_delete_permanently(), destructive: true, value: true }]
-		});
 		if (answer) {
 			await deleteFiles({ kind: 'songs', songIds: noTrash.map((failed) => failed.songId) }, true);
 		} else {
-			say(deleteFailureTexts(noTrash), true);
+			say(deleteFailureToasts(noTrash));
 		}
 	}
 
@@ -1343,16 +1368,15 @@
 			if (answer.checked) {
 				host.stopAskingBeforeRemoving().catch((err) => {
 					console.warn('cannot save "Don\'t ask again"', err);
-					say([m.library_dont_ask_failed()], true);
+					say([failure(m.library_dont_ask_failed())]);
 				});
 			}
 		}
-		messages = [];
 		try {
 			await host.remove(folderId, entryIds);
 			selection.clear();
 		} catch (err) {
-			say([changeErrorText(err, m.library_remove_from_folder_failed())], true);
+			say([changeErrorToast(err, m.library_remove_from_folder_failed())]);
 		}
 		giveBackFocus();
 	}
@@ -1365,7 +1389,6 @@
 		line: number | null,
 		add: boolean
 	) {
-		messages = [];
 		try {
 			if (add) {
 				await host.addTo(fromFolderId, entryIds, toFolderId, line);
@@ -1375,7 +1398,7 @@
 			}
 		} catch (err) {
 			const fallback = add ? m.library_add_to_failed() : m.library_move_failed();
-			say([changeErrorText(err, fallback)], true);
+			say([changeErrorToast(err, fallback)]);
 		}
 	}
 
@@ -1418,7 +1441,7 @@
 			closeNameDialog();
 		} catch (err) {
 			if (nameDialog !== dialog) return;
-			const text = folderErrorText(err, m.library_create_folder_failed());
+			const { text } = folderErrorToast(err, m.library_create_folder_failed());
 			nameDialog = { ...dialog, error: { text, newName: freeName(err) } };
 		}
 	}
@@ -1428,13 +1451,12 @@
 		change: (onClash: 'refuse' | 'merge' | 'number') => Promise<string>,
 		fallback: string
 	): Promise<string | undefined> {
-		messages = [];
 		try {
 			return await change('refuse');
 		} catch (err) {
 			const newName = freeName(err);
 			if (newName === undefined) {
-				say([folderErrorText(err, fallback)], true);
+				say([folderErrorToast(err, fallback)]);
 				return undefined;
 			}
 			const { name, canMerge } = err as { name: string; canMerge: boolean };
@@ -1443,7 +1465,7 @@
 			try {
 				return await change(answer.value);
 			} catch (secondErr) {
-				say([folderErrorText(secondErr, fallback)], true);
+				say([folderErrorToast(secondErr, fallback)]);
 				return undefined;
 			}
 		}
@@ -1487,9 +1509,8 @@
 			answers: [{ label: m.library_delete(), destructive: true, value: true }]
 		});
 		if (answer) {
-			messages = [];
 			await host.deleteFolder(folderId).catch((err) => {
-				say([folderErrorText(err, m.library_delete_folder_failed())], true);
+				say([folderErrorToast(err, m.library_delete_folder_failed())]);
 			});
 		}
 		giveBackFocus();
@@ -1505,12 +1526,11 @@
 		entryIds: number[],
 		line: number
 	): Promise<boolean> {
-		messages = [];
 		try {
 			await host.move(folderId, entryIds, line);
 			return true;
 		} catch (err) {
-			say([changeErrorText(err, m.library_move_failed())], true);
+			say([changeErrorToast(err, m.library_move_failed())]);
 			return false;
 		}
 	}
@@ -1562,8 +1582,7 @@
 			return await host.entryIds(folderId, '', 0, EVERY_ENTRY);
 		} catch (err) {
 			console.warn('cannot read the list', err);
-			messages = [];
-			say([changeErrorText(err, m.library_move_failed())], true);
+			say([changeErrorToast(err, m.library_move_failed())]);
 			return undefined;
 		}
 	}
@@ -1947,13 +1966,6 @@
 			{/if}
 		</div>
 	</div>
-
-	<Messages
-		persistent={problems}
-		notices={messages}
-		onexpire={(expired) => (messages = messages.filter((notice) => notice.id !== expired.id))}
-		ondismiss={() => (messages = [])}
-	/>
 
 	<div data-library-status class="flex h-6 shrink-0 items-center gap-1.5 text-xs text-primary-300">
 		<p class="min-w-0 flex-1 truncate" title={statusText}>{statusText}</p>

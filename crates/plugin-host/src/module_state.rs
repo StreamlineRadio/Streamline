@@ -1,0 +1,294 @@
+//! The state that modules show each other: `streamline:host/state`, and what goes to the
+//! `subscriber` of a module.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use serde_json::{Map, Value};
+use streamline_core::store::{LiveValue, PublishError, QUEUE_CAPACITY, StoreEntry, StoreMessage};
+use wasmtime::component::Linker;
+
+use crate::host_api::streamline::host::state::{Entry, Event, Field, Message, Source, StateError};
+use crate::logic::InstanceState;
+use crate::modules::{Contract, Modules};
+
+/// The most that an instance may show, under all its interfaces together, in bytes of JSON. The
+/// payload of an event has the same limit.
+pub const MAX_STATE_BYTES: usize = 1 << 20;
+
+/// The most that a module gets in one call. All that the instances show together can be more
+/// than fits in its memory.
+const MAX_BATCH_BYTES: usize = 2 << 20;
+
+const STATE: &str = "streamline:host/state@1.0.0";
+pub(crate) const SUBSCRIBER: &str = "streamline:host/subscriber@1.0.0";
+
+/// Gives a module the functions for state. They need no capability: what an instance reads and
+/// shows depends on the interfaces in its manifest.
+pub(crate) fn link(
+    linker: &mut Linker<InstanceState>,
+    modules: &Arc<Modules>,
+    contract: &Arc<Contract>,
+) -> wasmtime::Result<()> {
+    let mut state = linker.instance(STATE)?;
+    let shared = || (Arc::clone(modules), Arc::clone(contract));
+
+    let (modules, contract) = shared();
+    state.func_wrap("list", move |store, ()| {
+        Ok((modules.list(store.data(), &contract),))
+    })?;
+    let (modules, contract) = shared();
+    state.func_wrap("subscribe", move |mut store, (interfaces,)| {
+        Ok((modules.follow(store.data_mut(), &contract, interfaces),))
+    })?;
+    let (modules, contract) = shared();
+    state.func_wrap("publish", move |mut store, (interface, changes)| {
+        Ok((modules.publish(store.data_mut(), &contract, interface, changes),))
+    })?;
+    let (modules, contract) = shared();
+    state.func_wrap("emit", move |store, (interface, event, payload)| {
+        Ok((modules.emit(store.data(), &contract, interface, event, payload),))
+    })
+}
+
+impl Modules {
+    fn list(&self, caller: &InstanceState, contract: &Contract) -> Vec<Source> {
+        let own_id = caller.instance_id();
+        self.store()
+            .list(|instance, interface| contract.may_read(own_id, instance, interface))
+            .into_iter()
+            .map(|(instance, interface)| Source {
+                instance,
+                interface,
+            })
+            .collect()
+    }
+
+    fn follow(
+        &self,
+        caller: &mut InstanceState,
+        contract: &Arc<Contract>,
+        interfaces: Vec<String>,
+    ) -> Result<(), StateError> {
+        for interface in &interfaces {
+            self.check_known(interface)?;
+            if !contract.implements(interface) && !contract.reads(interface) {
+                return Err(StateError::Denied(interface.clone()));
+            }
+        }
+        let own_id = caller.instance_id().to_owned();
+        let contract = Arc::clone(contract);
+        let interfaces: HashSet<_> = interfaces.into_iter().collect();
+        let sees = move |instance: &str, interface: &str| {
+            interfaces.contains(interface) && contract.may_read(&own_id, instance, interface)
+        };
+        caller.subscription = Some(self.store().subscribe_to(QUEUE_CAPACITY, sees));
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        caller: &mut InstanceState,
+        contract: &Contract,
+        interface: String,
+        fields: Vec<Field>,
+    ) -> Result<(), StateError> {
+        self.check_own(contract, &interface)?;
+        let mut published = caller.published.clone();
+        let mut changes = Map::new();
+        for field in &fields {
+            published.insert((interface.clone(), field.name.clone()), field.value.len());
+        }
+        if published.values().sum::<usize>() > MAX_STATE_BYTES {
+            return Err(StateError::TooLarge);
+        }
+        for Field { name, value } in fields {
+            let Ok(value) = serde_json::from_str(&value) else {
+                return Err(StateError::WrongType(name));
+            };
+            changes.insert(name, value);
+        }
+        self.while_running(&caller.key, |store| {
+            store.publish(&caller.key.id, &interface, changes)
+        })
+        .ok_or(StateError::NotRunning)??;
+        caller.published = published;
+        Ok(())
+    }
+
+    fn emit(
+        &self,
+        caller: &InstanceState,
+        contract: &Contract,
+        interface: String,
+        event: String,
+        payload: String,
+    ) -> Result<(), StateError> {
+        self.check_own(contract, &interface)?;
+        if payload.len() > MAX_STATE_BYTES {
+            return Err(StateError::TooLarge);
+        }
+        let Ok(payload) = serde_json::from_str(&payload) else {
+            return Err(StateError::WrongType(event));
+        };
+        self.while_running(&caller.key, |store| {
+            store.emit(&caller.key.id, &interface, &event, payload)
+        })
+        .ok_or(StateError::NotRunning)??;
+        Ok(())
+    }
+
+    /// Whether a module may show something under this interface.
+    fn check_own(&self, contract: &Contract, interface: &str) -> Result<(), StateError> {
+        self.check_known(interface)?;
+        if contract.implements(interface) {
+            Ok(())
+        } else {
+            Err(StateError::Denied(interface.to_owned()))
+        }
+    }
+
+    fn check_known(&self, interface: &str) -> Result<(), StateError> {
+        match self.interface(interface) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(StateError::UnknownInterface(interface.to_owned())),
+        }
+    }
+}
+
+impl From<PublishError> for StateError {
+    fn from(error: PublishError) -> Self {
+        match error {
+            PublishError::UnknownInterface(interface) => StateError::UnknownInterface(interface),
+            PublishError::UnknownField { field, .. } => StateError::UnknownField(field),
+            PublishError::WrongType { field, .. } => StateError::WrongType(field),
+            PublishError::UnknownEvent { event, .. } => StateError::UnknownEvent(event),
+        }
+    }
+}
+
+pub(crate) fn messages(messages: Vec<StoreMessage>) -> Vec<Message> {
+    messages.into_iter().map(Message::from).collect()
+}
+
+pub(crate) fn live_messages(values: Vec<LiveValue>) -> Vec<Message> {
+    values
+        .into_iter()
+        .map(|live| {
+            let changes = Map::from_iter([(live.field, live.value)]);
+            Message::Live(entry(live.instance, live.interface, changes))
+        })
+        .collect()
+}
+
+impl From<StoreMessage> for Message {
+    fn from(message: StoreMessage) -> Self {
+        match message {
+            StoreMessage::Snapshot { entries, .. } => Message::Snapshot(
+                entries
+                    .into_iter()
+                    .map(
+                        |StoreEntry {
+                             instance,
+                             interface,
+                             state,
+                         }| entry(instance, interface, state),
+                    )
+                    .collect(),
+            ),
+            StoreMessage::Patch {
+                instance,
+                interface,
+                changes,
+                ..
+            } => Message::Patch(entry(instance, interface, changes)),
+            StoreMessage::Removed {
+                instance,
+                interface,
+                ..
+            } => Message::Removed(Source {
+                instance,
+                interface,
+            }),
+            StoreMessage::Event {
+                instance,
+                interface,
+                event,
+                payload,
+                ..
+            } => Message::Event(Event {
+                source: Source {
+                    instance,
+                    interface,
+                },
+                name: event,
+                payload: payload.to_string(),
+            }),
+        }
+    }
+}
+
+fn entry(instance: String, interface: String, state: Map<String, Value>) -> Entry {
+    Entry {
+        source: Source {
+            instance,
+            interface,
+        },
+        fields: state
+            .into_iter()
+            .map(|(name, value)| Field {
+                name,
+                value: value.to_string(),
+            })
+            .collect(),
+    }
+}
+
+/// Divides messages over calls that a module can take.
+pub(crate) fn batches(messages: Vec<Message>) -> Vec<Vec<Message>> {
+    let mut batches = vec![Vec::new()];
+    let mut batch_bytes = 0;
+    for message in messages.into_iter().flat_map(split) {
+        let message_bytes = bytes(&message);
+        if batch_bytes + message_bytes > MAX_BATCH_BYTES {
+            batches.push(Vec::new());
+            batch_bytes = 0;
+        }
+        batch_bytes += message_bytes;
+        batches.last_mut().expect("there is one").push(message);
+    }
+    batches.retain(|batch| !batch.is_empty());
+    batches
+}
+
+/// A snapshot that is too large for one call becomes an empty one and a patch for each entry.
+fn split(message: Message) -> Vec<Message> {
+    match message {
+        Message::Snapshot(entries)
+            if entries.iter().map(entry_bytes).sum::<usize>() > MAX_BATCH_BYTES =>
+        {
+            let patches = entries.into_iter().map(Message::Patch);
+            std::iter::once(Message::Snapshot(Vec::new()))
+                .chain(patches)
+                .collect()
+        }
+        other => vec![other],
+    }
+}
+
+fn bytes(message: &Message) -> usize {
+    match message {
+        Message::Snapshot(entries) => entries.iter().map(entry_bytes).sum(),
+        Message::Patch(entry) | Message::Live(entry) => entry_bytes(entry),
+        Message::Event(event) => event.payload.len(),
+        Message::Removed(_) => 0,
+    }
+}
+
+fn entry_bytes(entry: &Entry) -> usize {
+    entry
+        .fields
+        .iter()
+        .map(|field| field.name.len() + field.value.len())
+        .sum()
+}

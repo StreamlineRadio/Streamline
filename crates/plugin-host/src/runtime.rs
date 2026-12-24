@@ -1,7 +1,8 @@
 //! Runs the logic of modules, on wasmtime (ADR 0002).
 //!
 //! All of it runs on one thread, `module-runtime`. An instance is a task there, with a memory of
-//! its own and a queue of calls that it takes one at a time. A module that computes gives the
+//! its own and a queue of calls that it takes one at a time. In between it gets the state of other
+//! modules that it follows. A module that computes gives the
 //! thread back at every tick, so the others wait a tick for it and not until it is done. A module
 //! that waits in a host function doesn't have the thread at all.
 //!
@@ -10,22 +11,27 @@
 //! Nobody waits for this thread without meaning to: a call is in the queue or refused at once,
 //! and the answer is a future.
 
+use std::collections::HashMap;
+use std::future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use streamline_core::store::LIVE_INTERVAL;
 use streamline_plugin_api::ModuleId;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
-use wasmtime::component::{Linker, Val};
+use wasmtime::component::{Component, ComponentExportIndex, Linker, Val};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
 
 use crate::arguments::fits;
 use crate::compiler::Compiler;
-use crate::logic::{InstanceState, LoadError, Logic};
+use crate::host_api::streamline::host::state::Message;
+use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
+use crate::module_state;
 use crate::one_line::one_line;
 use crate::thread_time::ThreadTime;
 
@@ -123,6 +129,8 @@ pub struct ModuleRuntime {
     /// Changes when the runtime shuts down.
     running: watch::Receiver<()>,
     refused_calls: Arc<AtomicU64>,
+    /// The number of the next instance.
+    next_number: AtomicU64,
     thread: Mutex<Option<RuntimeThread>>,
 }
 
@@ -144,6 +152,7 @@ impl ModuleRuntime {
             // 0.3 and 0.6 seconds. These make it look every turn.
             .global_queue_interval(1)
             .event_interval(1)
+            .enable_time()
             .build()
             .expect("a runtime without I/O starts");
         let handle = tasks.handle().clone();
@@ -166,6 +175,7 @@ impl ModuleRuntime {
             compiler: Compiler::start(is_running.clone()),
             running: is_running,
             refused_calls: Arc::default(),
+            next_number: AtomicU64::new(0),
             thread: Mutex::new(Some(RuntimeThread { running, thread })),
         }
     }
@@ -185,6 +195,19 @@ impl ModuleRuntime {
         module: ModuleId,
         wasm: impl AsRef<[u8]> + Send + 'static,
         host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
+    ) -> Result<Logic, LoadError> {
+        self.load_with(module, wasm, |linker, _| host_functions(linker))
+            .await
+    }
+
+    /// The same, for host functions that depend on what the module imports.
+    pub(crate) async fn load_with(
+        &self,
+        module: ModuleId,
+        wasm: impl AsRef<[u8]> + Send + 'static,
+        host_functions: impl FnOnce(&mut Linker<InstanceState>, &Component) -> wasmtime::Result<()>
+        + Send
+        + 'static,
     ) -> Result<Logic, LoadError> {
         let engine = self.engine.clone();
         let (reply, loaded) = oneshot::channel();
@@ -210,15 +233,30 @@ impl ModuleRuntime {
         }
     }
 
-    /// Makes an instance. The start of a module is code of the module too, so it can crash.
-    pub async fn instantiate(&self, logic: &Logic) -> Result<Instance, CallError> {
+    /// Makes an instance, which host functions know by this id. The start of a module is code of
+    /// the module too, so it can crash.
+    pub async fn instantiate(
+        &self,
+        logic: &Logic,
+        instance_id: &str,
+    ) -> Result<Instance, CallError> {
+        let key = InstanceKey {
+            id: instance_id.to_owned(),
+            number: self.next_number.fetch_add(1, Ordering::Relaxed),
+        };
         let (calls, queue) = async_mpsc::channel(QUEUE_CAPACITY);
         let (started, has_started) = oneshot::channel();
         let (running, ended) = watch::channel(());
-        let task = self
-            .tasks
-            .spawn(run(logic.clone(), self.limits, started, queue, running));
+        let task = self.tasks.spawn(run(
+            logic.clone(),
+            key.clone(),
+            self.limits,
+            started,
+            queue,
+            running,
+        ));
         let instance = Instance {
+            key,
             calls,
             ended,
             task: task.abort_handle(),
@@ -273,6 +311,7 @@ fn start_ticker(engine: Engine) -> mpsc::Sender<()> {
 /// A running instance of a module. Dropping it ends the instance: a call that runs is stopped,
 /// and calls that wait get [`CallError::Unavailable`].
 pub struct Instance {
+    pub(crate) key: InstanceKey,
     calls: async_mpsc::Sender<Call>,
     /// Changes when the task has ended.
     ended: watch::Receiver<()>,
@@ -350,15 +389,24 @@ async fn answer_of(
     }
 }
 
-/// The task of an instance.
+/// What an instance does next.
+enum Work {
+    Call(Call),
+    Receive(Vec<Message>),
+}
+
+/// The task of an instance. It takes a call or the state that the module follows, whichever is
+/// there. While it is busy that state waits in the queue of the store, which gives a snapshot
+/// once it is full.
 async fn run(
     logic: Logic,
+    key: InstanceKey,
     limits: Limits,
     started: oneshot::Sender<Result<(), CallError>>,
     mut queue: async_mpsc::Receiver<Call>,
     _running: watch::Sender<()>,
 ) {
-    let mut guest = match Guest::start(&logic, limits).await {
+    let mut guest = match Guest::start(&logic, key, limits).await {
         Ok(guest) => guest,
         Err(crash) => {
             let _ = started.send(Err(CallError::Crashed(crash)));
@@ -366,15 +414,36 @@ async fn run(
         }
     };
     let _ = started.send(Ok(()));
-    while let Some(call) = queue.recv().await {
-        let result = guest.call(&call).await;
-        if let Err(CallError::Crashed(_)) = result {
-            // Whoever hears of the crash finds the instance unavailable.
-            drop((guest, queue));
-            let _ = call.reply.send(result);
-            return;
+    let mut next_live = Instant::now();
+    loop {
+        let work = tokio::select! {
+            call = queue.recv() => match call {
+                Some(call) => Work::Call(call),
+                None => return,
+            },
+            messages = guest.messages() => Work::Receive(messages),
+            messages = guest.live_messages(next_live) => {
+                next_live = Instant::now() + LIVE_INTERVAL;
+                Work::Receive(messages)
+            }
+        };
+        match work {
+            Work::Call(call) => {
+                let result = guest.call(&call).await;
+                if let Err(CallError::Crashed(_)) = result {
+                    // Whoever hears of the crash finds the instance unavailable.
+                    drop((guest, queue));
+                    let _ = call.reply.send(result);
+                    return;
+                }
+                let _ = call.reply.send(result);
+            }
+            Work::Receive(messages) => {
+                if guest.receive(messages).await.is_err() {
+                    return;
+                }
+            }
         }
-        let _ = call.reply.send(result);
     }
 }
 
@@ -386,11 +455,14 @@ struct Guest {
 }
 
 impl Guest {
-    async fn start(logic: &Logic, limits: Limits) -> Result<Self, Crash> {
+    async fn start(logic: &Logic, key: InstanceKey, limits: Limits) -> Result<Self, Crash> {
         let state = InstanceState {
             module: logic.module.clone(),
+            key,
             limits: store_limits(limits.memory_bytes),
             time: Arc::default(),
+            subscription: None,
+            published: HashMap::new(),
         };
         let mut store = Store::new(logic.component.engine(), state);
         store.limiter(|state| &mut state.limits);
@@ -414,14 +486,58 @@ impl Guest {
         })
     }
 
+    fn function(&mut self, interface: &str, function: &str) -> Option<ComponentExportIndex> {
+        let interface = self
+            .instance
+            .get_export_index(&mut self.store, None, interface)?;
+        self.instance
+            .get_export_index(&mut self.store, Some(&interface), function)
+    }
+
+    /// The next messages of what the module follows. They never come when it follows nothing.
+    async fn messages(&self) -> Vec<Message> {
+        match &self.store.data().subscription {
+            Some(subscription) => module_state::messages(subscription.messages().await),
+            None => future::pending().await,
+        }
+    }
+
+    async fn live_messages(&self, earliest: Instant) -> Vec<Message> {
+        match &self.store.data().subscription {
+            Some(subscription) => {
+                module_state::live_messages(subscription.live_values_from(earliest).await)
+            }
+            None => future::pending().await,
+        }
+    }
+
+    /// Gives the module what it follows, in as many calls as it takes.
+    async fn receive(&mut self, messages: Vec<Message>) -> Result<(), Crash> {
+        let receive = self
+            .function(module_state::SUBSCRIBER, "receive")
+            .and_then(|receive| {
+                self.instance
+                    .get_typed_func::<(Vec<Message>,), ()>(&mut self.store, receive)
+                    .ok()
+            });
+        let Some(receive) = receive else {
+            let state = self.store.data_mut();
+            state.subscription = None;
+            tracing::warn!(module = %state.module, "a module subscribes and doesn't export {}", module_state::SUBSCRIBER);
+            return Ok(());
+        };
+        for batch in module_state::batches(messages) {
+            begin(&mut self.store, self.limits)
+                .measure(receive.call_async(&mut self.store, (batch,)))
+                .await
+                .map_err(|err| Crash::report(&self.store.data().module, "receive", &err))?;
+        }
+        Ok(())
+    }
+
     async fn call(&mut self, call: &Call) -> Result<Option<Val>, CallError> {
         let function = self
-            .instance
-            .get_export_index(&mut self.store, None, &call.interface)
-            .and_then(|interface| {
-                self.instance
-                    .get_export_index(&mut self.store, Some(&interface), &call.function)
-            })
+            .function(&call.interface, &call.function)
             .and_then(|function| self.instance.get_func(&mut self.store, function))
             .ok_or(CallError::Unsupported)?;
         let signature = function.ty(&self.store);
@@ -486,7 +602,7 @@ mod tests {
             };
             let id = "com.alice.jingles".parse().unwrap();
             let logic = runtime.load(id, WASM, host_functions).await.unwrap();
-            let instance = runtime.instantiate(&logic).await.unwrap();
+            let instance = runtime.instantiate(&logic, "a").await.unwrap();
             let place = instance.calls.try_reserve().unwrap();
             instance.call(COMMANDS, "trap", vec![]).await.unwrap_err();
             let (reply, answer) = oneshot::channel();

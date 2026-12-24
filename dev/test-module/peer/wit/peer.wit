@@ -1,0 +1,15 @@
+package test:peer@1.0.0;
+
+/// What the tests give the module, next to what the host gives.
+interface gate {
+	wait: func();
+}
+
+world peer {
+	import gate;
+	import streamline:host/state@1.0.0;
+	import test:relay/client@1.1.0;
+	export streamline:host/subscriber@1.0.0;
+	export test:notes/commands@1.0.0;
+	export test:relay/commands@1.1.0;
+}

@@ -242,6 +242,17 @@ export const commands = {
 	 */
 	libraryDeleteFromDevice: (items: LibraryDeleteItems, permanently: boolean, options?: InvokeOptions) => __TAURI_INVOKE<DeleteOutcome>("library_delete_from_device", { items, permanently }, options),
 	/**
+	 * Sends a command to the instance `instance_id` for the UI of the instance `sender_id`. The
+	 * payload has the arguments by their names, and the answer comes once the module is done.
+	 * 
+	 * The main window holds the UIs of all docked modules, so there the shell says which instance
+	 * asks. A pop-out can only ask for its own.
+	 * 
+	 * An instance does its commands in the order in which they arrive here. Like any two commands of
+	 * a webview, two that are sent without waiting for the first answer can arrive in either order.
+	 */
+	moduleRpc: (senderId: string, instanceId: string, _interface: string, method: string, payload: Json, options?: InvokeOptions) => __TAURI_INVOKE<Json>("module_rpc", { senderId, instanceId, interface: _interface, method, payload }, options),
+	/**
 	 * Stores the password of a saved encoder, which goes to `server` and to no other one. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
 	 * store again. On `keychainLocked` the password is in memory only, like after
@@ -362,6 +373,25 @@ export type AddOutcome = {
  *  and the setting stays as chosen.
  */
 export type AudioHost = "auto" | "pipewire" | "pulseaudio" | "alsa";
+
+/**  Why a command has no result. */
+export type CommandError = { kind: "unknownInterface" } | 
+/**  The interface is there, but not with this major version. */
+{ kind: "unknownVersion" } | { kind: "unknownCommand" } | { kind: "wrongPayload"; problem: string } | 
+/**  The payload or the result takes more than `MAX_PAYLOAD_BYTES`. */
+{ kind: "tooLarge" } | 
+/**  The manifest of the sender doesn't require control over the interface. */
+{ kind: "denied" } | 
+/**  The target or the sender is not running. */
+{ kind: "unavailable" } | 
+/**  The target doesn't have the interface, or an older version of it without this command. */
+{ kind: "unsupported" } | 
+/**  Too many calls wait for the target. Later there may be room. */
+{ kind: "busy" } | 
+/**  The target waits for the sender, itself or through others. */
+{ kind: "circular" } | 
+/**  The target refused. */
+{ kind: "failed"; reason: string };
 
 /**  The UI words it by its `kind`. The text is for the log. */
 export type ConfigError = { kind: "unknownKind"; value: string } | { kind: "unknownFormat"; value: string } | { kind: "flacNeedsFile" } | { kind: "unsupportedBitrate"; value: number } | { kind: "unsupportedSampleRate"; value: number } | { kind: "unsupportedChannels"; value: number } | { kind: "invalidHost" } | { kind: "invalidPort" } | { kind: "invalidMount" } | { kind: "controlCharacter"; value: ConfigField } | { kind: "missingPathTemplate" } | { kind: "invalidRotation" };
@@ -627,6 +657,9 @@ export type InvalidField = {
 	field: string,
 	error: FieldError,
 };
+
+/**  Any JSON value. */
+export type Json = unknown;
 
 /**
  *  A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which

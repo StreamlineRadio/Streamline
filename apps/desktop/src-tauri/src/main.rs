@@ -13,6 +13,7 @@ mod ipc;
 mod layouts;
 mod library;
 mod lifecycle;
+mod module_commands;
 mod native_quit;
 mod output_commands;
 mod plugin_discovery;
@@ -61,6 +62,7 @@ use streamline_core::window_defaults::WindowDefaults;
 use streamline_db::Writer;
 use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
+use streamline_plugin_host::Modules;
 use tauri::Manager;
 
 use crate::deck::DeckShared;
@@ -233,6 +235,7 @@ fn main() {
         ),
     );
 
+    let modules = Arc::new(Modules::new(Arc::clone(&store), []));
     let plugin_discovery = PluginDiscovery::new(
         paths.clone(),
         plugin_discovery::bundled(),
@@ -305,6 +308,7 @@ fn main() {
         .manage(layouts)
         .manage(window_defaults)
         .manage(library)
+        .manage(modules)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(|window, event| {

@@ -3,16 +3,22 @@
 //! A [`Package`] is a `.slplugin` file that was read and checked, and the [`UnpackCache`] is where
 //! its files go for a module to run from. [`discover`] finds the packages in the drop-in folder,
 //! the plugins that are installed and the built-in modules. The [`ModuleRuntime`] runs the logic
-//! of modules, and the [`ModuleStorage`] is what they keep their data in.
+//! of modules, [`Modules`] is how they read each other's state and send each other commands, and
+//! the [`ModuleStorage`] is what they keep their data in.
 
 mod arguments;
 mod bundled;
+mod commands;
 mod compile_cost;
 mod compiler;
 mod discovery;
+mod host_api;
 mod logic;
+mod module_state;
+mod modules;
 mod one_line;
 mod package;
+mod payload;
 mod runtime;
 mod storage;
 #[cfg(test)]
@@ -21,11 +27,15 @@ mod thread_time;
 mod unpack_cache;
 
 pub use bundled::{Bundled, BundledError};
+pub use commands::CommandError;
 pub use discovery::{
     Candidate, Discovery, Installed, Offer, PackageFile, Refusal, Relation, discover,
 };
 pub use logic::{InstanceState, LoadError, Logic, MAX_LOGIC_BYTES};
+pub use module_state::MAX_STATE_BYTES;
+pub use modules::{Module, Modules};
 pub use package::{Package, PackageError};
+pub use payload::MAX_PAYLOAD_BYTES;
 pub use runtime::{CallError, Crash, Instance, Limits, ModuleRuntime, QUEUE_CAPACITY};
 pub use storage::{ModuleStorage, StorageError};
 pub use streamline_db::plugins::PluginSource;

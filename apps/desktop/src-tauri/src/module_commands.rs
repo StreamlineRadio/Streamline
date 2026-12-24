@@ -1,0 +1,55 @@
+//! The way from the UI of a module to its logic, and to that of others: `hostApi.rpc`.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use specta::Type;
+use specta_typescript::Unknown;
+use streamline_plugin_host::{CommandError, Modules};
+use tauri::{Manager, Runtime, Webview};
+
+/// The window of a module that popped out has this and the id of its instance as its label.
+const POPOUT_LABEL: &str = "module-";
+
+/// The instance whose UI is alone in the window with this label.
+pub fn popped_out_instance(webview_label: &str) -> Option<&str> {
+    webview_label.strip_prefix(POPOUT_LABEL)
+}
+
+/// Any JSON value.
+#[derive(Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(transparent)]
+pub struct Json(#[specta(type = Unknown)] Value);
+
+/// Sends a command to the instance `instance_id` for the UI of the instance `sender_id`. The
+/// payload has the arguments by their names, and the answer comes once the module is done.
+///
+/// The main window holds the UIs of all docked modules, so there the shell says which instance
+/// asks. A pop-out can only ask for its own.
+///
+/// An instance does its commands in the order in which they arrive here. Like any two commands of
+/// a webview, two that are sent without waiting for the first answer can arrive in either order.
+#[tauri::command]
+pub async fn module_rpc<R: Runtime>(
+    webview: Webview<R>,
+    sender_id: String,
+    instance_id: String,
+    interface: String,
+    method: String,
+    payload: Json,
+) -> Result<Json, CommandError> {
+    if popped_out_instance(webview.label()).is_some_and(|own_id| own_id != sender_id) {
+        return Err(CommandError::Denied);
+    }
+    let answer = webview.state::<Arc<Modules>>().send(
+        &sender_id,
+        &instance_id,
+        &interface,
+        &method,
+        &payload.0,
+    );
+    // It can be large, and the command may have to wait.
+    drop(payload);
+    answer.await.map(Json)
+}

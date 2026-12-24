@@ -1,0 +1,24 @@
+package test:relay@1.1.0;
+
+/// Passes a text on from one instance to the next.
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+
+	/// Passes the text on to the first instance of the route, with the rest of the route, and
+	/// gives back what comes out at the end. A route can also have `gate`, to wait in the host
+	/// until the gate opens, and `grow`, to make the text 2 MiB longer.
+	pass: func(route: list<string>, text: string) -> result<string, call-error>;
+	/// Version 1.1.0 added this one.
+	newest: func() -> result<string, call-error>;
+	/// Calls `newest` of another instance.
+	ask-newest: func(target: string) -> result<string, call-error>;
+}
+
+/// The same functions, with the instance to call as their first parameter.
+interface client {
+	use streamline:host/types@1.0.0.{call-error};
+
+	pass: func(instance: string, route: list<string>, text: string) -> result<string, call-error>;
+	newest: func(instance: string) -> result<string, call-error>;
+	ask-newest: func(instance: string, target: string) -> result<string, call-error>;
+}

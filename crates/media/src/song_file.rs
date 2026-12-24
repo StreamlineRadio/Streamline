@@ -264,7 +264,7 @@ mod tests {
     use std::io::Read;
 
     use super::*;
-    use crate::test_files::SilentPipe;
+    use crate::test_files::{SilentPipe, within_limit};
 
     #[test]
     fn a_regular_file_reads_to_its_end_and_seeks() {
@@ -276,8 +276,11 @@ mod tests {
 
         assert!(song.is_seekable());
         assert_eq!(song.byte_len(), Some(100));
-        let mut bytes = Vec::new();
-        song.read_to_end(&mut bytes).unwrap();
+        let bytes = within_limit("the read waits at the end of the file", move || {
+            let mut bytes = Vec::new();
+            song.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
         assert_eq!(bytes, [1; 100]);
     }
 
@@ -286,11 +289,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let pipe = SilentPipe::new(directory.path());
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut song = open_song_file(&pipe.path, &cancelled).unwrap();
 
-        cancelled.store(true, Ordering::Relaxed);
+        let read = within_limit("the pipe still waits for a writer", move || {
+            let mut song = open_song_file(&pipe.path, &cancelled).unwrap();
+            cancelled.store(true, Ordering::Relaxed);
+            song.read(&mut [0])
+        });
 
-        assert!(song.read(&mut [0]).is_err());
+        assert!(read.is_err());
     }
 
     /// Windows cancels only a call that a thread is in, so a cancelled load makes no new one.

@@ -1,0 +1,67 @@
+import type { Dragged } from './file-drop';
+
+/** What the page posts to the host, which reads it in `file_drop/webview2.rs`. */
+type FileDragMessage =
+	| { fileDrag: 'over'; x: number; y: number; dragged: Dragged }
+	| { fileDrag: 'left' }
+	| { fileDrag: 'dropped'; x: number; y: number; shift: boolean };
+
+/** What WebView2 gives a page. The webviews of Linux and macOS don't have it. */
+interface WebView2 {
+	postMessage(message: FileDragMessage): void;
+	postMessageWithAdditionalObjects(message: FileDragMessage, objects: ArrayLike<File>): void;
+}
+
+/**
+ * What is dragged, as far as the page can tell before the drop. A file has the type its extension
+ * stands for. A folder has none, and neither does a file with an extension Windows doesn't know.
+ */
+function draggedOf(items: DataTransferItemList): Dragged {
+	const types = Array.from(items, (item) => item.type);
+	return { files: types.some((type) => type !== ''), folders: types.includes('') };
+}
+
+/**
+ * Passes the files the user drags over the window and drops on it to the host, on Windows. Tauri's
+ * own drag-drop handler blocks HTML5 drag and drop in WebView2, so it is off there and only the page
+ * hears of the drag. The page can't see the path of a file, but WebView2 tells it to the host. On
+ * Linux and macOS the host hears of the drag itself, and this does nothing. It can go once Tauri
+ * has the paths without its handler (tauri-apps/tauri#15861). Returns the function that stops it.
+ */
+export function passFileDragsToHost(): () => void {
+	const { chrome } = window as Window & { chrome?: { webview?: WebView2 } };
+	const webview = chrome?.webview;
+	if (!webview) return () => {};
+
+	const stopping = new AbortController();
+	const onFiles = (
+		type: 'dragenter' | 'dragover' | 'dragleave' | 'drop',
+		passOn: (event: DragEvent, files: DataTransfer) => void
+	) => {
+		const listener = (event: DragEvent) => {
+			const { dataTransfer } = event;
+			if (dataTransfer?.types.includes('Files')) passOn(event, dataTransfer);
+		};
+		window.addEventListener(type, listener, { capture: true, signal: stopping.signal });
+	};
+
+	const over = (event: DragEvent, dataTransfer: DataTransfer) => {
+		event.preventDefault();
+		dataTransfer.dropEffect = 'copy';
+		const { clientX: x, clientY: y } = event;
+		webview.postMessage({ fileDrag: 'over', x, y, dragged: draggedOf(dataTransfer.items) });
+	};
+	// Over another element comes a `dragenter` first. A drop right after one that the page didn't
+	// take is refused.
+	onFiles('dragenter', over);
+	onFiles('dragover', over);
+	onFiles('dragleave', (event) => {
+		if (event.relatedTarget === null) webview.postMessage({ fileDrag: 'left' });
+	});
+	onFiles('drop', (event, { files }) => {
+		event.preventDefault();
+		const { clientX: x, clientY: y, shiftKey: shift } = event;
+		webview.postMessageWithAdditionalObjects({ fileDrag: 'dropped', x, y, shift }, files);
+	});
+	return () => stopping.abort();
+}

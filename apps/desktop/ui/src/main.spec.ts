@@ -20,6 +20,7 @@ describe('main', () => {
 		document.body.innerHTML = '';
 		document.documentElement.lang = '';
 		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
 		vi.resetModules();
 	});
 
@@ -64,5 +65,16 @@ describe('main', () => {
 		expect(press(document.body, 'F5')).toBe(true);
 		expect(press(searchField, 'Space')).toBe(false);
 		expect(press(searchField, 'F5')).toBe(false);
+	});
+
+	it('passes files dragged over the window on to WebView2', async () => {
+		const postMessage = vi.fn();
+		vi.stubGlobal('chrome', { webview: { postMessage } });
+		await launchWithSystemLanguages(['en-US']);
+		const event = new MouseEvent('dragleave', { bubbles: true });
+
+		document.body.dispatchEvent(Object.assign(event, { dataTransfer: { types: ['Files'] } }));
+
+		expect(postMessage).toHaveBeenCalledExactlyOnceWith({ fileDrag: 'left' });
 	});
 });

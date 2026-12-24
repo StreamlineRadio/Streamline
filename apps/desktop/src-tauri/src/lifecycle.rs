@@ -45,6 +45,8 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
     let builder = WebviewWindowBuilder::from_config(app, window_config)?
         .data_directory(app.state::<AppPaths>().webview())
         .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()));
+    #[cfg(target_os = "windows")]
+    let builder = builder.disable_drag_drop_handler();
     if in_background {
         open_in_background(builder)?;
     } else {
@@ -52,6 +54,13 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     close_dialogs_when_the_web_process_ends(app)?;
+    #[cfg(target_os = "windows")]
+    crate::file_drop::listen(
+        &app.get_webview_window(MAIN_WINDOW)
+            .ok_or("the main window is gone")?,
+        Arc::clone(&app.state::<Arc<crate::file_drop::DroppedFiles>>()),
+        crate::app_origins(app.config().build.dev_url.as_ref()),
+    )?;
     #[cfg(target_os = "linux")]
     crate::select_popup::watch(
         &app.get_webview_window(MAIN_WINDOW)

@@ -1,6 +1,8 @@
 //! Decoding and media analysis.
 
 mod analysis;
+#[cfg(all(test, windows))]
+mod cancel_probe;
 mod deck;
 mod engine_format;
 mod load_error;
@@ -10,6 +12,8 @@ mod read_gate;
 mod seek_points;
 mod song_file;
 mod source;
+#[cfg(test)]
+mod test_files;
 
 pub use analysis::{Analysis, AnalysisError, analyze, read_seek_points};
 pub use deck::{Clock, Deck, DeckEvent, DeckOutput, READY_FRAMES, SeekMode};

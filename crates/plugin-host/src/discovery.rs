@@ -8,6 +8,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use semver::Version;
 use streamline_db::plugins::{Plugin, PluginSource};
@@ -71,8 +72,12 @@ pub enum Refusal {
          file in a folder is neither"
     )]
     ReservedId,
-    #[error("the module is in {} files of the folder, and only one of them may be there", others.len() + 1)]
-    SameModule { others: Vec<PathBuf> },
+    #[error("the module is in {} files of the folder, and only one of them may be there", files.len())]
+    SameModule {
+        /// Every file of the folder with this module, this one too, by path. The candidates of
+        /// the module share the list.
+        files: Arc<[PathBuf]>,
+    },
 }
 
 /// A plugin that is installed.
@@ -120,7 +125,7 @@ pub fn discover(
         .collect();
     let (read, drop_in_problem) = read_drop_in(drop_in, &is_cancelled)?;
     Some(Discovery {
-        candidates: judge(read, &installed),
+        candidates: judge(read, &installed, &is_cancelled)?,
         drop_in_problem,
         installed,
         bundled: bundled.ids().to_vec(),
@@ -172,9 +177,16 @@ fn is_package_name(name: &OsStr) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
 }
 
-fn judge(read: Vec<Read>, installed: &[Installed]) -> Vec<Candidate> {
+fn judge(
+    read: Vec<Read>,
+    installed: &[Installed],
+    is_cancelled: &impl Fn() -> bool,
+) -> Option<Vec<Candidate>> {
     let mut files_of_module: HashMap<ModuleId, Vec<PathBuf>> = HashMap::new();
     for Read { path, package } in &read {
+        if is_cancelled() {
+            return None;
+        }
         if let Ok((manifest, _)) = package {
             files_of_module
                 .entry(manifest.id.clone())
@@ -182,32 +194,37 @@ fn judge(read: Vec<Read>, installed: &[Installed]) -> Vec<Candidate> {
                 .push(path.clone());
         }
     }
-    read.into_iter()
-        .map(|Read { path, package }| {
-            let outcome = package
-                .map_err(Refusal::from)
-                .and_then(|(manifest, sha256)| {
-                    if manifest.id.is_reserved() {
-                        return Err(Refusal::ReservedId);
-                    }
-                    let others: Vec<PathBuf> = files_of_module[&manifest.id]
-                        .iter()
-                        .filter(|other| **other != path)
-                        .cloned()
-                        .collect();
-                    if !others.is_empty() {
-                        return Err(Refusal::SameModule { others });
-                    }
-                    let relation = relation(&manifest, installed);
-                    Ok(Offer {
-                        manifest,
-                        sha256,
-                        relation,
-                    })
-                });
-            Candidate { path, outcome }
-        })
-        .collect()
+    let modules_in_several_files: HashMap<ModuleId, Arc<[PathBuf]>> = files_of_module
+        .into_iter()
+        .filter(|(_, files)| files.len() > 1)
+        .map(|(id, files)| (id, files.into()))
+        .collect();
+    let mut candidates = Vec::with_capacity(read.len());
+    for Read { path, package } in read {
+        if is_cancelled() {
+            return None;
+        }
+        let outcome = package
+            .map_err(Refusal::from)
+            .and_then(|(manifest, sha256)| {
+                if manifest.id.is_reserved() {
+                    return Err(Refusal::ReservedId);
+                }
+                if let Some(files) = modules_in_several_files.get(&manifest.id) {
+                    return Err(Refusal::SameModule {
+                        files: Arc::clone(files),
+                    });
+                }
+                let relation = relation(&manifest, installed);
+                Ok(Offer {
+                    manifest,
+                    sha256,
+                    relation,
+                })
+            });
+        candidates.push(Candidate { path, outcome });
+    }
+    Some(candidates)
 }
 
 fn relation(manifest: &Manifest, installed: &[Installed]) -> Relation {
@@ -265,6 +282,7 @@ fn package_file(path: &Path) -> PackageFile {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::Duration;
@@ -503,7 +521,7 @@ kind = "headless"
     }
 
     #[test]
-    fn the_same_id_in_two_files_refuses_both_and_names_the_other() {
+    fn the_same_id_in_two_files_refuses_both_and_names_both_files() {
         let folders = Folders::new();
         let one = folders.drop_in("logger-1.slplugin", headless("com.alice.logger", "1.0.0"));
         let two = folders.drop_in("logger-2.slplugin", headless("com.alice.logger", "2.0.0"));
@@ -515,14 +533,36 @@ kind = "headless"
         let [broken, first, second, mixer] = &found.candidates[..] else {
             panic!("{:?}", found.candidates);
         };
-        assert!(
-            matches!(refusal(first), Refusal::SameModule { others } if *others == [two.clone()])
-        );
-        assert!(
-            matches!(refusal(second), Refusal::SameModule { others } if *others == [one.clone()])
-        );
+        for candidate in [first, second] {
+            assert!(
+                matches!(refusal(candidate), Refusal::SameModule { files } if **files == [one.clone(), two.clone()])
+            );
+        }
         assert!(matches!(refusal(broken), Refusal::Package(_)));
         assert_eq!(offer(mixer).manifest.id.as_str(), "com.alice.mixer");
+    }
+
+    #[test]
+    fn thousands_of_copies_of_one_package_share_one_list_of_their_files() {
+        let folders = Folders::new();
+        let bytes = headless("com.alice.logger", "1.0.0");
+        for number in 0..3_000 {
+            folders.drop_in(&format!("{number:04}.slplugin"), &bytes);
+        }
+
+        let found = folders.discover(Vec::new());
+
+        let lists: Vec<_> = found
+            .candidates
+            .iter()
+            .map(|candidate| match refusal(candidate) {
+                Refusal::SameModule { files } => files,
+                other => panic!("{other}"),
+            })
+            .collect();
+        assert_eq!(lists.len(), 3_000);
+        assert_eq!(lists[0].len(), 3_000);
+        assert!(lists.iter().all(|list| Arc::ptr_eq(list, lists[0])));
     }
 
     #[test]
@@ -790,6 +830,27 @@ kind = "headless"
         assert!(found.is_none());
         // 50 files to list and a few to read, not the 100 of a scan to the end.
         assert!(asked.load(Ordering::SeqCst) < 100);
+    }
+
+    #[test]
+    fn a_scan_that_is_cancelled_while_it_judges_the_files_gives_nothing() {
+        let folders = Folders::new();
+        for number in 0..50 {
+            let id = format!("com.alice.p{number}");
+            folders.drop_in(&format!("{number:02}.slplugin"), headless(&id, "1.0.0"));
+        }
+        let asked = AtomicUsize::new(0);
+
+        let found = discover(
+            &folders.drop_in,
+            &folders.plugins,
+            Vec::new(),
+            &no_built_ins(),
+            // Once at the start, 50 times to list the files and 50 times to read them.
+            || asked.fetch_add(1, Ordering::SeqCst) >= 110,
+        );
+
+        assert!(found.is_none());
     }
 
     #[test]

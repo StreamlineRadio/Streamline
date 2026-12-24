@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use streamline_db::folder_entries::{self, MovedEntry};
 use streamline_db::folders::{self, ALL_MEDIA, Folder};
-use streamline_db::{Connection, Error, pending_imports};
+use streamline_db::{Connection, Error, merged_adds, pending_imports};
 use uuid::Uuid;
 
 use crate::folder_undo::{
@@ -142,11 +142,17 @@ impl Library {
                     let name = &folder.name;
                     let clash = clash_error(conn, parent_id, name, err);
                     let target = merge_target(conn, &folder, parent_id, name, clash, on_clash)?;
-                    let target_above = folders_above(conn, &target)?;
                     let merged = merge(conn, folder.clone(), &target.id)?;
-                    if line.is_some() {
-                        folders::place(conn, &target.id, parent_id, before_id)?;
-                    }
+                    merged_adds::forget(conn)?;
+                    merged.watch(conn)?;
+                    let target_above = match line {
+                        Some(_) => {
+                            let above = folders_above(conn, &target)?;
+                            folders::place(conn, &target.id, parent_id, before_id)?;
+                            Some(above)
+                        }
+                        None => None,
+                    };
                     let outcome = MoveOutcome::Merged {
                         merged: Box::new(merged),
                         target_above,
@@ -311,13 +317,14 @@ fn is_inside(conn: &Connection, folder_id: &str, outer_id: &str) -> Result<bool,
 /// inside each other.
 fn merge(conn: &Connection, source: Folder, target_id: &str) -> Result<MergedFolder, Error> {
     let source_id = source.id.as_str();
+    let spots = pending_imports::spots(conn, source_id)?;
     let entry_ids: Vec<i64> = folder_entries::list(conn, source_id, 0, u32::MAX)?
         .into_iter()
         .map(|entry| entry.id)
         .collect();
     let bottom = folder_entries::count(conn, target_id)?;
     let new_ids = folder_entries::move_to_folder(conn, source_id, &entry_ids, target_id, bottom)?;
-    let entries = entry_ids
+    let entries: Vec<MovedEntry> = entry_ids
         .into_iter()
         .zip(new_ids)
         .map(|(before, after)| MovedEntry { before, after })
@@ -335,7 +342,7 @@ fn merge(conn: &Connection, source: Folder, target_id: &str) -> Result<MergedFol
             },
         );
     }
-    let imports = pending_imports::follow_merge(conn, source_id, target_id)?;
+    let imports = pending_imports::follow_merge(conn, source_id, target_id, spots, &entries)?;
     folders::delete(conn, source_id)?;
     Ok(MergedFolder {
         folder: source,

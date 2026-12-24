@@ -6,7 +6,7 @@ use std::sync::Arc;
 use streamline_db::folder_entries::MovedEntry;
 use streamline_db::folders::{self, Folder, SortedFolders};
 use streamline_db::pending_imports::{self, FollowedImports};
-use streamline_db::{Connection, Error, GoBackProblem, folder_entries};
+use streamline_db::{Connection, Error, GoBackProblem, folder_entries, merged_adds};
 
 use crate::{Changed, Library, UndoChange};
 
@@ -45,8 +45,8 @@ pub(crate) enum MoveOutcome {
     Moved { name: String },
     Merged {
         merged: Box<MergedFolder>,
-        /// The folders that were above the one it merged into.
-        target_above: Vec<String>,
+        /// The folders that were above the one it merged into, when that one went to a line.
+        target_above: Option<Vec<String>>,
     },
 }
 
@@ -68,35 +68,39 @@ pub(crate) enum MergedSubfolder {
     Merged(MergedFolder),
 }
 
+/// The songs that a folder came back without, as they were removed or moved away since it merged.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MissingSongs {
+    pub folder_name: String,
+    pub count: usize,
+}
+
 impl Library {
     /// Undoes the last change of folders: puts the folders of the sorted level back in their order,
     /// or the moved folder back in its old parent, place and name. A folder that merged gets its
     /// songs and subfolders back, and the folder it merged into gets its old place back. What came
-    /// into that one since stays there.
+    /// into that one since stays there. Returns the songs that the folder came back without, if any.
     ///
     /// Without a last change of folders, or once the sorted level changed, this is refused with
-    /// [`Error::NothingToUndo`]. A moved folder that can't go back in full stays where it is, with
-    /// [`Error::FolderCannotGoBack`].
-    pub fn undo_folders(&self) -> Result<(), Error> {
+    /// [`Error::NothingToUndo`]. A moved folder that something is in the way of stays where it is,
+    /// with [`Error::FolderCannotGoBack`].
+    pub fn undo_folders(&self) -> Result<Option<MissingSongs>, Error> {
         let mut changes = self.shared.changes();
         let undo = Arc::clone(changes.folder_undo.as_ref().ok_or(Error::NothingToUndo)?);
         self.shared.change_in(&mut changes, move |conn| {
-            let lists = match &*undo {
+            let (missing_songs, lists) = match &*undo {
                 FolderUndo::Sort { parent_id, sorted } => {
                     let parent_id = parent_id.as_deref();
                     if !folders::restore_order(conn, parent_id, &sorted.after, &sorted.before)? {
                         return Err(Error::NothingToUndo);
                     }
-                    Vec::new()
+                    (None, Vec::new())
                 }
-                FolderUndo::Move(moved) => {
-                    moved.undo(conn)?;
-                    moved.lists()
-                }
+                FolderUndo::Move(moved) => (moved.undo(conn)?, moved.lists()),
             };
             Ok(Changed {
                 undo: UndoChange::ClearFolders,
-                ..Changed::tree(conn, (), lists)?
+                ..Changed::tree(conn, missing_songs, lists)?
             })
         })
     }
@@ -111,8 +115,9 @@ impl FolderMove {
         }
     }
 
-    /// Puts the folder back. An error leaves the transaction to roll back, so nothing changes.
-    fn undo(&self, conn: &Connection) -> Result<(), Error> {
+    /// Puts the folder back, and returns the songs it came back without, if any. An error leaves the
+    /// transaction to roll back, so nothing changes.
+    fn undo(&self, conn: &Connection) -> Result<Option<MissingSongs>, Error> {
         let folder_id = &self.folder.id;
         let parent_id = self.folder.parent_id.as_deref();
         let mut name = self.folder.name.clone();
@@ -135,11 +140,11 @@ impl FolderMove {
         }
         let back_in_parent = match &self.outcome {
             MoveOutcome::Moved { .. } => {
-                folders::move_with_name(conn, folder_id, parent_id, &name).map(drop)
+                folders::move_with_name(conn, folder_id, parent_id, &name).map(|_| 0)
             }
             MoveOutcome::Merged { merged, .. } => merged.split(conn),
         };
-        back_in_parent.map_err(|err| match err {
+        let missing = back_in_parent.map_err(|err| match err {
             // The old parent went into the folder, with a folder that merged into it.
             Error::FolderIntoItself => cannot_go_back(&name, GoBackProblem::ParentGone),
             // Two subfolders that would come back got each other's names.
@@ -154,9 +159,17 @@ impl FolderMove {
             target_above,
         } = &self.outcome
         {
-            folders::place_below(conn, &merged.target_id, target_above)?;
+            if merged_adds::any_added(conn)? {
+                return Err(cannot_go_back(&name, GoBackProblem::StillAdding));
+            }
+            if let Some(target_above) = target_above {
+                folders::place_below(conn, &merged.target_id, target_above)?;
+            }
         }
-        Ok(())
+        Ok((missing > 0).then_some(MissingSongs {
+            folder_name: name,
+            count: missing,
+        }))
     }
 }
 
@@ -181,21 +194,32 @@ impl MergedFolder {
         lists
     }
 
-    /// Makes the folder again, with what the folder it merged into got from it.
-    fn split(&self, conn: &Connection) -> Result<(), Error> {
+    /// Watches what adds do with the folder it merged into, for the undo.
+    pub fn watch(&self, conn: &Connection) -> Result<(), Error> {
+        merged_adds::watch(conn, &self.entries, &self.imports)?;
+        for subfolder in &self.subfolders {
+            if let MergedSubfolder::Merged(merged) = subfolder {
+                merged.watch(conn)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the folder again, with what the folder it merged into got from it and still has. Returns
+    /// how many songs that one doesn't have any more, also in the subfolders that merged.
+    fn split(&self, conn: &Connection) -> Result<usize, Error> {
         let folder_id = &self.folder.id;
         let refused = |problem| Err(cannot_go_back(&self.folder.name, problem));
         if folders::get(conn, &self.target_id)?.is_none() {
             return refused(GoBackProblem::NotAllThere);
         }
         folders::create(conn, &self.folder)?;
-        if !folder_entries::move_back(conn, &self.target_id, &self.entries, folder_id)? {
-            return refused(GoBackProblem::NotAllThere);
-        }
+        let mut missing =
+            folder_entries::move_back(conn, &self.target_id, &self.entries, folder_id)?;
         // Each goes to the bottom of the folder, so they come back in their order.
         for subfolder in &self.subfolders {
             match subfolder {
-                MergedSubfolder::Merged(merged) => merged.split(conn)?,
+                MergedSubfolder::Merged(merged) => missing += merged.split(conn)?,
                 MergedSubfolder::Moved(subfolder_id) => {
                     let parent_id =
                         folders::get(conn, subfolder_id)?.and_then(|folder| folder.parent_id);
@@ -206,10 +230,8 @@ impl MergedFolder {
                 }
             }
         }
-        if !pending_imports::follow_back(conn, &self.imports, folder_id)? {
-            return refused(GoBackProblem::StillAdding);
-        }
-        Ok(())
+        pending_imports::follow_back(conn, &self.imports, folder_id)?;
+        Ok(missing)
     }
 }
 
@@ -226,11 +248,11 @@ mod tests {
     use serde_json::{Value, json};
     use streamline_db::folders::{self, ALL_MEDIA, Folder};
     use streamline_db::pending_imports::{self, ImportedFolder};
-    use streamline_db::{Connection, Error, GoBackProblem};
+    use streamline_db::{Error, GoBackProblem};
 
     use crate::OnNameClash::{Merge, Number, Refuse};
     use crate::testing::TestLibrary;
-    use crate::{FolderLine, SortDirection, SortField, Spot, Transfer};
+    use crate::{FolderLine, MissingSongs, SortDirection, SortField, Spot, Transfer};
 
     /// The line above the folder, or below the last one for `None`.
     fn line(before_folder_id: Option<&String>) -> Option<FolderLine> {
@@ -546,31 +568,57 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_that_lost_a_song_does_not_split() {
+    fn a_merge_that_lost_songs_splits_without_them_and_says_how_many() {
         let last = |test: &TestLibrary, folder_id: &str| {
             vec![*test.entry_ids_of(folder_id).last().unwrap()]
         };
-        assert_no_split_after(GoBackProblem::NotAllThere, |test, shows| {
-            let removed = last(test, &shows.show);
-            test.library.remove_entries(&shows.show, &removed).unwrap();
-        });
-        assert_no_split_after(GoBackProblem::NotAllThere, |test, shows| {
-            let moved = last(test, &shows.jingles);
-            test.library
-                .transfer_entries(
-                    &shows.jingles,
-                    &moved,
-                    &shows.rock,
-                    Spot::Bottom,
-                    Transfer::Move,
-                )
-                .unwrap();
-        });
-        assert_no_split_after(GoBackProblem::NotAllThere, |test, shows| {
-            test.library
-                .remove_from_library(&shows.songs[4..5])
-                .unwrap();
-        });
+        let test = TestLibrary::new();
+        let shows = shows(&test);
+        let old_show = test.entry_ids_of(&shows.old_show);
+        shows.merge(&test);
+
+        let removed = last(&test, &shows.show);
+        test.library.remove_entries(&shows.show, &removed).unwrap();
+        let moved = last(&test, &shows.jingles);
+        test.library
+            .transfer_entries(
+                &shows.jingles,
+                &moved,
+                &shows.rock,
+                Spot::Bottom,
+                Transfer::Move,
+            )
+            .unwrap();
+        let missing = test.library.undo_folders().unwrap();
+
+        assert_eq!(
+            missing,
+            Some(MissingSongs {
+                folder_name: "show".to_owned(),
+                count: 2
+            })
+        );
+        assert_eq!(test.entry_ids_of(&shows.old_show), old_show[..2]);
+        assert_eq!(test.paths_of(&shows.show), ["/m/a.mp3", "/m/b.mp3"]);
+        assert_eq!(test.paths_of(&shows.old_jingles), Vec::<String>::new());
+        assert_eq!(test.paths_of(&shows.rock), ["/m/f.mp3"]);
+        assert_eq!(level(&test, Some(&shows.old)), ["First", "show", "Last"]);
+    }
+
+    #[test]
+    fn a_song_that_left_the_library_since_the_merge_stays_away() {
+        let test = TestLibrary::new();
+        let shows = shows(&test);
+        shows.merge(&test);
+
+        test.library
+            .remove_from_library(&shows.songs[4..5])
+            .unwrap();
+        let missing = test.library.undo_folders().unwrap();
+
+        assert_eq!(missing.unwrap().count, 2);
+        assert_eq!(test.paths_of(&shows.old_show), ["/m/a.mp3"]);
+        assert_eq!(test.paths_of(&shows.show), ["/m/a.mp3", "/m/b.mp3"]);
     }
 
     #[test]
@@ -638,23 +686,6 @@ mod tests {
             pending_imports::imported_folder(&test.reader, import_id, "/disk/jingles").unwrap(),
             Some(ImportedFolder::Folder(shows.old_jingles))
         );
-    }
-
-    #[test]
-    fn an_add_into_the_merged_folder_that_went_on_since_keeps_it_whole() {
-        for goes_on in [
-            |conn: &Connection, import_id| {
-                pending_imports::save_progress(conn, import_id, "/disk/a.mp3", None).map(drop)
-            },
-            |conn: &Connection, import_id| pending_imports::delete(conn, import_id).map(drop),
-        ] {
-            let test = TestLibrary::new();
-            let shows = shows(&test);
-            let import_id = add_into_old_show(&test, &shows);
-            shows.merge(&test);
-            test.write(move |conn| goes_on(conn, import_id));
-            assert_refused(&test, "show", GoBackProblem::StillAdding);
-        }
     }
 
     #[test]

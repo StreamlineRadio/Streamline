@@ -110,7 +110,7 @@ describe('why Undo leaves a moved folder where it is', () => {
 		[
 			'en',
 			'notAllThere',
-			'"Live" can\'t be split off again, because some of its songs or subfolders aren\'t in the merged folder any more.'
+			'"Live" can\'t be split off again, because the merged folder or a subfolder of it was moved, renamed or deleted.'
 		],
 		[
 			'en',
@@ -127,7 +127,7 @@ describe('why Undo leaves a moved folder where it is', () => {
 		[
 			'nl',
 			'notAllThere',
-			'"Live" kan niet meer worden afgesplitst, want niet al zijn nummers en submappen zitten nog in de samengevoegde map.'
+			'"Live" kan niet meer worden afgesplitst, want de samengevoegde map of een submap ervan is verplaatst, hernoemd of verwijderd.'
 		],
 		[
 			'nl',

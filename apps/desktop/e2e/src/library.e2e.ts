@@ -2554,6 +2554,37 @@ describe('the library in the app', () => {
 						assert.deepEqual(await columnPlaces(), treeBefore);
 					});
 
+					it('splits a merge without a song that was removed since, and says so with nothing moving', async () => {
+						const placesBefore = await places();
+						await mergeAboveWeek();
+						const merged = await folderId('Tuesday');
+						const { items } = await app.inspect.call<Page>('rpc', {
+							command: 'library_page',
+							args: { folderId: merged, text: 'Angel', offset: 0 }
+						});
+						await app.inspect.call('rpc', {
+							command: 'library_remove',
+							args: { folderId: merged, entryIds: items.map(({ entryId }) => entryId) }
+						});
+						await waitForUndo(true);
+
+						await app.ui.click(UNDO);
+
+						await waitForTree(LIBRARY, ...unfolded);
+						await waitUntil('the message', async () =>
+							(await texts(TOASTS)).some((text) =>
+								text.includes(
+									'"tuesday" is back without 1 song that isn\'t in the merged folder any more.'
+								)
+							)
+						);
+						assert.deepEqual(await songsOf(await folderId('Week', 'tuesday')), ['Bravo']);
+						assert.deepEqual(await songsOf(await folderId('Tuesday')), ['Dub']);
+						assert.deepEqual(await places(), placesBefore);
+						await app.ui.click(`${TOASTS} button[aria-label="Dismiss"]`);
+						await waitUntil('no message', async () => (await texts(TOASTS)).length === 0);
+					});
+
 					it('leaves a merge whole and says why when a subfolder of it is gone', async () => {
 						const placesBefore = await places();
 						await mergeAboveWeek();

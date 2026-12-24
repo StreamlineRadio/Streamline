@@ -6,6 +6,7 @@ pub mod encoder_configs;
 pub mod folder_entries;
 pub mod folders;
 pub mod layouts;
+pub mod merged_adds;
 mod migrate;
 pub mod module_instances;
 pub mod pending_imports;
@@ -79,9 +80,10 @@ pub enum GoBackProblem {
     ParentGone,
     /// Its old place has another folder with its name now.
     NameTaken,
-    /// It merged, and the merged folder no longer holds every song and subfolder that came from it.
+    /// It merged, and the folder it merged into or a subfolder that came from it is gone, moved or
+    /// has a name in the way.
     NotAllThere,
-    /// It merged while songs were being added to it, and what came in since can't be told apart.
+    /// It merged while songs were being added to it, and the merged folder got more of them since.
     StillAdding,
 }
 
@@ -91,6 +93,7 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
     migrate(&mut conn)?;
+    conn.execute_batch(merged_adds::TABLES)?;
     Ok(conn)
 }
 

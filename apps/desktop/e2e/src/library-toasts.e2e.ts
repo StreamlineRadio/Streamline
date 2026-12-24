@@ -213,6 +213,24 @@ describe('the messages of the library in the app', () => {
 
 	const NOTHING_AT = 'There is nothing at';
 
+	/**
+	 * Says the same refusal again and waits until the window has taken it: the toast starts its
+	 * countdown over, with a new ring. Only the last drop counts, so one that is still on its way
+	 * when the next drop comes is refused as not handed over, in a text of its own and a toast of
+	 * its own.
+	 */
+	const sayAgain = async (file: string) => {
+		await app.ui.executeScript(
+			`for (const ring of document.querySelectorAll(arguments[0])) ring.dataset.counted = ''; return null;`,
+			`${TOASTS} .toast-ring`
+		);
+		await dropOnList(file);
+		await waitUntil(
+			'the toast to start over',
+			async () => (await count(`${TOASTS} .toast-ring:not([data-counted])`)) > 0
+		);
+	};
+
 	const playTheDeck = async () => {
 		await doubleClickSong();
 		await waitUntil('the song in the deck', async () => (await deckState()).isReady === true);
@@ -312,10 +330,10 @@ describe('the messages of the library in the app', () => {
 		await showLibraryWithSongs({ width: 380, height: 420 });
 		await closeEveryToast();
 
-		for (let drop = 0; drop < 3; drop++) await dropOnList(missing[0]);
+		await dropOnList(missing[0]);
 		await waitUntil('the message', async () => (await texts(TOASTS))[0]?.includes(NOTHING_AT));
 		await waitForToasts(1);
-		await dropOnList(missing[0]);
+		for (let again = 0; again < 3; again++) await sayAgain(missing[0]);
 		await dropOnList(missing[1]);
 
 		await waitForToasts(2);

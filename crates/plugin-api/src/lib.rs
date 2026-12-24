@@ -21,7 +21,7 @@ pub use manifest::{
     Kind, MAX_MANIFEST_BYTES, Manifest, ManifestError, Requirement, Setting, SettingType, Size,
     WindowUi,
 };
-pub use module_id::{InvalidModuleId, ModuleId};
+pub use module_id::{InvalidModuleId, ModuleId, is_windows_device};
 pub use text::Text;
 
 /// The version of the host API. A manifest says with `hostApi` which versions its module works

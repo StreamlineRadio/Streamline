@@ -1,0 +1,791 @@
+//! Reads a `.slplugin` file and refuses one that no module can run from, or that nobody should
+//! unpack. The file may come from anyone, so nothing it says is taken for granted.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
+use std::fs::{self, File};
+use std::io::{self, Cursor, Read, Write};
+use std::path::Path;
+
+use flate2::CrcReader;
+use sha2::{Digest, Sha256};
+use streamline_plugin_api::{Kind, MAX_MANIFEST_BYTES, Manifest, ManifestError, is_windows_device};
+use zip::read::{Config, OwnedZipFileEntry};
+use zip::result::ZipError;
+use zip::unstable::read::ZipIterable;
+use zip::{CompressionMethod, ZipReadOptions};
+
+const MANIFEST: &str = "manifest.toml";
+const LOGIC: &str = "logic.wasm";
+const UI: &str = "ui/";
+
+/// The most a package may be, and the most that may come out of it.
+const MAX_PACKAGE_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Files and folders, with the folders around them.
+const MAX_ENTRIES: usize = 5_000;
+
+/// Of the whole path of a file in the package.
+const MAX_NAME_LENGTH: usize = 255;
+
+/// Why a package is refused, in words for the author of the module.
+#[derive(Debug, thiserror::Error)]
+pub enum PackageError {
+    #[error("the package can't be read: {0}")]
+    Read(io::Error),
+    #[error("the package is damaged, or not a package at all: {0}")]
+    Damaged(String),
+    #[error("the package is more than {} MB, as it is or unpacked", MAX_PACKAGE_BYTES >> 20)]
+    TooLarge,
+    #[error("the package has more than {MAX_ENTRIES} files and folders")]
+    TooManyEntries,
+    #[error("the package has a file with the name {name:?}, {problem}")]
+    Name { name: String, problem: &'static str },
+    #[error("the package has {0:?} twice")]
+    Twice(String),
+    #[error("the package has {0:?} and {1:?}, which are one name on Windows and macOS")]
+    SameName(String, String),
+    #[error("{0:?} is a link or a device, and a package may only have files and folders")]
+    SpecialFile(String),
+    #[error("{0:?} is encrypted")]
+    Encrypted(String),
+    #[error("{0:?} is compressed with something else than deflate")]
+    Compression(String),
+    #[error("the package has no {0}, which has to be there and not in a folder of its own")]
+    Missing(&'static str),
+    #[error("{MANIFEST} is refused: {0}")]
+    Manifest(#[from] ManifestError),
+    #[error("the package can't be unpacked: {0}")]
+    Unpack(io::Error),
+}
+
+/// A `.slplugin` file that was read and checked. It holds the whole file as it was at that moment,
+/// so what the user agrees to is what gets unpacked, whatever happens to the file after that.
+pub struct Package {
+    bytes: Vec<u8>,
+    sha256: String,
+    manifest: Manifest,
+    entries: Vec<Entry>,
+}
+
+/// A file or a folder in a package.
+struct Entry {
+    /// With `/` between the folders, and at the end when it is a folder itself.
+    name: String,
+    zipped: OwnedZipFileEntry,
+}
+
+impl Package {
+    /// Reads the file and leaves it as it is. That takes as long as the disk does, so it is work
+    /// for the background pool.
+    pub fn read(path: &Path) -> Result<Package, PackageError> {
+        // To open a pipe waits for someone to write to it.
+        if !fs::metadata(path).map_err(PackageError::Read)?.is_file() {
+            return Err(PackageError::Read(io::Error::other("it is not a file")));
+        }
+        Package::from_reader(File::open(path).map_err(PackageError::Read)?)
+    }
+
+    pub(crate) fn from_reader(reader: impl Read) -> Result<Package, PackageError> {
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_PACKAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(PackageError::Read)?;
+        if bytes.len() as u64 > MAX_PACKAGE_BYTES {
+            return Err(PackageError::TooLarge);
+        }
+        Package::from_bytes(bytes)
+    }
+
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Result<Package, PackageError> {
+        let entries = read_entries(&bytes)?;
+        let file = |name| {
+            let found = entries.iter().find(|entry| entry.name == name);
+            found.ok_or(PackageError::Missing(name))
+        };
+        let manifest = read_manifest(&bytes, file(MANIFEST)?)?;
+        file(LOGIC)?;
+        let has_ui = entries
+            .iter()
+            .any(|entry| entry.name.starts_with(UI) && !entry.is_folder());
+        if manifest.kind == Kind::Window && !has_ui {
+            return Err(PackageError::Missing(UI));
+        }
+        let sha256 = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(Package {
+            bytes,
+            sha256,
+            manifest,
+            entries,
+        })
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// The SHA-256 of the file, in lowercase hex digits.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// Writes the files into an empty folder.
+    pub(crate) fn unpack_into(&self, folder: &Path) -> Result<(), PackageError> {
+        for entry in &self.entries {
+            let path = folder.join(&entry.name);
+            if entry.is_folder() {
+                fs::create_dir_all(path).map_err(PackageError::Unpack)?;
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(PackageError::Unpack)?;
+            }
+            let mut file = File::create_new(path).map_err(PackageError::Unpack)?;
+            entry.copy_content(&self.bytes, &mut file)?;
+        }
+        Ok(())
+    }
+
+    /// Whether everything in the package is in the folder, with the content it had.
+    pub(crate) fn is_unpacked_in(&self, folder: &Path) -> bool {
+        self.entries.iter().all(|entry| {
+            let path = folder.join(&entry.name);
+            if entry.is_folder() {
+                path.is_dir()
+            } else {
+                entry.is_content_of(&path).unwrap_or(false)
+            }
+        })
+    }
+}
+
+fn read_entries(package: &[u8]) -> Result<Vec<Entry>, PackageError> {
+    let mut archive =
+        ZipIterable::try_new(Cursor::new(package), Config::default()).map_err(damaged)?;
+    if archive.len() > MAX_ENTRIES {
+        return Err(PackageError::TooManyEntries);
+    }
+    let mut entries = Vec::new();
+    for zipped in archive.files().map_err(damaged)? {
+        entries.push(Entry::check(zipped.map_err(damaged)?.into())?);
+    }
+    check_paths(&entries)?;
+
+    let total = |size: fn(&OwnedZipFileEntry) -> u64| -> u128 {
+        entries
+            .iter()
+            .map(|entry| u128::from(size(&entry.zipped)))
+            .sum()
+    };
+    // `copy_content` holds each file to the size that counts here.
+    if total(OwnedZipFileEntry::size) > MAX_PACKAGE_BYTES.into() {
+        return Err(PackageError::TooLarge);
+    }
+    // Entries that share their content can keep the app busy for hours with a small package.
+    if total(OwnedZipFileEntry::compressed_size) > package.len() as u128 {
+        return Err(PackageError::Damaged(
+            "its files hold more than the package does".to_owned(),
+        ));
+    }
+    Ok(entries)
+}
+
+/// Refuses names that are different here and the same on a disk that ignores case, and too many of
+/// them. Both also go for the folders around a file, which need no entry of their own.
+fn check_paths(entries: &[Entry]) -> Result<(), PackageError> {
+    let mut names = HashSet::new();
+    let mut paths = HashMap::new();
+    for Entry { name, .. } in entries {
+        if !names.insert(name) {
+            return Err(PackageError::Twice(name.clone()));
+        }
+        let mut end = 0;
+        for part in name.split_inclusive('/') {
+            end += part.len();
+            // A folder keeps its `/` here, so it also differs from a file with its name.
+            let path = &name[..end];
+            let on_disk = path.trim_end_matches('/').to_ascii_lowercase();
+            let first = *paths.entry(on_disk).or_insert(path);
+            if first != path {
+                return Err(PackageError::SameName(first.to_owned(), path.to_owned()));
+            }
+        }
+        if paths.len() > MAX_ENTRIES {
+            return Err(PackageError::TooManyEntries);
+        }
+    }
+    Ok(())
+}
+
+fn read_manifest(package: &[u8], entry: &Entry) -> Result<Manifest, PackageError> {
+    let size = usize::try_from(entry.zipped.size()).unwrap_or(usize::MAX);
+    if size > MAX_MANIFEST_BYTES {
+        return Err(ManifestError::TooLarge(size).into());
+    }
+    let mut text = Vec::new();
+    entry.copy_content(package, &mut text)?;
+    let text = str::from_utf8(&text)
+        .map_err(|err| ManifestError::Invalid(format!("it is not UTF-8 text: {err}")))?;
+    Ok(Manifest::parse(text)?)
+}
+
+impl Entry {
+    fn check(zipped: OwnedZipFileEntry) -> Result<Entry, PackageError> {
+        const FILE_TYPE: u32 = 0o170_000;
+        const NO_TYPE: u32 = 0;
+        const FILE: u32 = 0o100_000;
+        const FOLDER: u32 = 0o040_000;
+
+        let name = check_name(zipped.name_raw())?.to_owned();
+        // Where Unix has the mode of a file. Other systems leave it empty.
+        let mode = zipped.external_attributes() >> 16;
+        if !matches!(mode & FILE_TYPE, NO_TYPE | FILE | FOLDER) {
+            return Err(PackageError::SpecialFile(name));
+        }
+        if zipped.encrypted() {
+            return Err(PackageError::Encrypted(name));
+        }
+        if !matches!(
+            zipped.compression(),
+            CompressionMethod::Stored | CompressionMethod::Deflated
+        ) {
+            return Err(PackageError::Compression(name));
+        }
+        Ok(Entry { name, zipped })
+    }
+
+    fn is_folder(&self) -> bool {
+        self.name.ends_with('/')
+    }
+
+    fn is_content_of(&self, path: &Path) -> io::Result<bool> {
+        let found = fs::metadata(path)?;
+        if !found.is_file() || found.len() != self.zipped.size() {
+            return Ok(false);
+        }
+        let mut content = CrcReader::new(File::open(path)?);
+        io::copy(&mut content, &mut io::sink())?;
+        Ok(content.crc().sum() == self.zipped.crc32())
+    }
+
+    /// Writes what the file holds, and stops as soon as that is not what the package says.
+    fn copy_content(&self, package: &[u8], to: &mut impl Write) -> Result<(), PackageError> {
+        let damaged_file = |problem: &dyn Display| {
+            PackageError::Damaged(format!("{:?} can't be unpacked: {problem}", self.name))
+        };
+        let mut package = Cursor::new(package);
+        let mut content = self
+            .zipped
+            .as_ref()
+            .with_reader(&mut package, ZipReadOptions::new())
+            .map_err(|err| damaged_file(&err))?;
+        let mut buffer = [0; 16 * 1024];
+        let mut copied = 0;
+        loop {
+            // It reads from memory, so an error is about the package and not about a disk.
+            let count = content
+                .read(&mut buffer)
+                .map_err(|err| damaged_file(&err))?;
+            copied += count as u64;
+            let is_end = count == 0;
+            if copied > self.zipped.size() || (is_end && copied < self.zipped.size()) {
+                return Err(damaged_file(&"it has another size than the package says"));
+            }
+            if is_end {
+                return Ok(());
+            }
+            to.write_all(&buffer[..count])
+                .map_err(PackageError::Unpack)?;
+        }
+    }
+}
+
+/// The name, when it is one that every system can hold and that stays inside the package.
+fn check_name(name: &[u8]) -> Result<&str, PackageError> {
+    let problem = match str::from_utf8(name) {
+        Ok(name) => match name_problem(name) {
+            None => return Ok(name),
+            Some(problem) => problem,
+        },
+        Err(_) => NOT_ASCII,
+    };
+    let name = String::from_utf8_lossy(name);
+    Err(PackageError::Name {
+        name: name.chars().take(MAX_NAME_LENGTH).collect(),
+        problem,
+    })
+}
+
+const NOT_ASCII: &str = "and only letters without accents, digits and common signs work everywhere";
+
+fn name_problem(name: &str) -> Option<&'static str> {
+    if name.len() > MAX_NAME_LENGTH {
+        return Some("which is too long");
+    }
+    if name.contains('\\') {
+        return Some(r"which has a \ and not a / between its folders");
+    }
+    if !name.is_ascii() {
+        return Some(NOT_ASCII);
+    }
+    if name.contains(|sign: char| sign.is_ascii_control() || r#"<>:"|?*"#.contains(sign)) {
+        return Some("which has a character that Windows doesn't allow");
+    }
+    // A folder has a `/` at its end.
+    name.strip_suffix('/')
+        .unwrap_or(name)
+        .split('/')
+        .find_map(|part| match part {
+            "" => Some("which starts with a / or has an empty part"),
+            "." | ".." => Some("which leads to another folder"),
+            _ if part.ends_with(['.', ' ']) => {
+                Some("which has a dot or a space at an end where Windows drops it")
+            }
+            _ => {
+                let device = part.split('.').next().unwrap_or(part).trim_end();
+                is_windows_device(&device.to_ascii_lowercase())
+                    .then_some("which is the name of a device on Windows")
+            }
+        })
+}
+
+fn damaged(err: ZipError) -> PackageError {
+    PackageError::Damaged(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_package::*;
+
+    fn refusal(entries: &[TestEntry]) -> PackageError {
+        refusal_of(package(entries))
+    }
+
+    fn refusal_of(bytes: Vec<u8>) -> PackageError {
+        match Package::from_bytes(bytes) {
+            Ok(_) => panic!("the package is accepted"),
+            Err(err) => err,
+        }
+    }
+
+    fn assert_accepted(entries: &[TestEntry]) {
+        if let Err(err) = Package::from_bytes(package(entries)) {
+            panic!("{err}");
+        }
+    }
+
+    #[test]
+    fn a_package_has_a_manifest_and_a_hash() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("jingles.slplugin");
+        let entries = [
+            stored_file("manifest.toml", WINDOW_MANIFEST),
+            stored_file("logic.wasm", "the logic"),
+            stored_file("ui/index.js", "the window"),
+        ];
+        fs::write(&path, package(&entries)).unwrap();
+
+        let package = Package::read(&path).unwrap();
+
+        assert_eq!(package.manifest().id.as_str(), "com.alice.jingles");
+        assert_eq!(package.manifest().kind, Kind::Window);
+        assert_eq!(
+            package.sha256(),
+            "188addd071ab7f4dd00992e935343b769a31e1f0442f206bede4cb49cd43a648"
+        );
+    }
+
+    #[test]
+    fn a_headless_module_needs_no_ui() {
+        assert_accepted(&headless_module());
+    }
+
+    #[test]
+    fn files_that_mean_nothing_to_the_app_are_fine() {
+        for name in [
+            "LICENSE",
+            "signature.minisig",
+            "docs/read me.md",
+            "ui/a+b (2) @x~1.js",
+        ] {
+            assert_accepted(&window_module_with(file(name, "text")));
+        }
+    }
+
+    #[test]
+    fn a_name_that_leaves_the_package_is_refused() {
+        for name in [
+            "..",
+            "../evil.js",
+            "ui/../../evil.js",
+            "ui/../evil.js",
+            "ui/..",
+            "../",
+            "./evil.js",
+            "ui/./evil.js",
+            "/etc/passwd",
+            "/",
+            "//server/share/evil.js",
+            "C:/evil.js",
+            "C:evil.js",
+            "ui/C:/evil.js",
+            r"..\evil.js",
+            r"ui\evil.js",
+            r"C:\evil.js",
+            r"\evil.js",
+            r"\\server\share\evil.js",
+            r"\\?\C:\evil.js",
+            r"\\.\COM1",
+            "//?/C:/evil.js",
+        ] {
+            assert_name_refused(name);
+        }
+    }
+
+    #[test]
+    fn a_name_that_windows_cant_hold_is_refused() {
+        for name in [
+            "",
+            "ui//index.js",
+            "ui/index.js//",
+            "ui/index.js.",
+            "ui/index.js ",
+            "ui/folder./index.js",
+            "ui/folder /index.js",
+            "ui/...",
+            "ui/index.js:stream",
+            "ui/a<b",
+            "ui/a>b",
+            "ui/a\"b",
+            "ui/a|b",
+            "ui/a?b",
+            "ui/a*b",
+            "ui/a\nb",
+            "ui/a\0b",
+            "ui/a\u{7f}b",
+            "ui/con",
+            "ui/CON",
+            "ui/Aux.js",
+            "ui/nul.tar.gz",
+            "ui/prn .js",
+            "ui/com1/index.js",
+            "ui/LPT9.js",
+            "ui/lpt0/",
+        ] {
+            assert_name_refused(name);
+        }
+        for name in ["ui/console.js", "ui/com10.js", "ui/.nul", "ui/com.js"] {
+            assert_accepted(&window_module_with(file(name, "text")));
+        }
+    }
+
+    /// Windows, macOS and Linux each have their own idea of which of these are the same.
+    #[test]
+    fn a_name_outside_ascii_is_refused() {
+        for name in ["ui/één.js", "ui/e\u{301}en.js", "ui/ſ.js", "ui/com¹.js"] {
+            assert_name_refused(name);
+        }
+        let not_utf8 = refusal(&window_module_with(file(b"ui/\x82\xff.js", "text")));
+        assert!(matches!(not_utf8, PackageError::Name { .. }), "{not_utf8}");
+    }
+
+    #[test]
+    fn a_name_has_a_maximum_length() {
+        let of_length = |length: usize| "ui/".to_owned() + &"a/".repeat((length - 3) / 2);
+
+        assert_accepted(&window_module_with(folder(&of_length(255))));
+        for length in [257, 60_001] {
+            let name = of_length(length);
+            let err = refusal(&window_module_with(folder(&name)));
+
+            assert!(matches!(err, PackageError::Name { .. }), "{err}");
+            assert!(err.to_string().len() < 500, "{err}");
+        }
+    }
+
+    fn assert_name_refused(name: &str) {
+        let err = refusal(&window_module_with(file(name, "text")));
+        match &err {
+            PackageError::Name { name: refused, .. } => assert_eq!(refused, name),
+            _ => panic!("{name:?}: {err}"),
+        }
+    }
+
+    #[test]
+    fn a_link_or_another_special_file_is_refused() {
+        const LINK: u32 = 0o120_777;
+        const PIPE: u32 = 0o010_644;
+        const CHARACTER_DEVICE: u32 = 0o020_644;
+        const BLOCK_DEVICE: u32 = 0o060_644;
+        const SOCKET: u32 = 0o140_644;
+
+        for mode in [LINK, PIPE, CHARACTER_DEVICE, BLOCK_DEVICE, SOCKET] {
+            for name in ["ui/evil", "logic.wasm", "ui/evil/"] {
+                let err = refusal(&window_module_with(file(name, "/etc").with_mode(mode)));
+
+                assert!(
+                    matches!(&err, PackageError::SpecialFile(refused) if refused == name),
+                    "{mode:o}: {err}"
+                );
+            }
+        }
+        // Many tools give no type at all.
+        assert_accepted(&window_module_with(file("ui/a.js", "a").with_mode(0)));
+    }
+
+    #[test]
+    fn the_same_file_twice_is_refused() {
+        for name in ["manifest.toml", "ui/index.js", "ui/"] {
+            let mut entries = window_module();
+            entries.push(file(name, "another"));
+            let err = refusal(&entries);
+
+            assert!(
+                matches!(&err, PackageError::Twice(twice) if twice == name),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_that_are_one_on_windows_are_refused() {
+        for (name, other) in [
+            ("ui/Index.js", "ui/index.js"),
+            ("UI/other.js", "ui/"),
+            ("ui/Assets/other.svg", "ui/assets/"),
+            ("Logic.wasm", "logic.wasm"),
+            // A file and a folder.
+            ("ui/index.js/other.js", "ui/index.js"),
+            ("ui/assets", "ui/assets/"),
+        ] {
+            let err = refusal(&window_module_with(file(name, "text")));
+
+            assert!(
+                matches!(&err, PackageError::SameName(first, _) if first == other),
+                "{name}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_package_has_a_maximum_number_of_files_and_folders() {
+        let with_paths = |count: usize| {
+            let mut entries = headless_module();
+            entries.extend((entries.len()..count).map(|i| stored_file(format!("{i}"), "")));
+            entries
+        };
+
+        assert_accepted(&with_paths(5_000));
+        assert_too_many(&with_paths(5_001));
+    }
+
+    /// One entry can make as many folders as fit in its name.
+    #[test]
+    fn the_folders_around_a_file_count_too() {
+        let with_folders = |count: usize| {
+            let mut entries = headless_module();
+            let folders = count - entries.len();
+            entries.extend((0..folders / 100).map(|i| folder(&format!("{i}/{}", "a/".repeat(99)))));
+            entries
+        };
+
+        assert_accepted(&with_folders(4_902));
+        assert_too_many(&with_folders(5_002));
+    }
+
+    fn assert_too_many(entries: &[TestEntry]) {
+        let err = refusal(entries);
+
+        assert!(matches!(err, PackageError::TooManyEntries), "{err}");
+    }
+
+    #[test]
+    fn a_package_that_unpacks_to_more_than_200_mb_is_refused() {
+        const LIMIT: u32 = 200 * 1024 * 1024;
+        let rest: u32 = window_module().iter().map(TestEntry::size).sum();
+
+        assert_accepted(&window_module_with(
+            file("ui/big", "").with_size(LIMIT - rest),
+        ));
+        for size in [LIMIT - rest + 1, u32::MAX] {
+            let err = refusal(&window_module_with(file("ui/big", "").with_size(size)));
+
+            assert!(matches!(err, PackageError::TooLarge), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_more_than_200_mb_is_refused() {
+        let Err(err) = Package::from_reader(io::repeat(0)) else {
+            panic!("an endless file is accepted");
+        };
+
+        assert!(matches!(err, PackageError::TooLarge), "{err}");
+    }
+
+    /// A small package can point at the same compressed bytes from every one of its entries.
+    #[test]
+    fn entries_that_share_their_content_are_refused() {
+        let first = stored_file("ui/0", "a".repeat(10_000));
+        let sharing = |i| {
+            let other = first.clone().renamed(format!("ui/{i}"));
+            other.with_content_of_the_first()
+        };
+        let mut entries = vec![first.clone()];
+        entries.extend((1..100).map(sharing));
+        entries.extend(window_module());
+
+        let err = refusal(&entries);
+
+        assert!(matches!(err, PackageError::Damaged(_)), "{err}");
+    }
+
+    #[test]
+    fn an_encrypted_file_is_refused() {
+        let err = refusal(&window_module_with(
+            file("ui/secret.js", "text").encrypted(),
+        ));
+
+        assert!(
+            matches!(&err, PackageError::Encrypted(name) if name == "ui/secret.js"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_deflated_is_refused() {
+        const LZMA: u16 = 14;
+        const ZSTD: u16 = 93;
+
+        for method in [LZMA, ZSTD, u16::MAX] {
+            let err = refusal(&window_module_with(
+                file("ui/a.js", "text").with_method(method),
+            ));
+
+            assert!(
+                matches!(&err, PackageError::Compression(name) if name == "ui/a.js"),
+                "{err}"
+            );
+        }
+        assert_accepted(&window_module_with(stored_file("ui/a.js", "text")));
+    }
+
+    #[test]
+    fn a_package_without_a_manifest_is_refused() {
+        let in_a_folder: Vec<_> = window_module()
+            .into_iter()
+            .map(|entry| entry.inside("jingles/"))
+            .collect();
+        let as_a_folder = [folder("manifest.toml/"), file("logic.wasm", "the logic")];
+        let in_capitals = [
+            file("Manifest.toml", HEADLESS_MANIFEST),
+            file("logic.wasm", ""),
+        ];
+        for entries in [
+            &[][..],
+            &window_module()[1..],
+            &in_a_folder,
+            &as_a_folder,
+            &in_capitals,
+        ] {
+            let err = refusal(entries);
+
+            assert!(
+                matches!(err, PackageError::Missing("manifest.toml")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manifest_that_is_too_large_is_refused() {
+        let too_large = WINDOW_MANIFEST.to_owned() + &" ".repeat(MAX_MANIFEST_BYTES);
+        let err = refusal(&window_module_with(file("manifest.toml", &too_large)));
+
+        assert!(
+            matches!(err, PackageError::Manifest(ManifestError::TooLarge(size)) if size == too_large.len()),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_manifest_that_holds_more_than_it_says_is_refused() {
+        let endless = file("manifest.toml", " ".repeat(10_000_000)).with_size(100);
+        let err = refusal(&window_module_with(endless));
+
+        assert!(matches!(err, PackageError::Damaged(_)), "{err}");
+    }
+
+    #[test]
+    fn a_bad_manifest_is_refused_with_what_is_wrong() {
+        for (manifest, expected) in [
+            (WINDOW_MANIFEST.replace("1.2.0", "1.2"), "line 4, `version`"),
+            (
+                WINDOW_MANIFEST.replace("^1.0.0", "^9.0.0"),
+                "needs host API ^9.0.0",
+            ),
+            (String::new(), "hostApi"),
+        ] {
+            let err = refusal(&window_module_with(file("manifest.toml", manifest)));
+
+            assert!(matches!(err, PackageError::Manifest(_)), "{err}");
+            assert!(
+                err.to_string().starts_with("manifest.toml is refused: "),
+                "{err}"
+            );
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        let err = refusal(&window_module_with(file("manifest.toml", b"id = \"\xff\"")));
+        assert!(matches!(err, PackageError::Manifest(_)), "{err}");
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn a_package_without_logic_is_refused() {
+        let entries = [
+            file("manifest.toml", HEADLESS_MANIFEST),
+            file("ui/logic.wasm", ""),
+        ];
+        let err = refusal(&entries);
+
+        assert!(matches!(err, PackageError::Missing("logic.wasm")), "{err}");
+    }
+
+    #[test]
+    fn a_window_module_without_ui_is_refused() {
+        let without_ui = &window_module()[..2];
+        let with_an_empty_one = &window_module()[..3];
+        for entries in [without_ui, with_an_empty_one] {
+            let err = refusal(entries);
+
+            assert!(matches!(err, PackageError::Missing("ui/")), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_package_is_refused() {
+        for bytes in [
+            &b""[..],
+            b"PK",
+            b"id = \"com.alice.jingles\"",
+            &[0; 100_000],
+        ] {
+            let err = refusal_of(bytes.to_vec());
+
+            assert!(matches!(err, PackageError::Damaged(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_not_a_file_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        for path in [folder.path(), &folder.path().join("gone.slplugin")] {
+            assert!(matches!(Package::read(path), Err(PackageError::Read(_))));
+        }
+    }
+}

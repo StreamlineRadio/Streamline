@@ -23,6 +23,9 @@ export interface ItemPage {
 /** The id of the fixed list with every item. */
 export const ALL_MEDIA = 'all-media';
 
+/** The key of the window setting that gives the rows one line each. */
+export const COMPACT_VIEW = 'compactView';
+
 /** What "Sort all" sorts by. */
 export type SortField =
 	'title' | 'artist' | 'album' | 'length' | 'fileName' | 'dateAddedToList' | 'dateAddedToLibrary';

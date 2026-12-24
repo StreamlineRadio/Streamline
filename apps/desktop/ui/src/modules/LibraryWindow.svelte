@@ -1,6 +1,7 @@
 <script lang="ts">
 	import {
 		ALL_MEDIA,
+		COMPACT_VIEW,
 		LIBRARY_INSTANCE,
 		LIBRARY_INTERFACE,
 		Library,
@@ -95,6 +96,7 @@
 	const askBeforeRemoving = $derived(
 		store.state('host', 'streamline:settings@1')?.[ASK_BEFORE_REMOVING] !== false
 	);
+	const compact = $derived(saves.settingValue(COMPACT_VIEW) === true);
 </script>
 
 <Library
@@ -107,5 +109,6 @@
 	{startFolderId}
 	{dragOver}
 	{inFocus}
+	{compact}
 	{host}
 />

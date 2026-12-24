@@ -17,6 +17,7 @@ const {
 	storeAck,
 	settingsSet,
 	libraryPage,
+	libraryCheck,
 	layoutUpdateInstance,
 	windowDefaults,
 	deckSeek,
@@ -35,6 +36,7 @@ const {
 	storeAck: vi.fn(),
 	settingsSet: vi.fn(),
 	libraryPage: vi.fn(),
+	libraryCheck: vi.fn(async () => null),
 	layoutUpdateInstance: vi.fn(async () => null),
 	windowDefaults: vi.fn(async () => ({})),
 	deckSeek: vi.fn(),
@@ -56,6 +58,7 @@ vi.mock('./lib/bindings', () => ({
 		storeAck,
 		settingsSet,
 		libraryPage,
+		libraryCheck,
 		layoutUpdateInstance,
 		windowDefaults,
 		deckSeek
@@ -456,6 +459,103 @@ describe('App', () => {
 		expect(settingsSet).toHaveBeenLastCalledWith('library.checkAllMediaAtStart', true);
 		await vi.waitFor(() => expect(setting).not.toBeChecked());
 		expect(await screen.findByText("Couldn't save the setting. Try again.")).toBeInTheDocument();
+	});
+
+	describe('"Compact view" of the library windows', () => {
+		const songs = {
+			items: [
+				{
+					entryId: 1,
+					songId: 'song-1',
+					title: 'Help!',
+					artist: 'The Beatles',
+					album: 'Help!',
+					durationSec: 141,
+					path: '/music/1.mp3',
+					missing: false
+				}
+			],
+			total: 1
+		};
+		const libraryLayout = {
+			...deckLayout,
+			instances: [
+				{ ...deckLayout.instances[0], moduleId: 'library', title: '' },
+				{
+					...deckLayout.instances[0],
+					id: 'library-b',
+					moduleId: 'library',
+					title: '2',
+					x: 400
+				}
+			]
+		};
+		const rowOf = (windowName: string) =>
+			within(screen.getByRole('region', { name: windowName }))
+				.getByRole('button', { name: /Help!/ })
+				.closest('li')!;
+		const openSettings = async (windowName: string) => {
+			await fireEvent.click(
+				within(screen.getByRole('region', { name: windowName })).getByRole('button', {
+					name: 'Settings'
+				})
+			);
+			return screen.findByRole('switch', { name: 'Compact view' });
+		};
+
+		beforeEach(() => {
+			libraryPage.mockResolvedValue(songs);
+			layoutActive.mockResolvedValue(libraryLayout);
+		});
+
+		afterEach(() => {
+			windowDefaults.mockResolvedValue({});
+		});
+
+		it('is off in a window that has no value of its own and no default: rows of 44 px', async () => {
+			render(App);
+			await screen.findByRole('region', { name: 'Library' });
+
+			const setting = await openSettings('Library');
+
+			expect(setting).not.toBeChecked();
+			await vi.waitFor(() => expect(rowOf('Library')).toHaveStyle({ height: '44px' }));
+		});
+
+		it('makes the rows of that window 24 px, and saves the value with the window, and not for the other window', async () => {
+			render(App);
+			await screen.findByRole('region', { name: 'Library: 2' });
+			const setting = await openSettings('Library');
+
+			await fireEvent.click(setting);
+
+			await vi.waitFor(() => expect(setting).toBeChecked());
+			expect(layoutUpdateInstance).toHaveBeenLastCalledWith('deck-a', {
+				settingsJson: JSON.stringify({ compactView: true })
+			});
+			await vi.waitFor(() => expect(rowOf('Library')).toHaveStyle({ height: '24px' }));
+			expect(rowOf('Library: 2')).toHaveStyle({ height: '44px' });
+		});
+
+		it('follows the default of the library windows, and a window with a value of its own keeps it', async () => {
+			windowDefaults.mockResolvedValue({ library: JSON.stringify({ compactView: true }) });
+			layoutActive.mockResolvedValue({
+				...libraryLayout,
+				instances: [
+					libraryLayout.instances[0],
+					{
+						...libraryLayout.instances[1],
+						settingsJson: JSON.stringify({ compactView: false })
+					}
+				]
+			});
+			render(App);
+			await screen.findByRole('region', { name: 'Library: 2' });
+
+			await vi.waitFor(() => expect(rowOf('Library')).toHaveStyle({ height: '24px' }));
+			expect(rowOf('Library: 2')).toHaveStyle({ height: '44px' });
+			expect(await openSettings('Library')).toBeChecked();
+		});
 	});
 
 	describe('the logo in the background', () => {

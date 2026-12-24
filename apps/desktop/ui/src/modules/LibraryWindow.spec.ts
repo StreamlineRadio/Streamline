@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LiveValue, ModuleInstance, StoreMessage } from '../lib/bindings';
@@ -130,9 +130,11 @@ const libraryWindow = (settingsJson = '{}'): ModuleInstance => ({
 });
 
 /** Renders the window as the window manager does, with the saves it hands over. */
-function renderWindow(store: HostStore, settingsJson = '{}') {
+function renderWindow(store: HostStore, settingsJson = '{}', compactView?: boolean) {
 	const saves = {
-		settingValue: vi.fn<WindowSaves['settingValue']>(() => undefined),
+		settingValue: vi.fn<WindowSaves['settingValue']>((key) =>
+			key === 'compactView' ? compactView : undefined
+		),
 		saveSettings: vi.fn<WindowSaves['saveSettings']>(async () => {}),
 		saveSingletonSetting: vi.fn<WindowSaves['saveSingletonSetting']>(async () => {})
 	};
@@ -193,6 +195,19 @@ describe('LibraryWindow', () => {
 		expect(await screen.findByRole('button', { name: /So What/ })).toHaveTextContent('Miles Davis');
 
 		expect(commands.libraryPage).toHaveBeenCalledExactlyOnceWith('all-media', '', 0);
+	});
+
+	it('draws rows of 44 px with two lines, and rows of 24 px with one line when the window has the compact view', async () => {
+		const normal = renderWindow((await connectedStore()).store);
+		const normalRow = (await screen.findByRole('button', { name: /So What/ })).closest('li')!;
+		expect(normalRow).toHaveStyle({ top: `${ROW_HEIGHT}px`, height: `${ROW_HEIGHT}px` });
+		expect(normal.settingValue).toHaveBeenCalledWith('compactView');
+		cleanup();
+
+		renderWindow((await connectedStore()).store, '{}', true);
+		const compactRow = (await screen.findByRole('button', { name: /So What/ })).closest('li')!;
+
+		expect(compactRow).toHaveStyle({ top: '24px', height: '24px' });
 	});
 
 	it('lists again when the host says the library changed, and not for every store message', async () => {

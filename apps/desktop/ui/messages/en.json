@@ -60,5 +60,6 @@
 	"window_settings_use_for_all": "Use for all windows",
 	"window_settings_save_failed": "Couldn't save the setting. Try again.",
 	"library_ask_before_removing_from_folder": "Ask before removing from a folder",
-	"library_check_all_media_at_start": "Check all media when Streamline starts"
+	"library_check_all_media_at_start": "Check all media when Streamline starts",
+	"library_compact_view": "Compact view"
 }

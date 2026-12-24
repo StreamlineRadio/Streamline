@@ -58,12 +58,15 @@ export const commands = {
 	 * that the server refuses for good (a wrong password, a forbidden source, no such mount) stops
 	 * its encoder and is gone.
 	 * 
-	 * `password` is one the user entered for this run. It is never stored: a reconnect and a restart
-	 * of the running encoder use it again, and it is gone when the encoder stops. Without it the
-	 * stream reads the stored one. When there is none either, the encoder stops and the answer is
-	 * `noPassword`: ask the user, and start with what they enter.
+	 * `entered` is what the user entered for this start. A reconnect and a restart of the running
+	 * encoder use it again, and it goes when the encoder stops or another password is saved. Without
+	 * it the stream reads the stored password. When that gives none, the encoder stops and the answer
+	 * is `noPassword`: ask the user, and start with what they enter.
+	 * 
+	 * Returns whether the encoder started. It did not when it was stopped while the keychain waited
+	 * on its unlock prompt.
 	 */
-	encoderStart: (config: StreamConfig_Deserialize, password: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_start", { config, password }, options),
+	encoderStart: (config: StreamConfig_Deserialize, entered: EnteredPassword | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("encoder_start", { config, entered }, options),
 	/** Stops the stream and the encoder. An id that isn't running is left alone. */
 	encoderStop: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<void>("encoder_stop", { encoderId }, options),
 	layoutList: (options?: InvokeOptions) => __TAURI_INVOKE<LayoutSummary[]>("layout_list", undefined, options),
@@ -237,7 +240,8 @@ export const commands = {
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
 	 * then store again. On `keychainLocked` the password is in memory only, like after
 	 * `secret_keep_in_memory`, and the same toast says so. The keychain's own older copy stays, so
-	 * a locked keychain isn't asked to unlock again.
+	 * a locked keychain isn't asked to unlock again. A restart of an encoder that runs on a password
+	 * the user entered at its start uses the stored one from then on.
 	 */
 	secretStore: (secretRef: string, password: string, options?: InvokeOptions) => __TAURI_INVOKE<SecretStorage>("secret_store", { secretRef, password }, options),
 	/** The user's answer when there's no keychain. The settings show it as `secrets.fileFallback`. */
@@ -415,8 +419,8 @@ export type EncoderError =
 /**  The app is quitting. */
 { kind: "quitting" } | 
 /**
- *  No password is stored for the stream, or the entered one is empty or too long. Ask the user
- *  for one, and start with it.
+ *  The stream has no password: none is stored, the keychain doesn't give it, or the entered one
+ *  is empty or too long. Ask the user for one, and start with it.
  */
 { kind: "noPassword" } | 
 /**  `max` encoders already run, and the config starts another. */
@@ -427,7 +431,7 @@ export type EncoderFailure =
 "auth" | "forbidden" | "mountNotFound" | "mountInUse" | "serverFull" | "network" | 
 /**  The server's certificate could not be verified. */
 "certificate" | "tls" | "protocol" | 
-/**  No password is stored for the stream, and none was entered. */
+/**  None is stored or the keychain doesn't give it, and none was entered. */
 "noPassword" | 
 /**  The MP3 encoder failed. */
 "codec";
@@ -514,6 +518,13 @@ export type EncoderStatusView_Serialize = {
 	/**  Encoded bytes the stream fell too far behind to send. */
 	dropoutsNet: number,
 	bufferedSeconds: number,
+};
+
+/**  What the user entered at a start that found no password. */
+export type EnteredPassword = {
+	password: string,
+	/**  Whether the next starts of this encoder use it too, until the app quits. */
+	remember: boolean,
 };
 
 export type FailedDelete = {

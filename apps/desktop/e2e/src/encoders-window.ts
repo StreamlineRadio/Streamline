@@ -31,7 +31,9 @@ const MEASURE = `
 		found['card ' + card.dataset.encoderId] = rectOf(card);
 		walkChildren('card ' + card.dataset.encoderId, card);
 	}
-	const dialog = scope.querySelector('[role="dialog"]');
+	const dialog = document.querySelector(
+		(arguments[0] ? '[data-dialog-of="' + arguments[0] + '"] ' : '') + '[role="dialog"]'
+	);
 	if (dialog) walkChildren('dialog', dialog);
 	return found;
 `;
@@ -51,7 +53,7 @@ export const moved = (before: Rects, after: Rects): string[] =>
 	});
 
 /**
- * Where every part of the encoders window, and of a dialog over it, is. With several Encoders
+ * Where every part of the encoders window, and of its dialog, is. With several Encoders
  * windows, say which one by its `data-window-id`.
  */
 export const measure = (app: RunningApp, windowId?: string): Promise<Rects> =>

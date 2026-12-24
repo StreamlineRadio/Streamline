@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
+import { dialogsArePlaced } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { silentWav, taggedSilentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
@@ -229,6 +230,8 @@ describe('the library in the app', () => {
 		);
 
 	const clickText = async (selector: string, text: string) => {
+		await waitUntil(`${text} in ${selector}`, () => middleOfText(selector, text));
+		await dialogsArePlaced(app.ui);
 		const middle = await waitUntil(`${text} in ${selector}`, () => middleOfText(selector, text));
 		await app.ui.clickAt(middle);
 	};
@@ -1179,13 +1182,14 @@ describe('the library in the app', () => {
 		await clickText('[role="menuitem"]', 'Remove from the library');
 		await waitUntil('the question', async () => (await texts('[role="dialog"]')).length > 0);
 		assert.match((await texts('[role="dialog"]'))[0], /The files stay on your disk\./);
-		assert.equal(await selectedRing(), inFocus);
+		await waitForOtherRing(inFocus);
 		await clickText('[role="dialog"] button', 'Cancel');
 
 		await waitUntil(
 			'the question to go',
 			async () => (await texts('[role="dialog"]')).length === 0
 		);
+		await waitForRing(inFocus);
 		assert.equal((await page('', 0)).total, total);
 		assert.deepEqual(await places(), before);
 
@@ -1559,8 +1563,9 @@ describe('the library in the app', () => {
 		};
 
 		/** Where the name box and the buttons of the dialog are: the error under the name must not move them. */
-		const dialogPlaces = () =>
-			app.ui.executeScript<Record<string, Place>>(
+		const dialogPlaces = async () => {
+			await dialogsArePlaced(app.ui);
+			return app.ui.executeScript<Record<string, Place>>(
 				`const place = (element) => {
 					const { x, y, width, height } = element.getBoundingClientRect();
 					return { x, y, width, height };
@@ -1576,6 +1581,7 @@ describe('the library in the app', () => {
 				};`,
 				DIALOG
 			);
+		};
 
 		const isHighlighted = (libraryWindow: string, name: string) =>
 			app.ui.executeScript<boolean>(

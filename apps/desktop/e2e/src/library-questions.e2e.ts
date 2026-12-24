@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { dialogsArePlaced } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
@@ -65,6 +66,8 @@ for (const language of LANGUAGES) {
 			);
 
 		const clickText = async (selector: string, text: string) => {
+			await waitUntil(`${text} in ${selector}`, () => middleOfText(selector, text));
+			await dialogsArePlaced(app.ui);
 			const middle = await waitUntil(`${text} in ${selector}`, () => middleOfText(selector, text));
 			await app.ui.clickAt(middle);
 		};

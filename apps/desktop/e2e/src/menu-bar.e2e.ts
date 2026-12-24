@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { dialogsOf } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { waitUntil } from './wait.ts';
 
@@ -500,32 +501,83 @@ describe('the menu bar of the real app', () => {
 		});
 	});
 
-	describe('under a dialog of a module', () => {
-		const ADD_ENCODER = '[title="Add encoder"]';
-		const DIALOG = '[role="dialog"]';
+	const middleOf = (selector: string) =>
+		run<{ x: number; y: number }>(
+			`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
+			return { x: x + width / 2, y: y + height / 2 };`,
+			selector
+		);
+
+	describe('next to a dialog of a module window', () => {
+		const NAME = `${dialogsOf('encoders')} input`;
 
 		const dialogIsOpen = () =>
-			run<boolean>(`return document.querySelector(arguments[0]) !== null;`, DIALOG);
-
-		const openTheDialog = async () => {
-			await run(`document.querySelector(arguments[0]).click(); return null;`, ADD_ENCODER);
-			await waitUntil('the dialog', dialogIsOpen);
-		};
-
-		const centreOfTitle = () =>
-			run<{ x: number; y: number }>(
-				`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
-				return { x: x + width / 2, y: y + height / 2 };`,
-				TITLE.view
-			);
+			run<boolean>(`return document.querySelector(arguments[0]) !== null;`, NAME);
 
 		before(async () => {
 			await showWindows(windowInstance('encoders', 20, 40));
+			await run(`document.querySelector('[title="Add encoder"]').click(); return null;`);
+			await waitUntil('the dialog', dialogIsOpen);
+			await app.ui.type(NAME, 'Draft');
 		});
 
-		it('is covered by the backdrop of the dialog, and does not answer a click or a key', async () => {
-			await openTheDialog();
-			await app.ui.type(`${DIALOG} input`, 'Draft');
+		it('opens its menus with the mouse, in front of the dialog, and leaves the dialog as it is', async () => {
+			await app.ui.clickAt(await middleOf(TITLE.view));
+
+			await waitUntil('the View menu', () => menuIsOpen('View'));
+			assert.equal(
+				await run<boolean>(
+					`const dialog = document.querySelector(arguments[1]).closest('[role="dialog"]');
+					const menu = document.querySelector(arguments[0]);
+					const { left, right, top, bottom } = menu.getBoundingClientRect();
+					const behind = dialog.getBoundingClientRect();
+					const x = (Math.max(left, behind.left) + Math.min(right, behind.right)) / 2;
+					const y = (Math.max(top, behind.top) + Math.min(bottom, behind.bottom)) / 2;
+					return menu.contains(document.elementFromPoint(x, y));`,
+					MENU,
+					NAME
+				),
+				true
+			);
+			assert.equal(
+				await run<string>(`return document.querySelector(arguments[0]).value;`, NAME),
+				'Draft'
+			);
+		});
+
+		it('closes its menu with Escape, and the dialog stays open until Escape is pressed in it', async () => {
+			await app.ui.press(KEYS.escape);
+			await waitUntil('the menu to close', noMenuIsOpen);
+			assert.equal(await dialogIsOpen(), true);
+
+			await run(`document.querySelector(arguments[0]).focus(); return null;`, NAME);
+			await app.ui.press(KEYS.escape);
+			await waitUntil('the dialog to close', async () => !(await dialogIsOpen()));
+		});
+	});
+
+	describe('under a question of the app itself', () => {
+		const QUESTION = '[data-modal] [role="dialog"]';
+
+		const questionIsOpen = () =>
+			run<boolean>(`return document.querySelector(arguments[0]) !== null;`, QUESTION);
+
+		const askToQuit = async () => {
+			await app.inspect.call('close_main_window');
+			await waitUntil('the question', questionIsOpen);
+		};
+
+		before(async () => {
+			await showWindows(windowInstance('encoders', 20, 40));
+			await app.inspect.call('set_on_air', { encoderId: 'main', onAir: true });
+		});
+
+		after(async () => {
+			await app.inspect.call('set_on_air', { encoderId: 'main', onAir: false });
+		});
+
+		it('is covered by the backdrop of the question, and does not answer a click or a key', async () => {
+			await askToQuit();
 
 			const coveredWhenNotInert = await run<boolean>(
 				`const bar = document.querySelector(arguments[0]);
@@ -537,7 +589,7 @@ describe('the menu bar of the real app', () => {
 				BAR,
 				TITLE.view
 			);
-			await app.ui.clickAt(await centreOfTitle());
+			await app.ui.clickAt(await middleOf(TITLE.view));
 			await run(`document.querySelector(arguments[0]).focus(); return null;`, TITLE.view);
 
 			assert.equal(coveredWhenNotInert, true);
@@ -547,16 +599,13 @@ describe('the menu bar of the real app', () => {
 			);
 			assert.equal(await hasFocus(TITLE.view), false);
 			assert.equal(await noMenuIsOpen(), true);
-			assert.equal(
-				await run<string>(`return document.querySelector(arguments[0]).value;`, `${DIALOG} input`),
-				'Draft'
-			);
+			assert.equal(await questionIsOpen(), true);
 		});
 
-		it('leaves Escape to the dialog, and works again when the dialog is gone', async () => {
-			await app.ui.typeInFocused(KEYS.escape);
+		it('leaves Escape to the question, and works again when that is gone', async () => {
+			await app.ui.press(KEYS.escape);
 
-			await waitUntil('the dialog to close', async () => !(await dialogIsOpen()));
+			await waitUntil('the question to close', async () => !(await questionIsOpen()));
 			assert.equal(await noMenuIsOpen(), true);
 			await app.ui.click(TITLE.view);
 			await waitUntil('the View menu', () => menuIsOpen('View'));
@@ -564,15 +613,15 @@ describe('the menu bar of the real app', () => {
 			await waitUntil('the menu to close', noMenuIsOpen);
 		});
 
-		it('closes an open menu when a dialog opens, and Escape then closes only the dialog', async () => {
+		it('closes an open menu when the question opens, and Escape then closes only the question', async () => {
 			await app.ui.click(TITLE.view);
 			await waitUntil('the View menu', () => menuIsOpen('View'));
 
-			await openTheDialog();
+			await askToQuit();
 			await waitUntil('the menu to close', noMenuIsOpen);
-			await app.ui.typeInFocused(KEYS.escape);
+			await app.ui.press(KEYS.escape);
 
-			await waitUntil('the dialog to close', async () => !(await dialogIsOpen()));
+			await waitUntil('the question to close', async () => !(await questionIsOpen()));
 			assert.equal(await noMenuIsOpen(), true);
 		});
 	});

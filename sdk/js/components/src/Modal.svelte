@@ -1,6 +1,12 @@
 <script lang="ts" module>
-	/** The open dialogs, the top one last. */
-	const openDialogs: HTMLElement[] = [];
+	import type { WindowDialogs } from './window-dialogs';
+
+	/** The open dialogs, the last one opened last. One without `windowDialogs` covers the page. */
+	const openDialogs: { element: HTMLElement; windowDialogs?: WindowDialogs }[] = [];
+
+	/** The top dialog of a window, or without one the top dialog of those that cover the page. */
+	const topDialog = (windowDialogs?: WindowDialogs) =>
+		openDialogs.filter((dialog) => dialog.windowDialogs === windowDialogs).at(-1)?.element;
 
 	const tabbableIn = (dialog: HTMLElement) =>
 		Array.from(
@@ -30,12 +36,13 @@
 </script>
 
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { tick, untrack, type Snippet } from 'svelte';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import { faXmark } from '@fortawesome/free-solid-svg-icons';
 	import type { IconDefinition } from '@fortawesome/fontawesome-svg-core';
 	import IconButton from './IconButton.svelte';
 	import { m } from './paraglide/messages.js';
+	import { getWindowDialogs } from './window-dialogs';
 
 	interface Props {
 		title: string;
@@ -53,30 +60,56 @@
 
 	// Read before the dialog or anything in it can take the focus.
 	const opener = document.activeElement;
-	let header: HTMLElement;
+	const windowDialogs = getWindowDialogs();
+	let header = $state<HTMLElement>();
 	let openDialog: HTMLElement | undefined;
+	// Moving an element takes the focus out of it, so the content comes after the move.
+	let hasContent = $state(!windowDialogs);
 
-	function holdFocus(dialog: HTMLElement) {
+	function open(dialog: HTMLElement) {
 		openDialog = dialog;
-		openDialogs.push(dialog);
-		// Content that has a better place for the focus may have put it there already.
-		if (!dialog.contains(document.activeElement)) {
-			const controls = tabbableIn(dialog);
-			(controls.find((control) => !header.contains(control)) ?? controls[0])?.focus();
-		}
+		openDialogs.push({ element: dialog, windowDialogs });
+		// What the layer reads must not open the dialog again when it changes.
+		const takeOut = untrack(() => windowDialogs?.open(dialog));
+		if (windowDialogs) void tick().then(() => (hasContent = true));
 		return () => {
-			openDialogs.splice(openDialogs.indexOf(dialog), 1);
+			openDialogs.splice(
+				openDialogs.findIndex(({ element }) => element === dialog),
+				1
+			);
 			const active = document.activeElement;
+			const hadFocus =
+				dialog.contains(active) ||
+				(active === document.body && (windowDialogs?.isInFocus() ?? true));
+			takeOut?.();
 			// The user has put the focus elsewhere by now.
-			if (active !== document.body && !dialog.contains(active)) return;
+			if (!hadFocus) return;
 			if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
-			if (document.activeElement === document.body) openDialogs.at(-1)?.focus();
+			if (document.activeElement === document.body) topDialog(windowDialogs)?.focus();
 		};
 	}
 
+	function takeFocus(content: HTMLElement) {
+		// A dialog that covers the page is in front of this one and keeps the focus.
+		if (windowDialogs && topDialog()) {
+			if (opener instanceof HTMLElement) opener.focus();
+			return;
+		}
+		// Content that has a better place for the focus may have put it there already.
+		if (content.contains(document.activeElement)) return;
+		const controls = tabbableIn(content);
+		(controls.find((control) => !header?.contains(control)) ?? controls[0])?.focus();
+	}
+
+	/** Only the top dialog answers, so stacked dialogs don't all close or share the focus. */
+	function hasKeys(dialog: HTMLElement) {
+		const coversPage = topDialog();
+		if (coversPage || !windowDialogs) return dialog === coversPage;
+		return dialog === topDialog(windowDialogs) && windowDialogs.isInFocus();
+	}
+
 	function handleWindowKeydown(event: KeyboardEvent) {
-		// Only the top-most modal answers, so stacked dialogs don't all close or share the focus.
-		if (!openDialog || openDialogs.at(-1) !== openDialog) return;
+		if (!openDialog || !hasKeys(openDialog)) return;
 		if (event.key === 'Escape') onClose();
 		// WebKitGTK names Shift+Tab `Unidentified`, so the key's place on the keyboard counts too.
 		if (event.key === 'Tab' || event.code === 'Tab') keepTabInside(event, openDialog);
@@ -85,57 +118,76 @@
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
-<!-- A press beside the dialog would take the focus out of it. -->
-<div
-	role="presentation"
-	class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
-	data-modal
-	onmousedown={(event) => {
-		if (event.target === event.currentTarget) event.preventDefault();
-	}}
->
+{#if windowDialogs}
+	<!-- The dialog itself moves out of here, so this holds its place in the window. -->
+	<div class="contents">{@render frame()}</div>
+{:else}
+	<!-- A press beside the dialog would take the focus out of it. -->
+	<div
+		role="presentation"
+		class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
+		data-modal
+		onmousedown={(event) => {
+			if (event.target === event.currentTarget) event.preventDefault();
+		}}
+	>
+		{@render frame()}
+	</div>
+{/if}
+
+{#snippet frame()}
 	<!-- The tabindex lets a press on a plain part of the dialog leave the focus in it. -->
 	<div
 		role="dialog"
-		aria-modal="true"
+		aria-modal={windowDialogs ? undefined : 'true'}
 		aria-labelledby={titleId}
 		tabindex="-1"
 		style:width
-		class="flex max-w-[92vw] flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl focus:outline-none"
-		{@attach holdFocus}
+		class={[
+			'flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl focus:outline-none',
+			windowDialogs ? 'max-h-[100cqh] max-w-[100cqw]' : 'max-w-[92vw]'
+		]}
+		{@attach open}
 	>
-		<div
-			bind:this={header}
-			class="flex items-center gap-3 border-b border-primary-800 bg-primary-900 px-3 py-2.5"
-		>
-			{#if icon}
+		{#if hasContent}
+			<div class="contents" {@attach takeFocus}>
 				<div
-					class="flex h-9 w-9 items-center justify-center rounded border border-primary-700 bg-primary-800 text-base text-secondary-400"
+					bind:this={header}
+					class="flex items-center gap-3 border-b border-primary-800 bg-primary-900 px-3 py-2.5"
+					data-drag-handle={windowDialogs ? '' : undefined}
 				>
-					<FontAwesomeIcon {icon} />
+					{#if icon}
+						<div
+							class="flex h-9 w-9 items-center justify-center rounded border border-primary-700 bg-primary-800 text-base text-secondary-400"
+						>
+							<FontAwesomeIcon {icon} />
+						</div>
+					{/if}
+					<div class="flex min-w-0 flex-1 flex-col leading-tight">
+						{#if eyebrow}
+							<span class="text-[0.55rem] font-bold tracking-[0.22em] text-primary-500 uppercase">
+								{eyebrow}
+							</span>
+						{/if}
+						<span id={titleId} class="truncate text-sm font-semibold text-primary-100">
+							{title}
+						</span>
+					</div>
+					<IconButton icon={faXmark} title={m.modal_close()} onclick={onClose} size="xs" />
 				</div>
-			{/if}
-			<div class="flex min-w-0 flex-1 flex-col leading-tight">
-				{#if eyebrow}
-					<span class="text-[0.55rem] font-bold tracking-[0.22em] text-primary-500 uppercase">
-						{eyebrow}
-					</span>
+
+				<div class="flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm">
+					{@render children()}
+				</div>
+
+				{#if actions}
+					<div
+						class="flex items-center justify-end gap-2 border-t border-primary-800 bg-primary-900 px-4 py-3"
+					>
+						{@render actions()}
+					</div>
 				{/if}
-				<span id={titleId} class="truncate text-sm font-semibold text-primary-100">{title}</span>
-			</div>
-			<IconButton icon={faXmark} title={m.modal_close()} onclick={onClose} size="xs" />
-		</div>
-
-		<div class="flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm">
-			{@render children()}
-		</div>
-
-		{#if actions}
-			<div
-				class="flex items-center justify-end gap-2 border-t border-primary-800 bg-primary-900 px-4 py-3"
-			>
-				{@render actions()}
 			</div>
 		{/if}
 	</div>
-</div>
+{/snippet}

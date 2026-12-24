@@ -6,6 +6,7 @@ import { after, afterEach, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
+import { dialogsArePlaced } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
@@ -207,6 +208,7 @@ describe('the defaults of the module windows and the values of their own, in the
 		const openDialog = async (windowSelector: string) => {
 			await app!.ui.click(`${windowSelector} button[title="${words.settings}"]`);
 			await waitUntil('the dialog', () => present(DIALOG));
+			await dialogsArePlaced(app!.ui);
 		};
 
 		const closeDialog = async () => {
@@ -269,6 +271,7 @@ describe('the defaults of the module windows and the values of their own, in the
 						height
 					)
 			);
+			await dialogsArePlaced(app!.ui);
 		};
 
 		before(async () => {

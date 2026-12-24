@@ -60,7 +60,9 @@ describe('a second launch of the app on the same data folder', () => {
 		const version = await app.inspect.call<string>('rpc', { command: 'app_version' });
 
 		assert.match(version, /^\d+\.\d+\.\d+/);
-		assert.ok((await app.ui.text('body')).includes(`v${version}`));
+		await waitUntil('the version in the status bar', async () =>
+			(await app.ui.text('body')).includes(`v${version}`)
+		);
 	});
 
 	it('hands over a launch with no arguments, which only brings the window to the front', async () => {

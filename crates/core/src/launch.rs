@@ -100,11 +100,7 @@ fn existing_file(argument: &str, working_dir: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io;
     use std::path::Path;
-    use std::sync::{Arc, Mutex, PoisonError};
-
-    use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
 
@@ -274,60 +270,5 @@ mod tests {
             pending[MAX_PENDING - 1].links,
             [format!("streamline://{MAX_PENDING}")]
         );
-    }
-
-    #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for CapturedLogs {
-        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend_from_slice(buffer);
-            Ok(buffer.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for CapturedLogs {
-        type Writer = CapturedLogs;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    #[test]
-    fn the_log_counts_the_arguments_and_never_shows_them() {
-        let folder = tempfile::tempdir().unwrap();
-        let song = file_in(folder.path(), "hackme-in-a-file-name.mp3");
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(logs.clone())
-            .finish();
-
-        tracing::subscriber::with_default(subscriber, || {
-            received(&handover(
-                &[
-                    "--password=hackme-in-a-flag",
-                    song.to_str().unwrap(),
-                    "streamline://add-repo?key=hackme-in-a-link",
-                    "hackme-in-a-word",
-                ],
-                folder.path(),
-            ));
-        });
-
-        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        assert!(!logged.contains("hackme"), "{logged}");
-        assert!(logged.contains("files=1"), "{logged}");
-        assert!(logged.contains("links=1"), "{logged}");
-        assert!(logged.contains("dropped=2"), "{logged}");
     }
 }

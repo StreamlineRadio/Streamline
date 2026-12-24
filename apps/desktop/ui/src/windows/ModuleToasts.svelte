@@ -78,6 +78,7 @@
 					durationMs={windowToast.lasting ? null : countdownMs(windowToast.kind)}
 					closeLabel={windowToast.lasting ? m.window_toast_hide() : undefined}
 					hold={paused}
+					renewed={windowToast.repeats}
 					onClose={() => (windowToast.lasting ? onfold(windowToast.id) : onclose(windowToast.id))}
 				/>
 			{/snippet}

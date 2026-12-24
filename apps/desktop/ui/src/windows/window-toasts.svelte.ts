@@ -5,6 +5,8 @@ export interface WindowToast extends Required<ModuleToast> {
 	id: number;
 	/** A toast that lasts, hidden by its X: it shows as an icon in the title bar and not in the window. */
 	folded: boolean;
+	/** How often the module said the same thing while this toast was open. Each starts the countdown again. */
+	repeats: number;
 }
 
 /** The toasts open in each module window, oldest first. */
@@ -21,12 +23,26 @@ export class WindowToasts {
 		return this.in(windowId).filter((toast) => toast.folded).length;
 	}
 
-	/** The `showToast` the module in the window gets. */
+	/**
+	 * The `showToast` the module in the window gets. The same kind and text as a toast that is open
+	 * adds no toast: the open one keeps its place and its countdown starts again, so a key held
+	 * down that is refused at every repeat stays one toast. Another text stacks.
+	 */
 	showIn(windowId: string): ShowToast {
 		return ({ kind, text, lasting = false }) => {
-			const id = this.#nextId++;
-			this.#change(windowId, (open) => [...open, { id, kind, text, lasting, folded: false }]);
-			return () => this.close(windowId, id);
+			let toastId = this.#nextId;
+			this.#change(windowId, (open) => {
+				const same = open.find((toast) => toast.kind === kind && toast.text === text);
+				if (same) {
+					toastId = same.id;
+					return open.map((toast) =>
+						toast === same ? { ...toast, repeats: toast.repeats + 1 } : toast
+					);
+				}
+				this.#nextId++;
+				return [...open, { id: toastId, kind, text, lasting, folded: false, repeats: 0 }];
+			});
+			return () => this.close(windowId, toastId);
 		};
 	}
 
@@ -47,8 +63,16 @@ export class WindowToasts {
 		);
 	}
 
+	/** Opens the folded toasts of the window in front of the newer ones, as the click on the icon asks to see them. */
 	unfoldAll(windowId: string) {
-		this.#change(windowId, (open) => open.map((toast) => ({ ...toast, folded: false })));
+		this.#change(windowId, (open) =>
+			open.some((toast) => toast.folded)
+				? [
+						...open.filter((toast) => !toast.folded),
+						...open.filter((toast) => toast.folded).map((toast) => ({ ...toast, folded: false }))
+					]
+				: open
+		);
 	}
 
 	forget(windowId: string) {

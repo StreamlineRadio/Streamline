@@ -25,6 +25,8 @@
 		closeLabel?: string;
 		/** The owner holds the countdown, as the pointer does. It starts over from the full time when it lets go. */
 		hold?: boolean;
+		/** Changes when the owner says the same thing again: the countdown starts over from the full time. */
+		renewed?: number;
 	}
 	const {
 		message,
@@ -35,7 +37,8 @@
 		onAction,
 		compact = false,
 		closeLabel,
-		hold = false
+		hold = false,
+		renewed = 0
 	}: Props = $props();
 
 	const styles = {
@@ -112,10 +115,10 @@
 	});
 
 	// Skips the first run, as the toast has started its countdown by then.
-	let wasHeldByOwner = untrack(() => hold);
+	let ownerState = untrack(() => [hold, renewed]);
 	$effect(() => {
-		if (hold === wasHeldByOwner) return;
-		wasHeldByOwner = hold;
+		if (hold === ownerState[0] && renewed === ownerState[1]) return;
+		ownerState = [hold, renewed];
 		untrack(resetTimer);
 	});
 

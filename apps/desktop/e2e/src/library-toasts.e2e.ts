@@ -44,6 +44,7 @@ describe('the messages of the library in the app', () => {
 	let app: RunningApp;
 	let music: string;
 	let bulk: string;
+	let missing: string[];
 	const environment = ENVIRONMENT;
 
 	const storeState = async (instance: string, storeInterface: string) => {
@@ -203,6 +204,15 @@ describe('the messages of the library in the app', () => {
 
 	const doubleClickSong = async (index = 0) => app.ui.doubleClick(await middleOf(SONGS, index));
 
+	/** A file that is not there, dropped on the list: the window refuses it. */
+	const dropOnList = async (file: string) =>
+		app.inspect.call('drop_files', {
+			paths: [file],
+			at: await middleOf(`${LIBRARY} [data-library-list]`)
+		});
+
+	const NOTHING_AT = 'There is nothing at';
+
 	const playTheDeck = async () => {
 		await doubleClickSong();
 		await waitUntil('the song in the deck', async () => (await deckState()).isReady === true);
@@ -227,6 +237,9 @@ describe('the messages of the library in the app', () => {
 			bulk = path.join(app.dataDir, 'bulk');
 			await mkdir(music);
 			await mkdir(bulk);
+			missing = [1, 2, 3, 4, 5].map((number) =>
+				path.join(app.dataDir, 'missing', `missing-${number}.wav`)
+			);
 			for (const title of ['Help', 'Yesterday', 'Zebra']) {
 				await writeFile(path.join(music, `${title}.wav`), silentWav(SONG_SECONDS));
 			}
@@ -282,7 +295,7 @@ describe('the messages of the library in the app', () => {
 		);
 		const before = await places();
 
-		for (let press = 0; press < 5; press++) await doubleClickSong(1);
+		for (const file of missing) await dropOnList(file);
 		await waitUntil('five messages', async () => {
 			const found = await toastsAtRest();
 			return found?.shown === 1 && found.waiting === '+4';
@@ -292,6 +305,23 @@ describe('the messages of the library in the app', () => {
 		assert.ok(await isInSight(`${STATUS} button`), 'Stop is covered');
 		await app.ui.click(`${STATUS} button`);
 		await waitUntil('the add to end', async () => (await imports()).length === 0, STALL_MS * 2);
+		await closeEveryToast();
+	});
+
+	it('keeps the same message said again to one toast, and still shows another text next to it', async () => {
+		await showLibraryWithSongs({ width: 380, height: 420 });
+		await closeEveryToast();
+
+		for (let drop = 0; drop < 3; drop++) await dropOnList(missing[0]);
+		await waitUntil('the message', async () => (await texts(TOASTS))[0]?.includes(NOTHING_AT));
+		await waitForToasts(1);
+		await dropOnList(missing[0]);
+		await dropOnList(missing[1]);
+
+		await waitForToasts(2);
+		const said = await texts(TOASTS);
+		assert.equal(said.filter((text) => text.includes('missing-1.wav')).length, 1);
+		assert.equal(said.filter((text) => text.includes('missing-2.wav')).length, 1);
 		await closeEveryToast();
 	});
 

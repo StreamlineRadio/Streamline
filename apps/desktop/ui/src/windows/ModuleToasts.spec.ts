@@ -13,7 +13,8 @@ const toast = (
 	kind,
 	text,
 	lasting: false,
-	folded: false
+	folded: false,
+	repeats: 0
 });
 
 const lastingToast = (id: number, text = `problem ${id}`): WindowToast => ({
@@ -155,6 +156,35 @@ describe('ModuleToasts', () => {
 			vi.advanceTimersByTime(1);
 
 			expect(onclose).toHaveBeenCalledWith(1);
+		});
+	});
+
+	describe('a message that is said again while it is open', () => {
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+
+		it('starts its countdown again from the full time, and stays in its place', async () => {
+			contentHeight = 400;
+			const onclose = vi.fn();
+			const { rerender } = render(ModuleToasts, {
+				toasts: [toast(1, 'Try again in a moment.'), toast(2, 'other')],
+				onclose,
+				onfold: vi.fn()
+			});
+			vi.advanceTimersByTime(14_000);
+
+			await rerender({
+				toasts: [{ ...toast(1, 'Try again in a moment.'), repeats: 1 }, toast(2, 'other')]
+			});
+			vi.advanceTimersByTime(1_000);
+
+			expect(onclose).toHaveBeenCalledExactlyOnceWith(2);
+			vi.advanceTimersByTime(13_999);
+			expect(onclose).not.toHaveBeenCalledWith(1);
+			vi.advanceTimersByTime(1);
+			expect(onclose).toHaveBeenCalledWith(1);
+			expect(shownTexts()).toEqual(['other', 'Try again in a moment.']);
 		});
 	});
 

@@ -141,6 +141,22 @@ mod tests {
         assert!(foreign_keys);
     }
 
+    /// Refinery keeps the checksum of the text of a migration in the history of a database. An app
+    /// built from files with CRLF would refuse the databases of apps built from files with LF.
+    #[test]
+    fn no_migration_has_a_carriage_return() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+
+            assert!(
+                !std::fs::read(&path).unwrap().contains(&b'\r'),
+                "{} has a carriage return: .gitattributes gives it LF, so check the file out again",
+                path.display()
+            );
+        }
+    }
+
     #[cfg(feature = "test-hooks")]
     #[test]
     fn open_at_version_migrates_no_further_and_open_does_the_rest() {

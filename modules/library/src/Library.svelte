@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
 	import { on } from 'svelte/events';
-	import { SvelteSet } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import {
 		faCircleExclamation,
 		faEllipsisVertical,
@@ -310,7 +310,7 @@
 		...new Set(importProblems)
 	]);
 	/** How to close the toast of each problem that shows now. */
-	const closeProblems = new Map<string, () => void>();
+	const closeProblems = new SvelteMap<string, () => void>();
 	const listStatus = $derived.by(() => {
 		if (!importShown) {
 			return pages.total === undefined

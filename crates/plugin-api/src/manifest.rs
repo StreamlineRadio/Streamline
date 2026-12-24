@@ -616,6 +616,14 @@ default = false
     }
 
     #[test]
+    fn an_id_with_a_device_name_is_told_what_is_wrong() {
+        assert_refused(
+            &WINDOW.replace("com.alice.jingles", "aux.mixer"),
+            &["line 2, `id`: \"aux.mixer\"", "device name of Windows"],
+        );
+    }
+
+    #[test]
     fn an_interface_that_is_not_one_is_refused() {
         assert_refused(
             &with(WINDOW, r#"implements = ["acme:jingles"]"#),

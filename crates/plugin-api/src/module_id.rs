@@ -12,7 +12,8 @@ pub struct ModuleId(String);
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[error(
     "{0:?} is not a module id such as \"com.alice.jingles\": a publisher and a name with a dot \
-     between them, in lowercase letters, digits and hyphens, {max} characters at most",
+     between them, in lowercase letters, digits and hyphens, {max} characters at most, that \
+     doesn't start with a device name of Windows such as \"aux.\" or \"com1.\"",
     max = ModuleId::MAX_LENGTH
 )]
 pub struct InvalidModuleId(pub String);
@@ -37,8 +38,10 @@ impl TryFrom<String> for ModuleId {
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
         let is_id = text.len() <= ModuleId::MAX_LENGTH
-            && text.contains('.')
-            && text.split('.').all(is_id_part);
+            && text.split('.').all(is_id_part)
+            && text
+                .split_once('.')
+                .is_some_and(|(publisher, _)| !is_windows_device(publisher));
         if is_id {
             Ok(ModuleId(text))
         } else {
@@ -68,6 +71,15 @@ fn is_id_part(part: &str) -> bool {
         && part
             .chars()
             .all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit() || letter == '-')
+}
+
+/// Windows makes no file or folder with one of these names in front of the first dot.
+fn is_windows_device(name: &str) -> bool {
+    let is_port = |port: &str| {
+        name.strip_prefix(port)
+            .is_some_and(|number| number.len() == 1 && number.as_bytes()[0].is_ascii_digit())
+    };
+    matches!(name, "con" | "prn" | "aux" | "nul") || is_port("com") || is_port("lpt")
 }
 
 #[cfg(test)]
@@ -126,6 +138,34 @@ mod tests {
                 text.parse::<ModuleId>(),
                 Err(InvalidModuleId(text.to_owned()))
             );
+        }
+    }
+
+    #[test]
+    fn an_id_that_windows_cannot_make_a_folder_for_is_refused() {
+        for text in [
+            "con.jingles",
+            "prn.jingles",
+            "aux.mixer",
+            "nul.x",
+            "com0.alice",
+            "com1.alice",
+            "lpt9.alice.jingles",
+        ] {
+            assert_eq!(
+                text.parse::<ModuleId>(),
+                Err(InvalidModuleId(text.to_owned()))
+            );
+        }
+        for text in [
+            "com.alice.aux",
+            "com10.alice",
+            "comb.alice",
+            "console.alice",
+            "lpt.alice",
+            "aux-in.alice",
+        ] {
+            assert!(text.parse::<ModuleId>().is_ok(), "{text}");
         }
     }
 

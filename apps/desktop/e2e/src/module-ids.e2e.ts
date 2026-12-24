@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -19,27 +19,56 @@ const MODULE_MARKERS = [
 	'[data-testid="local-output-status"]'
 ];
 
+/** The database of the schema before the migration that renames the Deck and the Library. */
+const SCHEMA_BEFORE_MODULE_IDS = new URL('../fixtures/schema-v5.sql', import.meta.url);
+
 /**
- * Turns the data of the first run into what the app before the new module ids left behind: the Deck
- * and the Library windows have their old ids, a window of a module the app does not know sits in
- * the layout, a layout is named "deck", the window defaults sit under the old ids, and the
- * migration that renames them has not run.
+ * What the app before the new module ids left behind: the Deck and the Library windows have their
+ * old ids, a window of a module the app does not know sits in the layout, a layout is named "deck",
+ * and the window defaults sit under the old ids.
  */
 const PROFILE_BEFORE_MODULE_IDS = `
-	UPDATE module_instances SET module_id = 'deck' WHERE module_id = 'streamline.deck';
-	UPDATE module_instances SET module_id = 'library' WHERE module_id = 'streamline.library';
+	INSERT INTO layouts (id, name, is_active, created_at, updated_at) VALUES
+		('main', 'Default', 1, 1, 1),
+		('deck', 'deck', 0, 1, 1);
 	INSERT INTO module_instances (id, layout_id, module_id, title, x, y, width, height, z_index, settings_json)
-		SELECT 'plugin-a', id, 'acme.thing', 'Plugin', 900, 20, 300, 200, 9, '{"keep":"me"}'
-		FROM layouts WHERE is_active = 1;
-	INSERT INTO layouts (id, name, is_active, created_at, updated_at) VALUES ('deck', 'deck', 0, 1, 1);
+		VALUES ('plugin-a', 'main', 'acme.thing', 'Plugin', 900, 20, 300, 200, 9, '{"keep":"me"}');
 	INSERT INTO module_instances (id, layout_id, module_id, title, x, y, width, height, z_index, settings_json)
 		VALUES ('deck', 'deck', 'deck', 'deck', 10, 10, 400, 300, 1, '{}');
 	INSERT INTO settings (key, value) VALUES
 		('windowDefaults.library', '{"compactView":true}'),
 		('windowDefaults.deck', '{"tips":false}'),
 		('windowDefaults.streamline.encoders', '{"showMeters":false}');
-	DELETE FROM refinery_schema_history WHERE version = 6;
 `;
+
+/** The windows of the first-run layout of that app, with their old module ids. */
+const WINDOWS_BEFORE = [
+	{ id: 'deck-a', moduleId: 'deck', title: 'A', x: 16, y: 16, width: 480, height: 208 },
+	{ id: 'library-a', moduleId: 'library', title: '', x: 512, y: 16, width: 472, height: 608 },
+	{
+		id: 'output-a',
+		moduleId: 'streamline.local-output',
+		title: '',
+		x: 16,
+		y: 240,
+		width: 480,
+		height: 168
+	},
+	{
+		id: 'encoders-a',
+		moduleId: 'streamline.encoders',
+		title: '',
+		x: 16,
+		y: 424,
+		width: 480,
+		height: 200
+	}
+];
+
+const NEW_MODULE_IDS: Record<string, string> = {
+	deck: 'streamline.deck',
+	library: 'streamline.library'
+};
 
 const OLDER_EXPORT = JSON.stringify({
 	id: 'main',
@@ -70,6 +99,7 @@ interface Instance {
 	width: number;
 	height: number;
 	zIndex: number;
+	minimized: boolean;
 	settingsJson: string;
 }
 
@@ -79,7 +109,6 @@ const isInstance = (value: unknown): value is Instance =>
 describe('a profile saved before the Deck and the Library got an id in streamline.*, in the real app', () => {
 	let dataDir: string;
 	let app: RunningApp | undefined;
-	let windowsBefore: Instance[];
 
 	const rpc = <T>(command: string, args: object = {}) =>
 		app!.inspect.call<T>('rpc', { command, args });
@@ -101,12 +130,16 @@ describe('a profile saved before the Deck and the Library got an id in streamlin
 	before(
 		async () => {
 			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
-			await start();
-			windowsBefore = instancesOf(await rpc('layout_active'));
-			assert.equal(windowsBefore.length, 4);
-			await app!.stop();
 			const database = new DatabaseSync(path.join(dataDir, 'streamline.db'));
+			database.exec(await readFile(SCHEMA_BEFORE_MODULE_IDS, 'utf8'));
 			database.exec(PROFILE_BEFORE_MODULE_IDS);
+			const insertWindow = database.prepare(
+				`INSERT INTO module_instances (id, layout_id, module_id, title, x, y, width, height, z_index)
+				VALUES (?, 'main', ?, ?, ?, ?, ?, ?, ?)`
+			);
+			WINDOWS_BEFORE.forEach(({ id, moduleId, title, x, y, width, height }, index) =>
+				insertWindow.run(id, moduleId, title, x, y, width, height, index + 1)
+			);
 			database.close();
 			await start();
 		},
@@ -166,7 +199,13 @@ describe('a profile saved before the Deck and the Library got an id in streamlin
 		]);
 		assert.deepEqual(
 			windows.filter(({ moduleId }) => moduleId !== 'acme.thing'),
-			windowsBefore
+			WINDOWS_BEFORE.map((window, index) => ({
+				...window,
+				moduleId: NEW_MODULE_IDS[window.moduleId] ?? window.moduleId,
+				zIndex: index + 1,
+				minimized: false,
+				settingsJson: '{}'
+			}))
 		);
 		const plugin = windows.find(({ moduleId }) => moduleId === 'acme.thing');
 		assert.equal(plugin?.settingsJson, '{"keep":"me"}');

@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# For tests of other crates that need a database as an older app left it.
+test-hooks = []
+
 [dependencies]
 # refinery 0.10 supports rusqlite up to 0.43, and both must resolve to the same rusqlite.
 rand = "0.9"

@@ -1,8 +1,8 @@
 //! Decoding and media analysis.
 
 mod analysis;
-#[cfg(all(test, windows))]
-mod cancel_probe;
+#[cfg(windows)]
+mod cancel_calls;
 mod deck;
 mod engine_format;
 mod load_error;

@@ -25,7 +25,8 @@ use streamline_library::{
 use tauri::State;
 
 use crate::clipboard::TextClipboard;
-use crate::deck::{DeckControl, file_name};
+use crate::deck::file_name;
+use crate::decks::Decks;
 use crate::file_drop::{DroppedFiles, outermost};
 use crate::system::{PickedPaths, is_network_path};
 
@@ -778,7 +779,7 @@ pub struct FailedDelete {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum DeleteProblem {
-    /// The item is in the deck, or loading into it.
+    /// The item is in a deck, or loading into one.
     InDeck,
     /// There is no file to delete any more.
     Gone,
@@ -790,17 +791,17 @@ pub enum DeleteProblem {
 }
 
 /// "Delete from device": deletes the files of the items, to the system's trash or for good, and
-/// takes the items whose file is deleted out of the library. An item in the deck, or loading into
-/// it, keeps its file. Ids that are not items any more are skipped.
+/// takes the items whose file is deleted out of the library. An item in one of the decks, or loading
+/// into one, keeps its file. Ids that are not items any more are skipped.
 #[tauri::command]
 pub async fn library_delete_from_device(
     library: State<'_, Arc<Library>>,
-    deck: State<'_, Option<Arc<DeckControl>>>,
+    decks: State<'_, Option<Arc<Decks>>>,
     items: LibraryDeleteItems,
     permanently: bool,
 ) -> Result<DeleteOutcome, LibraryError> {
     let library = Arc::clone(&library);
-    let deck = deck.inner().clone();
+    let decks = decks.inner().clone();
     blocking(move || {
         let songs = match items {
             LibraryDeleteItems::Entries {
@@ -811,8 +812,8 @@ pub async fn library_delete_from_device(
         }
         .map_err(db_error)?;
         let song_ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
-        let in_deck = deck
-            .map(|deck| items_in_deck(&deck, &songs))
+        let in_decks = decks
+            .map(|decks| items_in_decks(&decks, &songs))
             .unwrap_or_default();
         let mode = if permanently {
             DeleteMode::Permanent
@@ -820,7 +821,7 @@ pub async fn library_delete_from_device(
             DeleteMode::Trash
         };
         let report = library
-            .delete_from_device(&song_ids, mode, &in_deck)
+            .delete_from_device(&song_ids, mode, &in_decks)
             .map_err(db_error)?;
         let failed = report
             .failed
@@ -844,11 +845,11 @@ pub async fn library_delete_from_device(
     .await
 }
 
-/// The items that are in the deck or on their way into it: by id, or because the deck may have
-/// their file, also by another path to it, such as a link or other letter case on a disk that
-/// ignores case. It looks at the files after the deck has let go of its lock.
-fn items_in_deck(deck: &DeckControl, songs: &[Song]) -> Vec<String> {
-    let deck_songs = deck.songs();
+/// The items that are in a deck or on their way into one: by id, or because a deck may have their
+/// file, also by another path to it, such as a link or other letter case on a disk that ignores
+/// case. It looks at the files after the decks have let go of their locks.
+fn items_in_decks(decks: &Decks, songs: &[Song]) -> Vec<String> {
+    let deck_songs = decks.songs();
     let paths: Vec<String> = deck_songs.paths.iter().map(|path| spelling(path)).collect();
     let deck_files: Vec<FileIdentity> = deck_songs
         .paths
@@ -1211,7 +1212,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::deck::DeckControl;
+    use crate::decks::tests::Rig as DecksRig;
     use crate::ipc::WEBVIEW_ORIGIN;
 
     struct TestApp {
@@ -1222,6 +1223,7 @@ mod tests {
         picked: Arc<PickedPaths>,
         clipboard: Arc<RecordedClipboard>,
         pool: BackgroundPool,
+        _decks: Option<DecksRig>,
         dir: TempDir,
     }
 
@@ -1249,15 +1251,16 @@ mod tests {
 
         /// The app as it starts with the database in `dir`.
         fn open(dir: TempDir) -> Self {
-            Self::open_with_deck(dir, false)
+            Self::open_with_decks(dir, &[])
         }
 
-        /// The app with a deck, which loads songs but plays nothing: there is no engine.
-        fn with_deck() -> Self {
-            Self::open_with_deck(tempfile::tempdir().unwrap(), true)
+        /// The app with these Deck windows, as ids and titles. A song that loads stays on its way
+        /// into its deck.
+        fn with_decks(deck_windows: &[(&str, &str)]) -> Self {
+            Self::open_with_decks(tempfile::tempdir().unwrap(), deck_windows)
         }
 
-        fn open_with_deck(dir: TempDir, with_deck: bool) -> Self {
+        fn open_with_decks(dir: TempDir, deck_windows: &[(&str, &str)]) -> Self {
             let db_path = dir.path().join("streamline.db");
             let pool = BackgroundPool::new();
             let writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
@@ -1274,20 +1277,14 @@ mod tests {
             let dropped = Arc::new(DroppedFiles::new(Arc::new(Store::new(1))));
             let picked = Arc::new(PickedPaths::default());
             let clipboard = Arc::new(RecordedClipboard::default());
-            let deck = with_deck.then(|| {
-                Arc::new(
-                    DeckControl::new(
-                        Arc::new(Store::new(1)),
-                        streamline_db::open(&db_path).unwrap(),
-                        dir.path().join("cache"),
-                        Arc::new(ReadGate::new()),
-                    )
-                    .unwrap(),
-                )
+            let decks = (!deck_windows.is_empty()).then(|| {
+                let rig = DecksRig::that_keeps_loading(&db_path, Arc::clone(&writer));
+                rig.save(deck_windows).unwrap();
+                rig
             });
             let app = mock_builder()
                 .manage(Arc::clone(&library))
-                .manage(deck)
+                .manage(decks.as_ref().map(|rig| Arc::clone(&rig.decks)))
                 .manage(Arc::clone(&dropped))
                 .manage(Arc::clone(&picked))
                 .manage(Arc::clone(&clipboard) as Arc<dyn TextClipboard>)
@@ -1305,6 +1302,7 @@ mod tests {
                 picked,
                 clipboard,
                 pool,
+                _decks: decks,
                 dir,
             }
         }
@@ -2867,7 +2865,7 @@ mod tests {
 
     #[test]
     fn loading_a_song_into_the_deck_checks_its_file() {
-        let app = TestApp::with_deck();
+        let app = TestApp::with_decks(&[("deck-a", "A")]);
         let all = library_of(&app, &["a", "b"]);
         let music = app.dir.path().join("music");
         fs::remove_file(music.join("a.mp3")).unwrap();
@@ -3055,7 +3053,7 @@ mod tests {
 
     #[test]
     fn an_item_in_the_deck_or_loading_into_it_is_refused_and_its_file_stays() {
-        let app = TestApp::with_deck();
+        let app = TestApp::with_decks(&[("deck-a", "A")]);
         let all = library_of(&app, &["a", "b"]);
         app.invoke("deck_load", json!({"songId": song_id_of(&all, "a")}));
 
@@ -3076,12 +3074,57 @@ mod tests {
     }
 
     #[test]
+    fn an_item_in_any_of_the_decks_is_refused_and_the_others_are_deleted() {
+        let app = TestApp::with_decks(&[("deck-a", "A"), ("deck-b", "B")]);
+        let all = library_of(&app, &["a", "b", "c"]);
+        let music = app.dir.path().join("music");
+        app.invoke("deck_load", json!({"songId": song_id_of(&all, "a")}));
+        let dropped = music.join("b.mp3");
+        app.drop_files(&[&dropped]);
+        app.invoke(
+            "deck_load_file",
+            json!({"deckId": "deck-b", "path": dropped, "playNow": false}),
+        );
+
+        let outcome = app.invoke(
+            "library_delete_from_device",
+            json!({
+                "items": {"kind": "songs", "songIds": [
+                    song_id_of(&all, "a"),
+                    song_id_of(&all, "b"),
+                    song_id_of(&all, "c"),
+                ]},
+                "permanently": true
+            }),
+        );
+
+        assert_eq!(
+            outcome,
+            json!({
+                "deleted": 1,
+                "failed": [
+                    {"songId": song_id_of(&all, "a"), "title": "a", "reason": "inDeck"},
+                    {"songId": song_id_of(&all, "b"), "title": "b", "reason": "inDeck"},
+                ],
+                "removalFailed": false
+            })
+        );
+        assert!(music.join("a.mp3").exists());
+        assert!(music.join("b.mp3").exists());
+        assert!(!music.join("c.mp3").exists());
+        assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b"]);
+    }
+
+    #[test]
     fn a_file_dropped_on_the_deck_and_added_afterwards_is_refused_and_its_file_stays() {
-        let app = TestApp::with_deck();
+        let app = TestApp::with_decks(&[("deck-a", "A")]);
         let music = app.music(&["a", "b"]);
         let dropped = music.join("a.mp3");
         app.drop_files(&[&dropped]);
-        app.invoke("deck_load_file", json!({"path": dropped, "playNow": false}));
+        app.invoke(
+            "deck_load_file",
+            json!({"deckId": "deck-a", "path": dropped, "playNow": false}),
+        );
         app.add(&[&music]);
         let all = app.wait_for_total(2);
 
@@ -3109,7 +3152,10 @@ mod tests {
         std::os::unix::fs::symlink(app.dir.path().join("music"), links.join("music")).unwrap();
         let dropped = links.join("music").join(format!("{title}.mp3"));
         app.drop_files(&[&dropped]);
-        app.invoke("deck_load_file", json!({"path": dropped, "playNow": false}));
+        app.invoke(
+            "deck_load_file",
+            json!({"deckId": "deck-a", "path": dropped, "playNow": false}),
+        );
     }
 
     fn delete_permanently(app: &TestApp, all: &Value, title: &str) -> Value {
@@ -3125,7 +3171,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_file_on_the_deck_by_another_path_to_it_is_refused_and_stays() {
-        let app = TestApp::with_deck();
+        let app = TestApp::with_decks(&[("deck-a", "A")]);
         let all = library_of(&app, &["a", "b"]);
         load_through_a_link(&app, "a");
 
@@ -3142,7 +3188,7 @@ mod tests {
     #[test]
     fn a_file_on_the_deck_that_can_not_be_read_any_more_is_refused_and_stays() {
         use std::os::unix::fs::PermissionsExt;
-        let app = TestApp::with_deck();
+        let app = TestApp::with_decks(&[("deck-a", "A")]);
         let all = library_of(&app, &["a", "b"]);
         load_through_a_link(&app, "a");
         let file = app.dir.path().join("music").join("a.mp3");

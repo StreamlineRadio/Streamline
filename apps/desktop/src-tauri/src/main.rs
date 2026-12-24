@@ -3,6 +3,7 @@
 mod audio;
 mod clipboard;
 mod deck;
+mod decks;
 mod encoder_configs;
 mod encoders;
 mod file_drop;
@@ -27,7 +28,7 @@ mod ui_messages;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -48,11 +49,12 @@ use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_db::Writer;
 use streamline_library::Library;
-use streamline_media::ReadGate;
+use streamline_media::{Deck, ReadGate};
 use tauri::Manager;
 
 use crate::audio::AudioEngine;
-use crate::deck::DeckControl;
+use crate::deck::DeckShared;
+use crate::decks::Decks;
 use crate::encoder_configs::EncoderConfigs;
 use crate::encoders::Encoders;
 use crate::file_drop::DroppedFiles;
@@ -150,7 +152,7 @@ fn main() {
         health_task.abort()
     });
 
-    // The deck and the library share the gate, so scans yield to the deck.
+    // The decks and the library share the gate, so scans yield to any deck.
     let read_gate = Arc::new(ReadGate::new());
     let library = Arc::new(
         Library::new(
@@ -162,36 +164,39 @@ fn main() {
         )
         .expect("the library loads"),
     );
-    let deck = DeckControl::new(
-        Arc::clone(&store),
-        streamline_db::open(&paths.db()).expect("the database opens"),
-        paths.cache(),
-        read_gate,
-    )
-    .map(Arc::new)
-    .inspect_err(|err| tracing::error!(?err, "the deck did not start"))
-    .ok();
-    let audio_engine = deck.as_ref().and_then(|deck| {
-        audio::start(
-            Backend::from_env(),
-            settings.audio_host().expect("the settings load"),
-            settings
-                .audio_output_device()
-                .expect("the settings load")
-                .as_deref(),
-            &store,
-            &toasts,
-            &health,
-            deck.player(),
-        )
-    });
+    let audio_engine = audio::start(
+        Backend::from_env(),
+        settings.audio_host().expect("the settings load"),
+        settings
+            .audio_output_device()
+            .expect("the settings load")
+            .as_deref(),
+        &store,
+        &toasts,
+        &health,
+    );
     stop_audio_at_quit(&lifecycle, audio_engine.clone());
     if let Some(audio_engine) = &audio_engine {
         audio::follow_output(&lifecycle, audio_engine, Arc::clone(&settings));
     }
-    let deck = deck
-        .filter(|_| audio_engine.is_some())
-        .map(|deck| start_deck(&lifecycle, deck, runtime.handle()));
+    let decks = audio_engine.as_ref().map(|audio_engine| {
+        let shared = Arc::new(DeckShared {
+            store: Arc::clone(&store),
+            toasts: Arc::clone(&toasts),
+            library: Mutex::new(streamline_db::open(&paths.db()).expect("the database opens")),
+            cache_dir: paths.cache(),
+        });
+        start_decks(
+            &lifecycle,
+            Decks::new(
+                shared,
+                Arc::clone(audio_engine),
+                layouts.clone(),
+                runtime.handle().clone(),
+                move || Deck::new(Arc::clone(&read_gate)),
+            ),
+        )
+    });
     let encoders = start_encoders(
         &lifecycle,
         Encoders::new(
@@ -258,7 +263,7 @@ fn main() {
         .manage(encoders)
         .manage(audio_engine)
         .manage(encoder_configs)
-        .manage(deck)
+        .manage(decks)
         .manage(dropped_files)
         .manage(Arc::new(system::PickedPaths::default()))
         .manage(settings)
@@ -313,18 +318,16 @@ fn stop_audio_at_quit(lifecycle: &Lifecycle, audio_engine: Option<Arc<AudioEngin
     });
 }
 
-/// Starts the deck, and stops it at quit with the modules, after the engine.
-fn start_deck(
-    lifecycle: &Lifecycle,
-    deck: Arc<DeckControl>,
-    runtime: &tokio::runtime::Handle,
-) -> Arc<DeckControl> {
-    deck.start(runtime);
-    lifecycle.on_shutdown(ShutdownStage::Modules, "deck", {
-        let deck = Arc::clone(&deck);
-        move || deck.stop()
+/// Starts the decks of the active layout, and stops them at quit with the modules, after the
+/// engine.
+fn start_decks(lifecycle: &Lifecycle, decks: Decks) -> Arc<Decks> {
+    let decks = Arc::new(decks);
+    decks.follow();
+    lifecycle.on_shutdown(ShutdownStage::Modules, "decks", {
+        let decks = Arc::clone(&decks);
+        move || decks.stop()
     });
-    deck
+    decks
 }
 
 /// Stops the encoders at quit, before the engine.
@@ -366,7 +369,9 @@ fn dev_inspect_hooks(
             dragged_files.enter(paths, at.x, at.y);
         })),
         drop_files: Some(Box::new(move |paths, at| match at {
-            Some(at) => dropped_files.dropped(paths, at.x, at.y, false),
+            Some(streamline_dev_inspect::DropAt { x, y, shift }) => {
+                dropped_files.dropped(paths, x, y, shift);
+            }
             None => dropped_files.set(paths),
         })),
         ..streamline_dev_inspect::Hooks::default()
@@ -480,7 +485,6 @@ mod tests {
             &store,
             &Arc::new(Toasts::new(Arc::clone(&store))),
             &Health::new(Arc::clone(&store)),
-            audio::silent_player(),
         )
     }
 
@@ -530,6 +534,39 @@ mod tests {
         hooks.drop_files.unwrap()(vec!["/music/a.wav".into()], None);
 
         assert!(dropped_files.contains(std::path::Path::new("/music/a.wav")));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn dev_inspect_drops_files_where_the_webview_hears_of_them_when_told_where() {
+        let store = Arc::new(Store::new(1));
+        let dropped_files = Arc::new(DroppedFiles::new(Arc::clone(&store)));
+        let hooks = dev_inspect_hooks(None, SlowSink::default(), Arc::clone(&dropped_files));
+        let subscription = store.subscribe(16);
+        let at = streamline_dev_inspect::DropAt {
+            x: 40.0,
+            y: 12.5,
+            shift: true,
+        };
+
+        hooks.drop_files.unwrap()(vec!["/music/a.wav".into()], Some(at));
+
+        assert!(dropped_files.contains(std::path::Path::new("/music/a.wav")));
+        let messages = tauri::async_runtime::block_on(subscription.messages());
+        let payload = messages.into_iter().find_map(|message| match message {
+            streamline_core::store::StoreMessage::Event { event, payload, .. }
+                if event == "dropped" =>
+            {
+                Some(payload)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            payload,
+            Some(
+                serde_json::json!({"paths": ["/music/a.wav"], "x": 40.0, "y": 12.5, "shift": true})
+            )
+        );
     }
 
     #[test]

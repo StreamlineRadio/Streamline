@@ -894,7 +894,6 @@ pub(crate) mod tests {
                     &store,
                     &Arc::new(Toasts::new(Arc::clone(&store))),
                     &health,
-                    crate::audio::silent_player(),
                 )
             })
             .flatten();
@@ -1700,7 +1699,6 @@ pub(crate) mod tests {
             &store,
             &toasts,
             &health,
-            crate::audio::silent_player(),
         );
         crate::stop_audio_at_quit(&lifecycle, audio_engine.clone());
         let encoders = crate::start_encoders(

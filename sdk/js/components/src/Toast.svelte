@@ -7,6 +7,7 @@
 		faCircleXmark,
 		faTriangleExclamation,
 		faCircleInfo,
+		faChevronDown,
 		faXmark
 	} from '@fortawesome/free-solid-svg-icons';
 
@@ -18,8 +19,18 @@
 		durationMs?: number | null;
 		actionLabel?: string;
 		onAction?: () => void;
+		/** Small text over the full width, at most 2 lines, with an arrow that opens the rest. */
+		compact?: boolean;
 	}
-	const { message, type, onClose, durationMs = 8000, actionLabel, onAction }: Props = $props();
+	const {
+		message,
+		type,
+		onClose,
+		durationMs = 8000,
+		actionLabel,
+		onAction,
+		compact = false
+	}: Props = $props();
 
 	const styles = {
 		success: {
@@ -56,6 +67,7 @@
 		}
 	} as const;
 	const style = $derived(styles[type]);
+	const selectable = $derived((type === 'error' || type === 'warning') && 'select-text');
 
 	// `cycle` re-keys the countdown ring so its CSS animation restarts from full. The ring takes no
 	// pointer events: replaced between a press and its release, it would lose the click.
@@ -85,12 +97,32 @@
 		startTimer();
 		return () => clearTimeout(timer);
 	});
+
+	const messageId = $props.id();
+	let opened = $state(false);
+	let cutOff = $state(false);
+
+	// Lines wrap anew when the toast gets wider or narrower. An opened message shows all of it, so
+	// only the 2 lines tell whether there is more.
+	function watchCutOff(messageElement: HTMLElement) {
+		const observer = new ResizeObserver(() => {
+			if (!opened) cutOff = messageElement.scrollHeight > messageElement.clientHeight;
+		});
+		observer.observe(messageElement);
+		return () => observer.disconnect();
+	}
 </script>
 
 <svelte:document onvisibilitychange={resetTimer} />
 
 <div
-	class="relative flex items-start gap-3 overflow-hidden rounded-lg border py-3 pr-3 pl-4 text-sm shadow-xl {style.surface}"
+	class={[
+		'relative flex items-start overflow-hidden shadow-xl',
+		compact
+			? 'gap-2 border-b py-1 pr-1 pl-2 text-xs leading-tight'
+			: 'gap-3 rounded-lg border py-3 pr-3 pl-4 text-sm',
+		style.surface
+	]}
 	role="alert"
 	onmouseenter={() => {
 		pointerOver = true;
@@ -109,28 +141,65 @@
 		resetTimer();
 	}}
 >
-	<span class="absolute inset-y-0 left-0 w-1 {style.accent}" aria-hidden="true"></span>
-	<span class="shrink-0 leading-5 {style.glyph}" aria-hidden="true">
+	{#if !compact}
+		<span class="absolute inset-y-0 left-0 w-1 {style.accent}" aria-hidden="true"></span>
+	{/if}
+	<span
+		class={['shrink-0', compact ? 'leading-tight' : 'leading-5', style.glyph]}
+		aria-hidden="true"
+	>
 		<FontAwesomeIcon icon={style.icon} />
 	</span>
-	<div class="flex flex-1 flex-col items-start gap-2 wrap-anywhere">
-		<span class={['leading-5', (type === 'error' || type === 'warning') && 'select-text']}>
-			{message}
-		</span>
+	<div class="flex min-w-0 flex-1 flex-col items-start gap-2 wrap-anywhere">
+		{#if compact}
+			<span
+				id={messageId}
+				class={[
+					opened ? 'max-h-[calc(100cqh-0.5rem-1px)] overflow-y-auto' : 'line-clamp-2',
+					selectable
+				]}
+				{@attach watchCutOff}
+			>
+				{message}
+			</span>
+		{:else}
+			<span class={['leading-5', selectable]}>{message}</span>
+		{/if}
 		{#if actionLabel}
 			<button
 				type="button"
 				onclick={onAction}
+				data-toast-dismiss
 				class="rounded border px-2 py-0.5 text-xs font-medium {style.action}"
 			>
 				{actionLabel}
 			</button>
 		{/if}
 	</div>
+	{#if compact && (cutOff || opened)}
+		<button
+			type="button"
+			onclick={() => (opened = !opened)}
+			title={m.toast_whole_message()}
+			aria-label={m.toast_whole_message()}
+			aria-expanded={opened}
+			aria-controls={messageId}
+			class="flex h-5 w-5 shrink-0 items-center justify-center {style.close}"
+		>
+			<span class={['flex', { 'rotate-180': opened }]}>
+				<FontAwesomeIcon icon={faChevronDown} />
+			</span>
+		</button>
+	{/if}
 	<button
 		onclick={onClose}
 		aria-label={m.toast_dismiss()}
-		class="relative flex h-6 w-6 shrink-0 items-center justify-center {style.close}"
+		data-toast-dismiss
+		class={[
+			'relative flex shrink-0 items-center justify-center',
+			compact ? 'h-5 w-5' : 'h-6 w-6',
+			style.close
+		]}
 	>
 		{#if durationMs !== null}
 			{#key cycle}

@@ -74,7 +74,7 @@ describe('the library in the app', () => {
 		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
 	};
 
-	const deckState = () => storeState('deck', 'streamline:deck@1');
+	const deckState = () => storeState('deck-a', 'streamline:deck@1');
 	const imports = async () => {
 		const { imports: running } = await storeState('library', 'streamline:library@1');
 		return Array.isArray(running) ? running : [];
@@ -120,7 +120,7 @@ describe('the library in the app', () => {
 		);
 
 	const MENU_ITEMS = '[role="menu"] [role="menuitem"]';
-	const LIBRARY = '[aria-label="library"]';
+	const LIBRARY = '[data-window-id="library-a"]';
 	const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
 	const MESSAGES = `${LIBRARY} [role="status"]`;
 	const STATUS = `${LIBRARY} [data-library-status]`;
@@ -190,7 +190,7 @@ describe('the library in the app', () => {
 	const SELECTED = `${SONGS} button[aria-pressed="true"]`;
 	const LINE = `${LIBRARY} [data-drop-line]`;
 	const LIBRARY_TITLE = `${LIBRARY} [data-drag-handle]`;
-	const DECK_TITLE = '[aria-label="deck"] [data-drag-handle]';
+	const DECK_TITLE = '[data-window-id="deck-a"] [data-drag-handle]';
 
 	/** The titles of the first `count` songs of the list, as the host has them. */
 	const firstTitles = async (count: number) =>
@@ -491,7 +491,7 @@ describe('the library in the app', () => {
 		await doubleClickSong('Yesterday');
 
 		await waitUntil('the refusal', async () =>
-			(await texts(MESSAGES))[0]?.includes('The deck is playing')
+			(await texts(MESSAGES))[0]?.includes('Every deck is playing')
 		);
 		assert.deepEqual(await places(), before);
 		assert.equal((await deckState()).isPlaying, true);
@@ -949,6 +949,41 @@ describe('the library in the app', () => {
 		);
 	});
 
+	it('moves the song one place for each of two presses of Alt+Down that come while the DB writer is stalled, and a held key adds nothing', async () => {
+		await scrollListTo(0);
+		const order = await firstTitles(8);
+		await app.ui.clickAt(await rowMiddle(order[2]));
+		await waitForSelected(order[2]);
+		const twoDown = [order[0], order[1], order[3], order[4], order[2], ...order.slice(5)];
+		const holdDown = () =>
+			app.ui.executeScript(
+				`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+					key: 'ArrowDown', altKey: true, repeat: true, bubbles: true, cancelable: true
+				}));`
+			);
+
+		await app.inspect.call('stall_db_writer', { ms: STALL_MS });
+		await app.ui.press(KEYS.alt, KEYS.down);
+		await app.ui.press(KEYS.alt, KEYS.down);
+		for (let repeat = 0; repeat < 3; repeat++) await holdDown();
+
+		await waitUntil(
+			'the song two places down',
+			async () => (await firstTitles(8)).every((title, index) => title === twoDown[index]),
+			STALL_MS * 3
+		);
+		await sleep(500);
+		assert.deepEqual(await firstTitles(8), twoDown);
+		await waitForSelected(order[2]);
+
+		await app.ui.press(KEYS.alt, KEYS.up);
+		await app.ui.press(KEYS.alt, KEYS.up);
+
+		await waitUntil('the song back', async () =>
+			(await firstTitles(8)).every((title, index) => title === order[index])
+		);
+	});
+
 	it('undoes a sort with Ctrl+Z, but leaves Ctrl+Z to the search box', async () => {
 		const order = await firstTitles(8);
 		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
@@ -1378,7 +1413,7 @@ describe('the library in the app', () => {
 	});
 
 	describe('folders', () => {
-		const LIBRARY_B = '[aria-label="library b"]';
+		const LIBRARY_B = '[data-window-id="library-b"]';
 		const SONGS_B = `${LIBRARY_B} ul[aria-label="Songs"] li`;
 		const DIALOG = '[role="dialog"]';
 		const tree = (libraryWindow: string) => `${libraryWindow} nav[aria-label="Folders"]`;

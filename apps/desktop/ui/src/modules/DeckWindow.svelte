@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { elementUnderToasts, type ModuleToast, type ShowToast } from '@streamline/components';
 	import { DECK_INTERFACE, Deck, readDeckState, readLoadFailed } from '@streamline/module-deck';
 	import { onMount } from 'svelte';
 	import { commands } from '../lib/bindings';
@@ -8,25 +9,37 @@
 	import type { HostStore } from '../lib/store.svelte';
 	import { m } from '../paraglide/messages.js';
 
-	/** Inc 1 has one deck, which every deck window shows. */
-	const DECK_INSTANCE = 'deck';
-	/** The meter of the deck's player node, `DECK_NODE` in the app's `audio.rs`. */
-	const DECK_METER = 'node-1';
 	const FADE_OUT_MS = 3000;
 
-	let { store }: { store: HostStore } = $props();
+	/** `deckId` is the id of the window, which is the instance of its deck in the store. */
+	let {
+		deckId,
+		store,
+		showToast,
+		inFocus = true
+	}: { deckId: string; store: HostStore; showToast: ShowToast; inFocus?: boolean } = $props();
 
-	let loadError = $state<string | null>(null);
-	/** What was in the deck when `loadError` came up. */
-	let songAtError = $state.raw<unknown>(null);
+	/** What the deck said in its window, each with the load that was in the deck when it came up. */
+	let messages: { close: () => void; loadId: number | null }[] = [];
 
-	const deck = $derived(readDeckState(store.state(DECK_INSTANCE, DECK_INTERFACE)));
-	const deckMeter = $derived(store.state(DECK_METER, 'streamline:meters@1'));
-	const currentSong = $derived(store.state(DECK_INSTANCE, DECK_INTERFACE)?.currentSong);
+	const readDeck = () => readDeckState(store.state(deckId, DECK_INTERFACE));
+	const deck = $derived(readDeck());
+	const meterInstance = $derived(store.state(deckId, DECK_INTERFACE)?.meter);
+	const deckMeter = $derived(
+		typeof meterInstance === 'string'
+			? store.state(meterInstance, 'streamline:meters@1')
+			: undefined
+	);
+	const loadId = $derived(deck?.loadId ?? null);
 
-	// The error is about an earlier load once another song, such as one of the library, is in.
+	// A message is about an earlier load once a later one has put its song in. The song alone can't
+	// tell: the same file, or another one with the same title and tags, reads the same.
 	$effect(() => {
-		if (currentSong && currentSong !== songAtError) loadError = null;
+		if (loadId === null) return;
+		for (const message of messages) {
+			if (message.loadId !== loadId) message.close();
+		}
+		messages = messages.filter((message) => message.loadId === loadId);
 	});
 
 	const levels = (value: unknown): [number, number] =>
@@ -39,32 +52,32 @@
 
 	/** Rejects when the host refuses, so the deck stops showing where the seek was to go. */
 	const seek = (seconds: number) =>
-		commands.deckSeek(seconds).catch((err) => {
+		commands.deckSeek(deckId, seconds).catch((err) => {
 			console.warn('the deck refused', err);
 			throw err;
 		});
 
-	function showError(text: string) {
-		loadError = text;
-		songAtError = store.state(DECK_INSTANCE, DECK_INTERFACE)?.currentSong;
+	function showMessage(toast: ModuleToast) {
+		// Read anew: `deck` only follows once the store has taken in all of its messages.
+		messages.push({ close: showToast(toast), loadId: readDeck()?.loadId ?? null });
 	}
 
 	onMount(() =>
-		store.onEvent(DECK_INSTANCE, DECK_INTERFACE, 'loadFailed', (payload) => {
+		store.onEvent(deckId, DECK_INTERFACE, 'loadFailed', (payload) => {
 			const { reason, file } = readLoadFailed(payload);
-			showError(translate(`deck_load_failed_${reason}`, { file }));
+			// The deck didn't try the file: nothing is wrong with it.
+			const kind = reason === 'busy' ? 'warning' : 'error';
+			showMessage({ kind, text: translate(`deck_load_failed_${reason}`, { file }) });
 		})
 	);
 
 	const isPlayingRefusal = (err: unknown) =>
 		typeof err === 'object' && err !== null && 'kind' in err && err.kind === 'playing';
 
-	/** Whatever the deck said about an earlier load is not about this one. */
 	function loadDroppedFile(path: string, playNow: boolean) {
-		loadError = null;
-		commands.deckLoadFile(path, playNow).catch((err) => {
+		commands.deckLoadFile(deckId, path, playNow).catch((err) => {
 			if (isPlayingRefusal(err)) {
-				showError(m.deck_load_refused_playing());
+				showMessage({ kind: 'warning', text: m.deck_load_refused_playing() });
 			} else {
 				console.warn('the deck refused', err);
 			}
@@ -76,7 +89,7 @@
 		store.onEvent('host', FILE_DROP_INTERFACE, 'dropped', (payload) => {
 			const dropped = readDropped(payload);
 			if (!dropped || dropped.paths.length === 0) return;
-			const target = document.elementFromPoint(dropped.x, dropped.y);
+			const target = elementUnderToasts(dropped.x, dropped.y);
 			if (target && deckElement.contains(target)) {
 				loadDroppedFile(dropped.paths[0], dropped.shift);
 			}
@@ -86,14 +99,13 @@
 <div class="h-full w-full" data-deck-window {@attach loadDroppedFiles}>
 	<Deck
 		{deck}
-		{loadError}
 		fadeOutMs={FADE_OUT_MS}
-		onplay={() => warnIfRefused(commands.deckPlay())}
-		onpause={() => warnIfRefused(commands.deckPause())}
+		{inFocus}
+		onplay={() => warnIfRefused(commands.deckPlay(deckId))}
+		onpause={() => warnIfRefused(commands.deckPause(deckId))}
 		onseek={seek}
-		onvolume={(volume) => warnIfRefused(commands.deckSetVolume(volume))}
-		onfadeout={() => warnIfRefused(commands.deckFadeOut(FADE_OUT_MS))}
-		ondismisserror={() => (loadError = null)}
+		onvolume={(volume) => warnIfRefused(commands.deckSetVolume(deckId, volume))}
+		onfadeout={() => warnIfRefused(commands.deckFadeOut(deckId, FADE_OUT_MS))}
 	>
 		{#snippet meter()}
 			<DbMeter peak={levels(deckMeter?.peak)} rmsLevels={levels(deckMeter?.rms)} />

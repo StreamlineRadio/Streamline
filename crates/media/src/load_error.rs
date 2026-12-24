@@ -17,12 +17,14 @@ pub enum LoadError {
     NoAudio,
     /// The headers are invalid, or the audio is too damaged to decode.
     Corrupt,
+    /// The deck didn't try the file: as many earlier loads as it runs still hang in a read.
+    Busy,
 }
 
 impl LoadError {
     /// The reason as a code for other modules and the webview: `missing`, `unreadable`, `empty`,
-    /// `truncated`, `unsupported`, `unsupported_codec`, `no_audio` or `corrupt`. The webview shows
-    /// the message `deck_load_failed_<code>`.
+    /// `truncated`, `unsupported`, `unsupported_codec`, `no_audio`, `corrupt` or `busy`. The
+    /// webview shows the message `deck_load_failed_<code>`.
     pub fn reason(&self) -> &'static str {
         match self {
             LoadError::Io(io::ErrorKind::NotFound) => "missing",
@@ -33,6 +35,7 @@ impl LoadError {
             LoadError::UnsupportedCodec => "unsupported_codec",
             LoadError::NoAudio => "no_audio",
             LoadError::Corrupt => "corrupt",
+            LoadError::Busy => "busy",
         }
     }
 }
@@ -44,7 +47,7 @@ mod tests {
 
     use super::*;
 
-    const REASONS: [(LoadError, &str); 8] = [
+    const REASONS: [(LoadError, &str); 9] = [
         (
             LoadError::Io(io::ErrorKind::NotFound),
             "deck_load_failed_missing",
@@ -62,6 +65,7 @@ mod tests {
         ),
         (LoadError::NoAudio, "deck_load_failed_no_audio"),
         (LoadError::Corrupt, "deck_load_failed_corrupt"),
+        (LoadError::Busy, "deck_load_failed_busy"),
     ];
 
     #[test]

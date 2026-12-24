@@ -38,14 +38,32 @@ describe('FormField', () => {
 		expect(slot).toHaveAttribute('title', 'A message that does not fit on the line');
 	});
 
-	it('lets the text of the error be selected, and not the label', () => {
-		const { getByText } = render(FormField, {
-			label: 'Server URL',
-			error: 'The port is missing',
+	it.each([undefined, 'start', 'end'] as const)(
+		'lets the text of the error be selected, and not the label, with the error below at: %s',
+		(errorBelow) => {
+			const { getByText } = render(FormField, {
+				label: 'Server URL',
+				error: 'The port is missing',
+				errorBelow,
+				children: childrenSnippet
+			});
+
+			expect(getByText('The port is missing')).toHaveClass('select-text');
+			expect(getByText('Server URL')).not.toHaveClass('select-text');
+		}
+	);
+
+	it('keeps the slot after the control when the error goes below it', () => {
+		const { container } = render(FormField, {
+			label: 'Port',
+			error: 'Enter a port from 1 to 65535.',
+			errorBelow: 'end',
 			children: childrenSnippet
 		});
 
-		expect(getByText('The port is missing')).toHaveClass('select-text');
-		expect(getByText('Server URL')).not.toHaveClass('select-text');
+		const slots = container.querySelectorAll('[data-slot="error"]');
+		expect(slots).toHaveLength(1);
+		expect(slots[0]).toHaveTextContent('Enter a port from 1 to 65535.');
+		expect(slots[0]?.previousElementSibling).toBe(container.querySelector('input'));
 	});
 });

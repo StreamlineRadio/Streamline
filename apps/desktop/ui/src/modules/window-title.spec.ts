@@ -7,12 +7,15 @@ const NO_TITLE = '';
 describe('windowTitle', () => {
 	afterEach(() => overwriteGetLocale(() => 'en'));
 
-	it('shows a title the window was given as it is, in every language', () => {
-		const given = { moduleId: 'deck', title: 'Studio deck' };
+	it('shows a title the window was given after the name of its module', () => {
+		expect(windowTitle({ moduleId: 'deck', title: 'A' })).toBe('Deck: A');
+		expect(windowTitle({ moduleId: 'library', title: 'Jingles' })).toBe('Library: Jingles');
+	});
 
-		expect(windowTitle(given)).toBe('Studio deck');
+	it('shows the name in the language of the app before a title, and the title as it is', () => {
 		overwriteGetLocale(() => 'nl');
-		expect(windowTitle(given)).toBe('Studio deck');
+
+		expect(windowTitle({ moduleId: 'library', title: 'Jingles' })).toBe('Bibliotheek: Jingles');
 	});
 
 	it('shows the name of the module for a window with no title', () => {
@@ -35,5 +38,8 @@ describe('windowTitle', () => {
 
 	it('shows the id of a module the app has no name for', () => {
 		expect(windowTitle({ moduleId: 'acme.visualizer', title: NO_TITLE })).toBe('acme.visualizer');
+		expect(windowTitle({ moduleId: 'acme.visualizer', title: 'Wide' })).toBe(
+			'acme.visualizer: Wide'
+		);
 	});
 });

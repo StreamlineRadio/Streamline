@@ -18,6 +18,8 @@ export type DeckState = {
 	startedAt: number | null;
 	/** The load that put the song in the deck, its own for every load. `null` while the deck is empty. */
 	loadId: number | null;
+	/** The name of the file the deck loads. `null` while it loads none. */
+	loadingFile: string | null;
 };
 
 export type LoadFailed = { reason: string; file: string };
@@ -45,7 +47,8 @@ export function readDeckState(state: Fields | undefined): DeckState | undefined 
 		isBuffering: state.isBuffering === true,
 		volume: typeof state.volume === 'number' ? state.volume : 1,
 		startedAt: typeof state.lastStartedAt === 'number' ? state.lastStartedAt : null,
-		loadId: typeof state.loadId === 'number' ? state.loadId : null
+		loadId: typeof state.loadId === 'number' ? state.loadId : null,
+		loadingFile: typeof state.loadingFile === 'string' ? state.loadingFile : null
 	};
 }
 

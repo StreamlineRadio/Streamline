@@ -7,6 +7,7 @@ const MODIFIER_KEYS = { ctrl: '\uE009', shift: '\uE008' };
 export const KEYS = {
 	alt: '\uE00A',
 	ctrl: '\uE009',
+	enter: '\uE007',
 	escape: '\uE00C',
 	tab: '\uE004',
 	shift: '\uE008',

@@ -4,7 +4,7 @@
 //! confirmation.
 
 use std::io;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -20,9 +20,9 @@ use crate::ui_messages;
 
 const NOT_ANSWERING_KEY: &str = "already_running_not_answering";
 
-/// How long the message box stays before the launch exits anyway. A script that started the launch
-/// doesn't wait for a user who is gone, and on Linux GTK may never come up on a display that
-/// doesn't work.
+/// How long the message box stays before the launch exits anyway. A scheduled task, an SSH session
+/// or CI that started the launch doesn't wait for a click nobody can give, and on Linux GTK may
+/// never come up on a display that doesn't work.
 const MESSAGE_STAYS: Duration = Duration::from_secs(60);
 
 /// Runs first in `main`, before anything in the data folder is opened. A launch that finds the app
@@ -63,16 +63,21 @@ fn tell_the_user_the_app_does_not_answer(preferred: &[String]) {
         return;
     }
     let message = not_answering_message(preferred);
-    if cfg!(target_os = "linux") {
-        let (shown, closed) = mpsc::channel();
-        thread::spawn(move || {
-            show_message(&message);
-            let _ = shown.send(());
-        });
-        let _ = closed.recv_timeout(MESSAGE_STAYS);
-    } else {
-        show_message(&message);
-    }
+    show_for_at_most(
+        MESSAGE_STAYS,
+        || show_message(&message),
+        || std::process::exit(1),
+    );
+}
+
+/// Calls `give_up` once `stays` is over, however long `show` takes. `show` runs on this thread,
+/// as macOS wants a message box on the main thread.
+fn show_for_at_most(stays: Duration, show: impl FnOnce(), give_up: impl FnOnce() + Send + 'static) {
+    thread::spawn(move || {
+        thread::sleep(stays);
+        give_up();
+    });
+    show();
 }
 
 fn show_message(message: &str) {
@@ -261,6 +266,29 @@ mod tests {
             not_answering_message(&languages(&["nl-NL"])),
             "Streamline draait al, maar reageert niet. Sluit het af in de taakbeheerder en start Streamline opnieuw."
         );
+    }
+
+    #[test]
+    fn a_message_box_that_stays_too_long_ends_the_launch_on_every_os() {
+        let (release, released) = mpsc::channel::<()>();
+        let (gave_up_sender, gave_up) = mpsc::channel();
+        let showing = thread::spawn(move || {
+            show_for_at_most(
+                Duration::from_millis(100),
+                move || {
+                    let _ = released.recv_timeout(Duration::from_secs(5));
+                },
+                move || {
+                    let _ = gave_up_sender.send(());
+                },
+            );
+        });
+
+        let result = gave_up.recv_timeout(Duration::from_secs(2));
+
+        let _ = release.send(());
+        showing.join().unwrap();
+        result.expect("the launch did not give up while the box was shown");
     }
 
     #[test]

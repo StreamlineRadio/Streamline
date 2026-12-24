@@ -261,6 +261,24 @@ export const commands = {
 	 * password the user entered at its start uses the stored one from then on.
 	 */
 	secretStore: (encoderId: string, server: StreamServer, password: string, options?: InvokeOptions) => __TAURI_INVOKE<SecretStorage>("secret_store", { encoderId, server, password }, options),
+	/**
+	 * The server the stored password of a saved encoder is for, or `None` when it has none. Never the
+	 * password: the webview shows the server, and that is all it learns.
+	 */
+	secretServer: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<StreamServer | null>("secret_server", { encoderId }, options),
+	/**
+	 * Asks the user, in a message of the system, whether the stored password of a saved encoder may go
+	 * to `server` instead of the server it is stored for. The message names both, from what the host
+	 * has stored and from `server`, and no command answers it. Resolves to the answer: after a yes the
+	 * password is stored for `server` and the encoder can be saved there, after a no nothing changed.
+	 * It also resolves to yes, without asking, when `server` already gets the password: the server it
+	 * is stored for, or that one with TLS turned on.
+	 * 
+	 * Rejects with `invalid` when the encoder has no stored password, when another question is open,
+	 * when `server` can't be shown whole, or when the stored password was changed or removed while the
+	 * question was open: then nothing moved. The password is never read.
+	 */
+	secretUseForServer: (encoderId: string, server: StreamServer, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("secret_use_for_server", { encoderId, server }, options),
 	/** The user's answer when there's no keychain. The settings show it as `secrets.fileFallback`. */
 	secretChooseFallback: (fallback: SecretFallback, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_choose_fallback", { fallback }, options),
 	/**

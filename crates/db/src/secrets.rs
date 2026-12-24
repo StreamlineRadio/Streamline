@@ -62,6 +62,60 @@ pub fn set(
     Ok(())
 }
 
+/// Where a stored secret goes. Not the secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedServer {
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+}
+
+/// The server the secret under `secret_ref` is stored for, if there is one. Leaves the secret
+/// itself unread.
+pub fn server(conn: &Connection, secret_ref: &str) -> Result<Option<RecordedServer>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT host, port, tls FROM secrets WHERE ref = ?1",
+            [secret_ref],
+            |row| {
+                Ok(RecordedServer {
+                    host: row.get("host")?,
+                    port: row.get("port")?,
+                    tls: row.get("tls")?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Makes the secret under `secret_ref` one for `to`, but only while it is stored for `from`. The
+/// host name has no case. Returns whether it moved. `now` is in milliseconds.
+pub fn move_to_server(
+    conn: &Connection,
+    secret_ref: &str,
+    from: &RecordedServer,
+    to: &RecordedServer,
+    now: i64,
+) -> Result<bool, Error> {
+    let moved = conn.execute(
+        "UPDATE secrets
+         SET host = :to_host, port = :to_port, tls = :to_tls, updated_at = :now
+         WHERE ref = :ref
+           AND lower(host) = lower(:from_host) AND port = :from_port AND tls = :from_tls",
+        named_params! {
+            ":ref": secret_ref,
+            ":from_host": from.host,
+            ":from_port": from.port,
+            ":from_tls": from.tls,
+            ":to_host": to.host,
+            ":to_port": to.port,
+            ":to_tls": to.tls,
+            ":now": now,
+        },
+    )?;
+    Ok(moved > 0)
+}
+
 /// Removes the secret stored under `secret_ref`.
 pub fn delete(conn: &Connection, secret_ref: &str) -> Result<(), Error> {
     conn.execute("DELETE FROM secrets WHERE ref = ?1", [secret_ref])?;
@@ -140,6 +194,54 @@ mod tests {
             Some((None, "other.example".to_owned(), 8000, true))
         );
         assert_eq!(timestamps(&conn, "encoder:main"), (10, 20));
+    }
+
+    #[test]
+    fn the_server_of_a_secret_is_read_without_the_secret() {
+        let (_dir, conn) = test_db();
+        set(&conn, "encoder:main", &encrypted(&[1, 2, 3]), 10).unwrap();
+
+        assert_eq!(
+            server(&conn, "encoder:main").unwrap(),
+            Some(RecordedServer {
+                host: "radio.example".to_owned(),
+                port: 8000,
+                tls: true
+            })
+        );
+        assert_eq!(server(&conn, "encoder:other").unwrap(), None);
+    }
+
+    #[test]
+    fn moving_a_secret_changes_its_server_only_and_only_from_the_server_it_has() {
+        let (_dir, conn) = test_db();
+        set(&conn, "encoder:main", &encrypted(&[1, 2, 3]), 10).unwrap();
+        let from = RecordedServer {
+            host: "RADIO.example".to_owned(),
+            port: 8000,
+            tls: true,
+        };
+        let to = RecordedServer {
+            host: "other.example".to_owned(),
+            port: 8443,
+            tls: false,
+        };
+        let elsewhere = RecordedServer {
+            port: 9000,
+            ..from.clone()
+        };
+
+        assert!(!move_to_server(&conn, "encoder:main", &elsewhere, &to, 20).unwrap());
+        assert!(!move_to_server(&conn, "encoder:other", &from, &to, 20).unwrap());
+        assert_eq!(timestamps(&conn, "encoder:main"), (10, 10));
+        assert!(move_to_server(&conn, "encoder:main", &from, &to, 20).unwrap());
+
+        assert_eq!(
+            stored(&conn, "encoder:main"),
+            Some((Some(vec![1, 2, 3]), "other.example".to_owned(), 8443, false))
+        );
+        assert_eq!(timestamps(&conn, "encoder:main"), (10, 20));
+        assert!(!move_to_server(&conn, "encoder:main", &from, &to, 30).unwrap());
     }
 
     #[test]

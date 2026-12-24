@@ -1,7 +1,8 @@
 //! Stream passwords go into the host through these commands and never come back out: no command
 //! returns one. The stream task resolves them itself. The webview names the encoder a password is
 //! for and the server it belongs to. It can only do that together with the password itself, so it
-//! can't give a stored password another server.
+//! can't give a stored password another server. Only `secret_use_for_server` does, and only after the
+//! user said yes to a message of the system that the host shows itself.
 
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use streamline_core::toasts::{Toast, Toasts};
 use tauri::State;
 
 use crate::encoder_configs::EncoderConfigs;
+use crate::server_question::{PasswordMove, ServerQuestions};
 
 /// Stores the password of a saved encoder, which goes to `server` and to no other one. On
 /// `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
@@ -90,6 +92,66 @@ pub async fn secret_keep_in_memory(
     .await?;
     toasts.raise(Toast::warning("secret_not_stored"));
     Ok(())
+}
+
+/// The server the stored password of a saved encoder is for, or `None` when it has none. Never the
+/// password: the webview shows the server, and that is all it learns.
+#[tauri::command]
+pub async fn secret_server(
+    secrets: State<'_, Arc<Secrets>>,
+    configs: State<'_, Arc<EncoderConfigs>>,
+    encoder_id: String,
+) -> Result<Option<StreamServer>, SecretError> {
+    let secrets = Arc::clone(&secrets);
+    let configs = Arc::clone(&configs);
+    blocking(move || secrets.stored_server(&ref_of_saved(&configs, &encoder_id)?)).await
+}
+
+/// Asks the user, in a message of the system, whether the stored password of a saved encoder may go
+/// to `server` instead of the server it is stored for. The message names both, from what the host
+/// has stored and from `server`, and no command answers it. Resolves to the answer: after a yes the
+/// password is stored for `server` and the encoder can be saved there, after a no nothing changed.
+/// It also resolves to yes, without asking, when `server` already gets the password: the server it
+/// is stored for, or that one with TLS turned on.
+///
+/// Rejects with `invalid` when the encoder has no stored password, when another question is open,
+/// when `server` can't be shown whole, or when the stored password was changed or removed while the
+/// question was open: then nothing moved. The password is never read.
+#[tauri::command]
+pub async fn secret_use_for_server(
+    secrets: State<'_, Arc<Secrets>>,
+    configs: State<'_, Arc<EncoderConfigs>>,
+    questions: State<'_, Arc<ServerQuestions>>,
+    encoder_id: String,
+    server: StreamServer,
+) -> Result<bool, SecretError> {
+    let secrets = Arc::clone(&secrets);
+    let configs = Arc::clone(&configs);
+    let (secrets_to_read, configs_to_read) = (Arc::clone(&secrets), Arc::clone(&configs));
+    let (secret_ref, stored_for) = blocking(move || {
+        let secret_ref = ref_of_saved(&configs_to_read, &encoder_id)?;
+        let stored_for = secrets_to_read.stored_server(&secret_ref)?;
+        Ok::<_, SecretError>((secret_ref, stored_for))
+    })
+    .await?;
+    let stored_for = stored_for
+        .ok_or_else(|| SecretError::Invalid("no password is stored for this encoder".to_owned()))?;
+    if server.takes_password_saved_for(&stored_for) {
+        return Ok(true);
+    }
+    let change = PasswordMove::new(stored_for, server)?;
+    if !questions.ask(&change).await? {
+        return Ok(false);
+    }
+    let moved =
+        blocking(move || secrets.move_to_server(&secret_ref, change.from(), change.to())).await?;
+    if moved {
+        Ok(true)
+    } else {
+        Err(SecretError::Invalid(
+            "the stored password changed while the question was open".to_owned(),
+        ))
+    }
 }
 
 #[tauri::command]

@@ -62,6 +62,8 @@ const APP_COMMANDS: &[&str] = &[
     "pick_files",
     "pick_folders",
     "secret_store",
+    "secret_server",
+    "secret_use_for_server",
     "secret_choose_fallback",
     "secret_keep_in_memory",
     "secret_delete",

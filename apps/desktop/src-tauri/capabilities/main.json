@@ -65,6 +65,8 @@
 		"allow-pick-files",
 		"allow-pick-folders",
 		"allow-secret-store",
+		"allow-secret-server",
+		"allow-secret-use-for-server",
 		"allow-secret-choose-fallback",
 		"allow-secret-keep-in-memory",
 		"allow-secret-delete",

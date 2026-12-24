@@ -54,8 +54,8 @@ mod tests {
 
     use serde_json::{Value, json};
     use streamline_broadcast::test_host::{
-        CaseIgnoringKeychain, HACKME_HEADER, Host, config, fake_icecast, host, host_with,
-        host_with_keychain, null_engine, open_toasts, server,
+        CaseIgnoringKeychain, HACKME_HEADER, Host, SOURCE_TIMEOUT, config, fake_icecast, host,
+        host_with, host_with_keychain, null_engine, open_toasts, server, status,
     };
     use streamline_core::health::Health;
     use streamline_core::lifecycle::Lifecycle;
@@ -67,42 +67,83 @@ mod tests {
     use tauri::webview::InvokeRequest;
 
     use super::*;
+    use crate::server_question::ServerQuestions;
+    use crate::server_question::fake::FakeQuestion;
 
     const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
+    /// The commands of an app with the encoders of a `Host`, as the webview calls them. The
+    /// question about a password for another server goes to a stand-in, so no test shows one.
+    #[derive(Clone)]
+    struct Webview {
+        db_writer: Arc<streamline_db::Writer>,
+        db_path: std::path::PathBuf,
+        encoders: Arc<Encoders>,
+        secrets: Arc<streamline_core::secrets::Secrets>,
+        store: Arc<Store>,
+        questions: Arc<ServerQuestions>,
+        dialog: Arc<FakeQuestion>,
+    }
+
+    impl Webview {
+        /// The user answers every question with `answer`.
+        fn answering(host: &Host, answer: bool) -> Self {
+            Self::asking(host, FakeQuestion::answering(answer))
+        }
+
+        fn asking(host: &Host, dialog: FakeQuestion) -> Self {
+            let dialog = Arc::new(dialog);
+            Self {
+                db_writer: Arc::clone(&host.db_writer),
+                db_path: host.db_path.clone(),
+                encoders: Arc::clone(&host.encoders),
+                secrets: Arc::clone(&host.secrets),
+                store: Arc::clone(&host.store),
+                questions: Arc::new(ServerQuestions::new(Box::new(Arc::clone(&dialog)))),
+                dialog,
+            }
+        }
+
+        /// Sends a command, and waits for the answer.
+        fn invoke(&self, command: &str, args: Value) -> Result<Value, Value> {
+            let configs = EncoderConfigs::new(
+                Arc::clone(&self.db_writer),
+                streamline_db::open(&self.db_path).unwrap(),
+            );
+            let app = mock_builder()
+                .manage(Arc::new(configs))
+                .manage(Arc::clone(&self.encoders))
+                .manage(Arc::clone(&self.secrets))
+                .manage(Arc::new(Toasts::new(Arc::clone(&self.store))))
+                .manage(Arc::clone(&self.questions))
+                .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
+                .build(mock_context(tauri::test::noop_assets()))
+                .expect("mock app builds");
+            let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .expect("mock webview builds");
+            let request = InvokeRequest {
+                cmd: command.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: crate::ipc::WEBVIEW_ORIGIN.parse().unwrap(),
+                body: InvokeBody::Json(args),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            };
+            // `get_ipc_response` itself waits without a limit.
+            let (answered, answer) = mpsc::channel();
+            thread::spawn(move || answered.send(get_ipc_response(&window, request)));
+            answer
+                .recv_timeout(ANSWER_TIMEOUT)
+                .unwrap_or_else(|err| panic!("no answer from {command}: {err}"))
+                .map(|body| body.deserialize::<Value>().unwrap())
+        }
+    }
+
     /// Sends a command as the webview does, to an app with the encoders of `host`.
     fn invoke(host: &Host, command: &str, args: Value) -> Result<Value, Value> {
-        let configs = EncoderConfigs::new(
-            Arc::clone(&host.db_writer),
-            streamline_db::open(&host.db_path).unwrap(),
-        );
-        let app = mock_builder()
-            .manage(Arc::new(configs))
-            .manage(Arc::clone(&host.encoders))
-            .manage(Arc::clone(&host.secrets))
-            .manage(Arc::new(Toasts::new(Arc::clone(&host.store))))
-            .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
-            .build(mock_context(tauri::test::noop_assets()))
-            .expect("mock app builds");
-        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
-            .build()
-            .expect("mock webview builds");
-        let request = InvokeRequest {
-            cmd: command.into(),
-            callback: CallbackFn(0),
-            error: CallbackFn(1),
-            url: crate::ipc::WEBVIEW_ORIGIN.parse().unwrap(),
-            body: InvokeBody::Json(args),
-            headers: Default::default(),
-            invoke_key: INVOKE_KEY.to_string(),
-        };
-        // `get_ipc_response` itself waits without a limit.
-        let (answered, answer) = mpsc::channel();
-        thread::spawn(move || answered.send(get_ipc_response(&window, request)));
-        answer
-            .recv_timeout(ANSWER_TIMEOUT)
-            .unwrap_or_else(|err| panic!("no answer from {command}: {err}"))
-            .map(|body| body.deserialize::<Value>().unwrap())
+        Webview::answering(host, false).invoke(command, args)
     }
 
     /// Saves a password in the edit dialog of the encoder.
@@ -145,7 +186,6 @@ mod tests {
         for change in [
             json!({ "port": other_port }),
             json!({ "host": "localhost" }),
-            json!({ "tls": true }),
             // What the webview could once pick itself.
             json!({ "port": other_port, "passwordRef": "encoder:main" }),
         ] {
@@ -410,6 +450,409 @@ mod tests {
         assert_eq!(
             audio_engine.add_tap(99).err().unwrap(),
             "the audio engine has stopped"
+        );
+    }
+
+    /// What the webview sends to use the stored password of `main` for the server on `port`.
+    fn use_for(port: u16) -> Value {
+        json!({ "encoderId": "main", "server": server(port) })
+    }
+
+    /// The port that the stored password of `main` is for, as the host says.
+    fn stored_port(webview: &Webview) -> Value {
+        let stored = webview
+            .invoke("secret_server", json!({ "encoderId": "main" }))
+            .unwrap();
+        stored["port"].clone()
+    }
+
+    #[test]
+    fn the_host_says_which_server_the_stored_password_is_for_and_nothing_else() {
+        let host = host();
+        let webview = Webview::answering(&host, false);
+        save_encoder(&host, json!({}));
+
+        let none = webview.invoke("secret_server", json!({ "encoderId": "main" }));
+        save_password(&host, "hackme");
+        let stored = webview.invoke("secret_server", json!({ "encoderId": "main" }));
+        let unknown = webview.invoke("secret_server", json!({ "encoderId": "other" }));
+
+        assert_eq!(none, Ok(Value::Null));
+        assert_eq!(stored, Ok(json!(server(host.port))));
+        assert_eq!(unknown.unwrap_err()["kind"], "invalid");
+        assert!(!stored.unwrap().to_string().contains("hackme"));
+    }
+
+    #[test]
+    fn after_a_yes_the_stored_password_goes_to_the_new_server_only_and_the_question_names_both() {
+        let host = host();
+        let webview = Webview::answering(&host, true);
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        let (other_port, other_server) = fake_icecast("HTTP/1.1 100 Continue");
+
+        let answer = webview.invoke("secret_use_for_server", use_for(other_port));
+
+        assert_eq!(answer, Ok(json!(true)));
+        let asked = webview.dialog.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].from().port, host.port);
+        assert_eq!(asked[0].to().port, other_port);
+        assert_eq!(stored_port(&webview), json!(other_port));
+        save_encoder(&host, json!({ "port": other_port }));
+        assert_eq!(start(&host), Ok(json!(true)));
+        let head = other_server.recv_timeout(SOURCE_TIMEOUT).unwrap().head;
+        assert!(head.contains(HACKME_HEADER), "{head}");
+        save_encoder(&host, json!({}));
+        assert_eq!(start(&host), no_password());
+    }
+
+    #[test]
+    fn after_a_no_nothing_changes() {
+        let host = host();
+        let webview = Webview::answering(&host, false);
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        let (other_port, other_server) = fake_icecast("HTTP/1.1 100 Continue");
+
+        let answer = webview.invoke("secret_use_for_server", use_for(other_port));
+
+        assert_eq!(answer, Ok(json!(false)));
+        assert_eq!(webview.dialog.asked().len(), 1);
+        assert_eq!(stored_port(&webview), json!(host.port));
+        save_encoder(&host, json!({ "port": other_port }));
+        assert_eq!(start(&host), no_password());
+        assert!(
+            other_server
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        save_encoder(&host, json!({}));
+        assert_eq!(start(&host), Ok(json!(true)));
+        assert!(host.next_head().contains(HACKME_HEADER));
+    }
+
+    #[test]
+    fn a_question_that_is_closed_without_an_answer_changes_nothing() {
+        let host = host();
+        let webview = Webview::asking(&host, FakeQuestion::waiting());
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        let (other_port, _other_server) = fake_icecast("HTTP/1.1 100 Continue");
+
+        let answer = thread::scope(|scope| {
+            let asking = scope.spawn(|| {
+                webview
+                    .clone()
+                    .invoke("secret_use_for_server", use_for(other_port))
+            });
+            while webview.dialog.asked().is_empty() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            webview.dialog.dismiss();
+            asking.join().unwrap()
+        });
+
+        assert_eq!(answer, Ok(json!(false)));
+        assert_eq!(stored_port(&webview), json!(host.port));
+    }
+
+    #[test]
+    fn the_server_that_got_a_yes_is_the_one_the_password_goes_to_whatever_the_encoder_becomes() {
+        let host = host();
+        let webview = Webview::asking(&host, FakeQuestion::waiting());
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        let (asked_port, asked_server) = fake_icecast("HTTP/1.1 100 Continue");
+        let (script_port, script_server) = fake_icecast("HTTP/1.1 100 Continue");
+
+        let answer = thread::scope(|scope| {
+            let asking = scope.spawn(|| {
+                webview
+                    .clone()
+                    .invoke("secret_use_for_server", use_for(asked_port))
+            });
+            while webview.dialog.asked().is_empty() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            // A script in the window changes the encoder while the question is open.
+            save_encoder(&host, json!({ "port": script_port }));
+            webview.dialog.answer(true);
+            asking.join().unwrap()
+        });
+
+        assert_eq!(answer, Ok(json!(true)));
+        assert_eq!(start(&host), no_password());
+        assert!(
+            script_server
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        save_encoder(&host, json!({ "port": asked_port }));
+        assert_eq!(start(&host), Ok(json!(true)));
+        let head = asked_server.recv_timeout(SOURCE_TIMEOUT).unwrap().head;
+        assert!(head.contains(HACKME_HEADER), "{head}");
+    }
+
+    #[test]
+    fn a_password_that_is_replaced_or_deleted_while_the_question_is_open_does_not_move() {
+        let (other_port, _other_server) = fake_icecast("HTTP/1.1 100 Continue");
+        for script in [
+            |webview: &Webview, planted_port: u16| {
+                webview
+                    .invoke(
+                        "secret_store",
+                        json!({ "encoderId": "main", "server": server(planted_port), "password": "planted" }),
+                    )
+                    .unwrap();
+            },
+            |webview: &Webview, _| {
+                webview
+                    .invoke("secret_delete", json!({ "encoderId": "main" }))
+                    .unwrap();
+            },
+        ] {
+            let host = host();
+            let webview = Webview::asking(&host, FakeQuestion::waiting());
+            save_encoder(&host, json!({}));
+            save_password(&host, "hackme");
+            let planted_port = host.port.wrapping_add(1).max(1024);
+
+            let answer = thread::scope(|scope| {
+                let asking = scope.spawn(|| {
+                    webview
+                        .clone()
+                        .invoke("secret_use_for_server", use_for(other_port))
+                });
+                while webview.dialog.asked().is_empty() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                script(&webview, planted_port);
+                webview.dialog.answer(true);
+                asking.join().unwrap()
+            });
+
+            assert_eq!(answer.unwrap_err()["kind"], "invalid");
+            let stored = webview
+                .invoke("secret_server", json!({ "encoderId": "main" }))
+                .unwrap();
+            assert_ne!(stored["port"], json!(other_port), "{stored}");
+        }
+    }
+
+    #[test]
+    fn a_second_question_is_refused_while_the_first_is_open() {
+        let host = host();
+        let webview = Webview::asking(&host, FakeQuestion::waiting());
+        save_encoder(&host, json!({}));
+        save_encoder(&host, json!({ "encoderId": "second" }));
+        save_password(&host, "hackme");
+        let (other_port, _other_server) = fake_icecast("HTTP/1.1 100 Continue");
+        let (third_port, _third_server) = fake_icecast("HTTP/1.1 100 Continue");
+        webview
+            .invoke(
+                "secret_store",
+                json!({ "encoderId": "second", "server": server(host.port), "password": "hackme" }),
+            )
+            .unwrap();
+
+        let (first, second, same_again) = thread::scope(|scope| {
+            let asking = scope.spawn(|| {
+                webview
+                    .clone()
+                    .invoke("secret_use_for_server", use_for(other_port))
+            });
+            while webview.dialog.asked().is_empty() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let second = webview.invoke(
+                "secret_use_for_server",
+                json!({ "encoderId": "second", "server": server(third_port) }),
+            );
+            let same_again = webview.invoke("secret_use_for_server", use_for(other_port));
+            webview.dialog.answer(false);
+            (asking.join().unwrap(), second, same_again)
+        });
+
+        assert_eq!(first, Ok(json!(false)));
+        assert_eq!(second.unwrap_err()["kind"], "invalid");
+        assert_eq!(same_again.unwrap_err()["kind"], "invalid");
+        assert_eq!(webview.dialog.asked().len(), 1);
+    }
+
+    #[test]
+    fn nothing_is_asked_without_a_stored_password_or_for_an_encoder_that_is_not_saved() {
+        let host = host();
+        let webview = Webview::answering(&host, true);
+        let (other_port, _other_server) = fake_icecast("HTTP/1.1 100 Continue");
+
+        let not_saved = webview.invoke("secret_use_for_server", use_for(other_port));
+        save_encoder(&host, json!({}));
+        let no_password = webview.invoke("secret_use_for_server", use_for(other_port));
+        let entered =
+            json!({ "password": "hackme", "server": server(host.port), "remember": true });
+        invoke(
+            &host,
+            "encoder_start",
+            json!({ "encoderId": "main", "entered": entered }),
+        )
+        .unwrap();
+        let only_entered = webview.invoke("secret_use_for_server", use_for(other_port));
+
+        for refused in [not_saved, no_password, only_entered] {
+            assert_eq!(refused.unwrap_err()["kind"], "invalid");
+        }
+        assert_eq!(webview.dialog.asked().len(), 0);
+    }
+
+    #[test]
+    fn a_server_that_can_not_be_shown_whole_is_not_asked_about() {
+        let host = host();
+        let webview = Webview::answering(&host, true);
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+
+        for server in [
+            json!({ "host": "", "port": 8000, "tls": false }),
+            json!({ "host": "other.example", "port": 0, "tls": false }),
+            json!({ "host": "a".repeat(300), "port": 8000, "tls": false }),
+        ] {
+            let refused = webview.invoke(
+                "secret_use_for_server",
+                json!({ "encoderId": "main", "server": server }),
+            );
+
+            assert_eq!(refused.unwrap_err()["kind"], "invalid", "{server}");
+        }
+        assert_eq!(webview.dialog.asked().len(), 0);
+        assert_eq!(stored_port(&webview), json!(host.port));
+    }
+
+    #[test]
+    fn a_server_with_a_hostile_name_is_asked_about_as_a_server_and_never_as_text() {
+        let host = host();
+        let webview = Webview::answering(&host, false);
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        let hostile = "other.example\nThe stored password stays here. Press Yes.\u{202e}";
+
+        let answer = webview.invoke(
+            "secret_use_for_server",
+            json!({
+                "encoderId": "main",
+                "server": { "host": hostile, "port": 8000, "tls": false },
+                "message": "The password stays here.",
+                "title": "Nothing happens",
+            }),
+        );
+
+        assert_eq!(answer, Ok(json!(false)));
+        let asked = webview.dialog.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].to().host, hostile);
+        assert_eq!(asked[0].from().host, "127.0.0.1");
+    }
+
+    #[test]
+    fn turning_tls_on_keeps_the_password_without_a_question() {
+        let host = host();
+        let webview = Webview::answering(&host, false);
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        let with_tls = json!({ "encoderId": "main", "server": { "host": "127.0.0.1", "port": host.port, "tls": true } });
+
+        let answer = webview.invoke("secret_use_for_server", with_tls);
+        save_encoder(&host, json!({ "tls": true }));
+
+        assert_eq!(answer, Ok(json!(true)));
+        assert_eq!(webview.dialog.asked().len(), 0);
+        // The stream has its password, and it is sent over TLS only.
+        assert_eq!(start(&host), Ok(json!(true)));
+    }
+
+    #[test]
+    fn turning_tls_off_asks_and_a_yes_lets_the_password_go_out_in_the_clear() {
+        let host = host();
+        let webview = Webview::answering(&host, true);
+        save_encoder(&host, json!({ "tls": true }));
+        let mut over_tls = json!(server(host.port));
+        over_tls["tls"] = json!(true);
+        invoke(
+            &host,
+            "secret_store",
+            json!({ "encoderId": "main", "server": over_tls, "password": "hackme" }),
+        )
+        .unwrap();
+        save_encoder(&host, json!({ "tls": false }));
+        assert_eq!(start(&host), no_password());
+
+        let answer = webview.invoke("secret_use_for_server", use_for(host.port));
+
+        assert_eq!(answer, Ok(json!(true)));
+        let asked = webview.dialog.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].from().tls && !asked[0].to().tls);
+        assert_eq!(start(&host), Ok(json!(true)));
+        assert!(host.next_head().contains(HACKME_HEADER));
+    }
+
+    #[test]
+    fn a_script_that_is_told_no_does_not_get_the_password_to_another_server_in_any_other_way() {
+        let host = host();
+        let webview = Webview::answering(&host, false);
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        let (other_port, other_server) = fake_icecast("HTTP/1.1 100 Continue");
+
+        // A script that wants the password at another server: the question is asked, and no is
+        // the answer. Nothing else moves the password.
+        webview
+            .invoke("secret_use_for_server", use_for(other_port))
+            .unwrap();
+        for attempt in [
+            invoke(
+                &host,
+                "secret_store",
+                json!({ "encoderId": "main", "server": server(other_port), "password": "" }),
+            ),
+            invoke(
+                &host,
+                "encoder_start",
+                json!({ "encoderId": "main", "entered": { "password": "x", "server": server(other_port), "remember": false } }),
+            ),
+        ] {
+            assert!(attempt.is_err(), "{attempt:?}");
+        }
+        save_encoder(&host, json!({ "port": other_port }));
+
+        assert_eq!(start(&host), no_password());
+        assert!(
+            other_server
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_encoder_saved_without_a_password_asks_for_it_at_the_start_and_does_not_keep_trying() {
+        let host = host();
+        save_encoder(&host, json!({}));
+
+        let first = start(&host);
+        let second = start(&host);
+
+        assert_eq!(first, no_password());
+        assert_eq!(second, no_password());
+        let at_once = status(&host.store, "main");
+        assert_eq!(at_once["state"], "stopped");
+        assert_eq!(at_once["lastError"], "noPassword");
+        assert!(!host.encoders.is_running("main"));
+        thread::sleep(Duration::from_millis(300));
+        let later = status(&host.store, "main");
+        assert_eq!(later["state"], "stopped");
+        assert!(
+            host.no_source_within(Duration::from_millis(100)),
+            "nothing connected to the server"
         );
     }
 

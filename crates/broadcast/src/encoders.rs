@@ -1492,7 +1492,11 @@ mod tests {
         let host = host();
         host.store_password(host.port, "hackme");
 
-        for other in on_other_servers(host.port) {
+        // With TLS turned on it is the same server, and it gets the password.
+        for other in on_other_servers(host.port)
+            .into_iter()
+            .filter(|other| !other.tls)
+        {
             assert_eq!(
                 host.start_and_wait(other.clone(), None),
                 Err(json!({"kind": "noPassword"})),
@@ -1501,6 +1505,34 @@ mod tests {
         }
 
         assert!(host.head_of_a_start(None).contains(HACKME_HEADER));
+    }
+
+    #[test]
+    fn a_stored_password_is_used_once_tls_is_turned_on_and_not_once_it_is_turned_off() {
+        let host = host();
+        host.store_password(host.port, "hackme");
+        let with_tls = StreamConfig {
+            tls: true,
+            ..config(host.port, "/live")
+        };
+
+        assert_eq!(host.start_and_wait(with_tls, None), Ok(json!(true)));
+
+        let over_tls = server(host.port);
+        host.secrets
+            .store(
+                "encoder:main",
+                &StreamServer {
+                    tls: true,
+                    ..over_tls
+                },
+                SecretString::from("hackme-tls"),
+            )
+            .unwrap();
+        assert_eq!(
+            host.start_and_wait(config(host.port, "/live"), None),
+            Err(json!({"kind": "noPassword"}))
+        );
     }
 
     #[test]

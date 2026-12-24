@@ -8,12 +8,15 @@
 //! show its unlock prompt, so none of them run on the main thread or an async worker.
 //!
 //! A password goes in together with the [`StreamServer`] it is for, and only comes out for that
-//! server. So nobody gets a password sent elsewhere by changing the server of an encoder. That
+//! server, or for the same one with TLS turned on. So nobody gets a password sent elsewhere by
+//! changing the server of an encoder. Only [`Secrets::move_to_server`] gives a stored password
+//! another server, and its caller has the user's yes for that. That
 //! needs one record of the server for each keychain entry, and the keychain of Windows ignores the
 //! case of a name. So a ref has no capitals: two refs are never the same entry.
 
 use std::collections::HashMap;
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,7 +24,7 @@ use secrecy::zeroize::{Zeroize, Zeroizing};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use streamline_db::secrets::StoredSecret;
+use streamline_db::secrets::{RecordedServer, StoredSecret};
 use streamline_db::{Connection, Writer};
 
 use crate::logging;
@@ -74,6 +77,31 @@ impl StreamServer {
         self.host.eq_ignore_ascii_case(&other.host)
             && self.port == other.port
             && self.tls == other.tls
+    }
+
+    /// Whether this server may get a stored password that was saved for `saved_for`: the same
+    /// server, or the same host and port with TLS turned on, which only protects the password more.
+    /// Turning TLS off does not pass.
+    pub fn takes_password_saved_for(&self, saved_for: &Self) -> bool {
+        self.host.eq_ignore_ascii_case(&saved_for.host)
+            && self.port == saved_for.port
+            && (self.tls || !saved_for.tls)
+    }
+}
+
+impl From<RecordedServer> for StreamServer {
+    fn from(RecordedServer { host, port, tls }: RecordedServer) -> Self {
+        Self { host, port, tls }
+    }
+}
+
+impl From<&StreamServer> for RecordedServer {
+    fn from(StreamServer { host, port, tls }: &StreamServer) -> Self {
+        Self {
+            host: host.clone(),
+            port: *port,
+            tls: *tls,
+        }
     }
 }
 
@@ -325,6 +353,54 @@ impl Secrets {
         Ok(())
     }
 
+    /// The server the stored password under `secret_ref` is for, if there is one. A password that
+    /// the user entered at an encoder start is not a stored one. It does not read the password:
+    /// the keychain may show its unlock prompt for that.
+    pub fn stored_server(&self, secret_ref: &str) -> Result<Option<StreamServer>, SecretError> {
+        validate_ref(secret_ref)?;
+        let _stored = lock(&self.stored);
+        if let Some(kept) = lock(&self.in_memory)
+            .get(secret_ref)
+            .filter(|kept| !kept.entered_at_start)
+        {
+            return Ok(Some(kept.server.clone()));
+        }
+        let recorded = streamline_db::secrets::server(&lock(&self.db_reader), secret_ref)?;
+        Ok(recorded.map(StreamServer::from))
+    }
+
+    /// Makes the stored password under `secret_ref` one for `to`, and no longer one for `from`.
+    /// Whoever calls this has the user's yes for `to`. It moves only while the password is stored
+    /// for `from`: returns false when it is not, as the question that came before may have been
+    /// open for a while.
+    pub fn move_to_server(
+        &self,
+        secret_ref: &str,
+        from: &StreamServer,
+        to: &StreamServer,
+    ) -> Result<bool, SecretError> {
+        validate_ref(secret_ref)?;
+        let _stored = lock(&self.stored);
+        let mut moved = false;
+        if let Some(kept) = lock(&self.in_memory)
+            .get_mut(secret_ref)
+            .filter(|kept| !kept.entered_at_start && kept.server.is_same_as(from))
+        {
+            kept.server = to.clone();
+            moved = true;
+        }
+        let moved_on_record = Arc::new(AtomicBool::new(false));
+        let (secret_ref, from, to) = (secret_ref.to_owned(), from.into(), to.into());
+        let now = now_millis();
+        let recorded = Arc::clone(&moved_on_record);
+        self.write(move |conn| {
+            let done = streamline_db::secrets::move_to_server(conn, &secret_ref, &from, &to, now)?;
+            recorded.store(done, Ordering::Release);
+            Ok(())
+        })?;
+        Ok(moved || moved_on_record.load(Ordering::Acquire))
+    }
+
     /// The password for `secret_ref` at `server`. `None` means the user is asked for it at encoder
     /// start: nothing is stored, what is stored belongs to another server, the keychain is locked,
     /// or there's no keychain and no local file. What they enter goes to the stream, and only comes
@@ -368,7 +444,13 @@ impl Secrets {
     fn kept_in_memory(&self, secret_ref: &str, server: &StreamServer) -> Option<SecretString> {
         lock(&self.in_memory)
             .get(secret_ref)
-            .filter(|kept| kept.server.is_same_as(server))
+            .filter(|kept| {
+                if kept.entered_at_start {
+                    kept.server.is_same_as(server)
+                } else {
+                    server.takes_password_saved_for(&kept.server)
+                }
+            })
             .map(|kept| kept.password.clone())
     }
 
@@ -383,7 +465,7 @@ impl Secrets {
             .inspect_err(|err| tracing::warn!(secret_ref, %err, "cannot read the stored password"))
             .ok()??;
         let encrypted_blob = encrypted_blob.map(Zeroizing::new);
-        if !server.is_same_as(&StreamServer { host, port, tls }) {
+        if !server.takes_password_saved_for(&StreamServer { host, port, tls }) {
             tracing::warn!(secret_ref, "the stored password belongs to another server");
             return None;
         }
@@ -1049,6 +1131,59 @@ mod tests {
     }
 
     #[test]
+    fn turning_tls_on_keeps_the_password_and_turning_it_off_does_not() {
+        let plain = StreamServer {
+            tls: false,
+            ..server()
+        };
+        for (state, fallback) in [
+            (KeychainState::Working, None),
+            (KeychainState::Locked, None),
+            (KeychainState::Unavailable, Some(SecretFallback::AskAtStart)),
+            (KeychainState::Unavailable, Some(SecretFallback::LocalFile)),
+        ] {
+            let app = TestApp::new(state);
+            let secrets = app.start();
+            if let Some(fallback) = fallback {
+                secrets.choose_fallback(fallback).unwrap();
+            }
+            secrets
+                .store("encoder:1", &plain, password("hackme"))
+                .unwrap();
+
+            let with_tls = revealed(secrets.resolve("encoder:1", &server()));
+            let elsewhere_with_tls = revealed(secrets.resolve("encoder:1", &other_server()));
+
+            assert_eq!(
+                with_tls.as_deref(),
+                Some("hackme"),
+                "{state:?} {fallback:?}"
+            );
+            assert_eq!(elsewhere_with_tls, None, "{state:?} {fallback:?}");
+            assert_eq!(
+                revealed(secrets.resolve("encoder:1", &plain)).as_deref(),
+                Some("hackme"),
+                "{state:?} {fallback:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_password_that_was_entered_for_a_server_without_tls_does_not_go_to_it_with_tls() {
+        let app = TestApp::new(KeychainState::Working);
+        let secrets = app.start();
+        let plain = StreamServer {
+            tls: false,
+            ..server()
+        };
+
+        secrets.remember("encoder:1", &plain, password("hackme"));
+
+        assert_eq!(revealed(secrets.resolve("encoder:1", &server())), None);
+        assert!(secrets.resolve("encoder:1", &plain).is_some());
+    }
+
+    #[test]
     fn a_remembered_password_only_comes_out_for_the_server_it_was_entered_for() {
         let app = TestApp::new(KeychainState::Working);
         let secrets = app.start();
@@ -1389,6 +1524,195 @@ mod tests {
             Err(SecretError::Invalid(_))
         ));
         assert_eq!(revealed(secrets.resolve("encoder:1", &server())), None);
+    }
+
+    /// Every way a password can be stored, to check that none is left out.
+    const STORAGES: [(KeychainState, Option<SecretFallback>); 4] = [
+        (KeychainState::Working, None),
+        (KeychainState::Locked, None),
+        (KeychainState::Unavailable, Some(SecretFallback::AskAtStart)),
+        (KeychainState::Unavailable, Some(SecretFallback::LocalFile)),
+    ];
+
+    fn app_with_a_password(
+        state: KeychainState,
+        fallback: Option<SecretFallback>,
+        server: &StreamServer,
+    ) -> (TestApp, Secrets) {
+        let app = TestApp::new(state);
+        let secrets = app.start();
+        if let Some(fallback) = fallback {
+            secrets.choose_fallback(fallback).unwrap();
+        }
+        secrets
+            .store("encoder:1", server, password("hackme"))
+            .unwrap();
+        (app, secrets)
+    }
+
+    #[test]
+    fn the_server_of_a_stored_password_is_known_wherever_it_is_stored() {
+        for (state, fallback) in STORAGES {
+            let (_app, secrets) = app_with_a_password(state, fallback, &server());
+
+            let stored_for = secrets.stored_server("encoder:1").unwrap();
+
+            assert_eq!(
+                stored_for.map(|stored| stored.is_same_as(&server())),
+                Some(true),
+                "{state:?} {fallback:?}"
+            );
+            assert!(secrets.stored_server("encoder:2").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_password_that_was_entered_at_the_start_is_not_a_stored_one() {
+        let app = TestApp::new(KeychainState::Working);
+        let secrets = app.start();
+        secrets.remember("encoder:1", &server(), password("hackme"));
+
+        assert!(secrets.stored_server("encoder:1").unwrap().is_none());
+        secrets
+            .store("encoder:1", &other_server(), password("hackme-stored"))
+            .unwrap();
+        secrets.remember("encoder:1", &server(), password("hackme"));
+        let stored_for = secrets.stored_server("encoder:1").unwrap().unwrap();
+        assert!(stored_for.is_same_as(&other_server()));
+    }
+
+    #[test]
+    fn a_ref_that_is_not_valid_has_no_server() {
+        let app = TestApp::new(KeychainState::Working);
+
+        let refused = app.start().stored_server("../hackme");
+
+        assert!(matches!(refused, Err(SecretError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_stored_password_moves_to_the_server_it_is_moved_to_and_leaves_the_old_one() {
+        for (state, fallback) in STORAGES {
+            let (app, secrets) = app_with_a_password(state, fallback, &server());
+
+            let moved = secrets.move_to_server("encoder:1", &server(), &other_server());
+
+            assert_eq!(moved, Ok(true), "{state:?} {fallback:?}");
+            let stored = |secrets: &Secrets, server: &StreamServer| {
+                revealed(secrets.resolve("encoder:1", server))
+            };
+            assert_eq!(stored(&secrets, &server()), None, "{state:?} {fallback:?}");
+            assert_eq!(
+                stored(&secrets, &other_server()).as_deref(),
+                Some("hackme"),
+                "{state:?} {fallback:?}"
+            );
+            // The one in memory is gone after a restart, in any case.
+            if state == KeychainState::Working || fallback == Some(SecretFallback::LocalFile) {
+                let restarted = app.start();
+                assert_eq!(stored(&restarted, &server()), None);
+                assert_eq!(
+                    stored(&restarted, &other_server()).as_deref(),
+                    Some("hackme"),
+                    "{state:?} {fallback:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_that_moved_keeps_its_own_server_rules() {
+        let plain_elsewhere = StreamServer {
+            tls: false,
+            ..other_server()
+        };
+        let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
+
+        secrets
+            .move_to_server("encoder:1", &server(), &plain_elsewhere)
+            .unwrap();
+
+        assert!(secrets.resolve("encoder:1", &other_server()).is_some());
+        assert!(secrets.resolve("encoder:1", &server()).is_none());
+        secrets
+            .move_to_server("encoder:1", &plain_elsewhere, &server())
+            .unwrap();
+        assert!(secrets.resolve("encoder:1", &plain_elsewhere).is_none());
+    }
+
+    #[test]
+    fn a_password_only_moves_from_the_server_it_is_stored_for() {
+        for (state, fallback) in STORAGES {
+            let (_app, secrets) = app_with_a_password(state, fallback, &other_server());
+
+            let moved = secrets.move_to_server("encoder:1", &server(), &server());
+
+            assert_eq!(moved, Ok(false), "{state:?} {fallback:?}");
+            assert!(
+                secrets.resolve("encoder:1", &other_server()).is_some(),
+                "{state:?} {fallback:?}"
+            );
+            assert!(secrets.resolve("encoder:1", &server()).is_none());
+        }
+    }
+
+    #[test]
+    fn nothing_moves_when_nothing_is_stored_or_the_ref_is_not_valid() {
+        let app = TestApp::new(KeychainState::Working);
+        let secrets = app.start();
+        secrets.remember("encoder:1", &server(), password("hackme"));
+
+        assert_eq!(
+            secrets.move_to_server("encoder:1", &server(), &other_server()),
+            Ok(false)
+        );
+        assert!(
+            secrets.resolve("encoder:1", &other_server()).is_none(),
+            "a password that was entered at the start stays where it is"
+        );
+        assert!(
+            matches!(
+                secrets.move_to_server("../hackme", &server(), &other_server()),
+                Err(SecretError::Invalid(_))
+            ),
+            "a ref that is not valid"
+        );
+    }
+
+    #[test]
+    fn a_password_that_moved_leaves_the_one_that_was_entered_at_the_start_alone() {
+        let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
+        let third = StreamServer {
+            port: 9000,
+            ..server()
+        };
+        secrets.remember("encoder:1", &third, password("hackme-entered"));
+
+        secrets
+            .move_to_server("encoder:1", &server(), &other_server())
+            .unwrap();
+
+        assert_eq!(
+            revealed(secrets.resolve("encoder:1", &third)).as_deref(),
+            Some("hackme-entered")
+        );
+        assert_eq!(
+            revealed(secrets.resolve("encoder:1", &other_server())).as_deref(),
+            Some("hackme")
+        );
+    }
+
+    #[test]
+    fn the_host_name_of_the_old_server_has_no_case_when_a_password_moves() {
+        let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
+        let upper_case = StreamServer {
+            host: "RADIO.example".to_owned(),
+            ..server()
+        };
+
+        let moved = secrets.move_to_server("encoder:1", &upper_case, &other_server());
+
+        assert_eq!(moved, Ok(true));
     }
 
     #[test]

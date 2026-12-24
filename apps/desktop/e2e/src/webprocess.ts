@@ -37,14 +37,22 @@ const runsWithDataDir = async (id: number, dataDir: string): Promise<boolean> =>
 	}
 };
 
-const webProcessesOf = async (dataDir: string): Promise<ProcessEntry[]> => {
-	const processes = await readProcesses();
+const appsOf = async (dataDir: string, processes: ProcessEntry[]): Promise<ProcessEntry[]> => {
 	const apps = await Promise.all(
 		processes
 			.filter((entry) => entry.name === 'streamline')
 			.map(async (entry) => ((await runsWithDataDir(entry.id, dataDir)) ? entry : undefined))
 	);
-	const familyIds = new Set(apps.filter((entry) => entry !== undefined).map((entry) => entry.id));
+	return apps.filter((entry) => entry !== undefined);
+};
+
+/** Linux only. The process ids of the apps that run on `dataDir`, second launches included. */
+export const appProcessIds = async (dataDir: string): Promise<number[]> =>
+	(await appsOf(dataDir, await readProcesses())).map((entry) => entry.id);
+
+const webProcessesOf = async (dataDir: string): Promise<ProcessEntry[]> => {
+	const processes = await readProcesses();
+	const familyIds = new Set((await appsOf(dataDir, processes)).map((entry) => entry.id));
 	for (const entry of processes) {
 		if (familyIds.has(entry.parentId)) familyIds.add(entry.id);
 	}

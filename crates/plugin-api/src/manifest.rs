@@ -17,8 +17,12 @@ use crate::{Access, Capability, HOST_API_VERSION, InterfaceId, ModuleId, Text};
 /// The most a manifest may hold. Who reads one from a package has to stop there too.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
-/// A message quotes what it refuses, which may be most of the manifest.
+/// Of the message of a [`ManifestError`]. It quotes what it refuses, which may be most of the
+/// manifest.
 const MAX_MESSAGE_LENGTH: usize = 500;
+
+const MAX_VERSION_LENGTH: usize = 100;
+const MAX_KEY_LENGTH: usize = 100;
 
 /// From the size below which the window manager doesn't let a window shrink.
 const WINDOW_WIDTH: RangeInclusive<u32> = 200..=10_000;
@@ -147,7 +151,7 @@ impl Manifest {
             return Err(ManifestError::HostApi { needed: host_api });
         }
         let manifest: Manifest = read(text)?;
-        manifest.check().map_err(ManifestError::Invalid)?;
+        manifest.check().map_err(invalid)?;
         Ok(manifest)
     }
 
@@ -265,9 +269,12 @@ fn read<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, ManifestError> {
             (Some(line), None) => format!("line {line}: "),
             (None, _) => String::new(),
         };
-        let message: String = message.chars().take(MAX_MESSAGE_LENGTH).collect();
-        ManifestError::Invalid(format!("{place}{message}"))
+        invalid(format!("{place}{message}"))
     })
+}
+
+fn invalid(message: String) -> ManifestError {
+    ManifestError::Invalid(message.chars().take(MAX_MESSAGE_LENGTH).collect())
 }
 
 fn check_unique<T: Eq + Hash + fmt::Display>(
@@ -295,15 +302,15 @@ fn yes() -> bool {
 }
 
 fn version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Version, D::Error> {
-    parsed(deserializer, "a version such as \"1.2.0\"")
+    parsed_version(deserializer, "a version such as \"1.2.0\"")
 }
 
 fn version_range<'de, D: Deserializer<'de>>(deserializer: D) -> Result<VersionReq, D::Error> {
-    parsed(deserializer, "a version range such as \"^1.0.0\"")
+    parsed_version(deserializer, "a version range such as \"^1.0.0\"")
 }
 
 fn web_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Url>, D::Error> {
-    let address: Url = parsed(deserializer, "a web address")?;
+    let address: Url = parse(&String::deserialize(deserializer)?, "a web address")?;
     let problem = if !matches!(address.scheme(), "http" | "https") {
         "it has to start with https:// or http://"
     } else if !address.username().is_empty() || address.password().is_some() {
@@ -318,14 +325,27 @@ fn web_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Url>
     )))
 }
 
-fn parsed<'de, D, T>(deserializer: D, expected: &str) -> Result<T, D::Error>
+fn parsed_version<'de, D, T>(deserializer: D, expected: &str) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: FromStr<Err: fmt::Display>,
 {
     let text = String::deserialize(deserializer)?;
+    if text.len() > MAX_VERSION_LENGTH {
+        return Err(D::Error::custom(format!(
+            "{expected} has {MAX_VERSION_LENGTH} characters at most, and this one has {}",
+            text.len()
+        )));
+    }
+    parse(&text, expected)
+}
+
+fn parse<T: FromStr<Err: fmt::Display>, E: serde::de::Error>(
+    text: &str,
+    expected: &str,
+) -> Result<T, E> {
     text.parse()
-        .map_err(|err| D::Error::custom(format!("{text:?} is not {expected}: {err}")))
+        .map_err(|err| E::custom(format!("{text:?} is not {expected}: {err}")))
 }
 
 fn line<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -336,14 +356,15 @@ fn line<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> 
 
 fn setting_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let key = String::deserialize(deserializer)?;
-    let is_key = key.starts_with(|first: char| first.is_ascii_alphabetic())
+    let is_key = key.len() <= MAX_KEY_LENGTH
+        && key.starts_with(|first: char| first.is_ascii_alphabetic())
         && key.chars().all(|letter| letter.is_ascii_alphanumeric());
     if is_key {
         Ok(key)
     } else {
         Err(D::Error::custom(format!(
             "{key:?} is not the key of a setting, such as \"compactView\": letters and digits, a \
-             letter first"
+             letter first, {MAX_KEY_LENGTH} characters at most"
         )))
     }
 }
@@ -969,17 +990,51 @@ default = false
 
     #[test]
     fn deep_and_endless_values_are_refused_with_a_short_message() {
+        let long = "a".repeat(30_000);
         for text in [
             "a = ".to_owned() + &"[".repeat(60_000),
             "a = ".to_owned() + &"{a=".repeat(20_000),
             "a.".repeat(30_000) + "a = 1",
             format!("[{}a]", "a.".repeat(30_000)),
             format!("[{}a]\nb = 1", "a.".repeat(75)).repeat(400),
-            WINDOW.replace("com.alice.jingles", &"a".repeat(60_000)),
+            WINDOW.replace("com.alice.jingles", &long),
             WINDOW.replace("\"window\"", &format!("\"{}\"", "é".repeat(30_000))),
-            with(WINDOW, &format!("{} = 1", "a".repeat(60_000))),
+            with(WINDOW, &format!("{long} = 1")),
+            WINDOW.replace("1.2.0", &format!("1.2.0-{long}")),
+            WINDOW.replace("^1.0.0", &format!("^2.0.0-{long}")),
+            WINDOW.replace("^1.0.0", &format!("^1.0.0-{long}")),
+            with(
+                WINDOW,
+                &format!("implements = [\"acme:{long}@1\", \"acme:{long}@1\"]"),
+            ),
+            format!("{WINDOW}{}{}", setting(&long), setting(&long)),
+            format!("{HEADLESS}{}shared = false\n", setting(&long)),
         ] {
-            assert!(refusal(&text).chars().count() <= MAX_MESSAGE_LENGTH + 20);
+            let length = refusal(&text).chars().count();
+
+            assert!(length <= MAX_MESSAGE_LENGTH, "{length} characters");
+        }
+    }
+
+    #[test]
+    fn versions_and_keys_have_a_maximum_length() {
+        let version = |length: usize| format!("1.2.0-{}", "a".repeat(length - 6));
+        let range = |length: usize| format!("^1.0.0-{}", "a".repeat(length - 7));
+        let with_key = |length: usize| format!("{WINDOW}{}", setting(&"a".repeat(length)));
+
+        for accepted in [
+            WINDOW.replace("1.2.0", &version(100)),
+            WINDOW.replace("^1.0.0", &range(100)),
+            with_key(100),
+        ] {
+            assert_eq!(Manifest::parse(&accepted).err(), None);
+        }
+        for refused in [
+            WINDOW.replace("1.2.0", &version(101)),
+            WINDOW.replace("^1.0.0", &range(101)),
+            with_key(101),
+        ] {
+            assert_refused(&refused, &["100 characters"]);
         }
     }
 

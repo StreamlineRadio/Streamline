@@ -20,11 +20,14 @@ pub struct InterfaceId {
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[error(
     "{0:?} is not an interface such as \"acme:playlist@1\": a namespace and a name in lowercase \
-     words with hyphens between them, and a major version from 1"
+     words with hyphens between them, and a major version from 1, {max} characters at most",
+    max = InterfaceId::MAX_LENGTH
 )]
 pub struct InvalidInterfaceId(pub String);
 
 impl InterfaceId {
+    pub const MAX_LENGTH: usize = 100;
+
     /// The WIT interface that a module which implements this one exports. The runtime takes any
     /// version with the same major for it.
     pub fn commands_export(&self) -> String {
@@ -47,7 +50,11 @@ impl FromStr for InterfaceId {
             let major = version.parse().ok()?;
             // Only the shortest way to write a version is one, so not "01" or "+1".
             let is_version = major > 0 && version == u32::to_string(&major);
-            (is_wit_name(namespace) && is_wit_name(name) && is_version).then_some((package, major))
+            (is_wit_name(namespace)
+                && is_wit_name(name)
+                && is_version
+                && text.len() <= InterfaceId::MAX_LENGTH)
+                .then_some((package, major))
         });
         match parts {
             Some((package, major)) => Ok(InterfaceId {
@@ -147,6 +154,14 @@ mod tests {
                 Err(InvalidInterfaceId(text.to_owned()))
             );
         }
+    }
+
+    #[test]
+    fn an_interface_has_a_maximum_length() {
+        let of_length = |length: usize| format!("acme:{}@1", "a".repeat(length - 7));
+
+        assert!(of_length(100).parse::<InterfaceId>().is_ok());
+        assert!(of_length(101).parse::<InterfaceId>().is_err());
     }
 
     #[test]

@@ -11,7 +11,6 @@ import {
 	startStream,
 	startStreaming,
 	stopStreaming,
-	storePassword,
 	uniqueMount,
 	watchStall,
 	watchStream,
@@ -108,8 +107,13 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 
 		let logs: string;
 		try {
-			await storePassword(app.inspect, icecast, refusedPassword, REFUSED_ENCODER);
-			await startStream(app.inspect, icecast, uniqueMount('refused'), REFUSED_ENCODER);
+			await startStream(
+				app.inspect,
+				icecast,
+				uniqueMount('refused'),
+				refusedPassword,
+				REFUSED_ENCODER
+			);
 			logs = await waitUntil(
 				'the app to log the refusal',
 				async () => {

@@ -8,7 +8,9 @@
 //! show its unlock prompt, so none of them run on the main thread or an async worker.
 //!
 //! A password goes in together with the [`StreamServer`] it is for, and only comes out for that
-//! server. So nobody gets a password sent elsewhere by changing the server of an encoder.
+//! server. So nobody gets a password sent elsewhere by changing the server of an encoder. That
+//! needs one record of the server for each keychain entry, and the keychain of Windows ignores the
+//! case of a name. So a ref has no capitals: two refs are never the same entry.
 
 use std::collections::HashMap;
 use std::mem;
@@ -483,14 +485,16 @@ fn obfuscate(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
 /// Whether `secret_ref` can name a secret.
 fn validate_ref(secret_ref: &str) -> Result<(), SecretError> {
     let valid = (1..=MAX_REF_LENGTH).contains(&secret_ref.len())
-        && secret_ref
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || ":._-".contains(character));
+        && secret_ref.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || ":._-".contains(character)
+        });
     if valid {
         Ok(())
     } else {
         Err(SecretError::Invalid(format!(
-            "a secret ref is 1 to {MAX_REF_LENGTH} letters, digits, `:`, `.`, `_` or `-`"
+            "a secret ref is 1 to {MAX_REF_LENGTH} lower case letters, digits, `:`, `.`, `_` or `-`"
         )))
     }
 }
@@ -538,7 +542,8 @@ mod tests {
         WriteLocked,
     }
 
-    /// An in-memory keychain the test can lock or take away.
+    /// An in-memory keychain the test can lock or take away. Like the Credential Manager of Windows,
+    /// it ignores the case of a name.
     #[derive(Clone)]
     struct TestKeychain {
         state: Arc<Mutex<KeychainState>>,
@@ -561,7 +566,7 @@ mod tests {
 
         fn stored(&self, secret_ref: &str) -> Option<String> {
             lock(&self.entries)
-                .get(secret_ref)
+                .get(&secret_ref.to_ascii_lowercase())
                 .map(|password| password.expose_secret().to_owned())
         }
 
@@ -585,14 +590,14 @@ mod tests {
             if *lock(&self.state) == KeychainState::WriteLocked {
                 return Err(KeychainError::Locked);
             }
-            lock(&self.entries).insert(secret_ref.to_owned(), password.clone());
+            lock(&self.entries).insert(secret_ref.to_ascii_lowercase(), password.clone());
             Ok(())
         }
 
         fn get(&self, secret_ref: &str) -> Result<SecretString, KeychainError> {
             self.usable()?;
             lock(&self.entries)
-                .get(secret_ref)
+                .get(&secret_ref.to_ascii_lowercase())
                 .cloned()
                 .ok_or(KeychainError::NoEntry)
         }
@@ -601,7 +606,7 @@ mod tests {
             *lock(&self.deletes) += 1;
             self.usable()?;
             lock(&self.entries)
-                .remove(secret_ref)
+                .remove(&secret_ref.to_ascii_lowercase())
                 .map(drop)
                 .ok_or(KeychainError::NoEntry)
         }
@@ -705,6 +710,34 @@ mod tests {
         assert_eq!(app.keychain.stored("encoder:1"), None);
         assert_eq!(revealed(secrets.resolve("encoder:1", &server())), None);
         assert_eq!(app.file_rows(), 0);
+    }
+
+    #[test]
+    fn a_ref_that_only_differs_in_case_gets_no_record_next_to_the_shared_keychain_entry() {
+        let app = TestApp::new(KeychainState::Working);
+        let secrets = app.start();
+
+        let planted = secrets.store("encoder:A1", &other_server(), password("planted"));
+        let kept = secrets.keep_in_memory_only("encoder:A1", &other_server(), password("planted"));
+        secrets
+            .store("encoder:a1", &server(), password("hackme"))
+            .unwrap();
+        let deleted = secrets.delete("encoder:A1");
+
+        for refused in [planted.map(drop), kept, deleted] {
+            assert!(
+                matches!(refused, Err(SecretError::Invalid(_))),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(
+            revealed(secrets.resolve("encoder:A1", &other_server())),
+            None
+        );
+        assert_eq!(
+            revealed(secrets.resolve("encoder:a1", &server())).as_deref(),
+            Some("hackme")
+        );
     }
 
     #[test]

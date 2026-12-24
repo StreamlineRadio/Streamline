@@ -30,9 +30,9 @@ const callAppCommand = <T>(inspect: DevInspect, command: string, args: object): 
 	inspect.call<T>('rpc', { command, args });
 
 /**
- * Stores the password of an encoder for this server, the way the window does. Without a keychain,
- * which CI has none of, it answers "Don't save", so the password stays in memory and nothing
- * reaches the disk.
+ * Stores the password of a saved encoder for this server, the way the window does. Without a
+ * keychain, which CI has none of, it answers "Don't save", so the password stays in memory and
+ * nothing reaches the disk.
  */
 export const storePassword = async (
 	inspect: DevInspect,
@@ -59,11 +59,12 @@ export const storePassword = async (
 export const deletePassword = (inspect: DevInspect, encoderId = MAIN_ENCODER): Promise<unknown> =>
 	callAppCommand(inspect, 'secret_delete', { encoderId });
 
-/** Saves an encoder that streams to `mount`, and starts it. */
+/** Saves an encoder that streams to `mount`, then its password, and starts it. */
 export const startStream = async (
 	inspect: DevInspect,
 	icecast: Icecast,
 	mount: string,
+	password = icecast.sourcePassword,
 	encoderId = MAIN_ENCODER
 ): Promise<void> => {
 	await callAppCommand(inspect, 'encoder_save', {
@@ -80,6 +81,7 @@ export const startStream = async (
 			publicListing: false
 		}
 	});
+	await storePassword(inspect, icecast, password, encoderId);
 	await callAppCommand(inspect, 'encoder_start', { encoderId });
 };
 
@@ -110,8 +112,8 @@ export interface StreamingRun {
 }
 
 /**
- * Starts the app on the null backend, stores the password and starts an encoder that streams to
- * `mount`, once `beforeStream` has run, and listens to the mount when it is live.
+ * Starts the app on the null backend and, once `beforeStream` has run, an encoder that streams to
+ * `mount`, and listens to the mount when it is live.
  */
 export const startStreaming = async (
 	icecast: Icecast,
@@ -131,7 +133,6 @@ export const startStreaming = async (
 			async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 			SHELL_TIMEOUT_MS
 		);
-		await storePassword(app.inspect, icecast, icecast.sourcePassword);
 		await beforeStream(app);
 		await startStream(app.inspect, icecast, mount);
 		await waitUntilLive(icecast, mount);

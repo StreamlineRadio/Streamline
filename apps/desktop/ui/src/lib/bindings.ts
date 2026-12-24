@@ -242,12 +242,12 @@ export const commands = {
 	 */
 	libraryDeleteFromDevice: (items: LibraryDeleteItems, permanently: boolean, options?: InvokeOptions) => __TAURI_INVOKE<DeleteOutcome>("library_delete_from_device", { items, permanently }, options),
 	/**
-	 * Stores the password of an encoder, which goes to `server` and to no other one. On `noKeychain`
-	 * nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then store
-	 * again. On `keychainLocked` the password is in memory only, like after `secret_keep_in_memory`,
-	 * and the same toast says so. The keychain's own older copy stays, unused, so a locked keychain
-	 * isn't asked to unlock again. A restart of an encoder that runs on a password the user entered
-	 * at its start uses the stored one from then on.
+	 * Stores the password of a saved encoder, which goes to `server` and to no other one. On
+	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
+	 * store again. On `keychainLocked` the password is in memory only, like after
+	 * `secret_keep_in_memory`, and the same toast says so. The keychain's own older copy stays,
+	 * unused, so a locked keychain isn't asked to unlock again. A restart of an encoder that runs on a
+	 * password the user entered at its start uses the stored one from then on.
 	 */
 	secretStore: (encoderId: string, server: StreamServer, password: string, options?: InvokeOptions) => __TAURI_INVOKE<SecretStorage>("secret_store", { encoderId, server, password }, options),
 	/** The user's answer when there's no keychain. The settings show it as `secrets.fileFallback`. */

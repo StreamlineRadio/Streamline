@@ -557,28 +557,67 @@ fn v9_binds_the_passwords_stored_before_it_to_the_server_of_their_encoder() {
         (file.host.as_str(), file.port, file.tls),
         ("other.example", 8000, false)
     );
-    let refs: Vec<String> = conn
-        .prepare("SELECT ref FROM secrets ORDER BY ref")
+    assert_eq!(refs(&conn), ["encoder:file", "encoder:main"]);
+}
+
+fn refs(conn: &Connection) -> Vec<String> {
+    conn.prepare("SELECT ref FROM secrets ORDER BY ref")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
         .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(refs, ["encoder:file", "encoder:main"]);
+        .unwrap()
 }
 
 #[test]
-fn v9_takes_the_first_encoder_when_two_share_a_password_ref() {
+fn v9_keeps_the_password_of_an_encoder_with_capitals_in_its_id() {
     let dir = tempfile::tempdir().unwrap();
     drop(before_v9(
         &dir,
         "INSERT INTO encoder_configs (id, name, type, format, host, port, password_ref) VALUES
-             ('b', 'First', 'icecast', 'mp3', 'radio.example', 8000, 'shared'),
-             ('a', 'Second', 'icecast', 'mp3', 'other.example', 8000, 'shared');",
+             ('Studio-A', 'Studio', 'icecast', 'mp3', 'radio.example', 8000, 'encoder:Studio-A');
+         INSERT INTO secrets VALUES ('encoder:Studio-A', x'0102', 10, 20);",
     ));
 
     let conn = open(&dir.path().join("streamline.db")).unwrap();
 
-    let shared = secrets::get(&conn, "shared").unwrap().unwrap();
-    assert_eq!(shared.host, "radio.example");
+    let studio = secrets::get(&conn, "encoder:studio-a").unwrap().unwrap();
+    assert_eq!(studio.encrypted_blob, Some(vec![1, 2]));
+    assert_eq!(studio.host, "radio.example");
+    assert_eq!(refs(&conn), ["encoder:studio-a"]);
+}
+
+/// Their passwords are one entry in the keychain of Windows, so nobody knows whose it is.
+#[test]
+fn v9_binds_no_password_of_encoders_whose_ids_only_differ_in_case() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(before_v9(
+        &dir,
+        "INSERT INTO encoder_configs (id, name, type, format, host, port, password_ref) VALUES
+             ('MAIN', 'Planted', 'icecast', 'mp3', 'other.example', 8000, 'encoder:MAIN'),
+             ('main', 'Main', 'icecast', 'mp3', 'radio.example', 8000, 'encoder:main'),
+             ('second', 'Second', 'icecast', 'mp3', 'radio.example', 8000, 'encoder:second');
+         INSERT INTO secrets VALUES ('encoder:MAIN', x'03', 10, 20), ('encoder:main', x'04', 10, 20);",
+    ));
+
+    let conn = open(&dir.path().join("streamline.db")).unwrap();
+
+    assert_eq!(refs(&conn), ["encoder:second"]);
+}
+
+#[test]
+fn v9_binds_a_password_to_the_server_of_its_own_encoder_when_another_one_names_it_too() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(before_v9(
+        &dir,
+        "INSERT INTO encoder_configs (id, name, type, format, host, port, password_ref) VALUES
+             ('planted', 'Planted', 'icecast', 'mp3', 'other.example', 8000, 'encoder:main'),
+             ('main', 'Main', 'icecast', 'mp3', 'radio.example', 8000, 'encoder:main');",
+    ));
+
+    let conn = open(&dir.path().join("streamline.db")).unwrap();
+
+    let main = secrets::get(&conn, "encoder:main").unwrap().unwrap();
+    assert_eq!(main.host, "radio.example");
+    assert_eq!(refs(&conn), ["encoder:main"]);
 }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use streamline_broadcast::encoders::{
     EncoderError, EncoderFieldError, Encoders, StreamConfig, encoder_config, encoder_field, failed,
-    invalid_fields,
+    invalid_fields, password_ref,
 };
 use streamline_core::secrets::Secrets;
 use streamline_db::encoder_configs::{self, EncoderConfig};
@@ -59,8 +59,8 @@ pub async fn encoder_delete(
     let secrets = Arc::clone(&secrets);
     blocking(move || {
         encoders.stop(&encoder_id);
-        if let Some(password_ref) = configs.password_ref(&encoder_id)? {
-            secrets.delete(&password_ref).map_err(failed)?;
+        if configs.has_password_ref(&encoder_id)? {
+            secrets.delete(&password_ref(&encoder_id)).map_err(failed)?;
         }
         configs.delete(&encoder_id)?;
         encoders.forget(&encoder_id);
@@ -108,9 +108,9 @@ impl EncoderConfigs {
             .ok_or_else(|| failed("no encoder is saved under this id"))
     }
 
-    fn password_ref(&self, encoder_id: &str) -> Result<Option<String>, EncoderError> {
+    fn has_password_ref(&self, encoder_id: &str) -> Result<bool, EncoderError> {
         let row = encoder_configs::get(&self.db(), encoder_id).map_err(failed)?;
-        Ok(row.and_then(|row| row.password_ref))
+        Ok(row.is_some_and(|row| row.password_ref.is_some()))
     }
 
     fn delete(&self, encoder_id: &str) -> Result<(), EncoderError> {

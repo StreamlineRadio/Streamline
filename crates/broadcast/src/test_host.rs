@@ -2,10 +2,11 @@
 //! fake Icecast server for their streams.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -62,6 +63,37 @@ impl Keychain for LockedKeychain {
 
     fn delete(&self, _secret_ref: &str) -> Result<(), KeychainError> {
         Ok(())
+    }
+}
+
+/// A keychain that ignores the case of a name, like the Credential Manager of Windows.
+#[derive(Default)]
+pub struct CaseIgnoringKeychain(Mutex<HashMap<String, SecretString>>);
+
+impl CaseIgnoringKeychain {
+    fn entries(&self) -> MutexGuard<'_, HashMap<String, SecretString>> {
+        self.0.lock().unwrap()
+    }
+}
+
+impl Keychain for CaseIgnoringKeychain {
+    fn set(&self, secret_ref: &str, password: &SecretString) -> Result<(), KeychainError> {
+        self.entries()
+            .insert(secret_ref.to_ascii_lowercase(), password.clone());
+        Ok(())
+    }
+
+    fn get(&self, secret_ref: &str) -> Result<SecretString, KeychainError> {
+        let password = self
+            .entries()
+            .get(&secret_ref.to_ascii_lowercase())
+            .cloned();
+        password.ok_or(KeychainError::NoEntry)
+    }
+
+    fn delete(&self, secret_ref: &str) -> Result<(), KeychainError> {
+        let removed = self.entries().remove(&secret_ref.to_ascii_lowercase());
+        removed.map(drop).ok_or(KeychainError::NoEntry)
     }
 }
 

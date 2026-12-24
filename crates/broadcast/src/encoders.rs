@@ -84,9 +84,9 @@ impl StreamConfig {
 }
 
 /// The ref the password of an encoder is stored under. It is always made here: the webview names an
-/// encoder, and never a password.
+/// encoder, and never a password. It is in lower case, as [`Secrets`] needs it.
 pub fn password_ref(encoder_id: &str) -> String {
-    format!("encoder:{encoder_id}")
+    format!("encoder:{}", encoder_id.to_ascii_lowercase())
 }
 
 #[derive(Debug, PartialEq, Serialize, Type)]
@@ -1463,6 +1463,12 @@ mod tests {
             host.start_and_wait(second, None),
             Err(json!({"kind": "noPassword"}))
         );
+    }
+
+    #[test]
+    fn ids_that_only_differ_in_case_have_one_password_ref() {
+        assert_eq!(password_ref("Main-A1"), "encoder:main-a1");
+        assert_eq!(password_ref("Main-A1"), password_ref("mAIN-a1"));
     }
 
     /// The configs of the encoder `main` on a server that isn't the one on `port`.

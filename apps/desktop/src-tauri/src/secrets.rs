@@ -12,15 +12,18 @@ use streamline_core::settings::{SettingKey, Settings};
 use streamline_core::toasts::{Toast, Toasts};
 use tauri::State;
 
-/// Stores the password of an encoder, which goes to `server` and to no other one. On `noKeychain`
-/// nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then store
-/// again. On `keychainLocked` the password is in memory only, like after `secret_keep_in_memory`,
-/// and the same toast says so. The keychain's own older copy stays, unused, so a locked keychain
-/// isn't asked to unlock again. A restart of an encoder that runs on a password the user entered
-/// at its start uses the stored one from then on.
+use crate::encoder_configs::EncoderConfigs;
+
+/// Stores the password of a saved encoder, which goes to `server` and to no other one. On
+/// `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
+/// store again. On `keychainLocked` the password is in memory only, like after
+/// `secret_keep_in_memory`, and the same toast says so. The keychain's own older copy stays,
+/// unused, so a locked keychain isn't asked to unlock again. A restart of an encoder that runs on a
+/// password the user entered at its start uses the stored one from then on.
 #[tauri::command]
 pub async fn secret_store(
     secrets: State<'_, Arc<Secrets>>,
+    configs: State<'_, Arc<EncoderConfigs>>,
     encoders: State<'_, Arc<Encoders>>,
     toasts: State<'_, Arc<Toasts>>,
     encoder_id: String,
@@ -28,11 +31,12 @@ pub async fn secret_store(
     password: String,
 ) -> Result<SecretStorage, SecretError> {
     let secrets = Arc::clone(&secrets);
+    let configs = Arc::clone(&configs);
     let encoders = Arc::clone(&encoders);
     let password = SecretString::from(password);
     let storage = blocking(move || {
         secrets
-            .store(&password_ref(&encoder_id), &server, password)
+            .store(&ref_of_saved(&configs, &encoder_id)?, &server, password)
             .inspect(|_| encoders.forget_entered_password(&encoder_id))
     })
     .await?;
@@ -67,6 +71,7 @@ pub async fn secret_choose_fallback(
 #[tauri::command]
 pub async fn secret_keep_in_memory(
     secrets: State<'_, Arc<Secrets>>,
+    configs: State<'_, Arc<EncoderConfigs>>,
     encoders: State<'_, Arc<Encoders>>,
     toasts: State<'_, Arc<Toasts>>,
     encoder_id: String,
@@ -74,11 +79,12 @@ pub async fn secret_keep_in_memory(
     password: String,
 ) -> Result<(), SecretError> {
     let secrets = Arc::clone(&secrets);
+    let configs = Arc::clone(&configs);
     let encoders = Arc::clone(&encoders);
     let password = SecretString::from(password);
     blocking(move || {
         secrets
-            .keep_in_memory_only(&password_ref(&encoder_id), &server, password)
+            .keep_in_memory_only(&ref_of_saved(&configs, &encoder_id)?, &server, password)
             .inspect(|()| encoders.forget_entered_password(&encoder_id))
     })
     .await?;
@@ -95,6 +101,18 @@ pub async fn secret_delete(
     blocking(move || secrets.delete(&password_ref(&encoder_id))).await
 }
 
+/// The ref for the password of an encoder that is saved. Without one, deleting the encoder would
+/// never remove the password.
+fn ref_of_saved(configs: &EncoderConfigs, encoder_id: &str) -> Result<String, SecretError> {
+    if let Err(err) = configs.get(encoder_id) {
+        tracing::warn!(?err, "a password came in for an encoder that isn't there");
+        return Err(SecretError::Invalid(
+            "no encoder is saved under this id".to_owned(),
+        ));
+    }
+    Ok(password_ref(encoder_id))
+}
+
 /// The keychain may wait on its unlock prompt, and storing waits for the DB writer.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tauri::async_runtime::spawn_blocking(work)
@@ -108,7 +126,7 @@ mod tests {
 
     use secrecy::SecretString;
     use streamline_broadcast::encoders::Encoders;
-    use streamline_broadcast::test_host::open_toasts;
+    use streamline_broadcast::test_host::{config, open_toasts};
     use streamline_core::health::Health;
     use streamline_core::onair::OnAir;
     use streamline_core::secrets::{Keychain, KeychainError, Secrets, StreamServer};
@@ -122,6 +140,7 @@ mod tests {
     use tauri::{WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
 
+    use super::EncoderConfigs;
     use crate::ipc::WEBVIEW_ORIGIN;
 
     fn server() -> StreamServer {
@@ -174,6 +193,10 @@ mod tests {
     ) -> (Arc<Secrets>, WebviewWindow<MockRuntime>, Arc<Store>) {
         let db_path = dir.path().join("streamline.db");
         let db_writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
+        let configs = EncoderConfigs::new(
+            Arc::clone(&db_writer),
+            streamline_db::open(&db_path).unwrap(),
+        );
         let store = Arc::new(Store::new(1));
         let settings = Arc::new(
             Settings::open(
@@ -198,6 +221,7 @@ mod tests {
         );
         let app = mock_builder()
             .manage(Arc::clone(&secrets))
+            .manage(Arc::new(configs))
             .manage(Arc::new(encoders))
             .manage(settings)
             .manage(toasts)
@@ -207,6 +231,15 @@ mod tests {
         let window = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .expect("mock webview builds");
+        let mut encoder = serde_json::to_value(config(8000, "/live")).unwrap();
+        encoder["encoderId"] = "1".into();
+        encoder["name"] = "Main".into();
+        let saved = invoke(
+            &window,
+            "encoder_save",
+            serde_json::json!({ "encoder": encoder }),
+        );
+        assert_eq!(saved, serde_json::Value::Null);
         (secrets, window, store)
     }
 
@@ -382,7 +415,7 @@ mod tests {
         let refused = invoke(
             &window,
             "secret_store",
-            serde_json::json!({"encoderId": "hackme", "server": server(), "password": "h".repeat(2000)}),
+            serde_json::json!({"encoderId": "1", "server": server(), "password": "h".repeat(2000)}),
         );
         let bad_ref = invoke(
             &window,

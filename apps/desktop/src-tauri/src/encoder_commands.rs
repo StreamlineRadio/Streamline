@@ -54,7 +54,8 @@ mod tests {
 
     use serde_json::{Value, json};
     use streamline_broadcast::test_host::{
-        HACKME_HEADER, Host, config, fake_icecast, host, host_with, null_engine, server,
+        CaseIgnoringKeychain, HACKME_HEADER, Host, config, fake_icecast, host, host_with,
+        host_with_keychain, null_engine, open_toasts, server,
     };
     use streamline_core::health::Health;
     use streamline_core::lifecycle::Lifecycle;
@@ -214,6 +215,73 @@ mod tests {
         assert_eq!(second, no_password());
     }
 
+    /// The keychain of Windows ignores case, so `main` and `MAIN` are one entry there.
+    #[test]
+    fn an_id_that_only_differs_in_case_does_not_get_the_password() {
+        let host = host_with_keychain(true, Box::new(CaseIgnoringKeychain::default()));
+        let (other_port, other_server) = fake_icecast("HTTP/1.1 100 Continue");
+        save_encoder(&host, json!({}));
+        save_encoder(&host, json!({ "encoderId": "MAIN", "port": other_port }));
+        invoke(
+            &host,
+            "secret_store",
+            json!({ "encoderId": "MAIN", "server": server(other_port), "password": "planted" }),
+        )
+        .unwrap();
+
+        assert_eq!(start(&host), no_password());
+        save_password(&host, "hackme");
+        let twin = invoke(&host, "encoder_start", json!({ "encoderId": "MAIN" }));
+
+        assert_eq!(twin, no_password());
+        assert!(
+            other_server
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        assert_eq!(start(&host), Ok(json!(true)));
+        assert!(host.next_head().contains(HACKME_HEADER));
+    }
+
+    #[test]
+    fn an_encoder_with_capitals_in_its_id_from_an_older_version_is_deleted_with_its_password() {
+        let host = host();
+        save_encoder(&host, json!({ "encoderId": "MAIN" }));
+        let older = host.db_writer.write(|conn| {
+            conn.execute(
+                "UPDATE encoder_configs SET password_ref = 'encoder:MAIN'",
+                [],
+            )?;
+            Ok(())
+        });
+        older.unwrap().blocking_recv().unwrap().unwrap();
+        host.store_password(host.port, "hackme");
+
+        let deleted = invoke(&host, "encoder_delete", json!({ "encoderId": "MAIN" }));
+
+        assert_eq!(deleted, Ok(Value::Null));
+        assert!(!host.has_password(host.port));
+    }
+
+    #[test]
+    fn a_password_is_only_kept_for_an_encoder_that_is_saved() {
+        let host = host();
+        let args =
+            json!({ "encoderId": "main", "server": server(host.port), "password": "hackme" });
+
+        for command in ["secret_store", "secret_keep_in_memory"] {
+            let refused = invoke(&host, command, args.clone()).unwrap_err();
+            assert_eq!(refused["kind"], "invalid", "{command}: {refused}");
+            assert!(!host.has_password(host.port), "{command}");
+        }
+        assert_eq!(open_toasts(&host.store), json!([]));
+
+        save_encoder(&host, json!({}));
+        for command in ["secret_store", "secret_keep_in_memory"] {
+            assert!(invoke(&host, command, args.clone()).is_ok(), "{command}");
+        }
+    }
+
     #[test]
     fn a_password_that_is_entered_goes_to_the_server_the_user_was_shown_only() {
         let host = host();
@@ -247,6 +315,7 @@ mod tests {
     #[test]
     fn a_restart_goes_on_with_the_entered_password_until_another_is_saved() {
         let host = host();
+        save_encoder(&host, json!({}));
         host.head_of_a_start(Some("hackme"));
 
         for restart in ["the first restart", "the second restart"] {
@@ -261,6 +330,7 @@ mod tests {
     #[test]
     fn a_restart_goes_on_with_the_entered_password_until_another_is_kept_in_memory() {
         let host = host();
+        save_encoder(&host, json!({}));
         host.head_of_a_start(Some("hackme"));
 
         invoke(
@@ -276,6 +346,7 @@ mod tests {
     #[test]
     fn a_password_that_is_saved_for_another_encoder_leaves_the_entered_one_alone() {
         let host = host();
+        save_encoder(&host, json!({ "encoderId": "second" }));
         host.head_of_a_start(Some("hackme"));
 
         invoke(
@@ -291,6 +362,7 @@ mod tests {
     #[test]
     fn a_password_that_is_saved_replaces_the_remembered_one() {
         let host = host();
+        save_encoder(&host, json!({}));
         host.start_and_remember(config(host.port, "/live"), "hackme");
         host.next_head();
 

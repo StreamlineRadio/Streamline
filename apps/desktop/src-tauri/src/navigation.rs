@@ -51,7 +51,7 @@ pub fn refuse_new_window<R: Runtime>(
 /// `Url::origin` is opaque for the `tauri` scheme.
 fn is_own_page(address: &Url, dev_url: Option<&Url>) -> bool {
     let origin = format!("{}://{}", address.scheme(), address.authority());
-    let is_dev_server = cfg!(all(dev, debug_assertions))
+    let is_dev_server = cfg!(dev)
         && dev_url.is_some_and(|dev_url| dev_url.origin().ascii_serialization() == origin);
     (origin == OWN_ORIGIN || is_dev_server) && matches!(address.path(), "" | "/" | "/index.html")
 }
@@ -207,8 +207,8 @@ mod tests {
     }
 
     #[test]
-    fn the_dev_server_opens_only_in_a_debug_build_that_loads_it() {
-        let loads_dev_server = cfg!(all(dev, debug_assertions));
+    fn the_dev_server_opens_only_in_a_build_that_loads_it() {
+        let loads_dev_server = cfg!(dev);
 
         assert_eq!(may_open(DEV_URL), loads_dev_server);
         assert_eq!(

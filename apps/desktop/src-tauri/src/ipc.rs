@@ -94,6 +94,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::secrets::secret_store,
             crate::secrets::secret_server,
             crate::secrets::secret_use_for_server,
+            crate::secrets::secret_cancel_use_for_server,
             crate::secrets::secret_choose_fallback,
             crate::secrets::secret_keep_in_memory,
             crate::secrets::secret_delete,

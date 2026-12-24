@@ -23,6 +23,10 @@ export const commands = {
 	/**
 	 * Checks the encoder like `encoder_start` does, and that it has a name, then saves it in place
 	 * of the one with the same id. A running encoder isn't touched: the webview starts it again.
+	 * 
+	 * This is also where a yes of the user is used: when `secret_use_for_server` held a yes to use the
+	 * stored password of this encoder for the server it is saved with, the password moves to that
+	 * server now. Any save that goes through uses that yes up. A save that is refused keeps it.
 	 */
 	encoderSave: (encoder: SavedEncoder_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_save", { encoder }, options),
 	/**
@@ -269,16 +273,26 @@ export const commands = {
 	/**
 	 * Asks the user, in a message of the system, whether the stored password of a saved encoder may go
 	 * to `server` instead of the server it is stored for. The message names both, from what the host
-	 * has stored and from `server`, and no command answers it. Resolves to the answer: after a yes the
-	 * password is stored for `server` and the encoder can be saved there, after a no nothing changed.
-	 * It also resolves to yes, without asking, when `server` already gets the password: the server it
-	 * is stored for, or that one with TLS turned on.
+	 * has stored and from `server`, and no command answers it. Resolves to the answer. Nothing moves
+	 * now: after a yes the host holds it, for this encoder and exactly these two servers, and the
+	 * password goes to `server` when `encoder_save` saves the encoder with `server`. That is once. The
+	 * yes lapses when the encoder is saved with another server or after it, when the password is
+	 * stored, kept in memory or deleted, when `secret_cancel_use_for_server` is called, and when the
+	 * app quits. A new question for the encoder takes the place of the yes of the one before, also
+	 * when it is answered with a no. It also resolves to yes, without asking and without holding
+	 * anything, when `server` already gets the password: the server it is stored for, or that one
+	 * with TLS turned on.
 	 * 
 	 * Rejects with `invalid` when the encoder has no stored password, when another question is open,
 	 * when `server` can't be shown whole, or when the stored password was changed or removed while the
-	 * question was open: then nothing moved. The password is never read.
+	 * question was open: then no yes is held. The password is never read.
 	 */
 	secretUseForServer: (encoderId: string, server: StreamServer, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("secret_use_for_server", { encoderId, server }, options),
+	/**
+	 * Drops the yes that `secret_use_for_server` holds for the encoder: the user closed the dialog, or
+	 * no longer wants it. It can only take a yes away, so no script gains from calling it.
+	 */
+	secretCancelUseForServer: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_cancel_use_for_server", { encoderId }, options),
 	/** The user's answer when there's no keychain. The settings show it as `secrets.fileFallback`. */
 	secretChooseFallback: (fallback: SecretFallback, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_choose_fallback", { fallback }, options),
 	/**

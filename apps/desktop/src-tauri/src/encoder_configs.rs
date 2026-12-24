@@ -36,13 +36,28 @@ pub async fn encoder_list(
 
 /// Checks the encoder like `encoder_start` does, and that it has a name, then saves it in place
 /// of the one with the same id. A running encoder isn't touched: the webview starts it again.
+///
+/// This is also where a yes of the user is used: when `secret_use_for_server` held a yes to use the
+/// stored password of this encoder for the server it is saved with, the password moves to that
+/// server now. Any save that goes through uses that yes up. A save that is refused keeps it.
 #[tauri::command]
 pub async fn encoder_save(
     configs: State<'_, Arc<EncoderConfigs>>,
+    secrets: State<'_, Arc<Secrets>>,
     encoder: SavedEncoder,
 ) -> Result<(), EncoderError> {
     let configs = Arc::clone(&configs);
-    blocking(move || configs.save(encoder)).await
+    let secrets = Arc::clone(&secrets);
+    blocking(move || {
+        let secret_ref = password_ref(&encoder.config.encoder_id);
+        let server = encoder.config.server();
+        configs.save(encoder)?;
+        secrets
+            .move_approved(&secret_ref, &server)
+            .map_err(failed)?;
+        Ok(())
+    })
+    .await
 }
 
 /// Stops the encoder, then removes its password, its config and its status. An id that isn't

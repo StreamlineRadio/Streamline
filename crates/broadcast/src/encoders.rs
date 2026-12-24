@@ -74,7 +74,7 @@ pub struct StreamConfig {
 
 impl StreamConfig {
     /// The only server the password of this encoder may go to.
-    fn server(&self) -> StreamServer {
+    pub fn server(&self) -> StreamServer {
         StreamServer {
             host: self.host.clone(),
             port: self.port,

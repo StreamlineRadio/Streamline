@@ -107,6 +107,7 @@ fn popout_window_cannot_reach_the_secrets() {
         "secret_store",
         "secret_server",
         "secret_use_for_server",
+        "secret_cancel_use_for_server",
         "secret_choose_fallback",
         "secret_keep_in_memory",
         "secret_delete",

@@ -3,6 +3,7 @@
 	import { faTowerBroadcast } from '@fortawesome/free-solid-svg-icons';
 	import {
 		BitrateField,
+		getWindowDialogs,
 		Modal,
 		NumberField,
 		SampleRateField,
@@ -29,6 +30,7 @@
 		onClose: () => void;
 	}
 	const { host, encoder, running = false, onSaved, onClose }: Props = $props();
+	const windowDialogs = getWindowDialogs();
 
 	const FORM_FIELDS = new Set([
 		'name',
@@ -151,8 +153,11 @@
 		await tick();
 		const dialog = saveButton?.closest('[role="dialog"]');
 		const active = document.activeElement;
-		// The user has gone to another window meanwhile.
-		if (!dialog || (active !== document.body && !dialog.contains(active))) return;
+		const isInDialog =
+			dialog?.contains(active) ||
+			(active === document.body && (windowDialogs?.isInFocus() ?? true));
+		// The user has gone to another window meanwhile, maybe to a part of it that takes no focus.
+		if (!dialog || !isInDialog) return;
 		(dialog.querySelector<HTMLElement>('[aria-invalid="true"]') ?? saveButton)?.focus();
 	}
 

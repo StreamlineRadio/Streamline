@@ -138,7 +138,7 @@
 		{@const title = windowTitle(moduleWindow)}
 		{@const declared = declaredSettings(moduleWindow)}
 		<section
-			class="absolute flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-900 shadow-xl data-in-focus:border-secondary-600"
+			class="absolute flex flex-col rounded-lg border border-primary-700 bg-primary-900 shadow-xl data-in-focus:border-secondary-600"
 			style:left="{rect.x}px"
 			style:top="{rect.y}px"
 			style:width="{rect.width}px"

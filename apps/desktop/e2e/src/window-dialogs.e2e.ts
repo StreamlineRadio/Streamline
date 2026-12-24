@@ -401,10 +401,16 @@ describe('a dialog of a module window, in the real app', () => {
 			{ x: before.x + 15, y: before.y + 16 },
 			{ x: before.x + 160, y: before.y + 60 }
 		);
-		const rightEdge = { x: before.x + before.width - 3, y: before.y + before.height - 30 };
-		await app.ui.drag(rightEdge, { x: rightEdge.x - 100, y: rightEdge.y });
+		const besideTheDialog = before.y + before.height - 30;
+		// The border is the outermost pixel, which is not a part of what is in the window.
+		for (const fromTheEdge of [3, 1]) {
+			const rightEdge = { x: before.x + before.width - fromTheEdge, y: besideTheDialog };
+			assert.equal(await showsAt('[data-dimmed]', rightEdge), true, `${fromTheEdge} px`);
+			await app.ui.drag(rightEdge, { x: rightEdge.x - 100, y: rightEdge.y });
+		}
 
 		assert.deepEqual(await placeOf('[data-window-id="encoders"]'), before);
+		assert.equal(await hasFocus(ENCODER_DIALOG), true);
 	});
 
 	it('is dragged by its title, stays inside the workspace, and stays in front of a window that is pressed', async () => {

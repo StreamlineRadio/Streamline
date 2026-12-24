@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 import logoSource from './assets/logo.svg?raw';
@@ -8,6 +9,7 @@ const {
 	audioHosts,
 	layoutActive,
 	encoderList,
+	encoderSave,
 	encoderStart,
 	outputDevices,
 	dialogAnswer,
@@ -27,6 +29,7 @@ const {
 	audioHosts: vi.fn(),
 	layoutActive: vi.fn(),
 	encoderList: vi.fn(),
+	encoderSave: vi.fn(),
 	encoderStart: vi.fn(),
 	outputDevices: vi.fn(),
 	dialogAnswer: vi.fn(),
@@ -49,6 +52,7 @@ vi.mock('./lib/bindings', () => ({
 		audioHosts,
 		layoutActive,
 		encoderList,
+		encoderSave,
 		encoderStart,
 		outputDevices,
 		dialogAnswer,
@@ -1129,6 +1133,55 @@ describe('App', () => {
 
 			expect(deckSeek).toHaveBeenCalledExactlyOnceWith('deck-a', 25);
 			expect(screen.getByRole('dialog', { name: /Main stream/ })).toBeInTheDocument();
+		});
+
+		describe('a save that the host refuses', () => {
+			let refuse: () => void;
+
+			const press = async (button: HTMLElement) => {
+				await fireEvent.pointerDown(button);
+				button.focus();
+				await fireEvent.click(button);
+			};
+
+			beforeEach(async () => {
+				encoderSave.mockReset().mockReturnValue(
+					new Promise((_resolve, reject) => {
+						refuse = () =>
+							reject({
+								kind: 'invalid',
+								fields: [{ field: 'mount', error: { kind: 'invalidMount' } }]
+							});
+					})
+				);
+				await press(screen.getByRole('button', { name: 'Edit' }));
+				await press(await screen.findByRole('button', { name: 'Save' }));
+				// Chromium takes the focus from Save once it is disabled, so nothing has it.
+				(document.activeElement as HTMLElement).blur();
+			});
+
+			const waitForError = () =>
+				vi.waitFor(() => expect(screen.getByRole('textbox', { name: /Mount/ })).toBeInvalid());
+
+			it('puts the focus on the field that is wrong', async () => {
+				refuse();
+				await waitForError();
+
+				await vi.waitFor(() =>
+					expect(screen.getByRole('textbox', { name: /Mount/ })).toHaveFocus()
+				);
+			});
+
+			it('leaves the focus alone when the user has pressed a plain part of another window', async () => {
+				await fireEvent.pointerDown(screen.getByText('Deck: A'));
+				expect(document.body).toHaveFocus();
+
+				refuse();
+				await waitForError();
+				await tick();
+
+				expect(document.body).toHaveFocus();
+			});
 		});
 
 		it('is behind the question of the app, which blocks everything, and gets the focus back after it', async () => {

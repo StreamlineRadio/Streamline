@@ -26,9 +26,13 @@
 	});
 </script>
 
-<div bind:this={content} class="flex min-h-0 flex-1 flex-col">
+<!-- The clip is here and not on the window, where it would cut the dimming off at the border. -->
+<div
+	bind:this={content}
+	class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[calc(var(--radius-lg)-1px)]"
+>
 	{@render children()}
 </div>
 {#if layer.has(windowId)}
-	<Dimmed onpress={() => layer.focusTop(windowId)} />
+	<Dimmed inset="-inset-px" onpress={() => layer.focusTop(windowId)} />
 {/if}

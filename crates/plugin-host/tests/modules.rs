@@ -1,11 +1,15 @@
 //! Modules that read each other's state and send each other commands, with the real module in
 //! `dev/test-module/peer`.
 
-use std::sync::Arc;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
-use streamline_core::store::{FieldType, InterfaceSchema, QUEUE_CAPACITY, Store, StoreMessage};
+use streamline_core::store::{
+    FieldType, InterfaceSchema, LIVE_INTERVAL, QUEUE_CAPACITY, Store, StoreMessage, Subscription,
+};
 use streamline_plugin_api::Manifest;
 use streamline_plugin_host::{
     CommandError, InstanceState, Limits, Linker, LoadError, MAX_PAYLOAD_BYTES, MAX_STATE_BYTES,
@@ -45,6 +49,8 @@ struct Host {
     gate: Arc<Semaphore>,
     /// Has a permit for every call that came to the gate.
     at_gate: Arc<Semaphore>,
+    /// What an instance follows from its start.
+    follow_at_start: Arc<Mutex<Option<String>>>,
 }
 
 impl Host {
@@ -87,6 +93,7 @@ impl Host {
             store,
             gate: Arc::new(Semaphore::new(0)),
             at_gate: Arc::new(Semaphore::new(0)),
+            follow_at_start: Arc::default(),
         }
     }
 
@@ -98,17 +105,20 @@ impl Host {
 
     fn load(&self, wasm: Vec<u8>, manifest: &str) -> Result<Module, LoadError> {
         let (gate, at_gate) = (Arc::clone(&self.gate), Arc::clone(&self.at_gate));
+        let follow_at_start = Arc::clone(&self.follow_at_start);
         let host_functions = move |linker: &mut Linker<InstanceState>| {
-            linker
-                .instance(PEER_GATE)?
-                .func_wrap_async("wait", move |_, ()| {
-                    at_gate.add_permits(1);
-                    let gate = Arc::clone(&gate);
-                    Box::new(async move {
-                        gate.acquire().await?.forget();
-                        Ok(())
-                    })
+            let mut functions = linker.instance(PEER_GATE)?;
+            functions.func_wrap("follow-at-start", move |_, ()| {
+                Ok((follow_at_start.lock().unwrap().clone(),))
+            })?;
+            functions.func_wrap_async("wait", move |_, ()| {
+                at_gate.add_permits(1);
+                let gate = Arc::clone(&gate);
+                Box::new(async move {
+                    gate.acquire().await?.forget();
+                    Ok(())
                 })
+            })
         };
         let manifest = Manifest::parse(manifest).unwrap();
         within_time(
@@ -355,6 +365,69 @@ fn a_module_that_falls_behind_gets_a_snapshot() {
     );
 }
 
+/// The snapshot has the level of before, so the reader would end with an old one.
+#[test]
+fn a_live_value_never_comes_before_an_older_snapshot() {
+    let host = Host::new();
+    host.start(&["writer"], &host.peer(&[]));
+    host.start(&["reader"], &host.peer(&[READ_NOTES]));
+    host.subscribe("reader", &[NOTES]).unwrap();
+    host.received("reader", 1);
+    let publish = |field: &str, value: usize| {
+        let changes = Map::from_iter([(field.to_owned(), json!(value))]);
+        host.store.publish("writer", NOTES, changes).unwrap();
+    };
+
+    for round in 0..15 {
+        let waiting = host
+            .modules
+            .send("reader", "reader", NOTES, "wait", &Value::Null);
+        host.until_at_gate(1);
+        for number in 0..=QUEUE_CAPACITY {
+            publish("number", number);
+        }
+        publish("level", round);
+        thread::sleep(LIVE_INTERVAL);
+        host.gate.add_permits(1);
+        within_time(waiting).unwrap();
+
+        let received = host.received("reader", 2);
+        assert!(received[0].starts_with("snapshot"), "{received:?}");
+        assert_eq!(
+            received[1..],
+            [format!("live writer test:notes@1 level={round}")]
+        );
+    }
+}
+
+/// Whoever starts it may take a while to notice that it started.
+#[test]
+fn a_module_can_publish_as_soon_as_it_receives() {
+    let host = Host::new();
+    let module = host.peer(&[]);
+    *host.follow_at_start.lock().unwrap() = Some(NOTES.to_owned());
+
+    within_time(async {
+        let mut start = pin!(host.modules.start(&host.runtime, "early", &module));
+        tokio::select! {
+            biased;
+            _ = &mut start => panic!("it can't be ready at once"),
+            () = std::future::ready(()) => {}
+        }
+        thread::sleep(Duration::from_millis(300));
+        start.await.unwrap();
+    });
+
+    assert_eq!(
+        host.received("early", 3),
+        [
+            "snapshot []",
+            "patch early test:notes@1",
+            "patch early test:notes@1 number=0"
+        ]
+    );
+}
+
 /// All of it at once doesn't fit in the memory of the reader.
 #[test]
 fn a_snapshot_that_is_too_large_for_one_call_comes_in_parts() {
@@ -486,24 +559,67 @@ fn the_ui_of_an_instance_reads_what_its_module_may_read() {
     host.start(&["writer"], &host.peer(&[]));
     host.start(&["reader"], &host.peer(&[READ_NOTES]));
 
-    let sources = |instance_id: &str| {
-        let messages = within_time(host.modules.subscribe(instance_id).messages());
-        let [StoreMessage::Snapshot { entries, .. }] = &messages[..] else {
-            panic!("{messages:?}");
-        };
-        entries
-            .iter()
-            .filter(|entry| entry.interface != RELAY)
-            .map(|entry| {
-                assert_eq!(entry.interface, NOTES);
-                entry.instance.clone()
-            })
-            .collect::<Vec<_>>()
-    };
-
+    let sources = |instance_id: &str| notes_in_snapshot(&host.modules.subscribe(instance_id));
     assert_eq!(sources("writer"), ["writer"]);
     assert_eq!(sources("reader"), ["reader", "writer"]);
     assert_eq!(sources("nobody"), [] as [String; 0]);
+}
+
+/// The instances with notes in the snapshot that comes next.
+fn notes_in_snapshot(subscription: &Subscription) -> Vec<String> {
+    let messages = within_time(subscription.messages());
+    let [StoreMessage::Snapshot { entries, .. }] = &messages[..] else {
+        panic!("{messages:?} is not a snapshot");
+    };
+    entries
+        .iter()
+        .filter(|entry| entry.interface == NOTES)
+        .map(|entry| entry.instance.clone())
+        .collect()
+}
+
+/// The window stays open, and what its module may read can be something else afterwards.
+#[test]
+fn a_ui_reads_no_more_than_the_module_that_runs_now() {
+    let host = Host::new();
+    let may_read = host.peer(&[READ_NOTES]);
+    let may_not = host.peer(&[]);
+    host.start(&["writer"], &may_not);
+    let ui = host.modules.subscribe("reader");
+    let other_ui = host.modules.subscribe("writer");
+    assert_eq!(notes_in_snapshot(&ui), [] as [String; 0]);
+    assert_eq!(notes_in_snapshot(&other_ui), ["writer"]);
+    let publish = |number: usize| {
+        let changes = Map::from_iter([
+            ("number".to_owned(), json!(number)),
+            ("level".to_owned(), json!(number)),
+        ]);
+        host.store.publish("writer", NOTES, changes).unwrap();
+    };
+
+    host.start(&["reader"], &may_read);
+    assert_eq!(notes_in_snapshot(&ui), ["reader", "writer"]);
+    publish(1);
+    assert_eq!(within_time(ui.messages()).len(), 1);
+    publish(2);
+    host.start(&["reader"], &may_not);
+    publish(3);
+    assert_eq!(notes_in_snapshot(&ui), ["reader"]);
+
+    host.start(&["reader"], &may_read);
+    publish(4);
+    assert_eq!(within_time(ui.messages()).len(), 2);
+    publish(5);
+    host.modules.stop("reader");
+    publish(6);
+    assert_eq!(notes_in_snapshot(&ui), [] as [String; 0]);
+    let none =
+        within_time(async { tokio::time::timeout(LIVE_INTERVAL * 3, ui.live_values()).await });
+    assert!(none.is_err(), "{none:?}");
+    // The UI of another module saw all of it.
+    let seen = within_time(other_ui.messages());
+    let of_writer = |message: &&StoreMessage| matches!(message, StoreMessage::Patch { instance, .. } if instance == "writer");
+    assert_eq!(seen.iter().filter(of_writer).count(), 6);
 }
 
 // Commands
@@ -865,27 +981,44 @@ fn a_module_that_calls_what_it_may_not_control_doesnt_load() {
     }
 }
 
+const CALL_ERROR: &str = r#"(variant (case "unavailable") (case "busy") (case "circular")
+    (case "denied") (case "unsupported") (case "too-large") (case "failed" string))"#;
+
 /// A relay whose `pass` gives a result of this type, and always the one that is all zeros.
 fn relay_with_result(ok: &str, call_error: &str) -> Vec<u8> {
+    relay(
+        r#"(param "route" (list string)) (param "text" string)"#,
+        ok,
+        call_error,
+        0,
+    )
+}
+
+/// The same for a `pass` with other parameters, which are lists or texts. It has 1.3 MB for them.
+/// When its result is a list or a text too, it has this length.
+fn relay(parameters: &str, ok: &str, call_error: &str, length: u32) -> Vec<u8> {
     let interface_error = call_error.replace("$name", "$imported");
     let exported_error = call_error.replace("$name", "$exported");
     let own_error = call_error.replace("$name", "$own");
-    let variant = r#"(variant (case "unavailable") (case "busy") (case "circular") (case "denied")
-        (case "unsupported") (case "too-large") (case "failed" string))"#;
-    let parameters = r#"(param "route" (list string)) (param "text" string)"#;
+    let length: String = length
+        .to_le_bytes()
+        .map(|byte| format!("\\{byte:02x}"))
+        .concat();
+    let core_parameters = "i32 i32 ".repeat(parameters.matches("(param").count());
     wat::parse_str(format!(
         r#"(component
             (core module $m
-                (memory (export "memory") 1)
+                (memory (export "memory") 20)
+                (data (i32.const 12) "\00\04\00\00{length}")
                 (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
-                (func (export "pass") (param i32 i32 i32 i32) (result i32) (i32.const 8)))
+                (func (export "pass") (param {core_parameters}) (result i32) (i32.const 8)))
             (core instance $i (instantiate $m))
-            (type $own {variant})
+            (type $own {CALL_ERROR})
             (func $pass {parameters} (result (result {ok} {own_error}))
                 (canon lift (core func $i "pass") (memory (core memory $i "memory"))
                     (realloc (core func $i "realloc"))))
             (component $interface
-                (type $variant {variant})
+                (type $variant {CALL_ERROR})
                 (import "error" (type $imported (eq $variant)))
                 (import "pass" (func $pass {parameters} (result (result {ok} {interface_error}))))
                 (export $exported "call-error" (type $imported))
@@ -896,6 +1029,130 @@ fn relay_with_result(ok: &str, call_error: &str) -> Vec<u8> {
             (export "test:relay/commands@1.0.0" (instance $commands)))"#
     ))
     .unwrap()
+}
+
+/// A module whose `newest` sends `target` a `pass` with a list of 130,000 values that are all
+/// zeros. For this one `pass` gives a list of `answers`, and it gives that on as a text.
+fn caller(values: &str, answers: &str) -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(component
+            (import "test:relay/client@1.0.0" (instance $client
+                (type $variant {CALL_ERROR})
+                (export "call-error" (type $error (eq $variant)))
+                (export "pass" (func (param "instance" string) (param "values" (list {values}))
+                    (result (result (list {answers}) (error $error)))))))
+            (core module $libc
+                (memory (export "memory") 20)
+                (data (i32.const 32) "target")
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024)))
+            (core instance $libc (instantiate $libc))
+            (core func $pass (canon lower (func $client "pass")
+                (memory (core memory $libc "memory"))
+                (realloc (core func $libc "realloc"))))
+            (core module $m
+                (import "client" "pass" (func $pass (param i32 i32 i32 i32 i32)))
+                (func (export "newest") (result i32)
+                    (call $pass (i32.const 32) (i32.const 6)
+                        (i32.const 1024) (i32.const 130000) (i32.const 8))
+                    (i32.const 8)))
+            (core instance $i (instantiate $m
+                (with "client" (instance (export "pass" (func $pass))))))
+            (type $own {CALL_ERROR})
+            (func $newest (result (result string (error $own)))
+                (canon lift (core func $i "newest") (memory (core memory $libc "memory"))
+                    (realloc (core func $libc "realloc"))))
+            (component $interface
+                (type $variant {CALL_ERROR})
+                (import "error" (type $imported (eq $variant)))
+                (import "newest" (func $newest (result (result string (error $imported)))))
+                (export $exported "call-error" (type $imported))
+                (export "newest" (func $newest)
+                    (func (result (result string (error $exported))))))
+            (instance $commands (instantiate $interface
+                (with "error" (type $own)) (with "newest" (func $newest))))
+            (export "test:relay/commands@1.0.0" (instance $commands)))"#
+    ))
+    .unwrap()
+}
+
+/// 128 bytes in the memory of a module, and 8 for the smallest value of a type that has it.
+const LARGE: &str = "(tuple u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64)";
+
+/// Modules can have different versions of a type, in which the same value takes 8 bytes for one
+/// and 136 for the other.
+#[test]
+fn a_payload_counts_as_it_is_in_the_module_that_gets_it() {
+    let host = Host::new();
+    let implements = manifest_with(&format!("implements = [\"{RELAY}\"]\n"));
+    let controls = manifest_with(&format!(
+        "implements = [\"{RELAY}\"]\n[[requires]]\ninterface = \"{RELAY}\"\naccess = \"control\"\n"
+    ));
+    let large = format!("(result (error {LARGE}))");
+    let list_of = |values: &str| format!("(param \"values\" (list {values}))");
+    let send = |values: &str, answers: &str, target: Vec<u8>| {
+        let sender = host.load(caller(values, answers), &controls).unwrap();
+        let target = host.load(target, &implements).unwrap();
+        host.start(&["sender"], &sender);
+        host.start(&["target"], &target);
+        let from_ui = |instance: &str, command: &str, payload: Value| {
+            let send = host
+                .modules
+                .send(instance, instance, RELAY, command, &payload);
+            within_time(send)
+        };
+        let answer = from_ui("sender", "newest", Value::Null);
+        // Neither of them was stopped by it.
+        assert!(from_ui("target", "pass", json!({"values": []})).is_ok());
+        assert_ne!(
+            from_ui("sender", "newest", Value::Null),
+            Err(CommandError::Unavailable)
+        );
+        answer
+    };
+    let small = |length| {
+        relay(
+            &list_of("(result)"),
+            "(list (result))",
+            "(error $name)",
+            length,
+        )
+    };
+    let large_values = relay(&list_of(&large), "(list (result))", "(error $name)", 0);
+
+    assert_eq!(
+        send("(result)", "(result)", small(130_000)),
+        Ok(json!("\0".repeat(130_000)))
+    );
+    assert_eq!(
+        send("(result)", "(result)", large_values),
+        Err(CommandError::TooLarge)
+    );
+    assert_eq!(
+        send("(result)", &large, small(130_000)),
+        Err(CommandError::TooLarge)
+    );
+}
+
+/// What a list in a list takes depends on its type, and there can be many lists of a large type.
+#[test]
+fn a_payload_with_a_large_type_takes_no_longer_to_check() {
+    let host = Host::new();
+    let relay_only = manifest_with(&format!("implements = [\"{RELAY}\"]\n"));
+    let large = format!("(tuple {})", "u8 ".repeat(9_000));
+    let parameters = format!("(param \"values\" (list (list {large})))");
+    let module = host.load(
+        relay(&parameters, "string", "(error $name)", 0),
+        &relay_only,
+    );
+    host.start(&["a"], &module.unwrap());
+    let payload = json!({"values": vec![json!([]); 130_000]});
+
+    let started = Instant::now();
+    let pass = host.modules.send("a", "a", RELAY, "pass", &payload);
+    assert_eq!(within_time(pass), Ok(json!("")));
+
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
 }
 
 /// wasmtime stops a module that gets a value of another type than it asks for, so a target could
@@ -910,7 +1167,7 @@ fn a_result_of_another_type_doesnt_reach_the_module_that_waits_for_it() {
     host.start(&["even"], &even.unwrap());
     host.start(&["a"], &host.peer(&[]));
 
-    assert_eq!(host.pass("odd", &[], ""), Ok(json!(0)));
+    assert_eq!(host.pass("odd", &[], ""), Ok(json!(1024)));
     assert_eq!(host.pass("a", &["odd"], ""), Err(CommandError::Unsupported));
     assert_eq!(host.pass("a", &["even"], ""), Ok(json!("")));
 }
@@ -923,10 +1180,13 @@ fn a_module_without_the_commands_that_it_says_it_has_doesnt_load() {
 
     for (wasm, reason) in [
         (nothing, "doesn't export test:relay/commands@1.0.0"),
-        (relay_with_result("string", ""), "pass has no call-error"),
+        (
+            relay_with_result("string", ""),
+            "pass of test:relay@1: its result has no call-error",
+        ),
         (
             relay_with_result("string", "(error string)"),
-            "pass has no call-error",
+            "pass of test:relay@1: its result has no call-error",
         ),
     ] {
         let Err(LoadError::NotImplemented(problem)) = host.load(wasm, &relay) else {

@@ -13,13 +13,12 @@ use serde_json::Value;
 use specta::Type;
 use streamline_plugin_api::{InterfaceId, InterfaceSchema};
 use wasmtime::StoreContextMut;
-use wasmtime::component::types::{ComponentFunc, ComponentItem};
-use wasmtime::component::{Component, Linker, Type as WitType, Val};
+use wasmtime::component::types::ComponentItem;
+use wasmtime::component::{Component, Linker, Val};
 
-use crate::arguments::fits;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::modules::{Contract, Modules};
-use crate::payload::{self, PayloadError, camel_case};
+use crate::payload::{self, PayloadError, Signature, TypeReader, camel_case};
 use crate::runtime::CallError;
 
 /// Why a command has no result.
@@ -63,8 +62,8 @@ pub enum CommandError {
 }
 
 impl CommandError {
-    /// The error as the `call-error` that a module gets.
-    fn to_call_error(&self) -> Val {
+    /// The error as the result of a command, with the `call-error` that a module gets.
+    fn to_result(&self) -> Val {
         let (name, reason) = match self {
             CommandError::Unavailable => ("unavailable", None),
             CommandError::Busy => ("busy", None),
@@ -80,7 +79,7 @@ impl CommandError {
             CommandError::Failed { reason } => ("failed", Some(reason)),
         };
         let reason = reason.map(|reason| Box::new(Val::String(reason.clone())));
-        Val::Variant(name.to_owned(), reason)
+        Val::Result(Err(Some(Box::new(Val::Variant(name.to_owned(), reason)))))
     }
 
     /// The error that a target gave as a `call-error`.
@@ -129,7 +128,7 @@ pub(crate) struct Command {
     /// The names that wasmtime knows it by.
     export: String,
     function: String,
-    signature: ComponentFunc,
+    signature: Signature,
 }
 
 /// Those of a module, by the names of the interface and the command.
@@ -162,12 +161,12 @@ impl Modules {
             .ok_or(CommandError::Unavailable);
         let sent = sender.and_then(|contract| {
             let target = self.target(sender_id, &contract, target_id, interface, command)?;
-            let arguments = payload::from_json(&target.command.signature, payload)?;
+            let arguments = target.command.signature.read(payload)?;
             Ok((self.call(target_id, &target, arguments)?, target.command))
         });
         async move {
             let (answer, command) = sent?;
-            match checked(&command.signature, answer.await?)? {
+            match checked(answer.await?, &command.signature)? {
                 Val::Result(Ok(result)) => {
                     Ok(result.map_or(Value::Null, |result| payload::to_json(&result)))
                 }
@@ -184,19 +183,20 @@ impl Modules {
         contract: &Contract,
         interface: &str,
         command: &str,
-        signature: &ComponentFunc,
+        signature: &Signature,
         arguments: &[Val],
     ) -> Result<Val, CommandError> {
-        let types = signature.params().map(|(_, ty)| ty);
-        payload::check_size(types.zip(arguments))?;
         let Some((Val::String(target_id), arguments)) = arguments.split_first() else {
             return Err(CommandError::Unsupported);
         };
         let target = self.target(&sender.id, contract, target_id, interface, command)?;
+        // The sender knows the command by its own types. In those of the target the same value can
+        // take much more memory.
+        between_modules(target.command.signature.check_arguments(arguments))?;
         // Until the answer is there, or the sender is gone.
         let _waiting = self.waits.begin(sender.number, target.number)?;
         let answer = self.call(target_id, &target, arguments.to_vec())?.await?;
-        checked(signature, answer)
+        checked(answer, signature)
     }
 
     /// Finds the command that a sender means, and refuses it when it may not send it. An instance
@@ -246,21 +246,25 @@ impl Modules {
         let Command {
             export, function, ..
         } = &*target.command;
-        Ok(instance.call(export, function, arguments))
+        Ok(instance.call_checked(export, function, arguments))
     }
 }
 
-/// The result of a command, when it is what the sender expects and not too large for it. A
+/// The result of a command, when it is what the one that gets it expects and not too large. A
 /// module that gets anything else is stopped by it.
-fn checked(signature: &ComponentFunc, answer: Option<Val>) -> Result<Val, CommandError> {
-    let (Some(ty), Some(answer)) = (signature.results().next(), answer) else {
-        return Err(CommandError::Unsupported);
-    };
-    if !fits(&ty, &answer) {
-        return Err(CommandError::Unsupported);
-    }
-    payload::check_size([(ty, &answer)].into_iter())?;
+fn checked(answer: Option<Val>, signature: &Signature) -> Result<Val, CommandError> {
+    let answer = answer.ok_or(CommandError::Unsupported)?;
+    between_modules(signature.check_result(&answer))?;
     Ok(answer)
+}
+
+/// A value that a module gave has the type that the module knows. When it doesn't fit, the other
+/// one knows the command with another type.
+fn between_modules(check: Result<(), PayloadError>) -> Result<(), CommandError> {
+    check.map_err(|err| match err {
+        PayloadError::TooLarge => CommandError::TooLarge,
+        PayloadError::Wrong(_) => CommandError::Unsupported,
+    })
 }
 
 /// Finds the commands of an interface that a module implements. It has to export the interface,
@@ -269,6 +273,7 @@ pub(crate) fn implemented(
     logic: &Logic,
     interface: &InterfaceId,
     schema: &InterfaceSchema,
+    types: &mut TypeReader,
 ) -> Result<Commands, LoadError> {
     let mut commands = Commands::new();
     if schema.commands().next().is_none() {
@@ -284,15 +289,24 @@ pub(crate) fn implemented(
         )));
     };
     for (function, item) in functions.exports(component.engine()) {
-        let ComponentItem::ComponentFunc(signature) = item.ty else {
+        let ComponentItem::ComponentFunc(function_type) = item.ty else {
             continue;
         };
-        if !gives_call_error(&signature) {
-            return Err(LoadError::NotImplemented(format!(
-                "{interface}: the result of {function} has no call-error"
-            )));
+        let command = camel_case(function);
+        // The app may be older than the module, and then nobody can send this one.
+        if !schema.has_command(&command) {
+            continue;
         }
-        let name = (interface.to_string(), camel_case(function));
+        let refused = |problem: &str| {
+            LoadError::NotImplemented(format!("{function} of {interface}: {problem}"))
+        };
+        let signature = types
+            .signature(&function_type)
+            .map_err(|problem| refused(&problem))?;
+        if !gives_call_error(&signature) {
+            return Err(refused("its result has no call-error"));
+        }
+        let name = (interface.to_string(), command);
         let command = Command {
             export: export.clone(),
             function: function.to_owned(),
@@ -312,6 +326,7 @@ pub(crate) fn link(
     contract: &Arc<Contract>,
 ) -> wasmtime::Result<()> {
     let engine = component.engine();
+    let mut types = TypeReader::new();
     for (import, item) in component.component_type().imports(engine) {
         let (Some(interface), ComponentItem::ComponentInstance(functions)) =
             (InterfaceId::of_client_import(import), item.ty)
@@ -326,22 +341,27 @@ pub(crate) fn link(
         }
         let mut client = linker.instance(import)?;
         for (function, item) in functions.exports(engine) {
-            let ComponentItem::ComponentFunc(signature) = item.ty else {
+            let ComponentItem::ComponentFunc(function_type) = item.ty else {
                 continue;
             };
-            let has_target = matches!(signature.params().next(), Some((_, WitType::String)));
-            if !has_target || !gives_call_error(&signature) {
-                return Err(wasmtime::Error::msg(format!(
-                    "{function} of {import} needs an instance as its first parameter and a \
-                     call-error in its result"
-                )));
+            let refused =
+                |problem: &str| wasmtime::Error::msg(format!("{function} of {import}: {problem}"));
+            let signature = types
+                .signature(&function_type)
+                .map_err(|problem| refused(&problem))?;
+            if !signature.has_target() || !gives_call_error(&signature) {
+                return Err(refused(
+                    "it needs an instance as its first parameter and a call-error in its result",
+                ));
             }
+            let signature = Arc::new(signature);
             let (modules, contract) = (Arc::clone(modules), Arc::clone(contract));
             let (interface, command) = (interface.clone(), camel_case(function));
             client.func_new_async(
                 function,
-                move |caller: StoreContextMut<'_, InstanceState>, signature, arguments, results| {
+                move |caller: StoreContextMut<'_, InstanceState>, _, arguments, results| {
                     let (modules, contract) = (Arc::clone(&modules), Arc::clone(&contract));
+                    let signature = Arc::clone(&signature);
                     let (interface, command) = (interface.clone(), command.clone());
                     Box::new(async move {
                         let sender = caller.data().key.clone();
@@ -350,9 +370,7 @@ pub(crate) fn link(
                                 sender, &contract, &interface, &command, &signature, arguments,
                             )
                             .await;
-                        results[0] = answer.unwrap_or_else(|error| {
-                            Val::Result(Err(Some(Box::new(error.to_call_error()))))
-                        });
+                        results[0] = answer.unwrap_or_else(|error| error.to_result());
                         Ok(())
                     })
                 },
@@ -363,13 +381,7 @@ pub(crate) fn link(
 }
 
 /// Whether the function can answer with every error that the host has.
-fn gives_call_error(signature: &ComponentFunc) -> bool {
-    let Some(WitType::Result(result)) = signature.results().next() else {
-        return false;
-    };
-    let Some(error_type) = result.err() else {
-        return false;
-    };
+fn gives_call_error(signature: &Signature) -> bool {
     let reason = String::new();
     [
         CommandError::Unavailable,
@@ -381,7 +393,7 @@ fn gives_call_error(signature: &ComponentFunc) -> bool {
         CommandError::Failed { reason },
     ]
     .iter()
-    .all(|error| fits(&error_type, &error.to_call_error()))
+    .all(|error| signature.check_result(&error.to_result()).is_ok())
 }
 
 /// Which instance waits for which. An instance does one thing at a time, so it waits for one

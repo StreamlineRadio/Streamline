@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use streamline_core::store::LIVE_INTERVAL;
+use streamline_core::store::{LIVE_INTERVAL, Update};
 use streamline_plugin_api::ModuleId;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
@@ -240,18 +240,31 @@ impl ModuleRuntime {
         logic: &Logic,
         instance_id: &str,
     ) -> Result<Instance, CallError> {
+        let starting = self.prepare(logic, instance_id).await?;
+        Ok(starting.run())
+    }
+
+    /// Makes an instance that does nothing yet after the start of its module. Whoever keeps track
+    /// of instances can add it first, and then have it run.
+    pub(crate) async fn prepare(
+        &self,
+        logic: &Logic,
+        instance_id: &str,
+    ) -> Result<Prepared, CallError> {
         let key = InstanceKey {
             id: instance_id.to_owned(),
             number: self.next_number.fetch_add(1, Ordering::Relaxed),
         };
         let (calls, queue) = async_mpsc::channel(QUEUE_CAPACITY);
         let (started, has_started) = oneshot::channel();
+        let (go, may_go) = oneshot::channel();
         let (running, ended) = watch::channel(());
         let task = self.tasks.spawn(run(
             logic.clone(),
             key.clone(),
             self.limits,
             started,
+            may_go,
             queue,
             running,
         ));
@@ -265,7 +278,7 @@ impl ModuleRuntime {
         has_started
             .await
             .unwrap_or(Err(CallError::Unavailable))
-            .map(|()| instance)
+            .map(|()| Prepared { instance, go })
     }
 
     /// How many calls were refused with [`CallError::Busy`] since the start.
@@ -319,10 +332,26 @@ pub struct Instance {
     refused_calls: Arc<AtomicU64>,
 }
 
+/// An instance that waits until it may run.
+pub(crate) struct Prepared {
+    instance: Instance,
+    go: oneshot::Sender<()>,
+}
+
+impl Prepared {
+    pub(crate) fn run(self) -> Instance {
+        // When the task is gone, the instance says so at the first call.
+        let _ = self.go.send(());
+        self.instance
+    }
+}
+
 struct Call {
     interface: String,
     function: String,
     arguments: Vec<Val>,
+    /// Whether the arguments are known to have the types of the function.
+    checked: bool,
     reply: oneshot::Sender<Answer>,
 }
 
@@ -338,6 +367,27 @@ impl Instance {
         function: &str,
         arguments: Vec<Val>,
     ) -> impl Future<Output = Answer> + Send + use<> {
+        self.add(interface, function, arguments, false)
+    }
+
+    /// The same, with arguments that were checked already. Checking them again takes longer when
+    /// the types are large, and no other module runs in the meantime.
+    pub(crate) fn call_checked(
+        &self,
+        interface: &str,
+        function: &str,
+        arguments: Vec<Val>,
+    ) -> impl Future<Output = Answer> + Send + use<> {
+        self.add(interface, function, arguments, true)
+    }
+
+    fn add(
+        &self,
+        interface: &str,
+        function: &str,
+        arguments: Vec<Val>,
+        checked: bool,
+    ) -> impl Future<Output = Answer> + Send + use<> {
         let (reply, answer) = oneshot::channel();
         let queued = self
             .calls
@@ -345,6 +395,7 @@ impl Instance {
                 interface: interface.to_owned(),
                 function: function.to_owned(),
                 arguments,
+                checked,
                 reply,
             })
             .map_err(|err| match err {
@@ -403,6 +454,7 @@ async fn run(
     key: InstanceKey,
     limits: Limits,
     started: oneshot::Sender<Result<(), CallError>>,
+    may_go: oneshot::Receiver<()>,
     mut queue: async_mpsc::Receiver<Call>,
     _running: watch::Sender<()>,
 ) {
@@ -414,6 +466,9 @@ async fn run(
         }
     };
     let _ = started.send(Ok(()));
+    if may_go.await.is_err() {
+        return;
+    }
     let mut next_live = Instant::now();
     loop {
         let work = tokio::select! {
@@ -421,10 +476,11 @@ async fn run(
                 Some(call) => Work::Call(call),
                 None => return,
             },
-            messages = guest.messages() => Work::Receive(messages),
-            messages = guest.live_messages(next_live) => {
-                next_live = Instant::now() + LIVE_INTERVAL;
-                Work::Receive(messages)
+            update = guest.next_update(next_live) => {
+                if let Update::Live(_) = update {
+                    next_live = Instant::now() + LIVE_INTERVAL;
+                }
+                Work::Receive(module_state::messages(update))
             }
         };
         match work {
@@ -494,19 +550,10 @@ impl Guest {
             .get_export_index(&mut self.store, Some(&interface), function)
     }
 
-    /// The next messages of what the module follows. They never come when it follows nothing.
-    async fn messages(&self) -> Vec<Message> {
+    /// What comes next of what the module follows. It never comes when it follows nothing.
+    async fn next_update(&self, live_from: Instant) -> Update {
         match &self.store.data().subscription {
-            Some(subscription) => module_state::messages(subscription.messages().await),
-            None => future::pending().await,
-        }
-    }
-
-    async fn live_messages(&self, earliest: Instant) -> Vec<Message> {
-        match &self.store.data().subscription {
-            Some(subscription) => {
-                module_state::live_messages(subscription.live_values_from(earliest).await)
-            }
+            Some(subscription) => subscription.next(live_from).await,
             None => future::pending().await,
         }
     }
@@ -541,11 +588,12 @@ impl Guest {
             .and_then(|function| self.instance.get_func(&mut self.store, function))
             .ok_or(CallError::Unsupported)?;
         let signature = function.ty(&self.store);
-        let arguments_fit = signature.params().len() == call.arguments.len()
-            && signature
-                .params()
-                .zip(&call.arguments)
-                .all(|((_, ty), argument)| fits(&ty, argument));
+        let arguments_fit = call.checked
+            || signature.params().len() == call.arguments.len()
+                && signature
+                    .params()
+                    .zip(&call.arguments)
+                    .all(|((_, ty), argument)| fits(&ty, argument));
         if !arguments_fit {
             return Err(CallError::WrongArguments);
         }
@@ -611,6 +659,7 @@ mod tests {
                 interface: COMMANDS.to_owned(),
                 function: "count".to_owned(),
                 arguments: vec![],
+                checked: false,
                 reply,
             });
 

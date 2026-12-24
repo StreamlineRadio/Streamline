@@ -72,7 +72,8 @@ interface state {
 		wrong-type(string),
 		/// All that an instance shows may be 1 MiB together, and so may the payload of an event.
 		too-large,
-		/// This instance is still starting, or was stopped.
+		/// This instance is still starting, or was stopped. By its first command or the first
+		/// call to `receive` it runs.
 		not-running,
 	}
 
@@ -96,7 +97,8 @@ interface subscriber {
 
 	/// The next messages, in order. None is ever missing in between: a module that falls too far
 	/// behind gets a snapshot instead of all that it missed. One that is too large for one call
-	/// comes without entries, and with a patch for each of them after it.
+	/// comes without entries, and with a patch for each of them after it. A live value is never
+	/// older than the messages before it.
 	receive: func(messages: list<message>);
 }
 

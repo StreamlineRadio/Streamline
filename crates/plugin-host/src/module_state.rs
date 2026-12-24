@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
-use streamline_core::store::{LiveValue, PublishError, QUEUE_CAPACITY, StoreEntry, StoreMessage};
+use streamline_core::store::{
+    LiveValue, PublishError, QUEUE_CAPACITY, StoreEntry, StoreMessage, Update,
+};
 use wasmtime::component::Linker;
 
 use crate::host_api::streamline::host::state::{Entry, Event, Field, Message, Source, StateError};
@@ -167,18 +169,18 @@ impl From<PublishError> for StateError {
     }
 }
 
-pub(crate) fn messages(messages: Vec<StoreMessage>) -> Vec<Message> {
-    messages.into_iter().map(Message::from).collect()
+pub(crate) fn messages(update: Update) -> Vec<Message> {
+    match update {
+        Update::Messages(messages) => messages.into_iter().map(Message::from).collect(),
+        Update::Live(values) => values.into_iter().map(Message::from).collect(),
+    }
 }
 
-pub(crate) fn live_messages(values: Vec<LiveValue>) -> Vec<Message> {
-    values
-        .into_iter()
-        .map(|live| {
-            let changes = Map::from_iter([(live.field, live.value)]);
-            Message::Live(entry(live.instance, live.interface, changes))
-        })
-        .collect()
+impl From<LiveValue> for Message {
+    fn from(live: LiveValue) -> Self {
+        let changes = Map::from_iter([(live.field, live.value)]);
+        Message::Live(entry(live.instance, live.interface, changes))
+    }
 }
 
 impl From<StoreMessage> for Message {
@@ -291,4 +293,51 @@ fn entry_bytes(entry: &Entry) -> usize {
         .iter()
         .map(|field| field.name.len() + field.value.len())
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use streamline_core::store::{InterfaceSchema, Store};
+    use tokio::runtime::Builder;
+
+    use super::*;
+
+    const NOTES: &str = "test:notes@1";
+
+    /// An event is nowhere else, so one that is refused here is better than one that nobody gets.
+    #[test]
+    fn a_subscriber_that_keeps_up_gets_every_event_that_a_module_may_send() {
+        let store = Store::new(1);
+        store.register_interface(NOTES, InterfaceSchema::new().event("rang"));
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let next = || {
+            let runtime = Builder::new_current_thread().build().unwrap();
+            runtime.block_on(subscription.messages())
+        };
+        next();
+
+        for item in [
+            "0,",
+            "\"\",",
+            "[0],",
+            "{},",
+            "[[0,0]],",
+            "{\"a\":0},",
+            "1e9,",
+        ] {
+            let items = item.repeat((MAX_STATE_BYTES - 3) / item.len());
+            let text = format!("[{items}0]");
+            assert!(text.len() <= MAX_STATE_BYTES);
+            let payload: Value = serde_json::from_str(&text).unwrap();
+
+            store.emit("a", NOTES, "rang", payload).unwrap();
+            store.emit("a", NOTES, "rang", json!(1)).unwrap();
+
+            let messages = next();
+            let [StoreMessage::Event { .. }, StoreMessage::Event { .. }] = &messages[..] else {
+                panic!("{item} gives {} messages without the event", messages.len());
+            };
+        }
+    }
 }

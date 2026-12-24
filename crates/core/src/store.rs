@@ -28,7 +28,8 @@ pub const LIVE_INTERVAL: Duration = Duration::from_millis(34);
 /// Messages a subscriber may fall behind by before it gets a fresh snapshot instead.
 pub const QUEUE_CAPACITY: usize = 256;
 
-/// What those messages may take together, in bytes. What it takes to hold a snapshot doesn't count.
+/// How long those messages may be together, in bytes of JSON. A snapshot doesn't count, and one
+/// message that is longer by itself still gets through.
 pub const QUEUE_BYTES: usize = 4 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +107,7 @@ impl StoreMessage {
         self
     }
 
-    /// About how much memory it takes to hold the values in it.
+    /// About how long the values in it are.
     fn bytes(&self) -> usize {
         match self {
             Self::Snapshot { .. } | Self::Removed { .. } => 0,
@@ -136,17 +137,17 @@ pub struct LiveValue {
     pub value: Value,
 }
 
+/// About how long a value is as JSON. In memory it can take 8 times as much.
 fn bytes(value: &Value) -> usize {
-    size_of::<Value>()
-        + match value {
-            Value::String(text) => text.len(),
-            Value::Array(values) => values.iter().map(bytes).sum(),
-            Value::Object(fields) => fields
-                .iter()
-                .map(|(name, value)| name.len() + bytes(value))
-                .sum(),
-            _ => 0,
-        }
+    4 + match value {
+        Value::String(text) => text.len(),
+        Value::Array(values) => values.iter().map(bytes).sum(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| name.len() + bytes(value))
+            .sum(),
+        _ => 0,
+    }
 }
 
 type EntryKey = (String, String);
@@ -339,6 +340,19 @@ impl Store {
         Subscription { queue }
     }
 
+    /// Has a subscription start over with a snapshot, because its `sees` gives other answers now.
+    /// What waited for it is gone.
+    pub fn start_over(&self, subscription: &SubscriptionHandle) {
+        if let Some(queue) = subscription.0.upgrade() {
+            let inner = self.lock();
+            let mut pending = queue.lock();
+            let snapshot = inner.snapshot(self.epoch, pending.seq, &queue.sees);
+            pending.start_over(snapshot);
+            drop(pending);
+            queue.messages_ready.notify_one();
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, StoreInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -387,11 +401,10 @@ impl StoreInner {
             pending.seq = pending.seq.wrapping_add(1);
             let seq = pending.seq;
             pending.message_bytes += message_bytes;
-            if pending.messages.len() >= queue.capacity || pending.message_bytes > QUEUE_BYTES {
-                pending.messages.clear();
-                pending.message_bytes = 0;
-                let snapshot = self.snapshot(epoch, seq, &queue.sees);
-                pending.messages.push_back(snapshot);
+            let is_full =
+                pending.messages.len() >= queue.capacity || pending.message_bytes > QUEUE_BYTES;
+            if is_full && !pending.messages.is_empty() {
+                pending.start_over(self.snapshot(epoch, seq, &queue.sees));
             } else {
                 pending.messages.push_back(message.clone().numbered(seq));
             }
@@ -438,6 +451,32 @@ impl SubscriberState {
         self.message_bytes = 0;
         self.messages.drain(..).collect()
     }
+
+    fn take_live(&mut self) -> Vec<LiveValue> {
+        std::mem::take(&mut self.live)
+            .into_iter()
+            .map(|((instance, interface, field), value)| LiveValue {
+                instance,
+                interface,
+                field,
+                value,
+            })
+            .collect()
+    }
+
+    /// Replaces everything that waits. A snapshot has the live values too.
+    fn start_over(&mut self, snapshot: StoreMessage) {
+        self.message_bytes = 0;
+        self.messages = VecDeque::from([snapshot]);
+        self.live.clear();
+    }
+}
+
+/// What a subscriber gets next.
+#[derive(Debug)]
+pub enum Update {
+    Messages(Vec<StoreMessage>),
+    Live(Vec<LiveValue>),
 }
 
 /// Dropping it unsubscribes.
@@ -446,8 +485,7 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    /// Waits for messages, then returns all of them in order. Nothing is lost when it is dropped
-    /// while it waits.
+    /// Waits for messages, then returns all of them in order.
     pub async fn messages(&self) -> Vec<StoreMessage> {
         loop {
             let messages = self.queue.lock().take_messages();
@@ -461,28 +499,58 @@ impl Subscription {
     /// Waits at least `LIVE_INTERVAL`, then until a live value changed, and returns the latest
     /// value of each live field that changed.
     pub async fn live_values(&self) -> Vec<LiveValue> {
-        self.live_values_from(Instant::now() + LIVE_INTERVAL).await
+        loop {
+            tokio::time::sleep(LIVE_INTERVAL).await;
+            let live = self.queue.lock().take_live();
+            if !live.is_empty() {
+                return live;
+            }
+        }
     }
 
-    /// The same, but waits until `earliest` first. Whoever calls it has to leave `LIVE_INTERVAL`
-    /// in between. Nothing is lost when it is dropped while it waits.
-    pub async fn live_values_from(&self, mut earliest: Instant) -> Vec<LiveValue> {
+    /// Waits for messages, and from `live_from` on for live values too. Whoever calls it has to
+    /// leave `LIVE_INTERVAL` between live values.
+    ///
+    /// Live values come after all messages that were sent before them, so a snapshot or a removal
+    /// that is older never undoes them. Nothing is lost when this is dropped while it waits.
+    pub async fn next(&self, mut live_from: Instant) -> Update {
         loop {
-            tokio::time::sleep_until(earliest.into()).await;
-            let live = std::mem::take(&mut self.queue.lock().live);
-            if !live.is_empty() {
-                return live
-                    .into_iter()
-                    .map(|((instance, interface, field), value)| LiveValue {
-                        instance,
-                        interface,
-                        field,
-                        value,
-                    })
-                    .collect();
+            let is_live_time = Instant::now() >= live_from;
+            if let Some(update) = self.waiting_update(is_live_time) {
+                return update;
             }
-            earliest = Instant::now() + LIVE_INTERVAL;
+            if is_live_time {
+                live_from = Instant::now() + LIVE_INTERVAL;
+            }
+            tokio::select! {
+                () = self.queue.messages_ready.notified() => {}
+                () = tokio::time::sleep_until(live_from.into()) => {}
+            }
         }
+    }
+
+    fn waiting_update(&self, is_live_time: bool) -> Option<Update> {
+        let mut pending = self.queue.lock();
+        if !pending.messages.is_empty() {
+            Some(Update::Messages(pending.take_messages()))
+        } else if is_live_time && !pending.live.is_empty() {
+            Some(Update::Live(pending.take_live()))
+        } else {
+            None
+        }
+    }
+
+    /// To have the store do something with the subscription without keeping it.
+    pub fn handle(&self) -> SubscriptionHandle {
+        SubscriptionHandle(Arc::downgrade(&self.queue))
+    }
+}
+
+pub struct SubscriptionHandle(Weak<SubscriberQueue>);
+
+impl SubscriptionHandle {
+    pub fn is_subscribed(&self) -> bool {
+        self.0.strong_count() > 0
     }
 }
 
@@ -832,6 +900,111 @@ mod tests {
             drain(&subscription)[..],
             [StoreMessage::Patch { seq: 4, .. }]
         ));
+    }
+
+    /// It is nowhere else: a snapshot has no events.
+    #[test]
+    fn an_event_that_is_larger_than_the_queue_reaches_a_subscriber_that_keeps_up() {
+        let store = deck_store();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        drain(&subscription);
+
+        let large = json!("a".repeat(QUEUE_BYTES + 1));
+        store.emit("deck-a", DECK, "ended", large).unwrap();
+        assert!(matches!(
+            drain(&subscription)[..],
+            [StoreMessage::Event { .. }]
+        ));
+    }
+
+    #[test]
+    fn live_values_come_after_the_messages_from_before_them() {
+        let store = deck_store();
+        let subscription = store.subscribe(2);
+        let publish = |change: Value| store.publish("deck-a", DECK, changes(change)).unwrap();
+        let next = || block_on(subscription.next(Instant::now()));
+
+        publish(json!({"position": 1}));
+        assert!(matches!(&next(), Update::Messages(messages) if messages.len() == 2));
+        assert!(matches!(&next(), Update::Live(live) if live[0].value == json!(1)));
+
+        // The snapshot that takes the place of these has the position too.
+        publish(json!({"position": 2}));
+        for volume in 0..3 {
+            publish(json!({"volume": volume}));
+        }
+        assert!(matches!(
+            &next(),
+            Update::Messages(messages) if matches!(messages[..], [StoreMessage::Snapshot { .. }])
+        ));
+        publish(json!({"position": 3}));
+        assert!(matches!(&next(), Update::Live(live) if live[0].value == json!(3)));
+    }
+
+    #[test]
+    fn live_values_wait_for_their_time_and_messages_dont() {
+        let store = deck_store();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        drain(&subscription);
+        let live_from = Instant::now() + LIVE_INTERVAL;
+        for (field, value) in [("position", 1), ("volume", 1)] {
+            store
+                .publish("deck-a", DECK, changes(json!({field: value})))
+                .unwrap();
+        }
+
+        assert!(matches!(
+            block_on(subscription.next(live_from)),
+            Update::Messages(_)
+        ));
+        assert!(matches!(
+            block_on(subscription.next(live_from)),
+            Update::Live(_)
+        ));
+        assert!(Instant::now() >= live_from);
+    }
+
+    #[test]
+    fn a_subscription_that_starts_over_gets_a_snapshot_of_what_it_sees_now() {
+        let store = deck_store();
+        let sees_all = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let subscription = store.subscribe_to(QUEUE_CAPACITY, {
+            let sees_all = Arc::clone(&sees_all);
+            move |instance, _| {
+                instance == "deck-a" || sees_all.load(std::sync::atomic::Ordering::Relaxed)
+            }
+        });
+        let publish = |deck: &str| {
+            store
+                .publish(deck, DECK, changes(json!({"volume": 1, "position": 1})))
+                .unwrap();
+        };
+        publish("deck-a");
+        publish("deck-b");
+
+        sees_all.store(false, std::sync::atomic::Ordering::Relaxed);
+        store.start_over(&subscription.handle());
+        publish("deck-b");
+        publish("deck-a");
+
+        let messages = drain(&subscription);
+        let mut mirror = StoreMirror::default();
+        for message in &messages {
+            mirror.apply(message).unwrap();
+        }
+        assert!(matches!(
+            messages[..],
+            [StoreMessage::Snapshot { .. }, StoreMessage::Patch { .. }]
+        ));
+        assert_eq!(mirror.state("deck-b", DECK), None);
+        let live = block_on(subscription.live_values());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].instance, "deck-a");
+
+        let handle = subscription.handle();
+        drop(subscription);
+        assert!(!handle.is_subscribed());
+        store.start_over(&handle);
     }
 
     #[test]

@@ -21,7 +21,20 @@ struct Module;
 thread_local! {
     static CALLS: Cell<u32> = const { Cell::new(0) };
     static RECEIVED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static FOLLOWS_FROM_START: Cell<bool> = const { Cell::new(false) };
 }
+
+#[used]
+#[unsafe(link_section = ".init_array")]
+static AT_START: extern "C" fn() = {
+    extern "C" fn at_start() {
+        if let Some(interface) = gate::follow_at_start() {
+            state::subscribe(&[interface]).unwrap();
+            FOLLOWS_FROM_START.set(true);
+        }
+    }
+    at_start
+};
 
 impl notes::Guest for Module {
     fn shout_note(note: Note) -> Result<Note, CallError> {
@@ -100,7 +113,18 @@ impl relay::Guest for Module {
 
 impl subscriber::Guest for Module {
     fn receive(messages: Vec<Message>) {
-        RECEIVED.with_borrow_mut(|received| received.extend(messages.iter().map(in_words)));
+        for message in &messages {
+            RECEIVED.with_borrow_mut(|received| received.push(in_words(message)));
+            if let (true, Message::Snapshot(entries)) = (FOLLOWS_FROM_START.get(), message) {
+                let number = Field {
+                    name: "number".to_owned(),
+                    value: entries.len().to_string(),
+                };
+                if let Err(error) = state::publish("test:notes@1", &[number]) {
+                    RECEIVED.with_borrow_mut(|received| received.push(format!("{error:?}")));
+                }
+            }
+        }
     }
 }
 

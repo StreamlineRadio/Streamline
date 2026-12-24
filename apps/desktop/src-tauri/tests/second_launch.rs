@@ -5,7 +5,8 @@
 #![cfg(debug_assertions)]
 
 use std::fs;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -77,27 +78,72 @@ fn a_second_launch_hands_over_its_arguments_and_exits_before_it_opens_anything()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     kept.sort();
-    assert_eq!(kept, ["instance.json", "instance.lock"]);
+    assert_eq!(kept, ["instance.json", "instance.lock", "instance.owner"]);
 }
 
-/// Runs the real binary as a launch whose first app takes the connection and never answers, like
-/// a process that was stopped. `configure` sets the environment, so that no test shows a message
-/// box on the screen of whoever runs it.
-fn launch_that_gets_no_answer(configure: impl FnOnce(&mut Command)) {
-    let data_folder = tempfile::tempdir().unwrap();
-    let Claim::First(_first) = claim(data_folder.path(), &Handover::of_this_process()).unwrap()
-    else {
+const HANGING_APP: &str = "an_app_that_hangs";
+const HANGING_APP_FOLDER: &str = "STREAMLINE_TEST_HANGING_APP_FOLDER";
+const HANGING_APP_LIVES: Duration = Duration::from_secs(120);
+
+/// Stands in for the first app, in a process of its own: it has the data folder, takes the
+/// connection of a launch and never answers, like a process that was suspended. It does nothing
+/// in a normal test run.
+#[test]
+fn an_app_that_hangs() {
+    let Some(data_folder) = std::env::var_os(HANGING_APP_FOLDER).map(PathBuf::from) else {
+        return;
+    };
+    let Claim::First(_first) = claim(&data_folder, &Handover::of_this_process()).unwrap() else {
         panic!("the data folder was empty");
     };
     let stuck = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    fs::write(
-        data_folder.path().join("instance.json"),
-        format!(
-            r#"{{"port": {}, "token": "t"}}"#,
-            stuck.local_addr().unwrap().port()
-        ),
+    let endpoint = format!(
+        r#"{{"port": {}, "token": "t"}}"#,
+        stuck.local_addr().unwrap().port()
+    );
+    fs::write(data_folder.join("written"), endpoint).unwrap();
+    fs::rename(
+        data_folder.join("written"),
+        data_folder.join("instance.json"),
     )
     .unwrap();
+    thread::sleep(HANGING_APP_LIVES);
+}
+
+struct HangingApp(Child);
+
+impl HangingApp {
+    fn start(data_folder: &Path) -> Self {
+        let app = Self(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", HANGING_APP, "--nocapture"])
+                .env(HANGING_APP_FOLDER, data_folder)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let started = Instant::now();
+        while !data_folder.join("instance.json").exists() {
+            assert!(started.elapsed() < LAUNCH_TIMEOUT, "it did not start");
+            thread::sleep(Duration::from_millis(20));
+        }
+        app
+    }
+}
+
+impl Drop for HangingApp {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs the real binary as a launch whose first app hangs, and checks that the launch gives up and
+/// leaves that app alone. `configure` sets the environment, so that no test shows a message box on
+/// the screen of whoever runs it.
+fn launch_that_gets_no_answer(configure: impl FnOnce(&mut Command)) {
+    let data_folder = tempfile::tempdir().unwrap();
+    let mut hanging_app = HangingApp::start(data_folder.path());
     let mut launch = Command::new(env!("CARGO_BIN_EXE_streamline"));
     launch.env("STREAMLINE_DATA_DIR", data_folder.path());
     configure(&mut launch);
@@ -116,11 +162,15 @@ fn launch_that_gets_no_answer(configure: impl FnOnce(&mut Command)) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(
+        hanging_app.0.try_wait().unwrap().is_none(),
+        "the launch ended the app, and nobody said so"
+    );
 }
 
 /// What agents and CI set: nobody reads a message box, so none comes up, on any OS.
 #[test]
-fn a_launch_that_gets_no_answer_exits_with_1_and_has_no_message_box_in_the_background() {
+fn a_launch_in_the_background_that_gets_no_answer_exits_with_1_and_ends_nothing() {
     launch_that_gets_no_answer(|launch| {
         launch.env("STREAMLINE_START_IN_BACKGROUND", "1");
     });
@@ -129,7 +179,7 @@ fn a_launch_that_gets_no_answer_exits_with_1_and_has_no_message_box_in_the_backg
 /// Only Linux has a case with no display: Windows and macOS always have one.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_launch_that_gets_no_answer_exits_with_1_and_has_no_message_box_without_a_display() {
+fn a_launch_without_a_display_that_gets_no_answer_exits_with_1_and_ends_nothing() {
     launch_that_gets_no_answer(|launch| {
         launch
             .env_remove("DISPLAY")

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { launchAgain, startApp, type RunningApp } from './app.ts';
 import { waitUntil } from './wait.ts';
+import { appProcessIds } from './webprocess.ts';
 
 const LINK = 'streamline://add-repo?url=https://example.com/index.json';
 
@@ -12,6 +13,14 @@ interface LaunchRequest {
 	files: string[];
 	links: string[];
 }
+
+const logOf = async (app: RunningApp): Promise<string> => {
+	const logsDir = path.join(app.dataDir, 'logs');
+	const files = await readdir(logsDir);
+	return (await Promise.all(files.map((file) => readFile(path.join(logsDir, file), 'utf8')))).join(
+		''
+	);
+};
 
 const launchRequestsOf = (app: RunningApp) => app.inspect.call<LaunchRequest[]>('launch_requests');
 
@@ -75,12 +84,8 @@ describe('a second launch of the app on the same data folder', () => {
 	});
 
 	it('is counted in the log, and nothing it was given is', async () => {
-		const logsDir = path.join(app.dataDir, 'logs');
 		const logged = await waitUntil('the hand-over in the log', async () => {
-			const files = await readdir(logsDir);
-			const text = (
-				await Promise.all(files.map((file) => readFile(path.join(logsDir, file), 'utf8')))
-			).join('');
+			const text = await logOf(app);
 			return text.includes('a second launch handed over its arguments') && text;
 		});
 
@@ -119,5 +124,54 @@ describe('apps with a data folder each', () => {
 		await waitUntil('the hand-over', async () => (await launchRequestsOf(second)).length === 1);
 		assert.deepEqual(await launchRequestsOf(first), []);
 		assert.deepEqual(await launchRequestsOf(second), [{ files: [], links: [LINK] }]);
+	});
+});
+
+describe('an app that does not answer', { skip: process.platform !== 'linux' }, () => {
+	let app: RunningApp;
+	let launchFolder: string;
+	let appProcessId: number;
+
+	before(
+		async () => {
+			app = await startApp();
+			launchFolder = await makeLaunchFolder();
+			const ids = await appProcessIds(app.dataDir);
+			assert.equal(ids.length, 1);
+			appProcessId = ids[0]!;
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+		if (launchFolder) await rm(launchFolder, { recursive: true, force: true });
+	});
+
+	it('is left alone by a launch in the background, and goes on when it can', async () => {
+		process.kill(appProcessId, 'SIGSTOP');
+		const launch = await launchAgain(app.dataDir, [], launchFolder).finally(() =>
+			process.kill(appProcessId, 'SIGCONT')
+		);
+
+		assert.equal(launch.exitCode, 1, launch.output);
+		assert.deepEqual(await appProcessIds(app.dataDir), [appProcessId]);
+		assert.match(
+			await app.inspect.call<string>('rpc', { command: 'app_version' }),
+			/^\d+\.\d+\.\d+/
+		);
+	});
+
+	it('goes through its shutdown when it is asked to stop', async () => {
+		process.kill(appProcessId, 'SIGTERM');
+
+		await waitUntil(
+			'the end of the app',
+			async () => (await appProcessIds(app.dataDir)).length === 0,
+			30_000
+		);
+		const logged = await logOf(app);
+		assert.match(logged, /asked to stop, quitting/);
+		assert.match(logged, /shutdown stage done stage=Db/);
 	});
 });

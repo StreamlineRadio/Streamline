@@ -5531,6 +5531,7 @@ dependencies = [
  "libc",
  "num_cpus",
  "rayon",
+ "rustix",
  "secrecy",
  "serde",
  "serde_json",
@@ -5548,6 +5549,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

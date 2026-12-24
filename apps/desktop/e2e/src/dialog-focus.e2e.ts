@@ -323,7 +323,6 @@ describe('the focus of a dialog of a module window, in the real app', () => {
 					tls: false,
 					mount: '/e2e',
 					username: null,
-					passwordRef: 'encoder:main',
 					publicListing: false,
 					streamName: null,
 					description: null,

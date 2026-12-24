@@ -24,27 +24,28 @@ const STALL_MARGIN_MS = 1_000;
 /** A mount of this run alone: the Rust tests use the same server. */
 export const uniqueMount = (name: string): string => `/e2e-${name}-${process.pid}`;
 
-/** What a stream is called in the app: its encoder, and where its password is kept. */
-export interface StreamIdentity {
-	encoderId: string;
-	secretRef: string;
-}
-
-const MAIN_STREAM: StreamIdentity = { encoderId: 'main', secretRef: 'encoder:main' };
+const MAIN_ENCODER = 'main';
 
 const callAppCommand = <T>(inspect: DevInspect, command: string, args: object): Promise<T> =>
 	inspect.call<T>('rpc', { command, args });
 
 /**
- * Stores the password the way the window does. Without a keychain, which CI has none of, it
- * answers "Don't save", so the password stays in memory and nothing reaches the disk.
+ * Stores the password of an encoder for this server, the way the window does. Without a keychain,
+ * which CI has none of, it answers "Don't save", so the password stays in memory and nothing
+ * reaches the disk.
  */
 export const storePassword = async (
 	inspect: DevInspect,
+	{ host, port }: { host: string; port: number },
 	password: string,
-	{ secretRef }: StreamIdentity = MAIN_STREAM
+	encoderId = MAIN_ENCODER
 ): Promise<void> => {
-	const store = () => callAppCommand(inspect, 'secret_store', { secretRef, password });
+	const store = () =>
+		callAppCommand(inspect, 'secret_store', {
+			encoderId,
+			server: { host, port, tls: false },
+			password
+		});
 	try {
 		await store();
 	} catch (err) {
@@ -55,19 +56,19 @@ export const storePassword = async (
 };
 
 /** Removes the password from the keychain too, where a test must not leave one. */
-export const deletePassword = (
-	inspect: DevInspect,
-	{ secretRef }: StreamIdentity = MAIN_STREAM
-): Promise<unknown> => callAppCommand(inspect, 'secret_delete', { secretRef });
+export const deletePassword = (inspect: DevInspect, encoderId = MAIN_ENCODER): Promise<unknown> =>
+	callAppCommand(inspect, 'secret_delete', { encoderId });
 
-export const startStream = (
+/** Saves an encoder that streams to `mount`, and starts it. */
+export const startStream = async (
 	inspect: DevInspect,
 	icecast: Icecast,
 	mount: string,
-	{ encoderId, secretRef }: StreamIdentity = MAIN_STREAM
-): Promise<unknown> =>
-	callAppCommand(inspect, 'encoder_start', {
-		config: {
+	encoderId = MAIN_ENCODER
+): Promise<void> => {
+	await callAppCommand(inspect, 'encoder_save', {
+		encoder: {
+			name: encoderId,
 			encoderId,
 			bitrateKbps: BITRATE_KBPS,
 			sampleRate: 48_000,
@@ -76,10 +77,11 @@ export const startStream = (
 			port: icecast.port,
 			tls: false,
 			mount,
-			passwordRef: secretRef,
 			publicListing: false
 		}
 	});
+	await callAppCommand(inspect, 'encoder_start', { encoderId });
+};
 
 /** What the app has logged so far. */
 export const readLogs = async (dataDir: string): Promise<string> => {
@@ -129,7 +131,7 @@ export const startStreaming = async (
 			async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 			SHELL_TIMEOUT_MS
 		);
-		await storePassword(app.inspect, icecast.sourcePassword);
+		await storePassword(app.inspect, icecast, icecast.sourcePassword);
 		await beforeStream(app);
 		await startStream(app.inspect, icecast, mount);
 		await waitUntilLive(icecast, mount);

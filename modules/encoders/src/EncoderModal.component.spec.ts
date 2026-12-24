@@ -14,6 +14,9 @@ function input(container: HTMLElement, label: string): HTMLInputElement {
 	return element;
 }
 
+/** The server of `savedEncoder`. */
+const SERVER = { host: 'radio.example', port: 8000, tls: false };
+
 describe('EncoderModal', () => {
 	it('asks for the password of a new encoder before saving it', async () => {
 		const { host } = fakeHost();
@@ -51,7 +54,6 @@ describe('EncoderModal', () => {
 			tls: false,
 			mount: '/stream',
 			username: 'source',
-			passwordRef: `encoder:${saved.encoderId}`,
 			publicListing: false,
 			streamName: null,
 			description: null,
@@ -59,7 +61,11 @@ describe('EncoderModal', () => {
 			url: null
 		});
 		expect(JSON.stringify(saved)).not.toContain('hackme');
-		expect(host.storePassword).toHaveBeenCalledWith(saved.passwordRef, 'hackme');
+		expect(host.storePassword).toHaveBeenCalledWith(
+			saved.encoderId,
+			{ host: 'radio.example', port: 8000, tls: false },
+			'hackme'
+		);
 		expect(input(baseElement, 'Password').value).toBe('');
 	});
 
@@ -83,7 +89,7 @@ describe('EncoderModal', () => {
 
 	it('saves with TLS on once the checkbox is checked', async () => {
 		const { host } = fakeHost();
-		const { getByText, getByRole } = render(EncoderModal, {
+		const { getByText, getByRole, baseElement } = render(EncoderModal, {
 			host,
 			encoder: savedEncoder(),
 			onClose: vi.fn()
@@ -91,6 +97,7 @@ describe('EncoderModal', () => {
 		expect(getByRole('checkbox', { name: 'Use TLS (https)' })).not.toBeChecked();
 
 		await fireEvent.click(getByRole('checkbox', { name: 'Use TLS (https)' }));
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
 		await fireEvent.click(getByText('Save'));
 
 		await waitFor(() => expect(host.save).toHaveBeenCalled());
@@ -142,7 +149,7 @@ describe('EncoderModal', () => {
 		const { host } = fakeHost();
 		host.save.mockRejectedValueOnce({
 			kind: 'invalid',
-			fields: [{ field: 'passwordRef', error: { kind: 'invalidPasswordRef' } }]
+			fields: [{ field: 'encoderId', error: { kind: 'invalidEncoderId' } }]
 		});
 		const { getByText, findByRole } = render(EncoderModal, {
 			host,
@@ -175,6 +182,7 @@ describe('EncoderModal', () => {
 
 			await fireEvent.input(input(baseElement, 'Name'), { target: { value: '' } });
 			await fireEvent.input(input(baseElement, 'Port'), { target: { value: port } });
+			await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
 			await fireEvent.click(getByText('Save'));
 
 			expect(await findByText('Enter a port from 1 to 65535.')).toBeInTheDocument();
@@ -196,6 +204,7 @@ describe('EncoderModal', () => {
 		});
 
 		await fireEvent.input(input(baseElement, 'Port'), { target: { value: String(port) } });
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
 		await fireEvent.click(getByText('Save'));
 
 		await waitFor(() => expect(host.save).toHaveBeenCalled());
@@ -214,6 +223,114 @@ describe('EncoderModal', () => {
 		await waitFor(() => expect(onClose).toHaveBeenCalled());
 		expect(host.save).toHaveBeenCalledWith(encoder);
 		expect(host.storePassword).not.toHaveBeenCalled();
+	});
+
+	const UNCHANGED = 'Leave empty to keep it';
+	const OTHER_SERVER = 'Other server: enter it again';
+
+	it.each([
+		['host', 'Host', 'other.example'],
+		['port', 'Port', '8001']
+	])(
+		'needs the password again once the %s changes, and says so in its field',
+		async (_what, label, value) => {
+			const { host } = fakeHost();
+			const { getByText, baseElement } = render(EncoderModal, {
+				host,
+				encoder: savedEncoder(),
+				onClose: vi.fn()
+			});
+			const before = input(baseElement, label).value;
+
+			await fireEvent.input(input(baseElement, label), { target: { value } });
+			expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', OTHER_SERVER);
+			await fireEvent.click(getByText('Save'));
+
+			expect(
+				getByText('The host, port or TLS changed. Enter the password again.')
+			).toBeInTheDocument();
+			expect(input(baseElement, 'Password')).toHaveAttribute('aria-invalid', 'true');
+			expect(host.save).not.toHaveBeenCalled();
+
+			await fireEvent.input(input(baseElement, label), { target: { value: before } });
+			expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', UNCHANGED);
+			await fireEvent.click(getByText('Save'));
+			await waitFor(() => expect(host.save).toHaveBeenCalledOnce());
+			expect(host.storePassword).not.toHaveBeenCalled();
+		}
+	);
+
+	it.each([true, false])('needs the password again when TLS was %s and changes', async (tls) => {
+		const { host } = fakeHost();
+		const { getByText, getByRole, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder({ tls }),
+			onClose: vi.fn()
+		});
+
+		await fireEvent.click(getByRole('checkbox', { name: 'Use TLS (https)' }));
+		expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', OTHER_SERVER);
+		await fireEvent.click(getByText('Save'));
+
+		expect(host.save).not.toHaveBeenCalled();
+	});
+
+	it('stores the password that is entered for the new server under that server', async () => {
+		const { host } = fakeHost();
+		const { getByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose: vi.fn()
+		});
+
+		await fireEvent.input(input(baseElement, 'Host'), { target: { value: ' other.example ' } });
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() =>
+			expect(host.storePassword).toHaveBeenCalledExactlyOnceWith(
+				'main',
+				{ ...SERVER, host: 'other.example' },
+				'hackme'
+			)
+		);
+	});
+
+	it('keeps the stored password when only the mount, the user or the case of the host changes', async () => {
+		const { host } = fakeHost();
+		const { getByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose: vi.fn()
+		});
+
+		await fireEvent.input(input(baseElement, 'Mount'), { target: { value: '/other' } });
+		await fireEvent.input(input(baseElement, 'User name'), { target: { value: 'dj' } });
+		await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'Radio.Example' } });
+		expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', UNCHANGED);
+		await fireEvent.click(getByText('Save'));
+
+		await waitFor(() => expect(host.save).toHaveBeenCalledOnce());
+		expect(host.storePassword).not.toHaveBeenCalled();
+	});
+
+	it('stores the password for the server it saved, whatever the form says by the time the keychain is answered', async () => {
+		const { host } = fakeHost();
+		host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+		const { getByText, findByText, baseElement } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose: vi.fn()
+		});
+
+		await fireEvent.input(input(baseElement, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(getByText('Save'));
+		await findByText('There is no keychain');
+		await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'other.example' } });
+		await fireEvent.click(getByText("Don't save"));
+
+		await waitFor(() => expect(host.storePassword).toHaveBeenCalledTimes(2));
+		expect(host.storePassword).toHaveBeenLastCalledWith('main', SERVER, 'hackme');
 	});
 
 	it('asks where the password goes when there is no keychain, then stores it there', async () => {
@@ -304,7 +421,7 @@ describe('EncoderModal', () => {
 
 		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
 		expect(host.chooseFallback).not.toHaveBeenCalled();
-		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('main', SERVER, 'hackme');
 		expect(onSaved).toHaveBeenCalledExactlyOnceWith(encoder);
 		expect(host.keepPasswordInMemory.mock.invocationCallOrder[0]).toBeLessThan(
 			onSaved.mock.invocationCallOrder[0]
@@ -331,7 +448,11 @@ describe('EncoderModal', () => {
 
 		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
 		const saved = host.save.mock.calls[0][0];
-		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith(saved.passwordRef, 'hackme');
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith(
+			saved.encoderId,
+			{ host: '', port: 8000, tls: false },
+			'hackme'
+		);
 		expect(onSaved).toHaveBeenCalledExactlyOnceWith(saved);
 	});
 
@@ -351,7 +472,7 @@ describe('EncoderModal', () => {
 		await fireEvent.keyDown(window, { key: 'Escape' });
 
 		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
-		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('main', SERVER, 'hackme');
 	});
 
 	it('keeps the password in memory when the host could not store it', async () => {
@@ -372,7 +493,7 @@ describe('EncoderModal', () => {
 
 		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
 		expect(host.storePassword).toHaveBeenCalledOnce();
-		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('main', SERVER, 'hackme');
 		expect(onSaved).toHaveBeenCalledExactlyOnceWith(encoder);
 	});
 
@@ -415,7 +536,7 @@ describe('EncoderModal', () => {
 		await fireEvent.click(await findByText("Don't save"));
 
 		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
-		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('main', SERVER, 'hackme');
 	});
 
 	it('keeps the password in memory when the keychain answer could not be saved', async () => {
@@ -434,7 +555,7 @@ describe('EncoderModal', () => {
 		await fireEvent.click(await findByText("Don't save"));
 
 		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
-		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('main', SERVER, 'hackme');
 	});
 
 	it('says the password was not stored, and stays open, when it can not be kept in memory either', async () => {
@@ -587,6 +708,25 @@ describe('the layout of the encoder dialog', () => {
 		await rerender({ running: false });
 		expect(queryByText(RUNNING_NOTE)).not.toBeInTheDocument();
 		expect(places(dialogOf(baseElement))).toEqual(stopped);
+	});
+
+	it('moves nothing when the server changes and the password is needed again', async () => {
+		const { host } = fakeHost();
+		const { baseElement, getByText } = render(EncoderModal, {
+			host,
+			encoder: savedEncoder(),
+			onClose: vi.fn()
+		});
+		const before = places(dialogOf(baseElement));
+
+		await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'other.example' } });
+		expect(places(dialogOf(baseElement))).toEqual(before);
+		await fireEvent.click(getByText('Save'));
+
+		expect(
+			getByText('The host, port or TLS changed. Enter the password again.')
+		).toBeInTheDocument();
+		expect(places(dialogOf(baseElement))).toEqual(before);
 	});
 
 	it('moves nothing when a save is refused, for a field or for the form', async () => {

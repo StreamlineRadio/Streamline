@@ -16,8 +16,10 @@
 		isEncoderError,
 		type EncodersHost,
 		type SavedEncoder,
-		type SecretFallback
+		type SecretFallback,
+		type StreamServer
 	} from './types';
+	import { isSameServer, serverOf } from './server';
 	import { fieldErrorText } from './words';
 
 	interface Props {
@@ -62,7 +64,6 @@
 
 	const initial = untrack(() => encoder);
 	const encoderId = initial?.encoderId ?? crypto.randomUUID();
-	const passwordRef = initial?.passwordRef ?? `encoder:${encoderId}`;
 
 	let name = $state(initial?.name ?? '');
 	let serverHost = $state(initial?.host ?? '');
@@ -80,13 +81,23 @@
 	let url = $state(initial?.url ?? '');
 	let publicListing = $state(initial?.publicListing ?? false);
 
-	let hasPassword = $state(initial !== undefined);
+	/** The server the stored password belongs to. The host sends it to no other one. */
+	let passwordServer = $state.raw<StreamServer | undefined>(initial);
+	const keepsPassword = $derived(
+		passwordServer !== undefined &&
+			isSameServer(passwordServer, { host: serverHost.trim(), port, tls })
+	);
 	let isBusy = $state(false);
 	/** The encoder that is saved while the keychain question is open. */
 	let fallbackFor = $state.raw<SavedEncoder | undefined>(undefined);
 	let fieldErrors = $state<Record<string, string>>({});
 	let formError = $state('');
 	let saveButton: HTMLButtonElement | undefined;
+
+	const passwordPlaceholder = $derived.by(() => {
+		if (keepsPassword) return m.encoders_field_password_unchanged();
+		return passwordServer ? m.encoders_field_password_other_server() : '';
+	});
 
 	const optional = (text: string) => (text.trim() === '' ? null : text.trim());
 
@@ -104,7 +115,6 @@
 			tls,
 			mount: mount.trim(),
 			username: optional(username),
-			passwordRef,
 			publicListing,
 			streamName: optional(streamName),
 			description: optional(description),
@@ -129,8 +139,11 @@
 	async function save() {
 		fieldErrors = {};
 		formError = '';
-		if (!hasPassword && password === '') {
-			fieldErrors = { password: m.encoders_error_missing_password() };
+		if (!keepsPassword && password === '') {
+			const reason = passwordServer
+				? m.encoders_error_password_other_server()
+				: m.encoders_error_missing_password();
+			fieldErrors = { password: reason };
 			return;
 		}
 		isBusy = true;
@@ -178,8 +191,8 @@
 			return;
 		}
 		try {
-			await host.storePassword(passwordRef, password);
-			hasPassword = true;
+			await host.storePassword(encoderId, serverOf(saved), password);
+			passwordServer = saved;
 			password = '';
 			finish(saved);
 		} catch (err) {
@@ -192,13 +205,13 @@
 	// tells the user it has to be entered again after a restart.
 	async function keepInMemory(saved: SavedEncoder) {
 		try {
-			await host.keepPasswordInMemory(passwordRef, password);
+			await host.keepPasswordInMemory(encoderId, serverOf(saved), password);
 		} catch {
 			password = '';
 			fieldErrors = { password: m.encoders_error_password_not_saved() };
 			return;
 		}
-		hasPassword = true;
+		passwordServer = saved;
 		password = '';
 		finish(saved);
 	}
@@ -271,7 +284,7 @@
 				label={m.encoders_field_password()}
 				type="password"
 				bind:value={password}
-				placeholder={hasPassword ? m.encoders_field_password_unchanged() : ''}
+				placeholder={passwordPlaceholder}
 				error={fieldErrors.password}
 				errorBelow="end"
 			/>

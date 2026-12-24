@@ -237,7 +237,6 @@ describe('two Encoders windows and two Local Output windows in the app', () => {
 						tls: false,
 						mount: '/singletons',
 						username: null,
-						passwordRef: 'encoder:main',
 						publicListing: false,
 						streamName: null,
 						description: null,
@@ -246,7 +245,7 @@ describe('two Encoders windows and two Local Output windows in the app', () => {
 					}
 				}
 			});
-			await storePassword(app.inspect, 'hackme', { encoderId: 'main', secretRef: 'encoder:main' });
+			await storePassword(app.inspect, { host: '127.0.0.1', port }, 'hackme');
 			await app.ui.reload();
 			await waitUntil(
 				'the four windows and the encoder in both Encoders windows',

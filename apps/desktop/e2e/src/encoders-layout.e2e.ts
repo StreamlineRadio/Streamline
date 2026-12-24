@@ -260,7 +260,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 						}
 					});
 					for (const encoder of ENCODERS) {
-						const identity = { encoderId: encoder.id, secretRef: `encoder:${encoder.id}` };
+						const port = encoder.id === 'held' ? proxy.port : icecast.port;
 						await app.inspect.call('rpc', {
 							command: 'encoder_save',
 							args: {
@@ -271,11 +271,10 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 									sampleRate: 48_000,
 									channels: 2,
 									host: icecast.host,
-									port: encoder.id === 'held' ? proxy.port : icecast.port,
+									port,
 									tls: false,
 									mount: encoder.mount,
 									username: null,
-									passwordRef: identity.secretRef,
 									publicListing: false,
 									streamName: null,
 									description: null,
@@ -285,7 +284,12 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 							}
 						});
 						if (encoder.password) {
-							await storePassword(app.inspect, encoder.password(icecast), identity);
+							await storePassword(
+								app.inspect,
+								{ host: icecast.host, port },
+								encoder.password(icecast),
+								encoder.id
+							);
 						}
 					}
 					await app.ui.reload();

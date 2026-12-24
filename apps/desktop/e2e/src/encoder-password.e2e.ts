@@ -171,7 +171,6 @@ await describeWithIcecast('the password of an encoder that has none stored', (ic
 						tls: false,
 						mount: MOUNT,
 						username: null,
-						passwordRef: 'encoder:main',
 						publicListing: false,
 						streamName: null,
 						description: null,

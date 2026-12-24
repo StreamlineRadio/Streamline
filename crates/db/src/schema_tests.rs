@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use tempfile::TempDir;
 
-use crate::{migrate, open, song_id};
+use crate::{migrate, open, open_with, secrets, song_id};
 
 fn test_db() -> (TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
@@ -518,4 +518,67 @@ fn module_storage_keeps_one_value_per_module_and_key() {
     conn.execute(insert, ["com.alice.mixer"]).unwrap();
 
     assert!(conn.execute(insert, ["com.alice.jingles"]).is_err());
+}
+
+/// A database of the app before V9, with these encoders.
+fn before_v9(dir: &TempDir, encoders: &str) -> Connection {
+    let conn = open_with(&dir.path().join("streamline.db"), |conn| {
+        migrate::migrate_up_to(conn, 8)
+    })
+    .unwrap();
+    conn.execute_batch(encoders).unwrap();
+    conn
+}
+
+#[test]
+fn v9_binds_the_passwords_stored_before_it_to_the_server_of_their_encoder() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(before_v9(
+        &dir,
+        "INSERT INTO encoder_configs (id, name, type, format, host, port, tls, password_ref) VALUES
+             ('main', 'Main', 'icecast', 'mp3', 'radio.example', 8443, 1, 'encoder:main'),
+             ('file', 'In the file', 'icecast', 'mp3', 'other.example', 8000, 0, 'encoder:file');
+         INSERT INTO encoder_configs (id, name, type, format, path_template)
+             VALUES ('recording', 'Recording', 'file', 'flac', '{date}.flac');
+         INSERT INTO secrets VALUES ('encoder:file', x'0102', 10, 20), ('encoder:gone', x'03', 10, 20);",
+    ));
+
+    let conn = open(&dir.path().join("streamline.db")).unwrap();
+
+    let main = secrets::get(&conn, "encoder:main").unwrap().unwrap();
+    assert!(main.encrypted_blob.is_none(), "the keychain may have it");
+    assert_eq!(
+        (main.host.as_str(), main.port, main.tls),
+        ("radio.example", 8443, true)
+    );
+    let file = secrets::get(&conn, "encoder:file").unwrap().unwrap();
+    assert_eq!(file.encrypted_blob, Some(vec![1, 2]));
+    assert_eq!(
+        (file.host.as_str(), file.port, file.tls),
+        ("other.example", 8000, false)
+    );
+    let refs: Vec<String> = conn
+        .prepare("SELECT ref FROM secrets ORDER BY ref")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(refs, ["encoder:file", "encoder:main"]);
+}
+
+#[test]
+fn v9_takes_the_first_encoder_when_two_share_a_password_ref() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(before_v9(
+        &dir,
+        "INSERT INTO encoder_configs (id, name, type, format, host, port, password_ref) VALUES
+             ('b', 'First', 'icecast', 'mp3', 'radio.example', 8000, 'shared'),
+             ('a', 'Second', 'icecast', 'mp3', 'other.example', 8000, 'shared');",
+    ));
+
+    let conn = open(&dir.path().join("streamline.db")).unwrap();
+
+    let shared = secrets::get(&conn, "shared").unwrap().unwrap();
+    assert_eq!(shared.host, "radio.example");
 }

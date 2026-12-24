@@ -56,19 +56,20 @@ export const commands = {
 	/** Fades the playing song out over `duration_ms`, then empties the deck. */
 	deckFadeOut: (deckId: string, durationMs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_fade_out", { deckId, durationMs }, options),
 	/**
-	 * Starts the stream of `config`, in place of a running one with the same encoder id. A stream
-	 * that the server refuses for good (a wrong password, a forbidden source, no such mount) stops
-	 * its encoder and is gone.
+	 * Starts the stream of the encoder that is saved under this id, in place of a running one. A
+	 * stream that the server refuses for good (a wrong password, a forbidden source, no such mount)
+	 * stops its encoder and is gone.
 	 * 
-	 * `entered` is what the user entered for this start. A reconnect and a restart of the running
-	 * encoder use it again, and it goes when the encoder stops or another password is saved. Without
-	 * it the stream reads the stored password. When that gives none, the encoder stops and the answer
-	 * is `noPassword`: ask the user, and start with what they enter.
+	 * `entered` is what the user entered for this start, for the server they were shown. A reconnect
+	 * and a restart of the running encoder use it again on that server, and it goes when the encoder
+	 * stops or another password is saved. Without it the stream reads the password that is stored for
+	 * its server. When there is none, the encoder stops and the answer is `noPassword`: ask the user,
+	 * and start with what they enter.
 	 * 
 	 * Returns whether the encoder started. It did not when it was stopped while the keychain waited
 	 * on its unlock prompt.
 	 */
-	encoderStart: (config: StreamConfig_Deserialize, entered: EnteredPassword | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("encoder_start", { config, entered }, options),
+	encoderStart: (encoderId: string, entered: EnteredPassword | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("encoder_start", { encoderId, entered }, options),
 	/** Stops the stream and the encoder. An id that isn't running is left alone. */
 	encoderStop: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<void>("encoder_stop", { encoderId }, options),
 	layoutList: (options?: InvokeOptions) => __TAURI_INVOKE<LayoutSummary[]>("layout_list", undefined, options),
@@ -241,14 +242,14 @@ export const commands = {
 	 */
 	libraryDeleteFromDevice: (items: LibraryDeleteItems, permanently: boolean, options?: InvokeOptions) => __TAURI_INVOKE<DeleteOutcome>("library_delete_from_device", { items, permanently }, options),
 	/**
-	 * Stores a stream password under `secret_ref`, the key the encoder config refers to. On
-	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
-	 * then store again. On `keychainLocked` the password is in memory only, like after
-	 * `secret_keep_in_memory`, and the same toast says so. The keychain's own older copy stays, so
-	 * a locked keychain isn't asked to unlock again. A restart of an encoder that runs on a password
-	 * the user entered at its start uses the stored one from then on.
+	 * Stores the password of an encoder, which goes to `server` and to no other one. On `noKeychain`
+	 * nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then store
+	 * again. On `keychainLocked` the password is in memory only, like after `secret_keep_in_memory`,
+	 * and the same toast says so. The keychain's own older copy stays, unused, so a locked keychain
+	 * isn't asked to unlock again. A restart of an encoder that runs on a password the user entered
+	 * at its start uses the stored one from then on.
 	 */
-	secretStore: (secretRef: string, password: string, options?: InvokeOptions) => __TAURI_INVOKE<SecretStorage>("secret_store", { secretRef, password }, options),
+	secretStore: (encoderId: string, server: StreamServer, password: string, options?: InvokeOptions) => __TAURI_INVOKE<SecretStorage>("secret_store", { encoderId, server, password }, options),
 	/** The user's answer when there's no keychain. The settings show it as `secrets.fileFallback`. */
 	secretChooseFallback: (fallback: SecretFallback, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_choose_fallback", { fallback }, options),
 	/**
@@ -256,8 +257,8 @@ export const commands = {
 	 * that starts with it can connect, removes the older copies of the password, and raises a toast
 	 * that says what happened. Nothing is stored, so the user has to enter it again after a restart.
 	 */
-	secretKeepInMemory: (secretRef: string, password: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_keep_in_memory", { secretRef, password }, options),
-	secretDelete: (secretRef: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_delete", { secretRef }, options),
+	secretKeepInMemory: (encoderId: string, server: StreamServer, password: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_keep_in_memory", { encoderId, server, password }, options),
+	secretDelete: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("secret_delete", { encoderId }, options),
 	/** The values `audio.host` can take here. Only Linux has more than one host to pick from. */
 	audioHosts: (options?: InvokeOptions) => __TAURI_INVOKE<AudioHost[]>("audio_hosts", undefined, options),
 	/** The value of `key`, or its default. `null` for `secrets.fileFallback` until the user answered. */
@@ -426,8 +427,9 @@ export type EncoderError =
 /**  The app is quitting. */
 { kind: "quitting" } | 
 /**
- *  The stream has no password: none is stored, the keychain doesn't give it, or the entered one
- *  is empty or too long. Ask the user for one, and start with it.
+ *  The stream has no password for its server: none is stored, the stored one belongs to another
+ *  server, the keychain doesn't give it, or the entered one is empty, too long or for another
+ *  server. Ask the user for one, and start with it.
  */
 { kind: "noPassword" } | 
 /**  `max` encoders already run, and the config starts another. */
@@ -446,9 +448,7 @@ export type EncoderFailure =
 /**  What the app checks on top of `validate_config`. */
 export type EncoderFieldError = 
 /**  1 to 64 letters, digits, `:`, `.`, `_` or `-`: it names the encoder in the log and in health. */
-{ kind: "invalidEncoderId" } | 
-/**  See `secrets::validate_ref`. */
-{ kind: "invalidPasswordRef" } | { kind: "missingName" };
+{ kind: "invalidEncoderId" } | { kind: "missingName" };
 
 export type EncoderRunState = 
 /**  The first connection is being made. */
@@ -530,6 +530,8 @@ export type EncoderStatusView_Serialize = {
 /**  What the user entered at a start that found no password. */
 export type EnteredPassword = {
 	password: string,
+	/**  The server the user was asked the password of. The encoder can have another one by now. */
+	server: StreamServer,
 	/**  Whether the next starts of this encoder use it too, until the app quits. */
 	remember: boolean,
 };
@@ -1108,8 +1110,6 @@ export type StreamConfig_Deserialize = {
 	mount: string,
 	/**  `source` when there is none. */
 	username?: string | null,
-	/**  The ref `secret_store` stored the password under. The stream reads the password itself. */
-	passwordRef: string,
 	publicListing: boolean,
 	streamName?: string | null,
 	description?: string | null,
@@ -1135,13 +1135,22 @@ export type StreamConfig_Serialize = {
 	mount: string,
 	/**  `source` when there is none. */
 	username: string | null,
-	/**  The ref `secret_store` stored the password under. The stream reads the password itself. */
-	passwordRef: string,
 	publicListing: boolean,
 	streamName: string | null,
 	description: string | null,
 	genre: string | null,
 	url: string | null,
+};
+
+/**
+ *  The server a password belongs to. TLS is part of it: a password that was saved for an encrypted
+ *  connection doesn't go out in the clear. The user name and the mount are not. They change what
+ *  the server does with the password, and not who gets it.
+ */
+export type StreamServer = {
+	host: string,
+	port: number,
+	tls: boolean,
 };
 
 export type ToastKind = "success" | "info" | "warning" | "error";

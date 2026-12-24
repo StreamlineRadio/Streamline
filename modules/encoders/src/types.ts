@@ -34,17 +34,20 @@ export interface EncoderStatus {
 	bufferedSeconds?: number;
 }
 
-export interface StreamConfig {
+/** Where a password goes. The host sends a stored one only to the server it was saved for. */
+export interface StreamServer {
+	host: string;
+	port: number;
+	tls: boolean;
+}
+
+export interface StreamConfig extends StreamServer {
 	encoderId: string;
 	bitrateKbps: number;
 	sampleRate: number;
 	channels: number;
-	host: string;
-	port: number;
-	tls: boolean;
 	mount: string;
 	username: string | null;
-	passwordRef: string;
 	publicListing: boolean;
 	streamName: string | null;
 	description: string | null;
@@ -77,6 +80,8 @@ export type EncoderError =
 /** The password a user enters at a start that found none. The host never stores it. */
 export interface EnteredPassword {
 	password: string;
+	/** The server the user entered it for. The host sends it to no other one. */
+	server: StreamServer;
 	/** Keep it for this encoder until the app quits, or until the server refuses it. */
 	remember: boolean;
 }
@@ -91,24 +96,25 @@ export interface EncodersHost {
 	/** Stops the encoder, then removes its password, config and status. */
 	remove(encoderId: string): Promise<unknown>;
 	/**
-	 * Without `entered` the host uses the password it has stored. Resolves to whether the encoder
-	 * started: it did not when it was stopped while the host waited on a locked keychain. Rejects with
-	 * an `EncoderError`: `{ kind: 'noPassword' }` when there is none, or when it can't use this one.
+	 * Starts the encoder as it is saved. Without `entered` the host uses the password it has stored
+	 * for the server of the encoder. Resolves to whether the encoder started: it did not when it was
+	 * stopped while the host waited on a locked keychain. Rejects with an `EncoderError`:
+	 * `{ kind: 'noPassword' }` when there is none, or when it can't use this one.
 	 */
-	start(config: StreamConfig, entered?: EnteredPassword): Promise<boolean>;
+	start(encoderId: string, entered?: EnteredPassword): Promise<boolean>;
 	stop(encoderId: string): Promise<unknown>;
 	/**
-	 * Rejects with `{ kind: 'noKeychain' }` when the user has to pick a fallback first. When a
-	 * locked keychain made the host keep the password in memory, it tells the user itself, and the
-	 * promise resolves.
+	 * Stores the password of the encoder for this server only. Rejects with `{ kind: 'noKeychain' }`
+	 * when the user has to pick a fallback first. When a locked keychain made the host keep the
+	 * password in memory, it tells the user itself, and the promise resolves.
 	 */
-	storePassword(passwordRef: string, password: string): Promise<unknown>;
+	storePassword(encoderId: string, server: StreamServer, password: string): Promise<unknown>;
 	chooseFallback(fallback: SecretFallback): Promise<unknown>;
 	/**
 	 * For a password that couldn't be stored: the host keeps it in memory until quit, removes the
 	 * older copies of the password and tells the user. Rejects when it can't keep it either.
 	 */
-	keepPasswordInMemory(passwordRef: string, password: string): Promise<unknown>;
+	keepPasswordInMemory(encoderId: string, server: StreamServer, password: string): Promise<unknown>;
 	/** Reactive: reading it in a template or `$derived` follows the store. */
 	status(encoderId: string): EncoderStatus | undefined;
 	/** The level of the master, which every encoder takes, linear per channel. Reactive. */

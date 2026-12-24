@@ -1,5 +1,6 @@
 //! The encoders the user saved, in the `encoder_configs` table. For now each one is MP3 to
-//! Icecast. A config holds the ref its password is stored under, never the password.
+//! Icecast. A config never holds the password. Its server can change here without the password
+//! going along: that stays with the server it was saved for (see `streamline_core::secrets`).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -99,6 +100,14 @@ impl EncoderConfigs {
         self.write(move |conn| encoder_configs::save(conn, &row))
     }
 
+    /// The config of the encoder that is saved under this id.
+    pub fn get(&self, encoder_id: &str) -> Result<StreamConfig, EncoderError> {
+        let row = encoder_configs::get(&self.db(), encoder_id).map_err(failed)?;
+        row.and_then(saved_encoder)
+            .map(|encoder| encoder.config)
+            .ok_or_else(|| failed("no encoder is saved under this id"))
+    }
+
     fn password_ref(&self, encoder_id: &str) -> Result<Option<String>, EncoderError> {
         let row = encoder_configs::get(&self.db(), encoder_id).map_err(failed)?;
         Ok(row.and_then(|row| row.password_ref))
@@ -142,7 +151,6 @@ fn saved_encoder(row: EncoderConfig) -> Option<SavedEncoder> {
             tls: row.tls,
             mount: row.mount?,
             username: row.username,
-            password_ref: row.password_ref?,
             public_listing: row.public_listing,
             stream_name: row.stream_name,
             description: row.description,
@@ -157,7 +165,7 @@ mod tests {
     use std::net::TcpListener;
 
     use serde_json::{Value, json};
-    use streamline_broadcast::test_host::{Host, PASSWORD_REF, config, host, status};
+    use streamline_broadcast::test_host::{Host, config, host, status};
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
     use tauri::webview::InvokeRequest;
@@ -210,7 +218,6 @@ mod tests {
                 "Other",
                 StreamConfig {
                     encoder_id: "other".to_owned(),
-                    password_ref: "encoder:other".to_owned(),
                     ..config(8000, "/other")
                 },
             ))
@@ -285,9 +292,9 @@ mod tests {
     #[test]
     fn the_webview_saves_lists_and_deletes_an_encoder_with_its_password_and_status() {
         let host = host();
-        host.store_password("hackme");
         let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = silent_server.local_addr().unwrap().port();
+        host.store_password(port, "hackme");
         let app = mock_builder()
             .manage(Arc::new(configs(&host)))
             .manage(Arc::clone(&host.encoders))
@@ -324,7 +331,6 @@ mod tests {
             "tls": true,
             "mount": "/live",
             "username": null,
-            "passwordRef": PASSWORD_REF,
             "publicListing": false,
             "streamName": null,
             "description": null,
@@ -342,7 +348,7 @@ mod tests {
         assert_eq!(deleted, Ok(Value::Null));
         assert_eq!(invoke("encoder_list", json!({})), Ok(json!([])));
         assert!(!host.encoders.is_running("main"));
-        assert!(host.secrets.resolve(PASSWORD_REF).is_none());
+        assert!(!host.has_password(port));
         assert_eq!(status(&host.store, "main"), Value::Null);
     }
 }

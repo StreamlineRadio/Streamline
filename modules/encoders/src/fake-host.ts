@@ -34,7 +34,6 @@ export function savedEncoder(overrides: Partial<SavedEncoder> = {}): SavedEncode
 		tls: false,
 		mount: '/live',
 		username: null,
-		passwordRef: 'encoder:main',
 		publicListing: false,
 		streamName: null,
 		description: null,

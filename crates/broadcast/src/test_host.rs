@@ -1,6 +1,7 @@
 //! What the tests here and in the app share: an engine without a device, encoders on it, and a
 //! fake Icecast server for their streams.
 
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -13,19 +14,21 @@ use serde_json::{Value, json};
 use streamline_audio::backend::Backend;
 use streamline_core::health::Health;
 use streamline_core::onair::OnAir;
-use streamline_core::secrets::{Keychain, KeychainError, Secrets};
+use streamline_core::secrets::{Keychain, KeychainError, Secrets, StreamServer};
 use streamline_core::settings::AudioHost;
 use streamline_core::store::{Store, StoreMessage};
 use streamline_core::toasts::{self, Toasts};
 use streamline_db::Writer;
+use streamline_db::secrets::StoredSecret;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 use crate::audio::{self, RunningEngine};
-use crate::encoders::{EncoderError, Encoders, EnteredPassword, STATUS_INTERFACE, StreamConfig};
+use crate::encoders::{
+    EncoderError, Encoders, EnteredPassword, STATUS_INTERFACE, StreamConfig, password_ref,
+};
 
-pub const PASSWORD_REF: &str = "encoder:main";
 /// The user `source` with the password `hackme`.
 pub const HACKME_HEADER: &str = "Authorization: Basic c291cmNlOmhhY2ttZQ==\r\n";
 pub const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -72,6 +75,11 @@ pub struct Host {
     pub runtime: Runtime,
     pub db_writer: Arc<Writer>,
     pub db_path: PathBuf,
+    /// The port of a server that takes every source, for the starts of one test on the same server.
+    pub port: u16,
+    sources: mpsc::Receiver<Source>,
+    /// Kept open, so that no stream of an earlier start connects again.
+    connected: RefCell<Vec<Source>>,
     _dir: TempDir,
 }
 
@@ -112,6 +120,7 @@ pub fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Hos
         Arc::clone(&store),
         runtime.handle().clone(),
     ));
+    let (port, sources) = fake_icecast_for(usize::MAX, "HTTP/1.1 100 Continue");
     Host {
         audio_engine,
         encoders,
@@ -121,6 +130,9 @@ pub fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Hos
         runtime,
         db_writer,
         db_path,
+        port,
+        sources,
+        connected: RefCell::default(),
         _dir: dir,
     }
 }
@@ -132,10 +144,38 @@ impl Drop for Host {
 }
 
 impl Host {
-    pub fn store_password(&self, password: &str) {
+    /// Stores the password of the encoder `main` for the server on this port.
+    pub fn store_password(&self, port: u16, password: &str) {
         self.secrets
-            .store(PASSWORD_REF, SecretString::from(password))
+            .store(
+                &password_ref("main"),
+                &server(port),
+                SecretString::from(password),
+            )
             .unwrap();
+    }
+
+    /// Puts on record that the keychain has the password of the encoder `main` for the server on this
+    /// port, so a start asks the keychain.
+    pub fn record_password_in_keychain(&self, port: u16) {
+        let StreamServer { host, port, tls } = server(port);
+        let in_keychain = StoredSecret {
+            encrypted_blob: None,
+            host,
+            port,
+            tls,
+        };
+        let recorded = self.db_writer.write(move |conn| {
+            streamline_db::secrets::set(conn, &password_ref("main"), &in_keychain, 0)
+        });
+        recorded.unwrap().blocking_recv().unwrap().unwrap();
+    }
+
+    /// Whether a start of the encoder `main` on this port finds a password.
+    pub fn has_password(&self, port: u16) -> bool {
+        self.secrets
+            .resolve(&password_ref("main"), &server(port))
+            .is_some()
     }
 
     pub fn start(&self, config: StreamConfig) -> Result<(), EncoderError> {
@@ -150,10 +190,8 @@ impl Host {
         entered_password: Option<&str>,
     ) -> Result<oneshot::Receiver<bool>, EncoderError> {
         let _entered = self.runtime.enter();
-        self.encoders.start(
-            config,
-            entered_password.map(|password| entered(password, false)),
-        )
+        let entered = entered_password.map(|password| entered(config.port, password, false));
+        self.encoders.start(config, entered)
     }
 
     /// Starts the encoder as the webview does, and gives its answer as the webview gets it.
@@ -162,19 +200,19 @@ impl Host {
         config: StreamConfig,
         entered_password: Option<&str>,
     ) -> Result<Value, Value> {
-        self.answer(
-            config,
-            entered_password.map(|password| entered(password, false)),
-        )
+        let entered = entered_password.map(|password| entered(config.port, password, false));
+        self.answer(config, entered)
     }
 
     /// Starts the encoder with the password of the user, who ticks "Remember".
     pub fn start_and_remember(&self, config: StreamConfig, password: &str) {
-        let answer = self.answer(config, Some(entered(password, true)));
+        let entered = entered(config.port, password, true);
+        let answer = self.answer(config, Some(entered));
         assert_eq!(answer, Ok(json!(true)));
     }
 
-    fn answer(
+    /// Starts the encoder with exactly what the webview sends.
+    pub fn answer(
         &self,
         config: StreamConfig,
         entered: Option<EnteredPassword>,
@@ -192,11 +230,19 @@ impl Host {
             .map_err(|err| serde_json::to_value(err).unwrap())
     }
 
-    /// The request head of the stream after a start.
+    /// The request head of the stream after a start on `port`.
     pub fn head_of_a_start(&self, entered_password: Option<&str>) -> String {
-        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
-        self.begin(config(port, "/live"), entered_password).unwrap();
-        sources.recv_timeout(SOURCE_TIMEOUT).unwrap().head
+        self.begin(config(self.port, "/live"), entered_password)
+            .unwrap();
+        self.next_head()
+    }
+
+    /// The request head of the next source on `port`.
+    pub fn next_head(&self) -> String {
+        let source = self.sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        let head = source.head.clone();
+        self.connected.borrow_mut().push(source);
+        head
     }
 
     pub fn tap_ids(&self) -> Vec<u64> {
@@ -204,9 +250,19 @@ impl Host {
     }
 }
 
-/// What the webview sends for a password the user entered.
-fn entered(password: &str, remember: bool) -> EnteredPassword {
-    serde_json::from_value(json!({ "password": password, "remember": remember })).unwrap()
+/// The server of `config`.
+pub fn server(port: u16) -> StreamServer {
+    StreamServer {
+        host: "127.0.0.1".to_owned(),
+        port,
+        tls: false,
+    }
+}
+
+/// What the webview sends for a password the user entered for the server on this port.
+pub fn entered(port: u16, password: &str, remember: bool) -> EnteredPassword {
+    let entered = json!({ "password": password, "server": server(port), "remember": remember });
+    serde_json::from_value(entered).unwrap()
 }
 
 pub fn config(port: u16, mount: &str) -> StreamConfig {
@@ -220,7 +276,6 @@ pub fn config(port: u16, mount: &str) -> StreamConfig {
         tls: false,
         mount: mount.to_owned(),
         username: None,
-        password_ref: PASSWORD_REF.to_owned(),
         public_listing: false,
         stream_name: Some("Test FM".to_owned()),
         description: None,
@@ -255,26 +310,42 @@ impl Source {
 
 /// Answers the first source with `status_line` and hands it over.
 pub fn fake_icecast(status_line: &'static str) -> (u16, mpsc::Receiver<Source>) {
+    fake_icecast_for(1, status_line)
+}
+
+/// Answers the first `count` sources with `status_line` and hands them over.
+fn fake_icecast_for(count: usize, status_line: &'static str) -> (u16, mpsc::Receiver<Source>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (sources, accepted) = mpsc::channel();
     thread::spawn(move || {
-        let (connection, _) = listener.accept().unwrap();
-        // Set while the connection is open: macOS refuses it on one the peer has closed.
-        connection
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut reader = BufReader::new(connection);
-        let mut head = String::new();
-        while !head.ends_with("\r\n\r\n") {
-            if reader.read_line(&mut head).unwrap() == 0 {
+        for connection in listener.incoming().take(count) {
+            let Some(source) = take_source(connection.unwrap(), status_line) else {
+                continue;
+            };
+            if sources.send(source).is_err() {
                 return;
             }
         }
-        write!(reader.get_mut(), "{status_line}\r\n\r\n").unwrap();
-        let _ = sources.send(Source { head, reader });
     });
     (port, accepted)
+}
+
+/// None when the source hangs up before its request head is complete.
+fn take_source(connection: TcpStream, status_line: &str) -> Option<Source> {
+    // Set while the connection is open: macOS refuses it on one the peer has closed.
+    connection
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .ok()?;
+    let mut reader = BufReader::new(connection);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        if reader.read_line(&mut head).ok()? == 0 {
+            return None;
+        }
+    }
+    write!(reader.get_mut(), "{status_line}\r\n\r\n").ok()?;
+    Some(Source { head, reader })
 }
 
 /// The `streamline:encoder@1` state of an encoder, from a new subscriber's snapshot.

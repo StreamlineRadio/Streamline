@@ -1,6 +1,7 @@
 //! Stream passwords. They live in the OS keychain. Without one, the user picks what happens:
-//! "Don't save" asks for the password at encoder start and keeps it in memory only, "Store in a
-//! local file" keeps an obfuscated copy in the database. Nothing falls back silently.
+//! "Don't save" keeps it in memory until the app quits, "Store in a local file" keeps an
+//! obfuscated copy in the database. Nothing falls back silently. Without a stored password, the
+//! user is asked for it at encoder start.
 //!
 //! A password goes in through [`Secrets::store`] and only comes out through
 //! [`Secrets::resolve`], in the stream task. Every call can block on the keychain, which may
@@ -31,7 +32,7 @@ const OBFUSCATION_KEY: &[u8] = b"\x5aStreamline\xa5\x3c\xc3\x96\x69";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum SecretFallback {
-    /// "Don't save": ask at encoder start and keep the password in memory only.
+    /// "Don't save": keep the password in memory only, and ask at encoder start once it is gone.
     AskAtStart,
     /// "Store in a local file": an obfuscated copy that anyone with access to this account can
     /// read.
@@ -253,9 +254,9 @@ impl Secrets {
         Ok(())
     }
 
-    /// The password for `secret_ref`. `None` means the stream task asks the user at encoder
-    /// start: nothing is stored, the keychain is locked, or there's no keychain and no local
-    /// file. Only the stream task calls this.
+    /// The password for `secret_ref`. `None` means the user is asked for it at encoder start:
+    /// nothing is stored, the keychain is locked, or there's no keychain and no local file. What
+    /// they enter goes to the stream and never comes here. Only the stream task calls this.
     ///
     /// A password kept in memory doesn't replace an older copy by itself. A password kept by
     /// [`Secrets::keep_in_memory_only`] removes the older keychain and file copies, and one kept
@@ -388,7 +389,8 @@ pub fn validate_ref(secret_ref: &str) -> Result<(), SecretError> {
     }
 }
 
-fn validate_password(password: &SecretString) -> Result<(), SecretError> {
+/// Whether `password` can be stored, or used for a stream.
+pub fn validate_password(password: &SecretString) -> Result<(), SecretError> {
     match password.expose_secret().len() {
         0 => Err(SecretError::Invalid("the password is empty".to_owned())),
         length if length > MAX_PASSWORD_BYTES => Err(SecretError::Invalid(format!(

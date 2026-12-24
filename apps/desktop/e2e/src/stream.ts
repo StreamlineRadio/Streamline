@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { DevInspect } from './dev-inspect.ts';
@@ -78,6 +80,21 @@ export const startStream = (
 			publicListing: false
 		}
 	});
+
+/** What the app has logged so far. */
+export const readLogs = async (dataDir: string): Promise<string> => {
+	const logsDir = path.join(dataDir, 'logs');
+	const files = await readdir(logsDir).catch((err: unknown) => {
+		throw new Error(`the app has no logs folder at ${logsDir}`, { cause: err });
+	});
+	const logs = await Promise.all(
+		files
+			.filter((file) => file.endsWith('.log'))
+			.map((file) => readFile(path.join(logsDir, file), 'utf8'))
+	);
+	assert.ok(logs.length > 0, `the logs folder ${logsDir} has no log file`);
+	return logs.join('\n');
+};
 
 const waitUntilLive = (icecast: Icecast, mount: string): Promise<true> =>
 	waitUntil(`${mount} to go live`, () => mountIsLive(icecast, mount), LIVE_TIMEOUT_MS);

@@ -70,6 +70,7 @@ export type EncoderError =
 	| { kind: 'invalid'; fields: InvalidField[] }
 	| { kind: 'noEngine' }
 	| { kind: 'quitting' }
+	| { kind: 'noPassword' }
 	| { kind: 'tooMany'; max: number }
 	| { kind: 'failed'; message: string };
 
@@ -82,8 +83,12 @@ export interface EncodersHost {
 	save(encoder: SavedEncoder): Promise<unknown>;
 	/** Stops the encoder, then removes its password, config and status. */
 	remove(encoderId: string): Promise<unknown>;
-	/** Rejects with an `EncoderError`. */
-	start(config: StreamConfig): Promise<unknown>;
+	/**
+	 * `password` is one the user entered for this run. The host stores it nowhere, and forgets it when
+	 * the encoder stops. Rejects with an `EncoderError`: `{ kind: 'noPassword' }` when none is stored
+	 * either, or when it can't use this one.
+	 */
+	start(config: StreamConfig, password?: string): Promise<unknown>;
 	stop(encoderId: string): Promise<unknown>;
 	/**
 	 * Rejects with `{ kind: 'noKeychain' }` when the user has to pick a fallback first. When a

@@ -16,6 +16,7 @@
 	import { droppedSeconds, formatBytes, formatDuration, formatSeconds } from './format';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
+	import PasswordModal from './PasswordModal.svelte';
 	import type { EncoderStatus, SavedEncoder } from './types';
 	import { failureText, stateText } from './words';
 
@@ -27,6 +28,13 @@
 	/** The encoder the modal edits, or `null` to add one. Undefined while it is closed. */
 	let editing = $state<SavedEncoder | null | undefined>(undefined);
 	let deleting = $state<SavedEncoder | undefined>(undefined);
+	/** The id of the encoder this window asks the password of. */
+	let asking = $state<string | undefined>(undefined);
+	const asked = $derived(
+		asking !== undefined && encodersState.awaitingPassword.has(asking)
+			? encodersState.encoders.find((encoder) => encoder.encoderId === asking)
+			: undefined
+	);
 	const locale = getLocale();
 
 	const isActive = (status: EncoderStatus | undefined) =>
@@ -51,14 +59,38 @@
 		});
 	});
 
+	// Another window started the encoder with a password, or deleted it. Without this, a password that
+	// is asked for there later would be asked for here too.
+	$effect(() => {
+		if (!asked) asking = undefined;
+	});
+
+	async function start(encoder: SavedEncoder) {
+		const needsPassword = await encodersState.start(encoder);
+		// The host may wait on the keychain. A dialog that opened meanwhile stays, and the card says it.
+		const hasDialog = editing !== undefined || deleting !== undefined || asked !== undefined;
+		if (needsPassword && !hasDialog) asking = encoder.encoderId;
+	}
+
+	async function startWithPassword(encoder: SavedEncoder, password: string) {
+		const needsPassword = await encodersState.start(encoder, password);
+		if (!needsPassword) asking = undefined;
+		return needsPassword;
+	}
+
+	function cancelStart(encoder: SavedEncoder) {
+		asking = undefined;
+		showToast({ kind: 'info', text: m.encoders_password_cancelled({ name: encoder.name }) });
+	}
+
 	async function toggle(encoder: SavedEncoder) {
 		if (isActive(host.status(encoder.encoderId))) await encodersState.stop(encoder.encoderId);
-		else await encodersState.start(encoder);
+		else await start(encoder);
 	}
 
 	/** Starting an id that runs replaces its stream, so a saved edit takes effect right away. */
 	async function restartIfActive(encoder: SavedEncoder) {
-		if (isActive(host.status(encoder.encoderId))) await encodersState.start(encoder);
+		if (isActive(host.status(encoder.encoderId))) await start(encoder);
 	}
 
 	async function confirmDelete(encoder: SavedEncoder) {
@@ -76,6 +108,9 @@
 		if (startError) return startError;
 		if (status?.lastError && (status.state === 'failed' || status.state === 'reconnecting')) {
 			return failureText(status.lastError, status.state === 'reconnecting' && status.hasBeenLive);
+		}
+		if (status?.state === 'stopped' && status.lastError === 'noPassword') {
+			return failureText(status.lastError);
 		}
 		return undefined;
 	}
@@ -244,6 +279,15 @@
 		running={editing !== null && isActive(host.status(editing.encoderId))}
 		onSaved={restartIfActive}
 		onClose={closeModal}
+	/>
+{/if}
+
+{#if asked}
+	{@const encoder = asked}
+	<PasswordModal
+		encoderName={encoder.name}
+		onStart={(password) => startWithPassword(encoder, password)}
+		onCancel={() => cancelStart(encoder)}
 	/>
 {/if}
 

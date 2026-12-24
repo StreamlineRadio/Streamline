@@ -56,6 +56,8 @@ export function startErrorText(error: EncoderError): string {
 			return m.encoders_start_no_engine();
 		case 'quitting':
 			return m.encoders_start_quitting();
+		case 'noPassword':
+			return m.encoders_failure_no_password();
 		case 'tooMany':
 			return m.encoders_start_too_many({ max: error.max });
 		case 'failed':

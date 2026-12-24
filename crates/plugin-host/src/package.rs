@@ -146,8 +146,6 @@ impl Package {
             }
             let mut file = File::create_new(path).map_err(PackageError::Unpack)?;
             entry.copy_content(&self.bytes, &mut file)?;
-            // Without it a power cut can leave the file with its full size and other content.
-            file.sync_all().map_err(PackageError::Unpack)?;
         }
         Ok(())
     }

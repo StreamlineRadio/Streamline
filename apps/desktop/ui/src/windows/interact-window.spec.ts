@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import { interactWindow } from './interact-window';
+import { interactDialog, interactWindow } from './interact-window';
 
 const { interactable, interact } = vi.hoisted(() => {
 	const interactable = {
@@ -131,10 +131,10 @@ describe('interactWindow', () => {
 		expect(resizeOptions().margin).toBe(8);
 	});
 
-	it('does not resize from inside a modal, which covers the window', () => {
+	it('does not resize while the window is dimmed, under its dialog', () => {
 		attach();
 
-		expect(resizeOptions().ignoreFrom).toBe('[data-modal]');
+		expect(resizeOptions().ignoreFrom).toBe('[data-dimmed]');
 	});
 
 	it('restricts a resized window to what it can reach, and to a minimum size', () => {
@@ -265,6 +265,60 @@ describe('interactWindow', () => {
 
 	it('stops listening when the window goes away', () => {
 		const { cleanup } = attach();
+
+		cleanup?.();
+
+		expect(interactable.unset).toHaveBeenCalledOnce();
+	});
+});
+
+describe('interactDialog', () => {
+	const onMove = vi.fn();
+
+	function attachDialog() {
+		const slot = document.createElement('div');
+		return { slot, cleanup: interactDialog(onMove)(slot) };
+	}
+
+	beforeEach(() => {
+		onMove.mockClear();
+		interact.mockClear();
+		interactable.draggable.mockClear();
+		interactable.resizable.mockClear();
+		interactable.unset.mockClear();
+	});
+
+	it('drags by the header of the dialog, and not by the button in it', () => {
+		const { slot } = attachDialog();
+
+		expect(interact).toHaveBeenCalledWith(slot);
+		expect(dragOptions()).toMatchObject({ allowFrom: '[data-drag-handle]', ignoreFrom: 'button' });
+	});
+
+	it('has no edges to resize by', () => {
+		attachDialog();
+
+		expect(interactable.resizable).not.toHaveBeenCalled();
+	});
+
+	it('keeps the dialog inside the workspace', () => {
+		attachDialog();
+
+		expect(dragOptions().modifiers).toEqual([
+			{ modifier: 'restrictRect', options: { restriction: 'parent' } }
+		]);
+	});
+
+	it('reports how far the dialog was dragged', () => {
+		attachDialog();
+
+		dragOptions().listeners.move({ dx: 12, dy: -4 });
+
+		expect(onMove).toHaveBeenCalledExactlyOnceWith(12, -4);
+	});
+
+	it('stops listening when the dialog goes away', () => {
+		const { cleanup } = attachDialog();
 
 		cleanup?.();
 

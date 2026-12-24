@@ -44,6 +44,8 @@
 	"settings_audio_host_pulseaudio": "PulseAudio",
 	"settings_audio_host_alsa": "ALSA",
 	"settings_audio_host_hint": "Auto uses PipeWire, then PulseAudio, then ALSA.",
+	"settings_dmabuf_renderer": "Share graphics memory with the GPU (DMABUF)",
+	"settings_dmabuf_renderer_hint": "Uses more memory and can show blank windows on some graphics drivers. Takes effect after you restart Streamline.",
 	"snap_windows": "Snap windows",
 	"bring_windows_into_view": "Bring windows into view",
 	"library_song_files": "Songs",
@@ -59,6 +61,17 @@
 	"window_settings_make_default": "Make this the default",
 	"window_settings_use_for_all": "Use for all windows",
 	"window_settings_save_failed": "Couldn't save the setting. Try again.",
+	"window_toast_hide": "Hide",
+	"window_problems_show": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Show the hidden problem",
+				"countPlural=*": "Show the {count} hidden problems"
+			}
+		}
+	],
 	"library_ask_before_removing_from_folder": "Ask before removing from a folder",
 	"library_check_all_media_at_start": "Check all media when Streamline starts",
 	"library_compact_view": "Compact view"

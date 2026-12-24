@@ -16,8 +16,8 @@ use tokio::sync::oneshot;
 
 /// Opens an http or https link in the default browser.
 #[tauri::command]
-pub async fn open_url<R: Runtime>(app: AppHandle<R>, url: String) -> Result<(), String> {
-    open_web_url(app, web_url(&url)?).await
+pub async fn open_url(url: String) -> Result<(), String> {
+    open_web_url(web_url(&url)?).await
 }
 
 /// The pages the Help menu links to. The webview names one, and the URL stays here.
@@ -41,12 +41,8 @@ impl HelpLink {
 
 /// Opens a page of the Help menu in the default browser.
 #[tauri::command]
-pub async fn open_help_link<R: Runtime>(
-    app: AppHandle<R>,
-    toasts: State<'_, Arc<Toasts>>,
-    link: HelpLink,
-) -> Result<(), String> {
-    let opened = open_web_url(app, web_url(link.url())?).await;
+pub async fn open_help_link(toasts: State<'_, Arc<Toasts>>, link: HelpLink) -> Result<(), String> {
+    let opened = open_web_url(web_url(link.url())?).await;
     report_open(&toasts, Toast::warning("help_open_link_failed"), opened)
 }
 
@@ -60,13 +56,36 @@ fn report_open(toasts: &Toasts, failed: Toast, opened: Result<(), String>) -> Re
     opened
 }
 
-async fn open_web_url<R: Runtime>(app: AppHandle<R>, url: Url) -> Result<(), String> {
-    blocking(move || {
-        app.opener()
-            .open_url(url.as_str(), None::<&str>)
-            .map_err(|err| err.to_string())
-    })
-    .await?
+async fn open_web_url(url: Url) -> Result<(), String> {
+    blocking(move || open_link(&url)).await?
+}
+
+/// A web link in the default browser. A link is not a path: the opener's `open_path` asks for the
+/// metadata of the file first, so it has its own function here.
+///
+/// On Linux the program that opens it does not get the variable the app set for its own web view
+/// (see `graphics`).
+#[cfg(target_os = "linux")]
+fn open_link(url: &Url) -> Result<(), String> {
+    crate::graphics::open(url.as_str()).map_err(|err| err.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_link(url: &Url) -> Result<(), String> {
+    tauri_plugin_opener::open_url(url.as_str(), None::<&str>).map_err(|err| err.to_string())
+}
+
+/// A folder in the default file manager. It has to be there, on every platform, so a missing one
+/// is an error and not a file manager that shows an error of its own.
+#[cfg(target_os = "linux")]
+fn open_folder(path: &Path) -> Result<(), String> {
+    path.metadata().map_err(|err| err.to_string())?;
+    crate::graphics::open(path).map_err(|err| err.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_folder(path: &Path) -> Result<(), String> {
+    tauri_plugin_opener::open_path(path, None::<&str>).map_err(|err| err.to_string())
 }
 
 /// Shows a file or folder in the system file manager.
@@ -88,7 +107,7 @@ pub async fn open_logs_folder(
 ) -> Result<(), String> {
     let logs = paths.logs();
     let opened = blocking(move || {
-        tauri_plugin_opener::open_path(&logs, None::<&str>)
+        open_folder(&logs)
             .map_err(|err| format!("cannot open the logs folder {}: {err}", logs.display()))
     })
     .await?;
@@ -377,6 +396,16 @@ mod tests {
 
         let open = open_toasts(&store);
         assert_eq!(open[0]["messageKey"], "help_open_logs_failed");
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("logs");
+
+        let opened = open_folder(&missing);
+
+        assert!(opened.is_err(), "{opened:?}");
     }
 
     #[test]

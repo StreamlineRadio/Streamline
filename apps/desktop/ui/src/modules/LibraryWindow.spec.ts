@@ -1,3 +1,4 @@
+import type { ShowToast } from '@streamline/components';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -129,7 +130,10 @@ const libraryWindow = (settingsJson = '{}'): ModuleInstance => ({
 	settingsJson
 });
 
-/** Renders the window as the window manager does, with the saves it hands over. */
+/** The toasts the library showed in its window. */
+const showToast = vi.fn<ShowToast>(() => () => {});
+
+/** Renders the window as the window manager does, with the saves and the toasts it hands over. */
 function renderWindow(store: HostStore, settingsJson = '{}', compactView?: boolean) {
 	const saves = {
 		settingValue: vi.fn<WindowSaves['settingValue']>((key) =>
@@ -138,12 +142,13 @@ function renderWindow(store: HostStore, settingsJson = '{}', compactView?: boole
 		saveSettings: vi.fn<WindowSaves['saveSettings']>(async () => {}),
 		saveSingletonSetting: vi.fn<WindowSaves['saveSingletonSetting']>(async () => {})
 	};
-	render(LibraryWindow, { store, moduleWindow: libraryWindow(settingsJson), saves });
+	render(LibraryWindow, { store, moduleWindow: libraryWindow(settingsJson), saves, showToast });
 	return saves;
 }
 
 describe('LibraryWindow', () => {
 	beforeEach(() => {
+		showToast.mockClear();
 		subscriptions.length = 0;
 		for (const command of Object.values(commands)) {
 			command.mockReset();
@@ -183,6 +188,11 @@ describe('LibraryWindow', () => {
 			return this.hasAttribute('data-library-list') ? rect(LIST_TOP, LIST_HEIGHT) : rect(0, 0);
 		});
 		document.elementFromPoint = vi.fn(() => document.querySelector('[data-library-list]'));
+		// The library looks through its toasts with this, and jsdom has neither of the two.
+		document.elementsFromPoint = (x, y) => {
+			const under = document.elementFromPoint(x, y);
+			return under ? [under] : [];
+		};
 	});
 
 	afterEach(() => {
@@ -235,14 +245,22 @@ describe('LibraryWindow', () => {
 	it.each([
 		['playing', /Every deck is playing/],
 		['noDeck', /There is no deck in this layout/]
-	])('says in the library why no deck loads the item: %s', async (kind, expected) => {
-		commands.deckLoad.mockRejectedValue({ kind });
-		renderWindow((await connectedStore()).store);
+	])(
+		'shows a warning toast of the window why no deck loads the item: %s',
+		async (kind, expected) => {
+			commands.deckLoad.mockRejectedValue({ kind });
+			renderWindow((await connectedStore()).store);
 
-		await fireEvent.dblClick(await screen.findByRole('button', { name: /So What/ }));
+			await fireEvent.dblClick(await screen.findByRole('button', { name: /So What/ }));
 
-		expect(await screen.findByRole('status')).toHaveTextContent(expected);
-	});
+			await vi.waitFor(() =>
+				expect(showToast).toHaveBeenCalledExactlyOnceWith({
+					kind: 'warning',
+					text: expect.stringMatching(expected)
+				})
+			);
+		}
+	);
 
 	it('adds the files the user picks at the bottom, and asks the picker for songs only', async () => {
 		commands.pickFiles.mockResolvedValue(['/music/a.mp3']);
@@ -277,7 +295,12 @@ describe('LibraryWindow', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
 
-		expect(await screen.findByText(/\/music\/b can't be read\./)).toBeInTheDocument();
+		await vi.waitFor(() =>
+			expect(showToast).toHaveBeenCalledExactlyOnceWith({
+				kind: 'error',
+				text: expect.stringMatching(/\/music\/b can't be read\./)
+			})
+		);
 	});
 
 	it('adds the folders the user picks at the bottom', async () => {
@@ -322,9 +345,10 @@ describe('LibraryWindow', () => {
 		);
 
 		await vi.waitFor(() =>
-			expect(screen.getByRole('status')).toHaveTextContent(
-				'2 of the 3 songs were already in the list. They stay where they are.'
-			)
+			expect(showToast).toHaveBeenCalledExactlyOnceWith({
+				kind: 'info',
+				text: '2 of the 3 songs were already in the list. They stay where they are.'
+			})
 		);
 	});
 
@@ -339,7 +363,10 @@ describe('LibraryWindow', () => {
 		);
 
 		await vi.waitFor(() =>
-			expect(screen.getByRole('status')).toHaveTextContent("/music/locked can't be read.")
+			expect(showToast).toHaveBeenCalledExactlyOnceWith({
+				kind: 'error',
+				text: expect.stringContaining("/music/locked can't be read.")
+			})
 		);
 	});
 
@@ -615,7 +642,12 @@ describe('LibraryWindow', () => {
 		expect(filters).toEqual([
 			{ name: 'Songs', extensions: ['mp3', 'aac', 'm4a', 'flac', 'ogg', 'opus', 'wav'] }
 		]);
-		expect(await screen.findByText('2 songs work again.')).toBeInTheDocument();
+		await vi.waitFor(() =>
+			expect(showToast).toHaveBeenCalledExactlyOnceWith({
+				kind: 'success',
+				text: '2 songs work again.'
+			})
+		);
 	});
 
 	it('deletes the files of the selected songs in the host after asking', async () => {
@@ -638,7 +670,12 @@ describe('LibraryWindow', () => {
 				false
 			)
 		);
-		expect(await screen.findByText('1 file is in the trash.')).toBeInTheDocument();
+		await vi.waitFor(() =>
+			expect(showToast).toHaveBeenCalledExactlyOnceWith({
+				kind: 'success',
+				text: '1 file is in the trash.'
+			})
+		);
 	});
 
 	describe('folders', () => {

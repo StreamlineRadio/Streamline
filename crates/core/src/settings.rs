@@ -13,9 +13,13 @@
 //! Local Output stores them with [`Settings::set_output_device`], once the device has opened, and
 //! [`Settings::set_output_volume`].
 //!
+//! `ui.dmabufRenderer` has to be known before the app starts, so [`read_before_start`] reads it
+//! from the database file on its own.
+//!
 //! Stream passwords never go into settings.
 
 use std::ops::RangeInclusive;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -67,6 +71,11 @@ pub enum SettingKey {
     /// are dragged or resized.
     #[serde(rename = "ui.snapWindows")]
     UiSnapWindows,
+    /// Whether WebKitGTK may use its DMABUF renderer on Linux. Off by default: it costs 35 to 40
+    /// MiB per window and blanks the window on some graphics drivers. Read before the app starts,
+    /// so a change applies at the next start.
+    #[serde(rename = "ui.dmabufRenderer")]
+    UiDmabufRenderer,
     /// Whether "Remove from this folder" in the Library asks first. "Don't ask again" turns it
     /// off, and the settings of a Library window turn it back on.
     #[serde(rename = "library.askBeforeRemovingFromFolder")]
@@ -156,7 +165,7 @@ impl From<streamline_db::Error> for SettingsError {
 }
 
 impl SettingKey {
-    const ALL: [SettingKey; 10] = [
+    const ALL: [SettingKey; 11] = [
         SettingKey::AudioClock,
         SettingKey::AudioBufferFrames,
         SettingKey::AudioHost,
@@ -165,6 +174,7 @@ impl SettingKey {
         SettingKey::SecretsFileFallback,
         SettingKey::UpdatesAutoCheck,
         SettingKey::UiSnapWindows,
+        SettingKey::UiDmabufRenderer,
         SettingKey::LibraryAskBeforeRemovingFromFolder,
         SettingKey::LibraryCheckAllMediaAtStart,
     ];
@@ -180,6 +190,7 @@ impl SettingKey {
             SettingKey::SecretsFileFallback => "secrets.fileFallback",
             SettingKey::UpdatesAutoCheck => "updates.autoCheck",
             SettingKey::UiSnapWindows => "ui.snapWindows",
+            SettingKey::UiDmabufRenderer => "ui.dmabufRenderer",
             SettingKey::LibraryAskBeforeRemovingFromFolder => "library.askBeforeRemovingFromFolder",
             SettingKey::LibraryCheckAllMediaAtStart => "library.checkAllMediaAtStart",
         }
@@ -194,6 +205,7 @@ impl SettingKey {
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows
+            | SettingKey::UiDmabufRenderer
             | SettingKey::LibraryAskBeforeRemovingFromFolder
             | SettingKey::LibraryCheckAllMediaAtStart => FieldType::Bool,
         }
@@ -212,7 +224,9 @@ impl SettingKey {
             SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows
             | SettingKey::LibraryAskBeforeRemovingFromFolder => Some(SettingValue::Bool(true)),
-            SettingKey::LibraryCheckAllMediaAtStart => Some(SettingValue::Bool(false)),
+            SettingKey::UiDmabufRenderer | SettingKey::LibraryCheckAllMediaAtStart => {
+                Some(SettingValue::Bool(false))
+            }
         }
     }
 
@@ -262,6 +276,7 @@ impl SettingKey {
                 SettingKey::SecretsFileFallback
                 | SettingKey::UpdatesAutoCheck
                 | SettingKey::UiSnapWindows
+                | SettingKey::UiDmabufRenderer
                 | SettingKey::LibraryAskBeforeRemovingFromFolder
                 | SettingKey::LibraryCheckAllMediaAtStart,
                 SettingValue::Bool(_),
@@ -270,6 +285,7 @@ impl SettingKey {
                 SettingKey::SecretsFileFallback
                 | SettingKey::UpdatesAutoCheck
                 | SettingKey::UiSnapWindows
+                | SettingKey::UiDmabufRenderer
                 | SettingKey::LibraryAskBeforeRemovingFromFolder
                 | SettingKey::LibraryCheckAllMediaAtStart,
                 _,
@@ -288,6 +304,7 @@ impl SettingKey {
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows
+            | SettingKey::UiDmabufRenderer
             | SettingKey::LibraryAskBeforeRemovingFromFolder
             | SettingKey::LibraryCheckAllMediaAtStart => SettingValue::Bool(stored.parse().ok()?),
         };
@@ -449,6 +466,18 @@ impl Settings {
     }
 }
 
+/// The value of `key`, read from the database file at `db_path` before the app opens it the
+/// normal way: for a setting that has to be known before the app starts. Nothing is created,
+/// migrated or written. A file that can't be read, and a value that doesn't fit, give the
+/// default, as [`Settings::get`] does.
+pub fn read_before_start(db_path: &Path, key: SettingKey) -> Option<SettingValue> {
+    streamline_db::settings::get_from_file(db_path, key.as_str())
+        .ok()
+        .flatten()
+        .and_then(|stored| key.parse(&stored))
+        .or_else(|| key.default_value())
+}
+
 fn to_json(value: Option<SettingValue>) -> Value {
     serde_json::to_value(value).expect("a setting value is valid JSON")
 }
@@ -581,6 +610,7 @@ mod tests {
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
                 "ui.snapWindows": true,
+                "ui.dmabufRenderer": false,
                 "library.askBeforeRemovingFromFolder": true,
                 "library.checkAllMediaAtStart": false
             })
@@ -670,6 +700,10 @@ mod tests {
                 SettingValue::Bool(true),
             )
             .unwrap();
+        fixture
+            .settings
+            .set(SettingKey::UiDmabufRenderer, SettingValue::Bool(true))
+            .unwrap();
 
         let (store, settings) = fixture.restart();
 
@@ -690,6 +724,10 @@ mod tests {
             settings
                 .get(SettingKey::LibraryCheckAllMediaAtStart)
                 .unwrap(),
+            Some(SettingValue::Bool(true))
+        );
+        assert_eq!(
+            settings.get(SettingKey::UiDmabufRenderer).unwrap(),
             Some(SettingValue::Bool(true))
         );
         assert_eq!(
@@ -731,6 +769,8 @@ mod tests {
                 SettingValue::Integer(0),
             ),
             (SettingKey::LibraryCheckAllMediaAtStart, text("true")),
+            (SettingKey::UiDmabufRenderer, text("true")),
+            (SettingKey::UiDmabufRenderer, SettingValue::Integer(1)),
         ];
 
         for (key, value) in refused {
@@ -927,6 +967,7 @@ mod tests {
         fixture.write_row("ui.snapWindows", "2");
         fixture.write_row("library.askBeforeRemovingFromFolder", "no");
         fixture.write_row("library.checkAllMediaAtStart", "yes");
+        fixture.write_row("ui.dmabufRenderer", "1");
         fixture.write_row("audio.clock", "");
         fixture.write_row("audio.host", "jack");
         fixture.write_row("audio.outputDevice", "");
@@ -947,6 +988,7 @@ mod tests {
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
                 "ui.snapWindows": true,
+                "ui.dmabufRenderer": false,
                 "library.askBeforeRemovingFromFolder": true,
                 "library.checkAllMediaAtStart": false
             })
@@ -1020,6 +1062,43 @@ mod tests {
             published(&fixture.store)["audio.bufferFrames"],
             json!(stored)
         );
+    }
+
+    #[test]
+    fn before_start_a_setting_is_read_from_the_file_without_the_app_running() {
+        let fixture = Fixture::new();
+        let read = || read_before_start(&fixture.path, SettingKey::UiDmabufRenderer);
+        assert_eq!(read(), Some(SettingValue::Bool(false)));
+
+        fixture
+            .settings
+            .set(SettingKey::UiDmabufRenderer, SettingValue::Bool(true))
+            .unwrap();
+
+        assert_eq!(read(), Some(SettingValue::Bool(true)));
+    }
+
+    #[test]
+    fn before_start_a_setting_that_cannot_be_read_is_its_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.db");
+        let not_a_database = dir.path().join("not-a-database.db");
+        std::fs::write(&not_a_database, "this is not SQLite, ".repeat(100)).unwrap();
+        let fixture = Fixture::new();
+        fixture.write_row("ui.dmabufRenderer", "maybe");
+
+        for path in [&missing, &not_a_database, &fixture.path] {
+            assert_eq!(
+                read_before_start(path, SettingKey::UiDmabufRenderer),
+                Some(SettingValue::Bool(false)),
+                "{path:?}"
+            );
+        }
+        assert_eq!(
+            read_before_start(&missing, SettingKey::SecretsFileFallback),
+            None
+        );
+        assert!(!missing.exists());
     }
 
     #[test]

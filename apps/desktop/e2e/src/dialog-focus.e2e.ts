@@ -16,7 +16,7 @@ const instance = (
 	zIndex: number
 ) => ({ id, moduleId, title: id, ...place, zIndex, minimized: false, settingsJson: '{}' });
 
-/** The library lies over the middle of the screen, where the dialogs are, above the encoders. */
+/** The library lies over a part of the encoders window, where its dialogs are. */
 const WINDOWS = [
 	instance('encoders', 'streamline.encoders', { x: 20, y: 20, width: 560, height: 420 }, 1),
 	instance('library', 'library', { x: 420, y: 140, width: 480, height: 420 }, 2)
@@ -25,6 +25,7 @@ const WINDOWS = [
 interface Focus {
 	/** The text or the label of what has the focus. */
 	name: string;
+	/** The window that has the focus, or that the dialog with the focus belongs to. */
 	window: string | null;
 	inDialog: boolean;
 	/** Whether the middle of the top dialog shows the dialog, and not something over it. */
@@ -43,10 +44,11 @@ const FOCUS = `
 			)
 		);
 	}
+	const owner = active.closest('[data-window-id], [data-dialog-of]')?.dataset;
 	const field = active.closest('label')?.firstElementChild?.firstElementChild;
 	return {
 		name: active === document.body ? 'body' : (field?.textContent || active.title || active.textContent).trim(),
-		window: active.closest('[data-window-id]')?.dataset.windowId ?? null,
+		window: owner?.windowId ?? owner?.dialogOf ?? null,
 		inDialog: Boolean(dialog?.contains(active)),
 		dialogOnTop
 	};
@@ -173,17 +175,21 @@ describe('the focus of a dialog of a module window, in the real app', () => {
 		for (const name of ['Name', 'Close', 'Save', 'Cancel']) assert.ok(seen.has(name), name);
 	});
 
-	it('comes back into the dialog with Tab from a window that was used with the mouse', async () => {
+	it('goes on in another window with Tab, and Escape there leaves the dialog open', async () => {
 		await run(`document.querySelector('[data-window-id="library"] button').focus(); return null;`);
-		assert.equal((await focus()).window, 'library');
+		const { name: first } = await focus();
 
 		await app.ui.press(KEYS.tab);
 
-		const { window, inDialog, dialogOnTop } = await focus();
+		const { name, window, inDialog, dialogOnTop } = await focus();
+		assert.notEqual(name, first);
 		assert.deepEqual(
 			{ window, inDialog, dialogOnTop },
-			{ window: 'encoders', inDialog: true, dialogOnTop: true }
+			{ window: 'library', inDialog: false, dialogOnTop: true }
 		);
+		await app.ui.press(KEYS.escape);
+		assert.equal(await hasDialog(), true);
+		await focusField('Name');
 	});
 
 	it('closes with Escape and goes back to the button that opened the dialog', async () => {

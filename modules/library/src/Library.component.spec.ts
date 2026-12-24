@@ -1,3 +1,4 @@
+import type { ModuleToast, ShowToast } from '@streamline/components';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -149,6 +150,7 @@ function renderLibrary({
 		...overrides
 	};
 	const rendered = render(Library, {
+		showToast,
 		revision: 1,
 		imports,
 		undoSortFolderId: canUndoSort ? startFolderId : null,
@@ -178,7 +180,31 @@ const songDrag = () =>
 		.reverse()
 		.find(([options]: { allowFrom: string }[]) => options.allowFrom === '[data-song-row]')![0];
 const dropLine = () => document.querySelector('[data-drop-line]');
-const messages = () => screen.getByRole('status');
+
+/** The toasts the library showed in its window, each with whether it was closed since. */
+let shownToasts: (ModuleToast & { closed: boolean })[] = [];
+const showToast = vi.fn<ShowToast>((toast) => {
+	const shown = { ...toast, closed: false };
+	shownToasts.push(shown);
+	return () => {
+		shown.closed = true;
+	};
+});
+const openToasts = () => shownToasts.filter((toast) => !toast.closed);
+/** A toast of this kind whose text holds `text`. */
+const toastWith = (kind: ModuleToast['kind'], text: string) =>
+	expect.objectContaining({ kind, text: expect.stringContaining(text) });
+/** What the library says in its window now, one line for each toast that is open. */
+const messages = () => {
+	const box = document.createElement('div');
+	for (const toast of openToasts()) {
+		const line = document.createElement('p');
+		line.dataset.kind = toast.kind;
+		line.textContent = toast.text;
+		box.append(line);
+	}
+	return box;
+};
 
 async function scrollTo(scrollTop: number) {
 	list().scrollTop = scrollTop;
@@ -264,6 +290,13 @@ beforeEach(() => {
 			: rect(0, 0, 0, 0);
 	});
 	document.elementFromPoint = vi.fn(() => list());
+	// The library looks through its toasts with this, and jsdom has neither of the two.
+	document.elementsFromPoint = (x, y) => {
+		const under = document.elementFromPoint(x, y);
+		return under ? [under] : [];
+	};
+	shownToasts = [];
+	showToast.mockClear();
 });
 
 afterEach(() => {
@@ -535,39 +568,55 @@ describe('Library', () => {
 
 			await fireEvent.click(button('Add files'));
 
-			await vi.waitFor(() => expect(messages()).toHaveTextContent("The file picker didn't open."));
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([toastWith('error', "The file picker didn't open.")])
+			);
 			expect(button('Add files')).toBeEnabled();
 		});
 
 		it.each([
 			[
 				{ kind: 'pathsRefused', paths: [{ path: '/music/a', reason: 'notFound' }] },
+				'error',
 				'There is nothing at /music/a.'
 			],
 			[
 				{ kind: 'pathsRefused', paths: [{ path: '/music/a', reason: 'notHandedOver' }] },
+				'warning',
 				"/music/a wasn't picked or dropped, so it isn't added."
 			],
 			[
+				{ kind: 'pathsRefused', paths: [{ path: '/music/a', reason: 'notAudio' }] },
+				'warning',
+				"/music/a isn't an audio file."
+			],
+			[
 				{ kind: 'pathsRefused', paths: [{ path: '/music/a', reason: 'unreadable' }] },
+				'error',
 				"/music/a can't be read."
 			],
 			[
 				{ kind: 'pathsRefused', paths: [{ path: 'D:\\a', reason: 'networkPath' }] },
+				'warning',
 				'D:\\a is on the network.'
 			],
-			[{ kind: 'busy' }, 'Try again in a moment.'],
-			[{ kind: 'db', message: 'disk error' }, "Couldn't add what you picked."]
-		])('says why nothing was added: %j', async (refusal, expected) => {
-			renderLibrary({
-				pickFolders: vi.fn<LibraryHost['pickFolders']>(async () => ['/music/a']),
-				add: vi.fn<LibraryHost['add']>().mockRejectedValue(refusal)
-			});
+			[{ kind: 'busy' }, 'warning', 'Try again in a moment.'],
+			[{ kind: 'db', message: 'disk error' }, 'error', "Couldn't add what you picked."]
+		])(
+			'says why nothing was added, as a toast of its own kind: %j',
+			async (refusal, kind, text) => {
+				renderLibrary({
+					pickFolders: vi.fn<LibraryHost['pickFolders']>(async () => ['/music/a']),
+					add: vi.fn<LibraryHost['add']>().mockRejectedValue(refusal)
+				});
 
-			await fireEvent.click(button('Add a folder'));
+				await fireEvent.click(button('Add a folder'));
 
-			await vi.waitFor(() => expect(messages()).toHaveTextContent(expected));
-		});
+				await vi.waitFor(() =>
+					expect(openToasts()).toEqual([toastWith(kind as ModuleToast['kind'], text)])
+				);
+			}
+		);
 
 		it('names each path that was left out when the rest was added, and says why', async () => {
 			const add = vi.fn<LibraryHost['add']>().mockResolvedValue([
@@ -597,7 +646,7 @@ describe('Library', () => {
 			});
 			expect(messages()).toHaveTextContent('There is nothing at /music/c.');
 			expect(messages()).not.toHaveTextContent('/music/b');
-			expect(messages().querySelectorAll('.text-danger-300')).toHaveLength(2);
+			expect(messages().querySelectorAll('[data-kind="error"]')).toHaveLength(2);
 		});
 
 		it('says nothing when every path was added', async () => {
@@ -611,7 +660,7 @@ describe('Library', () => {
 			expect(messages()).toHaveTextContent(/^\s*$/);
 		});
 
-		it('says why for every path that was refused, until it is dismissed or the user adds again', async () => {
+		it('says why for every path that was refused, each as its own toast, and leaves them when the user adds again', async () => {
 			const add = vi.fn<LibraryHost['add']>().mockRejectedValueOnce({
 				kind: 'pathsRefused',
 				paths: [
@@ -626,19 +675,25 @@ describe('Library', () => {
 
 			await fireEvent.click(button('Add a folder'));
 
-			await vi.waitFor(() => expect(messages()).toHaveTextContent("/a can't be read."));
-			expect(messages()).toHaveTextContent('There is nothing at /c.');
-			expect(messages()).not.toHaveTextContent('/b');
-
-			await fireEvent.click(button('Dismiss'));
-			expect(messages()).toHaveTextContent(/^\s*$/);
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([
+					toastWith('error', "/a can't be read."),
+					toastWith('error', 'There is nothing at /c.')
+				])
+			);
 
 			add.mockRejectedValueOnce({ kind: 'busy' });
 			await fireEvent.click(button('Add a folder'));
 			await vi.waitFor(() => expect(messages()).toHaveTextContent('Try again in a moment.'));
 			add.mockResolvedValueOnce([]);
 			await fireEvent.click(button('Add a folder'));
-			await vi.waitFor(() => expect(messages()).toHaveTextContent(/^\s*$/));
+			await pause();
+
+			expect(openToasts()).toEqual([
+				toastWith('error', "/a can't be read."),
+				toastWith('error', 'There is nothing at /c.'),
+				toastWith('warning', 'Try again in a moment.')
+			]);
 		});
 	});
 
@@ -786,6 +841,22 @@ describe('Library', () => {
 			expect(host.add).not.toHaveBeenCalled();
 		});
 
+		it('adds the files dropped on a toast over the window as if they were dropped on the window below it', async () => {
+			const toastElement = document.body.appendChild(document.createElement('div'));
+			toastElement.dataset.moduleToasts = '';
+			const { host, dropFiles } = renderLibrary({ total: 10, first: [] });
+			await screen.findByText('Song 0');
+			// The pointer is over the toast, which lies over the search row, and the list is under it.
+			document.elementFromPoint = vi.fn(() => toastElement);
+			document.elementsFromPoint = vi.fn(() => [toastElement, list()]);
+
+			dropFiles({ paths: ['/music/a.mp3'], ...atLine(3) });
+
+			await vi.waitFor(() => expect(host.add).toHaveBeenCalledOnce());
+			expect(host.add).toHaveBeenCalledWith(expect.objectContaining({ beforeEntryId: 4 }));
+			toastElement.remove();
+		});
+
 		it('says why a drop was refused', async () => {
 			const { dropFiles } = renderLibrary({
 				total: 10,
@@ -910,9 +981,9 @@ describe('Library', () => {
 			importsChange([]);
 
 			await vi.waitFor(() =>
-				expect(messages()).toHaveTextContent(
-					'1 of the 3,000 songs was already in the list. It stays where it is.'
-				)
+				expect(openToasts()).toEqual([
+					toastWith('info', '1 of the 3,000 songs was already in the list. It stays where it is.')
+				])
 			);
 			importsChange([importing({ id: 2, total: 5, alreadyThere: 3 })]);
 			importsChange([]);
@@ -967,7 +1038,7 @@ describe('Library', () => {
 			importsChange([]);
 
 			await vi.waitFor(() =>
-				expect(messages()).toHaveTextContent('There are no songs in what you added.')
+				expect(openToasts()).toEqual([toastWith('info', 'There are no songs in what you added.')])
 			);
 		});
 	});
@@ -993,21 +1064,27 @@ describe('Library', () => {
 		it.each([
 			[
 				{ kind: 'playing' },
+				'warning',
 				'Every deck is playing, so none of them will load another song. Pause a song or fade it out first.'
 			],
-			[{ kind: 'noDeck' }, 'There is no deck in this layout, so no song can load.'],
-			[{ kind: 'noEngine' }, "There is no audio engine, so the deck can't load a song."],
-			[{ kind: 'unknownSong' }, 'So What is no longer in the library.'],
-			[{ kind: 'db', message: 'disk error' }, "Couldn't load So What."]
-		])('says why the deck refused it: %j', async (refusal, expected) => {
-			renderLibrary({ loadSong: vi.fn<LibraryHost['loadSong']>().mockRejectedValue(refusal) });
+			[{ kind: 'noDeck' }, 'warning', 'There is no deck in this layout, so no song can load.'],
+			[{ kind: 'noEngine' }, 'error', "There is no audio engine, so the deck can't load a song."],
+			[{ kind: 'unknownSong' }, 'error', 'So What is no longer in the library.'],
+			[{ kind: 'db', message: 'disk error' }, 'error', "Couldn't load So What."]
+		])(
+			'says why the deck refused it, as a toast of its own kind: %j',
+			async (refusal, kind, text) => {
+				renderLibrary({ loadSong: vi.fn<LibraryHost['loadSong']>().mockRejectedValue(refusal) });
 
-			await fireEvent.dblClick(await row(/So What/));
+				await fireEvent.dblClick(await row(/So What/));
 
-			await vi.waitFor(() => expect(messages()).toHaveTextContent(expected));
-		});
+				await vi.waitFor(() =>
+					expect(openToasts()).toEqual([toastWith(kind as ModuleToast['kind'], text)])
+				);
+			}
+		);
 
-		it('takes the refusal away with the next load, or when it is dismissed', async () => {
+		it('leaves the refusal to its toast: another load neither closes it nor adds to it when the deck takes the song', async () => {
 			const loadSong = vi
 				.fn<LibraryHost['loadSong']>()
 				.mockRejectedValueOnce({ kind: 'playing' })
@@ -1016,15 +1093,14 @@ describe('Library', () => {
 			renderLibrary({ loadSong });
 			const songRow = await row(/So What/);
 			await fireEvent.dblClick(songRow);
-			await vi.waitFor(() => expect(messages()).not.toHaveTextContent(/^\s*$/));
+			await vi.waitFor(() => expect(openToasts()).toHaveLength(1));
 
 			await fireEvent.dblClick(songRow);
-			await vi.waitFor(() => expect(messages()).toHaveTextContent(/^\s*$/));
+			await pause();
+			expect(openToasts()).toHaveLength(1);
 
 			await fireEvent.dblClick(songRow);
-			await vi.waitFor(() => expect(messages()).not.toHaveTextContent(/^\s*$/));
-			await fireEvent.click(button('Dismiss'));
-			expect(messages()).toHaveTextContent(/^\s*$/);
+			await vi.waitFor(() => expect(openToasts()).toHaveLength(2));
 		});
 	});
 
@@ -1097,25 +1173,17 @@ describe('Library', () => {
 			}
 		);
 
-		it('closes the note after 8 seconds and the path that was left out after 15, each on its own', async () => {
-			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-			try {
-				const { answer, finish } = await startAdd({ total: 1, done: 1, alreadyThere: 1 });
-				finish();
-				answer([gone]);
-				await vi.advanceTimersByTimeAsync(0);
-				expect(messages()).toHaveTextContent('There is nothing at /music/gone.');
-				expect(messages()).toHaveTextContent('This song was already in the list.');
+		it('says the note that the song was there already as information, and the path that was left out as an error', async () => {
+			const { answer, finish } = await startAdd({ total: 1, done: 1, alreadyThere: 1 });
+			finish();
+			answer([gone]);
 
-				await vi.advanceTimersByTimeAsync(8_000);
-				expect(messages()).not.toHaveTextContent('This song was already');
-				expect(messages()).toHaveTextContent('There is nothing at /music/gone.');
-				await vi.advanceTimersByTimeAsync(7_000);
-
-				expect(messages()).toHaveTextContent(/^\s*$/);
-			} finally {
-				vi.useRealTimers();
-			}
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([
+					toastWith('info', 'This song was already in the list.'),
+					toastWith('error', 'There is nothing at /music/gone.')
+				])
+			);
 		});
 	});
 
@@ -1145,24 +1213,17 @@ describe('Library', () => {
 			expect(messages()).toHaveTextContent(named);
 		});
 
-		it('names the first 3 and counts the rest, in one message that closes after 15 seconds', async () => {
-			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-			try {
-				const { importsChange } = renderLibrary();
-				const unreadable = Array.from({ length: 12 }, (_, i) => `/music/${i + 1}`);
+		it('names the first 3 and counts the rest, in one error', async () => {
+			const { importsChange } = renderLibrary();
+			const unreadable = Array.from({ length: 12 }, (_, i) => `/music/${i + 1}`);
 
-				importsChange([importing({ id: 2, unreadable })]);
-				await vi.advanceTimersByTimeAsync(14_000);
+			importsChange([importing({ id: 2, unreadable })]);
 
-				expect(messages().querySelectorAll('p')).toHaveLength(1);
-				expect(messages()).toHaveTextContent(
-					"/music/1, /music/2, /music/3 and 9 more can't be read."
-				);
-				await vi.advanceTimersByTimeAsync(2_000);
-				expect(messages()).toHaveTextContent(/^\s*$/);
-			} finally {
-				vi.useRealTimers();
-			}
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([
+					toastWith('error', "/music/1, /music/2, /music/3 and 9 more can't be read.")
+				])
+			);
 		});
 
 		it('names them once, however often the add changes after that', async () => {
@@ -1178,59 +1239,136 @@ describe('Library', () => {
 		});
 	});
 
-	describe('messages that close by themselves', () => {
-		beforeEach(() => {
-			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-		});
+	describe('the problems that last', () => {
+		const diskMissing = "The disk with these files isn't there.";
+		const importFailed = 'Adding stopped on an error.';
+		const listFailed = "The songs didn't load.";
+		const lasting = () => openToasts().filter((toast) => toast.lasting);
 
-		afterEach(() => {
-			vi.useRealTimers();
-		});
-
-		const settle = () => vi.advanceTimersByTimeAsync(0);
-
-		it('closes what the deck said after 15 seconds, and leaves the box and its dismiss slot where they are', async () => {
-			renderLibrary({
-				loadSong: vi.fn<LibraryHost['loadSong']>().mockRejectedValue({ kind: 'playing' })
-			});
-			await settle();
-			const box = messages();
-
-			await fireEvent.dblClick(await row(/So What/));
-			await settle();
-			expect(messages()).toHaveTextContent('Every deck is playing');
-
-			await vi.advanceTimersByTimeAsync(14_999);
-			expect(messages()).toHaveTextContent('Every deck is playing');
-			await vi.advanceTimersByTimeAsync(1);
-
-			expect(messages()).toHaveTextContent(/^\s*$/);
-			expect(messages()).toBe(box);
-			expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument();
-		});
-
-		it('closes the note that songs were in the list already after 8 seconds', async () => {
-			const { importsChange } = renderLibrary({ imports: [importing()] });
-			await settle();
-			importsChange([importing({ id: 2, total: 2, done: 2, alreadyThere: 2 })]);
-			importsChange([]);
-			await settle();
-			expect(messages()).toHaveTextContent('These 2 songs were already in the list.');
-
-			await vi.advanceTimersByTimeAsync(7_999);
-			expect(messages()).toHaveTextContent('These 2 songs');
-			await vi.advanceTimersByTimeAsync(1);
-
-			expect(messages()).toHaveTextContent(/^\s*$/);
-		});
-
-		it('keeps a problem that lasts for as long as its cause does', async () => {
+		it('shows a problem that lasts once, as an error toast that stays', async () => {
 			renderLibrary({ imports: [importing({ state: 'diskMissing', done: 0 })] });
-			await settle();
 
-			await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+			await vi.waitFor(() => expect(lasting()).toEqual([toastWith('error', diskMissing)]));
+			expect(showToast).toHaveBeenCalledOnce();
+		});
 
-			expect(messages()).toHaveTextContent("The disk with these files isn't there.");
+		it('shows "Adding stopped on an error" as a toast that stays', async () => {
+			renderLibrary({ imports: [importing({ state: 'failed', done: 0 })] });
+
+			await vi.waitFor(() => expect(lasting()).toEqual([toastWith('error', importFailed)]));
+		});
+
+		it('shows "The songs didn\'t load" as a toast that stays, and closes it when the songs load', async () => {
+			let fail = true;
+			const view = renderLibrary({
+				page: vi.fn<LibraryHost['page']>(async (_folderId, _text, offset) => {
+					if (fail) throw new Error('no page');
+					return pageAt(offset, 2, [help, soWhat]);
+				})
+			});
+			await vi.waitFor(() => expect(lasting()).toEqual([toastWith('error', listFailed)]));
+
+			fail = false;
+			await refreshList(view, 2);
+
+			await vi.waitFor(() => expect(lasting()).toEqual([]));
+		});
+
+		it('shows two adds that stopped on the same problem once', async () => {
+			renderLibrary({
+				imports: [
+					importing({ id: 1, state: 'diskMissing' }),
+					importing({ id: 2, state: 'diskMissing' })
+				]
+			});
+
+			await vi.waitFor(() => expect(lasting()).toHaveLength(1));
+			expect(showToast).toHaveBeenCalledOnce();
+		});
+
+		it('shows two different problems as two toasts', async () => {
+			renderLibrary({
+				imports: [importing({ id: 1, state: 'diskMissing' }), importing({ id: 2, state: 'failed' })]
+			});
+
+			await vi.waitFor(() =>
+				expect(lasting()).toEqual([
+					toastWith('error', diskMissing),
+					toastWith('error', importFailed)
+				])
+			);
+		});
+
+		it('closes the toast once the add is gone, so the problem is solved', async () => {
+			const view = renderLibrary({
+				imports: [importing({ state: 'diskMissing', done: 0 })]
+			});
+			await vi.waitFor(() => expect(lasting()).toHaveLength(1));
+
+			await view.rerender({ imports: [] });
+
+			await vi.waitFor(() => expect(lasting()).toEqual([]));
+		});
+
+		it('closes only the toast of the problem that is solved', async () => {
+			const view = renderLibrary({
+				imports: [importing({ id: 1, state: 'diskMissing' }), importing({ id: 2, state: 'failed' })]
+			});
+			await vi.waitFor(() => expect(lasting()).toHaveLength(2));
+
+			await view.rerender({ imports: [importing({ id: 2, state: 'failed' })] });
+
+			await vi.waitFor(() => expect(lasting()).toEqual([toastWith('error', importFailed)]));
+		});
+
+		it('shows a problem that comes back as a new toast', async () => {
+			const view = renderLibrary({
+				imports: [importing({ state: 'diskMissing', done: 0 })]
+			});
+			await vi.waitFor(() => expect(lasting()).toHaveLength(1));
+			await view.rerender({ imports: [] });
+			await vi.waitFor(() => expect(lasting()).toHaveLength(0));
+
+			await view.rerender({ imports: [importing({ id: 3, state: 'diskMissing', done: 0 })] });
+
+			await vi.waitFor(() => expect(lasting()).toEqual([toastWith('error', diskMissing)]));
+			expect(showToast).toHaveBeenCalledTimes(2);
+		});
+
+		it('shows a problem that is still there at the start, open, in a window that has no toast yet', async () => {
+			renderLibrary({ imports: [importing({ state: 'diskMissing', done: 0 })] });
+
+			await vi.waitFor(() =>
+				expect(showToast).toHaveBeenCalledWith(
+					expect.objectContaining({
+						kind: 'error',
+						text: expect.stringContaining(diskMissing),
+						lasting: true
+					})
+				)
+			);
+		});
+
+		it('keeps the problem when the user does something else, and shows no countdown message of its own kind', async () => {
+			renderLibrary({
+				imports: [importing({ state: 'diskMissing', done: 0 })],
+				pickFile: vi.fn<LibraryHost['pickFile']>().mockRejectedValue('no portal')
+			});
+			vi.spyOn(console, 'warn').mockImplementation(() => {});
+			await vi.waitFor(() => expect(lasting()).toHaveLength(1));
+
+			await fireEvent.click(button('Add files'));
+
+			expect(lasting()).toHaveLength(1);
+		});
+
+		it('closes its toasts when the library goes, so none is left behind in the window', async () => {
+			const view = renderLibrary({ imports: [importing({ state: 'diskMissing', done: 0 })] });
+			await vi.waitFor(() => expect(lasting()).toHaveLength(1));
+
+			view.unmount();
+
+			expect(lasting()).toEqual([]);
 		});
 	});
 
@@ -1355,12 +1493,17 @@ describe('Library', () => {
 
 			await openMenuOf(/Gone/);
 			await fireEvent.click(menuItem('Locate file'));
-			await vi.waitFor(() => expect(messages()).toHaveTextContent('1 song works again.'));
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([toastWith('success', '1 song works again.')])
+			);
 			await openMenuOf(/Gone/);
 			await fireEvent.click(menuItem('Locate file'));
 
 			await vi.waitFor(() =>
-				expect(messages()).toHaveTextContent('The file of this song is there after all.')
+				expect(openToasts()).toEqual([
+					toastWith('success', '1 song works again.'),
+					toastWith('info', 'The file of this song is there after all.')
+				])
 			);
 		});
 
@@ -1440,13 +1583,20 @@ describe('Library', () => {
 			await fireEvent.click(menuItem('Delete from device'));
 			expect(dialog()).toHaveTextContent('Delete the file of 1 song from this device?');
 			await fireEvent.click(inDialog('Delete'));
-			await vi.waitFor(() => expect(messages()).toHaveTextContent('1 file is in the trash.'));
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([toastWith('success', '1 file is in the trash.')])
+			);
 			await openMenuOf(/Help!/);
 			await fireEvent.click(menuItem('Delete from device'));
 			await fireEvent.click(within(dialog()).getByRole('checkbox', { name: 'Delete permanently' }));
 			await fireEvent.click(inDialog('Delete'));
 
-			await vi.waitFor(() => expect(messages()).toHaveTextContent('2 files are deleted.'));
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([
+					toastWith('success', '1 file is in the trash.'),
+					toastWith('success', '2 files are deleted.')
+				])
+			);
 			expect(deleteFromDevice.mock.calls).toEqual([
 				[{ kind: 'entries', folderId: 'all-media', entryIds: [2] }, false],
 				[{ kind: 'entries', folderId: 'all-media', entryIds: [1] }, true]
@@ -1492,6 +1642,59 @@ describe('Library', () => {
 			);
 		});
 
+		it('says nothing of the first round while the question about the drive without a trash is open, and then says it', async () => {
+			const deleteFromDevice = vi.fn<LibraryHost['deleteFromDevice']>().mockResolvedValueOnce(
+				outcome({
+					deleted: 1,
+					failed: [
+						{ songId: 'song-1', title: 'So What', reason: 'noTrash' },
+						{ songId: 'song-0', title: 'Help!', reason: 'inDeck' }
+					]
+				})
+			);
+			deleteFromDevice.mockResolvedValue(outcome({ deleted: 1 }));
+			renderLibrary({ deleteFromDevice });
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+			await fireEvent.click(inDialog('Delete'));
+			await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('No trash'));
+			await pause(50);
+
+			expect(showToast).not.toHaveBeenCalled();
+			await fireEvent.click(inDialog('Delete permanently'));
+
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([
+					toastWith('success', '1 file is in the trash.'),
+					toastWith('warning', 'Help! is in a deck, so its file stays.'),
+					toastWith('success', '1 file is deleted.')
+				])
+			);
+		});
+
+		it('says that the drive has no trash, as a warning, once that question is cancelled', async () => {
+			renderLibrary({
+				deleteFromDevice: vi
+					.fn<LibraryHost['deleteFromDevice']>()
+					.mockResolvedValue(
+						outcome({ failed: [{ songId: 'song-1', title: 'So What', reason: 'noTrash' }] })
+					)
+			});
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+			await fireEvent.click(inDialog('Delete'));
+			await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('No trash'));
+			expect(showToast).not.toHaveBeenCalled();
+
+			await fireEvent.click(inDialog('Cancel'));
+
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([
+					toastWith('warning', 'The drive of So What has no trash, so its file stays.')
+				])
+			);
+		});
+
 		it('keeps the files of a drive without a trash when that question is cancelled', async () => {
 			const deleteFromDevice = vi
 				.fn<LibraryHost['deleteFromDevice']>()
@@ -1524,7 +1727,9 @@ describe('Library', () => {
 			await fireEvent.click(inDialog('Delete'));
 
 			await vi.waitFor(() =>
-				expect(messages()).toHaveTextContent('So What is in a deck, so its file stays.')
+				expect(openToasts()).toEqual([
+					toastWith('warning', 'So What is in a deck, so its file stays.')
+				])
 			);
 		});
 
@@ -1548,12 +1753,16 @@ describe('Library', () => {
 			await fireEvent.click(inDialog('Delete'));
 
 			await vi.waitFor(() =>
-				expect(messages()).toHaveTextContent('Open is open in another program, so its file stays.')
-			);
-			expect(messages()).toHaveTextContent('Away has no file to delete any more.');
-			expect(messages()).toHaveTextContent("Couldn't delete the file of Stuck.");
-			expect(messages()).toHaveTextContent(
-				'The files are deleted, but their songs are still in the library. Remove them from the library.'
+				expect(openToasts()).toEqual([
+					toastWith('success', '1 file is in the trash.'),
+					toastWith(
+						'error',
+						'The files are deleted, but their songs are still in the library. Remove them from the library.'
+					),
+					toastWith('warning', 'Open is open in another program, so its file stays.'),
+					toastWith('error', 'Away has no file to delete any more.'),
+					toastWith('error', "Couldn't delete the file of Stuck.")
+				])
 			);
 		});
 
@@ -1568,7 +1777,9 @@ describe('Library', () => {
 
 			await fireEvent.click(inDialog('Delete'));
 
-			await vi.waitFor(() => expect(messages()).toHaveTextContent("Couldn't delete the files."));
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([toastWith('error', "Couldn't delete the files.")])
+			);
 		});
 
 		it('turns "Delete from device" off for a song whose file is gone, and "Remove from the library" still works', async () => {
@@ -1609,7 +1820,6 @@ describe('Library', () => {
 			const structure = () => ({
 				toolbar: screen.getByRole('searchbox').parentElement,
 				list: list(),
-				messages: messages(),
 				status: document.querySelector('[data-library-status]'),
 				helpRow: screen.getByText('Help!').closest('li'),
 				goneRow: screen.getByText('Gone').closest('li')
@@ -1636,7 +1846,6 @@ describe('Library', () => {
 		const structure = () => ({
 			toolbar: screen.getByRole('searchbox').parentElement,
 			list: list(),
-			messages: messages(),
 			status: document.querySelector('[data-library-status]')
 		});
 
@@ -1651,9 +1860,10 @@ describe('Library', () => {
 			const rowBefore = screen.getByText('So What').closest('li')!;
 
 			await fireEvent.dblClick(await row(/So What/));
-			await vi.waitFor(() => expect(messages()).not.toHaveTextContent(/^\s*$/));
+			await vi.waitFor(() => expect(openToasts()).toHaveLength(1));
 			await view.rerender({ imports: [importing({ state: 'diskMissing' })] });
 			expect(button('Stop')).toBeInTheDocument();
+			await vi.waitFor(() => expect(openToasts()).toHaveLength(2));
 
 			const after = structure();
 			expect(Object.values(after)).toEqual(Object.values(before));
@@ -1673,22 +1883,27 @@ describe('Library', () => {
 			expect(list()).toHaveClass('flex-1');
 			for (const fixed of [
 				screen.getByRole('searchbox').parentElement,
-				messages().parentElement,
 				document.querySelector('[data-library-status]')
 			]) {
 				expect(sizes(fixed)).toEqual(['shrink-0']);
 			}
 		});
 
-		it('keeps a long message in a box of its own that scrolls', async () => {
+		it('has no box for messages: the window is the search row, the list and the status row, and the list has the rest', async () => {
 			renderLibrary({
 				loadSong: vi.fn<LibraryHost['loadSong']>().mockRejectedValue({ kind: 'playing' })
 			});
-
 			await fireEvent.dblClick(await row(/So What/));
-			await vi.waitFor(() => expect(messages()).not.toHaveTextContent(/^\s*$/));
+			await vi.waitFor(() => expect(openToasts()).toHaveLength(1));
 
-			expect(messages()).toHaveClass('overflow-y-auto', 'h-8');
+			const window = screen.getByRole('searchbox').parentElement!.parentElement!;
+
+			expect(screen.queryByRole('status')).toBeNull();
+			expect([...window.children]).toEqual([
+				screen.getByRole('searchbox').parentElement,
+				list().parentElement,
+				document.querySelector('[data-library-status]')
+			]);
 		});
 	});
 
@@ -2679,6 +2894,51 @@ describe('Library', () => {
 			await vi.waitFor(() => expect(screen.getByRole('button', { name: /So What/ })).toHaveFocus());
 		});
 
+		describe('that takes a while', () => {
+			let finish: () => void;
+			let setInFocus: (inFocus: boolean) => Promise<void>;
+
+			beforeEach(async () => {
+				const { rerender } = renderLibrary({
+					remove: vi.fn<LibraryHost['remove']>(
+						() => new Promise((resolve) => (finish = () => resolve(null)))
+					)
+				});
+				setInFocus = (inFocus) => rerender({ inFocus });
+				await askToRemove();
+				await fireEvent.click(
+					within(screen.getByRole('dialog')).getByRole('button', {
+						name: 'Remove from the library'
+					})
+				);
+			});
+
+			const isDone = () =>
+				vi.waitFor(() => expect(screen.queryAllByRole('button', { pressed: true })).toEqual([]));
+
+			it('leaves the focus alone when the user went to another window, also to a plain part of it', async () => {
+				(document.activeElement as HTMLElement).blur();
+				await setInFocus(false);
+
+				finish();
+				await isDone();
+				await tick();
+
+				expect(document.body).toHaveFocus();
+			});
+
+			it('leaves the focus in a menu the user opened meanwhile, which stays open', async () => {
+				await fireEvent.contextMenu(await row(/Help!/));
+				const menu = screen.getByRole('menu');
+
+				finish();
+				await isDone();
+				await tick();
+
+				expect(menu).toContainElement(document.activeElement as HTMLElement);
+			});
+		});
+
 		it('says why it could not remove, and keeps the selection', async () => {
 			renderLibrary({ remove: vi.fn<LibraryHost['remove']>().mockRejectedValue({ kind: 'busy' }) });
 			await askToRemove();
@@ -2897,7 +3157,7 @@ describe('Library', () => {
 			expect(await songRow(7)).toHaveFocus();
 		});
 
-		it('moves nothing when the list can not be read, and says so once, however often the key is pressed', async () => {
+		it('moves nothing when the list can not be read, and says so for every press that reads it', async () => {
 			const { host } = renderLibrary({
 				total: 10,
 				first: [],
@@ -2908,9 +3168,10 @@ describe('Library', () => {
 			await altArrow(await songRow(3), 'ArrowUp');
 			await altArrow(await songRow(3), 'ArrowUp');
 
-			expect(screen.getAllByText('The list changed while you did that. Try again.')).toHaveLength(
-				1
-			);
+			expect(openToasts()).toEqual([
+				toastWith('warning', 'The list changed while you did that. Try again.'),
+				toastWith('warning', 'The list changed while you did that. Try again.')
+			]);
 			expect(host.move).not.toHaveBeenCalled();
 		});
 
@@ -3047,7 +3308,7 @@ describe('Library', () => {
 
 				expect(entryIds).toHaveBeenCalledOnce();
 				expect(host.move).not.toHaveBeenCalled();
-				expect(screen.getAllByText(LIST_CHANGED)).toHaveLength(1);
+				expect(openToasts()).toEqual([toastWith('warning', LIST_CHANGED)]);
 			});
 
 			it('moves the songs in the folder where the press was made, after another folder was opened', async () => {
@@ -4481,7 +4742,6 @@ describe('Library', () => {
 			const structure = () => ({
 				toolbar: screen.getByRole('searchbox').parentElement,
 				list: list(),
-				messages: messages(),
 				status: document.querySelector('[data-library-status]'),
 				searchbox: screen.getByRole('searchbox'),
 				menuButton: screen.getByRole('button', { name: 'Menu' }),
@@ -5134,7 +5394,7 @@ describe('Library', () => {
 
 				expect(host.remove).toHaveBeenCalledExactlyOnceWith('pop', [2]);
 				await vi.waitFor(() =>
-					expect(messages()).toHaveTextContent('Couldn\'t save "Don\'t ask again".')
+					expect(openToasts()).toEqual([toastWith('error', 'Couldn\'t save "Don\'t ask again".')])
 				);
 			});
 
@@ -5746,7 +6006,9 @@ describe('Library', () => {
 					await fireEvent.contextMenu(button('All media'));
 					await fireEvent.click(screen.getByRole('menuitem', { name: 'Sort folders by name' }));
 
-					expect(await screen.findByText(/sort the folders/)).toBeInTheDocument();
+					await vi.waitFor(() =>
+						expect(openToasts()).toEqual([toastWith('error', "Couldn't sort the folders.")])
+					);
 				});
 			});
 
@@ -7257,7 +7519,6 @@ describe('Library in the compact view', () => {
 		const structure = () => ({
 			toolbar: screen.getByRole('searchbox').parentElement,
 			list: list(),
-			messages: messages(),
 			status: document.querySelector('[data-library-status]')
 		});
 		const places = (titles: string[]) =>

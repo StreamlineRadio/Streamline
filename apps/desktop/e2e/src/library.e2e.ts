@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
+import { dialogsArePlaced } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { silentWav, taggedSilentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
@@ -123,7 +124,7 @@ describe('the library in the app', () => {
 	const MENU_ITEMS = '[role="menu"] [role="menuitem"]';
 	const LIBRARY = '[data-window-id="library-a"]';
 	const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
-	const MESSAGES = `${LIBRARY} [role="status"]`;
+	const TOASTS = `${LIBRARY} [data-module-toasts] [role="alert"]`;
 	const STATUS = `${LIBRARY} [data-library-status]`;
 	const STATUS_TEXT = `${STATUS} p`;
 
@@ -168,6 +169,14 @@ describe('the library in the app', () => {
 			scrollTop
 		);
 
+	/** The start of the title, which stays where it is when a toast or the icon comes or goes. */
+	const titleStart = () =>
+		app.ui.executeScript<{ x: number; y: number }>(
+			`const { x, y } = document.querySelector(arguments[0] + ' [data-drag-handle]').getBoundingClientRect();
+			return { x, y };`,
+			LIBRARY
+		);
+
 	/** Where the controls of the window are: they must not move when a message or the progress comes and goes. */
 	const places = () =>
 		app.ui.executeScript<Record<string, Place>>(
@@ -182,8 +191,9 @@ describe('the library in the app', () => {
 				menu: place(arguments[0] + ' button[title="Menu"]'),
 				list: place(arguments[0] + ' [data-library-list]'),
 				firstRow: place(arguments[0] + ' ul[aria-label="Songs"] li'),
-				messages: place(arguments[0] + ' [role="status"]'),
-				status: place(arguments[0] + ' [data-library-status]')
+				tree: place(arguments[0] + ' nav[aria-label="Folders"]'),
+				status: place(arguments[0] + ' [data-library-status]'),
+				gear: place(arguments[0] + ' button[title="Settings"]')
 			};`,
 			LIBRARY
 		);
@@ -229,6 +239,8 @@ describe('the library in the app', () => {
 		);
 
 	const clickText = async (selector: string, text: string) => {
+		await waitUntil(`${text} in ${selector}`, () => middleOfText(selector, text));
+		await dialogsArePlaced(app.ui);
 		const middle = await waitUntil(`${text} in ${selector}`, () => middleOfText(selector, text));
 		await app.ui.clickAt(middle);
 	};
@@ -472,15 +484,18 @@ describe('the library in the app', () => {
 
 	it('closes a message by itself after 8 seconds, with nothing moving', async () => {
 		const idle = await places();
+		const idleTitle = await titleStart();
 
 		await add([path.join(app.dataDir, 'Zebra.wav')]);
 
 		await waitUntil('the message', async () =>
-			(await texts(MESSAGES))[0]?.includes('already in the list')
+			(await texts(TOASTS))[0]?.includes('already in the list')
 		);
 		assert.deepEqual(await places(), idle);
-		await waitUntil('the message to close', async () => (await texts(MESSAGES))[0] === '', 12_000);
+		assert.deepEqual(await titleStart(), idleTitle);
+		await waitUntil('the message to close', async () => (await texts(TOASTS)).length === 0, 12_000);
 		assert.deepEqual(await places(), idle);
+		assert.deepEqual(await titleStart(), idleTitle);
 		assert.equal((await page('', 0)).total, 3);
 	});
 
@@ -492,28 +507,19 @@ describe('the library in the app', () => {
 		await doubleClickSong('Yesterday');
 
 		await waitUntil('the refusal', async () =>
-			(await texts(MESSAGES))[0]?.includes('Every deck is playing')
+			(await texts(TOASTS))[0]?.includes('Every deck is playing')
 		);
 		assert.deepEqual(await places(), before);
 		assert.equal((await deckState()).isPlaying, true);
 
-		const dismiss = `${LIBRARY} button[title="Dismiss"]`;
+		const dismiss = `${TOASTS} button[aria-label="Dismiss"]`;
 		await app.ui.executeScript(
 			'document.querySelector(arguments[0]).focus(); return null;',
 			dismiss
 		);
 		await app.ui.type(dismiss, ENTER);
-		await waitUntil('the message to go', async () => (await texts(MESSAGES))[0] === '');
+		await waitUntil('the message to go', async () => (await texts(TOASTS)).length === 0);
 		assert.deepEqual(await places(), before);
-	});
-
-	it('closes the next message by itself, also after the button that had the focus went away', async () => {
-		await add([path.join(app.dataDir, 'Zebra.wav')]);
-
-		await waitUntil('the message', async () =>
-			(await texts(MESSAGES))[0]?.includes('already in the list')
-		);
-		await waitUntil('the message to close', async () => (await texts(MESSAGES))[0] === '', 12_000);
 	});
 
 	it('names the first 3 folders under an added folder that cannot be read in one message, counts the rest, and goes on with the songs, with nothing moving', async () => {
@@ -532,14 +538,12 @@ describe('the library in the app', () => {
 
 			const named = lockedFolders.slice(0, 3).join(', ');
 			await waitUntil('the folders to be named', async () =>
-				(await texts(`${MESSAGES} p`)).some((text) =>
-					text.startsWith(`${named} and 2 more can't be read`)
-				)
+				(await texts(TOASTS)).some((text) => text.includes(`${named} and 2 more can't be read`))
 			);
 			await waitUntil('the note about the songs', async () =>
-				(await texts(MESSAGES))[0]?.includes('already in the list')
+				(await texts(TOASTS)).some((text) => text.includes('already in the list'))
 			);
-			assert.equal((await texts(`${MESSAGES} p`)).length, 2);
+			assert.equal((await texts(TOASTS)).length, 2);
 			assert.deepEqual(await places(), before);
 		} finally {
 			for (const locked of lockedFolders) {
@@ -629,7 +633,6 @@ describe('the library in the app', () => {
 					tree: part('nav[aria-label="Folders"]'),
 					newFolder: part('nav[aria-label="Folders"] > button'),
 					list: part('[data-library-list]'),
-					messages: part('[role="status"]'),
 					status: part('[data-library-status]')
 				}
 			};`,
@@ -1179,13 +1182,14 @@ describe('the library in the app', () => {
 		await clickText('[role="menuitem"]', 'Remove from the library');
 		await waitUntil('the question', async () => (await texts('[role="dialog"]')).length > 0);
 		assert.match((await texts('[role="dialog"]'))[0], /The files stay on your disk\./);
-		assert.equal(await selectedRing(), inFocus);
+		await waitForOtherRing(inFocus);
 		await clickText('[role="dialog"] button', 'Cancel');
 
 		await waitUntil(
 			'the question to go',
 			async () => (await texts('[role="dialog"]')).length === 0
 		);
+		await waitForRing(inFocus);
 		assert.equal((await page('', 0)).total, total);
 		assert.deepEqual(await places(), before);
 
@@ -1559,8 +1563,9 @@ describe('the library in the app', () => {
 		};
 
 		/** Where the name box and the buttons of the dialog are: the error under the name must not move them. */
-		const dialogPlaces = () =>
-			app.ui.executeScript<Record<string, Place>>(
+		const dialogPlaces = async () => {
+			await dialogsArePlaced(app.ui);
+			return app.ui.executeScript<Record<string, Place>>(
 				`const place = (element) => {
 					const { x, y, width, height } = element.getBoundingClientRect();
 					return { x, y, width, height };
@@ -1576,6 +1581,7 @@ describe('the library in the app', () => {
 				};`,
 				DIALOG
 			);
+		};
 
 		const isHighlighted = (libraryWindow: string, name: string) =>
 			app.ui.executeScript<boolean>(
@@ -2457,8 +2463,8 @@ describe('the library in the app', () => {
 
 		/** Where the controls are, which a switch of the view must not move. The first row is the one that gets another height. */
 		const controls = async () => {
-			const { search, addFiles, addFolder, menu, list, messages, status } = await places();
-			return { search, addFiles, addFolder, menu, list, messages, status };
+			const { search, addFiles, addFolder, menu, list, tree, status } = await places();
+			return { search, addFiles, addFolder, menu, list, tree, status };
 		};
 
 		/** Whether each row of the songs that moved shows the error icon, from the top, and where it is. */

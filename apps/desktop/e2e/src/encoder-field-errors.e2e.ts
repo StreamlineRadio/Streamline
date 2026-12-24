@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { dialogsArePlaced } from './dialogs.ts';
 import { waitUntil } from './wait.ts';
 
 const DIALOG = `document.querySelector('[role="dialog"]')`;
@@ -133,6 +134,7 @@ for (const [language, locale] of [
 				await waitUntil('the dialog', () =>
 					app.ui.executeScript<boolean>(`return ${DIALOG} !== null;`)
 				);
+				await dialogsArePlaced(app.ui);
 				places = await app.ui.executeScript<string[]>(PLACES);
 			},
 			{ timeout: 120_000 }

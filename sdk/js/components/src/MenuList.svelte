@@ -43,7 +43,12 @@
 	const usableButtons = () =>
 		Array.from(list?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? []);
 
-	function place(element: HTMLElement) {
+	function open(element: HTMLElement) {
+		// The top layer of the browser is in front of every dialog. An old webview does not have it.
+		if (element.showPopover) {
+			element.setAttribute('popover', 'manual');
+			element.showPopover();
+		}
 		const { width, height } = element.getBoundingClientRect();
 		if (left + width > window.innerWidth - MARGIN) {
 			left =
@@ -136,11 +141,11 @@
 	role="menu"
 	aria-label={label}
 	tabindex="-1"
-	class="fixed z-40 max-h-[calc(100vh-8px)] min-w-44 overflow-y-auto rounded border border-primary-700 bg-primary-900 py-1 text-sm text-primary-100 shadow-xl"
+	class="fixed inset-auto z-40 m-0 max-h-[calc(100vh-8px)] min-w-44 overflow-y-auto rounded border border-primary-700 bg-primary-900 py-1 text-sm text-primary-100 shadow-xl"
 	style:left="{left}px"
 	style:top="{top}px"
 	onkeydown={handleKeydown}
-	{@attach place}
+	{@attach open}
 >
 	{#each items as item, index (index)}
 		{#if item.separator}

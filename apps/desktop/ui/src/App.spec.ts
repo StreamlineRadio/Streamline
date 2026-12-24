@@ -1016,6 +1016,141 @@ describe('App', () => {
 		});
 	});
 
+	describe('a dialog of a window', () => {
+		const quitDialog = {
+			id: 0,
+			titleKey: 'quit_on_air_title',
+			messageKey: 'quit_on_air_message',
+			buttons: [
+				{ choice: 'quit', labelKey: 'quit_on_air_quit' },
+				{ choice: 'cancel', labelKey: 'quit_on_air_cancel' }
+			],
+			cancelChoice: 'cancel'
+		};
+		let seq: number;
+
+		const hostSaysOpen = (open: unknown[]) =>
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'patch',
+					epoch: 1,
+					seq: ++seq,
+					instance: 'host',
+					interface: 'streamline:dialogs@1',
+					changes: { open }
+				}
+			]);
+
+		beforeEach(async () => {
+			seq = 1;
+			deckSeek.mockReset().mockResolvedValue(null);
+			encoderList.mockResolvedValue([
+				{
+					name: 'Main stream',
+					encoderId: 'main',
+					bitrateKbps: 128,
+					sampleRate: 44100,
+					channels: 2,
+					host: 'radio.example',
+					port: 8000,
+					mount: '/live',
+					username: null,
+					passwordRef: 'encoder:main',
+					publicListing: false,
+					streamName: null,
+					description: null,
+					genre: null,
+					url: null
+				}
+			]);
+			layoutActive.mockResolvedValue({
+				...deckLayout,
+				instances: [
+					deckLayout.instances[0],
+					{
+						...deckLayout.instances[0],
+						id: 'encoders',
+						moduleId: 'streamline.encoders',
+						title: ''
+					}
+				]
+			});
+			render(App);
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'snapshot',
+					epoch: 1,
+					seq,
+					entries: [
+						{ instance: 'host', interface: 'streamline:dialogs@1', state: { open: [] } },
+						{
+							instance: 'deck-a',
+							interface: 'streamline:deck@1',
+							state: {
+								currentSong: { title: 'Help!', artist: null },
+								duration: 139,
+								position: 20,
+								isReady: true,
+								loadId: 1
+							}
+						}
+					]
+				}
+			]);
+			await screen.findByText('Main stream');
+		});
+
+		async function askToDelete() {
+			const deleteButton = screen.getByRole('button', { name: 'Delete' });
+			deleteButton.focus();
+			await fireEvent.click(deleteButton);
+			return screen.findByRole('dialog', { name: /Main stream/ });
+		}
+
+		it('starts on the button its module chose, and gives the focus back to what opened it', async () => {
+			const question = await askToDelete();
+
+			expect(within(question).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+
+			await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Delete' })).toHaveFocus();
+		});
+
+		it('leaves the menu bar and the keys of another window to the user', async () => {
+			await askToDelete();
+			expect(screen.getByRole('menubar')).toHaveProperty('inert', false);
+			const deck = screen.getByRole('region', { name: 'Deck: A' });
+
+			await fireEvent.pointerDown(within(deck).getByText('Deck: A'));
+			await fireEvent.keyDown(document.body, { key: 'ArrowRight' });
+			await fireEvent.keyDown(document.body, { key: 'Escape' });
+
+			expect(deckSeek).toHaveBeenCalledExactlyOnceWith('deck-a', 25);
+			expect(screen.getByRole('dialog', { name: /Main stream/ })).toBeInTheDocument();
+		});
+
+		it('is behind the question of the app, which blocks everything, and gets the focus back after it', async () => {
+			const question = await askToDelete();
+			await fireEvent.pointerDown(question);
+
+			hostSaysOpen([quitDialog]);
+			const quit = await screen.findByRole('dialog', { name: 'On air' });
+			expect(quit.closest('[data-modal]')).toHaveClass('fixed', 'inset-0', 'z-50');
+			expect(question.closest('main')).toHaveClass('isolate');
+			expect(screen.getByRole('menubar')).toHaveProperty('inert', true);
+			await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+			expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(0, 'cancel');
+
+			hostSaysOpen([]);
+			await vi.waitFor(() =>
+				expect(screen.queryByRole('dialog', { name: 'On air' })).not.toBeInTheDocument()
+			);
+			expect(within(question).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+		});
+	});
+
 	describe('the quit dialog', () => {
 		const quitDialog = {
 			id: 0,

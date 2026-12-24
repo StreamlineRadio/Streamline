@@ -44,7 +44,7 @@ export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement
 			.resizable({
 				edges: { left: true, right: true, bottom: true, top: false },
 				margin: RESIZE_MARGIN,
-				ignoreFrom: '[data-modal]',
+				ignoreFrom: '[data-dimmed]',
 				modifiers: [
 					interact.modifiers.restrictEdges({ outer: reach }),
 					interact.modifiers.restrictSize({ min: MINIMUM_WINDOW_SIZE })
@@ -68,6 +68,19 @@ export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement
 					end
 				}
 			});
+		return () => interactable.unset();
+	};
+}
+
+/** Lets the dialog in the slot be dragged by its header, inside what the slot is in. */
+export function interactDialog(onMove: (dx: number, dy: number) => void): Attachment<HTMLElement> {
+	return (slot) => {
+		const interactable = interact(slot).draggable({
+			allowFrom: '[data-drag-handle]',
+			ignoreFrom: 'button',
+			modifiers: [interact.modifiers.restrictRect({ restriction: 'parent' })],
+			listeners: { move: (event) => onMove(event.dx, event.dy) }
+		});
 		return () => interactable.unset();
 	};
 }

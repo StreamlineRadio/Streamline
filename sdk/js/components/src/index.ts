@@ -26,4 +26,5 @@ export { default as SampleRateField } from './forms/SampleRateField.svelte';
 export { default as SelectField } from './forms/SelectField.svelte';
 export { default as TextField } from './forms/TextField.svelte';
 export { formatSampleRateKhz, parseSampleRateKhz } from './forms/sample-rate';
+export { setWindowDialogs, type WindowDialogs } from './window-dialogs';
 export { SONG_DRAG_TYPE, getSongDragData, hasSongDragData, setSongDragData } from './song-drag';

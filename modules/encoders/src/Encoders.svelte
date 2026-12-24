@@ -249,11 +249,16 @@
 
 {#if deleting}
 	{@const encoder = deleting}
+	{@const active = isActive(host.status(encoder.encoderId))}
 	<Modal
 		title={m.encoders_delete_title({ name: encoder.name })}
 		onClose={() => (deleting = undefined)}
 	>
 		<p class="text-primary-200">{m.encoders_delete_message()}</p>
+		<!-- Another window can start the encoder meanwhile. The line keeps its room, so nothing moves. -->
+		<p role="status" class="h-4 truncate text-xs text-warning-200">
+			{active ? m.encoders_delete_stop_first() : ''}
+		</p>
 		{#snippet actions()}
 			<button
 				type="button"
@@ -265,7 +270,8 @@
 			<button
 				type="button"
 				onclick={() => confirmDelete(encoder)}
-				class="rounded border border-danger-500 bg-danger-700 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-50 uppercase transition-colors hover:bg-danger-600"
+				disabled={active}
+				class="rounded border border-danger-500 bg-danger-700 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-50 uppercase transition-colors enabled:hover:bg-danger-600 disabled:cursor-not-allowed disabled:opacity-50"
 			>
 				{m.encoders_delete()}
 			</button>

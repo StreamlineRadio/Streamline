@@ -2679,6 +2679,51 @@ describe('Library', () => {
 			await vi.waitFor(() => expect(screen.getByRole('button', { name: /So What/ })).toHaveFocus());
 		});
 
+		describe('that takes a while', () => {
+			let finish: () => void;
+			let setInFocus: (inFocus: boolean) => Promise<void>;
+
+			beforeEach(async () => {
+				const { rerender } = renderLibrary({
+					remove: vi.fn<LibraryHost['remove']>(
+						() => new Promise((resolve) => (finish = () => resolve(null)))
+					)
+				});
+				setInFocus = (inFocus) => rerender({ inFocus });
+				await askToRemove();
+				await fireEvent.click(
+					within(screen.getByRole('dialog')).getByRole('button', {
+						name: 'Remove from the library'
+					})
+				);
+			});
+
+			const isDone = () =>
+				vi.waitFor(() => expect(screen.queryAllByRole('button', { pressed: true })).toEqual([]));
+
+			it('leaves the focus alone when the user went to another window, also to a plain part of it', async () => {
+				(document.activeElement as HTMLElement).blur();
+				await setInFocus(false);
+
+				finish();
+				await isDone();
+				await tick();
+
+				expect(document.body).toHaveFocus();
+			});
+
+			it('leaves the focus in a menu the user opened meanwhile, which stays open', async () => {
+				await fireEvent.contextMenu(await row(/Help!/));
+				const menu = screen.getByRole('menu');
+
+				finish();
+				await isDone();
+				await tick();
+
+				expect(menu).toContainElement(document.activeElement as HTMLElement);
+			});
+		});
+
 		it('says why it could not remove, and keeps the selection', async () => {
 			renderLibrary({ remove: vi.fn<LibraryHost['remove']>().mockRejectedValue({ kind: 'busy' }) });
 			await askToRemove();

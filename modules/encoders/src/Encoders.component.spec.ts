@@ -252,6 +252,26 @@ describe('Encoders', () => {
 		expect(host.remove).not.toHaveBeenCalled();
 	});
 
+	it('can not delete an encoder that another window starts while it asks, until that stops', async () => {
+		const { findByTitle, getByRole, statuses } = await renderWith(savedEncoder());
+		await fireEvent.click(await findByTitle('Delete'));
+		const question = within(getByRole('dialog'));
+		const deleteButton = question.getByRole('button', { name: 'Delete' });
+		const message = question.getByRole('status');
+		expect(deleteButton).toBeEnabled();
+		expect(message).toHaveTextContent('');
+
+		statuses.set('main', liveStatus({ state: 'connecting' }));
+		flushSync();
+		expect(deleteButton).toBeDisabled();
+		expect(message).toHaveTextContent('Stop the encoder to delete it');
+
+		statuses.set('main', liveStatus({ state: 'stopped' }));
+		flushSync();
+		expect(deleteButton).toBeEnabled();
+		expect(message).toHaveTextContent('');
+	});
+
 	it('gives the focus back to the button that opened the encoder dialog', async () => {
 		const { findByTitle, queryByRole } = await renderWith();
 		const button = await findByTitle('Add encoder');

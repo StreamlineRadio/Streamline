@@ -1,12 +1,13 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, fireEvent, within } from '@testing-library/svelte';
-import { createRawSnippet } from 'svelte';
+import { createRawSnippet, type ComponentProps } from 'svelte';
 
 vi.mock('@fortawesome/svelte-fontawesome', () => ({
 	FontAwesomeIcon: vi.fn()
 }));
 
 import Modal from './Modal.svelte';
+import { WINDOW_DIALOGS, type WindowDialogs } from './window-dialogs';
 
 const childrenSnippet = createRawSnippet(() => ({ render: () => '<span>modal body</span>' }));
 const actionsSnippet = createRawSnippet(() => ({ render: () => '<button>OK</button>' }));
@@ -85,7 +86,7 @@ function renderDialog() {
 		children: body('<input aria-label="Name" /><input aria-label="Host" />'),
 		actions: body('<button>Cancel</button><button>Save</button>')
 	});
-	const dialog = within(rendered.baseElement);
+	const dialog = within(within(rendered.container).getByRole('dialog'));
 	return {
 		...rendered,
 		close: dialog.getByRole('button', { name: 'Close' }),
@@ -239,5 +240,226 @@ describe('the focus of a Modal', () => {
 
 		expect(await fireEvent.mouseDown(backdrop)).toBe(false);
 		expect(await fireEvent.mouseDown(save)).toBe(true);
+	});
+});
+
+describe('a Modal of a module window', () => {
+	let moduleWindow: HTMLElement;
+	let opener: HTMLButtonElement;
+	let elsewhere: HTMLInputElement;
+	let layer: HTMLElement;
+	/** Whether the user works in the window. Two windows would each have their own. */
+	let inFocus: boolean;
+	let windowDialogs: WindowDialogs;
+
+	/** As the app does it: what is in the window can't have the focus while it has a dialog. */
+	const dialogsOf = (content: HTMLElement): WindowDialogs => ({
+		open: (dialog) => {
+			layer.append(dialog);
+			for (const button of content.querySelectorAll('button')) button.disabled = true;
+			return () => {
+				dialog.remove();
+				if (layer.childElementCount > 0) return;
+				for (const button of content.querySelectorAll('button')) button.disabled = false;
+			};
+		},
+		isInFocus: () => inFocus
+	});
+
+	beforeEach(() => {
+		moduleWindow = document.createElement('section');
+		opener = document.createElement('button');
+		moduleWindow.append(opener);
+		elsewhere = document.createElement('input');
+		layer = document.createElement('div');
+		document.body.append(moduleWindow, elsewhere, layer);
+		inFocus = true;
+		windowDialogs = dialogsOf(moduleWindow);
+		opener.focus();
+	});
+
+	afterEach(() => {
+		moduleWindow.remove();
+		elsewhere.remove();
+		layer.remove();
+	});
+
+	const renderModal = (props: ComponentProps<typeof Modal>) =>
+		render(
+			Modal,
+			{ props, context: new Map([[WINDOW_DIALOGS, windowDialogs]]) },
+			{ baseElement: moduleWindow }
+		);
+
+	async function renderInWindow(title = 'Encoder') {
+		const onClose = vi.fn();
+		const rendered = renderModal({
+			title,
+			onClose,
+			children: body('<input aria-label="Name" />'),
+			actions: body('<button>Save</button>')
+		});
+		const dialog = within(await within(layer).findByRole('dialog', { name: title }));
+		return { ...rendered, onClose, dialog };
+	}
+
+	it('goes to the dialog layer whole, and leaves nothing to see in the window', async () => {
+		const { dialog } = await renderInWindow();
+
+		expect(dialog.getByRole('textbox', { name: 'Name' })).toBeInTheDocument();
+		expect(within(moduleWindow).queryByRole('dialog')).not.toBeInTheDocument();
+		expect(moduleWindow).toHaveTextContent('');
+	});
+
+	it('does not say it blocks the page, and puts no dark layer over it', async () => {
+		await renderInWindow();
+
+		expect(within(layer).getByRole('dialog')).not.toHaveAttribute('aria-modal');
+		expect(document.querySelector('[data-modal]')).toBeNull();
+	});
+
+	it('is never larger than the workspace', async () => {
+		await renderInWindow();
+
+		expect(within(layer).getByRole('dialog')).toHaveClass('max-h-[100cqh]', 'max-w-[100cqw]');
+	});
+
+	it('is dragged by its header', async () => {
+		const { dialog } = await renderInWindow();
+
+		const handle = layer.querySelector('[data-drag-handle]');
+
+		expect(handle).toContainElement(dialog.getByText('Encoder'));
+		expect(handle).not.toContainElement(dialog.getByRole('textbox'));
+	});
+
+	it('is not dragged when it covers the page', () => {
+		const { baseElement } = renderDialog();
+
+		expect(baseElement.querySelector('[data-drag-handle]')).toBeNull();
+	});
+
+	it('puts the focus on the first control below the title', async () => {
+		const { dialog } = await renderInWindow();
+
+		expect(dialog.getByRole('textbox', { name: 'Name' })).toHaveFocus();
+	});
+
+	it('closes with Escape and goes round with Tab while the user works in its window', async () => {
+		const { dialog, onClose } = await renderInWindow();
+		dialog.getByRole('button', { name: 'Save' }).focus();
+
+		expect(await pressTab()).toBe(true);
+		expect(dialog.getByRole('button', { name: 'Close' })).toHaveFocus();
+		await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('leaves Escape and Tab alone while the user works in another window', async () => {
+		const { onClose } = await renderInWindow();
+		inFocus = false;
+		elsewhere.focus();
+
+		expect(await pressTab()).toBe(false);
+		await fireEvent.keyDown(elsewhere, { key: 'Escape' });
+
+		expect(elsewhere).toHaveFocus();
+		expect(onClose).not.toHaveBeenCalled();
+	});
+
+	it('gives the keys to the top dialog of its window only', async () => {
+		const below = await renderInWindow();
+		const top = await renderInWindow('No keychain');
+
+		await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+
+		expect(top.onClose).toHaveBeenCalledOnce();
+		expect(below.onClose).not.toHaveBeenCalled();
+	});
+
+	it('leaves the dialogs of another window out of it', async () => {
+		const { onClose } = await renderInWindow();
+		windowDialogs = { ...dialogsOf(moduleWindow), isInFocus: () => false };
+		const other = await renderInWindow('Library');
+
+		await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+
+		expect(onClose).toHaveBeenCalledOnce();
+		expect(other.onClose).not.toHaveBeenCalled();
+	});
+
+	describe('under a dialog that covers the page', () => {
+		it('gets no keys', async () => {
+			const { onClose } = await renderInWindow();
+			const quit = renderDialog();
+
+			quit.save.focus();
+			expect(await pressTab()).toBe(true);
+			expect(quit.close).toHaveFocus();
+			await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+
+			expect(onClose).not.toHaveBeenCalled();
+		});
+
+		it('gets the focus back when that closes', async () => {
+			const { dialog } = await renderInWindow();
+			const quit = renderDialog();
+
+			quit.unmount();
+
+			expect(dialog.getByRole('textbox', { name: 'Name' })).toHaveFocus();
+		});
+
+		it('leaves the focus there when it opens below it', async () => {
+			const quit = renderDialog();
+			quit.cancel.focus();
+
+			await renderInWindow();
+
+			expect(quit.cancel).toHaveFocus();
+		});
+	});
+
+	describe('when it closes', () => {
+		it('gives the focus back to what had it, which can take it again by then', async () => {
+			const { unmount } = await renderInWindow();
+			expect(opener).toBeDisabled();
+
+			unmount();
+
+			expect(within(layer).queryByRole('dialog')).not.toBeInTheDocument();
+			expect(opener).toHaveFocus();
+		});
+
+		it('leaves the focus in another window', async () => {
+			const { unmount } = await renderInWindow();
+			inFocus = false;
+			elsewhere.focus();
+
+			unmount();
+
+			expect(elsewhere).toHaveFocus();
+		});
+
+		it('takes no focus while the user works in another window, also when nothing there has it', async () => {
+			const { unmount } = await renderInWindow();
+			inFocus = false;
+			(document.activeElement as HTMLElement).blur();
+
+			unmount();
+
+			expect(document.body).toHaveFocus();
+		});
+
+		it('gives the focus to the dialog of its window below it when what had it can not take it', async () => {
+			const below = await renderInWindow();
+			below.dialog.getByRole('button', { name: 'Save' }).focus();
+			const top = await renderInWindow('No keychain');
+			below.dialog.getByRole<HTMLButtonElement>('button', { name: 'Save' }).disabled = true;
+
+			top.unmount();
+
+			expect(within(layer).getByRole('dialog', { name: 'Encoder' })).toHaveFocus();
+		});
 	});
 });

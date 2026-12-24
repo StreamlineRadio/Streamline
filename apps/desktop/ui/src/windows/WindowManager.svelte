@@ -2,12 +2,16 @@
 	import { IconButton, type ShowToast } from '@streamline/components';
 	import { faGear } from '@fortawesome/free-solid-svg-icons';
 	import { onMount, type Snippet } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { windowTitle } from '../modules/window-title';
 	import type { ModuleInstance, SettingKey } from '../lib/bindings';
 	import { m } from '../paraglide/messages.js';
-	import { interactWindow } from './interact-window';
+	import { DialogLayer, type LayerDialog } from './dialog-layer.svelte';
+	import Dimmed from './Dimmed.svelte';
+	import { interactDialog, interactWindow } from './interact-window';
 	import ModuleToasts from './ModuleToasts.svelte';
 	import { WindowModel } from './window-model.svelte';
+	import WindowDialogs from './WindowDialogs.svelte';
 	import { shownSettings, type WindowSaves, type WindowSetting } from './window-settings';
 	import { WindowToasts } from './window-toasts.svelte';
 	import WindowSettings from './WindowSettings.svelte';
@@ -18,8 +22,9 @@
 		snapWindows = true
 	}: {
 		/**
-		 * What a window shows. The second value says whether it is the window in focus, the third
-		 * is how its module shows a toast in it, the fourth how its module saves its settings.
+		 * What a window shows. The second value says whether it is the window in focus, which it is
+		 * not while the user works in a dialog of it. The third is how its module shows a toast in it,
+		 * the fourth how its module saves its settings.
 		 */
 		content?: Snippet<[ModuleInstance, boolean, ShowToast, WindowSaves]>;
 		/** The settings of the module of a window. A window without any gets no gear. */
@@ -28,15 +33,14 @@
 	} = $props();
 
 	const model = new WindowModel();
+	const dialogLayer = new DialogLayer(model);
 	const windowToasts = new WindowToasts();
 
 	/** The toasts of a window go with it. */
 	const forgetToastsWhenGone = (windowId: string) => () => () => windowToasts.forget(windowId);
 
-	let settingsWindowId = $state<string>();
-	let settingsGear: HTMLElement | undefined;
-	const settingsWindow = $derived(model.windows.find(({ id }) => id === settingsWindowId));
-	const settingsDeclared = $derived(settingsWindow && declaredSettings(settingsWindow));
+	/** The windows whose settings are open. */
+	const settingsOpenIn = new SvelteSet<string>();
 
 	function declaredSettings(moduleWindow: ModuleInstance) {
 		const declared = windowSettings?.(moduleWindow);
@@ -52,15 +56,9 @@
 		});
 	}
 
-	function openSettings(instanceId: string, event: MouseEvent) {
+	function openSettings(instanceId: string) {
 		model.forgetSingletonChoices();
-		settingsWindowId = instanceId;
-		settingsGear = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined;
-	}
-
-	function closeSettings() {
-		settingsWindowId = undefined;
-		settingsGear?.focus();
+		settingsOpenIn.add(instanceId);
 	}
 
 	// A shared setting is kept by the app, the others by each window.
@@ -105,9 +103,20 @@
 	// does behind a dialog.
 	function followFocus({ target }: Event) {
 		if (!(target instanceof Element)) return;
-		const windowId = target.closest<HTMLElement>('[data-window-id]')?.dataset.windowId;
-		if (windowId || !target.closest('[data-modal]')) focusedId = windowId;
+		const { windowId, dialogOf } =
+			target.closest<HTMLElement>('[data-window-id], [data-dialog-of]')?.dataset ?? {};
+		const ownerId = windowId ?? dialogOf;
+		if (ownerId || !target.closest('[data-modal]')) focusedId = ownerId;
 	}
+
+	/** The browser gives the size once the dialog is drawn, and again whenever it changes. */
+	const measure = (dialog: LayerDialog) => (slot: HTMLElement) => {
+		const observer = new ResizeObserver(() =>
+			dialogLayer.resize(dialog, { width: slot.offsetWidth, height: slot.offsetHeight })
+		);
+		observer.observe(slot);
+		return () => observer.disconnect();
+	};
 
 	// Without Tauri (plain vite) there is no IPC: the workspace then stays empty.
 	onMount(() => {
@@ -127,6 +136,7 @@
 		{@const rect = model.rectOf(moduleWindow)}
 		{@const showToast = windowToasts.showIn(moduleWindow.id)}
 		{@const title = windowTitle(moduleWindow)}
+		{@const declared = declaredSettings(moduleWindow)}
 		<section
 			class="absolute flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-900 shadow-xl data-in-focus:border-secondary-600"
 			style:left="{rect.x}px"
@@ -148,51 +158,55 @@
 			})}
 			{@attach forgetToastsWhenGone(moduleWindow.id)}
 		>
-			<div class="flex h-8 shrink-0 items-center bg-primary-800">
-				<div
-					class="min-w-0 flex-1 truncate px-3 text-xs leading-8 font-medium text-primary-100"
-					data-drag-handle
-				>
-					{title}
-				</div>
-				{#if declaredSettings(moduleWindow)}
-					<div class="shrink-0 pr-2">
-						<IconButton
-							icon={faGear}
-							title={m.window_settings()}
-							size="xs"
-							onclick={(event) => openSettings(moduleWindow.id, event)}
-						/>
+			<WindowDialogs
+				layer={dialogLayer}
+				windowId={moduleWindow.id}
+				inFocus={moduleWindow.id === focusedId}
+			>
+				<div class="flex h-8 shrink-0 items-center bg-primary-800">
+					<div
+						class="min-w-0 flex-1 truncate px-3 text-xs leading-8 font-medium text-primary-100"
+						data-drag-handle
+					>
+						{title}
 					</div>
+					{#if declared}
+						<div class="shrink-0 pr-2">
+							<IconButton
+								icon={faGear}
+								title={m.window_settings()}
+								size="xs"
+								onclick={() => openSettings(moduleWindow.id)}
+							/>
+						</div>
+					{/if}
+				</div>
+				<div class="relative min-h-0 flex-1 overflow-hidden">
+					{@render content?.(
+						moduleWindow,
+						moduleWindow.id === focusedId && !dialogLayer.has(moduleWindow.id),
+						showToast,
+						savesOf(moduleWindow)
+					)}
+					<ModuleToasts
+						toasts={windowToasts.in(moduleWindow.id)}
+						onclose={(toastId) => windowToasts.close(moduleWindow.id, toastId)}
+					/>
+				</div>
+				{#if declared && settingsOpenIn.has(moduleWindow.id)}
+					<WindowSettings
+						windowTitle={title}
+						settings={shownIn(moduleWindow, declared)}
+						onchange={(key, value) => saveSetting(moduleWindow, declared, key, value)}
+						onreset={(key) => model.saveSettings([moduleWindow.id], { [key]: undefined })}
+						onmakedefault={() => model.makeDefault(moduleWindow.id, windowKeys(declared), false)}
+						onuseforall={() => model.makeDefault(moduleWindow.id, windowKeys(declared), true)}
+						onclose={() => settingsOpenIn.delete(moduleWindow.id)}
+					/>
 				{/if}
-			</div>
-			<div class="relative min-h-0 flex-1 overflow-hidden">
-				{@render content?.(
-					moduleWindow,
-					moduleWindow.id === focusedId,
-					showToast,
-					savesOf(moduleWindow)
-				)}
-				<ModuleToasts
-					toasts={windowToasts.in(moduleWindow.id)}
-					onclose={(toastId) => windowToasts.close(moduleWindow.id, toastId)}
-				/>
-			</div>
+			</WindowDialogs>
 		</section>
 	{/each}
-	{#if settingsWindow && settingsDeclared}
-		{@const moduleWindow = settingsWindow}
-		{@const declared = settingsDeclared}
-		<WindowSettings
-			windowTitle={windowTitle(moduleWindow)}
-			settings={shownIn(moduleWindow, declared)}
-			onchange={(key, value) => saveSetting(moduleWindow, declared, key, value)}
-			onreset={(key) => model.saveSettings([moduleWindow.id], { [key]: undefined })}
-			onmakedefault={() => model.makeDefault(moduleWindow.id, windowKeys(declared), false)}
-			onuseforall={() => model.makeDefault(moduleWindow.id, windowKeys(declared), true)}
-			onclose={closeSettings}
-		/>
-	{/if}
 	{#each model.guides as guide (`${guide.orientation}-${guide.position}`)}
 		<div
 			class={[
@@ -207,5 +221,24 @@
 			aria-hidden="true"
 			data-snap-guide={guide.orientation}
 		></div>
+	{/each}
+	{#each dialogLayer.dialogs as dialog (dialog.id)}
+		{@const { x, y } = dialogLayer.rectOf(dialog)}
+		<div
+			class="absolute"
+			style:left="{x}px"
+			style:top="{y}px"
+			style:z-index={dialogLayer.zIndexOf(dialog)}
+			data-dialog-of={dialog.windowId}
+			onpointerdowncapture={() => model.bringToFront(dialog.windowId)}
+			onfocusin={() => model.bringToFront(dialog.windowId)}
+			{@attach (slot) => slot.prepend(dialog.element)}
+			{@attach measure(dialog)}
+			{@attach interactDialog((dx, dy) => dialogLayer.moveBy(dialog, dx, dy))}
+		>
+			{#if !dialogLayer.isTop(dialog)}
+				<Dimmed onpress={() => dialogLayer.focusTop(dialog.windowId)} />
+			{/if}
+		</div>
 	{/each}
 </div>

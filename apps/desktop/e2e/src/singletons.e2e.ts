@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer, type AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { dialogsOf } from './dialogs.ts';
 import { measure, moved, type Rects } from './encoders-window.ts';
 import { storePassword } from './stream.ts';
 import { waitUntil } from './wait.ts';
@@ -73,15 +74,15 @@ describe('two Encoders windows and two Local Output windows in the app', () => {
 	const hasDialog = (windowId: string) =>
 		app.ui.executeScript<boolean>(
 			`return document.querySelector(arguments[0]) !== null;`,
-			inWindow(windowId, '[role="dialog"]')
+			dialogsOf(windowId)
 		);
 
 	/** Clicks the button titled or labelled `label` of a card, in the top-most dialog of the window, or in the window. */
 	const press = (windowId: string, label: string, encoderId?: string) =>
 		app.ui.executeScript<boolean>(
-			`const [windowId, label, encoderId] = arguments;
+			`const [windowId, label, encoderId, dialogsOfWindow] = arguments;
 			const section = document.querySelector('[data-window-id="' + windowId + '"]');
-			const dialogs = section.querySelectorAll('[role="dialog"]');
+			const dialogs = document.querySelectorAll(dialogsOfWindow);
 			const scope = dialogs.length
 				? dialogs[dialogs.length - 1]
 				: encoderId
@@ -97,13 +98,14 @@ describe('two Encoders windows and two Local Output windows in the app', () => {
 			return Boolean(button);`,
 			windowId,
 			label,
-			encoderId
+			encoderId,
+			dialogsOf(windowId)
 		);
 
 	const fill = async (windowId: string, label: string, value: string) => {
 		const filled = await app.ui.executeScript<boolean>(
-			`const [windowId, label, value] = arguments;
-			const field = [...document.querySelectorAll('[data-window-id="' + windowId + '"] [role="dialog"] label')].find(
+			`const [labels, label, value] = arguments;
+			const field = [...document.querySelectorAll(labels)].find(
 				(candidate) => candidate.firstElementChild?.textContent.trim() === label
 			);
 			const input = field?.querySelector('input');
@@ -111,7 +113,7 @@ describe('two Encoders windows and two Local Output windows in the app', () => {
 			input.value = value;
 			input.dispatchEvent(new Event('input', { bubbles: true }));
 			return true;`,
-			windowId,
+			`${dialogsOf(windowId)} label`,
 			label,
 			value
 		);

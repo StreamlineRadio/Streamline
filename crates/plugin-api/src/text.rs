@@ -60,16 +60,69 @@ impl TryFrom<TextInManifest> for Text {
     }
 }
 
-/// Whether the text fits on one line of the app, which has no place for more.
+/// Whether the app can show the text as it is: on one line, and with no character that a user can't
+/// see. Those make a name look empty or like another one, for example in the question before an
+/// install.
 pub(crate) fn check_line(text: &str) -> Result<(), String> {
     let is_line = !text.trim().is_empty()
         && text.chars().count() <= MAX_LINE_LENGTH
-        && !text.contains(char::is_control);
+        && shows_every_character(text);
     is_line.then_some(()).ok_or_else(|| {
         format!(
-            "{text:?} is not a text the app can show: one line of 1 to {MAX_LINE_LENGTH} characters"
+            "{text:?} is not a text the app can show: one line of 1 to {MAX_LINE_LENGTH} \
+             characters, without invisible ones"
         )
     })
+}
+
+/// Joiners are invisible too, but Persian, Hindi and many emoji can't be written without them.
+/// They only count between two characters that show, and a selector, which picks the form of the
+/// character before it, only after one.
+fn shows_every_character(text: &str) -> bool {
+    let shows = |character: char| !character.is_whitespace() && !is_invisible(character);
+    let mut follows_shown = false;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        let is_fine = match character {
+            '\u{200c}' | '\u{200d}' => {
+                follows_shown && characters.peek().is_some_and(|next| shows(*next))
+            }
+            '\u{fe00}'..='\u{fe0f}' => follows_shown,
+            _ => !is_invisible(character),
+        };
+        if !is_fine {
+            return false;
+        }
+        follows_shown = !character.is_whitespace();
+    }
+    true
+}
+
+/// Control characters, line separators, characters that turn the direction of the text, and those
+/// that Unicode gives no shape (`Default_Ignorable_Code_Point`) or a blank one.
+fn is_invisible(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
 }
 
 /// A language of two or three letters, with a region or a script after it if it needs one.
@@ -81,4 +134,77 @@ fn is_language(tag: &str) -> bool {
         && parts.all(|part| {
             !part.is_empty() && part.chars().all(|letter| letter.is_ascii_alphanumeric())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_with_a_character_nobody_sees_is_refused() {
+        for text in [
+            "\u{202e}ecila",
+            "Alice\u{202c}",
+            "\u{2066}Alice\u{2069}",
+            "\u{200f}Alice",
+            "\u{61c}Alice",
+            "\u{200b}",
+            "Al\u{200b}ice",
+            "\u{2060}",
+            "\u{feff}Alice",
+            "Alice\u{2028}Bob",
+            "Alice\u{2029}Bob",
+            "Al\u{ad}ice",
+            "\u{3164}",
+            "\u{2800}",
+            "\u{115f}\u{1160}",
+            "\u{e0041}",
+            "\u{fff9}Alice",
+        ] {
+            assert!(check_line(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_joiner_stands_between_two_characters_that_show() {
+        for text in [
+            "\u{200d}",
+            "\u{200c}\u{200d}",
+            "\u{200d}Alice",
+            "Alice\u{200c}",
+            "Alice \u{200c}Bob",
+            "Al\u{200d}\u{200d}ice",
+            "\u{fe0f}",
+            "\u{fe0f}Alice",
+            "Al\u{200d}\u{fe0f}ice",
+        ] {
+            assert!(check_line(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_in_any_language_or_with_an_emoji_is_a_text() {
+        for text in [
+            "Zoë's Jingles & Co. (v2)",
+            // Persian, with a joiner that keeps two letters apart.
+            "می\u{200c}خواهم",
+            "PDF\u{200c}ها",
+            // Hindi, with a joiner that shapes a letter.
+            "क्\u{200d}ष",
+            "ジングル・プレーヤー",
+            "징글",
+            "ג'ינגלים",
+            "e\u{301}clair",
+            "Jingles\u{a0}: intro",
+            "🎵 Jingles",
+            // An astronaut, a heart on fire and a keycap.
+            "👩\u{200d}🚀",
+            "❤\u{fe0f}\u{200d}🔥",
+            "1\u{fe0f}\u{20e3}",
+            "👋🏽",
+            "🇳🇱",
+        ] {
+            assert_eq!(check_line(text), Ok(()), "{text:?}");
+        }
+    }
 }

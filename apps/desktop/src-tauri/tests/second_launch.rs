@@ -80,10 +80,10 @@ fn a_second_launch_hands_over_its_arguments_and_exits_before_it_opens_anything()
     assert_eq!(kept, ["instance.json", "instance.lock"]);
 }
 
-/// The first app takes the connection and never answers, like a process that was stopped. The
-/// launch has no display here, so it must not try to show a message box: that waits for a user.
-#[test]
-fn a_launch_that_gets_no_answer_exits_with_1_and_has_no_message_box_without_a_display() {
+/// Runs the real binary as a launch whose first app takes the connection and never answers, like
+/// a process that was stopped. `configure` sets the environment, so that no test shows a message
+/// box on the screen of whoever runs it.
+fn launch_that_gets_no_answer(configure: impl FnOnce(&mut Command)) {
     let data_folder = tempfile::tempdir().unwrap();
     let Claim::First(_first) = claim(data_folder.path(), &Handover::of_this_process()).unwrap()
     else {
@@ -98,15 +98,12 @@ fn a_launch_that_gets_no_answer_exits_with_1_and_has_no_message_box_without_a_di
         ),
     )
     .unwrap();
+    let mut launch = Command::new(env!("CARGO_BIN_EXE_streamline"));
+    launch.env("STREAMLINE_DATA_DIR", data_folder.path());
+    configure(&mut launch);
 
     let started = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_streamline"))
-        .env("STREAMLINE_DATA_DIR", data_folder.path())
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("STREAMLINE_START_IN_BACKGROUND")
-        .output()
-        .unwrap();
+    let output = launch.output().unwrap();
 
     assert_eq!(output.status.code(), Some(1));
     assert!(
@@ -119,4 +116,24 @@ fn a_launch_that_gets_no_answer_exits_with_1_and_has_no_message_box_without_a_di
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// What agents and CI set: nobody reads a message box, so none comes up, on any OS.
+#[test]
+fn a_launch_that_gets_no_answer_exits_with_1_and_has_no_message_box_in_the_background() {
+    launch_that_gets_no_answer(|launch| {
+        launch.env("STREAMLINE_START_IN_BACKGROUND", "1");
+    });
+}
+
+/// Only Linux has a case with no display: Windows and macOS always have one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launch_that_gets_no_answer_exits_with_1_and_has_no_message_box_without_a_display() {
+    launch_that_gets_no_answer(|launch| {
+        launch
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("STREAMLINE_START_IN_BACKGROUND");
+    });
 }

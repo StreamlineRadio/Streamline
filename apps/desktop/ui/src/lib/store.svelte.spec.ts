@@ -167,6 +167,40 @@ describe('HostStore readers', () => {
 		expect(readings).toEqual([undefined, 0.4]);
 	});
 
+	it('does not run a reader of an entry that is not there for the other entries', async () => {
+		const { store, send, sendLive } = await connectedStore([deckA, master]);
+		const readings = watch(() => store.state('deck-b', DECK)?.volume);
+
+		sendLive(live('master', 'rms', 0.1));
+		sendLive(live('deck-a', 'position', 3));
+		send(patch(2, 'master', { rms: 0.2 }), patch(3, 'deck-a', { volume: 0.5 }));
+
+		expect(readings).toEqual([undefined]);
+	});
+
+	it('runs a reader of an entry that is not there when a snapshot brings it', async () => {
+		const { store, send } = await connectedStore([deckA]);
+		const readings = watch(() => store.state('deck-b', DECK)?.volume);
+
+		send(snapshot(10, [deckA, deckB], 2));
+
+		expect(readings).toEqual([undefined, 1]);
+	});
+
+	it('runs a reader of an entry that is not there when it comes in the batch an entry goes', async () => {
+		const { store, send } = await connectedStore([deckA]);
+		const readings = watch(() => store.state('deck-b', DECK)?.volume);
+		const instances = watch(() => store.instances(DECK).map((entry) => entry.volume));
+
+		send(
+			{ kind: 'removed', epoch: 1, seq: 2, instance: 'deck-a', interface: DECK },
+			patch(3, 'deck-b', { volume: 0.4 })
+		);
+
+		expect(readings).toEqual([undefined, 0.4]);
+		expect(instances).toEqual([[1], [0.4]]);
+	});
+
 	it('runs a reader of an entry that goes, and no other', async () => {
 		const { store, send } = await connectedStore([deckA, deckB]);
 		const readings = watch(() => store.state('deck-a', DECK)?.volume);

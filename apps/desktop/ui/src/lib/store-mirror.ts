@@ -1,4 +1,4 @@
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { LiveValue, StoreMessage } from './bindings';
 
 export type StoreState = Record<string, unknown>;
@@ -8,10 +8,16 @@ export type StoreState = Record<string, unknown>;
  * carry the same epoch and the next seq, as the Rust `StoreMirror` in the tests pins down.
  *
  * Every entry has a signal of its own, so a reader only runs again when an entry it read changed.
+ * A reader of an entry that is not there only runs again when an entry comes or goes.
  */
 export class StoreMirror {
 	#position: { epoch: number; seq: number } | undefined;
 	#entries = new SvelteMap<string, StoreState>();
+	/**
+	 * The keys of `#entries`. Reading a key the map doesn't have follows the version of the whole map,
+	 * which every new state changes. The version of a set changes only when a key comes or goes.
+	 */
+	#present = new SvelteSet<string>();
 
 	/** False when the message does not follow the last one: subscribe again. */
 	apply(message: StoreMessage): boolean {
@@ -23,10 +29,10 @@ export class StoreMirror {
 					entry.state as StoreState
 				])
 			);
-			for (const entryKey of [...this.#entries.keys()]) {
-				if (!received.has(entryKey)) this.#entries.delete(entryKey);
+			for (const entryKey of [...this.#present]) {
+				if (!received.has(entryKey)) this.#drop(entryKey);
 			}
-			for (const [entryKey, state] of received) this.#entries.set(entryKey, state);
+			for (const [entryKey, state] of received) this.#put(entryKey, state);
 			return true;
 		}
 		const follows =
@@ -35,9 +41,9 @@ export class StoreMirror {
 		this.#position = { epoch: message.epoch, seq: message.seq };
 		const entryKey = key(message.instance, message.interface);
 		if (message.kind === 'patch') {
-			this.#entries.set(entryKey, { ...this.#entries.get(entryKey), ...message.changes });
+			this.#put(entryKey, { ...this.#entries.get(entryKey), ...message.changes });
 		} else if (message.kind === 'removed') {
-			this.#entries.delete(entryKey);
+			this.#drop(entryKey);
 		}
 		return true;
 	}
@@ -50,19 +56,30 @@ export class StoreMirror {
 		for (const { instance, interface: storeInterface, field, value } of values) {
 			const entryKey = key(instance, storeInterface);
 			const entry = this.#entries.get(entryKey);
-			if (entry) this.#entries.set(entryKey, { ...entry, [field]: value });
+			if (entry) this.#put(entryKey, { ...entry, [field]: value });
 		}
 	}
 
 	state(instance: string, storeInterface: string): StoreState | undefined {
-		return this.#entries.get(key(instance, storeInterface));
+		const entryKey = key(instance, storeInterface);
+		return this.#present.has(entryKey) ? this.#entries.get(entryKey) : undefined;
 	}
 
 	/** The state of every instance of `storeInterface`. */
 	instances(storeInterface: string): StoreState[] {
-		return [...this.#entries.keys()]
+		return [...this.#present]
 			.filter((entryKey) => entryKey.endsWith(`${SEPARATOR}${storeInterface}`))
 			.map((entryKey) => this.#entries.get(entryKey) as StoreState);
+	}
+
+	#put(entryKey: string, state: StoreState) {
+		this.#entries.set(entryKey, state);
+		this.#present.add(entryKey);
+	}
+
+	#drop(entryKey: string) {
+		this.#present.delete(entryKey);
+		this.#entries.delete(entryKey);
 	}
 }
 

@@ -20,13 +20,13 @@ enum Message {
     Dropped { x: f64, y: f64, shift: bool },
 }
 
-/// The message in `json`, posted by the page at `source`. `None` for a page that is not the app's
+/// The message in `text`, posted by the page at `source`. `None` for a page that is not the app's
 /// own, and for the other messages of a page, such as a Tauri command.
-fn read_message(source: &str, json: &str, app_origins: &[String]) -> Option<Message> {
+fn read_message(source: &str, text: &str, app_origins: &[String]) -> Option<Message> {
     let origin = Url::parse(source).ok()?.origin().ascii_serialization();
     app_origins
         .contains(&origin)
-        .then(|| serde_json::from_str(json).ok())?
+        .then(|| serde_json::from_str(text).ok())?
 }
 
 impl DroppedFiles {
@@ -94,7 +94,7 @@ mod host {
     ) -> Result<()> {
         let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
             if let Some(args) = args
-                && let Some(message) = read_message(&source(&args)?, &json(&args)?, &app_origins)
+                && let Some(message) = read_message(&source(&args)?, &text(&args)?, &app_origins)
             {
                 // A drop whose paths can't be read still ends the drag.
                 let paths = match message {
@@ -123,11 +123,11 @@ mod host {
     }
 
     #[allow(unsafe_code)]
-    fn json(args: &ICoreWebView2WebMessageReceivedEventArgs) -> Result<String> {
-        let mut json = PWSTR::null();
-        // SAFETY: `json` is a local that outlives the call. `take_pwstr` frees the text.
-        unsafe { args.WebMessageAsJson(&mut json) }?;
-        Ok(take_pwstr(json))
+    fn text(args: &ICoreWebView2WebMessageReceivedEventArgs) -> Result<String> {
+        let mut text = PWSTR::null();
+        // SAFETY: `text` is a local that outlives the call. `take_pwstr` frees the text.
+        unsafe { args.TryGetWebMessageAsString(&mut text) }?;
+        Ok(take_pwstr(text))
     }
 
     /// The paths of the `File` objects that came with the message. The page can't make them up:
@@ -186,17 +186,19 @@ mod host {
         /// Posts what `webview2-file-drag.ts` does.
         const PAGE: &str = r#"<!doctype html><body style="height: 100vh"><script>
             const dragged = { files: true, folders: true };
+            const events = [];
             const over = (event) => {
                 event.preventDefault();
                 const { clientX: x, clientY: y } = event;
-                chrome.webview.postMessage({ fileDrag: 'over', x, y, dragged });
+                events.push(`${event.type} ${x},${y}`);
+                chrome.webview.postMessage(JSON.stringify({ fileDrag: 'over', x, y, dragged }));
             };
             window.addEventListener('dragenter', over);
             window.addEventListener('dragover', over);
             window.addEventListener('drop', (event) => {
                 event.preventDefault();
                 const { clientX: x, clientY: y, shiftKey: shift } = event;
-                const message = { fileDrag: 'dropped', x, y, shift };
+                const message = JSON.stringify({ fileDrag: 'dropped', x, y, shift });
                 chrome.webview.postMessageWithAdditionalObjects(message, event.dataTransfer.files);
             });
         </script></body>"#;
@@ -248,15 +250,21 @@ mod host {
             (window, app_thread)
         }
 
+        /// Calls DevTools, and returns its answer.
         #[allow(unsafe_code)]
-        fn call_devtools(window: &WebviewWindow, method: &'static str, parameters: &Value) {
+        fn call_devtools(
+            window: &WebviewWindow,
+            method: &'static str,
+            parameters: &Value,
+        ) -> String {
             let parameters = HSTRING::from(parameters.to_string());
             let (done, answer) = mpsc::channel();
             window
                 .with_webview(move |platform_webview| {
                     let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-                        move |result, _| {
-                            done.send(result).expect("the test waits for the answer");
+                        move |result, json| {
+                            done.send(result.map(|()| json))
+                                .expect("the test waits for the answer");
                             Ok(())
                         },
                     ));
@@ -279,17 +287,19 @@ mod host {
             answer
                 .recv_timeout(WAIT)
                 .expect("DevTools answers")
-                .unwrap_or_else(|err| panic!("{method} failed: {err}"));
+                .unwrap_or_else(|err| panic!("{method} failed: {err}"))
         }
 
-        fn wait_for_cursor(store: &Store, x: f64, y: f64) {
+        fn cursor_gets_to(store: &Store, x: u32, y: u32) -> bool {
             let deadline = Instant::now() + WAIT;
             loop {
                 let over = over_in_store(store);
-                if (&over["x"], &over["y"]) == (&json!(x), &json!(y)) {
-                    return;
+                if (over["x"].as_f64(), over["y"].as_f64()) == (Some(x.into()), Some(y.into())) {
+                    return true;
                 }
-                assert!(Instant::now() < deadline, "the cursor is not there: {over}");
+                if Instant::now() >= deadline {
+                    return false;
+                }
                 thread::sleep(Duration::from_millis(20));
             }
         }
@@ -329,11 +339,18 @@ mod host {
                     json!({"type": step, "x": x, "y": y, "data": data, "modifiers": modifiers});
                 call_devtools(&window, "Input.dispatchDragEvent", &parameters);
             };
+            let wait_for_cursor = |x: u32, y: u32| {
+                if !cursor_gets_to(&store, x, y) {
+                    let events = json!({"expression": "JSON.stringify(events)"});
+                    let heard = call_devtools(&window, "Runtime.evaluate", &events);
+                    panic!("the app does not hear of the cursor at {x},{y}, the page did: {heard}");
+                }
+            };
 
             drag("dragEnter", 10, 20, 0);
-            wait_for_cursor(&store, 10.0, 20.0);
+            wait_for_cursor(10, 20);
             drag("dragOver", 30, 40, 0);
-            wait_for_cursor(&store, 30.0, 40.0);
+            wait_for_cursor(30, 40);
             let payload = next_drop(&store, || drag("drop", 50, 60, SHIFT));
 
             assert_eq!(
@@ -348,15 +365,15 @@ mod host {
             let made_up_name = json!(made_up);
             let script = format!(
                 "chrome.webview.postMessageWithAdditionalObjects(
-                    {{ fileDrag: 'dropped', x: 1, y: 2, shift: false }},
+                    JSON.stringify({{ fileDrag: 'dropped', x: 1, y: 2, shift: false }}),
                     [new File(['x'], {made_up_name})]
                 );
                 chrome.webview.postMessage(
-                    {{ fileDrag: 'over', x: 70, y: 80, dragged: {{ files: true, folders: false }} }}
+                    JSON.stringify({{ fileDrag: 'over', x: 70, y: 80, dragged }})
                 );"
             );
             call_devtools(&window, "Runtime.evaluate", &json!({"expression": script}));
-            wait_for_cursor(&store, 70.0, 80.0);
+            wait_for_cursor(70, 80);
             assert!(!dropped.contains(Path::new(made_up)));
             assert!(dropped.contains(&song), "the last real drop still counts");
 

@@ -75,6 +75,6 @@ describe('main', () => {
 
 		document.body.dispatchEvent(Object.assign(event, { dataTransfer: { types: ['Files'] } }));
 
-		expect(postMessage).toHaveBeenCalledExactlyOnceWith({ fileDrag: 'left' });
+		expect(postMessage).toHaveBeenCalledExactlyOnceWith('{"fileDrag":"left"}');
 	});
 });

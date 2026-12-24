@@ -1,6 +1,6 @@
 import type { Dragged } from './file-drop';
 
-/** What the page posts to the host, which reads it in `file_drop/webview2.rs`. */
+/** What the page posts to the host as JSON. The host reads it in `file_drop/webview2.rs`. */
 type FileDragMessage =
 	| { fileDrag: 'over'; x: number; y: number; dragged: Dragged }
 	| { fileDrag: 'left' }
@@ -8,9 +8,16 @@ type FileDragMessage =
 
 /** What WebView2 gives a page. The webviews of Linux and macOS don't have it. */
 interface WebView2 {
-	postMessage(message: FileDragMessage): void;
-	postMessageWithAdditionalObjects(message: FileDragMessage, objects: ArrayLike<File>): void;
+	postMessage(message: string): void;
+	postMessageWithAdditionalObjects(message: string, objects: ArrayLike<File>): void;
 }
+
+/**
+ * A string, as wry's own listener fails on any other message, and WebView2 then leaves out the
+ * host's listener (tauri-apps/wry#1969). The price is an error of Tauri in the console, as it takes
+ * every string for a command.
+ */
+const asText = (message: FileDragMessage) => JSON.stringify(message);
 
 /**
  * What is dragged, as far as the page can tell before the drop. A file has the type its extension
@@ -49,19 +56,21 @@ export function passFileDragsToHost(): () => void {
 		event.preventDefault();
 		dataTransfer.dropEffect = 'copy';
 		const { clientX: x, clientY: y } = event;
-		webview.postMessage({ fileDrag: 'over', x, y, dragged: draggedOf(dataTransfer.items) });
+		const dragged = draggedOf(dataTransfer.items);
+		webview.postMessage(asText({ fileDrag: 'over', x, y, dragged }));
 	};
 	// Over another element comes a `dragenter` first. A drop right after one that the page didn't
 	// take is refused.
 	onFiles('dragenter', over);
 	onFiles('dragover', over);
 	onFiles('dragleave', (event) => {
-		if (event.relatedTarget === null) webview.postMessage({ fileDrag: 'left' });
+		if (event.relatedTarget === null) webview.postMessage(asText({ fileDrag: 'left' }));
 	});
 	onFiles('drop', (event, { files }) => {
 		event.preventDefault();
 		const { clientX: x, clientY: y, shiftKey: shift } = event;
-		webview.postMessageWithAdditionalObjects({ fileDrag: 'dropped', x, y, shift }, files);
+		const message = asText({ fileDrag: 'dropped', x, y, shift });
+		webview.postMessageWithAdditionalObjects(message, files);
 	});
 	return () => stopping.abort();
 }

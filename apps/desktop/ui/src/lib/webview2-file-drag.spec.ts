@@ -40,12 +40,9 @@ describe('passFileDragsToHost', () => {
 
 		const event = drag(type, files, { clientX: 120, clientY: 80 });
 
-		expect(webview.postMessage).toHaveBeenCalledExactlyOnceWith({
-			fileDrag: 'over',
-			x: 120,
-			y: 80,
-			dragged: { files: true, folders: false }
-		});
+		expect(webview.postMessage).toHaveBeenCalledExactlyOnceWith(
+			'{"fileDrag":"over","x":120,"y":80,"dragged":{"files":true,"folders":false}}'
+		);
 		expect(event.defaultPrevented).toBe(true);
 		expect(files.dropEffect).toBe('copy');
 	});
@@ -58,7 +55,7 @@ describe('passFileDragsToHost', () => {
 		drag('dragover', filesOfTypes(...types));
 
 		expect(webview.postMessage).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ dragged })
+			expect.stringContaining(`"dragged":${JSON.stringify(dragged)}`)
 		);
 	});
 
@@ -68,7 +65,7 @@ describe('passFileDragsToHost', () => {
 		const event = drag('drop', files, { clientX: 40, clientY: 30, shiftKey: true });
 
 		expect(webview.postMessageWithAdditionalObjects).toHaveBeenCalledExactlyOnceWith(
-			{ fileDrag: 'dropped', x: 40, y: 30, shift: true },
+			'{"fileDrag":"dropped","x":40,"y":30,"shift":true}',
 			files.files
 		);
 		expect(event.defaultPrevented).toBe(true);
@@ -79,7 +76,7 @@ describe('passFileDragsToHost', () => {
 		expect(webview.postMessage).not.toHaveBeenCalled();
 
 		drag('dragleave', filesOfTypes('audio/mpeg'));
-		expect(webview.postMessage).toHaveBeenCalledExactlyOnceWith({ fileDrag: 'left' });
+		expect(webview.postMessage).toHaveBeenCalledExactlyOnceWith('{"fileDrag":"left"}');
 	});
 
 	it('leaves the drag of a song or a text to the page', () => {

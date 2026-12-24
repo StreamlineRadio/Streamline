@@ -3,8 +3,8 @@ import { mount } from 'svelte';
 import App from './App.svelte';
 import './app.css';
 import { captureAppKeys } from './lib/key-capture';
+import { refuseOtherDrags } from './lib/other-drags';
 import { reloadWhenBroughtBack } from './lib/page-cache';
-import { refuseDrops } from './lib/refuse-drops';
 import { passFileDragsToHost } from './lib/webview2-file-drag';
 import { getLocale } from './paraglide/runtime.js';
 import PopOut from './PopOut.svelte';
@@ -24,7 +24,7 @@ iconConfig.autoAddCss = false;
 document.documentElement.lang = getLocale();
 captureAppKeys();
 passFileDragsToHost();
-refuseDrops();
+refuseOtherDrags();
 reloadWhenBroughtBack();
 
 const moduleId = window.popOutModuleId;

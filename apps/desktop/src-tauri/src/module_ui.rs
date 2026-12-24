@@ -9,13 +9,12 @@ use streamline_core::paths::AppPaths;
 use streamline_plugin_host::{ModuleUis, ui_protocol};
 #[cfg(debug_assertions)]
 use streamline_plugin_host::{Package, PackageError, UnpackCache};
-#[cfg(debug_assertions)]
-use tauri::WebviewUrl;
-#[cfg(target_os = "linux")]
-use tauri::WebviewWindow;
 use tauri::http::{Request, Response};
-use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, Runtime, Url, WebviewWindowBuilder};
+use tauri::{AppHandle, Runtime};
+#[cfg(debug_assertions)]
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+#[cfg(target_os = "linux")]
+use tauri::{Url, WebviewWindow};
 
 /// The script of the page of a module, which `vite.module-page.config.ts` builds.
 const PAGE_SCRIPT: &str = "module-page.js";
@@ -30,36 +29,6 @@ pub fn respond<R: Runtime>(
 ) {
     let page_script = || Some(app.asset_resolver().get(PAGE_SCRIPT.to_owned())?.bytes);
     ui_protocol::respond(module_uis, page_script, request, answer);
-}
-
-/// Keeps a window on the page of the app, and opens no other window for what is in it. The sandbox
-/// of a module already does both. This is for what the user drops on a window, such as a link that
-/// is dragged out of a module.
-pub fn keep_on_the_app<'a, R: Runtime, M: Manager<R>>(
-    builder: WebviewWindowBuilder<'a, R, M>,
-    app_origins: Vec<String>,
-) -> WebviewWindowBuilder<'a, R, M> {
-    builder
-        .on_navigation(move |url| may_open(&app_origins, url))
-        .on_new_window(|_, _| NewWindowResponse::Deny)
-}
-
-/// On Linux and macOS this is asked for the frames in the window as well, without a word on which
-/// it is about. So the page of a module can take the place of the app there, but no file of one: a
-/// picture could look like the app. Its script brings the app back, and on Linux it doesn't even
-/// get that far (`keep_modules_in_frames`).
-fn may_open(app_origins: &[String], url: &Url) -> bool {
-    let origin = format!("{}://{}", url.scheme(), url.authority());
-    let is_the_app =
-        app_origins.contains(&origin) && matches!(url.path(), "" | "/" | "/index.html");
-    let is_for_a_frame = cfg!(not(windows))
-        && url.scheme() == ui_protocol::SCHEME
-        && url
-            .path()
-            .strip_prefix('/')
-            .and_then(|path| path.strip_suffix('/'))
-            .is_some_and(|module_id| !module_id.is_empty() && !module_id.contains('/'));
-    is_the_app || is_for_a_frame
 }
 
 /// Refuses the page of a module that opens in the place of the app, and the app stays where it is.
@@ -161,12 +130,7 @@ pub fn open_pop_out<R: Runtime>(
             .title(module_id)
             .inner_size(480.0, 360.0)
             .data_directory(app.state::<AppPaths>().webview());
-    crate::lifecycle::open(
-        builder,
-        crate::app_origins(app.config().build.dev_url.as_ref()),
-        crate::lifecycle::starts_in_background(),
-    )
-    .map(drop)
+    crate::lifecycle::open(builder, crate::lifecycle::starts_in_background()).map(drop)
 }
 
 /// Tells the page which module it is for. It is not in the URL, or a link could make the window of
@@ -194,61 +158,13 @@ pub fn load_package(
     Ok(module_id.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod tests {
+    use tauri::plugin::Plugin;
+
     use super::*;
 
-    fn may_open_url(url: &str) -> bool {
-        let app_origins = crate::app_origins(Some(&"http://localhost:1420".parse().unwrap()));
-        may_open(&app_origins, &url.parse().unwrap())
-    }
-
     #[test]
-    fn a_window_opens_the_page_of_the_app() {
-        for page in [
-            "tauri://localhost",
-            "tauri://localhost/",
-            "tauri://localhost/index.html",
-            "http://tauri.localhost/",
-        ] {
-            assert!(may_open_url(page), "{page}");
-        }
-        assert_eq!(may_open_url("http://localhost:1420/"), cfg!(dev));
-    }
-
-    #[test]
-    fn a_window_opens_nothing_else() {
-        for page in [
-            "https://example.com/",
-            "http://tauri.localhost.example.com/",
-            "http://tauri.localhost@example.com/",
-            "http://tauri.localhost:81/",
-            "https://tauri.localhost/",
-            "tauri://example.com/",
-            "http://localhost:8000/",
-            "file:///etc/passwd",
-            "data:text/html,<h1>hello</h1>",
-            "about:blank",
-            "about:srcdoc",
-            "streamline-media://localhost/art/1",
-            // The other files of the app are no pages. One would stay there for good.
-            "tauri://localhost/module-page.js",
-            "tauri://localhost/assets/index.css",
-            "tauri://localhost/index.html/",
-            "http://tauri.localhost/module-page.js",
-            // Neither are the files of a module, and a picture can look like the app.
-            "streamline-module://localhost/com.alice.jingles/abc123/page.html",
-            "streamline-module://localhost/com.alice.jingles/abc123/",
-            "streamline-module://localhost/com.alice.jingles",
-            "streamline-module://localhost/page.js",
-            "streamline-module://localhost/",
-        ] {
-            assert!(!may_open_url(page), "{page}");
-        }
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
     fn a_pop_out_shows_one_module_with_the_rights_of_a_pop_out() {
         let data_dir = tempfile::tempdir().unwrap();
         let app = tauri::test::mock_builder()
@@ -261,28 +177,19 @@ mod tests {
         // `capabilities/module-popout.json` goes by the label.
         let pop_out = app.get_webview_window("module-jingles-1").unwrap();
         let page = pop_out.url().unwrap();
-        assert!(may_open_url(page.as_str()), "{page}");
+        assert!(
+            crate::navigation::guard().on_navigation(pop_out.as_ref(), &page),
+            "{page}"
+        );
         assert_eq!(page.query(), None);
     }
 
     /// Whatever the name of the module is, it stays text.
     #[test]
-    #[cfg(debug_assertions)]
     fn a_pop_out_says_which_module_it_is_for_outside_its_url() {
         assert_eq!(
             pop_out_script(r#"a";alert("b"#),
             r#"window.popOutModuleId = "a\";alert(\"b";"#
         );
-    }
-
-    #[test]
-    fn only_where_it_is_asked_for_frames_a_module_may_open() {
-        for page in [
-            "streamline-module://localhost/com.alice.jingles/",
-            "http://streamline-module.localhost/com.alice.jingles/",
-        ] {
-            let is_for_a_frame = page.starts_with("streamline-module:") && cfg!(not(windows));
-            assert_eq!(may_open_url(page), is_for_a_frame, "{page}");
-        }
     }
 }

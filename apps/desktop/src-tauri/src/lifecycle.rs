@@ -2,13 +2,15 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use crate::native_quit;
+use crate::{module_ui, native_quit};
 use streamline_core::dialogs::Dialogs;
 use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;
 use streamline_core::quit::{Question, QuitConfirmation, QuitRequest, SHOWN_WITHIN};
 use tauri::webview::PageLoadEvent;
-use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    App, AppHandle, Manager, RunEvent, Runtime, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 
 pub(crate) const MAIN_WINDOW: &str = "main";
 
@@ -45,13 +47,11 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
     let builder = WebviewWindowBuilder::from_config(app, window_config)?
         .data_directory(app.state::<AppPaths>().webview())
         .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()));
-    #[cfg(target_os = "windows")]
-    let builder = builder.disable_drag_drop_handler();
-    if in_background {
-        open_in_background(builder)?;
-    } else {
-        builder.build()?;
-    }
+    open(
+        builder,
+        crate::app_origins(app.config().build.dev_url.as_ref()),
+        in_background,
+    )?;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     close_dialogs_when_the_web_process_ends(app)?;
     #[cfg(target_os = "windows")]
@@ -69,18 +69,38 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
     Ok(())
 }
 
+/// Opens a window that shows the page of the app, and modules in it.
+pub(crate) fn open<R: Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'_, R, M>,
+    app_origins: Vec<String>,
+    in_background: bool,
+) -> tauri::Result<WebviewWindow<R>> {
+    let builder = module_ui::keep_on_the_app(builder, app_origins);
+    #[cfg(target_os = "windows")]
+    let builder = builder.disable_drag_drop_handler();
+    let window = if in_background {
+        open_in_background(builder)?
+    } else {
+        builder.build()?
+    };
+    #[cfg(target_os = "linux")]
+    module_ui::turn_off_link_hints(&window)?;
+    Ok(window)
+}
+
 /// KWin, and other X11 window managers, activate a new window that has no user time, whatever its
 /// input hint says. Focus-on-map off maps it with user time 0, which they open behind the active
 /// window. It has to be set before the window maps.
 #[cfg(target_os = "linux")]
 fn open_in_background<R: Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'_, R, M>,
-) -> tauri::Result<()> {
+) -> tauri::Result<WebviewWindow<R>> {
     use gtk::prelude::GtkWindowExt;
 
     let window = builder.focused(false).visible(false).build()?;
     window.gtk_window()?.set_focus_on_map(false);
-    window.show()
+    window.show()?;
+    Ok(window)
 }
 
 /// Showing a hidden window takes focus on macOS, so the window opens shown, just not focused. On
@@ -89,8 +109,8 @@ fn open_in_background<R: Runtime, M: Manager<R>>(
 #[cfg(not(target_os = "linux"))]
 fn open_in_background<R: Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'_, R, M>,
-) -> tauri::Result<()> {
-    builder.focused(false).build().map(drop)
+) -> tauri::Result<WebviewWindow<R>> {
+    builder.focused(false).build()
 }
 
 /// A web process that crashes takes its page, and the dialog on it, with it, and starts no page

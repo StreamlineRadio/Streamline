@@ -5472,6 +5472,7 @@ dependencies = [
  "tokio",
  "tracing",
  "webkit2gtk",
+ "webkit2gtk-sys",
  "webview2-com",
  "windows-core",
 ]
@@ -5654,6 +5655,8 @@ name = "streamline-plugin-host"
 version = "0.0.1"
 dependencies = [
  "flate2",
+ "http",
+ "percent-encoding",
  "rayon",
  "semver",
  "serde",

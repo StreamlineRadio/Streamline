@@ -55,6 +55,8 @@
 	"module_library": "Library",
 	"module_local_output": "Local Output",
 	"module_encoders": "Encoders",
+	"module_loading": "Loading the module…",
+	"module_load_failed": "This module can't be loaded.",
 	"window_title": "{name}: {title}",
 	"window_settings": "Settings",
 	"window_settings_own_value": "This window has its own value",

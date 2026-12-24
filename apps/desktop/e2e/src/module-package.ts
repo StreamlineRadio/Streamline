@@ -1,0 +1,70 @@
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { crc32 } from 'node:zlib';
+
+const LOCAL_FILE = 0x04034b50;
+const DIRECTORY_ENTRY = 0x02014b50;
+const END_OF_DIRECTORY = 0x06054b50;
+const VERSION = 20;
+/** The first day a zip can have, 1 January 1980. */
+const DATE = 0x21;
+
+/** A `.slplugin` of a module with a window: a zip that stores the files as they are. */
+export const packModule = (moduleId: string, ui: Record<string, string>): Buffer => {
+	const manifest = `id = "${moduleId}"
+name = "E2E"
+version = "1.0.0"
+author = "E2E"
+hostApi = "^1.0.0"
+kind = "window"
+
+[ui]
+defaultSize = { width = 480, height = 320 }
+`;
+	const files = Object.entries({
+		'manifest.toml': manifest,
+		// Nothing starts the logic of a module in the app yet.
+		'logic.wasm': 'none',
+		...Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content]))
+	});
+	const contents: Buffer[] = [];
+	const directory: Buffer[] = [];
+	let offset = 0;
+	for (const [name, content] of files) {
+		const nameBytes = Buffer.from(name);
+		const bytes = Buffer.from(content);
+		// What the header of a file and its entry in the directory have in common.
+		const facts = Buffer.alloc(26);
+		facts.writeUInt16LE(VERSION, 0);
+		facts.writeUInt16LE(DATE, 8);
+		facts.writeUInt32LE(crc32(bytes), 10);
+		facts.writeUInt32LE(bytes.length, 14);
+		facts.writeUInt32LE(bytes.length, 18);
+		facts.writeUInt16LE(nameBytes.length, 22);
+		const header = Buffer.alloc(4);
+		header.writeUInt32LE(LOCAL_FILE);
+		const file = Buffer.concat([header, facts, nameBytes, bytes]);
+		const entryStart = Buffer.alloc(6);
+		entryStart.writeUInt32LE(DIRECTORY_ENTRY);
+		entryStart.writeUInt16LE(VERSION, 4);
+		const entryEnd = Buffer.alloc(14);
+		entryEnd.writeUInt32LE(offset, 10);
+		directory.push(entryStart, facts, entryEnd, nameBytes);
+		contents.push(file);
+		offset += file.length;
+	}
+	const directoryLength = Buffer.concat(directory).length;
+	const end = Buffer.alloc(22);
+	end.writeUInt32LE(END_OF_DIRECTORY);
+	end.writeUInt16LE(files.length, 8);
+	end.writeUInt16LE(files.length, 10);
+	end.writeUInt32LE(directoryLength, 12);
+	end.writeUInt32LE(offset, 16);
+	return Buffer.concat([...contents, ...directory, end]);
+};
+
+/** A file of `modules/` as the JavaScript that goes into a package. */
+export const moduleScript = (name: string): string =>
+	stripTypeScriptTypes(
+		readFileSync(new URL(`../modules/${name}.ts`, import.meta.url), { encoding: 'utf8' })
+	);

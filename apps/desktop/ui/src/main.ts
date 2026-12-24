@@ -5,6 +5,7 @@ import './app.css';
 import { captureAppKeys } from './lib/key-capture';
 import { passFileDragsToHost } from './lib/webview2-file-drag';
 import { getLocale } from './paraglide/runtime.js';
+import PopOut from './PopOut.svelte';
 
 const target = document.getElementById('app');
 if (!target) throw new Error('#app element missing from index.html');
@@ -15,4 +16,7 @@ document.documentElement.lang = getLocale();
 captureAppKeys();
 passFileDragsToHost();
 
-export default mount(App, { target });
+// A pop-out window has the module it is for in its URL (module_ui.rs).
+const moduleId = new URLSearchParams(location.search).get('module');
+
+export default moduleId ? mount(PopOut, { target, props: { moduleId } }) : mount(App, { target });

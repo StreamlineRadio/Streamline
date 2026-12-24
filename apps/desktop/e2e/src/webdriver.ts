@@ -73,6 +73,16 @@ export class Session {
 		await send('POST', `${this.#url}/window/rect`, { width, height });
 	}
 
+	/** The windows of the app that the driver can work in. */
+	windows(): Promise<string[]> {
+		return send('GET', `${this.#url}/window/handles`);
+	}
+
+	/** From here on, everything is about this window. */
+	async switchToWindow(handle: string): Promise<void> {
+		await send('POST', `${this.#url}/window`, { handle });
+	}
+
 	title(): Promise<string> {
 		return send('GET', `${this.#url}/title`);
 	}

@@ -22,6 +22,8 @@
 //! | `drag_files` | `{paths, x, y}` | null: needs `Hooks::drag_files`. The user drags the paths over the main window, at `x`, `y` in CSS pixels of it |
 //! | `drop_files` | `{paths, at}` | null: needs `Hooks::drop_files`. The app takes the paths as files the user dropped on a window. With `at`, `{x, y, shift}` in CSS pixels of the main window (no `shift` is no Shift), the webview hears of a drop there; without it, of none |
 //! | `launch_requests` | | the files and links that second launches handed over and nothing has acted on yet, oldest first: needs `Hooks::launch_requests` |
+//! | `load_module_ui` | `{path}` | `{moduleId}`: needs `Hooks::load_module_ui`. The windows may load the web UI of the package at `path` from now on |
+//! | `pop_out_module` | `{instanceId, moduleId}` | null: needs `Hooks::pop_out_module`. Opens the module in a window of its own |
 //! | `set_on_air` | `{encoderId, onAir}` | null: reports the encoder as streaming or not, as a real encoder would |
 //! | `close_main_window` | | null: asks the main window to close, as its close button does |
 //!
@@ -90,6 +92,8 @@ type SlowSinkHook = Box<dyn Fn(Option<u32>) -> Result<(), String> + Send + Sync>
 type DragFilesHook = Box<dyn Fn(Vec<PathBuf>, WindowPosition) + Send + Sync>;
 type DropFilesHook = Box<dyn Fn(Vec<PathBuf>, Option<DropAt>) + Send + Sync>;
 type LaunchRequestsHook = Box<dyn Fn() -> Value + Send + Sync>;
+type LoadModuleUiHook = Box<dyn Fn(&Path) -> Result<String, String> + Send + Sync>;
+type PopOutModuleHook = Box<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 
 /// A place in the main window, in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -128,6 +132,10 @@ pub struct Hooks {
     pub drop_files: Option<DropFilesHook>,
     /// What second launches handed over, for `launch_requests`.
     pub launch_requests: Option<LaunchRequestsHook>,
+    /// Lets the webviews load the web UI of a package, and gives the id of its module.
+    pub load_module_ui: Option<LoadModuleUiHook>,
+    /// Opens a module, the second value, in a window of its own, for the instance in the first.
+    pub pop_out_module: Option<PopOutModuleHook>,
 }
 
 /// How long the main webview took to load its page the last time, from the page load events of
@@ -295,6 +303,18 @@ struct Rpc {
 #[derive(Deserialize)]
 struct LoadFixtures {
     names: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LoadModuleUi {
+    path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PopOutModule {
+    instance_id: String,
+    module_id: String,
 }
 
 #[derive(Deserialize)]
@@ -551,6 +571,28 @@ impl<R: Runtime> Bridge<R> {
                     .as_ref()
                     .ok_or_else(|| missing_hook(method))?;
                 Ok(launch_requests())
+            }
+            "load_module_ui" => {
+                let LoadModuleUi { path } = parse(params)?;
+                let load_module_ui = self
+                    .hooks
+                    .load_module_ui
+                    .as_ref()
+                    .ok_or_else(|| missing_hook(method))?;
+                Ok(json!({ "moduleId": load_module_ui(&path)? }))
+            }
+            "pop_out_module" => {
+                let PopOutModule {
+                    instance_id,
+                    module_id,
+                } = parse(params)?;
+                let pop_out_module = self
+                    .hooks
+                    .pop_out_module
+                    .as_ref()
+                    .ok_or_else(|| missing_hook(method))?;
+                pop_out_module(&instance_id, &module_id)?;
+                Ok(Value::Null)
             }
             "set_on_air" => {
                 let SetOnAir { encoder_id, on_air } = parse(params)?;
@@ -1686,6 +1728,57 @@ mod tests {
             response["error"],
             "launch_requests is not available: the app has not plugged it in"
         );
+    }
+
+    #[test]
+    fn module_uis_are_loaded_and_popped_out_by_their_hooks() {
+        let popped_out = Arc::new(Mutex::new(Vec::new()));
+        let hook_popped_out = Arc::clone(&popped_out);
+        let load_module_ui: LoadModuleUiHook = Box::new(|path| match path.to_str() {
+            Some("/a.slplugin") => Ok("com.alice.jingles".to_owned()),
+            _ => Err("no such package".to_owned()),
+        });
+        let pop_out_module: PopOutModuleHook = Box::new(move |instance_id, module_id| {
+            let window = (instance_id.to_owned(), module_id.to_owned());
+            hook_popped_out.lock().unwrap().push(window);
+            Ok(())
+        });
+        let running = start_bridge_with(
+            deck_store(),
+            with_hooks(Hooks {
+                load_module_ui: Some(load_module_ui),
+                pop_out_module: Some(pop_out_module),
+                ..Hooks::default()
+            }),
+        );
+        let mut client = Client::connect(running.data_dir.path());
+
+        let loaded = client.call("load_module_ui", json!({"path": "/a.slplugin"}));
+        let refused = client.call("load_module_ui", json!({"path": "/b.slplugin"}));
+        let window = json!({"instanceId": "jingles-1", "moduleId": "com.alice.jingles"});
+        let opened = client.call("pop_out_module", window);
+
+        assert_eq!(loaded["result"], json!({"moduleId": "com.alice.jingles"}));
+        assert_eq!(refused["error"], "no such package");
+        assert_eq!(opened["result"], Value::Null);
+        assert_eq!(
+            *popped_out.lock().unwrap(),
+            [("jingles-1".to_owned(), "com.alice.jingles".to_owned())]
+        );
+    }
+
+    #[test]
+    fn module_uis_are_an_error_where_the_app_has_no_hooks() {
+        let running = start_bridge(deck_store());
+        let mut client = Client::connect(running.data_dir.path());
+
+        let loaded = client.call("load_module_ui", json!({"path": "/a.slplugin"}));
+        let window = json!({"instanceId": "a", "moduleId": "b"});
+        let opened = client.call("pop_out_module", window);
+
+        for (answer, method) in [(loaded, "load_module_ui"), (opened, "pop_out_module")] {
+            assert_eq!(answer["error"], missing_hook(method));
+        }
     }
 
     #[test]

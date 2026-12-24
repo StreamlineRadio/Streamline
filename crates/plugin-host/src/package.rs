@@ -15,6 +15,8 @@ use zip::result::ZipError;
 use zip::unstable::read::ZipIterable;
 use zip::{CompressionMethod, ZipReadOptions};
 
+use crate::ui_files::{Content, UiFiles};
+
 const MANIFEST: &str = "manifest.toml";
 const LOGIC: &str = "logic.wasm";
 const UI: &str = "ui/";
@@ -131,6 +133,20 @@ impl Package {
     /// The SHA-256 of the file, in lowercase hex digits.
     pub fn sha256(&self) -> &str {
         &self.sha256
+    }
+
+    /// The files of the web UI, for a package that is unpacked in `folder`.
+    pub fn ui_files(&self, folder: &Path) -> UiFiles {
+        let files = self.entries.iter().filter(|entry| !entry.is_folder());
+        let contents = files.filter_map(|entry| {
+            let name = entry.name.strip_prefix(UI)?;
+            let content = Content {
+                size: entry.zipped.size(),
+                crc32: entry.zipped.crc32(),
+            };
+            Some((name.to_owned(), content))
+        });
+        UiFiles::new(&self.sha256, folder.join(UI), contents.collect())
     }
 
     /// Writes the files into an empty folder.

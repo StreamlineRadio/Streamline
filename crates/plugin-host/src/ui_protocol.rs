@@ -1,0 +1,588 @@
+//! The read-only `streamline-module://` protocol, which gives a webview the web UI of a module. It
+//! goes by the id of the module and a name that its package has, and never by a path on the disk.
+//!
+//! | Path | What it gives |
+//! |---|---|
+//! | `/<module id>/` | the page that a frame opens, which the host writes. Its script loads the module |
+//! | `/<module id>/page.js` | that script |
+//! | `/<module id>/<SHA-256 of the package>/<path in ui/>` | a file of the module |
+//!
+//! The page has an origin of its own that nothing else has, whoever opens it (ADR 0005): the
+//! sandbox is in its Content-Security-Policy. No other answer can be a page that runs a script.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use percent_encoding::percent_decode_str;
+use streamline_plugin_api::ModuleId;
+
+use crate::UiFiles;
+
+pub const SCHEME: &str = "streamline-module";
+
+/// Where the webview finds the protocol. WebView2 has no schemes of an app, so wry gives it an
+/// `http:` address there, and turns it back before the request comes here.
+const ORIGIN: &str = if cfg!(windows) {
+    "http://streamline-module.localhost"
+} else {
+    "streamline-module://localhost"
+};
+
+const HOST: &str = "localhost";
+
+const PAGE_SCRIPT: &str = "page.js";
+
+/// The file in `ui/` that every UI starts with.
+const ENTRY: &str = "index.js";
+
+const HTML: &str = "text/html; charset=utf-8";
+
+const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
+
+/// For what is not the page: opened as one, it runs no script and loads nothing.
+const NOT_A_PAGE: &str = "default-src 'none'; sandbox";
+
+/// The modules whose UI a webview may load. A module that is not in it has no page and no files,
+/// so whoever starts and stops modules puts them in and takes them out.
+#[derive(Debug, Default)]
+pub struct ModuleUis {
+    by_module: Mutex<HashMap<ModuleId, Arc<UiFiles>>>,
+}
+
+impl ModuleUis {
+    /// Webviews may load this UI from now on, in place of another version of the module.
+    pub fn allow(&self, module_id: ModuleId, files: UiFiles) {
+        self.lock().insert(module_id, Arc::new(files));
+    }
+
+    /// Webviews get nothing of the module any more.
+    pub fn revoke(&self, module_id: &ModuleId) {
+        self.lock().remove(module_id);
+    }
+
+    fn get(&self, module_id: &ModuleId) -> Option<Arc<UiFiles>> {
+        self.lock().get(module_id).cloned()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<ModuleId, Arc<UiFiles>>> {
+        self.by_module
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Answers one request. It reads a file, so call it off the main thread. `page_script` gives the
+/// script of the page.
+pub fn respond(
+    uis: &ModuleUis,
+    page_script: impl FnOnce() -> Option<Vec<u8>>,
+    request: &Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    if request.method() != Method::GET {
+        let mut refusal = error(StatusCode::METHOD_NOT_ALLOWED);
+        refusal
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET"));
+        return refusal;
+    }
+    let Some((module_id, ui_files, asked)) = find(uis, request.uri()) else {
+        return error(StatusCode::NOT_FOUND);
+    };
+    match asked {
+        Asked::Page => {
+            let page = page(&module_id, ui_files.package_sha256());
+            answer(HTML, &page_policy(&module_id), page.into_bytes())
+        }
+        Asked::PageScript => match page_script() {
+            Some(script) => answer(JAVASCRIPT, NOT_A_PAGE, script),
+            None => {
+                tracing::error!("the app has no script for the page of a module");
+                error(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        },
+        Asked::File(name) => match ui_files.read(&name) {
+            Ok(Some(bytes)) => answer(content_type(&name), NOT_A_PAGE, bytes),
+            Ok(None) => error(StatusCode::NOT_FOUND),
+            Err(err) => {
+                tracing::warn!(%module_id, name, %err, "cannot read a file of the UI of a module");
+                error(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        },
+    }
+}
+
+enum Asked {
+    Page,
+    PageScript,
+    File(String),
+}
+
+/// The module that the URL is about and what it asks of it, or `None` for a URL that has nothing.
+fn find(uis: &ModuleUis, uri: &Uri) -> Option<(ModuleId, Arc<UiFiles>, Asked)> {
+    if uri.host() != Some(HOST) {
+        return None;
+    }
+    let (module_id, rest) = uri.path().strip_prefix('/')?.split_once('/')?;
+    let module_id: ModuleId = module_id.parse().ok()?;
+    let ui_files = uis.get(&module_id)?;
+    let asked = match rest {
+        "" => Asked::Page,
+        PAGE_SCRIPT => Asked::PageScript,
+        _ => {
+            let (sha256, name) = rest.split_once('/')?;
+            if sha256 != ui_files.package_sha256() {
+                return None;
+            }
+            Asked::File(percent_decode_str(name).decode_utf8().ok()?.into_owned())
+        }
+    };
+    Some((module_id, ui_files, asked))
+}
+
+/// The script of the page mounts the module in `#module`. Its colors are those of the window
+/// around it.
+fn page(module_id: &ModuleId, package_sha256: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>{module_id}</title>
+<style>
+html, body, #module {{ height: 100% }}
+body {{ margin: 0; color: #e1ebef; font: 14px system-ui, sans-serif }}
+</style>
+</head>
+<body>
+<div id="module"></div>
+<script src="{PAGE_SCRIPT}" data-module="{module_id}" data-entry="{package_sha256}/{ENTRY}"></script>
+</body>
+</html>
+"#
+    )
+}
+
+/// What the page of a module may do. `'self'` means nothing to a page without an origin, so the
+/// sources are spelled out.
+fn page_policy(module_id: &ModuleId) -> String {
+    let own = format!("{ORIGIN}/{module_id}/");
+    [
+        "default-src 'none'",
+        &format!("script-src {own}"),
+        &format!("style-src {own} 'unsafe-inline'"),
+        &format!("img-src {own} data: blob:"),
+        &format!("font-src {own} data:"),
+        &format!("connect-src {own}"),
+        "worker-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "sandbox allow-scripts allow-forms",
+    ]
+    .join("; ")
+}
+
+/// By the extension of the name. Without a type the webview takes no script and no stylesheet.
+fn content_type(name: &str) -> &'static str {
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    match extension.unwrap_or_default().to_ascii_lowercase().as_str() {
+        "js" | "mjs" => JAVASCRIPT,
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "html" => HTML,
+        "txt" => "text/plain; charset=utf-8",
+        "svg" => "image/svg+xml; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn answer(content_type: &str, policy: &str, body: Vec<u8>) -> Response<Vec<u8>> {
+    Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_SECURITY_POLICY, policy)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "no-store")
+        // The page of a module has no origin that this could name.
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(body)
+        .expect("a policy is made of a module id and fixed text")
+}
+
+/// An empty page. Without a type WebKitGTK shows none, and then the frame doesn't load at all.
+fn error(status: StatusCode) -> Response<Vec<u8>> {
+    let mut response = answer(HTML, NOT_A_PAGE, Vec::new());
+    *response.status_mut() = status;
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::test_package::*;
+    use crate::{Package, UnpackCache};
+
+    const MODULE: &str = "com.alice.jingles";
+
+    struct Test {
+        directory: tempfile::TempDir,
+        uis: ModuleUis,
+        sha256: String,
+    }
+
+    impl Test {
+        fn new(entries: &[TestEntry]) -> Self {
+            let mut test = Test {
+                directory: tempfile::tempdir().unwrap(),
+                uis: ModuleUis::default(),
+                sha256: String::new(),
+            };
+            test.allow(entries);
+            test
+        }
+
+        fn allow(&mut self, entries: &[TestEntry]) {
+            let package = Package::from_bytes(package(entries)).unwrap();
+            let folder = UnpackCache::new(self.directory.path().join("cache"))
+                .unpack(&package)
+                .unwrap();
+            self.sha256 = package.sha256().to_owned();
+            self.uis
+                .allow(package.manifest().id.clone(), package.ui_files(&folder));
+        }
+
+        fn get(&self, uri: &str) -> Response<Vec<u8>> {
+            self.request(Method::GET, uri)
+        }
+
+        fn request(&self, method: Method, uri: &str) -> Response<Vec<u8>> {
+            let request = Request::builder().method(method).uri(uri);
+            respond(
+                &self.uis,
+                || Some(b"the script".to_vec()),
+                &request.body(b"overwritten".to_vec()).unwrap(),
+            )
+        }
+
+        fn get_file(&self, name: &str) -> Response<Vec<u8>> {
+            self.get(&format!(
+                "streamline-module://localhost/{MODULE}/{}/{name}",
+                self.sha256
+            ))
+        }
+    }
+
+    fn header<'a>(response: &'a Response<Vec<u8>>, name: &str) -> &'a str {
+        let value = response.headers().get(name);
+        value.map_or("", |value| value.to_str().unwrap())
+    }
+
+    /// The directives of the Content-Security-Policy, by name.
+    fn policy(response: &Response<Vec<u8>>) -> HashMap<&str, &str> {
+        let policy = header(response, "content-security-policy").split("; ");
+        policy
+            .map(|directive| directive.split_once(' ').unwrap_or((directive, "")))
+            .collect()
+    }
+
+    #[test]
+    fn a_frame_gets_the_page_of_the_host_and_its_script() {
+        let test = Test::new(&window_module());
+
+        let page = test.get("streamline-module://localhost/com.alice.jingles/");
+        let script = test.get("streamline-module://localhost/com.alice.jingles/page.js");
+
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(header(&page, "content-type"), "text/html; charset=utf-8");
+        let html = String::from_utf8(page.into_body()).unwrap();
+        assert!(html.contains(r#"src="page.js""#), "{html}");
+        let entry = format!(r#"data-entry="{}/index.js""#, test.sha256);
+        assert!(html.contains(&entry), "{html}");
+        assert_eq!(script.status(), StatusCode::OK);
+        assert_eq!(
+            header(&script, "content-type"),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(script.body(), b"the script");
+    }
+
+    #[test]
+    fn a_file_of_the_module_comes_with_the_type_its_name_stands_for() {
+        let types = [
+            ("index.js", "text/javascript; charset=utf-8"),
+            ("chunks/a.mjs", "text/javascript; charset=utf-8"),
+            ("style.css", "text/css; charset=utf-8"),
+            ("data.json", "application/json; charset=utf-8"),
+            ("index.js.map", "application/json; charset=utf-8"),
+            ("template.html", "text/html; charset=utf-8"),
+            ("LICENSE.txt", "text/plain; charset=utf-8"),
+            ("icon.svg", "image/svg+xml; charset=utf-8"),
+            ("cover.png", "image/png"),
+            ("cover.jpg", "image/jpeg"),
+            ("cover.JPEG", "image/jpeg"),
+            ("cover.gif", "image/gif"),
+            ("cover.webp", "image/webp"),
+            ("cover.avif", "image/avif"),
+            ("font.woff", "font/woff"),
+            ("font.woff2", "font/woff2"),
+            ("font.ttf", "font/ttf"),
+            ("font.otf", "font/otf"),
+            ("more.wasm", "application/wasm"),
+            ("LICENSE", "application/octet-stream"),
+            ("evil.exe", "application/octet-stream"),
+            ("html", "application/octet-stream"),
+        ];
+        let mut entries = vec![
+            file("manifest.toml", WINDOW_MANIFEST),
+            file("logic.wasm", "the logic"),
+        ];
+        entries.extend(types.map(|(name, _)| file(format!("ui/{name}"), name)));
+        let test = Test::new(&entries);
+
+        for (name, content_type) in types {
+            let response = test.get_file(name);
+
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            assert_eq!(response.body(), name.as_bytes());
+            assert_eq!(header(&response, "content-type"), content_type, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_space_or_a_percent_sign_comes_in_the_way_a_url_has_it() {
+        let test = Test::new(&window_module_with(file("ui/50% off.txt", "cheap")));
+
+        assert_eq!(test.get_file("50%25%20off.txt").body(), b"cheap");
+        assert_eq!(
+            test.get_file("50%2525%2520off.txt").status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn a_query_changes_nothing() {
+        let test = Test::new(&window_module());
+
+        assert_eq!(test.get_file("index.js?v=2").body(), b"the window");
+    }
+
+    #[test]
+    fn no_path_leads_out_of_the_ui_of_the_module() {
+        let test = Test::new(&window_module());
+        fs::write(test.directory.path().join("secret.txt"), "secret").unwrap();
+        let absolute = test.directory.path().join("secret.txt");
+        let absolute = absolute.to_str().unwrap();
+
+        for name in [
+            "../manifest.toml",
+            "../logic.wasm",
+            "%2e%2e/logic.wasm",
+            "..%2flogic.wasm",
+            "%2e%2e%2flogic.wasm",
+            "%252e%252e%252flogic.wasm",
+            r"..%5clogic.wasm",
+            "assets/../../logic.wasm",
+            "../../../secret.txt",
+            "..%2f..%2f..%2fsecret.txt",
+            absolute,
+            &absolute.replace('/', "%2f"),
+            "%2fetc%2fpasswd",
+            "C:%5cWindows%5cwin.ini",
+            "file:%2f%2f%2fetc%2fpasswd",
+            "index.js%00.svg",
+            "index.js%00",
+            "%ff",
+            "INDEX.js",
+            "index.js%2f",
+            "index.js.",
+            "index.js%20",
+            "index.js::$DATA",
+            "assets",
+            "assets/",
+            "",
+            "missing.js",
+        ] {
+            let response = test.get_file(name);
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{name:?}");
+            assert!(response.body().is_empty(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_module_that_is_allowed_has_a_ui() {
+        let test = Test::new(&window_module());
+        let sha256 = &test.sha256;
+
+        for path in [
+            "",
+            "com.alice.jingles",
+            "com.alice.other/",
+            "com.alice.other/page.js",
+            "COM.ALICE.JINGLES/",
+            "com.alice.jingles%2f",
+            "%63om.alice.jingles/",
+            "../com.alice.jingles/",
+            "/com.alice.jingles/",
+            &format!("com.alice.other/{sha256}/index.js"),
+            &format!("com.alice.jingles/{}/index.js", "0".repeat(64)),
+            &format!("com.alice.jingles/{}/index.js", sha256.to_uppercase()),
+            &format!("com.alice.jingles/{sha256}"),
+            "com.alice.jingles/index.js",
+        ] {
+            let response = test.get(&format!("streamline-module://localhost/{path}"));
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path:?}");
+            assert!(response.body().is_empty(), "{path:?}");
+        }
+        let elsewhere = test.get("streamline-module://example.com/com.alice.jingles/");
+        assert_eq!(elsewhere.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn a_module_that_is_revoked_has_no_ui_any_more() {
+        let test = Test::new(&window_module());
+
+        test.uis.revoke(&MODULE.parse().unwrap());
+
+        let page = test.get("streamline-module://localhost/com.alice.jingles/");
+        assert_eq!(page.status(), StatusCode::NOT_FOUND);
+        assert_eq!(test.get_file("index.js").status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The page names the files of one version, so a frame never mixes two.
+    #[test]
+    fn another_version_has_other_urls_and_takes_the_place_of_the_one_before() {
+        let mut test = Test::new(&window_module());
+        let before = test.sha256.clone();
+
+        test.allow(&window_module_with(file("ui/index.js", "a newer window")));
+
+        assert_ne!(test.sha256, before);
+        assert_eq!(test.get_file("index.js").body(), b"a newer window");
+        let old = format!("streamline-module://localhost/{MODULE}/{before}/index.js");
+        assert_eq!(test.get(&old).status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn a_file_that_someone_changed_is_not_served() {
+        let test = Test::new(&window_module());
+        let folder = test.directory.path().join("cache").join(&test.sha256);
+        fs::write(folder.join("ui/index.js"), "changed!!!").unwrap();
+
+        let response = test.get_file("index.js");
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(response.body().is_empty());
+    }
+
+    /// WebKitGTK tells the frame nothing of an answer without a type.
+    #[test]
+    fn an_error_is_an_empty_page_so_the_frame_hears_of_it() {
+        let test = Test::new(&window_module());
+
+        let missing = test.get("streamline-module://localhost/com.alice.other/");
+
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(header(&missing, "content-type"), HTML);
+    }
+
+    #[test]
+    fn a_page_without_its_script_is_an_error_of_the_app() {
+        let test = Test::new(&window_module());
+        let request = Request::get("streamline-module://localhost/com.alice.jingles/page.js");
+
+        let response = respond(&test.uis, || None, &request.body(Vec::new()).unwrap());
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn it_only_reads() {
+        let test = Test::new(&window_module());
+
+        for method in [Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS] {
+            let uri = "streamline-module://localhost/com.alice.jingles/";
+            let response = test.request(method.clone(), uri);
+
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(header(&response, "allow"), "GET", "{method}");
+        }
+    }
+
+    #[test]
+    fn every_answer_keeps_its_type_stays_out_of_caches_and_says_who_may_read_it() {
+        let test = Test::new(&window_module());
+
+        for response in [
+            test.get("streamline-module://localhost/com.alice.jingles/"),
+            test.get("streamline-module://localhost/com.alice.jingles/page.js"),
+            test.get_file("index.js"),
+            test.get_file("missing.js"),
+        ] {
+            assert_eq!(header(&response, "x-content-type-options"), "nosniff");
+            assert_eq!(header(&response, "cache-control"), "no-store");
+            // The page has no origin that a header could name.
+            assert_eq!(header(&response, "access-control-allow-origin"), "*");
+        }
+    }
+
+    #[test]
+    fn the_page_may_load_the_files_of_its_own_module_and_nothing_else() {
+        let test = Test::new(&window_module());
+        let own = format!("{ORIGIN}/{MODULE}/");
+
+        let page = test.get("streamline-module://localhost/com.alice.jingles/");
+
+        let own_and = |more: &str| format!("{own}{more}");
+        let expected = [
+            ("default-src", "'none'".to_owned()),
+            ("script-src", own_and("")),
+            ("style-src", own_and(" 'unsafe-inline'")),
+            ("img-src", own_and(" data: blob:")),
+            ("font-src", own_and(" data:")),
+            ("connect-src", own_and("")),
+            ("worker-src", "'none'".to_owned()),
+            ("base-uri", "'none'".to_owned()),
+            ("form-action", "'none'".to_owned()),
+            ("sandbox", "allow-scripts allow-forms".to_owned()),
+        ];
+        let policy = policy(&page);
+        assert_eq!(policy.len(), expected.len(), "{policy:?}");
+        for (directive, sources) in expected {
+            assert_eq!(policy[directive], sources, "{directive}");
+        }
+    }
+
+    /// The webview would run the scripts in an SVG or HTML file of the module that it opens as a page,
+    /// and in the main window that page could call the commands of the app.
+    #[test]
+    fn no_other_answer_can_be_a_page_that_runs_a_script() {
+        let mut entries = window_module();
+        entries.push(file("ui/evil.html", "<script src=index.js></script>"));
+        let test = Test::new(&entries);
+
+        for response in [
+            test.get("streamline-module://localhost/com.alice.jingles/page.js"),
+            test.get_file("assets/icon.svg"),
+            test.get_file("evil.html"),
+            test.get_file("missing.html"),
+        ] {
+            let policy = policy(&response);
+            assert_eq!(policy["default-src"], "'none'");
+            assert_eq!(policy["sandbox"], "");
+            assert_eq!(policy.len(), 2, "{policy:?}");
+        }
+    }
+}

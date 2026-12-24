@@ -26,7 +26,7 @@ export function encodersHost(store: HostStore): EncodersHost {
 		list: () => commands.encoderList(),
 		save: (encoder) => commands.encoderSave(encoder),
 		remove: (encoderId) => commands.encoderDelete(encoderId),
-		start: (config) => commands.encoderStart(config),
+		start: (config, password) => commands.encoderStart(config, password ?? null),
 		stop: (encoderId) => commands.encoderStop(encoderId),
 		storePassword: (passwordRef, password) => commands.secretStore(passwordRef, password),
 		chooseFallback: (fallback) => commands.secretChooseFallback(fallback),

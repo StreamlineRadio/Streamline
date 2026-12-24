@@ -16,8 +16,9 @@ use specta_typescript::Number;
 use streamline_audio::tap::TapReader;
 use streamline_audio::{BLOCK_FRAMES, CHANNELS};
 use streamline_core::health::{EncoderCounters, Health};
+use streamline_core::logging;
 use streamline_core::onair::OnAir;
-use streamline_core::secrets::{Secrets, validate_ref};
+use streamline_core::secrets::{Secrets, validate_password, validate_ref};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::encoder_configs::EncoderConfig;
@@ -28,6 +29,7 @@ use streamline_encode::{
 use streamline_stream::{IcecastConfig, StreamError, StreamState, stream_with_reconnect};
 use tauri::{AppHandle, Manager, Runtime, State};
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -87,6 +89,9 @@ pub enum EncoderError {
     NoEngine,
     /// The app is quitting.
     Quitting,
+    /// No password is stored for the stream, or the entered one is empty or too long. Ask the user
+    /// for one, and start with it.
+    NoPassword,
     /// `max` encoders already run, and the config starts another.
     TooMany {
         max: u32,
@@ -164,7 +169,7 @@ pub enum EncoderRunState {
     Reconnecting,
     /// Stopped by an error that a retry can't fix.
     Failed,
-    /// Stopped by the user.
+    /// Stopped by the user, or not started because there is no password for the stream.
     Stopped,
 }
 
@@ -182,7 +187,7 @@ pub enum EncoderFailure {
     Certificate,
     Tls,
     Protocol,
-    /// No password is stored for the stream.
+    /// No password is stored for the stream, and none was entered.
     NoPassword,
     /// The MP3 encoder failed.
     Codec,
@@ -267,15 +272,28 @@ fn status_schema() -> InterfaceSchema {
 }
 
 /// Starts the stream of `config`, in place of a running one with the same encoder id. A stream
-/// that the server refuses for good (a wrong password, a forbidden source, no such mount), or
-/// that has no stored password, stops its encoder and is gone.
+/// that the server refuses for good (a wrong password, a forbidden source, no such mount) stops
+/// its encoder and is gone.
+///
+/// `password` is one the user entered for this run. It is never stored: a reconnect and a restart
+/// of the running encoder use it again, and it is gone when the encoder stops. Without it the
+/// stream reads the stored one. When there is none either, the encoder stops and the answer is
+/// `noPassword`: ask the user, and start with what they enter.
 #[tauri::command]
 pub async fn encoder_start(
     encoders: State<'_, Arc<Encoders>>,
     config: StreamConfig,
+    password: Option<String>,
 ) -> Result<(), EncoderError> {
     let encoders = Arc::clone(&encoders);
-    blocking(move || encoders.start(config)).await
+    let entered_password = password.map(SecretString::from);
+    let no_password = blocking(move || encoders.start(config, entered_password)).await?;
+    // The sender goes without a word once the stream has a password, or when the encoder is stopped
+    // while the keychain waits on its unlock prompt.
+    match no_password.await {
+        Ok(()) => Err(EncoderError::NoPassword),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Stops the stream and the encoder. An id that isn't running is left alone.
@@ -311,6 +329,16 @@ pub struct Encoders {
 struct CurrentRun {
     run: u64,
     status: EncoderStatusView,
+    /// For a restart, which finds no stored one.
+    entered_password: Option<SecretString>,
+}
+
+/// Where a stream gets its password, next to the stored one.
+struct EnteredPassword {
+    /// For this start. The stored one isn't read then, so a locked keychain shows no prompt.
+    now: Option<SecretString>,
+    /// For the run this one replaces. It goes on when none is stored.
+    before: Option<SecretString>,
 }
 
 #[derive(Default)]
@@ -373,28 +401,43 @@ impl Encoders {
         self.slow_sink.clone()
     }
 
-    pub fn start(self: &Arc<Self>, config: StreamConfig) -> Result<(), EncoderError> {
+    /// The receiver gets a message when there is no password for the stream, once the encoder has
+    /// stopped.
+    pub fn start(
+        self: &Arc<Self>,
+        config: StreamConfig,
+        entered_password: Option<SecretString>,
+    ) -> Result<oneshot::Receiver<()>, EncoderError> {
         check(&config)?;
+        if let Some(password) = &entered_password {
+            validate_password(password).map_err(|_| EncoderError::NoPassword)?;
+            logging::register_secret(password);
+        }
         let format = PcmFormat {
             sample_rate: config.sample_rate,
             channels: usize::from(config.channels),
         };
         let codec =
             Mp3Codec::new(config.bitrate_kbps, BitrateMode::Constant, format).map_err(failed)?;
-        self.start_with(config, Box::new(codec))
+        self.start_with(config, entered_password, Box::new(codec))
     }
 
     fn start_with(
         self: &Arc<Self>,
         config: StreamConfig,
+        entered_password: Option<SecretString>,
         codec: Box<dyn Codec>,
-    ) -> Result<(), EncoderError> {
+    ) -> Result<oneshot::Receiver<()>, EncoderError> {
         let audio_engine = self.audio_engine.as_ref().ok_or(EncoderError::NoEngine)?;
         let mut running = self.lock();
         if running.quitting {
             return Err(EncoderError::Quitting);
         }
         let encoder_id = config.encoder_id.clone();
+        let password = EnteredPassword {
+            now: entered_password,
+            before: self.entered_password(&encoder_id),
+        };
         if let Some(replaced) = self.take(&mut running, &encoder_id) {
             self.retire(&encoder_id, replaced);
         } else if running.encoders.len() >= MAX_ENCODERS as usize {
@@ -430,11 +473,17 @@ impl Encoders {
         let status = EncoderStatusView::starting(bitrate_kbps);
         self.forget(&encoder_id);
         self.publish_status(&encoder_id, None, &status);
-        lock(&self.runs).insert(encoder_id.clone(), CurrentRun { run, status });
+        let current = CurrentRun {
+            run,
+            status,
+            entered_password: password.now.clone().or_else(|| password.before.clone()),
+        };
+        lock(&self.runs).insert(encoder_id.clone(), current);
         let pump = self.runtime.spawn(pump(tap, pcm, tap_dropped_blocks));
-        let stream = self
-            .runtime
-            .spawn(Arc::clone(self).stream(config, run, bytes));
+        let (no_password, receiver) = oneshot::channel();
+        let stream =
+            self.runtime
+                .spawn(Arc::clone(self).stream(config, run, bytes, password, no_password));
         running.encoders.insert(
             encoder_id.clone(),
             RunningEncoder {
@@ -445,7 +494,7 @@ impl Encoders {
             },
         );
         tracing::info!(encoder_id, "encoder started");
-        Ok(())
+        Ok(receiver)
     }
 
     /// Removes the tap of the run it stops, so a start of the same id that comes in between
@@ -476,15 +525,27 @@ impl Encoders {
         }
     }
 
-    /// Stops the encoder of a stream that ended, unless a newer one took its id since.
-    fn stop_run(&self, encoder_id: &str, run: u64) {
+    /// Stops the encoder of a stream that ended, unless a newer one took its id since. Returns
+    /// whether it did.
+    fn stop_run(&self, encoder_id: &str, run: u64) -> bool {
         let mut running = self.lock();
         if is_current(&running, encoder_id, run)
             && let Some(stopped) = self.take(&mut running, encoder_id)
         {
             drop(running);
             self.retire(encoder_id, stopped);
+            return true;
         }
+        false
+    }
+
+    /// The password the user entered for the run of `encoder_id`, unless that failed: the server may
+    /// have refused it.
+    fn entered_password(&self, encoder_id: &str) -> Option<SecretString> {
+        lock(&self.runs)
+            .get(encoder_id)
+            .filter(|current| current.status.state != EncoderRunState::Failed)
+            .and_then(|current| current.entered_password.clone())
     }
 
     /// Takes the encoder out of the running ones, which takes it off air and shows it stopped,
@@ -562,29 +623,54 @@ impl Encoders {
         tracing::info!(encoder_id, "encoder stopped");
     }
 
-    async fn stream(self: Arc<Self>, config: StreamConfig, run: u64, mut bytes: ByteReader) {
+    async fn stream(
+        self: Arc<Self>,
+        config: StreamConfig,
+        run: u64,
+        mut bytes: ByteReader,
+        entered_password: EnteredPassword,
+        no_password: oneshot::Sender<()>,
+    ) {
         let encoder_id = config.encoder_id.clone();
-        let failure = match self.password(&config.password_ref).await {
-            Some(password) => {
-                let icecast_config = icecast_config(&config, password);
-                self.stream_until_refused(&encoder_id, run, icecast_config, &mut bytes)
-                    .await
-            }
-            None => {
-                self.report(&encoder_id, run, |view| {
-                    view.fail(EncoderFailure::NoPassword);
-                });
-                "no password is stored for the stream".to_owned()
-            }
+        let password = match entered_password.now {
+            Some(password) => Some(password),
+            None => self
+                .stored_password(&config.password_ref)
+                .await
+                .or(entered_password.before),
         };
-        tracing::error!(encoder_id, %failure, "the stream ended, so its encoder stops");
         let encoders = Arc::clone(&self);
+        let Some(password) = password else {
+            tracing::info!(
+                encoder_id,
+                "there is no password for the stream, so its encoder stops"
+            );
+            self.report(&encoder_id, run, |view| {
+                view.last_error = Some(EncoderFailure::NoPassword);
+            });
+            self.runtime.spawn_blocking(move || {
+                if encoders.stop_run(&encoder_id, run) {
+                    let _ = no_password.send(());
+                }
+            });
+            return;
+        };
+        drop(no_password);
+        let failure = self
+            .stream_until_refused(
+                &encoder_id,
+                run,
+                icecast_config(&config, password),
+                &mut bytes,
+            )
+            .await;
+        tracing::error!(encoder_id, %failure, "the stream ended, so its encoder stops");
         self.runtime
             .spawn_blocking(move || encoders.stop_run(&encoder_id, run));
     }
 
     /// The keychain may wait on its unlock prompt.
-    async fn password(&self, password_ref: &str) -> Option<SecretString> {
+    async fn stored_password(&self, password_ref: &str) -> Option<SecretString> {
         let secrets = Arc::clone(&self.secrets);
         let password_ref = password_ref.to_owned();
         tokio::task::spawn_blocking(move || secrets.resolve(&password_ref))
@@ -833,11 +919,16 @@ pub(crate) mod tests {
     use streamline_core::store::{Store, StoreMessage, Subscription};
     use streamline_db::Writer;
     use streamline_encode::CodecError;
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
+    use tauri::webview::InvokeRequest;
     use tempfile::TempDir;
 
     use super::*;
 
     pub(crate) const PASSWORD_REF: &str = "encoder:main";
+    /// The user `source` with the password `hackme`.
+    const HACKME_HEADER: &str = "Authorization: Basic c291cmNlOmhhY2ttZQ==\r\n";
 
     /// A keychain that is always locked, so a stored password stays in memory.
     struct LockedKeychain;
@@ -848,6 +939,24 @@ pub(crate) mod tests {
         }
 
         fn get(&self, _secret_ref: &str) -> Result<SecretString, KeychainError> {
+            Err(KeychainError::Locked)
+        }
+
+        fn delete(&self, _secret_ref: &str) -> Result<(), KeychainError> {
+            Ok(())
+        }
+    }
+
+    /// A keychain that shows its unlock prompt until the test drops the sender.
+    struct PromptingKeychain(Mutex<mpsc::Receiver<()>>);
+
+    impl Keychain for PromptingKeychain {
+        fn set(&self, _secret_ref: &str, _password: &SecretString) -> Result<(), KeychainError> {
+            Err(KeychainError::Locked)
+        }
+
+        fn get(&self, _secret_ref: &str) -> Result<SecretString, KeychainError> {
+            let _ = lock(&self.0).recv();
             Err(KeychainError::Locked)
         }
 
@@ -872,12 +981,16 @@ pub(crate) mod tests {
     }
 
     fn host_with(with_engine: bool) -> Host {
+        host_with_keychain(with_engine, Box::new(LockedKeychain))
+    }
+
+    fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Host {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("streamline.db");
         let db_writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
         let secrets = Arc::new(
             Secrets::open(
-                Box::new(LockedKeychain),
+                keychain,
                 Arc::clone(&db_writer),
                 streamline_db::open(&db_path).unwrap(),
             )
@@ -931,8 +1044,54 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn start(&self, config: StreamConfig) -> Result<(), EncoderError> {
+            self.begin(config, None).map(drop)
+        }
+
+        /// What `encoder_start` does before it waits for the stream to have its password.
+        fn begin(
+            &self,
+            config: StreamConfig,
+            entered_password: Option<&str>,
+        ) -> Result<oneshot::Receiver<()>, EncoderError> {
             let _entered = self.runtime.enter();
-            self.encoders.start(config)
+            self.encoders
+                .start(config, entered_password.map(SecretString::from))
+        }
+
+        /// Starts the encoder as the webview does, and gives its answer.
+        fn start_and_wait(
+            &self,
+            config: StreamConfig,
+            entered_password: Option<&str>,
+        ) -> Result<Value, Value> {
+            self.invoke(
+                "encoder_start",
+                json!({ "config": config, "password": entered_password }),
+            )
+        }
+
+        fn invoke(&self, command: &str, args: Value) -> Result<Value, Value> {
+            let app = mock_builder()
+                .manage(Arc::clone(&self.encoders))
+                .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
+                .build(mock_context(tauri::test::noop_assets()))
+                .expect("mock app builds");
+            let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .expect("mock webview builds");
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: command.into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: crate::ipc::WEBVIEW_ORIGIN.parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .map(|body| body.deserialize::<Value>().unwrap())
         }
 
         fn tap_ids(&self) -> Vec<u64> {
@@ -1033,9 +1192,14 @@ pub(crate) mod tests {
     }
 
     /// Answers the first source with `first` and hangs up on it, and every later one with `later`.
-    fn fake_icecast_that_hangs_up(first: &'static str, later: &'static str) -> u16 {
+    /// It hands over the request head of each.
+    fn fake_icecast_that_hangs_up(
+        first: &'static str,
+        later: &'static str,
+    ) -> (u16, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (heads, received) = mpsc::channel();
         thread::spawn(move || {
             for (attempt, connection) in listener.incoming().enumerate() {
                 let Ok(connection) = connection else { return };
@@ -1051,9 +1215,10 @@ pub(crate) mod tests {
                 }
                 let status_line = if attempt == 0 { first } else { later };
                 let _ = write!(reader.get_mut(), "{status_line}\r\n\r\n");
+                let _ = heads.send(head);
             }
         });
-        port
+        (port, received)
     }
 
     fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
@@ -1223,11 +1388,7 @@ pub(crate) mod tests {
             "{}",
             source.head
         );
-        assert!(
-            source
-                .head
-                .contains("Authorization: Basic c291cmNlOmhhY2ttZQ==\r\n")
-        );
+        assert!(source.head.contains(HACKME_HEADER));
         assert!(source.head.contains("ice-name: Test FM\r\n"));
         assert!(
             source.head.contains(
@@ -1363,7 +1524,7 @@ pub(crate) mod tests {
         {
             let _entered = host.runtime.enter();
             host.encoders
-                .start_with(config(port, "/live"), Box::new(FailingCodec))
+                .start_with(config(port, "/live"), None, Box::new(FailingCodec))
                 .unwrap();
         }
 
@@ -1413,16 +1574,126 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn without_a_stored_password_the_encoder_stops() {
+    fn without_a_stored_password_a_start_asks_for_it_and_the_encoder_is_stopped() {
         let host = host();
-        let (port, _sources) = fake_icecast("HTTP/1.1 100 Continue");
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
 
-        host.start(config(port, "/live")).unwrap();
+        let answer = host.start_and_wait(config(port, "/live"), None);
 
-        wait_until("the encoder to stop", || !host.encoders.is_running("main"));
+        assert_eq!(answer, Err(json!({"kind": "noPassword"})));
+        assert!(!host.encoders.is_running("main"));
         let status = status(&host.store, "main");
-        assert_eq!(status["state"], "failed");
+        assert_eq!(status["state"], "stopped");
         assert_eq!(status["lastError"], "noPassword");
+        assert!(sources.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn an_entered_password_is_for_one_run_and_is_neither_stored_nor_shown() {
+        let host = host();
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+
+        let answer = host.start_and_wait(config(port, "/live"), Some("hackme"));
+        let source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        wait_until("on air", || host.on_air.is_on_air());
+
+        assert_eq!(answer, Ok(Value::Null));
+        assert!(source.head.contains(HACKME_HEADER), "{}", source.head);
+        assert!(host.secrets.resolve(PASSWORD_REF).is_none());
+        assert!(!format!("{:?}", snapshot(&host.store)).contains("hackme"));
+
+        host.encoders.stop("main");
+
+        assert_eq!(
+            host.start_and_wait(config(port, "/live"), None),
+            Err(json!({"kind": "noPassword"}))
+        );
+    }
+
+    #[test]
+    fn an_entered_password_goes_before_a_stored_one() {
+        let host = host();
+        host.store_password("hackme-stored");
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+
+        host.begin(config(port, "/live"), Some("hackme")).unwrap();
+
+        let source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        assert!(source.head.contains(HACKME_HEADER), "{}", source.head);
+    }
+
+    #[test]
+    fn a_reconnect_uses_the_entered_password_again() {
+        let host = host();
+        let (port, heads) =
+            fake_icecast_that_hangs_up("HTTP/1.1 100 Continue", "HTTP/1.1 100 Continue");
+
+        host.begin(config(port, "/live"), Some("hackme")).unwrap();
+
+        for attempt in ["the first connection", "the reconnect"] {
+            let head = heads.recv_timeout(SOURCE_TIMEOUT).unwrap();
+            assert!(head.contains(HACKME_HEADER), "{attempt}: {head}");
+        }
+    }
+
+    #[test]
+    fn a_restart_goes_on_with_the_entered_password_until_one_is_stored() {
+        let host = host();
+        let head_of_a_start = |entered_password| {
+            let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+            host.begin(config(port, "/live"), entered_password).unwrap();
+            sources.recv_timeout(SOURCE_TIMEOUT).unwrap().head
+        };
+        head_of_a_start(Some("hackme"));
+
+        for restart in ["the first restart", "the second restart"] {
+            let head = head_of_a_start(None);
+            assert!(head.contains(HACKME_HEADER), "{restart}: {head}");
+        }
+        host.store_password("hackme-stored");
+
+        assert!(!head_of_a_start(None).contains(HACKME_HEADER));
+    }
+
+    #[test]
+    fn an_entered_password_that_the_server_refused_is_asked_for_again() {
+        let host = host();
+        let (port, _sources) = fake_icecast("HTTP/1.1 401 Unauthorized");
+        host.begin(config(port, "/live"), Some("wrong")).unwrap();
+        wait_until("the refusal", || {
+            status(&host.store, "main")["state"] == "failed"
+        });
+
+        let answer = host.start_and_wait(config(port, "/live"), None);
+
+        assert_eq!(answer, Err(json!({"kind": "noPassword"})));
+    }
+
+    #[test]
+    fn an_entered_password_that_can_not_be_used_starts_nothing() {
+        let host = host();
+
+        for entered_password in ["", &"h".repeat(1025)] {
+            let answer = host.start_and_wait(config(1, "/live"), Some(entered_password));
+
+            assert_eq!(answer, Err(json!({"kind": "noPassword"})));
+            assert_eq!(status(&host.store, "main"), Value::Null);
+        }
+    }
+
+    #[test]
+    fn a_stop_while_the_keychain_waits_on_the_user_asks_for_no_password() {
+        let (unlock, prompt) = mpsc::channel();
+        let host = host_with_keychain(true, Box::new(PromptingKeychain(Mutex::new(prompt))));
+        let no_password = host.begin(config(1, "/live"), None).unwrap();
+        assert_eq!(status(&host.store, "main")["state"], "connecting");
+
+        host.encoders.stop("main");
+        drop(unlock);
+
+        assert!(no_password.blocking_recv().is_err());
+        assert_eq!(status(&host.store, "main")["state"], "stopped");
+        assert_eq!(status(&host.store, "main")["lastError"], Value::Null);
     }
 
     /// The `streamline:encoder@1` state of an encoder, from a new subscriber's snapshot.
@@ -1430,12 +1701,16 @@ pub(crate) mod tests {
         snapshot_entry(store, encoder_id, STATUS_INTERFACE)
     }
 
-    fn snapshot_entry(store: &Store, instance: &str, interface: &str) -> Value {
+    fn snapshot(store: &Store) -> Option<StoreMessage> {
         let messages = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
             .block_on(store.subscribe(1).messages());
-        match messages.into_iter().next() {
+        messages.into_iter().next()
+    }
+
+    fn snapshot_entry(store: &Store, instance: &str, interface: &str) -> Value {
+        match snapshot(store) {
             Some(StoreMessage::Snapshot { entries, .. }) => entries
                 .into_iter()
                 .find(|entry| entry.instance == instance && entry.interface == interface)
@@ -1464,7 +1739,8 @@ pub(crate) mod tests {
     fn a_stream_that_was_live_says_so_when_it_finds_its_mount_taken_again() {
         let host = host();
         host.store_password("hackme");
-        let port = fake_icecast_that_hangs_up("HTTP/1.1 100 Continue", "HTTP/1.1 409 Conflict");
+        let (port, _heads) =
+            fake_icecast_that_hangs_up("HTTP/1.1 100 Continue", "HTTP/1.1 409 Conflict");
 
         host.start(config(port, "/live")).unwrap();
 
@@ -1714,14 +1990,14 @@ pub(crate) mod tests {
             ),
         );
         let _entered = host.runtime.enter();
-        encoders.start(config(port, "/live")).unwrap();
+        encoders.start(config(port, "/live"), None).unwrap();
 
         lifecycle.shutdown();
 
         assert!(!encoders.is_running("main"));
         assert_eq!(
-            encoders.start(config(port, "/live")),
-            Err(EncoderError::Quitting)
+            encoders.start(config(port, "/live"), None).err(),
+            Some(EncoderError::Quitting)
         );
         assert_eq!(
             encoders
@@ -1783,36 +2059,9 @@ pub(crate) mod tests {
 
     #[test]
     fn the_webview_starts_and_stops_a_stream_and_reads_why_it_was_refused() {
-        use tauri::ipc::{CallbackFn, InvokeBody};
-        use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
-        use tauri::webview::InvokeRequest;
-
         let host = host();
         host.store_password("hackme");
         let (port, _sources) = fake_icecast("HTTP/1.1 100 Continue");
-        let app = mock_builder()
-            .manage(Arc::clone(&host.encoders))
-            .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
-            .build(mock_context(tauri::test::noop_assets()))
-            .expect("mock app builds");
-        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
-            .build()
-            .expect("mock webview builds");
-        let invoke = |command: &str, args: Value| {
-            get_ipc_response(
-                &window,
-                InvokeRequest {
-                    cmd: command.into(),
-                    callback: CallbackFn(0),
-                    error: CallbackFn(1),
-                    url: crate::ipc::WEBVIEW_ORIGIN.parse().unwrap(),
-                    body: InvokeBody::Json(args),
-                    headers: Default::default(),
-                    invoke_key: INVOKE_KEY.to_string(),
-                },
-            )
-            .map(|body| body.deserialize::<Value>().unwrap())
-        };
         let mut config = json!({
             "encoderId": "main",
             "bitrateKbps": 128,
@@ -1826,11 +2075,11 @@ pub(crate) mod tests {
             "publicListing": false
         });
 
-        let refused = invoke("encoder_start", json!({ "config": config }));
+        let refused = host.invoke("encoder_start", json!({ "config": config }));
         config["mount"] = json!("/live");
-        let started = invoke("encoder_start", json!({ "config": config }));
+        let started = host.invoke("encoder_start", json!({ "config": config }));
         let running = host.encoders.is_running("main");
-        let stopped = invoke("encoder_stop", json!({ "encoderId": "main" }));
+        let stopped = host.invoke("encoder_stop", json!({ "encoderId": "main" }));
 
         assert_eq!(
             refused.unwrap_err(),

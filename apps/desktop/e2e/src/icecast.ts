@@ -78,6 +78,18 @@ export const mountIsLive = async (icecast: Icecast, mount: string): Promise<bool
 	return fromMount.split('</source>')[0].includes('<stream_start>');
 };
 
+/** Makes the server drop the source of `mount`, as when the connection is lost. */
+export const killSource = async (icecast: Icecast, mount: string): Promise<void> => {
+	const response = await fetch(
+		`http://${icecast.host}:${icecast.port}/admin/killsource?mount=${encodeURIComponent(mount)}`,
+		{
+			headers: { authorization: `Basic ${Buffer.from(ADMIN_CREDENTIALS).toString('base64')}` },
+			signal: AbortSignal.timeout(5_000)
+		}
+	);
+	if (!response.ok) throw new Error(`Icecast answered ${response.status} to killing ${mount}`);
+};
+
 /** Listens to a mount and counts what comes in. Icecast ends the listening when the source goes. */
 export class Listener {
 	readonly #abort = new AbortController();

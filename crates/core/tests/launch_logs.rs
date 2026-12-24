@@ -2,6 +2,7 @@
 //! is the only test in its binary: tracing caches which callsites are enabled, and tests that run
 //! beside this one make that racy.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -47,9 +48,9 @@ fn the_log_counts_the_arguments_and_never_shows_them() {
             "streamline://add-repo?key=hackme-in-a-link",
             "hackme-in-a-word",
         ]
-        .map(str::to_owned)
+        .map(OsString::from)
         .to_vec(),
-        working_dir: folder.path().to_string_lossy().into_owned(),
+        working_dir: folder.path().into(),
     });
 
     let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();

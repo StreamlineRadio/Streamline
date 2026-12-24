@@ -414,7 +414,18 @@ fn dev_inspect_hooks(
             None => dropped_files.set(paths),
         })),
         launch_requests: Some(Box::new(move || {
-            serde_json::to_value(launch_requests.pending()).unwrap_or(serde_json::Value::Null)
+            launch_requests
+                .pending()
+                .iter()
+                .map(|request| {
+                    let files: Vec<_> = request
+                        .files
+                        .iter()
+                        .map(|file| file.to_string_lossy())
+                        .collect();
+                    serde_json::json!({"files": files, "links": request.links})
+                })
+                .collect()
         })),
         ..streamline_dev_inspect::Hooks::default()
     }
@@ -580,6 +591,29 @@ mod tests {
         assert_eq!(
             hooks.launch_requests.unwrap()(),
             serde_json::json!([{"files": [], "links": ["streamline://add-repo?x=1"]}])
+        );
+    }
+
+    #[test]
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    fn dev_inspect_reports_a_waiting_file_whose_name_is_not_unicode() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsString::from_vec(b"caf\xe9.wav".to_vec());
+        std::fs::write(folder.path().join(&name), b"x").unwrap();
+        let launch_requests = Arc::new(LaunchRequests::default());
+        launch_requests.receive(&streamline_core::single_instance::Handover {
+            arguments: vec!["streamline".into(), name],
+            working_dir: folder.path().into(),
+        });
+        let hooks = dev_inspect_hooks(None, SlowSink::default(), dropped_files(), launch_requests);
+
+        let reported = hooks.launch_requests.unwrap()();
+
+        assert_eq!(
+            reported[0]["files"][0],
+            format!("{}/caf\u{fffd}.wav", folder.path().display())
         );
     }
 

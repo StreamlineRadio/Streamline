@@ -4,12 +4,11 @@
 //! module has checked them.
 
 use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
-
-use serde::Serialize;
 
 use crate::single_instance::Handover;
 
@@ -23,7 +22,7 @@ const MAX_PENDING: usize = 64;
 const MAX_WAITING: usize = 16;
 
 /// What one launch asked for. Never empty.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub files: Vec<PathBuf>,
     pub links: Vec<String>,
@@ -45,8 +44,8 @@ impl LaunchRequests {
         };
         let mut dropped = 0;
         for argument in handover.arguments.iter().skip(1) {
-            if is_link(argument) {
-                request.links.push(argument.clone());
+            if let Some(link) = argument.to_str().filter(|text| is_link(text)) {
+                request.links.push(link.to_owned());
             } else if let Some(file) = existing_file(argument, &handover.working_dir) {
                 request.files.push(file);
             } else {
@@ -164,7 +163,7 @@ fn is_link(argument: &str) -> bool {
         && !argument.chars().any(char::is_control)
 }
 
-fn existing_file(argument: &str, working_dir: &str) -> Option<PathBuf> {
+fn existing_file(argument: &OsStr, working_dir: &OsStr) -> Option<PathBuf> {
     let path = Path::new(argument);
     let resolved = if path.is_absolute() {
         path.to_owned()
@@ -186,8 +185,8 @@ mod tests {
         let mut all = vec!["/usr/bin/streamline"];
         all.extend(arguments);
         Handover {
-            arguments: all.into_iter().map(str::to_owned).collect(),
-            working_dir: working_dir.to_string_lossy().into_owned(),
+            arguments: all.into_iter().map(OsString::from).collect(),
+            working_dir: working_dir.as_os_str().to_owned(),
         }
     }
 
@@ -219,6 +218,37 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_name_that_is_not_unicode_is_kept_as_it_is() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let name = OsString::from_vec(b"caf\xe9 \xff.wav".to_vec());
+        let song = folder.path().join(&name);
+        fs::write(&song, b"x").unwrap();
+        let mut launch = handover(&[], folder.path());
+        launch.arguments.push(name);
+
+        let requests = received(&launch);
+
+        assert_eq!(requests[0].files, vec![song]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_argument_that_is_not_unicode_is_never_a_link() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let mut launch = handover(&[], folder.path());
+        launch
+            .arguments
+            .push(OsString::from_vec(b"streamline://add-repo?\xff".to_vec()));
+
+        assert_eq!(received(&launch), vec![]);
+    }
+
     #[test]
     fn an_absolute_path_to_an_existing_file_stays_as_it_is() {
         let folder = tempfile::tempdir().unwrap();
@@ -235,7 +265,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let program = file_in(folder.path(), "streamline");
         let mut launch = handover(&[], folder.path());
-        launch.arguments = vec![program.to_string_lossy().into_owned()];
+        launch.arguments = vec![program.into_os_string()];
 
         assert_eq!(received(&launch), vec![]);
     }
@@ -301,7 +331,7 @@ mod tests {
 
         for working_dir in ["", "relative/folder"] {
             let mut launch = handover(&["Cargo.toml"], folder.path());
-            launch.working_dir = working_dir.to_owned();
+            launch.working_dir = working_dir.into();
             assert_eq!(received(&launch), vec![], "{working_dir:?}");
         }
     }
@@ -362,12 +392,12 @@ mod tests {
         fn launch(name: &str) -> Handover {
             Handover {
                 arguments: vec!["streamline".into(), name.into()],
-                working_dir: String::new(),
+                working_dir: OsString::new(),
             }
         }
 
         fn name_of(handover: &Handover) -> String {
-            handover.arguments[1].clone()
+            handover.arguments[1].to_string_lossy().into_owned()
         }
 
         struct HangingCheck {

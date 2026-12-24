@@ -73,6 +73,7 @@ fn bring_to_front<R: Runtime>(app: &AppHandle<R>) {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -116,11 +117,8 @@ mod tests {
 
         fn second_launch(&self, arguments: &[&str]) -> Claim {
             let second_launch = Handover {
-                arguments: arguments
-                    .iter()
-                    .map(|argument| (*argument).to_owned())
-                    .collect(),
-                working_dir: self.folder.path().to_string_lossy().into_owned(),
+                arguments: arguments.iter().map(OsString::from).collect(),
+                working_dir: self.folder.path().into(),
             };
             single_instance::claim(self.folder.path(), &second_launch).unwrap()
         }

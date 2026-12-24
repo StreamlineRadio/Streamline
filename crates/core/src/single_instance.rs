@@ -10,6 +10,7 @@
 //! debug run with its own `STREAMLINE_DATA_DIR` would be turned away. And on Linux it lets a
 //! second app start when there is no D-Bus session bus.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -56,29 +57,25 @@ const REQUEST_WITHIN: Duration = if cfg!(test) {
     Duration::from_secs(2)
 };
 
-/// The longest request line. A command line is 2 MiB at most on Linux.
-const MAX_REQUEST_BYTES: usize = 4 << 20;
+/// The longest request line. A command line of 4 MiB is more than Linux gives a program, and
+/// JSON writes each of its bytes as up to 4 characters.
+const MAX_REQUEST_BYTES: usize = 16 << 20;
 const CONFIRMATION: &str = "ok";
 
 /// What a second launch hands over: its command line, with the program as the first item, and the
-/// folder it ran in.
+/// folder it ran in. They are the OS's own strings, raw bytes on Unix and UTF-16 on Windows, and
+/// cross as such: a file name that is not Unicode arrives as it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handover {
-    pub arguments: Vec<String>,
-    pub working_dir: String,
+    pub arguments: Vec<OsString>,
+    pub working_dir: OsString,
 }
 
 impl Handover {
-    /// This process's command line and folder. What is not valid Unicode has U+FFFD in its place.
     pub fn of_this_process() -> Self {
         Self {
-            arguments: std::env::args_os()
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .collect(),
-            working_dir: std::env::current_dir()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
+            arguments: std::env::args_os().collect(),
+            working_dir: std::env::current_dir().unwrap_or_default().into_os_string(),
         }
     }
 }
@@ -368,11 +365,8 @@ mod tests {
 
     fn handover(arguments: &[&str]) -> Handover {
         Handover {
-            arguments: arguments
-                .iter()
-                .map(|argument| (*argument).to_owned())
-                .collect(),
-            working_dir: "/home/dj".to_owned(),
+            arguments: arguments.iter().map(OsString::from).collect(),
+            working_dir: "/home/dj".into(),
         }
     }
 
@@ -682,6 +676,52 @@ mod tests {
             .mode();
 
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_line_that_is_not_unicode_arrives_as_it_was() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        let (received, record) = recorder();
+        instance.listen(record).unwrap();
+        let second_launch = Handover {
+            arguments: vec![
+                "streamline".into(),
+                OsString::from_vec(b"caf\xe9 \xff.wav".to_vec()),
+            ],
+            working_dir: OsString::from_vec(b"/home/dj/\xfe".to_vec()),
+        };
+
+        let claim = claim_within(folder.path(), &second_launch, LONG).unwrap();
+
+        assert!(matches!(claim, Claim::HandedOver));
+        assert_eq!(*received.lock().unwrap(), vec![second_launch]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_command_line_with_an_unpaired_surrogate_arrives_as_it_was() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        let (received, record) = recorder();
+        instance.listen(record).unwrap();
+        let second_launch = Handover {
+            arguments: vec![
+                "streamline".into(),
+                OsString::from_wide(&[0x0066, 0xD800, 0x002E, 0x0077]),
+            ],
+            working_dir: OsString::from_wide(&[0x0043, 0x003A, 0xDC00]),
+        };
+
+        let claim = claim_within(folder.path(), &second_launch, LONG).unwrap();
+
+        assert!(matches!(claim, Claim::HandedOver));
+        assert_eq!(*received.lock().unwrap(), vec![second_launch]);
     }
 
     #[test]

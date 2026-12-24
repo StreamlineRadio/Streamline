@@ -15,6 +15,7 @@
 	"quit_on_air_message": "You are on air. Quit anyway?",
 	"quit_on_air_quit": "Quit",
 	"quit_on_air_cancel": "Cancel",
+	"already_running_not_answering": "Streamline is already running, but it doesn't answer. End it in the task manager and start Streamline again.",
 	"audio_backend_unknown": "Streamline runs without audio: STREAMLINE_AUDIO_BACKEND names an audio backend it doesn't know.",
 	"audio_output_no_device": "There's no audio output device, so nothing plays on this computer. The streams keep going.",
 	"audio_output_not_found": "The audio output device isn't there, so nothing plays on this computer. The streams keep going. Pick a device in Local Output.",

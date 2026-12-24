@@ -94,7 +94,9 @@ describe('the app', () => {
 		const layout = await app.inspect.call<unknown>('rpc', { command: 'layout_active', args: {} });
 		const deckWindow =
 			isRecord(layout) && Array.isArray(layout.instances)
-				? layout.instances.find((instance) => isRecord(instance) && instance.moduleId === 'deck')
+				? layout.instances.find(
+						(instance) => isRecord(instance) && instance.moduleId === 'streamline.deck'
+					)
 				: undefined;
 		assert.ok(isRecord(deckWindow) && typeof deckWindow.id === 'string', JSON.stringify(layout));
 		deck = { instance: deckWindow.id, interface: DECK_INTERFACE };

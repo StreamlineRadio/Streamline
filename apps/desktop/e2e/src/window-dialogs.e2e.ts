@@ -44,8 +44,8 @@ const instance = (id: string, moduleId: string, place: Place, zIndex: number) =>
 
 const WINDOWS = [
 	instance('encoders', 'streamline.encoders', { x: 10, y: 10, width: 620, height: 680 }, 1),
-	instance('library', 'library', { x: 640, y: 10, width: 620, height: 400 }, 2),
-	instance('deck-a', 'deck', { x: 640, y: 420, width: 420, height: 260 }, 3)
+	instance('library', 'streamline.library', { x: 640, y: 10, width: 620, height: 400 }, 2),
+	instance('deck-a', 'streamline.deck', { x: 640, y: 420, width: 420, height: 260 }, 3)
 ];
 
 const middle = ({ x, y, width, height }: Place): Point => ({ x: x + width / 2, y: y + height / 2 });

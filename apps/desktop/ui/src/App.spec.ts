@@ -84,7 +84,7 @@ const deckLayout = {
 	instances: [
 		{
 			id: 'deck-a',
-			moduleId: 'deck',
+			moduleId: 'streamline.deck',
 			title: 'A',
 			x: 10,
 			y: 10,
@@ -394,7 +394,7 @@ describe('App', () => {
 		libraryPage.mockResolvedValue({ items: [], total: 0 });
 		layoutActive.mockResolvedValue({
 			...deckLayout,
-			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: '' }]
+			instances: [{ ...deckLayout.instances[0], moduleId: 'streamline.library', title: '' }]
 		});
 
 		render(App);
@@ -408,7 +408,7 @@ describe('App', () => {
 		layoutActive.mockResolvedValue({
 			...deckLayout,
 			instances: [
-				{ ...deckLayout.instances[0], moduleId: 'library', title: '' },
+				{ ...deckLayout.instances[0], moduleId: 'streamline.library', title: '' },
 				{ ...deckLayout.instances[0], id: 'deck-b', title: 'B' }
 			]
 		});
@@ -448,7 +448,7 @@ describe('App', () => {
 		settingsSet.mockRejectedValue({ kind: 'db', message: 'the disk is full' });
 		layoutActive.mockResolvedValue({
 			...deckLayout,
-			instances: [{ ...deckLayout.instances[0], moduleId: 'library', title: '' }]
+			instances: [{ ...deckLayout.instances[0], moduleId: 'streamline.library', title: '' }]
 		});
 		render(App);
 		const libraryWindow = await screen.findByRole('region', { name: 'Library' });
@@ -484,11 +484,11 @@ describe('App', () => {
 		const libraryLayout = {
 			...deckLayout,
 			instances: [
-				{ ...deckLayout.instances[0], moduleId: 'library', title: '' },
+				{ ...deckLayout.instances[0], moduleId: 'streamline.library', title: '' },
 				{
 					...deckLayout.instances[0],
 					id: 'library-b',
-					moduleId: 'library',
+					moduleId: 'streamline.library',
 					title: '2',
 					x: 400
 				}
@@ -542,7 +542,9 @@ describe('App', () => {
 		});
 
 		it('follows the default of the library windows, and a window with a value of its own keeps it', async () => {
-			windowDefaults.mockResolvedValue({ library: JSON.stringify({ compactView: true }) });
+			windowDefaults.mockResolvedValue({
+				'streamline.library': JSON.stringify({ compactView: true })
+			});
 			layoutActive.mockResolvedValue({
 				...libraryLayout,
 				instances: [
@@ -635,7 +637,7 @@ describe('App', () => {
 			...deckLayout,
 			instances: [
 				deckLayout.instances[0],
-				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: '' }
+				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'streamline.library', title: '' }
 			]
 		});
 		render(App);
@@ -665,7 +667,7 @@ describe('App', () => {
 			instances: [
 				deckLayout.instances[0],
 				{ ...deckLayout.instances[0], id: 'deck-b', title: 'B' },
-				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'library', title: '' }
+				{ ...deckLayout.instances[0], id: 'library-a', moduleId: 'streamline.library', title: '' }
 			]
 		});
 		render(App);

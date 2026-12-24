@@ -23,7 +23,7 @@ type Place = { x: number; y: number; width: number; height: number };
 
 const deckWindow = (id: string, x: number, zIndex: number, title = '') => ({
 	id,
-	moduleId: 'deck',
+	moduleId: 'streamline.deck',
 	title,
 	x,
 	y: 20,

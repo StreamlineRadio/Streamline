@@ -16,10 +16,10 @@
 	import { HostStore } from './lib/store.svelte';
 	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
 	import ToastHost from './lib/ToastHost.svelte';
-	import DeckWindow from './modules/DeckWindow.svelte';
+	import DeckWindow, { DECK_MODULE_ID } from './modules/DeckWindow.svelte';
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
 	import { LocalOutputWindows } from './modules/local-output-windows.svelte';
-	import LibraryWindow from './modules/LibraryWindow.svelte';
+	import LibraryWindow, { LIBRARY_MODULE_ID } from './modules/LibraryWindow.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
 	import type { WindowSetting } from './windows/window-settings';
@@ -58,7 +58,7 @@
 	 * The compact view has a default for the Library and may have a value of its own in each window.
 	 */
 	function windowSettings({ moduleId }: ModuleInstance): WindowSetting[] | undefined {
-		if (moduleId !== 'library') return undefined;
+		if (moduleId !== LIBRARY_MODULE_ID) return undefined;
 		return [
 			{
 				shared: true,
@@ -111,11 +111,11 @@
 			{#snippet content(moduleWindow, inFocus, showToast, saves)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders {encodersState} {showToast} />
-				{:else if moduleWindow.moduleId === 'deck'}
+				{:else if moduleWindow.moduleId === DECK_MODULE_ID}
 					<DeckWindow deckId={moduleWindow.id} {store} {inFocus} {showToast} />
 				{:else if moduleWindow.moduleId === LOCAL_OUTPUT_MODULE_ID}
 					<LocalOutputWindow windows={localOutputWindows} />
-				{:else if moduleWindow.moduleId === 'library'}
+				{:else if moduleWindow.moduleId === LIBRARY_MODULE_ID}
 					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} {showToast} />
 				{/if}
 			{/snippet}

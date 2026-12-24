@@ -1,11 +1,13 @@
 import type { ModuleInstance } from '../lib/bindings';
 import { m } from '../paraglide/messages.js';
+import { DECK_MODULE_ID } from './DeckWindow.svelte';
 import { ENCODERS_MODULE_ID } from './encoders-host';
+import { LIBRARY_MODULE_ID } from './LibraryWindow.svelte';
 import { LOCAL_OUTPUT_MODULE_ID } from './LocalOutputWindow.svelte';
 
 const MODULE_NAMES: Record<string, () => string> = {
-	deck: m.module_deck,
-	library: m.module_library,
+	[DECK_MODULE_ID]: m.module_deck,
+	[LIBRARY_MODULE_ID]: m.module_library,
 	[LOCAL_OUTPUT_MODULE_ID]: m.module_local_output,
 	[ENCODERS_MODULE_ID]: m.module_encoders
 };

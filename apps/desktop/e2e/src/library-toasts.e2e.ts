@@ -26,18 +26,18 @@ const REFUSAL = 'Every deck is playing';
 type Place = { x: number; y: number; width: number; height: number };
 
 const moduleWindow = (
-	moduleId: string,
+	name: string,
 	x: number,
 	size: { width: number; height: number },
 	settingsJson = '{}'
 ) => ({
-	id: `${moduleId}-a`,
-	moduleId,
-	title: moduleId,
+	id: `${name}-a`,
+	moduleId: `streamline.${name}`,
+	title: name,
 	x,
 	y: 20,
 	...size,
-	zIndex: moduleId === 'deck' ? 1 : 2,
+	zIndex: name === 'deck' ? 1 : 2,
 	minimized: false,
 	settingsJson
 });

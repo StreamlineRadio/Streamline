@@ -1,3 +1,8 @@
+<script module lang="ts">
+	/** The module id of a Deck window in a layout. */
+	export const DECK_MODULE_ID = 'streamline.deck';
+</script>
+
 <script lang="ts">
 	import { elementUnderToasts, type ModuleToast, type ShowToast } from '@streamline/components';
 	import { DECK_INTERFACE, Deck, readDeckState, readLoadFailed } from '@streamline/module-deck';

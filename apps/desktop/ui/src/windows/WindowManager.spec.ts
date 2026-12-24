@@ -71,7 +71,7 @@ function resizeViewport(workspace: Element, width: number, height: number) {
 function instance(id: string, overrides: Partial<ModuleInstance> = {}): ModuleInstance {
 	return {
 		id,
-		moduleId: 'deck',
+		moduleId: 'streamline.deck',
 		title: `Window ${id}`,
 		x: 100,
 		y: 50,
@@ -153,8 +153,8 @@ describe('WindowManager', () => {
 
 		it('shows the name of the module, in the language of the app, before the title of a window', async () => {
 			activeLayout(
-				instance('a', { moduleId: 'library', title: '' }),
-				instance('b', { moduleId: 'deck', title: 'Studio deck' })
+				instance('a', { moduleId: 'streamline.library', title: '' }),
+				instance('b', { moduleId: 'streamline.deck', title: 'Studio deck' })
 			);
 			const english = render(WindowManager);
 
@@ -276,7 +276,9 @@ describe('WindowManager', () => {
 		});
 
 		it('lets the content save what its window shows, and a setting all windows of its module share', async () => {
-			activeLayout(instance('a', { moduleId: 'library', settingsJson: '{"sort":"title"}' }));
+			activeLayout(
+				instance('a', { moduleId: 'streamline.library', settingsJson: '{"sort":"title"}' })
+			);
 			const content = createRawSnippet(
 				(
 					_moduleWindow: () => ModuleInstance,
@@ -921,7 +923,7 @@ describe('WindowManager', () => {
 		const showTips = { key: 'showTips', label: 'Show tips', value: false };
 		const ownSettings: WindowSetting[] = [askBeforeRemoving, showTips];
 		const settingsOfLibraries = (moduleWindow: ModuleInstance) =>
-			moduleWindow.moduleId === 'library' ? ownSettings : undefined;
+			moduleWindow.moduleId === 'streamline.library' ? ownSettings : undefined;
 
 		const gearOf = async (title: string) =>
 			within(await windowTitled(title)).getByRole('button', { name: 'Settings' });
@@ -943,14 +945,14 @@ describe('WindowManager', () => {
 
 		describe('the gear', () => {
 			it('shows a gear in the title bar of a window that has settings', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 
 				expect(await gearOf('Window a')).toBeInTheDocument();
 			});
 
 			it('shows no gear when the app gives no settings at all', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager);
 				await windowTitled('Window a');
 
@@ -958,7 +960,10 @@ describe('WindowManager', () => {
 			});
 
 			it('shows no gear in a window of a module without settings', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }), instance('b', { moduleId: 'deck' }));
+				activeLayout(
+					instance('a', { moduleId: 'streamline.library' }),
+					instance('b', { moduleId: 'streamline.deck' })
+				);
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 
 				expect(await gearOf('Window a')).toBeInTheDocument();
@@ -968,7 +973,7 @@ describe('WindowManager', () => {
 			});
 
 			it('shows no gear for a module whose list of settings is empty', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: () => [] });
 				await windowTitled('Window a');
 
@@ -976,7 +981,7 @@ describe('WindowManager', () => {
 			});
 
 			it('keeps the gear out of the part of the title bar that drags the window', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 
 				const gear = await gearOf('Window a');
@@ -986,7 +991,7 @@ describe('WindowManager', () => {
 			});
 
 			it('keeps the gear clear of the margin at the right edge where a resize starts', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 
 				const holder = (await gearOf('Window a')).parentElement;
@@ -1000,7 +1005,7 @@ describe('WindowManager', () => {
 			});
 
 			it('lets a click on the gear neither move nor save the window', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 
 				await fireEvent.click(await gearOf('Window a'));
@@ -1010,7 +1015,10 @@ describe('WindowManager', () => {
 			});
 
 			it('gives the title bar the same height with and without the gear, and keeps the title at the left', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }), instance('b', { moduleId: 'deck' }));
+				activeLayout(
+					instance('a', { moduleId: 'streamline.library' }),
+					instance('b', { moduleId: 'streamline.deck' })
+				);
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 
 				const titleBarOf = async (title: string) =>
@@ -1025,7 +1033,7 @@ describe('WindowManager', () => {
 			});
 
 			it('shows the gear in a window at the smallest size, and opens the dialog from it', async () => {
-				activeLayout(instance('a', { moduleId: 'library', width: 200, height: 150 }));
+				activeLayout(instance('a', { moduleId: 'streamline.library', width: 200, height: 150 }));
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 
 				const dialog = await openSettingsOf('Window a');
@@ -1037,7 +1045,7 @@ describe('WindowManager', () => {
 
 		describe('the dialog', () => {
 			it('opens in front of the windows, outside its own, so a small window does not clip it', async () => {
-				activeLayout(instance('a', { moduleId: 'library', width: 200, height: 150 }));
+				activeLayout(instance('a', { moduleId: 'streamline.library', width: 200, height: 150 }));
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 
 				const dialog = await openSettingsOf('Window a');
@@ -1048,8 +1056,8 @@ describe('WindowManager', () => {
 
 			it('names the window it was opened from', async () => {
 				activeLayout(
-					instance('a', { moduleId: 'library' }),
-					instance('b', { moduleId: 'library' })
+					instance('a', { moduleId: 'streamline.library' }),
+					instance('b', { moduleId: 'streamline.library' })
 				);
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 
@@ -1057,7 +1065,7 @@ describe('WindowManager', () => {
 			});
 
 			it('closes with the close button, and puts focus back on the gear', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 				const gear = await gearOf('Window a');
 				await openSettingsOf('Window a');
@@ -1069,7 +1077,7 @@ describe('WindowManager', () => {
 			});
 
 			it('closes with Escape, and puts focus back on the gear', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 				const gear = await gearOf('Window a');
 				await openSettingsOf('Window a');
@@ -1082,8 +1090,8 @@ describe('WindowManager', () => {
 
 			it('puts focus back on the gear of the window it was opened from', async () => {
 				activeLayout(
-					instance('a', { moduleId: 'library' }),
-					instance('b', { moduleId: 'library' })
+					instance('a', { moduleId: 'streamline.library' }),
+					instance('b', { moduleId: 'streamline.library' })
 				);
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 				const gearOfB = await gearOf('Window b');
@@ -1095,7 +1103,7 @@ describe('WindowManager', () => {
 			});
 
 			it('closes when the module has no settings any more', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				const { rerender } = render(WindowManager, { windowSettings: settingsOfLibraries });
 				await openSettingsOf('Window a');
 
@@ -1108,7 +1116,10 @@ describe('WindowManager', () => {
 		describe('the settings of a window of its own', () => {
 			it('shows each switch as the window saved it, and the standard value for the rest', async () => {
 				activeLayout(
-					instance('a', { moduleId: 'library', settingsJson: '{"askBeforeRemoving":false}' })
+					instance('a', {
+						moduleId: 'streamline.library',
+						settingsJson: '{"askBeforeRemoving":false}'
+					})
 				);
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 				await openSettingsOf('Window a');
@@ -1119,8 +1130,11 @@ describe('WindowManager', () => {
 
 			it('starts a new window with the standard settings, not those of another window', async () => {
 				activeLayout(
-					instance('a', { moduleId: 'library', settingsJson: '{"askBeforeRemoving":false}' }),
-					instance('b', { moduleId: 'library' })
+					instance('a', {
+						moduleId: 'streamline.library',
+						settingsJson: '{"askBeforeRemoving":false}'
+					}),
+					instance('b', { moduleId: 'streamline.library' })
 				);
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 				await openSettingsOf('Window b');
@@ -1130,8 +1144,8 @@ describe('WindowManager', () => {
 
 			it('saves a change in the window it was made in, and in no other window', async () => {
 				activeLayout(
-					instance('a', { moduleId: 'library' }),
-					instance('b', { moduleId: 'library' })
+					instance('a', { moduleId: 'streamline.library' }),
+					instance('b', { moduleId: 'streamline.library' })
 				);
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 				await openSettingsOf('Window a');
@@ -1144,7 +1158,9 @@ describe('WindowManager', () => {
 			});
 
 			it('keeps what the window saved besides the setting, such as its open folder', async () => {
-				activeLayout(instance('a', { moduleId: 'library', settingsJson: '{"folderId":"pop"}' }));
+				activeLayout(
+					instance('a', { moduleId: 'streamline.library', settingsJson: '{"folderId":"pop"}' })
+				);
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 				await openSettingsOf('Window a');
 
@@ -1156,7 +1172,10 @@ describe('WindowManager', () => {
 			it('ends with the switch, the window and the disk saying the same after two saves in a row fail', async () => {
 				vi.spyOn(console, 'warn').mockImplementation(() => {});
 				activeLayout(
-					instance('a', { moduleId: 'library', settingsJson: '{"askBeforeRemoving":false}' })
+					instance('a', {
+						moduleId: 'streamline.library',
+						settingsJson: '{"askBeforeRemoving":false}'
+					})
 				);
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 				await openSettingsOf('Window a');
@@ -1185,7 +1204,7 @@ describe('WindowManager', () => {
 
 			it('puts the switch back and says so when the save fails', async () => {
 				vi.spyOn(console, 'warn').mockImplementation(() => {});
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 				await openSettingsOf('Window a');
 				layoutUpdateInstance.mockRejectedValue(new Error('no IPC'));
@@ -1206,8 +1225,8 @@ describe('WindowManager', () => {
 
 			it('saves a change once for the module, through the app settings, and not in the window', async () => {
 				activeLayout(
-					instance('a', { moduleId: 'library' }),
-					instance('b', { moduleId: 'library' })
+					instance('a', { moduleId: 'streamline.library' }),
+					instance('b', { moduleId: 'streamline.library' })
 				);
 				render(WindowManager, { windowSettings: () => singletonSettings });
 				await openSettingsOf('Window a');
@@ -1220,7 +1239,10 @@ describe('WindowManager', () => {
 
 			it('shows the value the app gives, whatever the window saved', async () => {
 				activeLayout(
-					instance('a', { moduleId: 'library', settingsJson: '{"ui.snapWindows":false}' })
+					instance('a', {
+						moduleId: 'streamline.library',
+						settingsJson: '{"ui.snapWindows":false}'
+					})
 				);
 				render(WindowManager, { windowSettings: () => singletonSettings });
 				await openSettingsOf('Window a');
@@ -1229,7 +1251,7 @@ describe('WindowManager', () => {
 			});
 
 			it('follows the app when the value changes while the dialog is open', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				const { rerender } = render(WindowManager, { windowSettings: () => singletonSettings });
 				await openSettingsOf('Window a');
 
@@ -1245,7 +1267,7 @@ describe('WindowManager', () => {
 			it('puts the switch back and says so when the save fails', async () => {
 				vi.spyOn(console, 'warn').mockImplementation(() => {});
 				settingsSet.mockRejectedValue(new Error('no IPC'));
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: () => singletonSettings });
 				await openSettingsOf('Window a');
 
@@ -1258,7 +1280,7 @@ describe('WindowManager', () => {
 			});
 
 			it('sends two quick toggles of a setting to Rust one at a time, in the order of the clicks', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: () => singletonSettings });
 				await openSettingsOf('Window a');
 				let answerFirstSave: () => void = () => {};
@@ -1284,7 +1306,7 @@ describe('WindowManager', () => {
 			});
 
 			it('shows the last choice while the app still tells the value of an earlier save', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				const settingsOf = (value: boolean): WindowSetting[] => [
 					{ shared: true, key: 'ui.snapWindows', label: 'Snap windows', value }
 				];
@@ -1312,7 +1334,7 @@ describe('WindowManager', () => {
 
 			it('keeps the switch where the last click put it while earlier saves fail, and puts the app value back when the last one fails', async () => {
 				vi.spyOn(console, 'warn').mockImplementation(() => {});
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: () => singletonSettings });
 				await openSettingsOf('Window a');
 				const failures: Array<() => void> = [];
@@ -1343,7 +1365,7 @@ describe('WindowManager', () => {
 			});
 
 			it('forgets what was chosen when the dialog is opened again, so a change made elsewhere shows', async () => {
-				activeLayout(instance('a', { moduleId: 'library' }));
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				const settingsOf = (value: boolean): WindowSetting[] => [
 					{ shared: true, key: 'ui.snapWindows', label: 'Snap windows', value }
 				];
@@ -1360,10 +1382,13 @@ describe('WindowManager', () => {
 
 			it('shows no mark, no reset button and neither of the two buttons, also with several windows', async () => {
 				activeLayout(
-					instance('a', { moduleId: 'library', settingsJson: '{"ui.snapWindows":false}' }),
-					instance('b', { moduleId: 'library' })
+					instance('a', {
+						moduleId: 'streamline.library',
+						settingsJson: '{"ui.snapWindows":false}'
+					}),
+					instance('b', { moduleId: 'streamline.library' })
 				);
-				windowDefaults.mockResolvedValue({ library: '{"ui.snapWindows":false}' });
+				windowDefaults.mockResolvedValue({ 'streamline.library': '{"ui.snapWindows":false}' });
 				render(WindowManager, { windowSettings: () => singletonSettings });
 				await openSettingsOf('Window a');
 
@@ -1379,8 +1404,8 @@ describe('WindowManager', () => {
 		describe('the default of a module and the value of a window', () => {
 			const bothWindows = (aSettings = '{}', bSettings = '{}') =>
 				activeLayout(
-					instance('a', { moduleId: 'library', settingsJson: aSettings }),
-					instance('b', { moduleId: 'library', settingsJson: bSettings })
+					instance('a', { moduleId: 'streamline.library', settingsJson: aSettings }),
+					instance('b', { moduleId: 'streamline.library', settingsJson: bSettings })
 				);
 			const marks = () => screen.queryAllByRole('img', { name: 'This window has its own value' });
 			const resetButton = (label: string) =>
@@ -1396,7 +1421,7 @@ describe('WindowManager', () => {
 			describe('what a window shows', () => {
 				it('shows a window with no value of its own the default of its module, in a layout it was never in', async () => {
 					windowDefaults.mockResolvedValue({
-						library: '{"showTips":true,"askBeforeRemoving":false}'
+						'streamline.library': '{"showTips":true,"askBeforeRemoving":false}'
 					});
 					bothWindows();
 					render(WindowManager, { windowSettings: settingsOfLibraries });
@@ -1408,7 +1433,7 @@ describe('WindowManager', () => {
 				});
 
 				it('shows the value of the window over the default, with a mark and a reset button', async () => {
-					windowDefaults.mockResolvedValue({ library: '{"showTips":true}' });
+					windowDefaults.mockResolvedValue({ 'streamline.library': '{"showTips":true}' });
 					bothWindows('{"showTips":false}');
 					render(WindowManager, { windowSettings: settingsOfLibraries });
 					await openSettingsOf('Window a');
@@ -1420,7 +1445,7 @@ describe('WindowManager', () => {
 				});
 
 				it('keeps the default of a module from the windows of other modules', async () => {
-					windowDefaults.mockResolvedValue({ library: '{"showTips":true}' });
+					windowDefaults.mockResolvedValue({ 'streamline.library': '{"showTips":true}' });
 					activeLayout(instance('a', { moduleId: 'queue' }));
 					render(WindowManager, { windowSettings: () => ownSettings });
 					await openSettingsOf('Window a');
@@ -1429,7 +1454,7 @@ describe('WindowManager', () => {
 				});
 
 				it('tells the content of a window the value it shows, as its own value or as the default', async () => {
-					windowDefaults.mockResolvedValue({ library: '{"showTips":true}' });
+					windowDefaults.mockResolvedValue({ 'streamline.library': '{"showTips":true}' });
 					bothWindows('{"askBeforeRemoving":false}');
 					const content = createRawSnippet(
 						(
@@ -1449,7 +1474,7 @@ describe('WindowManager', () => {
 				});
 
 				it('gives the content no value for a setting that all windows share', async () => {
-					activeLayout(instance('a', { moduleId: 'library' }));
+					activeLayout(instance('a', { moduleId: 'streamline.library' }));
 					const content = createRawSnippet(
 						(
 							_moduleWindow: () => ModuleInstance,
@@ -1489,7 +1514,7 @@ describe('WindowManager', () => {
 				});
 
 				it("counts a value that equals the default as the window's own", async () => {
-					windowDefaults.mockResolvedValue({ library: '{"showTips":true}' });
+					windowDefaults.mockResolvedValue({ 'streamline.library': '{"showTips":true}' });
 					bothWindows();
 					render(WindowManager, { windowSettings: settingsOfLibraries });
 					await openSettingsOf('Window a');
@@ -1505,7 +1530,7 @@ describe('WindowManager', () => {
 
 			describe('going back to the default', () => {
 				it('takes the value off the window, which shows the default again, with no mark', async () => {
-					windowDefaults.mockResolvedValue({ library: '{"showTips":true}' });
+					windowDefaults.mockResolvedValue({ 'streamline.library': '{"showTips":true}' });
 					bothWindows('{"showTips":false,"folderId":"pop"}');
 					render(WindowManager, { windowSettings: settingsOfLibraries });
 					await openSettingsOf('Window a');
@@ -1558,7 +1583,7 @@ describe('WindowManager', () => {
 
 			describe('making this the default', () => {
 				it('is there for the only window of its module, as it counts for new windows too', async () => {
-					activeLayout(instance('a', { moduleId: 'library' }));
+					activeLayout(instance('a', { moduleId: 'streamline.library' }));
 					render(WindowManager, { windowSettings: settingsOfLibraries });
 					await openSettingsOf('Window a');
 
@@ -1569,9 +1594,9 @@ describe('WindowManager', () => {
 
 				it('changes the default and leaves the windows that have their own value as they are', async () => {
 					activeLayout(
-						instance('a', { moduleId: 'library', settingsJson: '{"showTips":true}' }),
-						instance('b', { moduleId: 'library', settingsJson: '{"showTips":false}' }),
-						instance('c', { moduleId: 'library' })
+						instance('a', { moduleId: 'streamline.library', settingsJson: '{"showTips":true}' }),
+						instance('b', { moduleId: 'streamline.library', settingsJson: '{"showTips":false}' }),
+						instance('c', { moduleId: 'streamline.library' })
 					);
 					render(WindowManager, { windowSettings: settingsOfLibraries });
 					await openSettingsOf('Window a');
@@ -1579,7 +1604,7 @@ describe('WindowManager', () => {
 					await makeDefault();
 
 					expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
-						'library',
+						'streamline.library',
 						'{"showTips":true}'
 					);
 					await waitFor(() => expect(savedSettings('a')).toEqual({}));
@@ -1597,7 +1622,7 @@ describe('WindowManager', () => {
 				});
 
 				it('keeps the defaults the module had for other settings', async () => {
-					windowDefaults.mockResolvedValue({ library: '{"askBeforeRemoving":false}' });
+					windowDefaults.mockResolvedValue({ 'streamline.library': '{"askBeforeRemoving":false}' });
 					bothWindows('{"showTips":true}');
 					render(WindowManager, { windowSettings: settingsOfLibraries });
 					await openSettingsOf('Window a');
@@ -1605,7 +1630,7 @@ describe('WindowManager', () => {
 					await makeDefault();
 
 					expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
-						'library',
+						'streamline.library',
 						'{"showTips":true}'
 					);
 				});
@@ -1633,21 +1658,21 @@ describe('WindowManager', () => {
 			describe('using the values for all windows', () => {
 				it('changes the default and resets the windows that have their own value', async () => {
 					activeLayout(
-						instance('a', { moduleId: 'library', settingsJson: '{"showTips":true}' }),
-						instance('b', { moduleId: 'library', settingsJson: '{"showTips":false}' }),
-						instance('c', { moduleId: 'library' }),
+						instance('a', { moduleId: 'streamline.library', settingsJson: '{"showTips":true}' }),
+						instance('b', { moduleId: 'streamline.library', settingsJson: '{"showTips":false}' }),
+						instance('c', { moduleId: 'streamline.library' }),
 						instance('d', { moduleId: 'queue', settingsJson: '{"showTips":false}' })
 					);
 					render(WindowManager, {
 						windowSettings: (moduleWindow) =>
-							moduleWindow.moduleId === 'deck' ? undefined : ownSettings
+							moduleWindow.moduleId === 'streamline.deck' ? undefined : ownSettings
 					});
 					await openSettingsOf('Window a');
 
 					await useForAll();
 
 					expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
-						'library',
+						'streamline.library',
 						'{"showTips":true}'
 					);
 					await waitFor(() => expect(savedSettings('b')).toEqual({}));
@@ -1739,7 +1764,7 @@ describe('WindowManager', () => {
 					await makeDefault();
 
 					expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
-						'library',
+						'streamline.library',
 						'{"showTips":true}'
 					);
 				});
@@ -1790,8 +1815,8 @@ describe('WindowManager', () => {
 
 		beforeEach(() => {
 			activeLayout(
-				instance('a', { zIndex: 1, moduleId: 'library' }),
-				instance('b', { zIndex: 2, moduleId: 'library', x: 500, y: 300 })
+				instance('a', { zIndex: 1, moduleId: 'streamline.library' }),
+				instance('b', { zIndex: 2, moduleId: 'streamline.library', x: 500, y: 300 })
 			);
 		});
 

@@ -23,7 +23,7 @@ const ENCODERS_DEFAULTS = '{"showMeters":false}';
 
 const libraryWindow = (id: string, x: number, settingsJson: string) => ({
 	id,
-	moduleId: 'library',
+	moduleId: 'streamline.library',
 	title: id,
 	x,
 	y: 20,
@@ -100,7 +100,10 @@ describe('the defaults of the module windows and the values of their own, in the
 				instances: [libraryWindow('library-a', 20, '{}'), libraryWindow('library-b', 540, '{}')]
 			}
 		});
-		await rpc('window_defaults_merge', { moduleId: 'library', changesJson: LIBRARY_DEFAULTS });
+		await rpc('window_defaults_merge', {
+			moduleId: 'streamline.library',
+			changesJson: LIBRARY_DEFAULTS
+		});
 		await rpc('window_defaults_merge', {
 			moduleId: 'streamline.encoders',
 			changesJson: ENCODERS_DEFAULTS
@@ -110,7 +113,7 @@ describe('the defaults of the module windows and the values of their own, in the
 			patch: { settingsJson: '{"compact":false}' }
 		});
 		assert.deepEqual(await defaults(), {
-			library: LIBRARY_DEFAULTS,
+			'streamline.library': LIBRARY_DEFAULTS,
 			'streamline.encoders': ENCODERS_DEFAULTS
 		});
 
@@ -119,7 +122,7 @@ describe('the defaults of the module windows and the values of their own, in the
 		await start();
 
 		assert.deepEqual(await defaults(), {
-			library: LIBRARY_DEFAULTS,
+			'streamline.library': LIBRARY_DEFAULTS,
 			'streamline.encoders': ENCODERS_DEFAULTS
 		});
 		assert.deepEqual(await settingsOfWindows(), {
@@ -129,12 +132,18 @@ describe('the defaults of the module windows and the values of their own, in the
 	});
 
 	it('changes only the keys a save names, and touches no other module', async () => {
-		await rpc('window_defaults_merge', { moduleId: 'library', changesJson: '{"tips":false}' });
-		await rpc('window_defaults_merge', { moduleId: 'library', changesJson: '{"compact":false}' });
+		await rpc('window_defaults_merge', {
+			moduleId: 'streamline.library',
+			changesJson: '{"tips":false}'
+		});
+		await rpc('window_defaults_merge', {
+			moduleId: 'streamline.library',
+			changesJson: '{"compact":false}'
+		});
 
 		const found = await defaults();
-		assert.deepEqual(Object.keys(found).sort(), ['library', 'streamline.encoders']);
-		assert.deepEqual(JSON.parse(found.library), { compact: false, tips: false });
+		assert.deepEqual(Object.keys(found).sort(), ['streamline.encoders', 'streamline.library']);
+		assert.deepEqual(JSON.parse(found['streamline.library']), { compact: false, tips: false });
 		assert.equal(found['streamline.encoders'], ENCODERS_DEFAULTS);
 	});
 
@@ -242,7 +251,7 @@ describe('the defaults of the module windows and the values of their own, in the
 			);
 
 		const compactDefault = async () => {
-			const { library } = await defaults();
+			const { 'streamline.library': library } = await defaults();
 			const { compactView } = JSON.parse(library ?? '{}') as { compactView?: boolean };
 			return compactView;
 		};
@@ -291,7 +300,7 @@ describe('the defaults of the module windows and the values of their own, in the
 				}
 			});
 			await rpc('window_defaults_merge', {
-				moduleId: 'library',
+				moduleId: 'streamline.library',
 				changesJson: '{"compactView":false}'
 			});
 			await app!.inspect.call('drop_files', { paths: [songs] });

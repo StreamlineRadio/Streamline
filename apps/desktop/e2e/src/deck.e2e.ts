@@ -129,7 +129,7 @@ describe('the deck in the app', () => {
 						instances: [
 							{
 								id: 'deck-a',
-								moduleId: 'deck',
+								moduleId: 'streamline.deck',
 								title: 'A',
 								x: 40,
 								y: 40,
@@ -699,7 +699,7 @@ describe('the messages in the deck window', () => {
 					instances: [
 						{
 							id: 'deck-a',
-							moduleId: 'deck',
+							moduleId: 'streamline.deck',
 							title: 'A',
 							x: 40,
 							y: 40,

@@ -70,8 +70,16 @@ export type EncoderError =
 	| { kind: 'invalid'; fields: InvalidField[] }
 	| { kind: 'noEngine' }
 	| { kind: 'quitting' }
+	| { kind: 'noPassword' }
 	| { kind: 'tooMany'; max: number }
 	| { kind: 'failed'; message: string };
+
+/** The password a user enters at a start that found none. The host never stores it. */
+export interface EnteredPassword {
+	password: string;
+	/** Keep it for this encoder until the app quits, or until the server refuses it. */
+	remember: boolean;
+}
 
 export type SecretFallback = 'askAtStart' | 'localFile';
 
@@ -82,8 +90,12 @@ export interface EncodersHost {
 	save(encoder: SavedEncoder): Promise<unknown>;
 	/** Stops the encoder, then removes its password, config and status. */
 	remove(encoderId: string): Promise<unknown>;
-	/** Rejects with an `EncoderError`. */
-	start(config: StreamConfig): Promise<unknown>;
+	/**
+	 * Without `entered` the host uses the password it has stored. Resolves to whether the encoder
+	 * started: it did not when it was stopped while the host waited on a locked keychain. Rejects with
+	 * an `EncoderError`: `{ kind: 'noPassword' }` when there is none, or when it can't use this one.
+	 */
+	start(config: StreamConfig, entered?: EnteredPassword): Promise<boolean>;
 	stop(encoderId: string): Promise<unknown>;
 	/**
 	 * Rejects with `{ kind: 'noKeychain' }` when the user has to pick a fallback first. When a

@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
-import path from 'node:path';
 import { after, before, it } from 'node:test';
 import { readStats } from './health.ts';
 import { describeWithIcecast } from './icecast.ts';
@@ -9,6 +7,7 @@ import { moved, placements, slotText, type Placement } from './status-bar.ts';
 import {
 	assertSteadyStream,
 	deletePassword,
+	readLogs,
 	startStream,
 	startStreaming,
 	stopStreaming,
@@ -28,20 +27,6 @@ const REFUSED_TIMEOUT_MS = 20_000;
 const REFUSAL = 'the server refused the user name or password';
 /** The byte ring of an encoder holds 30 s of audio, so the first byte drops after that. */
 const DROPOUTS_TIMEOUT_MS = 90_000;
-
-const readLogs = async (dataDir: string): Promise<string> => {
-	const logsDir = path.join(dataDir, 'logs');
-	const files = await readdir(logsDir).catch((err: unknown) => {
-		throw new Error(`the app has no logs folder at ${logsDir}`, { cause: err });
-	});
-	const logs = await Promise.all(
-		files
-			.filter((file) => file.endsWith('.log'))
-			.map((file) => readFile(path.join(logsDir, file), 'utf8'))
-	);
-	assert.ok(logs.length > 0, `the logs folder ${logsDir} has no log file`);
-	return logs.join('\n');
-};
 
 const REFUSED_STREAM: StreamIdentity = { encoderId: 'refused', secretRef: 'encoder:refused' };
 

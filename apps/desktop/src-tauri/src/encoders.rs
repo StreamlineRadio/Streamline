@@ -1059,6 +1059,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// A mock app never frees what it manages, so without this the engine of every test that
+    /// sends a command renders on until the test program ends. macOS runs those threads at
+    /// real-time priority, and enough of them leave no core for the other tests.
+    impl Drop for Host {
+        fn drop(&mut self) {
+            self.encoders.stop_all();
+            if let Some(audio_engine) = &self.encoders.audio_engine {
+                audio_engine.stop();
+            }
+        }
+    }
+
     impl Host {
         pub(crate) fn store_password(&self, password: &str) {
             self.secrets
@@ -1127,19 +1139,22 @@ pub(crate) mod tests {
             let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
                 .build()
                 .expect("mock webview builds");
-            get_ipc_response(
-                &window,
-                InvokeRequest {
-                    cmd: command.into(),
-                    callback: CallbackFn(0),
-                    error: CallbackFn(1),
-                    url: crate::ipc::WEBVIEW_ORIGIN.parse().unwrap(),
-                    body: InvokeBody::Json(args),
-                    headers: Default::default(),
-                    invoke_key: INVOKE_KEY.to_string(),
-                },
-            )
-            .map(|body| body.deserialize::<Value>().unwrap())
+            let request = InvokeRequest {
+                cmd: command.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: crate::ipc::WEBVIEW_ORIGIN.parse().unwrap(),
+                body: InvokeBody::Json(args),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            };
+            // `get_ipc_response` itself waits without a limit.
+            let (answered, answer) = mpsc::channel();
+            thread::spawn(move || answered.send(get_ipc_response(&window, request)));
+            answer
+                .recv_timeout(ANSWER_TIMEOUT)
+                .unwrap_or_else(|err| panic!("no answer from {command}: {err}"))
+                .map(|body| body.deserialize::<Value>().unwrap())
         }
 
         fn tap_ids(&self) -> Vec<u64> {
@@ -1278,6 +1293,7 @@ pub(crate) mod tests {
     }
 
     const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
+    const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// The next messages that are not the meters of the deck, which the engine publishes on its own.
     async fn encoder_messages(subscription: &Subscription) -> Vec<StoreMessage> {

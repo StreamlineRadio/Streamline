@@ -5221,6 +5221,13 @@ dependencies = [
 [[package]]
 name = "streamline-plugin-api"
 version = "0.0.1"
+dependencies = [
+ "semver",
+ "serde",
+ "thiserror 2.0.21",
+ "toml",
+ "url",
+]
 
 [[package]]
 name = "streamline-plugin-host"

@@ -1,13 +1,14 @@
 //! The runtime with a real module, the one in `dev/test-module`.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_plugin_host::{
-    CallError, Crash, Instance, InstanceState, Limits, Linker, LoadError, Logic, ModuleRuntime,
-    QUEUE_CAPACITY, Val,
+    CallError, Crash, Instance, InstanceState, Limits, Linker, LoadError, Logic, MAX_LOGIC_BYTES,
+    ModuleRuntime, QUEUE_CAPACITY, Val,
 };
 use streamline_test_module::{COMMANDS, GATE, WASM};
 use tokio::sync::Notify;
@@ -41,8 +42,18 @@ fn returns_within(limit: Duration, blocks: impl FnOnce() + Send + 'static) {
     is_done.recv_timeout(limit).expect("it takes too long");
 }
 
+fn load(
+    runtime: &ModuleRuntime,
+    wasm: impl AsRef<[u8]> + Send + 'static,
+    host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
+) -> Result<Logic, LoadError> {
+    within_time(runtime.load("com.alice.jingles".parse().unwrap(), wasm, host_functions))
+}
+
 /// The functions that the test module gets from the host.
-fn gate(open: Arc<Notify>) -> impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> {
+fn gate(
+    open: Arc<Notify>,
+) -> impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static {
     move |linker| {
         let mut gate = linker.instance(GATE)?;
         gate.func_wrap_async("wait", move |_, ()| {
@@ -68,13 +79,7 @@ impl Host {
     fn new(limits: Limits) -> Self {
         let runtime = ModuleRuntime::start(limits);
         let open = Arc::new(Notify::new());
-        let logic = runtime
-            .load(
-                "com.alice.jingles".parse().unwrap(),
-                WASM,
-                gate(Arc::clone(&open)),
-            )
-            .unwrap();
+        let logic = load(&runtime, WASM, gate(Arc::clone(&open))).unwrap();
         Host {
             runtime,
             logic,
@@ -456,6 +461,152 @@ fn a_function_that_is_not_there_is_unsupported() {
     call("test:module/commands@1.3.0", "count").unwrap();
 }
 
+/// A worker of a rayon pool that waits for its own pool does other jobs in the meantime. A load
+/// on the pool of the library would then come back after a scan of a hard disk.
+#[test]
+fn a_load_does_no_other_work_of_the_pool_it_is_asked_from() {
+    thread_local!(static LOADS: Cell<bool> = const { Cell::new(false) });
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let nested = Arc::new(AtomicBool::new(false));
+    let (loaded, has_loaded) = mpsc::channel();
+    pool.spawn(move || {
+        LOADS.set(true);
+        let host = Host::new(NO_LIMITS);
+        LOADS.set(false);
+        loaded.send(host).unwrap();
+    });
+    for _ in 0..500 {
+        let nested = Arc::clone(&nested);
+        pool.spawn(move || {
+            nested.fetch_or(LOADS.get(), Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(1));
+        });
+    }
+
+    let host = has_loaded.recv_timeout(WAIT).unwrap();
+
+    assert_eq!(count(&host.instance()), Ok(1));
+    assert!(!nested.load(Ordering::SeqCst), "a job ran inside the load");
+}
+
+/// Holds up the compiler until the sender is dropped, as a big module would.
+fn slow_load(
+    runtime: &Arc<ModuleRuntime>,
+) -> (
+    mpsc::Sender<()>,
+    thread::JoinHandle<Result<Logic, LoadError>>,
+) {
+    let (hold, held) = mpsc::channel::<()>();
+    let (busy, is_busy) = mpsc::channel();
+    let runtime = Arc::clone(runtime);
+    let loading = thread::spawn(move || {
+        load(
+            &runtime,
+            wat::parse_str("(component)").unwrap(),
+            move |_| {
+                busy.send(()).unwrap();
+                let _ = held.recv();
+                Ok(())
+            },
+        )
+    });
+    is_busy.recv_timeout(WAIT).unwrap();
+    (hold, loading)
+}
+
+#[test]
+fn a_module_that_takes_long_to_compile_only_holds_up_other_loads() {
+    let host = Host::new(NO_LIMITS);
+    let instance = host.instance();
+    let runtime = Arc::new(host.runtime);
+    let (hold, slow) = slow_load(&runtime);
+    let (loaded, has_loaded) = mpsc::channel();
+    let next = {
+        let runtime = Arc::clone(&runtime);
+        thread::spawn(move || loaded.send(load_text(&runtime, "(component)").is_ok()))
+    };
+
+    assert_eq!(count(&instance), Ok(1));
+    assert!(within_time(runtime.instantiate(&host.logic)).is_ok());
+    let early = has_loaded.recv_timeout(Duration::from_millis(100));
+    drop(hold);
+
+    assert!(early.is_err(), "two modules compile at once");
+    assert!(slow.join().unwrap().is_ok());
+    assert_eq!(has_loaded.recv_timeout(WAIT), Ok(true));
+    next.join().unwrap().unwrap();
+}
+
+#[test]
+fn quitting_doesnt_wait_for_a_module_that_compiles() {
+    let runtime = Arc::new(ModuleRuntime::start(NO_LIMITS));
+    let (hold, slow) = slow_load(&runtime);
+    let compiled = Arc::new(AtomicBool::new(false));
+    let waiting: Vec<_> = (0..3)
+        .map(|_| {
+            let (runtime, compiled) = (Arc::clone(&runtime), Arc::clone(&compiled));
+            thread::spawn(move || {
+                load(&runtime, WASM, move |_| {
+                    compiled.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(50));
+
+    returns_within(Duration::from_millis(500), {
+        let runtime = Arc::clone(&runtime);
+        move || runtime.shutdown()
+    });
+
+    for load in waiting.into_iter().chain([slow]) {
+        assert!(matches!(load.join().unwrap(), Err(LoadError::Stopped)));
+    }
+    assert!(matches!(
+        load_text(&runtime, "(component)"),
+        Err(LoadError::Stopped)
+    ));
+    drop(hold);
+    thread::sleep(Duration::from_millis(200));
+    assert!(!compiled.load(Ordering::SeqCst), "it still compiles");
+}
+
+#[test]
+fn a_panic_while_it_loads_ends_only_that_load() {
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+
+    let failed = load(&runtime, WASM, |_| panic!("a bug in the host"));
+
+    assert!(matches!(failed, Err(LoadError::Compile(_))));
+    load_text(&runtime, "(component)").unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn modules_compile_at_the_lowest_priority() {
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let (niceness, compiles_at) = mpsc::channel();
+
+    load(
+        &runtime,
+        wat::parse_str("(component)").unwrap(),
+        move |_| {
+            let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+            let after_name = &stat[stat.rfind(')').unwrap() + 2..];
+            let nice: i32 = after_name.split(' ').nth(16).unwrap().parse().unwrap();
+            niceness.send(nice).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(compiles_at.recv(), Ok(19));
+}
+
 /// Another module may be the one that calls, so it must not be able to crash this one.
 #[test]
 fn arguments_that_dont_fit_are_refused_and_the_instance_goes_on() {
@@ -496,9 +647,7 @@ fn a_host_function_that_fails_or_panics_ends_only_its_caller() {
             Err(wasmtime::Error::msg("the disk is gone"))
         })
     };
-    let logic = runtime
-        .load("com.alice.jingles".parse().unwrap(), WASM, host_functions)
-        .unwrap();
+    let logic = load(&runtime, WASM, host_functions).unwrap();
     let instance = || within_time(runtime.instantiate(&logic)).unwrap();
     let (fails, panics, other) = (instance(), instance(), instance());
 
@@ -526,21 +675,20 @@ fn a_host_function_that_waits_is_dropped_with_its_instance() {
     let dropped = Arc::new(AtomicBool::new(false));
     let (entered, has_entered) = mpsc::channel();
     let in_host = Arc::clone(&dropped);
-    let logic = runtime
-        .load("com.alice.jingles".parse().unwrap(), WASM, move |linker| {
-            let mut gate = linker.instance(GATE)?;
-            gate.func_wrap_async("wait", move |_, ()| {
-                let guard = SetOnDrop(Arc::clone(&in_host));
-                let entered = entered.clone();
-                Box::new(async move {
-                    let _guard = guard;
-                    entered.send(()).unwrap();
-                    std::future::pending::<wasmtime::Result<()>>().await
-                })
-            })?;
-            gate.func_wrap("who-am-i", |_, ()| Ok((String::new(),)))
-        })
-        .unwrap();
+    let logic = load(&runtime, WASM, move |linker| {
+        let mut gate = linker.instance(GATE)?;
+        gate.func_wrap_async("wait", move |_, ()| {
+            let guard = SetOnDrop(Arc::clone(&in_host));
+            let entered = entered.clone();
+            Box::new(async move {
+                let _guard = guard;
+                entered.send(()).unwrap();
+                std::future::pending::<wasmtime::Result<()>>().await
+            })
+        })?;
+        gate.func_wrap("who-am-i", |_, ()| Ok((String::new(),)))
+    })
+    .unwrap();
     let instance = within_time(runtime.instantiate(&logic)).unwrap();
     let waiting = instance.call(COMMANDS, "wait", vec![]);
     has_entered.recv_timeout(WAIT).unwrap();
@@ -553,8 +701,7 @@ fn a_host_function_that_waits_is_dropped_with_its_instance() {
 }
 
 fn load_text(runtime: &ModuleRuntime, text: &str) -> Result<Logic, LoadError> {
-    let wasm = wat::parse_str(text).unwrap();
-    runtime.load("com.alice.jingles".parse().unwrap(), &wasm, |_| Ok(()))
+    load(runtime, wat::parse_str(text).unwrap(), |_| Ok(()))
 }
 
 #[test]
@@ -570,10 +717,21 @@ fn a_file_that_is_not_a_component_is_refused() {
         &core_module,
         &whole[..whole.len() / 2],
     ] {
-        let refused = runtime.load("com.alice.jingles".parse().unwrap(), wasm, |_| Ok(()));
+        let refused = load(&runtime, wasm.to_vec(), |_| Ok(()));
 
         assert!(matches!(refused, Err(LoadError::Compile(_))));
     }
+}
+
+#[test]
+fn logic_that_is_too_large_is_refused() {
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+
+    let too_large = load(&runtime, vec![0; MAX_LOGIC_BYTES + 1], |_| Ok(()));
+    let nonsense = load(&runtime, vec![0; MAX_LOGIC_BYTES], |_| Ok(()));
+
+    assert!(matches!(too_large, Err(LoadError::TooLarge)));
+    assert!(matches!(nonsense, Err(LoadError::Compile(_))));
 }
 
 /// wasmtime writes out what a component makes, so these double with every level. With 35 of them
@@ -613,6 +771,37 @@ fn a_small_file_that_becomes_huge_is_refused() {
     }
 }
 
+/// wasmtime keeps track of every value at every branch. With ten times as many of both, these
+/// would take more memory than most computers have. With these it takes about 300 MB when nothing
+/// refuses them.
+#[test]
+fn code_that_takes_too_much_memory_to_compile_is_refused() {
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let values = 1_000;
+    let set: String = (1..values)
+        .map(|local| format!("(local.set {local} (i32.mul (local.get 0) (i32.const {local})))"))
+        .collect();
+    let used: String = (1..values)
+        .map(|local| format!("(local.set 0 (i32.add (local.get 0) (local.get {local})))"))
+        .collect();
+    let locals = "i32 ".repeat(values);
+
+    for branch in [
+        "(if (local.get 0) (then))",
+        "(memory.fill (local.get 0) (i32.const 0) (i32.const 1))",
+    ] {
+        let branches = branch.repeat(5_000);
+        let text = format!(
+            "(component (core module (memory 1)
+                (func (param i32) (local {locals}) {set} {branches} {used})))"
+        );
+
+        let refused = load_text(&runtime, &text);
+
+        assert!(matches!(refused, Err(LoadError::TooComplex(_))), "{branch}");
+    }
+}
+
 #[test]
 fn a_module_that_needs_what_the_host_doesnt_have_is_refused() {
     let runtime = ModuleRuntime::start(NO_LIMITS);
@@ -623,7 +812,7 @@ fn a_module_that_needs_what_the_host_doesnt_have_is_refused() {
             (import "wasi:cli/exit@0.2.0" (instance (export "exit" (func))))
             (import "streamline:later/news@1.0.0" (instance (export "read" (func)))))"#,
     );
-    let without_gate = runtime.load("com.alice.jingles".parse().unwrap(), WASM, |_| Ok(()));
+    let without_gate = load(&runtime, WASM, |_| Ok(()));
 
     for (refused, missing) in [(unknown, "streamline:later/news"), (without_gate, GATE)] {
         let Err(LoadError::Unsatisfied(problem)) = refused else {

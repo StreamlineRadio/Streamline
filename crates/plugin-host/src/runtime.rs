@@ -18,12 +18,13 @@ use std::time::Duration;
 use streamline_plugin_api::ModuleId;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc as async_mpsc, oneshot};
+use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use wasmtime::component::{Linker, Val};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
 
 use crate::arguments::fits;
+use crate::compiler::Compiler;
 use crate::logic::{InstanceState, LoadError, Logic};
 use crate::thread_time::ThreadTime;
 
@@ -115,13 +116,16 @@ pub struct ModuleRuntime {
     engine: Engine,
     limits: Limits,
     tasks: Handle,
+    compiler: Compiler,
+    /// Changes when the runtime shuts down.
+    running: watch::Receiver<()>,
     refused_calls: Arc<AtomicU64>,
     thread: Mutex<Option<RuntimeThread>>,
 }
 
 struct RuntimeThread {
-    /// Dropping it ends the thread.
-    running: oneshot::Sender<()>,
+    /// Dropping it ends the thread, and the ones that compile.
+    running: watch::Sender<()>,
     thread: JoinHandle<()>,
 }
 
@@ -140,12 +144,13 @@ impl ModuleRuntime {
             .build()
             .expect("a runtime without I/O starts");
         let handle = tasks.handle().clone();
-        let (running, stopped) = oneshot::channel::<()>();
+        let (running, is_running) = watch::channel(());
+        let mut stopped = is_running.clone();
         let ticking = start_ticker(engine.clone());
         let thread = thread::Builder::new()
             .name("module-runtime".to_owned())
             .spawn(move || {
-                let _ = tasks.block_on(stopped);
+                let _ = tasks.block_on(stopped.changed());
                 // This drops the instances, whatever they are doing.
                 drop(tasks);
                 drop(ticking);
@@ -155,13 +160,16 @@ impl ModuleRuntime {
             engine,
             limits,
             tasks: handle,
+            compiler: Compiler::start(is_running.clone()),
+            running: is_running,
             refused_calls: Arc::default(),
             thread: Mutex::new(Some(RuntimeThread { running, thread })),
         }
     }
 
-    /// Compiles the logic of a module and connects it to its host functions. This takes long, so
-    /// it is work for the background pool. Nothing of the module runs yet.
+    /// Compiles the logic of a module and connects it to its host functions. This can take
+    /// seconds, on threads of its own and for one module at a time. Nothing of the module runs
+    /// yet.
     ///
     /// `host_functions` puts in the linker what the module gets from the host, and a module that
     /// imports anything else doesn't load. This is where the host API comes in: which interfaces
@@ -169,13 +177,34 @@ impl ModuleRuntime {
     /// from the [`InstanceState`]. It runs on the thread of the runtime, so one that waits, for
     /// the disk, the user or another module, has to be async. An instance makes one call at a
     /// time, so it never has more than one of them waiting.
-    pub fn load(
+    pub async fn load(
         &self,
         module: ModuleId,
-        wasm: &[u8],
-        host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()>,
+        wasm: impl AsRef<[u8]> + Send + 'static,
+        host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
     ) -> Result<Logic, LoadError> {
-        Logic::compile(&self.engine, module, wasm, host_functions)
+        let engine = self.engine.clone();
+        let (reply, loaded) = oneshot::channel();
+        let job = move || {
+            if !reply.is_closed() {
+                let _ = reply.send(Logic::compile(
+                    &engine,
+                    module,
+                    wasm.as_ref(),
+                    host_functions,
+                ));
+            }
+        };
+        let mut running = self.running.clone();
+        tokio::select! {
+            biased;
+            _ = running.changed() => Err(LoadError::Stopped),
+            logic = async {
+                self.compiler.run(job).await;
+                loaded.await
+            // Without an answer it panicked, and that was already reported.
+            } => logic.unwrap_or(Err(LoadError::Compile("the compiler failed".to_owned()))),
+        }
     }
 
     /// Makes an instance. The start of a module is code of the module too, so it can crash.
@@ -203,7 +232,10 @@ impl ModuleRuntime {
 
     /// Ends every instance and then the thread. Calls that run or wait get
     /// [`CallError::Unavailable`], and so does every later one. A module that computes is stopped
-    /// at the next tick. Dropping the runtime does the same, but doesn't wait for it.
+    /// at the next tick. A load gets [`LoadError::Stopped`]. What it compiles goes on until it is
+    /// done or the app is gone, because wasmtime can't stop halfway, and this doesn't wait for it.
+    ///
+    /// Dropping the runtime does the same, but doesn't wait for the instances either.
     pub fn shutdown(&self) {
         let running = self
             .thread

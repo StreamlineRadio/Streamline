@@ -7,8 +7,13 @@ use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, InstancePre, Linker, ResourceType};
 use wasmtime::{Engine, StoreLimits};
 
-use crate::flattened;
+use crate::compile_cost;
 use crate::thread_time::ThreadTime;
+
+/// The largest logic that the app compiles. This much takes 3 seconds on 4 threads, 10 on one, and
+/// 370 MB of memory. A module in Rust is between 50 KB and a few MB. One that brings an interpreter
+/// for another language can be larger.
+pub const MAX_LOGIC_BYTES: usize = 8 << 20;
 
 /// The logic of a module, ready to make instances of.
 #[derive(Clone)]
@@ -22,12 +27,17 @@ pub struct Logic {
 pub enum LoadError {
     #[error("the logic of the module can't be compiled: {0}")]
     Compile(String),
-    /// wasmtime would have to write out too much to compile it, however small the file is.
+    #[error("the logic of the module is more than {} MB", MAX_LOGIC_BYTES >> 20)]
+    TooLarge,
+    /// It takes too much memory or time to compile, however small the file is.
     #[error("the logic of the module is too complex: {0}")]
     TooComplex(&'static str),
     /// It is for a newer version of the app, or it asks for something that its manifest doesn't.
     #[error("the module needs something that it doesn't get: {0}")]
     Unsatisfied(String),
+    /// The app quits.
+    #[error("the modules are being stopped")]
+    Stopped,
 }
 
 /// What the host keeps for an instance. A host function gets it with every call.
@@ -51,7 +61,10 @@ impl Logic {
         wasm: &[u8],
         host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()>,
     ) -> Result<Self, LoadError> {
-        flattened::check(wasm)?;
+        if wasm.len() > MAX_LOGIC_BYTES {
+            return Err(LoadError::TooLarge);
+        }
+        compile_cost::check(wasm)?;
         let component = Component::from_binary(engine, wasm)
             .map_err(|err| LoadError::Compile(format!("{err:#}")))?;
         let mut linker = Linker::new(engine);

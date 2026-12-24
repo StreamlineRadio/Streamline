@@ -5631,9 +5631,11 @@ name = "streamline-plugin-host"
 version = "0.0.1"
 dependencies = [
  "flate2",
+ "rayon",
  "semver",
  "serde",
  "sha2 0.11.3",
+ "streamline-core",
  "streamline-db",
  "streamline-plugin-api",
  "streamline-test-module",

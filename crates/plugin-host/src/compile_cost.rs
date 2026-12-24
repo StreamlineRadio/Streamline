@@ -1,9 +1,15 @@
-//! How big a component gets when wasmtime writes out what it makes.
+//! What it costs to compile a component, counted before wasmtime does it.
 //!
-//! A component can have components in it, and make each of them more than once. wasmtime writes
-//! out all that such a component makes, every time, and copies an instance wherever one is named.
-//! So a file of 1 KB can need more memory than there is. This counts what wasmtime would write,
-//! without writing it.
+//! wasmtime has no limit on the memory and the time that it takes, and a small file can need more
+//! memory than there is. There are two ways:
+//!
+//! - A component can have components in it, and make each of them more than once. wasmtime writes
+//!   out all that such a component makes, every time, and copies an instance wherever one is
+//!   named. The items count that.
+//! - wasmtime keeps track of every value of a function at every branch in it. The cost of a
+//!   function counts that.
+
+use std::mem;
 
 use wasmtime::wasmparser::component_types::{
     ComponentAnyTypeId, ComponentEntityType, ComponentInstanceTypeId,
@@ -11,19 +17,32 @@ use wasmtime::wasmparser::component_types::{
 use wasmtime::wasmparser::types::TypesRef;
 use wasmtime::wasmparser::{
     BinaryReaderError, ComponentAlias, ComponentExternalKind, ComponentInstance,
-    ComponentOuterAliasKind, ComponentTypeRef, Encoding, Instance, Parser, Payload, Validator,
+    ComponentOuterAliasKind, ComponentTypeRef, Encoding, FuncToValidate, FuncValidatorAllocations,
+    FunctionBody, Instance, Operator, Parser, Payload, ValidPayload, Validator, ValidatorResources,
     WasmFeatures,
 };
 
 use crate::logic::LoadError;
 
-/// The most that wasmtime may have to write out.
+/// The most that wasmtime may have to write out. A module with 9 functions has 350, so there is
+/// room for a few thousand.
 const MAX_ITEMS: u64 = 100_000;
 
 /// What an instance of a core module counts for. wasmtime makes code to go from one to another,
 /// and what that takes grows with the square of how many there are: 1.2 GB for 12,000. A module
 /// has 3 of them, and with more than 10 it doesn't start.
 const ITEMS_PER_CORE_INSTANCE: u64 = 1_000;
+
+/// The most that one function may cost. It takes up to 90 bytes for each, so this is 360 MB. In
+/// 287 WASM files from other projects the highest was 1.7 million.
+const MAX_FUNCTION_COST: u64 = 4_000_000;
+
+/// The most that all functions may cost together, for the time that it takes: up to 30 seconds on
+/// one thread. The highest in those files was 9 million.
+const MAX_CODE_COST: u64 = 100_000_000;
+
+/// What a branch costs without any values, as if there were this many more.
+const VALUES_PER_BRANCH: u64 = 50;
 
 /// A component that is being read, or a core module, which always counts as nothing.
 struct Reading {
@@ -33,24 +52,49 @@ struct Reading {
     components: Vec<u64>,
 }
 
+#[derive(Debug, Default, PartialEq)]
+struct Cost {
+    items: u64,
+    code: u64,
+    /// The highest of a function.
+    function: u64,
+}
+
+impl Cost {
+    fn is_too_high(&self) -> bool {
+        self.items > MAX_ITEMS || self.code > MAX_CODE_COST || self.function > MAX_FUNCTION_COST
+    }
+}
+
 pub(crate) fn check(wasm: &[u8]) -> Result<(), LoadError> {
-    let items = count(wasm)?;
-    if items > MAX_ITEMS {
+    let cost = count(wasm)?;
+    if cost.items > MAX_ITEMS {
         return Err(LoadError::TooComplex("it is made of too many parts"));
+    }
+    if cost.is_too_high() {
+        return Err(LoadError::TooComplex(
+            "a function in it has too many branches and variables, or all of them together do",
+        ));
     }
     Ok(())
 }
 
-/// Counts the items, and stops soon after [`MAX_ITEMS`].
-fn count(wasm: &[u8]) -> Result<u64, LoadError> {
+/// Counts what a component costs, and stops soon after it is too much.
+fn count(wasm: &[u8]) -> Result<Cost, LoadError> {
     let mut validator = Validator::new_with_features(WasmFeatures::all());
     let mut parser = Parser::new(0);
     parser.set_features(WasmFeatures::all());
+    let mut allocations = FuncValidatorAllocations::default();
     let mut reading: Vec<Reading> = Vec::new();
-    let mut total = 0_u64;
+    let mut cost = Cost::default();
     for payload in parser.parse_all(wasm) {
         let payload = payload.map_err(unreadable)?;
-        validator.payload(&payload).map_err(unreadable)?;
+        let valid = validator.payload(&payload).map_err(unreadable)?;
+        if let ValidPayload::Func(function, body) = valid {
+            let function = function_cost(function, &body, &mut allocations).map_err(unreadable)?;
+            cost.function = cost.function.max(function);
+            cost.code = cost.code.saturating_add(function);
+        }
         match &payload {
             Payload::Version { encoding, .. } => reading.push(Reading {
                 encoding: *encoding,
@@ -69,18 +113,68 @@ fn count(wasm: &[u8]) -> Result<u64, LoadError> {
                 };
                 let items = items_of(section, types, &inside.components)?;
                 inside.items = inside.items.saturating_add(items);
-                total = total.saturating_add(items);
+                cost.items = cost.items.saturating_add(items);
             }
         }
-        if total > MAX_ITEMS {
+        if cost.is_too_high() {
             break;
         }
     }
-    Ok(total)
+    Ok(cost)
 }
 
 fn unreadable(err: BinaryReaderError) -> LoadError {
     LoadError::Compile(err.to_string())
+}
+
+/// The branches of a function times the values that there can be at one: its variables, and what
+/// it puts on the stack.
+fn function_cost(
+    function: FuncToValidate<ValidatorResources>,
+    body: &FunctionBody<'_>,
+    allocations: &mut FuncValidatorAllocations,
+) -> Result<u64, BinaryReaderError> {
+    let mut function = function.into_validator(mem::take(allocations));
+    function.read_locals(&mut body.get_binary_reader())?;
+    let mut operators = body.get_operators_reader()?;
+    let mut branches = 1_u64;
+    let mut stack = 0;
+    while !operators.eof() {
+        let at = operators.original_position();
+        let operator = operators.read()?;
+        function.op(at, &operator)?;
+        stack = stack.max(function.operand_stack_height());
+        branches += branches_of(&operator);
+    }
+    let values = u64::from(function.len_locals()) + u64::from(stack) + VALUES_PER_BRANCH;
+    *allocations = function.into_allocations();
+    Ok(branches.saturating_mul(values))
+}
+
+/// How many branches wasmtime makes of it, about. It does that for what works on a lot of memory
+/// or on a table too.
+fn branches_of(operator: &Operator<'_>) -> u64 {
+    match operator {
+        Operator::Block { .. }
+        | Operator::Loop { .. }
+        | Operator::If { .. }
+        | Operator::Else
+        | Operator::Br { .. }
+        | Operator::BrIf { .. }
+        | Operator::BrTable { .. }
+        | Operator::CallIndirect { .. }
+        | Operator::ReturnCallIndirect { .. }
+        | Operator::MemoryInit { .. }
+        | Operator::MemoryCopy { .. }
+        | Operator::MemoryFill { .. }
+        | Operator::TableGet { .. }
+        | Operator::TableSet { .. } => 1,
+        Operator::TableInit { .. }
+        | Operator::TableCopy { .. }
+        | Operator::TableFill { .. }
+        | Operator::TableGrow { .. } => 5,
+        _ => 0,
+    }
 }
 
 /// How many items a section of a component adds.
@@ -220,15 +314,28 @@ mod tests {
     use super::*;
 
     fn items(text: &str) -> Result<u64, LoadError> {
-        count(&wat::parse_str(text).unwrap())
+        Ok(count(&wat::parse_str(text).unwrap())?.items)
+    }
+
+    /// The cost of a function with a parameter and three variables.
+    fn cost_of_code(code: &str) -> u64 {
+        let text = format!(
+            "(component (core module (memory 1) (table 1 funcref)
+                (func (param i32) (local i32 i64 i64) {code})))"
+        );
+        let cost = count(&wat::parse_str(text).unwrap()).unwrap();
+        assert_eq!(cost.code, cost.function);
+        cost.function
     }
 
     /// A component as the toolchain for Rust makes it. It has 9 functions and stays far below.
     #[test]
     fn a_real_module_is_no_problem() {
-        let items = count(streamline_test_module::WASM).unwrap();
+        let cost = count(streamline_test_module::WASM).unwrap();
 
-        assert!((3_000..5_000).contains(&items), "{items}");
+        assert!((3_000..5_000).contains(&cost.items), "{cost:?}");
+        assert!(cost.function < MAX_FUNCTION_COST / 20, "{cost:?}");
+        assert!(cost.code < MAX_CODE_COST / 20, "{cost:?}");
     }
 
     #[test]
@@ -275,5 +382,45 @@ mod tests {
 
             assert!(matches!(refused, Err(LoadError::TooComplex(_))), "{text}");
         }
+    }
+
+    #[test]
+    fn a_function_costs_its_branches_times_its_values() {
+        let without_branches = "(local.set 1 (i32.add (local.get 0) (local.get 0)))";
+        let branch = "(if (local.get 0) (then))";
+
+        // 4 variables, 2 values on the stack at most, and 50.
+        assert_eq!(cost_of_code(without_branches), 56);
+        assert_eq!(cost_of_code(&without_branches.repeat(100)), 56);
+        // One value on the stack less.
+        assert_eq!(cost_of_code(&branch.repeat(10)), 11 * 55);
+    }
+
+    /// A value can wait on the stack for as long as one in a variable.
+    #[test]
+    fn values_that_stay_on_the_stack_count() {
+        let push = "(i32.mul (local.get 0) (local.get 0))".repeat(200);
+        let branches = "(if (local.get 0) (then))".repeat(100);
+        let drop = "drop ".repeat(200);
+
+        let cost = cost_of_code(&format!("{push} {branches} {drop}"));
+
+        assert_eq!(cost, 101 * (4 + 201 + 50));
+    }
+
+    #[test]
+    fn many_functions_that_are_fine_can_be_too_much_together() {
+        let branches = "(if (local.get 0) (then))".repeat(5_000);
+        let function = format!(
+            "(func (param i32) (local {}) {branches})",
+            "i64 ".repeat(600)
+        );
+        let module = |functions: usize| {
+            let text = format!("(component (core module {}))", function.repeat(functions));
+            check(&wat::parse_str(text).unwrap())
+        };
+
+        assert!(module(30).is_ok());
+        assert!(matches!(module(31), Err(LoadError::TooComplex(_))));
     }
 }

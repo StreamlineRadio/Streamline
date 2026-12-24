@@ -7,8 +7,9 @@
 
 mod arguments;
 mod bundled;
+mod compile_cost;
+mod compiler;
 mod discovery;
-mod flattened;
 mod logic;
 mod package;
 mod runtime;
@@ -22,7 +23,7 @@ pub use bundled::{Bundled, BundledError};
 pub use discovery::{
     Candidate, Discovery, Installed, Offer, PackageFile, Refusal, Relation, discover,
 };
-pub use logic::{InstanceState, LoadError, Logic};
+pub use logic::{InstanceState, LoadError, Logic, MAX_LOGIC_BYTES};
 pub use package::{Package, PackageError};
 pub use runtime::{CallError, Crash, Instance, Limits, ModuleRuntime, QUEUE_CAPACITY};
 pub use storage::{ModuleStorage, StorageError};

@@ -165,11 +165,26 @@
 	"library_folder_back_gone": "\"{name}\" kan niet terug, want die map is er niet meer.",
 	"library_folder_back_parent_gone": "\"{name}\" kan niet terug, want de map waar hij in zat is er niet meer.",
 	"library_folder_back_name_taken": "\"{name}\" kan niet terug, want op zijn oude plek heeft nu een andere map die naam.",
-	"library_folder_back_not_all_there": "\"{name}\" kan niet meer worden afgesplitst, want niet al zijn nummers en submappen zitten nog in de samengevoegde map.",
+	"library_folder_back_not_all_there": "\"{name}\" kan niet meer worden afgesplitst, want de samengevoegde map of een submap ervan is verplaatst, hernoemd of verwijderd.",
 	"library_folder_back_still_adding": "\"{name}\" kan niet meer worden afgesplitst, want er zijn na het samenvoegen nog nummers aan toegevoegd.",
 	"library_create_folder_failed": "Kan de map niet maken.",
 	"library_rename_folder_failed": "Kan de naam van de map niet wijzigen.",
 	"library_move_folder_failed": "Kan de map niet verplaatsen.",
+	"library_folder_back_without": [
+		{
+			"declarations": [
+				"input name",
+				"input count",
+				"input total",
+				"local countPlural = count: plural"
+			],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "\"{name}\" is terug, zonder 1 nummer dat niet meer in de samengevoegde map zit.",
+				"countPlural=*": "\"{name}\" is terug, zonder {total} nummers die niet meer in de samengevoegde map zitten."
+			}
+		}
+	],
 	"library_undo_folder_move_failed": "Kan de map niet terugzetten.",
 	"library_delete_folder_failed": "Kan de map niet verwijderen.",
 	"library_add_folders_title": [

@@ -165,11 +165,26 @@
 	"library_folder_back_gone": "\"{name}\" can't go back, because it isn't there any more.",
 	"library_folder_back_parent_gone": "\"{name}\" can't go back, because the folder it was in isn't there any more.",
 	"library_folder_back_name_taken": "\"{name}\" can't go back, because another folder in its old place has that name now.",
-	"library_folder_back_not_all_there": "\"{name}\" can't be split off again, because some of its songs or subfolders aren't in the merged folder any more.",
+	"library_folder_back_not_all_there": "\"{name}\" can't be split off again, because the merged folder or a subfolder of it was moved, renamed or deleted.",
 	"library_folder_back_still_adding": "\"{name}\" can't be split off again, because more songs were added to it after the merge.",
 	"library_create_folder_failed": "Couldn't create the folder.",
 	"library_rename_folder_failed": "Couldn't rename the folder.",
 	"library_move_folder_failed": "Couldn't move the folder.",
+	"library_folder_back_without": [
+		{
+			"declarations": [
+				"input name",
+				"input count",
+				"input total",
+				"local countPlural = count: plural"
+			],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "\"{name}\" is back without 1 song that isn't in the merged folder any more.",
+				"countPlural=*": "\"{name}\" is back without {total} songs that aren't in the merged folder any more."
+			}
+		}
+	],
 	"library_undo_folder_move_failed": "Couldn't put the folder back.",
 	"library_delete_folder_failed": "Couldn't delete the folder.",
 	"library_add_folders_title": [

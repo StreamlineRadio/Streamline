@@ -20,8 +20,8 @@ use streamline_core::settings::{SettingKey, SettingValue, Settings};
 use streamline_db::songs::Song;
 use streamline_library::{
     DeleteFailure, DeleteMode, FolderChoice, FolderClash, FolderLine, GoBackProblem, ImportError,
-    ImportRequest, Item, Library, LocateError, OnNameClash, PAGE_SIZE, PickedPath, SearchQuery,
-    SortDirection, SortField, Spot, Transfer,
+    ImportRequest, Item, Library, LocateError, MissingSongs, OnNameClash, PAGE_SIZE, PickedPath,
+    SearchQuery, SortDirection, SortField, Spot, Transfer,
 };
 use tauri::State;
 
@@ -102,10 +102,19 @@ pub enum LibraryGoBackProblem {
     ParentGone,
     /// Its old place has another folder with its name now.
     NameTaken,
-    /// It merged, and the merged folder no longer holds every song and subfolder that came from it.
+    /// It merged, and the folder it merged into or a subfolder that came from it is gone, moved or
+    /// has a name in the way.
     NotAllThere,
-    /// It merged while songs were being added to it, and what came in since can't be told apart.
+    /// It merged while songs were being added to it, and the merged folder got more of them since.
     StillAdding,
+}
+
+/// The songs that a folder came back without, as they left the merged folder since.
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryMissingSongs {
+    folder_name: String,
+    count: u32,
 }
 
 /// What an add did: it added every path but these.
@@ -706,11 +715,18 @@ pub async fn library_sort_folders(
 
 /// "Undo" of the last sort or move of folders: puts the sorted folders back in the order they had,
 /// if that level did not change since, or the moved folder back where it was. A folder that merged
-/// splits off again, with its songs and subfolders.
+/// splits off again, with its songs and subfolders. Answers with the songs it came back without, if
+/// any.
 #[tauri::command]
-pub async fn library_undo_folders(library: State<'_, Arc<Library>>) -> Result<(), LibraryError> {
+pub async fn library_undo_folders(
+    library: State<'_, Arc<Library>>,
+) -> Result<Option<LibraryMissingSongs>, LibraryError> {
     let library = Arc::clone(&library);
-    blocking(move || library.undo_folders().map_err(db_error)).await
+    blocking(move || {
+        let missing = library.undo_folders().map_err(db_error)?;
+        Ok(missing.map(LibraryMissingSongs::from))
+    })
+    .await
 }
 
 /// Deletes a folder with its subfolders and all their entries. The items stay in the library and
@@ -990,6 +1006,15 @@ impl From<LibraryFolderLine> for FolderLine {
     fn from(line: LibraryFolderLine) -> Self {
         Self {
             before_folder_id: line.before_folder_id,
+        }
+    }
+}
+
+impl From<MissingSongs> for LibraryMissingSongs {
+    fn from(missing: MissingSongs) -> Self {
+        Self {
+            folder_name: missing.folder_name,
+            count: missing.count as u32,
         }
     }
 }
@@ -2482,6 +2507,37 @@ mod tests {
             json!({"kind": "folderCannotGoBack", "name": "Live", "problem": "nameTaken"})
         );
         assert_eq!(app.folder_names(), ["Live", "Show", "live in Show"]);
+    }
+
+    #[test]
+    fn a_folder_that_splits_off_says_how_many_songs_it_came_back_without() {
+        let app = TestApp::new();
+        let music = app.music(&["Help", "Yesterday"]);
+        app.add(&[&music]);
+        app.wait_for_total(2);
+        let ids = entry_ids(&app.page("", 0));
+        let old = app.create_folder(None, "Old");
+        let live = app.create_folder(Some(&old), "Live");
+        let there = app.create_folder(None, "Live");
+        app.invoke(
+            "library_add_to",
+            json!({"fromFolderId": ALL_MEDIA, "entryIds": ids, "toFolderId": live, "line": null}),
+        );
+        app.invoke(
+            "library_move_folder",
+            json!({"folderId": live, "parentId": null, "line": null, "onClash": "merge"}),
+        );
+        assert_eq!(app.titles_of(&there), ["Help", "Yesterday"]);
+        app.invoke(
+            "library_remove_from_library",
+            json!({"folderId": ALL_MEDIA, "entryIds": [ids[0]]}),
+        );
+
+        assert_eq!(
+            app.invoke("library_undo_folders", json!({})),
+            json!({"folderName": "Live", "count": 1})
+        );
+        assert_eq!(app.titles_of(&live), ["Yesterday"]);
     }
 
     #[test]

@@ -26,6 +26,7 @@ use folder_undo::FolderUndo;
 pub use analyzer::{AnalyzeError, Analyzer};
 pub use entries::{Spot, Transfer};
 pub use files::{DeleteFailure, DeleteMode, DeleteReport, LocateError, Located};
+pub use folder_undo::MissingSongs;
 pub use folders::{FolderLine, NameClash, OnNameClash};
 pub use import::{FolderClash, ImportError, ImportRequest};
 pub use streamline_db::GoBackProblem;

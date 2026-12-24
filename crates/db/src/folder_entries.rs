@@ -18,6 +18,7 @@ use rusqlite::{Connection, Row, params};
 
 use crate::Error;
 use crate::folders::NameSortKey;
+use crate::merged_adds;
 
 /// A row of the `folder_entries` table. The id is never used again after the entry is gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,13 +238,14 @@ pub struct MovedEntry {
 
 /// Takes entries that [`move_to_folder`] moved to `from_folder_id` back to `to_folder_id`, which is
 /// empty, in the order given. Each gets the id it had back, so "Date added to this list" sorts them
-/// as it did. Returns false and changes nothing unless `from_folder_id` still has all of them.
+/// as it did. One that an add wanted in `from_folder_id` too stays there as well. Returns how many
+/// `from_folder_id` doesn't have any more, which don't come back.
 pub fn move_back(
     conn: &Connection,
     from_folder_id: &str,
     moved: &[MovedEntry],
     to_folder_id: &str,
-) -> Result<bool, Error> {
+) -> Result<usize, Error> {
     let entry_ids: Vec<i64> = moved.iter().map(|entry| entry.after).collect();
     let song_ids: HashMap<i64, String> = conn
         .prepare(ENTRIES_IN_ORDER)?
@@ -251,22 +253,22 @@ pub fn move_back(
             Ok((row.get("id")?, row.get("song_id")?))
         })?
         .collect::<Result<_, _>>()?;
-    if song_ids.len() != moved.len() {
-        return Ok(false);
-    }
-    remove(conn, from_folder_id, &entry_ids)?;
+    let wanted = merged_adds::wanted_in(conn, from_folder_id)?;
+    let leaving: Vec<i64> = entry_ids
+        .into_iter()
+        .filter(|entry_id| !wanted.contains(entry_id))
+        .collect();
+    remove(conn, from_folder_id, &leaving)?;
     let mut insert = conn.prepare(
         "INSERT INTO folder_entries (id, folder_id, song_id, position) VALUES (?1, ?2, ?3, ?4)",
     )?;
-    for (position, entry) in moved.iter().enumerate() {
-        insert.execute(params![
-            entry.before,
-            to_folder_id,
-            song_ids[&entry.after],
-            position as i64
-        ])?;
+    let still_there = moved
+        .iter()
+        .filter_map(|entry| Some((entry.before, song_ids.get(&entry.after)?)));
+    for (position, (entry_id, song_id)) in still_there.enumerate() {
+        insert.execute(params![entry_id, to_folder_id, song_id, position as i64])?;
     }
-    Ok(true)
+    Ok(moved.len() - song_ids.len())
 }
 
 /// Removes the entries with these ids from the folder, and returns how many were removed. An

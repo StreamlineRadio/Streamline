@@ -23,7 +23,7 @@ use streamline_db::pending_imports::{
     self, FolderChoice, ImportedFolder, PendingImport, PickedPath,
 };
 use streamline_db::songs::{self, Song};
-use streamline_db::{Connection, Error, folder_entries, song_id};
+use streamline_db::{Connection, Error, folder_entries, merged_adds, song_id};
 use streamline_media::read_metadata;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -881,7 +881,12 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
             }
         }
         match destinations.list_for(file)? {
-            Some(folder_id) if folder_id != ALL_MEDIA => {
+            Some(Destination {
+                folder_id,
+                disk_path,
+            }) if folder_id != ALL_MEDIA => {
+                let disk_path = disk_path.as_deref();
+                merged_adds::note_song(conn, import.id, disk_path, &folder_id, &file.song_id)?;
                 if holds(conn, &folder_id, &file.song_id)? {
                     already_there += 1;
                 } else if folder_id == target {
@@ -995,16 +1000,26 @@ struct Destinations<'a> {
     made: bool,
 }
 
+/// The list a file lands in.
+struct Destination {
+    folder_id: String,
+    /// The folder on disk that became this list, or `None` for the target of the add.
+    disk_path: Option<String>,
+}
+
 impl Destinations<'_> {
     /// The list the file lands in next to All media: the target, or the folder that the picked
     /// folder became, or with the checkbox the one that its own folder on disk became. `None` when
     /// the user deleted that folder, so the file only goes to All media.
-    fn list_for(&mut self, file: &BatchFile) -> Result<Option<String>, Error> {
+    fn list_for(&mut self, file: &BatchFile) -> Result<Option<Destination>, Error> {
         let picked = &self.import.paths[file.root];
         let root = Path::new(&picked.path);
         let target = &self.import.target_folder_id;
         if Path::new(&file.path) == root {
-            return Ok(Some(target.clone()));
+            return Ok(Some(Destination {
+                folder_id: target.clone(),
+                disk_path: None,
+            }));
         }
         let relative = Path::new(&file.path)
             .parent()
@@ -1029,11 +1044,13 @@ impl Destinations<'_> {
         // The deepest one that became a folder decides, so a made folder that the user moved
         // out of a deleted one keeps getting its files.
         let mut parent_id = parent_of(target).map(str::to_owned);
+        let mut parent_disk_path = None;
         let mut first_to_make = 0;
         for (index, (_, disk_path, _)) in levels.iter().enumerate().rev() {
             match self.made_folder(disk_path)? {
                 Some(ImportedFolder::Folder(folder_id)) => {
                     parent_id = Some(folder_id);
+                    parent_disk_path = Some(disk_path.clone());
                     first_to_make = index + 1;
                     break;
                 }
@@ -1047,6 +1064,7 @@ impl Destinations<'_> {
             &[]
         };
         for (depth, disk_path, name) in to_make {
+            merged_adds::note_addition(self.conn, self.import.id, parent_disk_path.as_deref())?;
             let choice = picked.choice.as_ref().filter(|_| *depth == 0);
             let (folder_id, is_new) =
                 folder_for(self.conn, parent_id.as_deref(), name, choice, *depth == 0)?;
@@ -1057,8 +1075,12 @@ impl Destinations<'_> {
                 Some(ImportedFolder::Folder(folder_id.clone())),
             );
             parent_id = Some(folder_id);
+            parent_disk_path = Some(disk_path.clone());
         }
-        Ok(Some(parent_id.unwrap_or_else(|| ALL_MEDIA.to_owned())))
+        Ok(Some(Destination {
+            folder_id: parent_id.unwrap_or_else(|| ALL_MEDIA.to_owned()),
+            disk_path: parent_disk_path,
+        }))
     }
 
     /// What the folder on disk became, or `None` when it has not become a folder yet.
@@ -1260,7 +1282,7 @@ mod tests {
     use streamline_core::store::StoreMessage;
     use streamline_db::folders::{self, ALL_MEDIA, Folder};
     use streamline_db::pending_imports::{self, FolderChoice, PendingImport, PickedPath};
-    use streamline_db::{Error, song_id};
+    use streamline_db::{Error, GoBackProblem, song_id};
 
     use super::{
         BATCH_SIZE, BatchFile, Batches, Halt, ImportError, ImportRequest, QUEUED_IMPORTS_LIMIT,
@@ -2389,6 +2411,290 @@ mod tests {
 
         assert_eq!(test.paths_of(&rock), [a, b]);
         assert_eq!(tree(&test), ["Rock"]);
+    }
+
+    /// Show, and the folder Show in Old that merges into it.
+    fn twins(test: &TestLibrary) -> [String; 2] {
+        let show = test.library.create_folder(None, "Show").unwrap();
+        let old = test.library.create_folder(None, "Old").unwrap();
+        let old_show = test.library.create_folder(Some(&old), "Show").unwrap();
+        [show, old_show]
+    }
+
+    fn merge_into_the_top_level(test: &TestLibrary, folder_id: &str) {
+        test.library
+            .move_folder(folder_id, None, None, OnNameClash::Merge)
+            .unwrap();
+    }
+
+    /// Writes the files as the next batch of the add.
+    fn write_batch(test: &TestLibrary, import_id: i64, paths: &[&String], last: bool) {
+        let import = pending_imports::get(&test.reader, import_id)
+            .unwrap()
+            .unwrap();
+        let (cancel, stop) = (cancel_token(), AtomicBool::new(false));
+        let halt = Halt {
+            cancel: &cancel,
+            stop: &stop,
+        };
+        let root_of = |path: &str| {
+            let is_root = |picked: &PickedPath| Path::new(path).starts_with(&picked.path);
+            import.paths.iter().position(is_root).unwrap()
+        };
+        let files = paths
+            .iter()
+            .map(|path| BatchFile {
+                root: root_of(path),
+                ..file(test, path)
+            })
+            .collect();
+        let mut batches = Batches::new(
+            &test.library.shared,
+            import_id,
+            &halt,
+            import.done_through.clone(),
+        );
+        batches.add(files, last).unwrap();
+        batches.wait_for_commits();
+        assert!(batches.all_written && !batches.gone);
+    }
+
+    /// Adds the files to the bottom of the list, in one batch.
+    fn add_files(test: &TestLibrary, folder_id: &str, paths: &[&String]) {
+        let picks = paths.iter().map(|path| picked((*path).clone(), None));
+        let import_id = save_pending(test, pending_import(folder_id, picks.collect()));
+        write_batch(test, import_id, paths, true);
+    }
+
+    #[test]
+    fn a_song_added_to_a_merged_folder_that_had_it_from_the_other_one_is_in_both_after_undo() {
+        let test = TestLibrary::new();
+        let [a, b, c] = ["a.mp3", "b.mp3", "c.mp3"].map(|name| test.create(name, b"audio"));
+        let [show, old_show] = twins(&test);
+        add_files(&test, &show, &[&b]);
+        add_files(&test, &old_show, &[&a]);
+        let old_entries = test.entry_ids_of(&old_show);
+        merge_into_the_top_level(&test, &old_show);
+
+        let picks = vec![picked(a.clone(), None), picked(c.clone(), None)];
+        let import_id = save_pending(&test, pending_import(&show, picks));
+        write_batch(&test, import_id, &[&a], false);
+        assert_eq!(test.paths_of(&show), [b.clone(), a.clone()]);
+        test.library.undo_folders().unwrap();
+        assert_eq!(test.paths_of(&show), [b.clone(), a.clone()]);
+        write_batch(&test, import_id, &[&c], true);
+
+        assert_eq!(test.paths_of(&show), [b, a.clone(), c]);
+        assert_eq!(test.paths_of(&old_show), [a]);
+        assert_eq!(test.entry_ids_of(&old_show), old_entries);
+    }
+
+    #[test]
+    fn a_song_added_to_a_merged_folder_that_has_it_itself_is_there_once_after_undo() {
+        let test = TestLibrary::new();
+        let a = test.create("a.mp3", b"audio");
+        let [show, old_show] = twins(&test);
+        add_files(&test, &show, &[&a]);
+        add_files(&test, &old_show, &[&a]);
+        merge_into_the_top_level(&test, &old_show);
+
+        add_files(&test, &show, &[&a]);
+        test.library.undo_folders().unwrap();
+
+        assert_eq!(test.paths_of(&show), slice::from_ref(&a));
+        assert_eq!(test.paths_of(&old_show), [a]);
+    }
+
+    #[test]
+    fn what_adds_do_with_the_subfolders_that_merged_counts_too() {
+        let test = TestLibrary::new();
+        let [a, b] = ["a.mp3", "b.mp3"].map(|name| test.create(name, b"audio"));
+        let [show, old_show] = twins(&test);
+        let [jingles, old_jingles] = [&show, &old_show].map(|parent_id| {
+            test.library
+                .create_folder(Some(parent_id), "Jingles")
+                .unwrap()
+        });
+        add_files(&test, &old_jingles, &[&a]);
+
+        merge_into_the_top_level(&test, &old_show);
+        add_files(&test, &jingles, &[&a]);
+        test.library.undo_folders().unwrap();
+        assert_eq!(test.paths_of(&jingles), slice::from_ref(&a));
+        assert_eq!(test.paths_of(&old_jingles), slice::from_ref(&a));
+
+        let import_id = save_pending(
+            &test,
+            pending_import(&old_jingles, vec![picked(b.clone(), None)]),
+        );
+        merge_into_the_top_level(&test, &old_show);
+        write_batch(&test, import_id, &[&b], true);
+        assert!(matches!(
+            test.library.undo_folders(),
+            Err(Error::FolderCannotGoBack {
+                problem: GoBackProblem::StillAdding,
+                ..
+            })
+        ));
+        assert_eq!(test.paths_of(&jingles), [a.clone(), a, b]);
+    }
+
+    /// An add of the folders Show and Later on disk to Old, that made Old/Show of the first and
+    /// has added show/a.mp3. Returns Show, Old/Show and the add.
+    fn add_that_made_a_twin(test: &TestLibrary) -> ([String; 2], i64) {
+        let twins = twins(test);
+        let old = folder_named(test, None, "Old").id;
+        let a = test.create("Show/a.mp3", b"audio");
+        let picks = ["Show", "Later"].map(|name| picked(test.path(name), None));
+        let import_id = save_pending(
+            test,
+            PendingImport {
+                keep_subfolders: true,
+                ..pending_import(&old, picks.to_vec())
+            },
+        );
+        save_made_folder(test, import_id, test.path("Show"), &twins[1]);
+        write_batch(test, import_id, &[&a], false);
+        assert_eq!(test.paths_of(&twins[1]), [a]);
+        (twins, import_id)
+    }
+
+    #[test]
+    fn an_add_that_only_went_on_elsewhere_or_ended_since_the_merge_leaves_the_undo() {
+        for goes_on in [
+            |test: &TestLibrary, import_id| {
+                let b = test.create("Later/b.mp3", b"audio");
+                write_batch(test, import_id, &[&b], false);
+            },
+            |test: &TestLibrary, import_id| {
+                let b = test.create("Later/b.mp3", b"audio");
+                write_batch(test, import_id, &[&b], true);
+            },
+            // The merged folder has it from the folder that this add made, so nothing came in.
+            |test: &TestLibrary, import_id| {
+                let a = test.path("Show/a.mp3");
+                write_batch(test, import_id, &[&a], false);
+            },
+            |test: &TestLibrary, import_id| test.library.stop_import(import_id).unwrap(),
+        ] {
+            let test = TestLibrary::new();
+            let ([show, old_show], import_id) = add_that_made_a_twin(&test);
+            merge_into_the_top_level(&test, &old_show);
+
+            goes_on(&test, import_id);
+            test.library.undo_folders().unwrap();
+
+            assert_eq!(test.paths_of(&show), Vec::<String>::new());
+            assert_eq!(test.paths_of(&old_show), [test.path("Show/a.mp3")]);
+        }
+    }
+
+    #[test]
+    fn an_add_that_put_songs_in_its_merged_folder_since_keeps_it_whole() {
+        let new_song = |test: &TestLibrary, import_id, last| {
+            let b = test.create("Show/b.mp3", b"audio");
+            write_batch(test, import_id, &[&b], last);
+        };
+        for goes_on in [
+            &|test: &TestLibrary, import_id, _: &str| new_song(test, import_id, false),
+            &|test: &TestLibrary, import_id, _: &str| new_song(test, import_id, true),
+            &|test: &TestLibrary, import_id, _: &str| {
+                new_song(test, import_id, false);
+                test.library.stop_import(import_id).unwrap();
+            },
+            // The other folder has the song itself, so only that one would have it after Undo.
+            &|test: &TestLibrary, import_id, show: &str| {
+                let b = test.create("Show/b.mp3", b"audio");
+                add_files(test, show, &[&b]);
+                write_batch(test, import_id, &[&b], false);
+            },
+            // A new folder inside the merged one.
+            &|test: &TestLibrary, import_id, _: &str| {
+                let b = test.create("Show/New/b.mp3", b"audio");
+                write_batch(test, import_id, &[&b], false);
+            },
+        ] as [&dyn Fn(&TestLibrary, i64, &str); 5]
+        {
+            let test = TestLibrary::new();
+            let ([show, old_show], import_id) = add_that_made_a_twin(&test);
+            merge_into_the_top_level(&test, &old_show);
+            goes_on(&test, import_id, &show);
+            let merged = test.paths_of(&show);
+
+            assert!(matches!(
+                test.library.undo_folders(),
+                Err(Error::FolderCannotGoBack {
+                    problem: GoBackProblem::StillAdding,
+                    ..
+                })
+            ));
+            assert_eq!(test.paths_of(&show), merged);
+        }
+    }
+
+    /// Old/Show with x and y, and f0 between them from an add at the line above y that waits to go
+    /// on with f1.
+    fn twin_with_an_add_above_y(test: &TestLibrary) -> ([String; 2], i64, [String; 4]) {
+        let paths = ["x.mp3", "y.mp3", "f0.mp3", "f1.mp3"].map(|name| test.create(name, b"audio"));
+        let [x, y, f0, f1] = &paths;
+        let twins = twins(test);
+        add_files(test, &twins[1], &[x, y]);
+        let line = test.entry_ids_of(&twins[1])[1];
+        let picks = vec![picked(f0.clone(), None), picked(f1.clone(), None)];
+        let import_id = save_pending(
+            test,
+            PendingImport {
+                before_entry_id: Some(line),
+                ..pending_import(&twins[1], picks)
+            },
+        );
+        write_batch(test, import_id, &[f0], false);
+        (twins, import_id, paths)
+    }
+
+    #[test]
+    fn a_waiting_add_keeps_its_spot_in_the_folder_that_its_own_merged_into() {
+        let test = TestLibrary::new();
+        let ([show, old_show], import_id, [x, y, f0, f1]) = twin_with_an_add_above_y(&test);
+
+        merge_into_the_top_level(&test, &old_show);
+        write_batch(&test, import_id, &[&f1], true);
+
+        assert_eq!(test.paths_of(&show), [x, f0, f1, y]);
+    }
+
+    #[test]
+    fn a_waiting_add_gets_its_spot_back_with_the_folder_that_splits_off() {
+        let test = TestLibrary::new();
+        let (twins, import_id, [x, y, f0, f1]) = twin_with_an_add_above_y(&test);
+        let [_, old_show] = &twins;
+        let waiting = pending(&test);
+
+        merge_into_the_top_level(&test, old_show);
+        test.library.undo_folders().unwrap();
+
+        assert_eq!(pending(&test), waiting);
+        write_batch(&test, import_id, &[&f1], true);
+        assert_eq!(test.paths_of(old_show), [x, f0, f1, y]);
+    }
+
+    #[test]
+    fn undo_of_a_merge_without_a_line_leaves_the_other_folder_where_it_was_dropped_since() {
+        let test = TestLibrary::new();
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        let [_, old_show] = twins(&test);
+        test.create("Show/a.mp3", b"audio");
+        merge_into_the_top_level(&test, &old_show);
+
+        let mut request = as_folders(test.request(ALL_MEDIA, &["Show"]));
+        request.folder_line = above(&rock);
+        request.paths[0].choice = Some(FolderChoice::Merge);
+        test.import(request);
+        assert_eq!(level_names(&test, None), ["Show", "Rock", "Old"]);
+        test.library.undo_folders().unwrap();
+
+        assert_eq!(level_names(&test, None), ["Show", "Rock", "Old"]);
+        assert_eq!(tree(&test), ["Old", "Old/Show", "Rock", "Show"]);
     }
 
     #[test]

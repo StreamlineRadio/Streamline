@@ -1230,7 +1230,16 @@
 		}
 		const fallback =
 			change === 'move' ? m.library_undo_folder_move_failed() : m.library_undo_failed();
-		await host.undoFolders().catch((err) => say([folderErrorToast(err, fallback)]));
+		try {
+			const missing = await host.undoFolders();
+			if (!missing) return;
+			const { folderName: name, count } = missing;
+			say([
+				information(m.library_folder_back_without({ name, count, total: numbers.format(count) }))
+			]);
+		} catch (err) {
+			say([folderErrorToast(err, fallback)]);
+		}
 	}
 
 	/** Sorts the folders directly in the folder, or at the top level for `null`. */

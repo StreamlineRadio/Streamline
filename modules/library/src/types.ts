@@ -99,6 +99,12 @@ export interface AddCheck {
 /** The answer to the question about a folder whose name is taken. */
 export type FolderChoice = { kind: 'merge' } | { kind: 'name'; name: string };
 
+/** The songs that a folder came back without. */
+export interface MissingSongs {
+	folderName: string;
+	count: number;
+}
+
 /** A line between the folders of a level that a folder is dropped at. */
 export interface DropLine {
 	/** The folder below the line, or `null` for the line below the last one. */
@@ -228,10 +234,11 @@ export interface LibraryHost {
 	sortFolders(parentId: string | null): Promise<unknown>;
 	/**
 	 * Undoes the last sort of folders or the last move of one: the folders get their old order, or the
-	 * folder goes back where it was, and splits off again when it merged. Rejects, and changes
-	 * nothing, when it can't do all of that.
+	 * folder goes back where it was, and splits off again when it merged. Answers with the songs that
+	 * it came back without, as they left the merged folder since. Rejects, and changes nothing, when a
+	 * folder is in the way.
 	 */
-	undoFolders(): Promise<unknown>;
+	undoFolders(): Promise<MissingSongs | null>;
 	/** Deletes the folder with its subfolders. Their songs stay in the library. */
 	deleteFolder(folderId: string): Promise<unknown>;
 	/**

@@ -203,9 +203,10 @@ export const commands = {
 	/**
 	 * "Undo" of the last sort or move of folders: puts the sorted folders back in the order they had,
 	 * if that level did not change since, or the moved folder back where it was. A folder that merged
-	 * splits off again, with its songs and subfolders.
+	 * splits off again, with its songs and subfolders. Answers with the songs it came back without, if
+	 * any.
 	 */
-	libraryUndoFolders: (options?: InvokeOptions) => __TAURI_INVOKE<null>("library_undo_folders", undefined, options),
+	libraryUndoFolders: (options?: InvokeOptions) => __TAURI_INVOKE<LibraryMissingSongs | null>("library_undo_folders", undefined, options),
 	/**
 	 * Deletes a folder with its subfolders and all their entries. The items stay in the library and
 	 * in All media.
@@ -768,9 +769,12 @@ export type LibraryGoBackProblem =
 "parentGone" | 
 /**  Its old place has another folder with its name now. */
 "nameTaken" | 
-/**  It merged, and the merged folder no longer holds every song and subfolder that came from it. */
+/**
+ *  It merged, and the folder it merged into or a subfolder that came from it is gone, moved or
+ *  has a name in the way.
+ */
 "notAllThere" | 
-/**  It merged while songs were being added to it, and what came in since can't be told apart. */
+/**  It merged while songs were being added to it, and the merged folder got more of them since. */
 "stillAdding";
 
 /**
@@ -803,6 +807,12 @@ export type LibraryItem_Serialize = {
 	path: string,
 	/**  The last check of the file could not open it. */
 	missing: boolean,
+};
+
+/**  The songs that a folder came back without, as they left the merged folder since. */
+export type LibraryMissingSongs = {
+	folderName: string,
+	count: number,
 };
 
 /**  What a rename or move does when a folder there has the name already. */

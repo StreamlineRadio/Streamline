@@ -6180,6 +6180,24 @@ describe('Library', () => {
 					expect(openToasts()).toEqual([]);
 				});
 
+				it.each([
+					[1, '"Live" is back without 1 song that isn\'t in the merged folder any more.'],
+					[1200, '"Live" is back without 1,200 songs that aren\'t in the merged folder any more.']
+				])('says that a folder came back without %i of its songs', async (count, text) => {
+					renderLibrary({
+						folders: orderTree,
+						undoableFolders: 'move',
+						undoFolders: vi
+							.fn<LibraryHost['undoFolders']>()
+							.mockResolvedValue({ folderName: 'Live', count })
+					});
+					await row(/Help!/);
+
+					await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+
+					await vi.waitFor(() => expect(openToasts()).toEqual([toastWith('info', text)]));
+				});
+
 				it('says why a moved folder can not go back', async () => {
 					renderLibrary({
 						folders: orderTree,

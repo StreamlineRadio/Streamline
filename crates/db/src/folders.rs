@@ -271,8 +271,26 @@ fn place_as(
     Ok(true)
 }
 
-/// The folders of a level in the order the tree lists them, without [`ALL_MEDIA`].
-fn level_ids(conn: &Connection, parent_id: Option<&str>) -> Result<Vec<String>, Error> {
+/// Puts a folder below the last of the folders `above` that its level still has, or at the top of
+/// the level when it has none of them. The other folders keep their order.
+pub fn place_below(conn: &Connection, id: &str, above: &[String]) -> Result<(), Error> {
+    let Some(folder) = get(conn, id)? else {
+        return Ok(());
+    };
+    let mut order = level_ids(conn, folder.parent_id.as_deref())?;
+    order.retain(|sibling| sibling != id);
+    let line = above
+        .iter()
+        .rev()
+        .find_map(|above_id| order.iter().position(|sibling| sibling == above_id))
+        .map_or(0, |index| index + 1);
+    order.insert(line, id.to_owned());
+    write_order(conn, &order)
+}
+
+/// The folders directly in `parent_id` (the top level for `None`) in the order the tree lists
+/// them, without [`ALL_MEDIA`].
+pub fn level_ids(conn: &Connection, parent_id: Option<&str>) -> Result<Vec<String>, Error> {
     Ok(conn
         .prepare(
             "SELECT id FROM folders

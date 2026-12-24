@@ -30,7 +30,7 @@ const { commands, subscriptions } = vi.hoisted(() => ({
 		libraryRenameFolder: vi.fn(),
 		libraryMoveFolder: vi.fn(),
 		librarySortFolders: vi.fn(),
-		libraryUndoSortFolders: vi.fn(),
+		libraryUndoFolders: vi.fn(),
 		libraryDeleteFolder: vi.fn(),
 		libraryCheck: vi.fn(),
 		libraryLocate: vi.fn(),
@@ -244,7 +244,8 @@ describe('LibraryWindow', () => {
 
 	it.each([
 		['playing', /Every deck is playing/],
-		['noDeck', /There is no deck in this layout/]
+		['noDeck', /There is no deck in this layout/],
+		['deckGone', /The deck went away before So What was in it/]
 	])(
 		'shows a warning toast of the window why no deck loads the item: %s',
 		async (kind, expected) => {
@@ -275,7 +276,7 @@ describe('LibraryWindow', () => {
 				beforeEntryId: null,
 				keepSubfolders: false,
 				asFolders: false,
-				beforeFolderId: null,
+				folderLine: null,
 				choices: []
 			})
 		);
@@ -316,7 +317,7 @@ describe('LibraryWindow', () => {
 				beforeEntryId: null,
 				keepSubfolders: false,
 				asFolders: false,
-				beforeFolderId: null,
+				folderLine: null,
 				choices: []
 			})
 		);
@@ -390,7 +391,7 @@ describe('LibraryWindow', () => {
 				beforeEntryId: 2,
 				keepSubfolders: false,
 				asFolders: false,
-				beforeFolderId: null,
+				folderLine: null,
 				choices: []
 			})
 		);
@@ -468,7 +469,7 @@ describe('LibraryWindow', () => {
 				beforeEntryId: null,
 				keepSubfolders: false,
 				asFolders: true,
-				beforeFolderId: null,
+				folderLine: null,
 				choices: []
 			})
 		);
@@ -512,11 +513,11 @@ describe('LibraryWindow', () => {
 		renderWindow(store);
 		await screen.findByRole('button', { name: /So What/ });
 
-		send(libraryPatch({ undoSortFolders: true }));
+		send(libraryPatch({ undoFolders: 'sort' }));
 		await fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
-		expect(commands.libraryUndoSortFolders).toHaveBeenCalledOnce();
+		expect(commands.libraryUndoFolders).toHaveBeenCalledOnce();
 		expect(commands.libraryUndoSort).not.toHaveBeenCalled();
-		send(libraryPatch({ undoSortFolders: false }));
+		send(libraryPatch({ undoFolders: null }));
 
 		await vi.waitFor(() =>
 			expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
@@ -820,7 +821,7 @@ describe('LibraryWindow', () => {
 					beforeEntryId: null,
 					keepSubfolders: true,
 					asFolders: false,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: []
 				})
 			);

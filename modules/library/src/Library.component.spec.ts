@@ -3,6 +3,7 @@ import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FolderNode } from './folder-tree';
+import type { FolderChange } from './library-state';
 import Library from './Library.svelte';
 import type {
 	DeleteOutcome,
@@ -72,7 +73,7 @@ type RenderOptions = {
 	first?: LibraryItem[];
 	imports?: ImportProgress[];
 	canUndoSort?: boolean;
-	canUndoFolderSort?: boolean;
+	undoableFolders?: FolderChange | null;
 	folders?: FolderNode[];
 	askBeforeRemoving?: boolean;
 	startFolderId?: string;
@@ -85,7 +86,7 @@ function renderLibrary({
 	first = [help, soWhat],
 	imports = [],
 	canUndoSort = false,
-	canUndoFolderSort = false,
+	undoableFolders = null,
 	folders = [],
 	askBeforeRemoving = true,
 	startFolderId = 'all-media',
@@ -135,7 +136,7 @@ function renderLibrary({
 		renameFolder: vi.fn<LibraryHost['renameFolder']>(async (folderId) => folderId),
 		moveFolder: vi.fn<LibraryHost['moveFolder']>(async (folderId) => folderId),
 		sortFolders: vi.fn<LibraryHost['sortFolders']>(async () => null),
-		undoSortFolders: vi.fn<LibraryHost['undoSortFolders']>(async () => null),
+		undoFolders: vi.fn<LibraryHost['undoFolders']>(async () => null),
 		deleteFolder: vi.fn<LibraryHost['deleteFolder']>(async () => null),
 		saveOpenFolder: vi.fn<LibraryHost['saveOpenFolder']>(),
 		stopAskingBeforeRemoving: vi.fn<LibraryHost['stopAskingBeforeRemoving']>(async () => null),
@@ -154,7 +155,7 @@ function renderLibrary({
 		revision: 1,
 		imports,
 		undoSortFolderId: canUndoSort ? startFolderId : null,
-		undoSortFolders: canUndoFolderSort,
+		undoFolders: undoableFolders,
 		folders,
 		askBeforeRemoving,
 		startFolderId,
@@ -516,7 +517,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: []
 				})
 			);
@@ -537,7 +538,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: []
 				})
 			);
@@ -641,7 +642,7 @@ describe('Library', () => {
 				beforeEntryId: null,
 				keepSubfolders: false,
 				asFolders: false,
-				beforeFolderId: null,
+				folderLine: null,
 				choices: []
 			});
 			expect(messages()).toHaveTextContent('There is nothing at /music/c.');
@@ -820,7 +821,7 @@ describe('Library', () => {
 					beforeEntryId: 4,
 					keepSubfolders: false,
 					asFolders: false,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: []
 				})
 			);
@@ -839,7 +840,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: []
 				})
 			);
@@ -857,7 +858,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: []
 				})
 			);
@@ -871,7 +872,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: []
 				})
 			);
@@ -3507,7 +3508,7 @@ describe('Library', () => {
 						async () => {
 							await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
 						},
-						{ canUndoFolderSort: true }
+						{ undoableFolders: 'sort' }
 					);
 					await finishMove(2);
 
@@ -5585,7 +5586,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: true,
 					asFolders: false,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: []
 				});
 			});
@@ -5633,7 +5634,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: true,
 					asFolders: false,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: [{ path: showFolder, choice: { kind: 'name', name: 'Show (1)' } }]
 				});
 			});
@@ -5671,7 +5672,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: true,
 					asFolders: false,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: [
 						{ path: '/music/A', choice: { kind: 'merge' } },
 						{ path: '/music/B', choice: { kind: 'name', name: 'B (1)' } },
@@ -6141,12 +6142,12 @@ describe('Library', () => {
 
 			describe('"Undo" of a sort of folders', () => {
 				it('shows in every folder, and undoes the sort of folders and not that of a list', async () => {
-					const { host } = renderLibrary({ folders: orderTree, canUndoFolderSort: true });
+					const { host } = renderLibrary({ folders: orderTree, undoableFolders: 'sort' });
 					await row(/Help!/);
 
 					await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
 
-					expect(host.undoSortFolders).toHaveBeenCalledOnce();
+					expect(host.undoFolders).toHaveBeenCalledOnce();
 					expect(host.undoSort).not.toHaveBeenCalled();
 					expect(screen.getByRole('button', { name: 'Undo' })).toHaveAttribute(
 						'title',
@@ -6155,14 +6156,68 @@ describe('Library', () => {
 				});
 
 				it('undoes it with Ctrl+Z, in the folder tree too', async () => {
-					const { host } = renderLibrary({ folders: orderTree, canUndoFolderSort: true });
+					const { host } = renderLibrary({ folders: orderTree, undoableFolders: 'sort' });
 					await row(/Help!/);
 
 					const allowed = await fireEvent.keyDown(button('Zebra'), { key: 'z', ctrlKey: true });
 
-					expect(host.undoSortFolders).toHaveBeenCalledOnce();
+					expect(host.undoFolders).toHaveBeenCalledOnce();
 					expect(host.undoSort).not.toHaveBeenCalled();
 					expect(allowed).toBe(false);
+				});
+
+				it('puts a moved folder back with the button and with Ctrl+Z, and says what it does', async () => {
+					const { host } = renderLibrary({ folders: orderTree, undoableFolders: 'move' });
+					await row(/Help!/);
+					const undoButton = screen.getByRole('button', { name: 'Undo' });
+					expect(undoButton).toHaveAttribute('title', 'Put the folder back where it was');
+
+					await fireEvent.click(undoButton);
+					await fireEvent.keyDown(button('Zebra'), { key: 'z', ctrlKey: true });
+
+					expect(host.undoFolders).toHaveBeenCalledTimes(2);
+					expect(host.undoSort).not.toHaveBeenCalled();
+					expect(openToasts()).toEqual([]);
+				});
+
+				it.each([
+					[1, '"Live" is back without 1 song that isn\'t in the merged folder any more.'],
+					[1200, '"Live" is back without 1,200 songs that aren\'t in the merged folder any more.']
+				])('says that a folder came back without %i of its songs', async (count, text) => {
+					renderLibrary({
+						folders: orderTree,
+						undoableFolders: 'move',
+						undoFolders: vi
+							.fn<LibraryHost['undoFolders']>()
+							.mockResolvedValue({ folderName: 'Live', count })
+					});
+					await row(/Help!/);
+
+					await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+
+					await vi.waitFor(() => expect(openToasts()).toEqual([toastWith('info', text)]));
+				});
+
+				it('says why a moved folder can not go back', async () => {
+					renderLibrary({
+						folders: orderTree,
+						undoableFolders: 'move',
+						undoFolders: vi
+							.fn<LibraryHost['undoFolders']>()
+							.mockRejectedValue({ kind: 'folderCannotGoBack', name: 'Live', problem: 'nameTaken' })
+					});
+					await row(/Help!/);
+
+					await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+
+					await vi.waitFor(() =>
+						expect(openToasts()).toEqual([
+							toastWith(
+								'warning',
+								'"Live" can\'t go back, because another folder in its old place has that name now.'
+							)
+						])
+					);
 				});
 
 				it('is not there when nothing can be undone', async () => {
@@ -6172,7 +6227,7 @@ describe('Library', () => {
 					await fireEvent.keyDown(button('Zebra'), { key: 'z', ctrlKey: true });
 
 					expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
-					expect(host.undoSortFolders).not.toHaveBeenCalled();
+					expect(host.undoFolders).not.toHaveBeenCalled();
 				});
 
 				it('still undoes the sort of a list when no sort of folders can be undone', async () => {
@@ -6182,7 +6237,7 @@ describe('Library', () => {
 					await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
 
 					expect(host.undoSort).toHaveBeenCalledExactlyOnceWith('all-media');
-					expect(host.undoSortFolders).not.toHaveBeenCalled();
+					expect(host.undoFolders).not.toHaveBeenCalled();
 				});
 			});
 
@@ -6329,7 +6384,7 @@ describe('Library', () => {
 							beforeEntryId: null,
 							keepSubfolders: false,
 							asFolders: true,
-							beforeFolderId: 'mango',
+							folderLine: { beforeFolderId: 'mango' },
 							choices: []
 						})
 					);
@@ -6351,7 +6406,10 @@ describe('Library', () => {
 
 					await vi.waitFor(() =>
 						expect(host.add).toHaveBeenCalledExactlyOnceWith(
-							expect.objectContaining({ folderId: 'all-media', beforeFolderId: null })
+							expect.objectContaining({
+								folderId: 'all-media',
+								folderLine: { beforeFolderId: null }
+							})
 						)
 					);
 				});
@@ -6388,7 +6446,7 @@ describe('Library', () => {
 								beforeEntryId: null,
 								keepSubfolders: false,
 								asFolders: true,
-								beforeFolderId: 'alpha',
+								folderLine: { beforeFolderId: 'alpha' },
 								choices: []
 							})
 						);
@@ -6407,7 +6465,7 @@ describe('Library', () => {
 							beforeEntryId: null,
 							keepSubfolders: false,
 							asFolders: true,
-							beforeFolderId: 'alpha',
+							folderLine: { beforeFolderId: 'alpha' },
 							choices: []
 						});
 						expect(host.add).toHaveBeenNthCalledWith(2, {
@@ -6416,7 +6474,7 @@ describe('Library', () => {
 							beforeEntryId: null,
 							keepSubfolders: false,
 							asFolders: false,
-							beforeFolderId: null,
+							folderLine: null,
 							choices: []
 						});
 					});
@@ -6501,7 +6559,7 @@ describe('Library', () => {
 								beforeEntryId: null,
 								keepSubfolders: false,
 								asFolders: false,
-								beforeFolderId: null,
+								folderLine: null,
 								choices: []
 							})
 						);
@@ -6522,14 +6580,16 @@ describe('Library', () => {
 					grab: string,
 					overButton: string,
 					over: Position,
-					options: { unfold?: string } = {}
+					{ unfold, ...options }: RenderOptions & { unfold?: string } = {}
 				) {
-					const view = renderLibrary({ folders: orderTree, startFolderId: 'mango' });
+					const view = renderLibrary({
+						folders: orderTree,
+						startFolderId: 'mango',
+						...options
+					});
 					await row(/Help!/);
 					layOutTree();
-					if (options.unfold) {
-						await fireEvent.click(button(`Show the subfolders of ${options.unfold}`));
-					}
+					if (unfold) await fireEvent.click(button(`Show the subfolders of ${unfold}`));
 					const pointer = dragBy('[data-folder-row]');
 					pointAt(
 						() => button(grab),
@@ -6548,7 +6608,12 @@ describe('Library', () => {
 					expect(lit()).toEqual([]);
 					pointer.end(over);
 
-					expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('mango', null, 'zebra', 'refuse');
+					expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith(
+						'mango',
+						null,
+						{ beforeFolderId: 'zebra' },
+						'refuse'
+					);
 				});
 
 				it('moves a folder to the bottom of its level from the bottom of the last folder', async () => {
@@ -6556,7 +6621,12 @@ describe('Library', () => {
 
 					pointer.end(over);
 
-					expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith('apple', null, null, 'refuse');
+					expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith(
+						'apple',
+						null,
+						{ beforeFolderId: null },
+						'refuse'
+					);
 				});
 
 				it('moves a folder to the first place of the subfolders of a folder that shows them', async () => {
@@ -6570,8 +6640,151 @@ describe('Library', () => {
 					expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith(
 						'mango',
 						'zebra',
-						'zulu',
+						{ beforeFolderId: 'zulu' },
 						'refuse'
+					);
+				});
+
+				describe('at the bottom of the last subfolder of an unfolded folder', () => {
+					/** On the bottom edge of Alpha, the last one in Zebra, at `x` from the left of its row. */
+					const underAlpha = (x: number): Position => ({ ...at(3, 'below'), x });
+					const AFTER_ALPHA = 40;
+					const AFTER_ZEBRA = 20;
+
+					it('shows the line after the folder of the level the pointer is at, and moves there', async () => {
+						const { host, pointer } = await drag('Mango', 'Alpha', underAlpha(AFTER_ALPHA), {
+							unfold: 'Zebra'
+						});
+						const names = rowNames();
+						expect(treeLine()!.closest('li')).toBe(treeRow('Alpha'));
+						expect(treeLine()!.style.left).toBe('12px');
+
+						pointer.move(underAlpha(AFTER_ZEBRA));
+						await tick();
+						expect(treeLine()!.closest('li')).toBe(treeRow('Alpha'));
+						expect(treeLine()!.style.left).toBe('0px');
+						expect(rowNames()).toEqual(names);
+						pointer.end(underAlpha(AFTER_ZEBRA));
+
+						expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith(
+							'mango',
+							null,
+							{ beforeFolderId: 'apple' },
+							'refuse'
+						);
+					});
+
+					it('moves a folder behind the last subfolder from further right', async () => {
+						const { host, pointer } = await drag('Mango', 'Alpha', underAlpha(AFTER_ALPHA), {
+							unfold: 'Zebra'
+						});
+
+						pointer.end(underAlpha(AFTER_ALPHA));
+
+						expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith(
+							'mango',
+							'zebra',
+							{ beforeFolderId: null },
+							'refuse'
+						);
+					});
+
+					it('takes the last subfolder itself out of the folder, to the line after it', async () => {
+						const { host, pointer } = await drag('Alpha', 'Alpha', underAlpha(AFTER_ALPHA), {
+							unfold: 'Zebra'
+						});
+						expect(treeLine()).toBeNull();
+
+						pointer.move(underAlpha(AFTER_ZEBRA));
+						await tick();
+						expect(treeLine()!.style.left).toBe('0px');
+						pointer.end(underAlpha(AFTER_ZEBRA));
+
+						expect(host.moveFolder).toHaveBeenCalledExactlyOnceWith(
+							'alpha',
+							null,
+							{ beforeFolderId: 'apple' },
+							'refuse'
+						);
+					});
+
+					it.each([
+						['the folder that ends there', 'Zebra'],
+						['the folder that comes after it', 'Apple']
+					])('shows no line for %s, which is there already', async (_name, grab) => {
+						const { host, pointer } = await drag(grab, 'Alpha', underAlpha(AFTER_ZEBRA), {
+							unfold: 'Zebra'
+						});
+
+						expect(treeLine()).toBeNull();
+						pointer.end(underAlpha(AFTER_ZEBRA));
+
+						expect(host.moveFolder).not.toHaveBeenCalled();
+					});
+
+					it('leaves everything where it is when the drag is cancelled', async () => {
+						const { host, pointer } = await drag('Mango', 'Alpha', underAlpha(AFTER_ZEBRA), {
+							unfold: 'Zebra'
+						});
+
+						await fireEvent.keyDown(document.body, { key: 'Escape' });
+						expect(treeLine()).toBeNull();
+						pointer.end(underAlpha(AFTER_ZEBRA));
+
+						expect(host.moveFolder).not.toHaveBeenCalled();
+					});
+
+					it('adds a folder from the file manager after the unfolded folder', async () => {
+						const { host, dropFiles } = await renderOver(() => button('Alpha'), {
+							checkAdd: vi.fn<LibraryHost['checkAdd']>(async () => ({
+								folders: [popFolder],
+								hasSubfolders: false,
+								files: [],
+								skipped: [],
+								clashes: []
+							}))
+						});
+						await fireEvent.click(button('Show the subfolders of Zebra'));
+
+						dropFiles({ paths: [popFolder], ...underAlpha(AFTER_ZEBRA) });
+
+						await vi.waitFor(() =>
+							expect(host.add).toHaveBeenCalledExactlyOnceWith(
+								expect.objectContaining({
+									folderId: 'all-media',
+									folderLine: { beforeFolderId: 'apple' }
+								})
+							)
+						);
+					});
+				});
+
+				it('says that Undo splits a merge again, when the name is taken at the line', async () => {
+					const moveFolder = vi
+						.fn<LibraryHost['moveFolder']>()
+						.mockRejectedValueOnce({
+							kind: 'folderNameTaken',
+							name: 'Mango',
+							newName: 'Mango (1)',
+							canMerge: true
+						})
+						.mockResolvedValue('other');
+					const { host, pointer, over } = await drag('Mango', 'Zebra', at(1, 'above'), {
+						moveFolder
+					});
+					pointer.end(over);
+					await vi.waitFor(() => expect(screen.getByRole('dialog')).toBeInTheDocument());
+
+					expect(screen.getByRole('dialog')).toHaveTextContent(
+						'You can split them again with Undo.'
+					);
+					await fireEvent.click(screen.getByRole('button', { name: 'Merge' }));
+
+					expect(host.moveFolder).toHaveBeenLastCalledWith(
+						'mango',
+						null,
+						{ beforeFolderId: 'zebra' },
+						'merge'
 					);
 				});
 
@@ -6767,7 +6980,7 @@ describe('Library', () => {
 							beforeEntryId: null,
 							keepSubfolders: false,
 							asFolders: true,
-							beforeFolderId: null,
+							folderLine: null,
 							choices: []
 						})
 					);
@@ -6814,7 +7027,7 @@ describe('Library', () => {
 						beforeEntryId: null,
 						keepSubfolders: false,
 						asFolders: true,
-						beforeFolderId: null,
+						folderLine: null,
 						choices: []
 					})
 				);
@@ -6841,7 +7054,7 @@ describe('Library', () => {
 						paths: [showFolder],
 						folderId,
 						beforeEntryId: null,
-						beforeFolderId: null,
+						folderLine: null,
 						choices: []
 					};
 
@@ -6903,7 +7116,7 @@ describe('Library', () => {
 				await fireEvent.click(inDialog('Merge'));
 				expect(host.add).toHaveBeenLastCalledWith({
 					...request,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: [{ path: popFolder, choice: { kind: 'merge' } }]
 				});
 
@@ -6914,7 +7127,7 @@ describe('Library', () => {
 				await fireEvent.click(inDialog('Use "Pop (1)"'));
 				expect(host.add).toHaveBeenLastCalledWith({
 					...request,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: [{ path: popFolder, choice: { kind: 'name', name: 'Pop (1)' } }]
 				});
 
@@ -6951,7 +7164,7 @@ describe('Library', () => {
 					beforeEntryId: null,
 					keepSubfolders: false,
 					asFolders: false,
-					beforeFolderId: null,
+					folderLine: null,
 					choices: []
 				};
 

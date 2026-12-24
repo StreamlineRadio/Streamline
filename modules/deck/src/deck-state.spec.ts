@@ -12,6 +12,7 @@ const published = {
 	lastStartedAt: 1000,
 	loadId: 7,
 	loadingFile: 'next.mp3',
+	startFailed: false,
 	position: 12.3
 };
 
@@ -27,12 +28,17 @@ describe('readDeckState', () => {
 			volume: 0.8,
 			startedAt: 1000,
 			loadId: 7,
-			loadingFile: 'next.mp3'
+			loadingFile: 'next.mp3',
+			startFailed: false
 		});
 	});
 
 	it('knows of no deck before the host published one', () => {
 		expect(readDeckState(undefined)).toBeUndefined();
+	});
+
+	it('reads a deck that could not start, of which the host publishes nothing else', () => {
+		expect(readDeckState({ startFailed: true })).toMatchObject({ startFailed: true, song: null });
 	});
 
 	it('reads an empty deck', () => {
@@ -65,7 +71,8 @@ describe('readDeckState', () => {
 			volume: 1,
 			startedAt: null,
 			loadId: null,
-			loadingFile: null
+			loadingFile: null,
+			startFailed: false
 		});
 	});
 });

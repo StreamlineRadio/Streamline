@@ -4,7 +4,13 @@
 	import { tick } from 'svelte';
 	import { on } from 'svelte/events';
 	import type { SvelteSet } from 'svelte/reactivity';
-	import { ancestorIds, listFolders, type FolderLine, type FolderNode } from './folder-tree';
+	import {
+		ancestorIds,
+		INDENT,
+		listFolders,
+		type FolderLine,
+		type FolderNode
+	} from './folder-tree';
 	import { m } from './paraglide/messages.js';
 	import { dragRows, type RowDragHandlers } from './reorder-drag';
 	import { ALL_MEDIA, type Position } from './types';
@@ -44,8 +50,6 @@
 		onnewfolder
 	}: Props = $props();
 
-	/** One step in, per level of the tree. */
-	const INDENT = 12;
 	/** How far the focus ring sticks out of a row, in pixels. */
 	const FOCUS_RING = 2;
 

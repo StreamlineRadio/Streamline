@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { promisify } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
@@ -213,6 +215,24 @@ describe('the messages of the library in the app', () => {
 
 	const NOTHING_AT = 'There is nothing at';
 
+	/**
+	 * Says the same refusal again and waits until the window has taken it: the toast starts its
+	 * countdown over, with a new ring. Only the last drop counts, so one that is still on its way
+	 * when the next drop comes is refused as not handed over, in a text of its own and a toast of
+	 * its own.
+	 */
+	const sayAgain = async (file: string) => {
+		await app.ui.executeScript(
+			`for (const ring of document.querySelectorAll(arguments[0])) ring.dataset.counted = ''; return null;`,
+			`${TOASTS} .toast-ring`
+		);
+		await dropOnList(file);
+		await waitUntil(
+			'the toast to start over',
+			async () => (await count(`${TOASTS} .toast-ring:not([data-counted])`)) > 0
+		);
+	};
+
 	const playTheDeck = async () => {
 		await doubleClickSong();
 		await waitUntil('the song in the deck', async () => (await deckState()).isReady === true);
@@ -312,10 +332,10 @@ describe('the messages of the library in the app', () => {
 		await showLibraryWithSongs({ width: 380, height: 420 });
 		await closeEveryToast();
 
-		for (let drop = 0; drop < 3; drop++) await dropOnList(missing[0]);
+		await dropOnList(missing[0]);
 		await waitUntil('the message', async () => (await texts(TOASTS))[0]?.includes(NOTHING_AT));
 		await waitForToasts(1);
-		await dropOnList(missing[0]);
+		for (let again = 0; again < 3; again++) await sayAgain(missing[0]);
 		await dropOnList(missing[1]);
 
 		await waitForToasts(2);
@@ -383,6 +403,52 @@ describe('the messages of the library in the app', () => {
 
 		await waitUntil('the song to move down', async () => (await texts(SONGS))[1] === firstBefore);
 	});
+
+	it(
+		'says that the deck went away when it leaves the layout while a song still loads into it, with nothing moving',
+		{ skip: process.platform === 'win32' && 'a file that hangs is a named pipe here' },
+		async () => {
+			const hung = path.join(app.dataDir, 'Hung.wav');
+			await writeFile(hung, silentWav(SONG_SECONDS));
+			await add([hung]);
+			await waitUntil('the add to end', async () => (await imports()).length === 0);
+			await rm(hung);
+			await promisify(execFile)('mkfifo', [hung]);
+			const size = { width: 380, height: 420 };
+			await saveLayout(
+				{ ...moduleWindow('deck', 20, size), id: 'deck-b' },
+				moduleWindow('library', 420, size)
+			);
+			await app.ui.reload();
+			await ignoreFocusLossOfTheSystem(app);
+			await waitUntil('the songs', async () => (await count(SONGS)) > 0, SHELL_TIMEOUT_MS);
+			await app.ui.type(`${LIBRARY} input[type="search"]`, 'hung');
+			await waitUntil('the song', async () => {
+				const songs = await texts(SONGS);
+				return songs.length === 1 && songs[0].startsWith('Hung');
+			});
+			await closeEveryToast();
+			const before = await places();
+			await doubleClickSong();
+			await waitUntil(
+				'the load',
+				async () =>
+					(await storeState('deck-b', 'streamline:deck@1')).loadingFile === path.basename(hung)
+			);
+			assert.deepEqual(await texts(TOASTS), []);
+
+			await saveLayout(moduleWindow('library', 420, size));
+
+			await waitForToasts(1);
+			assert.match(
+				(await texts(TOASTS))[0],
+				/The deck went away before Hung was in it, so the song didn't load\./
+			);
+			assert.deepEqual(await places(), before);
+			await rm(hung);
+			await closeEveryToast();
+		}
+	);
 
 	describe('a disk that is not there', () => {
 		it('stays as a toast without a countdown, folds into an icon with its X, shows again with the icon, and both go with Stop', async () => {

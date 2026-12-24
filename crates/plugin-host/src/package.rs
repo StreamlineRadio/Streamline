@@ -21,7 +21,7 @@ const UI: &str = "ui/";
 /// The most a package may be, and the most that may come out of it.
 const MAX_PACKAGE_BYTES: u64 = 200 * 1024 * 1024;
 
-/// Files and folders.
+/// Files and folders, with the folders around them.
 const MAX_ENTRIES: usize = 5_000;
 
 /// Of the whole path of a file in the package.
@@ -36,8 +36,8 @@ pub enum PackageError {
     Damaged(String),
     #[error("the package is more than {} MB, as it is or unpacked", MAX_PACKAGE_BYTES >> 20)]
     TooLarge,
-    #[error("the package has {0} files and folders, and {MAX_ENTRIES} is the most it may have")]
-    TooManyEntries(usize),
+    #[error("the package has more than {MAX_ENTRIES} files and folders")]
+    TooManyEntries,
     #[error("the package has a file with the name {name:?}, {problem}")]
     Name { name: String, problem: &'static str },
     #[error("the package has {0:?} twice")]
@@ -167,13 +167,13 @@ fn read_entries(package: &[u8]) -> Result<Vec<Entry>, PackageError> {
     let mut archive =
         ZipIterable::try_new(Cursor::new(package), Config::default()).map_err(damaged)?;
     if archive.len() > MAX_ENTRIES {
-        return Err(PackageError::TooManyEntries(archive.len()));
+        return Err(PackageError::TooManyEntries);
     }
     let mut entries = Vec::new();
     for zipped in archive.files().map_err(damaged)? {
         entries.push(Entry::check(zipped.map_err(damaged)?.into())?);
     }
-    check_names_differ(&entries)?;
+    check_paths(&entries)?;
 
     let total = |size: fn(&OwnedZipFileEntry) -> u64| -> u128 {
         entries
@@ -194,9 +194,9 @@ fn read_entries(package: &[u8]) -> Result<Vec<Entry>, PackageError> {
     Ok(entries)
 }
 
-/// Refuses names that are different here and the same on a disk that ignores case, also when they
-/// are the names of the folders around a file.
-fn check_names_differ(entries: &[Entry]) -> Result<(), PackageError> {
+/// Refuses names that are different here and the same on a disk that ignores case, and too many of
+/// them. Both also go for the folders around a file, which need no entry of their own.
+fn check_paths(entries: &[Entry]) -> Result<(), PackageError> {
     let mut names = HashSet::new();
     let mut paths = HashMap::new();
     for Entry { name, .. } in entries {
@@ -213,6 +213,9 @@ fn check_names_differ(entries: &[Entry]) -> Result<(), PackageError> {
             if first != path {
                 return Err(PackageError::SameName(first.to_owned(), path.to_owned()));
             }
+        }
+        if paths.len() > MAX_ENTRIES {
+            return Err(PackageError::TooManyEntries);
         }
     }
     Ok(())
@@ -561,15 +564,34 @@ mod tests {
 
     #[test]
     fn a_package_has_a_maximum_number_of_files_and_folders() {
-        let with_files = |count: usize| {
-            let mut entries = window_module();
-            entries.extend((entries.len()..count).map(|i| stored_file(format!("ui/{i}"), "")));
+        let with_paths = |count: usize| {
+            let mut entries = headless_module();
+            entries.extend((entries.len()..count).map(|i| stored_file(format!("{i}"), "")));
             entries
         };
 
-        assert_accepted(&with_files(5_000));
-        let err = refusal(&with_files(5_001));
-        assert!(matches!(err, PackageError::TooManyEntries(5_001)), "{err}");
+        assert_accepted(&with_paths(5_000));
+        assert_too_many(&with_paths(5_001));
+    }
+
+    /// One entry can make as many folders as fit in its name.
+    #[test]
+    fn the_folders_around_a_file_count_too() {
+        let with_folders = |count: usize| {
+            let mut entries = headless_module();
+            let folders = count - entries.len();
+            entries.extend((0..folders / 100).map(|i| folder(&format!("{i}/{}", "a/".repeat(99)))));
+            entries
+        };
+
+        assert_accepted(&with_folders(4_902));
+        assert_too_many(&with_folders(5_002));
+    }
+
+    fn assert_too_many(entries: &[TestEntry]) {
+        let err = refusal(entries);
+
+        assert!(matches!(err, PackageError::TooManyEntries), "{err}");
     }
 
     #[test]

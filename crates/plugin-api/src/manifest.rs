@@ -269,7 +269,13 @@ fn read<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, ManifestError> {
             (Some(line), None) => format!("line {line}: "),
             (None, _) => String::new(),
         };
-        invalid(format!("{place}{message}"))
+        // Whatever is unknown here may be from a later host API than the range says.
+        let hint = if message.starts_with("unknown ") {
+            ". The module may need a newer version of Streamline"
+        } else {
+            ""
+        };
+        invalid(format!("{place}{message}{hint}"))
     })
 }
 
@@ -586,6 +592,26 @@ default = false
                 &[&format!("unknown field `{field}`")],
             );
         }
+    }
+
+    /// The author may have given a range that is too wide, and then the user reads this.
+    #[test]
+    fn something_unknown_may_need_a_newer_streamline() {
+        let hint = "The module may need a newer version of Streamline";
+        for text in [
+            format!("{WINDOW}\n[[ports]]\nname = \"out\"\n"),
+            format!("{WINDOW}resizable = true"),
+            with(WINDOW, r#"capabilities = ["hotkeys"]"#),
+            format!(
+                "{WINDOW}{}",
+                setting("speed").replace("\"switch\"", "\"number\"")
+            ),
+        ] {
+            let message = refusal(&text);
+
+            assert!(message.ends_with(hint), "{message}");
+        }
+        assert!(!refusal(&WINDOW.replace("1.2.0", "1.2")).contains(hint));
     }
 
     #[test]

@@ -1096,12 +1096,13 @@ fn open(opener: &Opener, path: &Path, cancelled: &Arc<AtomicBool>) -> Result<Sou
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::io::{Read, Seek, SeekFrom};
-    #[cfg(target_os = "linux")]
-    use std::os::fd::AsRawFd;
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::sync::Mutex;
 
     use super::*;
+    #[cfg(any(target_os = "linux", windows))]
+    use crate::test_files::WriteLease;
+    use crate::test_files::{SilentPipe, wait_until};
 
     /// A file on a disk that takes `delay` for every 4 KB read.
     struct SlowFile {
@@ -1381,14 +1382,6 @@ mod tests {
         let path = directory.join(name);
         std::fs::write(&path, wav).unwrap();
         path
-    }
-
-    fn wait_until(condition: impl Fn() -> bool, failure: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !condition() {
-            assert!(Instant::now() < deadline, "{failure}");
-            thread::sleep(Duration::from_millis(1));
-        }
     }
 
     fn fixture_copy(directory: &Path, fixture: &str, name: &str) -> PathBuf {
@@ -1822,23 +1815,18 @@ mod tests {
     }
 
     /// The deck with the opener of the app, and a named pipe that nothing writes to yet.
-    #[cfg(target_os = "linux")]
-    fn deck_with_a_pipe(directory: &Path, clock: Clock) -> (Deck, DeckOutput, PathBuf) {
-        let pipe = directory.join("pipe.wav");
-        let mkfifo = std::process::Command::new("mkfifo").arg(&pipe).status();
-        assert!(mkfifo.unwrap().success());
+    fn deck_with_a_pipe(directory: &Path, clock: Clock) -> (Deck, DeckOutput, SilentPipe) {
         let (deck, output) = Deck::with_clock(Arc::new(ReadGate::new()), clock).unwrap();
-        (deck, output, pipe)
+        (deck, output, SilentPipe::new(directory))
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_replaced_load_that_waits_on_a_pipe_stops_and_frees_its_place() {
         let directory = tempfile::tempdir().unwrap();
         let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
         let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), Arc::new(Instant::now));
         let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
-        deck.load_with_metadata(&pipe);
+        deck.load_with_metadata(&pipe.path);
         wait_until(|| load_threads() == 1, "the load of the pipe never started");
 
         let fine_load = deck.load(&fine);
@@ -1850,28 +1838,29 @@ mod tests {
         wait_until(|| load_threads() == 0, "the read of the pipe still waits");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_load_that_waits_on_a_pipe_and_gives_up_stops_and_frees_its_place() {
         let directory = tempfile::tempdir().unwrap();
         let hang = Hang::new();
         let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), hang.clock());
         let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
-        let pipe_load = deck.load(&pipe);
+        let pipe_load = deck.load(&pipe.path);
         wait_until(|| load_threads() == 1, "the load of the pipe never started");
 
         hang.pass(LOAD_LIMIT);
 
-        assert_eq!(next_event(&deck, &mut output), gave_up(pipe_load, &pipe));
+        assert_eq!(
+            next_event(&deck, &mut output),
+            gave_up(pipe_load, &pipe.path)
+        );
         wait_until(|| load_threads() == 0, "the read of the pipe still waits");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_load_of_a_pipe_waits_for_what_its_writer_sends() {
         let directory = tempfile::tempdir().unwrap();
         let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), Arc::new(Instant::now));
-        let pipe_load = deck.load(&pipe);
+        let pipe_load = deck.load(&pipe.path);
         let waited_until = Instant::now() + Duration::from_millis(200);
         while Instant::now() < waited_until {
             output.sync();
@@ -1879,7 +1868,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
 
-        std::fs::write(&pipe, b"no audio in here").unwrap();
+        pipe.writer().write_all(b"no audio in here").unwrap();
 
         assert!(matches!(
             next_event(&deck, &mut output),
@@ -1889,18 +1878,15 @@ mod tests {
 
     /// Loads the pipe and plays until the song waits for more of it. Its writer has sent a third of a
     /// second of the 20, which fits in the pipe, and sends nothing more.
-    #[cfg(target_os = "linux")]
     fn play_until_the_pipe_is_silent(
         directory: &Path,
         deck: &Deck,
         output: &mut DeckOutput,
-        pipe: &Path,
+        pipe: SilentPipe,
     ) -> File {
-        use std::io::Write;
-
         let wav = std::fs::read(long_wav(directory, "long.wav", 20)).unwrap();
-        let pipe_load = deck.load(pipe);
-        let mut writer = File::options().write(true).open(pipe).unwrap();
+        let pipe_load = deck.load(&pipe.path);
+        let mut writer = pipe.writer();
         writer.write_all(&wav[..60_000]).unwrap();
         assert!(matches!(
             next_event(deck, output),
@@ -1916,14 +1902,13 @@ mod tests {
         writer
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_song_that_leaves_the_deck_stops_its_read_that_waits_on_a_pipe() {
         let directory = tempfile::tempdir().unwrap();
         let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
         let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), Arc::new(Instant::now));
         let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
-        let writer = play_until_the_pipe_is_silent(directory.path(), &deck, &mut output, &pipe);
+        let writer = play_until_the_pipe_is_silent(directory.path(), &deck, &mut output, pipe);
 
         let fine_load = deck.load(&fine);
 
@@ -1938,68 +1923,32 @@ mod tests {
         drop(writer);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_deck_that_stops_stops_the_read_of_its_song_that_waits_on_a_pipe() {
-        use rustix::event::{PollFd, PollFlags, Timespec, poll};
-
         let directory = tempfile::tempdir().unwrap();
         let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), Arc::new(Instant::now));
-        let writer = play_until_the_pipe_is_silent(directory.path(), &deck, &mut output, &pipe);
+        let writer = play_until_the_pipe_is_silent(directory.path(), &deck, &mut output, pipe);
+        let shared = Arc::clone(&deck.shared);
 
         drop(deck);
 
         wait_until(
-            || {
-                let mut polled = [PollFd::new(&writer, PollFlags::empty())];
-                poll(&mut polled, Some(&Timespec::default())).unwrap();
-                // Linux reports an error to the writer of a pipe once its last reader closed it.
-                polled[0].revents().contains(PollFlags::ERR)
-            },
-            "the song still has the pipe open",
+            || shared.load_threads.load(Ordering::Relaxed) == 0,
+            "the read of the song still waits",
         );
+        drop(writer);
     }
 
-    /// Takes a write lease on the file, as a Samba server does with kernel oplocks: another open of
-    /// it has to wait until the holder gives the lease up, which dropping it does.
-    #[cfg(target_os = "linux")]
-    #[allow(unsafe_code)]
-    fn take_write_lease(path: &Path) -> File {
-        let holder = File::open(path).unwrap();
-        // SAFETY: neither call takes a pointer, and the descriptor is open while it is used.
-        unsafe {
-            // The kernel asks for a lease back with SIGIO, which ends a process by default.
-            libc::signal(libc::SIGIO, libc::SIG_IGN);
-        }
-        wait_until(
-            // SAFETY: as above.
-            || unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } == 0,
-            "no write lease",
-        );
-        holder
-    }
-
-    /// Waits until an open has asked the holder for its write lease.
-    #[cfg(target_os = "linux")]
-    #[allow(unsafe_code)]
-    fn wait_until_asked_back(holder: &File) {
-        wait_until(
-            // SAFETY: `F_GETLEASE` takes no argument, and the descriptor is open.
-            || unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_GETLEASE) } != libc::F_WRLCK,
-            "the lease was not asked back",
-        );
-    }
-
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_file_under_a_write_lease_loads_once_its_holder_gives_the_lease_up() {
         let directory = tempfile::tempdir().unwrap();
         let leased = fixture_copy(directory.path(), "flac.flac", "leased.flac");
-        let holder = take_write_lease(&leased);
+        let holder = WriteLease::take(&leased);
         let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
 
         let leased_load = deck.load(&leased);
-        wait_until_asked_back(&holder);
+        holder.wait_until_asked_back();
         drop(holder);
 
         let event = next_event(&deck, &mut output);
@@ -2009,17 +1958,17 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_replaced_load_that_waits_for_a_write_lease_stops_and_frees_its_place() {
         let directory = tempfile::tempdir().unwrap();
         let leased = fixture_copy(directory.path(), "flac.flac", "leased.flac");
         let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
-        let holder = take_write_lease(&leased);
+        let holder = WriteLease::take(&leased);
         let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
         let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
         deck.load(&leased);
-        wait_until_asked_back(&holder);
+        holder.wait_until_asked_back();
 
         let fine_load = deck.load(&fine);
 

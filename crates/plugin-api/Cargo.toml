@@ -10,3 +10,10 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+url = "2"

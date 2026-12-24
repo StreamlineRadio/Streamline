@@ -1,0 +1,16 @@
+id = "streamline.encoders"
+name = "Encoders"
+version = "1.0.0"
+author = "Streamline"
+homepage = "https://github.com/StreamlineRadio/Streamline"
+hostApi = "^1.0.0"
+kind = "window"
+singleton = true
+capabilities = ["encoder.control", "secrets.ref", "dialogs", "notify"]
+
+[[requires]]
+interface = "streamline:now-playing-source@1"
+access = "read"
+
+[ui]
+defaultSize = { width = 480, height = 200 }

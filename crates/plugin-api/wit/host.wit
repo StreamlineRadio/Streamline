@@ -1,0 +1,16 @@
+package streamline:host@1.0.0;
+
+/// What every interface between modules uses.
+interface types {
+	/// Why a call into another module failed.
+	variant call-error {
+		/// The other instance doesn't exist, has crashed, or is already part of this chain of calls.
+		unavailable,
+		/// The caller may not do this.
+		denied,
+		/// The other module has an older version of the interface, without this command.
+		unsupported,
+		/// The other module refused, with its reason.
+		failed(string),
+	}
+}

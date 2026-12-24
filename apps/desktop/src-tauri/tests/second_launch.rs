@@ -26,10 +26,13 @@ fn a_second_launch_hands_over_its_arguments_and_exits_before_it_opens_anything()
     };
     let received = Arc::new(Mutex::new(Vec::new()));
     first
-        .listen({
-            let received = Arc::clone(&received);
-            move |handover| received.lock().unwrap().push(handover)
-        })
+        .listen(
+            {
+                let received = Arc::clone(&received);
+                move |handover| received.lock().unwrap().push(handover)
+            },
+            |waiting| waiting.window_is_shown(),
+        )
         .unwrap();
 
     let mut second_launch = Command::new(env!("CARGO_BIN_EXE_streamline"))
@@ -79,6 +82,30 @@ fn a_second_launch_hands_over_its_arguments_and_exits_before_it_opens_anything()
         .collect();
     kept.sort();
     assert_eq!(kept, ["instance.json", "instance.lock", "instance.owner"]);
+}
+
+/// The app that never shows its window is this process, so the test is over when the launch ends it.
+#[test]
+fn a_launch_in_the_background_says_that_the_window_hangs_and_ends_nothing() {
+    let data_folder = tempfile::tempdir().unwrap();
+    let Claim::First(first) = claim(data_folder.path(), &Handover::of_this_process()).unwrap()
+    else {
+        panic!("the data folder was empty");
+    };
+    first.listen(|_| {}, |_| {}).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_streamline"))
+        .env("STREAMLINE_DATA_DIR", data_folder.path())
+        .env("STREAMLINE_START_IN_BACKGROUND", "1")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "the app has the arguments");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("its window does not answer"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 const HANGING_APP: &str = "an_app_that_hangs";

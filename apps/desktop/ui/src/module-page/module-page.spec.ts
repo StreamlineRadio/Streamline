@@ -183,7 +183,7 @@ describe('openModulePage', () => {
 	it('refuses a link that the module does not take', () => {
 		openPage();
 
-		const { prevented, dataTransfer } = dragFiles('dragover', ['text/uri-list']);
+		const { prevented, dataTransfer } = dragFiles('dragover', ['text/plain', 'text/uri-list']);
 
 		expect(prevented).toBe(true);
 		expect(dataTransfer.dropEffect).toBe('none');

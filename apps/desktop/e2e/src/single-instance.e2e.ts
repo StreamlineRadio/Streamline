@@ -3,6 +3,7 @@ import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { launchAgain, startApp, type RunningApp } from './app.ts';
 import { waitUntil } from './wait.ts';
 import { appProcessIds } from './webprocess.ts';
@@ -173,5 +174,65 @@ describe('an app that does not answer', { skip: process.platform !== 'linux' }, 
 		const logged = await logOf(app);
 		assert.match(logged, /asked to stop, quitting/);
 		assert.match(logged, /shutdown stage done stage=Db/);
+	});
+});
+
+describe('an app whose main thread hangs', { skip: process.platform !== 'linux' }, () => {
+	const STALL_MS = 60_000;
+	/** All shutdown stages together, a margin of 5 s for the exit, and some for a busy machine. */
+	const ENDS_WITHIN_MS = 35_000;
+
+	let app: RunningApp;
+	let launchFolder: string;
+	let appProcessId: number;
+
+	before(
+		async () => {
+			app = await startApp();
+			launchFolder = await makeLaunchFolder();
+			appProcessId = (await appProcessIds(app.dataDir))[0]!;
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+		if (launchFolder) await rm(launchFolder, { recursive: true, force: true });
+	});
+
+	it('gives a launch no reason to end it when it was only slow', async () => {
+		await app.inspect.call('stall_main_thread', { ms: 2_000 });
+		const startedAt = Date.now();
+
+		const launch = await launchAgain(app.dataDir, [LINK], launchFolder);
+
+		assert.ok(Date.now() - startedAt > 1_500, 'the launch did not wait for the window');
+		assert.equal(launch.exitCode, 0, launch.output);
+		assert.match(launch.output, /its window comes to the front/);
+	});
+
+	it('takes the arguments, and a launch in the background says the window hangs and ends nothing', async () => {
+		const requestsBefore = (await launchRequestsOf(app)).length;
+		await app.inspect.call('stall_main_thread', { ms: STALL_MS - 2_000 });
+
+		const launch = await launchAgain(app.dataDir, [LINK], launchFolder);
+
+		assert.equal(launch.exitCode, 0, launch.output);
+		assert.match(launch.output, /its window does not answer/);
+		assert.equal((await launchRequestsOf(app)).length, requestsBefore + 1);
+		assert.deepEqual(await appProcessIds(app.dataDir), [appProcessId]);
+	});
+
+	it('is gone when the time for the shutdown is over after it is asked to stop', async () => {
+		process.kill(appProcessId, 'SIGTERM');
+		await sleep(3_000);
+		assert.deepEqual(await appProcessIds(app.dataDir), [appProcessId], 'it got no time to stop');
+
+		await waitUntil(
+			'the end of the app',
+			async () => (await appProcessIds(app.dataDir)).length === 0,
+			ENDS_WITHIN_MS
+		);
+		assert.match(await logOf(app), /did not stop in time/);
 	});
 });

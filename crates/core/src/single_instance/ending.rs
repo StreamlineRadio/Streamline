@@ -18,7 +18,8 @@ const CLOSES_WITHIN: Duration = Duration::from_secs(5);
 /// How long a process that is ended by force can take to be gone. A driver can hold it up for good.
 const GONE_WITHIN: Duration = Duration::from_secs(5);
 
-/// The app that has the data folder and does not answer, as it was when the launch gave up on it.
+/// The app that has the data folder and does not answer, or only its window, as it was when the
+/// launch gave up on it.
 /// A message to the user can stay up for a while, and an app that takes the folder in the meantime
 /// is another one, which this never ends.
 #[derive(Debug)]
@@ -31,7 +32,7 @@ pub struct NotAnswering {
 pub enum Ended {
     /// The app no longer has the folder, and a launch can start.
     Gone,
-    /// The app answered after all and has the arguments. Nothing was ended.
+    /// The app answered after all, its window too, and has the arguments. Nothing was ended.
     Answered,
 }
 
@@ -74,7 +75,7 @@ impl NotAnswering {
             // Lets go of the folder again: the launch starts anew.
             Ok(Claim::First(_)) => return Ok(Ended::Gone),
             Ok(Claim::HandedOver) => return Ok(Ended::Answered),
-            Err(_) => {}
+            Ok(Claim::WindowHangs(_)) | Err(_) => {}
         }
         let owner = self.owner?.ok_or(EndError::NotIdentified)?;
         if !owner.has_the_folder()? {
@@ -113,6 +114,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::single_instance::owner::UNDISTURBED_FOR;
     use crate::single_instance::{
         ClaimError, ENDPOINT_FILE, OWNER_FILE, claim_within, on_stop_request,
     };
@@ -126,6 +128,7 @@ mod tests {
     const APP_TEST: &str = "single_instance::ending::tests::app";
     const APP_FOLDER: &str = "STREAMLINE_TEST_APP_FOLDER";
     const APP_HABIT: &str = "STREAMLINE_TEST_APP_HABIT";
+    const APP_STOPS_WITHIN_MS: &str = "STREAMLINE_TEST_APP_STOPS_WITHIN_MS";
 
     const READY: &str = "ready";
     const ASKED: &str = "asked";
@@ -135,6 +138,8 @@ mod tests {
     /// What an app that got the folder does.
     const HANGS: &str = "hangs";
     const HANGS_AND_CLOSES_WHEN_ASKED: &str = "closes when asked";
+    const HANGS_IN_ITS_EXIT: &str = "hangs in its exit";
+    const WINDOW_HANGS: &str = "window hangs";
 
     /// Stands in for the app, in a process of its own: takes the folder and hangs. It does nothing
     /// in a normal test run.
@@ -147,34 +152,70 @@ mod tests {
         let Claim::First(instance) = claim_within(&root, &launch(&[]), LONG).unwrap() else {
             panic!("the folder has an app already");
         };
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let closes = std::env::var(APP_HABIT).unwrap() == HANGS_AND_CLOSES_WHEN_ASKED;
-        on_stop_request(runtime.handle(), {
+        let habit = std::env::var(APP_HABIT).unwrap();
+        let stops_within = std::env::var(APP_STOPS_WITHIN_MS).unwrap().parse().unwrap();
+        on_stop_request(Duration::from_millis(stops_within), {
             let asked = root.join(ASKED);
+            let habit = habit.clone();
             move || {
                 fs::write(asked, "").unwrap();
-                if closes {
-                    std::process::exit(0);
+                match habit.as_str() {
+                    HANGS_AND_CLOSES_WHEN_ASKED => std::process::exit(0),
+                    HANGS_IN_ITS_EXIT => hang_in_the_exit(),
+                    _ => thread::sleep(APP_LIVES),
                 }
             }
         })
         .unwrap();
-        fs::write(root.join(READY), "").unwrap();
-        let started = Instant::now();
-        while !root.join(RECOVER).exists() {
-            if started.elapsed() > APP_LIVES {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
+        if habit != WINDOW_HANGS {
+            fs::write(root.join(READY), "").unwrap();
+            wait_to_recover(&root);
         }
         let received = root.join(RECEIVED);
         instance
-            .listen(move |handover| {
-                let known = fs::read_to_string(&received).unwrap_or_default();
-                fs::write(&received, format!("{known}{:?}\n", handover.arguments)).unwrap();
-            })
+            .listen(
+                move |handover| {
+                    let known = fs::read_to_string(&received).unwrap_or_default();
+                    fs::write(&received, format!("{known}{:?}\n", handover.arguments)).unwrap();
+                },
+                {
+                    let root = root.clone();
+                    move |waiting| {
+                        let root = root.clone();
+                        thread::spawn(move || {
+                            wait_to_recover(&root);
+                            waiting.window_is_shown();
+                        });
+                    }
+                },
+            )
             .unwrap();
+        fs::write(root.join(READY), "").unwrap();
         thread::sleep(APP_LIVES);
+    }
+
+    fn wait_to_recover(root: &Path) {
+        let started = Instant::now();
+        while !root.join(RECOVER).exists() && started.elapsed() < APP_LIVES {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// As a library with an exit handler can.
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    fn hang_in_the_exit() {
+        extern "C" fn never_returns() {
+            thread::sleep(APP_LIVES);
+        }
+        // SAFETY: the handler is a function, so it is still there in the exit, and doesn't unwind.
+        assert_eq!(unsafe { libc::atexit(never_returns) }, 0);
+        std::process::exit(0);
+    }
+
+    #[cfg(not(unix))]
+    fn hang_in_the_exit() {
+        unreachable!("only the Unix tests have this habit");
     }
 
     struct App {
@@ -183,11 +224,17 @@ mod tests {
 
     impl App {
         fn start(root: &Path, habit: &str) -> Self {
+            Self::start_and_stop_within(root, habit, APP_LIVES)
+        }
+
+        /// `stops_within` is how long the app gets once it is asked to stop.
+        fn start_and_stop_within(root: &Path, habit: &str, stops_within: Duration) -> Self {
             let _ = fs::remove_file(root.join(READY));
             let process = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", APP_TEST, "--nocapture", "--test-threads=1"])
                 .env(APP_FOLDER, root)
                 .env(APP_HABIT, habit)
+                .env(APP_STOPS_WITHIN_MS, stops_within.as_millis().to_string())
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
@@ -198,6 +245,17 @@ mod tests {
 
         fn is_running(&mut self) -> bool {
             self.process.try_wait().unwrap().is_none()
+        }
+
+        fn has_ended_within(&mut self, timeout: Duration) -> bool {
+            let started = Instant::now();
+            while self.is_running() {
+                if started.elapsed() > timeout {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            true
         }
 
         fn kill(&mut self) {
@@ -243,6 +301,7 @@ mod tests {
     fn gives_up_on(root: &Path) -> NotAnswering {
         match claim_within(root, &launch(&[]), SHORT) {
             Err(ClaimError::NotAnswering(app)) => app,
+            Ok(Claim::WindowHangs(app)) => app,
             Err(err) => panic!("{err}"),
             Ok(_) => panic!("the app answered"),
         }
@@ -320,6 +379,92 @@ mod tests {
             fs::read_to_string(folder.path().join(RECEIVED)).unwrap(),
             "[\"streamline\"]\n"
         );
+    }
+
+    #[test]
+    fn an_app_whose_window_hangs_is_asked_to_close_and_then_ended() {
+        let folder = folder();
+        let mut app = App::start(folder.path(), WINDOW_HANGS);
+
+        let ended = gives_up_on(folder.path()).end_after(folder.path(), &launch(&[]), SHORT);
+
+        assert_eq!(ended.unwrap(), Ended::Gone);
+        assert!(folder.path().join(ASKED).exists(), "it was not asked first");
+        assert!(!app.is_running());
+        assert_the_folder_is_free(folder.path());
+    }
+
+    #[test]
+    fn an_app_whose_window_goes_on_is_not_ended_and_gets_the_arguments_once() {
+        let folder = folder();
+        let mut app = App::start(folder.path(), WINDOW_HANGS);
+        let Ok(Claim::WindowHangs(not_answering)) =
+            claim_within(folder.path(), &launch(&["a.wav"]), SHORT)
+        else {
+            panic!("the window does not hang");
+        };
+        fs::write(folder.path().join(RECOVER), "").unwrap();
+
+        let ended = not_answering.end_after(folder.path(), &launch(&["a.wav"]), SHORT);
+
+        assert_eq!(ended.unwrap(), Ended::Answered);
+        assert!(app.is_running());
+        assert!(!folder.path().join(ASKED).exists(), "it was asked to close");
+        assert_eq!(
+            fs::read_to_string(folder.path().join(RECEIVED)).unwrap(),
+            "[\"streamline\", \"a.wav\"]\n[\"streamline\"]\n"
+        );
+    }
+
+    /// Whatever hangs in it: the app only asks its main thread to stop.
+    #[test]
+    fn an_app_that_does_not_stop_when_it_is_asked_ends_itself_after_its_time() {
+        let folder = folder();
+        let time = Duration::from_millis(1500);
+        let mut app = App::start_and_stop_within(folder.path(), HANGS, time);
+        let started = Instant::now();
+
+        Owner::of(folder.path())
+            .unwrap()
+            .unwrap()
+            .ask_to_stop()
+            .unwrap();
+
+        assert!(app.has_ended_within(LONG), "it is still there");
+        assert!(started.elapsed() >= time, "{:?}", started.elapsed());
+        assert!(folder.path().join(ASKED).exists());
+        assert_the_folder_is_free(folder.path());
+    }
+
+    #[test]
+    fn an_app_that_is_asked_to_stop_again_ends_at_once() {
+        let folder = folder();
+        let mut app = App::start(folder.path(), HANGS);
+        let owner = Owner::of(folder.path()).unwrap().unwrap();
+        owner.ask_to_stop().unwrap();
+        wait_for(&folder.path().join(ASKED));
+        assert!(!app.has_ended_within(UNDISTURBED_FOR * 2), "one is enough");
+
+        owner.ask_to_stop().unwrap();
+
+        assert!(app.has_ended_within(LONG), "it is still there");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_app_that_hangs_in_its_exit_ends_after_its_time() {
+        let folder = folder();
+        let time = Duration::from_millis(1500);
+        let mut app = App::start_and_stop_within(folder.path(), HANGS_IN_ITS_EXIT, time);
+
+        Owner::of(folder.path())
+            .unwrap()
+            .unwrap()
+            .ask_to_stop()
+            .unwrap();
+
+        assert!(app.has_ended_within(LONG), "it is still there");
+        assert_the_folder_is_free(folder.path());
     }
 
     #[test]

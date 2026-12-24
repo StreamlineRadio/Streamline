@@ -115,7 +115,7 @@ This keeps the page in order for a module that means well, and it is not a wall.
 They open one page, that of the app, and no new window. The sandbox already keeps a module from doing either, but a user can drag a link out of a module and drop it on a window. On Windows and macOS we don't know yet what the webview does with that. So:
 
 - The page of the app refuses links that are dropped on it.
-- A window refuses every address but the page of the app: the network, the other files of the app, and the files of a module. A picture of a module could look like the app.
+- A window refuses every address but the page of the app (`navigation.rs`): the network, the other files of the app, and the files of a module. A picture of a module could look like the app.
 - On Linux and macOS wry asks about frames and windows alike and doesn't say which. So the page of a module, or the error in its place, gets past that check. On Linux, WebKitGTK does say it once the answer is there, and we refuse it then. On macOS the script of the host goes back to the app at once, and doesn't import the module.
 - A page of the app that the webview brings back loads again, so it never shows an old state.
 - The host tells a pop-out which module it is for, with a script before the page. It is not in the URL, or a link could turn the window of the app into a pop-out.

@@ -2,7 +2,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use crate::{module_ui, native_quit};
+use crate::{module_ui, native_quit, navigation};
 use streamline_core::dialogs::Dialogs;
 use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;
@@ -47,11 +47,7 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
     let builder = WebviewWindowBuilder::from_config(app, window_config)?
         .data_directory(app.state::<AppPaths>().webview())
         .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()));
-    open(
-        builder,
-        crate::app_origins(app.config().build.dev_url.as_ref()),
-        in_background,
-    )?;
+    open(builder, in_background)?;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     close_dialogs_when_the_web_process_ends(app)?;
     #[cfg(target_os = "windows")]
@@ -72,10 +68,9 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
 /// Opens a window that shows the page of the app, and modules in it.
 pub(crate) fn open<R: Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'_, R, M>,
-    app_origins: Vec<String>,
     in_background: bool,
 ) -> tauri::Result<WebviewWindow<R>> {
-    let builder = module_ui::keep_on_the_app(builder, app_origins);
+    let builder = builder.on_new_window(navigation::refuse_new_window);
     #[cfg(target_os = "windows")]
     let builder = builder.disable_drag_drop_handler();
     let window = if in_background {

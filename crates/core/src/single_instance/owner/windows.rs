@@ -8,7 +8,6 @@ use std::ptr;
 use std::thread;
 use std::time::Duration;
 
-use tokio::runtime::Handle;
 use windows_sys::Win32::Foundation::{
     ERROR_SUCCESS, FILETIME, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WIN32_ERROR,
 };
@@ -18,11 +17,12 @@ use windows_sys::Win32::System::RestartManager::{
     RmStartSession,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, GetProcessTimes, INFINITE, OpenEventW, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, SetEvent,
-    TerminateProcess, WaitForSingleObject,
+    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetProcessTimes, INFINITE, OpenEventW,
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    SetEvent, TerminateProcess, WaitForSingleObject,
 };
 
+use super::super::until_let_go;
 use super::{OWNER_FILE, read_process_number, write_process_number};
 
 /// What a process that is ended by force exits with, like one the task manager ends.
@@ -33,36 +33,51 @@ const MOST_USERS: usize = 16;
 
 /// Others can read the file while the app has it, but not write it.
 pub fn hold(root: &Path) -> io::Result<File> {
-    let owner_file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(FILE_SHARE_READ)
-        .open(root.join(OWNER_FILE))?;
+    let owner_file = until_let_go(|| {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(FILE_SHARE_READ)
+            .open(root.join(OWNER_FILE))
+    })?;
     write_process_number(&owner_file)?;
     Ok(owner_file)
 }
 
-/// Calls `on_stop` when a later launch asks the app to stop. Windows has no signal for it, so the
-/// launch sets an event with the number of this process in its name.
+/// Windows has no signal to ask an app to stop, so a launch sets an event with the number of this
+/// process in its name. It is unset again as soon as it is seen, so the next request shows too.
+pub struct StopRequests(OwnedHandle);
+
+impl StopRequests {
+    #[allow(unsafe_code)]
+    pub fn new() -> io::Result<Self> {
+        let name = stop_event(std::process::id());
+        // SAFETY: the name ends in a zero and outlives the call, and no security attributes are
+        // given.
+        let requested = unsafe { CreateEventW(ptr::null(), 0, 0, name.as_ptr()) };
+        Ok(Self(owned(requested)?))
+    }
+
+    /// Waits for as long as it takes without `at_most`. False when no request came.
+    #[allow(unsafe_code)]
+    pub fn next_within(&mut self, at_most: Option<Duration>) -> bool {
+        let timeout = at_most.map_or(INFINITE, |at_most| {
+            u32::try_from(at_most.as_millis()).unwrap_or(INFINITE)
+        });
+        // SAFETY: `self` owns the handle, so it is open for as long as the wait takes.
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), timeout) == WAIT_OBJECT_0 }
+    }
+}
+
+/// Not `process::exit`, which first runs the exit code of every library. That can hang.
 #[allow(unsafe_code)]
-pub fn on_stop_request(
-    _runtime: &Handle,
-    on_stop: impl FnOnce() + Send + 'static,
-) -> io::Result<()> {
-    let name = stop_event(std::process::id());
-    // SAFETY: the name ends in a zero and outlives the call, and no security attributes are given.
-    let requested = owned(unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) })?;
-    thread::Builder::new()
-        .name("stop-request".into())
-        .spawn(move || {
-            // SAFETY: this thread owns the handle, so it is open for as long as the wait takes.
-            if unsafe { WaitForSingleObject(requested.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0
-            {
-                on_stop();
-            }
-        })?;
-    Ok(())
+pub fn end_this_process() -> ! {
+    // SAFETY: the handle of the process itself is always valid and has every right.
+    unsafe { TerminateProcess(GetCurrentProcess(), ENDED_BY_FORCE) };
+    loop {
+        thread::park();
+    }
 }
 
 fn stop_event(process: u32) -> Vec<u16> {
@@ -254,4 +269,30 @@ fn done(result: WIN32_ERROR) -> io::Result<()> {
         return Ok(());
     }
     Err(io::Error::from_raw_os_error(result as i32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_owner_file_that_is_held_for_a_moment_is_taken_once_it_is_free() {
+        let folder = tempfile::tempdir().unwrap();
+        let held = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(folder.path().join(OWNER_FILE))
+            .unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+
+        let owner_file = hold(folder.path());
+
+        release.join().unwrap();
+        owner_file.unwrap();
+    }
 }

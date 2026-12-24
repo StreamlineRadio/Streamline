@@ -10,6 +10,8 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::thread;
+use std::time::Duration;
 
 #[cfg(unix)]
 mod unix;
@@ -17,16 +19,55 @@ mod unix;
 mod windows;
 
 #[cfg(unix)]
-pub use unix::on_stop_request;
-#[cfg(unix)]
 pub(super) use unix::{Owner, hold};
-#[cfg(windows)]
-pub use windows::on_stop_request;
+#[cfg(unix)]
+use unix::{StopRequests, end_this_process};
 #[cfg(windows)]
 pub(super) use windows::{Owner, hold};
+#[cfg(windows)]
+use windows::{StopRequests, end_this_process};
 
 /// Has the number of the process of the running app, which holds the file, in the data folder.
 pub const OWNER_FILE: &str = "instance.owner";
+
+/// How long the app gets to stop however often it is asked. Requests can come right after each
+/// other when nobody meant to press on: from two launches, or from `timeout`, which signals the
+/// app and then its process group.
+pub(super) const UNDISTURBED_FOR: Duration = Duration::from_secs(1);
+
+/// How long the last line gets to reach the log.
+const LOG_TAKES: Duration = Duration::from_millis(200);
+
+/// Calls `on_stop` when the app is asked to stop: by a later launch, or by the system, which sends
+/// SIGTERM on Linux and macOS. The process is gone `ends_within` after that, whatever hangs in the
+/// app or in its exit. When it is asked again, it ends at once.
+pub fn on_stop_request(
+    ends_within: Duration,
+    on_stop: impl FnOnce() + Send + 'static,
+) -> io::Result<()> {
+    let mut requests = StopRequests::new()?;
+    thread::Builder::new()
+        .name("stop-request".into())
+        .spawn(move || {
+            if !requests.next_within(None) {
+                return;
+            }
+            // This thread is what ends an app that hangs, so it calls nothing that can hang: the
+            // log can, when the console it also goes to is paused.
+            let _ = thread::Builder::new().name("stop".into()).spawn(on_stop);
+            thread::sleep(UNDISTURBED_FOR);
+            let asked_again =
+                requests.next_within(Some(ends_within.saturating_sub(UNDISTURBED_FOR)));
+            let _ = thread::Builder::new()
+                .name("stop-log".into())
+                .spawn(move || {
+                    tracing::error!(asked_again, "Streamline did not stop in time, ending it");
+                });
+            thread::sleep(LOG_TAKES);
+            end_this_process();
+        })?;
+    Ok(())
+}
 
 fn write_process_number(mut owner_file: &File) -> io::Result<()> {
     owner_file.set_len(0)?;

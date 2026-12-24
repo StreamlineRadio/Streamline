@@ -1,6 +1,6 @@
 //! Builds the app in release mode and checks that no dev-inspect or MCP bridge code made it into
 //! the binary.
-//! It's a full release build, so it only runs on request, and in the Linux CI job:
+//! It's a full release build, so it only runs on request, and in the `Rust (Linux, release)` CI job:
 //! `cargo test -p streamline --test release_has_no_debug_bridges --locked -- --ignored`
 
 use std::path::Path;

@@ -225,7 +225,7 @@ fn only_the_main_window_reaches_the_library() {
         "library_rename_folder",
         "library_move_folder",
         "library_sort_folders",
-        "library_undo_sort_folders",
+        "library_undo_folders",
         "library_delete_folder",
         "library_check",
         "library_locate",

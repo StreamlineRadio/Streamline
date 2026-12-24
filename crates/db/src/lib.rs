@@ -63,6 +63,26 @@ pub enum Error {
     NotInLibrary,
     #[error("there is no sort to undo: the list was not the last one sorted, or changed since")]
     NothingToUndo,
+    #[error("the folder \"{name}\" cannot go back to its old place: {problem:?}")]
+    FolderCannotGoBack {
+        name: String,
+        problem: GoBackProblem,
+    },
+}
+
+/// Why a folder that was moved can't go back to where it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoBackProblem {
+    /// The folder is not there any more.
+    FolderGone,
+    /// The folder it was in is not there any more.
+    ParentGone,
+    /// Its old place has another folder with its name now.
+    NameTaken,
+    /// It merged, and the merged folder no longer holds every song and subfolder that came from it.
+    NotAllThere,
+    /// It merged while songs were being added to it, and what came in since can't be told apart.
+    StillAdding,
 }
 
 /// Opens (or creates) the database file with WAL and foreign keys on, and migrates it.

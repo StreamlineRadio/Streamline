@@ -76,11 +76,79 @@ describe('loadErrorToast', () => {
 			'playing',
 			'Alle decks spelen, dus geen van hen laadt een ander nummer. Pauzeer een nummer of fade het eerst uit.'
 		],
-		['nl', 'noDeck', 'Er is geen deck in deze layout, dus er kan geen nummer laden.']
+		['nl', 'noDeck', 'Er is geen deck in deze layout, dus er kan geen nummer laden.'],
+		['en', 'deckGone', "The deck went away before So What was in it, so the song didn't load."],
+		[
+			'nl',
+			'deckGone',
+			'Het deck verdween voordat So What erin zat, dus het nummer is niet geladen.'
+		]
 	])('says in %s why no deck took the song when the host says %s', (locale, kind, expected) => {
 		overwriteGetLocale(() => locale as 'en' | 'nl');
 
 		expect(loadErrorToast({ kind }, 'So What').text).toBe(expected);
+	});
+});
+
+describe('why Undo leaves a moved folder where it is', () => {
+	const detectLocale = getLocale;
+
+	afterEach(() => overwriteGetLocale(detectLocale));
+
+	it.each([
+		['en', 'folderGone', '"Live" can\'t go back, because it isn\'t there any more.'],
+		[
+			'en',
+			'parentGone',
+			'"Live" can\'t go back, because the folder it was in isn\'t there any more.'
+		],
+		[
+			'en',
+			'nameTaken',
+			'"Live" can\'t go back, because another folder in its old place has that name now.'
+		],
+		[
+			'en',
+			'notAllThere',
+			'"Live" can\'t be split off again, because some of its songs or subfolders aren\'t in the merged folder any more.'
+		],
+		[
+			'en',
+			'stillAdding',
+			'"Live" can\'t be split off again, because more songs were added to it after the merge.'
+		],
+		['nl', 'folderGone', '"Live" kan niet terug, want die map is er niet meer.'],
+		['nl', 'parentGone', '"Live" kan niet terug, want de map waar hij in zat is er niet meer.'],
+		[
+			'nl',
+			'nameTaken',
+			'"Live" kan niet terug, want op zijn oude plek heeft nu een andere map die naam.'
+		],
+		[
+			'nl',
+			'notAllThere',
+			'"Live" kan niet meer worden afgesplitst, want niet al zijn nummers en submappen zitten nog in de samengevoegde map.'
+		],
+		[
+			'nl',
+			'stillAdding',
+			'"Live" kan niet meer worden afgesplitst, want er zijn na het samenvoegen nog nummers aan toegevoegd.'
+		]
+	])('says in %s that it is %s', (locale, problem, text) => {
+		overwriteGetLocale(() => locale as 'en' | 'nl');
+
+		expect(folderErrorToast({ kind: 'folderCannotGoBack', name: 'Live', problem }, 'No.')).toEqual({
+			kind: 'warning',
+			text
+		});
+	});
+
+	it('says the general text for a reason it does not know', () => {
+		overwriteGetLocale(() => 'en');
+
+		expect(
+			folderErrorToast({ kind: 'folderCannotGoBack', name: 'Live', problem: 'new' }, 'No.')
+		).toEqual({ kind: 'error', text: 'No.' });
 	});
 });
 
@@ -119,6 +187,7 @@ describe('the kind of each message', () => {
 	it.each([
 		['playing', 'warning'],
 		['noDeck', 'warning'],
+		['deckGone', 'warning'],
 		['noEngine', 'error'],
 		['unknownSong', 'error'],
 		['db', 'error']

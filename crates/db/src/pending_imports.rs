@@ -167,22 +167,83 @@ pub fn spot_position(conn: &Connection, import: &PendingImport) -> Result<i64, E
     crate::folder_entries::count(conn, &import.target_folder_id)
 }
 
+/// The imports that went on in another folder when theirs merged into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowedImports {
+    /// The imports into the folder.
+    target_of: Vec<i64>,
+    /// The folders on disk that had become the folder, each with its import.
+    made_from: Vec<(i64, String)>,
+    /// How far each of these imports had come: its `done_through`.
+    done_through: Vec<(i64, Option<String>)>,
+}
+
 /// Points the imports into `from_folder_id`, and the folders on disk that became it, at
-/// `to_folder_id`, for a merge that is about to delete `from_folder_id`.
+/// `to_folder_id`, for a merge that is about to delete `from_folder_id`. Returns what it pointed
+/// there, for [`follow_back`].
 pub fn follow_merge(
     conn: &Connection,
     from_folder_id: &str,
     to_folder_id: &str,
-) -> Result<(), Error> {
-    conn.execute(
-        "UPDATE pending_imports SET target_folder_id = ?2 WHERE target_folder_id = ?1",
-        params![from_folder_id, to_folder_id],
-    )?;
-    conn.execute(
-        "UPDATE pending_import_folders SET folder_id = ?2 WHERE folder_id = ?1",
-        params![from_folder_id, to_folder_id],
-    )?;
-    Ok(())
+) -> Result<FollowedImports, Error> {
+    let done_through = conn
+        .prepare(
+            "SELECT id, done_through FROM pending_imports WHERE target_folder_id = ?1
+             OR id IN (SELECT import_id FROM pending_import_folders WHERE folder_id = ?1)",
+        )?
+        .query_map([from_folder_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let target_of = conn
+        .prepare(
+            "UPDATE pending_imports SET target_folder_id = ?2 WHERE target_folder_id = ?1
+             RETURNING id",
+        )?
+        .query_map(params![from_folder_id, to_folder_id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let made_from = conn
+        .prepare(
+            "UPDATE pending_import_folders SET folder_id = ?2 WHERE folder_id = ?1
+             RETURNING import_id, disk_path",
+        )?
+        .query_map(params![from_folder_id, to_folder_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(FollowedImports {
+        target_of,
+        made_from,
+        done_through,
+    })
+}
+
+/// Points what [`follow_merge`] took along back at `folder_id`, for a merge that is undone. Returns
+/// false and changes nothing when one of these imports has added files since or is gone: nothing
+/// tells which of those files belong in `folder_id`.
+pub fn follow_back(
+    conn: &Connection,
+    imports: &FollowedImports,
+    folder_id: &str,
+) -> Result<bool, Error> {
+    for (import_id, done_through) in &imports.done_through {
+        let import = get(conn, *import_id)?;
+        if import.is_none_or(|import| import.done_through != *done_through) {
+            return Ok(false);
+        }
+    }
+    for import_id in &imports.target_of {
+        conn.execute(
+            "UPDATE pending_imports SET target_folder_id = ?2 WHERE id = ?1",
+            params![import_id, folder_id],
+        )?;
+    }
+    for (import_id, disk_path) in &imports.made_from {
+        conn.execute(
+            "UPDATE pending_import_folders SET folder_id = ?3
+             WHERE import_id = ?1 AND disk_path = ?2",
+            params![import_id, disk_path, folder_id],
+        )?;
+    }
+    Ok(true)
 }
 
 /// Saves that the folder on disk became this folder. A folder on disk becomes one folder per

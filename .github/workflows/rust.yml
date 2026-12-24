@@ -12,9 +12,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # A panic only needs the file and line of each frame, so the debug builds skip the rest of the debug info. That makes
+  # the builds and links faster and the caches smaller. Release builds are not affected.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+# The branch ruleset requires `Rust (Linux)` and `Rust (Windows)` by name. Each of them is a small closing job at the
+# end of this file that needs the parts of its platform and fails unless every one succeeded, so a part that fails or is
+# skipped can't leave the required check green. Don't give a job any of these two names.
 jobs:
+  # Swatinem/rust-cache puts the job id in the cache key, so renaming the job or changing its id starts a new cache.
   linux:
-    name: Rust (Linux)
+    name: Rust (Linux, tests)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -39,6 +48,8 @@ jobs:
             libpipewire-0.3-dev libspa-0.2-dev clang cmake
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
@@ -51,15 +62,9 @@ jobs:
 
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # Tests that use debug-only items must be gated, or they don't compile in release. Linux only, to save CI time.
-      - run: cargo clippy --release --workspace --all-targets --locked -- -D warnings
-
       - run: pnpm run test-servers:up
 
-      - run: cargo test --workspace --locked
-
-      # Builds the app in release mode and checks that no dev-inspect or MCP bridge code is in the binary.
-      - run: cargo test -p streamline --test release_has_no_debug_bridges --locked -- --ignored
+      - run: cargo test --workspace --locked --no-fail-fast
 
       # Timing tests that measure the scheduler too. They run alone, so other tests can't load the runner. The real_device
       # tests need a sound card or server, which the runner doesn't have.
@@ -72,10 +77,58 @@ jobs:
 
       - run: pnpm run bindings:check
 
+  # The release builds, in a job of their own so they run next to the tests. The full release build of the app takes 6 to
+  # 10 minutes when the cache is cold. It has no use for pnpm or the test servers.
+  linux-release:
+    name: Rust (Linux, release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: rustup toolchain install --profile minimal --component clippy
+
+      - name: Install Tauri, ALSA, PipeWire and CMake system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
+            libpipewire-0.3-dev libspa-0.2-dev clang cmake
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Tests that use debug-only items must be gated, or they don't compile in release. Linux only, to save CI time.
+      - run: cargo clippy --release --workspace --all-targets --locked -- -D warnings
+
+      # Builds the app in release mode and checks that no dev-inspect or MCP bridge code is in the binary.
+      - run: cargo test -p streamline --test release_has_no_debug_bridges --locked -- --ignored
+
+  # This is the check the ruleset requires. It runs even when a part failed, was skipped or was cancelled, and only
+  # `success` passes: a job that a failed job skipped reports as passed, so the result of each part is checked here.
+  linux-result:
+    name: Rust (Linux)
+    needs: [linux, linux-release]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results of the parts: $RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || exit 1
+          done
+
   # The runner image has the MSVC build tools and the WebView2 runtime. STREAMLINE_TEST_SERVERS stays unset: the test
   # servers are Linux containers, so the streaming tests skip here.
   windows:
-    name: Rust (Windows)
+    name: Rust (Windows, tests)
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -86,15 +139,50 @@ jobs:
       - run: rustup toolchain install --profile minimal
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: cargo build --workspace --locked
 
-      - run: cargo test --workspace --locked
-
-      - run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio seek_time --test-threads=1
+      - run: cargo test --workspace --locked --no-fail-fast
 
       # Stores, reads and deletes a password in the Credential Manager, under a test service name.
       - run: cargo test -p streamline-core --lib --locked secrets::tests::the_os_keychain -- --ignored
+
+  # The release run of the deck tests, in a job of its own so it runs next to the tests. It builds streamline-media in
+  # release mode, which shares nothing with the debug build of the other job.
+  windows-release:
+    name: Rust (Windows, release)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: rustup toolchain install --profile minimal
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio seek_time --test-threads=1
+
+  # This is the check the ruleset requires, see `linux-result`.
+  windows-result:
+    name: Rust (Windows)
+    needs: [windows, windows-release]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results of the parts: $RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || exit 1
+          done
 
   # The full workspace suite and the real keychain round trip. STREAMLINE_TEST_SERVERS stays unset: the runner has no
   # Docker, so the streaming tests skip here. The runner's login keychain is unlocked and shows no prompt. The keychain
@@ -113,6 +201,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: workspace
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

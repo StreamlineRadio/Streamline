@@ -13,10 +13,10 @@ const PRIVATE_PART = 'private-part';
 const REFUSED_PAGE = "refused to leave the app's own pages";
 const REFUSED_WINDOW = 'refused to open a new window';
 
-const instance = (moduleId: string, x: number, width: number) => ({
-	id: moduleId,
+const instance = (id: string, moduleId: string, x: number, width: number) => ({
+	id,
 	moduleId,
-	title: moduleId,
+	title: id,
 	x,
 	y: 20,
 	width,
@@ -105,9 +105,9 @@ describe('what would take the real app away from its own page', () => {
 					createdAt: 0,
 					updatedAt: 0,
 					instances: [
-						instance('deck', 20, 300),
-						instance('library', 340, 400),
-						instance('streamline.encoders', 760, 300)
+						instance('deck', 'streamline.deck', 20, 300),
+						instance('library', 'streamline.library', 340, 400),
+						instance('streamline.encoders', 'streamline.encoders', 760, 300)
 					]
 				}
 			}

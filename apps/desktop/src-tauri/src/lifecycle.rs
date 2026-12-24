@@ -2,7 +2,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use crate::native_quit;
+use crate::{native_quit, navigation};
 use streamline_core::dialogs::Dialogs;
 use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;
@@ -44,6 +44,7 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
         .ok_or("tauri.conf.json has no main window")?;
     let builder = WebviewWindowBuilder::from_config(app, window_config)?
         .data_directory(app.state::<AppPaths>().webview())
+        .on_new_window(navigation::refuse_new_window)
         .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()));
     #[cfg(target_os = "windows")]
     let builder = builder.disable_drag_drop_handler();

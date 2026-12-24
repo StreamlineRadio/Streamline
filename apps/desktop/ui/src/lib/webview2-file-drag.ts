@@ -12,6 +12,15 @@ interface WebView2 {
 	postMessageWithAdditionalObjects(message: string, objects: ArrayLike<File>): void;
 }
 
+/** WebView2 when the page runs in it, so on Windows. */
+export function webView2(): WebView2 | undefined {
+	return (window as Window & { chrome?: { webview?: WebView2 } }).chrome?.webview;
+}
+
+/** Whether files or folders are dragged. An image of a web page is a file too, but has HTML. */
+const holdsFiles = ({ types }: DataTransfer) =>
+	types.includes('Files') && !types.includes('text/html');
+
 /**
  * A string, as wry's own listener fails on any other message, and WebView2 then leaves out the
  * host's listener (tauri-apps/wry#1969). The price is an error of Tauri in the console, as it takes
@@ -36,8 +45,7 @@ function draggedOf(items: DataTransferItemList): Dragged {
  * has the paths without its handler (tauri-apps/tauri#15861). Returns the function that stops it.
  */
 export function passFileDragsToHost(): () => void {
-	const { chrome } = window as Window & { chrome?: { webview?: WebView2 } };
-	const webview = chrome?.webview;
+	const webview = webView2();
 	if (!webview) return () => {};
 
 	const stopping = new AbortController();
@@ -47,7 +55,7 @@ export function passFileDragsToHost(): () => void {
 	) => {
 		const listener = (event: DragEvent) => {
 			const { dataTransfer } = event;
-			if (dataTransfer?.types.includes('Files')) passOn(event, dataTransfer);
+			if (dataTransfer && holdsFiles(dataTransfer)) passOn(event, dataTransfer);
 		};
 		window.addEventListener(type, listener, { capture: true, signal: stopping.signal });
 	};

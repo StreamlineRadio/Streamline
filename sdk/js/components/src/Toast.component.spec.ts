@@ -388,6 +388,31 @@ describe('Toast', () => {
 		});
 	});
 
+	describe('the space around the text', () => {
+		// jsdom has no layout: the e2e test of the app measures the letters. These check that the
+		// buttons, which are taller than a line of text, take the difference off their margin.
+		it.each([
+			['a toast', false, '-mb-1'],
+			['a compact toast', true, '-mb-[3.5px]']
+		])('leaves the height of %s to its text, not to its close button', (_name, compact, margin) => {
+			render(Toast, { message: 'One line', type: 'info', onClose: vi.fn(), compact });
+
+			expect(screen.getByRole('button', { name: 'Dismiss' })).toHaveClass(margin);
+		});
+
+		it('leaves the height of a message with a button to its text and that button', () => {
+			render(Toast, {
+				message: 'One line',
+				type: 'info',
+				onClose: vi.fn(),
+				actionLabel: 'Undo',
+				onAction: vi.fn()
+			});
+
+			expect(screen.getByRole('button', { name: 'Undo' })).not.toHaveClass('-mb-1');
+		});
+	});
+
 	describe('the compact form', () => {
 		const longText =
 			"Couldn't load Evening_Show_Opening_Jingle_Final_Master_2026-12-15_v22.flac: the file is not a song the app can read.";

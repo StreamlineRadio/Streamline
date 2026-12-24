@@ -2,17 +2,19 @@
 	import { faTowerBroadcast } from '@fortawesome/free-solid-svg-icons';
 	import { Modal, TextField } from '@streamline/components';
 	import { m } from './paraglide/messages.js';
+	import type { EnteredPassword } from './types';
 
 	interface Props {
 		encoderName: string;
 		/** Starts the encoder with the password. Resolves to whether it still needs one. */
-		onStart: (password: string) => Promise<boolean>;
+		onStart: (entered: EnteredPassword) => Promise<boolean>;
 		onCancel: () => void;
 	}
 	const { encoderName, onStart, onCancel }: Props = $props();
 
 	const formId = $props.id();
 	let password = $state('');
+	let remember = $state(false);
 	let error = $state('');
 	let isStarting = $state(false);
 
@@ -25,7 +27,7 @@
 			return;
 		}
 		isStarting = true;
-		error = (await onStart(password)) ? m.encoders_error_unsupported() : '';
+		error = (await onStart({ password, remember })) ? m.encoders_error_unsupported() : '';
 		isStarting = false;
 	}
 
@@ -43,6 +45,14 @@
 	<form id={formId} onsubmit={submit} class="flex flex-col gap-4">
 		<p class="text-primary-200">{m.encoders_password_message()}</p>
 		<TextField label={m.encoders_field_password()} type="password" bind:value={password} {error} />
+		<label class="flex items-center gap-2 text-xs text-primary-200">
+			<input
+				type="checkbox"
+				bind:checked={remember}
+				class="rounded border-primary-400 bg-primary-900 text-secondary-600 focus:ring-secondary-500"
+			/>
+			{m.encoders_password_remember()}
+		</label>
 	</form>
 	{#snippet actions()}
 		<button

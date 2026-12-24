@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, tick, untrack } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { faTowerBroadcast } from '@fortawesome/free-solid-svg-icons';
 	import {
 		BitrateField,
@@ -19,7 +19,7 @@
 		type SecretFallback,
 		type StreamServer
 	} from './types';
-	import { serverOf, takesPasswordOf } from './server';
+	import { isSameServer, serverOf, takesPasswordOf } from './server';
 	import { fieldErrorText } from './words';
 
 	interface Props {
@@ -86,8 +86,17 @@
 	 * until the host has answered. The host sends it to no other server.
 	 */
 	let storedFor = $state.raw<StreamServer | null | undefined>(initial ? undefined : null);
+	/**
+	 * The server the user said yes to in the message of the system: the host holds that yes, and
+	 * moves the stored password to the server at the save of this encoder with it. Nothing has moved
+	 * before that.
+	 */
+	let approvedFor = $state.raw<StreamServer | null>(null);
 	const formServer = $derived<StreamServer>({ host: serverHost.trim(), port, tls });
-	const keepsPassword = $derived(storedFor != null && takesPasswordOf(formServer, storedFor));
+	const isApproved = $derived(approvedFor !== null && isSameServer(formServer, approvedFor));
+	const keepsPassword = $derived(
+		storedFor != null && (isApproved || takesPasswordOf(formServer, storedFor))
+	);
 	const canAsk = $derived(
 		storedFor != null &&
 			!keepsPassword &&
@@ -120,6 +129,19 @@
 			storedFor = null;
 		}
 	});
+
+	// The yes lapses with the server of the form, and when the dialog goes. The host only takes a yes
+	// away on this call, so there is nothing to do when it can't be reached.
+	function dropApproval() {
+		if (approvedFor === null) return;
+		approvedFor = null;
+		host.cancelPasswordForServer(encoderId).catch(() => {});
+	}
+
+	$effect(() => {
+		if (approvedFor !== null && !isApproved) dropApproval();
+	});
+	onDestroy(dropApproval);
 
 	const optional = (text: string) => (text.trim() === '' ? null : text.trim());
 
@@ -164,8 +186,10 @@
 		const asked = serverOf(formServer);
 		formError = '';
 		isAsking = true;
+		// Asking takes the yes of before away, also when the answer is no.
+		approvedFor = null;
 		try {
-			if (await host.usePasswordForServer(encoderId, asked)) storedFor = asked;
+			if (await host.usePasswordForServer(encoderId, asked)) approvedFor = asked;
 		} catch {
 			formError = m.encoders_error_password_not_moved();
 		} finally {
@@ -180,6 +204,8 @@
 		try {
 			const saved = draft();
 			await host.save(saved);
+			// The host used the yes at this save, or dropped it.
+			approvedFor = null;
 			await storePassword(saved);
 		} catch (err) {
 			showSaveError(err);
@@ -206,7 +232,9 @@
 
 	// A save that is under way can't be undone, so the modal stays until it is done.
 	function close() {
-		if (!isBusy) onClose();
+		if (isBusy) return;
+		dropApproval();
+		onClose();
 	}
 
 	function finish(saved: SavedEncoder) {
@@ -320,9 +348,17 @@
 			/>
 		</div>
 		{#if initial}
-			<!-- The button comes and goes in its own room, so nothing moves. -->
+			<!-- The button and its answer come and go in their own room, so nothing moves. -->
 			<div data-slot="stored-password" class="flex h-6 items-center justify-end">
-				{#if canAsk}
+				{#if isApproved}
+					<p
+						role="status"
+						title={m.encoders_stored_password_will_be_used()}
+						class="min-w-0 truncate text-xs text-primary-200"
+					>
+						{m.encoders_stored_password_will_be_used()}
+					</p>
+				{:else if canAsk}
 					<button
 						type="button"
 						onclick={useStoredPassword}

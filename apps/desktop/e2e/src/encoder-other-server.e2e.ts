@@ -224,6 +224,14 @@ describe('an encoder whose server changes', () => {
 		await stop();
 	});
 
+	it('lets the window drop a yes, and has nothing to drop when it gave none', async () => {
+		assert.equal(await invoke('secret_cancel_use_for_server', { encoderId: 'main' }), null);
+
+		const unknown = await invoke('secret_cancel_use_for_server', { encoderId: 'nobody' });
+
+		assert.equal((unknown as { kind: string }).kind, 'invalid');
+	});
+
 	it('keeps its password when TLS goes on, which only protects it more', async () => {
 		await invoke('encoder_save', { encoder: encoder({ tls: true }) });
 

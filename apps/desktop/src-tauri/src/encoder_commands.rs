@@ -171,8 +171,9 @@ mod tests {
         let store = Arc::new(Store::new(1));
         let lifecycle = Lifecycle::new();
         let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
-        let audio_engine = null_engine(&store, &toasts);
-        crate::stop_audio_at_quit(&lifecycle, Some(Arc::clone(&audio_engine)));
+        let running_engine = null_engine(&store, &toasts);
+        let audio_engine = Arc::clone(&running_engine);
+        crate::stop_audio_at_quit(&lifecycle, Some(running_engine));
         let encoders = crate::start_encoders(
             &lifecycle,
             Encoders::new(

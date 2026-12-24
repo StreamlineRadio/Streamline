@@ -22,7 +22,7 @@ use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
-use crate::audio::{self, AudioEngine};
+use crate::audio::{self, RunningEngine};
 use crate::encoders::{EncoderError, Encoders, EnteredPassword, STATUS_INTERFACE, StreamConfig};
 
 pub const PASSWORD_REF: &str = "encoder:main";
@@ -31,8 +31,9 @@ pub const HACKME_HEADER: &str = "Authorization: Basic c291cmNlOmhhY2ttZQ==\r\n";
 pub const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// An engine on the null backend, which runs in real time without a device.
-pub fn null_engine(store: &Arc<Store>, toasts: &Arc<Toasts>) -> Arc<AudioEngine> {
+/// An engine on the null backend, which runs in real time without a device. It stops when the test
+/// drops it.
+pub fn null_engine(store: &Arc<Store>, toasts: &Arc<Toasts>) -> RunningEngine {
     audio::start(
         Ok(Backend::Null),
         AudioHost::Auto,
@@ -61,9 +62,9 @@ impl Keychain for LockedKeychain {
     }
 }
 
-/// Encoders on an engine of their own, which stop with it at the end of the test.
+/// Encoders on an engine of their own. They stop at the end of the test, and then the engine does.
 pub struct Host {
-    pub audio_engine: Option<Arc<AudioEngine>>,
+    pub audio_engine: Option<RunningEngine>,
     pub encoders: Arc<Encoders>,
     pub secrets: Arc<Secrets>,
     pub store: Arc<Store>,
@@ -103,7 +104,7 @@ pub fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Hos
         .unwrap();
     let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
     let encoders = Arc::new(Encoders::new(
-        audio_engine.clone(),
+        audio_engine.as_deref().cloned(),
         Arc::clone(&secrets),
         Arc::new(Health::new(Arc::clone(&store))),
         toasts,
@@ -124,15 +125,9 @@ pub fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Hos
     }
 }
 
-/// A mock app never frees what it manages, so without this the engine of every test that
-/// sends a command renders on until the test program ends. macOS runs those threads at
-/// real-time priority, and enough of them leave no core for the other tests.
 impl Drop for Host {
     fn drop(&mut self) {
         self.encoders.stop_all();
-        if let Some(audio_engine) = &self.audio_engine {
-            audio_engine.stop();
-        }
     }
 }
 

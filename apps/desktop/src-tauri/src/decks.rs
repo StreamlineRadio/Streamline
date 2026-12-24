@@ -249,6 +249,7 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::{Map, Value, json};
+    use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::test_host::null_engine;
     use streamline_core::layouts::{LIBRARY_MODULE_ID, LayoutError, ModuleInstance, SAVE_DEBOUNCE};
     use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
@@ -270,7 +271,7 @@ pub(crate) mod tests {
         runtime: tokio::runtime::Runtime,
         store: Arc<Store>,
         pub(crate) layouts: Layouts,
-        engine: Arc<AudioEngine>,
+        engine: RunningEngine,
         pub(crate) decks: Arc<Decks>,
         subscription: Subscription,
     }

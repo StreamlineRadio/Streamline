@@ -924,7 +924,7 @@ fn now_ms() -> u64 {
 pub(crate) mod tests {
     use std::time::Instant;
 
-    use streamline_broadcast::audio::AudioEngine;
+    use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::test_host::null_engine;
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
@@ -1015,7 +1015,7 @@ pub(crate) mod tests {
         runtime: tokio::runtime::Runtime,
         store: Arc<Store>,
         deck: Arc<DeckControl>,
-        engine: Arc<AudioEngine>,
+        engine: RunningEngine,
         subscription: Subscription,
     }
 

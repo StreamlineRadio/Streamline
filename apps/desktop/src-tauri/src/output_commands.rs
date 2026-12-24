@@ -57,6 +57,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 mod tests {
     use serde_json::{Value, json};
     use streamline_audio::backend::Backend;
+    use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::local_output::{INSTANCE, INTERFACE};
     use streamline_broadcast::test_host::{null_engine, snapshot_entry};
     use streamline_core::health::Health;
@@ -74,6 +75,7 @@ mod tests {
     use crate::ipc::WEBVIEW_ORIGIN;
 
     struct App {
+        _audio_engine: Option<RunningEngine>,
         _dir: TempDir,
         store: Arc<Store>,
         settings: Arc<Settings>,
@@ -81,7 +83,7 @@ mod tests {
     }
 
     fn app_with(
-        audio_engine: impl FnOnce(&Arc<Store>, &Arc<Toasts>) -> Option<Arc<AudioEngine>>,
+        audio_engine: impl FnOnce(&Arc<Store>, &Arc<Toasts>) -> Option<RunningEngine>,
     ) -> App {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("streamline.db");
@@ -95,8 +97,9 @@ mod tests {
             )
             .unwrap(),
         );
+        let audio_engine = audio_engine(&store, &toasts);
         let app = mock_builder()
-            .manage(audio_engine(&store, &toasts))
+            .manage(audio_engine.as_deref().cloned())
             .manage(Arc::clone(&settings))
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
@@ -105,6 +108,7 @@ mod tests {
             .build()
             .expect("mock webview builds");
         App {
+            _audio_engine: audio_engine,
             _dir: dir,
             store,
             settings,

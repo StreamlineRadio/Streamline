@@ -36,7 +36,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use streamline_audio::backend::Backend;
-use streamline_broadcast::audio::{self, AudioEngine};
+#[cfg(debug_assertions)]
+use streamline_broadcast::audio::AudioEngine;
+use streamline_broadcast::audio::{self, RunningEngine};
 use streamline_broadcast::encoders::Encoders;
 #[cfg(debug_assertions)]
 use streamline_broadcast::slow_sink::SlowSink;
@@ -179,7 +181,7 @@ fn main() {
         )
         .expect("the library loads"),
     );
-    let audio_engine = audio::start(
+    let running_engine = audio::start(
         Backend::from_env(),
         settings.audio_host().expect("the settings load"),
         settings
@@ -190,7 +192,8 @@ fn main() {
         &toasts,
         &health,
     );
-    stop_audio_at_quit(&lifecycle, audio_engine.clone());
+    let audio_engine = running_engine.as_deref().cloned();
+    stop_audio_at_quit(&lifecycle, running_engine);
     if let Some(audio_engine) = &audio_engine {
         audio::follow_output(
             &lifecycle,
@@ -348,11 +351,9 @@ fn main() {
 }
 
 /// Stops the engine at quit, after the encoders.
-fn stop_audio_at_quit(lifecycle: &Lifecycle, audio_engine: Option<Arc<AudioEngine>>) {
+fn stop_audio_at_quit(lifecycle: &Lifecycle, running_engine: Option<RunningEngine>) {
     lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", move || {
-        if let Some(audio_engine) = audio_engine {
-            audio_engine.stop();
-        }
+        drop(running_engine)
     });
 }
 
@@ -524,7 +525,7 @@ mod tests {
         let store = Arc::new(Store::new(1));
         let audio_engine = null_engine(&store, &Arc::new(Toasts::new(Arc::clone(&store))));
         let hooks = dev_inspect_hooks(
-            Some(audio_engine),
+            Some(Arc::clone(&audio_engine)),
             SlowSink::default(),
             dropped_files(),
             Arc::default(),

@@ -492,6 +492,7 @@ pub(crate) mod tests {
     use tokio::runtime::Runtime;
 
     use super::*;
+    use crate::audio::RunningEngine;
     use crate::test_host::{null_engine, snapshot_entry};
 
     const FRAMES: u32 = 256;
@@ -912,7 +913,7 @@ pub(crate) mod tests {
 
     /// An engine on the null backend, and the settings that keep its volume.
     struct App {
-        audio_engine: Arc<AudioEngine>,
+        audio_engine: RunningEngine,
         store: Arc<Store>,
         db_writer: Arc<Writer>,
         settings: Arc<Settings>,

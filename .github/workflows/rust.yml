@@ -203,9 +203,33 @@ jobs:
           key: workspace
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Temporary.
+      - run: cargo test -p streamline-media --lib --locked --no-run
+      - timeout-minutes: 8
+        run: .github/find-hang.sh pipes
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hang-pipes
+          path: /tmp/hang
+
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - run: cargo test --workspace --locked --no-fail-fast
+      - timeout-minutes: 18
+        run: .github/find-hang.sh workspace
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hang-workspace
+          path: /tmp/hang
+      - if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: .github/find-hang.sh probe
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hang-probe
+          path: /tmp/hang
 
       - if: ${{ !cancelled() }}
         run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio seek_time --test-threads=1

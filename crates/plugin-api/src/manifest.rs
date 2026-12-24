@@ -304,14 +304,18 @@ fn version_range<'de, D: Deserializer<'de>>(deserializer: D) -> Result<VersionRe
 
 fn web_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Url>, D::Error> {
     let address: Url = parsed(deserializer, "a web address")?;
-    if matches!(address.scheme(), "http" | "https") {
-        Ok(Some(address))
+    let problem = if !matches!(address.scheme(), "http" | "https") {
+        "it has to start with https:// or http://"
+    } else if !address.username().is_empty() || address.password().is_some() {
+        // In `https://example.org@evil.example/` the site is the second name, not the first.
+        "it may not have a user name or a password"
     } else {
-        Err(D::Error::custom(format!(
-            "{:?} is not a web address: it has to start with https:// or http://",
-            address.as_str()
-        )))
-    }
+        return Ok(Some(address));
+    };
+    Err(D::Error::custom(format!(
+        "{:?} is not a web address for a homepage: {problem}",
+        address.as_str()
+    )))
 }
 
 fn parsed<'de, D, T>(deserializer: D, expected: &str) -> Result<T, D::Error>
@@ -900,9 +904,34 @@ default = false
         ] {
             assert_refused(
                 &with_homepage(homepage),
-                &["line 8", &format!("{homepage:?}"), "is not a web address"],
+                &[
+                    "line 8, `homepage`: ",
+                    &format!("{homepage:?} is not a web address"),
+                ],
             );
         }
+    }
+
+    #[test]
+    fn a_homepage_has_no_user_name_and_no_password() {
+        for homepage in [
+            "https://example.org@evil.example/",
+            "https://example.org:443@evil.example/",
+            "https://:secret@evil.example/",
+            "https://example.org%2Fjingles@evil.example/",
+        ] {
+            assert_refused(
+                &with(WINDOW, &format!("homepage = \"{homepage}\"")),
+                &["line 8, `homepage`: ", "user name or a password"],
+            );
+        }
+        assert!(
+            Manifest::parse(&with(
+                WINDOW,
+                r#"homepage = "https://example.org/@alice?to=a@b""#
+            ))
+            .is_ok()
+        );
     }
 
     #[test]

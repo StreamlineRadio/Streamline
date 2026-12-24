@@ -1,5 +1,5 @@
 import { captureAppKeys } from '../lib/key-capture';
-import { refuseDrops } from '../lib/refuse-drops';
+import { refuseOtherDrags } from '../lib/other-drags';
 import type { PageMessage } from './page-message';
 
 export interface ModulePage {
@@ -31,7 +31,7 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	keepTheDocument();
 	captureAppKeys();
 	refuseFileDrags();
-	refuseDrops();
+	refuseOtherDrags();
 	window.addEventListener('focus', () => tell('used'));
 	window.addEventListener('pointerdown', () => tell('used'), { capture: true });
 	tell('opened');

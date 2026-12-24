@@ -1294,7 +1294,8 @@ mod tests {
 
     /// Puts a profile back to how the app before the new module ids left it: Deck and Library
     /// windows with the old ids, in more than one layout, and the version of the schema before
-    /// the migration that renames them.
+    /// the migration that renames them. The migrations after it run again, so the tables they
+    /// made go too.
     const PROFILE_BEFORE_MODULE_IDS: &str = "
         INSERT INTO layouts (id, name, is_active, created_at, updated_at)
             VALUES ('main', 'Main', 1, 1, 1), ('deck', 'deck', 0, 1, 1);
@@ -1304,7 +1305,9 @@ mod tests {
                    ('encoders-a', 'main', 'streamline.encoders', '', 560, 300, 520, 420, 3, '{}'),
                    ('plugin-a', 'main', 'acme.thing', 'Plugin', 900, 20, 300, 200, 4, '{}'),
                    ('deck', 'deck', 'deck', 'deck', 10, 10, 400, 300, 1, '{}');
-        DELETE FROM refinery_schema_history WHERE version = 6;
+        DELETE FROM refinery_schema_history WHERE version >= 6;
+        DROP TABLE plugins;
+        DROP TABLE module_storage;
     ";
 
     #[test]

@@ -9,7 +9,9 @@ pub mod layouts;
 pub mod merged_adds;
 mod migrate;
 pub mod module_instances;
+pub mod module_storage;
 pub mod pending_imports;
+pub mod plugins;
 #[cfg(test)]
 mod schema_tests;
 pub mod secrets;
@@ -69,6 +71,8 @@ pub enum Error {
         name: String,
         problem: GoBackProblem,
     },
+    #[error("module storage refuses the write: {0}")]
+    ModuleStorage(#[from] module_storage::Refusal),
 }
 
 /// Why a folder that was moved can't go back to where it was.

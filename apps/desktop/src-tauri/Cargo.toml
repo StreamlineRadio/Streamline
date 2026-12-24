@@ -19,6 +19,7 @@ streamline-core = { path = "../../../crates/core" }
 streamline-encode = { path = "../../../crates/encode" }
 streamline-library = { path = "../../../crates/library" }
 streamline-media = { path = "../../../crates/media" }
+streamline-plugin-host = { path = "../../../crates/plugin-host" }
 streamline-stream = { path = "../../../crates/stream" }
 os_info = "3"
 same-file = "1"

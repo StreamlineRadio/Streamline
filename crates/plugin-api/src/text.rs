@@ -77,25 +77,51 @@ pub(crate) fn check_line(text: &str) -> Result<(), String> {
 
 /// Joiners are invisible too, but Persian, Hindi and many emoji can't be written without them.
 /// They only count between two characters that show, and a selector, which picks the form of the
-/// character before it, only after one.
+/// character before it, only after one. Latin text needs neither, so there they only hide.
 fn shows_every_character(text: &str) -> bool {
-    let shows = |character: char| !character.is_whitespace() && !is_invisible(character);
-    let mut follows_shown = false;
+    let mut last_shown: Option<char> = None;
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         let is_fine = match character {
-            '\u{200c}' | '\u{200d}' => {
-                follows_shown && characters.peek().is_some_and(|next| shows(*next))
+            '\u{200c}' | '\u{200d}' => match (last_shown, characters.peek()) {
+                (Some(before), Some(&after)) => {
+                    !after.is_whitespace()
+                        && !is_invisible(after)
+                        && !(is_latin(before) && is_latin(after))
+                }
+                _ => false,
+            },
+            '\u{fe00}'..='\u{fe0f}' => {
+                last_shown.is_some_and(|before| !is_latin(before) || is_latin_emoji(before))
             }
-            '\u{fe00}'..='\u{fe0f}' => follows_shown,
-            _ => !is_invisible(character),
+            _ => {
+                last_shown = (!character.is_whitespace()).then_some(character);
+                !is_invisible(character)
+            }
         };
         if !is_fine {
             return false;
         }
-        follows_shown = !character.is_whitespace();
     }
     true
+}
+
+/// ASCII, the letters of the Latin script and the accents that go on them.
+fn is_latin(character: char) -> bool {
+    matches!(
+        character,
+        '\0'..='\u{36f}'
+            | '\u{1e00}'..='\u{1eff}'
+            | '\u{2c60}'..='\u{2c7f}'
+            | '\u{a720}'..='\u{a7ff}'
+            | '\u{ab30}'..='\u{ab6f}'
+            | '\u{ff21}'..='\u{ff5a}'
+    )
+}
+
+/// The characters among the Latin ones that a selector turns into an emoji, such as a keycap.
+fn is_latin_emoji(character: char) -> bool {
+    matches!(character, '0'..='9' | '#' | '*' | '©' | '®')
 }
 
 /// Control characters, line separators, characters that turn the direction of the text, and those
@@ -183,12 +209,30 @@ mod tests {
     }
 
     #[test]
+    fn nothing_hides_between_latin_letters() {
+        for text in [
+            "Al\u{200d}ice",
+            "Stream\u{200c}line",
+            "Zo\u{eb}\u{200d}s",
+            "e\u{301}\u{200c}clair",
+            "ế\u{200d}t",
+            "A\u{fe0f}lice",
+            "Zoë\u{fe0f}",
+            "Alice.\u{fe0f}",
+            "1\u{fe0f}\u{200d}2",
+        ] {
+            assert!(check_line(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
     fn a_name_in_any_language_or_with_an_emoji_is_a_text() {
         for text in [
             "Zoë's Jingles & Co. (v2)",
             // Persian, with a joiner that keeps two letters apart.
             "می\u{200c}خواهم",
             "PDF\u{200c}ها",
+            "ها\u{200c}2",
             // Hindi, with a joiner that shapes a letter.
             "क्\u{200d}ष",
             "ジングル・プレーヤー",
@@ -201,6 +245,7 @@ mod tests {
             "👩\u{200d}🚀",
             "❤\u{fe0f}\u{200d}🔥",
             "1\u{fe0f}\u{20e3}",
+            "Jingles ©\u{fe0f} 2026",
             "👋🏽",
             "🇳🇱",
         ] {

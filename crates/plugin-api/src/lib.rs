@@ -1,1 +1,41 @@
-//! Types shared between the plugin host and plugins.
+//! The contract between Streamline and its modules, the built-in ones and those of others alike:
+//! the version of the host API, the names of interfaces and capabilities, and the manifest of a
+//! package. It knows no module by name.
+//!
+//! The calls are WIT packages (ADR 0002). `wit/host.wit` has the version of the host API and holds
+//! what they share. A host function that waits, for the user, the disk, the database or another
+//! module, is an async import on the side of the host: the module sees an ordinary call, and the
+//! other modules go on.
+
+mod capability;
+mod interface;
+mod manifest;
+mod module_id;
+mod text;
+
+use semver::Version;
+
+pub use capability::Capability;
+pub use interface::{Access, InterfaceId, InvalidInterfaceId};
+pub use manifest::{
+    Kind, MAX_MANIFEST_BYTES, Manifest, ManifestError, Requirement, Setting, SettingType, Size,
+    WindowUi,
+};
+pub use module_id::{InvalidModuleId, ModuleId};
+pub use text::Text;
+
+/// The version of the host API. A manifest says with `hostApi` which versions its module works
+/// with. Within a major version the host API only grows.
+pub const HOST_API_VERSION: Version = Version::new(1, 0, 0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wit_package_has_the_version_of_the_host_api() {
+        let package = format!("package streamline:host@{HOST_API_VERSION};");
+
+        assert!(include_str!("../wit/host.wit").contains(&package));
+    }
+}

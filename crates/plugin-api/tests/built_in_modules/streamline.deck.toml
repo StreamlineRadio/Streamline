@@ -1,0 +1,12 @@
+id = "streamline.deck"
+name = "Deck"
+version = "1.0.0"
+author = "Streamline"
+homepage = "https://github.com/StreamlineRadio/Streamline"
+hostApi = "^1.0.0"
+kind = "window"
+implements = ["streamline:deck@1", "streamline:now-playing-source@1"]
+capabilities = ["audio.nodes", "library.read", "notify"]
+
+[ui]
+defaultSize = { width = 480, height = 208 }

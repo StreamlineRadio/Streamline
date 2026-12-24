@@ -73,8 +73,9 @@ fn is_id_part(part: &str) -> bool {
             .all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit() || letter == '-')
 }
 
-/// Windows makes no file or folder with one of these names in front of the first dot.
-fn is_windows_device(name: &str) -> bool {
+/// Whether Windows takes this for a device, as it does with a file or folder that has such a name in
+/// front of its first dot. The name has to be in lowercase.
+pub fn is_windows_device(name: &str) -> bool {
     let is_port = |port: &str| {
         name.strip_prefix(port)
             .is_some_and(|number| number.len() == 1 && number.as_bytes()[0].is_ascii_digit())

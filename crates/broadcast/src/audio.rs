@@ -32,6 +32,7 @@ use streamline_core::lifecycle::Lifecycle;
 use streamline_core::settings::{AudioHost, Settings};
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
+use tokio::runtime::Handle;
 
 use crate::local_output::{self, LocalOutput, OutputError, VolumeStore, VolumeToStore};
 
@@ -237,6 +238,7 @@ pub fn follow_output(
     lifecycle: &Lifecycle,
     audio_engine: &Arc<AudioEngine>,
     settings: Arc<Settings>,
+    runtime: &Handle,
 ) {
     let stored_volume = settings.audio_output_volume().expect("the settings load");
     audio_engine
@@ -253,7 +255,7 @@ pub fn follow_output(
     let mut volume_to_store = VolumeToStore::new(stored_volume);
     let mut store_failed = false;
     let audio_engine = Arc::downgrade(audio_engine);
-    tauri::async_runtime::spawn(async move {
+    runtime.spawn(async move {
         let mut ticker = tokio::time::interval(OUTPUT_CHECK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -267,7 +269,7 @@ pub fn follow_output(
                 OutputLook::Retry(lost) => {
                     let retrying = Arc::clone(&audio_engine);
                     // Listing and opening devices wait on the audio host.
-                    let retried = tauri::async_runtime::spawn_blocking(move || {
+                    let retried = tokio::task::spawn_blocking(move || {
                         retrying.retry_output(lost.as_ref(), Instant::now());
                     })
                     .await;
@@ -278,8 +280,7 @@ pub fn follow_output(
             }
             if volume_to_store.after(audio_engine.output_volume.get()) {
                 let volume_store = Arc::clone(&volume_store);
-                let stored =
-                    tauri::async_runtime::spawn_blocking(move || volume_store.store()).await;
+                let stored = tokio::task::spawn_blocking(move || volume_store.store()).await;
                 match stored {
                     Ok(Ok(volume)) => {
                         volume_to_store.stored(volume);

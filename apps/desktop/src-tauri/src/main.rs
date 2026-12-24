@@ -1,11 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod audio;
 mod clipboard;
 mod deck;
 mod decks;
+mod encoder_commands;
 mod encoder_configs;
-mod encoders;
 mod file_drop;
 mod first_run;
 #[cfg(target_os = "linux")]
@@ -14,8 +13,8 @@ mod ipc;
 mod layouts;
 mod library;
 mod lifecycle;
-mod local_output;
 mod native_quit;
+mod output_commands;
 mod plugin_discovery;
 mod plugins;
 mod second_launch;
@@ -25,8 +24,6 @@ mod security_tests;
 #[cfg(target_os = "linux")]
 mod select_popup;
 mod settings;
-#[cfg(debug_assertions)]
-mod slow_sink;
 mod state;
 mod system;
 mod ui_messages;
@@ -39,6 +36,10 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use streamline_audio::backend::Backend;
+use streamline_broadcast::audio::{self, AudioEngine};
+use streamline_broadcast::encoders::Encoders;
+#[cfg(debug_assertions)]
+use streamline_broadcast::slow_sink::SlowSink;
 use streamline_core::dialogs::Dialogs;
 use streamline_core::health::Health;
 use streamline_core::launch::LaunchRequests;
@@ -60,15 +61,11 @@ use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
 use tauri::Manager;
 
-use crate::audio::AudioEngine;
 use crate::deck::DeckShared;
 use crate::decks::Decks;
 use crate::encoder_configs::EncoderConfigs;
-use crate::encoders::Encoders;
 use crate::file_drop::DroppedFiles;
 use crate::plugin_discovery::PluginDiscovery;
-#[cfg(debug_assertions)]
-use crate::slow_sink::SlowSink;
 
 /// Debug builds count every allocation inside a real-time section, and warn when they find one.
 #[cfg(debug_assertions)]
@@ -195,7 +192,12 @@ fn main() {
     );
     stop_audio_at_quit(&lifecycle, audio_engine.clone());
     if let Some(audio_engine) = &audio_engine {
-        audio::follow_output(&lifecycle, audio_engine, Arc::clone(&settings));
+        audio::follow_output(
+            &lifecycle,
+            audio_engine,
+            Arc::clone(&settings),
+            runtime.handle(),
+        );
     }
     let decks = audio_engine.as_ref().map(|audio_engine| {
         let shared = Arc::new(DeckShared {

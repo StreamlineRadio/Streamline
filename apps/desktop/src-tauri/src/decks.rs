@@ -6,11 +6,11 @@ use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use streamline_audio::playhead::DECK_INTERFACE;
+use streamline_broadcast::audio::{AudioEngine, EnginePlayer};
 use streamline_core::layouts::{DECK_MODULE_ID, Layout, Layouts, deck_letter};
 use streamline_media::{Deck, DeckOutput};
 use tokio::runtime::Handle;
 
-use crate::audio::{AudioEngine, EnginePlayer};
 use crate::deck::{self, DeckControl, DeckError, DeckShared, DeckSongs, LoadRequest};
 
 /// The letters from A to Z.

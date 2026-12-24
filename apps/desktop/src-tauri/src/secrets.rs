@@ -4,12 +4,11 @@
 use std::sync::Arc;
 
 use secrecy::SecretString;
+use streamline_broadcast::encoders::Encoders;
 use streamline_core::secrets::{SecretError, SecretFallback, SecretStorage, Secrets};
 use streamline_core::settings::{SettingKey, Settings};
 use streamline_core::toasts::{Toast, Toasts};
 use tauri::State;
-
-use crate::encoders::Encoders;
 
 /// Stores a stream password under `secret_ref`, the key the encoder config refers to. On
 /// `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,

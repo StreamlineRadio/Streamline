@@ -5068,14 +5068,13 @@ dependencies = [
  "specta",
  "specta-typescript",
  "streamline-audio",
+ "streamline-broadcast",
  "streamline-core",
  "streamline-db",
  "streamline-dev-inspect",
- "streamline-encode",
  "streamline-library",
  "streamline-media",
  "streamline-plugin-host",
- "streamline-stream",
  "streamline-test-servers",
  "sys-locale",
  "tauri",
@@ -5110,6 +5109,24 @@ dependencies = [
  "streamline-media",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "streamline-broadcast"
+version = "0.0.1"
+dependencies = [
+ "secrecy",
+ "serde",
+ "serde_json",
+ "specta",
+ "specta-typescript",
+ "streamline-audio",
+ "streamline-core",
+ "streamline-db",
+ "streamline-encode",
+ "streamline-stream",
  "tokio",
  "tracing",
 ]

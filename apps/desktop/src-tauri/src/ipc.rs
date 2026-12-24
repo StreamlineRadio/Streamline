@@ -54,8 +54,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::deck::deck_seek,
             crate::deck::deck_set_volume,
             crate::deck::deck_fade_out,
-            crate::encoders::encoder_start,
-            crate::encoders::encoder_stop::<R>,
+            crate::encoder_commands::encoder_start,
+            crate::encoder_commands::encoder_stop::<R>,
             crate::layouts::layout_list,
             crate::layouts::layout_load,
             crate::layouts::layout_active::<R>,
@@ -65,9 +65,9 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::layouts::layout_import,
             crate::layouts::window_defaults,
             crate::layouts::window_defaults_merge,
-            crate::local_output::output_devices,
-            crate::local_output::output_select,
-            crate::local_output::output_set_volume,
+            crate::output_commands::output_devices,
+            crate::output_commands::output_select,
+            crate::output_commands::output_set_volume,
             crate::library::library_page,
             crate::library::library_add,
             crate::library::library_stop_import,
@@ -108,7 +108,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::system::pick_folders::<R>,
             toast_close::<R>
         ])
-        .typ::<crate::encoders::EncoderStatusView>()
+        .typ::<streamline_broadcast::encoders::EncoderStatusView>()
         .typ::<HealthFrame>()
         .typ::<OpenDialog>()
         .typ::<OpenToast>()

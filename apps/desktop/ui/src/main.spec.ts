@@ -67,6 +67,19 @@ describe('main', () => {
 		expect(press(searchField, 'F5')).toBe(false);
 	});
 
+	it('refuses a link dropped on the window', async () => {
+		await launchWithSystemLanguages(['en-US']);
+		const drop = new MouseEvent('drop', { bubbles: true, cancelable: true });
+
+		const dataTransfer = {
+			types: ['text/plain', 'text/html', 'text/uri-list'],
+			dropEffect: 'copy'
+		};
+		document.body.dispatchEvent(Object.assign(drop, { dataTransfer }));
+
+		expect(drop.defaultPrevented).toBe(true);
+	});
+
 	it('passes files dragged over the window on to WebView2', async () => {
 		const postMessage = vi.fn();
 		vi.stubGlobal('chrome', { webview: { postMessage } });

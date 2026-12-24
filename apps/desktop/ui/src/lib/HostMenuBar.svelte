@@ -6,11 +6,13 @@
 	let {
 		audioHost,
 		snapWindows,
+		dmabufRenderer,
 		version,
 		onbringwindowsintoview
 	}: {
 		audioHost: AudioHost;
 		snapWindows: boolean;
+		dmabufRenderer: boolean;
 		version: string;
 		onbringwindowsintoview: () => void;
 	} = $props();
@@ -53,6 +55,15 @@
 			.catch((err) => console.warn('cannot store the audio host', err));
 	}
 
+	// WebKitGTK is the web view on Linux only, and the renderer is read at the next start.
+	const onLinux = /linux/i.test(navigator.userAgent);
+
+	function chooseDmabufRenderer() {
+		commands
+			.settingsSet('ui.dmabufRenderer', !dmabufRenderer)
+			.catch((err) => console.warn('cannot save the DMABUF renderer setting', err));
+	}
+
 	function chooseSnapWindows() {
 		commands
 			.settingsSet('ui.snapWindows', !snapWindows)
@@ -80,7 +91,24 @@
 						})),
 						{ id: 'hint', label: m.settings_audio_host_hint(), kind: 'info', apart: true }
 					]
-				}
+				},
+				...(onLinux
+					? [
+							{
+								id: 'dmabuf-renderer',
+								label: m.settings_dmabuf_renderer(),
+								kind: 'check' as const,
+								checked: dmabufRenderer,
+								apart: true,
+								onchoose: chooseDmabufRenderer
+							},
+							{
+								id: 'dmabuf-renderer-hint',
+								label: m.settings_dmabuf_renderer_hint(),
+								kind: 'info' as const
+							}
+						]
+					: [])
 			]
 		},
 		{

@@ -324,6 +324,87 @@ describe('the menu bar of the real app', () => {
 		});
 	});
 
+	describe('the DMABUF renderer item of Settings', LINUX_ONLY, () => {
+		const AUDIO_HOST = '[data-testid="menu-settings-audio-host"]';
+		const DMABUF = '[data-testid="menu-settings-dmabuf-renderer"]';
+		const HINT = '[data-testid="menu-settings-dmabuf-renderer-hint"]';
+
+		const openSettings = async () => {
+			await app.ui.click(TITLE.settings);
+			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
+			await waitUntil('Audio host to have the focus', () => hasFocus(AUDIO_HOST));
+		};
+
+		const closeEverything = async () => {
+			await app.ui.typeInFocused(KEYS.escape);
+			await waitUntil('the menu to close', noMenuIsOpen);
+		};
+
+		const dmabufSetting = (equals: boolean) =>
+			app.inspect.call('wait_for', {
+				instance: 'host',
+				interface: 'streamline:settings@1',
+				field: 'ui.dmabufRenderer',
+				equals,
+				timeoutMs: STORE_TIMEOUT_MS
+			});
+
+		it('is a check item under Audio host, off, with a note that it needs a restart', async () => {
+			await openSettings();
+
+			const facts = await run<{ role: string; checked: string; hint: string }>(
+				`const item = document.querySelector(arguments[0]);
+				return {
+					role: item.getAttribute('role'),
+					checked: item.getAttribute('aria-checked'),
+					hint: document.querySelector(arguments[1]).textContent.trim()
+				};`,
+				DMABUF,
+				HINT
+			);
+			assert.deepEqual(facts, {
+				role: 'menuitemcheckbox',
+				checked: 'false',
+				hint: 'Uses more memory and can show blank windows on some graphics drivers. Takes effect after you restart Streamline.'
+			});
+			const [audioHost, dmabuf, hint] = await places(AUDIO_HOST, DMABUF, HINT);
+			assert.ok(dmabuf[1] > audioHost[1] + audioHost[3], 'the item is under Audio host');
+			assert.ok(hint[1] >= dmabuf[1] + dmabuf[3], 'the note is under the item');
+			await closeEverything();
+		});
+
+		it('is the last entry the End key reaches, since the note under it is text only', async () => {
+			await openSettings();
+
+			await app.ui.typeInFocused(KEYS.end);
+			await waitUntil('the item to have the focus', () => hasFocus(DMABUF));
+			await closeEverything();
+		});
+
+		it('stores the choice when it is clicked, and closes the menu, keeping the others in place', async () => {
+			const parts = [BAR, TITLE.settings, TITLE.view, TITLE.help, 'main'];
+			const placesBefore = await places(...parts);
+			await openSettings();
+
+			await app.ui.click(DMABUF);
+
+			await dmabufSetting(true);
+			await waitUntil('the menu to close', noMenuIsOpen);
+			assert.deepEqual(await places(...parts), placesBefore);
+			await openSettings();
+			assert.equal(
+				await run<string>(
+					`return document.querySelector(arguments[0]).getAttribute('aria-checked');`,
+					DMABUF
+				),
+				'true'
+			);
+			await app.ui.click(DMABUF);
+			await dmabufSetting(false);
+			await waitUntil('the menu to close', noMenuIsOpen);
+		});
+	});
+
 	it('leaves everything around it in place while a menu opens and closes', async () => {
 		const parts = [BAR, TITLE.view, TITLE.help, 'main', 'main + *'];
 		const placesBefore = await places(...parts);

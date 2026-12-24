@@ -19,10 +19,21 @@ vi.mock('./bindings', () => ({
 const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => ({
 	audioHost: 'auto' as const,
 	snapWindows: true,
+	dmabufRenderer: false,
 	version: '1.2.3',
 	onbringwindowsintoview: vi.fn(),
 	...overrides
 });
+
+const WEBKITGTK_USER_AGENT =
+	'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15';
+const OTHER_USER_AGENTS = {
+	Windows:
+		'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0',
+	macOS: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)'
+};
+const runOn = (userAgent: string) =>
+	vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(userAgent);
 
 const title = (name: string) => screen.getByRole('menuitem', { name });
 const openMenu = async (name: string) => {
@@ -37,6 +48,7 @@ const itemTexts = () =>
 
 describe('HostMenuBar', () => {
 	beforeEach(() => {
+		runOn(WEBKITGTK_USER_AGENT);
 		audioHosts.mockReset();
 		audioHosts.mockResolvedValue(['auto', 'pipewire', 'pulseaudio', 'alsa']);
 		settingsSet.mockReset();
@@ -205,19 +217,141 @@ describe('HostMenuBar', () => {
 			]);
 		});
 
-		it('holds one entry, Audio host, that opens a submenu', async () => {
+		it('opens a submenu with Audio host', async () => {
 			render(HostMenuBar, props());
 			await hostsAreKnown();
 
 			await openMenu('Settings');
 
-			expect(
-				within(screen.getByRole('menu', { name: 'Settings' }))
-					.getAllByRole('menuitem')
-					.map((entry) => entry.textContent?.trim())
-			).toEqual(['Audio host']);
 			expect(audioHostItem()).toHaveAttribute('aria-haspopup', 'menu');
 			expect(audioHostItem()).toBeEnabled();
+		});
+
+		it.each(Object.entries(OTHER_USER_AGENTS))(
+			'holds only Audio host on %s, where the web view has no DMABUF renderer to switch',
+			async (_system, userAgent) => {
+				runOn(userAgent);
+				render(HostMenuBar, props());
+				await hostsAreKnown();
+
+				await openMenu('Settings');
+
+				expect(
+					within(screen.getByRole('menu', { name: 'Settings' }))
+						.getAllByRole('menuitem')
+						.map((entry) => entry.textContent?.trim())
+				).toEqual(['Audio host']);
+				expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
+			}
+		);
+
+		describe('the DMABUF renderer item, on Linux', () => {
+			const dmabufItem = () =>
+				screen.getByRole('menuitemcheckbox', {
+					name: 'Share graphics memory with the GPU (DMABUF)'
+				});
+
+			it('comes after Audio host, set apart from it, with a note that says what it costs and that it needs a restart', async () => {
+				render(HostMenuBar, props());
+				await hostsAreKnown();
+
+				await openMenu('Settings');
+
+				const menu = within(screen.getByRole('menu', { name: 'Settings' }));
+				expect(menu.getAllByRole('menuitem').map((entry) => entry.textContent?.trim())).toEqual([
+					'Audio host',
+					'Uses more memory and can show blank windows on some graphics drivers. Takes effect after you restart Streamline.'
+				]);
+				expect(menu.getAllByRole('menuitemcheckbox')).toEqual([dmabufItem()]);
+				expect(menu.getByRole('separator')).toBeInTheDocument();
+				expect(
+					menu.getByRole('menuitem', { name: /Takes effect after you restart/ })
+				).toHaveAttribute('aria-disabled', 'true');
+			});
+
+			it('is off while the setting is off, which is how the app starts', async () => {
+				render(HostMenuBar, props({ dmabufRenderer: false }));
+				await hostsAreKnown();
+
+				await openMenu('Settings');
+
+				expect(dmabufItem()).not.toBeChecked();
+			});
+
+			it('is on while the setting is on', async () => {
+				render(HostMenuBar, props({ dmabufRenderer: true }));
+				await hostsAreKnown();
+
+				await openMenu('Settings');
+
+				expect(dmabufItem()).toBeChecked();
+			});
+
+			it('turns the setting on, and closes', async () => {
+				render(HostMenuBar, props({ dmabufRenderer: false }));
+				await hostsAreKnown();
+				await openMenu('Settings');
+
+				await fireEvent.click(dmabufItem());
+
+				expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.dmabufRenderer', true);
+				expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			});
+
+			it('turns the setting off', async () => {
+				render(HostMenuBar, props({ dmabufRenderer: true }));
+				await hostsAreKnown();
+				await openMenu('Settings');
+
+				await fireEvent.click(dmabufItem());
+
+				expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.dmabufRenderer', false);
+			});
+
+			it('keeps showing the stored value, since the change only applies at the next start', async () => {
+				const { rerender } = render(HostMenuBar, props({ dmabufRenderer: false }));
+				await hostsAreKnown();
+				await openMenu('Settings');
+
+				await rerender(props({ dmabufRenderer: true }));
+
+				expect(dmabufItem()).toBeChecked();
+			});
+
+			it('warns and carries on when the host does not take the change', async () => {
+				const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+				settingsSet.mockRejectedValue(new Error('no IPC'));
+				render(HostMenuBar, props());
+				await hostsAreKnown();
+				await openMenu('Settings');
+
+				await fireEvent.click(dmabufItem());
+
+				await waitFor(() =>
+					expect(warn).toHaveBeenCalledWith(
+						'cannot save the DMABUF renderer setting',
+						new Error('no IPC')
+					)
+				);
+				expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			});
+
+			it('speaks Dutch on a Dutch system', async () => {
+				vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['nl-NL']);
+				render(HostMenuBar, props());
+				await hostsAreKnown();
+
+				await fireEvent.click(title('Instellingen'));
+
+				expect(
+					screen.getByRole('menuitemcheckbox', {
+						name: 'Grafisch geheugen delen met de GPU (DMABUF)'
+					})
+				).toBeInTheDocument();
+				expect(
+					screen.getByRole('menuitem', { name: /Werkt pas na een herstart van Streamline/ })
+				).toBeInTheDocument();
+			});
 		});
 
 		it('offers Auto and the three Linux hosts in the submenu, with the stored one marked', async () => {
@@ -469,7 +603,9 @@ describe('HostMenuBar', () => {
 		const menuKeys = (messages: Record<string, unknown>) =>
 			Object.keys(messages)
 				.filter((key) =>
-					/^(help|menu|settings_audio_host|snap_windows|bring_windows_into_view)/.test(key)
+					/^(help|menu|settings_audio_host|settings_dmabuf_renderer|snap_windows|bring_windows_into_view)/.test(
+						key
+					)
 				)
 				.sort();
 

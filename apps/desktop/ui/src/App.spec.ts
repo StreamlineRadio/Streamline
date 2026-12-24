@@ -857,6 +857,49 @@ describe('App', () => {
 		});
 	});
 
+	describe('the DMABUF renderer item', () => {
+		const settingsSnapshot = (state: Record<string, unknown>) => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq: 1,
+			entries: [{ instance: 'host', interface: 'streamline:settings@1', state }]
+		});
+		const openSettingsMenu = () =>
+			fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+		const dmabufItem = () =>
+			screen.getByRole('menuitemcheckbox', { name: 'Share graphics memory with the GPU (DMABUF)' });
+
+		beforeEach(() => {
+			vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
+				'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko)'
+			);
+		});
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		it('is off until the host says otherwise', async () => {
+			render(App);
+
+			await openSettingsMenu();
+
+			expect(dmabufItem()).not.toBeChecked();
+		});
+
+		it('shows the setting the host has, and turns it off again', async () => {
+			render(App);
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage([settingsSnapshot({ 'ui.dmabufRenderer': true })]);
+			await openSettingsMenu();
+			await vi.waitFor(() => expect(dmabufItem()).toBeChecked());
+
+			await fireEvent.click(dmabufItem());
+
+			expect(settingsSet).toHaveBeenLastCalledWith('ui.dmabufRenderer', false);
+		});
+	});
+
 	describe('the snap windows item', () => {
 		const hostSends = async (messages: unknown[]) => {
 			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));

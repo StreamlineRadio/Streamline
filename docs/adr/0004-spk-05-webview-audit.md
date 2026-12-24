@@ -127,19 +127,19 @@ From the docs, not measured:
 
 ## Consequences
 
-- Built so far: every Tauri command in `apps/desktop/src-tauri` is `async` except `app_version`, which only returns the version (decision 2). Nothing else from the decision is built: no meter canvas, no per-platform drag-drop handler, no key listener, and the app doesn't set the DMABUF variable.
-- Open issues that take the decision: UIH-05 (#302) for song drags, #575 for the DMABUF default and its setting, HK-01 (#328) and HK-04 (#331) for keys, SHL-13 (#318) for pop-outs, SDK-02 (#361) for the meter canvas in the module UI host, PKG-06 (#380) for the dependency list.
+- Built so far: every Tauri command in `apps/desktop/src-tauri` is `async` except `app_version`, which only returns the version (decision 2). Decision 6 is built (#575). Nothing else from the decision is: no meter canvas, no per-platform drag-drop handler, no key listener.
+- Open issues that take the decision: UIH-05 (#302) for song drags, HK-01 (#328) and HK-04 (#331) for keys, SHL-13 (#318) for pop-outs, SDK-02 (#361) for the meter canvas in the module UI host, PKG-06 (#380) for the dependency list.
 - SDK-02 and the module UI host: the host gives each window one meter canvas, and modules register their meters on it through the host API instead of drawing their own.
 - CORE and plugin host code register commands that can block as `async`.
 - The window builder sets the drag-drop handler per platform: on for Linux and macOS, off plus the WebView2 bridge on Windows. The UI should see one "files dropped" shape (paths plus position) in every window, whichever way it arrived. Tauri's own IPC handler also receives the bridge's `postMessageWithAdditionalObjects` message, fails to parse it and logs a console error on every drop; UIH-05 needs a way around that. The bridge goes away when tauri-apps/tauri#15861 lands; macOS song drags come when tauri-apps/tauri#16373 is released.
 - Native Wayland gives no window positions: `inner_position()` and `cursor_position()` read (0, 0). Saving and restoring pop-out placement, and the missing-monitor clamp, need a Wayland answer in SHL-13 (#318), which depends on CORE-12b (#176).
-- The DMABUF setting is Linux-only and needs a restart, since the variable has to be set before WebKitGTK starts. The app reads it before it builds the Tauri app.
+- The DMABUF setting is Linux-only and needs a restart, since the variable has to be set before WebKitGTK starts. The app reads it from the database file before it builds the Tauri app. `std::env::set_var` is unsafe and the workspace denies unsafe code, so when the variable is not set and the user didn't turn the renderer on, the app starts itself again with the variable set (same process id, same arguments). A variable the user set wins, whatever it says. A setting that can't be read counts as off.
 - PKG-06 can take the dependency list above.
 - AGT and CI: macOS end-to-end tests need the embedded WebDriver route. Native Wayland input tests can use KWin's fake input the way `spk05-wl-input` does.
 
 ## Open questions
 
-- Decision 6, the DMABUF default and its setting, is not built yet. #575 builds it, and PKG-06 (#380) documents the workaround.
+- PKG-06 (#380) documents the DMABUF workaround.
 - The DMABUF blank-window bug needs a check on a real session with the affected driver.
 - macOS drag and drop is not measured. Check song drags and file drops on a real Mac once tauri-apps/tauri#16373 is in a release.
 - The Windows and macOS numbers come from shared runner VMs. A run on real hardware would firm up the meter and memory numbers.

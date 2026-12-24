@@ -43,6 +43,9 @@
 	const snapWindows = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.snapWindows'] !== false
 	);
+	const dmabufRenderer = $derived(
+		store.state('host', 'streamline:settings@1')?.['ui.dmabufRenderer'] === true
+	);
 	const askBeforeRemovingFromFolder = $derived(
 		store.state('host', 'streamline:settings@1')?.['library.askBeforeRemovingFromFolder'] !== false
 	);
@@ -91,6 +94,7 @@
 	<HostMenuBar
 		{audioHost}
 		{snapWindows}
+		{dmabufRenderer}
 		{version}
 		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
 	/>

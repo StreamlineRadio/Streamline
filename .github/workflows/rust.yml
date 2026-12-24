@@ -116,7 +116,35 @@ jobs:
 
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test -p streamline-media --lib --locked --no-run
+      - run: cargo test -p streamline --bins --locked --no-run
+
+      # Temporary: names the test that hangs, with the stack of every thread.
+      - name: Find the test that hangs
+        timeout-minutes: 12
+        run: |
+          watched() {
+            echo "=== $*"
+            "$@" & local tests=$!
+            for _ in $(seq 120); do
+              kill -0 $tests 2>/dev/null || { wait $tests; return; }
+              sleep 1
+            done
+            echo "=== still runs after 120 s"
+            for pid in $(pgrep -f '/streamline[a-z_]*-[0-9a-f]{16}'); do
+              sudo sample "$pid" 1 -mayDie -file "/tmp/sample-$pid.txt" && cat "/tmp/sample-$pid.txt"
+              sudo kill -9 "$pid"
+            done
+            return 1
+          }
+          failed=0
+          watched cargo test -p streamline-media --lib --locked -- --nocapture --test-threads=1 || failed=1
+          watched cargo test -p streamline-media --lib --locked -- --nocapture || failed=1
+          watched cargo test -p streamline --bins --locked || failed=1
+          exit $failed
+
+      - timeout-minutes: 12
+        run: cargo test --workspace --locked --no-fail-fast
 
       - if: ${{ !cancelled() }}
         run: cargo test -p streamline-media --release --locked --test deck -- time_to_first_audio seek_time --test-threads=1

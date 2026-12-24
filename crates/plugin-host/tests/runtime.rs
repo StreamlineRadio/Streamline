@@ -887,7 +887,7 @@ fn a_small_file_that_becomes_huge_is_refused() {
             format!(r#"(instance $i{level} (export "a" {inner}) (export "b" {inner}))"#)
         })
         .collect();
-    let copies = r#"(instance (export "a" (instance $i13)))"#.repeat(20);
+    let copies = r#"(instance (export "a" (instance $i13)))"#.repeat(80);
     let runtime = ModuleRuntime::start(NO_LIMITS);
 
     for text in [
@@ -905,7 +905,7 @@ fn a_small_file_that_becomes_huge_is_refused() {
 }
 
 /// wasmtime keeps track of every value at every branch. With ten times as many of both, these
-/// would take more memory than most computers have. With these it takes about 300 MB when nothing
+/// would take more memory than most computers have. With these it takes about 500 MB when nothing
 /// refuses them.
 #[test]
 fn code_that_takes_too_much_memory_to_compile_is_refused() {
@@ -923,7 +923,7 @@ fn code_that_takes_too_much_memory_to_compile_is_refused() {
         "(if (local.get 0) (then))",
         "(memory.fill (local.get 0) (i32.const 0) (i32.const 1))",
     ] {
-        let branches = branch.repeat(5_000);
+        let branches = branch.repeat(8_000);
         let text = format!(
             "(component (core module (memory 1)
                 (func (param i32) (local {locals}) {set} {branches} {used})))"

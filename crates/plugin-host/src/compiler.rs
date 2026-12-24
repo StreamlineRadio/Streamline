@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 
 /// This many compile 1 MB of code in 0.4 seconds, and most modules are far smaller. Each works on
 /// a function of its own, so with more of them a greedy module could also take more memory.
-const MAX_THREADS: usize = 4;
+pub(crate) const MAX_THREADS: usize = 4;
 
 type Job = Box<dyn FnOnce() + Send>;
 

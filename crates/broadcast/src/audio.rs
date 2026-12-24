@@ -2008,7 +2008,7 @@ mod tests {
     }
 
     /// An engine like the null backend's, on a clock that stalls while `stall` is asked for.
-    fn stallable_engine(host: &Host, stall: &Arc<Stall>) -> AudioEngine {
+    fn stallable_engine(host: &Host, stall: &Arc<Stall>) -> RunningEngine {
         let master = MasterHandle::default();
         let positions = Positions::default();
         let (fan_out, levels) = start_fan_out(&host.store, &positions).unwrap();
@@ -2022,7 +2022,7 @@ mod tests {
         let sink = engine
             .output_sink(Backend::Null, Arc::clone(&clock_state))
             .unwrap();
-        AudioEngine {
+        RunningEngine(Arc::new(AudioEngine {
             backend: Backend::Null,
             store: Arc::clone(&host.store),
             stats: engine.stats_handle(),
@@ -2043,7 +2043,7 @@ mod tests {
                 positions,
                 taps: Vec::new(),
             })),
-        }
+        }))
     }
 
     #[test]

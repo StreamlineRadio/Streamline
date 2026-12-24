@@ -161,17 +161,9 @@ mod pipe {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use rustix::io::Errno;
     use symphonia::core::io::MediaSource;
 
     use super::fail_if_cancelled;
-
-    /// How often a read that waits on the pipe looks whether its load is cancelled.
-    const CANCEL_CHECK_EVERY: Timespec = Timespec {
-        tv_sec: 0,
-        tv_nsec: 50_000_000,
-    };
 
     pub(super) struct Pipe {
         file: File,
@@ -190,26 +182,28 @@ mod pipe {
                 had_a_writer: false,
             }
         }
-
-        /// Waits for data, and for `CANCEL_CHECK_EVERY` at most. False when none came.
-        fn wait_for_data(&self) -> io::Result<bool> {
-            let mut polled = [PollFd::new(&self.file, PollFlags::IN)];
-            match poll(&mut polled, Some(&CANCEL_CHECK_EVERY)) {
-                Ok(0) | Err(Errno::INTR) => Ok(false),
-                Ok(_) => Ok(true),
-                Err(err) => Err(err.into()),
-            }
-        }
     }
 
     #[cfg(target_os = "linux")]
     impl Read for Pipe {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+            use rustix::io::Errno;
+
+            /// How often a read that waits on the pipe looks whether its load is cancelled.
+            const CANCEL_CHECK_EVERY: Timespec = Timespec {
+                tv_sec: 0,
+                tv_nsec: 50_000_000,
+            };
+
             loop {
                 fail_if_cancelled(&self.cancelled)?;
                 // Linux reports no hang-up before the first writer came, so this waits for one.
-                if !self.wait_for_data()? {
-                    continue;
+                let mut polled = [PollFd::new(&self.file, PollFlags::IN)];
+                match poll(&mut polled, Some(&CANCEL_CHECK_EVERY)) {
+                    Ok(0) | Err(Errno::INTR) => continue,
+                    Ok(_) => {}
+                    Err(err) => return Err(err.into()),
                 }
                 match self.file.read(buffer) {
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
@@ -219,14 +213,20 @@ mod pipe {
         }
     }
 
-    /// The poll of macOS says nothing when the last writer closes the pipe, only when there is data
-    /// (`vnode_readable_data_count` in XNU). So this reads first, and polls only to wait. A read of
-    /// an empty pipe gives `WouldBlock` while it has a writer and 0 bytes while it has none, so 0
-    /// bytes are the end once there has been a writer. One that opens and closes the pipe between
-    /// two reads and sends nothing goes unseen, and the read waits until the load is cancelled.
+    /// Tries again and again instead of a poll, which on macOS says nothing when the last writer
+    /// closes the pipe (`vnode_readable_data_count` in XNU). A read of an empty pipe gives
+    /// `WouldBlock` while it has a writer and 0 bytes while it has none, so 0 bytes are the end once
+    /// there has been a writer. One that opens and closes the pipe between two reads and sends
+    /// nothing goes unseen, and the read waits until the load is cancelled.
     #[cfg(target_os = "macos")]
     impl Read for Pipe {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            use std::thread;
+            use std::time::Duration;
+
+            /// A pipe holds about 8 KB, so this lets 1.6 MB through per second.
+            const TRY_AGAIN_AFTER: Duration = Duration::from_millis(5);
+
             loop {
                 fail_if_cancelled(&self.cancelled)?;
                 match self.file.read(buffer) {
@@ -237,7 +237,7 @@ mod pipe {
                         return read;
                     }
                 }
-                self.wait_for_data()?;
+                thread::sleep(TRY_AGAIN_AFTER);
             }
         }
     }

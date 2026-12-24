@@ -229,11 +229,11 @@
 
 <svelte:window onkeydown={seekByKey} />
 
-{#if deck === undefined}
+{#if deck === undefined || deck.startFailed}
 	<div
 		class="flex h-full w-full items-center justify-center bg-primary-950 p-3 text-center text-sm text-primary-300"
 	>
-		{m.deck_no_engine()}
+		{deck ? m.deck_start_failed() : m.deck_no_engine()}
 	</div>
 {:else}
 	<div

@@ -47,7 +47,7 @@ const APP_COMMANDS: &[&str] = &[
     "library_rename_folder",
     "library_move_folder",
     "library_sort_folders",
-    "library_undo_sort_folders",
+    "library_undo_folders",
     "library_delete_folder",
     "library_check",
     "library_locate",

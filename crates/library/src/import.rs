@@ -28,7 +28,7 @@ use streamline_media::read_metadata;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::folders::{free_name, trimmed_name};
+use crate::folders::{FolderLine, free_name, trimmed_name};
 use crate::{
     Changed, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, ReadGate, Shared, UndoChange, millis,
     next_commit, now_millis,
@@ -68,10 +68,10 @@ pub struct ImportRequest {
     /// Each picked folder becomes a folder, as a drop in the folder tree does, also without the
     /// checkbox: it then holds the items of its subfolders too.
     pub as_folders: bool,
-    /// With `as_folders`: the folder of the target the new folders land above, in the target's
-    /// subfolders. `None`, or a folder that is not there, means the bottom. Only a folder this
-    /// add makes is placed: one that merges into a folder there stays in its place.
-    pub before_folder_id: Option<String>,
+    /// With `as_folders`: the line between the folders in the target that the picked folders land
+    /// at, in the order given. A folder there that one of them merges into moves to the line too.
+    /// Without a line the new ones go to the bottom, and that one keeps its place.
+    pub folder_line: Option<FolderLine>,
     /// With a choice for each picked folder that [`Library::folder_clashes`] listed.
     pub paths: Vec<PickedPath>,
 }
@@ -257,7 +257,7 @@ impl Library {
                 before_entry_id,
                 keep_subfolders,
                 as_folders,
-                before_folder_id,
+                folder_line,
                 paths,
             } = request;
             folders::get(conn, &target_folder_id)?.ok_or(Error::FolderNotFound)?;
@@ -290,18 +290,20 @@ impl Library {
             if !as_folders {
                 return Ok(Changed::lists(import_id, Vec::new()));
             }
+            let mut folder_ids = Vec::new();
             for (picked, _) in saved
                 .iter()
                 .zip(&is_folder)
                 .filter(|(_, is_folder)| **is_folder)
             {
-                make_picked_folder(
-                    conn,
-                    import_id,
-                    parent_id,
-                    before_folder_id.as_deref(),
-                    picked,
-                )?;
+                folder_ids.extend(make_picked_folder(conn, import_id, parent_id, picked)?);
+            }
+            if let Some(line) = folder_line {
+                let mut before_folder_id = line.before_folder_id;
+                for folder_id in folder_ids.into_iter().rev() {
+                    folders::place(conn, &folder_id, parent_id, before_folder_id.as_deref())?;
+                    before_folder_id = Some(folder_id);
+                }
             }
             Changed::tree(conn, import_id, Vec::new())
         })?;
@@ -931,26 +933,23 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
     })
 }
 
-/// Makes the folder for a picked folder, unless the add has one for it, and puts a new one above
-/// `before_folder_id`. A folder on disk without a name gets none, so its files go into the target.
+/// Makes the folder for a picked folder, unless the add has one for it, and returns its id. A
+/// folder on disk without a name gets none, so its files go into the target.
 fn make_picked_folder(
     conn: &Connection,
     import_id: i64,
     parent_id: Option<&str>,
-    before_folder_id: Option<&str>,
     picked: &PickedPath,
-) -> Result<(), Error> {
+) -> Result<Option<String>, Error> {
     let Some(name) = folder_name(Path::new(&picked.path)) else {
-        return Ok(());
+        return Ok(None);
     };
     if pending_imports::imported_folder(conn, import_id, &picked.path)?.is_some() {
-        return Ok(());
+        return Ok(None);
     }
-    let (folder_id, is_new) = folder_for(conn, parent_id, &name, picked.choice.as_ref(), true)?;
-    if is_new && before_folder_id.is_some() {
-        folders::place(conn, &folder_id, parent_id, before_folder_id)?;
-    }
-    pending_imports::set_imported_folder(conn, import_id, &picked.path, &folder_id)
+    let (folder_id, _) = folder_for(conn, parent_id, &name, picked.choice.as_ref(), true)?;
+    pending_imports::set_imported_folder(conn, import_id, &picked.path, &folder_id)?;
+    Ok(Some(folder_id))
 }
 
 /// The folder that `name` becomes in `parent_id`, and whether it is new. A subfolder, or a picked
@@ -1268,7 +1267,9 @@ mod tests {
         path_order,
     };
     use crate::testing::{TestLibrary, block_on, wait};
-    use crate::{FolderClash, LIBRARY_INSTANCE, OnNameClash, SortDirection, SortField, millis};
+    use crate::{
+        FolderClash, FolderLine, LIBRARY_INSTANCE, OnNameClash, SortDirection, SortField, millis,
+    };
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1782,6 +1783,13 @@ mod tests {
         assert_eq!(test.paths_of(ALL_MEDIA), [loose, a]);
     }
 
+    /// The line above the folder.
+    fn above(folder_id: &str) -> Option<FolderLine> {
+        Some(FolderLine {
+            before_folder_id: Some(folder_id.to_owned()),
+        })
+    }
+
     /// The names of the folders directly in `parent_id`, in the order of the tree.
     fn level_names(test: &TestLibrary, parent_id: Option<&str>) -> Vec<String> {
         folders::list(&test.reader)
@@ -1803,7 +1811,7 @@ mod tests {
         test.library.create_folder(None, "Jazz").unwrap();
 
         test.import(ImportRequest {
-            before_folder_id: Some(pop),
+            folder_line: above(&pop),
             ..as_folders(test.request(ALL_MEDIA, &["Fresh", "Other"]))
         });
         test.import(as_folders(test.request(ALL_MEDIA, &["Last"])));
@@ -1823,7 +1831,7 @@ mod tests {
         let two = test.library.create_folder(Some(&show), "Two").unwrap();
 
         test.import(ImportRequest {
-            before_folder_id: Some(two),
+            folder_line: above(&two),
             ..as_folders(test.request(&show, &["Fresh"]))
         });
 
@@ -1832,25 +1840,54 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_folder_that_merges_stays_in_its_place_and_a_stale_line_means_the_bottom() {
+    fn a_stale_line_means_the_bottom_and_a_merge_without_a_line_leaves_the_folder_in_its_place() {
         let test = TestLibrary::new();
         test.create("Pop/a.mp3", b"audio");
         test.create("New/b.mp3", b"audio");
-        let pop = test.library.create_folder(None, "Pop").unwrap();
+        test.library.create_folder(None, "Pop").unwrap();
         test.library.create_folder(None, "Rock").unwrap();
         let mut merging = as_folders(test.request(ALL_MEDIA, &["Pop"]));
         merging.paths[0].choice = Some(FolderChoice::Merge);
 
+        test.import(merging);
         test.import(ImportRequest {
-            before_folder_id: Some(pop.clone()),
-            ..merging
-        });
-        test.import(ImportRequest {
-            before_folder_id: Some("gone".to_owned()),
+            folder_line: above("gone"),
             ..as_folders(test.request(ALL_MEDIA, &["New"]))
         });
 
         assert_eq!(level_names(&test, None), ["Pop", "Rock", "New"]);
+    }
+
+    #[test]
+    fn a_folder_that_dropped_ones_merge_into_moves_to_the_line_and_they_keep_their_order() {
+        let test = TestLibrary::new();
+        for file in ["Aaa/a.mp3", "Pop/b.mp3", "Zzz/c.mp3"] {
+            test.create(file, b"audio");
+        }
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        test.library.create_folder(None, "Jazz").unwrap();
+        let drop_at = |folder_line| {
+            let mut request = as_folders(test.request(ALL_MEDIA, &["Aaa", "Pop", "Zzz"]));
+            for picked in &mut request.paths {
+                picked.choice = Some(FolderChoice::Merge);
+            }
+            test.import(ImportRequest {
+                folder_line,
+                ..request
+            });
+            level_names(&test, None)
+        };
+
+        assert_eq!(drop_at(above(&pop)), ["Aaa", "Pop", "Zzz", "Rock", "Jazz"]);
+        assert_eq!(
+            drop_at(Some(FolderLine {
+                before_folder_id: None
+            })),
+            ["Rock", "Jazz", "Aaa", "Pop", "Zzz"]
+        );
+        assert_eq!(drop_at(above(&rock)), ["Aaa", "Pop", "Zzz", "Rock", "Jazz"]);
+        assert_eq!(folder_named(&test, None, "Pop").id, pop);
     }
 
     #[test]
@@ -2461,7 +2498,7 @@ mod tests {
         });
 
         let state = test.library_state();
-        assert_eq!(state["undoSortFolders"], json!(true));
+        assert_eq!(state["undoFolders"], json!("sort"));
         let names: Vec<&Value> = state["folders"]
             .as_array()
             .unwrap()
@@ -2469,7 +2506,7 @@ mod tests {
             .map(|folder| &folder["name"])
             .collect();
         assert_eq!(names, ["Alpha", "Beta", "Rock"]);
-        test.library.undo_folder_sort().unwrap();
+        test.library.undo_folders().unwrap();
     }
 
     #[test]

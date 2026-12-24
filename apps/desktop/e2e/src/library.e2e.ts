@@ -1449,7 +1449,7 @@ describe('the library in the app', () => {
 			).items.map((item) => item.title);
 
 		const entryIdOf = async (title: string) => {
-			const found = (await page('', 0)).items.find((item) => item.title === title);
+			const found = (await page(title, 0)).items.find((item) => item.title === title);
 			assert.ok(found, `no song ${title}`);
 			return found.entryId;
 		};
@@ -2203,7 +2203,7 @@ describe('the library in the app', () => {
 					args: {
 						folderId: rockId,
 						parentId: await folderId('Pop'),
-						beforeFolderId: null,
+						line: null,
 						onClash: 'refuse'
 					}
 				});
@@ -2352,6 +2352,238 @@ describe('the library in the app', () => {
 						args: { folderId: await folderId('Fusion') }
 					});
 					await waitForTree(LIBRARY, 'All media', 'Show', 'Zulu', 'Pop', 'Pop (1)', 'Rock');
+				});
+
+				describe('a dragged folder, and Undo', () => {
+					const others = ['Show', 'Zulu', 'Pop', 'Pop (1)', 'Rock'];
+					const folded = ['All media', 'Week', 'Tuesday', ...others];
+					const unfolded = [
+						'All media',
+						'Week',
+						'monday',
+						'tuesday',
+						'evening',
+						'Tuesday',
+						...others
+					];
+					const UNDO = `${STATUS} button`;
+
+					const create = (parentId: string | null, name: string) =>
+						app.inspect.call<string>('rpc', {
+							command: 'library_create_folder',
+							args: { parentId, name }
+						});
+
+					/** Every folder in the order of the tree, each with its entries. */
+					const wholeTree = async () => {
+						const entriesOf = async (folder: string) =>
+							(
+								await app.inspect.call<Page>('rpc', {
+									command: 'library_page',
+									args: { folderId: folder, text: '', offset: 0 }
+								})
+							).items.map(({ entryId, title }) => ({ entryId, title }));
+						const read = async (folders: unknown): Promise<unknown[]> => {
+							const all: unknown[] = [];
+							for (const folder of Array.isArray(folders) ? folders : []) {
+								assert.ok(isRecord(folder) && typeof folder.id === 'string');
+								all.push({
+									id: folder.id,
+									name: folder.name,
+									entries: await entriesOf(folder.id),
+									children: await read(folder.children)
+								});
+							}
+							return all;
+						};
+						return read(await libraryFolders());
+					};
+
+					/** The bottom of the row of `evening`, just right of where the names of a level start. */
+					const underEvening = async (level: number) => {
+						const { y } = await edgeOf(LIBRARY, 'evening', 'below');
+						const left = await app.ui.executeScript<number>(
+							`return [...document.querySelectorAll(arguments[0])]
+								.find((element) => element.textContent.trim() === 'evening')
+								.closest('li').getBoundingClientRect().x;`,
+							`${tree(LIBRARY)} [data-folder-row]`
+						);
+						return { x: left + 20 + level * 12 + 4, y };
+					};
+
+					/** How far from the left of its row the line starts. */
+					const lineStart = () =>
+						app.ui.executeScript<number>(
+							`const line = document.querySelector(arguments[0]);
+							return line.getBoundingClientRect().x - line.closest('li').getBoundingClientRect().x;`,
+							`${tree(LIBRARY)} [data-folder-drop-line]`
+						);
+
+					const waitForUndo = (shows: boolean) =>
+						waitUntil(`Undo to ${shows ? 'show' : 'go'}`, async () =>
+							isDeepStrictEqual(await texts(UNDO), shows ? ['Undo'] : [])
+						);
+
+					/** Drags `tuesday` out of Week to the line above it, and merges it into the other one. */
+					const mergeAboveWeek = async () => {
+						const letGo = await dragTo(
+							await treeButton(LIBRARY, 'tuesday'),
+							await edgeOf(LIBRARY, 'Week', 'above')
+						);
+						try {
+							await waitForLine(LIBRARY, 'Week', 'above');
+						} finally {
+							await letGo();
+						}
+						await waitUntil('the question about the name', async () =>
+							(await dialogText()).includes('A folder named "Tuesday" is already there.')
+						);
+						assert.ok((await dialogText()).includes('You can split them again with Undo.'));
+						await answer('Merge');
+						await waitForTree(LIBRARY, 'All media', 'Tuesday', 'Week', 'monday', ...others);
+					};
+
+					before(async () => {
+						const week = await create(null, 'Week');
+						const other = await create(null, 'Tuesday');
+						await create(week, 'monday');
+						const tuesday = await create(week, 'tuesday');
+						await addTo(tuesday, 'Angel', 'Bravo');
+						await addTo(await create(tuesday, 'evening'), 'Cobra');
+						await addTo(other, 'Dub');
+						await addTo(await create(other, 'Evening'), 'Solo');
+						const line = { beforeFolderId: await folderId('Show') };
+						for (const moved of [week, other]) {
+							await app.inspect.call('rpc', {
+								command: 'library_move_folder',
+								args: { folderId: moved, parentId: null, line, onClash: 'refuse' }
+							});
+						}
+						await waitForTree(LIBRARY, ...folded);
+						await toggleFolder('Week', 'Show');
+						await toggleFolder('tuesday', 'Show');
+						await waitForTree(LIBRARY, ...unfolded);
+					});
+
+					it('has a line below the last subfolder for each folder that ends there, by how far left the pointer is, with nothing moving, and Escape cancels', async () => {
+						const before = await wholeTree();
+						const placesBefore = await places();
+						const treeBefore = await columnPlaces();
+						const show = await treeButton(LIBRARY, 'Show');
+
+						for (const level of [2, 1, 0]) {
+							const letGo = await dragTo(show, await underEvening(level));
+							try {
+								await waitForLine(LIBRARY, 'evening', 'below');
+								assert.equal(await lineStart(), level * 12);
+								assert.deepEqual(await places(), placesBefore);
+								assert.deepEqual(await columnPlaces(), treeBefore);
+								await app.ui.press(KEYS.escape);
+								await waitUntil(
+									'the line to go',
+									async () => (await dropLines(LIBRARY)).length === 0
+								);
+							} finally {
+								await letGo();
+							}
+							assert.deepEqual(await wholeTree(), before);
+							assert.deepEqual(await columnPlaces(), treeBefore);
+						}
+					});
+
+					it('drops a folder after an unfolded folder, and Undo puts it back with the button and with Ctrl+Z', async () => {
+						const before = await wholeTree();
+						const placesBefore = await places();
+						const dropAfterWeek = async () => {
+							const letGo = await dragTo(await treeButton(LIBRARY, 'Zulu'), await underEvening(0));
+							await letGo();
+							await waitForTree(
+								LIBRARY,
+								...unfolded.slice(0, 5),
+								'Zulu',
+								'Tuesday',
+								...others.filter((name) => name !== 'Zulu')
+							);
+							await waitForUndo(true);
+							assert.deepEqual(await places(), placesBefore);
+						};
+
+						await dropAfterWeek();
+						assert.equal(
+							await app.ui.executeScript<string>(
+								'return document.querySelector(arguments[0]).title;',
+								UNDO
+							),
+							'Put the folder back where it was'
+						);
+						await app.ui.click(UNDO);
+						await waitForTree(LIBRARY, ...unfolded);
+						await waitForTree(LIBRARY_B, ...folded);
+						await waitForUndo(false);
+						assert.deepEqual(await wholeTree(), before);
+						assert.deepEqual(await places(), placesBefore);
+
+						await dropAfterWeek();
+						await app.ui.press(KEYS.ctrl, 'z');
+						await waitForTree(LIBRARY, ...unfolded);
+						await waitForUndo(false);
+						assert.deepEqual(await wholeTree(), before);
+					});
+
+					it('moves the folder that a dragged one merges into to the line, and Undo splits them again, each with its songs, subfolders and place', async () => {
+						const before = await wholeTree();
+						const placesBefore = await places();
+						const treeBefore = await columnPlaces();
+
+						await mergeAboveWeek();
+						await waitForTree(LIBRARY_B, 'All media', 'Tuesday', 'Week', ...others);
+						assert.deepEqual(await songsOf(await folderId('Tuesday')), ['Dub', 'Angel', 'Bravo']);
+						assert.deepEqual(await songsOf(await folderId('Tuesday', 'Evening')), [
+							'Solo',
+							'Cobra'
+						]);
+						await waitForUndo(true);
+						assert.deepEqual(await places(), placesBefore);
+
+						await app.ui.press(KEYS.ctrl, 'z');
+						await waitForTree(LIBRARY, ...unfolded);
+						await waitForTree(LIBRARY_B, ...folded);
+						await waitForUndo(false);
+						assert.deepEqual(await wholeTree(), before);
+						assert.deepEqual(await places(), placesBefore);
+						assert.deepEqual(await columnPlaces(), treeBefore);
+					});
+
+					it('leaves a merge whole and says why when a subfolder of it is gone', async () => {
+						const placesBefore = await places();
+						await mergeAboveWeek();
+						await app.inspect.call('rpc', {
+							command: 'library_delete_folder',
+							args: { folderId: await folderId('Tuesday', 'Evening') }
+						});
+						const merged = await wholeTree();
+						await waitForUndo(true);
+
+						await app.ui.click(UNDO);
+
+						await waitUntil('the reason', async () =>
+							(await texts(TOASTS)).some((text) =>
+								text.includes('"tuesday" can\'t be split off again')
+							)
+						);
+						assert.deepEqual(await wholeTree(), merged);
+						assert.deepEqual(await places(), placesBefore);
+						await app.ui.click(`${TOASTS} button[aria-label="Dismiss"]`);
+						await waitUntil('no message', async () => (await texts(TOASTS)).length === 0);
+
+						for (const name of ['Week', 'Tuesday']) {
+							await app.inspect.call('rpc', {
+								command: 'library_delete_folder',
+								args: { folderId: await folderId(name) }
+							});
+						}
+						await waitForTree(LIBRARY, 'All media', ...others);
+					});
 				});
 			});
 		});

@@ -141,6 +141,15 @@ describe('DeckWindow', () => {
 		expect(screen.getByText("No audio engine, so the deck can't play")).toBeInTheDocument();
 	});
 
+	it('says that this deck could not start when the host says so of its window', async () => {
+		const store = await connectedStore([
+			{ instance: 'deck-a', interface: DECK, state: { startFailed: true } }
+		]);
+		render(DeckWindow, { deckId: 'deck-a', store, showToast });
+
+		expect(screen.getByText("This deck couldn't start, so it can't play")).toBeInTheDocument();
+	});
+
 	it('drives the deck through the host commands', async () => {
 		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 

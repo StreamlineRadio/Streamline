@@ -99,6 +99,12 @@ export interface AddCheck {
 /** The answer to the question about a folder whose name is taken. */
 export type FolderChoice = { kind: 'merge' } | { kind: 'name'; name: string };
 
+/** A line between the folders of a level that a folder is dropped at. */
+export interface DropLine {
+	/** The folder below the line, or `null` for the line below the last one. */
+	beforeFolderId: string | null;
+}
+
 export interface AddRequest {
 	paths: string[];
 	/** The list the songs land in. */
@@ -112,8 +118,11 @@ export interface AddRequest {
 	 * songs of its subfolders too.
 	 */
 	asFolders: boolean;
-	/** With `asFolders`: the folder of the list the new folders land above, or the bottom for `null`. */
-	beforeFolderId: string | null;
+	/**
+	 * With `asFolders`: the line of the list the folders land at, also one that merges. For `null` new
+	 * ones go to the bottom, and one that merges changes no places.
+	 */
+	folderLine: DropLine | null;
 	choices: { path: string; choice: FolderChoice }[];
 }
 
@@ -202,25 +211,33 @@ export interface LibraryHost {
 	/** Answers with the id of the folder that holds its songs now: its own, or the one it merged into. */
 	renameFolder(folderId: string, name: string, onClash: OnNameClash): Promise<string>;
 	/**
-	 * Moves the folder to the top level for `null`, above the folder `beforeFolderId` of that level or
-	 * at its bottom for `null`. Answers as `renameFolder` does.
+	 * Moves the folder into `parentId`, or to the top level for `null`: to the line there, or to the
+	 * bottom without one. A folder that it merges into goes to the line too. Answers as `renameFolder`
+	 * does. The host keeps where it was, and what merged, for `undoFolders`.
 	 */
 	moveFolder(
 		folderId: string,
 		parentId: string | null,
-		beforeFolderId: string | null,
+		line: DropLine | null,
 		onClash: OnNameClash
 	): Promise<string>;
 	/**
 	 * Sorts the folders directly in the folder by name, or those at the top level for `null`. The host
-	 * keeps the old order for `undoSortFolders`.
+	 * keeps the old order for `undoFolders`.
 	 */
 	sortFolders(parentId: string | null): Promise<unknown>;
-	/** Puts the folders back in the order they had before the last sort of folders. */
-	undoSortFolders(): Promise<unknown>;
+	/**
+	 * Undoes the last sort of folders or the last move of one: the folders get their old order, or the
+	 * folder goes back where it was, and splits off again when it merged. Rejects, and changes
+	 * nothing, when it can't do all of that.
+	 */
+	undoFolders(): Promise<unknown>;
 	/** Deletes the folder with its subfolders. Their songs stay in the library. */
 	deleteFolder(folderId: string): Promise<unknown>;
-	/** Loads the song into the deck the host picks. The host checks its file too. */
+	/**
+	 * Loads the song into the deck the host picks. The host checks its file too. Resolves once the
+	 * deck is done with the load, and rejects when the deck goes away first.
+	 */
 	loadSong(songId: string): Promise<unknown>;
 	/**
 	 * Checks the files of the songs in the background. A song whose file can't be opened turns

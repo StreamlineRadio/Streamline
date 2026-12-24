@@ -1059,6 +1059,18 @@ pub(crate) mod tests {
         }
     }
 
+    impl Drop for Host {
+        fn drop(&mut self) {
+            if std::env::var_os("STREAMLINE_PROBE_STOP_ENGINE").is_none() {
+                return;
+            }
+            self.encoders.stop_all();
+            if let Some(audio_engine) = &self.encoders.audio_engine {
+                audio_engine.stop();
+            }
+        }
+    }
+
     impl Host {
         pub(crate) fn store_password(&self, password: &str) {
             self.secrets

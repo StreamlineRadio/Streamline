@@ -627,9 +627,15 @@ fn a_module_that_hangs_or_wants_too_much_as_it_starts_doesnt_start() {
         let crash = start(&format!("(component {greedy})"));
         assert!(matches!(&crash, Crash::Trapped(_)), "{crash}");
     }
-    let many = "(core instance (instantiate $m))".repeat(11);
-    let crash = start(&format!("(component (core module $m) {many})"));
-    assert!(matches!(&crash, Crash::Trapped(_)), "{crash}");
+    let parts = "(core instance (instantiate $m))".repeat(11);
+    let tables = "(table 1 funcref)".repeat(11);
+    for many in [
+        format!("(component (core module $m) {parts})"),
+        format!("(component (core module $m {tables}) (core instance (instantiate $m)))"),
+    ] {
+        let crash = start(&many);
+        assert!(matches!(&crash, Crash::Trapped(_)), "{crash}");
+    }
 }
 
 /// A small list can point at the same megabyte many times.

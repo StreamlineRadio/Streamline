@@ -164,6 +164,65 @@ describe('ContextMenu', () => {
 		expect(onClose).toHaveBeenCalledTimes(2);
 	});
 
+	it('closes when the focus goes elsewhere, as when a dialog opens, and leaves it there', async () => {
+		const { onClose, unmount } = renderMenu([{ label: 'One' }, { label: 'Two' }]);
+		entry('Two').focus();
+		expect(onClose).not.toHaveBeenCalled();
+		const elsewhere = document.createElement('button');
+		document.body.append(elsewhere);
+
+		elsewhere.focus();
+		expect(onClose).toHaveBeenCalledOnce();
+		unmount();
+
+		expect(elsewhere).toHaveFocus();
+		elsewhere.remove();
+	});
+
+	describe('in front of the page', () => {
+		let shown: { element: HTMLElement; wasPlaced: boolean }[];
+		// jsdom hides what has the attribute, as it can't show it in a top layer.
+		const menuNamed = (name: string) =>
+			document.querySelector<HTMLElement>(`[role="menu"][aria-label="${name}"]`)!;
+
+		beforeEach(() => {
+			shown = [];
+			const measured = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
+			HTMLElement.prototype.showPopover = function () {
+				shown.push({ element: this, wasPlaced: measured.mock.contexts.includes(this) });
+			};
+		});
+
+		afterEach(() => {
+			Reflect.deleteProperty(HTMLElement.prototype, 'showPopover');
+		});
+
+		it('is shown in the top layer, over dialogs, before its place is worked out', () => {
+			renderMenu([{ label: 'One' }]);
+
+			expect(menuNamed('Song menu')).toHaveAttribute('popover', 'manual');
+			expect(shown).toEqual([{ element: menuNamed('Song menu'), wasPlaced: false }]);
+		});
+
+		it('is where it was asked to open there too, and not in the middle of the page', () => {
+			renderMenu([{ label: 'One' }]);
+
+			expect(menuNamed('Song menu')).toHaveClass('m-0', 'inset-auto');
+			expect(menuNamed('Song menu')).toHaveStyle({ left: '40px', top: '60px' });
+		});
+
+		it('has its submenus there too, over itself', async () => {
+			renderMenu([{ label: 'Sort all', items: [{ label: 'Title' }] }]);
+
+			await fireEvent.click(screen.getByText('Sort all'));
+
+			expect(shown.map(({ element }) => element)).toEqual([
+				menuNamed('Song menu'),
+				menuNamed('Sort all')
+			]);
+		});
+	});
+
 	it('closes on Tab, which leaves the menu', async () => {
 		const { onClose } = renderMenu([{ label: 'One' }]);
 

@@ -1146,8 +1146,12 @@
 		openMenu({ x: left, y: bottom }, false, button);
 	}
 
-	function giveBackFocus() {
-		if (!(menuOpener instanceof HTMLElement)) return;
+	/** Gives the focus back to where a menu was opened, once what the user chose in it is done. */
+	async function giveBackFocus() {
+		// The window is not in focus until the dialog that has just closed is gone.
+		await tick();
+		const hasMovedOn = !inFocus || document.activeElement?.closest('[role="menu"]');
+		if (hasMovedOn || !(menuOpener instanceof HTMLElement)) return;
 		if (menuOpener.isConnected) menuOpener.focus();
 		else if (menuOpener.matches('[data-folder-row]')) folderTree?.takeLostFocus();
 	}

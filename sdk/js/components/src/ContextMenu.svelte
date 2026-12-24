@@ -33,22 +33,29 @@
 
 	let root = $state<HTMLElement>();
 	const opener = document.activeElement;
-	let pressedOutside = false;
+	/** The focus went elsewhere, or is about to, so the opener must not take it back. */
+	let losesFocus = false;
 
-	// A press outside moves the focus by itself, so the opener must not take it back.
 	onDestroy(() => {
-		if (!pressedOutside && opener instanceof HTMLElement && opener.isConnected) opener.focus();
+		if (!losesFocus && opener instanceof HTMLElement && opener.isConnected) opener.focus();
 	});
 
 	function closeOnPressOutside(event: PointerEvent) {
 		if (!root || !(event.target instanceof Node) || root.contains(event.target)) return;
-		pressedOutside = true;
+		losesFocus = true;
+		onClose();
+	}
+
+	// A dialog that opens takes the focus, and the menu would stay in front of it.
+	function closeWhenFocusLeaves({ relatedTarget }: FocusEvent) {
+		if (!(relatedTarget instanceof Node) || root?.contains(relatedTarget)) return;
+		losesFocus = true;
 		onClose();
 	}
 </script>
 
 <svelte:window onpointerdown={closeOnPressOutside} onblur={onClose} onresize={onClose} />
 
-<div bind:this={root} class="contents">
+<div bind:this={root} class="contents" onfocusout={closeWhenFocusLeaves}>
 	<MenuList {items} {label} {x} {y} {onClose} focusFirst />
 </div>

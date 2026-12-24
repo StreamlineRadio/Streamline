@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { connect, createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { dialogsArePlaced } from './dialogs.ts';
 import { describeWithIcecast, mountIsLive, type Icecast } from './icecast.ts';
 import { cardPartsCutOff, liveBadgeCutOff, measure, moved, type Rects } from './encoders-window.ts';
 import { storePassword, uniqueMount } from './stream.ts';
@@ -288,6 +289,7 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 						`return Boolean(document.querySelector('[role="dialog"]'));`
 					)
 				);
+				await dialogsArePlaced(app.ui);
 				const withNote = await measure(app);
 				assert.match(await dialogMessage(), /This encoder is running\./);
 

@@ -194,7 +194,10 @@
 		}
 	}
 
-	/** A dialog takes the whole window: the bar closes its menu and can't be used until the dialog is gone. */
+	/**
+	 * A dialog that covers the page takes the bar too: it closes its menu and can't be used until the
+	 * dialog is gone. A dialog of a module window leaves the bar alone.
+	 */
 	function syncDialog() {
 		dialogOpen = hasDialog();
 		if (!dialogOpen) return;

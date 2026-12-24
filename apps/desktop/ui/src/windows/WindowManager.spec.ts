@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
 import { RESIZE_MARGIN } from './geometry';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
-import type { WindowGestures } from './interact-window';
+import type { interactDialog, WindowGestures } from './interact-window';
 import WindowManager from './WindowManager.svelte';
 import type { WindowSaves, WindowSetting } from './window-settings';
 
@@ -16,14 +16,16 @@ const {
 	settingsSet,
 	windowDefaults,
 	windowDefaultsMerge,
-	gesturesByElement
+	gesturesByElement,
+	dragsBySlot
 } = vi.hoisted(() => ({
 	layoutActive: vi.fn(),
 	layoutUpdateInstance: vi.fn(),
 	settingsSet: vi.fn(),
 	windowDefaults: vi.fn(),
 	windowDefaultsMerge: vi.fn(),
-	gesturesByElement: new Map<HTMLElement, WindowGestures>()
+	gesturesByElement: new Map<HTMLElement, WindowGestures>(),
+	dragsBySlot: new Map<HTMLElement, Parameters<typeof interactDialog>[0]>()
 }));
 
 vi.mock('../lib/bindings', () => ({
@@ -34,6 +36,10 @@ vi.mock('./interact-window', () => ({
 	interactWindow: (gestures: WindowGestures) => (element: HTMLElement) => {
 		gesturesByElement.set(element, gestures);
 		return () => gesturesByElement.delete(element);
+	},
+	interactDialog: (onMove: Parameters<typeof interactDialog>[0]) => (slot: HTMLElement) => {
+		dragsBySlot.set(slot, onMove);
+		return () => dragsBySlot.delete(slot);
 	}
 }));
 
@@ -97,6 +103,12 @@ async function windowTitled(title: string) {
 	});
 }
 
+/** A click with the mouse, which gives the button the focus too. */
+async function press(button: HTMLElement) {
+	button.focus();
+	await fireEvent.click(button);
+}
+
 async function gesturesOf(title: string) {
 	const gestures = gesturesByElement.get(await windowTitled(title));
 	if (!gestures) throw new Error(`no gestures for ${title}`);
@@ -115,6 +127,7 @@ describe('WindowManager', () => {
 		windowDefaultsMerge.mockReset();
 		windowDefaultsMerge.mockResolvedValue(null);
 		gesturesByElement.clear();
+		dragsBySlot.clear();
 		resizeObservations.length = 0;
 		viewport.width = 1000;
 		viewport.height = 600;
@@ -674,8 +687,8 @@ describe('WindowManager', () => {
 			within(await windowTitled(title)).getByRole('button', { name: 'Settings' });
 
 		const openSettingsOf = async (title: string) => {
-			await fireEvent.click(await gearOf(title));
-			return screen.getByRole('dialog', { name: 'Settings' });
+			await press(await gearOf(title));
+			return screen.findByRole('dialog', { name: 'Settings' });
 		};
 
 		const savedSettings = (instanceId: string) => {
@@ -783,14 +796,14 @@ describe('WindowManager', () => {
 		});
 
 		describe('the dialog', () => {
-			it('opens over the whole app, outside the window, so a small window does not clip it', async () => {
+			it('opens in front of the windows, outside its own, so a small window does not clip it', async () => {
 				activeLayout(instance('a', { moduleId: 'library', width: 200, height: 150 }));
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 
 				const dialog = await openSettingsOf('Window a');
 
 				expect(dialog.closest('section')).toBeNull();
-				expect(dialog.closest('[data-modal]')).toHaveClass('fixed', 'inset-0', 'items-center');
+				expect(dialog.closest('[data-dialog-of]')).toHaveAttribute('data-dialog-of', 'a');
 			});
 
 			it('names the window it was opened from', async () => {
@@ -1490,6 +1503,238 @@ describe('WindowManager', () => {
 						'{"showTips":true}'
 					);
 				});
+			});
+		});
+	});
+
+	describe('the dialogs of the windows', () => {
+		const showTips: WindowSetting = { key: 'showTips', label: 'Show tips', value: false };
+		/** Shows whether its window is told that it is in focus. */
+		const content = createRawSnippet<[ModuleInstance, boolean]>((moduleWindow, inFocus) => ({
+			render: () => `<button>Play ${moduleWindow().id}</button>`,
+			setup: (element) =>
+				toStore(inFocus).subscribe((value) => element.setAttribute('data-in-focus', String(value)))
+		}));
+		const play = (id: string) => screen.findByRole('button', { name: `Play ${id}`, hidden: true });
+		const isToldInFocus = async (id: string) => {
+			await tick();
+			return (await play(id)).dataset.inFocus === 'true';
+		};
+		const slotOf = (id: string) =>
+			document.querySelector<HTMLElement>(`[data-dialog-of="${id}"]`) ?? undefined;
+		const dialogOf = (id: string) => within(slotOf(id)!).getByRole('dialog');
+		const dimOf = async (id: string) =>
+			(await windowTitled(`Window ${id}`)).querySelector<HTMLElement>('[data-dimmed]');
+		const zIndexOf = (id: string) => Number(slotOf(id)!.style.zIndex);
+		const gearOf = async (id: string) =>
+			within(await windowTitled(`Window ${id}`)).getByRole('button', { name: 'Settings' });
+
+		async function openDialogOf(id: string) {
+			await press(await gearOf(id));
+			await waitFor(() => expect(dialogOf(id)).toHaveTextContent('Show tips'));
+		}
+
+		/** The browser gives the size of a dialog once it is drawn. */
+		async function draw(id: string, width: number, height: number) {
+			const slot = slotOf(id)!;
+			vi.spyOn(slot, 'offsetWidth', 'get').mockReturnValue(width);
+			vi.spyOn(slot, 'offsetHeight', 'get').mockReturnValue(height);
+			const observation = resizeObservations.find(({ target }) => target === slot);
+			if (!observation) throw new Error('the dialog is not observed');
+			observation.callback(
+				[{ target: slot } as unknown as ResizeObserverEntry],
+				{} as ResizeObserver
+			);
+			await tick();
+		}
+
+		beforeEach(() => {
+			activeLayout(
+				instance('a', { zIndex: 1, moduleId: 'library' }),
+				instance('b', { zIndex: 2, moduleId: 'library', x: 500, y: 300 })
+			);
+		});
+
+		const renderWindows = () =>
+			render(WindowManager, { content, windowSettings: () => [showTips] });
+
+		it('dims and blocks its own window only, title bar and gear included', async () => {
+			renderWindows();
+			const gear = await gearOf('a');
+			await openDialogOf('a');
+
+			const blocked = gear.closest('[inert]');
+			expect(blocked).toContainElement(
+				within(await windowTitled('Window a')).getByText('Library: Window a')
+			);
+			expect(blocked).toContainElement(await play('a'));
+			expect(await dimOf('a')).toBeInTheDocument();
+			expect((await gearOf('b')).closest('[inert]')).toBeNull();
+			expect(await dimOf('b')).not.toBeInTheDocument();
+		});
+
+		it('gives its window back when it closes, with the focus on what opened it', async () => {
+			renderWindows();
+			await openDialogOf('a');
+
+			await fireEvent.keyDown(window, { key: 'Escape' });
+
+			expect(slotOf('a')).toBeUndefined();
+			expect(await dimOf('a')).not.toBeInTheDocument();
+			expect((await gearOf('a')).closest('[inert]')).toBeNull();
+			expect(await gearOf('a')).toHaveFocus();
+		});
+
+		it('leaves the windows where they are and as big as they are', async () => {
+			renderWindows();
+			const places = async () =>
+				(await Promise.all(['a', 'b'].map((id) => windowTitled(`Window ${id}`)))).map(
+					({ style }) => [style.left, style.top, style.width, style.height]
+				);
+			const before = await places();
+
+			await openDialogOf('a');
+
+			expect(await places()).toEqual(before);
+		});
+
+		it('opens over the middle of its window, and stays there when its content grows', async () => {
+			renderWindows();
+			await openDialogOf('a');
+
+			await draw('a', 200, 100);
+			expect(slotOf('a')).toHaveStyle({ left: '150px', top: '100px' });
+
+			await draw('a', 200, 140);
+			expect(slotOf('a')).toHaveStyle({ left: '150px', top: '100px' });
+		});
+
+		it('follows a drag, and saves nothing', async () => {
+			renderWindows();
+			await openDialogOf('a');
+			await draw('a', 200, 100);
+			layoutUpdateInstance.mockClear();
+
+			dragsBySlot.get(slotOf('a')!)!(30, -20);
+			await tick();
+
+			expect(slotOf('a')).toHaveStyle({ left: '180px', top: '80px' });
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+
+		it('stays inside when the app gets small, and goes back when it gets big again', async () => {
+			renderWindows();
+			await openDialogOf('b');
+			await draw('b', 200, 100);
+			expect(slotOf('b')).toHaveStyle({ left: '550px', top: '350px' });
+			const workspace = slotOf('b')!.parentElement!;
+
+			resizeViewport(workspace, 600, 400);
+			await tick();
+			expect(slotOf('b')).toHaveStyle({ left: '400px', top: '300px' });
+
+			resizeViewport(workspace, 1000, 600);
+			await tick();
+			expect(slotOf('b')).toHaveStyle({ left: '550px', top: '350px' });
+		});
+
+		it('can be open in several windows at once, each with the settings of its own window', async () => {
+			renderWindows();
+			await openDialogOf('a');
+			await openDialogOf('b');
+
+			await fireEvent.click(within(dialogOf('a')).getByRole('switch', { name: 'Show tips' }));
+
+			const saved = layoutUpdateInstance.mock.calls.filter(([, patch]) => 'settingsJson' in patch);
+			expect(saved).toEqual([['a', { settingsJson: '{"showTips":true}' }]]);
+			expect(within(dialogOf('a')).getByRole('switch')).toBeChecked();
+			expect(within(dialogOf('b')).getByRole('switch')).not.toBeChecked();
+		});
+
+		it('comes to the front with its window when it is pressed, above every window', async () => {
+			renderWindows();
+			await openDialogOf('a');
+			await openDialogOf('b');
+			expect(zIndexOf('b')).toBeGreaterThan(zIndexOf('a'));
+
+			await fireEvent.pointerDown(dialogOf('a'));
+
+			expect(zIndexOf('a')).toBeGreaterThan(zIndexOf('b'));
+			expect(await windowTitled('Window a')).toHaveStyle({ zIndex: '2' });
+			expect(zIndexOf('b')).toBeGreaterThan(2);
+		});
+
+		it('stays in place when the dialog of another window closes', async () => {
+			renderWindows();
+			await openDialogOf('a');
+			await openDialogOf('b');
+			const dialogOfB = dialogOf('b');
+
+			await fireEvent.click(within(dialogOf('a')).getByRole('button', { name: 'Close' }));
+
+			expect(slotOf('a')).toBeUndefined();
+			expect(dialogOf('b')).toBe(dialogOfB);
+		});
+
+		it('gets the focus and comes to the front when its dimmed window is pressed', async () => {
+			renderWindows();
+			await openDialogOf('a');
+			await openDialogOf('b');
+
+			const dim = (await dimOf('a'))!;
+			await fireEvent.pointerDown(dim);
+			const takesFocusAway = await fireEvent.mouseDown(dim);
+
+			expect(takesFocusAway).toBe(false);
+			expect(dialogOf('a')).toHaveFocus();
+			expect(zIndexOf('a')).toBeGreaterThan(zIndexOf('b'));
+		});
+
+		it('goes when its window goes', async () => {
+			const { unmount } = renderWindows();
+			await openDialogOf('a');
+
+			unmount();
+
+			expect(slotOf('a')).toBeUndefined();
+		});
+
+		describe('and the window in focus', () => {
+			const hasBorder = async (id: string) =>
+				(await windowTitled(`Window ${id}`)).hasAttribute('data-in-focus');
+
+			it('is the one the dialog belongs to while the user works in the dialog', async () => {
+				renderWindows();
+				await fireEvent.pointerDown(await play('b'));
+
+				await openDialogOf('a');
+
+				expect(await hasBorder('a')).toBe(true);
+				expect(await hasBorder('b')).toBe(false);
+			});
+
+			it('is not told so while it has a dialog, as its keys would work behind it', async () => {
+				renderWindows();
+				await fireEvent.pointerDown(await play('a'));
+				expect(await isToldInFocus('a')).toBe(true);
+
+				await openDialogOf('a');
+				expect(await isToldInFocus('a')).toBe(false);
+
+				await fireEvent.keyDown(window, { key: 'Escape' });
+				expect(await isToldInFocus('a')).toBe(true);
+			});
+
+			it('can be another one, which is told so and has the keys', async () => {
+				renderWindows();
+				await openDialogOf('a');
+
+				await fireEvent.pointerDown(await play('b'));
+				(await play('b')).focus();
+				await fireEvent.keyDown(await play('b'), { key: 'Escape' });
+
+				expect(await isToldInFocus('b')).toBe(true);
+				expect(dialogOf('a')).toBeInTheDocument();
 			});
 		});
 	});

@@ -31,9 +31,9 @@ impl UnpackCache {
         }
     }
 
-    /// Gives the folder with the files of the package, and unpacks them if they aren't there. A
-    /// package that turns out to be damaged leaves nothing behind. Like [`Package::read`] this is
-    /// work for the background pool.
+    /// Gives the folder with the files of the package, and unpacks them unless they are all there
+    /// as they should be. A package that turns out to be damaged leaves nothing behind. Like
+    /// [`Package::read`] this is work for the background pool.
     pub fn unpack(&self, package: &Package) -> Result<PathBuf, PackageError> {
         let folder = self.folder.join(package.sha256());
         if package.is_unpacked_in(&folder) {
@@ -291,15 +291,16 @@ mod tests {
         assert_eq!(test.cached().len(), 2);
     }
 
-    /// A cleaner, a virus scanner or a power cut can do this, and installing the module again has
-    /// to help.
+    /// A cleaner or a virus scanner can take a file away, and a power cut or a bad disk can leave
+    /// one with other bytes in it. The next time the module loads has to repair that.
     #[test]
     fn a_damaged_folder_is_replaced() {
         let test = Test::new();
         let package = read(&window_module());
-        let damages: [fn(&Path); 5] = [
+        let damages: [fn(&Path); 6] = [
             |folder| fs::remove_file(folder.join("logic.wasm")).unwrap(),
             |folder| set_length(folder.join("ui/index.js"), 0),
+            |folder| fs::write(folder.join("logic.wasm"), [0; "the logic".len()]).unwrap(),
             |folder| fs::remove_dir_all(folder.join("ui")).unwrap(),
             |folder| fs::remove_dir_all(folder).unwrap(),
             |folder| {

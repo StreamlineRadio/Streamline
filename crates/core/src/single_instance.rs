@@ -45,6 +45,14 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(50);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long the first launch tries to remove the endpoint file an app that is gone left. A virus
+/// scanner on Windows can hold a file for a moment.
+const STALE_ENDPOINT_RETRY_FOR: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(2)
+};
+
 /// How long a launch waits for the confirmation of the first one.
 const ANSWER_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_millis(600)
@@ -175,14 +183,10 @@ fn claim_within(
     loop {
         match lock.try_lock() {
             Ok(()) => {
-                match fs::remove_file(root.join(ENDPOINT_FILE)) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(ClaimError::StaleEndpoint(err)),
-                }
                 return Ok(Claim::First(Instance {
                     root: root.to_owned(),
                     answering: Mutex::new(None),
+                    stale_endpoint: remove_stale_endpoint(root).err(),
                     _lock: lock,
                 }));
             }
@@ -197,6 +201,21 @@ fn claim_within(
             return Err(ClaimError::NotAnswering);
         }
         thread::sleep(POLL);
+    }
+}
+
+/// A launch that reads what a gone app left only finds a port that nothing, or another program,
+/// has, and the proofs keep its arguments from that program. So a file that stays is no reason to
+/// stop: `Instance::listen` logs it, and replaces the file.
+fn remove_stale_endpoint(root: &Path) -> io::Result<()> {
+    let started = Instant::now();
+    loop {
+        match fs::remove_file(root.join(ENDPOINT_FILE)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if started.elapsed() >= STALE_ENDPOINT_RETRY_FOR => return Err(err),
+            Err(_) => thread::sleep(POLL),
+            Ok(()) => return Ok(()),
+        }
     }
 }
 
@@ -344,6 +363,8 @@ fn read_line(stream: &TcpStream, limit: usize, deadline: Instant) -> io::Result<
 pub struct Instance {
     root: PathBuf,
     answering: Mutex<Option<Answering>>,
+    /// Why the endpoint file of an app that is gone could not be removed.
+    stale_endpoint: Option<io::Error>,
     _lock: File,
 }
 
@@ -357,6 +378,9 @@ impl Instance {
     /// Starts taking what second launches hand over, calling `on_handover` on a thread of its own
     /// for each. The confirmation goes back to the second launch after it returns.
     pub fn listen(&self, on_handover: impl Fn(Handover) + Send + 'static) -> io::Result<()> {
+        if let Some(err) = &self.stale_endpoint {
+            tracing::warn!(%err, "cannot remove the endpoint file of an app that is gone");
+        }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
         let token = Uuid::new_v4().simple().to_string();
@@ -776,13 +800,30 @@ mod tests {
     }
 
     #[test]
-    fn an_endpoint_file_that_cannot_be_removed_is_not_ignored() {
+    fn an_endpoint_file_that_is_held_for_a_moment_is_removed_once_it_is_free() {
+        let folder = tempfile::tempdir().unwrap();
+        let held = folder.path().join(ENDPOINT_FILE);
+        fs::create_dir(&held).unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            fs::remove_dir(&held).unwrap();
+        });
+
+        let instance = first_instance(folder.path());
+
+        release.join().unwrap();
+        assert!(!folder.path().join(ENDPOINT_FILE).exists());
+        assert!(instance.stale_endpoint.is_none());
+    }
+
+    #[test]
+    fn an_endpoint_file_that_cannot_be_removed_does_not_stop_the_start() {
         let folder = tempfile::tempdir().unwrap();
         fs::create_dir(folder.path().join(ENDPOINT_FILE)).unwrap();
 
-        let claim = claim_within(folder.path(), &handover(&["streamline"]), SHORT);
+        let instance = first_instance(folder.path());
 
-        assert!(matches!(claim, Err(ClaimError::StaleEndpoint(_))));
+        assert!(instance.stale_endpoint.is_some(), "kept for the log");
     }
 
     #[test]

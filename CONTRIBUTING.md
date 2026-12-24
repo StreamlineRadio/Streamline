@@ -94,6 +94,8 @@ A PR into `main` needs these checks to pass before it can merge. The names are j
 | `PR title`            | `pr-compliance.yml` |
 | `PR description`      | `pr-compliance.yml` |
 
+`Rust (Linux)` and `Rust (Windows)` are closing jobs. Each one waits for the jobs of its platform (`Rust (Linux, tests)` and `Rust (Linux, release)`, and the same for Windows) and fails unless all of them succeeded, so a failing part still blocks the merge. A new job on one of these platforms goes into the `needs` of its closing job, because the ruleset doesn't know about it.
+
 `Rust (macOS)` also runs on every PR, but it doesn't block a merge because GitHub often has no macOS runner free. It gets added to this list once that's reliable.
 
 The smoke test runs in `E2E (Linux)`. The streaming tests run in `Rust (Linux)` and `E2E (Linux)`.

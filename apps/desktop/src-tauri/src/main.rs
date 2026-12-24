@@ -16,6 +16,7 @@ mod library;
 mod lifecycle;
 mod local_output;
 mod native_quit;
+mod plugin_discovery;
 mod plugins;
 mod secrets;
 #[cfg(test)]
@@ -63,6 +64,7 @@ use crate::decks::Decks;
 use crate::encoder_configs::EncoderConfigs;
 use crate::encoders::Encoders;
 use crate::file_drop::DroppedFiles;
+use crate::plugin_discovery::PluginDiscovery;
 #[cfg(debug_assertions)]
 use crate::slow_sink::SlowSink;
 
@@ -221,6 +223,13 @@ fn main() {
         ),
     );
 
+    let plugin_discovery = PluginDiscovery::new(
+        paths.clone(),
+        plugin_discovery::bundled(),
+        streamline_db::open(&paths.db()).expect("the database opens"),
+        background_pool.clone(),
+    );
+
     let dropped_files = Arc::new(DroppedFiles::new(Arc::clone(&store)));
     let cache_dir = paths.cache();
     let media_origins = app_origins(context.config().build.dev_url.as_ref());
@@ -294,6 +303,9 @@ fn main() {
             app.manage(Arc::new(clipboard::SystemClipboard(app.handle().clone()))
                 as Arc<dyn clipboard::TextClipboard>);
             lifecycle::start(app, in_background)?;
+            if let Err(err) = plugin_discovery.scan() {
+                tracing::warn!(%err, "can't look for plugins");
+            }
             tauri::async_runtime::spawn_blocking(move || {
                 library::resume_adding(&library_at_start);
                 library::check_at_start(&library_at_start, &settings_at_start);

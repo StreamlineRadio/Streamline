@@ -5047,6 +5047,7 @@ dependencies = [
  "gtk",
  "libc",
  "objc2-app-kit 0.3.2",
+ "open",
  "os_info",
  "same-file",
  "secrecy",

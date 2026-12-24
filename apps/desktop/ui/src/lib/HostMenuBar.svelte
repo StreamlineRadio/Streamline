@@ -77,9 +77,28 @@
 			id: 'settings',
 			label: m.menu_settings(),
 			entries: [
+				// Audio host comes last: an entry under it would close its submenu when the pointer goes
+				// diagonally from Audio host into the submenu.
+				...(onLinux
+					? [
+							{
+								id: 'dmabuf-renderer',
+								label: m.settings_dmabuf_renderer(),
+								kind: 'check' as const,
+								checked: dmabufRenderer,
+								onchoose: chooseDmabufRenderer
+							},
+							{
+								id: 'dmabuf-renderer-hint',
+								label: m.settings_dmabuf_renderer_hint(),
+								kind: 'info' as const
+							}
+						]
+					: []),
 				{
 					id: 'audio-host',
 					label: m.settings_audio_host(),
+					apart: onLinux,
 					disabled: hosts.length < 2,
 					entries: [
 						...hosts.map((host) => ({
@@ -91,24 +110,7 @@
 						})),
 						{ id: 'hint', label: m.settings_audio_host_hint(), kind: 'info', apart: true }
 					]
-				},
-				...(onLinux
-					? [
-							{
-								id: 'dmabuf-renderer',
-								label: m.settings_dmabuf_renderer(),
-								kind: 'check' as const,
-								checked: dmabufRenderer,
-								apart: true,
-								onchoose: chooseDmabufRenderer
-							},
-							{
-								id: 'dmabuf-renderer-hint',
-								label: m.settings_dmabuf_renderer_hint(),
-								kind: 'info' as const
-							}
-						]
-					: [])
+				}
 			]
 		},
 		{

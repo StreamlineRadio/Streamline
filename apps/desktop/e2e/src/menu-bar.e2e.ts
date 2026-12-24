@@ -8,7 +8,14 @@ const SHELL_TIMEOUT_MS = 30_000;
 const STORE_TIMEOUT_MS = 10_000;
 const LINUX_ONLY = { skip: process.platform !== 'linux' };
 /** The values WebDriver gives these keys. */
-const KEYS = { left: '\uE012', right: '\uE014', end: '\uE010', enter: '\uE007', escape: '\uE00C' };
+const KEYS = {
+	left: '\uE012',
+	right: '\uE014',
+	down: '\uE015',
+	end: '\uE010',
+	enter: '\uE007',
+	escape: '\uE00C'
+};
 
 const BAR = '[role="menubar"]';
 const MENU = '[role="menu"]';
@@ -18,6 +25,8 @@ const TITLE = {
 	help: '[data-testid="menu-help"]'
 };
 const SNAP_ITEM = '[data-testid="menu-view-snap-windows"]';
+const DMABUF_ITEM = '[data-testid="menu-settings-dmabuf-renderer"]';
+const AUDIO_HOST_ITEM = '[data-testid="menu-settings-audio-host"]';
 const LOGO = '[data-testid="background-logo"]';
 
 const SMALL_WINDOW = { width: 320, height: 240 };
@@ -58,6 +67,13 @@ describe('the menu bar of the real app', () => {
 			`return document.activeElement === document.querySelector(arguments[0]);`,
 			selector
 		);
+
+	/** On Linux the DMABUF renderer item comes first in Settings, and Audio host after it. */
+	const moveToAudioHost = async () => {
+		await waitUntil('the DMABUF renderer item to have the focus', () => hasFocus(DMABUF_ITEM));
+		await app.ui.typeInFocused(KEYS.down);
+		await waitUntil('Audio host to have the focus', () => hasFocus(AUDIO_HOST_ITEM));
+	};
 
 	const places = (...selectors: string[]) =>
 		run<number[][]>(
@@ -189,14 +205,14 @@ describe('the menu bar of the real app', () => {
 	});
 
 	describe('the Audio host submenu of Settings', LINUX_ONLY, () => {
-		const AUDIO_HOST = '[data-testid="menu-settings-audio-host"]';
+		const AUDIO_HOST = AUDIO_HOST_ITEM;
 		const FIRST_HOST = '[data-testid="menu-settings-audio-host-auto"]';
 		const ALSA = '[data-testid="menu-settings-audio-host-alsa"]';
 
 		const openSettings = async () => {
 			await app.ui.click(TITLE.settings);
 			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
-			await waitUntil('Audio host to have the focus', () => hasFocus(AUDIO_HOST));
+			await moveToAudioHost();
 		};
 
 		const closeEverything = async () => {
@@ -325,14 +341,14 @@ describe('the menu bar of the real app', () => {
 	});
 
 	describe('the DMABUF renderer item of Settings', LINUX_ONLY, () => {
-		const AUDIO_HOST = '[data-testid="menu-settings-audio-host"]';
-		const DMABUF = '[data-testid="menu-settings-dmabuf-renderer"]';
+		const AUDIO_HOST = AUDIO_HOST_ITEM;
+		const DMABUF = DMABUF_ITEM;
 		const HINT = '[data-testid="menu-settings-dmabuf-renderer-hint"]';
 
 		const openSettings = async () => {
 			await app.ui.click(TITLE.settings);
 			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
-			await waitUntil('Audio host to have the focus', () => hasFocus(AUDIO_HOST));
+			await waitUntil('the item to have the focus', () => hasFocus(DMABUF));
 		};
 
 		const closeEverything = async () => {
@@ -349,7 +365,7 @@ describe('the menu bar of the real app', () => {
 				timeoutMs: STORE_TIMEOUT_MS
 			});
 
-		it('is a check item under Audio host, off, with a note that it needs a restart', async () => {
+		it('is a check item above Audio host, off, with a note under it that it needs a restart', async () => {
 			await openSettings();
 
 			const facts = await run<{ role: string; checked: string; hint: string }>(
@@ -368,16 +384,16 @@ describe('the menu bar of the real app', () => {
 				hint: 'Uses more memory and can show blank windows on some graphics drivers. Takes effect after you restart Streamline.'
 			});
 			const [audioHost, dmabuf, hint] = await places(AUDIO_HOST, DMABUF, HINT);
-			assert.ok(dmabuf[1] > audioHost[1] + audioHost[3], 'the item is under Audio host');
 			assert.ok(hint[1] >= dmabuf[1] + dmabuf[3], 'the note is under the item');
+			assert.ok(audioHost[1] > hint[1] + hint[3], 'Audio host is under the note');
 			await closeEverything();
 		});
 
-		it('is the last entry the End key reaches, since the note under it is text only', async () => {
+		it('is followed by Audio host for the arrow keys, since the note under it is text only', async () => {
 			await openSettings();
 
-			await app.ui.typeInFocused(KEYS.end);
-			await waitUntil('the item to have the focus', () => hasFocus(DMABUF));
+			await app.ui.typeInFocused(KEYS.down);
+			await waitUntil('Audio host to have the focus', () => hasFocus(AUDIO_HOST));
 			await closeEverything();
 		});
 
@@ -463,6 +479,7 @@ describe('the menu bar of the real app', () => {
 		it('closes the Audio host submenu with its menu', async () => {
 			await app.ui.click(TITLE.settings);
 			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
+			await moveToAudioHost();
 			await app.ui.typeInFocused(KEYS.right);
 			await waitUntil('the Audio host submenu', () => menuIsOpen('Audio host'));
 
@@ -630,6 +647,7 @@ describe('the menu bar of the real app', () => {
 		it('stays inside the window, with its entries within reach', async () => {
 			await app.ui.click(TITLE.settings);
 			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
+			await moveToAudioHost();
 			await app.ui.typeInFocused(KEYS.right);
 			await waitUntil('the submenu', () => menuIsOpen('Audio host'));
 

@@ -2,6 +2,7 @@
 //! pickers. They never run on the main thread. The calls that can block (the file manager, the
 //! OS lookups) go to the blocking pool, so they never hold up a worker of the shared runtime.
 
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -16,8 +17,8 @@ use tokio::sync::oneshot;
 
 /// Opens an http or https link in the default browser.
 #[tauri::command]
-pub async fn open_url<R: Runtime>(app: AppHandle<R>, url: String) -> Result<(), String> {
-    open_web_url(app, web_url(&url)?).await
+pub async fn open_url(url: String) -> Result<(), String> {
+    open_web_url(web_url(&url)?).await
 }
 
 /// The pages the Help menu links to. The webview names one, and the URL stays here.
@@ -41,12 +42,8 @@ impl HelpLink {
 
 /// Opens a page of the Help menu in the default browser.
 #[tauri::command]
-pub async fn open_help_link<R: Runtime>(
-    app: AppHandle<R>,
-    toasts: State<'_, Arc<Toasts>>,
-    link: HelpLink,
-) -> Result<(), String> {
-    let opened = open_web_url(app, web_url(link.url())?).await;
+pub async fn open_help_link(toasts: State<'_, Arc<Toasts>>, link: HelpLink) -> Result<(), String> {
+    let opened = open_web_url(web_url(link.url())?).await;
     report_open(&toasts, Toast::warning("help_open_link_failed"), opened)
 }
 
@@ -60,13 +57,21 @@ fn report_open(toasts: &Toasts, failed: Toast, opened: Result<(), String>) -> Re
     opened
 }
 
-async fn open_web_url<R: Runtime>(app: AppHandle<R>, url: Url) -> Result<(), String> {
-    blocking(move || {
-        app.opener()
-            .open_url(url.as_str(), None::<&str>)
-            .map_err(|err| err.to_string())
-    })
-    .await?
+async fn open_web_url(url: Url) -> Result<(), String> {
+    blocking(move || open_in_default_program(url.as_str())).await?
+}
+
+/// On Linux the program that opens it does not get the variable the app set for its own web view
+/// (see `graphics`).
+#[cfg(target_os = "linux")]
+fn open_in_default_program(target: impl AsRef<OsStr>) -> Result<(), String> {
+    crate::graphics::open(target).map_err(|err| err.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_in_default_program(target: impl AsRef<OsStr>) -> Result<(), String> {
+    tauri_plugin_opener::open_path(Path::new(target.as_ref()), None::<&str>)
+        .map_err(|err| err.to_string())
 }
 
 /// Shows a file or folder in the system file manager.
@@ -88,7 +93,7 @@ pub async fn open_logs_folder(
 ) -> Result<(), String> {
     let logs = paths.logs();
     let opened = blocking(move || {
-        tauri_plugin_opener::open_path(&logs, None::<&str>)
+        open_in_default_program(&logs)
             .map_err(|err| format!("cannot open the logs folder {}: {err}", logs.display()))
     })
     .await?;

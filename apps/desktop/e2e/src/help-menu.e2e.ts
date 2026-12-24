@@ -24,6 +24,7 @@ describe('the Help menu of the real app', () => {
 	let openerDir: string;
 	let openedFile: string;
 	let failFile: string;
+	let environmentFile: string;
 
 	const opened = async (): Promise<string[]> => {
 		const written = await readFile(openedFile, 'utf8').catch((err: NodeJS.ErrnoException) => {
@@ -52,10 +53,12 @@ describe('the Help menu of the real app', () => {
 
 	before(
 		async () => {
+			delete process.env.WEBKIT_DISABLE_DMABUF_RENDERER;
 			openerDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-opener-'));
 			openedFile = path.join(openerDir, 'opened.txt');
 			failFile = path.join(openerDir, 'fail');
-			const launcher = `#!/bin/sh\n[ -e '${failFile}' ] && exit 1\nprintf '%s\\n' "$1" >> '${openedFile}'\n`;
+			environmentFile = path.join(openerDir, 'environment.txt');
+			const launcher = `#!/bin/sh\n[ -e '${failFile}' ] && exit 1\nprintf '%s\\n' "$1" >> '${openedFile}'\n/usr/bin/env > '${environmentFile}'\n`;
 			for (const name of LAUNCHERS) {
 				await writeFile(path.join(openerDir, name), launcher, { mode: 0o755 });
 			}
@@ -131,6 +134,33 @@ describe('the Help menu of the real app', () => {
 			assert.deepEqual(
 				await opened(),
 				expected.map(([, target]) => target)
+			);
+		}
+	);
+
+	it(
+		'leaves the variable it set for its own web view out of what it opens',
+		OPENER_ON_LINUX_ONLY,
+		async () => {
+			const openedBefore = (await opened()).length;
+			await rm(environmentFile, { force: true });
+			await openMenu();
+			await app.ui.click('[data-testid="menu-help-documentation"]');
+			await waitUntil('the system to be asked to open the page', async () => {
+				return (await opened()).length > openedBefore;
+			});
+
+			const environment = await waitUntil('the launcher to write its environment', async () => {
+				const written = await readFile(environmentFile, 'utf8').catch(() => '');
+				return written.includes('PATH=') && written.split('\n');
+			});
+			assert.ok(
+				!environment.some(
+					(line) =>
+						line.startsWith('WEBKIT_DISABLE_DMABUF_RENDERER') ||
+						line.startsWith('STREAMLINE_DMABUF_OFF')
+				),
+				environment.join('\n')
 			);
 		}
 	);

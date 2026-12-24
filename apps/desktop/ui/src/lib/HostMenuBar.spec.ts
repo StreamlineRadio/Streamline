@@ -242,6 +242,7 @@ describe('HostMenuBar', () => {
 						.map((entry) => entry.textContent?.trim())
 				).toEqual(['Audio host']);
 				expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
+				expect(screen.queryByRole('separator')).not.toBeInTheDocument();
 			}
 		);
 
@@ -251,22 +252,21 @@ describe('HostMenuBar', () => {
 					name: 'Share graphics memory with the GPU (DMABUF)'
 				});
 
-			it('comes after Audio host, set apart from it, with a note that says what it costs and that it needs a restart', async () => {
+			it('comes above Audio host, with a note under it that says what it costs and that it needs a restart', async () => {
 				render(HostMenuBar, props());
 				await hostsAreKnown();
 
 				await openMenu('Settings');
 
-				const menu = within(screen.getByRole('menu', { name: 'Settings' }));
-				expect(menu.getAllByRole('menuitem').map((entry) => entry.textContent?.trim())).toEqual([
-					'Audio host',
-					'Uses more memory and can show blank windows on some graphics drivers. Takes effect after you restart Streamline.'
+				const menu = screen.getByRole('menu', { name: 'Settings' });
+				const entries = [...menu.querySelectorAll('[role^="menuitem"]')];
+				expect(entries.map((entry) => entry.textContent?.trim())).toEqual([
+					'Share graphics memory with the GPU (DMABUF)',
+					'Uses more memory and can show blank windows on some graphics drivers. Takes effect after you restart Streamline.',
+					'Audio host'
 				]);
-				expect(menu.getAllByRole('menuitemcheckbox')).toEqual([dmabufItem()]);
-				expect(menu.getByRole('separator')).toBeInTheDocument();
-				expect(
-					menu.getByRole('menuitem', { name: /Takes effect after you restart/ })
-				).toHaveAttribute('aria-disabled', 'true');
+				expect(entries[1]).toHaveAttribute('aria-disabled', 'true');
+				expect(entries[2].previousElementSibling).toHaveAttribute('role', 'separator');
 			});
 
 			it('is off while the setting is off, which is how the app starts', async () => {

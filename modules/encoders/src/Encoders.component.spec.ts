@@ -205,7 +205,7 @@ describe('Encoders', () => {
 		flushSync();
 		await fireEvent.click(getByTitle('Stop'));
 
-		expect(host.start).toHaveBeenCalledWith(savedEncoder({ tls: true }));
+		expect(host.start).toHaveBeenCalledWith(savedEncoder({ tls: true }), undefined);
 		expect(host.stop).toHaveBeenCalledWith('main');
 	});
 
@@ -325,7 +325,8 @@ describe('Encoders', () => {
 
 		await waitFor(() =>
 			expect(host.start).toHaveBeenCalledExactlyOnceWith(
-				savedEncoder({ username: 'source', mount: '/changed' })
+				savedEncoder({ username: 'source', mount: '/changed' }),
+				undefined
 			)
 		);
 		expect(host.save).toHaveBeenCalledExactlyOnceWith(
@@ -356,7 +357,10 @@ describe('Encoders', () => {
 		await fireEvent.click(getByText('Save'));
 
 		await waitFor(() =>
-			expect(host.start).toHaveBeenCalledExactlyOnceWith(savedEncoder({ username: 'source' }))
+			expect(host.start).toHaveBeenCalledExactlyOnceWith(
+				savedEncoder({ username: 'source' }),
+				undefined
+			)
 		);
 		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
 		expect(host.save.mock.invocationCallOrder[0]).toBeLessThan(
@@ -400,7 +404,10 @@ describe('Encoders', () => {
 		await fireEvent.click(getByText('Save'));
 
 		await waitFor(() =>
-			expect(host.start).toHaveBeenCalledExactlyOnceWith(savedEncoder({ username: 'source' }))
+			expect(host.start).toHaveBeenCalledExactlyOnceWith(
+				savedEncoder({ username: 'source' }),
+				undefined
+			)
 		);
 	});
 
@@ -681,6 +688,254 @@ describe('the level meter of the Encoders window', () => {
 	});
 });
 
+const NO_PASSWORD = { kind: 'noPassword' };
+
+/** The host answers like the app does without a stored password: only a start with one goes through. */
+function withoutStoredPassword(host: ReturnType<typeof fakeHost>['host']) {
+	host.start.mockImplementation(async (_config, entered) => {
+		if (entered === undefined) throw NO_PASSWORD;
+		return true;
+	});
+}
+
+describe('the password an encoder needs at its start', () => {
+	async function renderAsking(...saved: SavedEncoder[]) {
+		const fake = fakeHost(saved.length > 0 ? saved : [savedEncoder()]);
+		withoutStoredPassword(fake.host);
+		const encodersState = new EncodersState(fake.host);
+		const showToast = vi.fn<ShowToast>(() => () => {});
+		const view = render(Encoders, { encodersState, showToast });
+		const start = (await view.findAllByTitle('Start'))[0];
+		start.focus();
+		await fireEvent.click(start);
+		const dialog = await view.findByRole('dialog');
+		return { ...fake, ...view, encodersState, showToast, start, dialog };
+	}
+	const enter = (dialog: HTMLElement, password: string) =>
+		fireEvent.input(fieldInput(dialog, 'Password'), { target: { value: password } });
+	const pressIn = (dialog: HTMLElement, name: string) =>
+		fireEvent.click(within(dialog).getByRole('button', { name }));
+
+	it('asks for it, with the focus in a field that hides it, and moves nothing', async () => {
+		const { host, statuses, findByTitle, findByRole, container } = await renderWith(savedEncoder());
+		withoutStoredPassword(host);
+		const start = await findByTitle('Start');
+		const list = container.querySelector('ul') as HTMLElement;
+		const before = places(list);
+
+		await fireEvent.click(start);
+		statuses.set('main', liveStatus({ state: 'stopped', lastError: 'noPassword' }));
+		flushSync();
+
+		const dialog = await findByRole('dialog', { name: 'Password for Main stream' });
+		expect(fieldInput(dialog, 'Password')).toHaveFocus();
+		expect(fieldInput(dialog, 'Password')).toHaveAttribute('type', 'password');
+		expect(places(list)).toEqual(before);
+	});
+
+	it('starts with what the user enters, and stores it nowhere', async () => {
+		const { host, dialog, queryByRole, start, showToast } = await renderAsking();
+
+		await enter(dialog, 'hackme');
+		await pressIn(dialog, 'Start');
+
+		await waitFor(() => expect(queryByRole('dialog')).not.toBeInTheDocument());
+		expect(host.start).toHaveBeenLastCalledWith(savedEncoder(), {
+			password: 'hackme',
+			remember: false
+		});
+		expect(host.storePassword).not.toHaveBeenCalled();
+		expect(host.keepPasswordInMemory).not.toHaveBeenCalled();
+		expect(showToast).not.toHaveBeenCalled();
+		expect(start).toHaveFocus();
+	});
+
+	it('starts with Enter in the field', async () => {
+		const { host, dialog, queryByRole } = await renderAsking();
+		await enter(dialog, 'hackme');
+
+		await fireEvent.submit(fieldInput(dialog, 'Password').form as HTMLFormElement);
+
+		await waitFor(() => expect(queryByRole('dialog')).not.toBeInTheDocument());
+		expect(host.start).toHaveBeenLastCalledWith(savedEncoder(), {
+			password: 'hackme',
+			remember: false
+		});
+	});
+
+	it('has the host remember it until the app quits when the user ticks that, which is off at first', async () => {
+		const { host, dialog, queryByRole, findByRole, start } = await renderAsking();
+		const remember = (inDialog: HTMLElement) =>
+			within(inDialog).getByRole('checkbox', { name: 'Remember until Streamline quits' });
+		expect(remember(dialog)).not.toBeChecked();
+		await enter(dialog, 'hackme');
+
+		await fireEvent.click(remember(dialog));
+		await pressIn(dialog, 'Start');
+
+		await waitFor(() => expect(queryByRole('dialog')).not.toBeInTheDocument());
+		expect(host.start).toHaveBeenLastCalledWith(savedEncoder(), {
+			password: 'hackme',
+			remember: true
+		});
+		await fireEvent.click(start);
+		expect(remember(await findByRole('dialog'))).not.toBeChecked();
+	});
+
+	it('does not claim that no password is stored, as the keychain may be locked', async () => {
+		const { dialog } = await renderAsking();
+
+		expect(dialog).toHaveTextContent(
+			"Streamline needs the source password to start this encoder. What you enter isn't stored."
+		);
+	});
+
+	it('does not start without one, says so in place and puts the focus in the field', async () => {
+		const { host, dialog } = await renderAsking();
+		const before = places(dialog);
+		within(dialog).getByRole('button', { name: 'Start' }).focus();
+
+		await pressIn(dialog, 'Start');
+
+		expect(within(dialog).getByText('Enter the source password.')).toBeInTheDocument();
+		expect(fieldInput(dialog, 'Password')).toHaveFocus();
+		expect(places(dialog)).toEqual(before);
+		expect(host.start).toHaveBeenCalledOnce();
+	});
+
+	it('stays open for one that the host can not use, like one that is too long', async () => {
+		const { host, dialog, findByText } = await renderAsking();
+		host.start.mockRejectedValueOnce(NO_PASSWORD);
+
+		await enter(dialog, 'h'.repeat(1025));
+		await pressIn(dialog, 'Start');
+
+		expect(await findByText("Streamline can't use this value.")).toBeInTheDocument();
+		expect(dialog).toBeInTheDocument();
+	});
+
+	it('leaves the encoder off when the user cancels, and says why', async () => {
+		const { host, dialog, queryByRole, showToast, start } = await renderAsking();
+
+		await enter(dialog, 'hackme');
+		await pressIn(dialog, 'Cancel');
+
+		expect(queryByRole('dialog')).not.toBeInTheDocument();
+		expect(host.start).toHaveBeenCalledOnce();
+		expect(showToast).toHaveBeenCalledExactlyOnceWith({
+			kind: 'info',
+			text: "Main stream didn't start. It needs the source password."
+		});
+		expect(start).toHaveFocus();
+	});
+
+	it('takes Escape as a cancel, and asks again at the next start', async () => {
+		const { dialog, queryByRole, findByRole, showToast, start } = await renderAsking();
+		await enter(dialog, 'hackme');
+
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		expect(queryByRole('dialog')).not.toBeInTheDocument();
+		expect(showToast).toHaveBeenCalledOnce();
+		await fireEvent.click(start);
+
+		expect(fieldInput(await findByRole('dialog'), 'Password')).toHaveValue('');
+	});
+
+	it('can not be cancelled any more once the encoder is starting', async () => {
+		const { host, dialog, queryByRole, showToast } = await renderAsking();
+		let answer!: () => void;
+		host.start.mockReturnValueOnce(
+			new Promise<boolean>((resolve) => (answer = () => resolve(true)))
+		);
+		await enter(dialog, 'hackme');
+		await pressIn(dialog, 'Start');
+
+		await pressIn(dialog, 'Cancel');
+		await pressIn(dialog, 'Start');
+		expect(dialog).toBeInTheDocument();
+		answer();
+
+		await waitFor(() => expect(queryByRole('dialog')).not.toBeInTheDocument());
+		expect(host.start).toHaveBeenCalledTimes(2);
+		expect(showToast).not.toHaveBeenCalled();
+	});
+
+	it('says on the card that the password is needed, also for a start that no window asked for', async () => {
+		const { statuses, findByText, getByText, queryByRole } = await renderWith(savedEncoder());
+		await findByText('Main stream');
+
+		statuses.set('main', liveStatus({ state: 'stopped', lastError: 'noPassword' }));
+		flushSync();
+
+		expect(getByText('Stopped')).toBeInTheDocument();
+		expect(
+			getByText('The encoder needs its password. Press Start to enter it.')
+		).toBeInTheDocument();
+		expect(queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('asks again after the server refused what was entered', async () => {
+		const { statuses, dialog, queryByRole, findByRole, getByText, getByTitle } =
+			await renderAsking();
+		await enter(dialog, 'wrong');
+		await pressIn(dialog, 'Start');
+		await waitFor(() => expect(queryByRole('dialog')).not.toBeInTheDocument());
+
+		statuses.set('main', liveStatus({ state: 'failed', lastError: 'auth' }));
+		flushSync();
+		expect(getByText('The server refused the user name or password.')).toBeInTheDocument();
+		expect(queryByRole('dialog')).not.toBeInTheDocument();
+		await fireEvent.click(getByTitle('Start'));
+
+		expect(await findByRole('dialog')).toBeInTheDocument();
+	});
+
+	it('closes and says on the card why the encoder did not start for another reason', async () => {
+		const { host, dialog, queryByRole, findByText } = await renderAsking();
+		host.start.mockRejectedValueOnce({ kind: 'tooMany', max: 16 });
+
+		await enter(dialog, 'hackme');
+		await pressIn(dialog, 'Start');
+
+		expect(
+			await findByText('Streamline runs at most 16 encoders. Stop one to start another.')
+		).toBeInTheDocument();
+		expect(queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('asks when the restart after an edit finds no password', async () => {
+		const { host, statuses, findByTitle, getByText, findByRole } = await renderWith(savedEncoder());
+		withoutStoredPassword(host);
+		statuses.set('main', liveStatus());
+		flushSync();
+		await fireEvent.click(await findByTitle('Edit'));
+
+		await fireEvent.click(getByText('Save'));
+
+		expect(await findByRole('dialog', { name: 'Password for Main stream' })).toBeInTheDocument();
+	});
+
+	it('leaves a dialog that opened meanwhile alone', async () => {
+		const { host, findAllByTitle, getAllByTitle, getAllByRole, getByRole } = await renderWith(
+			savedEncoder(),
+			savedEncoder({ encoderId: 'second', name: 'Second' })
+		);
+		let refuse!: () => void;
+		host.start.mockReturnValueOnce(
+			new Promise((_, reject) => (refuse = () => reject(NO_PASSWORD)))
+		);
+		await fireEvent.click((await findAllByTitle('Start'))[0]);
+		await fireEvent.click(getAllByTitle('Edit')[1]);
+
+		refuse();
+		await waitFor(() => expect(host.start).toHaveBeenCalledOnce());
+		await new Promise((resolve) => setTimeout(resolve));
+
+		expect(getAllByRole('dialog')).toHaveLength(1);
+		expect(within(getByRole('dialog')).getByText('Edit encoder')).toBeInTheDocument();
+	});
+});
+
 describe('two Encoders windows on one state', () => {
 	const DELETED_TEXT = 'Main stream was deleted. The edit is closed.';
 
@@ -939,6 +1194,121 @@ describe('two Encoders windows on one state', () => {
 
 		await waitFor(() => expect(first.ui.queryByText('Main stream')).not.toBeInTheDocument());
 		expect(first.ui.getByRole('dialog')).toBeInTheDocument();
+		expect(first.showToast).not.toHaveBeenCalled();
+	});
+
+	it('asks for the password in the window that started the encoder only', async () => {
+		const { windows, host } = await renderWindows(savedEncoder());
+		withoutStoredPassword(host);
+		const [first, second] = windows;
+
+		await fireEvent.click(await second.ui.findByTitle('Start'));
+
+		expect(await second.ui.findByRole('dialog')).toBeInTheDocument();
+		expect(first.ui.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('takes one answer for both when both windows ask, and asks only where it is started the next time', async () => {
+		const { windows, host } = await renderWindows(savedEncoder());
+		withoutStoredPassword(host);
+		const [first, second] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Start'));
+		await first.ui.findByRole('dialog');
+		await fireEvent.click(second.ui.getByTitle('Start'));
+		const dialog = await second.ui.findByRole('dialog');
+		expect(first.ui.getByRole('dialog')).toBeInTheDocument();
+
+		await fireEvent.input(fieldInput(dialog, 'Password'), { target: { value: 'hackme' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Start' }));
+
+		await waitFor(() => expect(first.ui.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(second.ui.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(host.start).toHaveBeenCalledTimes(3);
+		expect(first.showToast).not.toHaveBeenCalled();
+		expect(second.showToast).not.toHaveBeenCalled();
+
+		await fireEvent.click(second.ui.getByTitle('Start'));
+		expect(await second.ui.findByRole('dialog')).toBeInTheDocument();
+		expect(first.ui.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('keeps asking in one window when the user cancels in the other', async () => {
+		const { windows, host } = await renderWindows(savedEncoder());
+		withoutStoredPassword(host);
+		const [first, second] = windows;
+		for (const { ui } of windows) {
+			await fireEvent.click(await ui.findByTitle('Start'));
+			await ui.findByRole('dialog');
+		}
+
+		await fireEvent.click(within(second.ui.getByRole('dialog')).getByText('Cancel'));
+
+		expect(second.ui.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(first.ui.getByRole('dialog')).toBeInTheDocument();
+		expect(first.showToast).not.toHaveBeenCalled();
+	});
+
+	it('keeps asking, with what the user typed, when a start in the other window is stopped before it got a password', async () => {
+		const { windows, host } = await renderWindows(savedEncoder());
+		withoutStoredPassword(host);
+		const [first, second] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Start'));
+		const dialog = await first.ui.findByRole('dialog');
+		await fireEvent.input(fieldInput(dialog, 'Password'), { target: { value: 'hackme' } });
+
+		host.start.mockResolvedValueOnce(false);
+		await fireEvent.click(second.ui.getByTitle('Start'));
+		await new Promise((resolve) => setTimeout(resolve));
+
+		expect(first.ui.getByRole('dialog')).toBe(dialog);
+		expect(fieldInput(dialog, 'Password')).toHaveValue('hackme');
+		expect(second.ui.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('stops asking when a start in the other window finds a password after all', async () => {
+		const { windows, host } = await renderWindows(savedEncoder());
+		withoutStoredPassword(host);
+		const [first, second] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Start'));
+		await first.ui.findByRole('dialog');
+
+		host.start.mockResolvedValueOnce(true);
+		await fireEvent.click(second.ui.getByTitle('Start'));
+
+		await waitFor(() => expect(first.ui.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(first.showToast).not.toHaveBeenCalled();
+	});
+
+	it('starts with the edit another window saved while it asked for the password', async () => {
+		const { windows, host, state, saved } = await renderWindows(savedEncoder());
+		withoutStoredPassword(host);
+		const [first] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Start'));
+		const dialog = await first.ui.findByRole('dialog');
+		await fireEvent.input(fieldInput(dialog, 'Password'), { target: { value: 'hackme' } });
+		const edited = savedEncoder({ name: 'Renamed', mount: '/changed' });
+
+		saved[0] = edited;
+		await state.reload();
+		expect(await first.ui.findByRole('dialog', { name: 'Password for Renamed' })).toBe(dialog);
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Start' }));
+
+		await waitFor(() =>
+			expect(host.start).toHaveBeenLastCalledWith(edited, { password: 'hackme', remember: false })
+		);
+	});
+
+	it('stops asking for the password of an encoder that another window deleted, without a message', async () => {
+		const { windows, host, saved, state } = await renderWindows(savedEncoder());
+		withoutStoredPassword(host);
+		const [first] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Start'));
+		await first.ui.findByRole('dialog');
+
+		saved.length = 0;
+		await state.reload();
+
+		await waitFor(() => expect(first.ui.queryByRole('dialog')).not.toBeInTheDocument());
 		expect(first.showToast).not.toHaveBeenCalled();
 	});
 

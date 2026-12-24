@@ -118,7 +118,7 @@ describe('EncodersState', () => {
 
 		await state.start(state.encoders[0]);
 
-		expect(host.start).toHaveBeenCalledExactlyOnceWith(savedEncoder());
+		expect(host.start).toHaveBeenCalledExactlyOnceWith(savedEncoder(), undefined);
 		expect(host.start.mock.calls[0][0]).not.toBe(state.encoders[0]);
 	});
 
@@ -139,6 +139,44 @@ describe('EncodersState', () => {
 		expect(first.startError).toBeUndefined();
 		expect(second.startError).toBeUndefined();
 		await retry;
+	});
+
+	it('says that it needs a password, and not why a start failed, until it starts with one', async () => {
+		const { host } = fakeHost([savedEncoder()]);
+		const state = new EncodersState(host);
+		await state.reload();
+		host.start.mockRejectedValueOnce({ kind: 'noPassword' });
+		const entered = { password: 'hackme', remember: false };
+
+		expect(await state.start(state.encoders[0])).toBe(true);
+		expect(state.awaitingPassword.has('main')).toBe(true);
+		expect(state.startErrors.has('main')).toBe(false);
+		expect(await state.start(state.encoders[0], entered)).toBe(false);
+
+		expect(state.awaitingPassword.has('main')).toBe(false);
+		expect(host.start).toHaveBeenLastCalledWith(savedEncoder(), entered);
+	});
+
+	it('still needs a password after a start that was stopped before it got one', async () => {
+		const { host } = fakeHost([savedEncoder()]);
+		const state = new EncodersState(host);
+		await state.reload();
+		host.start.mockRejectedValueOnce({ kind: 'noPassword' }).mockResolvedValueOnce(false);
+		await state.start(state.encoders[0]);
+
+		expect(await state.start(state.encoders[0])).toBe(false);
+
+		expect(state.awaitingPassword.has('main')).toBe(true);
+	});
+
+	it('needs no password when the start failed for another reason', async () => {
+		const { host } = fakeHost([savedEncoder()]);
+		const state = new EncodersState(host);
+		await state.reload();
+		host.start.mockRejectedValueOnce({ kind: 'tooMany', max: 16 });
+
+		expect(await state.start(state.encoders[0])).toBe(false);
+		expect(state.awaitingPassword.has('main')).toBe(false);
 	});
 
 	it('says only that the encoder did not start when the host gives no reason', async () => {

@@ -1,6 +1,7 @@
 //! Stream passwords. They live in the OS keychain. Without one, the user picks what happens:
-//! "Don't save" asks for the password at encoder start and keeps it in memory only, "Store in a
-//! local file" keeps an obfuscated copy in the database. Nothing falls back silently.
+//! "Don't save" keeps it in memory until the app quits, "Store in a local file" keeps an
+//! obfuscated copy in the database. Nothing falls back silently. Without a stored password, the
+//! user is asked for it at encoder start.
 //!
 //! A password goes in through [`Secrets::store`] and only comes out through
 //! [`Secrets::resolve`], in the stream task. Every call can block on the keychain, which may
@@ -31,7 +32,7 @@ const OBFUSCATION_KEY: &[u8] = b"\x5aStreamline\xa5\x3c\xc3\x96\x69";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum SecretFallback {
-    /// "Don't save": ask at encoder start and keep the password in memory only.
+    /// "Don't save": keep the password in memory only, and ask at encoder start once it is gone.
     AskAtStart,
     /// "Store in a local file": an obfuscated copy that anyone with access to this account can
     /// read.
@@ -153,7 +154,14 @@ pub struct Secrets {
     db_writer: Arc<Writer>,
     db_reader: Mutex<Connection>,
     fallback: Mutex<Option<SecretFallback>>,
-    in_memory: Mutex<HashMap<String, SecretString>>,
+    in_memory: Mutex<HashMap<String, InMemoryPassword>>,
+}
+
+/// A password that is gone when the app quits.
+struct InMemoryPassword {
+    password: SecretString,
+    /// The user entered it at an encoder start, which asks again once the server refuses it.
+    entered_at_start: bool,
 }
 
 impl Secrets {
@@ -237,6 +245,23 @@ impl Secrets {
         Ok(())
     }
 
+    /// Remembers a password the user entered at an encoder start until the app quits. The copies
+    /// stored before stay, as reaching for them could show the unlock prompt of the keychain.
+    pub fn remember(&self, secret_ref: &str, password: SecretString) {
+        let remembered = InMemoryPassword {
+            password,
+            entered_at_start: true,
+        };
+        lock(&self.in_memory).insert(secret_ref.to_owned(), remembered);
+    }
+
+    /// Forgets the password of [`Secrets::remember`], which the server refused, so the next start
+    /// asks for it again. A password the user saved stays: they change it where they saved it.
+    pub fn forget_refused(&self, secret_ref: &str) {
+        lock(&self.in_memory)
+            .retain(|kept_ref, kept| kept_ref != secret_ref || !kept.entered_at_start);
+    }
+
     /// Saves the user's answer to "there's no keychain". Only `LocalFile` lets a password into
     /// the database, and "Don't save" removes the rows already there.
     pub fn choose_fallback(&self, fallback: SecretFallback) -> Result<(), SecretError> {
@@ -253,16 +278,19 @@ impl Secrets {
         Ok(())
     }
 
-    /// The password for `secret_ref`. `None` means the stream task asks the user at encoder
-    /// start: nothing is stored, the keychain is locked, or there's no keychain and no local
-    /// file. Only the stream task calls this.
+    /// The password for `secret_ref`. `None` means the user is asked for it at encoder start:
+    /// nothing is stored, the keychain is locked, or there's no keychain and no local file. What
+    /// they enter goes to the stream, and only comes here for [`Secrets::remember`]. Only the stream
+    /// task calls this.
     ///
     /// A password kept in memory doesn't replace an older copy by itself. A password kept by
     /// [`Secrets::keep_in_memory_only`] removes the older keychain and file copies, and one kept
     /// because the keychain is locked removes the older file copy only. A copy that stays comes
     /// back after a restart: when it's wrong, the server refuses it and the user is asked.
     pub fn resolve(&self, secret_ref: &str) -> Option<SecretString> {
-        let in_memory = lock(&self.in_memory).get(secret_ref).cloned();
+        let in_memory = lock(&self.in_memory)
+            .get(secret_ref)
+            .map(|kept| kept.password.clone());
         let password = match in_memory {
             Some(password) => password,
             None => match self.keychain.get(secret_ref) {
@@ -301,7 +329,11 @@ impl Secrets {
     }
 
     fn keep_in_memory(&self, secret_ref: &str, password: SecretString) -> SecretStorage {
-        lock(&self.in_memory).insert(secret_ref.to_owned(), password);
+        let kept = InMemoryPassword {
+            password,
+            entered_at_start: false,
+        };
+        lock(&self.in_memory).insert(secret_ref.to_owned(), kept);
         SecretStorage::Memory
     }
 
@@ -311,9 +343,10 @@ impl Secrets {
         password: &SecretString,
     ) -> Result<SecretStorage, SecretError> {
         let blob = obfuscate(password.expose_secret().as_bytes());
-        let secret_ref = secret_ref.to_owned();
         let now = now_millis();
-        self.write(move |conn| streamline_db::secrets::set(conn, &secret_ref, &blob, now))?;
+        let stored_ref = secret_ref.to_owned();
+        self.write(move |conn| streamline_db::secrets::set(conn, &stored_ref, &blob, now))?;
+        lock(&self.in_memory).remove(secret_ref);
         Ok(SecretStorage::LocalFile)
     }
 
@@ -388,7 +421,8 @@ pub fn validate_ref(secret_ref: &str) -> Result<(), SecretError> {
     }
 }
 
-fn validate_password(password: &SecretString) -> Result<(), SecretError> {
+/// Whether `password` can be stored, or used for a stream.
+pub fn validate_password(password: &SecretString) -> Result<(), SecretError> {
     match password.expose_secret().len() {
         0 => Err(SecretError::Invalid("the password is empty".to_owned())),
         length if length > MAX_PASSWORD_BYTES => Err(SecretError::Invalid(format!(
@@ -627,6 +661,88 @@ mod tests {
         assert!(!blob.windows(6).any(|window| window == b"hackme"));
         assert_eq!(
             revealed(app.start().resolve("encoder:1")).as_deref(),
+            Some("hackme")
+        );
+    }
+
+    #[test]
+    fn a_password_that_goes_to_the_local_file_replaces_the_one_in_memory() {
+        let app = TestApp::new(KeychainState::Unavailable);
+        let secrets = app.start();
+        secrets.choose_fallback(SecretFallback::LocalFile).unwrap();
+        secrets
+            .keep_in_memory_only("encoder:1", password("hackme-old"))
+            .unwrap();
+
+        secrets.store("encoder:1", password("hackme-new")).unwrap();
+
+        assert_eq!(
+            revealed(secrets.resolve("encoder:1")).as_deref(),
+            Some("hackme-new")
+        );
+    }
+
+    #[test]
+    fn a_remembered_password_goes_before_the_stored_one_until_the_app_quits_and_leaves_it_alone() {
+        let app = TestApp::new(KeychainState::Working);
+        let secrets = app.start();
+        secrets.store("encoder:1", password("hackme-old")).unwrap();
+
+        secrets.remember("encoder:1", password("hackme"));
+
+        assert_eq!(
+            revealed(secrets.resolve("encoder:1")).as_deref(),
+            Some("hackme")
+        );
+        assert_eq!(revealed(secrets.resolve("encoder:2")), None);
+        assert_eq!(app.keychain.delete_calls(), 0);
+        assert_eq!(
+            revealed(app.start().resolve("encoder:1")).as_deref(),
+            Some("hackme-old")
+        );
+    }
+
+    #[test]
+    fn a_password_that_is_stored_replaces_the_remembered_one() {
+        for (state, fallback) in [
+            (KeychainState::Working, None),
+            (KeychainState::Locked, None),
+            (KeychainState::Unavailable, Some(SecretFallback::AskAtStart)),
+            (KeychainState::Unavailable, Some(SecretFallback::LocalFile)),
+        ] {
+            let app = TestApp::new(state);
+            let secrets = app.start();
+            if let Some(fallback) = fallback {
+                secrets.choose_fallback(fallback).unwrap();
+            }
+            secrets.remember("encoder:1", password("hackme-old"));
+
+            secrets.store("encoder:1", password("hackme-new")).unwrap();
+            secrets.forget_refused("encoder:1");
+
+            assert_eq!(
+                revealed(secrets.resolve("encoder:1")).as_deref(),
+                Some("hackme-new"),
+                "{state:?} {fallback:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_forgets_a_remembered_password_only() {
+        let app = TestApp::new(KeychainState::Unavailable);
+        let secrets = app.start();
+        secrets.remember("encoder:1", password("hackme"));
+        secrets
+            .keep_in_memory_only("encoder:2", password("hackme"))
+            .unwrap();
+
+        secrets.forget_refused("encoder:1");
+        secrets.forget_refused("encoder:2");
+
+        assert_eq!(revealed(secrets.resolve("encoder:1")), None);
+        assert_eq!(
+            revealed(secrets.resolve("encoder:2")).as_deref(),
             Some("hackme")
         );
     }

@@ -7,3 +7,5 @@ pub mod encoders;
 pub mod local_output;
 #[cfg(debug_assertions)]
 pub mod slow_sink;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod test_host;

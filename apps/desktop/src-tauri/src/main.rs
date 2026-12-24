@@ -474,6 +474,9 @@ fn store_epoch() -> u32 {
 mod tests {
     use std::sync::mpsc;
 
+    #[cfg(debug_assertions)]
+    use streamline_broadcast::test_host::null_engine;
+
     use super::*;
 
     #[test]
@@ -515,26 +518,17 @@ mod tests {
         assert!(assert_no_alloc::violation_count() > before);
     }
 
-    #[cfg(debug_assertions)]
-    fn null_engine() -> Option<Arc<AudioEngine>> {
-        use streamline_core::toasts::Toasts;
-
-        let store = Arc::new(Store::new(1));
-        audio::start(
-            Ok(Backend::Null),
-            streamline_core::settings::AudioHost::Auto,
-            None,
-            &store,
-            &Arc::new(Toasts::new(Arc::clone(&store))),
-            &Health::new(Arc::clone(&store)),
-        )
-    }
-
     #[test]
     #[cfg(debug_assertions)]
     fn dev_inspect_reads_the_engine_and_breaks_its_device_and_the_stream_sinks() {
-        let slow_sink = SlowSink::default();
-        let hooks = dev_inspect_hooks(null_engine(), slow_sink, dropped_files(), Arc::default());
+        let store = Arc::new(Store::new(1));
+        let audio_engine = null_engine(&store, &Arc::new(Toasts::new(Arc::clone(&store))));
+        let hooks = dev_inspect_hooks(
+            Some(audio_engine),
+            SlowSink::default(),
+            dropped_files(),
+            Arc::default(),
+        );
 
         let stats = hooks.engine_stats.unwrap()();
         let dropped = hooks.drop_device.unwrap()("alsa:hw:0,0");

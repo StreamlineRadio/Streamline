@@ -103,6 +103,8 @@ mod tests {
     use std::sync::Arc;
 
     use secrecy::SecretString;
+    use streamline_broadcast::encoders::Encoders;
+    use streamline_broadcast::test_host::open_toasts;
     use streamline_core::health::Health;
     use streamline_core::onair::OnAir;
     use streamline_core::secrets::{Keychain, KeychainError, Secrets};
@@ -116,8 +118,6 @@ mod tests {
     use tauri::{WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
 
-    use crate::encoders::Encoders;
-    use crate::encoders::tests::open_toasts;
     use crate::ipc::WEBVIEW_ORIGIN;
 
     struct NoKeychain;

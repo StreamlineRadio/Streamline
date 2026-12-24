@@ -5075,7 +5075,6 @@ dependencies = [
  "streamline-library",
  "streamline-media",
  "streamline-plugin-host",
- "streamline-test-servers",
  "sys-locale",
  "tauri",
  "tauri-build",
@@ -5126,7 +5125,10 @@ dependencies = [
  "streamline-core",
  "streamline-db",
  "streamline-encode",
+ "streamline-media",
  "streamline-stream",
+ "streamline-test-servers",
+ "tempfile",
  "tokio",
  "tracing",
 ]

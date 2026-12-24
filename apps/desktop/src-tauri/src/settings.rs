@@ -85,8 +85,7 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::{Value, json};
-    use streamline_audio::backend::Backend;
-    use streamline_core::health::Health;
+    use streamline_broadcast::test_host::null_engine;
     use streamline_core::settings::AudioHost;
     use streamline_core::store::{Store, StoreMessage};
     use streamline_core::toasts::{self, Toasts};
@@ -115,15 +114,8 @@ mod tests {
     fn main_window(dir: &TempDir) -> WebviewWindow<MockRuntime> {
         let store = Arc::new(Store::new(1));
         let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
-        let audio_engine = crate::audio::start(
-            Ok(Backend::Null),
-            AudioHost::Auto,
-            None,
-            &store,
-            &toasts,
-            &Health::new(Arc::clone(&store)),
-        );
-        window_with(dir, audio_engine, toasts)
+        let audio_engine = null_engine(&store, &toasts);
+        window_with(dir, Some(audio_engine), toasts)
     }
 
     fn window_with(

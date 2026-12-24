@@ -1,7 +1,7 @@
 //! The Local Output (OUT-01): the device the engine's out plays on, which in Inc 1 is also the
 //! engine's clock. Its state is the `local-output` instance of `streamline:local-output@1`, which
-//! every Local Output window shows: Inc 1 has one output. The commands here list the devices,
-//! pick one and set the volume.
+//! every Local Output window shows: Inc 1 has one output. The functions here list the devices, pick
+//! one and set the volume.
 
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,10 +19,12 @@ use streamline_core::settings::{Settings, SettingsError};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::{Toast, ToastId, Toasts};
 
+use crate::audio::AudioEngine;
+
 pub const INTERFACE: &str = "streamline:local-output@1";
 pub const INSTANCE: &str = "local-output";
 /// Like the setting that stores it.
-pub const MAX_DEVICE_ID_LENGTH: usize = 256;
+const MAX_DEVICE_ID_LENGTH: usize = 256;
 /// A device that is gone is first looked for this long after, and then twice as long after every
 /// look, up to `LAST_RETRY`.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -423,6 +425,56 @@ impl From<SinkError> for OutputError {
     }
 }
 
+/// The output devices of the audio host in use. The null backend has none. It waits on the host.
+pub fn list_devices(audio_engine: &AudioEngine) -> Result<Vec<OutputDeviceView>, OutputError> {
+    let devices = audio_engine.output_devices().map_err(|err| {
+        tracing::warn!(%err, "the output devices could not be listed");
+        OutputError::Failed {
+            message: err.to_string(),
+        }
+    })?;
+    Ok(devices.into_iter().map(OutputDeviceView::from).collect())
+}
+
+/// Held from opening a picked device until it is stored, so two quick picks are stored in the
+/// order they opened.
+static OUTPUT_PICK: Mutex<()> = Mutex::new(());
+
+/// Plays the output on the device with this id, from `list_devices`, and makes it the clock.
+/// The next start opens it again. When it doesn't open, the output stays as it was. It waits on
+/// the audio host.
+pub fn pick_device(
+    audio_engine: &AudioEngine,
+    settings: &Settings,
+    device_id: &str,
+) -> Result<(), OutputError> {
+    if device_id.is_empty() || device_id.chars().count() > MAX_DEVICE_ID_LENGTH {
+        return Err(OutputError::Invalid {
+            message: format!("a device id has 1 to {MAX_DEVICE_ID_LENGTH} characters"),
+        });
+    }
+    let _pick = OUTPUT_PICK.lock().unwrap_or_else(PoisonError::into_inner);
+    audio_engine.select_output(device_id).map_err(|err| {
+        tracing::warn!(%err, device = device_id, "the picked output device did not open");
+        OutputError::from(err)
+    })?;
+    settings
+        .set_output_device(device_id)
+        .map_err(|err| OutputError::NotSaved {
+            message: err.to_string(),
+        })
+}
+
+/// Linear gain, from 0 to 1. Only the device gets it: the encoders don't.
+pub fn set_volume(audio_engine: &AudioEngine, volume: f64) -> Result<(), OutputError> {
+    if !(0.0..=1.0).contains(&volume) {
+        return Err(OutputError::Invalid {
+            message: "the volume is from 0 to 1".to_owned(),
+        });
+    }
+    audio_engine.set_output_volume(volume as f32)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::mpsc;
@@ -430,23 +482,17 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::Value;
-    use streamline_audio::backend::Backend;
     use streamline_audio::clock::EngineClock;
     use streamline_audio::engine::Clock;
-    use streamline_core::health::Health;
     use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
-    use streamline_core::settings::AudioHost;
     use streamline_core::store::{StoreEntry, StoreMessage};
     use streamline_core::toasts;
     use streamline_db::Writer;
-    use tauri::ipc::{CallbackFn, InvokeBody};
-    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
-    use tauri::webview::InvokeRequest;
-    use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
+    use tokio::runtime::Runtime;
 
     use super::*;
-    use crate::ipc::WEBVIEW_ORIGIN;
+    use crate::test_host::{null_engine, snapshot_entry};
 
     const FRAMES: u32 = 256;
 
@@ -837,8 +883,8 @@ pub(crate) mod tests {
     #[test]
     fn the_warning_has_its_text_in_every_language() {
         for messages in [
-            include_str!("../../ui/messages/en.json"),
-            include_str!("../../ui/messages/nl.json"),
+            include_str!("../../../apps/desktop/ui/messages/en.json"),
+            include_str!("../../../apps/desktop/ui/messages/nl.json"),
         ] {
             let messages: Value = serde_json::from_str(messages).unwrap();
             let message = messages["output_device_missing"].as_str().unwrap();
@@ -864,13 +910,65 @@ pub(crate) mod tests {
         );
     }
 
+    /// An engine on the null backend, and the settings that keep its volume.
+    struct App {
+        audio_engine: Arc<AudioEngine>,
+        store: Arc<Store>,
+        db_writer: Arc<Writer>,
+        settings: Arc<Settings>,
+        lifecycle: Lifecycle,
+        runtime: Runtime,
+        _dir: TempDir,
+    }
+
+    fn null_engine_app() -> App {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streamline.db");
+        let store = Arc::new(Store::new(1));
+        let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+        let db_writer = Arc::new(Writer::spawn(streamline_db::open(&path).unwrap()));
+        let settings = Settings::open(
+            Arc::clone(&store),
+            Arc::clone(&db_writer),
+            streamline_db::open(&path).unwrap(),
+        );
+        App {
+            audio_engine: null_engine(&store, &toasts),
+            store,
+            db_writer,
+            settings: Arc::new(settings.unwrap()),
+            lifecycle: Lifecycle::new(),
+            runtime: Runtime::new().unwrap(),
+            _dir: dir,
+        }
+    }
+
+    impl App {
+        fn audio_engine(&self) -> Arc<AudioEngine> {
+            Arc::clone(&self.audio_engine)
+        }
+
+        fn follow_output(&self) {
+            crate::audio::follow_output(
+                &self.lifecycle,
+                &self.audio_engine,
+                Arc::clone(&self.settings),
+                self.runtime.handle(),
+            );
+        }
+
+        fn state(&self) -> Value {
+            snapshot_entry(&self.store, INSTANCE, INTERFACE)
+        }
+    }
+
     #[test]
     fn the_output_starts_at_the_stored_volume_and_a_new_one_is_stored_once_it_stays_put() {
         let app = null_engine_app();
         app.settings.set_output_volume(0.25).unwrap();
         let audio_engine = app.audio_engine();
 
-        crate::audio::follow_output(&app.lifecycle, &audio_engine, Arc::clone(&app.settings));
+        app.follow_output();
         let restored = app.state()["volume"].clone();
         audio_engine.set_output_volume(0.5).unwrap();
 
@@ -884,7 +982,7 @@ pub(crate) mod tests {
     fn a_volume_that_a_full_writer_queue_refused_is_stored_at_a_later_look() {
         let app = null_engine_app();
         let audio_engine = app.audio_engine();
-        crate::audio::follow_output(&app.lifecycle, &audio_engine, Arc::clone(&app.settings));
+        app.follow_output();
         let stalled_writer = stall_writer(&app.db_writer);
         let refused_writes = app.db_writer.refused_writes();
 
@@ -908,7 +1006,7 @@ pub(crate) mod tests {
                 let audio_engine = Arc::clone(&audio_engine);
                 move || audio_engine.stop()
             });
-        crate::audio::follow_output(&app.lifecycle, &audio_engine, Arc::clone(&app.settings));
+        app.follow_output();
 
         audio_engine.set_output_volume(0.3).unwrap();
         app.lifecycle.shutdown();
@@ -920,7 +1018,7 @@ pub(crate) mod tests {
     fn storing_the_volume_at_quit_does_not_wait_for_a_device_that_opens() {
         let app = null_engine_app();
         let audio_engine = app.audio_engine();
-        crate::audio::follow_output(&app.lifecycle, &audio_engine, Arc::clone(&app.settings));
+        app.follow_output();
         let opening = audio_engine.hold_output();
 
         audio_engine.set_output_volume(0.3).unwrap();
@@ -934,7 +1032,7 @@ pub(crate) mod tests {
     fn storing_the_volume_at_quit_waits_for_room_in_a_full_writer_queue() {
         let app = null_engine_app();
         let audio_engine = app.audio_engine();
-        crate::audio::follow_output(&app.lifecycle, &audio_engine, Arc::clone(&app.settings));
+        app.follow_output();
         audio_engine.set_output_volume(0.3).unwrap();
         audio_engine.stop();
         let stalled_writer = stall_writer(&app.db_writer);
@@ -1009,214 +1107,5 @@ pub(crate) mod tests {
         wait_for_start.recv().unwrap();
         while db_writer.write(|_| Ok(())).is_ok() {}
         release
-    }
-
-    struct App {
-        _dir: TempDir,
-        store: Arc<Store>,
-        db_writer: Arc<Writer>,
-        settings: Arc<Settings>,
-        lifecycle: Lifecycle,
-        window: WebviewWindow<MockRuntime>,
-    }
-
-    fn app_with(
-        audio_engine: impl FnOnce(&Arc<Store>, &Arc<Toasts>) -> Option<Arc<AudioEngine>>,
-    ) -> App {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("streamline.db");
-        let store = Arc::new(Store::new(1));
-        let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
-        let db_writer = Arc::new(Writer::spawn(streamline_db::open(&path).unwrap()));
-        let settings = Arc::new(
-            Settings::open(
-                Arc::clone(&store),
-                Arc::clone(&db_writer),
-                streamline_db::open(&path).unwrap(),
-            )
-            .unwrap(),
-        );
-        let app = mock_builder()
-            .manage(audio_engine(&store, &toasts))
-            .manage(Arc::clone(&settings))
-            .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
-            .build(mock_context(tauri::test::noop_assets()))
-            .expect("mock app builds");
-        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
-            .build()
-            .expect("mock webview builds");
-        App {
-            _dir: dir,
-            store,
-            db_writer,
-            settings,
-            lifecycle: Lifecycle::new(),
-            window,
-        }
-    }
-
-    fn null_engine_app() -> App {
-        app_with(|store, toasts| {
-            crate::audio::start(
-                Ok(Backend::Null),
-                AudioHost::Auto,
-                None,
-                store,
-                toasts,
-                &Health::new(Arc::clone(store)),
-            )
-        })
-    }
-
-    /// The reply as the webview gets it, success or error.
-    fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, args: Value) -> Value {
-        let reply = get_ipc_response(
-            window,
-            InvokeRequest {
-                cmd: command.into(),
-                callback: CallbackFn(0),
-                error: CallbackFn(1),
-                url: WEBVIEW_ORIGIN.parse().expect("valid url"),
-                body: InvokeBody::Json(args),
-                headers: Default::default(),
-                invoke_key: INVOKE_KEY.to_string(),
-            },
-        );
-        match reply {
-            Ok(body) => body.deserialize().expect("a JSON reply"),
-            Err(err) => err,
-        }
-    }
-
-    impl App {
-        fn audio_engine(&self) -> Arc<AudioEngine> {
-            self.window
-                .state::<Option<Arc<AudioEngine>>>()
-                .inner()
-                .clone()
-                .unwrap()
-        }
-
-        fn state(&self) -> Value {
-            let messages = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap()
-                .block_on(self.store.subscribe(1).messages());
-            match messages.into_iter().next() {
-                Some(StoreMessage::Snapshot { entries, .. }) => output_state(&entries),
-                other => panic!("expected a snapshot, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn the_null_backend_lists_no_devices_and_opens_none() {
-        let app = null_engine_app();
-
-        let devices = invoke(&app.window, "output_devices", json!({}));
-        let picked = invoke(
-            &app.window,
-            "output_select",
-            json!({"deviceId": "pipewire:headphones"}),
-        );
-
-        assert_eq!(devices, json!([]));
-        assert_eq!(
-            picked,
-            json!({"kind": "failed", "message": "the null backend has no output devices"})
-        );
-        assert_eq!(app.state()["status"], "none");
-        assert_eq!(app.settings.audio_output_device().unwrap(), None);
-    }
-
-    #[test]
-    fn without_an_engine_every_command_says_so() {
-        let app = app_with(|_, _| None);
-
-        for (command, args) in [
-            ("output_devices", json!({})),
-            ("output_select", json!({"deviceId": "pipewire:headphones"})),
-            ("output_set_volume", json!({"volume": 0.5})),
-        ] {
-            assert_eq!(
-                invoke(&app.window, command, args),
-                json!({"kind": "noEngine"}),
-                "{command}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_device_id_that_is_empty_or_too_long_is_refused_before_the_host_is_asked() {
-        let app = null_engine_app();
-
-        for device_id in [String::new(), "x".repeat(257)] {
-            let refused = invoke(&app.window, "output_select", json!({"deviceId": device_id}));
-            assert_eq!(refused["kind"], "invalid", "{refused}");
-        }
-    }
-
-    #[test]
-    fn the_webview_sets_the_volume_and_the_store_shows_it() {
-        let app = null_engine_app();
-
-        let set = invoke(&app.window, "output_set_volume", json!({"volume": 0.5}));
-
-        assert_eq!(set, Value::Null);
-        assert_eq!(app.state()["volume"], 0.5);
-    }
-
-    #[test]
-    fn a_volume_outside_0_to_1_is_refused_and_changes_nothing() {
-        let app = null_engine_app();
-
-        for volume in [json!(-0.1), json!(1.5)] {
-            let refused = invoke(&app.window, "output_set_volume", json!({"volume": volume}));
-            assert_eq!(refused["kind"], "invalid", "{refused}");
-        }
-        assert_eq!(app.state()["volume"], 1.0);
-    }
-
-    /// Opens the default device of the host, at a volume of 0.
-    #[test]
-    #[ignore = "needs an audio device: run with --ignored"]
-    fn real_device_a_picked_device_plays_and_is_stored_for_the_next_start() {
-        let app = app_with(|store, toasts| {
-            crate::audio::start(
-                Ok(Backend::Device),
-                AudioHost::Auto,
-                None,
-                store,
-                toasts,
-                &Health::new(Arc::clone(store)),
-            )
-        });
-        assert_eq!(
-            invoke(&app.window, "output_set_volume", json!({"volume": 0.0})),
-            Value::Null
-        );
-        let devices = invoke(&app.window, "output_devices", json!({}));
-        let default = devices
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|device| device["isDefault"] == true)
-            .expect("a default device")
-            .clone();
-
-        let picked = invoke(
-            &app.window,
-            "output_select",
-            json!({"deviceId": default["id"]}),
-        );
-
-        assert_eq!(picked, Value::Null);
-        assert_eq!(app.state()["status"], "open");
-        assert_eq!(app.state()["deviceId"], default["id"]);
-        assert_eq!(app.state()["deviceName"], default["name"]);
-        assert_eq!(
-            app.settings.audio_output_device().unwrap().as_deref(),
-            default["id"].as_str()
-        );
     }
 }

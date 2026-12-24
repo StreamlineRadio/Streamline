@@ -686,12 +686,12 @@ impl AudioEngine {
         self.lock()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn host(&self) -> Option<AudioHost> {
         self.lock().as_ref().map(|parts| parts.host)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn tap_ids(&self) -> Vec<u64> {
         self.lock()
             .as_ref()
@@ -869,8 +869,8 @@ mod tests {
 
     fn messages(language: &str) -> Value {
         let messages = match language {
-            "en" => include_str!("../../ui/messages/en.json"),
-            "nl" => include_str!("../../ui/messages/nl.json"),
+            "en" => include_str!("../../../apps/desktop/ui/messages/en.json"),
+            "nl" => include_str!("../../../apps/desktop/ui/messages/nl.json"),
             _ => unreachable!(),
         };
         serde_json::from_str(messages).unwrap()

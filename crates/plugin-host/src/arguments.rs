@@ -4,6 +4,9 @@ use wasmtime::component::{Type, Val};
 /// the memory of the module, and gives up on the instance when it doesn't fit.
 ///
 /// Interfaces between modules have plain data only (ADR 0002), so a handle never fits.
+///
+/// This looks through the whole type for every value. The commands of modules are checked by their
+/// [`Signature`](crate::payload::Signature), which doesn't.
 pub(crate) fn fits(ty: &Type, value: &Val) -> bool {
     match (ty, value) {
         (Type::Bool, Val::Bool(_))

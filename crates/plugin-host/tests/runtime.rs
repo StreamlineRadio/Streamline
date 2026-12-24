@@ -108,7 +108,7 @@ impl Host {
     }
 
     fn instance(&self) -> Instance {
-        within_time(self.runtime.instantiate(&self.logic)).unwrap()
+        within_time(self.runtime.instantiate(&self.logic, "a")).unwrap()
     }
 }
 
@@ -346,7 +346,7 @@ fn what_a_module_says_in_a_crash_is_short_and_on_one_line() {
             (export "test:module/commands@1.0.0" (instance $commands)))"#
     );
     let logic = load_text(&runtime, &text).unwrap();
-    let instance = within_time(runtime.instantiate(&logic)).unwrap();
+    let instance = within_time(runtime.instantiate(&logic, "a")).unwrap();
 
     trap_text(run(&instance, "crash", vec![]));
 
@@ -537,7 +537,7 @@ fn quitting_ends_every_call() {
     }
     assert!(!idle.is_available());
     assert_eq!(count(&idle), Err(CallError::Unavailable));
-    let too_late = within_time(runtime.instantiate(&host.logic));
+    let too_late = within_time(runtime.instantiate(&host.logic, "a"));
     assert_eq!(too_late.err(), Some(CallError::Unavailable));
     returns_within(WAIT, move || runtime.shutdown());
 }
@@ -636,7 +636,7 @@ fn a_module_that_takes_long_to_compile_only_holds_up_other_loads() {
     };
 
     assert_eq!(count(&instance), Ok(1));
-    assert!(within_time(runtime.instantiate(&host.logic)).is_ok());
+    assert!(within_time(runtime.instantiate(&host.logic, "a")).is_ok());
     let early = has_loaded.recv_timeout(Duration::from_millis(100));
     drop(hold);
 
@@ -781,7 +781,7 @@ fn a_host_function_that_fails_or_panics_ends_only_its_caller() {
         })
     };
     let logic = load(&runtime, WASM, host_functions).unwrap();
-    let instance = || within_time(runtime.instantiate(&logic)).unwrap();
+    let instance = || within_time(runtime.instantiate(&logic, "a")).unwrap();
     let (fails, panics, other) = (instance(), instance(), instance());
 
     let problem = trap_text(run(&fails, "who-am-i", vec![]));
@@ -822,7 +822,7 @@ fn a_host_function_that_waits_is_dropped_with_its_instance() {
         gate.func_wrap("who-am-i", |_, ()| Ok((String::new(),)))
     })
     .unwrap();
-    let instance = within_time(runtime.instantiate(&logic)).unwrap();
+    let instance = within_time(runtime.instantiate(&logic, "a")).unwrap();
     let waiting = instance.call(COMMANDS, "wait", vec![]);
     has_entered.recv_timeout(WAIT).unwrap();
     assert!(!dropped.load(Ordering::SeqCst));
@@ -963,7 +963,7 @@ fn a_module_that_hangs_or_wants_too_much_as_it_starts_doesnt_start() {
     });
     let start = |text: &str| {
         let logic = load_text(&runtime, text).unwrap();
-        match within_time(runtime.instantiate(&logic)) {
+        match within_time(runtime.instantiate(&logic, "a")) {
             Err(CallError::Crashed(crash)) => crash,
             Err(other) => panic!("{other}"),
             Ok(_) => panic!("it starts"),
@@ -1025,7 +1025,7 @@ fn an_answer_that_is_far_bigger_than_the_module_is_refused() {
             (export "test:module/commands@1.0.0" (instance $commands)))"#,
     )
     .unwrap();
-    let instance = within_time(runtime.instantiate(&logic)).unwrap();
+    let instance = within_time(runtime.instantiate(&logic, "a")).unwrap();
 
     let problem = trap_text(run(&instance, "answer", vec![]));
 

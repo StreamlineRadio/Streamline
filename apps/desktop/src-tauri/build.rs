@@ -53,6 +53,7 @@ const APP_COMMANDS: &[&str] = &[
     "library_locate",
     "library_delete_from_device",
     "library_copy",
+    "module_rpc",
     "open_url",
     "open_help_link",
     "reveal_path",

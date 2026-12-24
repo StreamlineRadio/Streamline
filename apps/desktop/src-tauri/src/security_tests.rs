@@ -2,12 +2,15 @@
 //! `tauri.conf.json`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use streamline_core::store::Store;
+use streamline_plugin_host::Modules;
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::utils::config::{Config, Csp, CspDirectiveSources};
 use tauri::webview::InvokeRequest;
-use tauri::{App, Context, WebviewWindowBuilder};
+use tauri::{App, Context, Manager, WebviewWindowBuilder};
 
 fn app() -> App<MockRuntime> {
     mock_builder()
@@ -28,8 +31,17 @@ fn invoke_from_url(
     url: &str,
     command: &str,
 ) -> Result<InvokeResponseBody, serde_json::Value> {
-    let app = app();
-    let webview = WebviewWindowBuilder::new(&app, window_label, Default::default())
+    invoke_in(&app(), window_label, url, command, InvokeBody::default())
+}
+
+fn invoke_in(
+    app: &App<MockRuntime>,
+    window_label: &str,
+    url: &str,
+    command: &str,
+    body: InvokeBody,
+) -> Result<InvokeResponseBody, serde_json::Value> {
+    let webview = WebviewWindowBuilder::new(app, window_label, Default::default())
         .build()
         .expect("mock webview builds");
     get_ipc_response(
@@ -39,7 +51,7 @@ fn invoke_from_url(
             callback: CallbackFn(0),
             error: CallbackFn(1),
             url: url.parse().expect("valid url"),
-            body: InvokeBody::default(),
+            body,
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
         },
@@ -263,6 +275,41 @@ fn only_the_main_window_answers_dialogs() {
     for command in ["dialog_answer", "dialog_shown"] {
         let denied = invoke_from("module-deck-1", command).expect_err(command);
         assert!(denied.to_string().contains("not allowed"), "{denied}");
+    }
+}
+
+/// What a command from the UI of `sender_id` comes to, in an app without modules.
+fn module_rpc_from(window_label: &str, sender_id: &str) -> serde_json::Value {
+    let app = app();
+    app.manage(Arc::new(Modules::new(Arc::new(Store::new(1)), [])));
+    let body = serde_json::json!({
+        "senderId": sender_id,
+        "instanceId": "deck-2",
+        "interface": "test:notes@1",
+        "method": "count",
+        "payload": {},
+    });
+    let origin = crate::ipc::WEBVIEW_ORIGIN;
+    invoke_in(&app, window_label, origin, "module_rpc", body.into())
+        .expect_err("no module is running")
+}
+
+#[test]
+fn popout_window_sends_commands_only_for_its_own_instance() {
+    let own = module_rpc_from("module-deck-1", "deck-1");
+    assert_eq!(own["kind"], "unavailable", "{own}");
+
+    for other in ["deck-2", "module-deck-1", ""] {
+        let denied = module_rpc_from("module-deck-1", other);
+        assert_eq!(denied["kind"], "denied", "{denied}");
+    }
+}
+
+#[test]
+fn main_window_sends_commands_for_every_instance_in_it() {
+    for sender_id in ["deck-1", "deck-2"] {
+        let answer = module_rpc_from("main", sender_id);
+        assert_eq!(answer["kind"], "unavailable", "{answer}");
     }
 }
 

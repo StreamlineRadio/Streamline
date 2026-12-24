@@ -1,7 +1,9 @@
 //! The logic of a module, compiled and connected to what the host gives it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use streamline_core::store::Subscription;
 use streamline_plugin_api::ModuleId;
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, InstancePre, Linker, ResourceType};
@@ -36,6 +38,9 @@ pub enum LoadError {
     /// It is for a newer version of the app, or it asks for something that its manifest doesn't.
     #[error("the module needs something that it doesn't get: {0}")]
     Unsatisfied(String),
+    /// It doesn't have the commands of an interface that its manifest `implements`.
+    #[error("the module doesn't implement {0}")]
+    NotImplemented(String),
     /// The app quits.
     #[error("the modules are being stopped")]
     Stopped,
@@ -44,14 +49,32 @@ pub enum LoadError {
 /// What the host keeps for an instance. A host function gets it with every call.
 pub struct InstanceState {
     pub(crate) module: ModuleId,
+    pub(crate) key: InstanceKey,
     pub(crate) limits: StoreLimits,
     pub(crate) time: Arc<ThreadTime>,
+    /// What it follows of the state of modules.
+    pub(crate) subscription: Option<Subscription>,
+    /// The bytes of each field that it published, by the interface and the field.
+    pub(crate) published: HashMap<(String, String), usize>,
+}
+
+/// Which instance it is. The host gives the id, and an instance that comes back later gets the
+/// same one. The number is never used again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstanceKey {
+    pub(crate) id: String,
+    pub(crate) number: u64,
 }
 
 impl InstanceState {
     /// The module that calls. A host function takes the id from here and never from the module.
     pub fn module(&self) -> &ModuleId {
         &self.module
+    }
+
+    /// The instance that calls.
+    pub fn instance_id(&self) -> &str {
+        &self.key.id
     }
 }
 
@@ -60,7 +83,7 @@ impl Logic {
         engine: &Engine,
         module: ModuleId,
         wasm: &[u8],
-        host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()>,
+        host_functions: impl FnOnce(&mut Linker<InstanceState>, &Component) -> wasmtime::Result<()>,
     ) -> Result<Self, LoadError> {
         if wasm.len() > MAX_LOGIC_BYTES {
             return Err(LoadError::TooLarge);
@@ -69,7 +92,7 @@ impl Logic {
         let component = Component::from_binary(engine, wasm)
             .map_err(|err| LoadError::Compile(one_line(format_args!("{err:#}"))))?;
         let mut linker = Linker::new(engine);
-        let component = host_functions(&mut linker)
+        let component = host_functions(&mut linker, &component)
             .and_then(|()| refuse_wasi_calls(&mut linker, &component))
             .and_then(|()| linker.instantiate_pre(&component))
             .map_err(|err| LoadError::Unsatisfied(one_line(format_args!("{err:#}"))))?;

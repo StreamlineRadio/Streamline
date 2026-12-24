@@ -11,6 +11,7 @@ mod capability;
 mod interface;
 mod manifest;
 mod module_id;
+mod schema;
 mod text;
 
 use semver::Version;
@@ -22,6 +23,7 @@ pub use manifest::{
     WindowUi,
 };
 pub use module_id::{InvalidModuleId, ModuleId, is_windows_device};
+pub use schema::{Field, FieldType, InterfaceSchema};
 pub use text::Text;
 
 /// The version of the host API. A manifest says with `hostApi` which versions its module works

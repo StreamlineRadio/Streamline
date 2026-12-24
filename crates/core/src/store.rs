@@ -1,4 +1,4 @@
-//! The state store (v1): in-memory state the host owns, never persisted.
+//! The state store: in-memory state the host owns, never persisted.
 //!
 //! Each `(instance, interface)` entry holds the fields of that interface's schema. Publishing is
 //! validated against the schema, then `seq` is bumped, then the change is fanned out. A
@@ -6,16 +6,20 @@
 //! order. Live fields (positions, levels) skip that stream: a subscriber only sees their latest
 //! value, at most 30 times a second.
 //!
+//! A subscriber may be limited to some of the entries. Of the others it doesn't even see a gap,
+//! because it gets a `seq` of its own that counts only what it sees.
+//!
 //! Real-time threads never publish. The meter fan-out thread and the tokio tasks do.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
 use specta::Type;
 use specta_typescript::Unknown;
+pub use streamline_plugin_api::{FieldType, InterfaceSchema};
 use tokio::sync::Notify;
 
 /// Live values reach a subscriber at most once per interval: 30 Hz at most.
@@ -24,43 +28,9 @@ pub const LIVE_INTERVAL: Duration = Duration::from_millis(34);
 /// Messages a subscriber may fall behind by before it gets a fresh snapshot instead.
 pub const QUEUE_CAPACITY: usize = 256;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FieldType {
-    Bool,
-    Number,
-    String,
-    /// Any JSON value: lists, objects.
-    Json,
-}
-
-/// The fields and events of one interface, like `streamline:deck@1`. Every field may be null.
-#[derive(Debug, Clone, Default)]
-pub struct InterfaceSchema {
-    fields: BTreeMap<&'static str, (FieldType, bool)>,
-    events: BTreeSet<&'static str>,
-}
-
-impl InterfaceSchema {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn field(mut self, name: &'static str, field_type: FieldType) -> Self {
-        self.fields.insert(name, (field_type, false));
-        self
-    }
-
-    /// Only the latest value counts, so it skips the sequenced stream.
-    pub fn live_field(mut self, name: &'static str, field_type: FieldType) -> Self {
-        self.fields.insert(name, (field_type, true));
-        self
-    }
-
-    pub fn event(mut self, name: &'static str) -> Self {
-        self.events.insert(name);
-        self
-    }
-}
+/// How long those messages may be together, in bytes of JSON. A snapshot doesn't count, and one
+/// message that is longer by itself still gets through.
+pub const QUEUE_BYTES: usize = 4 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishError {
@@ -126,8 +96,27 @@ pub enum StoreMessage {
     },
 }
 
-#[cfg(test)]
 impl StoreMessage {
+    /// The same message as the next one of another stream.
+    fn numbered(mut self, number: u32) -> Self {
+        let (Self::Snapshot { seq, .. }
+        | Self::Patch { seq, .. }
+        | Self::Removed { seq, .. }
+        | Self::Event { seq, .. }) = &mut self;
+        *seq = number;
+        self
+    }
+
+    /// About how long the values in it are.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Snapshot { .. } | Self::Removed { .. } => 0,
+            Self::Patch { changes, .. } => changes.values().map(bytes).sum(),
+            Self::Event { payload, .. } => bytes(payload),
+        }
+    }
+
+    #[cfg(test)]
     fn position(&self) -> (u32, u32) {
         match self {
             Self::Snapshot { epoch, seq, .. }
@@ -148,7 +137,23 @@ pub struct LiveValue {
     pub value: Value,
 }
 
+/// About how long a value is as JSON. In memory it can take 8 times as much.
+fn bytes(value: &Value) -> usize {
+    4 + match value {
+        Value::String(text) => text.len(),
+        Value::Array(values) => values.iter().map(bytes).sum(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| name.len() + bytes(value))
+            .sum(),
+        _ => 0,
+    }
+}
+
 type EntryKey = (String, String);
+
+/// Whether a subscriber sees the entry of this instance and interface.
+type Sees = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 pub struct Store {
     epoch: u32,
@@ -192,20 +197,20 @@ impl Store {
         let mut sequenced = Map::new();
         let mut live = Vec::new();
         for (field, value) in changes {
-            let Some(&(field_type, is_live)) = schema.fields.get(field.as_str()) else {
+            let Some(known) = schema.field_named(&field) else {
                 return Err(PublishError::UnknownField {
                     interface: interface.to_owned(),
                     field,
                 });
             };
-            if !field_type.accepts(&value) {
+            if !accepts(known.field_type, &value) {
                 return Err(PublishError::WrongType {
                     interface: interface.to_owned(),
                     field,
-                    expected: field_type,
+                    expected: known.field_type,
                 });
             }
-            if is_live {
+            if known.live {
                 live.push((field, value));
             } else {
                 sequenced.insert(field, value);
@@ -218,7 +223,7 @@ impl Store {
         entry.extend(live.iter().cloned());
         entry.extend(sequenced.clone());
         if !live.is_empty() {
-            for queue in inner.subscribers() {
+            for queue in inner.subscribers_of(instance, interface) {
                 let mut pending = queue.lock();
                 for (field, value) in &live {
                     pending.live.insert(
@@ -229,15 +234,13 @@ impl Store {
             }
         }
         if created || !sequenced.is_empty() {
-            inner.seq = inner.seq.wrapping_add(1);
-            let message = StoreMessage::Patch {
+            inner.fan_out(self.epoch, instance, interface, |seq| StoreMessage::Patch {
                 epoch: self.epoch,
-                seq: inner.seq,
+                seq,
                 instance: instance.to_owned(),
                 interface: interface.to_owned(),
                 changes: sequenced,
-            };
-            inner.fan_out(self.epoch, message);
+            });
         }
         Ok(())
     }
@@ -255,22 +258,20 @@ impl Store {
             .schemas
             .get(interface)
             .ok_or_else(|| PublishError::UnknownInterface(interface.to_owned()))?;
-        if !schema.events.contains(event) {
+        if !schema.has_event(event) {
             return Err(PublishError::UnknownEvent {
                 interface: interface.to_owned(),
                 event: event.to_owned(),
             });
         }
-        inner.seq = inner.seq.wrapping_add(1);
-        let message = StoreMessage::Event {
+        inner.fan_out(self.epoch, instance, interface, |seq| StoreMessage::Event {
             epoch: self.epoch,
-            seq: inner.seq,
+            seq,
             instance: instance.to_owned(),
             interface: interface.to_owned(),
             event: event.to_owned(),
             payload,
-        };
-        inner.fan_out(self.epoch, message);
+        });
         Ok(())
     }
 
@@ -280,7 +281,7 @@ impl Store {
         if inner.entries.remove(&key).is_none() {
             return;
         }
-        for queue in inner.subscribers() {
+        for queue in inner.subscribers_of(instance, interface) {
             queue
                 .lock()
                 .live
@@ -288,30 +289,68 @@ impl Store {
                     live_instance != instance || live_interface != interface
                 });
         }
-        inner.seq = inner.seq.wrapping_add(1);
-        let message = StoreMessage::Removed {
-            epoch: self.epoch,
-            seq: inner.seq,
-            instance: key.0,
-            interface: key.1,
-        };
-        inner.fan_out(self.epoch, message);
+        inner.fan_out(self.epoch, instance, interface, |seq| {
+            StoreMessage::Removed {
+                epoch: self.epoch,
+                seq,
+                instance: key.0,
+                interface: key.1,
+            }
+        });
     }
 
-    /// The subscription starts with a snapshot. Once it falls `queue_capacity` messages
-    /// behind, its queue is replaced with a fresh snapshot.
+    /// The instance and the interface of every entry that `sees` says yes to.
+    pub fn list(&self, sees: impl Fn(&str, &str) -> bool) -> Vec<(String, String)> {
+        self.lock()
+            .entries
+            .keys()
+            .filter(|(instance, interface)| sees(instance, interface))
+            .cloned()
+            .collect()
+    }
+
+    /// The subscription starts with a snapshot. Once it falls `queue_capacity` messages or
+    /// [`QUEUE_BYTES`] behind, its queue is replaced with a fresh snapshot.
     pub fn subscribe(&self, queue_capacity: usize) -> Subscription {
+        self.subscribe_to(queue_capacity, |_, _| true)
+    }
+
+    /// A subscription to the entries that `sees` says yes to, given an instance and an
+    /// interface. It is asked for every change, while the store is locked, so it can't use the
+    /// store and has to be quick.
+    pub fn subscribe_to(
+        &self,
+        queue_capacity: usize,
+        sees: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> Subscription {
         let mut inner = self.lock();
+        let sees: Sees = Box::new(sees);
         let queue = Arc::new(SubscriberQueue {
             pending: Mutex::new(SubscriberState {
-                messages: VecDeque::from([inner.snapshot(self.epoch)]),
+                seq: inner.seq,
+                messages: VecDeque::from([inner.snapshot(self.epoch, inner.seq, &sees)]),
+                message_bytes: 0,
                 live: BTreeMap::new(),
             }),
             messages_ready: Notify::new(),
             capacity: queue_capacity,
+            sees,
         });
         inner.subscribers.push(Arc::downgrade(&queue));
         Subscription { queue }
+    }
+
+    /// Has a subscription start over with a snapshot, because its `sees` gives other answers now.
+    /// What waited for it is gone.
+    pub fn start_over(&self, subscription: &SubscriptionHandle) {
+        if let Some(queue) = subscription.0.upgrade() {
+            let inner = self.lock();
+            let mut pending = queue.lock();
+            let snapshot = inner.snapshot(self.epoch, pending.seq, &queue.sees);
+            pending.start_over(snapshot);
+            drop(pending);
+            queue.messages_ready.notify_one();
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, StoreInner> {
@@ -320,13 +359,14 @@ impl Store {
 }
 
 impl StoreInner {
-    fn snapshot(&self, epoch: u32) -> StoreMessage {
+    fn snapshot(&self, epoch: u32, seq: u32, sees: &Sees) -> StoreMessage {
         StoreMessage::Snapshot {
             epoch,
-            seq: self.seq,
+            seq,
             entries: self
                 .entries
                 .iter()
+                .filter(|((instance, interface), _)| sees(instance, interface))
                 .map(|((instance, interface), state)| StoreEntry {
                     instance: instance.clone(),
                     interface: interface.clone(),
@@ -336,22 +376,37 @@ impl StoreInner {
         }
     }
 
-    /// Forgets dropped subscriptions and returns the live ones.
-    fn subscribers(&mut self) -> Vec<Arc<SubscriberQueue>> {
+    /// Forgets dropped subscriptions, and returns the others that see the entry.
+    fn subscribers_of(&mut self, instance: &str, interface: &str) -> Vec<Arc<SubscriberQueue>> {
         self.subscribers.retain(|queue| queue.strong_count() > 0);
-        self.subscribers.iter().filter_map(Weak::upgrade).collect()
+        self.subscribers
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|queue| (queue.sees)(instance, interface))
+            .collect()
     }
 
-    fn fan_out(&mut self, epoch: u32, message: StoreMessage) {
-        let mut resync = None;
-        for queue in self.subscribers() {
+    fn fan_out(
+        &mut self,
+        epoch: u32,
+        instance: &str,
+        interface: &str,
+        message: impl FnOnce(u32) -> StoreMessage,
+    ) {
+        self.seq = self.seq.wrapping_add(1);
+        let message = message(self.seq);
+        let message_bytes = message.bytes();
+        for queue in self.subscribers_of(instance, interface) {
             let mut pending = queue.lock();
-            if pending.messages.len() >= queue.capacity {
-                pending.messages.clear();
-                let snapshot = resync.get_or_insert_with(|| self.snapshot(epoch));
-                pending.messages.push_back(snapshot.clone());
+            pending.seq = pending.seq.wrapping_add(1);
+            let seq = pending.seq;
+            pending.message_bytes += message_bytes;
+            let is_full =
+                pending.messages.len() >= queue.capacity || pending.message_bytes > QUEUE_BYTES;
+            if is_full && !pending.messages.is_empty() {
+                pending.start_over(self.snapshot(epoch, seq, &queue.sees));
             } else {
-                pending.messages.push_back(message.clone());
+                pending.messages.push_back(message.clone().numbered(seq));
             }
             drop(pending);
             queue.messages_ready.notify_one();
@@ -359,23 +414,22 @@ impl StoreInner {
     }
 }
 
-impl FieldType {
-    fn accepts(self, value: &Value) -> bool {
-        matches!(
-            (self, value),
-            (_, Value::Null)
-                | (Self::Json, _)
-                | (Self::Bool, Value::Bool(_))
-                | (Self::Number, Value::Number(_))
-                | (Self::String, Value::String(_))
-        )
-    }
+fn accepts(field_type: FieldType, value: &Value) -> bool {
+    matches!(
+        (field_type, value),
+        (_, Value::Null)
+            | (FieldType::Json, _)
+            | (FieldType::Bool, Value::Bool(_))
+            | (FieldType::Number, Value::Number(_))
+            | (FieldType::String, Value::String(_))
+    )
 }
 
 struct SubscriberQueue {
     pending: Mutex<SubscriberState>,
     messages_ready: Notify,
     capacity: usize,
+    sees: Sees,
 }
 
 impl SubscriberQueue {
@@ -384,10 +438,45 @@ impl SubscriberQueue {
     }
 }
 
-#[derive(Default)]
 struct SubscriberState {
+    /// Of the last message it got.
+    seq: u32,
     messages: VecDeque<StoreMessage>,
+    message_bytes: usize,
     live: BTreeMap<(String, String, String), Value>,
+}
+
+impl SubscriberState {
+    fn take_messages(&mut self) -> Vec<StoreMessage> {
+        self.message_bytes = 0;
+        self.messages.drain(..).collect()
+    }
+
+    fn take_live(&mut self) -> Vec<LiveValue> {
+        std::mem::take(&mut self.live)
+            .into_iter()
+            .map(|((instance, interface, field), value)| LiveValue {
+                instance,
+                interface,
+                field,
+                value,
+            })
+            .collect()
+    }
+
+    /// Replaces everything that waits. A snapshot has the live values too.
+    fn start_over(&mut self, snapshot: StoreMessage) {
+        self.message_bytes = 0;
+        self.messages = VecDeque::from([snapshot]);
+        self.live.clear();
+    }
+}
+
+/// What a subscriber gets next.
+#[derive(Debug)]
+pub enum Update {
+    Messages(Vec<StoreMessage>),
+    Live(Vec<LiveValue>),
 }
 
 /// Dropping it unsubscribes.
@@ -399,7 +488,7 @@ impl Subscription {
     /// Waits for messages, then returns all of them in order.
     pub async fn messages(&self) -> Vec<StoreMessage> {
         loop {
-            let messages: Vec<_> = self.queue.lock().messages.drain(..).collect();
+            let messages = self.queue.lock().take_messages();
             if !messages.is_empty() {
                 return messages;
             }
@@ -412,19 +501,56 @@ impl Subscription {
     pub async fn live_values(&self) -> Vec<LiveValue> {
         loop {
             tokio::time::sleep(LIVE_INTERVAL).await;
-            let live = std::mem::take(&mut self.queue.lock().live);
+            let live = self.queue.lock().take_live();
             if !live.is_empty() {
-                return live
-                    .into_iter()
-                    .map(|((instance, interface, field), value)| LiveValue {
-                        instance,
-                        interface,
-                        field,
-                        value,
-                    })
-                    .collect();
+                return live;
             }
         }
+    }
+
+    /// Waits for messages, and from `live_from` on for live values too. Whoever calls it has to
+    /// leave `LIVE_INTERVAL` between live values.
+    ///
+    /// Live values come after all messages that were sent before them, so a snapshot or a removal
+    /// that is older never undoes them. Nothing is lost when this is dropped while it waits.
+    pub async fn next(&self, mut live_from: Instant) -> Update {
+        loop {
+            let is_live_time = Instant::now() >= live_from;
+            if let Some(update) = self.waiting_update(is_live_time) {
+                return update;
+            }
+            if is_live_time {
+                live_from = Instant::now() + LIVE_INTERVAL;
+            }
+            tokio::select! {
+                () = self.queue.messages_ready.notified() => {}
+                () = tokio::time::sleep_until(live_from.into()) => {}
+            }
+        }
+    }
+
+    fn waiting_update(&self, is_live_time: bool) -> Option<Update> {
+        let mut pending = self.queue.lock();
+        if !pending.messages.is_empty() {
+            Some(Update::Messages(pending.take_messages()))
+        } else if is_live_time && !pending.live.is_empty() {
+            Some(Update::Live(pending.take_live()))
+        } else {
+            None
+        }
+    }
+
+    /// To have the store do something with the subscription without keeping it.
+    pub fn handle(&self) -> SubscriptionHandle {
+        SubscriptionHandle(Arc::downgrade(&self.queue))
+    }
+}
+
+pub struct SubscriptionHandle(Weak<SubscriberQueue>);
+
+impl SubscriptionHandle {
+    pub fn is_subscribed(&self) -> bool {
+        self.0.strong_count() > 0
     }
 }
 
@@ -513,7 +639,6 @@ impl StoreMirror {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::time::Instant;
 
     const DECK: &str = "streamline:deck@1";
 
@@ -744,6 +869,229 @@ mod tests {
             Some(&changes(json!({"volume": 9})))
         );
         assert_eq!(drain(&fast).len(), 12);
+    }
+
+    /// A few large messages take as much memory as many small ones.
+    #[test]
+    fn a_subscriber_that_is_many_bytes_behind_gets_a_fresh_snapshot_too() {
+        let store = deck_store();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let title = "a".repeat(QUEUE_BYTES / 3);
+        let song = |number: usize| json!({"currentSong": {"title": title, "number": number}});
+
+        for number in 0..3 {
+            store
+                .publish("deck-a", DECK, changes(song(number)))
+                .unwrap();
+        }
+
+        let messages = drain(&subscription);
+        let [
+            StoreMessage::Snapshot {
+                seq: 3, entries, ..
+            },
+        ] = &messages[..]
+        else {
+            panic!("{} messages", messages.len());
+        };
+        assert_eq!(entries[0].state, changes(song(2)));
+        store.publish("deck-a", DECK, changes(song(3))).unwrap();
+        assert!(matches!(
+            drain(&subscription)[..],
+            [StoreMessage::Patch { seq: 4, .. }]
+        ));
+    }
+
+    /// It is nowhere else: a snapshot has no events.
+    #[test]
+    fn an_event_that_is_larger_than_the_queue_reaches_a_subscriber_that_keeps_up() {
+        let store = deck_store();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        drain(&subscription);
+
+        let large = json!("a".repeat(QUEUE_BYTES + 1));
+        store.emit("deck-a", DECK, "ended", large).unwrap();
+        assert!(matches!(
+            drain(&subscription)[..],
+            [StoreMessage::Event { .. }]
+        ));
+    }
+
+    #[test]
+    fn live_values_come_after_the_messages_from_before_them() {
+        let store = deck_store();
+        let subscription = store.subscribe(2);
+        let publish = |change: Value| store.publish("deck-a", DECK, changes(change)).unwrap();
+        let next = || block_on(subscription.next(Instant::now()));
+
+        publish(json!({"position": 1}));
+        assert!(matches!(&next(), Update::Messages(messages) if messages.len() == 2));
+        assert!(matches!(&next(), Update::Live(live) if live[0].value == json!(1)));
+
+        // The snapshot that takes the place of these has the position too.
+        publish(json!({"position": 2}));
+        for volume in 0..3 {
+            publish(json!({"volume": volume}));
+        }
+        assert!(matches!(
+            &next(),
+            Update::Messages(messages) if matches!(messages[..], [StoreMessage::Snapshot { .. }])
+        ));
+        publish(json!({"position": 3}));
+        assert!(matches!(&next(), Update::Live(live) if live[0].value == json!(3)));
+    }
+
+    #[test]
+    fn live_values_wait_for_their_time_and_messages_dont() {
+        let store = deck_store();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        drain(&subscription);
+        let live_from = Instant::now() + LIVE_INTERVAL;
+        for (field, value) in [("position", 1), ("volume", 1)] {
+            store
+                .publish("deck-a", DECK, changes(json!({field: value})))
+                .unwrap();
+        }
+
+        assert!(matches!(
+            block_on(subscription.next(live_from)),
+            Update::Messages(_)
+        ));
+        assert!(matches!(
+            block_on(subscription.next(live_from)),
+            Update::Live(_)
+        ));
+        assert!(Instant::now() >= live_from);
+    }
+
+    #[test]
+    fn a_subscription_that_starts_over_gets_a_snapshot_of_what_it_sees_now() {
+        let store = deck_store();
+        let sees_all = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let subscription = store.subscribe_to(QUEUE_CAPACITY, {
+            let sees_all = Arc::clone(&sees_all);
+            move |instance, _| {
+                instance == "deck-a" || sees_all.load(std::sync::atomic::Ordering::Relaxed)
+            }
+        });
+        let publish = |deck: &str| {
+            store
+                .publish(deck, DECK, changes(json!({"volume": 1, "position": 1})))
+                .unwrap();
+        };
+        publish("deck-a");
+        publish("deck-b");
+
+        sees_all.store(false, std::sync::atomic::Ordering::Relaxed);
+        store.start_over(&subscription.handle());
+        publish("deck-b");
+        publish("deck-a");
+
+        let messages = drain(&subscription);
+        let mut mirror = StoreMirror::default();
+        for message in &messages {
+            mirror.apply(message).unwrap();
+        }
+        assert!(matches!(
+            messages[..],
+            [StoreMessage::Snapshot { .. }, StoreMessage::Patch { .. }]
+        ));
+        assert_eq!(mirror.state("deck-b", DECK), None);
+        let live = block_on(subscription.live_values());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].instance, "deck-a");
+
+        let handle = subscription.handle();
+        drop(subscription);
+        assert!(!handle.is_subscribed());
+        store.start_over(&handle);
+    }
+
+    #[test]
+    fn a_limited_subscriber_gets_its_entries_without_a_gap_for_the_others() {
+        let store = deck_store();
+        for deck in ["deck-a", "deck-b"] {
+            store
+                .publish(deck, DECK, changes(json!({"volume": 0})))
+                .unwrap();
+        }
+        let only_a = |instance: &str, _: &str| instance == "deck-a";
+        let subscription = store.subscribe_to(QUEUE_CAPACITY, only_a);
+
+        for deck in ["deck-b", "deck-a", "deck-b", "deck-a"] {
+            store
+                .publish(deck, DECK, changes(json!({"volume": 1, "position": 2})))
+                .unwrap();
+            store.emit(deck, DECK, "ended", Value::Null).unwrap();
+        }
+        store.remove("deck-b", DECK);
+        store.remove("deck-a", DECK);
+
+        let messages = drain(&subscription);
+        assert_eq!(messages.len(), 6);
+        let mut mirror = StoreMirror::default();
+        mirror.apply(&messages[0]).unwrap();
+        assert!(mirror.state("deck-a", DECK).is_some());
+        for message in &messages {
+            assert_eq!(mirror.state("deck-b", DECK), None);
+            mirror.apply(message).unwrap();
+        }
+        assert_eq!(mirror.state("deck-a", DECK), None);
+    }
+
+    #[test]
+    fn a_limited_subscriber_gets_only_its_live_values() {
+        let store = deck_store();
+        let subscription = store.subscribe_to(QUEUE_CAPACITY, |instance, _| instance == "deck-a");
+
+        for deck in ["deck-a", "deck-b"] {
+            store
+                .publish(deck, DECK, changes(json!({"position": 1})))
+                .unwrap();
+        }
+
+        let live = block_on(subscription.live_values());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].instance, "deck-a");
+    }
+
+    #[test]
+    fn a_limited_subscriber_that_is_slow_gets_a_snapshot_of_its_entries_only() {
+        let store = deck_store();
+        let subscription = store.subscribe_to(2, |instance, _| instance == "deck-a");
+
+        for volume in 0..5 {
+            for deck in ["deck-a", "deck-b"] {
+                store
+                    .publish(deck, DECK, changes(json!({"volume": volume})))
+                    .unwrap();
+            }
+        }
+
+        let mut mirror = StoreMirror::default();
+        for message in &drain(&subscription) {
+            mirror.apply(message).unwrap();
+        }
+        assert_eq!(
+            mirror.state("deck-a", DECK),
+            Some(&changes(json!({"volume": 4})))
+        );
+        assert_eq!(mirror.state("deck-b", DECK), None);
+    }
+
+    #[test]
+    fn the_list_has_the_entries_that_may_be_seen() {
+        let store = deck_store();
+        for deck in ["deck-a", "deck-b"] {
+            store.publish(deck, DECK, Map::new()).unwrap();
+        }
+
+        let all = store.list(|_, _| true);
+        let some = store.list(|instance, interface| instance == "deck-b" && interface == DECK);
+
+        let entry = |deck: &str| (deck.to_owned(), DECK.to_owned());
+        assert_eq!(all, [entry("deck-a"), entry("deck-b")]);
+        assert_eq!(some, [entry("deck-b")]);
     }
 
     #[test]

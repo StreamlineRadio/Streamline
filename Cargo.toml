@@ -5,6 +5,7 @@ members = [
 	"crates/*",
 	"dev/test-module",
 	"dev/test-module/guest",
+	"dev/test-module/peer",
 	"dev/test-servers",
 ]
 exclude = ["spikes"]

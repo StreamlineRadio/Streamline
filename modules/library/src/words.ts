@@ -182,6 +182,8 @@ export function loadErrorToast(err: unknown, title: string): Said {
 			return warning(m.library_load_playing());
 		case 'noDeck':
 			return warning(m.library_load_no_deck());
+		case 'deckGone':
+			return warning(m.library_load_deck_gone({ title }));
 		case 'noEngine':
 			return failure(m.library_load_no_engine());
 		case 'unknownSong':
@@ -200,6 +202,25 @@ export function changeErrorToast(err: unknown, fallback: string): Said {
 			return warning(m.library_list_changed());
 		case 'nothingToUndo':
 			return warning(m.library_nothing_to_undo());
+		default:
+			return failure(fallback);
+	}
+}
+
+/** Why "Undo" left a moved folder where it is. */
+function cannotGoBackToast(refused: { name?: unknown; problem?: unknown }, fallback: string): Said {
+	const name = typeof refused.name === 'string' ? refused.name : '';
+	switch (refused.problem) {
+		case 'folderGone':
+			return warning(m.library_folder_back_gone({ name }));
+		case 'parentGone':
+			return warning(m.library_folder_back_parent_gone({ name }));
+		case 'nameTaken':
+			return warning(m.library_folder_back_name_taken({ name }));
+		case 'notAllThere':
+			return warning(m.library_folder_back_not_all_there({ name }));
+		case 'stillAdding':
+			return warning(m.library_folder_back_still_adding({ name }));
 		default:
 			return failure(fallback);
 	}
@@ -224,6 +245,8 @@ export function folderErrorToast(err: unknown, fallback: string): Said {
 			return warning(m.library_folder_into_itself());
 		case 'mergeIntoOuterFolder':
 			return warning(m.library_merge_into_outer_folder());
+		case 'folderCannotGoBack':
+			return cannotGoBackToast(err as { name?: unknown; problem?: unknown }, fallback);
 		default:
 			return changeErrorToast(err, fallback);
 	}

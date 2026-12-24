@@ -34,7 +34,9 @@ export const commands = {
 	 * Loads the library song with this id into the deck the Library picks: the first empty one, else
 	 * the first one that isn't playing, letters first. It waits at its start. When every deck plays,
 	 * the load is refused with `Playing`, so a song that is on air is never cut by accident. The file
-	 * of the song is checked too, so the Library shows it as missing when it is gone.
+	 * of the song is checked too, so the Library shows it as missing when it is gone. Answers once the
+	 * song is in the deck, failed to load or made way for a newer one, or with `DeckGone` when the deck
+	 * went away first.
 	 */
 	deckLoad: (songId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load", { songId }, options),
 	/**
@@ -194,22 +196,25 @@ export const commands = {
 	 */
 	libraryRenameFolder: (folderId: string, name: string, onClash: LibraryOnNameClash, options?: InvokeOptions) => __TAURI_INVOKE<string>("library_rename_folder", { folderId, name, onClash }, options),
 	/**
-	 * Moves a folder into `parent_id`, or to the top level without it, above the folder
-	 * `before_folder_id` there or at the bottom without it, and answers with the id of the folder
-	 * that holds its items now: its own, or that of the folder it merged into.
+	 * Moves a folder into `parent_id`, or to the top level without it, to the `line` there or to the
+	 * bottom without one, and answers with the id of the folder that holds its items now: its own, or
+	 * that of the folder it merged into, which goes to the line too. [`library_undo_folders`] undoes
+	 * it.
 	 */
-	libraryMoveFolder: (folderId: string, parentId: string | null, beforeFolderId: string | null, onClash: LibraryOnNameClash, options?: InvokeOptions) => __TAURI_INVOKE<string>("library_move_folder", { folderId, parentId, beforeFolderId, onClash }, options),
+	libraryMoveFolder: (folderId: string, parentId: string | null, line: LibraryFolderLine_Deserialize | null, onClash: LibraryOnNameClash, options?: InvokeOptions) => __TAURI_INVOKE<string>("library_move_folder", { folderId, parentId, line, onClash }, options),
 	/**
 	 * "Sort folders by name" and "Sort subfolders by name": sorts the folders directly in
 	 * `parent_id`, or at the top level without it, which keeps their old order for
-	 * [`library_undo_sort_folders`]. The folders deeper in the tree keep their order.
+	 * [`library_undo_folders`]. The folders deeper in the tree keep their order.
 	 */
 	librarySortFolders: (parentId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_sort_folders", { parentId }, options),
 	/**
-	 * "Undo" of the last sort of folders: puts the folders of that level back in the order they had,
-	 * if that level did not change since.
+	 * "Undo" of the last sort or move of folders: puts the sorted folders back in the order they had,
+	 * if that level did not change since, or the moved folder back where it was. A folder that merged
+	 * splits off again, with its songs and subfolders. Answers with the songs it came back without, if
+	 * any.
 	 */
-	libraryUndoSortFolders: (options?: InvokeOptions) => __TAURI_INVOKE<null>("library_undo_sort_folders", undefined, options),
+	libraryUndoFolders: (options?: InvokeOptions) => __TAURI_INVOKE<LibraryMissingSongs | null>("library_undo_folders", undefined, options),
 	/**
 	 * Deletes a folder with its subfolders and all their entries. The items stay in the library and
 	 * in All media.
@@ -366,6 +371,8 @@ export type ConfigField = "kind" | "format" | "bitrateKbps" | "sampleRate" | "ch
 export type DeckError = 
 /**  The app runs without an audio engine, so it has no deck. */
 { kind: "noEngine" } | 
+/**  The deck a library song was on its way into went away before the song was in it. */
+{ kind: "deckGone" } | 
 /**  No Deck window of the active layout has this id, or the layout has no Deck window. */
 { kind: "noDeck" } | 
 /**  No song in the library has this id. */
@@ -666,10 +673,10 @@ export type LibraryAddRequest_Deserialize = {
 	 */
 	asFolders?: boolean,
 	/**
-	 *  With `as_folders`: the folder in the list `folder_id` that the new folders land above. The
-	 *  bottom when left out.
+	 *  With `as_folders`: the line between the folders in the list `folder_id` that the folders
+	 *  land at, also one that merges. Without a line new ones go to the bottom.
 	 */
-	beforeFolderId?: string | null,
+	folderLine?: LibraryFolderLine_Deserialize | null,
 	/**  The answer for each folder that [`library_check_add`] said clashes. */
 	choices: LibraryPathChoice[],
 };
@@ -692,10 +699,10 @@ export type LibraryAddRequest_Serialize = {
 	 */
 	asFolders: boolean,
 	/**
-	 *  With `as_folders`: the folder in the list `folder_id` that the new folders land above. The
-	 *  bottom when left out.
+	 *  With `as_folders`: the line between the folders in the list `folder_id` that the folders
+	 *  land at, also one that merges. Without a line new ones go to the bottom.
 	 */
-	beforeFolderId: string | null,
+	folderLine: LibraryFolderLine_Serialize | null,
 	/**  The answer for each folder that [`library_check_add`] said clashes. */
 	choices: LibraryPathChoice[],
 };
@@ -737,7 +744,9 @@ canMerge: boolean } | { kind: "folderNameEmpty" } |
 /**  A folder can't go into itself or one of its own subfolders. */
 { kind: "folderIntoItself" } | 
 /**  A folder can't merge into a folder it is in. */
-{ kind: "mergeIntoOuterFolder" } | { kind: "db"; message: string } | 
+{ kind: "mergeIntoOuterFolder" } | 
+/**  The moved folder `name` can't go back to where it was. Nothing changed. */
+{ kind: "folderCannotGoBack"; name: string; problem: LibraryGoBackProblem } | { kind: "db"; message: string } | 
 /**  The work stopped on a bug. */
 { kind: "failed"; message: string };
 
@@ -757,6 +766,37 @@ export type LibraryFolderClash = {
 	/**  False when the folder there is All media, which is never merged into. */
 	canMerge: boolean,
 };
+
+/**  A line between the folders of a level of the tree, which a folder is dropped at. */
+export type LibraryFolderLine = LibraryFolderLine_Serialize | LibraryFolderLine_Deserialize;
+
+/**  A line between the folders of a level of the tree, which a folder is dropped at. */
+export type LibraryFolderLine_Deserialize = {
+	/**  The folder below the line, or `None` for the line below the last one. */
+	beforeFolderId?: string | null,
+};
+
+/**  A line between the folders of a level of the tree, which a folder is dropped at. */
+export type LibraryFolderLine_Serialize = {
+	/**  The folder below the line, or `None` for the line below the last one. */
+	beforeFolderId: string | null,
+};
+
+/**  Why Undo can't put a moved folder back. */
+export type LibraryGoBackProblem = 
+/**  The folder is not there any more. */
+"folderGone" | 
+/**  The folder it was in is not there any more. */
+"parentGone" | 
+/**  Its old place has another folder with its name now. */
+"nameTaken" | 
+/**
+ *  It merged, and the folder it merged into or a subfolder that came from it is gone, moved or
+ *  has a name in the way.
+ */
+"notAllThere" | 
+/**  It merged while songs were being added to it, and the merged folder got more of them since. */
+"stillAdding";
 
 /**
  *  A row id of the library: an entry of a list, or an add. Ids count up from 1, far below what a
@@ -790,11 +830,17 @@ export type LibraryItem_Serialize = {
 	missing: boolean,
 };
 
+/**  The songs that a folder came back without, as they left the merged folder since. */
+export type LibraryMissingSongs = {
+	folderName: string,
+	count: number,
+};
+
 /**  What a rename or move does when a folder there has the name already. */
 export type LibraryOnNameClash = 
 /**  Refuse with [`LibraryError::FolderNameTaken`]. */
 "refuse" | 
-/**  Merge into the folder that is there. This can't be undone. */
+/**  Merge into the folder that is there. Only a move can be undone. */
 "merge" | 
 /**  Take the first free numbered name, such as `Pop (1)`. */
 "number";

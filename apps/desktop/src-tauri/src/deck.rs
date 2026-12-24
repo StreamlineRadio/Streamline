@@ -21,6 +21,7 @@ use streamline_library::Library;
 use streamline_media::{Deck, DeckEvent, DeckOutput, LoadError, SeekMode, SeekPoints};
 use tauri::State;
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -45,6 +46,8 @@ const TOO_MANY_HANGING: &str = "deck_too_many_hanging";
 pub enum DeckError {
     /// The app runs without an audio engine, so it has no deck.
     NoEngine,
+    /// The deck a library song was on its way into went away before the song was in it.
+    DeckGone,
     /// No Deck window of the active layout has this id, or the layout has no Deck window.
     NoDeck,
     /// No song in the library has this id.
@@ -69,7 +72,9 @@ pub enum DeckError {
 /// Loads the library song with this id into the deck the Library picks: the first empty one, else
 /// the first one that isn't playing, letters first. It waits at its start. When every deck plays,
 /// the load is refused with `Playing`, so a song that is on air is never cut by accident. The file
-/// of the song is checked too, so the Library shows it as missing when it is gone.
+/// of the song is checked too, so the Library shows it as missing when it is gone. Answers once the
+/// song is in the deck, failed to load or made way for a newer one, or with `DeckGone` when the deck
+/// went away first.
 #[tauri::command]
 pub async fn deck_load(
     decks: State<'_, Option<Arc<Decks>>>,
@@ -81,10 +86,16 @@ pub async fn deck_load(
         return Err(DeckError::UnknownSong);
     }
     let request = decks.ask_for_library()?;
+    let deck_gone = request.watch_deck();
     if library.check_files(std::slice::from_ref(&song_id)).is_err() {
         tracing::debug!("the file of the song that loads is not checked: the queue is full");
     }
-    blocking(move || request.load_song(&song_id)).await
+    blocking(move || request.load_song(&song_id)).await?;
+    match deck_gone.await {
+        Ok(()) => Err(DeckError::DeckGone),
+        // The load left the queue of the deck, which has answered it.
+        Err(_) => Ok(()),
+    }
 }
 
 /// Loads a file the user dropped on a Deck window into its deck, like `deck_load` does a library
@@ -238,6 +249,8 @@ struct PendingLoad {
     path: Option<PathBuf>,
     /// What the deck loads, with the id `Deck::load` gave it. `None` while the song is looked up.
     sent: Option<(u64, Load)>,
+    /// Told when the deck goes away with this load on its way. See `LoadRequest::watch_deck`.
+    deck_gone: Option<oneshot::Sender<()>>,
 }
 
 struct LoadedSong {
@@ -322,6 +335,23 @@ impl LoadRequest {
         {
             note(pending);
         }
+    }
+
+    /// Gets a message when the deck goes away with this load still on its way, and an error once the
+    /// deck is done with the load in another way.
+    pub fn watch_deck(&self) -> oneshot::Receiver<()> {
+        let (deck_gone, watcher) = oneshot::channel();
+        let mut inner = self.control.lock();
+        if inner.deck.is_none() {
+            let _ = deck_gone.send(());
+        } else if let Some(pending) = inner
+            .loads
+            .iter_mut()
+            .find(|load| load.request_id == self.id)
+        {
+            pending.deck_gone = Some(deck_gone);
+        }
+        watcher
     }
 
     pub fn load_song(self, song_id: &str) -> Result<(), DeckError> {
@@ -417,9 +447,20 @@ fn schema() -> InterfaceSchema {
         .field("loadId", FieldType::Number)
         .field("loadingFile", FieldType::String)
         .field("meter", FieldType::String)
+        .field("startFailed", FieldType::Bool)
         .live_field("position", FieldType::Number)
         .event("ended")
         .event("loadFailed")
+}
+
+/// Says that the deck of the Deck window `instance` couldn't start. A deck that starts for it later
+/// takes this back.
+pub fn publish_start_failed(store: &Store, instance: &str) {
+    store.register_interface(DECK_INTERFACE, schema());
+    let state = Map::from_iter([("startFailed".to_owned(), json!(true))]);
+    if let Err(err) = store.publish(instance, DECK_INTERFACE, state) {
+        tracing::error!(?err, "the deck that did not start was not published");
+    }
 }
 
 impl DeckControl {
@@ -517,6 +558,9 @@ impl DeckControl {
         self.stop_pump();
         let mut inner = self.lock();
         inner.deck = None;
+        for deck_gone in inner.loads.drain(..).filter_map(|load| load.deck_gone) {
+            let _ = deck_gone.send(());
+        }
         self.shared.store.remove(&self.instance, DECK_INTERFACE);
     }
 
@@ -566,6 +610,7 @@ impl DeckControl {
             song_id: None,
             path: None,
             sent: None,
+            deck_gone: None,
         });
         Ok(LoadRequest {
             control: Arc::clone(self),
@@ -762,6 +807,7 @@ impl DeckControl {
             ("loadId", json!(loaded.map(|loaded| loaded.load_id))),
             ("loadingFile", json!(loading_file(&inner.loads))),
             ("meter", json!(inner.meter)),
+            ("startFailed", json!(false)),
         ];
         let mut changes = Map::new();
         for (field, value) in state {
@@ -1742,6 +1788,7 @@ pub(crate) mod tests {
                 song_id: None,
                 path: None,
                 sent: Some((id, load_of(path))),
+                deck_gone: None,
             })
             .collect();
 

@@ -5,6 +5,12 @@
 //! same folder can't lock it, so it hands its command line to the first one over a port on
 //! localhost and exits. It never opens the database, the devices or a window itself.
 //!
+//! The port is in `ENDPOINT_FILE` with a token, and after a kill the file can name a port that
+//! another program has by now. So neither the token nor the command line goes over the wire:
+//! the launch sends a nonce, the first app answers with a proof that it knows the token (an
+//! HMAC of the nonce) and a nonce of its own, and only then the launch sends its command line
+//! with the same kind of proof. The roles are in the proofs, so one can't be echoed for the other.
+//!
 //! `tauri-plugin-single-instance` can't do this. It starts inside `tauri::Builder::build`, after
 //! this app has opened its databases. It is one instance per identifier on Windows and macOS, so a
 //! debug run with its own `STREAMLINE_DATA_DIR` would be turned away. And on Linux it lets a
@@ -20,7 +26,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use hmac::{Hmac, KeyInit, Mac};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -38,7 +47,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long a launch waits for the confirmation of the first one.
 const ANSWER_TIMEOUT: Duration = if cfg!(test) {
-    Duration::from_millis(300)
+    Duration::from_millis(600)
 } else {
     Duration::from_secs(5)
 };
@@ -57,10 +66,16 @@ const REQUEST_WITHIN: Duration = if cfg!(test) {
     Duration::from_secs(2)
 };
 
-/// The longest request line. A command line of 4 MiB is more than Linux gives a program, and
-/// JSON writes each of its bytes as up to 4 characters.
+/// The longest line before the other side has proved it knows the token. A request that comes
+/// after it is the only one that is large: a command line of 4 MiB is more than Linux gives a
+/// program, and JSON writes each of its bytes as up to 4 characters.
+const SMALL_MESSAGE_BYTES: usize = 1024;
 const MAX_REQUEST_BYTES: usize = 16 << 20;
 const CONFIRMATION: &str = "ok";
+
+/// What a proof says about who gives it.
+const SERVER: &str = "streamline app";
+const CLIENT: &str = "streamline launch";
 
 /// What a second launch hands over: its command line, with the program as the first item, and the
 /// folder it ran in. They are the OS's own strings, raw bytes on Unix and UTF-16 on Windows, and
@@ -92,15 +107,37 @@ pub enum ClaimError {
     #[error("cannot lock the data folder: {0}")]
     Lock(io::Error),
     #[error(
+        "cannot remove {ENDPOINT_FILE}, which an app that is gone left in the data folder: {0}"
+    )]
+    StaleEndpoint(io::Error),
+    #[error(
         "Streamline already runs on this data folder but did not take the arguments in time. It \
          may be starting, closing or stuck"
     )]
     NotAnswering,
 }
 
+/// What a launch sends first.
+#[derive(Serialize, Deserialize)]
+struct Opening {
+    challenge: String,
+}
+
+/// What the app answers to an `Opening`.
+#[derive(Serialize, Deserialize)]
+enum Answer {
+    /// The app takes no more launches, and the launch waits for the folder.
+    Closing,
+    Proof {
+        proof: String,
+        challenge: String,
+    },
+}
+
+/// What a launch sends once the app has proved it knows the token.
 #[derive(Serialize, Deserialize)]
 struct Request {
-    token: String,
+    proof: String,
     handover: Handover,
 }
 
@@ -138,7 +175,11 @@ fn claim_within(
     loop {
         match lock.try_lock() {
             Ok(()) => {
-                let _ = fs::remove_file(root.join(ENDPOINT_FILE));
+                match fs::remove_file(root.join(ENDPOINT_FILE)) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(ClaimError::StaleEndpoint(err)),
+                }
                 return Ok(Claim::First(Instance {
                     root: root.to_owned(),
                     answering: Mutex::new(None),
@@ -161,9 +202,9 @@ fn claim_within(
 
 enum Delivery {
     Confirmed,
-    /// The first app took the connection but did not confirm, so the arguments may be there.
+    /// The first app took the arguments but did not confirm, so they may be there.
     Unconfirmed,
-    /// Nothing to connect to yet or any more.
+    /// Nothing to talk to yet or any more, or not the app: no arguments were sent.
     NotListening,
 }
 
@@ -178,24 +219,46 @@ fn hand_over(root: &Path, handover: &Handover) -> Delivery {
     let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
         return Delivery::NotListening;
     };
-    let request = Request {
-        token: endpoint.token,
-        handover: handover.clone(),
-    };
     if stream.set_read_timeout(Some(ANSWER_TIMEOUT)).is_err()
         || stream.set_write_timeout(Some(ANSWER_TIMEOUT)).is_err()
     {
+        return Delivery::NotListening;
+    }
+    let challenge = nonce();
+    let opening = Opening {
+        challenge: challenge.clone(),
+    };
+    if write_message(&stream, &opening).is_err() {
+        return Delivery::NotListening;
+    }
+    let answer = read_message(
+        &stream,
+        SMALL_MESSAGE_BYTES,
+        Instant::now() + ANSWER_TIMEOUT,
+    );
+    let Ok(Answer::Proof {
+        proof: shown,
+        challenge: app_challenge,
+    }) = answer
+    else {
+        return Delivery::NotListening;
+    };
+    if !same(&shown, &proof(&endpoint.token, SERVER, &challenge)) {
+        return Delivery::NotListening;
+    }
+    let request = Request {
+        proof: proof(&endpoint.token, CLIENT, &app_challenge),
+        handover: handover.clone(),
+    };
+    if write_message(&stream, &request).is_err() {
         return Delivery::Unconfirmed;
     }
-    let sent = serde_json::to_vec(&request)
-        .map_err(io::Error::from)
-        .and_then(|mut line| {
-            line.push(b'\n');
-            (&stream).write_all(&line)
-        });
-    let confirmed = sent.is_ok()
-        && read_line(&stream, CONFIRMATION.len() + 1, ANSWER_TIMEOUT)
-            .is_ok_and(|reply| reply == format!("{CONFIRMATION}\n").as_bytes());
+    let confirmed = read_line(
+        &stream,
+        CONFIRMATION.len() + 1,
+        Instant::now() + ANSWER_TIMEOUT,
+    )
+    .is_ok_and(|reply| reply == format!("{CONFIRMATION}\n").as_bytes());
     if confirmed {
         Delivery::Confirmed
     } else {
@@ -203,10 +266,48 @@ fn hand_over(root: &Path, handover: &Handover) -> Delivery {
     }
 }
 
-/// One line, newline included. An error when it is longer than `limit` bytes, or not all there
-/// after `within`: a client that sends a byte at a time can't keep the app busy for good.
-fn read_line(stream: &TcpStream, limit: usize, within: Duration) -> io::Result<Vec<u8>> {
-    let deadline = Instant::now() + within;
+fn nonce() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
+/// What only someone who knows `token` can compute for `challenge`, as `role`.
+fn proof(token: &str, role: &str, challenge: &str) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("HMAC takes a key of any size");
+    mac.update(role.as_bytes());
+    mac.update(&[0]);
+    mac.update(challenge.as_bytes());
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn same(left: &str, right: &str) -> bool {
+    left.as_bytes().ct_eq(right.as_bytes()).into()
+}
+
+fn write_message(mut stream: &TcpStream, message: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    stream.write_all(&line)
+}
+
+fn read_message<T: DeserializeOwned>(
+    stream: &TcpStream,
+    limit: usize,
+    deadline: Instant,
+) -> io::Result<T> {
+    Ok(serde_json::from_slice(&read_line(
+        stream, limit, deadline,
+    )?)?)
+}
+
+/// One line, newline included. An error when it is longer than `limit` bytes, or not all there at
+/// `deadline`: a client that sends a byte at a time can't keep the app busy for good. Each side
+/// waits for the other's line before it sends its next, so nothing read ahead is lost.
+fn read_line(stream: &TcpStream, limit: usize, deadline: Instant) -> io::Result<Vec<u8>> {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     loop {
@@ -283,8 +384,8 @@ impl Instance {
         let Some(answering) = answering else {
             return;
         };
-        let _ = fs::remove_file(self.root.join(ENDPOINT_FILE));
         answering.stopped.store(true, Ordering::Release);
+        let _ = fs::remove_file(self.root.join(ENDPOINT_FILE));
         // The accept loop only looks at the flag when a connection comes in.
         let _ = TcpStream::connect(answering.address);
         let _ = answering.thread.join();
@@ -323,31 +424,79 @@ fn accept(
     on_handover: &dyn Fn(Handover),
 ) {
     for connection in listener.incoming() {
-        if stopped.load(Ordering::Acquire) {
-            return;
-        }
         if let Ok(stream) = connection {
-            serve(&stream, token, on_handover);
+            serve(
+                &stream,
+                token,
+                stopped,
+                on_handover,
+                Instant::now() + REQUEST_WITHIN,
+            );
+        }
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    answer_the_queue_that_is_left(listener, token, stopped, on_handover);
+}
+
+/// Launches that connected before the app stopped hear that it closes, so they wait for the
+/// folder. Without it they would wait for an answer that never comes. All of it takes
+/// `REQUEST_WITHIN` at most, so the shutdown doesn't wait for launches that stall.
+fn answer_the_queue_that_is_left(
+    listener: &TcpListener,
+    token: &str,
+    stopped: &AtomicBool,
+    on_handover: &dyn Fn(Handover),
+) {
+    let deadline = Instant::now() + REQUEST_WITHIN;
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    while Instant::now() < deadline {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        if stream.set_nonblocking(false).is_ok() {
+            serve(&stream, token, stopped, on_handover, deadline);
         }
     }
 }
 
 /// One connection at a time, each with a time limit, so a client that stalls holds the next ones
-/// up for a moment only. A request that is too large, has the wrong token or is not what a launch
-/// sends gets no confirmation, and its arguments go nowhere.
-fn serve(stream: &TcpStream, token: &str, on_handover: &dyn Fn(Handover)) {
+/// up for a moment only. A launch that does not prove it knows the token, or sends more than the
+/// limit, or is not what a launch sends, gets no confirmation, and its arguments go nowhere.
+fn serve(
+    stream: &TcpStream,
+    token: &str,
+    stopped: &AtomicBool,
+    on_handover: &dyn Fn(Handover),
+    deadline: Instant,
+) {
     if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err()
         || stream.set_write_timeout(Some(READ_TIMEOUT)).is_err()
     {
         return;
     }
-    let Ok(line) = read_line(stream, MAX_REQUEST_BYTES, REQUEST_WITHIN) else {
+    let Ok(opening) = read_message::<Opening>(stream, SMALL_MESSAGE_BYTES, deadline) else {
         return;
     };
-    let Ok(request) = serde_json::from_slice::<Request>(&line) else {
+    if stopped.load(Ordering::Acquire) {
+        let _ = write_message(stream, &Answer::Closing);
+        return;
+    }
+    let challenge = nonce();
+    let answer = Answer::Proof {
+        proof: proof(token, SERVER, &opening.challenge),
+        challenge: challenge.clone(),
+    };
+    if write_message(stream, &answer).is_err() {
+        return;
+    }
+    let Ok(request) = read_message::<Request>(stream, MAX_REQUEST_BYTES, deadline) else {
         return;
     };
-    if !bool::from(request.token.as_bytes().ct_eq(token.as_bytes())) {
+    if !same(&request.proof, &proof(token, CLIENT, &challenge)) {
         return;
     }
     on_handover(request.handover);
@@ -528,21 +677,84 @@ mod tests {
     fn an_app_that_takes_the_arguments_but_never_confirms_gets_them_once() {
         let folder = tempfile::tempdir().unwrap();
         let _instance = first_instance(folder.path());
-        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        fs::write(
-            folder.path().join(ENDPOINT_FILE),
-            format!(
-                r#"{{"port": {}, "token": "t"}}"#,
-                silent.local_addr().unwrap().port()
-            ),
-        )
-        .unwrap();
+        let app = Impostor::start(folder.path(), "t", Behaviour::ProvesTheTokenThenStaysSilent);
 
         let claim = claim_within(folder.path(), &handover(&["streamline", "a.wav"]), LONG);
 
         assert!(matches!(claim, Err(ClaimError::NotAnswering)));
-        silent.set_nonblocking(true).unwrap();
-        assert_eq!(std::iter::from_fn(|| silent.accept().ok()).count(), 1);
+        let connections = app.finish();
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].lines().count(), 2, "{}", connections[0]);
+        let request: Request =
+            serde_json::from_str(connections[0].lines().nth(1).unwrap()).unwrap();
+        assert_eq!(request.handover, handover(&["streamline", "a.wav"]));
+    }
+
+    #[test]
+    fn a_launch_sends_nothing_but_a_nonce_to_a_program_that_does_not_answer() {
+        let folder = tempfile::tempdir().unwrap();
+        let _instance = first_instance(folder.path());
+        let program = Impostor::start(folder.path(), "the-token", Behaviour::Silent);
+
+        let claim = claim_within(folder.path(), &handover(&["streamline", "evil.wav"]), SHORT);
+
+        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert_nothing_but_a_nonce(&program.finish());
+    }
+
+    #[test]
+    fn a_launch_sends_nothing_but_a_nonce_to_a_program_that_proves_a_wrong_token() {
+        let folder = tempfile::tempdir().unwrap();
+        let _instance = first_instance(folder.path());
+        let program = Impostor::start(folder.path(), "the-token", Behaviour::ProvesAWrongToken);
+
+        let claim = claim_within(folder.path(), &handover(&["streamline", "evil.wav"]), SHORT);
+
+        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert_nothing_but_a_nonce(&program.finish());
+    }
+
+    #[test]
+    fn a_launch_does_not_take_the_proof_of_the_launch_for_the_proof_of_the_app() {
+        let folder = tempfile::tempdir().unwrap();
+        let _instance = first_instance(folder.path());
+        let program = Impostor::start(
+            folder.path(),
+            "the-token",
+            Behaviour::EchoesTheProofItIsGiven,
+        );
+
+        let claim = claim_within(folder.path(), &handover(&["streamline", "evil.wav"]), SHORT);
+
+        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert_nothing_but_a_nonce(&program.finish());
+    }
+
+    #[test]
+    fn a_launch_that_hears_the_app_is_closing_waits_for_the_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        let _program = Impostor::start(folder.path(), "t", Behaviour::SaysItIsClosing);
+        let waiting = thread::spawn({
+            let root = folder.path().to_owned();
+            move || claim_within(&root, &handover(&["streamline", "late.wav"]), LONG)
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "it should wait, not give up");
+
+        drop(instance);
+
+        assert!(matches!(waiting.join().unwrap().unwrap(), Claim::First(_)));
+    }
+
+    #[test]
+    fn an_endpoint_file_that_cannot_be_removed_is_not_ignored() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir(folder.path().join(ENDPOINT_FILE)).unwrap();
+
+        let claim = claim_within(folder.path(), &handover(&["streamline"]), SHORT);
+
+        assert!(matches!(claim, Err(ClaimError::StaleEndpoint(_))));
     }
 
     #[test]
@@ -573,27 +785,58 @@ mod tests {
     }
 
     #[test]
-    fn a_request_with_the_wrong_token_never_reaches_the_app() {
+    fn the_app_proves_it_knows_the_token_without_sending_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        instance.listen(|_| {}).unwrap();
+        let (port, token) = endpoint_of(folder.path());
+
+        let stream = open_connection(port, "a-nonce");
+        let Some(Answer::Proof { proof: shown, .. }) = read_answer(&stream) else {
+            panic!("the app did not answer with a proof");
+        };
+
+        assert_eq!(shown, proof(&token, SERVER, "a-nonce"));
+        assert_ne!(
+            shown,
+            proof(&token, CLIENT, "a-nonce"),
+            "a launch could echo it"
+        );
+        assert!(!shown.contains(&token));
+    }
+
+    #[test]
+    fn a_request_with_the_wrong_proof_never_reaches_the_app() {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
         let (received, record) = recorder();
         instance.listen(record).unwrap();
         let (port, token) = endpoint_of(folder.path());
 
-        for wrong in [
-            "wrong".to_owned(),
-            token[..token.len() - 1].to_owned(),
-            format!("{token}0"),
-        ] {
-            let reply = send_raw(
-                port,
-                &serde_json::to_vec(&serde_json::json!({
-                    "token": wrong,
-                    "handover": handover(&["streamline", "evil.slplugin"]),
-                }))
-                .unwrap(),
-            );
-            assert_eq!(reply, "", "{wrong}");
+        for variant in 0..5 {
+            let stream = open_connection(port, "a-nonce");
+            let Some(Answer::Proof { challenge, .. }) = read_answer(&stream) else {
+                panic!("the app did not answer with a proof");
+            };
+            let right = proof(&token, CLIENT, &challenge);
+            let wrong = match variant {
+                0 => String::new(),
+                1 => token.clone(),
+                2 => proof(&token, CLIENT, "the nonce of another launch"),
+                3 => right[..right.len() - 1].to_owned(),
+                _ => format!("{right}0"),
+            };
+
+            write_message(
+                &stream,
+                &Request {
+                    proof: wrong,
+                    handover: handover(&["streamline", "evil.slplugin"]),
+                },
+            )
+            .unwrap();
+
+            assert_eq!(rest_of(&stream), "", "variant {variant}");
         }
 
         assert!(received.lock().unwrap().is_empty());
@@ -606,19 +849,76 @@ mod tests {
         let (received, record) = recorder();
         instance.listen(record).unwrap();
         let (port, token) = endpoint_of(folder.path());
+        let stream = open_connection(port, "a-nonce");
+        let Some(Answer::Proof { challenge, .. }) = read_answer(&stream) else {
+            panic!("the app did not answer with a proof");
+        };
         let huge = "a".repeat(MAX_REQUEST_BYTES);
 
-        let reply = send_raw(
-            port,
-            &serde_json::to_vec(&serde_json::json!({
-                "token": token,
-                "handover": handover(&["streamline", &huge]),
-            }))
-            .unwrap(),
+        let _ = write_message(
+            &stream,
+            &Request {
+                proof: proof(&token, CLIENT, &challenge),
+                handover: handover(&["streamline", &huge]),
+            },
         );
 
-        assert_eq!(reply, "");
+        assert_eq!(rest_of(&stream), "");
         assert!(received.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_opening_that_is_too_large_gets_no_answer() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        instance.listen(|_| {}).unwrap();
+        let (port, _) = endpoint_of(folder.path());
+
+        let stream = open_connection(port, &"a".repeat(SMALL_MESSAGE_BYTES));
+
+        assert_eq!(rest_of(&stream), "");
+    }
+
+    #[test]
+    fn a_launch_that_is_still_in_the_queue_when_the_app_quits_is_told_it_is_closing() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = Arc::new(first_instance(folder.path()));
+        let (entered_sender, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        instance
+            .listen(move |_| {
+                let _ = entered_sender.send(());
+                let _ = released.recv_timeout(LONG);
+            })
+            .unwrap();
+        let (port, token) = endpoint_of(folder.path());
+        let delivering = open_connection(port, "first");
+        let Some(Answer::Proof { challenge, .. }) = read_answer(&delivering) else {
+            panic!("the app did not answer with a proof");
+        };
+        write_message(
+            &delivering,
+            &Request {
+                proof: proof(&token, CLIENT, &challenge),
+                handover: handover(&["streamline", "a.wav"]),
+            },
+        )
+        .unwrap();
+        entered.recv_timeout(LONG).unwrap();
+        let queued = open_connection(port, "second");
+
+        let stopping = thread::spawn({
+            let instance = Arc::clone(&instance);
+            move || instance.stop_listening()
+        });
+        while folder.path().join(ENDPOINT_FILE).exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        release.send(()).unwrap();
+
+        assert!(matches!(read_answer(&queued), Some(Answer::Closing)));
+        assert_eq!(rest_of(&delivering), "ok\n");
+        stopping.join().unwrap();
     }
 
     #[test]
@@ -735,18 +1035,139 @@ mod tests {
         );
     }
 
-    /// What comes back on one connection after sending `request` and a newline: the reply, or
-    /// nothing when the app closes the connection.
-    fn send_raw(port: u16, request: &[u8]) -> String {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    /// Connects as a launch would and sends its opening, with `challenge` as its nonce.
+    fn open_connection(port: u16, challenge: &str) -> TcpStream {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let _ = stream
-            .write_all(request)
-            .and_then(|()| stream.write_all(b"\n"));
-        let mut reply = String::new();
-        let _ = stream.read_to_string(&mut reply);
-        reply
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write_message(
+            &stream,
+            &Opening {
+                challenge: challenge.to_owned(),
+            },
+        )
+        .unwrap();
+        stream
+    }
+
+    fn read_answer(stream: &TcpStream) -> Option<Answer> {
+        read_message(stream, 1 << 20, Instant::now() + Duration::from_secs(5)).ok()
+    }
+
+    /// What the app sends until it closes the connection: nothing, when it turns the request down.
+    fn rest_of(mut stream: &TcpStream) -> String {
+        let mut rest = String::new();
+        let _ = stream.read_to_string(&mut rest);
+        rest
+    }
+
+    fn assert_nothing_but_a_nonce(connections: &[String]) {
+        assert!(!connections.is_empty(), "the launch did not try");
+        for connection in connections {
+            assert_eq!(connection.lines().count(), 1, "{connection}");
+            assert!(connection.contains("challenge"), "{connection}");
+            assert!(!connection.contains("the-token"), "{connection}");
+        }
+    }
+
+    enum Behaviour {
+        /// Takes the connection and says nothing.
+        Silent,
+        /// Answers with a proof for another token than the one in the endpoint file.
+        ProvesAWrongToken,
+        /// Answers with the proof a launch would give, the way a program that only reflects can.
+        EchoesTheProofItIsGiven,
+        SaysItIsClosing,
+        /// Proves it knows the token, takes the request and never confirms it.
+        ProvesTheTokenThenStaysSilent,
+    }
+
+    /// A program that has the port a stale endpoint file names, or an app that stops answering.
+    struct Impostor {
+        stopped: Arc<AtomicBool>,
+        thread: JoinHandle<Vec<String>>,
+    }
+
+    impl Impostor {
+        /// Starts it and writes the endpoint file that points at it, with `token`.
+        fn start(root: &Path, token: &str, behaviour: Behaviour) -> Self {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            write_endpoint(root, listener.local_addr().unwrap().port(), token).unwrap();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let token = token.to_owned();
+            let thread = thread::spawn({
+                let stopped = Arc::clone(&stopped);
+                move || {
+                    let mut connections = Vec::new();
+                    while !stopped.load(Ordering::Acquire) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                connections.push(impostor_connection(&stream, &token, &behaviour));
+                            }
+                            Err(_) => thread::sleep(Duration::from_millis(5)),
+                        }
+                    }
+                    connections
+                }
+            });
+            Self { stopped, thread }
+        }
+
+        /// Everything each connection sent, one string per connection.
+        fn finish(self) -> Vec<String> {
+            self.stopped.store(true, Ordering::Release);
+            self.thread.join().unwrap()
+        }
+    }
+
+    fn impostor_connection(stream: &TcpStream, token: &str, behaviour: &Behaviour) -> String {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut reader = BufReader::new(stream);
+        let mut opening = String::new();
+        if reader.read_line(&mut opening).is_err() {
+            return opening;
+        }
+        seen.push(opening.clone());
+        let challenge = serde_json::from_str::<Opening>(&opening)
+            .map(|opening| opening.challenge)
+            .unwrap_or_default();
+        let answer = match behaviour {
+            Behaviour::Silent => None,
+            Behaviour::ProvesAWrongToken => Some(Answer::Proof {
+                proof: proof("another token", SERVER, &challenge),
+                challenge: "c".to_owned(),
+            }),
+            Behaviour::EchoesTheProofItIsGiven => Some(Answer::Proof {
+                proof: proof(token, CLIENT, &challenge),
+                challenge: "c".to_owned(),
+            }),
+            Behaviour::SaysItIsClosing => Some(Answer::Closing),
+            Behaviour::ProvesTheTokenThenStaysSilent => Some(Answer::Proof {
+                proof: proof(token, SERVER, &challenge),
+                challenge: "c".to_owned(),
+            }),
+        };
+        if let Some(answer) = answer {
+            let _ = write_message(stream, &answer);
+        }
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => seen.push(line),
+                Err(_) => {}
+            }
+        }
+        seen.concat()
     }
 }

@@ -5120,6 +5120,7 @@ version = "0.0.1"
 dependencies = [
  "cpu-time",
  "dirs",
+ "hmac",
  "http",
  "keyring",
  "libc",
@@ -5128,6 +5129,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sha2",
  "specta",
  "specta-typescript",
  "streamline-db",

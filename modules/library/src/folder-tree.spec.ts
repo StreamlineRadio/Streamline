@@ -6,6 +6,7 @@ import {
 	lineAtRow,
 	listFolders,
 	rowZone,
+	shownFolders,
 	type FolderNode
 } from './folder-tree';
 
@@ -34,6 +35,17 @@ describe('the folder tree', () => {
 		expect(ancestorIds(tree, 'Short')).toEqual(['Show', 'Jingles']);
 		expect(ancestorIds(tree, 'Pop')).toEqual([]);
 		expect(ancestorIds(tree, 'gone')).toEqual([]);
+	});
+
+	it('shows the folders whose folders above it are all unfolded, in the order of the tree', () => {
+		const listed = listFolders(tree);
+		const shownIds = (...unfolded: string[]) =>
+			shownFolders(listed, new Set(unfolded)).map((folder) => folder.id);
+
+		expect(shownIds()).toEqual(['Show', 'Pop']);
+		expect(shownIds('Show')).toEqual(['Show', 'Jingles', 'News', 'Pop']);
+		expect(shownIds('Jingles')).toEqual(['Show', 'Pop']);
+		expect(shownIds('Show', 'Jingles')).toEqual(['Show', 'Jingles', 'Short', 'News', 'Pop']);
 	});
 
 	it('knows whether a folder is a folder or one of its subfolders', () => {

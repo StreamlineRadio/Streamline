@@ -4,7 +4,13 @@
 	import { tick } from 'svelte';
 	import { on } from 'svelte/events';
 	import type { SvelteSet } from 'svelte/reactivity';
-	import { ancestorIds, listFolders, type FolderLine, type FolderNode } from './folder-tree';
+	import {
+		ancestorIds,
+		listFolders,
+		shownFolders,
+		type FolderLine,
+		type FolderNode
+	} from './folder-tree';
 	import { m } from './paraglide/messages.js';
 	import { dragRows, type RowDragHandlers } from './reorder-drag';
 	import { ALL_MEDIA, type Position } from './types';
@@ -53,9 +59,7 @@
 
 	const listed = $derived(listFolders(folders));
 	const hasChildren = $derived(new Set(listed.flatMap((folder) => folder.parentId ?? [])));
-	const shown = $derived(
-		listed.filter((folder) => ancestorIds(folders, folder.id).every((id) => expanded.has(id)))
-	);
+	const shown = $derived(shownFolders(listed, expanded));
 
 	/** The open folder the tree unfolded to last, so a change in the library keeps what the user folded. */
 	let unfoldedFor: string | undefined;

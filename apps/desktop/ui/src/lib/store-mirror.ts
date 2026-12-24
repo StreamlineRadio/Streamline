@@ -1,3 +1,4 @@
+import { SvelteMap } from 'svelte/reactivity';
 import type { LiveValue, StoreMessage } from './bindings';
 
 export type StoreState = Record<string, unknown>;
@@ -5,21 +6,27 @@ export type StoreState = Record<string, unknown>;
 /**
  * The webview's copy of the host store. A snapshot replaces everything. Any other message has to
  * carry the same epoch and the next seq, as the Rust `StoreMirror` in the tests pins down.
+ *
+ * Every entry has a signal of its own, so a reader only runs again when an entry it read changed.
  */
 export class StoreMirror {
 	#position: { epoch: number; seq: number } | undefined;
-	#entries = new Map<string, StoreState>();
+	#entries = new SvelteMap<string, StoreState>();
 
 	/** False when the message does not follow the last one: subscribe again. */
 	apply(message: StoreMessage): boolean {
 		if (message.kind === 'snapshot') {
 			this.#position = { epoch: message.epoch, seq: message.seq };
-			this.#entries = new Map(
+			const received = new Map(
 				message.entries.map((entry) => [
 					key(entry.instance, entry.interface),
 					entry.state as StoreState
 				])
 			);
+			for (const entryKey of [...this.#entries.keys()]) {
+				if (!received.has(entryKey)) this.#entries.delete(entryKey);
+			}
+			for (const [entryKey, state] of received) this.#entries.set(entryKey, state);
 			return true;
 		}
 		const follows =
@@ -53,9 +60,9 @@ export class StoreMirror {
 
 	/** The state of every instance of `storeInterface`. */
 	instances(storeInterface: string): StoreState[] {
-		return [...this.#entries]
-			.filter(([entryKey]) => entryKey.endsWith(`${SEPARATOR}${storeInterface}`))
-			.map(([, state]) => state);
+		return [...this.#entries.keys()]
+			.filter((entryKey) => entryKey.endsWith(`${SEPARATOR}${storeInterface}`))
+			.map((entryKey) => this.#entries.get(entryKey) as StoreState);
 	}
 }
 

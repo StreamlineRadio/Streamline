@@ -1,4 +1,5 @@
 import { Channel } from '@tauri-apps/api/core';
+import { untrack } from 'svelte';
 import { commands, type LiveValue, type StoreMessage } from './bindings';
 import { StoreMirror, type StoreState } from './store-mirror';
 
@@ -8,17 +9,14 @@ type StateListener = (state: StoreState | undefined) => void;
 /** The webview's reactive copy of the host store. */
 export class HostStore {
 	#mirror = new StoreMirror();
-	#changes = $state(0);
 	#listeners: { eventKey: string; listener: EventListener }[] = [];
 	#stateListeners: { entryKey: string; listener: StateListener }[] = [];
 
 	state(instance: string, storeInterface: string): StoreState | undefined {
-		void this.#changes;
 		return this.#mirror.state(instance, storeInterface);
 	}
 
 	instances(storeInterface: string): StoreState[] {
-		void this.#changes;
 		return this.#mirror.instances(storeInterface);
 	}
 
@@ -39,7 +37,10 @@ export class HostStore {
 	onState(instance: string, storeInterface: string, listener: StateListener) {
 		const entry = { entryKey: key(instance, storeInterface, ''), listener };
 		this.#stateListeners.push(entry);
-		this.#tell(entry, this.#mirror.state(instance, storeInterface));
+		this.#tell(
+			entry,
+			untrack(() => this.#mirror.state(instance, storeInterface))
+		);
 		return () => {
 			this.#stateListeners = this.#stateListeners.filter((other) => other !== entry);
 		};
@@ -51,13 +52,11 @@ export class HostStore {
 		const onLive = new Channel<LiveValue[]>();
 		onMessage.onmessage = (messages) => {
 			const inSync = messages.every((message) => this.#apply(message));
-			this.#changes++;
 			const next = inSync ? commands.storeAck('messages') : this.connect();
 			next.catch((err) => console.warn('the store stopped answering', err));
 		};
 		onLive.onmessage = (values) => {
 			this.#mirror.applyLive(values);
-			this.#changes++;
 			commands.storeAck('live').catch((err) => console.warn('the store stopped answering', err));
 		};
 		await commands.storeSubscribe(onMessage, onLive);

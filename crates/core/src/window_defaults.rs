@@ -314,7 +314,9 @@ mod tests {
                        ('windowDefaults.deck', '{"tips":false}'),
                        ('windowDefaults.streamline.encoders', '{"meters":false}'),
                        ('windowDefaults.acme.thing', '{"deck":"deck"}');
-                   DELETE FROM refinery_schema_history WHERE version = 6;"#,
+                   DELETE FROM refinery_schema_history WHERE version >= 6;
+                   DROP TABLE plugins;
+                   DROP TABLE module_storage;"#,
             )
             .unwrap();
         drop(before);

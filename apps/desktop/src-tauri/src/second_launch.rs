@@ -4,19 +4,30 @@
 //! confirmation.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 
+use rfd::{MessageButtons, MessageDialog, MessageLevel};
 use streamline_core::launch::LaunchIntake;
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::paths::AppPaths;
-use streamline_core::single_instance::{self, Claim, Handover, Instance};
+use streamline_core::single_instance::{self, Claim, ClaimError, Handover, Instance};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::lifecycle::{self, MAIN_WINDOW};
+use crate::ui_messages;
+
+const NOT_ANSWERING_KEY: &str = "already_running_not_answering";
+
+/// How long the message box stays before the launch exits anyway. A script that started the launch
+/// doesn't wait for a user who is gone, and on Linux GTK may never come up on a display that
+/// doesn't work.
+const MESSAGE_STAYS: Duration = Duration::from_secs(60);
 
 /// Runs first in `main`, before anything in the data folder is opened. A launch that finds the app
 /// running on the folder ends here, the process exit included: with 0 when the arguments are
-/// handed over, and with 1 when the app doesn't take them.
+/// handed over, and with 1 when the app doesn't take them, which is also said in a message box.
 pub fn claim_data_folder(paths: &AppPaths) -> Arc<Instance> {
     match single_instance::claim(paths.root(), &Handover::of_this_process()) {
         Ok(Claim::First(instance)) => Arc::new(instance),
@@ -28,9 +39,56 @@ pub fn claim_data_folder(paths: &AppPaths) -> Arc<Instance> {
         }
         Err(err) => {
             eprintln!("{err}");
+            if matches!(err, ClaimError::NotAnswering) {
+                tell_the_user_the_app_does_not_answer(
+                    &sys_locale::get_locales().collect::<Vec<_>>(),
+                );
+            }
             std::process::exit(1);
         }
     }
+}
+
+/// `preferred` is the user's languages, best first.
+fn not_answering_message(preferred: &[String]) -> String {
+    ui_messages::text(preferred, NOT_ANSWERING_KEY)
+}
+
+/// A launch from a double-click has no console, so the line on stderr is not seen. The message box
+/// is the host's own, as there is no window or webview yet. It stays out when an agent starts the
+/// app in the background, and when there is no display to show it on: then nobody reads it, and
+/// the launch would wait for them.
+fn tell_the_user_the_app_does_not_answer(preferred: &[String]) {
+    if lifecycle::starts_in_background() || !has_display() {
+        return;
+    }
+    let message = not_answering_message(preferred);
+    if cfg!(target_os = "linux") {
+        let (shown, closed) = mpsc::channel();
+        thread::spawn(move || {
+            show_message(&message);
+            let _ = shown.send(());
+        });
+        let _ = closed.recv_timeout(MESSAGE_STAYS);
+    } else {
+        show_message(&message);
+    }
+}
+
+fn show_message(message: &str) {
+    MessageDialog::new()
+        .set_level(MessageLevel::Error)
+        .set_title("Streamline")
+        .set_description(message)
+        .set_buttons(MessageButtons::Ok)
+        .show();
+}
+
+fn has_display() -> bool {
+    !cfg!(target_os = "linux")
+        || ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 /// Starts taking the arguments of later launches, and stops at the start of the shutdown. The
@@ -177,6 +235,32 @@ mod tests {
             "something waited for the check"
         );
         let _ = release.send(());
+    }
+
+    fn languages(tags: &[&str]) -> Vec<String> {
+        tags.iter().map(|tag| (*tag).to_owned()).collect()
+    }
+
+    #[test]
+    fn every_locale_has_the_message_for_an_app_that_does_not_answer() {
+        for (locale, _) in crate::ui_messages::MESSAGE_FILES {
+            let message = not_answering_message(&languages(&[locale]));
+
+            assert!(!message.is_empty(), "{locale}");
+            assert!(!message.contains('{'), "{locale}: {message}");
+        }
+    }
+
+    #[test]
+    fn the_message_is_in_the_language_of_the_user() {
+        assert_eq!(
+            not_answering_message(&languages(&["en-US"])),
+            "Streamline is already running, but it doesn't answer. End it in the task manager and start Streamline again."
+        );
+        assert_eq!(
+            not_answering_message(&languages(&["nl-NL"])),
+            "Streamline draait al, maar reageert niet. Sluit het af in de taakbeheerder en start Streamline opnieuw."
+        );
     }
 
     #[test]

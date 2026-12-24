@@ -5061,6 +5061,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "open",
  "os_info",
+ "rfd",
  "same-file",
  "secrecy",
  "serde",

@@ -52,7 +52,7 @@ pub enum DeckError {
     NoDeck,
     /// No song in the library has this id.
     UnknownSong,
-    /// The path is not one of the files the user last dropped on a window.
+    /// The path is not one of the files of the last drops on a window.
     NotDropped,
     /// The deck is playing, and a load would cut the song that is on air. For a library song: every
     /// deck is.

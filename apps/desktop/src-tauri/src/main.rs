@@ -16,6 +16,7 @@ mod library;
 mod lifecycle;
 mod local_output;
 mod native_quit;
+mod navigation;
 mod plugins;
 mod secrets;
 #[cfg(test)]
@@ -228,6 +229,7 @@ fn main() {
         .plugin(plugins::opener())
         .plugin(plugins::dialog())
         .plugin(plugins::clipboard())
+        .plugin(navigation::guard())
         .register_asynchronous_uri_scheme_protocol(
             media_protocol::SCHEME,
             move |_app, request, responder| {
@@ -285,6 +287,7 @@ fn main() {
         .manage(paths)
         .on_window_event(|window, event| {
             state::on_window_event(window, event);
+            #[cfg(not(target_os = "windows"))]
             file_drop::on_window_event(window, event);
         })
         .setup(move |app| {

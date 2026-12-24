@@ -2,10 +2,10 @@
 //! through a list with search, add the files and folders the user picked or dropped to a list, at
 //! the bottom or at a spot, stop an add, order a list (move entries to a line, sort all with its
 //! undo), move or add entries to another list, remove entries from a list or the library, create,
-//! rename, move, order (also sorted by name) and delete folders, undo the last sort or move of
-//! folders, check the files of items, locate a file that moved, and delete files from the device.
-//! An add and a locate only take the paths of the last pick or the last
-//! drop, so the webview can't have the library open a path the user didn't hand it. The folders
+//! rename, move, order (also sorted by name, with undo) and delete folders, undo the last sort or
+//! move of folders, check the files of items, locate a file that moved, and delete files from the
+//! device. An add and a locate only take the paths of the last pick or the last drops, so the
+//! webview can't have the library open a path the user didn't hand it. The folders
 //! and the progress of the adds reach the webview through the store, as `streamline:library@1`.
 //! Only "Delete from device" changes a music file.
 
@@ -199,7 +199,7 @@ pub struct RefusedPath {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum PathProblem {
-    /// Not one of the paths of the last pick or the last drop. It says nothing of whether the path
+    /// Not one of the paths of the last pick or the last drops. It says nothing of whether the path
     /// is there: the disk isn't asked.
     NotHandedOver,
     /// On a Windows network share, and not through a drive letter.
@@ -283,7 +283,7 @@ pub async fn library_page(
 
 /// Which of the paths are folders, and which of those clash with a folder in the list
 /// `folder_id`, for the questions before an add. Only the paths of the last pick or the last
-/// drop are looked at, as [`library_add`] does.
+/// drops are looked at, as [`library_add`] does.
 #[tauri::command]
 pub async fn library_check_add(
     library: State<'_, Arc<Library>>,
@@ -338,7 +338,7 @@ pub struct LibraryAddRequest {
 
 /// Adds the songs of the files and folders of the request, in path order. The add runs on the
 /// background pool, and its progress is in the store. A path that can't be read is left out and
-/// named in the answer, and the rest is added. A path that the last pick and the last drop don't
+/// named in the answer, and the rest is added. A path that the last pick and the last drops don't
 /// hold refuses the whole add, and so does an add where no path can be added.
 #[tauri::command]
 pub async fn library_add(
@@ -756,7 +756,7 @@ pub async fn library_check(
 
 /// "Locate file": gives the item of the entry the file the user just picked, and fixes the other
 /// missing items that moved along with it. Answers with how many items have a new file. The file
-/// must be one of the last pick or the last drop, and an audio file that is not on a network
+/// must be one of the last pick or the last drops, and an audio file that is not on a network
 /// share.
 #[tauri::command]
 pub async fn library_locate(
@@ -1094,7 +1094,7 @@ fn raw_ids(entry_ids: Vec<LibraryId>) -> Vec<i64> {
     entry_ids.into_iter().map(|entry_id| entry_id.0).collect()
 }
 
-/// Refuses the paths unless the last pick or the last drop holds each of them.
+/// Refuses the paths unless the last pick or the last drops hold each of them.
 fn refuse_not_handed_over(
     paths: &[PathBuf],
     picked_paths: &PickedPaths,
@@ -1722,32 +1722,30 @@ mod tests {
     }
 
     #[test]
-    fn only_the_last_drop_and_the_last_pick_are_added() {
+    fn only_the_last_drops_and_the_last_pick_are_added() {
         let app = TestApp::new();
-        let music = app.music(&["Help", "Yesterday", "Imagine", "Hey Jude"]);
-        let songs: Vec<PathBuf> = ["Help", "Yesterday", "Imagine", "Hey Jude"]
-            .iter()
-            .map(|title| music.join(format!("{title}.mp3")))
-            .collect();
+        let titles = ["Help", "Yesterday", "Imagine", "Hey Jude", "Zebra"];
+        let music = app.music(&titles);
+        let songs = titles.map(|title| music.join(format!("{title}.mp3")));
         app.drop_files(&[&songs[0]]);
         app.drop_files(&[&songs[1]]);
         app.pick(&[&songs[2]]);
         app.pick(&[&songs[3]]);
 
-        let refused = app.add_without_handing_over(&[&songs[0], &songs[2]]);
+        let refused = app.add_without_handing_over(&[&songs[0], &songs[2], &songs[4]]);
 
         assert_eq!(
             refused,
             json!({"kind": "pathsRefused", "paths": [
-                {"path": songs[0], "reason": "notHandedOver"},
                 {"path": songs[2], "reason": "notHandedOver"},
+                {"path": songs[4], "reason": "notHandedOver"},
             ]})
         );
         assert_eq!(
-            app.add_without_handing_over(&[&songs[1], &songs[3]]),
+            app.add_without_handing_over(&[&songs[0], &songs[1], &songs[3]]),
             nothing_skipped()
         );
-        app.wait_for_total(2);
+        app.wait_for_total(3);
     }
 
     #[cfg(unix)]

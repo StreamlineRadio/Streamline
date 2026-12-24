@@ -20,6 +20,7 @@ describe('main', () => {
 		document.body.innerHTML = '';
 		document.documentElement.lang = '';
 		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
 		vi.resetModules();
 	});
 
@@ -64,5 +65,29 @@ describe('main', () => {
 		expect(press(document.body, 'F5')).toBe(true);
 		expect(press(searchField, 'Space')).toBe(false);
 		expect(press(searchField, 'F5')).toBe(false);
+	});
+
+	it('refuses a link dropped on the window', async () => {
+		await launchWithSystemLanguages(['en-US']);
+		const drop = new MouseEvent('drop', { bubbles: true, cancelable: true });
+
+		const dataTransfer = {
+			types: ['text/plain', 'text/html', 'text/uri-list'],
+			dropEffect: 'copy'
+		};
+		document.body.dispatchEvent(Object.assign(drop, { dataTransfer }));
+
+		expect(drop.defaultPrevented).toBe(true);
+	});
+
+	it('passes files dragged over the window on to WebView2', async () => {
+		const postMessage = vi.fn();
+		vi.stubGlobal('chrome', { webview: { postMessage } });
+		await launchWithSystemLanguages(['en-US']);
+		const event = new MouseEvent('dragleave', { bubbles: true });
+
+		document.body.dispatchEvent(Object.assign(event, { dataTransfer: { types: ['Files'] } }));
+
+		expect(postMessage).toHaveBeenCalledExactlyOnceWith('{"fileDrag":"left"}');
 	});
 });

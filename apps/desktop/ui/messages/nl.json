@@ -15,6 +15,7 @@
 	"quit_on_air_message": "Er wordt uitgezonden. Toch afsluiten?",
 	"quit_on_air_quit": "Afsluiten",
 	"quit_on_air_cancel": "Annuleren",
+	"already_running_not_answering": "Streamline draait al, maar reageert niet. Sluit het af in de taakbeheerder en start Streamline opnieuw.",
 	"audio_backend_unknown": "Streamline draait zonder audio: STREAMLINE_AUDIO_BACKEND noemt een onbekende audio-backend.",
 	"audio_output_no_device": "Er is geen audio-uitvoerapparaat, dus op deze computer speelt niets af. De streams gaan door.",
 	"audio_output_not_found": "Het audio-uitvoerapparaat is er niet, dus op deze computer speelt niets af. De streams gaan door. Kies een apparaat in Lokale uitvoer.",

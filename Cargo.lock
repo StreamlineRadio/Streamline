@@ -1247,7 +1247,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -5445,6 +5445,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "open",
  "os_info",
+ "rfd",
  "same-file",
  "secrecy",
  "serde",
@@ -5504,6 +5505,7 @@ version = "0.0.1"
 dependencies = [
  "cpu-time",
  "dirs",
+ "hmac",
  "http",
  "keyring",
  "libc",
@@ -5512,9 +5514,11 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "specta",
  "specta-typescript",
  "streamline-db",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "thread-priority",
@@ -6435,7 +6439,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

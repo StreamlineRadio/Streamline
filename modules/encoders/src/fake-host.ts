@@ -1,6 +1,7 @@
 import { within } from '@testing-library/svelte';
 import { vi } from 'vitest';
 import { SvelteMap } from 'svelte/reactivity';
+import { serverOf } from './server';
 import type { EncoderStatus, EncodersHost, SavedEncoder } from './types';
 
 /** An `EncodersHost` for the component tests, with a reactive status per encoder. */
@@ -14,6 +15,9 @@ export function fakeHost(saved: SavedEncoder[] = []) {
 		start: vi.fn<EncodersHost['start']>(async () => true),
 		stop: vi.fn<EncodersHost['stop']>(async () => undefined),
 		storePassword: vi.fn<EncodersHost['storePassword']>(async () => 'keychain'),
+		// The password of every encoder is stored for the server of `savedEncoder()`.
+		passwordServer: vi.fn<EncodersHost['passwordServer']>(async () => serverOf(savedEncoder())),
+		usePasswordForServer: vi.fn<EncodersHost['usePasswordForServer']>(async () => true),
 		chooseFallback: vi.fn<EncodersHost['chooseFallback']>(async () => null),
 		keepPasswordInMemory: vi.fn<EncodersHost['keepPasswordInMemory']>(async () => null),
 		status: (encoderId: string) => statuses.get(encoderId),

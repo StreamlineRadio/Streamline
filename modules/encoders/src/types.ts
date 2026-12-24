@@ -109,6 +109,19 @@ export interface EncodersHost {
 	 * password in memory, it tells the user itself, and the promise resolves.
 	 */
 	storePassword(encoderId: string, server: StreamServer, password: string): Promise<unknown>;
+	/**
+	 * The server the stored password of the encoder is for, or `null` when it has none. The host
+	 * never gives the password itself.
+	 */
+	passwordServer(encoderId: string): Promise<StreamServer | null>;
+	/**
+	 * Asks the user, in a message of the system that no script can answer, whether the stored
+	 * password may go to this server instead of the one it is for. Resolves to whether they said
+	 * yes: then the password belongs to this server, and the encoder can be saved there. Resolves
+	 * to yes at once when this server already gets it. Rejects when the host can't ask, or when the
+	 * stored password changed while the question was open.
+	 */
+	usePasswordForServer(encoderId: string, server: StreamServer): Promise<boolean>;
 	chooseFallback(fallback: SecretFallback): Promise<unknown>;
 	/**
 	 * For a password that couldn't be stored: the host keeps it in memory until quit, removes the

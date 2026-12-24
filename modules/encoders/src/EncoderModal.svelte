@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick, untrack } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { faTowerBroadcast } from '@fortawesome/free-solid-svg-icons';
 	import {
 		BitrateField,
@@ -19,7 +19,7 @@
 		type SecretFallback,
 		type StreamServer
 	} from './types';
-	import { isSameServer, serverOf } from './server';
+	import { serverOf, takesPasswordOf } from './server';
 	import { fieldErrorText } from './words';
 
 	interface Props {
@@ -81,13 +81,24 @@
 	let url = $state(initial?.url ?? '');
 	let publicListing = $state(initial?.publicListing ?? false);
 
-	/** The server the stored password belongs to. The host sends it to no other one. */
-	let passwordServer = $state.raw<StreamServer | undefined>(initial);
-	const keepsPassword = $derived(
-		passwordServer !== undefined &&
-			isSameServer(passwordServer, { host: serverHost.trim(), port, tls })
+	/**
+	 * The server the stored password is for, as the host says: `null` when there is none, undefined
+	 * until the host has answered. The host sends it to no other server.
+	 */
+	let storedFor = $state.raw<StreamServer | null | undefined>(initial ? undefined : null);
+	const formServer = $derived<StreamServer>({ host: serverHost.trim(), port, tls });
+	const keepsPassword = $derived(storedFor != null && takesPasswordOf(formServer, storedFor));
+	const canAsk = $derived(
+		storedFor != null &&
+			!keepsPassword &&
+			formServer.host !== '' &&
+			Number.isInteger(port) &&
+			port >= 1 &&
+			port <= 65535
 	);
 	let isBusy = $state(false);
+	/** The question of the host is open: whether the stored password may go to the server of the form. */
+	let isAsking = $state(false);
 	/** The encoder that is saved while the keychain question is open. */
 	let fallbackFor = $state.raw<SavedEncoder | undefined>(undefined);
 	let fieldErrors = $state<Record<string, string>>({});
@@ -95,8 +106,19 @@
 	let saveButton: HTMLButtonElement | undefined;
 
 	const passwordPlaceholder = $derived.by(() => {
-		if (keepsPassword) return m.encoders_field_password_unchanged();
-		return passwordServer ? m.encoders_field_password_other_server() : '';
+		if (storedFor === undefined) return '';
+		return keepsPassword
+			? m.encoders_field_password_unchanged()
+			: m.encoders_field_password_asked_at_start();
+	});
+
+	onMount(async () => {
+		if (!initial) return;
+		try {
+			storedFor = await host.passwordServer(encoderId);
+		} catch {
+			storedFor = null;
+		}
 	});
 
 	const optional = (text: string) => (text.trim() === '' ? null : text.trim());
@@ -136,16 +158,24 @@
 		fieldErrors = shown;
 	}
 
+	// The host asks the user in a message of the system, so a script in this window can't say yes.
+	async function useStoredPassword() {
+		if (isAsking || !canAsk) return;
+		const asked = serverOf(formServer);
+		formError = '';
+		isAsking = true;
+		try {
+			if (await host.usePasswordForServer(encoderId, asked)) storedFor = asked;
+		} catch {
+			formError = m.encoders_error_password_not_moved();
+		} finally {
+			isAsking = false;
+		}
+	}
+
 	async function save() {
 		fieldErrors = {};
 		formError = '';
-		if (!keepsPassword && password === '') {
-			const reason = passwordServer
-				? m.encoders_error_password_other_server()
-				: m.encoders_error_missing_password();
-			fieldErrors = { password: reason };
-			return;
-		}
 		isBusy = true;
 		try {
 			const saved = draft();
@@ -192,7 +222,7 @@
 		}
 		try {
 			await host.storePassword(encoderId, serverOf(saved), password);
-			passwordServer = saved;
+			storedFor = serverOf(saved);
 			password = '';
 			finish(saved);
 		} catch (err) {
@@ -211,7 +241,7 @@
 			fieldErrors = { password: m.encoders_error_password_not_saved() };
 			return;
 		}
-		passwordServer = saved;
+		storedFor = serverOf(saved);
 		password = '';
 		finish(saved);
 	}
@@ -289,6 +319,21 @@
 				errorBelow="end"
 			/>
 		</div>
+		{#if initial}
+			<!-- The button comes and goes in its own room, so nothing moves. -->
+			<div data-slot="stored-password" class="flex h-6 items-center justify-end">
+				{#if canAsk}
+					<button
+						type="button"
+						onclick={useStoredPassword}
+						disabled={isAsking}
+						class="text-xs text-secondary-300 underline decoration-secondary-600 underline-offset-2 transition-colors hover:text-secondary-200 disabled:opacity-50"
+					>
+						{m.encoders_use_stored_password()}
+					</button>
+				{/if}
+			</div>
+		{/if}
 	</section>
 
 	<section class="flex flex-col gap-2">
@@ -369,7 +414,7 @@
 			bind:this={saveButton}
 			type="button"
 			onclick={save}
-			disabled={isBusy}
+			disabled={isBusy || isAsking}
 			class="rounded border border-secondary-600 bg-secondary-700 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-50 uppercase transition-colors hover:border-secondary-500 hover:bg-secondary-600 disabled:opacity-50"
 		>
 			{m.encoders_save()}

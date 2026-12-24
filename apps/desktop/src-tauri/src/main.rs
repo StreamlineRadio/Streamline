@@ -47,6 +47,7 @@ use streamline_core::secrets::{OsKeychain, Secrets};
 use streamline_core::settings::Settings;
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
+use streamline_core::window_defaults::WindowDefaults;
 use streamline_db::Writer;
 use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
@@ -115,6 +116,10 @@ fn main() {
         let layouts = layouts.clone();
         move || layouts.flush()
     });
+    let window_defaults = WindowDefaults::new(
+        Arc::clone(&db_writer),
+        streamline_db::open(&paths.db()).expect("the database opens"),
+    );
     let secrets = Arc::new(
         Secrets::open(
             Box::new(OsKeychain::new(keychain_service(
@@ -268,6 +273,7 @@ fn main() {
         .manage(Arc::new(system::PickedPaths::default()))
         .manage(settings)
         .manage(layouts)
+        .manage(window_defaults)
         .manage(library)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)

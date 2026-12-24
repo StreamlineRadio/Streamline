@@ -1,9 +1,11 @@
 //! The window manager reads and changes the layouts through these commands. Geometry changes go
 //! to `layout_update_instance`, which writes to the database after a debounce.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use streamline_core::layouts::{InstancePatch, Layout, LayoutError, LayoutSummary, Layouts};
+use streamline_core::window_defaults::{WindowDefaults, WindowDefaultsError};
 use tauri::{Manager, Runtime, State, Webview};
 
 use crate::decks::Decks;
@@ -65,6 +67,29 @@ pub async fn layout_update_instance<R: Runtime>(
         .update_instance(&instance_id, patch);
 }
 
+/// What the user made the default of each window setting, by module id. A module's defaults are
+/// the settings of a window as JSON text, and a module without any is not listed.
+#[tauri::command]
+pub async fn window_defaults(
+    defaults: State<'_, WindowDefaults>,
+) -> Result<HashMap<String, String>, WindowDefaultsError> {
+    let defaults = defaults.inner().clone();
+    blocking(move || defaults.all()).await
+}
+
+/// Sets the keys of `changes_json`, a JSON object, in the defaults of a module and leaves its
+/// other keys as they are, and answers when they are saved. They count for every window of the
+/// module, in every layout.
+#[tauri::command]
+pub async fn window_defaults_merge(
+    defaults: State<'_, WindowDefaults>,
+    module_id: String,
+    changes_json: String,
+) -> Result<(), WindowDefaultsError> {
+    let defaults = defaults.inner().clone();
+    blocking(move || defaults.merge(&module_id, &changes_json)).await
+}
+
 /// The layout as JSON text, to write to a file.
 #[tauri::command]
 pub async fn layout_export(
@@ -120,16 +145,26 @@ mod tests {
         .unwrap()
     }
 
-    fn main_window(layouts: &Layouts) -> WebviewWindow<MockRuntime> {
-        main_window_with_decks(layouts, None)
+    fn open_defaults(dir: &TempDir) -> WindowDefaults {
+        let path = dir.path().join("streamline.db");
+        WindowDefaults::new(
+            Arc::new(Writer::spawn(streamline_db::open(&path).unwrap())),
+            streamline_db::open(&path).unwrap(),
+        )
+    }
+
+    fn main_window(layouts: &Layouts, defaults: &WindowDefaults) -> WebviewWindow<MockRuntime> {
+        main_window_with_decks(layouts, defaults, None)
     }
 
     fn main_window_with_decks(
         layouts: &Layouts,
+        defaults: &WindowDefaults,
         decks: Option<Arc<Decks>>,
     ) -> WebviewWindow<MockRuntime> {
         let app = mock_builder()
             .manage(layouts.clone())
+            .manage(defaults.clone())
             .manage(decks)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
@@ -143,7 +178,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let layouts = open_layouts(&dir, &runtime);
-        let window = main_window(&layouts);
+        let window = main_window(&layouts, &open_defaults(&dir));
         Fixture {
             dir,
             runtime,
@@ -270,9 +305,58 @@ mod tests {
     }
 
     #[test]
+    fn the_webview_merges_the_defaults_of_a_module_and_gets_them_back() {
+        let Fixture { window, .. } = fixture();
+        assert_eq!(invoke(&window, "window_defaults", json!({})), json!({}));
+
+        let merged = invoke(
+            &window,
+            "window_defaults_merge",
+            json!({"moduleId": "library", "changesJson": "{\"compact\":true}"}),
+        );
+        invoke(
+            &window,
+            "window_defaults_merge",
+            json!({"moduleId": "library", "changesJson": "{\"tips\":false}"}),
+        );
+        invoke(
+            &window,
+            "window_defaults_merge",
+            json!({"moduleId": "deck", "changesJson": "{}"}),
+        );
+
+        assert_eq!(merged, Value::Null);
+        let defaults = invoke(&window, "window_defaults", json!({}));
+        assert_eq!(
+            serde_json::from_str::<Value>(defaults["library"].as_str().unwrap()).unwrap(),
+            json!({"compact": true, "tips": false})
+        );
+        assert_eq!(defaults["deck"], "{}");
+    }
+
+    #[test]
+    fn the_webview_gets_an_error_it_can_tell_for_changes_that_are_not_an_object() {
+        let Fixture { window, .. } = fixture();
+
+        let refused = invoke(
+            &window,
+            "window_defaults_merge",
+            json!({"moduleId": "library", "changesJson": "[1]"}),
+        );
+
+        assert_eq!(refused, json!({"kind": "invalid", "message": "[1]"}));
+        assert_eq!(invoke(&window, "window_defaults", json!({})), json!({}));
+    }
+
+    #[test]
     fn the_decks_follow_the_layout_that_is_active_after_a_save_also_a_failed_one() {
         let rig = crate::decks::tests::Rig::new();
-        let window = main_window_with_decks(&rig.layouts, Some(Arc::clone(&rig.decks)));
+        let dir = tempfile::tempdir().unwrap();
+        let window = main_window_with_decks(
+            &rig.layouts,
+            &open_defaults(&dir),
+            Some(Arc::clone(&rig.decks)),
+        );
         invoke(&window, "layout_save", json!({"layout": deck_layout(true)}));
         rig.wait_for("deck-a", "the deck", |state| !state.is_empty());
         let other = crate::decks::tests::layout("other", &[("deck-b", "B")]);

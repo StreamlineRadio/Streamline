@@ -26,6 +26,8 @@ const APP_COMMANDS: &[&str] = &[
     "layout_update_instance",
     "layout_export",
     "layout_import",
+    "window_defaults",
+    "window_defaults_merge",
     "output_devices",
     "output_select",
     "output_set_volume",

@@ -18,6 +18,7 @@ const {
 	settingsSet,
 	libraryPage,
 	layoutUpdateInstance,
+	windowDefaults,
 	deckSeek,
 	subscriptions
 } = vi.hoisted(() => ({
@@ -35,6 +36,7 @@ const {
 	settingsSet: vi.fn(),
 	libraryPage: vi.fn(),
 	layoutUpdateInstance: vi.fn(async () => null),
+	windowDefaults: vi.fn(async () => ({})),
 	deckSeek: vi.fn(),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
@@ -55,6 +57,7 @@ vi.mock('./lib/bindings', () => ({
 		settingsSet,
 		libraryPage,
 		layoutUpdateInstance,
+		windowDefaults,
 		deckSeek
 	}
 }));

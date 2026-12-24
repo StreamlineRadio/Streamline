@@ -54,8 +54,10 @@
 	"module_encoders": "Encoders",
 	"window_title": "{name}: {title}",
 	"window_settings": "Settings",
-	"window_settings_apply": "Apply to all windows of this type",
-	"window_settings_apply_all": "Apply all settings to all windows of this type",
+	"window_settings_own_value": "This window has its own value",
+	"window_settings_reset": "Reset to default: {setting}",
+	"window_settings_make_default": "Make this the default",
+	"window_settings_use_for_all": "Use for all windows",
 	"window_settings_save_failed": "Couldn't save the setting. Try again.",
 	"library_ask_before_removing_from_folder": "Ask before removing from a folder",
 	"library_check_all_media_at_start": "Check all media when Streamline starts"

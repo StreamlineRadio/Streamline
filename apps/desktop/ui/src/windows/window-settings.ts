@@ -1,29 +1,26 @@
 import type { SettingKey } from '../lib/bindings';
 
 /**
- * An on/off setting a module gives to the settings dialog of its windows. For a singleton `value`
- * is what is stored now. For any other module it is the standard value, which a window that
- * saved none starts with.
+ * An on/off setting a module gives to the settings dialog of its windows. A shared setting is one
+ * that all windows of the module share, which the app keeps under the keys of the app settings,
+ * and `value` is what is stored now. Any other setting has a default for the module and may have
+ * a value of its own in each window, and `value` is the standard value, which the default
+ * replaces once the user makes one.
  */
-export interface WindowSetting<Key extends string = string> {
-	key: Key;
-	label: string;
-	value: boolean;
-}
+export type WindowSetting =
+	| { shared: true; key: SettingKey; label: string; value: boolean }
+	| { shared?: false; key: string; label: string; value: boolean };
 
-/**
- * The settings of a module window. A singleton has one set for all its windows, stored by the
- * app under the keys of the app settings. Any other module saves its settings per window.
- */
-export type WindowSettings =
-	| { singleton: false; settings: WindowSetting[] }
-	| { singleton: true; settings: WindowSetting<SettingKey>[] };
+/** A setting as the dialog shows it. `own` is true when the window has a value of its own. */
+export type ShownSetting = WindowSetting & { own: boolean };
 
-/** What the content of a module window can save. */
+/** What the content of a module window can read and save. */
 export interface WindowSaves {
+	/** What this window shows for a setting of its module that is not shared: its own value, else the default of its module. */
+	settingValue(key: string): boolean | undefined;
 	/** Merges the changes into the settings of this window, such as what it shows. */
 	saveSettings(changes: Record<string, unknown>): Promise<void>;
-	/** Saves a setting that all windows of a singleton share, as the settings dialog does. */
+	/** Saves a setting that all windows of a module share, as the settings dialog does. */
 	saveSingletonSetting(key: SettingKey, value: boolean): Promise<void>;
 }
 
@@ -38,9 +35,10 @@ export function parseSettings(settingsJson: string): Record<string, unknown> {
 	}
 }
 
-export function settingValue(settingsJson: string, setting: WindowSetting): boolean {
-	const saved = parseSettings(settingsJson)[setting.key];
-	return typeof saved === 'boolean' ? saved : setting.value;
+/** The on/off value saved under `key`, or undefined when there is none, or it is not on/off. */
+export function savedBoolean(settingsJson: string, key: string): boolean | undefined {
+	const value = parseSettings(settingsJson)[key];
+	return typeof value === 'boolean' ? value : undefined;
 }
 
 /** A change to `undefined` removes the key. */
@@ -48,12 +46,30 @@ export function mergeSettings(settingsJson: string, changes: Record<string, unkn
 	return JSON.stringify({ ...parseSettings(settingsJson), ...changes });
 }
 
-/** The settings as they show, each with the value in `settingsJson` or else its own value. */
-export function currentSettings(settingsJson: string, declared: WindowSettings): WindowSetting[] {
-	return declared.settings.map((setting) => ({
-		...setting,
-		value: settingValue(settingsJson, setting)
-	}));
+/**
+ * The settings as the dialog shows them. A shared setting shows what the user chose in
+ * `shared`, else its own value. Any other shows the value the window has of its own in `window`,
+ * else the default of its module in `defaults`, else its standard value.
+ */
+export function shownSettings(
+	declared: WindowSetting[],
+	saved: { window: string; defaults: string; shared: string }
+): ShownSetting[] {
+	return declared.map((setting) => {
+		if (setting.shared) {
+			return {
+				...setting,
+				value: savedBoolean(saved.shared, setting.key) ?? setting.value,
+				own: false
+			};
+		}
+		const own = savedBoolean(saved.window, setting.key);
+		return {
+			...setting,
+			value: own ?? savedBoolean(saved.defaults, setting.key) ?? setting.value,
+			own: own !== undefined
+		};
+	});
 }
 
 /**

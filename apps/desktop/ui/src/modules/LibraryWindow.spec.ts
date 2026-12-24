@@ -132,6 +132,7 @@ const libraryWindow = (settingsJson = '{}'): ModuleInstance => ({
 /** Renders the window as the window manager does, with the saves it hands over. */
 function renderWindow(store: HostStore, settingsJson = '{}') {
 	const saves = {
+		settingValue: vi.fn<WindowSaves['settingValue']>(() => undefined),
 		saveSettings: vi.fn<WindowSaves['saveSettings']>(async () => {}),
 		saveSingletonSetting: vi.fn<WindowSaves['saveSingletonSetting']>(async () => {})
 	};

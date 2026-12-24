@@ -2,7 +2,7 @@ import { SvelteMap } from 'svelte/reactivity';
 import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings';
 import { isReachable, MINIMUM_WINDOW_SIZE, moveInside, type Rect, type Size } from './geometry';
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
-import { SettingsSaves } from './window-settings';
+import { savedBoolean, SettingsSaves } from './window-settings';
 
 export class WindowModel {
 	windows = $state<ModuleInstance[]>([]);
@@ -13,6 +13,12 @@ export class WindowModel {
 	#pointer?: { instanceId: string; rect: Rect };
 	#settingsSaves = new SvelteMap<string, SettingsSaves>();
 	#singletonSaves?: SettingsSaves;
+	#defaultsSaves = new SvelteMap<string, SettingsSaves>();
+	/**
+	 * What the user made the default of the settings of each module, as JSON by module id. A
+	 * module that has none is not in it.
+	 */
+	windowDefaults = $state<Record<string, string>>({});
 	/**
 	 * What the user chose for the settings of a singleton in the dialog, as JSON. It shows over the
 	 * values the app tells, which can still be those from before the last answered save.
@@ -25,8 +31,16 @@ export class WindowModel {
 		)?.id
 	);
 
+	// The windows wait for the defaults, so none shows a standard value that then changes.
 	async load() {
-		const layout = await commands.layoutActive();
+		const [layout, defaults] = await Promise.all([
+			commands.layoutActive(),
+			commands.windowDefaults().catch((err) => {
+				console.warn('cannot load the window defaults', err);
+				return {};
+			})
+		]);
+		this.windowDefaults = defaults;
 		this.windows = layout?.instances ?? [];
 		this.#renumber(this.#stackingOrder());
 	}
@@ -123,6 +137,49 @@ export class WindowModel {
 		}
 	}
 
+	defaultsOf(moduleId: string) {
+		return this.windowDefaults[moduleId] ?? '{}';
+	}
+
+	/**
+	 * Makes the values the window has of its own for `keys` the default of its module, and takes
+	 * them off the window, which then follows the default. A value the window got while the default
+	 * was saved stays. With `everyWindow` the other windows of the module lose their own value of
+	 * `keys` too. The default is saved first: when that fails, no window is reset. A window that
+	 * cannot be reset gets its value back, the others stay reset, and the first failure is thrown.
+	 */
+	async makeDefault(instanceId: string, keys: string[], everyWindow: boolean) {
+		const source = this.#find(instanceId);
+		if (!source) return;
+		const made: Record<string, boolean | undefined> = {};
+		for (const key of keys) {
+			const value = savedBoolean(source.settingsJson, key);
+			if (value !== undefined) made[key] = value;
+		}
+		if (Object.keys(made).length > 0) await this.#saveDefaults(source.moduleId, made);
+		const resets = (resetKeys: string[]) =>
+			Object.fromEntries(resetKeys.map((key) => [key, undefined]));
+		const unchanged = Object.keys(made).filter(
+			(key) => savedBoolean(source.settingsJson, key) === made[key]
+		);
+		const others = this.windows.filter(
+			(candidate) =>
+				everyWindow &&
+				candidate.id !== instanceId &&
+				candidate.moduleId === source.moduleId &&
+				keys.some((key) => savedBoolean(candidate.settingsJson, key) !== undefined)
+		);
+		const saves = await Promise.allSettled([
+			this.saveSettings(unchanged.length > 0 ? [instanceId] : [], resets(unchanged)),
+			this.saveSettings(
+				others.map(({ id }) => id),
+				resets(keys)
+			)
+		]);
+		const failed = saves.find((save) => save.status === 'rejected');
+		if (failed) throw failed.reason;
+	}
+
 	/** Lets the values of the app show again, as when a dialog opens. A save that waits keeps its own. */
 	forgetSingletonChoices() {
 		if (!this.#singletonSaves) this.singletonChoicesJson = '{}';
@@ -143,6 +200,28 @@ export class WindowModel {
 		if (!moduleWindow || this.frontId === instanceId) return;
 		const others = this.#stackingOrder().filter((candidate) => candidate.id !== instanceId);
 		this.#renumber([...others, moduleWindow]);
+	}
+
+	async #saveDefaults(moduleId: string, changes: Record<string, unknown>) {
+		let saves = this.#defaultsSaves.get(moduleId);
+		if (!saves) {
+			saves = new SettingsSaves(this.defaultsOf(moduleId));
+			this.#defaultsSaves.set(moduleId, saves);
+		}
+		try {
+			await saves.save(
+				changes,
+				{
+					read: () => this.defaultsOf(moduleId),
+					write: (settingsJson) => (this.windowDefaults[moduleId] = settingsJson)
+				},
+				() => commands.windowDefaultsMerge(moduleId, JSON.stringify(changes))
+			);
+		} finally {
+			if (saves.idle && this.#defaultsSaves.get(moduleId) === saves) {
+				this.#defaultsSaves.delete(moduleId);
+			}
+		}
 	}
 
 	async #saveSettings(moduleWindow: ModuleInstance, changes: Record<string, unknown>) {

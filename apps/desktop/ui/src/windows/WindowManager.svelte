@@ -8,11 +8,7 @@
 	import { interactWindow } from './interact-window';
 	import ModuleToasts from './ModuleToasts.svelte';
 	import { WindowModel } from './window-model.svelte';
-	import {
-		currentSettings,
-		type WindowSaves,
-		type WindowSettings as WindowSettingsList
-	} from './window-settings';
+	import { shownSettings, type WindowSaves, type WindowSetting } from './window-settings';
 	import { WindowToasts } from './window-toasts.svelte';
 	import WindowSettings from './WindowSettings.svelte';
 
@@ -27,7 +23,7 @@
 		 */
 		content?: Snippet<[ModuleInstance, boolean, ShowToast, WindowSaves]>;
 		/** The settings of the module of a window. A window without any gets no gear. */
-		windowSettings?: (moduleWindow: ModuleInstance) => WindowSettingsList | undefined;
+		windowSettings?: (moduleWindow: ModuleInstance) => WindowSetting[] | undefined;
 		snapWindows?: boolean;
 	} = $props();
 
@@ -41,15 +37,19 @@
 	let settingsGear: HTMLElement | undefined;
 	const settingsWindow = $derived(model.windows.find(({ id }) => id === settingsWindowId));
 	const settingsDeclared = $derived(settingsWindow && declaredSettings(settingsWindow));
-	const sameTypeWindows = $derived(
-		model.windows.filter(
-			({ id, moduleId }) => id !== settingsWindow?.id && moduleId === settingsWindow?.moduleId
-		)
-	);
 
 	function declaredSettings(moduleWindow: ModuleInstance) {
 		const declared = windowSettings?.(moduleWindow);
-		return declared?.settings.length ? declared : undefined;
+		return declared?.length ? declared : undefined;
+	}
+
+	/** What the window shows for each setting of its module: its own value, the default, or the standard value. */
+	function shownIn(moduleWindow: ModuleInstance, declared: WindowSetting[]) {
+		return shownSettings(declared, {
+			window: moduleWindow.settingsJson,
+			defaults: model.defaultsOf(moduleWindow.moduleId),
+			shared: model.singletonChoicesJson
+		});
 	}
 
 	function openSettings(instanceId: string, event: MouseEvent) {
@@ -63,34 +63,35 @@
 		settingsGear?.focus();
 	}
 
-	// A singleton keeps its settings in the app, the other modules in each window.
+	// A shared setting is kept by the app, the others by each window.
 	function saveSetting(
 		moduleWindow: ModuleInstance,
-		declared: WindowSettingsList,
+		declared: WindowSetting[],
 		key: string,
 		value: boolean
 	) {
-		return declared.singleton
+		return declared.find((setting) => setting.key === key)?.shared
 			? model.saveSingletonSetting(key as SettingKey, value)
 			: model.saveSettings([moduleWindow.id], { [key]: value });
 	}
 
 	function savesOf(moduleWindow: ModuleInstance): WindowSaves {
 		return {
+			settingValue: (key) => {
+				const declared = declaredSettings(moduleWindow);
+				return (
+					declared &&
+					shownIn(moduleWindow, declared).find((setting) => setting.key === key && !setting.shared)
+						?.value
+				);
+			},
 			saveSettings: (changes) => model.saveSettings([moduleWindow.id], changes),
 			saveSingletonSetting: (key, value) => model.saveSingletonSetting(key, value)
 		};
 	}
 
-	function applySettings(source: ModuleInstance, declared: WindowSettingsList, keys: string[]) {
-		const values = currentSettings(source.settingsJson, declared)
-			.filter(({ key }) => keys.includes(key))
-			.map(({ key, value }) => [key, value]);
-		return model.saveSettings(
-			sameTypeWindows.map(({ id }) => id),
-			Object.fromEntries(values)
-		);
-	}
+	const windowKeys = (declared: WindowSetting[]) =>
+		declared.filter((setting) => !setting.shared).map(({ key }) => key);
 
 	export function bringWindowsIntoView() {
 		model.bringIntoView();
@@ -184,13 +185,11 @@
 		{@const declared = settingsDeclared}
 		<WindowSettings
 			windowTitle={windowTitle(moduleWindow)}
-			settings={currentSettings(
-				declared.singleton ? model.singletonChoicesJson : moduleWindow.settingsJson,
-				declared
-			)}
-			canApply={!declared.singleton && sameTypeWindows.length > 0}
+			settings={shownIn(moduleWindow, declared)}
 			onchange={(key, value) => saveSetting(moduleWindow, declared, key, value)}
-			onapply={(keys) => applySettings(moduleWindow, declared, keys)}
+			onreset={(key) => model.saveSettings([moduleWindow.id], { [key]: undefined })}
+			onmakedefault={() => model.makeDefault(moduleWindow.id, windowKeys(declared), false)}
+			onuseforall={() => model.makeDefault(moduleWindow.id, windowKeys(declared), true)}
 			onclose={closeSettings}
 		/>
 	{/if}

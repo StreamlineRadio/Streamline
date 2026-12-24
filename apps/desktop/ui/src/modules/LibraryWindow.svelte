@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { ShowToast } from '@streamline/components';
 	import {
 		ALL_MEDIA,
 		COMPACT_VIEW,
@@ -23,11 +24,13 @@
 		store,
 		moduleWindow,
 		saves,
+		showToast,
 		inFocus = true
 	}: {
 		store: HostStore;
 		moduleWindow: ModuleInstance;
 		saves: WindowSaves;
+		showToast: ShowToast;
 		inFocus?: boolean;
 	} = $props();
 
@@ -111,4 +114,5 @@
 	{inFocus}
 	{compact}
 	{host}
+	{showToast}
 />

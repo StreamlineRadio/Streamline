@@ -1,3 +1,4 @@
+import { elementUnderToasts } from '@streamline/components';
 import type { Position } from './types';
 
 /** Where dragged songs land: at a line of a list, or at its bottom for `null`. */
@@ -31,7 +32,7 @@ export function songDropTargetAt(
 	position: Position,
 	from: SongDropTarget
 ): SongDropTarget | undefined {
-	const under = document.elementFromPoint(position.x, position.y);
+	const under = elementUnderToasts(position.x, position.y);
 	if (!under) return undefined;
 	return [...targets].find((target) => target !== from && target.holds(under));
 }

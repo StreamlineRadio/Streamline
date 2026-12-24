@@ -6,6 +6,11 @@ const windowWith = (element: Element): SongDropTarget => ({
 	hover: vi.fn(() => null)
 });
 
+/** What is under the pointer, from the top: the elements of a toast first, as a window lays them. */
+const pointerIsOver = (...elements: Element[]) => {
+	document.elementsFromPoint = vi.fn(() => elements);
+};
+
 describe('the Library windows songs can be dropped on', () => {
 	const removals: (() => void)[] = [];
 
@@ -20,7 +25,7 @@ describe('the Library windows songs can be dropped on', () => {
 		const one = windowWith(first);
 		const other = windowWith(second);
 		removals.push(addSongDropTarget(one), addSongDropTarget(other));
-		document.elementFromPoint = vi.fn(() => inSecond);
+		pointerIsOver(inSecond);
 
 		expect(songDropTargetAt({ x: 5, y: 5 }, one)).toBe(other);
 		expect(songDropTargetAt({ x: 5, y: 5 }, other)).toBeUndefined();
@@ -30,8 +35,23 @@ describe('the Library windows songs can be dropped on', () => {
 		const element = document.createElement('section');
 		const gone = windowWith(element);
 		addSongDropTarget(gone)();
-		document.elementFromPoint = vi.fn(() => element);
+		pointerIsOver(element);
 
 		expect(songDropTargetAt({ x: 5, y: 5 }, windowWith(document.body))).toBeUndefined();
+	});
+
+	it('finds the window under a toast of another window, as a drop on the toast lands there', () => {
+		const first = document.createElement('section');
+		const second = document.createElement('section');
+		const inSecond = second.appendChild(document.createElement('li'));
+		const toastOfSecond = document.body.appendChild(document.createElement('div'));
+		toastOfSecond.dataset.moduleToasts = '';
+		const one = windowWith(first);
+		const other = windowWith(second);
+		removals.push(addSongDropTarget(one), addSongDropTarget(other));
+		pointerIsOver(toastOfSecond, inSecond);
+
+		expect(songDropTargetAt({ x: 5, y: 5 }, one)).toBe(other);
+		toastOfSecond.remove();
 	});
 });

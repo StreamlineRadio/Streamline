@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { IconButton, type ShowToast } from '@streamline/components';
-	import { faGear } from '@fortawesome/free-solid-svg-icons';
+	import { faCircleExclamation, faGear } from '@fortawesome/free-solid-svg-icons';
 	import { onMount, type Snippet } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { windowTitle } from '../modules/window-title';
@@ -170,6 +170,18 @@
 					>
 						{title}
 					</div>
+					{#if windowToasts.foldedIn(moduleWindow.id) > 0}
+						<div class="shrink-0 pr-1">
+							<IconButton
+								icon={faCircleExclamation}
+								title={m.window_problems_show({ count: windowToasts.foldedIn(moduleWindow.id) })}
+								size="xs"
+								active
+								activeVariant="danger"
+								onclick={() => windowToasts.unfoldAll(moduleWindow.id)}
+							/>
+						</div>
+					{/if}
 					{#if declared}
 						<div class="shrink-0 pr-2">
 							<IconButton
@@ -190,7 +202,9 @@
 					)}
 					<ModuleToasts
 						toasts={windowToasts.in(moduleWindow.id)}
+						paused={dialogLayer.has(moduleWindow.id)}
 						onclose={(toastId) => windowToasts.close(moduleWindow.id, toastId)}
+						onfold={(toastId) => windowToasts.fold(moduleWindow.id, toastId)}
 					/>
 				</div>
 				{#if declared && settingsOpenIn.has(moduleWindow.id)}

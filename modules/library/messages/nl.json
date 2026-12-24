@@ -19,7 +19,6 @@
 	"library_empty_hint": "Voeg bestanden of een map met muziek toe om de bibliotheek te vullen, of sleep ze hierheen.",
 	"library_no_matches": "Geen nummers gevonden.",
 	"library_list_failed": "De nummers laadden niet. Scroll of pas het zoeken aan om het opnieuw te proberen.",
-	"library_dismiss": "Sluiten",
 	"library_missing": "Dit bestand is niet te vinden of te lezen.",
 	"library_pick_failed": "Het venster om bestanden te kiezen ging niet open.",
 	"library_not_handed_over": "{path} is niet gekozen of hierheen gesleept, dus het wordt niet toegevoegd.",

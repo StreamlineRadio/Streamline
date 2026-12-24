@@ -2,8 +2,9 @@
 //! through a list with search, add the files and folders the user picked or dropped to a list, at
 //! the bottom or at a spot, stop an add, order a list (move entries to a line, sort all with its
 //! undo), move or add entries to another list, remove entries from a list or the library, create,
-//! rename, move, order (also sorted by name, with undo) and delete folders, check the files of items, locate a file that moved, and delete
-//! files from the device. An add and a locate only take the paths of the last pick or the last
+//! rename, move, order (also sorted by name) and delete folders, undo the last sort or move of
+//! folders, check the files of items, locate a file that moved, and delete files from the device.
+//! An add and a locate only take the paths of the last pick or the last
 //! drop, so the webview can't have the library open a path the user didn't hand it. The folders
 //! and the progress of the adds reach the webview through the store, as `streamline:library@1`.
 //! Only "Delete from device" changes a music file.
@@ -18,9 +19,9 @@ use specta::Type;
 use streamline_core::settings::{SettingKey, SettingValue, Settings};
 use streamline_db::songs::Song;
 use streamline_library::{
-    DeleteFailure, DeleteMode, FolderChoice, FolderClash, ImportError, ImportRequest, Item,
-    Library, LocateError, OnNameClash, PAGE_SIZE, PickedPath, SearchQuery, SortDirection,
-    SortField, Spot, Transfer,
+    DeleteFailure, DeleteMode, FolderChoice, FolderClash, FolderLine, GoBackProblem, ImportError,
+    ImportRequest, Item, Library, LocateError, MissingSongs, OnNameClash, PAGE_SIZE, PickedPath,
+    SearchQuery, SortDirection, SortField, Spot, Transfer,
 };
 use tauri::State;
 
@@ -77,6 +78,11 @@ pub enum LibraryError {
     FolderIntoItself,
     /// A folder can't merge into a folder it is in.
     MergeIntoOuterFolder,
+    /// The moved folder `name` can't go back to where it was. Nothing changed.
+    FolderCannotGoBack {
+        name: String,
+        problem: LibraryGoBackProblem,
+    },
     Db {
         message: String,
     },
@@ -84,6 +90,31 @@ pub enum LibraryError {
     Failed {
         message: String,
     },
+}
+
+/// Why Undo can't put a moved folder back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LibraryGoBackProblem {
+    /// The folder is not there any more.
+    FolderGone,
+    /// The folder it was in is not there any more.
+    ParentGone,
+    /// Its old place has another folder with its name now.
+    NameTaken,
+    /// It merged, and the folder it merged into or a subfolder that came from it is gone, moved or
+    /// has a name in the way.
+    NotAllThere,
+    /// It merged while songs were being added to it, and the merged folder got more of them since.
+    StillAdding,
+}
+
+/// The songs that a folder came back without, as they left the merged folder since.
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryMissingSongs {
+    folder_name: String,
+    count: u32,
 }
 
 /// What an add did: it added every path but these.
@@ -139,13 +170,21 @@ pub struct LibraryPathChoice {
     choice: LibraryFolderChoice,
 }
 
+/// A line between the folders of a level of the tree, which a folder is dropped at.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryFolderLine {
+    /// The folder below the line, or `None` for the line below the last one.
+    before_folder_id: Option<String>,
+}
+
 /// What a rename or move does when a folder there has the name already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum LibraryOnNameClash {
     /// Refuse with [`LibraryError::FolderNameTaken`].
     Refuse,
-    /// Merge into the folder that is there. This can't be undone.
+    /// Merge into the folder that is there. Only a move can be undone.
     Merge,
     /// Take the first free numbered name, such as `Pop (1)`.
     Number,
@@ -289,10 +328,10 @@ pub struct LibraryAddRequest {
     /// `keep_subfolders`: it then holds the songs of its subfolders too. Off when left out.
     #[serde(default)]
     as_folders: bool,
-    /// With `as_folders`: the folder in the list `folder_id` that the new folders land above. The
-    /// bottom when left out.
+    /// With `as_folders`: the line between the folders in the list `folder_id` that the folders
+    /// land at, also one that merges. Without a line new ones go to the bottom.
     #[serde(default)]
-    before_folder_id: Option<String>,
+    folder_line: Option<LibraryFolderLine>,
     /// The answer for each folder that [`library_check_add`] said clashes.
     choices: Vec<LibraryPathChoice>,
 }
@@ -336,7 +375,7 @@ pub async fn library_add(
                 before_entry_id: request.before_entry_id.map(|entry_id| entry_id.0),
                 keep_subfolders: request.keep_subfolders,
                 as_folders: request.as_folders,
-                before_folder_id: request.before_folder_id,
+                folder_line: request.folder_line.map(FolderLine::from),
                 paths,
             })
             .map_err(import_error)?;
@@ -624,15 +663,16 @@ pub async fn library_rename_folder(
     .await
 }
 
-/// Moves a folder into `parent_id`, or to the top level without it, above the folder
-/// `before_folder_id` there or at the bottom without it, and answers with the id of the folder
-/// that holds its items now: its own, or that of the folder it merged into.
+/// Moves a folder into `parent_id`, or to the top level without it, to the `line` there or to the
+/// bottom without one, and answers with the id of the folder that holds its items now: its own, or
+/// that of the folder it merged into, which goes to the line too. [`library_undo_folders`] undoes
+/// it.
 #[tauri::command]
 pub async fn library_move_folder(
     library: State<'_, Arc<Library>>,
     folder_id: String,
     parent_id: Option<String>,
-    before_folder_id: Option<String>,
+    line: Option<LibraryFolderLine>,
     on_clash: LibraryOnNameClash,
 ) -> Result<String, LibraryError> {
     let library = Arc::clone(&library);
@@ -641,7 +681,7 @@ pub async fn library_move_folder(
             .move_folder(
                 &folder_id,
                 parent_id.as_deref(),
-                before_folder_id.as_deref(),
+                line.map(FolderLine::from),
                 on_clash.into(),
             )
             .map_err(|err| {
@@ -663,7 +703,7 @@ pub async fn library_move_folder(
 
 /// "Sort folders by name" and "Sort subfolders by name": sorts the folders directly in
 /// `parent_id`, or at the top level without it, which keeps their old order for
-/// [`library_undo_sort_folders`]. The folders deeper in the tree keep their order.
+/// [`library_undo_folders`]. The folders deeper in the tree keep their order.
 #[tauri::command]
 pub async fn library_sort_folders(
     library: State<'_, Arc<Library>>,
@@ -673,14 +713,20 @@ pub async fn library_sort_folders(
     blocking(move || library.sort_folders(parent_id.as_deref()).map_err(db_error)).await
 }
 
-/// "Undo" of the last sort of folders: puts the folders of that level back in the order they had,
-/// if that level did not change since.
+/// "Undo" of the last sort or move of folders: puts the sorted folders back in the order they had,
+/// if that level did not change since, or the moved folder back where it was. A folder that merged
+/// splits off again, with its songs and subfolders. Answers with the songs it came back without, if
+/// any.
 #[tauri::command]
-pub async fn library_undo_sort_folders(
+pub async fn library_undo_folders(
     library: State<'_, Arc<Library>>,
-) -> Result<(), LibraryError> {
+) -> Result<Option<LibraryMissingSongs>, LibraryError> {
     let library = Arc::clone(&library);
-    blocking(move || library.undo_folder_sort().map_err(db_error)).await
+    blocking(move || {
+        let missing = library.undo_folders().map_err(db_error)?;
+        Ok(missing.map(LibraryMissingSongs::from))
+    })
+    .await
 }
 
 /// Deletes a folder with its subfolders and all their entries. The items stay in the library and
@@ -956,6 +1002,35 @@ impl From<LibraryOnNameClash> for OnNameClash {
     }
 }
 
+impl From<LibraryFolderLine> for FolderLine {
+    fn from(line: LibraryFolderLine) -> Self {
+        Self {
+            before_folder_id: line.before_folder_id,
+        }
+    }
+}
+
+impl From<MissingSongs> for LibraryMissingSongs {
+    fn from(missing: MissingSongs) -> Self {
+        Self {
+            folder_name: missing.folder_name,
+            count: missing.count as u32,
+        }
+    }
+}
+
+impl From<GoBackProblem> for LibraryGoBackProblem {
+    fn from(problem: GoBackProblem) -> Self {
+        match problem {
+            GoBackProblem::FolderGone => Self::FolderGone,
+            GoBackProblem::ParentGone => Self::ParentGone,
+            GoBackProblem::NameTaken => Self::NameTaken,
+            GoBackProblem::NotAllThere => Self::NotAllThere,
+            GoBackProblem::StillAdding => Self::StillAdding,
+        }
+    }
+}
+
 impl From<LibraryFolderChoice> for FolderChoice {
     fn from(choice: LibraryFolderChoice) -> Self {
         match choice {
@@ -1171,6 +1246,10 @@ fn db_error(err: streamline_db::Error) -> LibraryError {
         Error::FolderNotFound => LibraryError::FolderGone,
         Error::FolderIntoItself => LibraryError::FolderIntoItself,
         Error::MergeIntoOuterFolder => LibraryError::MergeIntoOuterFolder,
+        Error::FolderCannotGoBack { name, problem } => LibraryError::FolderCannotGoBack {
+            name,
+            problem: problem.into(),
+        },
         err => LibraryError::Db {
             message: err.to_string(),
         },
@@ -1223,7 +1302,7 @@ mod tests {
         picked: Arc<PickedPaths>,
         clipboard: Arc<RecordedClipboard>,
         pool: BackgroundPool,
-        _decks: Option<DecksRig>,
+        decks: Option<DecksRig>,
         dir: TempDir,
     }
 
@@ -1241,6 +1320,25 @@ mod tests {
             }
             self.written.lock().unwrap().push(text);
             Ok(())
+        }
+    }
+
+    fn reply_to(window: &WebviewWindow<MockRuntime>, command: &str, args: Value) -> Value {
+        let reply = get_ipc_response(
+            window,
+            InvokeRequest {
+                cmd: command.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: WEBVIEW_ORIGIN.parse().expect("valid url"),
+                body: InvokeBody::Json(args),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        );
+        match reply {
+            Ok(body) => body.deserialize().expect("a JSON reply"),
+            Err(err) => err,
         }
     }
 
@@ -1302,7 +1400,7 @@ mod tests {
                 picked,
                 clipboard,
                 pool,
-                _decks: decks,
+                decks,
                 dir,
             }
         }
@@ -1319,22 +1417,22 @@ mod tests {
 
         /// The reply as the webview gets it, success or error.
         fn invoke(&self, command: &str, args: Value) -> Value {
-            let reply = get_ipc_response(
-                &self.window,
-                InvokeRequest {
-                    cmd: command.into(),
-                    callback: CallbackFn(0),
-                    error: CallbackFn(1),
-                    url: WEBVIEW_ORIGIN.parse().expect("valid url"),
-                    body: InvokeBody::Json(args),
-                    headers: Default::default(),
-                    invoke_key: INVOKE_KEY.to_string(),
-                },
-            );
-            match reply {
-                Ok(body) => body.deserialize().expect("a JSON reply"),
-                Err(err) => err,
+            reply_to(&self.window, command, args)
+        }
+
+        /// Starts to load the song into a deck, and answers once it is on its way into it. The reply
+        /// comes when the deck is done with the load, which it never is while the window stays.
+        fn start_loading(&self, song_id: &Value) -> std::thread::JoinHandle<Value> {
+            let window = self.window.clone();
+            let args = json!({"songId": song_id});
+            let reply = std::thread::spawn(move || reply_to(&window, "deck_load", args));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let decks = &self.decks.as_ref().expect("an app with decks").decks;
+            while !decks.songs().song_ids.iter().any(|id| id == song_id) {
+                assert!(Instant::now() < deadline, "{song_id} does not load");
+                std::thread::sleep(Duration::from_millis(5));
             }
+            reply
         }
 
         fn page(&self, text: &str, offset: u32) -> Value {
@@ -2348,37 +2446,98 @@ mod tests {
 
         app.invoke(
             "library_move_folder",
-            json!({"folderId": alpha, "parentId": null, "beforeFolderId": mike, "onClash": "refuse"}),
+            json!({"folderId": alpha, "parentId": null, "line": {"beforeFolderId": mike}, "onClash": "refuse"}),
         );
         assert_eq!(names(&app), ["Zulu", "Alpha", "Mike"]);
         app.invoke(
             "library_move_folder",
-            json!({"folderId": zulu, "parentId": null, "beforeFolderId": null, "onClash": "refuse"}),
+            json!({"folderId": zulu, "parentId": null, "line": {"beforeFolderId": null}, "onClash": "refuse"}),
         );
         assert_eq!(names(&app), ["Alpha", "Mike", "Zulu"]);
         app.invoke(
             "library_move_folder",
-            json!({"folderId": zulu, "parentId": null, "beforeFolderId": alpha, "onClash": "refuse"}),
+            json!({"folderId": zulu, "parentId": null, "line": {"beforeFolderId": alpha}, "onClash": "refuse"}),
         );
         assert_eq!(
             app.invoke("library_sort_folders", json!({"parentId": null})),
             Value::Null
         );
         assert_eq!(names(&app), ["Alpha", "Mike", "Zulu"]);
-        assert_eq!(
-            app.invoke("library_undo_sort_folders", json!({})),
-            Value::Null
-        );
+        assert_eq!(app.invoke("library_undo_folders", json!({})), Value::Null);
 
         assert_eq!(names(&app), ["Zulu", "Alpha", "Mike"]);
         assert_eq!(
-            app.invoke("library_undo_sort_folders", json!({})),
+            app.invoke("library_undo_folders", json!({})),
             json!({"kind": "nothingToUndo"})
         );
         assert_eq!(
             app.invoke("library_sort_folders", json!({"parentId": "nope"})),
             json!({"kind": "folderGone"})
         );
+    }
+
+    #[test]
+    fn a_folder_that_merged_at_a_line_splits_off_again_and_says_why_when_it_cannot() {
+        let app = TestApp::new();
+        let show = app.create_folder(None, "Show");
+        let live = app.create_folder(Some(&show), "Live");
+        let there = app.create_folder(None, "Live");
+        let undo = || app.invoke("library_undo_folders", json!({}));
+        let merge = || {
+            app.invoke(
+                "library_move_folder",
+                json!({
+                    "folderId": live,
+                    "parentId": null,
+                    "line": {"beforeFolderId": show},
+                    "onClash": "merge",
+                }),
+            )
+        };
+
+        assert_eq!(merge(), json!(there));
+        assert_eq!(app.folder_names(), ["Live", "Show"]);
+        assert_eq!(undo(), Value::Null);
+        assert_eq!(app.folder_names(), ["Show", "Live in Show", "Live"]);
+
+        assert_eq!(merge(), json!(there));
+        app.create_folder(Some(&show), "live");
+        assert_eq!(
+            undo(),
+            json!({"kind": "folderCannotGoBack", "name": "Live", "problem": "nameTaken"})
+        );
+        assert_eq!(app.folder_names(), ["Live", "Show", "live in Show"]);
+    }
+
+    #[test]
+    fn a_folder_that_splits_off_says_how_many_songs_it_came_back_without() {
+        let app = TestApp::new();
+        let music = app.music(&["Help", "Yesterday"]);
+        app.add(&[&music]);
+        app.wait_for_total(2);
+        let ids = entry_ids(&app.page("", 0));
+        let old = app.create_folder(None, "Old");
+        let live = app.create_folder(Some(&old), "Live");
+        let there = app.create_folder(None, "Live");
+        app.invoke(
+            "library_add_to",
+            json!({"fromFolderId": ALL_MEDIA, "entryIds": ids, "toFolderId": live, "line": null}),
+        );
+        app.invoke(
+            "library_move_folder",
+            json!({"folderId": live, "parentId": null, "line": null, "onClash": "merge"}),
+        );
+        assert_eq!(app.titles_of(&there), ["Help", "Yesterday"]);
+        app.invoke(
+            "library_remove_from_library",
+            json!({"folderId": ALL_MEDIA, "entryIds": [ids[0]]}),
+        );
+
+        assert_eq!(
+            app.invoke("library_undo_folders", json!({})),
+            json!({"folderName": "Live", "count": 1})
+        );
+        assert_eq!(app.titles_of(&live), ["Yesterday"]);
     }
 
     #[test]
@@ -2400,7 +2559,7 @@ mod tests {
                 "beforeEntryId": null,
                 "keepSubfolders": false,
                 "asFolders": true,
-                "beforeFolderId": rock,
+                "folderLine": {"beforeFolderId": rock},
                 "choices": [],
             }}),
         );
@@ -2871,10 +3030,25 @@ mod tests {
         fs::remove_file(music.join("a.mp3")).unwrap();
         fs::remove_file(music.join("b.mp3")).unwrap();
 
-        app.invoke("deck_load", json!({"songId": song_id_of(&all, "a")}));
+        app.start_loading(&song_id_of(&all, "a"));
 
         let expected = pairs(&[("a", true), ("b", true)]);
         app.wait_for_page("a and b missing", |page| missing(page) == expected);
+    }
+
+    #[test]
+    fn a_load_whose_deck_goes_away_before_the_song_is_in_it_says_so() {
+        let app = TestApp::with_decks(&[("deck-a", "A"), ("deck-b", "B")]);
+        let all = library_of(&app, &["a", "b"]);
+        let into_a = app.start_loading(&song_id_of(&all, "a"));
+        let into_b = app.start_loading(&song_id_of(&all, "b"));
+        let decks = app.decks.as_ref().unwrap();
+
+        decks.save(&[("deck-b", "B")]).unwrap();
+
+        assert_eq!(into_a.join().unwrap(), json!({"kind": "deckGone"}));
+        assert!(!into_b.is_finished());
+        assert_eq!(decks.decks.songs().song_ids, [song_id_of(&all, "b")]);
     }
 
     fn check_at_start_with(app: &TestApp, checks: bool) {
@@ -3055,7 +3229,7 @@ mod tests {
     fn an_item_in_the_deck_or_loading_into_it_is_refused_and_its_file_stays() {
         let app = TestApp::with_decks(&[("deck-a", "A")]);
         let all = library_of(&app, &["a", "b"]);
-        app.invoke("deck_load", json!({"songId": song_id_of(&all, "a")}));
+        app.start_loading(&song_id_of(&all, "a"));
 
         let outcome = app.invoke(
             "library_delete_from_device",
@@ -3078,7 +3252,7 @@ mod tests {
         let app = TestApp::with_decks(&[("deck-a", "A"), ("deck-b", "B")]);
         let all = library_of(&app, &["a", "b", "c"]);
         let music = app.dir.path().join("music");
-        app.invoke("deck_load", json!({"songId": song_id_of(&all, "a")}));
+        app.start_loading(&song_id_of(&all, "a"));
         let dropped = music.join("b.mp3");
         app.drop_files(&[&dropped]);
         app.invoke(

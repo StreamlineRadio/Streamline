@@ -10,21 +10,26 @@ use serde_json::{Map, Value, json};
 use streamline_core::pool::BackgroundPool;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_db::folder_entries::Sorted;
-use streamline_db::folders::{ALL_MEDIA, Folder, SortedFolders};
+use streamline_db::folders::{ALL_MEDIA, Folder};
 use streamline_db::{Connection, Error, Writer};
 use tokio::sync::oneshot;
 
 mod analyzer;
 mod entries;
 mod files;
+mod folder_undo;
 mod folders;
 mod import;
+
+use folder_undo::FolderUndo;
 
 pub use analyzer::{AnalyzeError, Analyzer};
 pub use entries::{Spot, Transfer};
 pub use files::{DeleteFailure, DeleteMode, DeleteReport, LocateError, Located};
-pub use folders::{NameClash, OnNameClash};
+pub use folder_undo::MissingSongs;
+pub use folders::{FolderLine, NameClash, OnNameClash};
 pub use import::{FolderClash, ImportError, ImportRequest};
+pub use streamline_db::GoBackProblem;
 pub use streamline_db::folder_entries::{SortDirection, SortField};
 pub use streamline_db::pending_imports::{FolderChoice, PickedPath};
 pub use streamline_db::song_search::{Item, PAGE_SIZE, SearchPage, SearchQuery};
@@ -33,16 +38,15 @@ pub use streamline_media::ReadGate;
 /// The library in the store: `folders`, the tree without All media, as a list of
 /// `{ id, name, children }`, each level in the order the user gave it; `revision`, which goes up
 /// on every change of a folder or a list; `undoSortFolderId`, the list whose sort can be undone,
-/// if any; `undoSortFolders`, whether the last sort of folders can be undone (this and
-/// `undoSortFolderId` are never both set: the last sort is the one that can be undone); and
-/// `imports`, the
-/// adds that run or wait, in the order they run, as
-/// `{ id, state, total, done, alreadyThere, unreadable }`. `state` is `waiting`, `adding`,
-/// `diskMissing` (tried again at the next start) or `failed` (also tried again at the next
-/// start). `total` is null until the files are counted, `alreadyThere` counts the files that
-/// were in their list already, and `unreadable` lists the folders under the picked paths that
-/// couldn't be read, once the files are counted. The items of the lists are never in the store:
-/// read them per page with [`Library::page`].
+/// if any; `undoFolders`, the last change of folders when that is what can be undone, `sort` or
+/// `move` (this and `undoSortFolderId` are never both set: there is one Undo, for the last sort of
+/// a list, sort of folders or move of a folder); and `imports`, the adds that run or wait, in the
+/// order they run, as `{ id, state, total, done, alreadyThere, unreadable }`. `state` is
+/// `waiting`, `adding`, `diskMissing` (tried again at the next start) or `failed` (also tried
+/// again at the next start). `total` is null until the files are counted, `alreadyThere` counts
+/// the files that were in their list already, and `unreadable` lists the folders under the picked
+/// paths that couldn't be read, once the files are counted. The items of the lists are never in
+/// the store: read them per page with [`Library::page`].
 pub const LIBRARY_INTERFACE: &str = "streamline:library@1";
 
 /// The one instance of [`LIBRARY_INTERFACE`].
@@ -96,7 +100,16 @@ impl Shared {
         &self,
         write: impl FnOnce(&Connection) -> Result<Changed<T>, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let mut changes = self.changes();
+        self.change_in(&mut self.changes(), write)
+    }
+
+    /// As [`Library::change`], for a caller that holds the changes: no other change comes between
+    /// what it read of them and this one.
+    fn change_in<T: Send + 'static>(
+        &self,
+        changes: &mut Changes,
+        write: impl FnOnce(&Connection) -> Result<Changed<T>, Error> + Send + 'static,
+    ) -> Result<T, Error> {
         let (sender, written) = oneshot::channel();
         let commits = Arc::clone(&self.commits);
         let committed = self.writer.write(move |conn| {
@@ -137,7 +150,8 @@ struct Changes {
     sort_undo: Option<SortUndo>,
     /// The commit that set `sort_undo`.
     sort_undo_commit: u64,
-    folder_sort_undo: Option<FolderSortUndo>,
+    /// Set only while `sort_undo` is not: there is one Undo.
+    folder_undo: Option<Arc<FolderUndo>>,
     /// The commit of the newest tree that was counted.
     tree_commit: u64,
 }
@@ -146,13 +160,6 @@ struct Changes {
 struct SortUndo {
     folder_id: String,
     sorted: Arc<Sorted>,
-}
-
-/// The order of the folders of the last sorted level before and after the sort.
-struct FolderSortUndo {
-    /// The parent of the level, or `None` for the top level.
-    parent_id: Option<String>,
-    sorted: Arc<SortedFolders>,
 }
 
 /// What a change did, next to its result.
@@ -173,10 +180,10 @@ enum UndoChange {
     Set(SortUndo),
     /// Forgets this sort, unless another sort came after it.
     Clear(Arc<Sorted>),
-    /// A sort of folders, which replaces the sort of a list that could be undone.
-    SetFolders(FolderSortUndo),
-    /// Forgets this sort of folders, unless another sort came after it.
-    ClearFolders(Arc<SortedFolders>),
+    /// A change of folders, which replaces the sort of a list that could be undone.
+    SetFolders(Arc<FolderUndo>),
+    /// Forgets the last change of folders.
+    ClearFolders,
 }
 
 impl<T> Changed<T> {
@@ -222,12 +229,11 @@ impl Changes {
         if tree.is_some() {
             self.tree_commit = commit;
         }
-        let undo_before = (self.undo_folder_id(), self.folder_sort_undo.is_some());
-        if let Some(undo) = &self.folder_sort_undo
-            && tree
-                .is_some_and(|tree| !level_is(tree, undo.parent_id.as_deref(), &undo.sorted.after))
+        let undo_before = (self.undo_folder_id(), self.undo_folders());
+        if let Some(FolderUndo::Sort { parent_id, sorted }) = self.folder_undo.as_deref()
+            && tree.is_some_and(|tree| !level_is(tree, parent_id.as_deref(), &sorted.after))
         {
-            self.folder_sort_undo = None;
+            self.folder_undo = None;
         }
         if let Some(undo) = &self.sort_undo {
             let list_changed = commit > self.sort_undo_commit
@@ -246,21 +252,13 @@ impl Changes {
             UndoChange::Set(undo) => {
                 self.sort_undo = Some(undo);
                 self.sort_undo_commit = commit;
-                self.folder_sort_undo = None;
+                self.folder_undo = None;
             }
             UndoChange::SetFolders(undo) => {
-                self.folder_sort_undo = Some(undo);
+                self.folder_undo = Some(undo);
                 self.sort_undo = None;
             }
-            UndoChange::ClearFolders(sorted) => {
-                if self
-                    .folder_sort_undo
-                    .as_ref()
-                    .is_some_and(|undo| Arc::ptr_eq(&undo.sorted, &sorted))
-                {
-                    self.folder_sort_undo = None;
-                }
-            }
+            UndoChange::ClearFolders => self.folder_undo = None,
             UndoChange::Clear(sorted) => {
                 if self
                     .sort_undo
@@ -279,18 +277,22 @@ impl Changes {
         if let Some(tree) = tree {
             fields.insert("folders".to_owned(), tree_json(tree));
         }
-        let undo_after = (self.undo_folder_id(), self.folder_sort_undo.is_some());
+        let undo_after = (self.undo_folder_id(), self.undo_folders());
         if undo_after.0 != undo_before.0 {
             fields.insert("undoSortFolderId".to_owned(), undo_after.0.into());
         }
         if undo_after.1 != undo_before.1 {
-            fields.insert("undoSortFolders".to_owned(), undo_after.1.into());
+            fields.insert("undoFolders".to_owned(), undo_after.1.into());
         }
         fields
     }
 
     fn undo_folder_id(&self) -> Option<String> {
         self.sort_undo.as_ref().map(|undo| undo.folder_id.clone())
+    }
+
+    fn undo_folders(&self) -> Option<&'static str> {
+        self.folder_undo.as_ref().map(|undo| undo.name())
     }
 }
 
@@ -334,7 +336,7 @@ fn schema() -> InterfaceSchema {
         .field("folders", FieldType::Json)
         .field("revision", FieldType::Number)
         .field("undoSortFolderId", FieldType::String)
-        .field("undoSortFolders", FieldType::Bool)
+        .field("undoFolders", FieldType::String)
         .field("imports", FieldType::Json)
 }
 
@@ -354,7 +356,7 @@ impl Library {
         fields.insert("folders".to_owned(), tree_json(&tree));
         fields.insert("revision".to_owned(), 0.into());
         fields.insert("undoSortFolderId".to_owned(), Value::Null);
-        fields.insert("undoSortFolders".to_owned(), false.into());
+        fields.insert("undoFolders".to_owned(), Value::Null);
         fields.insert("imports".to_owned(), json!([]));
         store
             .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
@@ -582,7 +584,7 @@ mod testing {
                 before_entry_id: None,
                 keep_subfolders: false,
                 as_folders: false,
-                before_folder_id: None,
+                folder_line: None,
                 paths: relative_paths
                     .iter()
                     .map(|relative_path| PickedPath {
@@ -830,7 +832,7 @@ mod tests {
         assert_eq!(state["folders"], json!([]));
         assert_eq!(state["revision"], json!(0));
         assert_eq!(state["undoSortFolderId"], Value::Null);
-        assert_eq!(state["undoSortFolders"], json!(false));
+        assert_eq!(state["undoFolders"], Value::Null);
         assert_eq!(state["imports"], json!([]));
     }
 

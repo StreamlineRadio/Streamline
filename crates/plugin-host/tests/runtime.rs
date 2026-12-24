@@ -682,6 +682,33 @@ fn quitting_doesnt_wait_for_a_module_that_compiles() {
 }
 
 #[test]
+fn a_load_that_nobody_waits_for_anymore_is_not_compiled() {
+    let runtime = Arc::new(ModuleRuntime::start(NO_LIMITS));
+    let (hold, slow) = slow_load(&runtime);
+    let compiled = Arc::new(AtomicBool::new(false));
+
+    let given_up = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let compiled = Arc::clone(&compiled);
+            let id = "com.alice.jingles".parse().unwrap();
+            let load = runtime.load(id, WASM, move |_| {
+                compiled.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+            tokio::time::timeout(Duration::from_millis(50), load).await
+        });
+
+    assert!(given_up.is_err());
+    drop(hold);
+    slow.join().unwrap().unwrap();
+    load_text(&runtime, "(component)").unwrap();
+    assert!(!compiled.load(Ordering::SeqCst));
+}
+
+#[test]
 fn a_panic_while_it_loads_ends_only_that_load() {
     let runtime = ModuleRuntime::start(NO_LIMITS);
 

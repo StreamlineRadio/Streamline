@@ -61,26 +61,11 @@ struct Cost {
     function: u64,
 }
 
-impl Cost {
-    fn is_too_high(&self) -> bool {
-        self.items > MAX_ITEMS || self.code > MAX_CODE_COST || self.function > MAX_FUNCTION_COST
-    }
-}
-
+/// Refuses a component that costs too much to compile.
 pub(crate) fn check(wasm: &[u8]) -> Result<(), LoadError> {
-    let cost = count(wasm)?;
-    if cost.items > MAX_ITEMS {
-        return Err(LoadError::TooComplex("it is made of too many parts"));
-    }
-    if cost.is_too_high() {
-        return Err(LoadError::TooComplex(
-            "a function in it has too many branches and variables, or all of them together do",
-        ));
-    }
-    Ok(())
+    count(wasm).map(|_| ())
 }
 
-/// Counts what a component costs, and stops soon after it is too much.
 fn count(wasm: &[u8]) -> Result<Cost, LoadError> {
     let mut validator = Validator::new_with_features(WasmFeatures::all());
     let mut parser = Parser::new(0);
@@ -95,6 +80,11 @@ fn count(wasm: &[u8]) -> Result<Cost, LoadError> {
             let function = function_cost(function, &body, &mut allocations).map_err(unreadable)?;
             cost.function = cost.function.max(function);
             cost.code = cost.code.saturating_add(function);
+            if cost.function > MAX_FUNCTION_COST || cost.code > MAX_CODE_COST {
+                return Err(LoadError::TooComplex(
+                    "a function in it has too many branches and variables, or all of them together do",
+                ));
+            }
         }
         match &payload {
             Payload::Version { encoding, .. } => reading.push(Reading {
@@ -112,13 +102,10 @@ fn count(wasm: &[u8]) -> Result<Cost, LoadError> {
                 let (Some(inside), Some(types)) = (reading.last_mut(), validator.types(0)) else {
                     continue;
                 };
-                let items = items_of(section, types, &inside.components)?;
-                inside.items = inside.items.saturating_add(items);
-                cost.items = cost.items.saturating_add(items);
+                let before = cost.items;
+                count_section(section, types, &inside.components, &mut cost.items)?;
+                inside.items += cost.items - before;
             }
-        }
-        if cost.is_too_high() {
-            break;
         }
     }
     Ok(cost)
@@ -178,15 +165,16 @@ fn branches_of(operator: &Operator<'_>) -> u64 {
     }
 }
 
-/// How many items a section of a component adds.
+/// Adds the items of a section of a component, and refuses the component when they are too many.
 ///
 /// A component can only be made where it is written. If it could go to another one, this would
 /// have to follow it there. No toolchain does that.
-fn items_of(
+fn count_section(
     section: &Payload<'_>,
     types: TypesRef<'_>,
     components: &[u64],
-) -> Result<u64, LoadError> {
+    items: &mut u64,
+) -> Result<(), LoadError> {
     const HANDED_ON: LoadError =
         LoadError::TooComplex("a component in it is used outside the one it is written in");
     let named = |kind: ComponentExternalKind, index: u32| match kind {
@@ -196,8 +184,13 @@ fn items_of(
         }
         _ => Ok(1),
     };
-    let mut items = 0_u64;
-    let mut add = |more: u64| items = items.saturating_add(more);
+    let mut add = |more: u64| {
+        *items = items.saturating_add(more);
+        if *items > MAX_ITEMS {
+            return Err(LoadError::TooComplex("it is made of too many parts"));
+        }
+        Ok(())
+    };
     match section {
         Payload::ComponentImportSection(imports) => {
             for import in imports.clone() {
@@ -208,13 +201,13 @@ fn items_of(
                         _ => 1,
                     },
                     _ => 1,
-                });
+                })?;
             }
         }
         Payload::ComponentExportSection(exports) => {
             for export in exports.clone() {
                 let export = export.map_err(unreadable)?;
-                add(named(export.kind, export.index)?);
+                add(named(export.kind, export.index)?)?;
             }
         }
         Payload::ComponentAliasSection(aliases) => {
@@ -241,7 +234,7 @@ fn items_of(
                         }
                     }
                     _ => 1,
-                });
+                })?;
             }
         }
         Payload::ComponentInstanceSection(instances) => {
@@ -254,20 +247,20 @@ fn items_of(
                         let mut handed_in = 0_u64;
                         for arg in &args {
                             let items = named(arg.kind, arg.index)?;
-                            add(items);
+                            add(items)?;
                             if arg.kind == ComponentExternalKind::Instance {
-                                handed_in = handed_in.saturating_add(items);
+                                handed_in += items;
                             }
                         }
                         let made = components[component_index as usize];
                         // An instance that it gets can have more in it than it says it needs, and
                         // each place that names it copies all of that.
-                        add(made.saturating_add(1).saturating_mul(handed_in.max(1)));
+                        add(made.saturating_add(1).saturating_mul(handed_in.max(1)))?;
                     }
                     ComponentInstance::FromExports(exports) => {
-                        add(1);
+                        add(1)?;
                         for export in &exports {
-                            add(named(export.kind, export.index)?);
+                            add(named(export.kind, export.index)?)?;
                         }
                     }
                 }
@@ -281,15 +274,15 @@ fn items_of(
                         ITEMS_PER_CORE_INSTANCE + imports
                     }
                     Instance::FromExports(exports) => 1 + exports.len() as u64,
-                });
+                })?;
             }
         }
-        Payload::ComponentCanonicalSection(functions) => add(functions.count().into()),
-        Payload::ComponentTypeSection(section) => add(section.count().into()),
-        Payload::CoreTypeSection(section) => add(section.count().into()),
+        Payload::ComponentCanonicalSection(functions) => add(functions.count().into())?,
+        Payload::ComponentTypeSection(section) => add(section.count().into())?,
+        Payload::CoreTypeSection(section) => add(section.count().into())?,
         _ => {}
     }
-    Ok(items)
+    Ok(())
 }
 
 /// How many items an instance has, with the instances in it. Stops soon after [`MAX_ITEMS`].
@@ -322,6 +315,7 @@ mod tests {
     fn cost_of_code(code: &str) -> u64 {
         let text = format!(
             "(component (core module (memory 1) (table 1 funcref)
+                (data $data \"abc\") (elem $functions funcref (ref.null func))
                 (func (param i32) (local i32 i64 i64) {code})))"
         );
         let cost = count(&wat::parse_str(text).unwrap()).unwrap();
@@ -395,6 +389,37 @@ mod tests {
         assert_eq!(cost_of_code(&without_branches.repeat(100)), 56);
         // One value on the stack less.
         assert_eq!(cost_of_code(&branch.repeat(10)), 11 * 55);
+    }
+
+    #[test]
+    fn what_wasmtime_makes_branches_of_counts() {
+        let get = "(local.get 0)";
+        let ranges = format!("{get} {get} {get}");
+
+        for (code, branches) in [
+            ("(block)".to_owned(), 1),
+            ("(loop)".to_owned(), 1),
+            (format!("(if {get} (then) (else (nop)))"), 2),
+            ("(br 0)".to_owned(), 1),
+            (format!("(br_if 0 {get})"), 1),
+            (format!("(br_table 0 0 0 0 {get})"), 1),
+            (format!("(call_indirect {get})"), 1),
+            (format!("(return_call_indirect {get})"), 1),
+            (format!("(memory.fill {ranges})"), 1),
+            (format!("(memory.copy {ranges})"), 1),
+            (format!("(memory.init $data {ranges})"), 1),
+            (format!("(drop (table.get 0 {get}))"), 1),
+            (format!("(table.set 0 {get} (ref.null func))"), 1),
+            (format!("(table.copy {ranges})"), 5),
+            (format!("(table.init $functions {ranges})"), 5),
+            (format!("(table.fill 0 {get} (ref.null func) {get})"), 5),
+            (format!("(drop (table.grow 0 (ref.null func) {get}))"), 5),
+        ] {
+            // Always three values on the stack at most, so only the branches differ.
+            let cost = cost_of_code(&format!("{ranges} drop drop drop {code}"));
+
+            assert_eq!(cost, (1 + branches) * (4 + 3 + 50), "{code}");
+        }
     }
 
     /// A value can wait on the stack for as long as one in a variable.

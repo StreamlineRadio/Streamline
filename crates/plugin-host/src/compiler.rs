@@ -61,3 +61,27 @@ impl Compiler {
         let _ = self.jobs.send(Box::new(job)).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::time::Duration;
+
+    #[test]
+    fn the_thread_ends_with_the_runtime() {
+        let (running, is_running) = watch::channel(());
+        let compiler = Compiler::start(is_running);
+
+        drop(running);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), compiler.jobs.closed()).await
+            })
+            .expect("it still waits for jobs");
+    }
+}

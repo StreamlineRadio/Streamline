@@ -1,5 +1,5 @@
 //! Files the user drops on a window from the file manager. A command that opens a file the webview
-//! names only takes one of the last drop, so the webview can't open a path the user didn't hand
+//! names only takes one of the last few drops, so the webview can't open a path the user didn't hand
 //! it. The webview hears of a drop through the store, as a `dropped` event of the `host` instance,
 //! and of the cursor while files are dragged over the window, as the live field `over`:
 //! `{x, y, dragged}`, or null when no files are over the window. `dragged` is `{files, folders}`:
@@ -12,7 +12,7 @@ mod native;
 #[cfg(any(target_os = "windows", test))]
 mod webview2;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -29,9 +29,14 @@ use crate::system::is_network_path;
 
 pub const INTERFACE: &str = "streamline:file-drop@1";
 
+/// How many drops count. The user can drop again before the webview has taken the drop before, and
+/// it can take one twice: the Library checks the paths, asks a question and then adds them.
+const KEPT_DROPS: usize = 8;
+
 pub struct DroppedFiles {
     store: Arc<Store>,
-    paths: Mutex<Vec<PathBuf>>,
+    /// The paths of the last [`KEPT_DROPS`] drops, the newest last.
+    drops: Mutex<VecDeque<Vec<PathBuf>>>,
     /// Held while it is published, so the webview gets the changes in order.
     drag: Mutex<Drag>,
 }
@@ -66,7 +71,7 @@ impl DroppedFiles {
         );
         let this = Self {
             store,
-            paths: Mutex::new(Vec::new()),
+            drops: Mutex::default(),
             drag: Mutex::new(Drag::default()),
         };
         this.publish(&this.drag());
@@ -142,9 +147,14 @@ impl DroppedFiles {
         }
     }
 
-    /// Takes the files of a new drop in place of the last one's, without telling the webview.
+    /// Takes the files of a new drop, in place of the oldest one's when there are too many, without
+    /// telling the webview.
     pub fn set(&self, paths: Vec<PathBuf>) {
-        *self.paths.lock().unwrap_or_else(PoisonError::into_inner) = paths;
+        let mut drops = self.drops.lock().unwrap_or_else(PoisonError::into_inner);
+        if drops.len() == KEPT_DROPS {
+            drops.pop_front();
+        }
+        drops.push_back(paths);
     }
 
     /// The user dropped `paths` at `x`, `y` in CSS pixels of the window, with Shift held or not. A
@@ -164,10 +174,11 @@ impl DroppedFiles {
     }
 
     pub fn contains(&self, path: &Path) -> bool {
-        self.paths
+        self.drops
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
+            .flatten()
             .any(|dropped| dropped == path)
     }
 }
@@ -250,21 +261,31 @@ mod tests {
     }
 
     #[test]
-    fn only_the_files_of_the_last_drop_count() {
+    fn the_files_of_a_drop_still_count_after_the_next_one() {
         let dropped = DroppedFiles::new(Arc::new(Store::new(1)));
-        assert!(!dropped.contains(Path::new("/music/a.mp3")));
+        let songs = ["/music/a.mp3", "/music/b.mp3"].map(PathBuf::from);
+        assert!(!dropped.contains(&songs[0]));
 
-        dropped.dropped(
-            vec!["/music/a.mp3".into(), "/music/b.mp3".into()],
-            0.0,
-            0.0,
-            false,
-        );
-        assert!(dropped.contains(Path::new("/music/b.mp3")));
+        dropped.dropped(songs.to_vec(), 0.0, 0.0, false);
+        dropped.dropped(vec!["/music/c.mp3".into()], 0.0, 0.0, false);
 
-        dropped.set(vec!["/music/c.mp3".into()]);
-        assert!(!dropped.contains(Path::new("/music/a.mp3")));
+        assert!(songs.iter().all(|song| dropped.contains(song)));
         assert!(dropped.contains(Path::new("/music/c.mp3")));
+        assert!(!dropped.contains(Path::new("/music/d.mp3")));
+        assert!(!dropped.contains(Path::new("/music")));
+    }
+
+    #[test]
+    fn the_oldest_drop_no_longer_counts_once_there_are_too_many() {
+        let dropped = DroppedFiles::new(Arc::new(Store::new(1)));
+        let song = |number: usize| PathBuf::from(format!("/music/{number}.mp3"));
+
+        for number in 0..=KEPT_DROPS {
+            dropped.dropped(vec![song(number)], 0.0, 0.0, false);
+        }
+
+        assert!(!dropped.contains(&song(0)));
+        assert!((1..=KEPT_DROPS).all(|number| dropped.contains(&song(number))));
     }
 
     #[test]

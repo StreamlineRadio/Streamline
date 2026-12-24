@@ -124,7 +124,7 @@ export const commands = {
 	/**
 	 * Adds the songs of the files and folders of the request, in path order. The add runs on the
 	 * background pool, and its progress is in the store. A path that can't be read is left out and
-	 * named in the answer, and the rest is added. A path that the last pick and the last drop don't
+	 * named in the answer, and the rest is added. A path that the last pick and the last drops don't
 	 * hold refuses the whole add, and so does an add where no path can be added.
 	 */
 	libraryAdd: (request: LibraryAddRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AddOutcome>("library_add", { request }, options),
@@ -171,7 +171,7 @@ export const commands = {
 	/**
 	 * Which of the paths are folders, and which of those clash with a folder in the list
 	 * `folder_id`, for the questions before an add. Only the paths of the last pick or the last
-	 * drop are looked at, as [`library_add`] does.
+	 * drops are looked at, as [`library_add`] does.
 	 */
 	libraryCheckAdd: (folderId: string, paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<AddCheck>("library_check_add", { folderId, paths }, options),
 	/**
@@ -225,7 +225,7 @@ export const commands = {
 	/**
 	 * "Locate file": gives the item of the entry the file the user just picked, and fixes the other
 	 * missing items that moved along with it. Answers with how many items have a new file. The file
-	 * must be one of the last pick or the last drop, and an audio file that is not on a network
+	 * must be one of the last pick or the last drops, and an audio file that is not on a network
 	 * share.
 	 */
 	libraryLocate: (folderId: string, entryId: LibraryId, path: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("library_locate", { folderId, entryId, path }, options),
@@ -370,7 +370,7 @@ export type DeckError =
 { kind: "noDeck" } | 
 /**  No song in the library has this id. */
 { kind: "unknownSong" } | 
-/**  The path is not one of the files the user last dropped on a window. */
+/**  The path is not one of the files of the last drops on a window. */
 { kind: "notDropped" } | 
 /**
  *  The deck is playing, and a load would cut the song that is on air. For a library song: every
@@ -929,7 +929,7 @@ export type OutputError =
 
 export type PathProblem = 
 /**
- *  Not one of the paths of the last pick or the last drop. It says nothing of whether the path
+ *  Not one of the paths of the last pick or the last drops. It says nothing of whether the path
  *  is there: the disk isn't asked.
  */
 "notHandedOver" | 

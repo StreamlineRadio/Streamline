@@ -987,6 +987,12 @@ export type SettingKey =
  */
 "ui.snapWindows" | 
 /**
+ *  Whether WebKitGTK may use its DMABUF renderer on Linux. Off by default: it costs 35 to 40
+ *  MiB per window and blanks the window on some graphics drivers. Read before the app starts,
+ *  so a change applies at the next start.
+ */
+"ui.dmabufRenderer" | 
+/**
  *  Whether "Remove from this folder" in the Library asks first. "Don't ask again" turns it
  *  off, and the settings of a Library window turn it back on.
  */

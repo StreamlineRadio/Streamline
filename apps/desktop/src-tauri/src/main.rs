@@ -8,6 +8,8 @@ mod encoder_configs;
 mod encoders;
 mod file_drop;
 mod first_run;
+#[cfg(target_os = "linux")]
+mod graphics;
 mod ipc;
 mod layouts;
 mod library;
@@ -77,6 +79,8 @@ fn main() {
     };
     let paths =
         AppPaths::resolve(&context.config().identifier).expect("no app data folder for this user");
+    #[cfg(target_os = "linux")]
+    graphics::keep_dmabuf_off(&paths.db());
     let log_guard = logging::init(&paths.logs())
         .inspect_err(|err| eprintln!("logging is off: {err}"))
         .ok();

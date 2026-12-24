@@ -37,8 +37,7 @@ const runsWithDataDir = async (id: number, dataDir: string): Promise<boolean> =>
 	}
 };
 
-/** Linux only. Kills the web processes of the app that runs on `dataDir`, and of no other app. */
-export const killWebProcesses = async (dataDir: string): Promise<number> => {
+const webProcessesOf = async (dataDir: string): Promise<ProcessEntry[]> => {
 	const processes = await readProcesses();
 	const apps = await Promise.all(
 		processes
@@ -49,9 +48,27 @@ export const killWebProcesses = async (dataDir: string): Promise<number> => {
 	for (const entry of processes) {
 		if (familyIds.has(entry.parentId)) familyIds.add(entry.id);
 	}
-	const webProcesses = processes.filter(
+	return processes.filter(
 		(entry) => familyIds.has(entry.id) && entry.name.startsWith('WebKitWebProc')
 	);
+};
+
+/** Linux only. Kills the web processes of the app that runs on `dataDir`, and of no other app. */
+export const killWebProcesses = async (dataDir: string): Promise<number> => {
+	const webProcesses = await webProcessesOf(dataDir);
 	for (const entry of webProcesses) process.kill(entry.id, 'SIGKILL');
 	return webProcesses.length;
+};
+
+/**
+ * Linux only. The environment each web process of the app on `dataDir` was started with, as
+ * `NAME=value` entries. Empty while there is no web process yet.
+ */
+export const webProcessEnvironments = async (dataDir: string): Promise<string[][]> => {
+	const webProcesses = await webProcessesOf(dataDir);
+	return Promise.all(
+		webProcesses.map(async (entry) =>
+			(await readFile(`/proc/${entry.id}/environ`, 'utf8')).split('\0').filter(Boolean)
+		)
+	);
 };

@@ -8,6 +8,7 @@
 mod arguments;
 mod bundled;
 mod discovery;
+mod flattened;
 mod logic;
 mod package;
 mod runtime;

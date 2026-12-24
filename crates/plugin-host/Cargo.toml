@@ -23,12 +23,14 @@ tokio = { version = "1", features = ["rt", "sync"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1"
 # Only what ADR 0002 needs. Without `wat` a package can't hold a module as text, and without
-# `threads` no module gets shared memory, which the memory limit doesn't count.
+# `threads` no module gets shared memory, which the memory limit doesn't count. wasmparser reads a
+# component before wasmtime does (see flattened.rs).
 wasmtime = { version = "52.0.1", default-features = false, features = [
 	"async",
 	"component-model",
 	"cranelift",
 	"parallel-compilation",
+	"reexport-wasmparser",
 	"runtime",
 	"std",
 ] }

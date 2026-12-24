@@ -7,6 +7,7 @@ use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, InstancePre, Linker, ResourceType};
 use wasmtime::{Engine, StoreLimits};
 
+use crate::flattened;
 use crate::thread_time::ThreadTime;
 
 /// The logic of a module, ready to make instances of.
@@ -21,6 +22,9 @@ pub struct Logic {
 pub enum LoadError {
     #[error("the logic of the module can't be compiled: {0}")]
     Compile(String),
+    /// wasmtime would have to write out too much to compile it, however small the file is.
+    #[error("the logic of the module is too complex: {0}")]
+    TooComplex(&'static str),
     /// It is for a newer version of the app, or it asks for something that its manifest doesn't.
     #[error("the module needs something that it doesn't get: {0}")]
     Unsatisfied(String),
@@ -47,6 +51,7 @@ impl Logic {
         wasm: &[u8],
         host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()>,
     ) -> Result<Self, LoadError> {
+        flattened::check(wasm)?;
         let component = Component::from_binary(engine, wasm)
             .map_err(|err| LoadError::Compile(format!("{err:#}")))?;
         let mut linker = Linker::new(engine);

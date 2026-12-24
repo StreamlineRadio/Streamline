@@ -576,6 +576,43 @@ fn a_file_that_is_not_a_component_is_refused() {
     }
 }
 
+/// wasmtime writes out what a component makes, so these double with every level. With 35 of them
+/// the app would run out of memory. With these it only takes a second when nothing refuses them.
+#[test]
+fn a_small_file_that_becomes_huge_is_refused() {
+    let twice_the_inner = (0..21).fold("(component $c)".to_owned(), |inner, _| {
+        let instance = "(instance (instantiate $c))";
+        format!("(component $c {inner} {instance} {instance})")
+    });
+    let twice_the_one_before: String = (1..21)
+        .map(|level| {
+            let alias = format!("(alias outer 1 $c{} (component))", level - 1);
+            format!("(component $c{level} {alias} {alias})")
+        })
+        .collect();
+    let instances: String = (1..14)
+        .map(|level| {
+            let inner = format!("(instance $i{})", level - 1);
+            format!(r#"(instance $i{level} (export "a" {inner}) (export "b" {inner}))"#)
+        })
+        .collect();
+    let copies = r#"(instance (export "a" (instance $i13)))"#.repeat(20);
+    let runtime = ModuleRuntime::start(NO_LIMITS);
+
+    for text in [
+        format!("(component {twice_the_inner} (instance (instantiate $c)))"),
+        format!("(component (component $c0) {twice_the_one_before})"),
+        format!("(component (instance $i0) {instances} {copies})"),
+    ] {
+        let wasm = wat::parse_str(&text).unwrap();
+        assert!(wasm.len() < 2_000);
+
+        let refused = load_text(&runtime, &text);
+
+        assert!(matches!(refused, Err(LoadError::TooComplex(_))), "{text}");
+    }
+}
+
 #[test]
 fn a_module_that_needs_what_the_host_doesnt_have_is_refused() {
     let runtime = ModuleRuntime::start(NO_LIMITS);

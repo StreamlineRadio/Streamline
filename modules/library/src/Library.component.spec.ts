@@ -697,6 +697,52 @@ describe('Library', () => {
 		});
 	});
 
+	describe('an add that refuses many paths', () => {
+		const refused = (count: number, reason: string) =>
+			Array.from({ length: count }, (_, i) => ({ path: `/music/${i + 1}.mp3`, reason }));
+
+		it('says 300 refused paths as one toast, with the first 3 and the number of the rest', async () => {
+			renderLibrary({
+				pickFolders: vi.fn<LibraryHost['pickFolders']>(async () => ['/music']),
+				add: vi
+					.fn<LibraryHost['add']>()
+					.mockRejectedValue({ kind: 'pathsRefused', paths: refused(300, 'unreadable') })
+			});
+
+			await fireEvent.click(button('Add a folder'));
+
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([
+					toastWith(
+						'error',
+						"300 paths can't be read. Check that you are allowed to open them: /music/1.mp3, /music/2.mp3, /music/3.mp3 and 297 more."
+					)
+				])
+			);
+		});
+
+		it('says the paths that an add leaves out, while it adds the others, as one toast for each reason', async () => {
+			renderLibrary({
+				pickFiles: vi.fn<LibraryHost['pickFiles']>(async () => ['/music']),
+				add: vi
+					.fn<LibraryHost['add']>()
+					.mockResolvedValue([...refused(4, 'notAudio'), ...refused(2, 'notFound')])
+			});
+
+			await fireEvent.click(button('Add files'));
+
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([
+					toastWith(
+						'warning',
+						"4 paths aren't audio files: /music/1.mp3, /music/2.mp3, /music/3.mp3 and 1 more."
+					),
+					toastWith('error', 'There is nothing at 2 paths: /music/1.mp3 and /music/2.mp3.')
+				])
+			);
+		});
+	});
+
 	describe('adding by dropping files', () => {
 		it('shows the line between two rows, in the upper or lower half of the row under the cursor', async () => {
 			renderLibrary({ total: 10, first: [], dragOver: atLine(3) });
@@ -1535,6 +1581,29 @@ describe('Library', () => {
 			);
 		});
 
+		it('says a located file that is refused as one toast for all the paths with one reason', async () => {
+			renderLibrary({
+				first: [help, gone],
+				pickFile: vi.fn<LibraryHost['pickFile']>(async () => ['/moved/notes.txt']),
+				locate: vi.fn<LibraryHost['locate']>().mockRejectedValue({
+					kind: 'pathsRefused',
+					paths: [
+						{ path: '/moved/a.txt', reason: 'notAudio' },
+						{ path: '/moved/b.txt', reason: 'notAudio' }
+					]
+				})
+			});
+			await openMenuOf(/Gone/);
+
+			await fireEvent.click(menuItem('Locate file'));
+
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([
+					toastWith('warning', "2 paths aren't audio files: /moved/a.txt and /moved/b.txt.")
+				])
+			);
+		});
+
 		it('asks before it deletes from the device, with "Delete permanently" off', async () => {
 			const { host } = renderLibrary();
 			await fireEvent.click(await row(/Help!/));
@@ -1691,6 +1760,64 @@ describe('Library', () => {
 			await vi.waitFor(() =>
 				expect(openToasts()).toEqual([
 					toastWith('warning', 'The drive of So What has no trash, so its file stays.')
+				])
+			);
+		});
+
+		it('says 300 files on a drive without a trash as one toast once that question is cancelled', async () => {
+			const noTrash = Array.from({ length: 300 }, (_, i) => ({
+				songId: `song-${i + 1}`,
+				title: `Song ${i + 1}`,
+				reason: 'noTrash' as const
+			}));
+			renderLibrary({
+				deleteFromDevice: vi
+					.fn<LibraryHost['deleteFromDevice']>()
+					.mockResolvedValue(outcome({ failed: noTrash }))
+			});
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+			await fireEvent.click(inDialog('Delete'));
+			await vi.waitFor(() => expect(dialog()).toHaveAccessibleName('No trash'));
+
+			await fireEvent.click(inDialog('Cancel'));
+
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([
+					toastWith(
+						'warning',
+						'The drives of 300 songs have no trash, so their files stay: Song 1, Song 2, Song 3 and 297 more.'
+					)
+				])
+			);
+		});
+
+		it('says the files that stay as one toast for each reason', async () => {
+			const staying = (count: number, reason: 'inDeck' | 'inUse') =>
+				Array.from({ length: count }, (_, i) => ({
+					songId: `${reason}-${i + 1}`,
+					title: `${reason} ${i + 1}`,
+					reason
+				}));
+			renderLibrary({
+				deleteFromDevice: vi
+					.fn<LibraryHost['deleteFromDevice']>()
+					.mockResolvedValue(outcome({ failed: [...staying(2, 'inDeck'), ...staying(2, 'inUse')] }))
+			});
+			await openMenuOf(/So What/);
+			await fireEvent.click(menuItem('Delete from device'));
+			await fireEvent.click(inDialog('Delete'));
+
+			await vi.waitFor(() =>
+				expect(openToasts()).toEqual([
+					toastWith(
+						'warning',
+						'2 songs are in a deck, so their files stay: inDeck 1 and inDeck 2.'
+					),
+					toastWith(
+						'warning',
+						'2 songs are open in another program, so their files stay: inUse 1 and inUse 2.'
+					)
 				])
 			);
 		});
@@ -6340,6 +6467,25 @@ describe('Library', () => {
 						);
 						expect(host.add).toHaveBeenCalledExactlyOnceWith(
 							expect.objectContaining({ paths: [popFolder] })
+						);
+					});
+
+					it('names the paths the host refuses for one reason in one toast, however many', async () => {
+						const gonePaths = Array.from({ length: 300 }, (_, i) => `/music/gone-${i + 1}.mp3`);
+						const { dropFiles } = await overAlpha({
+							folders: [popFolder],
+							skipped: gonePaths.map((path) => ({ path, reason: 'notFound' }))
+						});
+
+						dropFiles({ paths: [popFolder, ...gonePaths], ...at(3, 'above') });
+
+						await vi.waitFor(() =>
+							expect(openToasts()).toEqual([
+								toastWith(
+									'error',
+									'There is nothing at 300 paths: /music/gone-1.mp3, /music/gone-2.mp3, /music/gone-3.mp3 and 297 more.'
+								)
+							])
 						);
 					});
 

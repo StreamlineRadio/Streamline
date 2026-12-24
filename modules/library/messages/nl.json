@@ -279,5 +279,17 @@
 	"library_delete_no_trash": "De schijf van {title} heeft geen prullenbak, dus het bestand blijft.",
 	"library_delete_file_failed": "Kan het bestand van {title} niet verwijderen.",
 	"library_delete_not_removed": "De bestanden zijn verwijderd, maar de nummers staan nog in de bibliotheek. Haal ze uit de bibliotheek.",
-	"library_delete_failed": "Kan de bestanden niet verwijderen."
+	"library_delete_failed": "Kan de bestanden niet verwijderen.",
+	"library_names_and": "{names} en {last}",
+	"library_names_more": "{names} en nog {total}",
+	"library_many_not_handed_over": "{total} paden zijn niet gekozen of hierheen gesleept, dus ze worden niet toegevoegd: {names}.",
+	"library_many_network_path": "{total} paden staan op het netwerk. Geef ze eerst een stationsletter en voeg dan die toe: {names}.",
+	"library_many_not_found": "Op {total} paden is niets te vinden: {names}.",
+	"library_many_not_audio": "{total} paden zijn geen audiobestanden: {names}.",
+	"library_many_unreadable": "{total} paden zijn niet te lezen. Kijk of je ze mag openen: {names}.",
+	"library_many_delete_in_deck": "{total} nummers staan in een deck, dus hun bestanden blijven: {names}.",
+	"library_many_delete_gone": "{total} nummers hebben geen bestand meer om te verwijderen: {names}.",
+	"library_many_delete_in_use": "{total} nummers zijn open in een ander programma, dus hun bestanden blijven: {names}.",
+	"library_many_delete_no_trash": "De schijven van {total} nummers hebben geen prullenbak, dus hun bestanden blijven: {names}.",
+	"library_many_delete_file_failed": "Kan de bestanden van {total} nummers niet verwijderen: {names}."
 }

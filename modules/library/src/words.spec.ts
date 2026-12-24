@@ -7,6 +7,7 @@ import {
 	folderErrorToast,
 	loadErrorToast,
 	locateErrorToasts,
+	skippedToasts,
 	unreadableToast
 } from './words';
 
@@ -160,5 +161,159 @@ describe('the kind of each message', () => {
 
 	it('says the folders that can not be read as an error', () => {
 		expect(unreadableToast(['/music/a']).kind).toBe('error');
+	});
+});
+
+describe('one message for the files that are refused or stay for the same reason', () => {
+	const detectLocale = getLocale;
+
+	afterEach(() => overwriteGetLocale(detectLocale));
+
+	const refusedPaths = (count: number, reason: string) =>
+		Array.from({ length: count }, (_, i) => ({ path: `/music/${i + 1}`, reason }));
+	const stayingSongs = (
+		count: number,
+		reason: 'inDeck' | 'gone' | 'inUse' | 'noTrash' | 'failed'
+	) =>
+		Array.from({ length: count }, (_, i) => ({
+			songId: `song-${i + 1}`,
+			title: `Song ${i + 1}`,
+			reason
+		}));
+
+	it('says one path or one song as it did, with its own name', () => {
+		overwriteGetLocale(() => 'en');
+
+		expect(skippedToasts(refusedPaths(1, 'notFound'))).toEqual([
+			{ kind: 'error', text: 'There is nothing at /music/1.' }
+		]);
+		expect(deleteFailureToasts(stayingSongs(1, 'inDeck'))).toEqual([
+			{ kind: 'warning', text: 'Song 1 is in a deck, so its file stays.' }
+		]);
+	});
+
+	it.each([
+		[
+			'notHandedOver',
+			"4 paths weren't picked or dropped, so they aren't added: /music/1, /music/2, /music/3 and 1 more.",
+			'warning'
+		],
+		[
+			'networkPath',
+			'4 paths are on the network. Give them a drive letter first, then add those: /music/1, /music/2, /music/3 and 1 more.',
+			'warning'
+		],
+		['notFound', 'There is nothing at 4 paths: /music/1, /music/2, /music/3 and 1 more.', 'error'],
+		['notAudio', "4 paths aren't audio files: /music/1, /music/2, /music/3 and 1 more.", 'warning'],
+		[
+			'unreadable',
+			"4 paths can't be read. Check that you are allowed to open them: /music/1, /music/2, /music/3 and 1 more.",
+			'error'
+		]
+	])('says 4 paths refused as %s in one message', (reason, text, kind) => {
+		overwriteGetLocale(() => 'en');
+
+		expect(skippedToasts(refusedPaths(4, reason))).toEqual([{ kind, text }]);
+	});
+
+	it.each([
+		[
+			'inDeck',
+			'4 songs are in a deck, so their files stay: Song 1, Song 2, Song 3 and 1 more.',
+			'warning'
+		],
+		[
+			'gone',
+			'4 songs have no file to delete any more: Song 1, Song 2, Song 3 and 1 more.',
+			'error'
+		],
+		[
+			'inUse',
+			'4 songs are open in another program, so their files stay: Song 1, Song 2, Song 3 and 1 more.',
+			'warning'
+		],
+		[
+			'noTrash',
+			'The drives of 4 songs have no trash, so their files stay: Song 1, Song 2, Song 3 and 1 more.',
+			'warning'
+		],
+		['failed', "Couldn't delete the files of 4 songs: Song 1, Song 2, Song 3 and 1 more.", 'error']
+	] as const)('says 4 files that stay because they are %s in one message', (reason, text, kind) => {
+		overwriteGetLocale(() => 'en');
+
+		expect(deleteFailureToasts(stayingSongs(4, reason))).toEqual([{ kind, text }]);
+	});
+
+	it.each([
+		[2, 'There is nothing at 2 paths: /music/1 and /music/2.'],
+		[3, 'There is nothing at 3 paths: /music/1, /music/2 and /music/3.'],
+		[1_203, 'There is nothing at 1,203 paths: /music/1, /music/2, /music/3 and 1,200 more.']
+	])('names all of %d paths up to 3 and counts the rest', (count, text) => {
+		overwriteGetLocale(() => 'en');
+
+		expect(skippedToasts(refusedPaths(count, 'notFound'))).toEqual([{ kind: 'error', text }]);
+	});
+
+	it('says 300 files on a drive without a trash in one message', () => {
+		overwriteGetLocale(() => 'en');
+
+		expect(deleteFailureToasts(stayingSongs(300, 'noTrash'))).toEqual([
+			{
+				kind: 'warning',
+				text: 'The drives of 300 songs have no trash, so their files stay: Song 1, Song 2, Song 3 and 297 more.'
+			}
+		]);
+	});
+
+	it('says one message for each reason, in the order the reasons come first', () => {
+		overwriteGetLocale(() => 'en');
+		const refused = [
+			{ path: '/a', reason: 'notFound' },
+			{ path: '/b', reason: 'notAudio' },
+			{ path: '/c', reason: 'notFound' },
+			{ path: '/d', reason: 'notAudio' },
+			{ path: '/e', reason: 'notFound' }
+		];
+
+		expect(skippedToasts(refused).map(({ text }) => text)).toEqual([
+			'There is nothing at 3 paths: /a, /c and /e.',
+			"2 paths aren't audio files: /b and /d."
+		]);
+		expect(addErrorToasts({ kind: 'pathsRefused', paths: refused })).toEqual(
+			skippedToasts(refused)
+		);
+		expect(locateErrorToasts({ kind: 'pathsRefused', paths: refused })).toEqual(
+			skippedToasts(refused)
+		);
+	});
+
+	it('says every other reason a path was refused for as one that can not be read', () => {
+		overwriteGetLocale(() => 'en');
+
+		expect(
+			skippedToasts([
+				{ path: '/a', reason: 'somethingNew' },
+				{ path: '/b', reason: 'unreadable' }
+			]).map(({ text }) => text)
+		).toEqual(["2 paths can't be read. Check that you are allowed to open them: /a and /b."]);
+	});
+
+	it('says it in Dutch for paths', () => {
+		overwriteGetLocale(() => 'nl');
+
+		expect(skippedToasts(refusedPaths(4, 'notFound'))[0].text).toBe(
+			'Op 4 paden is niets te vinden: /music/1, /music/2, /music/3 en nog 1.'
+		);
+		expect(skippedToasts(refusedPaths(3, 'notFound'))[0].text).toBe(
+			'Op 3 paden is niets te vinden: /music/1, /music/2 en /music/3.'
+		);
+	});
+
+	it('says it in Dutch for files that stay', () => {
+		overwriteGetLocale(() => 'nl');
+
+		expect(deleteFailureToasts(stayingSongs(1_203, 'noTrash'))[0].text).toBe(
+			'De schijven van 1.203 nummers hebben geen prullenbak, dus hun bestanden blijven: Song 1, Song 2, Song 3 en nog 1.200.'
+		);
 	});
 });

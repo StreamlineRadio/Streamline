@@ -265,6 +265,24 @@ describe('Toast', () => {
 			expect(onClose).not.toHaveBeenCalled();
 		});
 
+		it('starts the countdown over from the full time when its owner says the same thing again', async () => {
+			const onClose = vi.fn();
+			const { rerender } = render(Toast, {
+				message: 'Test',
+				type: 'warning',
+				onClose,
+				durationMs: 15_000
+			});
+			vi.advanceTimersByTime(14_000);
+
+			await rerender({ renewed: 1 });
+			vi.advanceTimersByTime(14_999);
+			expect(onClose).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+
+			expect(onClose).toHaveBeenCalledOnce();
+		});
+
 		it('stays open without a countdown, even when the keyboard focus enters', () => {
 			const onClose = vi.fn();
 			const { getByRole } = render(Toast, {

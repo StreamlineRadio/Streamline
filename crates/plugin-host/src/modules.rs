@@ -7,6 +7,7 @@
 //! are held to the same contract.
 
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value};
@@ -14,17 +15,20 @@ use streamline_core::store::{QUEUE_CAPACITY, Store, Subscription, SubscriptionHa
 use streamline_plugin_api::{Access, InterfaceId, InterfaceSchema, Manifest};
 use wasmtime::component::Linker;
 
+use crate::Description;
 use crate::commands::{self, AppAnswer, AppCommands, CommandError, Commands, Waits};
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_state;
-use crate::payload::TypeReader;
+use crate::payload::{PayloadError, TypeReader};
 use crate::runtime::{CallError, Ended, Instance, ModuleRuntime, Prepared};
 
 pub struct Modules {
     store: Arc<Store>,
-    /// Those that modules may implement and require. The app has other state in the store, and
-    /// no module gets to that by naming it.
+    /// Those of the app that modules may implement and require. The app has other state in the
+    /// store, and no module gets to that by naming it.
     interfaces: HashMap<InterfaceId, InterfaceSchema>,
+    /// Those that plugins bring, from the plugins that are there now.
+    described: Mutex<HashMap<InterfaceId, Arc<Description>>>,
     /// What the app does itself, by the name of the interface.
     app_commands: Mutex<HashMap<String, Arc<AppCommands>>>,
     /// The instances by their id.
@@ -48,11 +52,20 @@ pub(crate) struct Starting {
     commands: Arc<Commands>,
 }
 
+/// An interface that is there now.
+pub(crate) enum Interface<'a> {
+    OfTheApp(&'a InterfaceSchema),
+    OfAPlugin(Arc<Description>),
+}
+
 /// What a module may do with others: the names of the interfaces in its manifest.
 pub(crate) struct Contract {
     implements: HashSet<String>,
+    /// Of an interface that comes with a plugin, which may not be there now.
     reads: HashSet<String>,
     controls: HashSet<String>,
+    /// Those of `controls`, by the interface as the logic of the module names it.
+    in_wit: HashMap<InterfaceId, String>,
 }
 
 /// The UI of an instance that follows the state.
@@ -70,7 +83,7 @@ pub(crate) struct Running {
 }
 
 impl Modules {
-    /// `interfaces` are all that modules can have between them.
+    /// `interfaces` are those that the app has for modules. More can come with plugins.
     pub fn new(
         store: Arc<Store>,
         interfaces: impl IntoIterator<Item = (InterfaceId, InterfaceSchema)>,
@@ -82,6 +95,7 @@ impl Modules {
         Modules {
             store,
             interfaces,
+            described: Mutex::default(),
             app_commands: Mutex::default(),
             running: Mutex::default(),
             uis: Mutex::default(),
@@ -103,13 +117,38 @@ impl Modules {
         lock(&self.app_commands).get(interface).cloned()
     }
 
+    /// The interfaces that plugins bring, in place of those of before. They have to be here before
+    /// an instance of such a plugin starts.
+    pub fn set_described(&self, interfaces: impl IntoIterator<Item = Arc<Description>>) {
+        let mut described = lock(&self.described);
+        let before = mem::take(&mut *described);
+        for description in interfaces {
+            let interface = description.interface();
+            let is_known = before
+                .get(interface)
+                .is_some_and(|known| Arc::ptr_eq(known, &description));
+            if !is_known {
+                self.store
+                    .register_interface(&interface.to_string(), description.schema());
+            }
+            described.insert(interface.clone(), description);
+        }
+    }
+
+    /// Whether the app has the interface itself.
+    pub(crate) fn app_has(&self, interface: &InterfaceId) -> bool {
+        self.interfaces.contains_key(interface)
+    }
+
     /// Loads the logic of a module and connects it to the others, as far as its manifest goes.
+    /// `descriptions` are the interfaces that its package brings.
     ///
     /// `host_functions` puts in the linker what else the module gets from the host.
     pub async fn load(
         self: &Arc<Self>,
         runtime: &ModuleRuntime,
         manifest: &Manifest,
+        descriptions: &[Arc<Description>],
         wasm: impl AsRef<[u8]> + Send + 'static,
         host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
     ) -> Result<Module, LoadError> {
@@ -129,12 +168,19 @@ impl Modules {
         let mut commands = HashMap::new();
         let mut types = TypeReader::new();
         for interface in &manifest.implements {
-            if let Some(schema) = self.interfaces.get(interface) {
+            let description = descriptions.iter().find(|it| it.interface() == interface);
+            if let Some(description) = description {
+                commands.extend(commands::described(&logic, description, &mut types)?);
+            } else if let Some(schema) = self.interfaces.get(interface) {
                 commands.extend(commands::implemented(
                     &logic, interface, schema, &mut types,
                 )?);
-            } else {
+            } else if interface.is_of_the_app() {
                 tracing::warn!(module = %manifest.id, %interface, "a module implements an interface that this version of the app doesn't have");
+            } else {
+                return Err(LoadError::NotImplemented(format!(
+                    "{interface}: its package has no description of it in `interfaces/`"
+                )));
             }
         }
         Ok(Module {
@@ -145,7 +191,9 @@ impl Modules {
     }
 
     fn contract(&self, manifest: &Manifest) -> Contract {
-        let known = |interface: &&InterfaceId| self.interfaces.contains_key(interface);
+        // The app keeps state of its own under names that modules can't have.
+        let known =
+            |interface: &&InterfaceId| self.app_has(interface) || !interface.is_of_the_app();
         let required = |access: Access| {
             manifest
                 .requires
@@ -157,6 +205,9 @@ impl Modules {
             implements: names(manifest.implements.iter().filter(known)),
             reads: names(required(Access::Read).filter(known)),
             controls: names(required(Access::Control)),
+            in_wit: required(Access::Control)
+                .map(|interface| (interface.in_wit(), interface.to_string()))
+                .collect(),
         }
     }
 
@@ -279,22 +330,45 @@ impl Modules {
         lock(&self.running)
     }
 
-    /// The interface of this name, such as `streamline:deck@1`.
-    pub(crate) fn interface(
-        &self,
-        name: &str,
-    ) -> Result<(InterfaceId, &InterfaceSchema), CommandError> {
+    /// The interface of this name, such as `streamline:deck@1`, when it is there now.
+    pub(crate) fn interface(&self, name: &str) -> Result<Interface<'_>, CommandError> {
         let interface: InterfaceId = name.parse().map_err(|_| CommandError::UnknownInterface)?;
-        match self.interfaces.get(&interface) {
-            Some(schema) => Ok((interface, schema)),
-            None if self
-                .interfaces
-                .keys()
-                .any(|known| known.is_version_of(&interface)) =>
-            {
-                Err(CommandError::UnknownVersion)
-            }
-            None => Err(CommandError::UnknownInterface),
+        if let Some(schema) = self.interfaces.get(&interface) {
+            return Ok(Interface::OfTheApp(schema));
+        }
+        let described = lock(&self.described);
+        if let Some(description) = described.get(&interface) {
+            return Ok(Interface::OfAPlugin(Arc::clone(description)));
+        }
+        let mut known = self.interfaces.keys().chain(described.keys());
+        if known.any(|known| known.is_version_of(&interface)) {
+            Err(CommandError::UnknownVersion)
+        } else {
+            Err(CommandError::UnknownInterface)
+        }
+    }
+}
+
+impl Interface<'_> {
+    pub(crate) fn has_command(&self, name: &str) -> bool {
+        match self {
+            Interface::OfTheApp(schema) => schema.has_command(name),
+            Interface::OfAPlugin(description) => description.commands().json_named(name).is_some(),
+        }
+    }
+
+    /// The store checks the names of the fields and the events, and the types of the app.
+    pub(crate) fn check_field(&self, field: &str, value: &Value) -> Result<(), PayloadError> {
+        match self {
+            Interface::OfTheApp(_) => Ok(()),
+            Interface::OfAPlugin(description) => description.check_field(field, value),
+        }
+    }
+
+    pub(crate) fn check_event(&self, event: &str, payload: &Value) -> Result<(), PayloadError> {
+        match self {
+            Interface::OfTheApp(_) => Ok(()),
+            Interface::OfAPlugin(description) => description.check_event(event, payload),
         }
     }
 }
@@ -343,6 +417,11 @@ impl Contract {
         self.controls.contains(interface)
     }
 
+    /// The same for an interface as the logic of the module names it, with its real name.
+    pub(crate) fn controlled_in_wit(&self, interface: &InterfaceId) -> Option<&str> {
+        self.in_wit.get(interface).map(String::as_str)
+    }
+
     /// Whether the instance `own_id`, which has this contract, may read what `instance_id` shows.
     pub(crate) fn may_read(&self, own_id: &str, instance_id: &str, interface: &str) -> bool {
         if instance_id == own_id {
@@ -383,7 +462,7 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let wasm = wat::parse_str("(component)").unwrap();
-                let module = modules.load(&runtime, &manifest, wasm, |_| Ok(()));
+                let module = modules.load(&runtime, &manifest, &[], wasm, |_| Ok(()));
                 let module = module.await.unwrap();
 
                 let first = start(&module).await;

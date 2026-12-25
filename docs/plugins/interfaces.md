@@ -1,6 +1,6 @@
 # Interfaces of the app
 
-A module reads and controls another one through an interface. This page has the interfaces that the app itself comes with. The types of their commands are WIT packages in `crates/plugin-api/wit/interfaces`, and `crates/plugin-api/src/interfaces.rs` has the fields and events.
+A module reads and controls another one through an interface. This page has the interfaces that the app itself comes with. The types of their commands are WIT packages in `crates/plugin-api/wit/interfaces`, and `crates/plugin-api/src/interfaces.rs` has the fields and events. A plugin can also bring [interfaces of its own](./own-interfaces.md).
 
 Within a major version an interface only grows. New commands, fields and events can come, and so can new keys in a JSON value and new reasons for a failure. So ignore what you don't know. What is here keeps its name and its type.
 
@@ -15,6 +15,8 @@ access = "control"
 ```
 
 An instance is one window, and its id is the id of that window. `list` of `streamline:host/state` says which there are, and every message of a subscription says which instance it is about. The id stays the same for as long as the window is in the layout, also after a restart of the app.
+
+A plugin that needs an interface which this version of the app doesn't have, such as a later major version, isn't started. Its window says that this version of Streamline doesn't have it, and that a newer one may. The Deck being turned off is not that: your plugin runs then.
 
 A command names the instance that it is for. Logic calls `streamline:deck/client`, which has the instance as its first parameter. The app sends the command of a UI with `module_rpc`, in which the names of commands and arguments are in camelCase: `setVolume` with `{"volume": 1}`. An answer without a value is `null` there.
 

@@ -137,7 +137,7 @@ impl Host {
         let manifest = Manifest::parse(manifest).unwrap();
         within_time(
             self.modules
-                .load(&self.runtime, &manifest, wasm, host_functions),
+                .load(&self.runtime, &manifest, &[], wasm, host_functions),
         )
     }
 

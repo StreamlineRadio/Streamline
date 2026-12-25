@@ -1,6 +1,6 @@
 //! `manifest.toml`: what a module says about itself, and what the host refuses it for.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::ops::RangeInclusive;
@@ -464,6 +464,13 @@ impl Manifest {
                 .iter()
                 .map(|requirement| &requirement.interface),
         )?;
+        check_one_name_in_wit("implements", &self.implements)?;
+        check_one_name_in_wit(
+            "requires",
+            self.requires
+                .iter()
+                .map(|requirement| &requirement.interface),
+        )?;
         if self.settings.len() > MAX_SETTINGS {
             return Err(format!(
                 "`settings` has {}, and {MAX_SETTINGS} is the most",
@@ -591,6 +598,22 @@ fn check_unique<T: Eq + Hash + fmt::Display>(
     for item in items {
         if let Some(twice) = seen.replace(item) {
             return Err(format!("`{field}` has {twice} twice"));
+        }
+    }
+    Ok(())
+}
+
+/// The logic of a module only has the names in WIT, so there each of them has to be one interface.
+fn check_one_name_in_wit<'a>(
+    field: &str,
+    interfaces: impl IntoIterator<Item = &'a InterfaceId>,
+) -> Result<(), String> {
+    let mut by_wit_name = HashMap::new();
+    for interface in interfaces {
+        if let Some(other) = by_wit_name.insert(interface.in_wit(), interface) {
+            return Err(format!(
+                "`{field}` has {other} and {interface}, which are one name in WIT"
+            ));
         }
     }
     Ok(())
@@ -1515,6 +1538,26 @@ default = ""
         assert_refused(
             &with(WINDOW, r#"capabilities = ["storage"]"#),
             &["line 8", "unknown field `capabilities`"],
+        );
+    }
+
+    #[test]
+    fn two_interfaces_with_one_name_in_wit_cant_be_in_one_list() {
+        let both = |field: &str, each: fn(&str) -> String| {
+            let [one, other] = ["com.alice-b:list@1", "com.alice.b:list@1"].map(each);
+            with(WINDOW, &format!("{field} = [{one}, {other}]"))
+        };
+        let expected = [
+            "com.alice-b:list@1 and com.alice.b:list@1",
+            "one name in WIT",
+        ];
+
+        assert_refused(&both("implements", |name| format!("{name:?}")), &expected);
+        assert_refused(
+            &both("requires", |name| {
+                format!("{{ interface = {name:?}, access = \"read\" }}")
+            }),
+            &expected,
         );
     }
 

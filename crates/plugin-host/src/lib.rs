@@ -9,10 +9,13 @@
 //! decides which modules run, and says in the store how they do.
 
 mod arguments;
+#[cfg(test)]
+mod brought_interfaces_tests;
 mod bundled;
 mod commands;
 mod compile_cost;
 mod compiler;
+mod description;
 mod discovery;
 mod host_api;
 mod lifecycle;
@@ -20,6 +23,7 @@ mod logic;
 mod module_state;
 mod modules;
 mod names;
+mod offers;
 mod one_line;
 mod package;
 mod package_reader;
@@ -37,6 +41,7 @@ mod unpack_cache;
 
 pub use bundled::{Bundled, BundledError};
 pub use commands::{AppAnswer, AppCommands, CommandError};
+pub use description::{BrokenInterface, Description, check_update};
 pub use discovery::{
     Candidate, Discovery, Installed, Offer, PackageFile, Refusal, Relation, discover,
 };

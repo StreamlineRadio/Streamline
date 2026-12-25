@@ -20,19 +20,20 @@ use specta::Type;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_db::plugins::{self, Plugin};
 use streamline_db::{Connection, Writer};
-use streamline_plugin_api::{HOST_API_VERSION, Kind, ModuleId};
+use streamline_plugin_api::{HOST_API_VERSION, InterfaceId, Kind, ModuleId};
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use wasmtime::component::Linker;
 
 use crate::names::{self, Name};
+use crate::offers::{LoadedPlugin, Obstacle, Offers};
 use crate::package_reader::{PackageReader, ReadPackage};
 use crate::runtime::Ended;
 use crate::switches::{self, Switch};
 use crate::{
-    Bundled, CallError, Crash, InstanceState, Limits, LoadError, Module, ModuleRuntime, ModuleUis,
-    Modules, UiFiles, UnpackCache,
+    Bundled, CallError, Crash, Description, InstanceState, Limits, LoadError, Module,
+    ModuleRuntime, ModuleUis, Modules, UiFiles, UnpackCache,
 };
 
 /// Has a [`ModuleState`] for every module window, and for every headless module under its id.
@@ -77,10 +78,13 @@ pub struct InstalledPackage {
 }
 
 impl InstalledPackage {
-    /// What the database says is installed. It doesn't look for the packages, which are in
-    /// `folder`: that would wait for a disk, and a module that is gone says so when it is loaded.
+    /// What the database says is installed, the first one first. It doesn't look for the packages,
+    /// which are in `folder`: that would wait for a disk, and a module that is gone says so when it
+    /// is loaded.
     pub fn list(conn: &Connection, folder: &Path) -> Result<Vec<Self>, streamline_db::Error> {
-        let rows = plugins::list(conn)?.into_iter();
+        let mut rows = plugins::list(conn)?;
+        rows.sort_by_key(|row| row.installed_at);
+        let rows = rows.into_iter();
         Ok(rows.filter_map(|row| Self::new(row, folder)).collect())
     }
 
@@ -108,6 +112,10 @@ pub struct ModuleState {
     pub status: ModuleStatus,
     /// Only of one that is stopped.
     pub stop_reason: Option<StopReason>,
+    /// The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about.
+    pub interface: Option<String>,
+    /// The module that runs, for `interfaceClash`.
+    pub other_module: Option<String>,
     /// Only of a plugin that runs, and another number each time that it starts. A web UI that was
     /// opened for an earlier run is not for this one.
     pub run: Option<u32>,
@@ -121,7 +129,8 @@ pub enum ModuleStatus {
     /// It is being loaded, or its start runs.
     Starting,
     Running,
-    /// It stays that way until the user loads it again.
+    /// It stays that way until the user loads it again. Only one that other modules keep from
+    /// running starts by itself, once they don't.
     Stopped,
     /// The user turned the module off.
     Off,
@@ -141,6 +150,12 @@ pub enum StopReason {
     /// its maker having been able to try it.
     Untested,
     NotInstalled,
+    /// A module that runs has another idea of an interface that both have.
+    InterfaceClash,
+    /// No module that can run has an interface that it requires.
+    InterfaceMissing,
+    /// It requires an interface of the app that this version doesn't have.
+    AppTooOld,
 }
 
 /// What the user can switch of a module.
@@ -180,7 +195,7 @@ pub struct ModuleLifecycle {
     parts: LifecycleParts,
     /// Starts with the first plugin, so an app without any has no threads for them.
     runtime: OnceLock<ModuleRuntime>,
-    reader: PackageReader,
+    pub(crate) reader: PackageReader,
     start_limit: Duration,
     host_api: Version,
     /// Held while a switch goes to the database, so the last one there is also the last one here.
@@ -194,11 +209,17 @@ struct State {
     switches: HashMap<String, Switch>,
     /// The plugins by module id. `None` until the app knows which there are.
     installed: Option<HashMap<String, InstalledPackage>>,
+    /// The ids of the plugins, the one whose package is here the longest first.
+    order: Vec<String>,
     /// The plugins that are on, by module id.
     loads: HashMap<String, Load>,
     /// Of every plugin that was ever read here, by module id.
     names: HashMap<String, Name>,
     windows: Vec<ModuleWindow>,
+    /// What keeps a plugin that is loaded from running, by module id.
+    obstacles: HashMap<String, Obstacle>,
+    /// The interfaces of the plugins that can run.
+    described: HashMap<InterfaceId, Arc<Description>>,
     /// By instance id: see [`Loaded::instance_id`].
     instances: HashMap<String, Instance>,
     published: HashMap<String, ModuleState>,
@@ -217,6 +238,8 @@ enum Load {
 struct Loaded {
     module_id: String,
     module: Module,
+    brings: Vec<Arc<Description>>,
+    requires: Vec<InterfaceId>,
     is_headless: bool,
     /// All its windows show the same instance.
     is_singleton: bool,
@@ -284,6 +307,16 @@ impl State {
             .to_owned()
     }
 
+    /// Whether the module may have this instance now. While others are being loaded, what it waits
+    /// for may still come, and until then only an instance that is there stays.
+    fn may_run(&self, module_id: &str, instance_id: &str) -> bool {
+        match self.obstacles.get(module_id) {
+            None => true,
+            Some(Obstacle::Undecided) => self.instances.contains_key(instance_id),
+            Some(Obstacle::Clash { .. } | Obstacle::Missing { .. }) => false,
+        }
+    }
+
     /// The instance, unless this run of it is over.
     fn current(&mut self, instance_id: &str, run: u32) -> Option<&mut Instance> {
         self.instances
@@ -319,6 +352,8 @@ impl ModuleLifecycle {
                 .field("available", FieldType::Bool)
                 .field("status", FieldType::String)
                 .field("stopReason", FieldType::String)
+                .field("interface", FieldType::String)
+                .field("otherModule", FieldType::String)
                 .field("run", FieldType::Number)
                 .field("name", FieldType::Json),
         );
@@ -343,8 +378,9 @@ impl ModuleLifecycle {
         Ok(lifecycle)
     }
 
-    /// The plugins that are installed. Those that are new or have another package are loaded, and
-    /// the others run on. A package can't take the place of a built-in module.
+    /// The plugins that are installed, the first one first. Those that are new or have another
+    /// package are loaded, and the others run on. A package can't take the place of a built-in
+    /// module.
     pub fn installed(self: &Arc<Self>, packages: impl IntoIterator<Item = InstalledPackage>) {
         let mut state = self.lock();
         let mut installed = state.installed.take().unwrap_or_default();
@@ -368,6 +404,8 @@ impl ModuleLifecycle {
                 }
                 is_of_another
             });
+            state.order.retain(|other| *other != module_id);
+            state.order.push(module_id.clone());
             installed.insert(module_id, package);
         }
         state.installed = Some(installed);
@@ -495,6 +533,7 @@ impl ModuleLifecycle {
             return;
         }
         self.update_loads(state);
+        self.update_offers(state);
         self.update_instances(state);
         self.publish(state);
         self.publish_switches(state);
@@ -531,8 +570,68 @@ impl ModuleLifecycle {
         }
     }
 
+    /// Finds out which plugins can run together, and which interfaces that gives the modules.
+    fn update_offers(&self, state: &mut State) {
+        // Only plugins of one maker can bring the same interface.
+        let busy_makers: HashSet<_> = state
+            .order
+            .iter()
+            .filter(|it| matches!(state.loads.get(it.as_str()), Some(Load::Busy(_))))
+            .filter_map(|it| Some(state.package(it)?.id.maker()))
+            .collect();
+        let plugins: Vec<_> = state
+            .order
+            .iter()
+            .filter_map(|it| match state.loads.get(it.as_str()) {
+                Some(Load::Ready(loaded)) => Some(LoadedPlugin {
+                    module_id: it,
+                    brings: &loaded.brings,
+                    requires: &loaded.requires,
+                    waits_for_its_maker: !loaded.brings.is_empty()
+                        && busy_makers.contains(state.package(it)?.id.maker()),
+                }),
+                _ => None,
+            })
+            .collect();
+        let app_has = |interface: &InterfaceId| self.parts.modules.app_has(interface);
+        let offers = if busy_makers.is_empty() {
+            Offers::settle(&plugins, app_has)
+        } else {
+            Offers::settle_for_now(&plugins, app_has, &state.described)
+        };
+        let mut obstacles = offers.obstacles;
+        for (module_id, obstacle) in &mut obstacles {
+            let before = state.obstacles.get(module_id);
+            // It stays stopped while it is undecided, so what its window says stays too.
+            if let (Some(before), Obstacle::Undecided) = (before, &*obstacle) {
+                *obstacle = before.clone();
+            }
+            if before != Some(obstacle) {
+                match obstacle {
+                    Obstacle::Clash {
+                        interface,
+                        other_module,
+                        problem,
+                    } => {
+                        tracing::warn!(module = module_id, %interface, other_module, problem, "two modules have another idea of an interface, so only one of them runs");
+                    }
+                    Obstacle::Missing { interface } => {
+                        tracing::warn!(module = module_id, %interface, "a module requires an interface that nothing that runs has");
+                    }
+                    Obstacle::Undecided => {}
+                }
+            }
+        }
+        self.parts
+            .modules
+            .set_described(offers.interfaces.values().cloned());
+        state.described = offers.interfaces;
+        state.obstacles = obstacles;
+    }
+
     fn unload(&self, state: &mut State, module_id: &str) {
         state.loads.remove(module_id);
+        state.obstacles.remove(module_id);
         if let Ok(module_id) = module_id.parse() {
             self.parts.uis.revoke(&module_id);
         }
@@ -543,13 +642,17 @@ impl ModuleLifecycle {
         for (module_id, load) in &state.loads {
             if let Load::Ready(loaded) = load
                 && loaded.is_headless
+                && state.may_run(module_id, module_id)
             {
                 wanted.insert(module_id.clone(), Arc::clone(loaded));
             }
         }
         for window in &state.windows {
             if let Some(Load::Ready(loaded)) = state.loads.get(&window.module_id) {
-                wanted.insert(loaded.instance_id(window).to_owned(), Arc::clone(loaded));
+                let instance_id = loaded.instance_id(window);
+                if state.may_run(&window.module_id, instance_id) {
+                    wanted.insert(instance_id.to_owned(), Arc::clone(loaded));
+                }
             }
         }
         let window_ids: HashSet<&str> = state
@@ -621,6 +724,7 @@ impl ModuleLifecycle {
         let module_id = package.id.clone();
         let ReadPackage {
             manifest,
+            descriptions,
             logic,
             ui_files,
         } = self.reader.read(package).await?;
@@ -629,9 +733,13 @@ impl ModuleLifecycle {
         let module = self
             .parts
             .modules
-            .load(self.runtime(), &manifest, logic, move |linker| {
-                host_functions(linker)
-            })
+            .load(
+                self.runtime(),
+                &manifest,
+                &descriptions,
+                logic,
+                move |linker| host_functions(linker),
+            )
             .await
             .map_err(|err: LoadError| {
                 let reason = failed(&module_id, &err);
@@ -644,6 +752,12 @@ impl ModuleLifecycle {
         let loaded = Loaded {
             module_id: module_id.to_string(),
             module,
+            brings: descriptions,
+            requires: manifest
+                .requires
+                .iter()
+                .map(|requirement| requirement.interface.clone())
+                .collect(),
             is_headless: manifest.kind == Kind::Headless,
             is_singleton: manifest.singleton,
         };
@@ -742,12 +856,29 @@ impl ModuleLifecycle {
         let (status, stop_reason) = self.status(state, module_id, instance_id);
         let available = status == ModuleStatus::Running;
         let instance = state.instances.get(instance_id).filter(|_| available);
+        let (interface, other_module) = match (stop_reason, state.obstacles.get(module_id)) {
+            (
+                Some(StopReason::InterfaceClash),
+                Some(Obstacle::Clash {
+                    interface,
+                    other_module,
+                    ..
+                }),
+            ) => (Some(interface.to_string()), Some(other_module.clone())),
+            (
+                Some(StopReason::InterfaceMissing | StopReason::AppTooOld),
+                Some(Obstacle::Missing { interface }),
+            ) => (Some(interface.to_string()), None),
+            _ => (None, None),
+        };
         let is_missing = stop_reason == Some(StopReason::NotInstalled);
         ModuleState {
             module_id: module_id.to_owned(),
             available,
             status,
             stop_reason,
+            interface,
+            other_module,
             run: instance.map(|instance| instance.task.run),
             name: state.names.get(module_id).filter(|_| is_missing).cloned(),
         }
@@ -771,6 +902,14 @@ impl ModuleLifecycle {
         }
         if let Some(Load::Failed(reason)) = state.loads.get(module_id) {
             return stopped(*reason);
+        }
+        match state.obstacles.get(module_id) {
+            Some(Obstacle::Clash { .. }) => return stopped(StopReason::InterfaceClash),
+            Some(Obstacle::Missing { interface }) if interface.is_of_the_app() => {
+                return stopped(StopReason::AppTooOld);
+            }
+            Some(Obstacle::Missing { .. }) => return stopped(StopReason::InterfaceMissing),
+            Some(Obstacle::Undecided) | None => {}
         }
         match state
             .instances

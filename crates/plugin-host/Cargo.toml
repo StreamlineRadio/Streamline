@@ -40,6 +40,8 @@ wasmtime = { version = "52.0.1", default-features = false, features = [
 	"runtime",
 	"std",
 ] }
+# Only the parser of WIT files. The rest of it reads and writes components.
+wit-parser = { version = "0.264.0", default-features = false, features = ["std"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]

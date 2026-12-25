@@ -995,6 +995,10 @@ export type ModuleState_Deserialize = {
 	status: ModuleStatus,
 	/**  Only of one that is stopped. */
 	stopReason?: StopReason | null,
+	/**  The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about. */
+	interface?: string | null,
+	/**  The module that runs, for `interfaceClash`. */
+	otherModule?: string | null,
 	/**
 	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
 	 *  opened for an earlier run is not for this one.
@@ -1012,6 +1016,10 @@ export type ModuleState_Serialize = {
 	status: ModuleStatus,
 	/**  Only of one that is stopped. */
 	stopReason: StopReason | null,
+	/**  The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about. */
+	interface: string | null,
+	/**  The module that runs, for `interfaceClash`. */
+	otherModule: string | null,
 	/**
 	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
 	 *  opened for an earlier run is not for this one.
@@ -1024,7 +1032,10 @@ export type ModuleState_Serialize = {
 export type ModuleStatus = 
 /**  It is being loaded, or its start runs. */
 "starting" | "running" | 
-/**  It stays that way until the user loads it again. */
+/**
+ *  It stays that way until the user loads it again. Only one that other modules keep from
+ *  running starts by itself, once they don't.
+ */
 "stopped" | 
 /**  The user turned the module off. */
 "off";
@@ -1229,7 +1240,13 @@ export type StopReason = "crashed" |
  *  This version of the app can't run it, and its `hostApi` goes on to this host API without
  *  its maker having been able to try it.
  */
-"untested" | "notInstalled";
+"untested" | "notInstalled" | 
+/**  A module that runs has another idea of an interface that both have. */
+"interfaceClash" | 
+/**  No module that can run has an interface that it requires. */
+"interfaceMissing" | 
+/**  It requires an interface of the app that this version doesn't have. */
+"appTooOld";
 
 export type StoreEntry = {
 	instance: string,

@@ -14,12 +14,14 @@ const EMPTY_COMPONENT = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0
 
 /**
  * A `.slplugin` of a module with a window: a zip that stores the files as they are. The module may
- * control the instances of the interfaces in `controls`.
+ * control the instances of the interfaces in `controls`. It brings those in `brings`, by their name
+ * and with their description, which can't have commands because the logic has none.
  */
 export const packModule = (
 	moduleId: string,
 	ui: Record<string, string>,
-	controls: string[] = []
+	controls: string[] = [],
+	brings: Record<string, string> = {}
 ): Buffer => {
 	const requires = controls.map(
 		(name) => `
@@ -34,6 +36,7 @@ version = "1.0.0"
 author = "E2E"
 hostApi = "^1.0.0"
 kind = "window"
+implements = ${JSON.stringify(Object.keys(brings))}
 
 [ui]
 defaultSize = { width = 480, height = 320 }
@@ -41,7 +44,10 @@ ${requires.join('')}`;
 	const files = Object.entries<string | Buffer>({
 		'manifest.toml': manifest,
 		'logic.wasm': EMPTY_COMPONENT,
-		...Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content]))
+		...Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content])),
+		...Object.fromEntries(
+			Object.values(brings).map((text, index) => [`interfaces/${index}.wit`, text])
+		)
 	});
 	const contents: Buffer[] = [];
 	const directory: Buffer[] = [];

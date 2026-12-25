@@ -12,7 +12,8 @@ use wasmtime::component::Linker;
 
 use crate::host_api::streamline::host::state::{Entry, Event, Field, Message, Source, StateError};
 use crate::logic::InstanceState;
-use crate::modules::{Contract, Modules};
+use crate::modules::{Contract, Interface, Modules};
+use crate::payload::PayloadError;
 
 /// The most that an instance may show, under all its interfaces together, in bytes of JSON. The
 /// payload of an event has the same limit.
@@ -73,8 +74,9 @@ impl Modules {
         interfaces: Vec<String>,
     ) -> Result<(), StateError> {
         for interface in &interfaces {
-            self.check_known(interface)?;
+            // A plugin that brings it may come later.
             if !contract.implements(interface) && !contract.reads(interface) {
+                self.known(interface)?;
                 return Err(StateError::Denied(interface.clone()));
             }
         }
@@ -95,7 +97,7 @@ impl Modules {
         interface: String,
         fields: Vec<Field>,
     ) -> Result<(), StateError> {
-        self.check_own(contract, &interface)?;
+        let known = self.own(contract, &interface)?;
         let mut published = caller.published.clone();
         let mut changes = Map::new();
         for field in &fields {
@@ -108,6 +110,9 @@ impl Modules {
             let Ok(value) = serde_json::from_str(&value) else {
                 return Err(StateError::WrongType(name));
             };
+            known
+                .check_field(&name, &value)
+                .map_err(|error| state_error(error, &name))?;
             changes.insert(name, value);
         }
         self.while_running(&caller.key, |store| {
@@ -126,13 +131,16 @@ impl Modules {
         event: String,
         payload: String,
     ) -> Result<(), StateError> {
-        self.check_own(contract, &interface)?;
+        let known = self.own(contract, &interface)?;
         if payload.len() > MAX_STATE_BYTES {
             return Err(StateError::TooLarge);
         }
         let Ok(payload) = serde_json::from_str(&payload) else {
             return Err(StateError::WrongType(event));
         };
+        known
+            .check_event(&event, &payload)
+            .map_err(|error| state_error(error, &event))?;
         self.while_running(&caller.key, |store| {
             store.emit(&caller.key.id, &interface, &event, payload)
         })
@@ -140,21 +148,27 @@ impl Modules {
         Ok(())
     }
 
-    /// Whether a module may show something under this interface.
-    fn check_own(&self, contract: &Contract, interface: &str) -> Result<(), StateError> {
-        self.check_known(interface)?;
+    /// The interface, when a module may show something under it.
+    fn own(&self, contract: &Contract, interface: &str) -> Result<Interface<'_>, StateError> {
+        let known = self.known(interface)?;
         if contract.implements(interface) {
-            Ok(())
+            Ok(known)
         } else {
             Err(StateError::Denied(interface.to_owned()))
         }
     }
 
-    fn check_known(&self, interface: &str) -> Result<(), StateError> {
-        match self.interface(interface) {
-            Ok(_) => Ok(()),
-            Err(_) => Err(StateError::UnknownInterface(interface.to_owned())),
-        }
+    fn known(&self, interface: &str) -> Result<Interface<'_>, StateError> {
+        self.interface(interface)
+            .map_err(|_| StateError::UnknownInterface(interface.to_owned()))
+    }
+}
+
+/// `name` is that of the field or the event.
+fn state_error(error: PayloadError, name: &str) -> StateError {
+    match error {
+        PayloadError::TooLarge => StateError::TooLarge,
+        PayloadError::Wrong(_) => StateError::WrongType(name.to_owned()),
     }
 }
 

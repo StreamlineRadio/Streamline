@@ -14,7 +14,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::time::timeout;
 
 use crate::lifecycle::{InstalledPackage, StopReason, failed};
-use crate::{Package, PackageError, UiFiles, UnpackCache};
+use crate::{Description, Package, PackageError, UiFiles, UnpackCache};
 
 /// A read that hangs keeps its place, so this is also how many threads there can ever be.
 const READS_AT_ONCE: usize = 4;
@@ -28,6 +28,7 @@ pub(crate) struct PackageReader {
 /// What reading a package gives.
 pub(crate) struct ReadPackage {
     pub manifest: Manifest,
+    pub descriptions: Vec<Arc<Description>>,
     pub logic: Vec<u8>,
     pub ui_files: UiFiles,
 }
@@ -101,6 +102,7 @@ fn read(cache: &UnpackCache, installed: &InstalledPackage) -> Result<ReadPackage
     let folder = cache.unpack(&package).map_err(failed)?;
     Ok(ReadPackage {
         manifest: package.manifest().clone(),
+        descriptions: package.descriptions().to_vec(),
         logic,
         ui_files: package.ui_files(&folder),
     })

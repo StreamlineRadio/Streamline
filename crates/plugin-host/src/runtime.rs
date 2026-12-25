@@ -258,7 +258,7 @@ impl ModuleRuntime {
         let (calls, queue) = async_mpsc::channel(QUEUE_CAPACITY);
         let (started, has_started) = oneshot::channel();
         let (go, may_go) = oneshot::channel();
-        let (running, ended) = watch::channel(());
+        let (running, ended) = watch::channel(None);
         let task = self.tasks.spawn(run(
             logic.clone(),
             key.clone(),
@@ -271,7 +271,7 @@ impl ModuleRuntime {
         let instance = Instance {
             key,
             calls,
-            ended,
+            ended: Ended(ended),
             task: task.abort_handle(),
             refused_calls: Arc::clone(&self.refused_calls),
         };
@@ -327,7 +327,7 @@ pub struct Instance {
     pub(crate) key: InstanceKey,
     calls: async_mpsc::Sender<Call>,
     /// Changes when the task has ended.
-    ended: watch::Receiver<()>,
+    ended: Ended,
     task: AbortHandle,
     refused_calls: Arc<AtomicU64>,
 }
@@ -339,6 +339,10 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    pub(crate) fn id(&self) -> &str {
+        &self.instance.key.id
+    }
+
     pub(crate) fn run(self) -> Instance {
         // When the task is gone, the instance says so at the first call.
         let _ = self.go.send(());
@@ -412,6 +416,16 @@ impl Instance {
         }
     }
 
+    pub(crate) fn ended(&self) -> Ended {
+        self.ended.clone()
+    }
+
+    /// Ends the instance like a crash that nothing is known of.
+    #[cfg(debug_assertions)]
+    pub(crate) fn crash(&self) {
+        self.task.abort();
+    }
+
     /// Whether the instance takes calls: it didn't crash and the runtime is not shut down.
     pub fn is_available(&self) -> bool {
         !self.calls.is_closed()
@@ -424,19 +438,29 @@ impl Drop for Instance {
     }
 }
 
+/// The end of an instance.
+#[derive(Clone)]
+pub(crate) struct Ended(watch::Receiver<Option<Crash>>);
+
+impl Ended {
+    /// Waits for it, and gives the crash that it was. `None` when the instance was dropped, the
+    /// runtime shut down, or the host panicked.
+    pub(crate) async fn wait(mut self) -> Option<Crash> {
+        while self.0.changed().await.is_ok() {}
+        self.0.borrow().clone()
+    }
+}
+
 type Answer = Result<Option<Val>, CallError>;
 
 /// Waits for the answer of a call, and not longer than its instance lives. A call that went into
 /// the queue just after a crash stays there, and its answer never comes.
-async fn answer_of(
-    mut answer: oneshot::Receiver<Answer>,
-    mut ended: watch::Receiver<()>,
-) -> Answer {
+async fn answer_of(mut answer: oneshot::Receiver<Answer>, ended: Ended) -> Answer {
     tokio::select! {
         biased;
         answer = &mut answer => answer.unwrap_or(Err(CallError::Unavailable)),
         // The answer of the call that crashed comes just before the end.
-        _ = ended.changed() => answer.try_recv().unwrap_or(Err(CallError::Unavailable)),
+        _ = ended.wait() => answer.try_recv().unwrap_or(Err(CallError::Unavailable)),
     }
 }
 
@@ -456,7 +480,7 @@ async fn run(
     started: oneshot::Sender<Result<(), CallError>>,
     may_go: oneshot::Receiver<()>,
     mut queue: async_mpsc::Receiver<Call>,
-    _running: watch::Sender<()>,
+    running: watch::Sender<Option<Crash>>,
 ) {
     let mut guest = match Guest::start(&logic, key, limits).await {
         Ok(guest) => guest,
@@ -486,16 +510,20 @@ async fn run(
         match work {
             Work::Call(call) => {
                 let result = guest.call(&call).await;
-                if let Err(CallError::Crashed(_)) = result {
+                if let Err(CallError::Crashed(crash)) = &result {
+                    let crash = crash.clone();
                     // Whoever hears of the crash finds the instance unavailable.
                     drop((guest, queue));
                     let _ = call.reply.send(result);
+                    running.send_replace(Some(crash));
                     return;
                 }
                 let _ = call.reply.send(result);
             }
             Work::Receive(messages) => {
-                if guest.receive(messages).await.is_err() {
+                if let Err(crash) = guest.receive(messages).await {
+                    drop((guest, queue));
+                    running.send_replace(Some(crash));
                     return;
                 }
             }

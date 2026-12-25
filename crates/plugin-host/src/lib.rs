@@ -5,7 +5,8 @@
 //! the plugins that are installed and the built-in modules. The [`ModuleRuntime`] runs the logic
 //! of modules, [`Modules`] is how they read each other's state and send each other commands, and
 //! the [`ModuleStorage`] is what they keep their data in. The [`ui_protocol`] gives the webview the
-//! [`UiFiles`] of the modules in [`ModuleUis`].
+//! [`UiFiles`] of the modules in [`ModuleUis`]. The [`ModuleLifecycle`] brings these together: it
+//! decides which modules run, and says in the store how they do.
 
 mod arguments;
 mod bundled;
@@ -14,14 +15,17 @@ mod compile_cost;
 mod compiler;
 mod discovery;
 mod host_api;
+mod lifecycle;
 mod logic;
 mod module_state;
 mod modules;
 mod one_line;
 mod package;
+mod package_reader;
 mod payload;
 mod runtime;
 mod storage;
+mod switches;
 #[cfg(test)]
 mod test_package;
 mod thread_time;
@@ -34,6 +38,11 @@ pub use bundled::{Bundled, BundledError};
 pub use commands::CommandError;
 pub use discovery::{
     Candidate, Discovery, Installed, Offer, PackageFile, Refusal, Relation, discover,
+};
+pub use lifecycle::{
+    InstalledPackage, LifecycleParts, MODULE_INTERFACE, MODULES_INSTANCE, MODULES_INTERFACE,
+    ModuleLifecycle, ModuleState, ModuleStatus, ModuleSwitch, ModuleWindow, StopReason,
+    SwitchError,
 };
 pub use logic::{InstanceState, LoadError, Logic, MAX_LOGIC_BYTES};
 pub use module_state::MAX_STATE_BYTES;

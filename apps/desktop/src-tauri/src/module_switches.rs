@@ -1,0 +1,480 @@
+//! Turning modules on and off, and hiding them. The lifecycle of the modules does it for the plugins.
+//! The built-in modules have no package yet, so what turning one off takes is here:
+//!
+//! | Module | Off |
+//! |---|---|
+//! | Deck | the decks stop, with a ramp, and there are none |
+//! | Encoders | every stream stops, and none starts |
+//! | Local Output | this computer plays nothing, the streams go on |
+//! | Library | only its windows go, the library itself is part of the app |
+
+use std::sync::Arc;
+
+use streamline_broadcast::audio::AudioEngine;
+use streamline_broadcast::encoders::Encoders;
+use streamline_core::dialogs::{Dialog, Dialogs};
+use streamline_core::layouts::{
+    DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layouts,
+};
+use streamline_core::onair::OnAir;
+use streamline_core::quit::SHOWN_WITHIN;
+use streamline_plugin_host::{ModuleLifecycle, ModuleWindow, SwitchError};
+use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
+use tokio::sync::Mutex;
+
+use crate::decks::Decks;
+use crate::module_commands::popped_out_instance;
+
+/// The choices of the question.
+const TURN_OFF: &str = "turnOff";
+const CANCEL: &str = "cancel";
+
+pub struct ModuleSwitches {
+    lifecycle: Arc<ModuleLifecycle>,
+    decks: Option<Arc<Decks>>,
+    encoders: Arc<Encoders>,
+    audio_engine: Option<Arc<AudioEngine>>,
+    on_air: Arc<OnAir>,
+    dialogs: Arc<Dialogs>,
+    /// Held for a whole change, the question too. So there is one question at a time, and the
+    /// change that came last is the last one done.
+    changing: Mutex<()>,
+}
+
+impl ModuleSwitches {
+    /// The built-in modules go by the stored switches from here on.
+    pub fn new(
+        lifecycle: Arc<ModuleLifecycle>,
+        decks: Option<Arc<Decks>>,
+        encoders: Arc<Encoders>,
+        audio_engine: Option<Arc<AudioEngine>>,
+        on_air: Arc<OnAir>,
+        dialogs: Arc<Dialogs>,
+    ) -> Self {
+        let switches = ModuleSwitches {
+            lifecycle,
+            decks,
+            encoders,
+            audio_engine,
+            on_air,
+            dialogs,
+            changing: Mutex::new(()),
+        };
+        for module_id in [DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID] {
+            switches.switch_built_in(module_id, switches.lifecycle.is_enabled(module_id));
+        }
+        switches
+    }
+
+    /// Turns a module on or off. A Deck that plays and Encoders that are on air ask first. False
+    /// when the user kept the module on, or when nothing showed the question.
+    pub async fn set_enabled(
+        self: &Arc<Self>,
+        module_id: String,
+        enabled: bool,
+    ) -> Result<bool, SwitchError> {
+        let _changing = self.changing.lock().await;
+        if !enabled && !self.may_turn_off(&module_id).await {
+            return Ok(false);
+        }
+        let switches = Arc::clone(self);
+        blocking(move || {
+            switches.lifecycle.set_enabled(&module_id, enabled)?;
+            switches.switch_built_in(&module_id, enabled);
+            Ok(true)
+        })
+        .await
+    }
+
+    pub async fn set_hidden(
+        self: &Arc<Self>,
+        module_id: String,
+        hidden: bool,
+    ) -> Result<(), SwitchError> {
+        let _changing = self.changing.lock().await;
+        let lifecycle = Arc::clone(&self.lifecycle);
+        blocking(move || lifecycle.set_hidden(&module_id, hidden)).await
+    }
+
+    async fn may_turn_off(&self, module_id: &str) -> bool {
+        let deck_plays = || self.decks.as_ref().is_some_and(|decks| decks.is_playing());
+        let (title_key, message_key) = match module_id {
+            DECK_MODULE_ID if deck_plays() => ("module_off_deck_title", "module_off_deck_message"),
+            ENCODERS_MODULE_ID if self.on_air.is_on_air() => {
+                ("module_off_encoders_title", "module_off_encoders_message")
+            }
+            _ => return true,
+        };
+        let question = Dialog::new(title_key, message_key, CANCEL)
+            .button(TURN_OFF, "module_off_confirm")
+            .button(CANCEL, "module_off_cancel")
+            .warning();
+        self.dialogs.ask(question, SHOWN_WITHIN).await.as_deref() == Some(TURN_OFF)
+    }
+
+    /// Blocks for as long as the decks take to go silent, or the encoders to send what they have.
+    fn switch_built_in(&self, module_id: &str, enabled: bool) {
+        match module_id {
+            DECK_MODULE_ID => {
+                if let Some(decks) = &self.decks {
+                    decks.set_enabled(enabled);
+                }
+            }
+            ENCODERS_MODULE_ID => self.encoders.set_enabled(enabled),
+            LOCAL_OUTPUT_MODULE_ID => {
+                if let Some(audio_engine) = &self.audio_engine {
+                    audio_engine.set_output_enabled(enabled);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Has the modules go by the windows of the active layout.
+pub fn follow_layout(lifecycle: &Arc<ModuleLifecycle>, layouts: &Layouts) {
+    lifecycle.follow(|| {
+        let instances = layouts.active().map(|layout| layout.instances);
+        let windows = instances.unwrap_or_default().into_iter();
+        windows
+            .map(|instance| ModuleWindow {
+                id: instance.id,
+                module_id: instance.module_id,
+            })
+            .collect()
+    });
+}
+
+/// Closes the windows of modules that popped out and are away now: turned off, hidden, or no longer
+/// in the layout. The page isn't asked, so a module can't keep its window open.
+pub fn close_pop_outs<R: Runtime>(app: &AppHandle<R>, lifecycle: &ModuleLifecycle) {
+    for window in pop_outs_to_close(app, lifecycle) {
+        if let Err(err) = window.destroy() {
+            let label = window.label();
+            tracing::warn!(label, %err, "the window of a module can't be closed");
+        }
+    }
+}
+
+fn pop_outs_to_close<R: Runtime>(
+    app: &AppHandle<R>,
+    lifecycle: &ModuleLifecycle,
+) -> Vec<WebviewWindow<R>> {
+    let mut windows: Vec<_> = app.webview_windows().into_values().collect();
+    windows.retain(|window| {
+        popped_out_instance(window.label()).is_some_and(|id| !lifecycle.is_shown(id))
+    });
+    windows
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .expect("switching a module does not panic")
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use streamline_broadcast::test_host::{self, Host, config, host};
+    use streamline_core::dialogs;
+    use streamline_core::layouts::LIBRARY_MODULE_ID;
+    use streamline_core::store::Store;
+    use streamline_db::Writer;
+    use streamline_plugin_host::{
+        LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules, UnpackCache,
+    };
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
+    use tauri::webview::InvokeRequest;
+    use tauri::{App, WebviewWindowBuilder};
+
+    use super::*;
+    use crate::decks::tests::Rig;
+    use crate::ui_messages::{self, MESSAGE_FILES};
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// The lifecycle of an app with the built-in modules and no plugins, with its data in `folder`.
+    pub(crate) fn lifecycle(store: &Arc<Store>, folder: &Path) -> Arc<ModuleLifecycle> {
+        let database = folder.join("modules.db");
+        let parts = LifecycleParts {
+            store: Arc::clone(store),
+            modules: Arc::new(Modules::new(Arc::clone(store), [])),
+            uis: Arc::new(ModuleUis::default()),
+            built_ins: crate::plugin_discovery::bundled(),
+            cache: Arc::new(UnpackCache::new(folder.join("unpacked"))),
+            tasks: tauri::async_runtime::handle().inner().clone(),
+            db_writer: Arc::new(Writer::spawn(streamline_db::open(&database).unwrap())),
+            host_functions: Arc::new(|_| Ok(())),
+        };
+        let modules =
+            ModuleLifecycle::new(parts, &streamline_db::open(&database).unwrap()).unwrap();
+        modules.installed([]);
+        modules
+    }
+
+    struct Fixture {
+        folder: tempfile::TempDir,
+        host: Host,
+        decks: Rig,
+        dialogs: Arc<Dialogs>,
+        app: App<MockRuntime>,
+        window: WebviewWindow<MockRuntime>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self::in_folder(tempfile::tempdir().unwrap())
+        }
+
+        fn in_folder(folder: tempfile::TempDir) -> Self {
+            let host = host();
+            let decks = Rig::new();
+            let modules = lifecycle(&host.store, folder.path());
+            decks.save(&[("deck-a", "A")]).unwrap();
+            follow_layout(&modules, &decks.layouts);
+            let dialogs = Arc::new(Dialogs::new(Arc::clone(&host.store)));
+            let switches = ModuleSwitches::new(
+                Arc::clone(&modules),
+                Some(Arc::clone(&decks.decks)),
+                Arc::clone(&host.encoders),
+                host.audio_engine.as_deref().cloned(),
+                Arc::clone(&host.on_air),
+                Arc::clone(&dialogs),
+            );
+            let app = mock_builder()
+                .manage(modules)
+                .manage(Arc::new(switches))
+                .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
+                .build(mock_context(tauri::test::noop_assets()))
+                .expect("mock app builds");
+            let window = open(&app, "main");
+            Fixture {
+                folder,
+                host,
+                decks,
+                dialogs,
+                app,
+                window,
+            }
+        }
+
+        fn set_enabled(&self, module_id: &str, enabled: bool) -> Value {
+            let args = json!({"moduleId": module_id, "enabled": enabled});
+            invoke(&self.window, "module_set_enabled", args)
+        }
+
+        /// Turns the module off, and answers the question that comes with one of its choices.
+        fn turn_off_and_answer(&self, module_id: &str, choice: &str) -> Value {
+            let (store, dialogs) = (&self.host.store, &self.dialogs);
+            thread::scope(|scope| {
+                let answer = scope.spawn(move || {
+                    let question = wait_for_question(store);
+                    assert_eq!(question["isWarning"], true);
+                    assert_eq!(question["cancelChoice"], CANCEL);
+                    let dialog_id = question["id"].as_u64().unwrap() as u32;
+                    assert!(dialogs.shown(dialog_id));
+                    assert!(dialogs.answer(dialog_id, choice.to_owned()));
+                });
+                let reply = self.set_enabled(module_id, false);
+                answer.join().unwrap();
+                reply
+            })
+        }
+
+        fn deck_state(&self) -> Value {
+            test_host::snapshot_entry(&self.host.store, "deck-a", MODULE_INTERFACE)
+        }
+
+        fn has_deck(&self) -> bool {
+            self.decks.decks.deck("deck-a").is_ok()
+        }
+    }
+
+    fn wait_for_question(store: &Store) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let open = test_host::snapshot_entry(store, dialogs::INSTANCE, dialogs::INTERFACE);
+            if let Some(question) = open["open"].as_array().and_then(|open| open.first()) {
+                return question.clone();
+            }
+            assert!(Instant::now() < deadline, "nothing asks");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open(app: &App<MockRuntime>, label: &str) -> WebviewWindow<MockRuntime> {
+        WebviewWindowBuilder::new(app, label, Default::default())
+            .build()
+            .expect("mock webview builds")
+    }
+
+    /// The reply as the webview gets it, success or error.
+    fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, args: Value) -> Value {
+        let reply = get_ipc_response(
+            window,
+            InvokeRequest {
+                cmd: command.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: crate::ipc::WEBVIEW_ORIGIN.parse().expect("valid url"),
+                body: InvokeBody::Json(args),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        );
+        match reply {
+            Ok(body) => body.deserialize().expect("a JSON reply"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn turning_off_a_deck_that_plays_asks_first_and_then_stops_it() {
+        let fixture = Fixture::new();
+        fixture.decks.play_long_song("deck-a", "on");
+
+        let kept = fixture.turn_off_and_answer(DECK_MODULE_ID, CANCEL);
+
+        assert_eq!(kept, json!(false));
+        assert!(fixture.decks.decks.is_playing());
+        assert_eq!(fixture.deck_state()["available"], true);
+
+        let turned_off = fixture.turn_off_and_answer(DECK_MODULE_ID, TURN_OFF);
+
+        assert_eq!(turned_off, json!(true));
+        assert!(!fixture.has_deck());
+        assert_eq!(fixture.deck_state()["available"], false);
+        assert_eq!(fixture.deck_state()["status"], "off");
+    }
+
+    #[test]
+    fn the_questions_exist_in_every_language() {
+        let keys = [
+            "module_off_deck_title",
+            "module_off_deck_message",
+            "module_off_encoders_title",
+            "module_off_encoders_message",
+            "module_off_confirm",
+            "module_off_cancel",
+        ];
+        for (locale, _) in MESSAGE_FILES {
+            for key in keys {
+                assert!(!ui_messages::text(&[locale.to_owned()], key).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_quiet_deck_turns_off_and_on_without_a_question_and_stays_off_after_a_restart() {
+        let fixture = Fixture::new();
+        assert!(fixture.has_deck());
+
+        assert_eq!(fixture.set_enabled(DECK_MODULE_ID, false), json!(true));
+        assert!(!fixture.has_deck());
+
+        let Fixture { folder, .. } = fixture;
+        let restarted = Fixture::in_folder(folder);
+        assert!(!restarted.has_deck());
+        assert_eq!(restarted.deck_state()["status"], "off");
+        assert_eq!(restarted.set_enabled(DECK_MODULE_ID, true), json!(true));
+        assert!(restarted.has_deck());
+        assert_eq!(restarted.deck_state()["status"], "running");
+    }
+
+    #[test]
+    fn turning_off_the_encoders_asks_while_they_are_on_air_and_then_none_runs() {
+        let fixture = Fixture::new();
+        let host = &fixture.host;
+        host.store_password(host.port, "hackme");
+        host.start_and_wait(config(host.port, "/live"), None)
+            .unwrap();
+        host.next_head();
+        let deadline = Instant::now() + WAIT;
+        while !host.on_air.is_on_air() {
+            assert!(Instant::now() < deadline, "it isn't on air");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let kept = fixture.turn_off_and_answer(ENCODERS_MODULE_ID, CANCEL);
+        assert_eq!(kept, json!(false));
+        assert!(host.on_air.is_on_air());
+
+        let turned_off = fixture.turn_off_and_answer(ENCODERS_MODULE_ID, TURN_OFF);
+
+        assert_eq!(turned_off, json!(true));
+        assert!(!host.on_air.is_on_air());
+        let start = || host.start_and_wait(config(host.port, "/live"), None);
+        assert_eq!(start(), Ok(json!(false)));
+        assert_eq!(fixture.set_enabled(ENCODERS_MODULE_ID, true), json!(true));
+        assert_eq!(start(), Ok(json!(true)));
+    }
+
+    #[test]
+    fn hiding_a_module_asks_nothing_and_it_plays_on() {
+        let fixture = Fixture::new();
+        fixture.decks.play_long_song("deck-a", "on");
+
+        let args = json!({"moduleId": DECK_MODULE_ID, "hidden": true});
+        let hidden = invoke(&fixture.window, "module_set_hidden", args);
+
+        assert_eq!(hidden, Value::Null);
+        assert!(fixture.decks.decks.is_playing());
+        assert_eq!(fixture.deck_state()["available"], true);
+    }
+
+    #[test]
+    fn a_module_that_the_app_doesnt_have_cant_be_switched() {
+        let fixture = Fixture::new();
+        let unknown = json!({"kind": "unknownModule"});
+
+        assert_eq!(fixture.set_enabled("com.alice.gone", false), unknown);
+        assert_eq!(fixture.set_enabled("", true), unknown);
+        assert_eq!(fixture.set_enabled(LIBRARY_MODULE_ID, false), json!(true));
+    }
+
+    #[test]
+    fn the_windows_of_modules_that_popped_out_close_when_the_module_goes_away() {
+        let fixture = Fixture::new();
+        for label in ["module-deck-a", "module-not-in-the-layout"] {
+            open(&fixture.app, label);
+        }
+        let to_close = || {
+            let lifecycle = fixture.app.state::<Arc<ModuleLifecycle>>();
+            let mut labels: Vec<_> = pop_outs_to_close(fixture.app.handle(), &lifecycle)
+                .iter()
+                .map(|window| window.label().to_owned())
+                .collect();
+            labels.sort();
+            labels
+        };
+        let hide = |hidden| {
+            let args = json!({"moduleId": DECK_MODULE_ID, "hidden": hidden});
+            invoke(&fixture.window, "module_set_hidden", args)
+        };
+        assert_eq!(to_close(), ["module-not-in-the-layout"]);
+
+        hide(true);
+        assert_eq!(to_close(), ["module-deck-a", "module-not-in-the-layout"]);
+        hide(false);
+        assert_eq!(to_close(), ["module-not-in-the-layout"]);
+        fixture.set_enabled(DECK_MODULE_ID, false);
+        assert_eq!(to_close(), ["module-deck-a", "module-not-in-the-layout"]);
+    }
+
+    #[test]
+    fn a_pop_out_loads_only_its_own_module_again() {
+        let fixture = Fixture::new();
+        let pop_out = open(&fixture.app, "module-deck-a");
+        let load_again = |window, id| invoke(window, "module_load_again", json!({"windowId": id}));
+
+        assert_eq!(load_again(&pop_out, "deck-a"), Value::Null);
+        assert_eq!(load_again(&pop_out, "deck-b"), json!({"kind": "denied"}));
+        assert_eq!(load_again(&fixture.window, "deck-b"), Value::Null);
+    }
+}

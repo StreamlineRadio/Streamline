@@ -1,11 +1,15 @@
-import { clearMocks, mockConvertFileSrc } from '@tauri-apps/api/mocks';
+import { clearMocks, mockConvertFileSrc, mockIPC } from '@tauri-apps/api/mocks';
 import { screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const { storeSubscribe } = vi.hoisted(() => ({ storeSubscribe: vi.fn() }));
 
 vi.mock('./lib/bindings', () => ({
 	commands: {
 		appVersion: () => Promise.resolve('1.2.3'),
-		audioHosts: () => Promise.resolve(['auto'])
+		audioHosts: () => Promise.resolve(['auto']),
+		storeAck: () => Promise.resolve(null),
+		storeSubscribe
 	}
 }));
 
@@ -19,7 +23,7 @@ describe('main', () => {
 	afterEach(() => {
 		clearMocks();
 		history.replaceState(null, '', '/');
-		delete window.popOutModuleId;
+		delete window.popOut;
 		localStorage.clear();
 		document.body.innerHTML = '';
 		document.documentElement.lang = '';
@@ -36,12 +40,22 @@ describe('main', () => {
 	});
 
 	it('shows the one module that a pop-out window is for, and nothing of the app', async () => {
+		mockIPC(() => undefined);
 		mockConvertFileSrc('linux');
-		window.popOutModuleId = 'com.alice.jingles';
+		window.popOut = { windowId: 'jingles-1', moduleId: 'com.alice.jingles' };
+		storeSubscribe.mockImplementation(async (onUpdate) => {
+			const running = {
+				instance: 'jingles-1',
+				interface: 'streamline:module@1',
+				state: { status: 'running', available: true, run: 1 }
+			};
+			const snapshot = { kind: 'snapshot', epoch: 1, seq: 0, entries: [running] };
+			onUpdate.onmessage({ messages: [snapshot], live: [] });
+		});
 
 		await launchWithSystemLanguages(['nl-NL']);
 
-		expect(screen.getByTitle<HTMLIFrameElement>('com.alice.jingles').src).toBe(
+		expect((await screen.findByTitle<HTMLIFrameElement>('com.alice.jingles')).src).toBe(
 			'streamline-module://localhost/com.alice.jingles/'
 		);
 		expect(screen.queryByRole('menubar')).not.toBeInTheDocument();

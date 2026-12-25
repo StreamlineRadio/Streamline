@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use streamline_core::layouts::{InstancePatch, Layout, LayoutError, LayoutSummary, Layouts};
 use streamline_core::window_defaults::{WindowDefaults, WindowDefaultsError};
-use tauri::{Manager, Runtime, State, Webview};
+use streamline_plugin_host::ModuleLifecycle;
+use tauri::{AppHandle, Manager, Runtime, State, Webview};
 
 use crate::decks::Decks;
+use crate::module_switches;
 
 #[tauri::command]
 pub async fn layout_list(layouts: State<'_, Layouts>) -> Result<Vec<LayoutSummary>, LayoutError> {
@@ -34,18 +36,23 @@ pub async fn layout_active<R: Runtime>(webview: Webview<R>) -> Option<Layout> {
 }
 
 /// Saves the layout and replaces its module windows. An active layout becomes the active one.
-/// The decks follow the layout that is active then, also after a failed save, which can leave
-/// either layout active.
+/// The modules and the decks follow the layout that is active then, also after a failed save, which
+/// can leave either layout active.
 #[tauri::command]
-pub async fn layout_save(
+pub async fn layout_save<R: Runtime>(
+    app: AppHandle<R>,
     layouts: State<'_, Layouts>,
     decks: State<'_, Option<Arc<Decks>>>,
+    modules: State<'_, Arc<ModuleLifecycle>>,
     layout: Layout,
 ) -> Result<(), LayoutError> {
     let layouts = layouts.inner().clone();
     let decks = decks.inner().clone();
+    let modules = Arc::clone(&modules);
     blocking(move || {
         let saved = layouts.save(layout);
+        module_switches::follow_layout(&modules, &layouts);
+        module_switches::close_pop_outs(&app, &modules);
         if let Some(decks) = decks {
             decks.follow();
         }
@@ -117,6 +124,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 mod tests {
     use serde_json::{Value, json};
     use streamline_core::layouts::SAVE_DEBOUNCE;
+    use streamline_core::store::Store;
     use streamline_db::Writer;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -162,10 +170,13 @@ mod tests {
         defaults: &WindowDefaults,
         decks: Option<Arc<Decks>>,
     ) -> WebviewWindow<MockRuntime> {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::new(1));
         let app = mock_builder()
             .manage(layouts.clone())
             .manage(defaults.clone())
             .manage(decks)
+            .manage(module_switches::tests::lifecycle(&store, folder.path()))
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");

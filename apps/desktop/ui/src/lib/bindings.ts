@@ -88,8 +88,8 @@ export const commands = {
 	layoutActive: (options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_active", undefined, options),
 	/**
 	 * Saves the layout and replaces its module windows. An active layout becomes the active one.
-	 * The decks follow the layout that is active then, also after a failed save, which can leave
-	 * either layout active.
+	 * The modules and the decks follow the layout that is active then, also after a failed save, which
+	 * can leave either layout active.
 	 */
 	layoutSave: (layout: Layout, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
 	/**
@@ -258,6 +258,19 @@ export const commands = {
 	 * a webview, two that are sent without waiting for the first answer can arrive in either order.
 	 */
 	moduleRpc: (senderId: string, instanceId: string, _interface: string, method: string, payload: Json, options?: InvokeOptions) => __TAURI_INVOKE<Json>("module_rpc", { senderId, instanceId, interface: _interface, method, payload }, options),
+	/**
+	 * Turns a module on or off. Its windows go away and come back in their place. Returns false when
+	 * the module stays on, because the user said no: turning off a Deck that plays or Encoders that
+	 * are on air asks first.
+	 */
+	moduleSetEnabled: (moduleId: string, enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("module_set_enabled", { moduleId, enabled }, options),
+	/** Hides the windows of a module, which runs on, or shows them in their place again. */
+	moduleSetHidden: (moduleId: string, hidden: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_set_hidden", { moduleId, hidden }, options),
+	/**
+	 * Starts the module in this window again after it stopped. `window_id` can also be the id of a
+	 * headless module. A pop-out can only do this for its own window.
+	 */
+	moduleLoadAgain: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_load_again", { windowId }, options),
 	/**
 	 * Stores the password of a saved encoder, which goes to `server` and to no other one. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
@@ -967,6 +980,56 @@ export type ModuleInstance = {
 	settingsJson: string,
 };
 
+/**  How a module does in its window. */
+export type ModuleState = ModuleState_Serialize | ModuleState_Deserialize;
+
+/**  How a module does in its window. */
+export type ModuleState_Deserialize = {
+	moduleId: string,
+	/**  Whether it runs. Whoever works with the instance goes by this. */
+	available: boolean,
+	status: ModuleStatus,
+	/**  Only of one that is stopped. */
+	stopReason?: StopReason | null,
+	/**
+	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
+	 *  opened for an earlier run is not for this one.
+	 */
+	run?: number | null,
+};
+
+/**  How a module does in its window. */
+export type ModuleState_Serialize = {
+	moduleId: string,
+	/**  Whether it runs. Whoever works with the instance goes by this. */
+	available: boolean,
+	status: ModuleStatus,
+	/**  Only of one that is stopped. */
+	stopReason: StopReason | null,
+	/**
+	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
+	 *  opened for an earlier run is not for this one.
+	 */
+	run: number | null,
+};
+
+export type ModuleStatus = 
+/**  It is being loaded, or its start runs. */
+"starting" | "running" | 
+/**  It stays that way until the user loads it again. */
+"stopped" | 
+/**  The user turned the module off. */
+"off";
+
+/**  What the user can switch of a module. */
+export type ModuleSwitch = {
+	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
+	builtIn: boolean,
+	enabled: boolean,
+	/**  Its windows are away while it runs on. */
+	hidden: boolean,
+};
+
 /**  A dialog as the webview gets it, in the `open` list of the dialogs interface. */
 export type OpenDialog = {
 	id: number,
@@ -974,6 +1037,8 @@ export type OpenDialog = {
 	messageKey: string,
 	buttons: DialogButton[],
 	cancelChoice: string,
+	/**  The message is in red. */
+	isWarning: boolean,
 };
 
 /**  A toast as the webview gets it, in the `open` list of the toasts interface. */
@@ -1145,6 +1210,14 @@ export type SettingsError =
 /**  The value has the wrong type or is out of range. */
 { kind: "invalid"; message: string } | { kind: "readOnly"; message: string } | { kind: "db"; message: string };
 
+export type StopReason = "crashed" | 
+/**  It took too long or computed too much, or its start never ended. */
+"hung" | 
+/**  The package is not the one that was installed. */
+"changed" | 
+/**  The package is gone or damaged, or this version of the app can't run it. */
+"failed" | "notInstalled";
+
 export type StoreEntry = {
 	instance: string,
 	interface: string,
@@ -1225,6 +1298,9 @@ export type StreamServer = {
 	port: number,
 	tls: boolean,
 };
+
+/**  Why a module couldn't be turned on or off, hidden or shown. Nothing changed then. */
+export type SwitchError = { kind: "unknownModule" } | { kind: "db"; message: string };
 
 export type ToastKind = "success" | "info" | "warning" | "error";
 

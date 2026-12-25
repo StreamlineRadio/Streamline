@@ -4,8 +4,15 @@
 	import { isPageMessage } from '../module-page/page-message';
 	import { m } from '../paraglide/messages.js';
 
-	/** `resizable` is for a window that the user resizes by its edges, in the page of the app. */
-	let { moduleId, resizable = false }: { moduleId: string; resizable?: boolean } = $props();
+	/**
+	 * Each run of the module gets a frame of its own. Without a run there is no page to open, which
+	 * looks the same as a page that loads. `resizable` is for a window that the user resizes by its edges, in the page of the app.
+	 */
+	let {
+		moduleId,
+		run,
+		resizable = false
+	}: { moduleId: string; run: number | null; resizable?: boolean } = $props();
 
 	const pageUrl = $derived(`${convertFileSrc(moduleId, 'streamline-module')}/`);
 	let frame = $state<HTMLIFrameElement>();
@@ -13,6 +20,14 @@
 	let hasOwnPage = $state(true);
 	let pageOpened = false;
 	let pointerIsDown = $state(false);
+
+	// Before the page is updated, so what is known of the frame of one run never counts for the next.
+	$effect.pre(() => {
+		void run;
+		progress = 'loading';
+		hasOwnPage = true;
+		pageOpened = false;
+	});
 
 	function onMessage({ source, data }: MessageEvent<unknown>) {
 		if (!frame || source !== frame.contentWindow || !isPageMessage(data)) return;
@@ -46,20 +61,22 @@
 	onpointercancelcapture={() => (pointerIsDown = false)}
 />
 
-{#if hasOwnPage}
-	<!-- While the pointer is down in the app, the user drags a window, which may go over this one. -->
-	<iframe
-		bind:this={frame}
-		class={[
-			'absolute inset-0 size-full',
-			progress !== 'loaded' && 'invisible',
-			pointerIsDown && 'pointer-events-none'
-		]}
-		title={moduleId}
-		sandbox="allow-scripts allow-forms"
-		src={pageUrl}
-		onload={onLoad}
-	></iframe>
+{#if run !== null && hasOwnPage}
+	{#key run}
+		<!-- While the pointer is down in the app, the user drags a window, which may go over this one. -->
+		<iframe
+			bind:this={frame}
+			class={[
+				'absolute inset-0 size-full',
+				progress !== 'loaded' && 'invisible',
+				pointerIsDown && 'pointer-events-none'
+			]}
+			title={moduleId}
+			sandbox="allow-scripts allow-forms"
+			src={pageUrl}
+			onload={onLoad}
+		></iframe>
+	{/key}
 {/if}
 <div
 	role="status"

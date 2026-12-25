@@ -3,6 +3,7 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 import logoSource from './assets/logo.svg?raw';
+import type { ModuleSwitch } from './lib/bindings';
 
 const {
 	appVersion,
@@ -98,6 +99,21 @@ const deckLayout = {
 	]
 };
 
+const switches = (modules: Record<string, ModuleSwitch>) => ({
+	instance: 'host',
+	interface: 'streamline:modules@1',
+	state: { modules }
+});
+
+/** The host always has them in a snapshot. Until the app has them it shows no window. */
+function withModuleSwitches(message: unknown) {
+	const { kind, entries } = message as { kind: string; entries?: { interface: string }[] };
+	if (kind !== 'snapshot' || entries?.some((entry) => entry.interface === 'streamline:modules@1')) {
+		return message;
+	}
+	return { ...(message as object), entries: [...(entries ?? []), switches({})] };
+}
+
 describe('App', () => {
 	beforeEach(() => {
 		appVersion.mockResolvedValue('1.2.3');
@@ -110,7 +126,10 @@ describe('App', () => {
 		settingsSet.mockReset().mockResolvedValue(null);
 		subscriptions.length = 0;
 		storeSubscribe.mockImplementation(async (onUpdate) => {
-			subscriptions.push([{ onmessage: (messages) => onUpdate.onmessage({ messages, live: [] }) }]);
+			const onmessage = (messages: unknown[]) =>
+				onUpdate.onmessage({ messages: messages.map(withModuleSwitches), live: [] });
+			subscriptions.push([{ onmessage }]);
+			onmessage([{ kind: 'snapshot', epoch: 1, seq: 0, entries: [] }]);
 		});
 	});
 
@@ -260,13 +279,72 @@ describe('App', () => {
 			instances: [{ ...deckLayout.instances[0], moduleId: 'com.alice.jingles', title: '' }]
 		});
 		render(App);
-
 		const moduleWindow = await screen.findByRole('region', { name: 'com.alice.jingles' });
+		expect(within(moduleWindow).queryByTitle('com.alice.jingles')).not.toBeInTheDocument();
+
+		subscriptions[0][0].onmessage([
+			{
+				kind: 'patch',
+				epoch: 1,
+				seq: 1,
+				instance: 'deck-a',
+				interface: 'streamline:module@1',
+				changes: { status: 'running', available: true, run: 1 }
+			}
+		]);
+		await tick();
 
 		expect(within(moduleWindow).getByTitle<HTMLIFrameElement>('com.alice.jingles').src).toBe(
 			'streamline-module://localhost/com.alice.jingles/'
 		);
 		expect(moduleWindow.querySelector('[data-resize-edge]')).toBeInTheDocument();
+	});
+
+	it('takes the windows of a module that is off or hidden away, and puts them back in their place', async () => {
+		const [deck] = deckLayout.instances;
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [
+				{ ...deck, moduleId: 'com.alice.jingles', title: '' },
+				{ ...deck, id: 'output-a', moduleId: 'streamline.local-output', title: '', x: 400 }
+			]
+		});
+		render(App);
+		const windowOf = (name: string) => screen.queryByRole('region', { name });
+		const jingles = await screen.findByRole('region', { name: 'com.alice.jingles' });
+		const place = jingles.getAttribute('style');
+		const output = windowOf('Local Output');
+		const outputPlace = output?.getAttribute('style');
+		const switchTo = async (seq: number, enabled: boolean, hidden: boolean) => {
+			const modules = { 'com.alice.jingles': { builtIn: false, enabled, hidden } };
+			subscriptions[0][0].onmessage([
+				{ kind: 'patch', epoch: 1, seq, ...switches({}), changes: { modules } }
+			]);
+			await tick();
+		};
+
+		await switchTo(1, false, false);
+		expect(windowOf('com.alice.jingles')).not.toBeInTheDocument();
+		await switchTo(2, true, false);
+		expect(windowOf('com.alice.jingles')?.getAttribute('style')).toBe(place);
+		await switchTo(3, true, true);
+		expect(windowOf('com.alice.jingles')).not.toBeInTheDocument();
+		await switchTo(4, true, false);
+		expect(windowOf('com.alice.jingles')?.getAttribute('style')).toBe(place);
+
+		expect(windowOf('Local Output')).toBe(output);
+		expect(output?.getAttribute('style')).toBe(outputPlace);
+	});
+
+	it('shows no window before the host has said which modules are off', async () => {
+		layoutActive.mockResolvedValue(deckLayout);
+		storeSubscribe.mockResolvedValue(undefined);
+		render(App);
+
+		await vi.waitFor(() => expect(layoutActive).toHaveBeenCalled());
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(screen.queryAllByRole('region', { name: /Deck/ })).toHaveLength(0);
 	});
 
 	describe('windows of one module', () => {

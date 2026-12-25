@@ -991,6 +991,11 @@ export type ModuleState_Deserialize = {
 	status: ModuleStatus,
 	/**  Only of one that is stopped. */
 	stopReason?: StopReason | null,
+	/**
+	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
+	 *  opened for an earlier run is not for this one.
+	 */
+	run?: number | null,
 };
 
 /**  How a module does in its window. */
@@ -1001,6 +1006,11 @@ export type ModuleState_Serialize = {
 	status: ModuleStatus,
 	/**  Only of one that is stopped. */
 	stopReason: StopReason | null,
+	/**
+	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
+	 *  opened for an earlier run is not for this one.
+	 */
+	run: number | null,
 };
 
 export type ModuleStatus = 

@@ -5,7 +5,7 @@
 //! version of it. As long as one only [grew](Description::check_growth_from) from the other they
 //! run together, and the larger one counts. Otherwise the plugin that was installed first runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use streamline_plugin_api::InterfaceId;
@@ -22,7 +22,7 @@ pub(crate) enum Obstacle {
         /// What is different.
         problem: String,
     },
-    /// No plugin that is on brings an interface that it requires.
+    /// No plugin that can run brings an interface that it requires.
     Missing { interface: InterfaceId },
     /// One that is still being loaded may bring it.
     Undecided,
@@ -45,7 +45,7 @@ pub(crate) struct Offers {
 
 impl Offers {
     /// `plugins` are in the order in which they were installed. `is_of_the_app` says which
-    /// interfaces the app has, and `is_complete` that no plugin is being loaded.
+    /// interfaces don't come from plugins, and `is_complete` that no plugin is being loaded.
     pub(crate) fn settle(
         plugins: &[LoadedPlugin<'_>],
         is_of_the_app: impl Fn(&InterfaceId) -> bool,
@@ -70,23 +70,33 @@ impl Offers {
                 }
             }
         }
-        for plugin in plugins {
-            let is_there = |interface: &InterfaceId| {
-                is_of_the_app(interface) || brought.contains_key(interface)
-            };
-            let missing = plugin.requires.iter().find(|it| !is_there(it));
-            if let Some(interface) = missing {
-                let obstacle = if is_complete {
-                    Obstacle::Missing {
-                        interface: interface.clone(),
-                    }
-                } else {
-                    Obstacle::Undecided
-                };
-                obstacles
-                    .entry(plugin.module_id.to_owned())
-                    .or_insert(obstacle);
+        // One that can't run doesn't offer anything either, which can take away what others need.
+        loop {
+            let runs = |plugin: &&LoadedPlugin<'_>| !obstacles.contains_key(plugin.module_id);
+            let offered: HashSet<&InterfaceId> = plugins
+                .iter()
+                .filter(runs)
+                .flat_map(|plugin| plugin.brings)
+                .map(|description| description.interface())
+                .collect();
+            let is_missing = |it: &&InterfaceId| !is_of_the_app(it) && !offered.contains(it);
+            let stuck: Vec<(String, Obstacle)> = plugins
+                .iter()
+                .filter(runs)
+                .filter_map(|plugin| {
+                    let interface = plugin.requires.iter().find(is_missing)?.clone();
+                    let obstacle = if is_complete {
+                        Obstacle::Missing { interface }
+                    } else {
+                        Obstacle::Undecided
+                    };
+                    Some((plugin.module_id.to_owned(), obstacle))
+                })
+                .collect();
+            if stuck.is_empty() {
+                break;
             }
+            obstacles.extend(stuck);
         }
         Offers {
             interfaces: brought
@@ -126,14 +136,14 @@ mod tests {
         name.parse().unwrap()
     }
 
-    fn settle(plugins: &[(&str, &[Arc<Description>], &[InterfaceId])]) -> Offers {
+    /// Its id, what it brings and what it requires.
+    type TestPlugin<'a> = (&'a str, &'a [Arc<Description>], &'a [InterfaceId]);
+
+    fn settle(plugins: &[TestPlugin<'_>]) -> Offers {
         settle_when(plugins, true)
     }
 
-    fn settle_when(
-        plugins: &[(&str, &[Arc<Description>], &[InterfaceId])],
-        is_complete: bool,
-    ) -> Offers {
+    fn settle_when(plugins: &[TestPlugin<'_>], is_complete: bool) -> Offers {
         let plugins: Vec<_> = plugins
             .iter()
             .map(|(module_id, brings, requires)| LoadedPlugin {
@@ -228,6 +238,52 @@ mod tests {
         assert_eq!(with.obstacles, HashMap::new());
         assert_eq!(of_itself.obstacles, HashMap::new());
         assert_eq!(of_another_version.obstacles, missing("com.alice:songs@2"));
+    }
+
+    #[test]
+    fn a_plugin_that_cannot_run_offers_nothing_to_others() {
+        let songs = [description("songs", "a: bool")];
+        let other_songs = [description("songs", "a: string")];
+        let queue = [description("queue", "a: bool")];
+        let needs = |name: &str| [interface(name)];
+        let missing = |name: &str| Obstacle::Missing {
+            interface: interface(name),
+        };
+
+        // The wall needs the queue, and that needs the songs.
+        let chain = settle(&[
+            ("wall", &[], &needs("com.alice:queue@1")),
+            ("queue", &queue, &needs("com.alice:songs@1")),
+        ]);
+        let with_songs = settle(&[
+            ("wall", &[], &needs("com.alice:queue@1")),
+            ("queue", &queue, &needs("com.alice:songs@1")),
+            ("songs", &songs, &[]),
+        ]);
+        let two_that_need_each_other = settle(&[
+            ("songs", &songs, &needs("com.alice:queue@1")),
+            ("queue", &queue, &needs("com.alice:songs@1")),
+        ]);
+        let both = [Arc::clone(&other_songs[0]), Arc::clone(&queue[0])];
+        let of_one_that_clashes = settle(&[
+            ("songs", &songs, &[]),
+            ("both", &both, &[]),
+            ("wall", &[], &needs("com.alice:queue@1")),
+        ]);
+
+        assert_eq!(
+            chain.obstacles,
+            HashMap::from([
+                ("wall".to_owned(), missing("com.alice:queue@1")),
+                ("queue".to_owned(), missing("com.alice:songs@1")),
+            ])
+        );
+        assert_eq!(with_songs.obstacles, HashMap::new());
+        assert_eq!(two_that_need_each_other.obstacles, HashMap::new());
+        assert_eq!(
+            of_one_that_clashes.obstacles["wall"],
+            missing("com.alice:queue@1")
+        );
     }
 
     #[test]

@@ -516,6 +516,22 @@ fn logic_that_differs_from_its_description_doesnt_load() {
     }
 }
 
+#[test]
+fn a_plugin_doesnt_wait_for_an_interface_that_only_a_newer_app_has() {
+    let rig = Rig::new();
+    let contract = format!(
+        "implements = [\"{WALL}\"]\n\
+         requires = [{{ interface = \"{PLAYLIST}\", access = \"control\" }}, \
+                     {{ interface = \"streamline:future@1\", access = \"read\" }}]"
+    );
+    let wall = rig.package(BOBS_WALL, &contract, &[WALL_WIT], WALL_WASM);
+
+    rig.lifecycle
+        .installed([rig.playlist(ALICES_PLAYLIST, PLAYLIST_WIT), wall]);
+
+    rig.until(BOBS_WALL, "running");
+}
+
 /// Another maker can't bring the interface of Alice, so without her there is none.
 #[test]
 fn a_plugin_that_doesnt_bring_what_it_implements_doesnt_load() {

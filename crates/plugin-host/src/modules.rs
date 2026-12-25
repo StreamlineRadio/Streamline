@@ -136,7 +136,7 @@ impl Modules {
     }
 
     /// Whether the app has the interface itself.
-    pub(crate) fn is_of_the_app(&self, interface: &InterfaceId) -> bool {
+    pub(crate) fn app_has(&self, interface: &InterfaceId) -> bool {
         self.interfaces.contains_key(interface)
     }
 
@@ -193,7 +193,7 @@ impl Modules {
     fn contract(&self, manifest: &Manifest) -> Contract {
         // The app keeps state of its own under names that modules can't have.
         let known =
-            |interface: &&InterfaceId| self.is_of_the_app(interface) || !interface.is_of_the_app();
+            |interface: &&InterfaceId| self.app_has(interface) || !interface.is_of_the_app();
         let required = |access: Access| {
             manifest
                 .requires

@@ -1243,7 +1243,7 @@ export type StopReason = "crashed" |
 "untested" | "notInstalled" | 
 /**  A module that was installed before it has another idea of an interface that both have. */
 "interfaceClash" | 
-/**  No module that is on has an interface that it requires. */
+/**  No module that can run has an interface that it requires. */
 "interfaceMissing";
 
 export type StoreEntry = {

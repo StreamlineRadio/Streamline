@@ -594,6 +594,44 @@ pub(crate) mod tests {
         }
     }
 
+    /// The parser calls itself for a type in a type. When its stack is full the whole app stops.
+    #[test]
+    fn a_file_full_of_types_in_each_other_leaves_the_stack_alone() {
+        let nested = |open: &str, close: &str| {
+            let space = MAX_DESCRIPTION_BYTES - 200;
+            let depth = space / (open.len() + close.len());
+            let ty = format!("{}u8{}", open.repeat(depth), close.repeat(depth));
+            state(&format!("record fields {{ a: {ty} }}"))
+        };
+        let unclosed = |open: &str| {
+            let depth = (MAX_DESCRIPTION_BYTES - 200) / open.len();
+            state(&format!("record fields {{ a: {}", open.repeat(depth)))
+        };
+        let chain: String = (1..=3_500)
+            .map(|level| format!("type t{level}=t{};", level - 1))
+            .collect();
+        let backwards: String = (1..=3_500)
+            .rev()
+            .map(|level| format!("type t{level}=t{};", level - 1))
+            .collect();
+        let texts = [
+            nested("list<", ">"),
+            nested("tuple<", ">"),
+            unclosed("list<"),
+            unclosed("tuple<"),
+            unclosed("result<"),
+            state(&format!("type t0=u8;{chain} record fields {{ a: t3500 }}")),
+            state(&format!(
+                "type t0=u8;{backwards} record fields {{ a: t3500 }}"
+            )),
+        ];
+
+        for text in texts {
+            assert!(text.len() <= MAX_DESCRIPTION_BYTES, "{}", text.len());
+            read(&text).unwrap_err();
+        }
+    }
+
     /// A few lines that stand for 30 million types.
     #[test]
     fn types_that_grow_with_every_name_are_refused() {

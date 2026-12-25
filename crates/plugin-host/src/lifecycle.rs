@@ -152,7 +152,7 @@ pub enum StopReason {
     NotInstalled,
     /// A module that was installed before it has another idea of an interface that both have.
     InterfaceClash,
-    /// No module that is on has an interface that it requires.
+    /// No module that can run has an interface that it requires.
     InterfaceMissing,
 }
 
@@ -583,7 +583,9 @@ impl ModuleLifecycle {
         let is_busy = |load| matches!(load, &Load::Busy(_));
         let offers = Offers::settle(
             &plugins,
-            |interface| self.parts.modules.is_of_the_app(interface),
+            // One with the name of the app that it doesn't have isn't waited for: no plugin can
+            // bring that, and the module runs without it.
+            |interface| interface.is_of_the_app() || self.parts.modules.app_has(interface),
             !state.loads.values().any(is_busy),
         );
         for (module_id, obstacle) in &offers.obstacles {
@@ -597,7 +599,7 @@ impl ModuleLifecycle {
                         tracing::warn!(module = module_id, %interface, other_module, problem, "two modules have another idea of an interface, so the last one that was installed doesn't run");
                     }
                     Obstacle::Missing { interface } => {
-                        tracing::warn!(module = module_id, %interface, "a module requires an interface that no module that is on has");
+                        tracing::warn!(module = module_id, %interface, "a module requires an interface that no module that runs has");
                     }
                     Obstacle::Undecided => {}
                 }

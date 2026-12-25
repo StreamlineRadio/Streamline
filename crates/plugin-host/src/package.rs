@@ -135,6 +135,17 @@ impl Package {
         &self.sha256
     }
 
+    /// The logic of the module, from the bytes that `sha256` is of.
+    pub fn logic(&self) -> Result<Vec<u8>, PackageError> {
+        let mut logic = Vec::new();
+        self.entries
+            .iter()
+            .find(|entry| entry.name == LOGIC)
+            .ok_or(PackageError::Missing(LOGIC))?
+            .copy_content(&self.bytes, &mut logic)?;
+        Ok(logic)
+    }
+
     /// The files of the web UI, for a package that is unpacked in `folder`.
     pub fn ui_files(&self, folder: &Path) -> UiFiles {
         let files = self.entries.iter().filter(|entry| !entry.is_folder());

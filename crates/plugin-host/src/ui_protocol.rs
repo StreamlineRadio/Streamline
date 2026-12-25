@@ -64,6 +64,11 @@ impl ModuleUis {
         self.lock().remove(module_id);
     }
 
+    #[cfg(test)]
+    pub(crate) fn has(&self, module_id: &ModuleId) -> bool {
+        self.lock().contains_key(module_id)
+    }
+
     fn get(&self, module_id: &ModuleId) -> Option<Arc<UiReader>> {
         self.lock().get(module_id).cloned()
     }

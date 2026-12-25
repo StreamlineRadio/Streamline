@@ -95,6 +95,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::module_commands::module_set_enabled::<R>,
             crate::module_commands::module_set_hidden::<R>,
             crate::module_commands::module_load_again::<R>,
+            crate::module_commands::module_opening::<R>,
             crate::secrets::secret_store,
             crate::secrets::secret_server,
             crate::secrets::secret_use_for_server,

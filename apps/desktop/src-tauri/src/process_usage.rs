@@ -21,9 +21,13 @@ pub struct WebProcesses {
 
 pub fn now() -> Usage {
     Usage {
-        app_memory: memory_stats::memory_stats().map_or(0, |memory| memory.physical_mem as u64),
+        app_memory: app_memory(),
         web: web_processes(),
     }
+}
+
+fn app_memory() -> u64 {
+    memory_stats::memory_stats().map_or(0, |memory| memory.physical_mem as u64)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -99,6 +103,25 @@ mod tests {
     #[test]
     fn the_app_uses_memory_on_every_system() {
         assert!(now().app_memory > 1024 * 1024, "{:?}", now());
+    }
+
+    /// `smaps` walks through all of it, and holds up a thread of the audio that needs memory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_memory_is_read_without_going_through_all_of_it() {
+        let fastest = |read: &dyn Fn()| {
+            let times = (0..50).map(|_| {
+                let started = std::time::Instant::now();
+                read();
+                started.elapsed()
+            });
+            times.min().unwrap()
+        };
+
+        let app_memory = fastest(&|| assert!(app_memory() > 0));
+        let smaps = fastest(&|| drop(std::fs::read("/proc/self/smaps").unwrap()));
+
+        assert!(app_memory < smaps / 2, "{app_memory:?} and {smaps:?}");
     }
 
     #[cfg(target_os = "linux")]

@@ -20,6 +20,7 @@ const SHELL_TIMEOUT_MS = 30_000;
 const STOPPED_WITHIN_MS = 15_000;
 /** When it takes WebKit to cut the script off, or the app to end the web process. */
 const ENDED_WITHIN_MS = 25_000;
+const BACK_WITHIN_MS = 3000;
 const SONG_SECONDS = 300;
 const DECK = 'streamline.deck';
 const FLOODING = 'com.example.flooding';
@@ -121,8 +122,8 @@ const openApp = async (environment: Record<string, string> = {}, { outlivesPage 
 		});
 
 	/** WebDriver never answers what it is asked while a page hangs. */
-	const loopEnds = () =>
-		waitUntil(
+	const loopEnds = async () => {
+		await waitUntil(
 			'the web processes to have nothing to do',
 			async () => {
 				const before = await computedBy(app.dataDir);
@@ -131,6 +132,9 @@ const openApp = async (environment: Record<string, string> = {}, { outlivesPage 
 			},
 			ENDED_WITHIN_MS
 		);
+		// The app counts a page as back after an answer without the frame that hung.
+		await sleep(BACK_WITHIN_MS);
+	};
 
 	/** What the window says in place of the module, once it has the button. */
 	const messageIn = (scope: string) =>
@@ -375,6 +379,17 @@ describe(
 			await rig.loadAgain(FLOODING_WINDOW);
 		});
 
+		it('stops the module that hangs also when it makes it look like another one', async () => {
+			await rig.flood(FLOODING_WINDOW, 'a loop after it asked for the page of another module');
+			await rig.stops('flooding-1', 'suspected');
+			await rig.stops('calm-1', 'suspected');
+			await rig.loopEnds();
+
+			await rig.assertThatTheDeckPlaysOn();
+			await rig.loadAgain(FLOODING_WINDOW);
+			await rig.loadAgain(CALM_WINDOW);
+		});
+
 		it('leaves the app alone when a module hangs in a window of its own', async () => {
 			const [mainWindow] = await rig.app.ui.windows();
 			await rig.markThePage();
@@ -451,6 +466,47 @@ describe(
 	}
 );
 
+/** Waits until the web process ended and the page of the app is there again. */
+const comesBack = async (rig: Awaited<ReturnType<typeof openApp>>, scope: string) => {
+	await waitUntil(
+		'the page of the app',
+		async () => !(await rig.isTheSamePage()) && (await rig.places())['deck-1'] !== undefined,
+		ENDED_WITHIN_MS
+	);
+	return rig.messageIn(scope);
+};
+
+describe(
+	'a module that hangs again each time the web view stops it',
+	{ skip: process.platform !== 'linux' && 'WebKitGTK only' },
+	() => {
+		let rig: Awaited<ReturnType<typeof openApp>>;
+
+		before(
+			async () => {
+				rig = await openApp({}, { outlivesPage: true });
+			},
+			{ timeout: 120_000 }
+		);
+
+		after(() => rig?.app.stop());
+
+		it('is stopped with its web process, and the page of the app comes back', async () => {
+			const places = await rig.places();
+			await rig.markThePage();
+
+			await rig.flood(FLOODING_WINDOW, 'a loop after every cut');
+			await rig.stops('flooding-1', 'suspected');
+
+			assert.match(await comesBack(rig, FLOODING_WINDOW), SUSPECTED);
+			assert.deepEqual(await rig.places(), places);
+			await rig.assertThatTheDeckPlaysOn();
+			await rig.loadAgain(FLOODING_WINDOW);
+			await rig.loadAgain(CALM_WINDOW);
+		});
+	}
+);
+
 describe(
 	'a module that no limit of the web view stops',
 	{ skip: process.platform !== 'linux' && 'WebKitGTK only' },
@@ -470,15 +526,6 @@ describe(
 
 		after(() => rig?.app.stop());
 
-		const comesBack = async (scope: string) => {
-			await waitUntil(
-				'the page of the app',
-				async () => !(await rig.isTheSamePage()) && (await rig.places())['deck-1'] !== undefined,
-				ENDED_WITHIN_MS
-			);
-			return rig.messageIn(scope);
-		};
-
 		it('is stopped with its web process, and the page of the app comes back', async () => {
 			const places = await rig.places();
 			await rig.markThePage();
@@ -486,7 +533,7 @@ describe(
 			await rig.flood(FLOODING_WINDOW, 'a loop');
 			await rig.stops('flooding-1', 'suspected');
 
-			assert.match(await comesBack(FLOODING_WINDOW), SUSPECTED);
+			assert.match(await comesBack(rig, FLOODING_WINDOW), SUSPECTED);
 			assert.deepEqual(await rig.places(), places);
 			await rig.assertThatTheDeckPlaysOn();
 			await rig.loadAgain(FLOODING_WINDOW);
@@ -499,7 +546,7 @@ describe(
 			await rig.flood(FLOODING_WINDOW, 'memory');
 			await rig.stops('flooding-1', 'suspected');
 
-			assert.match(await comesBack(FLOODING_WINDOW), SUSPECTED);
+			assert.match(await comesBack(rig, FLOODING_WINDOW), SUSPECTED);
 			await rig.assertThatTheDeckPlaysOn();
 			const [page] = await webProcessIds(rig.app.dataDir);
 			assert.ok((await memoryOf(page)) < 600);

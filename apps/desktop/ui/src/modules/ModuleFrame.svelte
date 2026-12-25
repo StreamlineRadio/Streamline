@@ -34,7 +34,7 @@
 		pageOpened = false;
 		question.answered();
 		if (run === null) return;
-		endTurn = openInTurn(() => (mayOpen = true));
+		endTurn = openInTurn(windowId, () => (mayOpen = true));
 		return () => {
 			mayOpen = false;
 			endTurn();

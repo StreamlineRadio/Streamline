@@ -7,7 +7,6 @@ const MODULE_ID = 'com.alice.jingles';
 /** The page adds its listeners to the window for good, so each test takes them away again. */
 const stopListening = new Set<() => void>();
 const addEventListener = window.addEventListener;
-const fetchFromHost = vi.fn();
 
 function openPage(importModule: (url: string) => Promise<unknown> = () => Promise.resolve()) {
 	const postMessage = vi.fn();
@@ -34,8 +33,6 @@ function dragFiles(type: string, types = ['Files']) {
 
 describe('openModulePage', () => {
 	beforeEach(() => {
-		fetchFromHost.mockReset().mockRejectedValue(new TypeError('gone'));
-		vi.stubGlobal('fetch', fetchFromHost);
 		vi.spyOn(window, 'addEventListener').mockImplementation(
 			(type: string, listener: EventListenerOrEventListenerObject, options?: unknown) => {
 				const eventOptions = options as AddEventListenerOptions;
@@ -50,7 +47,6 @@ describe('openModulePage', () => {
 		stopListening.clear();
 		document.body.innerHTML = '';
 		vi.restoreAllMocks();
-		vi.unstubAllGlobals();
 	});
 
 	it('imports the module and tells the window around it when that is done', async () => {
@@ -64,23 +60,6 @@ describe('openModulePage', () => {
 		expect(postMessage.mock.calls).toEqual([[{ moduleId: MODULE_ID, event: 'opened' }, '*']]);
 		await opened;
 		expect(postMessage).toHaveBeenLastCalledWith({ moduleId: MODULE_ID, event: 'loaded' }, '*');
-	});
-
-	it('tells the host as well, also when it fails, and goes on when that does not work', async () => {
-		vi.spyOn(console, 'error').mockReturnValue();
-		const loaded = new URL('loaded', document.baseURI);
-		let finish = () => {};
-		const { opened, told } = openPage(
-			() => new Promise((resolve) => (finish = () => resolve(null)))
-		);
-		expect(fetchFromHost).not.toHaveBeenCalled();
-		finish();
-		await opened;
-		expect(fetchFromHost).toHaveBeenCalledExactlyOnceWith(loaded);
-		expect(told()).toEqual(['opened', 'loaded']);
-
-		await openPage(() => Promise.reject(new Error('no such file'))).opened;
-		expect(fetchFromHost).toHaveBeenCalledTimes(2);
 	});
 
 	it('tells it when the module fails', async () => {

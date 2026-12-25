@@ -16,12 +16,12 @@
 //! debugger holds it, or the computer has other things to do.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize;
-use streamline_plugin_host::{ModuleLifecycle, ModuleUis, ModuleWindow, StopReason};
+use streamline_plugin_host::{Flooding, ModuleLifecycle, ModuleUis, ModuleWindow, StopReason};
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::oneshot;
 use tokio::time::{MissedTickBehavior, interval};
@@ -31,6 +31,13 @@ use crate::module_commands::{pop_out_label, popped_out_instance};
 use crate::process_usage::{self, Usage};
 
 const TICK: Duration = Duration::from_secs(1);
+
+/// Less than this in a tick is not what a page in a loop computes, also when it has to share a core
+/// with others. Then something holds the page, and another one draws its meters.
+const REAL_WORK: Duration = Duration::from_millis(250);
+
+/// How many ticks the memory gets to come back after a web process ended.
+const TICKS_TO_SETTLE: u32 = 3;
 
 /// A page hangs when it is this many ticks behind with its answers, and the web processes computed
 /// this much meanwhile.
@@ -105,10 +112,9 @@ struct Seen {
     windows: Vec<ModuleWindow>,
     /// Which of them have a window of their own on the screen.
     popped_out: HashSet<String>,
-    /// The ids of the modules that sent too many requests.
-    flooding: Vec<String>,
-    /// The id of the module whose page opens and has not loaded yet.
-    opening: Option<String>,
+    flooding: Flooding,
+    /// The window whose plugin has the turn to open its page, by the label of the page around it.
+    opening: HashMap<String, String>,
     /// Of the pages that answered since the last tick, by the label of their window.
     answers: HashMap<String, Answer>,
     usage: Usage,
@@ -117,6 +123,7 @@ struct Seen {
 /// What a page answered since the last tick.
 #[derive(Default)]
 struct Answer {
+    /// `None` when every question got lost. That says nothing about how the page does.
     frames: Option<Frames>,
     /// WebKit ran a question not at all: when it cuts a script off, everything goes that the host
     /// had it run meanwhile.
@@ -146,43 +153,44 @@ struct PageWatch {
     pages: HashMap<String, Page>,
     lowest_app_memory: Option<u64>,
     web_cpu: Duration,
+    ticks_to_settle: u32,
 }
 
 #[derive(Default)]
 struct Page {
     /// What it said last.
     frames: Frames,
-    /// One more for every tick without an answer, and one less for every tick with one. So a page
-    /// that answers now and then, between long loops, gets there too.
+    /// One more for every tick without an answer in which the web processes did `REAL_WORK`, and one
+    /// less for every tick with one. So a page that answers now and then, between long loops, gets
+    /// there too.
     ticks_behind: u32,
-    /// What the web processes computed in the ticks without an answer. A tick with one takes a tick
-    /// off this as well.
+    /// What the web processes computed in the ticks behind. An answer takes a tick off this as well.
     cpu: Duration,
+    /// A plugin of it was stopped. Until the page has closed its frame, that can hang it (again).
     is_blamed: bool,
     lost_scripts: bool,
 }
 
 impl Page {
-    fn answered(&mut self, answer: Answer) {
-        let frames = answer
-            .frames
-            .unwrap_or_else(|| std::mem::take(&mut self.frames));
-        *self = if self.is_blamed {
-            Page::default()
-        } else {
-            Page {
-                ticks_behind: self.ticks_behind.saturating_sub(1),
-                cpu: self.cpu.saturating_sub(TICK),
+    /// `windows` are those whose plugin runs.
+    fn answered(&mut self, frames: Frames, windows: &[ModuleWindow]) {
+        let runs = |id: &String| windows.iter().any(|window| window.id == *id);
+        if self.is_blamed && frames.keys().all(runs) {
+            *self = Page {
+                lost_scripts: self.lost_scripts,
                 ..Page::default()
-            }
-        };
+            };
+        }
+        self.ticks_behind = self.ticks_behind.saturating_sub(1);
+        self.cpu = self.cpu.saturating_sub(TICK);
         self.frames = frames;
-        self.lost_scripts = answer.lost_scripts;
     }
 
     fn is_silent(&mut self, cpu: Duration) {
-        self.ticks_behind += 1;
-        self.cpu += cpu;
+        if cpu >= REAL_WORK {
+            self.ticks_behind += 1;
+            self.cpu += cpu;
+        }
     }
 
     fn is_past(&self, silence: &Silence) -> bool {
@@ -205,6 +213,7 @@ impl PageWatch {
             pages: HashMap::new(),
             lowest_app_memory: None,
             web_cpu: Duration::ZERO,
+            ticks_to_settle: 0,
         }
     }
 
@@ -220,8 +229,11 @@ impl PageWatch {
             page.is_blamed || page.lost_scripts || has_plugins(label, page, &seen)
         });
         for (label, page) in &mut self.pages {
-            match seen.answers.remove(label) {
-                Some(answer) => page.answered(answer),
+            let answer = seen.answers.remove(label).unwrap_or_default();
+            page.lost_scripts =
+                answer.lost_scripts || (page.lost_scripts && answer.frames.is_none());
+            match answer.frames {
+                Some(frames) => page.answered(frames, &seen.windows),
                 None => page.is_silent(cpu),
             }
         }
@@ -244,15 +256,36 @@ impl PageWatch {
         }
     }
 
-    fn stop_flooding(&self, seen: &Seen) -> Vec<Action> {
-        let modules = seen.flooding.iter();
-        modules
-            .map(|module_id| {
-                let windows = seen.windows.iter();
-                let of_module = windows.filter(|window| window.module_id == **module_id);
-                let ids = of_module.map(|window| window.id.clone()).collect();
-                Action::Stop(ids, StopReason::Flooded)
-            })
+    fn stop_flooding(&mut self, seen: &Seen) -> Vec<Action> {
+        let mut actions = Vec::new();
+        for module_id in &seen.flooding.modules {
+            let windows = seen.windows.iter();
+            let of_module = windows.filter(|window| window.module_id == *module_id);
+            let ids = of_module.map(|window| window.id.clone()).collect();
+            actions.push(Action::Stop(ids, StopReason::Flooded));
+        }
+        if seen.flooding.is_any {
+            actions.extend(blame(self.likely_pages(), seen, StopReason::Flooded));
+        }
+        let is_stopped = |window: &ModuleWindow| {
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::Stop(ids, _) if ids.contains(&window.id)))
+        };
+        for (label, page) in &mut self.pages {
+            let was_stopped = plugins_in(label, page, seen).any(is_stopped);
+            page.is_blamed |= was_stopped;
+        }
+        actions
+    }
+
+    /// The pages that a flood can be of. One that is behind with its answers is: they wait in the
+    /// same queue. When none is, it can be any of them.
+    fn likely_pages(&self) -> Vec<(&String, &Page)> {
+        let is_any_behind = self.pages.values().any(|page| page.ticks_behind > 0);
+        let pages = self.pages.iter();
+        pages
+            .filter(|(_, page)| page.ticks_behind > 0 || !is_any_behind)
             .collect()
     }
 
@@ -267,7 +300,7 @@ impl PageWatch {
             }
             if !page.is_blamed && page.is_past(&HUNG) {
                 page.is_blamed = true;
-                actions.extend(blame(label, page, seen, StopReason::Hung));
+                actions.extend(blame([(label, &*page)], seen, StopReason::Hung));
             } else if page.is_past(&LOST) {
                 lost.push(label.clone());
             }
@@ -279,8 +312,6 @@ impl PageWatch {
         actions
     }
 
-    /// The page that is behind with its answers is the one that floods: they wait in the same
-    /// queue. When none is, it can be any of them.
     fn free_memory(&mut self, seen: &Seen) -> Vec<Action> {
         let app_memory = seen.usage.app_memory;
         let lowest = self.lowest_app_memory.get_or_insert(app_memory);
@@ -290,7 +321,12 @@ impl PageWatch {
         if self.is_idle() {
             self.lowest_app_memory = None;
         }
-        if app_grew <= self.limits.app_growth && web_memory <= self.limits.web_process {
+        if self.ticks_to_settle > 0 {
+            self.ticks_to_settle -= 1;
+            return Vec::new();
+        }
+        let is_web_process = web_memory > self.limits.web_process;
+        if app_grew <= self.limits.app_growth && !is_web_process {
             return Vec::new();
         }
         tracing::warn!(
@@ -298,23 +334,49 @@ impl PageWatch {
             web_memory,
             "the page of a module takes too much memory"
         );
-        let is_any_behind = self.pages.values().any(|page| page.ticks_behind > 0);
-        let too_large: Vec<String> = self
-            .pages
+        let likely = labels_of(self.likely_pages());
+        let labels = self.pages_to_end(&likely, is_web_process);
+        let reason = if likely.iter().all(|label| labels.contains(label)) {
+            StopReason::Flooded
+        } else {
+            StopReason::Suspected
+        };
+        let pages = labels
             .iter()
-            .filter(|(_, page)| page.ticks_behind > 0 || !is_any_behind)
-            .map(|(label, _)| label.clone())
-            .collect();
+            .filter_map(|label| self.pages.get_key_value(label));
+        let mut actions = Vec::from_iter(blame(pages, seen, reason));
+        // The app may keep what it had for later, so only what comes on top of that is of another.
         self.lowest_app_memory = None;
-        let mut actions = Vec::new();
-        for label in too_large {
-            if let Some(page) = self.pages.remove(&label) {
-                actions.extend(blame(&label, &page, seen, StopReason::Flooded));
-                actions.push(Action::StartAgain(label));
-            }
+        self.ticks_to_settle = TICKS_TO_SETTLE;
+        for label in labels {
+            self.pages.remove(&label);
+            actions.push(Action::StartAgain(label));
         }
         actions
     }
+
+    /// Only the pop-outs, as long as there is one that it can be: it has just its plugin in it, and
+    /// the page of the app has the whole app. When that was not it, the memory stays, and the page of
+    /// the app is next. Nothing tells whose web process it is, so then it can be any pop-out.
+    fn pages_to_end(&self, likely: &[String], is_web_process: bool) -> Vec<String> {
+        let pop_outs_in = |labels: &[String]| {
+            let pop_outs = labels.iter().filter(|label| *label != MAIN_WINDOW);
+            pop_outs.cloned().collect::<Vec<_>>()
+        };
+        let mut pop_outs = pop_outs_in(likely);
+        if pop_outs.is_empty() && is_web_process {
+            pop_outs = pop_outs_in(&labels_of(&self.pages));
+        }
+        if pop_outs.is_empty() {
+            likely.to_vec()
+        } else {
+            pop_outs
+        }
+    }
+}
+
+fn labels_of<'a>(pages: impl IntoIterator<Item = (&'a String, &'a Page)>) -> Vec<String> {
+    pages.into_iter().map(|(label, _)| label.clone()).collect()
 }
 
 fn has_plugins(label: &str, page: &Page, seen: &Seen) -> bool {
@@ -335,14 +397,22 @@ fn plugins_in<'a>(
     })
 }
 
-/// Stops the plugin that keeps the page: the one that is opening, since most of them hang from the
-/// start. Otherwise nothing tells which it is, and all stop.
-fn blame(label: &str, page: &Page, seen: &Seen, reason: StopReason) -> Option<Action> {
-    let mut suspects: Vec<_> = plugins_in(label, page, seen).collect();
-    let is_opening = |window: &&ModuleWindow| Some(&window.module_id) == seen.opening.as_ref();
-    if suspects.iter().any(is_opening) {
-        suspects.retain(is_opening);
-    }
+/// Stops the plugin in these pages that did it: the one that is opening, since most of them hang
+/// from the start. Otherwise nothing tells which it is, and all stop.
+fn blame<'a>(
+    pages: impl IntoIterator<Item = (&'a String, &'a Page)>,
+    seen: &'a Seen,
+    reason: StopReason,
+) -> Option<Action> {
+    let (opening, others): (Vec<_>, Vec<_>) = pages
+        .into_iter()
+        .flat_map(|(label, page)| {
+            let plugins = plugins_in(label, page, seen);
+            plugins.map(move |window| (label, window))
+        })
+        .partition(|(label, window)| seen.opening.get(*label) == Some(&window.id));
+    let suspects = if opening.is_empty() { others } else { opening };
+    let suspects: Vec<_> = suspects.into_iter().map(|(_, window)| window).collect();
     let first = suspects.first()?;
     let is_one_module = suspects
         .iter()
@@ -354,6 +424,29 @@ fn blame(label: &str, page: &Page, seen: &Seen, reason: StopReason) -> Option<Ac
     };
     let ids = suspects.iter().map(|window| window.id.clone()).collect();
     Some(Action::Stop(ids, reason))
+}
+
+/// The window that has the turn to open the page of its plugin, by the label of the page around it.
+/// That page gives the turns (module-pages.ts), and a plugin has no say in it.
+#[derive(Default)]
+pub struct OpeningWindows(Mutex<HashMap<String, String>>);
+
+impl OpeningWindows {
+    pub fn set(&self, label: &str, window_id: Option<String>) {
+        let mut windows = self.lock();
+        match window_id {
+            Some(window_id) => windows.insert(label.to_owned(), window_id),
+            None => windows.remove(label),
+        };
+    }
+
+    pub fn by_label(&self) -> HashMap<String, String> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Watches until the app quits.
@@ -389,7 +482,7 @@ async fn watch<R: Runtime>(app: AppHandle<R>, module_uis: Arc<ModuleUis>) {
                 .filter_map(|label| popped_out_instance(&label).map(str::to_owned))
                 .collect(),
             flooding: module_uis.take_flooding(),
-            opening: module_uis.opening(),
+            opening: app.state::<OpeningWindows>().by_label(),
             answers: answers_by_label,
             usage: process_usage::now(),
         };
@@ -479,8 +572,10 @@ mod tests {
         usage: Usage,
         web_memory: u64,
         cpu: Duration,
-        opening: Option<String>,
+        opening: Option<(&'static str, &'static str)>,
         lost_scripts: bool,
+        /// The pages that lost every question of this second.
+        lost: Vec<&'static str>,
         actions: Vec<Action>,
         seconds: u32,
     }
@@ -509,6 +604,7 @@ mod tests {
                 cpu: Duration::ZERO,
                 opening: None,
                 lost_scripts: false,
+                lost: Vec::new(),
                 actions: Vec::new(),
                 seconds: 0,
             };
@@ -523,10 +619,10 @@ mod tests {
         /// One second in which these pages answer and the web processes compute this much. Like the
         /// app, it takes away what is stopped.
         fn second(&mut self, answering: &[&str], cpu: Duration) {
-            self.see(answering, cpu, Vec::new());
+            self.see(answering, cpu, Flooding::default());
         }
 
-        fn see(&mut self, answering: &[&str], cpu: Duration, flooding: Vec<String>) {
+        fn see(&mut self, answering: &[&str], cpu: Duration, flooding: Flooding) {
             self.seconds += 1;
             self.cpu += cpu;
             let of_page = |label: &str| {
@@ -541,7 +637,11 @@ mod tests {
                 windows: self.windows.clone(),
                 popped_out: self.popped_out.clone(),
                 flooding,
-                opening: self.opening.clone(),
+                opening: self
+                    .opening
+                    .map(|(label, id)| (label.to_owned(), id.to_owned()))
+                    .into_iter()
+                    .collect(),
                 answers: answering
                     .iter()
                     .map(|label| {
@@ -551,6 +651,13 @@ mod tests {
                         };
                         ((*label).to_owned(), answer)
                     })
+                    .chain(self.lost.iter().map(|label| {
+                        let answer = Answer {
+                            frames: None,
+                            lost_scripts: true,
+                        };
+                        ((*label).to_owned(), answer)
+                    }))
                     .collect(),
                 usage: Usage {
                     web: Some(WebProcesses {
@@ -577,6 +684,13 @@ mod tests {
                 self.second(&[], BUSY);
             }
             self.seconds - before.1
+        }
+    }
+
+    fn floods_with(module_id: &str) -> Flooding {
+        Flooding {
+            modules: vec![module_id.to_owned()],
+            is_any: false,
         }
     }
 
@@ -617,6 +731,50 @@ mod tests {
         assert_eq!(rig.actions.len(), 2);
     }
 
+    /// Like a timer that begins the next loop, before the page had time to close the frame.
+    #[test]
+    fn a_module_that_hangs_again_after_every_cut_loses_its_web_process() {
+        let mut rig = Rig::new(&[("a", JINGLES)]);
+        rig.silent_until_action();
+        assert_eq!(rig.actions, [stop(&["a"], StopReason::Hung)]);
+
+        for _ in 0..10 {
+            rig.lost = vec![MAIN_WINDOW];
+            rig.second(&[], BUSY);
+            rig.lost.clear();
+            for _ in 0..4 {
+                rig.second(&[], BUSY);
+            }
+        }
+
+        assert_eq!(rig.actions[1..], [start_again(MAIN_WINDOW)]);
+    }
+
+    /// The page answers in between, but the frame of the module is still there.
+    #[test]
+    fn a_page_has_not_come_back_as_long_as_it_has_the_frame_of_what_was_stopped() {
+        let mut rig = Rig::new(&[("a", JINGLES)]);
+        rig.silent_until_action();
+        rig.frames.insert("a".to_owned(), Alive);
+
+        rig.second(&[MAIN_WINDOW], BUSY);
+        assert_eq!(rig.silent_until_action(), 5);
+
+        assert_eq!(rig.actions[1..], [start_again(MAIN_WINDOW)]);
+    }
+
+    /// The requests can be of a loop, and then the page can't close the frame.
+    #[test]
+    fn a_module_that_was_stopped_for_its_requests_can_still_hang_the_page() {
+        let mut rig = Rig::new(&[("a", JINGLES)]);
+        rig.see(&[], BUSY, floods_with(JINGLES));
+        assert_eq!(rig.actions, [stop(&["a"], StopReason::Flooded)]);
+
+        rig.silent_until_action();
+
+        assert_eq!(rig.actions[1..], [start_again(MAIN_WINDOW)]);
+    }
+
     #[test]
     fn a_page_that_answers_between_its_long_loops_hangs_too() {
         let mut rig = Rig::new(&[("a", JINGLES)]);
@@ -632,12 +790,33 @@ mod tests {
         assert_eq!(rig.actions, [stop(&["a"], StopReason::Hung)]);
     }
 
+    /// The first one still hung the page a moment ago, so that is ended. The other one runs again in
+    /// the new page, and there it is the one that hangs.
+    #[test]
+    fn a_second_module_that_hangs_before_the_page_is_back_is_stopped_after_the_first() {
+        let mut rig = Rig::new(&[("a", JINGLES)]);
+        rig.silent_until_action();
+        rig.windows.push(ModuleWindow {
+            id: "b".to_owned(),
+            module_id: CLOCK.to_owned(),
+        });
+
+        rig.silent_until_action();
+        assert_eq!(rig.actions[1..], [start_again(MAIN_WINDOW)]);
+        rig.silent_until_action();
+
+        assert_eq!(rig.actions[2..], [stop(&["b"], StopReason::Hung)]);
+    }
+
     /// Each of these is a page that has done nothing wrong.
     #[test]
     fn a_healthy_page_is_left_alone() {
         type Answers = fn(u32) -> bool;
-        let cases: [(&str, Duration, Answers); 5] = [
+        let cases: [(&str, Duration, Answers); 6] = [
             ("held by the system or a debugger", Duration::ZERO, |_| {
+                false
+            }),
+            ("at a breakpoint, next to one that draws", BUSY / 5, |_| {
                 false
             }),
             // A computer that swaps, or a compiler on every core.
@@ -680,7 +859,7 @@ mod tests {
     #[test]
     fn the_plugin_that_is_opening_is_the_one_that_hangs() {
         let mut rig = Rig::new(&[("a", JINGLES), ("b", CLOCK)]);
-        rig.opening = Some(CLOCK.to_owned());
+        rig.opening = Some((MAIN_WINDOW, "b"));
 
         rig.silent_until_action();
 
@@ -691,7 +870,7 @@ mod tests {
     fn a_plugin_that_opens_in_another_page_has_nothing_to_do_with_it() {
         let mut rig = Rig::new(&[("a", JINGLES), ("b", CLOCK), ("c", "com.carol.notes")]);
         rig.popped_out.insert("c".to_owned());
-        rig.opening = Some("com.carol.notes".to_owned());
+        rig.opening = Some((MAIN_WINDOW, "c"));
         rig.second(&[MAIN_WINDOW, "module-c"], IDLE);
 
         while rig.actions.is_empty() {
@@ -734,14 +913,6 @@ mod tests {
             answer.frames,
             Some(HashMap::from([("a".to_owned(), Alive)]))
         );
-
-        let mut page = Page::default();
-        page.answered(answer);
-        page.answered(Answer {
-            frames: None,
-            lost_scripts: true,
-        });
-        assert_eq!(page.frames["a"], Alive, "it still has the frame");
     }
 
     #[test]
@@ -794,9 +965,29 @@ mod tests {
     fn a_plugin_that_floods_the_app_with_requests_stops_in_all_its_windows() {
         let mut rig = Rig::new(&[("a", JINGLES), ("b", CLOCK), ("c", JINGLES)]);
 
-        rig.see(&[MAIN_WINDOW], BUSY, vec![JINGLES.to_owned()]);
+        rig.see(&[MAIN_WINDOW], BUSY, floods_with(JINGLES));
 
         assert_eq!(rig.actions, [stop(&["a", "c"], StopReason::Flooded)]);
+    }
+
+    /// A frame that goes to the page of another module, again and again.
+    #[test]
+    fn a_flood_that_is_of_no_known_module_stops_all_that_can_be_it() {
+        let any = || Flooding {
+            modules: Vec::new(),
+            is_any: true,
+        };
+        let mut rig = Rig::new(&[("a", JINGLES), ("b", CLOCK), ("c", CLOCK)]);
+        rig.popped_out.insert("c".to_owned());
+        rig.second(&[MAIN_WINDOW, "module-c"], IDLE);
+
+        rig.see(&["module-c"], BUSY, any());
+
+        assert_eq!(rig.actions, [stop(&["a", "b"], StopReason::Suspected)]);
+
+        let mut rig = Rig::new(&[("a", JINGLES)]);
+        rig.see(&[MAIN_WINDOW], BUSY, any());
+        assert_eq!(rig.actions, [stop(&["a"], StopReason::Flooded)]);
     }
 
     #[test]
@@ -840,6 +1031,74 @@ mod tests {
             ],
             "and once, however long the memory takes to come back"
         );
+    }
+
+    /// That memory is of requests, and the answers wait behind them. So the page that is behind is it.
+    #[test]
+    fn a_pop_out_that_answers_stays_when_the_page_of_the_app_floods_the_app() {
+        let mut rig = Rig::new(&[("a", JINGLES), ("b", CLOCK)]);
+        rig.popped_out.insert("b".to_owned());
+        rig.second(&[MAIN_WINDOW, "module-b"], IDLE);
+        rig.second(&[MAIN_WINDOW, "module-b"], IDLE);
+
+        rig.usage.app_memory = 1300 * MB;
+        rig.second(&["module-b"], BUSY);
+
+        assert_eq!(
+            rig.actions,
+            [stop(&["a"], StopReason::Flooded), start_again(MAIN_WINDOW)]
+        );
+    }
+
+    /// Nothing tells whose web process it is. A pop-out has only its module in it, and the page of
+    /// the app has the whole app.
+    #[test]
+    fn a_pop_out_ends_before_the_page_of_the_app_does() {
+        let mut rig = Rig::new(&[("a", JINGLES), ("b", CLOCK), ("c", CLOCK)]);
+        rig.popped_out.insert("b".to_owned());
+        let all = [MAIN_WINDOW, "module-b"];
+        rig.second(&all, IDLE);
+        rig.second(&all, IDLE);
+
+        rig.web_memory = 2100 * MB;
+        rig.second(&["module-b"], BUSY);
+
+        let first = [stop(&["b"], StopReason::Suspected), start_again("module-b")];
+        assert_eq!(rig.actions, first);
+        // It takes a moment until the memory is back.
+        rig.second(&[MAIN_WINDOW], BUSY);
+        assert_eq!(rig.actions.len(), 2);
+        for _ in 0..10 {
+            rig.second(&[MAIN_WINDOW], BUSY);
+        }
+        assert_eq!(
+            rig.actions[2..],
+            [
+                stop(&["a", "c"], StopReason::Suspected),
+                start_again(MAIN_WINDOW)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_page_of_the_app_stays_when_it_was_the_pop_out() {
+        let mut rig = Rig::new(&[("a", JINGLES), ("b", CLOCK)]);
+        rig.popped_out.insert("b".to_owned());
+        let all = [MAIN_WINDOW, "module-b"];
+        rig.second(&all, IDLE);
+        rig.second(&all, IDLE);
+
+        rig.usage.app_memory = 1300 * MB;
+        rig.second(&all, BUSY);
+        rig.second(&[MAIN_WINDOW], BUSY);
+        // Not all of it comes back.
+        rig.usage.app_memory = 1250 * MB;
+        for _ in 0..10 {
+            rig.second(&[MAIN_WINDOW], BUSY);
+        }
+
+        let first = [stop(&["b"], StopReason::Suspected), start_again("module-b")];
+        assert_eq!(rig.actions, first);
     }
 
     #[test]

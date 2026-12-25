@@ -66,7 +66,8 @@ vi.mock('./lib/bindings', () => ({
 		libraryCheck,
 		layoutUpdateInstance,
 		windowDefaults,
-		deckSeek
+		deckSeek,
+		moduleOpening: () => Promise.resolve(null)
 	}
 }));
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
@@ -292,11 +293,9 @@ describe('App', () => {
 				changes: { status: 'running', available: true, run: 1 }
 			}
 		]);
-		await tick();
 
-		expect(within(moduleWindow).getByTitle<HTMLIFrameElement>('com.alice.jingles').src).toBe(
-			'streamline-module://localhost/com.alice.jingles/'
-		);
+		const frame = await within(moduleWindow).findByTitle<HTMLIFrameElement>('com.alice.jingles');
+		expect(frame.src).toBe('streamline-module://localhost/com.alice.jingles/');
 		expect(moduleWindow.querySelector('[data-resize-edge]')).toBeInTheDocument();
 	});
 

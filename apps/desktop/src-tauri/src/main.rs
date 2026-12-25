@@ -356,6 +356,7 @@ fn main() {
         .manage(modules)
         .manage(module_lifecycle)
         .manage(module_switches)
+        .manage(page_watch::OpeningWindows::default())
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(|window, event| {

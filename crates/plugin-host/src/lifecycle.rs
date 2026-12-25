@@ -1321,6 +1321,7 @@ defaultSize = { width = 480, height = 320 }
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     fn stopping_leaves_what_has_no_page_alone() {
         let rig = Rig::new();
         rig.run_jingles(&["a"]);

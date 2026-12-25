@@ -5,6 +5,7 @@
  */
 
 const LONGEST_LOOP_MS = 25_000;
+const LONGEST_SERIES_MS = 60_000;
 const REQUESTS = 60_000;
 const REQUESTS_AT_ONCE = 2_000;
 const MEGABYTES = 700;
@@ -12,10 +13,26 @@ const MEGABYTES_AT_ONCE = 50;
 
 const kept: Uint8Array[] = [];
 
+const loop = () => {
+	const end = performance.now() + LONGEST_LOOP_MS;
+	while (performance.now() < end);
+};
+
 const floods: Record<string, () => void> = {
-	'a loop': () => {
-		const end = performance.now() + LONGEST_LOOP_MS;
-		while (performance.now() < end);
+	'a loop': loop,
+	/** WebKit cuts a script off after 5 seconds, and the timer goes on. */
+	'a loop after every cut': () => {
+		const end = performance.now() + LONGEST_SERIES_MS;
+		const timer = setInterval(async () => {
+			if (performance.now() > end) clearInterval(timer);
+			await null;
+			loop();
+		}, 10);
+	},
+	'a loop after it asked for the page of another module': () => {
+		location.href = new URL('/com.example.calm/', import.meta.url).href;
+		window.stop();
+		loop();
 	},
 	requests: () => {
 		let sent = 0;

@@ -272,6 +272,11 @@ export const commands = {
 	 */
 	moduleLoadAgain: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_load_again", { windowId }, options),
 	/**
+	 * The page tells which of its windows opens the page of its module, before it does, and `None` when
+	 * the last one has loaded. A page that hangs in between can't tell it any more (page_watch.rs).
+	 */
+	moduleOpening: (windowId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_opening", { windowId }, options),
+	/**
 	 * Stores the password of a saved encoder, which goes to `server` and to no other one. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
 	 * store again. On `keychainLocked` the password is in memory only, like after

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-module-opening"
+description = "Enables the module_opening command without any pre-configured scope."
+commands.allow = ["module_opening"]
+
+[[permission]]
+identifier = "deny-module-opening"
+description = "Denies the module_opening command without any pre-configured scope."
+commands.deny = ["module_opening"]

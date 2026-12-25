@@ -74,7 +74,6 @@ The sandbox is `allow-scripts allow-forms`, never with `allow-same-origin`. It i
 | `/<module id>/`                         | The page, which the host writes                                   |
 | `/<module id>/page.js`                  | The script of the host in that page (`ui/src/module-page/`)       |
 | `/page.js`                              | The same script, for the page of an error                         |
-| `/<module id>/loaded`                   | Nothing. The script asks for it once the module has run           |
 | `/<module id>/<package SHA-256>/<path>` | A file from `ui/` in the package. The module starts at `index.js` |
 
 The id is not in the host name, so the `frame-src` of the app is one exact address on Windows. A module id can also be longer than a part of a host name may be.
@@ -96,6 +95,7 @@ The id is not in the host name, so the `frame-src` of the app is one exact addre
 | Files at the same time      | One per module, on a thread that is its own | The encoders use the shared pool for passwords and connections. A module can't fill that up |
 | Files that wait             | 5,000, as many as a package can have        | The queue has to end somewhere                                                              |
 | Requests of any kind        | 20,000 at once, then 200 per second         | Four windows with 5,000 files each. An endless loop gets there in about a second            |
+| Pages, of all modules       | 1,000 at once, then 20 per second           | Every window opens one. A module can also open that of another                              |
 
 Past a limit the module gets the status 429. Past the limit on requests the app stops it as well (see [A module that floods or hangs the app is stopped](#a-module-that-floods-or-hangs-the-app-is-stopped)). All windows of a module share the limit. There is no limit on the size of one file: the 200 MB counts for it too. A limit on simultaneous reads alone does not help, because it is the answers that pile up and not the reads.
 
@@ -155,7 +155,7 @@ When the web process ends, the app has its memory back in about a second.
 | What it sees                                                                | What it does                                                    |
 | --------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | A page is 4 answers behind, and the web processes computed 3 s in that time | Stops the module                                                |
-| It is 8 answers behind, and they computed 7 s                               | Ends the web process and opens the page of the app again        |
+| It is 8 answers behind, and they computed 7 s                               | Ends the web process and opens the page again                   |
 | A module is past its limit on requests                                      | Stops the module                                                |
 | The app grew by 1 GB, or a web process is larger than 2 GB                  | Stops the module, ends the web process and opens the page again |
 
@@ -163,21 +163,29 @@ A module that is stopped stays stopped until the user presses "Load again". Its 
 
 In the real app a module in an endless loop was stopped after 4 to 5 seconds. One that kept sending requests was stopped after 1 to 3 seconds, and the app grew by 65 to 100 MB.
 
-The CPU time is there against false alarms. A page that is silent while nothing computes doesn't hang: a debugger holds it, the laptop slept, or the computer is busy with something else. `module-floods.e2e.ts` holds the web process for 15 seconds with `SIGSTOP`, and puts it on one core with 12 busy processes. In both cases nothing is stopped.
+The CPU time is there against false alarms. A second without an answer only counts when the web processes computed for a quarter of it. A page that is silent while nothing computes doesn't hang: a debugger holds it, the laptop slept, or the computer is busy with something else. `module-floods.e2e.ts` holds the web process for 15 seconds with `SIGSTOP`, and puts it on one core with 12 busy processes. In both cases nothing is stopped.
 
 Three more things belong to this on Linux:
 
 - `JSC_watchdog=5000`. The app starts itself with this variable, like it does for the DMABUF renderer. WebKit then cuts off a script that computes for 5 seconds without a pause. So the page of the app stays, and only the module goes. It holds for the scripts of the app too, and none of them come near it.
 - The `ipc` handler is gone. wry adds it to every window, but Tauri has a protocol of its own for commands and only uses the handler when that fails. Without it a module has no message to flood the app with.
-- After WebKit cuts a script off, it can throw away everything that the host had the page run during the loop: 151 of 151 calls in one test. The update of the store that was among them is never acknowledged, so the host would send no more. The question of the watch gets lost with it, and that comes back without a result. The watch then tells the page to subscribe again.
+- After WebKit cuts a script off, it can throw away everything that the host had the page run during the loop: 151 of 151 calls in one test. The update of the store that was among them is never acknowledged, so the host would send no more. The question of the watch gets lost with it, and that comes back without a result. The watch then tells the page to subscribe again. A lost question is no answer. A module can start its next loop right after every cut, from a timer. Its page is only back when it answers without the frame of the module that was stopped, and until then the watch keeps counting towards the end of the web process.
 
 #### Which module it was
 
-WebKit doesn't tell which frame hangs, because all of them run on the thread of the page. Most modules that hang do it from the start. So the app opens the pages of modules one at a time, and the script of the host asks for `/<module id>/loaded` when the module has run. When a page hangs in between, it was that module, and only that one stops.
+WebKit doesn't tell which frame hangs, because all of them run on the thread of the page. Most modules that hang do it from the start. So the page of the app opens the pages of modules one at a time. Before each one it tells the host which window has its turn (`module_opening`), and it says so again when the module has loaded. When a page hangs in between, it was that module, and only that one stops.
+
+The host can't tell this from the requests it gets. A module can take its own frame to the page of another module, stop that, and then hang. The other module would get the blame. That is also why all modules share the limit on pages, and past that one any module in the page can be it. Everything else counts for the module whose id is in the path. The path is decoded first, because WebKit does the same before it looks at the policy.
 
 When no module is opening, any module in that page can be the one. Then all of them stop, and their windows say that it isn't clear which one it was. A module in a pop-out has a web process of its own, so it is always clear there.
 
 A web process per module would solve this. WebKitGTK has a feature for it (`SiteIsolation`, status "unstable"). With `SiteIsolationSharedProcess` the page of the app did keep answering, but the frame stayed blank. The other way is an extension of the web process, a small native library next to the app that sets a time limit per frame. That is not built.
+
+#### Too much memory
+
+Nothing says which page a web process belongs to. A pop-out only has its module in it, and the page of the app has everything. So when a web process is too large, the pop-outs end first. The page of the app ends when a web process is still too large 4 seconds later, or at once when there is no pop-out. A pop-out that did nothing wrong can go too, and its window then says that it isn't clear which module it was.
+
+When the app itself grew, the page that is behind with its answers is the one, because the answers wait behind the requests.
 
 #### What each system offers
 

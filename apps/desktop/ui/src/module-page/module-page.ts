@@ -44,14 +44,10 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	window.addEventListener('focus', () => tell('used'));
 	window.addEventListener('pointerdown', () => tell('used'), { capture: true });
 	tell('opened');
-	// From here the host hears of it at once, and not only when the page around this one has time.
-	const tellTheHost = () => fetch(new URL('loaded', document.baseURI)).catch(() => {});
 	try {
 		await importModule(new URL(entry, document.baseURI).href);
-		void tellTheHost();
 		tell('loaded');
 	} catch (err) {
-		void tellTheHost();
 		console.error('the module does not load', err);
 		tell('failed');
 	}

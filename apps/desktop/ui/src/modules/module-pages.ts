@@ -1,3 +1,5 @@
+import { commands } from '../lib/bindings';
+
 /** How a frame with the page of a module does. */
 export type ModulePageState = 'alive' | 'hung';
 
@@ -31,6 +33,7 @@ export function modulePageStates(): Record<string, ModulePageState> {
 }
 
 interface Turn {
+	windowId: string;
 	open: () => void;
 	timer?: ReturnType<typeof setTimeout>;
 }
@@ -38,7 +41,22 @@ interface Turn {
 /** The first one has its turn. */
 const turns: Turn[] = [];
 
-function startTurn(turn: Turn): void {
+let lastTold = Promise.resolve();
+
+/** After what it was told before: two commands that are sent at once can arrive in either order. */
+function tellTheHost(windowId: string | null): Promise<void> {
+	lastTold = lastTold
+		.then(() => commands.moduleOpening(windowId))
+		.then(
+			() => {},
+			(err: unknown) => console.error("the host can't be told which module opens", err)
+		);
+	return lastTold;
+}
+
+async function startTurn(turn: Turn): Promise<void> {
+	await tellTheHost(turn.windowId);
+	if (turns[0] !== turn) return;
 	turn.timer = setTimeout(() => endTurn(turn), LONGEST_TURN_MS);
 	turn.open();
 }
@@ -48,18 +66,21 @@ function endTurn(turn: Turn): void {
 	const place = turns.indexOf(turn);
 	if (place === -1) return;
 	turns.splice(place, 1);
-	if (place === 0 && turns.length > 0) startTurn(turns[0]);
+	if (place !== 0) return;
+	if (turns.length > 0) void startTurn(turns[0]);
+	else void tellTheHost(null);
 }
 
 /**
- * Calls `open` when the frame may open its page, at once when no other one is busy with that. The
- * function it gives ends the turn, when the module has loaded or its frame is gone. One at a time:
- * when the first thing a module does is hang, the host knows that it was the one that opened last.
+ * Calls `open` when the frame of this window may open its page: when no other one is busy with that,
+ * and the host knows whose turn it is. The function it gives ends the turn, when the module has
+ * loaded or its frame is gone. When the first thing a module does is hang, this page can't tell the
+ * host anything any more, so that has to be there before.
  */
-export function openInTurn(open: () => void): () => void {
-	const turn = { open };
+export function openInTurn(windowId: string, open: () => void): () => void {
+	const turn = { windowId, open };
 	turns.push(turn);
-	if (turns[0] === turn) startTurn(turn);
+	if (turns[0] === turn) void startTurn(turn);
 	return () => endTurn(turn);
 }
 

@@ -5,7 +5,6 @@
 //! |---|---|
 //! | `/<module id>/` | the page that a frame opens, which the host writes. Its script loads the module |
 //! | `/<module id>/page.js` | that script |
-//! | `/<module id>/loaded` | nothing: that script says that the module has run, or that it failed to |
 //! | `/page.js` | the same script, for the page of an error |
 //! | `/<module id>/<SHA-256 of the package>/<path in ui/>` | a file of the module |
 //!
@@ -37,14 +36,17 @@ const HOST: &str = "localhost";
 
 const PAGE_SCRIPT: &str = "page.js";
 
-const LOADED: &str = "loaded";
-
 /// How many requests a module gets an answer to at once. A UI can have 5,000 files, in a few
 /// windows. A page in an endless loop asks for this many in a second or two.
 const REQUESTS: u64 = 20_000;
 
 /// How many more a module gets every second after that.
 const REQUESTS_PER_SECOND: u64 = 200;
+
+/// The same for the pages that frames open, for all modules together. Every window opens one.
+const PAGES: u64 = 1_000;
+
+const PAGES_PER_SECOND: u64 = 20;
 
 /// The file in `ui/` that every UI starts with.
 const ENTRY: &str = "index.js";
@@ -58,17 +60,61 @@ const NOT_A_PAGE: &str = "default-src 'none'; sandbox";
 
 /// The modules whose UI a webview may load. A module that is not in it has no page and no files,
 /// so whoever starts and stops modules puts them in and takes them out.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ModuleUis {
     by_module: Mutex<HashMap<ModuleId, ModuleUi>>,
-    opening: Mutex<Option<ModuleId>>,
+    /// What is not surely of a module: a frame can go to the page of another one.
+    others: Mutex<Requests>,
 }
 
 #[derive(Debug)]
 struct ModuleUi {
     reader: Arc<UiReader>,
-    requests: Budget,
-    is_flooding: bool,
+    requests: Requests,
+}
+
+/// How many of them still get an answer, and whether there were more.
+#[derive(Debug)]
+struct Requests {
+    left: Budget,
+    is_flood: bool,
+}
+
+/// Who asked for more than they get. Refusing that is not enough: every request takes memory in the
+/// webview and in the app before it gets here.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Flooding {
+    /// The ids of the modules.
+    pub modules: Vec<String>,
+    /// A module that opens pages without end, and nothing tells which.
+    pub is_any: bool,
+}
+
+impl Requests {
+    fn full(size: u64, per_second: u64) -> Self {
+        Requests {
+            left: Budget::full(size, per_second, Instant::now()),
+            is_flood: false,
+        }
+    }
+
+    fn count(&mut self) -> Result<(), StatusCode> {
+        if self.left.take(1, Instant::now()) {
+            Ok(())
+        } else {
+            self.is_flood = true;
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        }
+    }
+}
+
+impl Default for ModuleUis {
+    fn default() -> Self {
+        ModuleUis {
+            by_module: Mutex::default(),
+            others: Mutex::new(Requests::full(PAGES, PAGES_PER_SECOND)),
+        }
+    }
 }
 
 impl ModuleUis {
@@ -76,8 +122,7 @@ impl ModuleUis {
     pub fn allow(&self, module_id: ModuleId, files: UiFiles) {
         let ui = ModuleUi {
             reader: Arc::new(UiReader::start(files)),
-            requests: Budget::full(REQUESTS, REQUESTS_PER_SECOND, Instant::now()),
-            is_flooding: false,
+            requests: Requests::full(REQUESTS, REQUESTS_PER_SECOND),
         };
         self.lock().insert(module_id, ui);
     }
@@ -88,21 +133,16 @@ impl ModuleUis {
         self.lock().remove(module_id);
     }
 
-    /// The ids of the modules that asked for more than a module gets since the last call. Refusing
-    /// them is not enough: every request takes memory in the webview and in the app before it gets
-    /// here.
-    pub fn take_flooding(&self) -> Vec<String> {
+    /// Since the last call.
+    pub fn take_flooding(&self) -> Flooding {
         let mut by_module = self.lock();
-        let flooding = by_module.iter_mut().filter_map(|(module_id, ui)| {
-            std::mem::take(&mut ui.is_flooding).then(|| module_id.to_string())
+        let modules = by_module.iter_mut().filter_map(|(module_id, ui)| {
+            std::mem::take(&mut ui.requests.is_flood).then(|| module_id.to_string())
         });
-        flooding.collect()
-    }
-
-    /// The id of the module whose page opened last, until that says that it has loaded. The app
-    /// opens them one at a time, so when a webview hangs now, it is this one.
-    pub fn opening(&self) -> Option<String> {
-        lock(&self.opening).as_ref().map(ModuleId::to_string)
+        Flooding {
+            modules: modules.collect(),
+            is_any: std::mem::take(&mut lock(&self.others).is_flood),
+        }
     }
 
     #[cfg(test)]
@@ -110,16 +150,25 @@ impl ModuleUis {
         self.lock().contains_key(module_id)
     }
 
-    /// The UI of a module for one request.
-    fn ask(&self, module_id: &ModuleId) -> Result<Arc<UiReader>, StatusCode> {
-        let mut by_module = self.lock();
-        let ui = by_module.get_mut(module_id).ok_or(StatusCode::NOT_FOUND)?;
-        if ui.requests.take(1, Instant::now()) {
-            Ok(Arc::clone(&ui.reader))
-        } else {
-            ui.is_flooding = true;
-            Err(StatusCode::TOO_MANY_REQUESTS)
+    /// Counts a request, whatever it asks for, or refuses it.
+    fn count(&self, request: &Request<Vec<u8>>) -> Result<(), StatusCode> {
+        // Only a frame that opens a page sends this. A script that adds it needs a permission that
+        // no answer here gives.
+        let is_page = request
+            .headers()
+            .contains_key(header::UPGRADE_INSECURE_REQUESTS);
+        match asked_by(request.uri()).filter(|_| !is_page) {
+            Some(module_id) => match self.lock().get_mut(&module_id) {
+                Some(ui) => ui.requests.count(),
+                // It gets nothing. It can be a module that was just turned off.
+                None => Ok(()),
+            },
+            None => lock(&self.others).count(),
         }
+    }
+
+    fn reader(&self, module_id: &ModuleId) -> Option<Arc<UiReader>> {
+        Some(Arc::clone(&self.lock().get(module_id)?.reader))
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<ModuleId, ModuleUi>> {
@@ -140,7 +189,7 @@ pub fn respond(
     answer: impl FnOnce(Response<Vec<u8>>) + Send + 'static,
 ) {
     // First, so that what a module asks for in another way counts as well.
-    let asked = find(uis, request.uri());
+    let asked = uis.count(request).and_then(|()| find(uis, request.uri()));
     if request.method() != Method::GET {
         let mut refusal = error(StatusCode::METHOD_NOT_ALLOWED);
         refusal
@@ -159,13 +208,7 @@ pub fn respond(
         }),
         Ok(Asked::Page(module_id, ui)) => {
             let page = page(&module_id, ui.files().package_sha256());
-            let page = response(HTML, &page_policy(&module_id), page.into_bytes());
-            *lock(&uis.opening) = Some(module_id);
-            answer(page);
-        }
-        Ok(Asked::Loaded(module_id)) => {
-            lock(&uis.opening).take_if(|opening| *opening == module_id);
-            answer(response("text/plain", NOT_A_PAGE, Vec::new()));
+            answer(response(HTML, &page_policy(&module_id), page.into_bytes()));
         }
         Ok(Asked::File(module_id, ui, name)) => ui.read(name.clone(), move |file| {
             answer(match file {
@@ -184,8 +227,15 @@ pub fn respond(
 enum Asked {
     PageScript,
     Page(ModuleId, Arc<UiReader>),
-    Loaded(ModuleId),
     File(ModuleId, Arc<UiReader>, String),
+}
+
+/// The module that a script or a style asks a file for. The policy of its page only lets it ask
+/// under its own path. The webview decodes the path before it compares the two, and takes the host in
+/// capitals as well.
+fn asked_by(uri: &Uri) -> Option<ModuleId> {
+    let path = percent_decode_str(uri.path()).decode_utf8_lossy();
+    path.strip_prefix('/')?.split('/').next()?.parse().ok()
 }
 
 /// What the URL asks for, or why it gets nothing.
@@ -199,15 +249,12 @@ fn find(uis: &ModuleUis, uri: &Uri) -> Result<Asked, StatusCode> {
     }
     let (module_id, rest) = path.split_once('/').ok_or(StatusCode::NOT_FOUND)?;
     let module_id: ModuleId = module_id.parse().map_err(|_| StatusCode::NOT_FOUND)?;
-    let ui = uis.ask(&module_id)?;
+    let ui = uis.reader(&module_id).ok_or(StatusCode::NOT_FOUND)?;
     if rest.is_empty() {
         return Ok(Asked::Page(module_id, ui));
     }
     if rest == PAGE_SCRIPT {
         return Ok(Asked::PageScript);
-    }
-    if rest == LOADED {
-        return Ok(Asked::Loaded(module_id));
     }
     let name = rest
         .split_once('/')
@@ -377,6 +424,13 @@ mod tests {
                 "streamline-module://localhost/{MODULE}/{}/{name}",
                 self.sha256
             ))
+        }
+    }
+
+    fn floods(module_id: &str) -> Flooding {
+        Flooding {
+            modules: vec![module_id.to_owned()],
+            is_any: false,
         }
     }
 
@@ -639,32 +693,78 @@ mod tests {
         for (method, path, status) in ways.iter().cycle().take(REQUESTS as usize - 1) {
             assert_eq!(flood(method, path), *status, "{method} {path}");
         }
-        assert!(test.uis.take_flooding().is_empty());
+        assert_eq!(test.uis.take_flooding(), Flooding::default());
         // It got some more while the test ran.
         let is_refused =
             (0..REQUESTS).any(|_| flood(&Method::GET, "missing") == StatusCode::TOO_MANY_REQUESTS);
 
         assert!(is_refused);
-        assert_eq!(test.uis.take_flooding(), [MODULE]);
-        assert!(test.uis.take_flooding().is_empty());
+        assert_eq!(test.uis.take_flooding(), floods(MODULE));
+        assert_eq!(test.uis.take_flooding(), Flooding::default());
         let other = test.get("streamline-module://localhost/com.alice.other/");
         assert_eq!(other.status(), StatusCode::NOT_FOUND);
     }
 
+    /// The webview takes these for the path of the module, so its policy lets the page ask for them.
     #[test]
-    fn a_module_is_opening_from_its_page_until_it_says_that_it_has_loaded() {
+    fn another_way_to_write_the_address_of_a_module_counts_as_well() {
+        for path in [
+            "localhost/com%2ealice.jingles/missing",
+            "localhost/%63om.alice%2Ejingles/",
+            "LOCALHOST/com.alice.jingles/missing",
+        ] {
+            let test = Test::new(&window_module());
+            let uri = format!("streamline-module://{path}");
+
+            for _ in 0..REQUESTS {
+                assert_eq!(test.get(&uri).status(), StatusCode::NOT_FOUND, "{path}");
+            }
+            let is_refused =
+                (0..REQUESTS).any(|_| test.get(&uri).status() == StatusCode::TOO_MANY_REQUESTS);
+
+            assert!(is_refused, "{path}");
+            assert_eq!(test.uis.take_flooding(), floods(MODULE), "{path}");
+        }
+    }
+
+    /// What it had asked is still in the queue, and no other module has anything to do with that.
+    #[test]
+    fn the_requests_of_a_module_that_is_turned_off_count_for_nobody() {
         let test = Test::new(&window_module());
-        let get = |path: &str| test.get(&format!("streamline-module://localhost/{path}"));
-        assert_eq!(test.uis.opening(), None);
+        test.uis.revoke(&MODULE.parse().unwrap());
 
-        get("com.alice.jingles/");
-        get("com.alice.jingles/page.js");
-        get("com.alice.other/");
-        get("com.alice.other/loaded");
-        assert_eq!(test.uis.opening().as_deref(), Some(MODULE));
+        for _ in 0..3 * PAGES {
+            assert_eq!(test.get_file("index.js").status(), StatusCode::NOT_FOUND);
+        }
 
-        assert_eq!(get("com.alice.jingles/loaded").status(), StatusCode::OK);
-        assert_eq!(test.uis.opening(), None);
+        assert_eq!(test.uis.take_flooding(), Flooding::default());
+    }
+
+    /// A module can take its frame to the page of another one, and stop that before it happens.
+    #[test]
+    fn a_page_that_a_frame_goes_to_counts_for_no_module() {
+        let test = Test::new(&window_module());
+        let open = |path: &str| {
+            let request = Request::get(format!("streamline-module://localhost/{path}"))
+                .header("upgrade-insecure-requests", "1");
+            let request = request.body(Vec::new()).unwrap();
+            test.respond(Some(Vec::new()), &request).status()
+        };
+
+        for path in ["com.alice.jingles/", "com.alice.jingles/page.js", "nothing"] {
+            assert_ne!(open(path), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        }
+        let is_refused =
+            (0..REQUESTS).any(|_| open("com.alice.jingles/") == StatusCode::TOO_MANY_REQUESTS);
+
+        assert!(is_refused);
+        let any = Flooding {
+            modules: Vec::new(),
+            is_any: true,
+        };
+        assert_eq!(test.uis.take_flooding(), any);
+        assert_eq!(test.uis.take_flooding(), Flooding::default());
+        assert_eq!(test.get_file("index.js").status(), StatusCode::OK);
     }
 
     #[test]
@@ -744,7 +844,6 @@ mod tests {
 
         for response in [
             test.get("streamline-module://localhost/page.js"),
-            test.get("streamline-module://localhost/com.alice.jingles/loaded"),
             test.get_file("assets/icon.svg"),
             test.get_file("evil.html"),
         ] {

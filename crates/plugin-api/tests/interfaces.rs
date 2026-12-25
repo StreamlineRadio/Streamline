@@ -7,6 +7,8 @@ use streamline_plugin_api::{Field, FieldType, InterfaceSchema, interfaces};
 
 const DECK_WIT: &str = include_str!("../wit/interfaces/deck.wit");
 const LIBRARY_WIT: &str = include_str!("../wit/interfaces/library.wit");
+/// Of the example that authors copy.
+const HELLO_WIT: &str = include_str!("../../../sdk/examples/hello-module/interfaces/hello.wit");
 
 fn interface<'a>(wit: &'a str, name: &str) -> &'a str {
     let (_, from) = wit.split_once(&format!("\ninterface {name} {{")).unwrap();
@@ -90,7 +92,7 @@ fn assert_commands<const COUNT: usize>(
 
 #[test]
 fn a_client_calls_the_same_commands_on_an_instance() {
-    for wit in [DECK_WIT, LIBRARY_WIT] {
+    for wit in [DECK_WIT, LIBRARY_WIT, HELLO_WIT] {
         let client: BTreeMap<_, _> = functions(wit, "client")
             .into_iter()
             .map(|(name, types)| {

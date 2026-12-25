@@ -11,6 +11,8 @@ members = [
 	"dev/test-module/remote",
 	"dev/test-module/wall",
 	"dev/test-servers",
+	"sdk/examples/hello-module",
+	"sdk/rust",
 ]
 exclude = ["spikes"]
 

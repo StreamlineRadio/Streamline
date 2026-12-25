@@ -12,7 +12,7 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-wit-bindgen = "0.64"
+streamline-sdk = { path = "../../../sdk/rust" }
 
-# Not those of the workspace: the bindings that wit-bindgen writes have unsafe code.
 [lints]
+workspace = true

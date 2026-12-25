@@ -562,6 +562,7 @@ mod tests {
     use streamline_library::{LIBRARY_INTERFACE, ReadGate, SortDirection, SortField};
     use streamline_plugin_api::{InterfaceSchema, Manifest};
     use streamline_plugin_host::{Limits, ModuleRuntime};
+    use streamline_sdk::{library, state};
     use streamline_test_module::LIBRARIAN_WASM;
     use tempfile::TempDir;
 
@@ -1059,6 +1060,41 @@ mod tests {
     }
 
     #[test]
+    fn the_sdk_reads_what_the_library_shows_and_sends() {
+        let shop = Shop::new();
+        shop.logic("follow", Value::Null).unwrap();
+        let pop = shop.library.create_folder(None, "Pop").unwrap();
+        let loud = shop.library.create_folder(Some(&pop), "Loud").unwrap();
+        let song_ids = shop.seed(["Intro".to_owned()]);
+        shop.library.add_entries(&loud, 0, &song_ids).unwrap();
+
+        let shown = shop.wait_until_shown("the folders", |library| {
+            library["folders"][0]["children"][0].is_object()
+        });
+        let shown: library::State = serde_json::from_value(Value::Object(shown)).unwrap();
+        assert_eq!(shown.folders[0].name, "Pop");
+        assert_eq!(shown.folders[0].children[0].id, loud);
+        assert!(shown.revision > 0);
+
+        let events = shop.logic("events", Value::Null).unwrap();
+        let events: Vec<String> = serde_json::from_value(events).unwrap();
+        let (name, payload) = events.last().unwrap().split_once(' ').unwrap();
+        let event = state::Event {
+            source: state::Source {
+                instance: LIBRARY_INSTANCE.to_owned(),
+                interface: LIBRARY_INTERFACE.to_owned(),
+            },
+            name: name.to_owned(),
+            payload: payload.to_owned(),
+        };
+        assert!(matches!(
+            library::Event::read(&event),
+            Some(library::Event::ListsChanged { folder_ids: Some(folder_ids), .. })
+                if folder_ids == [loud]
+        ));
+    }
+
+    #[test]
     fn an_add_without_a_path_or_a_list_that_can_be_used_adds_nothing() {
         let shop = Shop::new();
         let one = shop.copy("flac.flac", "one.flac");
@@ -1123,6 +1159,10 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), MAX_ADDS, "{ids:?}");
         assert!(!ids.contains(&first), "{ids:?}");
+        // As a plugin with the SDK reads it.
+        let imports: Vec<library::Import> =
+            serde_json::from_value(state["imports"].clone()).unwrap();
+        assert!(imports.iter().all(|import| import.state == "waiting"));
         assert!(add(PLUGIN).is_ok());
         drop(release);
     }

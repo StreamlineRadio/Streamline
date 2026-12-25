@@ -195,6 +195,64 @@ describe('renaming and minimizing module windows in the app', () => {
 		assert.equal(await windowTitle('deck'), 'Deck: Studio 1');
 	});
 
+	it('keeps a long name on one line in the close question, left of its X, with nothing else moving', async () => {
+		const name = 'W'.repeat(100);
+		const longTitle = `Deck: ${name}`;
+		const dialog = dialogsOf('deck');
+		const partsOfQuestion = async () => {
+			await app.ui.click(inWindow('deck', 'button[title="Close window"]'));
+			await waitUntil('the question', () => isThere(`${dialog} button`));
+			await dialogsArePlaced(app.ui);
+			return placesOf(dialog, `${dialog} button[title="Close"]`, `${dialog} p`);
+		};
+		const leaveQuestion = async () => {
+			await app.ui.press(KEYS.escape);
+			await waitUntil('no question', async () => !(await isThere(dialog)));
+			await app.ui.click(inWindow('deck', TITLE));
+		};
+		const withShortName = await partsOfQuestion();
+		await leaveQuestion();
+
+		await app.ui.press(KEYS.enter);
+		await waitUntil('the field', () => hasFocus(inWindow('deck', NAME_FIELD)));
+		await app.ui.typeInFocused(name);
+		await app.ui.press(KEYS.enter);
+		await waitUntil('the name', async () => (await windowTitle('deck')) === longTitle);
+		const withLongName = await partsOfQuestion();
+
+		const shown = await run<{ lines: number; right: number; cutOff: string; tooltip: string }>(
+			`const dialog = document.querySelector(arguments[0]);
+			const text = [...dialog.querySelectorAll('span')]
+				.find((span) => span.textContent.trim() === arguments[1]);
+			const range = document.createRange();
+			range.selectNodeContents(text);
+			let { right } = range.getBoundingClientRect();
+			for (let box = text; box !== dialog; box = box.parentElement) {
+				if (getComputedStyle(box).overflowX === 'visible') continue;
+				right = Math.min(right, box.getBoundingClientRect().right);
+			}
+			return {
+				lines: new Set([...range.getClientRects()].map((line) => line.top)).size,
+				right,
+				cutOff: getComputedStyle(text).textOverflow,
+				tooltip: text.title
+			};`,
+			dialog,
+			longTitle
+		);
+		await leaveQuestion();
+
+		const [, closeButton] = withLongName;
+		assert.ok(
+			shown.right <= closeButton.x,
+			`the name goes on to ${shown.right}, and the X starts at ${closeButton.x}`
+		);
+		assert.equal(shown.lines, 1);
+		assert.equal(shown.cutOff, 'ellipsis');
+		assert.equal(shown.tooltip, longTitle);
+		assert.deepEqual(withLongName, withShortName);
+	});
+
 	it('gives a Deck a letter again when its name is cleared', async () => {
 		await app.ui.press(KEYS.enter);
 		await waitUntil('the field', () => hasFocus(inWindow('deck', NAME_FIELD)));

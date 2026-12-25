@@ -10,8 +10,12 @@ const SHELL_TIMEOUT_MS = 30_000;
 const LIBRARY = '[data-window-id="library-a"]';
 const LIST = `${LIBRARY} [data-library-list]`;
 const MEASURED = '[data-measured]';
-/** The letters sit in their line by the font, which moves them up to 2 px between fonts. */
-const FONT_TOLERANCE_PX = 2;
+/**
+ * The font decides where the letters sit in their line. With the usual fonts they are in the middle
+ * or up to 2 px above it, and never below it.
+ */
+const MORE_BELOW_PX = 2;
+const MORE_ABOVE_PX = 1;
 /** The same font puts the letters of every message in the same place, so these are the same. */
 const SAME_PX = 1;
 
@@ -69,9 +73,22 @@ describe('the space above and below the text of a message', () => {
 		return { space: await spaceAroundText(app, MEASURED), lines };
 	};
 
+	/**
+	 * Puts a button under the text of the measured message, where `Toast` puts the one of a message
+	 * with an action. The app raises no such message yet.
+	 */
+	const addButton = () =>
+		run(
+			`const button = document.createElement('button');
+			button.className = 'rounded border px-2 py-0.5 text-xs font-medium';
+			button.textContent = 'Undo';
+			document.querySelector(arguments[0]).querySelector('.min-w-0').append(button);`,
+			MEASURED
+		);
+
 	const assertLevel = (space: SpaceAroundText, what: string) =>
 		assert.ok(
-			Math.abs(space.above - space.below) <= FONT_TOLERANCE_PX,
+			space.below - space.above <= MORE_BELOW_PX && space.above - space.below <= MORE_ABOVE_PX,
 			`${what}: ${space.above} px above the letters and ${space.below} px below them`
 		);
 
@@ -166,7 +183,7 @@ describe('the space above and below the text of a message', () => {
 		);
 	});
 
-	it('is the same in a message of the app itself, which has more lines and a bigger text', async (testContext) => {
+	it('is the same in a message of the app itself, which has more lines and a bigger text, also with a button under it', async (testContext) => {
 		const encoder = {
 			name: 'Main',
 			encoderId: 'main',
@@ -189,11 +206,16 @@ describe('the space above and below the text of a message', () => {
 			password: 'hackme'
 		});
 
-		const { space, lines } = await measure("Streamline couldn't store the password.");
+		const text = "Streamline couldn't store the password.";
+		const { space, lines } = await measure(text);
+		await addButton();
+		const { space: withButton } = await measure(text);
 
 		assert.ok(lines > 1, `the message has ${lines} lines`);
-
-		testContext.diagnostic(JSON.stringify(space));
+		testContext.diagnostic(
+			`without a button ${JSON.stringify(space)}, with one ${JSON.stringify(withButton)}`
+		);
 		assertLevel(space, 'the message of the app');
+		assertLevel(withButton, 'the message of the app with a button');
 	});
 });

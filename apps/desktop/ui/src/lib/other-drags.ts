@@ -36,8 +36,15 @@ export function refuseOtherDrags(): () => void {
 		dataTransfer.dropEffect = 'none';
 	};
 	const { signal } = stopping;
-	window.addEventListener('dragstart', () => (isOwnDrag = true), { signal });
-	window.addEventListener('dragend', () => (isOwnDrag = false), { signal });
+	const startOwnDrag = (event: DragEvent) => {
+		if (event.defaultPrevented) return;
+		isOwnDrag = true;
+		// On the source itself: when it leaves the page during the drag, its `dragend` never gets to
+		// the window.
+		const [source] = event.composedPath();
+		source?.addEventListener('dragend', () => (isOwnDrag = false), { once: true, signal });
+	};
+	window.addEventListener('dragstart', startOwnDrag, { signal });
 	window.addEventListener('dragenter', refuse, { signal });
 	window.addEventListener('dragover', refuse, { signal });
 	window.addEventListener('drop', refuse, { signal });

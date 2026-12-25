@@ -19,6 +19,7 @@ mod lifecycle;
 mod logic;
 mod module_state;
 mod modules;
+mod names;
 mod one_line;
 mod package;
 mod package_reader;

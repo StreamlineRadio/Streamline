@@ -1044,6 +1044,8 @@ impl DeckThread {
             } => {
                 let landed = landed.unwrap_or(position);
                 if self.switch_to(samples, landed, deck_busy) {
+                    // First, or the event looks like one from before the rewind.
+                    self.end_rewinds();
                     let _ = self.events.send(DeckEvent::Seeked { position: landed });
                 }
             }
@@ -1811,6 +1813,28 @@ mod tests {
         assert_eq!(output.read(&mut block), 256);
         assert_eq!(block, start);
         assert_eq!(output.position(), 256);
+    }
+
+    #[test]
+    fn a_rewind_has_ended_once_the_deck_says_where_it_went() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        deck.load(&song);
+        next_event(&deck, &mut output);
+
+        let position = Duration::from_secs(1);
+        for _ in 0..200 {
+            deck.rewind_song(1);
+            deck.seek_song(1, position, SeekMode::Exact);
+            // Without a wait, to look at the deck right after it sends the event.
+            let deadline = Instant::now() + WAIT;
+            while deck.events().try_recv() != Ok(DeckEvent::Seeked { position }) {
+                assert!(Instant::now() < deadline, "the seek did not land");
+                output.sync();
+            }
+            assert!(!deck.is_rewinding());
+        }
     }
 
     /// The audio of the seek must not play, so the rewind can't end with it.

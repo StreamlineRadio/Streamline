@@ -11,10 +11,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use streamline_core::secrets::{SecretError, StreamServer};
-use tauri::{AppHandle, Manager, Runtime};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri::{AppHandle, Runtime};
 use tokio::sync::oneshot;
 
+use crate::lifecycle::MAIN_WINDOW;
+use crate::system_message::{self, Strings};
 use crate::ui_messages;
 
 /// The longest name of a host in DNS. A longer text would push the buttons off the question.
@@ -103,33 +104,8 @@ pub struct NativeQuestion<R: Runtime>(pub AppHandle<R>);
 impl<R: Runtime> ServerQuestion for NativeQuestion<R> {
     fn show(&self, change: &PasswordMove) -> oneshot::Receiver<bool> {
         let strings = strings_for(&sys_locale::get_locales().collect::<Vec<_>>(), change);
-        let (sender, receiver) = oneshot::channel();
-        let mut dialog = self
-            .0
-            .dialog()
-            .message(strings.message)
-            .title(strings.title)
-            .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::OkCancelCustom(
-                strings.yes,
-                strings.no,
-            ));
-        if let Some(window) = self.0.get_webview_window("main") {
-            dialog = dialog.parent(&window);
-        }
-        dialog.show(move |yes| {
-            let _ = sender.send(yes);
-        });
-        receiver
+        system_message::show(&self.0, Some(MAIN_WINDOW), strings)
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Strings {
-    title: String,
-    message: String,
-    yes: String,
-    no: String,
 }
 
 /// `preferred` is the user's languages, best first.
@@ -142,7 +118,7 @@ fn strings_for(preferred: &[String], change: &PasswordMove) -> Strings {
             ("new", &describe(preferred, change.to())),
         ],
     );
-    if change.from().tls && !change.to().tls {
+    if !change.to().tls {
         message.push_str("\n\n");
         message.push_str(&text("password_server_unprotected"));
     }
@@ -171,12 +147,13 @@ fn describe(preferred: &[String], server: &StreamServer) -> String {
 }
 
 /// The host name as plain text: what a name is made of, and the code of every other character,
-/// also a backslash, so a name can't write a code of its own.
+/// also a backslash, so a name can't write a code of its own. It is in lower case, as a capital I
+/// looks like a small L.
 fn safe_host(host: &str) -> String {
     host.chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | ':') {
-                character.to_string()
+                character.to_ascii_lowercase().to_string()
             } else {
                 format!("\\u{{{:x}}}", u32::from(character))
             }
@@ -352,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn turning_tls_off_says_the_password_goes_over_the_network_unprotected() {
+    fn a_new_server_without_tls_says_the_password_goes_over_the_network_unprotected() {
         let unprotected = |from_tls, to_tls| {
             english(&change(
                 server("radio.example", 8000, from_tls),
@@ -363,9 +340,29 @@ mod tests {
         };
 
         assert!(unprotected(true, false));
-        assert!(!unprotected(false, false));
+        assert!(unprotected(false, false));
         assert!(!unprotected(true, true));
         assert!(!unprotected(false, true));
+    }
+
+    /// A capital I looks like a small L in many fonts.
+    #[test]
+    fn a_host_name_is_in_lower_case() {
+        let strings = english(&change(
+            server("Mylive.Example", 8000, true),
+            server("myIive.example", 8000, true),
+        ));
+
+        assert!(
+            strings.message.contains("mylive.example:8000"),
+            "{}",
+            strings.message
+        );
+        assert!(
+            strings.message.contains("myiive.example:8000"),
+            "{}",
+            strings.message
+        );
     }
 
     #[test]
@@ -503,6 +500,13 @@ mod tests {
         assert_ne!(english, dutch);
         assert!(dutch.message.contains("zonder TLS"), "{}", dutch.message);
         assert!(dutch.message.contains("onbeschermd"), "{}", dutch.message);
+    }
+
+    #[test]
+    fn only_the_button_that_uses_the_password_is_the_yes_of_the_message() {
+        let strings = english(&two_servers());
+
+        assert_eq!([strings.no, strings.yes], ["Cancel", "Use the password"]);
     }
 
     #[test]

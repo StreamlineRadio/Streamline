@@ -2,7 +2,9 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use crate::{module_ui, native_quit, navigation};
+#[cfg(target_os = "linux")]
+use crate::module_ui;
+use crate::{native_quit, navigation};
 use streamline_core::dialogs::Dialogs;
 use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;
@@ -71,7 +73,8 @@ pub(crate) fn open<R: Runtime, M: Manager<R>>(
     in_background: bool,
 ) -> tauri::Result<WebviewWindow<R>> {
     let builder = builder.on_new_window(navigation::refuse_new_window);
-    #[cfg(target_os = "windows")]
+    // Tauri's handler keeps a dragged link from the page, see `file_drop`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let builder = builder.disable_drag_drop_handler();
     let window = if in_background {
         open_in_background(builder)?
@@ -82,6 +85,7 @@ pub(crate) fn open<R: Runtime, M: Manager<R>>(
     {
         module_ui::keep_modules_in_frames(&window)?;
         module_ui::turn_off_link_hints(&window)?;
+        crate::file_drop::take_file_drags(&window)?;
     }
     Ok(window)
 }

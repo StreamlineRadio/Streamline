@@ -31,6 +31,7 @@ mod server_question;
 mod settings;
 mod state;
 mod system;
+mod system_message;
 mod ui_messages;
 
 use std::collections::hash_map::DefaultHasher;
@@ -358,7 +359,7 @@ fn main() {
         .manage(paths)
         .on_window_event(|window, event| {
             state::on_window_event(window, event);
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             file_drop::on_window_event(window, event);
         })
         .setup(move |app| {

@@ -411,6 +411,39 @@ describe('HostMenuBar', () => {
 					expect(screen.queryByRole('menu', { name: 'Audio host' })).not.toBeInTheDocument();
 				});
 
+				it('keeps the keys working when the pointer goes to the other one while the focus is in a submenu', async () => {
+					render(HostMenuBar, props());
+					await hostsAreKnown();
+					await openGraphics();
+					await waitFor(() => expect(dmabufItem()).toHaveFocus());
+
+					await fireEvent.pointerEnter(audioHostItem());
+
+					await screen.findByRole('menu', { name: 'Audio host' });
+					expect(audioHostItem()).toHaveFocus();
+					await fireEvent.keyDown(audioHostItem(), { key: 'ArrowRight' });
+					await waitFor(() => expect(radio('Auto')).toHaveFocus());
+
+					await fireEvent.pointerEnter(graphicsItem());
+
+					await screen.findByRole('menu', { name: 'Graphics' });
+					expect(graphicsItem()).toHaveFocus();
+					await fireEvent.keyDown(graphicsItem(), { key: 'ArrowDown' });
+					expect(audioHostItem()).toHaveFocus();
+				});
+
+				it('leaves the focus in the submenu when the pointer comes back to its own entry', async () => {
+					render(HostMenuBar, props());
+					await hostsAreKnown();
+					await openGraphics();
+					await waitFor(() => expect(dmabufItem()).toHaveFocus());
+
+					await fireEvent.pointerEnter(graphicsItem());
+
+					expect(screen.getByRole('menu', { name: 'Graphics' })).toBeInTheDocument();
+					expect(dmabufItem()).toHaveFocus();
+				});
+
 				it('leaves the submenu of Graphics open while the pointer goes to its item', async () => {
 					render(HostMenuBar, props());
 					await hostsAreKnown();

@@ -11,7 +11,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 mod unix;
@@ -40,7 +40,7 @@ const LOG_TAKES: Duration = Duration::from_millis(200);
 
 /// Calls `on_stop` when the app is asked to stop: by a later launch, or by the system, which sends
 /// SIGTERM on Linux and macOS. The process is gone `ends_within` after that, whatever hangs in the
-/// app or in its exit. When it is asked again, it ends at once.
+/// app or in its exit. When it is asked again after `UNDISTURBED_FOR`, it ends at once.
 pub fn on_stop_request(
     ends_within: Duration,
     on_stop: impl FnOnce() + Send + 'static,
@@ -55,7 +55,7 @@ pub fn on_stop_request(
             // This thread is what ends an app that hangs, so it calls nothing that can hang: the
             // log can, when the console it also goes to is paused.
             let _ = thread::Builder::new().name("stop".into()).spawn(on_stop);
-            thread::sleep(UNDISTURBED_FOR);
+            ignore_for(UNDISTURBED_FOR, &mut requests);
             let asked_again =
                 requests.next_within(Some(ends_within.saturating_sub(UNDISTURBED_FOR)));
             let _ = thread::Builder::new()
@@ -67,6 +67,12 @@ pub fn on_stop_request(
             end_this_process();
         })?;
     Ok(())
+}
+
+/// Takes the requests that come in the meantime. After a sleep they would still be there, and count.
+fn ignore_for(time: Duration, requests: &mut StopRequests) {
+    let started = Instant::now();
+    while requests.next_within(Some(time.saturating_sub(started.elapsed()))) {}
 }
 
 fn write_process_number(mut owner_file: &File) -> io::Result<()> {

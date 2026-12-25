@@ -49,6 +49,8 @@
 		'url'
 	]);
 	const MP3_SAMPLE_RATES = [22050, 32000, 44100, 48000];
+	/** How long the host holds a yes (`YES_COUNTS_FOR` in `streamline_core::secrets`). */
+	const YES_COUNTS_FOR_MS = 10 * 60 * 1000;
 	const fallbackChoices: { fallback: SecretFallback; label: string; hint: string }[] = [
 		{
 			fallback: 'askAtStart',
@@ -130,8 +132,8 @@
 		}
 	});
 
-	// The yes lapses with the server of the form, and when the dialog goes. The host only takes a yes
-	// away on this call, so there is nothing to do when it can't be reached.
+	// The yes lapses with the server of the form, after its time, and when the dialog goes. The host
+	// only takes a yes away on this call, so there is nothing to do when it can't be reached.
 	function dropApproval() {
 		if (approvedFor === null) return;
 		approvedFor = null;
@@ -140,6 +142,11 @@
 
 	$effect(() => {
 		if (approvedFor !== null && !isApproved) dropApproval();
+	});
+	$effect(() => {
+		if (approvedFor === null) return;
+		const timer = setTimeout(dropApproval, YES_COUNTS_FOR_MS);
+		return () => clearTimeout(timer);
 	});
 	onDestroy(dropApproval);
 

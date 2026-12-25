@@ -18,9 +18,8 @@ use crate::levels::LevelEntry;
 use crate::limiter::LOOKAHEAD_FRAMES;
 use crate::player::PlayerState;
 
-/// The interface the position is published on. The caller registers it with a live number field
-/// `position`.
-pub const DECK_INTERFACE: &str = "streamline:deck@1";
+/// The interface the position and the level of a deck are published on. The caller registers it.
+pub use streamline_plugin_api::interfaces::DECK as DECK_INTERFACE;
 
 /// Reads where a player is in its song. Any thread may hold one: it only loads atomics.
 #[derive(Clone)]

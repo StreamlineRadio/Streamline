@@ -8,6 +8,8 @@
 	"deck_buffering": "Buffering",
 	"deck_play": "Play",
 	"deck_pause": "Pause",
+	"deck_stop": "Stop",
+	"deck_eject": "Eject",
 	"deck_fade_out": "Fade out",
 	"deck_position": "Pos",
 	"deck_duration": "Dur",

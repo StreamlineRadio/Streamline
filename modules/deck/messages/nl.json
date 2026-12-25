@@ -8,6 +8,8 @@
 	"deck_buffering": "Bufferen",
 	"deck_play": "Afspelen",
 	"deck_pause": "Pauzeren",
+	"deck_stop": "Stoppen",
+	"deck_eject": "Uitwerpen",
 	"deck_fade_out": "Uitfaden",
 	"deck_position": "Pos",
 	"deck_duration": "Duur",

@@ -5268,7 +5268,9 @@ dependencies = [
  "streamline-dev-inspect",
  "streamline-library",
  "streamline-media",
+ "streamline-plugin-api",
  "streamline-plugin-host",
+ "streamline-test-module",
  "sys-locale",
  "tauri",
  "tauri-build",
@@ -5301,6 +5303,7 @@ dependencies = [
  "streamline-db",
  "streamline-encode",
  "streamline-media",
+ "streamline-plugin-api",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5528,6 +5531,13 @@ version = "0.0.1"
 
 [[package]]
 name = "streamline-test-peer"
+version = "0.0.1"
+dependencies = [
+ "wit-bindgen 0.64.1",
+]
+
+[[package]]
+name = "streamline-test-remote"
 version = "0.0.1"
 dependencies = [
  "wit-bindgen 0.64.1",

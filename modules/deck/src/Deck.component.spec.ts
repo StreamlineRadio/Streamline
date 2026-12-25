@@ -32,6 +32,8 @@ function renderDeck(deck: DeckState | undefined, extra: Record<string, unknown> 
 	const actions = {
 		onplay: vi.fn(),
 		onpause: vi.fn(),
+		onstop: vi.fn(),
+		oneject: vi.fn(),
 		onseek: vi.fn(),
 		onvolume: vi.fn(),
 		onfadeout: vi.fn()
@@ -47,11 +49,13 @@ describe('Deck', () => {
 		vi.useRealTimers();
 	});
 
-	it('asks for a song while it is empty, and has nothing to play, fade or seek', () => {
+	it('asks for a song while it is empty, and has nothing to play, stop, eject, fade or seek', () => {
 		renderDeck(empty);
 
 		expect(screen.getByText('Drop a song here')).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Play' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Stop' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Eject' })).toBeDisabled();
 		expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
 		expect(screen.getByRole('slider', { name: 'Position in the song' })).toBeDisabled();
 	});
@@ -88,6 +92,45 @@ describe('Deck', () => {
 
 		expect(onpause).toHaveBeenCalledOnce();
 		expect(onplay).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		['a playing', true],
+		['a paused', false]
+	])('stops and ejects %s song', async (_name, isPlaying) => {
+		const { onstop, oneject } = renderDeck({ ...loaded, isPlaying });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+		expect(onstop).toHaveBeenCalledOnce();
+		expect(oneject).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Eject' }));
+		expect(oneject).toHaveBeenCalledOnce();
+		expect(onstop).toHaveBeenCalledOnce();
+	});
+
+	it('goes to the start with Stop, also when a seek was on its way', async () => {
+		const { rerender } = renderDeck({ ...loaded, isPlaying: true });
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+		await rerender({ deck: { ...loaded, position: 0 } });
+
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:00.0');
+		expect(remaining()).toHaveTextContent('-3:00.0');
+	});
+
+	it('shows the time left in the song again when Stop ends a fade-out', async () => {
+		const { rerender } = renderDeck({ ...loaded, isPlaying: true });
+		await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+		expect(remaining()).toHaveTextContent('-0:03.0');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+		await rerender({ deck: { ...loaded, position: 0 } });
+
+		expect(remaining()).toHaveTextContent('-3:00.0');
 	});
 
 	it('fades out a playing song, and only a playing one', async () => {

@@ -14,11 +14,12 @@ use serde_json::{Map, Value, json};
 use specta::Type;
 use streamline_audio::player::{MAX_VOLUME, PlayerHandle};
 use streamline_audio::playhead::DECK_INTERFACE;
-use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::{Connection, songs};
 use streamline_library::Library;
 use streamline_media::{Deck, DeckEvent, DeckOutput, LoadError, SeekMode, SeekPoints};
+use streamline_plugin_api::interfaces::{self, NOW_PLAYING_SOURCE};
 use tauri::State;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -32,8 +33,11 @@ use crate::file_drop::DroppedFiles;
 /// most this late.
 const PUMP_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_FADE_MS: u32 = 60_000;
+/// How many seconds before the end of the song `nearEnd` comes. As long as a load may take, so one
+/// that starts then is ready in time.
+const NEAR_END_SEC: f64 = 10.0;
 /// Song ids are 32 hex digits.
-const MAX_SONG_ID_LENGTH: usize = 64;
+pub const MAX_SONG_ID_LENGTH: usize = 64;
 /// The toast when the deck refuses loads until a read that hangs ends.
 const TOO_MANY_HANGING: &str = "deck_too_many_hanging";
 
@@ -137,6 +141,26 @@ pub async fn deck_pause(
     Ok(())
 }
 
+/// Stops the song and goes back to its start.
+#[tauri::command]
+pub async fn deck_stop(
+    decks: State<'_, Option<Arc<Decks>>>,
+    deck_id: String,
+) -> Result<(), DeckError> {
+    engine_decks(&decks)?.deck(&deck_id)?.stop_song();
+    Ok(())
+}
+
+/// Empties the deck at once, also while it plays.
+#[tauri::command]
+pub async fn deck_eject(
+    decks: State<'_, Option<Arc<Decks>>>,
+    deck_id: String,
+) -> Result<(), DeckError> {
+    engine_decks(&decks)?.deck(&deck_id)?.eject();
+    Ok(())
+}
+
 /// Moves to `seconds` into the song, exactly. Past the end, the song ends.
 #[tauri::command]
 pub async fn deck_seek(
@@ -177,13 +201,13 @@ fn engine_decks(decks: &Option<Arc<Decks>>) -> Result<&Decks, DeckError> {
     decks.as_deref().ok_or(DeckError::NoEngine)
 }
 
-fn seek_position(seconds: f64) -> Result<Duration, DeckError> {
+pub fn seek_position(seconds: f64) -> Result<Duration, DeckError> {
     Duration::try_from_secs_f64(seconds).map_err(|_| DeckError::Invalid {
         message: format!("{seconds} is not a position in seconds"),
     })
 }
 
-fn checked_volume(volume: f64) -> Result<f32, DeckError> {
+pub fn checked_volume(volume: f64) -> Result<f32, DeckError> {
     if (0.0..=MAX_VOLUME).contains(&volume) {
         Ok(volume as f32)
     } else {
@@ -193,7 +217,7 @@ fn checked_volume(volume: f64) -> Result<f32, DeckError> {
     }
 }
 
-fn fade_length(duration_ms: u32) -> Result<Duration, DeckError> {
+pub fn fade_length(duration_ms: u32) -> Result<Duration, DeckError> {
     if (1..=MAX_FADE_MS).contains(&duration_ms) {
         Ok(Duration::from_millis(duration_ms.into()))
     } else {
@@ -203,19 +227,21 @@ fn fade_length(duration_ms: u32) -> Result<Duration, DeckError> {
     }
 }
 
-/// Song lookups touch the disk. A panic in them answers with an error: a command that panicked
-/// would never answer, and the webview would wait for it forever.
-async fn blocking<T: Send + 'static>(
+/// Song lookups touch the disk. The work starts right away, also when nobody waits for it. A panic
+/// in it answers with an error: a command that panicked would never answer, and the webview would
+/// wait for it forever.
+pub fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, DeckError> + Send + 'static,
-) -> Result<T, DeckError> {
-    tauri::async_runtime::spawn_blocking(work)
-        .await
-        .unwrap_or_else(|err| {
+) -> impl Future<Output = Result<T, DeckError>> + Send + 'static {
+    let answer = tauri::async_runtime::spawn_blocking(work);
+    async move {
+        answer.await.unwrap_or_else(|err| {
             tracing::error!(?err, "the deck work panicked");
             Err(DeckError::Failed {
                 message: "the deck stopped on an unexpected error".to_owned(),
             })
         })
+    }
 }
 
 /// The `currentSong` of the deck's state.
@@ -239,6 +265,7 @@ struct Load {
 
 /// A load the user asked for and the deck has not answered yet.
 struct PendingLoad {
+    /// The state and the events have it as `loadId`: every load has its own, also of the same song.
     request_id: u64,
     /// Whether the song plays as soon as it is ready.
     plays: bool,
@@ -255,11 +282,13 @@ struct PendingLoad {
 
 struct LoadedSong {
     path: PathBuf,
-    /// What `Deck::load` returned for it. The state has it as `loadId`: every load has its own,
-    /// also of the same song.
+    request_id: u64,
+    /// What `Deck::load` returned for it.
     load_id: u64,
     song: CurrentSong,
     duration_sec: Option<f64>,
+    /// `nearEnd` went out, and the song didn't go back since.
+    near_end: bool,
     /// The song is to play, but newer loads come first: it plays when they all fail.
     plays_if_loads_fail: bool,
 }
@@ -303,7 +332,7 @@ struct Inner {
     /// drops it.
     loads: VecDeque<PendingLoad>,
     loads_asked: u64,
-    /// `None` while the deck is empty: before the first load, and after a song ended.
+    /// `None` while the deck is empty: before the first load, and after a song ended or was ejected.
     song: Option<LoadedSong>,
     volume: f32,
     /// Milliseconds since the Unix epoch.
@@ -312,6 +341,8 @@ struct Inner {
     endings_seen: u64,
     /// The fields as last published, so only changes go out.
     published: Map<String, Value>,
+    /// The same for `streamline:now-playing-source@1`.
+    published_source: Map<String, Value>,
 }
 
 /// The deck's place for a load, taken when the user asks for it. Looking the song up can take a while
@@ -323,6 +354,11 @@ pub struct LoadRequest {
 }
 
 impl LoadRequest {
+    /// The `loadId` of the song once it is in the deck.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Notes in the deck's place for the load what it is going to load, so the deck can tell
     /// while it looks the song up.
     fn note(&self, note: impl FnOnce(&mut PendingLoad)) {
@@ -434,29 +470,16 @@ impl Drop for LoadRequest {
     }
 }
 
-fn schema() -> InterfaceSchema {
-    InterfaceSchema::new()
-        .field("currentSong", FieldType::Json)
-        .field("duration", FieldType::Number)
-        .field("isReady", FieldType::Bool)
-        .field("isPlaying", FieldType::Bool)
-        .field("isBuffering", FieldType::Bool)
-        .field("volume", FieldType::Number)
-        .field("acceptsFromQueue", FieldType::Bool)
-        .field("lastStartedAt", FieldType::Number)
-        .field("loadId", FieldType::Number)
-        .field("loadingFile", FieldType::String)
-        .field("meter", FieldType::String)
-        .field("startFailed", FieldType::Bool)
-        .live_field("position", FieldType::Number)
-        .event("ended")
-        .event("loadFailed")
+fn register_interfaces(store: &Store) {
+    for (interface, schema) in interfaces::all() {
+        store.register_interface(&interface.to_string(), schema);
+    }
 }
 
 /// Says that the deck of the Deck window `instance` couldn't start. A deck that starts for it later
 /// takes this back.
 pub fn publish_start_failed(store: &Store, instance: &str) {
-    store.register_interface(DECK_INTERFACE, schema());
+    register_interfaces(store);
     let state = Map::from_iter([("startFailed".to_owned(), json!(true))]);
     if let Err(err) = store.publish(instance, DECK_INTERFACE, state) {
         tracing::error!(?err, "the deck that did not start was not published");
@@ -487,6 +510,7 @@ impl DeckControl {
                 last_started_at: None,
                 endings_seen: 0,
                 published: Map::new(),
+                published_source: Map::new(),
             }),
             pump: Mutex::new(None),
         }
@@ -524,12 +548,15 @@ impl DeckControl {
     /// Puts the deck in the store with `meter`, the meter of its player in the engine, and looks
     /// at it every `PUMP_INTERVAL` from then on.
     pub fn start(self: &Arc<Self>, runtime: &Handle, meter: String) {
-        self.shared
-            .store
-            .register_interface(DECK_INTERFACE, schema());
+        register_interfaces(&self.shared.store);
         {
             let mut inner = self.lock();
             inner.meter = Some(meter);
+            let silence = json!({"peak": [0.0, 0.0], "rms": [0.0, 0.0]});
+            self.publish(
+                DECK_INTERFACE,
+                Map::from_iter([("level".to_owned(), silence)]),
+            );
             self.publish_position(&inner, 0.0);
             self.publish_changes(&mut inner);
         }
@@ -561,7 +588,9 @@ impl DeckControl {
         for deck_gone in inner.loads.drain(..).filter_map(|load| load.deck_gone) {
             let _ = deck_gone.send(());
         }
-        self.shared.store.remove(&self.instance, DECK_INTERFACE);
+        for interface in [DECK_INTERFACE, NOW_PLAYING_SOURCE] {
+            self.shared.store.remove(&self.instance, interface);
+        }
     }
 
     fn stop_pump(&self) {
@@ -581,8 +610,7 @@ impl DeckControl {
 
     /// No song, and no load on its way.
     pub fn is_empty(&self) -> bool {
-        let inner = self.lock();
-        inner.song.is_none() && inner.loads.is_empty()
+        self.lock().is_empty()
     }
 
     /// Also while it fades out.
@@ -594,7 +622,24 @@ impl DeckControl {
     /// then the song plays on until the new one is ready. A load to `play_now` plays as soon as it
     /// is ready, and so does one that comes while the song before it was still to do so.
     pub fn ask(self: &Arc<Self>, play_now: bool) -> Result<LoadRequest, DeckError> {
+        self.ask_in(&mut self.lock(), play_now)
+    }
+
+    /// Like `ask`, but only in an empty deck. `None` when it isn't.
+    pub fn ask_if_empty(self: &Arc<Self>) -> Result<Option<LoadRequest>, DeckError> {
         let mut inner = self.lock();
+        if inner.is_empty() {
+            self.ask_in(&mut inner, false).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn ask_in(
+        self: &Arc<Self>,
+        inner: &mut Inner,
+        play_now: bool,
+    ) -> Result<LoadRequest, DeckError> {
         if inner.deck.is_none() {
             return Err(DeckError::NoDeck);
         }
@@ -639,6 +684,35 @@ impl DeckControl {
         let mut inner = self.lock();
         cancel_starts(&mut inner);
         self.player.pause();
+        self.publish_changes(&mut inner);
+    }
+
+    /// Stops the song and goes back to its start, also during a fade-out. A song on its way loads,
+    /// and waits at its start.
+    pub fn stop_song(&self) {
+        let mut inner = self.lock();
+        cancel_starts(&mut inner);
+        let was_playing = self.player.is_playing();
+        self.player.stop();
+        if let (Some(deck), Some(song)) = (&inner.deck, &inner.song) {
+            deck.rewind_song(song.load_id);
+            // The playhead publishes the position of a player until its last block, and then 0.
+            if !was_playing {
+                self.publish_position(&inner, 0.0);
+            }
+        }
+        self.publish_changes(&mut inner);
+    }
+
+    /// Empties the deck at once: the song it has, also when it plays, and those on their way.
+    pub fn eject(&self) {
+        let mut inner = self.lock();
+        let Some(deck) = &inner.deck else { return };
+        self.player.stop();
+        deck.unload();
+        inner.loads.clear();
+        inner.song = None;
+        self.publish_position(&inner, 0.0);
         self.publish_changes(&mut inner);
     }
 
@@ -698,14 +772,17 @@ impl DeckControl {
         let events: Vec<DeckEvent> = deck.events().try_iter().collect();
         // Before the events: a song that ended before the next one loaded mustn't empty that one.
         let endings = self.player.ended() + self.player.faded();
-        if endings != inner.endings_seen {
-            inner.endings_seen = endings;
-            inner.song = None;
+        // A song that ended as it was ejected is not in the deck any more, and has no `ended`.
+        if endings != mem::replace(&mut inner.endings_seen, endings)
+            && let Some(song) = inner.song.take()
+        {
             self.publish_position(&inner, 0.0);
             // The queue answers `ended` with the next song, so the deck is empty first.
             self.publish_changes(&mut inner);
-            self.emit(&inner, "ended", Value::Null);
+            self.emit(&inner, "ended", json!({"loadId": song.request_id}));
         }
+        // Before the events too: a song that they bring is at its start only from the next block.
+        self.look_for_the_end(&mut inner);
         for event in events {
             self.take_in(&mut inner, event);
         }
@@ -717,6 +794,21 @@ impl DeckControl {
         self.publish_changes(&mut inner);
     }
 
+    /// Says it once when the song that plays comes near its end, and again when it does after it
+    /// went back.
+    fn look_for_the_end(&self, inner: &mut Inner) {
+        let Some(song) = &mut inner.song else { return };
+        let Some(duration_sec) = song.duration_sec.filter(|_| self.player.is_playing()) else {
+            return;
+        };
+        let remaining = (duration_sec - self.player.position().as_secs_f64()).max(0.0);
+        let near_end = remaining <= NEAR_END_SEC;
+        if !mem::replace(&mut song.near_end, near_end) && near_end {
+            let payload = json!({"loadId": song.request_id, "remaining": remaining});
+            self.emit(inner, "nearEnd", payload);
+        }
+    }
+
     fn take_in(&self, inner: &mut Inner, event: DeckEvent) {
         match event {
             DeckEvent::Loaded {
@@ -725,12 +817,13 @@ impl DeckControl {
                 metadata,
                 ..
             } => {
-                let Some((plays, load)) = answered(&mut inner.loads, load_id) else {
+                let Some((request_id, plays, load)) = answered(&mut inner.loads, load_id) else {
                     return;
                 };
                 let metadata = metadata.unwrap_or_default();
                 inner.song = Some(LoadedSong {
                     path: load.path,
+                    request_id,
                     load_id,
                     song: load.song.unwrap_or(CurrentSong {
                         id: None,
@@ -742,6 +835,7 @@ impl DeckControl {
                         .map(|duration| duration.as_secs_f64())
                         .or(load.duration_sec)
                         .or(metadata.duration_sec),
+                    near_end: false,
                     plays_if_loads_fail: plays,
                 });
                 self.publish_position(inner, 0.0);
@@ -757,7 +851,10 @@ impl DeckControl {
                 path,
                 reason,
             } => {
-                answered(&mut inner.loads, load_id);
+                // One that failed as it was ejected is nobody's any more.
+                let Some((request_id, ..)) = answered(&mut inner.loads, load_id) else {
+                    return;
+                };
                 // Besides the deck's own message: no song loads now, also one from the library
                 // with no deck window open.
                 if reason == LoadError::Busy {
@@ -772,12 +869,18 @@ impl DeckControl {
                 self.emit(
                     inner,
                     "loadFailed",
-                    json!({"reason": reason.reason(), "file": file_name(&path)}),
+                    json!({
+                        "loadId": request_id,
+                        "reason": reason.reason(),
+                        "file": file_name(&path),
+                    }),
                 );
             }
             // A seek that lands as the song ends, or after it, is for a song the deck no longer has.
+            // One from before a stop is over too: the song is on its way to its start.
             DeckEvent::Seeked { position } => {
-                if inner.song.is_some() {
+                let rewinding = inner.deck.as_ref().is_some_and(Deck::is_rewinding);
+                if inner.song.is_some() && (position.is_zero() || !rewinding) {
                     self.publish_position(inner, position.as_secs_f64());
                 }
             }
@@ -789,42 +892,48 @@ impl DeckControl {
             return;
         };
         let loaded = inner.song.as_ref();
-        let state = [
-            ("currentSong", json!(loaded.map(|loaded| &loaded.song))),
-            (
-                "duration",
-                json!(loaded.and_then(|loaded| loaded.duration_sec)),
-            ),
-            ("isReady", json!(loaded.is_some() && deck.is_ready())),
-            ("isPlaying", json!(self.player.is_playing())),
-            (
-                "isBuffering",
-                json!(loaded.is_some() && deck.is_buffering()),
-            ),
-            ("volume", json!(inner.volume)),
-            ("acceptsFromQueue", json!(false)),
-            ("lastStartedAt", json!(inner.last_started_at)),
-            ("loadId", json!(loaded.map(|loaded| loaded.load_id))),
-            ("loadingFile", json!(loading_file(&inner.loads))),
-            ("meter", json!(inner.meter)),
-            ("startFailed", json!(false)),
-        ];
-        let mut changes = Map::new();
-        for (field, value) in state {
-            if inner.published.get(field) != Some(&value) {
-                inner.published.insert(field.to_owned(), value.clone());
-                changes.insert(field.to_owned(), value);
-            }
-        }
+        let state = json!({
+            "currentSong": loaded.map(|loaded| &loaded.song),
+            "duration": loaded.and_then(|loaded| loaded.duration_sec),
+            "isReady": loaded.is_some() && deck.is_ready(),
+            "isPlaying": self.player.is_playing(),
+            "isBuffering": loaded.is_some() && deck.is_buffering(),
+            "volume": inner.volume,
+            "acceptsFromQueue": false,
+            "lastStartedAt": inner.last_started_at,
+            "loadId": loaded.map(|loaded| loaded.request_id),
+            "loadingFile": loading_file(&inner.loads),
+            "meter": inner.meter,
+            "startFailed": false,
+        });
+        let source = json!({
+            "nowPlaying": loaded.map(|loaded| json!({
+                "title": loaded.song.title,
+                "artist": loaded.song.artist,
+                "album": loaded.song.album,
+            })),
+            "isPlaying": state["isPlaying"],
+            "lastStartedAt": inner.last_started_at,
+            // A window has no setting for it yet.
+            "sendMetadata": true,
+        });
+        self.publish(DECK_INTERFACE, changes(&mut inner.published, state));
+        self.publish(
+            NOW_PLAYING_SOURCE,
+            changes(&mut inner.published_source, source),
+        );
+    }
+
+    fn publish(&self, interface: &str, changes: Map<String, Value>) {
         if changes.is_empty() {
             return;
         }
         if let Err(err) = self
             .shared
             .store
-            .publish(&self.instance, DECK_INTERFACE, changes)
+            .publish(&self.instance, interface, changes)
         {
-            tracing::error!(?err, "the deck state was not published");
+            tracing::error!(?err, interface, "the state of a deck was not published");
         }
     }
 
@@ -834,15 +943,8 @@ impl DeckControl {
         if inner.deck.is_none() {
             return;
         }
-        let mut changes = Map::new();
-        changes.insert("position".to_owned(), json!(seconds));
-        if let Err(err) = self
-            .shared
-            .store
-            .publish(&self.instance, DECK_INTERFACE, changes)
-        {
-            tracing::error!(?err, "the deck position was not published");
-        }
+        let position = Map::from_iter([("position".to_owned(), json!(seconds))]);
+        self.publish(DECK_INTERFACE, position);
     }
 
     fn emit(&self, inner: &Inner, event: &str, payload: Value) {
@@ -870,6 +972,22 @@ impl DeckControl {
     }
 }
 
+impl Inner {
+    fn is_empty(&self) -> bool {
+        self.song.is_none() && self.loads.is_empty()
+    }
+}
+
+/// The fields of the state that are not what was published last, which they are from then on.
+fn changes(published: &mut Map<String, Value>, state: Value) -> Map<String, Value> {
+    let Value::Object(mut fields) = state else {
+        return Map::new();
+    };
+    fields.retain(|field, value| published.get(field) != Some(value));
+    published.extend(fields.clone());
+    fields
+}
+
 /// The user stopped the deck: what is on its way loads, but waits at its start.
 fn cancel_starts(inner: &mut Inner) {
     for load in &mut inner.loads {
@@ -880,14 +998,16 @@ fn cancel_starts(inner: &mut Inner) {
     }
 }
 
-/// Takes the load the deck answered and whether it plays, and drops the older ones a newer load
-/// cancelled before it. The path can't tell them apart: the same file can be loaded twice.
-fn answered(loads: &mut VecDeque<PendingLoad>, load_id: u64) -> Option<(bool, Load)> {
+/// Takes the load the deck answered, with its request id and whether it plays, and drops the older
+/// ones a newer load cancelled before it. The path can't tell them apart: the same file can be
+/// loaded twice. `None` for a load that was ejected.
+fn answered(loads: &mut VecDeque<PendingLoad>, load_id: u64) -> Option<(u64, bool, Load)> {
     let index = loads
         .iter()
         .position(|load| matches!(&load.sent, Some((id, _)) if *id == load_id))?;
     let answered = loads.drain(..=index).next_back()?;
-    answered.sent.map(|(_, load)| (answered.plays, load))
+    let (_, load) = answered.sent?;
+    Some((answered.request_id, answered.plays, load))
 }
 
 /// The name of the file the deck loads: that of the newest load it was handed. A newer load that is
@@ -1208,6 +1328,13 @@ pub(crate) mod tests {
             assert!(self.deck.lock().loads.is_empty());
         }
 
+        fn assert_stays_at_the_start(&self) {
+            for _ in 0..60 {
+                assert_eq!(self.position(), 0.0);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         fn assert_waits_at_its_start(&self, title: &str) {
             self.wait_until_loaded(title);
             self.wait_past_the_next_position_publish();
@@ -1477,10 +1604,11 @@ pub(crate) mod tests {
             }
 
             fn give_up(&self) {
+                let load_id = self.rig.deck.lock().loads_asked;
                 self.limit_passed.store(true, Ordering::Relaxed);
                 assert_eq!(
                     self.rig.wait_for_event("loadFailed"),
-                    json!({"reason": "unreadable", "file": "hung.wav"})
+                    json!({"loadId": load_id, "reason": "unreadable", "file": "hung.wav"})
                 );
             }
 
@@ -1601,7 +1729,7 @@ pub(crate) mod tests {
             hung.limit_passed.store(true, Ordering::Relaxed);
             assert_eq!(
                 hung.rig.wait_for_event("loadFailed"),
-                json!({"reason": "unreadable", "file": "other.wav"})
+                json!({"loadId": 2, "reason": "unreadable", "file": "other.wav"})
             );
         }
 
@@ -1689,7 +1817,7 @@ pub(crate) mod tests {
             limit_passed.store(true, Ordering::Relaxed);
             assert_eq!(
                 rig.wait_for_event("loadFailed"),
-                json!({"reason": "unreadable", "file": "late.wav"})
+                json!({"loadId": 2, "reason": "unreadable", "file": "late.wav"})
             );
 
             // The file opens now, and its tags are read.
@@ -1781,9 +1909,10 @@ pub(crate) mod tests {
             })
             .collect();
 
-        let (plays, answered_load) = answered(&mut loads, 2).unwrap();
+        let (request_id, plays, answered_load) = answered(&mut loads, 2).unwrap();
 
         assert!(plays);
+        assert_eq!(request_id, 2);
         assert_eq!(answered_load.path, path);
         assert_eq!(loads.len(), 1);
         assert!(answered(&mut loads, 2).is_none());
@@ -1862,7 +1991,7 @@ pub(crate) mod tests {
 
         rig.deck.play();
 
-        assert_eq!(rig.wait_for_event("ended"), Value::Null);
+        assert_eq!(rig.wait_for_event("ended"), json!({"loadId": 1}));
         rig.wait_for("an empty deck", |state| {
             state["currentSong"].is_null() && state["isPlaying"] == false
         });
@@ -1923,12 +2052,317 @@ pub(crate) mod tests {
 
         rig.deck.fade_out(Duration::from_millis(100));
 
-        assert_eq!(rig.wait_for_event("ended"), Value::Null);
+        assert_eq!(rig.wait_for_event("ended"), json!({"loadId": 1}));
         rig.wait_for("an empty deck", |state| {
             state["currentSong"].is_null() && state["isPlaying"] == false
         });
         rig.wait_past_the_next_position_publish();
         assert_eq!(rig.position(), 0.0);
+    }
+
+    #[test]
+    fn stop_goes_back_to_the_start_and_keeps_the_song_without_an_ended() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        let load_id = rig.state()["loadId"].clone();
+
+        rig.deck.stop_song();
+
+        assert_eq!(rig.state()["isPlaying"], false);
+        rig.wait_for("the start", |state| state["position"] == 0.0);
+        rig.assert_stays_at_the_start();
+        rig.assert_waits_at_its_start("long");
+        assert_eq!(rig.state()["loadId"], load_id);
+        assert!(rig.events_within(Duration::from_millis(200)).is_empty());
+
+        rig.deck.play();
+        rig.assert_plays_from_its_start("long");
+    }
+
+    #[test]
+    fn a_play_right_after_a_stop_starts_the_song_again() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+
+        rig.deck.stop_song();
+        rig.deck.play();
+
+        rig.assert_plays_from_its_start("long");
+        assert!(rig.events_within(Duration::from_millis(100)).is_empty());
+    }
+
+    #[test]
+    fn a_stop_during_a_fade_out_cancels_it_and_keeps_the_song() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.deck.fade_out(Duration::from_millis(300));
+
+        rig.deck.stop_song();
+
+        assert!(rig.events_within(Duration::from_millis(500)).is_empty());
+        rig.assert_waits_at_its_start("long");
+        assert_eq!(rig.deck.player().faded(), 0);
+    }
+
+    #[test]
+    fn a_stop_while_paused_goes_back_to_the_start() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.wait_until_loaded("wav");
+        rig.deck.seek(Duration::from_millis(1_500));
+        rig.wait_for("the seek", |state| state["position"] == 1.5);
+
+        rig.deck.stop_song();
+
+        assert_eq!(rig.position(), 0.0);
+        rig.assert_waits_at_its_start("wav");
+    }
+
+    /// The seek lands while the song goes back, and its position must not show.
+    #[test]
+    fn a_stop_right_after_a_seek_shows_the_start_and_nothing_else() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.wait_until_loaded("wav");
+
+        rig.deck.seek(Duration::from_millis(1_500));
+        rig.deck.stop_song();
+
+        rig.assert_stays_at_the_start();
+        rig.assert_waits_at_its_start("wav");
+        assert_eq!(rig.deck.player().position(), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_song_on_its_way_waits_at_its_start_after_a_stop() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        let request = rig.deck.ask(true).unwrap();
+
+        rig.deck.stop_song();
+        request.load_file(&fixture("opus.opus")).unwrap();
+
+        rig.assert_waits_at_its_start("opus");
+    }
+
+    #[test]
+    fn stop_and_eject_on_an_empty_deck_do_nothing() {
+        let rig = Rig::new();
+        rig.wait_for("the deck", |state| !state.is_empty());
+
+        rig.deck.stop_song();
+        rig.deck.eject();
+        rig.deck.play();
+
+        assert!(rig.events_within(Duration::from_millis(200)).is_empty());
+        assert_eq!(rig.state()["isPlaying"], false);
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.assert_waits_at_its_start("wav");
+    }
+
+    #[test]
+    fn eject_empties_a_playing_deck_at_once_without_an_ended() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.deck.set_volume(0.5);
+
+        rig.deck.eject();
+
+        let state = rig.state();
+        assert_eq!(state["currentSong"], Value::Null);
+        assert_eq!(state["loadId"], Value::Null);
+        assert_eq!(state["duration"], Value::Null);
+        assert_eq!(state["isPlaying"], false);
+        assert_eq!(state["isReady"], false);
+        assert_eq!(state["position"], 0.0);
+        assert_eq!(state["volume"], 0.5);
+        assert!(rig.deck.is_empty());
+        assert!(rig.events_within(Duration::from_millis(300)).is_empty());
+        assert_eq!(rig.wait_for_the_position_to_rest(), 0.0);
+        assert_eq!(
+            (rig.deck.player().ended(), rig.deck.player().faded()),
+            (0, 0)
+        );
+
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.assert_waits_at_its_start("wav");
+        rig.deck.play();
+        rig.assert_plays_from_its_start("wav");
+    }
+
+    #[test]
+    fn eject_during_a_fade_out_sends_no_ended() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.deck.fade_out(Duration::from_millis(300));
+
+        rig.deck.eject();
+
+        assert!(rig.events_within(Duration::from_millis(500)).is_empty());
+        assert_eq!(rig.state()["currentSong"], Value::Null);
+    }
+
+    #[test]
+    fn a_song_that_ends_as_it_is_ejected_sends_no_ended() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.wait_until_loaded("wav");
+        rig.stop_the_pump();
+        rig.deck.seek(Duration::from_secs(10));
+        rig.deck.play();
+        let player = rig.deck.player();
+        let deadline = Instant::now() + WAIT;
+        while player.ended() == 0 {
+            assert!(Instant::now() < deadline, "the song did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        rig.deck.eject();
+        rig.deck.tick();
+
+        assert!(rig.events_within(Duration::from_millis(100)).is_empty());
+    }
+
+    #[test]
+    fn eject_drops_the_loads_on_their_way_in_every_state() {
+        let rig = Rig::new();
+        rig.wait_for("the deck", |state| !state.is_empty());
+        rig.stop_the_pump();
+        let looked_up = rig.deck.ask(true).unwrap();
+        rig.deck.eject();
+        assert!(rig.deck.is_empty());
+        assert_eq!(looked_up.load_file(&fixture("wav.wav")), Ok(()));
+
+        // Time for the media deck to answer, which the deck control only hears of after the eject.
+        let time_to_answer = Duration::from_millis(200);
+        for file in ["wav.wav", "bad/empty.mp3"] {
+            rig.drop_file(&fixture(file), true).unwrap();
+            std::thread::sleep(time_to_answer);
+            rig.deck.eject();
+            assert!(rig.deck.is_empty());
+        }
+
+        let ejected_at = Instant::now();
+        rig.tick_until("the answers", || ejected_at.elapsed() > time_to_answer);
+        assert!(rig.events_within(Duration::from_millis(100)).is_empty());
+        let state = rig.state();
+        assert_eq!(state["currentSong"], Value::Null);
+        assert_eq!(state["loadingFile"], Value::Null);
+        assert_eq!(state["isPlaying"], false);
+    }
+
+    /// The song is 30 s, so its end is near at 20 s.
+    #[test]
+    fn a_song_that_comes_near_its_end_says_so_once_and_again_after_it_went_back() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        let load_id = rig.state()["loadId"].clone();
+        let near_end = |seconds: u64, most: f64| {
+            rig.deck.seek(Duration::from_secs(seconds));
+            let payload = rig.wait_for_event("nearEnd");
+            assert_eq!(payload["loadId"], load_id);
+            let remaining = payload["remaining"].as_f64().unwrap();
+            assert!(remaining <= most && remaining > most - 1.0, "{payload}");
+        };
+
+        near_end(25, 5.0);
+        rig.deck.pause();
+        rig.deck.play();
+        assert!(rig.events_within(Duration::from_millis(200)).is_empty());
+
+        rig.deck.seek(Duration::from_secs(1));
+        // Two seeks right after each other can both land between two ticks.
+        rig.wait_for("a tick after the seek", |_| {
+            !rig.deck.lock().song.as_ref().unwrap().near_end
+        });
+        near_end(22, 8.0);
+    }
+
+    #[test]
+    fn a_paused_song_is_not_near_its_end_until_it_plays() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.wait_until_loaded("wav");
+        assert!(rig.events_within(Duration::from_millis(100)).is_empty());
+
+        rig.deck.play();
+
+        let remaining = rig.wait_for_event("nearEnd")["remaining"].as_f64();
+        assert!(remaining > Some(2.0), "{remaining:?}");
+    }
+
+    #[test]
+    fn a_deck_is_a_source_of_what_is_playing() {
+        let rig = Rig::new();
+        let source = |rig: &Rig| {
+            rig.entries()
+                .into_iter()
+                .find(|entry| entry.interface == NOW_PLAYING_SOURCE)
+                .map(|entry| (entry.instance, Value::Object(entry.state)))
+        };
+        rig.wait_for("the deck", |state| !state.is_empty());
+        let empty = json!({
+            "nowPlaying": null, "isPlaying": false, "lastStartedAt": null, "sendMetadata": true
+        });
+        assert_eq!(source(&rig), Some((INSTANCE.to_owned(), empty)));
+
+        let song_id = rig.add_song(&fixture("wav.wav"), "Song");
+        rig.load_song(&song_id).unwrap();
+        rig.deck.play();
+
+        let state = rig.wait_for("play", |state| state["isPlaying"] == true);
+        let playing = json!({
+            "nowPlaying": {"title": "Song", "artist": "The Artist", "album": null},
+            "isPlaying": true,
+            "lastStartedAt": state["lastStartedAt"],
+            "sendMetadata": true,
+        });
+        assert_eq!(source(&rig), Some((INSTANCE.to_owned(), playing)));
+
+        rig.engine.set_players(Vec::new());
+        rig.deck.remove();
+        assert_eq!(source(&rig), None);
+    }
+
+    #[test]
+    fn a_deck_shows_its_level() {
+        let rig = Rig::new();
+        let deck = rig.wait_for("the deck", |state| !state.is_empty());
+        assert_eq!(
+            deck["level"],
+            json!({"peak": [0.0, 0.0], "rms": [0.0, 0.0]})
+        );
+        let channels = |state: &Map<String, Value>, field: &str| -> Vec<f64> {
+            serde_json::from_value(state["level"][field].clone()).unwrap()
+        };
+
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.deck.play();
+        rig.wait_for("a level", |state| {
+            channels(state, "peak").iter().all(|peak| *peak > 0.0)
+                && channels(state, "rms").iter().all(|rms| *rms > 0.0)
+        });
+        rig.deck.eject();
+
+        rig.wait_for("silence", |state| {
+            state["level"] == json!({"peak": [0.0, 0.0], "rms": [0.0, 0.0]})
+        });
+    }
+
+    #[test]
+    fn only_an_empty_deck_gives_a_place_to_a_load_that_needs_one() {
+        let rig = Rig::new();
+        let first = rig.deck.ask_if_empty().unwrap().unwrap();
+        assert!(rig.deck.ask_if_empty().unwrap().is_none());
+
+        let load_id = first.id();
+        first.load_file(&fixture("wav.wav")).unwrap();
+        assert!(rig.deck.ask_if_empty().unwrap().is_none());
+
+        assert_eq!(rig.wait_until_loaded("wav")["loadId"], load_id);
+        assert!(rig.deck.ask_if_empty().unwrap().is_none());
+        rig.deck.eject();
+        assert!(rig.deck.ask_if_empty().unwrap().is_some());
     }
 
     #[test]
@@ -1962,7 +2396,11 @@ pub(crate) mod tests {
         let state = rig.state();
         assert_eq!(state["currentSong"]["title"], "wav");
         assert_eq!(state["isPlaying"], true);
-        assert!(rig.events_within(Duration::from_millis(100)).is_empty());
+        let events = rig.events_within(Duration::from_millis(100));
+        assert!(
+            events.iter().all(|(event, _)| event == "nearEnd"),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -1992,7 +2430,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             rig.wait_for_event("loadFailed"),
-            json!({"reason": "empty", "file": "empty.mp3"})
+            json!({"loadId": 2, "reason": "empty", "file": "empty.mp3"})
         );
         let before = rig.position();
         rig.wait_for("the song to play on", |state| {
@@ -2256,7 +2694,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             rig.wait_for_event("loadFailed"),
-            json!({"reason": "empty", "file": "empty.mp3"})
+            json!({"loadId": 2, "reason": "empty", "file": "empty.mp3"})
         );
         std::thread::sleep(Duration::from_millis(100));
         let state = rig.state();
@@ -2321,7 +2759,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             rig.wait_for_event("loadFailed"),
-            json!({"reason": "unsupported", "file": "not-audio.mp3"})
+            json!({"loadId": 2, "reason": "unsupported", "file": "not-audio.mp3"})
         );
         let state = rig.state();
         assert_eq!(state["currentSong"]["title"], "wav");
@@ -2333,18 +2771,26 @@ pub(crate) mod tests {
     fn a_load_refused_for_reads_that_hang_is_said_in_the_deck_and_in_a_toast_of_the_app() {
         let rig = Rig::new();
 
-        rig.deck.take_in(
-            &mut rig.deck.lock(),
-            DeckEvent::LoadFailed {
-                load_id: 1,
-                path: "song.wav".into(),
-                reason: LoadError::Busy,
-            },
-        );
+        let failed = DeckEvent::LoadFailed {
+            load_id: 1,
+            path: "song.wav".into(),
+            reason: LoadError::Busy,
+        };
+        let mut inner = rig.deck.lock();
+        inner.loads.push_back(PendingLoad {
+            request_id: 1,
+            plays: false,
+            song_id: None,
+            path: None,
+            sent: Some((1, load_of(Path::new("song.wav")))),
+            deck_gone: None,
+        });
+        rig.deck.take_in(&mut inner, failed);
+        drop(inner);
 
         assert_eq!(
             rig.wait_for_event("loadFailed"),
-            json!({"reason": "busy", "file": "song.wav"})
+            json!({"loadId": 1, "reason": "busy", "file": "song.wav"})
         );
         let open = rig.open_toasts();
         assert_eq!(open.as_array().unwrap().len(), 1, "{open}");

@@ -1,0 +1,32 @@
+package test:remote@1.0.0;
+
+/// Reads and controls decks. The tests tell it what to do.
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+
+	/// These do the command of that name on a deck.
+	load: func(deck: string, song: string) -> result<u64, call-error>;
+	load-if-idle: func(deck: string, song: string) -> result<option<u64>, call-error>;
+	play: func(deck: string) -> result<_, call-error>;
+	pause: func(deck: string) -> result<_, call-error>;
+	stop: func(deck: string) -> result<_, call-error>;
+	eject: func(deck: string) -> result<_, call-error>;
+	seek: func(deck: string, seconds: f64) -> result<_, call-error>;
+	set-volume: func(deck: string, volume: f64) -> result<_, call-error>;
+	fade-out: func(deck: string, duration-ms: u32) -> result<_, call-error>;
+
+	/// Follows the state of these interfaces from here on.
+	follow: func(interfaces: list<string>) -> result<_, call-error>;
+	/// What an instance shows under an interface that it follows, as a JSON object. Nothing when the
+	/// instance isn't there.
+	shown: func(instance: string, %interface: string) -> result<option<string>, call-error>;
+	/// The events since the last time, such as `deck-a ended {"loadId":1}`.
+	events: func() -> result<list<string>, call-error>;
+}
+
+world remote {
+	import streamline:host/state@1.0.0;
+	import streamline:deck/client@1.0.0;
+	export streamline:host/subscriber@1.0.0;
+	export commands;
+}

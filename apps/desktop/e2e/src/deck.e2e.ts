@@ -27,6 +27,7 @@ const KEYS = {
 	shift: '\uE008',
 	control: '\uE009',
 	alt: '\uE00A',
+	enter: '\uE007',
 	releaseModifiers: '\uE000'
 };
 const KEY_SEEK_SECONDS = 5;
@@ -234,6 +235,42 @@ describe('the deck in the app', () => {
 		assert.ok(remaining > 0, 'the remaining time is already at the end of the fade');
 		await waitUntil('the deck to empty', async () => (await deckState()).currentSong === null);
 		await waitForText('deck-remaining', /^-0:00\.0$/);
+	});
+
+	it('goes back to the start of the song with Stop, and plays it again from there', async () => {
+		await loadFile(await dropSong('stopped.wav', LONG_SONG_SECONDS), false);
+		await waitUntil('the song', async () => (await currentTitle()) === 'stopped');
+		await clickButton('Play');
+		await waitUntil('the deck to play', async () => (await deckState()).isPlaying === true);
+		await dragPositionToTheMiddle();
+
+		await clickButton('Stop');
+
+		await waitUntil('the deck to stop', async () => (await deckState()).isPlaying === false);
+		await waitForText('deck-position', /^\s*0:00\.0\s*$/);
+		await waitForText('deck-remaining', /^-1:00\.0$/);
+		assert.equal(await currentTitle(), 'stopped');
+
+		await clickButton('Play');
+		await waitUntil('the deck to play', async () => Number((await deckState()).position) > 0);
+		assert.ok(Number((await deckState()).position) < 5, 'it plays from the start');
+	});
+
+	it('empties the playing deck with Eject from the keyboard, and has nothing left to press', async () => {
+		assert.ok(await isPlayingSong('stopped'));
+		await app.ui.executeScript(
+			`document.querySelector('button[title="Eject"]').focus(); return null;`
+		);
+
+		await app.ui.press(KEYS.enter);
+
+		await waitUntil('the empty deck', async () => (await currentTitle()) === null);
+		assert.equal((await deckState()).isPlaying, false);
+		await waitForText('deck-position', /^\s*0:00\.0\s*$/);
+		const enabled = await app.ui.executeScript<string[]>(
+			`return [...document.querySelectorAll('[data-deck-window] button:enabled')].map(({ title }) => title);`
+		);
+		assert.deepEqual(enabled, ['Reset volume to 0 dB']);
 	});
 
 	it('refuses a load onto a playing deck, and replaces the song when asked to', async () => {
@@ -660,6 +697,8 @@ describe('the messages in the deck window', () => {
 				duration: place('[data-testid="deck-duration"]'),
 				remaining: place('[data-testid="deck-remaining"]'),
 				play: place('button[title="Play"], button[title="Pause"]'),
+				stop: place('button[title="Stop"]'),
+				eject: place('button[title="Eject"]'),
 				fadeOut: place('button[title="Fade out"]'),
 				slider: place('input[aria-label="Position in the song"]'),
 				volume: place('input[aria-label="Volume"]'),
@@ -827,6 +866,31 @@ describe('the messages in the deck window', () => {
 		[240, 224],
 		[200, 150]
 	];
+
+	for (const [width, height] of SIZES) {
+		it(`has every control in sight, and moves none with Stop and Eject, at ${width}x${height}`, async () => {
+			await showDeck(width, height);
+			const before = await deckPlaces();
+			const slider = 'input[aria-label="Position in the song"]';
+			for (const title of ['Play', 'Stop', 'Eject', 'Fade out']) {
+				assert.ok(await isInSight(`button[title="${title}"]`), title);
+			}
+			assert.ok(await isInSight(slider), 'the slider');
+			assert.ok((await place(slider)).width >= 48, 'the slider is wide enough to drag');
+
+			await play();
+			assert.deepEqual(await deckPlaces(), before, 'while it plays');
+			await clickButton('Stop');
+			await waitUntil('the deck to stop', async () => (await deckState()).isPlaying === false);
+			assert.deepEqual(await deckPlaces(), before, 'after Stop');
+			await clickButton('Eject');
+			await waitUntil('the empty deck', async () => (await currentTitle()) === null);
+			await waitUntil('the empty window', async () =>
+				(await textOf('[data-testid="deck-title"]')).includes('Drop a song here')
+			);
+			assert.deepEqual(await deckPlaces(), before, 'after Eject');
+		});
+	}
 
 	for (const [width, height] of SIZES) {
 		it(`moves no control of the deck when a failed load or a refusal comes and goes, at ${width}x${height}`, async () => {

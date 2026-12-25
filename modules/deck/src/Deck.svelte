@@ -2,9 +2,11 @@
 	import type { Snippet } from 'svelte';
 	import {
 		faArrowTrendDown,
+		faEject,
 		faPause,
 		faPlay,
-		faRotateLeft
+		faRotateLeft,
+		faStop
 	} from '@fortawesome/free-solid-svg-icons';
 	import { IconButton } from '@streamline/components';
 	import { m } from './paraglide/messages.js';
@@ -22,6 +24,10 @@
 		meter?: Snippet;
 		onplay: () => void;
 		onpause: () => void;
+		/** Stops the song and goes back to its start. */
+		onstop: () => void;
+		/** Empties the deck. */
+		oneject: () => void;
 		/** A promise that rejects tells the deck the seek failed. */
 		onseek: (seconds: number) => void | Promise<unknown>;
 		onvolume: (volume: number) => void;
@@ -39,6 +45,8 @@
 		meter,
 		onplay,
 		onpause,
+		onstop,
+		oneject,
 		onseek,
 		onvolume,
 		onfadeout,
@@ -177,6 +185,12 @@
 		return () => clearTimeout(timer);
 	});
 
+	function stop() {
+		askedPosition = null;
+		fadeEndsAt = null;
+		onstop();
+	}
+
 	function fadeOut() {
 		now = Date.now();
 		fadeEndsAt = now + fadeOutMs;
@@ -246,7 +260,9 @@
 			]}
 		></div>
 
-		<div class="flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-y-auto py-1 pr-1 pl-1.5">
+		<div
+			class="@container flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-y-auto py-1 pr-1 pl-1.5"
+		>
 			<div class="flex min-w-0 items-start gap-2">
 				<div class="min-w-0 flex-1">
 					<div
@@ -285,7 +301,9 @@
 				)}
 			</div>
 
-			<div class="flex items-center gap-1">
+			<!-- In a narrow deck the slider goes on a line of its own. The times are smaller there, so
+			they keep to one line and there is room for it. -->
+			<div class="flex flex-wrap items-center gap-x-1">
 				<IconButton
 					icon={isPlaying ? faPause : faPlay}
 					title={isPlaying ? m.deck_pause() : m.deck_play()}
@@ -294,6 +312,21 @@
 					active={isPlaying}
 					activeVariant="success"
 					onclick={isPlaying ? onpause : onplay}
+				/>
+				<IconButton
+					icon={faStop}
+					title={m.deck_stop()}
+					size="xs"
+					disabled={song === null}
+					onclick={stop}
+				/>
+				<IconButton
+					icon={faEject}
+					title={m.deck_eject()}
+					size="xs"
+					destructive
+					disabled={song === null}
+					onclick={oneject}
 				/>
 				<IconButton
 					icon={faArrowTrendDown}
@@ -310,7 +343,7 @@
 					value={position}
 					disabled={song === null || duration === 0}
 					aria-label={m.deck_seek()}
-					class="min-w-0 flex-1 accent-secondary-500 disabled:opacity-40"
+					class="min-w-12 flex-1 accent-secondary-500 disabled:opacity-40"
 					oninput={(event) => preview(sliderValue(event))}
 					onchange={(event) => seek(sliderValue(event))}
 				/>
@@ -405,7 +438,10 @@ box with a border is painted on whole pixels but turns around its exact centre, 
 		</span>
 		<span
 			data-testid={testId}
-			class={['font-mono text-[0.7rem] leading-tight tabular-nums', valueClass]}
+			class={[
+				'font-mono text-[0.7rem] leading-tight tabular-nums @max-[10rem]:text-[0.55rem]',
+				valueClass
+			]}
 		>
 			{value}
 		</span>

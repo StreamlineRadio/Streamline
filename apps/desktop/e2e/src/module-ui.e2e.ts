@@ -298,7 +298,9 @@ describe('the web UI of a module, in the real app', () => {
 	it('is replaced by a message when the app does not have the module, and nothing moves', async () => {
 		await waitUntil(
 			'the message',
-			async () => (await statusOf(WINDOWS.missing.id)) === NOT_INSTALLED
+			async () =>
+				(await statusOf(WINDOWS.missing.id)).replace(/\s+/g, ' ').trim() ===
+				`${NOT_INSTALLED} ${MISSING}`
 		);
 
 		for (const { id, x, y, width, height } of Object.values(WINDOWS)) {

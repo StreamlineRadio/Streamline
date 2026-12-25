@@ -121,6 +121,8 @@ struct Progress {
     already_there: usize,
     /// The folders under the picked paths that couldn't be read, so none of their files are added.
     unreadable: Vec<String>,
+    /// It was dropped while it ran, so it may finish but not wait for the next start.
+    dropped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +171,7 @@ impl Imports {
 }
 
 /// Publishes `fields` with the adds as they are now.
-fn publish(shared: &Shared, imports: &Imports, mut fields: Map<String, Value>) {
+pub(crate) fn publish(shared: &Shared, imports: &Imports, mut fields: Map<String, Value>) {
     fields.insert("imports".to_owned(), imports.json());
     shared
         .store
@@ -328,10 +330,7 @@ impl Library {
     /// The add that runs writes nothing after this. A full writer queue refuses it with
     /// [`Error::WriterFull`], and the add goes on.
     pub fn stop_import(&self, import_id: i64) -> Result<(), Error> {
-        self.change(move |conn| {
-            pending_imports::delete(conn, import_id)?;
-            Ok(Changed::lists((), Vec::new()))
-        })?;
+        forget(&self.shared, import_id)?;
         let mut imports = self.shared.imports();
         if let Some((running_id, stop)) = &imports.running
             && *running_id == import_id
@@ -346,15 +345,17 @@ impl Library {
     }
 
     /// Forgets the add when it waits, also for its disk or the next start, so it never begins. One
-    /// that runs goes on. Waits while the writer queue is full, about 3 seconds. If it stays full
-    /// the add comes back at the next start.
+    /// that runs goes on, and is forgotten if it would have to wait after that. Only a quit that
+    /// cuts it off leaves it for the next start. Waits while the writer queue is full, about 3
+    /// seconds. If it stays full the add comes back at the next start.
     pub fn drop_waiting_import(&self, import_id: i64) -> Result<(), Error> {
         {
             let mut imports = self.shared.imports();
-            if imports
-                .progress(import_id)
-                .is_none_or(|progress| progress.state == State::Adding)
-            {
+            let Some(progress) = imports.progress(import_id) else {
+                return Ok(());
+            };
+            if progress.state == State::Adding {
+                progress.dropped = true;
                 return Ok(());
             }
             // Before the write, so the job that runs the adds doesn't get to it in the meantime.
@@ -389,6 +390,7 @@ impl Library {
                         done: 0,
                         already_there: 0,
                         unreadable: Vec::new(),
+                        dropped: false,
                     },
                 );
             }
@@ -567,13 +569,32 @@ fn run_imports(shared: &Shared, cancel: &CancelToken) {
             Outcome::Failed => Some(State::Failed),
             Outcome::Interrupted => None,
         };
+        let mut is_dropped = false;
         if let Some(state) = state
             && let Some(progress) = imports.progress(import_id)
         {
             progress.state = state;
+            is_dropped = progress.dropped;
+        }
+        if is_dropped {
+            imports
+                .queue
+                .retain(|progress| progress.import_id != import_id);
         }
         publish(shared, &imports, Map::new());
+        drop(imports);
+        if is_dropped && let Err(err) = until_written(|| forget(shared, import_id)) {
+            tracing::warn!(%err, "an add that was dropped comes back at the next start");
+        }
     }
+}
+
+/// Deletes what is saved of the add.
+fn forget(shared: &Shared, import_id: i64) -> Result<(), Error> {
+    shared.change(move |conn| {
+        pending_imports::delete(conn, import_id)?;
+        Ok(Changed::lists((), Vec::new()))
+    })
 }
 
 /// Adds the files of the add that are not added yet, after `done_through`.
@@ -2910,6 +2931,70 @@ mod tests {
         drop(busy);
         test.wait_until_imports_done(&subscription);
         assert_eq!(test.paths_of(ALL_MEDIA), [running, kept]);
+    }
+
+    #[test]
+    fn an_add_that_is_dropped_while_it_runs_is_forgotten_when_it_has_to_wait() {
+        let ends: [fn(&TestLibrary); 2] = [
+            |test| fs::remove_dir_all(test.path("a")).unwrap(),
+            |test| {
+                let mut reader = test.library.shared.reader();
+                let deny = |context: AuthContext<'_>| match context.action {
+                    AuthAction::Read {
+                        table_name: "songs",
+                        ..
+                    } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                };
+                reader.authorizer(Some(deny)).unwrap();
+            },
+        ];
+        for (end, state) in ends.into_iter().zip(["diskMissing", "failed"]) {
+            for dropped in [false, true] {
+                let test = TestLibrary::new();
+                test.create("a/a.mp3", b"audio");
+                let busy = test.read_gate.deck_busy();
+                let subscription = test.subscribe();
+                let request = test.request(ALL_MEDIA, &["a"]);
+                let import_id = test.library.import(request).unwrap();
+                test.wait_for_imports(&subscription, |imports| in_state(imports, "adding"));
+
+                if dropped {
+                    test.library.drop_waiting_import(import_id).unwrap();
+                }
+                end(&test);
+                drop(busy);
+
+                test.wait_for_imports(&subscription, |imports| {
+                    imports.is_empty() || in_state(imports, state)
+                });
+                assert_eq!(test.library.has_import(import_id), !dropped, "{state}");
+                // The row goes after the line.
+                test.pool.shutdown();
+                assert_eq!(pending(&test).len(), usize::from(!dropped), "{state}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_add_that_is_dropped_while_it_runs_goes_on_after_a_quit() {
+        let test = TestLibrary::new();
+        test.create("a.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        let import_id = test.library.import(test.request(ALL_MEDIA, &[""])).unwrap();
+        test.wait_for_imports(&subscription, |imports| in_state(imports, "adding"));
+
+        test.library.drop_waiting_import(import_id).unwrap();
+        let pool = test.pool.clone();
+        let quit = thread::spawn(move || pool.shutdown());
+        while !test.pool.is_shutting_down() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(busy);
+        quit.join().unwrap();
+
+        assert_eq!(pending(&test).len(), 1);
     }
 
     #[test]

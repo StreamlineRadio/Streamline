@@ -379,20 +379,18 @@ impl Library {
         }
     }
 
-    /// Puts the library in the store, as it is at the start. Call it once, before any change and
-    /// when others can send it commands: they wait for this.
+    /// Puts the library in the store. Call it once, when others can send it commands: they wait for
+    /// this. A command can still come in just before it, so this has what changed until now.
     pub fn publish(&self) -> Result<(), Error> {
+        let changes = self.shared.changes();
         let tree = streamline_db::folders::list(&self.reader())?;
         let mut fields = Map::new();
         fields.insert("folders".to_owned(), tree_json(&tree));
-        fields.insert("revision".to_owned(), 0.into());
-        fields.insert("undoSortFolderId".to_owned(), Value::Null);
-        fields.insert("undoFolders".to_owned(), Value::Null);
-        fields.insert("imports".to_owned(), json!([]));
-        self.shared
-            .store
-            .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
-            .expect("the library fields match the library interface");
+        fields.insert("revision".to_owned(), changes.revision.into());
+        let undo = (changes.undo_folder_id(), changes.undo_folders());
+        fields.insert("undoSortFolderId".to_owned(), undo.0.into());
+        fields.insert("undoFolders".to_owned(), undo.1.into());
+        import::publish(&self.shared, &self.shared.imports(), fields);
         Ok(())
     }
 
@@ -843,7 +841,9 @@ mod tests {
     use streamline_db::folders::ALL_MEDIA;
 
     use crate::testing::{TestLibrary, block_on, state_seen_by};
-    use crate::{LIBRARY_INSTANCE, LIBRARY_INTERFACE, MAX_NAMED_LISTS, OnNameClash};
+    use crate::{
+        LIBRARY_INSTANCE, LIBRARY_INTERFACE, MAX_NAMED_LISTS, OnNameClash, SortDirection, SortField,
+    };
 
     #[test]
     fn a_new_library_publishes_its_tree_at_revision_0() {
@@ -918,6 +918,33 @@ mod tests {
             }
         }
         changes
+    }
+
+    /// Commands can come in just before it.
+    #[test]
+    fn publishing_the_library_keeps_what_changed_before() {
+        let test = TestLibrary::new();
+        test.create("a.mp3", b"audio");
+        let songs = test.add_to_library(&["/m/a.mp3", "/m/b.mp3"]);
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        test.library.add_entries(&pop, 0, &songs).unwrap();
+        let (title, descending) = (SortField::Title, SortDirection::Descending);
+        test.library.sort(&pop, title, descending).unwrap();
+        let _busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        let request = test.request(ALL_MEDIA, &["a.mp3"]);
+        let import_id = test.library.import(request).unwrap();
+        test.wait_for_imports(&subscription, |imports| {
+            imports.iter().any(|import| import["state"] == "adding")
+        });
+        let before = test.library_state();
+
+        test.library.publish().unwrap();
+
+        assert_eq!(test.library_state(), before);
+        assert_eq!(before["undoSortFolderId"], json!(pop));
+        assert_eq!(before["imports"][0]["id"], json!(import_id));
+        assert!(before["revision"].as_u64() > Some(0));
     }
 
     #[test]

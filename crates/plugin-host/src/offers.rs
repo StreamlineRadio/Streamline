@@ -6,6 +6,7 @@
 //! run together, and the larger one counts. Otherwise the plugin that was installed first runs.
 //! A plugin that can't run itself is in nobody's way, and nobody can use what it brings.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -23,7 +24,7 @@ pub(crate) enum Obstacle {
         /// What is different.
         problem: String,
     },
-    /// No plugin that can run brings an interface that it requires.
+    /// No plugin that can run brings an interface that it requires, or it is one of a newer app.
     Missing { interface: InterfaceId },
     /// It depends on a plugin that is still being loaded.
     Undecided,
@@ -34,10 +35,8 @@ pub(crate) struct LoadedPlugin<'a> {
     pub module_id: &'a str,
     pub brings: &'a [Arc<Description>],
     pub requires: &'a [InterfaceId],
-    /// Whether a plugin that was installed before it is still being loaded, and may clash with it.
-    pub waits_for_earlier: bool,
-    /// Whether an instance of it is there, which stays while its obstacle is undecided.
-    pub has_instance: bool,
+    /// Whether another plugin that can bring the same is still being loaded.
+    pub waits_for_its_maker: bool,
 }
 
 #[derive(Default)]
@@ -52,125 +51,149 @@ pub(crate) struct Offers {
 /// every plugin that is installed.
 const MAX_TRIES: usize = 100;
 
-/// Plugins that don't clash, with the largest description of every interface.
-#[derive(Default, Clone)]
-struct Group<'a> {
-    plugins: Vec<&'a LoadedPlugin<'a>>,
-    interfaces: HashMap<&'a InterfaceId, (&'a str, &'a Arc<Description>)>,
-}
-
 impl Offers {
-    /// `plugins` are in the order in which they were installed. `is_of_the_app` says which
-    /// interfaces don't come from plugins, and `is_complete` that no plugin is being loaded.
+    /// When all plugins are loaded. They are in the order in which they were installed, and each
+    /// gets what it needs from those that are left. So one that can't run changes nothing for the
+    /// others.
     pub(crate) fn settle(
         plugins: &[LoadedPlugin<'_>],
-        is_of_the_app: impl Fn(&InterfaceId) -> bool,
-        is_complete: bool,
+        app_has: impl Fn(&InterfaceId) -> bool,
     ) -> Self {
-        let missing = |plugin: &LoadedPlugin<'_>, group: &Group<'_>| {
-            let is_missing = |it: &&InterfaceId| {
-                !is_of_the_app(it) && !plugin.brings(it) && !group.interfaces.contains_key(it)
-            };
-            plugin.requires.iter().find(is_missing).cloned()
-        };
-        // While a plugin is being loaded, one that misses something can still get it.
-        let may_have_to_stop = |plugin: &LoadedPlugin<'_>, group: &Group<'_>| {
-            plugins
-                .iter()
-                .take_while(|earlier| earlier.module_id != plugin.module_id)
-                .any(|earlier| !group.has(earlier) && earlier.clashes_with(plugin))
-        };
-        let mut candidates: Vec<_> = plugins.iter().filter(|it| !it.waits_for_earlier).collect();
-        let mut running = loop {
-            let mut group = Group::default();
-            for plugin in &candidates {
-                if group.clash(plugin).is_none() {
-                    group.add(plugin);
+        let comparisons = Comparisons::default();
+        let mut running = Group::new(&comparisons);
+        // One that comes later can have a larger description, with which two fit that didn't.
+        loop {
+            let count = running.plugins.len();
+            for plugin in plugins {
+                let mut tries = MAX_TRIES;
+                if !running.has(plugin)
+                    && let Some(more) = running.with(plugin, plugins, &app_has, &mut tries)
+                {
+                    running = more;
                 }
             }
-            let is_stuck = |plugin: &LoadedPlugin<'_>| {
-                group.has(plugin)
-                    && (missing(plugin, &group).is_some()
-                        || !is_complete && may_have_to_stop(plugin, &group))
-            };
-            let count = candidates.len();
-            candidates.retain(|plugin| !is_stuck(plugin));
-            if candidates.len() == count {
-                break group;
-            }
-        };
-        let mut described = running.clone();
-        if is_complete {
-            // Those that were stuck can need each other, or one that they kept out.
-            while let Some(more) = plugins
-                .iter()
-                .filter(|plugin| !running.has(plugin))
-                .find_map(|plugin| {
-                    let mut tries = MAX_TRIES;
-                    running.with(plugin, plugins, &missing, &mut tries)
-                })
-            {
-                running = more;
-            }
-            described = running.clone();
-        } else {
-            for plugin in plugins.iter().filter(|plugin| plugin.has_instance) {
-                if !described.has(plugin) && described.clash(plugin).is_none() {
-                    described.add(plugin);
-                }
+            if running.plugins.len() == count {
+                break;
             }
         }
 
         let obstacle = |plugin: &LoadedPlugin<'_>| {
-            if running.has(plugin) {
-                return None;
+            if let Some(interface) = running.missing(plugin, &app_has) {
+                return Some(Obstacle::Missing {
+                    interface: interface.clone(),
+                });
             }
-            if is_complete && let Some(interface) = missing(plugin, &running) {
-                return Some(Obstacle::Missing { interface });
-            }
-            let Some((interface, other_module, problem)) = running.clash(plugin) else {
-                return Some(Obstacle::Undecided);
-            };
+            let (new, other_module, known) = running.clash(plugin)?;
             Some(Obstacle::Clash {
-                interface: interface.clone(),
+                interface: new.interface().clone(),
                 other_module: other_module.to_owned(),
-                problem,
+                problem: new.check_growth_from(known).err()?,
             })
         };
         Offers {
             obstacles: plugins
                 .iter()
+                .filter(|plugin| !running.has(plugin))
                 .filter_map(|plugin| Some((plugin.module_id.to_owned(), obstacle(plugin)?)))
                 .collect(),
-            interfaces: described
-                .interfaces
-                .into_iter()
-                .map(|(interface, (_, description))| (interface.clone(), Arc::clone(description)))
+            interfaces: running.descriptions(),
+        }
+    }
+
+    /// While others are being loaded. What one of those brings can change all that is not certain
+    /// yet, so only a plugin that runs in any case has no obstacle, and nothing is final for the
+    /// rest. `before` is what there was until now: the instances that stay go by that.
+    pub(crate) fn settle_for_now(
+        plugins: &[LoadedPlugin<'_>],
+        app_has: impl Fn(&InterfaceId) -> bool,
+        before: &HashMap<InterfaceId, Arc<Description>>,
+    ) -> Self {
+        let comparisons = Comparisons::default();
+        let mut certain: Vec<_> = plugins
+            .iter()
+            .filter(|plugin| !plugin.waits_for_its_maker)
+            .filter(|plugin| !plugins.iter().any(|it| comparisons.clash(it, plugin)))
+            .collect();
+        let running = loop {
+            let mut group = Group::new(&comparisons);
+            for plugin in &certain {
+                group.add(plugin);
+            }
+            certain.retain(|plugin| group.missing(plugin, &app_has).is_none());
+            if certain.len() == group.plugins.len() {
+                break group;
+            }
+        };
+
+        let mut interfaces = running.descriptions();
+        for (interface, known) in before {
+            if interfaces
+                .get(interface)
+                .is_none_or(|new| comparisons.grew(known, new))
+            {
+                interfaces.insert(interface.clone(), Arc::clone(known));
+            }
+        }
+        Offers {
+            obstacles: plugins
+                .iter()
+                .filter(|plugin| !running.has(plugin))
+                .map(|plugin| (plugin.module_id.to_owned(), Obstacle::Undecided))
                 .collect(),
+            interfaces,
         }
     }
 }
 
-impl LoadedPlugin<'_> {
-    fn brings(&self, interface: &InterfaceId) -> bool {
-        self.brings.iter().any(|it| it.interface() == interface)
+/// Which descriptions grew from which. They can be large, and the same two come up many times.
+#[derive(Default)]
+struct Comparisons(RefCell<HashMap<[*const Description; 2], bool>>);
+
+impl Comparisons {
+    fn grew(&self, new: &Arc<Description>, old: &Arc<Description>) -> bool {
+        *self
+            .0
+            .borrow_mut()
+            .entry([Arc::as_ptr(new), Arc::as_ptr(old)])
+            .or_insert_with(|| new.check_growth_from(old).is_ok())
     }
 
-    fn clashes_with(&self, other: &LoadedPlugin<'_>) -> bool {
-        let mut group = Group::default();
-        group.add(self);
-        group.clash(other).is_some()
+    fn clash(&self, one: &LoadedPlugin<'_>, other: &LoadedPlugin<'_>) -> bool {
+        one.brings.iter().any(|new| {
+            other.brings.iter().any(|known| {
+                new.interface() == known.interface()
+                    && !self.grew(new, known)
+                    && !self.grew(known, new)
+            })
+        })
     }
 }
 
+/// Plugins that don't clash, with the largest description of every interface and the plugin that
+/// has it.
+#[derive(Clone)]
+struct Group<'a> {
+    plugins: Vec<&'a LoadedPlugin<'a>>,
+    interfaces: HashMap<&'a InterfaceId, (&'a str, &'a Arc<Description>)>,
+    comparisons: &'a Comparisons,
+}
+
 impl<'a> Group<'a> {
+    fn new(comparisons: &'a Comparisons) -> Self {
+        Group {
+            plugins: Vec::new(),
+            interfaces: HashMap::new(),
+            comparisons,
+        }
+    }
+
     /// The group with this plugin and those that bring what it needs. Each has to fit those before
     /// it, so it doesn't find two that only fit when both are there.
     fn with(
         &self,
         plugin: &'a LoadedPlugin<'a>,
         all: &'a [LoadedPlugin<'a>],
-        missing: &impl Fn(&LoadedPlugin<'_>, &Self) -> Option<InterfaceId>,
+        app_has: &impl Fn(&InterfaceId) -> bool,
         tries: &mut usize,
     ) -> Option<Self> {
         *tries = tries.checked_sub(1)?;
@@ -179,12 +202,34 @@ impl<'a> Group<'a> {
         }
         let mut group = self.clone();
         group.add(plugin);
-        let Some(needed) = group.plugins.iter().find_map(|it| missing(it, &group)) else {
+        let Some(needed) = group
+            .plugins
+            .iter()
+            .find_map(|it| group.missing(it, app_has))
+        else {
             return Some(group);
         };
         all.iter()
-            .filter(|other| other.brings(&needed))
-            .find_map(|other| group.with(other, all, missing, tries))
+            .filter(|other| other.brings.iter().any(|it| it.interface() == needed))
+            .find_map(|other| group.with(other, all, app_has, tries))
+    }
+
+    /// What the plugin needs and nobody here has. One of the app comes first, because no plugin can
+    /// ever bring that.
+    fn missing<'b>(
+        &self,
+        plugin: &LoadedPlugin<'b>,
+        app_has: &impl Fn(&InterfaceId) -> bool,
+    ) -> Option<&'b InterfaceId> {
+        let is_brought = |interface: &InterfaceId| {
+            self.interfaces.contains_key(interface)
+                || plugin.brings.iter().any(|it| it.interface() == interface)
+        };
+        plugin
+            .requires
+            .iter()
+            .filter(|interface| !app_has(interface) && !is_brought(interface))
+            .min_by_key(|interface| !interface.is_of_the_app())
     }
 
     fn has(&self, plugin: &LoadedPlugin<'_>) -> bool {
@@ -199,7 +244,7 @@ impl<'a> Group<'a> {
             let is_larger = self
                 .interfaces
                 .get(new.interface())
-                .is_none_or(|(_, known)| known.check_growth_from(new).is_err());
+                .is_none_or(|(_, known)| !self.comparisons.grew(known, new));
             if is_larger {
                 self.interfaces
                     .insert(new.interface(), (plugin.module_id, new));
@@ -207,15 +252,24 @@ impl<'a> Group<'a> {
         }
     }
 
-    /// The first interface of which the plugin has another idea, the plugin that has the known one,
-    /// and what is different.
-    fn clash(&self, plugin: &LoadedPlugin<'a>) -> Option<(&'a InterfaceId, &'a str, String)> {
+    /// The first description of the plugin that doesn't fit, the plugin that has the known one, and
+    /// that one.
+    fn clash<'b>(
+        &self,
+        plugin: &LoadedPlugin<'b>,
+    ) -> Option<(&'b Arc<Description>, &'a str, &'a Arc<Description>)> {
         plugin.brings.iter().find_map(|new| {
             let (other_module, known) = self.interfaces.get(new.interface())?;
-            let problem = new.check_growth_from(known).err()?;
-            known.check_growth_from(new).err()?;
-            Some((new.interface(), *other_module, problem))
+            let fits = self.comparisons.grew(new, known) || self.comparisons.grew(known, new);
+            (!fits).then_some((new, *other_module, *known))
         })
+    }
+
+    fn descriptions(&self) -> HashMap<InterfaceId, Arc<Description>> {
+        self.interfaces
+            .iter()
+            .map(|(interface, (_, description))| ((*interface).clone(), Arc::clone(description)))
+            .collect()
     }
 }
 
@@ -253,12 +307,15 @@ mod tests {
                 module_id,
                 brings,
                 requires,
-                waits_for_earlier: false,
-                has_instance: true,
+                waits_for_its_maker: false,
             })
             .collect();
         let is_of_the_app = |interface: &InterfaceId| interface.is_of_the_app();
-        Offers::settle(&plugins, is_of_the_app, is_complete)
+        if is_complete {
+            Offers::settle(&plugins, is_of_the_app)
+        } else {
+            Offers::settle_for_now(&plugins, is_of_the_app, &HashMap::new())
+        }
     }
 
     #[test]
@@ -447,6 +504,27 @@ mod tests {
     }
 
     #[test]
+    fn what_the_first_one_needs_goes_before_one_that_was_installed_later() {
+        let songs = [description("songs", "a: bool")];
+        let other = [
+            description("songs", "a: string"),
+            description("queue", "a: bool"),
+        ];
+
+        let offers = settle(&[
+            ("wall", &[], &[interface("com.alice:queue@1")]),
+            ("songs", &songs, &[]),
+            ("other", &other, &[]),
+        ]);
+
+        assert_eq!(offers.obstacles.len(), 1);
+        assert!(matches!(
+            &offers.obstacles["songs"],
+            Obstacle::Clash { other_module, .. } if other_module == "other"
+        ));
+    }
+
+    #[test]
     fn plugins_that_need_each_other_run_without_one_that_cannot() {
         let first = [description("songs", "a: bool")];
         let songs = [
@@ -472,30 +550,136 @@ mod tests {
         );
     }
 
-    /// One that is still being loaded may clash with any of them.
     #[test]
-    fn a_plugin_that_waits_for_an_earlier_one_is_undecided_also_when_it_fits_the_others() {
-        let brings = ["a: bool", "b: u8", "a: bool, b: u8"].map(|it| [description("songs", it)]);
-        let plugins: Vec<_> = ["a", "b", "both"]
-            .into_iter()
-            .zip(&brings)
-            .map(|(module_id, brings)| LoadedPlugin {
-                module_id,
-                brings,
-                requires: &[],
-                waits_for_earlier: true,
-                has_instance: false,
-            })
-            .collect();
+    fn a_plugin_waits_for_the_others_of_its_maker() {
+        let songs = [description("songs", "a: bool")];
+        let plugins = [
+            ("com.alice.songs", &songs[..], true),
+            ("com.bob.wall", &[], false),
+        ]
+        .map(|(module_id, brings, waits_for_its_maker)| LoadedPlugin {
+            module_id,
+            brings,
+            requires: &[],
+            waits_for_its_maker,
+        });
 
-        let offers = Offers::settle(&plugins, InterfaceId::is_of_the_app, false);
+        let offers = Offers::settle_for_now(&plugins, InterfaceId::is_of_the_app, &HashMap::new());
 
         assert_eq!(
             offers.obstacles,
-            ["a", "b", "both"]
+            HashMap::from([("com.alice.songs".to_owned(), Obstacle::Undecided)])
+        );
+    }
+
+    /// No plugin can bring that one, so it comes before what may still be installed.
+    #[test]
+    fn an_interface_of_a_newer_app_is_the_first_that_is_missing() {
+        let needs = [
+            "com.alice:songs@1",
+            "streamline:deck@2",
+            "streamline:deck@1",
+        ]
+        .map(interface);
+        let plugins = [LoadedPlugin {
+            module_id: "wall",
+            brings: &[],
+            requires: &needs,
+            waits_for_its_maker: false,
+        }];
+
+        let offers = Offers::settle(&plugins, |it| *it == needs[2]);
+
+        assert_eq!(
+            offers.obstacles,
+            HashMap::from([(
+                "wall".to_owned(),
+                Obstacle::Missing {
+                    interface: needs[1].clone()
+                }
+            )])
+        );
+    }
+
+    /// The queue has another idea of `x` than the first one, which misses something.
+    #[test]
+    fn a_plugin_that_cannot_run_costs_no_other_its_place() {
+        let cannot_run = [description("x", "a: bool")];
+        let songs = [description("songs", "a: bool")];
+        let queue = [
+            description("x", "a: string"),
+            description("queue", "a: bool"),
+        ];
+        let newer_songs = [description("songs", "a: string")];
+
+        let offers = settle(&[
+            ("first", &cannot_run, &[interface("com.alice:nowhere@1")]),
+            ("songs", &songs, &[interface("com.alice:queue@1")]),
+            ("queue", &queue, &[]),
+            ("newer-songs", &newer_songs, &[]),
+        ]);
+
+        let mut stopped: Vec<_> = offers.obstacles.keys().map(String::as_str).collect();
+        stopped.sort_unstable();
+        assert_eq!(stopped, ["first", "newer-songs"]);
+    }
+
+    /// The one that joins their descriptions can be the one that is still being loaded.
+    #[test]
+    fn plugins_that_clash_are_undecided_until_all_are_loaded() {
+        let [a, b] = ["a: bool", "b: u8"].map(|fields| [description("songs", fields)]);
+
+        let offers = settle_when(&[("a", &a, &[]), ("b", &b, &[])], false);
+
+        assert_eq!(
+            offers.obstacles,
+            ["a", "b"]
                 .map(|module_id| (module_id.to_owned(), Obstacle::Undecided))
                 .into()
         );
+    }
+
+    /// Each has 14 of 16 large interfaces, and needs the other two and one that nobody has.
+    #[test]
+    fn large_descriptions_are_settled_in_time() {
+        const PLUGINS: usize = 20;
+        const INTERFACES: usize = 16;
+        let fields: String = (0..600)
+            .map(|index| format!("field{index}: bool, "))
+            .collect();
+        let names: Vec<_> = (0..INTERFACES)
+            .map(|index| format!("part{index}"))
+            .collect();
+        let is_missing = |plugin: usize, index: usize| (index + plugin) % INTERFACES < 2;
+        let contracts: Vec<(String, Vec<_>, Vec<_>)> = (0..PLUGINS)
+            .map(|plugin| {
+                let (lacks, has): (Vec<_>, Vec<_>) =
+                    (0..INTERFACES).partition(|index| is_missing(plugin, *index));
+                let mut requires: Vec<_> = lacks
+                    .iter()
+                    .map(|index| interface(&format!("com.alice:{}@1", names[*index])))
+                    .collect();
+                requires.push(interface("com.alice:nowhere@1"));
+                let brings = has.iter().map(|index| description(&names[*index], &fields));
+                (format!("p{plugin}"), brings.collect(), requires)
+            })
+            .collect();
+        let plugins: Vec<TestPlugin<'_>> = contracts
+            .iter()
+            .map(|(module_id, brings, requires)| (&**module_id, &**brings, &**requires))
+            .collect();
+
+        for is_complete in [true, false] {
+            let started = Instant::now();
+            let offers = settle_when(&plugins, is_complete);
+
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(offers.obstacles.len(), PLUGINS);
+        }
     }
 
     /// Six plugins have each interface of a chain, which is 60 million ways to a dead end.
@@ -594,9 +778,11 @@ mod tests {
                             module_id: module_ids[index],
                             brings,
                             requires,
-                            waits_for_earlier: !brings.is_empty()
-                                && !(0..index).all(|earlier| is_loaded(&earlier)),
-                            has_instance: false,
+                            // One that brings nothing can be of another maker.
+                            waits_for_its_maker: !brings.is_empty()
+                                && (0..PLUGINS).any(|other| {
+                                    !is_loaded(&other) && !contracts[other].0.is_empty()
+                                }),
                         }
                     })
                     .collect()
@@ -604,7 +790,7 @@ mod tests {
             let story = || format!("{contracts:#?} loaded in the order {load_order:?}");
 
             let plugins = loaded(PLUGINS);
-            let offers = Offers::settle(&plugins, InterfaceId::is_of_the_app, true);
+            let offers = Offers::settle(&plugins, InterfaceId::is_of_the_app);
             let (stopped, running): (Vec<_>, Vec<_>) = plugins
                 .iter()
                 .partition(|plugin| offers.obstacles.contains_key(plugin.module_id));
@@ -624,16 +810,27 @@ mod tests {
                 );
             }
 
+            for (index, module_id) in module_ids.iter().enumerate() {
+                let mut obstacles = offers.obstacles.clone();
+                if obstacles.remove(*module_id).is_some() {
+                    let mut others = loaded(PLUGINS);
+                    others.remove(index);
+                    let offers = Offers::settle(&others, InterfaceId::is_of_the_app);
+                    assert_eq!(offers.obstacles, obstacles, "{module_id} in {}", story());
+                }
+            }
+
             for count in 1..PLUGINS {
                 let plugins = loaded(count);
-                let so_far = Offers::settle(&plugins, InterfaceId::is_of_the_app, false);
+                let so_far =
+                    Offers::settle_for_now(&plugins, InterfaceId::is_of_the_app, &HashMap::new());
                 let running: Vec<_> = plugins
                     .iter()
                     .filter(|plugin| !so_far.obstacles.contains_key(plugin.module_id))
                     .collect();
                 assert!(fit(&running), "after {count} loads: {}", story());
                 for plugin in running {
-                    assert!(!plugin.waits_for_earlier, "{}", story());
+                    assert!(!plugin.waits_for_its_maker, "{}", story());
                     assert!(
                         !offers.obstacles.contains_key(plugin.module_id),
                         "{} starts after {count} loads and stops again: {}",
@@ -666,29 +863,35 @@ mod tests {
         }
     }
 
-    /// The instance of a plugin that waits can be running, as while the one it needs is updated.
+    /// The instances that stay were started with what there was.
     #[test]
-    fn a_plugin_that_waits_keeps_its_place_while_a_plugin_is_being_loaded() {
-        let songs = [description("songs", "a: bool")];
-        let other = [description("songs", "a: string")];
-        let nowhere = [interface("com.alice:nowhere@1")];
+    fn what_there_was_counts_until_all_are_loaded() {
+        let [small, joined, grown, other] =
+            ["a: bool", "a: bool, b: u8", "a: bool, c: u8", "a: string"]
+                .map(|fields| description("songs", fields));
+        let songs = interface("com.alice:songs@1");
+        let before = HashMap::from([(songs.clone(), Arc::clone(&joined))]);
+        let now = |brings: &[&Arc<Description>]| {
+            let brings: Vec<_> = brings.iter().map(|it| [Arc::clone(it)]).collect();
+            let plugins: Vec<_> = ["p0", "p1"]
+                .into_iter()
+                .zip(&brings)
+                .map(|(module_id, brings)| LoadedPlugin {
+                    module_id,
+                    brings,
+                    requires: &[],
+                    waits_for_its_maker: false,
+                })
+                .collect();
+            let mut offers = Offers::settle_for_now(&plugins, InterfaceId::is_of_the_app, &before);
+            offers.interfaces.remove(&songs).unwrap()
+        };
 
-        let offers = settle_when(
-            &[("first", &songs, &nowhere), ("other", &other, &[])],
-            false,
-        );
-
-        assert_eq!(
-            offers.obstacles,
-            HashMap::from([
-                ("first".to_owned(), Obstacle::Undecided),
-                ("other".to_owned(), Obstacle::Undecided),
-            ])
-        );
-        assert!(Arc::ptr_eq(
-            &offers.interfaces[&interface("com.alice:songs@1")],
-            &songs[0]
-        ));
+        assert!(Arc::ptr_eq(&now(&[]), &joined));
+        assert!(Arc::ptr_eq(&now(&[&small]), &joined));
+        assert!(Arc::ptr_eq(&now(&[&small, &other]), &joined));
+        // The one with the joined description is gone, and this one runs in any case.
+        assert!(Arc::ptr_eq(&now(&[&small, &grown]), &grown));
     }
 
     #[test]

@@ -232,7 +232,7 @@ describe('ModuleWindow', () => {
 	it.each<[Partial<ModuleState>, string]>([
 		[
 			{ stopReason: 'interfaceMissing', interface: 'com.alice:playlist@1' },
-			'This module needs a module that offers com.alice:playlist@1, and none is on. It starts by itself once there is one.'
+			'This module needs a module that offers com.alice:playlist@1. There is none now that can run. This module starts by itself once there is one.'
 		],
 		[
 			{
@@ -240,9 +240,13 @@ describe('ModuleWindow', () => {
 				interface: 'com.alice:playlist@1',
 				otherModule: 'com.alice.setlist'
 			},
-			"This module can't run next to com.alice.setlist, which was installed first: they have different versions of com.alice:playlist@1."
+			"This module can't run next to com.alice.setlist: they have different versions of com.alice:playlist@1."
+		],
+		[
+			{ stopReason: 'appTooOld', interface: 'streamline:deck@2' },
+			"This module needs a newer version of Streamline: this one doesn't have streamline:deck@2."
 		]
-	])('keeps a placeholder for a module that waits for others: %o', async (state, message) => {
+	])('keeps a placeholder without "Load again" when that is no use: %o', async (state, message) => {
 		const { becomes } = await renderWindow({ status: 'stopped', ...state });
 
 		const placeholder = screen.getByRole('group', { name: message });

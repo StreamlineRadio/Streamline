@@ -507,6 +507,36 @@ fn a_plugin_waits_for_an_earlier_one_of_its_maker_that_may_clash_with_it() {
     rig.until(ALICES_SETLIST, "running");
 }
 
+/// Two of them only run together because the third one has all that they have.
+#[test]
+fn an_update_of_the_plugin_that_joins_two_others_leaves_them_running() {
+    const ALICES_MEDLEY: &str = "com.alice.medley";
+    let rig = Rig::new();
+    let with = |fields: &str| changed("is-locked: bool,", &format!("is-locked: bool, {fields}"));
+    rig.lifecycle.installed([
+        rig.playlist(ALICES_SETLIST, &with("owner: string,")),
+        rig.playlist(ALICES_PLAYLIST, &with("label: string,")),
+        rig.playlist(ALICES_MEDLEY, &with("owner: string, label: string,")),
+    ]);
+    for id in [ALICES_SETLIST, ALICES_PLAYLIST, ALICES_MEDLEY] {
+        rig.until(id, "running");
+    }
+    let run = rig.run(ALICES_PLAYLIST);
+
+    let hung = rig.lifecycle.reader.hang();
+    let larger = with("owner: string, label: string, year: u32,");
+    rig.lifecycle
+        .installed([rig.playlist(ALICES_MEDLEY, &larger)]);
+    assert_eq!(rig.run(ALICES_PLAYLIST), run);
+    for (id, field) in [(ALICES_SETLIST, "owner"), (ALICES_PLAYLIST, "label")] {
+        rig.publish(id, field, "\"Alice\"").unwrap();
+    }
+    drop(hung);
+
+    rig.until(ALICES_MEDLEY, "running");
+    assert_eq!(rig.run(ALICES_PLAYLIST), run);
+}
+
 /// What it says doesn't change for a moment with each other plugin that is loaded.
 #[test]
 fn a_plugin_that_is_stopped_stays_so_while_another_one_is_loaded() {
@@ -616,7 +646,7 @@ fn logic_that_differs_from_its_description_doesnt_load() {
 }
 
 #[test]
-fn a_plugin_doesnt_wait_for_an_interface_that_only_a_newer_app_has() {
+fn a_plugin_that_needs_an_interface_of_a_newer_app_says_so() {
     let rig = Rig::new();
     let contract = format!(
         "implements = [\"{WALL}\"]\n\
@@ -628,7 +658,11 @@ fn a_plugin_doesnt_wait_for_an_interface_that_only_a_newer_app_has() {
     rig.lifecycle
         .installed([rig.playlist(ALICES_PLAYLIST, PLAYLIST_WIT), wall]);
 
-    rig.until(BOBS_WALL, "running");
+    rig.until(BOBS_WALL, "appTooOld");
+    assert_eq!(
+        rig.about(BOBS_WALL),
+        [json!("streamline:future@1"), Value::Null]
+    );
 }
 
 /// Another maker can't bring the interface of Alice, so without her there is none.

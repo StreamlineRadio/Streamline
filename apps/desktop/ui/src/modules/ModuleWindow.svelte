@@ -34,10 +34,16 @@
 		untested: m.module_untested,
 		notInstalled: m.module_not_installed,
 		interfaceMissing: m.module_interface_missing,
-		interfaceClash: m.module_interface_clash
+		interfaceClash: m.module_interface_clash,
+		appTooOld: m.module_app_too_old
 	};
-	/** A module that is stopped for one of these starts by itself once that is over. */
-	const waitingReasons: StopReason[] = ['notInstalled', 'interfaceMissing', 'interfaceClash'];
+	/** Loading it again is no use then. It starts by itself once this is over. */
+	const placeholderReasons: StopReason[] = [
+		'notInstalled',
+		'interfaceMissing',
+		'interfaceClash',
+		'appTooOld'
+	];
 
 	const stopReason = $derived(
 		moduleState?.status === 'stopped' ? (moduleState.stopReason ?? 'failed') : null
@@ -57,7 +63,7 @@
 	}
 </script>
 
-{#if stopReason && waitingReasons.includes(stopReason)}
+{#if stopReason && placeholderReasons.includes(stopReason)}
 	<!-- In the tab order although it does nothing: the keyboard then brings its window to the front,
 	and scrolls it with the arrows when the window is small. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->

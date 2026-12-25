@@ -112,9 +112,9 @@ pub struct ModuleState {
     pub status: ModuleStatus,
     /// Only of one that is stopped.
     pub stop_reason: Option<StopReason>,
-    /// The interface that `interfaceClash` or `interfaceMissing` is about.
+    /// The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about.
     pub interface: Option<String>,
-    /// The module that was first, for `interfaceClash`.
+    /// The module that runs, for `interfaceClash`.
     pub other_module: Option<String>,
     /// Only of a plugin that runs, and another number each time that it starts. A web UI that was
     /// opened for an earlier run is not for this one.
@@ -150,10 +150,12 @@ pub enum StopReason {
     /// its maker having been able to try it.
     Untested,
     NotInstalled,
-    /// A module that was installed before it has another idea of an interface that both have.
+    /// A module that runs has another idea of an interface that both have.
     InterfaceClash,
     /// No module that can run has an interface that it requires.
     InterfaceMissing,
+    /// It requires an interface of the app that this version doesn't have.
+    AppTooOld,
 }
 
 /// What the user can switch of a module.
@@ -216,6 +218,8 @@ struct State {
     windows: Vec<ModuleWindow>,
     /// What keeps a plugin that is loaded from running, by module id.
     obstacles: HashMap<String, Obstacle>,
+    /// The interfaces of the plugins that can run.
+    described: HashMap<InterfaceId, Arc<Description>>,
     /// By instance id: see [`Loaded::instance_id`].
     instances: HashMap<String, Instance>,
     published: HashMap<String, ModuleState>,
@@ -568,35 +572,33 @@ impl ModuleLifecycle {
 
     /// Finds out which plugins can run together, and which interfaces that gives the modules.
     fn update_offers(&self, state: &mut State) {
-        let mut plugins = Vec::new();
         // Only plugins of one maker can bring the same interface.
-        let mut busy_makers = HashSet::new();
-        for package in state.order.iter().filter_map(|it| state.package(it)) {
-            match state.loads.get(package.id.as_str()) {
-                Some(Load::Ready(loaded)) => plugins.push(LoadedPlugin {
-                    module_id: package.id.as_str(),
+        let busy_makers: HashSet<_> = state
+            .order
+            .iter()
+            .filter(|it| matches!(state.loads.get(it.as_str()), Some(Load::Busy(_))))
+            .filter_map(|it| Some(state.package(it)?.id.maker()))
+            .collect();
+        let plugins: Vec<_> = state
+            .order
+            .iter()
+            .filter_map(|it| match state.loads.get(it.as_str()) {
+                Some(Load::Ready(loaded)) => Some(LoadedPlugin {
+                    module_id: it,
                     brings: &loaded.brings,
                     requires: &loaded.requires,
-                    waits_for_earlier: !loaded.brings.is_empty()
-                        && busy_makers.contains(package.id.maker()),
-                    has_instance: state.instances.values().any(|instance| {
-                        instance.module_id == package.id.as_str()
-                            && !matches!(instance.status, InstanceStatus::Stopped(_))
-                    }),
+                    waits_for_its_maker: !loaded.brings.is_empty()
+                        && busy_makers.contains(state.package(it)?.id.maker()),
                 }),
-                Some(Load::Busy(_)) => {
-                    busy_makers.insert(package.id.maker());
-                }
-                Some(Load::Failed(_)) | None => {}
-            }
-        }
-        let offers = Offers::settle(
-            &plugins,
-            // One with the name of the app that it doesn't have isn't waited for: no plugin can
-            // bring that, and the module runs without it.
-            |interface| interface.is_of_the_app() || self.parts.modules.app_has(interface),
-            busy_makers.is_empty(),
-        );
+                _ => None,
+            })
+            .collect();
+        let app_has = |interface: &InterfaceId| self.parts.modules.app_has(interface);
+        let offers = if busy_makers.is_empty() {
+            Offers::settle(&plugins, app_has)
+        } else {
+            Offers::settle_for_now(&plugins, app_has, &state.described)
+        };
         let mut obstacles = offers.obstacles;
         for (module_id, obstacle) in &mut obstacles {
             let before = state.obstacles.get(module_id);
@@ -611,10 +613,10 @@ impl ModuleLifecycle {
                         other_module,
                         problem,
                     } => {
-                        tracing::warn!(module = module_id, %interface, other_module, problem, "two modules have another idea of an interface, so the last one that was installed doesn't run");
+                        tracing::warn!(module = module_id, %interface, other_module, problem, "two modules have another idea of an interface, so only one of them runs");
                     }
                     Obstacle::Missing { interface } => {
-                        tracing::warn!(module = module_id, %interface, "a module requires an interface that no module that runs has");
+                        tracing::warn!(module = module_id, %interface, "a module requires an interface that nothing that runs has");
                     }
                     Obstacle::Undecided => {}
                 }
@@ -622,7 +624,8 @@ impl ModuleLifecycle {
         }
         self.parts
             .modules
-            .set_described(offers.interfaces.into_values());
+            .set_described(offers.interfaces.values().cloned());
+        state.described = offers.interfaces;
         state.obstacles = obstacles;
     }
 
@@ -862,9 +865,10 @@ impl ModuleLifecycle {
                     ..
                 }),
             ) => (Some(interface.to_string()), Some(other_module.clone())),
-            (Some(StopReason::InterfaceMissing), Some(Obstacle::Missing { interface })) => {
-                (Some(interface.to_string()), None)
-            }
+            (
+                Some(StopReason::InterfaceMissing | StopReason::AppTooOld),
+                Some(Obstacle::Missing { interface }),
+            ) => (Some(interface.to_string()), None),
             _ => (None, None),
         };
         let is_missing = stop_reason == Some(StopReason::NotInstalled);
@@ -901,6 +905,9 @@ impl ModuleLifecycle {
         }
         match state.obstacles.get(module_id) {
             Some(Obstacle::Clash { .. }) => return stopped(StopReason::InterfaceClash),
+            Some(Obstacle::Missing { interface }) if interface.is_of_the_app() => {
+                return stopped(StopReason::AppTooOld);
+            }
             Some(Obstacle::Missing { .. }) => return stopped(StopReason::InterfaceMissing),
             Some(Obstacle::Undecided) | None => {}
         }

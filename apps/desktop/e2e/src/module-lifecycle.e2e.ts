@@ -417,7 +417,7 @@ describe('the modules in the app', () => {
 			);
 
 			assert.deepEqual(await waitUntil('the placeholder', placeholder), [
-				`This module needs a module that offers ${PLAYLIST_INTERFACE}, and none is on. It starts by itself once there is one.`
+				`This module needs a module that offers ${PLAYLIST_INTERFACE}. There is none now that can run. This module starts by itself once there is one.`
 			]);
 			assert.deepEqual(await places(), before);
 
@@ -436,8 +436,18 @@ describe('the modules in the app', () => {
 			);
 
 			assert.deepEqual(await waitUntil('the placeholder', placeholder), [
-				`This module can't run next to com.example.playlist, which was installed first: they have different versions of ${PLAYLIST_INTERFACE}.`
+				`This module can't run next to com.example.playlist: they have different versions of ${PLAYLIST_INTERFACE}.`
 			]);
+			assert.deepEqual(await places(), before);
+
+			await load(
+				'needs-a-newer-app.slplugin',
+				packModule(JINGLES, { 'index.js': script }, ['streamline:deck@2'])
+			);
+
+			const newerApp =
+				"This module needs a newer version of Streamline: this one doesn't have streamline:deck@2.";
+			await waitUntil('the other text', async () => (await placeholder())?.[0] === newerApp);
 			assert.deepEqual(await places(), before);
 		}
 	);

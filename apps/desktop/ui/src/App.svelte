@@ -7,6 +7,7 @@
 		commands,
 		type AudioHost,
 		type ModuleInstance,
+		type ModuleSwitch,
 		type OpenDialog,
 		type OpenToast
 	} from './lib/bindings';
@@ -20,7 +21,7 @@
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
 	import { LocalOutputWindows } from './modules/local-output-windows.svelte';
 	import LibraryWindow, { LIBRARY_MODULE_ID } from './modules/LibraryWindow.svelte';
-	import ModuleFrame from './modules/ModuleFrame.svelte';
+	import ModuleWindow from './modules/ModuleWindow.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
 	import type { WindowSetting } from './windows/window-settings';
@@ -53,6 +54,17 @@
 	const checkAllMediaAtStart = $derived(
 		store.state('host', 'streamline:settings@1')?.['library.checkAllMediaAtStart'] === true
 	);
+
+	const moduleSwitches = $derived(
+		store.state('host', 'streamline:modules@1')?.modules as Record<string, ModuleSwitch> | undefined
+	);
+
+	/** No window shows before the host said what is off, or some would come and go at the start. */
+	function isShown({ moduleId }: ModuleInstance) {
+		if (!moduleSwitches) return false;
+		const moduleSwitch = moduleSwitches[moduleId];
+		return !moduleSwitch || (moduleSwitch.enabled && !moduleSwitch.hidden);
+	}
 
 	/**
 	 * The first two settings of the Library are shared by all its windows, and the app keeps them.
@@ -108,7 +120,7 @@
 			data-testid="background-logo"
 			class="pointer-events-none absolute top-1/2 left-1/2 -z-10 size-[50cqmin] -translate-x-1/2 -translate-y-1/2 opacity-10 brightness-0 invert"
 		/>
-		<WindowManager bind:this={windowManager} {snapWindows} {windowSettings}>
+		<WindowManager bind:this={windowManager} {isShown} {snapWindows} {windowSettings}>
 			{#snippet content(moduleWindow, inFocus, showToast, saves)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders {encodersState} {showToast} />
@@ -119,7 +131,12 @@
 				{:else if moduleWindow.moduleId === LIBRARY_MODULE_ID}
 					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} {showToast} />
 				{:else}
-					<ModuleFrame moduleId={moduleWindow.moduleId} resizable />
+					<ModuleWindow
+						windowId={moduleWindow.id}
+						moduleId={moduleWindow.moduleId}
+						{store}
+						resizable
+					/>
 				{/if}
 			{/snippet}
 		</WindowManager>

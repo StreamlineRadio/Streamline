@@ -4,8 +4,15 @@
 	import { isPageMessage } from '../module-page/page-message';
 	import { m } from '../paraglide/messages.js';
 
-	/** `resizable` is for a window that the user resizes by its edges, in the page of the app. */
-	let { moduleId, resizable = false }: { moduleId: string; resizable?: boolean } = $props();
+	/**
+	 * Until the module runs there is no page to open, which looks the same as a page that loads.
+	 * `resizable` is for a window that the user resizes by its edges, in the page of the app.
+	 */
+	let {
+		moduleId,
+		isRunning = true,
+		resizable = false
+	}: { moduleId: string; isRunning?: boolean; resizable?: boolean } = $props();
 
 	const pageUrl = $derived(`${convertFileSrc(moduleId, 'streamline-module')}/`);
 	let frame = $state<HTMLIFrameElement>();
@@ -46,7 +53,7 @@
 	onpointercancelcapture={() => (pointerIsDown = false)}
 />
 
-{#if hasOwnPage}
+{#if isRunning && hasOwnPage}
 	<!-- While the pointer is down in the app, the user drags a window, which may go over this one. -->
 	<iframe
 		bind:this={frame}

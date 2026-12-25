@@ -37,6 +37,8 @@ pub const DECK_MODULE_ID: &str = "streamline.deck";
 
 /// The module whose windows are libraries.
 pub const LIBRARY_MODULE_ID: &str = "streamline.library";
+pub const LOCAL_OUTPUT_MODULE_ID: &str = "streamline.local-output";
+pub const ENCODERS_MODULE_ID: &str = "streamline.encoders";
 
 /// The id a built-in module has now, for the id it had in layouts of older versions. Any other id
 /// is already current.
@@ -152,8 +154,8 @@ impl Layout {
         let places = [
             (DECK_MODULE_ID, 16.0, 16.0, 480.0, 208.0),
             (LIBRARY_MODULE_ID, 512.0, 16.0, 472.0, 608.0),
-            ("streamline.local-output", 16.0, 240.0, 480.0, 168.0),
-            ("streamline.encoders", 16.0, 424.0, 480.0, 200.0),
+            (LOCAL_OUTPUT_MODULE_ID, 16.0, 240.0, 480.0, 168.0),
+            (ENCODERS_MODULE_ID, 16.0, 424.0, 480.0, 200.0),
         ];
         Layout {
             id: new_id(),

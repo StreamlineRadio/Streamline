@@ -937,6 +937,125 @@ fn logic_can_send_no_more_than_a_ui() {
     assert_eq!(host.pass("a", &["b"], "goes on"), Ok(json!("goes on")));
 }
 
+// Commands to the app
+
+impl Host {
+    /// Has the app do the commands of the relay for instances that aren't a module. What it gets is
+    /// in the list.
+    fn relay_of_the_app(
+        &self,
+        answer: impl Fn(&str, &Value) -> Result<Value, CommandError> + Send + Sync + 'static,
+    ) -> Arc<Mutex<Vec<(String, String, Value)>>> {
+        let sent: Arc<Mutex<Vec<_>>> = Arc::default();
+        self.modules.do_commands_of(RELAY, {
+            let sent = Arc::clone(&sent);
+            move |instance_id, command, arguments| {
+                let answer = answer(instance_id, &arguments);
+                let command = (instance_id.to_owned(), command.to_owned(), arguments);
+                sent.lock().unwrap().push(command);
+                Box::pin(async move { answer })
+            }
+        });
+        sent
+    }
+}
+
+fn in_capitals(_: &str, arguments: &Value) -> Result<Value, CommandError> {
+    let text = arguments["text"].as_str().unwrap_or_default();
+    Ok(json!(text.to_uppercase()))
+}
+
+#[test]
+fn an_instance_of_the_app_gets_the_commands_of_uis_and_logic_by_the_names_of_the_arguments() {
+    let host = Host::new();
+    host.start(&["a"], &host.peer(&[]));
+    let sent = host.relay_of_the_app(in_capitals);
+
+    let from_ui = json!({"route": ["b"], "text": "hi"});
+    let to_ui = within_time(host.modules.send("a", "app", RELAY, "pass", &from_ui));
+    let to_logic = host.pass("a", &["app", "c"], "ho");
+    let newest = within_time(host.modules.send("a", "app", RELAY, "newest", &Value::Null));
+
+    assert_eq!(to_ui, Ok(json!("HI")));
+    assert_eq!(to_logic, Ok(json!("HO")));
+    assert_eq!(newest, Ok(json!("")));
+    let from_logic = json!({"route": ["c"], "text": "ho"});
+    let pass = |arguments| ("app".to_owned(), "pass".to_owned(), arguments);
+    assert_eq!(
+        *sent.lock().unwrap(),
+        [
+            pass(from_ui),
+            pass(from_logic),
+            ("app".to_owned(), "newest".to_owned(), json!({}))
+        ]
+    );
+}
+
+#[test]
+fn a_command_to_the_app_runs_when_it_is_sent_also_when_nobody_waits() {
+    let host = Host::new();
+    host.start(&["a"], &host.peer(&[]));
+    let sent = host.relay_of_the_app(in_capitals);
+
+    let payload = json!({"route": [], "text": "hi"});
+    drop(host.modules.send("a", "app", RELAY, "pass", &payload));
+
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn the_app_gets_no_command_that_the_sender_may_not_send_or_that_is_for_a_module() {
+    let host = Host::new();
+    host.start(&["a", "b"], &host.peer(&[]));
+    let stranger = manifest_with(&format!("implements = [\"{RELAY}\"]\n"));
+    let stranger = host.load(relay_with_result("string", "(error $name)"), &stranger);
+    host.start(&["stranger"], &stranger.unwrap());
+    let sent = host.relay_of_the_app(in_capitals);
+    let payload = json!({"route": [], "text": "hi"});
+    let send = |sender, target, command| {
+        within_time(host.modules.send(sender, target, RELAY, command, &payload))
+    };
+
+    assert_eq!(send("stranger", "app", "pass"), Err(CommandError::Denied));
+    assert_eq!(send("a", "app", "other"), Err(CommandError::UnknownCommand));
+    assert_eq!(
+        send("nobody", "app", "pass"),
+        Err(CommandError::Unavailable)
+    );
+    assert_eq!(send("a", "b", "pass"), Ok(json!("hi")));
+    assert_eq!(host.pass("a", &["b"], "hi"), Ok(json!("hi")));
+
+    assert_eq!(*sent.lock().unwrap(), []);
+}
+
+#[test]
+fn a_refusal_of_the_app_reaches_the_ui_and_the_logic() {
+    let host = Host::new();
+    host.start(&["a"], &host.peer(&[]));
+    host.relay_of_the_app(|instance_id, _| match instance_id {
+        "full" => Err(CommandError::Failed {
+            reason: "playing".to_owned(),
+        }),
+        "odd" => Ok(json!(1)),
+        _ => Err(CommandError::Unavailable),
+    });
+    let payload = json!({"route": [], "text": ""});
+    let from_ui = |target| within_time(host.modules.send("a", target, RELAY, "pass", &payload));
+
+    assert_eq!(from_ui("full"), failed("playing"));
+    assert_eq!(host.pass("a", &["full"], ""), failed("playing"));
+    assert_eq!(from_ui("gone"), Err(CommandError::Unavailable));
+    assert_eq!(
+        host.pass("a", &["gone"], ""),
+        Err(CommandError::Unavailable)
+    );
+    assert_eq!(host.pass("a", &["odd"], ""), Err(CommandError::Unsupported));
+    assert_eq!(
+        host.pass("a", &["grow", "full"], ""),
+        Err(CommandError::TooLarge)
+    );
+}
+
 // Loading
 
 /// The peer as if it was made for version 1.0.0 of the relay, which had no `newest`.

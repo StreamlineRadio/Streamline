@@ -108,6 +108,8 @@
 		{inFocus}
 		onplay={() => warnIfRefused(commands.deckPlay(deckId))}
 		onpause={() => warnIfRefused(commands.deckPause(deckId))}
+		onstop={() => warnIfRefused(commands.deckStop(deckId))}
+		oneject={() => warnIfRefused(commands.deckEject(deckId))}
 		onseek={seek}
 		onvolume={(volume) => warnIfRefused(commands.deckSetVolume(deckId, volume))}
 		onfadeout={() => warnIfRefused(commands.deckFadeOut(deckId, FADE_OUT_MS))}

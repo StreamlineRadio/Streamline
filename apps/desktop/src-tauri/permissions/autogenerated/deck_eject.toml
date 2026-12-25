@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-deck-eject"
+description = "Enables the deck_eject command without any pre-configured scope."
+commands.allow = ["deck_eject"]
+
+[[permission]]
+identifier = "deny-deck-eject"
+description = "Denies the deck_eject command without any pre-configured scope."
+commands.deny = ["deck_eject"]

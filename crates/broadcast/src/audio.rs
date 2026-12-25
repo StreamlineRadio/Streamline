@@ -22,7 +22,7 @@ use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
 use streamline_audio::levels::{LevelEntry, LevelWriter};
 use streamline_audio::master::{MasterHandle, add_master_bus};
-use streamline_audio::meters::{meter_instance, meter_publisher};
+use streamline_audio::meters::{level_publisher, meter_instance, meter_publisher};
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::playhead::playhead_publisher;
 use streamline_audio::sink::{OutputSink, OutputVolume, SinkError};
@@ -100,7 +100,7 @@ struct Parts {
     _fan_out: FanOut,
     master: MasterHandle,
     players: Vec<EnginePlayer>,
-    positions: Positions,
+    publishers: PlayerPublishers,
     taps: Vec<(u64, TapHandle)>,
 }
 
@@ -109,7 +109,7 @@ struct Parts {
 pub struct EnginePlayer {
     /// The stable id of its node, which names its meter in `streamline:meters@1`.
     node: u32,
-    /// Its position goes out under this instance of `streamline:deck@1`.
+    /// Its position and level go out under this instance of `streamline:deck@1`.
     instance: String,
     player: Arc<PlayerHandle>,
 }
@@ -121,10 +121,10 @@ impl EnginePlayer {
     }
 }
 
-type PositionPublisher = Box<dyn FnMut(&[LevelEntry]) + Send>;
-/// What publishes the position of each player, by its node. Only the fan-out thread and
+type PlayerPublisher = Box<dyn FnMut(&[LevelEntry]) + Send>;
+/// What publishes the position and the level of each player, by its node. Only the fan-out thread and
 /// `set_players` take the lock: no real-time thread does.
-type Positions = Arc<Mutex<Vec<(u32, PositionPublisher)>>>;
+type PlayerPublishers = Arc<Mutex<Vec<(u32, PlayerPublisher)>>>;
 
 /// Why the engine didn't start: the toast that tells the user, and the error for the log. A
 /// device that doesn't open is not one: the engine runs on the timer without it.
@@ -360,8 +360,8 @@ impl AudioEngine {
     ) -> Result<(Self, Option<HostFallback>), StartFailure> {
         let master = MasterHandle::default();
         let clock = ClockState::new();
-        let positions = Positions::default();
-        let (fan_out, levels) = start_fan_out(store, &positions)?;
+        let publishers = PlayerPublishers::default();
+        let (fan_out, levels) = start_fan_out(store, &publishers)?;
         let mut engine = Engine::start_without_output_ring(
             graph(&master, &[], &[]),
             backend.clock(Arc::clone(&clock)),
@@ -414,15 +414,15 @@ impl AudioEngine {
                 _fan_out: fan_out,
                 master,
                 players: Vec::new(),
-                positions,
+                publishers,
                 taps: Vec::new(),
             })),
         };
         Ok((audio_engine, host_fallback))
     }
 
-    /// A player to give to `set_players`, which publishes its position under `instance`. Its node
-    /// number is never used again, so a new player never shows an old one's meter.
+    /// A player to give to `set_players`, which publishes its position and level under `instance`.
+    /// Its node number is never used again, so a new player never shows an old one's meter.
     pub fn new_player(
         &self,
         instance: impl Into<String>,
@@ -453,24 +453,33 @@ impl AudioEngine {
         while !leaving.iter().all(|left| left.player.is_closed()) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
-        let mut positions = lock_positions(&parts.positions);
-        positions.retain(|(node, _)| players.iter().any(|kept| kept.node == *node));
+        let mut publishers = lock_publishers(&parts.publishers);
+        publishers.retain(|(node, _)| players.iter().any(|kept| kept.node == *node));
         for added in &players {
             if !parts.players.iter().any(|player| player.node == added.node) {
-                positions.push((added.node, self.position_publisher(added)));
+                publishers.push((added.node, self.player_publisher(added)));
             }
         }
-        drop(positions);
+        drop(publishers);
         parts.players = players;
         parts.send_graph();
     }
 
-    fn position_publisher(&self, player: &EnginePlayer) -> PositionPublisher {
-        Box::new(playhead_publisher(
+    fn player_publisher(&self, player: &EnginePlayer) -> PlayerPublisher {
+        let mut position = playhead_publisher(
             Arc::clone(&self.store),
             player.instance.clone(),
             player.player.playhead(Arc::clone(&self.clock)),
-        ))
+        );
+        let mut level = level_publisher(
+            Arc::clone(&self.store),
+            player.instance.clone(),
+            player.node,
+        );
+        Box::new(move |entries| {
+            position(entries);
+            level(entries);
+        })
     }
 
     /// Reopens the output on the picked device when it is a device of `host`, and on the
@@ -808,18 +817,21 @@ impl Parts {
     }
 }
 
-fn lock_positions(positions: &Positions) -> MutexGuard<'_, Vec<(u32, PositionPublisher)>> {
-    positions.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock_publishers(publishers: &PlayerPublishers) -> MutexGuard<'_, Vec<(u32, PlayerPublisher)>> {
+    publishers.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Publishes the meters, and the position of every player in `positions`, 30 times a second.
-fn start_fan_out(store: &Arc<Store>, positions: &Positions) -> io::Result<(FanOut, LevelWriter)> {
+/// Publishes the meters, and the position and level of every player, 30 times a second.
+fn start_fan_out(
+    store: &Arc<Store>,
+    publishers: &PlayerPublishers,
+) -> io::Result<(FanOut, LevelWriter)> {
     let mut meters = meter_publisher(Arc::clone(store));
-    let positions = Arc::clone(positions);
+    let publishers = Arc::clone(publishers);
     FanOut::start(move |entries| {
         meters(entries);
-        for (_, publish_position) in lock_positions(&positions).iter_mut() {
-            publish_position(entries);
+        for (_, publish) in lock_publishers(&publishers).iter_mut() {
+            publish(entries);
         }
     })
 }
@@ -2032,8 +2044,8 @@ mod tests {
     /// An engine like the null backend's, on a clock that stalls while `stall` is asked for.
     fn stallable_engine(host: &Host, stall: &Arc<Stall>) -> RunningEngine {
         let master = MasterHandle::default();
-        let positions = Positions::default();
-        let (fan_out, levels) = start_fan_out(&host.store, &positions).unwrap();
+        let publishers = PlayerPublishers::default();
+        let (fan_out, levels) = start_fan_out(&host.store, &publishers).unwrap();
         let clock = StallableClock {
             timer: TimerClock::new(),
             stall: Arc::clone(stall),
@@ -2062,7 +2074,7 @@ mod tests {
                 _fan_out: fan_out,
                 master,
                 players: Vec::new(),
-                positions,
+                publishers,
                 taps: Vec::new(),
             })),
         }))
@@ -2247,7 +2259,9 @@ mod tests {
     fn register_positions(host: &Host) {
         host.store.register_interface(
             DECK_INTERFACE,
-            InterfaceSchema::new().live_field("position", FieldType::Number),
+            InterfaceSchema::new()
+                .live_field("position", FieldType::Number)
+                .live_field("level", FieldType::Json),
         );
     }
 

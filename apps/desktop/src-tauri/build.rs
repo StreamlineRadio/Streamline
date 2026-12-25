@@ -14,6 +14,8 @@ const APP_COMMANDS: &[&str] = &[
     "deck_load_file",
     "deck_play",
     "deck_pause",
+    "deck_stop",
+    "deck_eject",
     "deck_seek",
     "deck_set_volume",
     "deck_fade_out",

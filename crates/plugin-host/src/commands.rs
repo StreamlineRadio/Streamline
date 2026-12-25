@@ -4,12 +4,16 @@
 //! target takes, and only then puts the command in the queue of the target. The target does
 //! what is in there one at a time, in the order in which it came. Nobody holds a thread while it
 //! waits: a sender gets a future, and a module that waits for another one lets the others go on.
+//!
+//! The app has instances of its own too, such as the decks. A command for one of those goes to the
+//! [`AppCommands`] of the interface, in JSON both ways.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use specta::Type;
 use streamline_plugin_api::{InterfaceId, InterfaceSchema};
 use wasmtime::StoreContextMut;
@@ -134,8 +138,24 @@ pub(crate) struct Command {
 /// Those of a module, by the names of the interface and the command.
 pub(crate) type Commands = HashMap<(String, String), Arc<Command>>;
 
-/// What is known of a command once it may be sent.
-struct Target {
+/// Does the commands of an interface for the instances that the app has itself: those that aren't a
+/// module, so nothing is known here of which there are. It gets the id of the instance, the name of
+/// the command and an object with the arguments. For an instance that isn't there it answers
+/// [`CommandError::Unavailable`].
+///
+/// It must not wait. The command has started when this returns, so commands run in the order in
+/// which they were sent, also when nobody waits for the answer.
+pub type AppCommands = dyn Fn(&str, &str, Value) -> AppAnswer + Send + Sync;
+
+pub type AppAnswer = Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send>>;
+
+/// Who gets a command once it may be sent.
+enum Target {
+    Module(ModuleTarget),
+    App(Arc<AppCommands>),
+}
+
+struct ModuleTarget {
     number: u64,
     command: Arc<Command>,
 }
@@ -160,12 +180,26 @@ impl Modules {
             .map(|sender| Arc::clone(&sender.contract))
             .ok_or(CommandError::Unavailable);
         let sent = sender.and_then(|contract| {
-            let target = self.target(sender_id, &contract, target_id, interface, command)?;
-            let arguments = target.command.signature.read(payload)?;
-            Ok((self.call(target_id, &target, arguments)?, target.command))
+            match self.target(sender_id, &contract, target_id, interface, command)? {
+                Target::Module(target) => {
+                    let arguments = target.command.signature.read(payload)?;
+                    let answer = self.call(target_id, &target, arguments)?;
+                    Ok(Sent::Module(answer, target.command))
+                }
+                Target::App(commands) => {
+                    let arguments = match payload {
+                        Value::Null => Value::Object(Map::new()),
+                        given => given.clone(),
+                    };
+                    Ok(Sent::App(commands(target_id, command, arguments)))
+                }
+            }
         });
         async move {
-            let (answer, command) = sent?;
+            let (answer, command) = match sent? {
+                Sent::Module(answer, command) => (answer, command),
+                Sent::App(answer) => return answer.await,
+            };
             match checked(answer.await?, &command.signature)? {
                 Val::Result(Ok(result)) => {
                     Ok(result.map_or(Value::Null, |result| payload::to_json(&result)))
@@ -184,12 +218,22 @@ impl Modules {
         interface: &str,
         command: &str,
         signature: &Signature,
-        arguments: &[Val],
+        all_arguments: &[Val],
     ) -> Result<Val, CommandError> {
-        let Some((Val::String(target_id), arguments)) = arguments.split_first() else {
+        let Some((Val::String(target_id), arguments)) = all_arguments.split_first() else {
             return Err(CommandError::Unsupported);
         };
-        let target = self.target(&sender.id, contract, target_id, interface, command)?;
+        let target = match self.target(&sender.id, contract, target_id, interface, command)? {
+            Target::Module(target) => target,
+            Target::App(commands) => {
+                between_modules(signature.check_arguments(all_arguments))?;
+                let arguments = signature.arguments_for_the_target(all_arguments);
+                let answer = commands(target_id, command, arguments).await?;
+                return signature
+                    .read_result(&answer)
+                    .map_err(|_| CommandError::Unsupported);
+            }
+        };
         // The sender knows the command by its own types. In those of the target the same value can
         // take much more memory.
         between_modules(target.command.signature.check_arguments(arguments))?;
@@ -217,23 +261,27 @@ impl Modules {
             return Err(CommandError::Denied);
         }
         let running = self.running();
-        let target = running.get(target_id).ok_or(CommandError::Unavailable)?;
+        let Some(target) = running.get(target_id) else {
+            drop(running);
+            let commands = self.app_commands(interface);
+            return commands.map(Target::App).ok_or(CommandError::Unavailable);
+        };
         let name = (interface.to_owned(), command.to_owned());
         let command = target
             .commands
             .get(&name)
             .ok_or(CommandError::Unsupported)?;
-        Ok(Target {
+        Ok(Target::Module(ModuleTarget {
             number: target.instance.key.number,
             command: Arc::clone(command),
-        })
+        }))
     }
 
     /// Puts a command in the queue of its target, which has to be the instance that was found.
     fn call(
         &self,
         target_id: &str,
-        target: &Target,
+        target: &ModuleTarget,
         arguments: Vec<Val>,
     ) -> Result<impl Future<Output = Result<Option<Val>, CallError>> + Send + use<>, CommandError>
     {
@@ -248,6 +296,12 @@ impl Modules {
         } = &*target.command;
         Ok(instance.call_checked(export, function, arguments))
     }
+}
+
+/// A command that is on its way, and whom to wait for.
+enum Sent<Answer> {
+    Module(Answer, Arc<Command>),
+    App(AppAnswer),
 }
 
 /// The result of a command, when it is what the one that gets it expects and not too large. A

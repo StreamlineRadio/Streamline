@@ -9,12 +9,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use serde_json::Map;
+use serde_json::{Map, Value};
 use streamline_core::store::{QUEUE_CAPACITY, Store, Subscription, SubscriptionHandle};
 use streamline_plugin_api::{Access, InterfaceId, InterfaceSchema, Manifest};
 use wasmtime::component::Linker;
 
-use crate::commands::{self, CommandError, Commands, Waits};
+use crate::commands::{self, AppAnswer, AppCommands, CommandError, Commands, Waits};
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_state;
 use crate::payload::TypeReader;
@@ -25,6 +25,8 @@ pub struct Modules {
     /// Those that modules may implement and require. The app has other state in the store, and
     /// no module gets to that by naming it.
     interfaces: HashMap<InterfaceId, InterfaceSchema>,
+    /// What the app does itself, by the name of the interface.
+    app_commands: Mutex<HashMap<String, Arc<AppCommands>>>,
     /// The instances by their id.
     running: Mutex<HashMap<String, Running>>,
     /// The subscriptions of UIs. Locked after `running` and before the store.
@@ -80,10 +82,25 @@ impl Modules {
         Modules {
             store,
             interfaces,
+            app_commands: Mutex::default(),
             running: Mutex::default(),
             uis: Mutex::default(),
             waits: Waits::default(),
         }
+    }
+
+    /// Has the app do the commands of an interface for every instance that isn't a module that runs.
+    /// See [`AppCommands`]. The app shows the state of its instances in the store itself.
+    pub fn do_commands_of(
+        &self,
+        interface: &str,
+        commands: impl Fn(&str, &str, Value) -> AppAnswer + Send + Sync + 'static,
+    ) {
+        lock(&self.app_commands).insert(interface.to_owned(), Arc::new(commands));
+    }
+
+    pub(crate) fn app_commands(&self, interface: &str) -> Option<Arc<AppCommands>> {
+        lock(&self.app_commands).get(interface).cloned()
     }
 
     /// Loads the logic of a module and connects it to the others, as far as its manifest goes.

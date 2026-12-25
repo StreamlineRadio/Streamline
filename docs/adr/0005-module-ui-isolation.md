@@ -1,6 +1,6 @@
 # ADR 0005: how the web UI of a module is isolated (UIH-01)
 
-- Status: accepted. The Windows and macOS findings are from source and docs, not measured (see Not measured)
+- Status: accepted. The Windows and macOS findings are from source and docs, except for drags, which #833 measured (see Not measured)
 - Date: 2026-12-24
 - Issue: #298 (UIH-01)
 - Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #302 (dragging songs), #361 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
@@ -150,10 +150,10 @@ The limits above don't help here, because they are about files. What could help 
 `module-ui.e2e.ts` runs a hostile module in the real app on Linux, docked and popped out. We can't run that on Windows and macOS yet. Check these on a real machine before modules of others can be installed there:
 
 - WebView2: a call through `__TAURI_INTERNALS__` in the frame is refused, also when Tauri falls back to `postMessage`.
-- WebView2: messages from a frame, with and without files, don't reach the listeners of the app.
+- WebView2: messages from a frame without files don't reach the listeners of the app. With a file they don't (#833).
 - WebView2: `preconnect` and `dns-prefetch`. I found no switch for them.
 - WebView2: WebRTC. Our policy doesn't stop it. WebKitGTK here has no WebRTC. Chrome 152 has a [`Connection-Allowlist`](https://developer.chrome.com/blog/connection-allowlist-announcement) header that blocks WebRTC by default, so try that first.
-- WebView2: whether a frame can take the focus from a text field of the app, and what a file or a link does that is dropped on a frame.
-- WebView2 and WKWebView: a link from a module that is dropped on the app, and on the module itself.
+- WebView2: whether a frame can take the focus from a text field of the app, and what a link does that is dropped on a frame. A module gets the contents of a file that is dropped on it, and not the path (#833).
+- WebView2 and WKWebView: a web link from a module that is dropped on the app, and on the module itself. An address that a module puts in a drag does nothing when it is dropped on the app (#833).
 - WebView2 and WKWebView: what a flood does there.
 - WKWebView: all of it. Start with the sandbox and the policy on a custom protocol, then `preconnect` and `dns-prefetch`.

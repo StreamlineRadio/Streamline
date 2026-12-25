@@ -10,25 +10,13 @@ use std::sync::Arc;
 
 use gtk::glib;
 use gtk::prelude::*;
-use tauri::{DragDropEvent, Manager, PhysicalPosition, Runtime, WebviewWindow};
+use tauri::{DragDropEvent, PhysicalPosition};
 use webkit2gtk::WebView;
 
 use super::DroppedFiles;
-use crate::lifecycle::MAIN_WINDOW;
-
-/// Takes the files that another program drags over `window` and drops on it. Only those on the
-/// main window are handed over, see `file_drop`. In another window they are only kept from its
-/// page.
-pub fn take_file_drags<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
-    let dropped_files =
-        (window.label() == MAIN_WINDOW).then(|| Arc::clone(&window.state::<Arc<DroppedFiles>>()));
-    window.with_webview(move |platform_webview| {
-        connect(&platform_webview.inner(), dropped_files);
-    })
-}
 
 /// These run before the handlers of WebKit, so a drop that is taken here never gets to the page.
-fn connect(webview: &WebView, dropped_files: Option<Arc<DroppedFiles>>) {
+pub(super) fn connect(webview: &WebView, dropped_files: Option<Arc<DroppedFiles>>) {
     let drag = Rc::new(RefCell::new(Drag::default()));
     let tell = Rc::new(move |event: Option<DragDropEvent>| {
         if let (Some(event), Some(dropped_files)) = (event, &dropped_files) {

@@ -363,8 +363,6 @@ fn main() {
         .manage(paths)
         .on_window_event(|window, event| {
             state::on_window_event(window, event);
-            #[cfg(target_os = "macos")]
-            file_drop::on_window_event(window, event);
         })
         .setup(move |app| {
             #[cfg(debug_assertions)]

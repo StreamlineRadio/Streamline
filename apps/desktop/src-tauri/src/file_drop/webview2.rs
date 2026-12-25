@@ -131,7 +131,9 @@ mod host {
     }
 
     /// The paths of the `File` objects that came with the message. The page can't make them up:
-    /// WebView2 knows them from the drop, and a `File` that the page made has none.
+    /// WebView2 knows them from the drop, and a `File` that the page made has none. Neither can a
+    /// module hand one over by dragging: WebView2 marks a drag that a page starts, and gives no
+    /// page the files in it.
     #[allow(unsafe_code)]
     fn paths(args: &ICoreWebView2WebMessageReceivedEventArgs) -> Result<Vec<PathBuf>> {
         let args: ICoreWebView2WebMessageReceivedEventArgs2 = args.cast()?;

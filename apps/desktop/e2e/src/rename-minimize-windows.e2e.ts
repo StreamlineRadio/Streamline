@@ -169,6 +169,21 @@ describe('renaming and minimizing module windows in the app', () => {
 		assert.deepEqual(await placesOf(...parts), before);
 	});
 
+	it('leaves the window where it is when the mouse selects in the field and goes past the edge', async () => {
+		const before = await windowPlaces('deck', 'library');
+		await app.ui.press(KEYS.enter);
+		await waitUntil('the field', () => hasFocus(inWindow('deck', NAME_FIELD)));
+		const [{ x, y, width, height }] = await placesOf(inWindow('deck', NAME_FIELD));
+
+		for (const from of [x + 2, x + width / 2]) {
+			await app.ui.drag({ x: from, y: y + height / 2 }, { x: 2, y: y + height / 2 });
+			assert.deepEqual(await windowPlaces('deck', 'library'), before);
+			assert.equal(await hasFocus(inWindow('deck', NAME_FIELD)), true);
+		}
+		await app.ui.press(KEYS.escape);
+		await waitUntil('the focus on the title', () => hasFocus(inWindow('deck', TITLE)));
+	});
+
 	it('opens the field with a double click too, and Escape keeps the name', async () => {
 		await app.ui.doubleClick(await middleOf(inWindow('deck', TITLE)));
 		await waitUntil('the field', () => hasFocus(inWindow('deck', NAME_FIELD)));

@@ -234,6 +234,62 @@ describe('adding and closing module windows in the app', () => {
 		await waitUntil('no menu', async () => (await menuItems()).length === 0);
 	});
 
+	it('resizes no window when a press on the menu or on the question is dragged over its edge', async () => {
+		const before = await places();
+		const origin = await run<{ x: number; y: number }>(
+			`const { x, y } = document.querySelector(arguments[0]).getBoundingClientRect();
+			return { x, y };`,
+			WORKSPACE
+		);
+
+		await clickClose('deck');
+		await question('deck');
+		const dialog = await run<Place>(
+			`const { x, y, width, height } =
+				document.querySelector(arguments[0]).getBoundingClientRect();
+			return { x, y, width, height };`,
+			dialogsOf('deck')
+		);
+		const bottom = origin.y + before.deck.y + before.deck.height;
+		const inQuestion = { x: dialog.x + 20, y: dialog.y + dialog.height - 6 };
+		assert.ok(inQuestion.y > bottom, `the question ends at ${inQuestion.y}, above ${bottom}`);
+		await app.ui.drag(inQuestion, { x: inQuestion.x, y: inQuestion.y + 60 });
+		assert.deepEqual(await places(), before);
+		await app.ui.press(KEYS.escape);
+		await waitUntil('no question', async () => !(await hasFocus('[role="dialog"]')));
+
+		// Between the Deck and the Library, so the menu lies over the left edge of the Library.
+		const gap = { x: origin.x + before.library.x - 8, y: origin.y + before.library.y + 100 };
+		await run(
+			`document.querySelector(arguments[0]).dispatchEvent(new MouseEvent('contextmenu', {
+				bubbles: true, cancelable: true, clientX: arguments[1], clientY: arguments[2]
+			}));
+			return null;`,
+			WORKSPACE,
+			gap.x,
+			gap.y
+		);
+		await waitUntil('the menu', () => hasFocus('[role="menu"] button'));
+		const onEdge = { x: origin.x + before.library.x + 2, y: gap.y + 20 };
+		const pressed = await run<string | undefined>(
+			`return document.elementFromPoint(arguments[0], arguments[1]).closest('[role]')?.role;`,
+			onEdge.x,
+			onEdge.y
+		);
+		assert.equal(pressed, 'menuitem');
+		await app.ui.drag(onEdge, { x: onEdge.x - 60, y: onEdge.y });
+		assert.deepEqual(await places(), before);
+		await app.ui.press(KEYS.escape);
+		await waitUntil('no menu', async () => (await menuItems()).length === 0);
+
+		// To the other side, so the Library doesn't end up over the Deck.
+		await app.ui.drag(onEdge, { x: onEdge.x + 60, y: onEdge.y });
+		assert.ok(
+			(await places()).library.width < before.library.width,
+			'a drag there resizes the Library when no menu is over it'
+		);
+	});
+
 	it('warns in red before it closes a Deck that plays, and stops only that one', async () => {
 		const { x, y } = await run<{ x: number; y: number }>(
 			`const { x, y } = document

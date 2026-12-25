@@ -1,0 +1,54 @@
+package streamline:deck@1.0.0;
+
+/// Plays one song at a time. Every Deck window is an instance, with the id of the window. Its state
+/// and events are in `docs/plugins/interfaces.md`.
+///
+/// Only a load is refused on a deck that plays. The other commands do what the buttons of the Deck
+/// do, also on air. One that doesn't apply, such as `pause` on an empty deck, does nothing and is no
+/// error. A value out of range is `failed`.
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+
+	/// Loads a song of the library by its id. It waits at its start, and plays once it is ready
+	/// when `play` comes in the meantime. The song that is in the deck stays until then, and stays
+	/// for good when the load fails.
+	///
+	/// Gives the id of the load, which `loadId` and the events have too. It is higher than that of
+	/// every load before it in this deck. A newer load takes the place of one that isn't ready.
+	///
+	/// Fails with `playing` on a deck that plays, and with `unknownSong` when the library doesn't
+	/// have the song. When the file can't be played, the event `loadFailed` says so.
+	load: func(song: string) -> result<u64, call-error>;
+	/// Loads a song like `load`, but only in an empty deck where no other song is on its way.
+	/// Gives nothing when the deck isn't empty.
+	load-if-idle: func(song: string) -> result<option<u64>, call-error>;
+	/// Plays the song from where it is, and a song on its way once it is ready.
+	play: func() -> result<_, call-error>;
+	/// Stops where the song is.
+	pause: func() -> result<_, call-error>;
+	/// Stops and goes back to the start. The song stays in the deck.
+	stop: func() -> result<_, call-error>;
+	/// Takes the song out of the deck at once, also one that plays or is on its way.
+	eject: func() -> result<_, call-error>;
+	/// Goes to this many seconds into the song. At the end or past it, the song ends.
+	seek: func(seconds: f64) -> result<_, call-error>;
+	/// Sets the linear gain: 1 is 0 dB and 1.4125, the most there is, is +3 dB.
+	set-volume: func(volume: f64) -> result<_, call-error>;
+	/// Fades the song that plays to silence over 1 to 60,000 ms, and then takes it out.
+	fade-out: func(duration-ms: u32) -> result<_, call-error>;
+}
+
+/// The same functions, with the instance to call as their first parameter.
+interface client {
+	use streamline:host/types@1.0.0.{call-error};
+
+	load: func(instance: string, song: string) -> result<u64, call-error>;
+	load-if-idle: func(instance: string, song: string) -> result<option<u64>, call-error>;
+	play: func(instance: string) -> result<_, call-error>;
+	pause: func(instance: string) -> result<_, call-error>;
+	stop: func(instance: string) -> result<_, call-error>;
+	eject: func(instance: string) -> result<_, call-error>;
+	seek: func(instance: string, seconds: f64) -> result<_, call-error>;
+	set-volume: func(instance: string, volume: f64) -> result<_, call-error>;
+	fade-out: func(instance: string, duration-ms: u32) -> result<_, call-error>;
+}

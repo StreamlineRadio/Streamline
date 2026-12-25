@@ -1,6 +1,6 @@
 //! The contract between Streamline and its modules, the built-in ones and those of others alike:
-//! the version of the host API, the names of interfaces, and the manifest of a package. It knows
-//! no module by name.
+//! the version of the host API, the interfaces between modules, and the manifest of a package. It
+//! knows no module by name.
 //!
 //! The calls are WIT packages (ADR 0002). `wit/host.wit` has the version of the host API and holds
 //! what they share. A host function that waits, for the user, the disk, the database or another
@@ -8,6 +8,7 @@
 //! other modules go on.
 
 mod interface;
+pub mod interfaces;
 mod manifest;
 mod module_id;
 mod schema;

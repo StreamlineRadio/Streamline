@@ -15,7 +15,7 @@
 	"quit_on_air_message": "Er wordt uitgezonden. Toch afsluiten?",
 	"quit_on_air_quit": "Afsluiten",
 	"quit_on_air_cancel": "Annuleren",
-	"already_running_not_answering": "Streamline draait al, maar reageert niet. Als je het afsluit, stopt ook wat nog wordt uitgezonden.",
+	"already_running_not_answering": "Streamline draait al, maar is van hieruit niet te bereiken. Misschien werkt het nog gewoon, dus zoek eerst het venster ervan. Als je het afsluit, stopt wat wordt uitgezonden.",
 	"already_running_window_hangs": "Streamline draait al, maar het venster reageert niet. Misschien wordt er nog uitgezonden. Als je Streamline afsluit, stopt de uitzending.",
 	"already_running_end": "Afsluiten en opnieuw starten",
 	"already_running_cancel": "Annuleren",

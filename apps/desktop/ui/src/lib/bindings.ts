@@ -27,7 +27,8 @@ export const commands = {
 	 * This is also where a yes of the user is used: when `secret_use_for_server` held a yes to use the
 	 * stored password of this encoder for the server it is saved with, the password moves to that
 	 * server now. Any save that goes through uses that yes up. A save that is refused or fails keeps
-	 * it. A save that turns TLS on keeps the stored password to TLS: turning it off again asks.
+	 * it, and changes nothing. A save that turns TLS on keeps the stored password to TLS: turning it
+	 * off again asks.
 	 */
 	encoderSave: (encoder: SavedEncoder_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("encoder_save", { encoder }, options),
 	/**

@@ -40,23 +40,35 @@ pub async fn encoder_list(
 /// This is also where a yes of the user is used: when `secret_use_for_server` held a yes to use the
 /// stored password of this encoder for the server it is saved with, the password moves to that
 /// server now. Any save that goes through uses that yes up. A save that is refused or fails keeps
-/// it. A save that turns TLS on keeps the stored password to TLS: turning it off again asks.
+/// it, and changes nothing. A save that turns TLS on keeps the stored password to TLS: turning it
+/// off again asks.
 #[tauri::command]
 pub async fn encoder_save(
-    configs: State<'_, Arc<EncoderConfigs>>,
     secrets: State<'_, Arc<Secrets>>,
     encoder: SavedEncoder,
 ) -> Result<(), EncoderError> {
-    let configs = Arc::clone(&configs);
     let secrets = Arc::clone(&secrets);
-    blocking(move || {
-        let secret_ref = password_ref(&encoder.config.encoder_id);
-        let server = encoder.config.server();
-        configs.save(encoder)?;
-        secrets.move_at_save(&secret_ref, &server).map_err(failed)?;
-        Ok(())
-    })
-    .await
+    blocking(move || save(&secrets, encoder)).await
+}
+
+fn save(secrets: &Secrets, encoder: SavedEncoder) -> Result<(), EncoderError> {
+    let mut fields = Vec::new();
+    if encoder.name.trim().is_empty() {
+        fields.push(encoder_field("name", EncoderFieldError::MissingName));
+    }
+    fields.extend(invalid_fields(&encoder.config));
+    if !fields.is_empty() {
+        return Err(EncoderError::Invalid { fields });
+    }
+    let secret_ref = password_ref(&encoder.config.encoder_id);
+    let server = encoder.config.server();
+    let row = encoder_config(&encoder.config, encoder.name);
+    secrets
+        .move_at_save(&secret_ref, &server, move |conn| {
+            encoder_configs::save(conn, &row)
+        })
+        .map_err(failed)?;
+    Ok(())
 }
 
 /// Stops the encoder, then removes its password, its config and its status. An id that isn't
@@ -99,19 +111,6 @@ impl EncoderConfigs {
     fn list(&self) -> Result<Vec<SavedEncoder>, EncoderError> {
         let rows = encoder_configs::list(&self.db()).map_err(failed)?;
         Ok(rows.into_iter().filter_map(saved_encoder).collect())
-    }
-
-    fn save(&self, encoder: SavedEncoder) -> Result<(), EncoderError> {
-        let mut fields = Vec::new();
-        if encoder.name.trim().is_empty() {
-            fields.push(encoder_field("name", EncoderFieldError::MissingName));
-        }
-        fields.extend(invalid_fields(&encoder.config));
-        if !fields.is_empty() {
-            return Err(EncoderError::Invalid { fields });
-        }
-        let row = encoder_config(&encoder.config, encoder.name);
-        self.write(move |conn| encoder_configs::save(conn, &row))
     }
 
     /// The config of the encoder that is saved under this id.
@@ -217,7 +216,7 @@ mod tests {
             },
         );
 
-        configs.save(encoder.clone()).unwrap();
+        save(&host.secrets, encoder.clone()).unwrap();
 
         assert_eq!(configs.list(), Ok(vec![encoder]));
     }
@@ -226,18 +225,20 @@ mod tests {
     fn saving_the_same_id_again_replaces_the_encoder() {
         let host = host();
         let configs = configs(&host);
-        configs.save(saved("Old", config(8000, "/live"))).unwrap();
-        configs
-            .save(saved(
+        save(&host.secrets, saved("Old", config(8000, "/live"))).unwrap();
+        save(
+            &host.secrets,
+            saved(
                 "Other",
                 StreamConfig {
                     encoder_id: "other".to_owned(),
                     ..config(8000, "/other")
                 },
-            ))
-            .unwrap();
+            ),
+        )
+        .unwrap();
 
-        configs.save(saved("New", config(8010, "/new"))).unwrap();
+        save(&host.secrets, saved("New", config(8010, "/new"))).unwrap();
 
         let names: Vec<_> = configs
             .list()
@@ -259,13 +260,16 @@ mod tests {
         let host = host();
         let configs = configs(&host);
 
-        let refused = configs.save(saved(
-            " ",
-            StreamConfig {
-                bitrate_kbps: 33,
-                ..config(8000, "live")
-            },
-        ));
+        let refused = save(
+            &host.secrets,
+            saved(
+                " ",
+                StreamConfig {
+                    bitrate_kbps: 33,
+                    ..config(8000, "live")
+                },
+            ),
+        );
 
         assert_eq!(
             serde_json::to_value(refused.unwrap_err()).unwrap(),
@@ -282,7 +286,7 @@ mod tests {
     fn the_list_leaves_out_configs_that_are_not_mp3_to_icecast() {
         let host = host();
         let configs = configs(&host);
-        configs.save(saved("Main", config(8000, "/live"))).unwrap();
+        save(&host.secrets, saved("Main", config(8000, "/live"))).unwrap();
         let recording = EncoderConfig {
             id: "recording".to_owned(),
             kind: "file".to_owned(),

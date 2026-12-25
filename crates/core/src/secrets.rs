@@ -407,6 +407,8 @@ impl Secrets {
             ApprovedMove {
                 from: from.clone(),
                 to: to.clone(),
+                // On Linux and macOS an `Instant` stands still while the computer sleeps, so there
+                // these are 10 minutes awake.
                 ends_at: Instant::now() + YES_COUNTS_FOR,
             },
         );
@@ -418,16 +420,18 @@ impl Secrets {
         lock(&self.approved_moves).remove(secret_ref);
     }
 
-    /// For the save of the encoder with `server`: makes the stored password under `secret_ref` one
-    /// for `server`, and no longer one for the server it was stored for. That takes a yes that is
-    /// held for exactly that move. Without one it only goes to the same server with TLS turned on,
-    /// so that it doesn't go out in the clear again without a question. Any save uses the yes up,
-    /// also one with another server, but a move that fails keeps it for the next save. False when
-    /// nothing moved.
+    /// Saves an encoder with `server` through `save`, and makes the stored password under
+    /// `secret_ref` one for `server`, and no longer one for the server it was stored for. That takes
+    /// a yes that is held for exactly that move. Without one it only goes to the same server with
+    /// TLS turned on, so that it doesn't go out in the clear again without a question. Both are one
+    /// write: an encoder is never saved with TLS while its password may still go without. Any save
+    /// uses the yes up, also one with another server, but a save that fails changes nothing and
+    /// keeps it. False when nothing moved.
     pub fn move_at_save(
         &self,
         secret_ref: &str,
         server: &StreamServer,
+        save: impl FnOnce(&Connection) -> Result<(), streamline_db::Error> + Send + 'static,
     ) -> Result<bool, SecretError> {
         let _stored = lock(&self.stored);
         let approved_from = lock(&self.approved_moves)
@@ -441,8 +445,11 @@ impl Secrets {
             }),
         };
         let moved = match from {
-            Some(from) => self.move_stored(secret_ref, &from, server)?,
-            None => false,
+            Some(from) => self.move_stored(secret_ref, &from, server, save)?,
+            None => {
+                self.write(save)?;
+                false
+            }
         };
         lock(&self.approved_moves).remove(secret_ref);
         Ok(moved)
@@ -460,13 +467,14 @@ impl Secrets {
         Ok(recorded.map(StreamServer::from))
     }
 
-    /// Moves only while the password is stored for `from`: returns false when it is not. When it
-    /// fails, nothing has moved. The caller holds `stored`.
+    /// Moves in one write with `save`, and only while the password is stored for `from`: returns
+    /// false when it is not. When it fails, nothing is saved or moved. The caller holds `stored`.
     fn move_stored(
         &self,
         secret_ref: &str,
         from: &StreamServer,
         to: &StreamServer,
+        save: impl FnOnce(&Connection) -> Result<(), streamline_db::Error> + Send + 'static,
     ) -> Result<bool, SecretError> {
         let moved_on_record = Arc::new(AtomicBool::new(false));
         self.write({
@@ -474,6 +482,7 @@ impl Secrets {
             let now = now_millis();
             let recorded = Arc::clone(&moved_on_record);
             move |conn| {
+                save(conn)?;
                 let done =
                     streamline_db::secrets::move_to_server(conn, &secret_ref, &from, &to, now)?;
                 recorded.store(done, Ordering::Release);
@@ -1639,6 +1648,15 @@ mod tests {
         (app, secrets)
     }
 
+    /// A save of the encoder with `server`, without the encoder itself.
+    fn save_encoder(
+        secrets: &Secrets,
+        secret_ref: &str,
+        server: &StreamServer,
+    ) -> Result<bool, SecretError> {
+        secrets.move_at_save(secret_ref, server, |_conn| Ok(()))
+    }
+
     #[test]
     fn the_server_of_a_stored_password_is_known_wherever_it_is_stored() {
         for (state, fallback) in STORAGES {
@@ -1689,7 +1707,7 @@ mod tests {
         if !secrets.approve_move("encoder:1", from, to)? {
             return Ok(false);
         }
-        secrets.move_at_save("encoder:1", to)
+        save_encoder(secrets, "encoder:1", to)
     }
 
     #[test]
@@ -1812,7 +1830,7 @@ mod tests {
                 .unwrap()
         );
 
-        let moved = secrets.move_at_save("encoder:1", &other_in_capitals);
+        let moved = save_encoder(&secrets, "encoder:1", &other_in_capitals);
 
         assert_eq!(moved, Ok(true));
     }
@@ -1849,9 +1867,9 @@ mod tests {
             .unwrap();
 
         // A save at another server gets nothing, and uses up the yes.
-        assert_eq!(secrets.move_at_save("encoder:1", &third), Ok(false));
+        assert_eq!(save_encoder(&secrets, "encoder:1", &third), Ok(false));
         assert_eq!(
-            secrets.move_at_save("encoder:1", &other_server()),
+            save_encoder(&secrets, "encoder:1", &other_server()),
             Ok(false)
         );
         assert!(secrets.resolve("encoder:1", &server()).is_some());
@@ -1861,9 +1879,12 @@ mod tests {
         secrets
             .approve_move("encoder:1", &server(), &other_server())
             .unwrap();
-        assert_eq!(secrets.move_at_save("encoder:1", &other_server()), Ok(true));
         assert_eq!(
-            secrets.move_at_save("encoder:1", &other_server()),
+            save_encoder(&secrets, "encoder:1", &other_server()),
+            Ok(true)
+        );
+        assert_eq!(
+            save_encoder(&secrets, "encoder:1", &other_server()),
             Ok(false)
         );
         assert!(secrets.resolve("encoder:1", &other_server()).is_some());
@@ -1874,7 +1895,7 @@ mod tests {
         let (_app, secrets) = app_with_a_password(KeychainState::Working, None, &server());
 
         assert_eq!(
-            secrets.move_at_save("encoder:1", &other_server()),
+            save_encoder(&secrets, "encoder:1", &other_server()),
             Ok(false)
         );
 
@@ -1891,9 +1912,9 @@ mod tests {
         for (state, fallback) in STORAGES {
             let (_app, secrets) = app_with_a_password(state, fallback, &without_tls);
 
-            let at_the_same_server = secrets.move_at_save("encoder:1", &without_tls);
-            let with_tls = secrets.move_at_save("encoder:1", &server());
-            let without_it_again = secrets.move_at_save("encoder:1", &without_tls);
+            let at_the_same_server = save_encoder(&secrets, "encoder:1", &without_tls);
+            let with_tls = save_encoder(&secrets, "encoder:1", &server());
+            let without_it_again = save_encoder(&secrets, "encoder:1", &without_tls);
 
             assert_eq!(at_the_same_server, Ok(false), "{state:?} {fallback:?}");
             assert_eq!(with_tls, Ok(true), "{state:?} {fallback:?}");
@@ -1920,7 +1941,7 @@ mod tests {
         };
         secrets.remember("encoder:1", &without_tls, password("hackme"));
 
-        assert_eq!(secrets.move_at_save("encoder:1", &server()), Ok(false));
+        assert_eq!(save_encoder(&secrets, "encoder:1", &server()), Ok(false));
 
         assert!(secrets.resolve("encoder:1", &without_tls).is_some());
         assert!(secrets.resolve("encoder:1", &server()).is_none());
@@ -1939,7 +1960,7 @@ mod tests {
             };
             rename("secrets", "secrets_out_of_reach");
 
-            let failed = secrets.move_at_save("encoder:1", &other_server());
+            let failed = save_encoder(&secrets, "encoder:1", &other_server());
 
             rename("secrets_out_of_reach", "secrets");
             assert!(
@@ -1948,11 +1969,71 @@ mod tests {
             );
             assert!(secrets.resolve("encoder:1", &server()).is_some());
             assert_eq!(
-                secrets.move_at_save("encoder:1", &other_server()),
+                save_encoder(&secrets, "encoder:1", &other_server()),
                 Ok(true),
                 "{state:?} {fallback:?}"
             );
             assert!(secrets.resolve("encoder:1", &other_server()).is_some());
+        }
+    }
+
+    /// A save of an encoder with `server`, that writes `is_saved` to the settings instead.
+    fn save_a_setting(secrets: &Secrets, server: &StreamServer) -> Result<bool, SecretError> {
+        secrets.move_at_save("encoder:1", server, |conn| {
+            streamline_db::settings::set(conn, "is_saved", "true")
+        })
+    }
+
+    #[test]
+    fn an_encoder_is_not_saved_when_its_password_can_not_move_along() {
+        let with_tls = server();
+        let without_tls = StreamServer {
+            tls: false,
+            ..server()
+        };
+        for (state, fallback) in [
+            (KeychainState::Working, None),
+            (KeychainState::Unavailable, Some(SecretFallback::LocalFile)),
+        ] {
+            let (app, secrets) = app_with_a_password(state, fallback, &without_tls);
+            let is_saved = || streamline_db::settings::get(&app.db(), "is_saved").unwrap();
+            app.db()
+                .execute_batch(
+                    "CREATE TRIGGER read_only BEFORE UPDATE ON secrets
+                     BEGIN SELECT RAISE(ABORT, 'read only'); END",
+                )
+                .unwrap();
+
+            let failed = save_a_setting(&secrets, &with_tls);
+
+            assert!(matches!(failed, Err(SecretError::Db(_))), "{state:?}");
+            assert_eq!(is_saved(), None, "{state:?}");
+            app.db().execute_batch("DROP TRIGGER read_only").unwrap();
+            assert_eq!(save_a_setting(&secrets, &with_tls), Ok(true), "{state:?}");
+            assert_eq!(is_saved().as_deref(), Some("true"), "{state:?}");
+            assert!(secrets.resolve("encoder:1", &without_tls).is_none());
+        }
+    }
+
+    #[test]
+    fn a_password_does_not_move_along_with_an_encoder_that_could_not_be_saved() {
+        for (state, fallback) in STORAGES {
+            let (_app, secrets) = app_with_a_password(state, fallback, &server());
+            secrets
+                .approve_move("encoder:1", &server(), &other_server())
+                .unwrap();
+
+            let failed = secrets.move_at_save("encoder:1", &other_server(), |_conn| {
+                Err(streamline_db::Error::WriterStopped)
+            });
+
+            assert!(failed.is_err(), "{state:?} {fallback:?}");
+            assert!(secrets.resolve("encoder:1", &server()).is_some());
+            assert_eq!(
+                save_encoder(&secrets, "encoder:1", &other_server()),
+                Ok(true),
+                "{state:?} {fallback:?}"
+            );
         }
     }
 
@@ -1974,7 +2055,7 @@ mod tests {
             .ends_at = Instant::now();
 
         assert_eq!(
-            secrets.move_at_save("encoder:1", &other_server()),
+            save_encoder(&secrets, "encoder:1", &other_server()),
             Ok(false)
         );
         assert!(secrets.resolve("encoder:1", &server()).is_some());
@@ -1991,7 +2072,7 @@ mod tests {
         secrets.cancel_approved_move("encoder:1");
 
         assert_eq!(
-            secrets.move_at_save("encoder:1", &other_server()),
+            save_encoder(&secrets, "encoder:1", &other_server()),
             Ok(false)
         );
         assert!(secrets.resolve("encoder:1", &server()).is_some());
@@ -2031,7 +2112,7 @@ mod tests {
             }
 
             assert_eq!(
-                secrets.move_at_save("encoder:1", &other_server()),
+                save_encoder(&secrets, "encoder:1", &other_server()),
                 Ok(false),
                 "change {index}"
             );
@@ -2050,12 +2131,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            secrets.move_at_save("encoder:2", &other_server()),
+            save_encoder(&secrets, "encoder:2", &other_server()),
             Ok(false)
         );
 
         assert!(secrets.resolve("encoder:2", &server()).is_some());
-        assert_eq!(secrets.move_at_save("encoder:1", &other_server()), Ok(true));
+        assert_eq!(
+            save_encoder(&secrets, "encoder:1", &other_server()),
+            Ok(true)
+        );
     }
 
     #[test]
@@ -2072,7 +2156,7 @@ mod tests {
             .approve_move("encoder:1", &server(), &third)
             .unwrap();
         assert_eq!(
-            secrets.move_at_save("encoder:1", &other_server()),
+            save_encoder(&secrets, "encoder:1", &other_server()),
             Ok(false)
         );
 
@@ -2084,7 +2168,7 @@ mod tests {
             Ok(false),
             "the password is not stored for that server"
         );
-        assert_eq!(secrets.move_at_save("encoder:1", &third), Ok(false));
+        assert_eq!(save_encoder(&secrets, "encoder:1", &third), Ok(false));
         assert!(secrets.resolve("encoder:1", &server()).is_some());
     }
 
@@ -2102,7 +2186,7 @@ mod tests {
         secrets.choose_fallback(SecretFallback::AskAtStart).unwrap();
 
         assert_eq!(
-            secrets.move_at_save("encoder:1", &other_server()),
+            save_encoder(&secrets, "encoder:1", &other_server()),
             Ok(false)
         );
         assert!(secrets.resolve("encoder:1", &other_server()).is_none());

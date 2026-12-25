@@ -1,6 +1,12 @@
 <script lang="ts">
 	import { ContextMenu, IconButton, type ShowToast } from '@streamline/components';
-	import { faCircleExclamation, faGear, faXmark } from '@fortawesome/free-solid-svg-icons';
+	import {
+		faChevronDown,
+		faChevronUp,
+		faCircleExclamation,
+		faGear,
+		faXmark
+	} from '@fortawesome/free-solid-svg-icons';
 	import { onMount, tick, type Snippet } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import type { AddableModule } from '../modules/addable-modules';
@@ -10,6 +16,7 @@
 	import CloseWindow, { type ClosingNote } from './CloseWindow.svelte';
 	import { DialogLayer, type LayerDialog } from './dialog-layer.svelte';
 	import Dimmed from './Dimmed.svelte';
+	import { MINIMIZED_HEIGHT } from './geometry';
 	import { interactDialog, interactWindow } from './interact-window';
 	import ModuleToasts from './ModuleToasts.svelte';
 	import { WindowModel } from './window-model.svelte';
@@ -22,6 +29,7 @@
 	} from './window-settings';
 	import { WindowToasts } from './window-toasts.svelte';
 	import WindowSettings from './WindowSettings.svelte';
+	import WindowTitle from './WindowTitle.svelte';
 
 	let {
 		content,
@@ -115,6 +123,11 @@
 			saveSettings: (changes) => model.saveSettings([moduleWindow.id], changes),
 			saveSingletonSetting: (key, value) => model.saveSingletonSetting(key, value)
 		};
+	}
+
+	function showProblems({ id, minimized }: ModuleInstance) {
+		windowToasts.unfoldAll(id);
+		if (minimized) model.setMinimized(id, false);
 	}
 
 	const ofWindow = (declared: WindowSetting[]) => declared.filter((setting) => !setting.shared);
@@ -228,6 +241,10 @@
 		{@const showToast = windowToasts.showIn(moduleWindow.id)}
 		{@const title = titleOf(moduleWindow)}
 		{@const declared = declaredSettings(moduleWindow)}
+		{@const { minimized } = moduleWindow}
+		{@const hiddenProblems = minimized
+			? windowToasts.problemsIn(moduleWindow.id)
+			: windowToasts.foldedIn(moduleWindow.id)}
 		<section
 			class="absolute flex flex-col rounded-lg border border-primary-700 bg-primary-900 shadow-xl data-in-focus:border-secondary-600"
 			style:left="{rect.x}px"
@@ -241,6 +258,7 @@
 			onpointerdowncapture={() => model.bringToFront(moduleWindow.id)}
 			onfocusin={() => model.bringToFront(moduleWindow.id)}
 			{@attach interactWindow({
+				resizable: !minimized,
 				onMove: (dx, dy, bypassSnap) =>
 					model.moveBy(moduleWindow.id, dx, dy, snapWindows && !bypassSnap),
 				onResize: (delta, edges, bypassSnap) =>
@@ -255,21 +273,21 @@
 				inFocus={moduleWindow.id === focusedId}
 			>
 				<div class="flex h-8 shrink-0 items-center bg-primary-800">
-					<div
-						class="min-w-0 flex-1 truncate px-3 text-xs leading-8 font-medium text-primary-100"
-						data-drag-handle
-					>
+					<WindowTitle
 						{title}
-					</div>
-					{#if windowToasts.foldedIn(moduleWindow.id) > 0}
+						name={moduleWindow.title}
+						moduleName={titleOf({ ...moduleWindow, title: '' })}
+						onrename={(name) => model.rename(moduleWindow.id, name)}
+					/>
+					{#if hiddenProblems > 0}
 						<div class="shrink-0 pr-1">
 							<IconButton
 								icon={faCircleExclamation}
-								title={m.window_problems_show({ count: windowToasts.foldedIn(moduleWindow.id) })}
+								title={m.window_problems_show({ count: hiddenProblems })}
 								size="xs"
 								active
 								activeVariant="danger"
-								onclick={() => windowToasts.unfoldAll(moduleWindow.id)}
+								onclick={() => showProblems(moduleWindow)}
 							/>
 						</div>
 					{/if}
@@ -283,6 +301,14 @@
 							/>
 						</div>
 					{/if}
+					<div class="shrink-0 pr-1">
+						<IconButton
+							icon={minimized ? faChevronDown : faChevronUp}
+							title={minimized ? m.window_restore() : m.window_minimize()}
+							size="xs"
+							onclick={() => model.setMinimized(moduleWindow.id, !minimized)}
+						/>
+					</div>
 					<div class="shrink-0 pr-2">
 						<IconButton
 							icon={faXmark}
@@ -292,16 +318,21 @@
 						/>
 					</div>
 				</div>
-				<div class="relative min-h-0 flex-1 overflow-hidden">
+				<!-- Minimized, the module stays as big as it was under the title bar, so it goes on as it is. -->
+				<div
+					class={['relative overflow-hidden', minimized ? 'invisible shrink-0' : 'min-h-0 flex-1']}
+					style:height={minimized ? `${moduleWindow.height - MINIMIZED_HEIGHT}px` : undefined}
+					inert={minimized}
+				>
 					{@render content?.(
 						moduleWindow,
-						moduleWindow.id === focusedId && !dialogLayer.has(moduleWindow.id),
+						moduleWindow.id === focusedId && !minimized && !dialogLayer.has(moduleWindow.id),
 						showToast,
 						savesOf(moduleWindow)
 					)}
 					<ModuleToasts
 						toasts={windowToasts.in(moduleWindow.id)}
-						paused={dialogLayer.has(moduleWindow.id)}
+						paused={minimized || dialogLayer.has(moduleWindow.id)}
 						onclose={(toastId) => windowToasts.close(moduleWindow.id, toastId)}
 						onfold={(toastId) => windowToasts.fold(moduleWindow.id, toastId)}
 						onfit={(fits) => windowToasts.setFit(moduleWindow.id, fits)}

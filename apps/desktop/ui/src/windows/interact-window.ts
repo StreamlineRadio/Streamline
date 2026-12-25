@@ -4,6 +4,8 @@ import { MINIMUM_WINDOW_SIZE, RESIZE_MARGIN, type Rect } from './geometry';
 import type { ResizeEdges } from './snap';
 
 export interface WindowGestures {
+	/** A minimized window only moves. */
+	resizable: boolean;
 	onMove: (dx: number, dy: number, bypassSnap: boolean) => void;
 	onResize: (delta: Rect, edges: ResizeEdges, bypassSnap: boolean) => void;
 	onEnd: () => void;
@@ -42,6 +44,7 @@ export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement
 				}
 			})
 			.resizable({
+				enabled: gestures.resizable,
 				edges: { left: true, right: true, bottom: true, top: false },
 				margin: RESIZE_MARGIN,
 				ignoreFrom: '[data-dimmed]',

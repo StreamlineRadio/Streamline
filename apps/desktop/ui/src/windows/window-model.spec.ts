@@ -7,6 +7,7 @@ const {
 	layoutActive,
 	layoutAddInstance,
 	layoutRemoveInstance,
+	layoutRenameInstance,
 	layoutUpdateInstance,
 	settingsSet,
 	windowDefaults,
@@ -15,6 +16,7 @@ const {
 	layoutActive: vi.fn(),
 	layoutAddInstance: vi.fn(),
 	layoutRemoveInstance: vi.fn(),
+	layoutRenameInstance: vi.fn(),
 	layoutUpdateInstance: vi.fn(),
 	settingsSet: vi.fn(),
 	windowDefaults: vi.fn(),
@@ -26,6 +28,7 @@ vi.mock('../lib/bindings', () => ({
 		layoutActive,
 		layoutAddInstance,
 		layoutRemoveInstance,
+		layoutRenameInstance,
 		layoutUpdateInstance,
 		settingsSet,
 		windowDefaults,
@@ -93,6 +96,7 @@ describe('WindowModel', () => {
 		layoutAddInstance.mockReset();
 		layoutRemoveInstance.mockReset();
 		layoutRemoveInstance.mockResolvedValue(null);
+		layoutRenameInstance.mockReset();
 		layoutUpdateInstance.mockReset();
 		layoutUpdateInstance.mockResolvedValue(undefined);
 		settingsSet.mockReset();
@@ -1611,6 +1615,125 @@ describe('WindowModel', () => {
 			model.remove('gone');
 
 			expect(layoutRemoveInstance).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('rename', () => {
+		it('shows the name at once, before Rust has answered, and then the one Rust made of it', async () => {
+			const model = await modelWith(instance('a', { title: 'A' }), instance('b', { title: 'B' }));
+			layoutRenameInstance.mockResolvedValue('Studio 1');
+
+			const renaming = model.rename('a', ' Studio 1 ');
+
+			expect(windowOf(model, 'a').title).toBe('Studio 1');
+			await renaming;
+			expect(layoutRenameInstance).toHaveBeenCalledExactlyOnceWith('a', 'Studio 1');
+			expect(windowOf(model, 'a').title).toBe('Studio 1');
+			expect(windowOf(model, 'b').title).toBe('B');
+		});
+
+		it('keeps the name of a Deck until Rust says which letter it gets instead', async () => {
+			const model = await modelWith(instance('a', { title: 'Studio' }));
+			layoutRenameInstance.mockResolvedValue('B');
+
+			const renaming = model.rename('a', '  ');
+
+			expect(windowOf(model, 'a').title).toBe('Studio');
+			await renaming;
+			expect(windowOf(model, 'a').title).toBe('B');
+		});
+
+		it('saves nothing when the name stays the same', async () => {
+			const model = await modelWith(instance('a', { title: 'A' }));
+
+			await model.rename('a', 'A ');
+
+			expect(layoutRenameInstance).not.toHaveBeenCalled();
+		});
+
+		it('puts the name back, and warns, when Rust does not take it', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			layoutRenameInstance.mockRejectedValue(new Error('no IPC'));
+			const model = await modelWith(instance('a', { title: 'A' }));
+
+			await model.rename('a', 'Studio');
+
+			expect(windowOf(model, 'a').title).toBe('A');
+			expect(warn).toHaveBeenCalledOnce();
+		});
+	});
+
+	describe('a minimized window', () => {
+		const minimized = instance('a', { x: 100, y: 50, width: 300, height: 200, minimized: true });
+
+		it('is only its title bar, in its own place, and as big as it was once it is restored', async () => {
+			const model = await modelWith(
+				instance('a', { x: 100, y: 50, width: 300, height: 200 }),
+				instance('b')
+			);
+			const other = { ...windowOf(model, 'b') };
+
+			model.setMinimized('a', true);
+
+			expect(layoutUpdateInstance).toHaveBeenLastCalledWith('a', { minimized: true });
+			expect(model.rectOf(windowOf(model, 'a'))).toEqual({ x: 100, y: 50, width: 300, height: 34 });
+
+			model.setMinimized('a', false);
+
+			expect(layoutUpdateInstance).toHaveBeenLastCalledWith('a', { minimized: false });
+			expect(model.rectOf(windowOf(model, 'a'))).toEqual({
+				x: 100,
+				y: 50,
+				width: 300,
+				height: 200
+			});
+			expect(windowOf(model, 'b')).toEqual(other);
+		});
+
+		it('keeps the height it has when it is restored, also in what is saved, while it is moved', async () => {
+			const model = await modelWith(minimized);
+
+			model.moveBy('a', 20, 10);
+			model.endGesture('a');
+
+			const place = { x: 120, y: 60, width: 300, height: 200 };
+			expect(windowOf(model, 'a')).toMatchObject(place);
+			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('a', place);
+		});
+
+		it('is not resized', async () => {
+			const model = await modelWith(minimized);
+
+			model.resizeBy('a', { x: 0, y: 0, width: 40, height: 40 });
+
+			expect(windowOf(model, 'a')).toMatchObject({ width: 300, height: 200 });
+		});
+
+		it('comes back into view as the title bar it is, and keeps its height', async () => {
+			const model = await modelWith(instance('a', { y: 700, height: 200, minimized: true }));
+			model.viewport = { width: 1000, height: 600 };
+
+			model.bringIntoView();
+
+			expect(windowOf(model, 'a')).toMatchObject({ y: 566, height: 200 });
+			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith(
+				'a',
+				expect.objectContaining({ y: 566, height: 200 })
+			);
+		});
+
+		it('takes no more room from another window than its title bar', async () => {
+			const model = await modelWith(
+				instance('a', { x: 16, y: 16, width: 480, height: 400, minimized: true })
+			);
+			model.viewport = { width: 520, height: 600 };
+			layoutAddInstance.mockImplementation(async (moduleId: string, place: Rect) =>
+				instance('new', { moduleId, ...place })
+			);
+
+			await model.add('streamline.deck', { width: 480, height: 208 });
+
+			expect(windowOf(model, 'new')).toMatchObject({ x: 16, y: 66 });
 		});
 	});
 

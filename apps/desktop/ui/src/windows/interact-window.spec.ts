@@ -24,8 +24,8 @@ const { interactable, interact } = vi.hoisted(() => {
 
 vi.mock('interactjs', () => ({ default: interact }));
 
-function gestures(): { onMove: Mock; onResize: Mock; onEnd: Mock } {
-	return { onMove: vi.fn(), onResize: vi.fn(), onEnd: vi.fn() };
+function gestures(): { resizable: boolean; onMove: Mock; onResize: Mock; onEnd: Mock } {
+	return { resizable: true, onMove: vi.fn(), onResize: vi.fn(), onEnd: vi.fn() };
 }
 
 interface Place {
@@ -71,6 +71,13 @@ describe('interactWindow', () => {
 		interactable.draggable.mockClear();
 		interactable.resizable.mockClear();
 		interactable.unset.mockClear();
+	});
+
+	it('only moves a window that is not to be resized', () => {
+		attach({ ...gestures(), resizable: false });
+
+		expect(interactable.draggable).toHaveBeenCalledOnce();
+		expect(resizeOptions().enabled).toBe(false);
 	});
 
 	it('makes the element draggable and resizable', () => {

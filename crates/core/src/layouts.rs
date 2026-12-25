@@ -117,7 +117,6 @@ pub fn built_in_window_size(module_id: &str) -> Option<WindowSize> {
 #[derive(Debug, Default, Clone, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct InstancePatch {
-    pub title: Option<String>,
     #[specta(type = Option<Number>)]
     pub x: Option<f64>,
     #[specta(type = Option<Number>)]
@@ -285,9 +284,6 @@ impl Layout {
 
 impl InstancePatch {
     fn apply(self, instance: &mut ModuleInstance) {
-        if let Some(title) = self.title {
-            instance.title = title;
-        }
         if let Some(settings_json) = self.settings_json {
             instance.settings_json = settings_json;
         }
@@ -532,6 +528,19 @@ impl Layouts {
             layout.instances.last().cloned()
         })
         .expect("the layout has the new window")
+    }
+
+    /// Gives a window of the active layout another title, without the spaces around it, and
+    /// schedules a save. An empty one takes the title off, and a Deck then gets a letter again.
+    /// Returns the title the window has now, or `None` when there is no such window.
+    pub fn rename_instance(&self, instance_id: &str, title: &str) -> Option<String> {
+        self.change(&mut lock(&self.inner.state), |layout| {
+            title
+                .trim()
+                .clone_into(&mut layout.instance_mut(instance_id)?.title);
+            layout.letter_decks();
+            Some(layout.instance_mut(instance_id)?.title.clone())
+        })
     }
 
     /// Takes a window out of the active layout, with its settings, and schedules a save. Does
@@ -1628,7 +1637,7 @@ mod tests {
             "main-deck",
             InstancePatch {
                 x: Some(99.0),
-                title: Some("B".to_string()),
+                minimized: Some(true),
                 ..InstancePatch::default()
             },
         );
@@ -1638,7 +1647,7 @@ mod tests {
             active.instances[0],
             ModuleInstance {
                 x: 99.0,
-                title: "B".to_string(),
+                minimized: true,
                 ..instance("main-deck", DECK_MODULE_ID, "A")
             }
         );
@@ -1659,6 +1668,51 @@ mod tests {
             layouts.active().unwrap().instances,
             layout("main", true).instances
         );
+    }
+
+    #[test]
+    fn a_window_gets_the_name_without_the_spaces_around_it_and_it_is_saved() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_millis(1));
+        layouts
+            .save(deck_layout("main", true, &["A", "B"]))
+            .unwrap();
+        let other = fixture.stored_instance("main", "main-1").unwrap();
+
+        let renamed = layouts.rename_instance("main-0", "  Studio 1 ");
+
+        assert_eq!(renamed.as_deref(), Some("Studio 1"));
+        wait_until(|| {
+            let (stored, _) = fixture.stored("main").unwrap();
+            titles(&stored) == ["Studio 1", "B"] && stored[1] == other
+        });
+    }
+
+    #[test]
+    fn two_windows_may_have_the_same_name() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts
+            .save(deck_layout("main", true, &["A", "B"]))
+            .unwrap();
+
+        assert_eq!(layouts.rename_instance("main-1", "A").as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn an_empty_name_takes_the_title_off_and_gives_a_deck_a_letter_again() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        let mut saved = deck_layout("main", true, &["Studio", "A"]);
+        saved
+            .instances
+            .push(instance("library", LIBRARY_MODULE_ID, "Jingles"));
+        layouts.save(saved).unwrap();
+
+        assert_eq!(layouts.rename_instance("main-0", " ").as_deref(), Some("B"));
+        assert_eq!(layouts.rename_instance("library", "").as_deref(), Some(""));
+        assert_eq!(layouts.rename_instance("gone", "A"), None);
+        assert_eq!(titles(&layouts.active().unwrap().instances), ["B", "A", ""]);
     }
 
     #[test]

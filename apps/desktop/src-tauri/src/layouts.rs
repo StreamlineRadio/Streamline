@@ -77,6 +77,27 @@ pub async fn layout_add_instance<R: Runtime>(
     .await)
 }
 
+/// Gives a window of the active layout another title, which the messages about it and the order of
+/// the decks for the Library follow at once. An empty one takes the title off, and a Deck then gets
+/// a letter again. Returns the title the window has now, or `null` when there is no such window.
+#[tauri::command]
+pub async fn layout_rename_instance<R: Runtime>(
+    app: AppHandle<R>,
+    layouts: State<'_, Layouts>,
+    switches: State<'_, Arc<ModuleSwitches>>,
+    instance_id: String,
+    title: String,
+) -> Result<Option<String>, ()> {
+    let layouts = layouts.inner().clone();
+    let switches = Arc::clone(&switches);
+    Ok(blocking(move || {
+        let renamed = layouts.rename_instance(&instance_id, &title);
+        switches.follow_layout(&app);
+        renamed
+    })
+    .await)
+}
+
 /// Takes a window out of the active layout. What it ran stops: a deck that plays with a ramp, and
 /// with the last Local Output window the sound on this computer.
 #[tauri::command]

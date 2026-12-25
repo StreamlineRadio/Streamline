@@ -1,7 +1,14 @@
 import { SvelteMap } from 'svelte/reactivity';
 import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings';
 import { freeSpot } from './free-spot';
-import { isReachable, MINIMUM_WINDOW_SIZE, moveInside, type Rect, type Size } from './geometry';
+import {
+	isReachable,
+	MINIMIZED_HEIGHT,
+	MINIMUM_WINDOW_SIZE,
+	moveInside,
+	type Rect,
+	type Size
+} from './geometry';
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
 import {
 	parseSettings,
@@ -95,8 +102,33 @@ export class WindowModel {
 		this.#renumber(this.#stackingOrder());
 	}
 
-	rectOf({ x, y, width, height }: Rect): Rect {
-		return { x, y, width, height };
+	/** What a window takes on screen: of a minimized one only the title bar. */
+	rectOf({ x, y, width, height, minimized }: ModuleInstance): Rect {
+		return { x, y, width, height: minimized ? MINIMIZED_HEIGHT : height };
+	}
+
+	setMinimized(instanceId: string, minimized: boolean) {
+		const moduleWindow = this.#find(instanceId);
+		if (!moduleWindow) return;
+		moduleWindow.minimized = minimized;
+		commands
+			.layoutUpdateInstance(instanceId, { minimized })
+			.catch((err) => console.warn('cannot save that the window is minimized', err));
+	}
+
+	/** Without a name a window shows the one of its module, and a Deck gets a letter from Rust. */
+	async rename(instanceId: string, name: string) {
+		const moduleWindow = this.#find(instanceId);
+		const title = name.trim();
+		if (!moduleWindow || title === moduleWindow.title) return;
+		const before = moduleWindow.title;
+		if (title) moduleWindow.title = title;
+		try {
+			moduleWindow.title = (await commands.layoutRenameInstance(instanceId, title)) ?? before;
+		} catch (err) {
+			moduleWindow.title = before;
+			console.warn('cannot rename the window', err);
+		}
 	}
 
 	moveBy(instanceId: string, dx: number, dy: number, snapping = false) {
@@ -115,7 +147,7 @@ export class WindowModel {
 
 	resizeBy(instanceId: string, delta: Rect, snapEdges?: ResizeEdges) {
 		const moduleWindow = this.#find(instanceId);
-		if (!moduleWindow) return;
+		if (!moduleWindow || moduleWindow.minimized) return;
 		const { x, y, width, height } = this.#pointerRect(moduleWindow);
 		const rect = {
 			x: x + delta.x,
@@ -147,8 +179,9 @@ export class WindowModel {
 	saveGeometry(instanceId: string) {
 		const moduleWindow = this.#find(instanceId);
 		if (!moduleWindow) return;
+		const { x, y, width, height } = moduleWindow;
 		commands
-			.layoutUpdateInstance(instanceId, this.rectOf(moduleWindow))
+			.layoutUpdateInstance(instanceId, { x, y, width, height })
 			.catch((err) => console.warn('cannot save the window geometry', err));
 	}
 
@@ -246,7 +279,8 @@ export class WindowModel {
 		if (!this.#measured) return;
 		for (const moduleWindow of this.shown) {
 			if (isReachable(moduleWindow, this.viewport)) continue;
-			Object.assign(moduleWindow, moveInside(this.rectOf(moduleWindow), this.viewport));
+			const { x, y } = moveInside(this.rectOf(moduleWindow), this.viewport);
+			Object.assign(moduleWindow, { x, y });
 			this.saveGeometry(moduleWindow.id);
 		}
 	}
@@ -312,7 +346,8 @@ export class WindowModel {
 	}
 
 	#show(moduleWindow: ModuleInstance, { rect, guides }: Snapped) {
-		Object.assign(moduleWindow, rect);
+		const height = moduleWindow.minimized ? moduleWindow.height : rect.height;
+		Object.assign(moduleWindow, rect, { height });
 		this.guides = guides;
 	}
 

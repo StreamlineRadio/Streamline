@@ -157,6 +157,7 @@ fn popout_window_cannot_reach_the_layouts() {
         "layout_save",
         "layout_add_instance",
         "layout_remove_instance",
+        "layout_rename_instance",
         "layout_update_instance",
         "layout_export",
         "layout_import",

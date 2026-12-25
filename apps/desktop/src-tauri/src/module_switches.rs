@@ -226,6 +226,7 @@ pub(crate) mod tests {
     use tauri::{App, WebviewWindowBuilder};
 
     use super::*;
+    use crate::deck;
     use crate::decks::tests::Rig;
     use crate::ui_messages::{self, MESSAGE_FILES};
 
@@ -523,6 +524,23 @@ pub(crate) mod tests {
         fixture.remove_window("deck-a");
         assert!(!fixture.has_deck());
         assert_eq!(fixture.deck_state(), Value::Null);
+    }
+
+    #[test]
+    fn a_deck_takes_its_new_place_for_the_library_as_soon_as_its_window_is_renamed() {
+        let fixture = Fixture::new();
+        let deck_b = fixture.add_window(DECK_MODULE_ID);
+        let song = fixture
+            .decks
+            .add_song(&deck::tests::fixture("wav.wav"), "Song");
+        let args = json!({"instanceId": "deck-a", "title": " Studio "});
+
+        let title = invoke(&fixture.window, "layout_rename_instance", args);
+        fixture.decks.load_from_library(&song).unwrap();
+
+        assert_eq!(title, "Studio");
+        fixture.decks.wait_until_loaded(&deck_b, "Song");
+        assert_eq!(fixture.deck_state()["currentSong"], Value::Null);
     }
 
     #[test]

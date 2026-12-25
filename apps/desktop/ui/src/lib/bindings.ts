@@ -107,6 +107,12 @@ export const commands = {
 	 */
 	layoutRemoveInstance: (instanceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_remove_instance", { instanceId }, options),
 	/**
+	 * Gives a window of the active layout another title, which the messages about it and the order of
+	 * the decks for the Library follow at once. An empty one takes the title off, and a Deck then gets
+	 * a letter again. Returns the title the window has now, or `null` when there is no such window.
+	 */
+	layoutRenameInstance: (instanceId: string, title: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("layout_rename_instance", { instanceId, title }, options),
+	/**
 	 * Changes one module window of the active layout, such as its position, size or settings. The
 	 * database follows once nothing has changed for half a second.
 	 */
@@ -691,7 +697,6 @@ export type InstancePatch = InstancePatch_Serialize | InstancePatch_Deserialize;
 
 /**  The fields of a module window to change. A field left out stays as it is. */
 export type InstancePatch_Deserialize = {
-	title?: string | null,
 	x?: number | null,
 	y?: number | null,
 	width?: number | null,
@@ -703,7 +708,6 @@ export type InstancePatch_Deserialize = {
 
 /**  The fields of a module window to change. A field left out stays as it is. */
 export type InstancePatch_Serialize = {
-	title: string | null,
 	x: number | null,
 	y: number | null,
 	width: number | null,

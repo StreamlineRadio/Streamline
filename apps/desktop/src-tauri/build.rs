@@ -27,6 +27,7 @@ const APP_COMMANDS: &[&str] = &[
     "layout_save",
     "layout_add_instance",
     "layout_remove_instance",
+    "layout_rename_instance",
     "layout_update_instance",
     "layout_export",
     "layout_import",

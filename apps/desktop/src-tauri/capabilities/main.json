@@ -30,6 +30,7 @@
 		"allow-layout-save",
 		"allow-layout-add-instance",
 		"allow-layout-remove-instance",
+		"allow-layout-rename-instance",
 		"allow-layout-update-instance",
 		"allow-layout-export",
 		"allow-layout-import",

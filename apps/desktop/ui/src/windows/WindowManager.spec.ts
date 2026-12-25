@@ -14,6 +14,7 @@ const {
 	layoutActive,
 	layoutAddInstance,
 	layoutRemoveInstance,
+	layoutRenameInstance,
 	layoutUpdateInstance,
 	settingsSet,
 	windowDefaults,
@@ -24,6 +25,7 @@ const {
 	layoutActive: vi.fn(),
 	layoutAddInstance: vi.fn(),
 	layoutRemoveInstance: vi.fn(),
+	layoutRenameInstance: vi.fn(),
 	layoutUpdateInstance: vi.fn(),
 	settingsSet: vi.fn(),
 	windowDefaults: vi.fn(),
@@ -37,6 +39,7 @@ vi.mock('../lib/bindings', () => ({
 		layoutActive,
 		layoutAddInstance,
 		layoutRemoveInstance,
+		layoutRenameInstance,
 		layoutUpdateInstance,
 		settingsSet,
 		windowDefaults,
@@ -133,6 +136,8 @@ describe('WindowManager', () => {
 		layoutAddInstance.mockReset();
 		layoutRemoveInstance.mockReset();
 		layoutRemoveInstance.mockResolvedValue(null);
+		layoutRenameInstance.mockReset();
+		layoutRenameInstance.mockImplementation(async (_windowId: string, title: string) => title);
 		layoutUpdateInstance.mockReset();
 		layoutUpdateInstance.mockResolvedValue(undefined);
 		settingsSet.mockReset();
@@ -612,6 +617,255 @@ describe('WindowManager', () => {
 
 			expect(dialog).not.toBeInTheDocument();
 			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		});
+	});
+
+	describe('renaming a window', () => {
+		const titleOf = (moduleWindow: HTMLElement) =>
+			moduleWindow.querySelector<HTMLElement>('button[data-drag-handle]')!;
+		const field = () => screen.queryByRole<HTMLInputElement>('textbox', { name: 'Window name' });
+
+		async function openField(title = 'Window a') {
+			const moduleWindow = await windowTitled(title);
+			await fireEvent.dblClick(titleOf(moduleWindow));
+			return { moduleWindow, input: field()! };
+		}
+
+		beforeEach(() => {
+			activeLayout(instance('a'), instance('b', { zIndex: 2, title: '' }));
+			vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+		});
+
+		it('opens a field with the name on a double click on the title, with all of it selected', async () => {
+			render(WindowManager);
+
+			const { input } = await openField();
+
+			expect(input).toHaveValue('Window a');
+			expect(input).toHaveFocus();
+			expect([input.selectionStart, input.selectionEnd]).toEqual([0, 'Window a'.length]);
+		});
+
+		it('opens it with Enter on the title, and not with one click or a key held down', async () => {
+			render(WindowManager);
+			const title = titleOf(await windowTitled('Window a'));
+
+			await fireEvent.click(title, { detail: 1 });
+			expect(field()).toBeNull();
+			const isPressed = await fireEvent.keyDown(title, { key: 'Enter', repeat: true });
+			expect(isPressed).toBe(false);
+
+			// The browser turns the first Enter on a button into a click without a pointer.
+			await fireEvent.click(title, { detail: 0 });
+			expect(field()).toHaveFocus();
+		});
+
+		it('has the name of the module as the placeholder of a window without a name', async () => {
+			render(WindowManager);
+
+			const moduleWindow = (await screen.findAllByRole('region', { name: 'Deck' }))[0];
+			await fireEvent.dblClick(titleOf(moduleWindow));
+
+			expect(field()).toHaveValue('');
+			expect(field()).toHaveAttribute('placeholder', 'Deck');
+		});
+
+		it('gives the window the name with Enter, everywhere, and the focus back to the title', async () => {
+			render(WindowManager);
+			const { moduleWindow, input } = await openField();
+
+			await fireEvent.input(input, { target: { value: 'Studio' } });
+			const goesOn = await fireEvent.keyDown(input, { key: 'Enter' });
+
+			// Or the same Enter would press the title, which has the focus by then, and open the field again.
+			expect(goesOn).toBe(false);
+			expect(moduleWindow).toHaveAccessibleName('Deck: Studio');
+			expect(titleOf(moduleWindow)).toHaveTextContent('Deck: Studio');
+			await waitFor(() => expect(titleOf(moduleWindow)).toHaveFocus());
+			expect(layoutRenameInstance).toHaveBeenCalledExactlyOnceWith('a', 'Studio');
+			expect(field()).toBeNull();
+		});
+
+		it('keeps the old name with Escape, and gives the focus back to the title', async () => {
+			render(WindowManager);
+			const { moduleWindow, input } = await openField();
+
+			await fireEvent.input(input, { target: { value: 'Studio' } });
+			await fireEvent.keyDown(input, { key: 'Escape' });
+
+			expect(moduleWindow).toHaveAccessibleName('Deck: Window a');
+			await waitFor(() => expect(titleOf(moduleWindow)).toHaveFocus());
+			expect(layoutRenameInstance).not.toHaveBeenCalled();
+		});
+
+		it('leaves Enter to the input method while a character is composed', async () => {
+			render(WindowManager);
+			const { input } = await openField();
+
+			await fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+
+			expect(field()).toBe(input);
+		});
+
+		it('gives the window the name when the user goes on elsewhere in the app, and leaves the focus there', async () => {
+			render(WindowManager);
+			const { moduleWindow, input } = await openField();
+			await fireEvent.input(input, { target: { value: 'Studio' } });
+			const elsewhere = titleOf((await screen.findAllByRole('region', { name: 'Deck' }))[0]);
+
+			elsewhere.focus();
+			await tick();
+
+			expect(moduleWindow).toHaveAccessibleName('Deck: Studio');
+			expect(elsewhere).toHaveFocus();
+			expect(layoutRenameInstance).toHaveBeenCalledOnce();
+		});
+
+		it('leaves the field open when the user goes to another app', async () => {
+			render(WindowManager);
+			const { input } = await openField();
+
+			vi.mocked(document.hasFocus).mockReturnValue(false);
+			await fireEvent.blur(input);
+
+			expect(field()).toBe(input);
+			expect(layoutRenameInstance).not.toHaveBeenCalled();
+		});
+
+		it('takes the place of the title and moves nothing in the title bar', async () => {
+			render(WindowManager);
+			const { moduleWindow, input } = await openField();
+			const titleBar = input.parentElement!;
+
+			expect(titleBar.firstElementChild).toBe(input);
+			expect(titleBar).toHaveClass('h-8');
+			expect(input).toHaveClass('min-w-0', 'flex-1', 'h-6');
+			await fireEvent.keyDown(input, { key: 'Escape' });
+			expect(titleBar.firstElementChild).toBe(titleOf(moduleWindow));
+		});
+	});
+
+	describe('minimizing a window', () => {
+		const inFocusOf = new Map<string, () => boolean>();
+		const showIn = new Map<string, ShowToast>();
+		const content = createRawSnippet<[ModuleInstance, boolean, ShowToast]>(
+			(moduleWindow, inFocus, showToast) => ({
+				render: () => `<div data-content="${moduleWindow().id}">Content</div>`,
+				setup: () => {
+					inFocusOf.set(moduleWindow().id, inFocus);
+					showIn.set(moduleWindow().id, showToast());
+				}
+			})
+		);
+		const button = (moduleWindow: HTMLElement, name: string) =>
+			within(moduleWindow).getByRole('button', { name });
+		const contentAreaOf = (id: string) =>
+			document.querySelector<HTMLElement>(`[data-content="${id}"]`)!.parentElement!;
+
+		beforeEach(() => {
+			inFocusOf.clear();
+			showIn.clear();
+		});
+
+		it('rolls the window up to its title bar in its own place, and back to its size', async () => {
+			activeLayout(instance('a'), instance('b', { x: 500, zIndex: 2 }));
+			render(WindowManager, { content });
+			const moduleWindow = await windowTitled('Window a');
+			const other = (await windowTitled('Window b')).getAttribute('style');
+			await press(button(moduleWindow, 'Minimize'));
+
+			expect(moduleWindow).toHaveStyle({
+				left: '100px',
+				top: '50px',
+				width: '300px',
+				height: '34px'
+			});
+			expect(layoutUpdateInstance).toHaveBeenCalledWith('a', { minimized: true });
+			expect((await windowTitled('Window b')).style.top).toBe('50px');
+
+			const restore = button(moduleWindow, 'Restore');
+			expect(restore).toHaveFocus();
+			await press(restore);
+
+			expect(moduleWindow).toHaveStyle({ height: '200px' });
+			expect(layoutUpdateInstance).toHaveBeenLastCalledWith('a', { minimized: false });
+			const { left, top, width, height } = (await windowTitled('Window b')).style;
+			expect(other).toContain(`left: ${left}; top: ${top}; width: ${width}; height: ${height}`);
+		});
+
+		it('keeps the module as it is, at its full size, and out of reach', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager, { content });
+			const moduleWindow = await windowTitled('Window a');
+			const module = contentAreaOf('a').firstElementChild;
+
+			await press(button(moduleWindow, 'Minimize'));
+
+			const contentArea = contentAreaOf('a');
+			expect(contentArea.firstElementChild).toBe(module);
+			expect(contentArea).toHaveStyle({ height: '166px' });
+			expect(contentArea).toHaveClass('invisible', 'shrink-0');
+			expect(contentArea.inert).toBe(true);
+			expect(moduleWindow).toHaveAttribute('data-in-focus');
+			expect(inFocusOf.get('a')!()).toBe(false);
+
+			await press(button(moduleWindow, 'Restore'));
+
+			expect(contentArea.inert).toBe(false);
+			expect(contentArea).not.toHaveClass('invisible');
+			expect(contentArea.style.height).toBe('');
+			expect(inFocusOf.get('a')!()).toBe(true);
+		});
+
+		it('starts as it was left', async () => {
+			activeLayout(instance('a', { minimized: true }));
+			render(WindowManager, { content });
+
+			expect(await windowTitled('Window a')).toHaveStyle({ height: '34px' });
+			expect(button(await windowTitled('Window a'), 'Restore')).toBeInTheDocument();
+		});
+
+		it('can be moved and not resized', async () => {
+			activeLayout(instance('a', { minimized: true }));
+			render(WindowManager, { content });
+
+			expect((await gesturesOf('Window a')).resizable).toBe(false);
+			await press(button(await windowTitled('Window a'), 'Restore'));
+			expect((await gesturesOf('Window a')).resizable).toBe(true);
+		});
+
+		it('shows an icon for a problem that comes meanwhile, and shows the problem with a click on it', async () => {
+			vi.useFakeTimers({ shouldAdvanceTime: true });
+			activeLayout(instance('a', { minimized: true }));
+			render(WindowManager, { content });
+			const moduleWindow = await windowTitled('Window a');
+
+			showIn.get('a')!({ kind: 'info', text: 'Nothing wrong' });
+			await tick();
+			expect(within(moduleWindow).queryByRole('button', { name: /hidden problem/ })).toBeNull();
+			showIn.get('a')!({ kind: 'error', text: 'Disk is gone' });
+			await tick();
+			vi.advanceTimersByTime(60_000);
+			await tick();
+
+			await press(button(moduleWindow, 'Show the hidden problem'));
+
+			expect(moduleWindow).toHaveStyle({ height: '200px' });
+			expect(screen.getByText('Disk is gone')).toBeVisible();
+			expect(within(moduleWindow).queryByRole('button', { name: /hidden problem/ })).toBeNull();
+			vi.useRealTimers();
+		});
+
+		it('can still be closed and renamed', async () => {
+			activeLayout(instance('a', { minimized: true }));
+			render(WindowManager, { content });
+			const moduleWindow = await windowTitled('Window a');
+
+			await fireEvent.dblClick(moduleWindow.querySelector('button[data-drag-handle]')!);
+			expect(screen.getByRole('textbox', { name: 'Window name' })).toHaveFocus();
+			await press(button(moduleWindow, 'Close window'));
+
+			expect(await screen.findByRole('dialog', { name: 'Close this window?' })).toBeInTheDocument();
 		});
 	});
 

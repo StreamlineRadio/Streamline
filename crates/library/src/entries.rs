@@ -8,9 +8,9 @@ use streamline_db::folder_entries::{self, SortDirection, SortField, Sorted};
 use streamline_db::folders::{self, ALL_MEDIA};
 use streamline_db::song_search::{self, SearchPage, SearchQuery};
 use streamline_db::songs::{self, Song};
-use streamline_db::{Connection, Error, merged_adds, pending_imports};
+use streamline_db::{Connection, Error, pending_imports};
 
-use crate::song_undo::{AddedSongs, LeftSongs, Reordered, SongUndo};
+use crate::song_undo::{LeftSongs, Reordered, SongUndo};
 use crate::{Changed, Library, MAX_SEARCH_TERM_CHARS, MAX_SEARCH_TERMS, SortUndo, UndoChange};
 
 /// Where entries land in a list.
@@ -144,25 +144,18 @@ impl Library {
             {
                 let song_ids = folder_entries::song_ids_of(conn, &from, &entry_ids)?;
                 let added = folder_entries::insert(conn, &to, position, &song_ids)?;
-                merged_adds::watch_songs(conn, &added)?;
-                let undo = SongUndo::Add(AddedSongs {
-                    folder_id: to.clone(),
-                    entry_ids: added.clone(),
-                });
-                (added, vec![to], UndoChange::SetSongs(undo))
+                (added, vec![to], Some(SongUndo::Add))
             } else if from == to {
                 let before = folder_entries::order(conn, &from)?;
                 let moved = folder_entries::move_to(conn, &from, &entry_ids, position)?;
-                let undo = if is_no_move(&before, &moved, position) {
-                    UndoChange::Keep
-                } else {
-                    UndoChange::SetSongs(SongUndo::Order(Reordered {
+                let undo = (!is_no_move(&before, &moved, position)).then(|| {
+                    SongUndo::Order(Reordered {
                         folder_id: from.clone(),
                         before,
                         moved: moved.iter().copied().collect(),
                         key_row,
-                    }))
-                };
+                    })
+                });
                 (moved, vec![from], undo)
             } else {
                 let left = LeftSongs {
@@ -171,19 +164,17 @@ impl Library {
                     folder_id: from.clone(),
                 };
                 let moved = folder_entries::move_to_folder(conn, &from, &entry_ids, &to, position)?;
-                merged_adds::watch_songs(conn, &moved)?;
-                let arrived = AddedSongs {
-                    folder_id: to.clone(),
-                    entry_ids: moved.clone(),
-                };
-                let undo = UndoChange::SetSongs(SongUndo::Move { left, arrived });
-                (moved, vec![from, to], undo)
+                (moved, vec![from, to], Some(SongUndo::Move(left)))
             };
             if moved.is_empty() {
                 return Ok(Changed::lists(moved, Vec::new()));
             }
+            let Some(undo) = undo else {
+                return Ok(Changed::lists(moved, lists));
+            };
+            undo.watch(conn, &moved)?;
             Ok(Changed {
-                undo,
+                undo: UndoChange::SetSongs(undo),
                 ..Changed::lists(moved, lists)
             })
         })
@@ -212,8 +203,10 @@ impl Library {
             if removed == 0 {
                 return Ok(Changed::lists(0, Vec::new()));
             }
+            let undo = SongUndo::Remove(left);
+            undo.watch(conn, &[])?;
             Ok(Changed {
-                undo: UndoChange::SetSongs(SongUndo::Remove(left)),
+                undo: UndoChange::SetSongs(undo),
                 ..Changed::lists(removed, vec![folder_id])
             })
         })

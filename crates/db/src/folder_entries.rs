@@ -323,7 +323,8 @@ const SONG_NOW: &str = "SELECT song_id FROM folder_entries
      ORDER BY id = ?1 DESC LIMIT 1";
 
 /// Makes entries that left the folder again, each with the id it had and at its place in `before`,
-/// as [`restore_places`] does. Returns how many don't come back, as their song is not in the library
+/// as [`restore_places`] does. When the song got another entry in the folder since, from an add or a
+/// merge, this one replaces it. Returns how many don't come back, as their song is not in the library
 /// any more.
 pub fn put_back(
     conn: &Connection,
@@ -332,11 +333,9 @@ pub fn put_back(
     before: &[i64],
 ) -> Result<usize, Error> {
     let mut song_now = conn.prepare(SONG_NOW)?;
-    let mut insert = conn.prepare(
-        "INSERT INTO folder_entries (id, folder_id, song_id, position) VALUES (?1, ?2, ?3, ?4)",
-    )?;
-    let bottom = count(conn, folder_id)?;
-    let mut back = HashSet::with_capacity(entries.len());
+    let mut since = merged_adds::made_or_came_in(conn, folder_id)?;
+    let mut coming_back = Vec::with_capacity(entries.len());
+    let mut replaced = Vec::new();
     for entry in entries {
         let song_id: Option<String> = song_now
             .query_row(params![entry.library_entry_id, entry.song_id], |row| {
@@ -344,13 +343,21 @@ pub fn put_back(
             })
             .optional()?;
         if let Some(song_id) = song_id {
-            let position = bottom + back.len() as i64;
-            insert.execute(params![entry.id, folder_id, song_id, position])?;
-            back.insert(entry.id);
+            replaced.extend(since.get_mut(&song_id).and_then(Vec::pop));
+            coming_back.push((entry.id, song_id));
         }
     }
+    remove(conn, folder_id, &replaced)?;
+    let bottom = count(conn, folder_id)?;
+    let mut insert = conn.prepare(
+        "INSERT INTO folder_entries (id, folder_id, song_id, position) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (index, (entry_id, song_id)) in coming_back.iter().enumerate() {
+        insert.execute(params![entry_id, folder_id, song_id, bottom + index as i64])?;
+    }
+    let back = coming_back.iter().map(|(entry_id, _)| *entry_id).collect();
     restore_places(conn, folder_id, &back, before)?;
-    Ok(entries.len() - back.len())
+    Ok(entries.len() - coming_back.len())
 }
 
 /// Puts entries back at their places in `before`, the order the folder had. Each goes below the

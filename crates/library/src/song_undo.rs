@@ -5,24 +5,22 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use streamline_db::folder_entries::{self, LeavingEntry};
-use streamline_db::{Connection, Error};
+use streamline_db::{Connection, Error, merged_adds};
 
 use crate::entries::existing_list;
 use crate::{Changed, Library, UndoChange};
 
-/// The last change to what is in a list, as long as it is the one that Undo is for.
+/// The last change to what is in a list, as long as it is the one that Undo is for. Which entries
+/// came into a list with it is in [`merged_adds`], as those get other ids when their folder merges.
 pub(crate) enum SongUndo {
     /// Songs got another place in their list.
     Order(Reordered),
     /// Songs went to another list.
-    Move {
-        left: LeftSongs,
-        arrived: AddedSongs,
-    },
+    Move(LeftSongs),
     /// Songs were removed from a folder.
     Remove(LeftSongs),
     /// Songs were added to a folder.
-    Add(AddedSongs),
+    Add,
 }
 
 pub(crate) struct Reordered {
@@ -42,12 +40,6 @@ pub(crate) struct LeftSongs {
     pub entries: Vec<LeavingEntry>,
 }
 
-/// The entries that songs got in a list.
-pub(crate) struct AddedSongs {
-    pub folder_id: String,
-    pub entry_ids: Vec<i64>,
-}
-
 /// What [`Library::undo_songs`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoneSongs {
@@ -62,53 +54,58 @@ impl SongUndo {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Order(_) => "order",
-            Self::Move { .. } => "move",
+            Self::Move(_) => "move",
             Self::Remove(_) => "remove",
-            Self::Add(_) => "add",
+            Self::Add => "add",
         }
     }
 
-    /// The lists that the undo changes.
-    fn lists(&self) -> Vec<String> {
+    /// Watches what other changes do with the songs, for the undo. `came_in` are the entries that they
+    /// got in another list.
+    pub fn watch(&self, conn: &Connection, came_in: &[i64]) -> Result<(), Error> {
         match self {
-            Self::Order(moved) => vec![moved.folder_id.clone()],
-            Self::Move { left, arrived } => vec![left.folder_id.clone(), arrived.folder_id.clone()],
-            Self::Remove(left) => vec![left.folder_id.clone()],
-            Self::Add(added) => vec![added.folder_id.clone()],
-        }
-    }
-
-    /// The list that the undo takes songs out of.
-    fn left_folder_id(&self) -> Option<String> {
-        match self {
-            Self::Move { arrived, .. } | Self::Add(arrived) => Some(arrived.folder_id.clone()),
-            Self::Order(_) | Self::Remove(_) => None,
-        }
-    }
-
-    /// Returns how many songs can't go back. It refuses before it writes anything.
-    fn undo(&self, conn: &Connection) -> Result<usize, Error> {
-        match self {
-            Self::Order(moved) => {
-                existing_list(conn, &moved.folder_id)?;
-                folder_entries::restore_places(conn, &moved.folder_id, &moved.moved, &moved.before)
+            Self::Order(_) => Ok(()),
+            Self::Move(left) | Self::Remove(left) => {
+                merged_adds::watch_songs(conn, came_in, Some(&left.folder_id))
             }
-            Self::Move { left, arrived } => {
+            Self::Add => merged_adds::watch_songs(conn, came_in, None),
+        }
+    }
+
+    /// Refuses before it writes anything. Returns the lists that it changed too.
+    fn undo(&self, conn: &Connection) -> Result<(UndoneSongs, Vec<String>), Error> {
+        let (missing, back_in, left_folder_id) = match self {
+            Self::Order(moved) => {
+                let folder_id = &moved.folder_id;
+                existing_list(conn, folder_id)?;
+                let missing =
+                    folder_entries::restore_places(conn, folder_id, &moved.moved, &moved.before)?;
+                (missing, Some(folder_id), None)
+            }
+            Self::Move(left) => {
                 existing_list(conn, &left.folder_id)?;
-                folder_entries::take_back(conn, &arrived.folder_id, &arrived.entry_ids)?;
-                left.put_back(conn)
+                let left_folder_id = take_out_again(conn)?;
+                (left.put_back(conn)?, Some(&left.folder_id), left_folder_id)
             }
             Self::Remove(left) => {
                 existing_list(conn, &left.folder_id)?;
-                left.put_back(conn)
+                (left.put_back(conn)?, Some(&left.folder_id), None)
             }
-            Self::Add(added) => {
-                match folder_entries::take_back(conn, &added.folder_id, &added.entry_ids)? {
-                    0 => Err(Error::NothingToUndo),
-                    _ => Ok(0),
-                }
+            Self::Add => {
+                let left_folder_id = take_out_again(conn)?.ok_or(Error::NothingToUndo)?;
+                (0, None, Some(left_folder_id))
             }
-        }
+        };
+        let lists = back_in
+            .into_iter()
+            .chain(&left_folder_id)
+            .cloned()
+            .collect();
+        let undone = UndoneSongs {
+            missing,
+            left_folder_id,
+        };
+        Ok((undone, lists))
     }
 
     /// This change together with the one before it, when they are of one row of key presses. Else
@@ -124,6 +121,16 @@ impl SongUndo {
         }
         self
     }
+}
+
+/// Takes the songs that came into a list out of it again. Returns the list they were in now, or `None`
+/// when none of them left it.
+fn take_out_again(conn: &Connection) -> Result<Option<String>, Error> {
+    let Some((folder_id, entry_ids)) = merged_adds::came_in(conn)? else {
+        return Ok(None);
+    };
+    let taken = folder_entries::take_back(conn, &folder_id, &entry_ids)?;
+    Ok((taken > 0).then_some(folder_id))
 }
 
 impl LeftSongs {
@@ -145,16 +152,7 @@ impl Library {
         let undo = Arc::clone(changes.song_undo.as_ref().ok_or(Error::NothingToUndo)?);
         self.shared.change_in(&mut changes, move |conn| {
             let (undone, lists) = match undo.undo(conn) {
-                Ok(missing) => {
-                    let left_folder_id = undo.left_folder_id();
-                    (
-                        Ok(UndoneSongs {
-                            missing,
-                            left_folder_id,
-                        }),
-                        undo.lists(),
-                    )
-                }
+                Ok((undone, lists)) => (Ok(undone), lists),
                 // Trying again would not help: what is gone doesn't come back.
                 Err(refused @ (Error::NothingToUndo | Error::FolderNotFound)) => {
                     (Err(refused), Vec::new())
@@ -618,19 +616,23 @@ mod tests {
         assert_eq!(test.entry_ids_of(&lists.pop), lists.pop_ids);
     }
 
+    /// The files a.mp3 and b.mp3 on disk, which From has in this order, and the empty folder To.
+    fn from_and_to(test: &TestLibrary) -> [String; 2] {
+        test.create("a.mp3", b"a");
+        test.create("b.mp3", b"b");
+        test.import_music();
+        let folders = ["From", "To"].map(|name| test.library.create_folder(None, name).unwrap());
+        test.library
+            .move_entries(ALL_MEDIA, &test.entry_ids_of(ALL_MEDIA), &folders[0], 0)
+            .unwrap();
+        folders
+    }
+
     #[test]
     fn a_song_that_moved_or_was_added_stays_where_files_from_disk_wanted_it_too() {
         for transfer in [Transfer::Move, Transfer::Add] {
             let test = TestLibrary::new();
-            test.create("a.mp3", b"a");
-            test.create("b.mp3", b"b");
-            test.import_music();
-            let all_media = test.entry_ids_of(ALL_MEDIA);
-            let folder = |name: &str| test.library.create_folder(None, name).unwrap();
-            let (from, to) = (folder("From"), folder("To"));
-            test.library
-                .move_entries(ALL_MEDIA, &all_media, &from, 0)
-                .unwrap();
+            let [from, to] = from_and_to(&test);
             let entry_ids = test.entry_ids_of(&from);
             test.library
                 .transfer_entries(&from, &entry_ids, &to, Spot::Bottom, transfer)
@@ -638,6 +640,13 @@ mod tests {
 
             let progress = test.import(test.request(&to, &["a.mp3"]));
             assert_eq!(progress["alreadyThere"], 1);
+            // A change of no songs, which leaves the undo alone with all it knows.
+            for transfer in [Transfer::Move, Transfer::Add] {
+                test.library
+                    .transfer_entries(&from, &[-1], &to, Spot::Bottom, transfer)
+                    .unwrap();
+            }
+            test.library.remove_entries(&from, &[-1]).unwrap();
             assert_eq!(test.library.undo_songs().unwrap().missing, 0);
 
             assert_eq!(test.entry_ids_of(&from), entry_ids);
@@ -646,19 +655,147 @@ mod tests {
     }
 
     #[test]
-    fn songs_in_a_folder_that_merged_by_a_rename_come_back_to_the_folder_they_left() {
+    fn a_song_that_files_from_disk_put_back_since_comes_back_once() {
+        for is_moved in [false, true] {
+            // A file, and the folder it is in.
+            for picked in ["a.mp3", ""] {
+                let test = TestLibrary::new();
+                let [from, to] = from_and_to(&test);
+                let before = test.entry_ids_of(&from);
+                if is_moved {
+                    test.library
+                        .move_entries(&from, &before[..1], &to, 0)
+                        .unwrap();
+                } else {
+                    test.library.remove_entries(&from, &before[..1]).unwrap();
+                }
+                test.import(test.request(&from, &[picked]));
+                assert_eq!(
+                    test.paths_of(&from),
+                    ["b.mp3", "a.mp3"].map(|name| test.path(name))
+                );
+
+                assert_eq!(test.library.undo_songs().unwrap().missing, 0);
+
+                assert_eq!(test.entry_ids_of(&from), before);
+                assert_eq!(test.paths_of(&to), Vec::<String>::new());
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_that_the_user_put_in_a_folder_twice_comes_back_twice() {
+        let test = TestLibrary::new();
+        let [from, _] = from_and_to(&test);
+        let a = test.entry_ids_of(&from)[0];
+        test.library
+            .transfer_entries(&from, &[a], &from, Spot::Bottom, Transfer::Add)
+            .unwrap();
+        let before = test.entry_ids_of(&from);
+        assert_eq!(before.len(), 3);
+
+        // The other one is still there, so the add from disk makes no entry.
+        test.library.remove_entries(&from, &before[..1]).unwrap();
+        test.import(test.request(&from, &["a.mp3"]));
+        test.library.undo_songs().unwrap();
+        assert_eq!(test.entry_ids_of(&from), before);
+
+        // With both gone the add makes one, which takes the place of one of the two.
+        test.library
+            .remove_entries(&from, &[before[0], before[2]])
+            .unwrap();
+        test.import(test.request(&from, &["a.mp3"]));
+        assert_eq!(test.entry_ids_of(&from).len(), 2);
+        test.library.undo_songs().unwrap();
+        assert_eq!(test.entry_ids_of(&from), before);
+    }
+
+    #[test]
+    fn songs_leave_the_folder_that_theirs_merged_into_by_a_rename() {
+        for transfer in [Transfer::Move, Transfer::Add] {
+            let test = TestLibrary::new();
+            let lists = lists(&test);
+            lists.to_rock(&test, &[0], 0, transfer);
+            let other = test.library.create_folder(None, "Other").unwrap();
+            test.library
+                .rename_folder(&lists.rock, "Other", Merge)
+                .unwrap();
+            assert_eq!(test.paths_of(&other), ["/m/a.mp3", "/m/e.mp3", "/m/f.mp3"]);
+
+            let undone = test.library.undo_songs().unwrap();
+
+            assert_eq!(undone.missing, 0);
+            assert_eq!(undone.left_folder_id.as_ref(), Some(&other));
+            assert_eq!(test.entry_ids_of(&lists.pop), lists.pop_ids);
+            assert_eq!(test.paths_of(&other), ["/m/e.mp3", "/m/f.mp3"]);
+        }
+    }
+
+    #[test]
+    fn songs_leave_the_folder_that_theirs_merged_into_along_with_the_folder_around_it() {
         let test = TestLibrary::new();
         let lists = lists(&test);
-        lists.to_rock(&test, &[0], 0, Transfer::Move);
-        let other = test.library.create_folder(None, "Other").unwrap();
+        let folder = |parent_id: Option<&str>, name: &str| {
+            test.library.create_folder(parent_id, name).unwrap()
+        };
+        let (old, new) = (folder(None, "Old"), folder(None, "New"));
+        let (old_live, new_live) = (folder(Some(&old), "Live"), folder(Some(&new), "Live"));
         test.library
-            .rename_folder(&lists.rock, "Other", Merge)
+            .move_entries(&lists.pop, &lists.pop_ids[..2], &old_live, 0)
             .unwrap();
+        test.library.rename_folder(&old, "New", Merge).unwrap();
+        assert_eq!(test.paths_of(&new_live).len(), 2);
 
-        assert_eq!(test.library.undo_songs().unwrap().missing, 0);
+        test.library.undo_songs().unwrap();
 
         assert_eq!(test.entry_ids_of(&lists.pop), lists.pop_ids);
-        assert_eq!(test.paths_of(&other).len(), 3);
+        assert_eq!(test.paths_of(&new_live), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_song_that_files_from_disk_wanted_stays_in_the_folder_that_theirs_merged_into() {
+        for wanted_before_the_merge in [true, false] {
+            let test = TestLibrary::new();
+            let [from, to] = from_and_to(&test);
+            let entry_ids = test.entry_ids_of(&from);
+            test.library
+                .move_entries(&from, &entry_ids, &to, 0)
+                .unwrap();
+            let other = test.library.create_folder(None, "Other").unwrap();
+            if wanted_before_the_merge {
+                test.import(test.request(&to, &["a.mp3"]));
+            }
+            test.library.rename_folder(&to, "Other", Merge).unwrap();
+            if !wanted_before_the_merge {
+                test.import(test.request(&other, &["a.mp3"]));
+            }
+
+            test.library.undo_songs().unwrap();
+
+            assert_eq!(test.entry_ids_of(&from), entry_ids);
+            assert_eq!(test.paths_of(&other), [test.path("a.mp3")]);
+        }
+    }
+
+    #[test]
+    fn a_song_comes_back_once_when_the_folder_it_moved_to_merged_into_its_own() {
+        for is_wanted in [false, true] {
+            let test = TestLibrary::new();
+            let [from, to] = from_and_to(&test);
+            let before = test.entry_ids_of(&from);
+            test.library
+                .move_entries(&from, &before[..1], &to, 0)
+                .unwrap();
+            test.library.rename_folder(&to, "From", Merge).unwrap();
+            if is_wanted {
+                let progress = test.import(test.request(&from, &["a.mp3"]));
+                assert_eq!(progress["alreadyThere"], 1);
+            }
+
+            test.library.undo_songs().unwrap();
+
+            assert_eq!(test.entry_ids_of(&from), before, "{is_wanted}");
+        }
     }
 
     #[test]

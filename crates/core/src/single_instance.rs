@@ -476,6 +476,9 @@ impl WaitingForTheWindow {
 }
 
 struct Answering {
+    /// Keeps the port open until the shutdown has connected to it, also when the accept loop ended
+    /// before that: Windows takes 2 seconds to refuse a connection to a closed port.
+    _listener: Arc<TcpListener>,
     address: SocketAddr,
     stopped: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -497,7 +500,7 @@ impl Instance {
         if let Err(err) = &self.owner_file {
             tracing::warn!(%err, "a later launch cannot end this app when it hangs");
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let listener = Arc::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?);
         let address = listener.local_addr()?;
         let token = Uuid::new_v4().simple().to_string();
         write_endpoint(&self.root, address.port(), &token)?;
@@ -505,6 +508,7 @@ impl Instance {
         let thread = thread::Builder::new()
             .name("single-instance".into())
             .spawn({
+                let listener = Arc::clone(&listener);
                 let stopped = Arc::clone(&stopped);
                 move || {
                     let waiting = WaitingForTheWindow::default();
@@ -525,6 +529,7 @@ impl Instance {
             .answering
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Answering {
+            _listener: listener,
             address,
             stopped,
             thread,
@@ -762,6 +767,25 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(received.lock().unwrap().len(), waiting.len());
+    }
+
+    #[test]
+    fn the_shutdown_finds_the_port_open_when_the_accept_loop_ended_before_it_connects() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        instance.listen(|_| {}, shows_at_once).unwrap();
+        let (port, _) = endpoint_of(folder.path());
+        let answering = instance.answering.lock().unwrap();
+        let accept_loop = answering.as_ref().unwrap();
+        accept_loop.stopped.store(true, Ordering::Release);
+        drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        while !accept_loop.thread.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let wake_up = TcpStream::connect(("127.0.0.1", port));
+
+        assert!(wake_up.is_ok(), "{wake_up:?}");
     }
 
     #[test]

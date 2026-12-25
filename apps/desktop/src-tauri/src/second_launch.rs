@@ -243,10 +243,12 @@ pub fn listen<R: Runtime>(
 ) -> io::Result<()> {
     let intake = LaunchIntake::start(check)?;
     let app_handle = app.clone();
-    instance.listen(
+    if let Err(err) = instance.listen(
         move |handover| intake.push(handover),
         move |waiting| bring_to_front(&app_handle, waiting),
-    )?;
+    ) {
+        tracing::warn!(%err, "later launches cannot reach this app");
+    }
     let app_handle = app.clone();
     single_instance::on_stop_request(stops_within(), move || {
         tracing::info!("asked to stop, quitting");
@@ -289,13 +291,14 @@ fn bring_to_front<R: Runtime>(app: &AppHandle<R>, waiting: WaitingForTheWindow) 
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::fs::TryLockError;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use streamline_core::launch::LaunchRequests;
     use streamline_core::lifecycle::Lifecycle;
-    use streamline_core::single_instance::{self, Claim, ENDPOINT_FILE, Handover};
+    use streamline_core::single_instance::{self, Claim, ENDPOINT_FILE, Handover, LOCK_FILE};
     use tauri::Manager;
     use tauri::test::MockRuntime;
 
@@ -305,12 +308,18 @@ mod tests {
 
     struct RunningApp {
         app: tauri::App<MockRuntime>,
-        _instance: Arc<Instance>,
+        instance: Arc<Instance>,
         folder: tempfile::TempDir,
     }
 
     impl RunningApp {
         fn start(check: impl Fn(Handover) + Send + 'static) -> Self {
+            let running = Self::before_it_listens();
+            listen(&running.instance, running.app.handle(), check).unwrap();
+            running
+        }
+
+        fn before_it_listens() -> Self {
             let folder = tempfile::tempdir().unwrap();
             let app = tauri::test::mock_builder()
                 .manage(Lifecycle::new())
@@ -322,10 +331,9 @@ mod tests {
                 Claim::First(instance) => Arc::new(instance),
                 _ => panic!("the folder was empty"),
             };
-            listen(&instance, app.handle(), check).unwrap();
             Self {
                 app,
-                _instance: instance,
+                instance,
                 folder,
             }
         }
@@ -430,7 +438,7 @@ mod tests {
                 english.cancel
             ],
             [
-                "Streamline is already running, but it doesn't answer. If you end it, what is still on air stops.",
+                "Streamline is already running, but this launch can't reach it. It may still be working normally, so look for its window first. If you end it, what is on air stops.",
                 "Streamline is already running, but its window doesn't answer. The stream may still be on air. If you end Streamline, the stream stops.",
                 "End it and start again",
                 "Cancel"
@@ -444,7 +452,7 @@ mod tests {
                 dutch.cancel
             ],
             [
-                "Streamline draait al, maar reageert niet. Als je het afsluit, stopt ook wat nog wordt uitgezonden.",
+                "Streamline draait al, maar is van hieruit niet te bereiken. Misschien werkt het nog gewoon, dus zoek eerst het venster ervan. Als je het afsluit, stopt wat wordt uitgezonden.",
                 "Streamline draait al, maar het venster reageert niet. Misschien wordt er nog uitgezonden. Als je Streamline afsluit, stopt de uitzending.",
                 "Afsluiten en opnieuw starten",
                 "Annuleren"
@@ -564,6 +572,21 @@ mod tests {
             program_to_start(named_by_linux.clone()),
             named_by_linux,
             "that is its real name"
+        );
+    }
+
+    #[test]
+    fn an_app_starts_when_its_endpoint_file_cannot_be_written() {
+        let running = RunningApp::before_it_listens();
+        std::fs::create_dir(running.folder.path().join(ENDPOINT_FILE)).unwrap();
+
+        let listening = listen(&running.instance, running.app.handle(), |_| {});
+
+        assert!(listening.is_ok(), "{listening:?}");
+        let lock = std::fs::File::open(running.folder.path().join(LOCK_FILE)).unwrap();
+        assert!(
+            matches!(lock.try_lock(), Err(TryLockError::WouldBlock)),
+            "another launch can have the folder"
         );
     }
 

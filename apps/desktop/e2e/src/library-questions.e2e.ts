@@ -228,6 +228,9 @@ for (const language of LANGUAGES) {
 					}
 				});
 				await clickText(`${FOLDERS} button`, 'Show');
+				await waitUntil('the folder Show to open', async () =>
+					(await texts(`${FOLDERS} [aria-current="true"]`)).includes('Show')
+				);
 				await waitUntil('the song in Show', async () => (await texts(SONGS)).length === 1);
 			},
 			{ timeout: 180_000 }

@@ -37,6 +37,7 @@
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
 	import Question from './Question.svelte';
+	import { createQuestions } from './questions.svelte';
 	import { dragRows, type RowDragHandlers } from './reorder-drag';
 	import { Selection } from './selection.svelte';
 	import {
@@ -48,14 +49,9 @@
 	import {
 		ALL_MEDIA,
 		type CopyWhat,
-		type DeleteItems,
-		type DeleteOutcome,
-		type AddRequest,
 		type DragOver,
 		type DropLine,
 		type Dropped,
-		type FolderChoice,
-		type FolderClash,
 		type ImportProgress,
 		type LibraryHost,
 		type LibraryItem,
@@ -67,14 +63,12 @@
 	import {
 		addErrorToasts,
 		changeErrorToast,
-		deleteFailureToasts,
 		failure,
 		folderErrorToast,
 		freeName,
 		information,
 		loadErrorToast,
 		locateErrorToasts,
-		skippedToasts,
 		success,
 		unreadableToast,
 		type Said
@@ -181,17 +175,6 @@
 	/** Where the folder dragged in the tree would go: into a folder, or to a line between two. */
 	type FolderDrop = { kind: 'into'; parentId: string | null } | { kind: 'line'; line: FolderLine };
 
-	/** A question in a dialog, with the buttons that answer it. */
-	type Asking = {
-		title: string;
-		text: string;
-		note?: string;
-		checkedNote?: string;
-		checkboxLabel?: string;
-		answers: { label: string; destructive?: boolean; onselect: (checked: boolean) => void }[];
-		oncancel: () => void;
-	};
-
 	/** The dialog that names a new folder or renames one. */
 	type NameDialog = {
 		parentId: string | null;
@@ -214,7 +197,6 @@
 	let searchScope = $state<'list' | 'library'>('list');
 	/** The folders whose subfolders show in the tree. */
 	const expanded = new SvelteSet<string>();
-	let asking = $state<Asking>();
 	let nameDialog = $state<NameDialog>();
 	let isPicking = $state(false);
 	let root = $state<HTMLElement>();
@@ -344,6 +326,29 @@
 					.join(' · ')
 			: listStatus
 	);
+
+	const questions = createQuestions({
+		get host() {
+			return host;
+		},
+		get listed() {
+			return listed;
+		},
+		get openFolder() {
+			return openFolder;
+		},
+		get shownFolderId() {
+			return shownFolderId;
+		},
+		get askBeforeRemoving() {
+			return askBeforeRemoving;
+		},
+		selection,
+		numbers,
+		say,
+		giveBackFocus
+	});
+
 	const menuItems = $derived.by<MenuItem[]>(() => {
 		const sortFields = [
 			...SORT_FIELDS,
@@ -405,14 +410,14 @@
 			...(inFolder ? [folderTargets(false)] : []),
 			folderTargets(true),
 			...(inFolder
-				? [{ label: m.library_remove_from_folder(), onselect: askToRemoveFromFolder }]
+				? [{ label: m.library_remove_from_folder(), onselect: questions.askToRemoveFromFolder }]
 				: []),
-			{ label: m.library_remove(), destructive: true, onselect: askToRemoveFromLibrary },
+			{ label: m.library_remove(), destructive: true, onselect: questions.askToRemoveFromLibrary },
 			{
 				label: m.library_delete_from_device(),
 				destructive: true,
 				disabled: missingEntryId !== undefined && selection.size === 1,
-				onselect: askToDeleteFromDevice
+				onselect: questions.askToDeleteFromDevice
 			},
 			{ ...listItems[0], separator: true },
 			...listItems.slice(1)
@@ -730,7 +735,7 @@
 			spot.kind === 'topLevel' ||
 			spot.kind === 'between' ||
 			(spot.kind === 'folder' && spot.folderId !== ALL_MEDIA);
-		void add(
+		void questions.add(
 			paths,
 			spot.kind === 'between' ? (spot.line.parentId ?? ALL_MEDIA) : spot.folderId,
 			spot.kind === 'line' ? spot.beforeEntryId : null,
@@ -750,150 +755,7 @@
 		} finally {
 			isPicking = false;
 		}
-		if (paths.length > 0) await add(paths, openFolderId, null);
-	}
-
-	/** Shows the question, and answers with the value of the button and the checkbox, or `null` for "Cancel". */
-	function ask<Value>(
-		question: Omit<Asking, 'answers' | 'oncancel'> & {
-			answers: { label: string; destructive?: boolean; value: Value }[];
-		}
-	): Promise<{ value: Value; checked: boolean } | null> {
-		return new Promise((resolve) => {
-			const answer = (given: { value: Value; checked: boolean } | null) => {
-				asking = undefined;
-				resolve(given);
-			};
-			asking = {
-				...question,
-				answers: question.answers.map(({ label, destructive, value }) => ({
-					label,
-					destructive,
-					onselect: (checked) => answer({ value, checked })
-				})),
-				oncancel: () => answer(null)
-			};
-		});
-	}
-
-	/** "Merge", or the free numbered name. `others` is how many clashes wait after this one. */
-	const askAboutClash = (clash: Omit<FolderClash, 'path'>, mergeNote: string, others = 0) =>
-		ask<'merge' | 'number'>({
-			title: m.library_name_taken_title(),
-			text: clash.canMerge
-				? m.library_name_taken({ name: clash.name })
-				: m.library_name_of_all_media(),
-			note: clash.canMerge ? mergeNote : undefined,
-			checkboxLabel: others > 0 ? m.library_for_the_others() : undefined,
-			answers: [
-				...(clash.canMerge ? [{ label: m.library_merge(), value: 'merge' as const }] : []),
-				{ label: m.library_use_name({ name: clash.newName }), value: 'number' as const }
-			]
-		});
-
-	/** The answer for each clash, one by one, or `null` when the user cancels. */
-	async function chooseForClashes(clashes: FolderClash[]) {
-		const choices: { path: string; choice: FolderChoice }[] = [];
-		let forTheRest: 'merge' | 'number' | undefined;
-		for (const [index, clash] of clashes.entries()) {
-			let chosen = forTheRest;
-			if (!chosen) {
-				const others = clashes.length - index - 1;
-				const answer = await askAboutClash(clash, m.library_merge_note(), others);
-				if (!answer) return null;
-				chosen = answer.value;
-				if (answer.checked) forTheRest = chosen;
-			}
-			choices.push({
-				path: clash.path,
-				choice:
-					chosen === 'merge' && clash.canMerge
-						? { kind: 'merge' }
-						: { kind: 'name', name: clash.newName }
-			});
-		}
-		return choices;
-	}
-
-	/**
-	 * Adds the paths to the list, at the line above the entry or at the bottom. Folders ask first
-	 * whether their subfolders become folders, and then about each name that is taken. The spot
-	 * belongs to the entry, so it holds while the questions are open. With `asFolders` each folder
-	 * becomes a folder in the list whatever the answer, so it only asks when there are subfolders.
-	 * With a `line` of the tree, the folders become folders there, in the list `folderId` that the
-	 * line is in, and the loose files go to All media.
-	 */
-	async function add(
-		paths: string[],
-		folderId: string,
-		beforeEntryId: number | null,
-		asFolders = false,
-		line?: FolderLine
-	) {
-		let check;
-		try {
-			check = await host.checkAdd(folderId, paths);
-		} catch (err) {
-			say(addErrorToasts(err));
-			return;
-		}
-		let keepSubfolders = false;
-		if (asFolders ? check.hasSubfolders : check.folders.length > 0) {
-			const folderCount = check.folders.length;
-			const count = { count: folderCount, total: numbers.format(folderCount) };
-			const list = listed.find((folder) => folder.id === folderId)?.name ?? m.library_all_media();
-			let text = m.library_add_folders_question({ ...count, list });
-			if (asFolders) {
-				text =
-					folderId === ALL_MEDIA
-						? m.library_add_folders_top_level_question(count)
-						: m.library_add_folders_into_question({ ...count, folder: list });
-			}
-			const answer = await ask({
-				title: m.library_add_folders_title(count),
-				text,
-				note: asFolders ? m.library_keep_subfolders_note() : undefined,
-				checkboxLabel: m.library_keep_subfolders(),
-				answers: [{ label: m.library_add(), value: 'add' }]
-			});
-			if (!answer) return;
-			keepSubfolders = answer.checked;
-		}
-		const choices = asFolders || keepSubfolders ? await chooseForClashes(check.clashes) : [];
-		if (!choices) return;
-		const splitsLooseFiles = line !== undefined && folderId !== ALL_MEDIA;
-		const folderPaths = splitsLooseFiles ? check.folders : paths;
-		const looseFiles = splitsLooseFiles ? check.files : [];
-		if (splitsLooseFiles) say(skippedToasts(check.skipped));
-		if (folderPaths.length > 0) {
-			await addTo({
-				paths: folderPaths,
-				folderId,
-				beforeEntryId,
-				keepSubfolders,
-				asFolders,
-				folderLine: line ? { beforeFolderId: line.beforeId } : null,
-				choices
-			});
-		}
-		if (looseFiles.length > 0) {
-			await addTo({
-				paths: looseFiles,
-				folderId: ALL_MEDIA,
-				beforeEntryId: null,
-				keepSubfolders: false,
-				asFolders: false,
-				folderLine: null,
-				choices: []
-			});
-		}
-	}
-
-	function addTo(request: AddRequest) {
-		return host
-			.add(request)
-			.then((skipped) => say(skippedToasts(skipped)))
-			.catch((err) => say(addErrorToasts(err)));
+		if (paths.length > 0) await questions.add(paths, openFolderId, null);
 	}
 
 	function stop(importId: number) {
@@ -1250,30 +1112,6 @@
 		giveBackFocus();
 	}
 
-	/** Takes the selected songs out of the library, in a folder as well as in All media. */
-	async function askToRemoveFromLibrary() {
-		const folderId = shownFolderId;
-		const entryIds = selection.ids;
-		const count = entryIds.length;
-		const answer = await ask({
-			title: m.library_remove(),
-			text: m.library_remove_question({ count, total: numbers.format(count) }),
-			note: m.library_remove_note(),
-			answers: [{ label: m.library_remove(), destructive: true, value: true }]
-		});
-		if (answer) {
-			try {
-				await (folderId === ALL_MEDIA
-					? host.remove(ALL_MEDIA, entryIds)
-					: host.removeFromLibrary(folderId, entryIds));
-				selection.clear();
-			} catch (err) {
-				say([changeErrorToast(err, m.library_remove_failed())]);
-			}
-		}
-		giveBackFocus();
-	}
-
 	/**
 	 * "Locate file": the user picks the file of the song of the entry. Other missing songs that moved
 	 * along with it are fixed too.
@@ -1301,107 +1139,6 @@
 			} catch (err) {
 				say(locateErrorToasts(err));
 			}
-		}
-		giveBackFocus();
-	}
-
-	/** "Delete from device": asks first, with "Delete permanently" off, then deletes the files of the selected songs. */
-	async function askToDeleteFromDevice() {
-		const items: DeleteItems = {
-			kind: 'entries',
-			folderId: shownFolderId,
-			entryIds: selection.ids
-		};
-		const count = items.entryIds.length;
-		const answer = await ask({
-			title: m.library_delete_from_device(),
-			text: m.library_delete_question({ count, total: numbers.format(count) }),
-			note: m.library_delete_note(),
-			checkedNote: m.library_delete_permanently_note(),
-			checkboxLabel: m.library_delete_permanently(),
-			answers: [{ label: m.library_delete(), destructive: true, value: true }]
-		});
-		if (answer) {
-			await deleteFiles(items, answer.checked);
-		}
-		giveBackFocus();
-	}
-
-	/**
-	 * Deletes the files and says what happened to them. The files on a drive without a trash can
-	 * only go for good, so that is asked once more, before anything is said: the messages would show
-	 * behind that question.
-	 */
-	async function deleteFiles(items: DeleteItems, permanently: boolean) {
-		let outcome: DeleteOutcome;
-		try {
-			outcome = await host.deleteFromDevice(items, permanently);
-		} catch (err) {
-			say([changeErrorToast(err, m.library_delete_failed())]);
-			return;
-		}
-		const { deleted } = outcome;
-		if (deleted > 0) selection.clear();
-		const noTrash = outcome.failed.filter((failed) => failed.reason === 'noTrash');
-		const answer =
-			noTrash.length === 0
-				? null
-				: await ask({
-						title: m.library_no_trash_title(),
-						text: m.library_no_trash_question({
-							count: noTrash.length,
-							total: numbers.format(noTrash.length)
-						}),
-						note: m.library_no_trash_note(),
-						answers: [{ label: m.library_delete_permanently(), destructive: true, value: true }]
-					});
-		if (deleted > 0) {
-			const wording = permanently ? m.library_deleted_permanently : m.library_deleted_to_trash;
-			say([success(wording({ count: deleted, total: numbers.format(deleted) }))]);
-		}
-		if (outcome.removalFailed) say([failure(m.library_delete_not_removed())]);
-		say(deleteFailureToasts(outcome.failed.filter((failed) => failed.reason !== 'noTrash')));
-		if (noTrash.length === 0) return;
-		if (answer) {
-			await deleteFiles({ kind: 'songs', songIds: noTrash.map((failed) => failed.songId) }, true);
-		} else {
-			say(deleteFailureToasts(noTrash));
-		}
-	}
-
-	/** Takes the selected songs out of the open folder. They stay in the library. */
-	async function askToRemoveFromFolder() {
-		const folderId = shownFolderId;
-		const entryIds = selection.ids;
-		const count = entryIds.length;
-		if (askBeforeRemoving) {
-			const answer = await ask({
-				title: m.library_remove_from_folder(),
-				text: m.library_remove_from_folder_question({
-					count,
-					total: numbers.format(count),
-					folder: openFolder?.name ?? ''
-				}),
-				note: m.library_remove_from_folder_note(),
-				checkboxLabel: m.library_dont_ask_again(),
-				answers: [{ label: m.library_remove_from_folder(), destructive: true, value: true }]
-			});
-			if (!answer) {
-				giveBackFocus();
-				return;
-			}
-			if (answer.checked) {
-				host.stopAskingBeforeRemoving().catch((err) => {
-					console.warn('cannot save "Don\'t ask again"', err);
-					say([failure(m.library_dont_ask_failed())]);
-				});
-			}
-		}
-		try {
-			await host.remove(folderId, entryIds);
-			selection.clear();
-		} catch (err) {
-			say([changeErrorToast(err, m.library_remove_from_folder_failed())]);
 		}
 		giveBackFocus();
 	}
@@ -1486,7 +1223,7 @@
 				return undefined;
 			}
 			const { name, canMerge } = err as { name: string; canMerge: boolean };
-			const answer = await askAboutClash({ name, newName, canMerge }, mergeNote);
+			const answer = await questions.askAboutClash({ name, newName, canMerge }, mergeNote);
 			if (!answer) return undefined;
 			try {
 				return await change(answer.value);
@@ -1530,7 +1267,7 @@
 
 	async function askToDeleteFolder(folderId: string) {
 		const name = listed.find((folder) => folder.id === folderId)?.name ?? '';
-		const answer = await ask({
+		const answer = await questions.ask({
 			title: m.library_delete_folder(),
 			text: m.library_delete_folder_question({ name }),
 			note: m.library_delete_folder_note(),
@@ -2046,9 +1783,9 @@
 		/>
 	{/if}
 
-	{#if asking}
-		{#key asking}
-			<Question {...asking} />
+	{#if questions.asking}
+		{#key questions.asking}
+			<Question {...questions.asking} />
 		{/key}
 	{/if}
 

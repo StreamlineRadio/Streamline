@@ -2,7 +2,9 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use crate::{module_ui, native_quit, navigation};
+#[cfg(target_os = "linux")]
+use crate::module_ui;
+use crate::{native_quit, navigation};
 use streamline_core::dialogs::Dialogs;
 use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;

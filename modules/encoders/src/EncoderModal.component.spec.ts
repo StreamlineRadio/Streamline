@@ -912,6 +912,55 @@ describe('using the stored password for another server', () => {
 		expect(host.cancelPasswordForServer).toHaveBeenCalledOnce();
 	});
 
+	it('offers the button again 10 minutes after the yes, and a new yes gets its own 10 minutes', async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		try {
+			const { host } = fakeHost();
+			const { baseElement, getByText, queryByText } = await editOther(host);
+			await fireEvent.input(input(baseElement, 'Host'), { target: { value: 'other.example' } });
+			const before = places(baseElement);
+			await fireEvent.click(getByText(USE_STORED));
+			await findUsed(baseElement);
+
+			await vi.advanceTimersByTimeAsync(9 * 60_000);
+			expect(queryByText(WILL_BE_USED)).toBeInTheDocument();
+			expect(host.cancelPasswordForServer).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(60_000);
+
+			expect(queryByText(WILL_BE_USED)).not.toBeInTheDocument();
+			expect(getByText(USE_STORED)).toBeEnabled();
+			expect(input(baseElement, 'Password')).toHaveAttribute('placeholder', ASKED_AT_START);
+			expect(places(baseElement)).toEqual(before);
+			expect(host.cancelPasswordForServer).toHaveBeenCalledExactlyOnceWith('main');
+			await fireEvent.click(getByText(USE_STORED));
+			await findUsed(baseElement);
+			await vi.advanceTimersByTimeAsync(9 * 60_000);
+			expect(queryByText(WILL_BE_USED)).toBeInTheDocument();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('does not count on after the dialog has gone', async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		try {
+			const { host } = fakeHost();
+			const view = await editOther(host);
+			await fireEvent.input(input(view.baseElement, 'Host'), {
+				target: { value: 'other.example' }
+			});
+			await fireEvent.click(view.getByText(USE_STORED));
+			await findUsed(view.baseElement);
+			view.unmount();
+
+			await vi.advanceTimersByTimeAsync(20 * 60_000);
+
+			expect(host.cancelPasswordForServer).toHaveBeenCalledOnce();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('tells the host to drop the yes when the dialog is closed without a save, once', async () => {
 		const { host } = fakeHost();
 		const onClose = vi.fn();

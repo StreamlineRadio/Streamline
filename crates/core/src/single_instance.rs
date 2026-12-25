@@ -634,6 +634,7 @@ fn read_handover(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::Read;
 
     use super::*;
@@ -1029,29 +1030,29 @@ mod tests {
     }
 
     #[test]
-    fn an_endpoint_file_that_is_held_for_a_moment_is_removed_once_it_is_free() {
-        let folder = tempfile::tempdir().unwrap();
-        let held = folder.path().join(ENDPOINT_FILE);
-        fs::create_dir(&held).unwrap();
-        let release = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
-            fs::remove_dir(&held).unwrap();
+    fn a_file_that_is_held_for_a_moment_is_had_once_it_is_free() {
+        let held = Cell::new(true);
+
+        let outcome = until_let_go(|| {
+            if held.replace(false) {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
         });
 
-        let instance = first_instance(folder.path());
-
-        release.join().unwrap();
-        assert!(!folder.path().join(ENDPOINT_FILE).exists());
-        assert!(instance.stale_endpoint.is_none());
+        assert!(outcome.is_ok(), "{outcome:?}");
     }
 
     #[test]
     fn an_endpoint_file_that_cannot_be_removed_does_not_stop_the_start() {
         let folder = tempfile::tempdir().unwrap();
         fs::create_dir(folder.path().join(ENDPOINT_FILE)).unwrap();
+        let started = Instant::now();
 
         let instance = first_instance(folder.path());
 
+        assert!(started.elapsed() >= HELD_FOR_AT_MOST, "it gave up too soon");
         assert!(instance.stale_endpoint.is_some(), "kept for the log");
     }
 

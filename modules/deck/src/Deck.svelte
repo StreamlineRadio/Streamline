@@ -26,7 +26,7 @@
 		onpause: () => void;
 		/** Stops the song and goes back to its start. */
 		onstop: () => void;
-		/** Empties the deck. */
+		/** Empties the deck, and cancels the loads on their way. */
 		oneject: () => void;
 		/** A promise that rejects tells the deck the seek failed. */
 		onseek: (seconds: number) => void | Promise<unknown>;
@@ -71,6 +71,8 @@
 	const KEY_SEEK_SECONDS = 5;
 	/** How long a load runs before the deck shows it, so a quick one doesn't flicker. */
 	const LOADING_SHOWN_AFTER_MS = 500;
+	/** The width the buttons and the position slider need to be next to each other, in px. */
+	const CONTROLS_WIDTH = 160;
 
 	/** Where the position slider is dragged to, until it is let go. */
 	let dragPosition = $state<number | null>(null);
@@ -87,6 +89,7 @@
 	let seekLoadId: number | null = null;
 	let root = $state<HTMLElement>();
 	let volumeTrackHeight = $state(0);
+	let controlsWidth = $state(0);
 	/** When the fade-out that was asked for ends, as `Date.now()`. `null` while none runs. */
 	let fadeEndsAt = $state<number | null>(null);
 	/** The `startedAt` of the song that fades out. */
@@ -98,6 +101,13 @@
 	const song = $derived(deck?.song ?? null);
 	// A string, so a new position doesn't start the wait again.
 	const loadingFile = $derived(deck?.loadingFile ?? null);
+	/** The file that loads while the deck has a song. */
+	const nextFile = $derived(song === null ? null : shownLoadingFile);
+	/**
+	 * Whether the slider is on a line of its own, under the buttons. The deck can then be so low that
+	 * the line of the next file has no room, so the artist makes way for it.
+	 */
+	const isNarrow = $derived(controlsWidth > 0 && controlsWidth < CONTROLS_WIDTH);
 	const position = $derived(dragPosition ?? askedPosition ?? deck?.position ?? 0);
 	const duration = $derived(deck?.duration ?? 0);
 	const isReady = $derived(deck?.isReady === true);
@@ -175,7 +185,7 @@
 	// A control that turns off loses the focus, and the window of the deck with it. Not through
 	// `:focus`, which matches nothing while another app is in front.
 	$effect(() => {
-		void [song, duration, isPlaying, isFading];
+		void [song, loadingFile, duration, isPlaying, isFading];
 		const focused = document.activeElement;
 		if (focused?.matches(':disabled') && root?.contains(focused)) {
 			root.focus({ preventScroll: true });
@@ -282,9 +292,7 @@
 			]}
 		></div>
 
-		<div
-			class="@container flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-y-auto py-1 pr-1 pl-1.5"
-		>
+		<div class="flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-y-auto py-1 pr-1 pl-1.5">
 			<div class="flex min-w-0 items-start gap-2">
 				<div class="min-w-0 flex-1">
 					<div
@@ -299,10 +307,20 @@
 					</div>
 					<div
 						data-testid="deck-artist"
-						class="truncate text-xs leading-tight text-primary-300 select-text"
+						class={[
+							'truncate text-primary-300 select-text',
+							// As high as a line of the artist, and as small as the next file is elsewhere.
+							isNarrow && nextFile !== null
+								? 'text-[0.6rem] leading-[0.9375rem]'
+								: 'text-xs leading-tight'
+						]}
 					>
-						<!-- A plain space would collapse, and take the line with it. -->
-						{song?.artist ?? '\u00a0'}
+						{#if isNarrow && nextFile !== null}
+							{@render loadingNext(nextFile)}
+						{:else}
+							<!-- A plain space would collapse, and take the line with it. -->
+							{song?.artist ?? '\u00a0'}
+						{/if}
 					</div>
 				</div>
 				{#if song && deck.isBuffering}
@@ -323,9 +341,7 @@
 				)}
 			</div>
 
-			<!-- In a narrow deck the slider goes on a line of its own. The times are smaller there, so
-			they keep to one line and there is room for it. -->
-			<div class="flex flex-wrap items-center gap-x-1">
+			<div class="flex flex-wrap items-center gap-x-1" bind:clientWidth={controlsWidth}>
 				<IconButton
 					icon={isPlaying ? faPause : faPlay}
 					title={isPlaying ? m.deck_pause() : m.deck_play()}
@@ -347,7 +363,7 @@
 					title={m.deck_eject()}
 					size="xs"
 					destructive
-					disabled={song === null}
+					disabled={song === null && loadingFile === null}
 					onclick={oneject}
 				/>
 				<IconButton
@@ -365,7 +381,7 @@
 					value={position}
 					disabled={song === null || duration === 0}
 					aria-label={m.deck_seek()}
-					class="min-w-12 flex-1 accent-secondary-500 disabled:opacity-40"
+					class={['min-w-12 flex-1 accent-secondary-500 disabled:opacity-40', isNarrow && 'my-0']}
 					oninput={(event) => preview(sliderValue(event))}
 					onchange={(event) => seek(sliderValue(event))}
 				/>
@@ -373,11 +389,11 @@
 
 			<!-- Always there, so the deck keeps its height when the line comes and goes. -->
 			<div
-				class="truncate text-[0.6rem] leading-tight text-primary-300"
+				class={['truncate text-[0.6rem] leading-tight text-primary-300', isNarrow && 'hidden']}
 				data-testid="deck-loading-next"
 			>
-				{#if song !== null && shownLoadingFile !== null}
-					{@render spinner()}{m.deck_loading_next({ file: shownLoadingFile })}
+				{#if !isNarrow && nextFile !== null}
+					{@render loadingNext(nextFile)}
 				{:else}
 					&nbsp;
 				{/if}
@@ -453,6 +469,10 @@ box with a border is painted on whole pixels but turns around its exact centre, 
 	</svg>
 {/snippet}
 
+{#snippet loadingNext(file: string)}
+	{@render spinner()}{m.deck_loading_next({ file })}
+{/snippet}
+
 {#snippet time(label: string, value: string, testId: string, valueClass: string)}
 	<div class="flex flex-col items-center">
 		<span class="text-[0.55rem] leading-none tracking-widest text-primary-300 uppercase">
@@ -461,7 +481,8 @@ box with a border is painted on whole pixels but turns around its exact centre, 
 		<span
 			data-testid={testId}
 			class={[
-				'font-mono text-[0.7rem] leading-tight tabular-nums @max-[10rem]:text-[0.55rem]',
+				'font-mono leading-tight tabular-nums',
+				isNarrow ? 'text-[0.55rem]' : 'text-[0.7rem]',
 				valueClass
 			]}
 		>

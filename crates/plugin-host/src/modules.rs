@@ -81,8 +81,7 @@ impl Modules {
 
     /// Loads the logic of a module and connects it to the others, as far as its manifest goes.
     ///
-    /// `host_functions` puts in the linker what else the module gets from the host. This is
-    /// where the functions come in that need a capability.
+    /// `host_functions` puts in the linker what else the module gets from the host.
     pub async fn load(
         self: &Arc<Self>,
         runtime: &ModuleRuntime,

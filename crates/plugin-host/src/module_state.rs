@@ -25,8 +25,8 @@ const MAX_BATCH_BYTES: usize = 2 << 20;
 const STATE: &str = "streamline:host/state@1.0.0";
 pub(crate) const SUBSCRIBER: &str = "streamline:host/subscriber@1.0.0";
 
-/// Gives a module the functions for state. They need no capability: what an instance reads and
-/// shows depends on the interfaces in its manifest.
+/// Gives a module the functions for state. What an instance reads and shows depends on the
+/// interfaces in its manifest.
 pub(crate) fn link(
     linker: &mut Linker<InstanceState>,
     modules: &Arc<Modules>,

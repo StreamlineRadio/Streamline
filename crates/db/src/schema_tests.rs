@@ -494,3 +494,28 @@ fn a_picked_path_names_a_folder_or_merges_not_both() {
             .is_err()
     );
 }
+
+#[test]
+fn v7_creates_the_plugins_table() {
+    let (_dir, conn) = test_db();
+
+    assert!(conn.table_exists(Some("main"), "plugins").unwrap());
+}
+
+#[test]
+fn v8_creates_the_module_storage_table() {
+    let (_dir, conn) = test_db();
+
+    assert!(conn.table_exists(Some("main"), "module_storage").unwrap());
+}
+
+#[test]
+fn module_storage_keeps_one_value_per_module_and_key() {
+    let (_dir, conn) = test_db();
+    let insert = "INSERT INTO module_storage (module_id, key, value) VALUES (?1, 'volume', x'01')";
+
+    conn.execute(insert, ["com.alice.jingles"]).unwrap();
+    conn.execute(insert, ["com.alice.mixer"]).unwrap();
+
+    assert!(conn.execute(insert, ["com.alice.jingles"]).is_err());
+}

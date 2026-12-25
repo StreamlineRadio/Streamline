@@ -23,6 +23,15 @@ pub fn migrate(conn: &mut Connection) -> Result<Option<PathBuf>, Error> {
     run(conn, embedded::migrations::runner())
 }
 
+/// Like [`migrate`], but stops at `version`.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn migrate_up_to(conn: &mut Connection, version: i32) -> Result<Option<PathBuf>, Error> {
+    run(
+        conn,
+        embedded::migrations::runner().set_target(refinery::Target::Version(version)),
+    )
+}
+
 /// Copies the main database to `destination` with SQLite's online backup, so writes
 /// still in the WAL are included.
 pub fn backup(conn: &Connection, destination: &Path) -> Result<(), Error> {

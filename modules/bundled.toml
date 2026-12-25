@@ -1,0 +1,9 @@
+# The built-in modules that ship with the app, by id. A built-in is not a package yet (PKG-05):
+# until it is, its id is all the host knows of it. Every id is in `streamline.*`, which only
+# built-in modules and official plugins may have.
+modules = [
+    "streamline.deck",
+    "streamline.encoders",
+    "streamline.library",
+    "streamline.local-output",
+]

@@ -12,12 +12,19 @@ publish.workspace = true
 # zip reads deflate with flate2 but doesn't pick its backend. This is the one the rest of the app
 # already has: Rust without unsafe code.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
+streamline-db = { path = "../db" }
 streamline-plugin-api = { path = "../plugin-api" }
 tempfile = "3"
 thiserror = "2"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 [lints]
 workspace = true

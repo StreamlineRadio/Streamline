@@ -93,6 +93,14 @@ describe('an encoder whose server changes', () => {
 
 	const stop = () => invoke('encoder_stop', { encoderId: 'main' });
 
+	/** Stores the password for the encoder on its own server, without TLS. */
+	const storePassword = () =>
+		invoke('secret_keep_in_memory', {
+			encoderId: 'main',
+			server: { host: '127.0.0.1', port: own.port, tls: false },
+			password: PASSWORD
+		});
+
 	const press = async (label: string) => {
 		await waitUntil(`the ${label} button`, () =>
 			run<boolean>(
@@ -172,11 +180,7 @@ describe('an encoder whose server changes', () => {
 				}
 			});
 			await invoke('encoder_save', { encoder: encoder() });
-			await invoke('secret_keep_in_memory', {
-				encoderId: 'main',
-				server: { host: '127.0.0.1', port: own.port, tls: false },
-				password: PASSWORD
-			});
+			await storePassword();
 			await app.ui.reload();
 			await waitUntil(
 				'the encoder',
@@ -201,8 +205,7 @@ describe('an encoder whose server changes', () => {
 		for (const changes of [
 			{ port: other.port },
 			{ port: other.port, passwordRef: 'encoder:main' },
-			{ host: 'localhost' },
-			{ tls: true }
+			{ host: 'localhost' }
 		]) {
 			await invoke('encoder_save', { encoder: encoder(changes) });
 			assert.deepEqual(await start(), NO_PASSWORD, JSON.stringify(changes));
@@ -225,27 +228,103 @@ describe('an encoder whose server changes', () => {
 		await stop();
 	});
 
-	it('needs the password again in the Edit dialog, and streams with that one', async () => {
+	it('lets the window drop a yes, and has nothing to drop when it gave none', async () => {
+		assert.equal(await invoke('secret_cancel_use_for_server', { encoderId: 'main' }), null);
+
+		const unknown = await invoke('secret_cancel_use_for_server', { encoderId: 'nobody' });
+
+		assert.equal((unknown as { kind: string }).kind, 'invalid');
+	});
+
+	it('keeps its password when TLS goes on, and does not send it in the clear once TLS is off again', async () => {
+		await invoke('encoder_save', { encoder: encoder({ tls: true }) });
+
+		assert.equal(await start(), true);
+
+		await stop();
+		const ownHeads = own.heads.length;
+		await invoke('encoder_save', { encoder: encoder() });
+		assert.deepEqual(await start(), NO_PASSWORD);
+		await new Promise((resolve) => setTimeout(resolve, NOTHING_SENT_MS));
+		assert.equal(own.heads.length, ownHeads);
+		assert.deepEqual(other.heads, []);
+		await storePassword();
+	});
+
+	/** Where the parts of the dialog sit, measured from the first, so that a scroll is no move. */
+	const places = () =>
+		run<string[]>(`const dialog = document.querySelector('[role="dialog"]');
+			const found = [...dialog.querySelectorAll('label, input, select, button')].filter(
+				(element) => !element.closest('[data-slot="stored-password"]')
+			);
+			const first = found[0].getBoundingClientRect();
+			return found.map((element) => {
+				const { x, y, width, height } = element.getBoundingClientRect();
+				return [x - first.x, y - first.y, width, height].map(Math.round).join(' ');
+			});`);
+
+	/** The button of the stored password, as it sits in the dialog. Null when it is not there. */
+	const storedPasswordButton = () =>
+		run<{ text: string; insideDialog: boolean; overControls: string[] } | null>(
+			`const dialog = document.querySelector('[role="dialog"]');
+			const button = dialog.querySelector('[data-slot="stored-password"] button');
+			if (!button) return null;
+			const rect = button.getBoundingClientRect();
+			const edges = dialog.getBoundingClientRect();
+			const over = [...dialog.querySelectorAll('input, select, button')]
+				.filter((control) => control !== button)
+				.filter((control) => {
+					const other = control.getBoundingClientRect();
+					return (
+						Math.min(rect.right, other.right) - Math.max(rect.left, other.left) > 0.5 &&
+						Math.min(rect.bottom, other.bottom) - Math.max(rect.top, other.top) > 0.5
+					);
+				})
+				.map((control) => control.tagName + ' ' + (control.title || control.textContent.trim()));
+			return {
+				text: button.textContent.trim(),
+				insideDialog:
+					rect.left >= edges.left && rect.right <= edges.right && rect.top >= edges.top && rect.bottom <= edges.bottom,
+				overControls: over
+			};`
+		);
+
+	it('saves without a password once the server changes, and the start asks for it', async () => {
 		await press('Edit');
 		await dialogsArePlaced(app.ui);
-		assert.equal(await passwordPlaceholder(), 'Leave empty to keep it');
+		await waitUntil(
+			'the host to say where the password is stored for',
+			async () => (await passwordPlaceholder()) === 'Leave empty to keep it'
+		);
+		assert.equal(await storedPasswordButton(), null);
+		const before = await places();
 
 		await fill('Port', String(other.port));
-		assert.equal(await passwordPlaceholder(), 'Other server: enter it again');
+		assert.equal(await passwordPlaceholder(), 'Empty: asked at the start');
+		assert.deepEqual(await storedPasswordButton(), {
+			text: 'Use the stored password for this server too',
+			insideDialog: true,
+			overControls: []
+		});
+		assert.deepEqual(await places(), before, 'the button moved nothing');
+		await fill('Port', String(own.port));
+		assert.equal(await storedPasswordButton(), null);
+		assert.deepEqual(await places(), before, 'the button took its room along');
+		await fill('Port', String(other.port));
+		// The button is never pressed here: it opens a message of the system, and no test shows one.
 		await press('Save');
-		await waitUntil('the error', async () =>
-			(await dialogText()).includes('The host, port or TLS changed. Enter the password again.')
-		);
-
-		await fill('Password', OTHER_PASSWORD);
-		await press('Save');
-		await waitUntil(
-			'the keychain question',
-			async () =>
-				(await run<number>(`return document.querySelectorAll('[role="dialog"]').length;`)) === 2
-		);
-		await press("Don't save");
 		await waitUntil('the dialog to close', async () => (await dialogText()) === '');
+		assert.deepEqual(await invoke('secret_server', { encoderId: 'main' }), {
+			host: '127.0.0.1',
+			port: own.port,
+			tls: false
+		});
+
+		await press('Start');
+		await waitUntil('the password question', async () =>
+			(await dialogText()).includes(`http://127.0.0.1:${other.port}`)
+		);
+		await fill('Password', OTHER_PASSWORD);
 		await press('Start');
 
 		await waitUntil('the stream', async () => other.heads.length === 1, STREAM_TIMEOUT_MS);

@@ -26,6 +26,7 @@ mod secrets;
 mod security_tests;
 #[cfg(target_os = "linux")]
 mod select_popup;
+mod server_question;
 mod settings;
 mod state;
 mod system;
@@ -336,6 +337,9 @@ fn main() {
             app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
             app.manage(Arc::new(clipboard::SystemClipboard(app.handle().clone()))
                 as Arc<dyn clipboard::TextClipboard>);
+            app.manage(Arc::new(server_question::ServerQuestions::new(Box::new(
+                server_question::NativeQuestion(app.handle().clone()),
+            ))));
             lifecycle::start(app, in_background)?;
             second_launch::listen(&instance_at_start, app.handle(), move |handover| {
                 launch_requests_at_start.receive(&handover);

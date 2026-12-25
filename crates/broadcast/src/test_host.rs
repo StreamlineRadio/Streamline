@@ -277,6 +277,11 @@ impl Host {
         head
     }
 
+    /// Whether no source connects to `port` within `wait`.
+    pub fn no_source_within(&self, wait: Duration) -> bool {
+        self.sources.recv_timeout(wait).is_err()
+    }
+
     pub fn tap_ids(&self) -> Vec<u64> {
         self.audio_engine.as_ref().unwrap().tap_ids()
     }

@@ -67,6 +67,29 @@ const PLACEHOLDER_CUT_OFF = `
 	const room = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
 	return Math.max(0, canvasCtx.measureText(input.placeholder).width - room);`;
 
+/** Where the buttons of the dialog sit, but the one of the stored password, measured like `PLACES`. */
+const BUTTONS = `
+	const found = [...${DIALOG}.querySelectorAll('button')].filter(
+		(button) => !button.closest('[data-slot="stored-password"]')
+	);
+	const first = ${DIALOG}.getBoundingClientRect();
+	return found.map((button) => {
+		const { x, y, width, height } = button.getBoundingClientRect();
+		return [x - first.x, y - first.y, width, height].map(Math.round).join(' ');
+	});`;
+
+/** The button of the stored password: null when it is not there, else its text, how much of it is cut off, and whether it is in the dialog. */
+const STORED_PASSWORD_BUTTON = `
+	const button = ${DIALOG}.querySelector('[data-slot="stored-password"] button');
+	if (!button) return null;
+	const rect = button.getBoundingClientRect();
+	const edges = ${DIALOG}.getBoundingClientRect();
+	return {
+		text: button.textContent.trim(),
+		cutOff: Math.max(0, button.scrollWidth - button.clientWidth),
+		insideDialog: rect.left >= edges.left && rect.right <= edges.right
+	};`;
+
 const SHOWN = `return [...${DIALOG}.querySelectorAll('[data-slot="error"]')]
 	.map((slot) => slot.textContent.trim())
 	.filter((text) => text !== '');`;
@@ -94,7 +117,9 @@ for (const [language, locale] of [
 						STREAMLINE_AUDIO_BACKEND: 'null',
 						LANGUAGE: language,
 						LANG: locale,
-						LC_ALL: locale
+						LC_ALL: locale,
+						// No session bus: the run can't reach the keychain of the user who runs it.
+						DBUS_SESSION_BUS_ADDRESS: 'unix:path=/nonexistent'
 					}
 				});
 				await waitUntil(
@@ -183,8 +208,18 @@ for (const [language, locale] of [
 			assert.deepEqual(await app.ui.executeScript(PLACES), places);
 		}
 
-		it('shows the password error in full', async () => {
-			await saveShows(text('error_missing_password'));
+		it('shows the errors of an empty form at once, with no password in it', async () => {
+			assert.equal(
+				await app.ui.executeScript<string>(
+					`return ${CONTROL}.placeholder;`,
+					text('field_password')
+				),
+				text('field_password_asked_at_start')
+			);
+			assert.equal(await app.ui.executeScript(PLACEHOLDER_CUT_OFF, text('field_password')), 0);
+
+			await saveShows(text('error_missing_name'), text('error_invalid_host'));
+
 			await allReadableAndNothingMoved();
 		});
 
@@ -273,17 +308,71 @@ for (const [language, locale] of [
 
 			beforeEach(async () => {
 				await save();
+				await app.inspect.call('rpc', { command: 'secret_delete', args: { encoderId: 'main' } });
 				await app.ui.reload();
 			});
 
-			it('shows in full that another server needs the password again', async () => {
+			it('shows in full that another server asks for the password at the start, and offers the stored one', async () => {
+				await app.inspect.call('rpc', {
+					command: 'secret_keep_in_memory',
+					args: {
+						encoderId: 'main',
+						server: { host: '127.0.0.1', port: 1, tls: false },
+						password: 'hackme'
+					}
+				});
 				await openWith(text('edit'));
+				await waitUntil(
+					'the host to say where the password is stored for',
+					async () => (await placeholder()) === text('field_password_unchanged')
+				);
+				assert.equal(await app.ui.executeScript(PLACEHOLDER_CUT_OFF, text('field_password')), 0);
+				const buttons = await app.ui.executeScript<string[]>(BUTTONS);
+				assert.equal(await app.ui.executeScript(STORED_PASSWORD_BUTTON), null);
+
 				await fill('host', 'other.example');
 
-				assert.equal(await placeholder(), text('field_password_other_server'));
+				assert.equal(await placeholder(), text('field_password_asked_at_start'));
 				assert.equal(await app.ui.executeScript(PLACEHOLDER_CUT_OFF, text('field_password')), 0);
-				await saveShows(text('error_password_other_server'));
-				await allReadableAndNothingMoved();
+				assert.deepEqual(await app.ui.executeScript(STORED_PASSWORD_BUTTON), {
+					text: text('use_stored_password'),
+					cutOff: 0,
+					insideDialog: true
+				});
+				assert.deepEqual(await app.ui.executeScript(PLACES), places);
+				assert.deepEqual(await app.ui.executeScript(BUTTONS), buttons);
+				assert.deepEqual(await app.ui.executeScript(UNREADABLE), []);
+			});
+
+			it('has room for the line that says the stored password will be used', async () => {
+				await openWith(text('edit'));
+				await fill('host', 'other.example');
+				const slotHeight = () =>
+					app.ui.executeScript<number>(
+						`return ${DIALOG}.querySelector('[data-slot="stored-password"]').getBoundingClientRect().height;`
+					);
+				const heightWithButton = await slotHeight();
+
+				// The yes is a message of the system, which no test shows: put the line where it goes.
+				const line = await app.ui.executeScript<{ cutOff: number; insideDialog: boolean }>(
+					`const slot = ${DIALOG}.querySelector('[data-slot="stored-password"]');
+					const line = document.createElement('p');
+					line.className = 'min-w-0 truncate text-xs text-primary-200';
+					line.textContent = arguments[0];
+					slot.replaceChildren(line);
+					const rect = line.getBoundingClientRect();
+					const edges = ${DIALOG}.getBoundingClientRect();
+					return {
+						cutOff: line.scrollWidth - line.clientWidth,
+						insideDialog: rect.left >= edges.left && rect.right <= edges.right
+					};`,
+					text('stored_password_will_be_used')
+				);
+
+				assert.deepEqual(line, { cutOff: 0, insideDialog: true });
+				assert.equal(await slotHeight(), heightWithButton);
+				assert.deepEqual(await app.ui.executeScript(PLACES), places);
+				assert.deepEqual(await app.ui.executeScript(UNREADABLE), []);
 			});
 
 			it('shows in full that the server changed while it asked for the password', async () => {

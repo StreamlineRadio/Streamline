@@ -1,17 +1,23 @@
 import { clearMocks, mockConvertFileSrc } from '@tauri-apps/api/mocks';
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PageMessage } from '../module-page/page-message';
+import { ARE_YOU_THERE, type PageMessage } from '../module-page/page-message';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
+import { modulePageStates, MOST_UNANSWERED } from './module-pages';
 import ModuleFrame from './ModuleFrame.svelte';
 
 const MODULE_ID = 'com.alice.jingles';
 const FAILURE = "This module can't be loaded.";
 
 function renderFrame({ resizable = false } = {}) {
-	const { container } = render(ModuleFrame, { moduleId: MODULE_ID, run: 1, resizable });
-	return { container, frame: screen.getByTitle<HTMLIFrameElement>(MODULE_ID) };
+	const { container, rerender, unmount } = render(ModuleFrame, {
+		windowId: 'jingles-1',
+		moduleId: MODULE_ID,
+		run: 1,
+		resizable
+	});
+	return { container, rerender, unmount, frame: screen.getByTitle<HTMLIFrameElement>(MODULE_ID) };
 }
 
 async function receive(source: Window | null, data: unknown) {
@@ -28,6 +34,8 @@ describe('ModuleFrame', () => {
 	beforeEach(() => mockConvertFileSrc('linux'));
 
 	afterEach(() => {
+		// First: when a frame goes, the next one opens.
+		cleanup();
 		clearMocks();
 		overwriteGetLocale(() => 'en');
 		vi.restoreAllMocks();
@@ -168,5 +176,132 @@ describe('ModuleFrame', () => {
 		const { container } = renderFrame();
 
 		expect(container.querySelector('[data-resize-edge]')).toBeNull();
+	});
+
+	describe('next to another one that opens', () => {
+		const openFrame = (windowId: string) =>
+			render(ModuleFrame, { windowId, moduleId: windowId, run: 1 });
+		const shown = () => screen.queryAllByTitle<HTMLIFrameElement>(/^module-/);
+		const titles = () => shown().map((frame) => frame.title);
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it.each(['loaded', 'failed'] as const)('waits until that one has %s', async (event) => {
+			openFrame('module-a');
+			openFrame('module-b');
+			openFrame('module-c');
+			expect(titles()).toEqual(['module-a']);
+			expect(screen.getAllByText('Loading the module…')).toHaveLength(3);
+
+			await says(shown()[0], 'opened', 'module-a');
+			expect(titles()).toEqual(['module-a']);
+			await says(shown()[0], event, 'module-a');
+
+			expect(titles()).toEqual(['module-a', 'module-b']);
+		});
+
+		it('does not wait for one that is slow, or gone', async () => {
+			openFrame('module-a');
+			const second = openFrame('module-b');
+			const third = openFrame('module-c');
+			openFrame('module-d');
+
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(titles()).toEqual(['module-a', 'module-b']);
+
+			third.unmount();
+			second.unmount();
+			await tick();
+			expect(titles()).toEqual(['module-a', 'module-d']);
+		});
+
+		it('waits for its turn again with each run', async () => {
+			const first = openFrame('module-a');
+			openFrame('module-b');
+
+			await first.rerender({ run: 2 });
+
+			expect(titles()).toEqual(['module-b']);
+			await says(shown()[0], 'loaded', 'module-b');
+			expect(titles().sort()).toEqual(['module-a', 'module-b']);
+		});
+	});
+
+	describe('when the host asks how it does', () => {
+		/** The host asks this many times, a second apart. */
+		function askTimes(times: number) {
+			let states: ReturnType<typeof modulePageStates> = {};
+			for (let i = 0; i < times; i++) {
+				vi.advanceTimersByTime(1000);
+				states = modulePageStates();
+			}
+			return states;
+		}
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it('is alive as long as there is no page in it that can answer', async () => {
+			const { frame } = renderFrame();
+			expect(askTimes(20)).toEqual({ 'jingles-1': 'alive' });
+
+			await fireEvent.load(frame);
+
+			expect(askTimes(20)).toEqual({ 'jingles-1': 'alive' });
+		});
+
+		it('hangs when its page leaves the question open a few times in a row', async () => {
+			const { frame } = renderFrame();
+			await says(frame, 'opened');
+			await says(frame, 'loaded');
+			const postMessage = vi.spyOn(frame.contentWindow!, 'postMessage');
+
+			expect(askTimes(MOST_UNANSWERED)).toEqual({ 'jingles-1': 'alive' });
+			expect(postMessage).toHaveBeenCalledWith(ARE_YOU_THERE, '*');
+			await says(frame, 'here');
+			expect(askTimes(MOST_UNANSWERED)).toEqual({ 'jingles-1': 'alive' });
+
+			expect(askTimes(1)).toEqual({ 'jingles-1': 'hung' });
+			expect(isShown(frame)).toBe(true);
+		});
+
+		// After the page of the app was held up itself, the questions of the host come all at once.
+		it('gets the time to answer', async () => {
+			const { frame } = renderFrame();
+			await says(frame, 'opened');
+			await says(frame, 'loaded');
+			vi.advanceTimersByTime(60_000);
+
+			for (let i = 0; i < 60; i++) {
+				expect(modulePageStates()).toEqual({ 'jingles-1': 'alive' });
+			}
+		});
+
+		it('starts over with each run, and is out once it is closed', async () => {
+			const { frame, rerender, unmount } = renderFrame();
+			await says(frame, 'opened');
+			await says(frame, 'loaded');
+			expect(askTimes(20)).toEqual({ 'jingles-1': 'hung' });
+
+			await rerender({ run: 2 });
+			expect(askTimes(1)).toEqual({ 'jingles-1': 'alive' });
+
+			await rerender({ run: null });
+			expect(askTimes(1)).toEqual({});
+			await rerender({ run: 3 });
+			unmount();
+			expect(askTimes(1)).toEqual({});
+		});
 	});
 });

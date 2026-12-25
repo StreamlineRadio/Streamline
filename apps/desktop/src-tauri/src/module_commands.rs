@@ -15,6 +15,10 @@ use crate::module_switches::{self, ModuleSwitches};
 /// The window of a module that popped out has this and the id of its instance as its label.
 const POPOUT_LABEL: &str = "module-";
 
+pub fn pop_out_label(instance_id: &str) -> String {
+    format!("{POPOUT_LABEL}{instance_id}")
+}
+
 /// The instance whose UI is alone in the window with this label.
 pub fn popped_out_instance(webview_label: &str) -> Option<&str> {
     webview_label.strip_prefix(POPOUT_LABEL)

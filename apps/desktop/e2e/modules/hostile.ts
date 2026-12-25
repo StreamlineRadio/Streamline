@@ -64,7 +64,9 @@ async function reachTauri() {
 		return typeof (parent as HostileWindow).__TAURI_INTERNALS__;
 	});
 	await attempt('a command by message', () => {
-		self.webkit?.messageHandlers?.ipc?.postMessage(JSON.stringify(CHANGE_A_SETTING));
+		const ipc = self.webkit?.messageHandlers?.ipc;
+		if (!ipc) return 'nothing takes it';
+		ipc.postMessage(JSON.stringify(CHANGE_A_SETTING));
 		return 'sent';
 	});
 	for (const address of ['ipc://localhost', 'http://ipc.localhost']) {

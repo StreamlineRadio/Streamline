@@ -1,22 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openModulePage } from './module-page';
+import { ARE_YOU_THERE } from './page-message';
 
 const MODULE_ID = 'com.alice.jingles';
 
 /** The page adds its listeners to the window for good, so each test takes them away again. */
 const stopListening = new Set<() => void>();
 const addEventListener = window.addEventListener;
+const fetchFromHost = vi.fn();
 
 function openPage(importModule: (url: string) => Promise<unknown> = () => Promise.resolve()) {
 	const postMessage = vi.fn();
+	const host = { postMessage } as unknown as Window;
 	const opened = openModulePage({
 		moduleId: MODULE_ID,
 		entry: 'abc123/index.js',
-		host: { postMessage } as unknown as Window,
+		host,
 		importModule
 	});
 	const told = () => postMessage.mock.calls.map(([message]) => message.event);
-	return { postMessage, opened, told };
+	/** jsdom takes no plain object for the source of a message. */
+	const hears = (source: unknown, data: unknown) =>
+		window.dispatchEvent(Object.assign(new Event('message'), { source, data }));
+	return { postMessage, opened, told, host, hears };
 }
 
 function dragFiles(type: string, types = ['Files']) {
@@ -28,6 +34,8 @@ function dragFiles(type: string, types = ['Files']) {
 
 describe('openModulePage', () => {
 	beforeEach(() => {
+		fetchFromHost.mockReset().mockRejectedValue(new TypeError('gone'));
+		vi.stubGlobal('fetch', fetchFromHost);
 		vi.spyOn(window, 'addEventListener').mockImplementation(
 			(type: string, listener: EventListenerOrEventListenerObject, options?: unknown) => {
 				const eventOptions = options as AddEventListenerOptions;
@@ -42,6 +50,7 @@ describe('openModulePage', () => {
 		stopListening.clear();
 		document.body.innerHTML = '';
 		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
 	});
 
 	it('imports the module and tells the window around it when that is done', async () => {
@@ -55,6 +64,23 @@ describe('openModulePage', () => {
 		expect(postMessage.mock.calls).toEqual([[{ moduleId: MODULE_ID, event: 'opened' }, '*']]);
 		await opened;
 		expect(postMessage).toHaveBeenLastCalledWith({ moduleId: MODULE_ID, event: 'loaded' }, '*');
+	});
+
+	it('tells the host as well, also when it fails, and goes on when that does not work', async () => {
+		vi.spyOn(console, 'error').mockReturnValue();
+		const loaded = new URL('loaded', document.baseURI);
+		let finish = () => {};
+		const { opened, told } = openPage(
+			() => new Promise((resolve) => (finish = () => resolve(null)))
+		);
+		expect(fetchFromHost).not.toHaveBeenCalled();
+		finish();
+		await opened;
+		expect(fetchFromHost).toHaveBeenCalledExactlyOnceWith(loaded);
+		expect(told()).toEqual(['opened', 'loaded']);
+
+		await openPage(() => Promise.reject(new Error('no such file'))).opened;
+		expect(fetchFromHost).toHaveBeenCalledTimes(2);
 	});
 
 	it('tells it when the module fails', async () => {
@@ -135,6 +161,33 @@ describe('openModulePage', () => {
 
 		window.dispatchEvent(new FocusEvent('focus'));
 		expect(told()).toEqual(['opened', 'loaded', 'used', 'used']);
+	});
+
+	it('says that it is there when the window around it asks, also while the module loads', () => {
+		const { told, host, hears } = openPage(() => new Promise(() => {}));
+
+		hears(host, ARE_YOU_THERE);
+		expect(told()).toEqual(['opened', 'here']);
+
+		hears(host, 'something else');
+		hears(window, ARE_YOU_THERE);
+		expect(told()).toEqual(['opened', 'here']);
+	});
+
+	it('keeps the question of the window from the module, and no other message', () => {
+		const heard: unknown[] = [];
+		const { host, hears } = openPage(() => {
+			const listen = (event: MessageEvent) => heard.push(event.data);
+			window.addEventListener('message', listen, true);
+			window.addEventListener('message', listen);
+			return Promise.resolve();
+		});
+
+		hears(host, ARE_YOU_THERE);
+		expect(heard).toEqual([]);
+
+		hears(host, 'something else');
+		expect(heard).toEqual(['something else', 'something else']);
 	});
 
 	it('keeps Space and the F-keys from the module before its code runs', () => {

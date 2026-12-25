@@ -73,6 +73,8 @@
 	"module_untested": "Deze module is nooit getest met deze versie van Streamline en kan niet worden geladen.",
 	"module_crashed": "Deze module is gecrasht en gestopt.",
 	"module_hung": "Deze module reageerde niet meer en is daarom gestopt.",
+	"module_flooded": "Deze module vroeg meer dan Streamline aankan en is daarom gestopt.",
+	"module_suspected": "Een van je modules liet Streamline vastlopen of gebruikte te veel geheugen. Het is niet duidelijk welke, dus deze is ook gestopt.",
 	"module_changed": "Het bestand van deze module is niet het bestand dat is geïnstalleerd. Daarom is de module niet gestart.",
 	"module_not_installed": "Deze module is niet geïnstalleerd.",
 	"module_load_again": "Opnieuw laden",

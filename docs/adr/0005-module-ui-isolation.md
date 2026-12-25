@@ -3,7 +3,7 @@
 - Status: accepted. The Windows and macOS findings are from source and docs, not measured (see Not measured)
 - Date: 2026-12-24
 - Issue: #298 (UIH-01)
-- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #302 (dragging songs), #361 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
+- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #302 (dragging songs), #361 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows). #811 (PLG-27) added what happens when a module floods or hangs the app
 
 ## Context
 
@@ -72,7 +72,9 @@ The sandbox is `allow-scripts allow-forms`, never with `allow-same-origin`. It i
 | Path                                    | What it gives                                                     |
 | --------------------------------------- | ----------------------------------------------------------------- |
 | `/<module id>/`                         | The page, which the host writes                                   |
-| `/page.js`                              | The script of the host in that page (`ui/src/module-page/`)       |
+| `/<module id>/page.js`                  | The script of the host in that page (`ui/src/module-page/`)       |
+| `/page.js`                              | The same script, for the page of an error                         |
+| `/<module id>/loaded`                   | Nothing. The script asks for it once the module has run           |
 | `/<module id>/<package SHA-256>/<path>` | A file from `ui/` in the package. The module starts at `index.js` |
 
 The id is not in the host name, so the `frame-src` of the app is one exact address on Windows. A module id can also be longer than a part of a host name may be.
@@ -93,20 +95,21 @@ The id is not in the host name, so the `frame-src` of the app is one exact addre
 | After that                  | 1 MB per second, saved up to 200 MB again   | Enough for a module that shows the same images again and again                              |
 | Files at the same time      | One per module, on a thread that is its own | The encoders use the shared pool for passwords and connections. A module can't fill that up |
 | Files that wait             | 5,000, as many as a package can have        | The queue has to end somewhere                                                              |
+| Requests of any kind        | 20,000 at once, then 200 per second         | Four windows with 5,000 files each. An endless loop gets there in about a second            |
 
-Past a limit the module gets the status 429. All windows of a module share the limit. There is no limit on the size of one file: the 200 MB counts for it too. A limit on simultaneous reads alone does not help, because it is the answers that pile up and not the reads.
+Past a limit the module gets the status 429. Past the limit on requests the app stops it as well (see [A module that floods or hangs the app is stopped](#a-module-that-floods-or-hangs-the-app-is-stopped)). All windows of a module share the limit. There is no limit on the size of one file: the 200 MB counts for it too. A limit on simultaneous reads alone does not help, because it is the answers that pile up and not the reads.
 
 With this, 20 requests for a file of 16 MB get 12 answers, and the app goes from 222 MB to 295 MB at most.
 
 ### The script of the host runs first
 
-It keeps Space and the F-keys from the module like the app does (`captureAppKeys`), and refuses files and links that are dragged over it. It tells the window around it whether the module loaded, and when the user presses in it. Then it imports the module. The call of `mount()` (#299) and the port for hostApi (#300) go there.
+It keeps Space and the F-keys from the module like the app does (`captureAppKeys`), and refuses files and links that are dragged over it. It tells the window around it whether the module loaded, and when the user presses in it. It answers when that window asks whether it is still there. Then it imports the module. The call of `mount()` (#299) and the port for hostApi (#300) go there.
 
 `document.open()`, `write()` and `writeln()` throw an error in a module, because a new document takes the listeners of the host off the window.
 
 This keeps the page in order for a module that means well, and it is not a wall. The script of the host runs in the same page as the module, so a hostile one can still get around it, for example with a `preventDefault` of its own on `Event.prototype`. It then has this:
 
-- Space and the F-keys while it has the focus. On Windows, F5 can then reload the page of the app. The audio goes on.
+- Space and the F-keys while it has the focus. On Windows the browser keys are off in every window (`browser_accelerator_keys(false)`), so F5 doesn't reload the page of the app there. Copy, cut, paste, undo and select all stay on.
 - The contents of files that the user drops on it, as with `<input type="file">`, and not their paths.
 - Links that are dropped on it, so the webview may open them in the place of the app. The next part is what holds then.
 
@@ -126,6 +129,69 @@ What stays possible: a link to the page of the app itself reloads that page.
 
 This needs WebKitGTK 2.42 or newer.
 
+### A module that floods or hangs the app is stopped
+
+The audio is not in the process of the page, so it goes on when a page hangs. A flood is worse. WebKit queues what a frame sends in the process of the app, where the audio is, and nothing of ours comes before that queue. In the end the system has no memory left and can stop the app while it is on air.
+
+I measured what a frame can do in a small page of its own with WebKitGTK 2.52.6. Every flood had a fixed size, and the numbers are the most that I saw in one run:
+
+| What the frame does                           | The app | The web process                    | How late the page answers |
+| --------------------------------------------- | ------- | ---------------------------------- | ------------------------- |
+| Nothing                                       | 196 MB  | 162 MB                             | At once                   |
+| An endless loop                               | 196 MB  | 165 MB                             | Not until the loop ends   |
+| 600 MB of messages to the `ipc` handler       | 841 MB  | 483 MB                             | 4.6 s                     |
+| 60 MB of those messages every second, 8 times | 281 MB  | 216 MB                             | At once                   |
+| 200,000 requests for a file that isn't there  | 502 MB  | 1,923 MB                           | 11 s                      |
+| 100,000 new values for `location.hash`        | 392 MB  | 364 MB                             | 2.4 s                     |
+| 300 MB of `postMessage` to the page around it | 196 MB  | 1,273 MB                           | 0.3 s                     |
+| 600 MB of blobs                               | 196 MB  | 936 MB, and 654 MB for the network | 0.2 s                     |
+
+They differ a lot between runs. On a busy computer the bursts of messages took the app to 802 MB, and the page still answered in between. So a check on the answers alone is not enough, and the memory counts as well.
+
+When the web process ends, the app has its memory back in about a second.
+
+`page_watch.rs` looks once a second, only while the page of a module is open. It asks every page of the app how its frames do, reads the memory of the app, and reads the memory and CPU time of the web processes from `/proc`.
+
+| What it sees                                                                | What it does                                                    |
+| --------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| A page is 4 answers behind, and the web processes computed 3 s in that time | Stops the module                                                |
+| It is 8 answers behind, and they computed 7 s                               | Ends the web process and opens the page of the app again        |
+| A module is past its limit on requests                                      | Stops the module                                                |
+| The app grew by 1 GB, or a web process is larger than 2 GB                  | Stops the module, ends the web process and opens the page again |
+
+A module that is stopped stays stopped until the user presses "Load again". Its window says why.
+
+In the real app a module in an endless loop was stopped after 4 to 5 seconds. One that kept sending requests was stopped after 1 to 3 seconds, and the app grew by 65 to 100 MB.
+
+The CPU time is there against false alarms. A page that is silent while nothing computes doesn't hang: a debugger holds it, the laptop slept, or the computer is busy with something else. `module-floods.e2e.ts` holds the web process for 15 seconds with `SIGSTOP`, and puts it on one core with 12 busy processes. In both cases nothing is stopped.
+
+Three more things belong to this on Linux:
+
+- `JSC_watchdog=5000`. The app starts itself with this variable, like it does for the DMABUF renderer. WebKit then cuts off a script that computes for 5 seconds without a pause. So the page of the app stays, and only the module goes. It holds for the scripts of the app too, and none of them come near it.
+- The `ipc` handler is gone. wry adds it to every window, but Tauri has a protocol of its own for commands and only uses the handler when that fails. Without it a module has no message to flood the app with.
+- After WebKit cuts a script off, it can throw away everything that the host had the page run during the loop: 151 of 151 calls in one test. The update of the store that was among them is never acknowledged, so the host would send no more. The question of the watch gets lost with it, and that comes back without a result. The watch then tells the page to subscribe again.
+
+#### Which module it was
+
+WebKit doesn't tell which frame hangs, because all of them run on the thread of the page. Most modules that hang do it from the start. So the app opens the pages of modules one at a time, and the script of the host asks for `/<module id>/loaded` when the module has run. When a page hangs in between, it was that module, and only that one stops.
+
+When no module is opening, any module in that page can be the one. Then all of them stop, and their windows say that it isn't clear which one it was. A module in a pop-out has a web process of its own, so it is always clear there.
+
+A web process per module would solve this. WebKitGTK has a feature for it (`SiteIsolation`, status "unstable"). With `SiteIsolationSharedProcess` the page of the app did keep answering, but the frame stayed blank. The other way is an extension of the web process, a small native library next to the app that sets a time limit per frame. That is not built.
+
+#### What each system offers
+
+|                                          | Linux | Windows                                        | macOS                             |
+| ---------------------------------------- | ----- | ---------------------------------------------- | --------------------------------- |
+| Limit on requests                        | Yes   | Yes                                            | Yes                               |
+| Memory of the app                        | Yes   | Yes                                            | Yes                               |
+| Memory and CPU time of the web processes | Yes   | No                                             | No                                |
+| A frame that hangs                       | Yes   | Yes, if WebView2 gives it a process of its own | No                                |
+| End the web process                      | Yes   | No, closing the frame has to do it             | No public call in WKWebView       |
+| Without the `ipc` handler                | Yes   | Not needed, see above                          | No, Tauri uses it as its fallback |
+
+On Windows and macOS this is from the docs and the source. The watch never blames a silent page there, because it can't see whether that page computes. On Windows the page of the app asks its frames itself, and tells the watch which one is silent.
+
 ## Consequences
 
 - A module has no `localStorage`, no IndexedDB and no cookies. It keeps its data through hostApi, where the host can limit it and remove it.
@@ -137,13 +203,11 @@ This needs WebKitGTK 2.42 or newer.
 - `<input type="file">` works. The module gets the contents of what the user picks, and not the path.
 - Taking a module out of `ModuleUis` stops new requests only. A frame that is open goes on with what it has, so the app closes it: `ModuleWindow.svelte` only has a frame while the instance of its window runs, and the host closes the pop-out windows of a module that is turned off or hidden.
 
-## Known limit: a module can flood the app
+## Known limits
 
-A module can hang the window it is in with an endless loop, because WebKit runs the frames in the process of the page. The audio is not in that process.
-
-An endless loop that also sends something does more. WebKit queues what a frame sends in the process of the app, where the audio is, and nothing of ours comes before that queue. On Linux the app grew by about 170 MB per second when a module kept sending small messages to the handler of Tauri, and by about 500 MB per second when it kept asking for a file that doesn't exist. The web process grew as well, to several GB. In the end the system has no memory left, and it can stop the app while it is on air.
-
-The limits above don't help here, because they are about files. What could help is a watch in the host that ends a web process that no longer answers. WebKitGTK tells when that is (`is-web-process-responsive`). That is not built. It has to be there, or be decided against, before modules of others can be installed.
+- On macOS an endless loop in a module holds the page of the app until the user quits. The audio goes on. WKWebView only has a private call to end its web process (`_killWebContentProcess`).
+- On macOS a module can still flood the `ipc` handler. The app stops it when it has grown by 1 GB. The queue only goes when the page takes it or the app quits.
+- When one module of several in a page hangs after it loaded, the others stop too.
 
 ## Not measured
 
@@ -155,5 +219,7 @@ The limits above don't help here, because they are about files. What could help 
 - WebView2: WebRTC. Our policy doesn't stop it. WebKitGTK here has no WebRTC. Chrome 152 has a [`Connection-Allowlist`](https://developer.chrome.com/blog/connection-allowlist-announcement) header that blocks WebRTC by default, so try that first.
 - WebView2: whether a frame can take the focus from a text field of the app, and what a file or a link does that is dropped on a frame.
 - WebView2 and WKWebView: a link from a module that is dropped on the app, and on the module itself.
-- WebView2 and WKWebView: what a flood does there.
+- WebView2 and WKWebView: what a flood does there, and whether the app stops it.
+- WebView2: whether a frame of a module has a process of its own, and the page of the app goes on while it hangs.
+- WebView2: that F5, Ctrl+P, Ctrl+F and the zoom keys do nothing in a module that has the focus, and copy, paste and undo do.
 - WKWebView: all of it. Start with the sandbox and the policy on a custom protocol, then `preconnect` and `dns-prefetch`.

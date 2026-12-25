@@ -6,6 +6,7 @@ import { captureAppKeys } from './lib/key-capture';
 import { refuseOtherDrags } from './lib/other-drags';
 import { reloadWhenBroughtBack } from './lib/page-cache';
 import { passFileDragsToHost } from './lib/webview2-file-drag';
+import { modulePageStates } from './modules/module-pages';
 import { getLocale } from './paraglide/runtime.js';
 import PopOut from './PopOut.svelte';
 
@@ -13,6 +14,8 @@ declare global {
 	interface Window {
 		/** What a pop-out window is for. The host sets it before the page (module_ui.rs). */
 		popOut?: { windowId: string; moduleId: string };
+		/** For the host, which asks every second (page_watch.rs). */
+		modulePageStates: typeof modulePageStates;
 	}
 }
 
@@ -26,6 +29,7 @@ captureAppKeys();
 passFileDragsToHost();
 refuseOtherDrags();
 reloadWhenBroughtBack();
+window.modulePageStates = modulePageStates;
 
 const { popOut } = window;
 

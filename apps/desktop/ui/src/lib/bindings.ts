@@ -1215,8 +1215,12 @@ export type SettingsError =
 { kind: "invalid"; message: string } | { kind: "readOnly"; message: string } | { kind: "db"; message: string };
 
 export type StopReason = "crashed" | 
-/**  It took too long or computed too much, or its start never ended. */
+/**  It took too long or computed too much, its start never ended, or its page did not answer. */
 "hung" | 
+/**  Its page asked for more than the app can take. */
+"flooded" | 
+/**  One of the pages in a window did one of the above, and nothing tells which. */
+"suspected" | 
 /**  The package is not the one that was installed. */
 "changed" | 
 /**  The package is gone or damaged, or this version of the app can't run it. */

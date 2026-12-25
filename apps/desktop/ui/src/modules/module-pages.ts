@@ -1,0 +1,90 @@
+/** How a frame with the page of a module does. */
+export type ModulePageState = 'alive' | 'hung';
+
+/** How many times in a row a page may leave the question without an answer. */
+export const MOST_UNANSWERED = 4;
+/** Closer together, the page had no time to answer. The host asks every second. */
+const SHORTEST_WAIT_MS = 900;
+
+/** After this the next one goes, or a module that is slow to load would keep all others away. */
+const LONGEST_TURN_MS = 1000;
+
+const modulePages = new Map<string, () => ModulePageState>();
+
+/** Has the host watch the frame of a window until the function it gives is called. */
+export function watchModulePage(windowId: string, pageState: () => ModulePageState): () => void {
+	modulePages.set(windowId, pageState);
+	return () => {
+		if (modulePages.get(windowId) === pageState) modulePages.delete(windowId);
+	};
+}
+
+/**
+ * How the frames in this page do, by window. The host calls this every second (page_watch.rs), and
+ * a page that hangs doesn't answer it. Where a frame has a process of its own (WebView2) this page
+ * goes on while the frame hangs, so it asks each frame in turn.
+ */
+export function modulePageStates(): Record<string, ModulePageState> {
+	return Object.fromEntries(
+		[...modulePages].map(([windowId, pageState]) => [windowId, pageState()])
+	);
+}
+
+interface Turn {
+	open: () => void;
+	timer?: ReturnType<typeof setTimeout>;
+}
+
+/** The first one has its turn. */
+const turns: Turn[] = [];
+
+function startTurn(turn: Turn): void {
+	turn.timer = setTimeout(() => endTurn(turn), LONGEST_TURN_MS);
+	turn.open();
+}
+
+function endTurn(turn: Turn): void {
+	clearTimeout(turn.timer);
+	const place = turns.indexOf(turn);
+	if (place === -1) return;
+	turns.splice(place, 1);
+	if (place === 0 && turns.length > 0) startTurn(turns[0]);
+}
+
+/**
+ * Calls `open` when the frame may open its page, at once when no other one is busy with that. The
+ * function it gives ends the turn, when the module has loaded or its frame is gone. One at a time:
+ * when the first thing a module does is hang, the host knows that it was the one that opened last.
+ */
+export function openInTurn(open: () => void): () => void {
+	const turn = { open };
+	turns.push(turn);
+	if (turns[0] === turn) startTurn(turn);
+	return () => endTurn(turn);
+}
+
+/** Asks one frame whether it is there, and keeps count of the times it didn't say so. */
+export class PageQuestion {
+	#unanswered = 0;
+	#askedAt = -Infinity;
+	readonly #ask: () => void;
+
+	constructor(ask: () => void) {
+		this.#ask = ask;
+	}
+
+	answered(): void {
+		this.#unanswered = 0;
+	}
+
+	/** Asks again. True when it has been silent for too long. */
+	isUnanswered(): boolean {
+		const now = performance.now();
+		if (now - this.#askedAt >= SHORTEST_WAIT_MS && this.#unanswered <= MOST_UNANSWERED) {
+			this.#askedAt = now;
+			this.#unanswered += 1;
+			this.#ask();
+		}
+		return this.#unanswered > MOST_UNANSWERED;
+	}
+}

@@ -98,9 +98,7 @@
 		];
 	}
 
-	onMount(() => {
-		store.connect().catch((err) => console.warn('cannot reach the host store', err));
-	});
+	onMount(() => store.stayConnected());
 
 	let version = $state('');
 	// Without Tauri (plain vite) there is no IPC: the status bar then shows no version.

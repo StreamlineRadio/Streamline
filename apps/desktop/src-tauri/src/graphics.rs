@@ -1,15 +1,15 @@
-//! On Linux the DMABUF renderer of WebKitGTK is off unless the user turned it on (ADR 0004,
-//! decision 6).
+//! The variables that WebKitGTK gets from the app on Linux. The DMABUF renderer is off unless the
+//! user turned it on (ADR 0004, decision 6), and a script that never ends is cut off (ADR 0005).
 //!
-//! WebKitGTK reads `WEBKIT_DISABLE_DMABUF_RENDERER` when GTK starts, so the setting is read
-//! before the app builds anything, straight from the database file. `std::env::set_var` is unsafe
-//! and the workspace denies unsafe code, so the app starts itself again with the variable set:
-//! the same process id, the same arguments, no threads yet. The new run finds the variable and
+//! WebKitGTK reads them when GTK and its web processes start, so they are set before the app builds
+//! anything, and the setting comes straight from the database file. `std::env::set_var` is unsafe
+//! and the workspace denies unsafe code, so the app starts itself again with the variables set:
+//! the same process id, the same arguments, no threads yet. The new run finds the variables and
 //! goes on.
 //!
-//! The variable has to stay in the environment of the app, since every window starts a web
-//! process of its own from it. The restart sets a second variable next to it, so the app knows
-//! the value is its own and not the user's. The programs the app opens for the user get neither.
+//! They have to stay in the environment of the app, since every window starts a web process of its
+//! own from it. The restart sets a second variable next to each, so the app knows the value is its
+//! own and not the user's. The programs the app opens for the user get none of them.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -21,67 +21,111 @@ use std::time::{Duration, Instant};
 
 use streamline_core::settings::{self, SettingKey, SettingValue};
 
-const DISABLE_VARIABLE: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
-/// Set by the restart, together with the variable, and by nothing else.
-const OWN_MARKER: &str = "STREAMLINE_DMABUF_OFF";
+#[derive(Debug, PartialEq, Eq)]
+struct Variable {
+    name: &'static str,
+    value: &'static str,
+    /// Set by the restart, together with the variable, and by nothing else.
+    marker: &'static str,
+}
+
+const DMABUF_OFF: Variable = Variable {
+    name: "WEBKIT_DISABLE_DMABUF_RENDERER",
+    value: "1",
+    marker: "STREAMLINE_DMABUF_OFF",
+};
+
+/// How long a script in a page may compute without a pause, in milliseconds. JavaScriptCore then
+/// ends it and the page goes on, so the app keeps its page when a module is in an endless loop. By
+/// that time `page_watch` has stopped the module.
+const SCRIPT_LIMIT: Variable = Variable {
+    name: "JSC_watchdog",
+    value: "5000",
+    marker: "STREAMLINE_SCRIPT_LIMIT",
+};
+
 /// How long a launcher gets to fail before it counts as having taken what it was asked to open.
 const LAUNCHER_FAILURE_CHECK: Duration = Duration::from_millis(250);
 const LAUNCHER_POLL: Duration = Duration::from_millis(10);
 
 /// Runs first in `main`. A variable that is already set wins, whatever it says, so a user's own
 /// value is never touched. A setting that can't be read counts as off. If the app can't start
-/// itself again it carries on with the renderer as WebKitGTK picks it.
-pub fn keep_dmabuf_off(db_path: &Path) {
-    if let Err(err) = restart_with_dmabuf_off(db_path) {
-        eprintln!("cannot start with the DMABUF renderer off: {err}");
+/// itself again it carries on with WebKitGTK as it is.
+pub fn set_webkit_variables(db_path: &Path) {
+    if let Err(err) = restart_with_variables(db_path) {
+        eprintln!("cannot start with the variables of WebKitGTK: {err}");
     }
 }
 
-/// Only returns when it didn't restart: `Ok` when the variable is set or the user turned the
-/// renderer on, the error when the restart failed.
-fn restart_with_dmabuf_off(db_path: &Path) -> io::Result<()> {
-    let turned_on = || {
+/// Only returns when it didn't restart: `Ok` when no variable is missing, the error when the
+/// restart failed.
+fn restart_with_variables(db_path: &Path) -> io::Result<()> {
+    let is_set = |variable: &Variable| std::env::var_os(variable.name).is_some();
+    let renderer_is_on = || {
         settings::read_before_start(db_path, SettingKey::UiDmabufRenderer)
             == Some(SettingValue::Bool(true))
     };
-    if !must_restart(std::env::var_os(DISABLE_VARIABLE).as_deref(), turned_on) {
+    let missing = missing_variables(is_set, renderer_is_on);
+    if missing.is_empty() {
         return Ok(());
     }
-    Err(restart_command(std::env::current_exe()?, std::env::args_os()).exec())
+    Err(restart_command(std::env::current_exe()?, std::env::args_os(), &missing).exec())
 }
 
-/// A variable that is set stays as it is, the user's or the app's own from the restart, and then
-/// the database is not even read.
-fn must_restart(variable: Option<&OsStr>, turned_on: impl FnOnce() -> bool) -> bool {
-    variable.is_none() && !turned_on()
+/// A variable that is set stays as it is, the user's or the app's own from the restart. The
+/// database is only read when it matters.
+fn missing_variables(
+    is_set: impl Fn(&Variable) -> bool,
+    renderer_is_on: impl FnOnce() -> bool,
+) -> Vec<Variable> {
+    let mut missing = Vec::new();
+    if !is_set(&DMABUF_OFF) && !renderer_is_on() {
+        missing.push(DMABUF_OFF);
+    }
+    if !is_set(&SCRIPT_LIMIT) {
+        missing.push(SCRIPT_LIMIT);
+    }
+    missing
 }
 
 /// `arguments` starts with the name the app was started under, like `std::env::args_os`.
-fn restart_command(program: PathBuf, mut arguments: impl Iterator<Item = OsString>) -> Command {
+fn restart_command(
+    program: PathBuf,
+    mut arguments: impl Iterator<Item = OsString>,
+    variables: &[Variable],
+) -> Command {
     let mut command = Command::new(program);
     if let Some(name) = arguments.next() {
         command.arg0(name);
     }
-    command
-        .args(arguments)
-        .env(DISABLE_VARIABLE, "1")
-        .env(OWN_MARKER, "1");
+    command.args(arguments);
+    for variable in variables {
+        command
+            .env(variable.name, variable.value)
+            .env(variable.marker, "1");
+    }
     command
 }
 
 /// Opens a page or folder with the program the system picks, like the opener plugin does, but
-/// without the variable and the mark of the app in that program's environment. Otherwise a
-/// browser or a file manager that starts here runs with the DMABUF renderer off, and a Streamline
-/// started from it takes the value for the user's. A variable of the user stays in.
+/// without the variables and the marks of the app in that program's environment. Otherwise a
+/// browser or a file manager that starts here runs with the DMABUF renderer off and with a limit on
+/// its scripts, and a Streamline started from it takes the values for the user's. A variable of the
+/// user stays in.
 ///
 /// The first launcher that takes the target wins. One that fails within a quarter of a second,
 /// or isn't there, gives way to the next. One that is still busy after that has taken it.
 pub fn open(target: impl AsRef<OsStr>) -> io::Result<()> {
-    let own_value = std::env::var_os(OWN_MARKER).is_some();
+    let own = [DMABUF_OFF, SCRIPT_LIMIT]
+        .into_iter()
+        .filter(|variable| std::env::var_os(variable.marker).is_some())
+        .collect::<Vec<_>>();
     let mut failure = io::Error::new(io::ErrorKind::NotFound, "no program to open it with");
     for mut launcher in ::open::commands(target) {
-        if own_value {
-            launcher.env_remove(DISABLE_VARIABLE).env_remove(OWN_MARKER);
+        for variable in &own {
+            launcher
+                .env_remove(variable.name)
+                .env_remove(variable.marker);
         }
         match hand_over(&mut launcher) {
             Ok(()) => return Ok(()),
@@ -119,7 +163,7 @@ fn hand_over(launcher: &mut Command) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
@@ -140,13 +184,14 @@ mod tests {
         let Some(db_path) = std::env::var_os(PROBE_DB) else {
             return;
         };
-        restart_with_dmabuf_off(Path::new(&db_path)).unwrap();
+        restart_with_variables(Path::new(&db_path)).unwrap();
         let say = |name: &str, value: Option<OsString>| match value {
             Some(value) => println!("\nprobe: {name}={}", value.to_string_lossy()),
             None => println!("\nprobe: {name} is not set"),
         };
-        say("variable", std::env::var_os(DISABLE_VARIABLE));
-        say("marker", std::env::var_os(OWN_MARKER));
+        say("variable", std::env::var_os(DMABUF_OFF.name));
+        say("marker", std::env::var_os(DMABUF_OFF.marker));
+        say("script limit", std::env::var_os(SCRIPT_LIMIT.name));
         if std::env::var_os(PROBE_OPEN).is_some() {
             let opened = open("https://example.test/page");
             println!(
@@ -181,10 +226,12 @@ mod tests {
         command
             .args(["--exact", PROBE_TEST, "--nocapture", "--test-threads=1"])
             .env(PROBE_DB, db_path)
-            .env_remove(DISABLE_VARIABLE)
-            .env_remove(OWN_MARKER);
+            .env_remove(DMABUF_OFF.name)
+            .env_remove(DMABUF_OFF.marker)
+            .env_remove(SCRIPT_LIMIT.name)
+            .env_remove(SCRIPT_LIMIT.marker);
         if let Some(value) = variable {
-            command.env(DISABLE_VARIABLE, value);
+            command.env(DMABUF_OFF.name, value);
         }
         if let Some(dir) = launchers {
             command.env(PROBE_OPEN, "1").env("PATH", dir);
@@ -248,6 +295,17 @@ mod tests {
     }
 
     #[test]
+    fn a_script_has_a_limit_whatever_the_renderer_does() {
+        for (setting, variable) in [(None, None), (Some(true), None), (None, Some("0"))] {
+            let (_dir, db_path) = database(setting);
+
+            let said = run_probe(&db_path, variable, None);
+
+            assert_eq!(said[2], "script limit=5000", "{setting:?} {variable:?}");
+        }
+    }
+
+    #[test]
     fn a_variable_of_the_user_wins_whatever_it_says_and_is_not_marked_as_the_apps() {
         for setting in [None, Some(false), Some(true)] {
             let (_dir, db_path) = database(setting);
@@ -274,13 +332,13 @@ mod tests {
             }
         };
 
-        assert!(must_restart(None, read(false)));
+        let none_is_set = |_: &Variable| false;
+        let missing = missing_variables(none_is_set, read(false));
+        assert_eq!(missing, [DMABUF_OFF, SCRIPT_LIMIT]);
         assert_eq!(reads.take(), 1);
-        assert!(!must_restart(None, read(true)));
+        assert_eq!(missing_variables(none_is_set, read(true)), [SCRIPT_LIMIT]);
         assert_eq!(reads.take(), 1);
-        for value in ["0", "1", ""] {
-            assert!(!must_restart(Some(OsStr::new(value)), read(false)));
-        }
+        assert_eq!(missing_variables(|_| true, read(false)), []);
         assert_eq!(reads.take(), 0, "a variable that is set needs no database");
     }
 
@@ -288,20 +346,29 @@ mod tests {
     fn the_restart_keeps_the_arguments_and_adds_the_variable_and_the_mark() {
         let arguments = ["streamline", "--flag", "a value"].map(OsString::from);
 
-        let command = restart_command("/opt/streamline".into(), arguments.into_iter());
+        let command = restart_command(
+            "/opt/streamline".into(),
+            arguments.into_iter(),
+            &[DMABUF_OFF, SCRIPT_LIMIT],
+        );
 
         assert_eq!(command.get_program(), "/opt/streamline");
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             ["--flag", "a value"]
         );
-        let mut environment: Vec<_> = command.get_envs().collect();
+        let mut environment: Vec<_> = command
+            .get_envs()
+            .map(|(name, value)| (name.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .collect();
         environment.sort();
         assert_eq!(
             environment,
             [
-                (OsStr::new(OWN_MARKER), Some(OsStr::new("1"))),
-                (OsStr::new(DISABLE_VARIABLE), Some(OsStr::new("1")))
+                ("JSC_watchdog", "5000"),
+                ("STREAMLINE_DMABUF_OFF", "1"),
+                ("STREAMLINE_SCRIPT_LIMIT", "1"),
+                ("WEBKIT_DISABLE_DMABUF_RENDERER", "1"),
             ]
         );
     }
@@ -342,12 +409,14 @@ mod tests {
         let said = run_probe(&db_path, None, Some(launchers.path()));
 
         assert_eq!(said[0], "variable=1", "the app itself keeps it");
-        assert_eq!(said[2], "open ok");
+        assert_eq!(said[3], "open ok");
         let environment = environment_of(&launchers, "xdg-open");
         assert!(
-            !environment
-                .iter()
-                .any(|line| line.starts_with(DISABLE_VARIABLE) || line.starts_with(OWN_MARKER)),
+            [DMABUF_OFF, SCRIPT_LIMIT].iter().all(|variable| {
+                environment.iter().all(|line| {
+                    !line.starts_with(variable.name) && !line.starts_with(variable.marker)
+                })
+            }),
             "{environment:?}"
         );
     }
@@ -359,13 +428,17 @@ mod tests {
 
         let said = run_probe(&db_path, Some("0"), Some(launchers.path()));
 
-        assert_eq!(said[2], "open ok");
+        assert_eq!(said[3], "open ok");
         let environment = environment_of(&launchers, "xdg-open");
         assert!(
-            environment.contains(&format!("{DISABLE_VARIABLE}=0")),
+            environment.contains(&format!("{}=0", DMABUF_OFF.name)),
             "{environment:?}"
         );
-        assert!(!environment.iter().any(|line| line.starts_with(OWN_MARKER)));
+        assert!(
+            !environment
+                .iter()
+                .any(|line| line.starts_with(DMABUF_OFF.marker))
+        );
     }
 
     #[test]
@@ -376,7 +449,7 @@ mod tests {
         let all_fail = launchers(&[("xdg-open", "exit 1"), ("gio", "exit 2")]);
 
         assert_eq!(
-            run_probe(&db_path, None, Some(fails_then_works.path()))[2],
+            run_probe(&db_path, None, Some(fails_then_works.path()))[3],
             "open ok"
         );
         assert!(
@@ -384,9 +457,9 @@ mod tests {
                 .iter()
                 .any(|line| line.starts_with("PATH="))
         );
-        assert_eq!(run_probe(&db_path, None, Some(slow.path()))[2], "open ok");
+        assert_eq!(run_probe(&db_path, None, Some(slow.path()))[3], "open ok");
         assert_eq!(
-            run_probe(&db_path, None, Some(all_fail.path()))[2],
+            run_probe(&db_path, None, Some(all_fail.path()))[3],
             "open failed"
         );
     }

@@ -25,6 +25,8 @@
 	const stoppedMessages: Record<Exclude<StopReason, 'notInstalled'>, () => string> = {
 		crashed: m.module_crashed,
 		hung: m.module_hung,
+		flooded: m.module_flooded,
+		suspected: m.module_suspected,
 		changed: m.module_changed,
 		failed: m.module_load_failed,
 		untested: m.module_untested
@@ -74,5 +76,5 @@
 		</div>
 	</div>
 {:else}
-	<ModuleFrame {moduleId} {resizable} run={moduleState?.run ?? null} />
+	<ModuleFrame {windowId} {moduleId} {resizable} run={moduleState?.run ?? null} />
 {/if}

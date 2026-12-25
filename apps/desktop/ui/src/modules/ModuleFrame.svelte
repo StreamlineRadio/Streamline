@@ -1,36 +1,61 @@
 <script lang="ts">
 	import { convertFileSrc } from '@tauri-apps/api/core';
 	import { fade } from 'svelte/transition';
-	import { isPageMessage } from '../module-page/page-message';
+	import { ARE_YOU_THERE, isPageMessage } from '../module-page/page-message';
 	import { m } from '../paraglide/messages.js';
+	import { openInTurn, PageQuestion, watchModulePage } from './module-pages';
 
 	/**
 	 * Each run of the module gets a frame of its own. Without a run there is no page to open, which
-	 * looks the same as a page that loads. `resizable` is for a window that the user resizes by its edges, in the page of the app.
+	 * looks the same as a page that loads. `resizable` is for a window that the user resizes by its
+	 * edges, in the page of the app.
 	 */
 	let {
+		windowId,
 		moduleId,
 		run,
 		resizable = false
-	}: { moduleId: string; run: number | null; resizable?: boolean } = $props();
+	}: { windowId: string; moduleId: string; run: number | null; resizable?: boolean } = $props();
 
 	const pageUrl = $derived(`${convertFileSrc(moduleId, 'streamline-module')}/`);
 	let frame = $state<HTMLIFrameElement>();
 	let progress = $state<'loading' | 'loaded' | 'failed'>('loading');
 	let hasOwnPage = $state(true);
+	let mayOpen = $state(false);
+	let endTurn = () => {};
 	let pageOpened = false;
 	let pointerIsDown = $state(false);
+	const question = new PageQuestion(() => frame?.contentWindow?.postMessage(ARE_YOU_THERE, '*'));
 
 	// Before the page is updated, so what is known of the frame of one run never counts for the next.
 	$effect.pre(() => {
-		void run;
 		progress = 'loading';
 		hasOwnPage = true;
 		pageOpened = false;
+		question.answered();
+		if (run === null) return;
+		endTurn = openInTurn(() => (mayOpen = true));
+		return () => {
+			mayOpen = false;
+			endTurn();
+		};
+	});
+
+	$effect(() => {
+		if (progress !== 'loading') endTurn();
+	});
+
+	$effect(() => {
+		if (!frame) return;
+		// Before its script runs, nobody in the frame can answer.
+		return watchModulePage(windowId, () =>
+			pageOpened && question.isUnanswered() ? 'hung' : 'alive'
+		);
 	});
 
 	function onMessage({ source, data }: MessageEvent<unknown>) {
 		if (!frame || source !== frame.contentWindow || !isPageMessage(data)) return;
+		question.answered();
 		if (data.moduleId !== moduleId) {
 			// The module took its frame to the page of another one, which would pass for it here.
 			hasOwnPage = false;
@@ -43,7 +68,7 @@
 			if (document.activeElement === frame) {
 				frame.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 			}
-		} else {
+		} else if (data.event !== 'here') {
 			progress = data.event;
 		}
 	}
@@ -61,7 +86,7 @@
 	onpointercancelcapture={() => (pointerIsDown = false)}
 />
 
-{#if run !== null && hasOwnPage}
+{#if run !== null && mayOpen && hasOwnPage}
 	{#key run}
 		<!-- While the pointer is down in the app, the user drags a window, which may go over this one. -->
 		<iframe

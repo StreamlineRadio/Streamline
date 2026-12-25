@@ -14,7 +14,7 @@
 //! | `rpc` | `{command, args}` | what the app command answers, run on the main thread like the main webview's calls. An error after `RPC_TIMEOUT` |
 //! | `wait_for` | `{instance, interface, field, equals, timeoutMs}` | `{waitedMs}` |
 //! | `load_fixtures` | `{names}` | `{folder, files}`: copies in `FIXTURES_FOLDER` |
-//! | `eval` | `{script}` | null: runs in the main webview, no result |
+//! | `eval` | `{script}` | what the script gives in the main webview, as JSON, or null when it gives nothing or throws. An error after `EVAL_TIMEOUT` |
 //! | `stall_main_thread` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the main thread together |
 //! | `stall_db_writer` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the DB writer together |
 //! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
@@ -72,6 +72,9 @@ const MAIN_WEBVIEW: &str = "main";
 /// The longest a stall may last, and the most the stalls queued on one thread may add up to. More
 /// would hang the quit, which waits for the DB writer, or freeze the UI for good.
 pub const MAX_STALL_MS: u64 = 60_000;
+
+/// How long a script of `eval` may take. The page can hang.
+const EVAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Longer than the stalls the main thread may have queued, so a stall holds an `rpc` up without
 /// failing it. A command that also waits for the DB writer can still time out when both budgets
@@ -514,8 +517,16 @@ impl<R: Runtime> Bridge<R> {
                     .app
                     .get_webview_window(MAIN_WEBVIEW)
                     .ok_or("no main window")?;
-                window.eval(&script).map_err(|err| err.to_string())?;
-                Ok(Value::Null)
+                let (answer, answered) = mpsc::channel();
+                window
+                    .eval_with_callback(&script, move |value| {
+                        let _ = answer.send(value);
+                    })
+                    .map_err(|err| err.to_string())?;
+                let value = answered
+                    .recv_timeout(EVAL_TIMEOUT)
+                    .map_err(|_| "the page does not answer")?;
+                Ok(serde_json::from_str(&value).unwrap_or_default())
             }
             "stall_main_thread" => {
                 let stall = QueuedStall::queue(&self.main_thread_stalls, parse(params)?)?;

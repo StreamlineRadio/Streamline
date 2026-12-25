@@ -131,8 +131,12 @@ pub enum ModuleStatus {
 #[serde(rename_all = "camelCase")]
 pub enum StopReason {
     Crashed,
-    /// It took too long or computed too much, or its start never ended.
+    /// It took too long or computed too much, its start never ended, or its page did not answer.
     Hung,
+    /// Its page asked for more than the app can take.
+    Flooded,
+    /// One of the pages in a window did one of the above, and nothing tells which.
+    Suspected,
     /// The package is not the one that was installed.
     Changed,
     /// The package is gone or damaged, or this version of the app can't run it.
@@ -412,6 +416,37 @@ impl ModuleLifecycle {
         })
     }
 
+    /// The windows in the layout that show the page of a plugin now.
+    pub fn open_pages(&self) -> Vec<ModuleWindow> {
+        let state = self.lock();
+        let windows = state.windows.iter().filter(|window| {
+            let switch = state.switch(&window.module_id);
+            let instance = state.instances.get(&state.instance_id(&window.id));
+            switch.enabled
+                && !switch.hidden
+                && instance.is_some_and(|instance| instance.status == InstanceStatus::Running)
+        });
+        windows.cloned().collect()
+    }
+
+    /// Ends what runs in these windows because of what a page of it does. It closes its page then,
+    /// and stays that way until the user loads it again.
+    pub fn stop(&self, window_ids: &[String], reason: StopReason) {
+        let mut state = self.lock();
+        for window_id in window_ids {
+            let instance_id = state.instance_id(window_id);
+            let Some(instance) = state.instances.get_mut(&instance_id) else {
+                continue;
+            };
+            if instance.status == InstanceStatus::Running {
+                tracing::warn!(instance_id, ?reason, "the page of a module is closed");
+                instance.status = InstanceStatus::Stopped(reason);
+                self.parts.modules.stop(&instance_id);
+            }
+        }
+        self.publish(&mut state);
+    }
+
     /// Starts what is stopped in this window, or the headless module with this id. When its package
     /// didn't load, that is read again, and all windows of the module get another try. The others
     /// stay as they are.
@@ -679,7 +714,9 @@ impl ModuleLifecycle {
             }
         };
         let mut state = self.lock();
-        if let Some(instance) = state.current(&instance_id, run) {
+        if let Some(instance) = state.current(&instance_id, run)
+            && !matches!(instance.status, InstanceStatus::Stopped(_))
+        {
             instance.status = InstanceStatus::Stopped(reason);
             self.parts.modules.stop(&instance_id);
             self.publish(&mut state);
@@ -1062,6 +1099,11 @@ mod tests {
             self.entry(MODULES_INSTANCE, MODULES_INTERFACE).unwrap()[MODULES_FIELD].clone()
         }
 
+        fn open_pages(&self) -> Vec<String> {
+            let windows = self.lifecycle.open_pages().into_iter();
+            windows.map(|window| window.id).collect()
+        }
+
         fn may_load_the_ui(&self) -> bool {
             self.uis.has(&JINGLES.parse().unwrap())
         }
@@ -1253,6 +1295,57 @@ defaultSize = { width = 480, height = 320 }
         assert_eq!(rig.tell("a", "count"), Ok(json!(1)));
         assert_eq!(rig.tell("b", "count"), Ok(json!(2)), "it ran on");
         assert!(rig.entry("a", NOTES).is_some());
+    }
+
+    #[test]
+    fn a_window_whose_page_is_in_the_way_stays_stopped_until_it_is_loaded_again() {
+        for (reason, shown) in [
+            (StopReason::Hung, "hung"),
+            (StopReason::Flooded, "flooded"),
+            (StopReason::Suspected, "suspected"),
+        ] {
+            let rig = Rig::new();
+            rig.run_jingles(&["a", "b"]);
+
+            rig.lifecycle.stop(&["a".to_owned()], reason);
+
+            rig.assert_is("a", stopped(shown));
+            // The end of the instance is not taken for a crash.
+            rig.assert_that_it_stays("a", stopped(shown));
+            rig.assert_is("b", RUNNING);
+            assert_eq!(rig.open_pages(), ["b"]);
+            rig.lifecycle.load_again("a");
+            rig.until("a", RUNNING);
+            assert_eq!(rig.open_pages(), ["a", "b"]);
+        }
+    }
+
+    #[test]
+    fn stopping_leaves_what_has_no_page_alone() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        rig.lifecycle.crash("a");
+        rig.until("a", stopped("crashed"));
+
+        let ids = ["a", "gone"].map(str::to_owned);
+        rig.lifecycle.stop(&ids, StopReason::Hung);
+
+        rig.assert_is("a", stopped("crashed"));
+    }
+
+    #[test]
+    fn only_a_plugin_that_the_user_sees_has_an_open_page() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        rig.follow(&[("a", JINGLES), ("deck", DECK), ("gone", "com.alice.other")]);
+        assert_eq!(rig.open_pages(), ["a"]);
+
+        rig.lifecycle.set_hidden(JINGLES, true).unwrap();
+        assert!(rig.open_pages().is_empty());
+        rig.lifecycle.set_hidden(JINGLES, false).unwrap();
+        assert_eq!(rig.open_pages(), ["a"]);
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        assert!(rig.open_pages().is_empty());
     }
 
     #[test]

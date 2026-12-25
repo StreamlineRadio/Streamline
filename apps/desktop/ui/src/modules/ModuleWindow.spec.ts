@@ -151,6 +151,11 @@ describe('ModuleWindow', () => {
 
 	it.each<[StopReason, string]>([
 		['hung', 'This module stopped responding, so it was stopped.'],
+		['flooded', 'This module asked for more than Streamline can handle, so it was stopped.'],
+		[
+			'suspected',
+			"One of your modules made Streamline hang or used too much memory. It isn't clear which one, so this one was stopped too."
+		],
 		[
 			'changed',
 			"The file of this module isn't the one that was installed, so the module wasn't started."

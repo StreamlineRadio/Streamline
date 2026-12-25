@@ -19,8 +19,10 @@ mod module_ui;
 mod native_quit;
 mod navigation;
 mod output_commands;
+mod page_watch;
 mod plugin_discovery;
 mod plugins;
+mod process_usage;
 mod second_launch;
 mod secrets;
 #[cfg(test)]
@@ -98,7 +100,7 @@ fn main() {
     // process is gone.
     let instance = second_launch::claim_data_folder(&paths);
     #[cfg(target_os = "linux")]
-    graphics::keep_dmabuf_off(&paths.db());
+    graphics::set_webkit_variables(&paths.db());
     let log_guard = logging::init(&paths.logs())
         .inspect_err(|err| eprintln!("logging is off: {err}"))
         .ok();
@@ -370,6 +372,7 @@ fn main() {
                 server_question::NativeQuestion(app.handle().clone()),
             ))));
             lifecycle::start(app, in_background)?;
+            page_watch::start(app.handle(), module_uis);
             second_launch::listen(&instance_at_start, app.handle(), move |handover| {
                 launch_requests_at_start.receive(&handover);
             })?;

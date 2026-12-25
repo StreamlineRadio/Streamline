@@ -5295,6 +5295,7 @@ dependencies = [
  "webkit2gtk-sys",
  "webview2-com",
  "windows-core",
+ "zip",
 ]
 
 [[package]]
@@ -5470,6 +5471,7 @@ version = "0.0.1"
 dependencies = [
  "semver",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "toml",
  "url",
@@ -5537,6 +5539,14 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "streamline-test-background"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "streamline-sdk",
 ]
 
 [[package]]

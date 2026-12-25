@@ -150,11 +150,12 @@ impl Modules {
 
     /// The interface, when a module may show something under it.
     fn own(&self, contract: &Contract, interface: &str) -> Result<Interface<'_>, StateError> {
-        let known = self.known(interface)?;
-        if contract.implements(interface) {
-            Ok(known)
-        } else {
-            Err(StateError::Denied(interface.to_owned()))
+        match self.known(interface) {
+            Ok(known) if contract.implements(interface) => Ok(known),
+            Ok(_) => Err(StateError::Denied(interface.to_owned())),
+            // The interfaces of a plugin go a moment before its instances do.
+            Err(_) if contract.implements(interface) => Err(StateError::NotRunning),
+            Err(error) => Err(error),
         }
     }
 
@@ -312,11 +313,40 @@ fn entry_bytes(entry: &Entry) -> usize {
 mod tests {
     use serde_json::json;
     use streamline_core::store::{InterfaceSchema, Store};
+    use streamline_plugin_api::Manifest;
     use tokio::runtime::Builder;
 
     use super::*;
 
     const NOTES: &str = "test:notes@1";
+
+    /// The interfaces that it brings are gone then, a moment before the instance is.
+    #[test]
+    fn a_module_that_is_being_turned_off_hears_that_it_isnt_running() {
+        let modules = Modules::new(Arc::new(Store::new(1)), []);
+        let manifest = Manifest::parse(
+            r#"
+            id = "com.alice.wall"
+            name = "Wall"
+            version = "1.0.0"
+            author = "Alice"
+            hostApi = "^1.0.0"
+            kind = "headless"
+            implements = ["com.alice:wall@1"]
+            "#,
+        );
+        let contract = modules.contract(&manifest.unwrap());
+        let refused = |interface| modules.own(&contract, interface).err();
+
+        assert!(matches!(
+            refused("com.alice:wall@1"),
+            Some(StateError::NotRunning)
+        ));
+        assert!(matches!(
+            refused("com.bob:notes@1"),
+            Some(StateError::UnknownInterface(_))
+        ));
+    }
 
     /// An event is nowhere else, so one that is refused here is better than one that nobody gets.
     #[test]

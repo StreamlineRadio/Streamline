@@ -867,6 +867,33 @@ describe('App', () => {
 		subscriptions[0][0].onmessage(messages);
 	};
 
+	it('shows what a module without a window says, apart from the toasts', async () => {
+		render(App);
+
+		await hostSends([
+			{
+				kind: 'snapshot',
+				epoch: 1,
+				seq: 1,
+				entries: [
+					{
+						instance: 'com.alice.jingles',
+						interface: 'streamline:module-messages@1',
+						state: {
+							moduleId: 'com.alice.jingles',
+							name: { en: 'Jingles' },
+							open: [{ id: 1, kind: 'info', text: 'Ready.', countdownMs: 8000, repeats: 0 }]
+						}
+					}
+				]
+			}
+		]);
+
+		const messages = await screen.findByRole('group', { name: 'Message from Jingles' });
+		expect(within(messages).getByRole('alert')).toHaveTextContent('Ready.');
+		expect(screen.getAllByText('Ready.')).toHaveLength(1);
+	});
+
 	describe('the toasts', () => {
 		const loadFailed = {
 			id: 5,

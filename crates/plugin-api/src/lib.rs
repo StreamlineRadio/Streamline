@@ -28,7 +28,7 @@ pub use text::Text;
 /// The version of the host API. A manifest says with `hostApi` which versions its module works
 /// with. Within a major version the host API only grows, and its WIT package keeps the version that
 /// the major version began with.
-pub const HOST_API_VERSION: Version = Version::new(1, 0, 0);
+pub const HOST_API_VERSION: Version = Version::new(1, 1, 0);
 
 /// The WIT package that every interface between modules uses.
 pub const HOST_WIT: &str = include_str!("../wit/host.wit");

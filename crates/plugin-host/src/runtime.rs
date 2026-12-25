@@ -24,16 +24,23 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
-use wasmtime::component::{Component, ComponentExportIndex, Linker, Val};
+use tokio::time::sleep_until;
+use wasmtime::component::{
+    Component, ComponentExportIndex, ComponentNamedList, Linker, Lower, TypedFunc, Val,
+};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
 
+use crate::allowance::Allowance;
 use crate::arguments::fits;
 use crate::compiler::Compiler;
 use crate::host_api::streamline::host::state::Message;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
-use crate::module_state;
+use crate::module_log::ModuleLog;
+use crate::module_settings::{SETTINGS_LISTENER, SettingValues};
 use crate::one_line::one_line;
 use crate::thread_time::ThreadTime;
+use crate::timers::{TIMER_LISTENER, Timers};
+use crate::{module_messages, module_state};
 
 /// How many calls can wait for one instance. When they do, the next call is refused right away
 /// and counted. Calls that wait are never dropped for it, because their callers wait too.
@@ -106,8 +113,9 @@ pub enum Crash {
 }
 
 impl Crash {
-    /// Finds out what happened, and logs it with the functions of the module that led there.
-    fn report(module: &ModuleId, function: &str, err: &wasmtime::Error) -> Self {
+    /// Finds out what happened, and logs it with what the module printed last, such as the text of a
+    /// panic, and the functions of the module that led there.
+    fn report(state: &mut InstanceState, function: &str, err: &wasmtime::Error) -> Self {
         let crash = match err.downcast_ref() {
             Some(Trap::Interrupt) => Crash::OutOfTime,
             Some(Trap::OutOfFuel) => Crash::OutOfFuel,
@@ -115,7 +123,9 @@ impl Crash {
         };
         let function = one_line(function);
         let trace = one_line(format_args!("{err:#}"));
-        tracing::warn!(%module, function, %crash, "a module crashed: {trace}");
+        let printed = state.log.take_printed();
+        let InstanceState { module, key, .. } = state;
+        tracing::warn!(%module, instance = key.id, printed, function, %crash, "a module crashed: {trace}");
         crash
     }
 }
@@ -240,16 +250,18 @@ impl ModuleRuntime {
         logic: &Logic,
         instance_id: &str,
     ) -> Result<Instance, CallError> {
-        let starting = self.prepare(logic, instance_id).await?;
+        let (_, no_settings) = watch::channel(SettingValues::default());
+        let starting = self.prepare(logic, instance_id, no_settings).await?;
         Ok(starting.run())
     }
 
     /// Makes an instance that does nothing yet after the start of its module. Whoever keeps track
-    /// of instances can add it first, and then have it run.
+    /// of instances can add it first, and then have it run. It hears when its settings change.
     pub(crate) async fn prepare(
         &self,
         logic: &Logic,
         instance_id: &str,
+        settings: watch::Receiver<SettingValues>,
     ) -> Result<Prepared, CallError> {
         let key = InstanceKey {
             id: instance_id.to_owned(),
@@ -259,9 +271,22 @@ impl ModuleRuntime {
         let (started, has_started) = oneshot::channel();
         let (go, may_go) = oneshot::channel();
         let (running, ended) = watch::channel(None);
+        let state = InstanceState {
+            module: logic.module.clone(),
+            log: ModuleLog::new(logic.module.clone(), key.id.clone()),
+            key: key.clone(),
+            limits: store_limits(self.limits.memory_bytes),
+            time: Arc::default(),
+            subscription: None,
+            published: HashMap::new(),
+            created: Instant::now(),
+            settings,
+            timers: Timers::default(),
+            messages: Allowance::new(module_messages::AT_ONCE),
+        };
         let task = self.tasks.spawn(run(
             logic.clone(),
-            key.clone(),
+            state,
             self.limits,
             started,
             may_go,
@@ -473,21 +498,25 @@ async fn answer_of(mut answer: oneshot::Receiver<Answer>, ended: Ended) -> Answe
 enum Work {
     Call(Call),
     Receive(Vec<Message>),
+    SettingsChanged,
+    Ring,
 }
 
-/// The task of an instance. It takes a call or the state that the module follows, whichever is
-/// there. While it is busy that state waits in the queue of the store, which gives a snapshot
-/// once it is full.
+/// The task of an instance. It takes a call, the state that the module follows, a change of its
+/// settings or a timer, whichever is there. While it is busy that state waits in the queue of the
+/// store, which gives a snapshot once it is full. The others don't pile up: only the latest settings
+/// count, and a timer rings once.
 async fn run(
     logic: Logic,
-    key: InstanceKey,
+    state: InstanceState,
     limits: Limits,
     started: oneshot::Sender<Result<(), CallError>>,
     may_go: oneshot::Receiver<()>,
     mut queue: async_mpsc::Receiver<Call>,
     running: watch::Sender<Option<Crash>>,
 ) {
-    let mut guest = match Guest::start(&logic, key, limits).await {
+    let mut settings = state.settings.clone();
+    let mut guest = match Guest::start(&logic, state, limits).await {
         Ok(guest) => guest,
         Err(crash) => {
             let _ = started.send(Err(CallError::Crashed(crash)));
@@ -511,8 +540,10 @@ async fn run(
                 }
                 Work::Receive(module_state::messages(update))
             }
+            Ok(()) = settings.changed() => Work::SettingsChanged,
+            () = guest.until_a_timer_is_due() => Work::Ring,
         };
-        match work {
+        let done = match work {
             Work::Call(call) => {
                 let result = guest.call(&call).await;
                 if let Err(CallError::Crashed(crash)) = &result {
@@ -524,14 +555,16 @@ async fn run(
                     return;
                 }
                 let _ = call.reply.send(result);
+                Ok(())
             }
-            Work::Receive(messages) => {
-                if let Err(crash) = guest.receive(messages).await {
-                    drop((guest, queue));
-                    running.send_replace(Some(crash));
-                    return;
-                }
-            }
+            Work::Receive(messages) => guest.receive(messages).await,
+            Work::SettingsChanged => guest.settings_changed().await,
+            Work::Ring => guest.ring().await,
+        };
+        if let Err(crash) = done {
+            drop((guest, queue));
+            running.send_replace(Some(crash));
+            return;
         }
     }
 }
@@ -544,15 +577,7 @@ struct Guest {
 }
 
 impl Guest {
-    async fn start(logic: &Logic, key: InstanceKey, limits: Limits) -> Result<Self, Crash> {
-        let state = InstanceState {
-            module: logic.module.clone(),
-            key,
-            limits: store_limits(limits.memory_bytes),
-            time: Arc::default(),
-            subscription: None,
-            published: HashMap::new(),
-        };
+    async fn start(logic: &Logic, state: InstanceState, limits: Limits) -> Result<Self, Crash> {
         let mut store = Store::new(logic.component.engine(), state);
         store.limiter(|state| &mut state.limits);
         store.set_hostcall_fuel(limits.memory_bytes);
@@ -564,10 +589,10 @@ impl Guest {
             })
         });
         let time = begin(&mut store, limits);
-        let instance = time
+        let started = time
             .measure(logic.component.instantiate_async(&mut store))
-            .await
-            .map_err(|err| Crash::report(&logic.module, "its start", &err))?;
+            .await;
+        let instance = finish(&mut store, "its start", started)?;
         Ok(Guest {
             store,
             instance,
@@ -583,6 +608,16 @@ impl Guest {
             .get_export_index(&mut self.store, Some(&interface), function)
     }
 
+    /// A function that the host knows the type of. `None` when the module doesn't have it like that.
+    fn typed_function<Arguments: ComponentNamedList + Lower>(
+        &mut self,
+        interface: &str,
+        function: &str,
+    ) -> Option<TypedFunc<Arguments, ()>> {
+        let function = self.function(interface, function)?;
+        self.instance.get_typed_func(&mut self.store, function).ok()
+    }
+
     /// What comes next of what the module follows. It never comes when it follows nothing.
     async fn next_update(&self, live_from: Instant) -> StoreUpdate {
         match &self.store.data().subscription {
@@ -591,15 +626,16 @@ impl Guest {
         }
     }
 
+    async fn until_a_timer_is_due(&self) {
+        match self.store.data().timers.next_due() {
+            Some(due) => sleep_until(due.into()).await,
+            None => future::pending().await,
+        }
+    }
+
     /// Gives the module what it follows, in as many calls as it takes.
     async fn receive(&mut self, messages: Vec<Message>) -> Result<(), Crash> {
-        let receive = self
-            .function(module_state::SUBSCRIBER, "receive")
-            .and_then(|receive| {
-                self.instance
-                    .get_typed_func::<(Vec<Message>,), ()>(&mut self.store, receive)
-                    .ok()
-            });
+        let receive = self.typed_function(module_state::SUBSCRIBER, "receive");
         let Some(receive) = receive else {
             let state = self.store.data_mut();
             state.subscription = None;
@@ -607,12 +643,43 @@ impl Guest {
             return Ok(());
         };
         for batch in module_state::batches(messages) {
-            begin(&mut self.store, self.limits)
-                .measure(receive.call_async(&mut self.store, (batch,)))
-                .await
-                .map_err(|err| Crash::report(&self.store.data().module, "receive", &err))?;
+            self.tell(&receive, "receive", (batch,)).await?;
         }
         Ok(())
+    }
+
+    /// Most modules don't need to hear this, and they don't export it.
+    async fn settings_changed(&mut self) -> Result<(), Crash> {
+        match self.typed_function(SETTINGS_LISTENER, "changed") {
+            Some(changed) => self.tell(&changed, "changed", ()).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn ring(&mut self) -> Result<(), Crash> {
+        let Some(timer) = self.store.data_mut().timers.take_due(Instant::now()) else {
+            return Ok(());
+        };
+        let Some(ring) = self.typed_function(TIMER_LISTENER, "ring") else {
+            let state = self.store.data_mut();
+            state.timers.clear();
+            tracing::warn!(module = %state.module, "a module sets a timer and doesn't export {TIMER_LISTENER}");
+            return Ok(());
+        };
+        self.tell(&ring, "ring", (timer,)).await
+    }
+
+    /// Calls a function that has no answer.
+    async fn tell<Arguments: ComponentNamedList + Lower + Send + Sync>(
+        &mut self,
+        function: &TypedFunc<Arguments, ()>,
+        name: &str,
+        arguments: Arguments,
+    ) -> Result<(), Crash> {
+        let told = begin(&mut self.store, self.limits)
+            .measure(function.call_async(&mut self.store, arguments))
+            .await;
+        finish(&mut self.store, name, told)
     }
 
     async fn call(&mut self, call: &Call) -> Result<Option<Val>, CallError> {
@@ -631,13 +698,10 @@ impl Guest {
             return Err(CallError::WrongArguments);
         }
         let mut results = vec![Val::Bool(false); signature.results().len()];
-        begin(&mut self.store, self.limits)
+        let called = begin(&mut self.store, self.limits)
             .measure(function.call_async(&mut self.store, &call.arguments, &mut results))
-            .await
-            .map_err(|err| {
-                let module = &self.store.data().module;
-                CallError::Crashed(Crash::report(module, &call.function, &err))
-            })?;
+            .await;
+        finish(&mut self.store, &call.function, called).map_err(CallError::Crashed)?;
         Ok(results.pop())
     }
 }
@@ -648,6 +712,22 @@ fn begin(store: &mut Store<InstanceState>, limits: Limits) -> Arc<ThreadTime> {
     store.set_fuel(limits.fuel).expect("the engine counts fuel");
     store.set_epoch_deadline(1);
     Arc::clone(&store.data().time)
+}
+
+/// What the module printed while it did something goes to the log, or in the report of its crash.
+fn finish<T>(
+    store: &mut Store<InstanceState>,
+    function: &str,
+    result: wasmtime::Result<T>,
+) -> Result<T, Crash> {
+    let state = store.data_mut();
+    match result {
+        Ok(value) => {
+            state.log.write_printed();
+            Ok(value)
+        }
+        Err(err) => Err(Crash::report(state, function, &err)),
+    }
 }
 
 fn store_limits(memory_bytes: usize) -> StoreLimits {

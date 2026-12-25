@@ -97,8 +97,8 @@ export const commands = {
 	 */
 	layoutSave: (layout: Layout, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
 	/**
-	 * Changes one module window of the active layout, such as its position, size or settings. The
-	 * database follows once nothing has changed for half a second.
+	 * Changes one module window of the active layout, such as its position, size or settings, which
+	 * the module in it hears of. The database follows once nothing has changed for half a second.
 	 */
 	layoutUpdateInstance: (instanceId: string, patch: InstancePatch_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<void>("layout_update_instance", { instanceId, patch }, options),
 	/** The layout as JSON text, to write to a file. */
@@ -275,6 +275,11 @@ export const commands = {
 	 * headless module. A pop-out can only do this for its own window.
 	 */
 	moduleLoadAgain: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_load_again", { windowId }, options),
+	/**
+	 * Closes a message of a module without a window. The main window shows them, and does this when the
+	 * user closes one or when its time is over.
+	 */
+	moduleMessageClose: (moduleId: string, messageId: number, options?: InvokeOptions) => __TAURI_INVOKE<void>("module_message_close", { moduleId, messageId }, options),
 	/**
 	 * Stores the password of a saved encoder, which goes to `server` and to no other one. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
@@ -982,6 +987,24 @@ export type ModuleInstance = {
 	zIndex: number,
 	minimized: boolean,
 	settingsJson: string,
+};
+
+export type ModuleMessage = {
+	id: number,
+	kind: ToastKind,
+	text: string,
+	countdownMs: number,
+	/**  How often the module showed the same again. Its countdown starts over each time. */
+	repeats: number,
+};
+
+/**  What a module shows now. */
+export type ModuleMessages = {
+	moduleId: string,
+	/**  The name of the module by language. */
+	name: { [key in string]: string },
+	/**  The oldest first. */
+	open: ModuleMessage[],
 };
 
 /**  How a module does in its window. */

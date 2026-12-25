@@ -2,7 +2,7 @@
 
 `streamline-sdk` is the crate to write the logic of a plugin with. It has the calls of the host in Rust types, and the commands and the state of the [interfaces of the app](./interfaces.md).
 
-`sdk/examples/hello-module` is a whole plugin without a window. It counts the songs that the decks play, answers a command and pauses the decks. Copy that folder to start your own.
+`sdk/examples/hello-module` is a whole plugin without a window. It counts the songs that the decks play, answers a command, pauses the decks, and has two settings. Copy that folder to start your own.
 
 ## Building
 
@@ -26,7 +26,7 @@ codegen-units = 1
 strip = true
 ```
 
-The profile only makes the file smaller: the hello-module is 190 KB with it.
+The profile only makes the file smaller: the hello-module is 210 KB with it.
 
 ```bash
 cargo build --release --target wasm32-wasip2
@@ -58,9 +58,11 @@ impl Module for Hello {
 streamline_sdk::module!(Hello);
 ```
 
-There is one `Hello` for each instance, so for each window. `start` makes it, and can already do everything: follow others, show state and send commands. `receive` gets one message at a time of what you subscribed to.
+There is one `Hello` for each instance, so for each window. `start` makes it, and can already do everything: follow others, show state and send commands. `receive` gets one message at a time of what you subscribed to. `settings_changed` and `timer_rang` are the other functions that you can write, see below.
 
 An instance does one thing at a time. While a command waits for the answer of another module, the next command and the next message wait too.
+
+`streamline_sdk::instance_id()` gives the id of the instance: that of its window. A singleton and a plugin without a window have one instance, with the id of the plugin.
 
 ## Reading others
 
@@ -131,6 +133,86 @@ To call a plugin of another maker, put its WIT file in `path`, import its `clien
 
 `state::publish` shows fields, from a struct with `#[derive(Serialize)]`. A field that the struct doesn't have stays as it is. `state::emit` sends an event.
 
+## Settings
+
+`settings::read` gives the [settings of your manifest](./manifest.md) in a struct of your own:
+
+```rust
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    greeting: String,
+    message_every: u32,
+}
+
+let settings: Settings = settings::read().expect("the struct has what the manifest has");
+```
+
+The values always fit the manifest. A setting that the user didn't touch has its `default`. In a window you get the value of that window, unless all windows share the setting.
+
+When the user changes a setting, the app calls `settings_changed` of your module. Read them again there:
+
+```rust
+fn settings_changed(&mut self) {
+    self.settings = settings::read().expect("the struct has what the manifest has");
+}
+```
+
+## The log
+
+`log::error`, `log::warn`, `log::info` and `log::debug` write a line to the log of the app, with the id of your plugin and of the instance. Help > Open logs folder shows the file. What `println!` and `eprintln!` print is in there too, as `info`.
+
+```rust
+log::warn(format_args!("{deck_id} doesn't answer: {error}"));
+```
+
+- `debug` lines are only in the log of a debug build of Streamline.
+- A text over 1000 characters is cut off.
+- An instance can write 100 lines at once, and one more every second after that. The log says how many lines were left out.
+
+## The time and timers
+
+`std::time` works. `SystemTime::now()` is the time in UTC, and `Instant::now()` counts from the start of the instance. `std::thread::sleep` crashes the instance, because nothing else could happen in the meantime. Set a timer instead:
+
+```rust
+const REFRESH: u32 = 1;
+
+fn start() -> Self {
+    timers::every(REFRESH, Duration::from_secs(60)).expect("it is the only one");
+    Hello::default()
+}
+
+fn timer_rang(&mut self, timer: u32) {
+    if timer == REFRESH {
+        self.refresh();
+    }
+}
+```
+
+You choose the id. `timers::once` rings once and `timers::cancel` stops one. Setting a timer again starts it over.
+
+- An instance has 16 timers at most.
+- The shortest time is 10 milliseconds, and the longest is 49 days.
+- A timer never interrupts your code. When it should have rung several times while the instance was busy, it rings once.
+- Timers stop with the instance.
+
+## Messages to the user
+
+A plugin without a window can show a message in the main window, with the name and the id of the plugin above it:
+
+```rust
+messages::show(Kind::Warning, "The playlist is empty.")?;
+```
+
+`Info` and `Success` close after 8 seconds, `Warning` and `Error` after 15. The same text again is one message, which starts its time again. The user sees the 3 newest ones of your plugin, and the others wait behind a "+N".
+
+- A text over 1000 characters is cut off.
+- You can show 10 at once, and one more every second after that. Then `show` fails with `Busy`.
+- 20 are open at most. One more closes the oldest.
+- They close when the plugin stops.
+
+A plugin with a window gets `HasWindow`. It shows its messages in that window, from its page.
+
 ## Errors
 
 A command gives a `CallError`:
@@ -149,9 +231,9 @@ Always have a branch for a reason that you don't know, because more can come.
 
 `subscribe`, `publish` and `emit` give a `StateError`, which says what in your manifest or your WIT file doesn't fit. It turns into a `CallError` with `?`.
 
-When the user turns your plugin off while it works, `publish` and `emit` fail with `NotRunning`, or with `UnknownInterface` for an interface of your own. Ignore those two, as `show` in the hello-module does. With an `expect` on them the log says that your plugin crashed.
+When the user turns your plugin off while it works, `publish` and `emit` fail with `NotRunning`. Ignore that one, as `show` in the hello-module does. With an `expect` on it the log says that your plugin crashed.
 
-A panic ends the instance. The app then says that it crashed, and has a button to load it again. The log of the app has the functions that led there when you build without `strip`, but not the text of the panic.
+A panic ends the instance. The app then says that it crashed, and has a button to load it again. The log of the app has the text of the panic under `printed`, and the names of the functions that led there when you build without `strip`.
 
 ## Later versions
 
@@ -161,13 +243,15 @@ In a WIT file, always write `streamline:host/types@1.0.0`. The package keeps tha
 
 When you update the SDK, your code can need a small change: a record that you fill in for a command, such as `ListQuery`, can have a new optional field then.
 
-## What there isn't yet
+The log, the settings, the timers and the messages are new in host API 1.1. A plugin that uses them needs `hostApi = "^1.1.0"`. Without that an older Streamline still tries to load it, and fails.
 
-The host has no calls for these, so the SDK doesn't either:
+## What there isn't
 
-- reading the settings of your plugin
-- writing to the log
-- the id of your own instance
-- the time, and doing something later
+Your logic runs without WASI, apart from printing, the time and what a `HashMap` needs. These compile, but the instance crashes when it uses one, and the log says which function it was:
 
-There is no WASI either. `println!`, `std::time`, `std::fs` and a `HashMap` compile, but the instance ends when it uses one. Take a `BTreeMap` in place of a `HashMap`, which asks for a random number when you make it.
+- files (`std::fs`) and connections (`std::net`)
+- `std::thread::sleep`, `std::process::exit` and reading from `std::io::stdin`
+
+There are no environment variables: `std::env::vars` is empty.
+
+The host has no calls yet for the language and the time zone of the user.

@@ -61,17 +61,20 @@ pub async fn layout_save<R: Runtime>(
     .await
 }
 
-/// Changes one module window of the active layout, such as its position, size or settings. The
-/// database follows once nothing has changed for half a second.
+/// Changes one module window of the active layout, such as its position, size or settings, which
+/// the module in it hears of. The database follows once nothing has changed for half a second.
 #[tauri::command]
 pub async fn layout_update_instance<R: Runtime>(
     webview: Webview<R>,
     instance_id: String,
     patch: InstancePatch,
 ) {
-    webview
-        .state::<Layouts>()
-        .update_instance(&instance_id, patch);
+    let layouts = webview.state::<Layouts>();
+    let has_other_settings = patch.settings_json.is_some();
+    layouts.update_instance(&instance_id, patch);
+    if has_other_settings {
+        module_switches::follow_layout(&webview.state::<Arc<ModuleLifecycle>>(), &layouts);
+    }
 }
 
 /// What the user made the default of each window setting, by module id. A module's defaults are
@@ -90,11 +93,18 @@ pub async fn window_defaults(
 #[tauri::command]
 pub async fn window_defaults_merge(
     defaults: State<'_, WindowDefaults>,
+    modules: State<'_, Arc<ModuleLifecycle>>,
     module_id: String,
     changes_json: String,
 ) -> Result<(), WindowDefaultsError> {
     let defaults = defaults.inner().clone();
-    blocking(move || defaults.merge(&module_id, &changes_json)).await
+    let modules = Arc::clone(&modules);
+    blocking(move || {
+        defaults.merge(&module_id, &changes_json)?;
+        module_switches::follow_defaults(&modules, &defaults);
+        Ok(())
+    })
+    .await
 }
 
 /// The layout as JSON text, to write to a file.
@@ -122,10 +132,18 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use serde_json::{Value, json};
     use streamline_core::layouts::SAVE_DEBOUNCE;
-    use streamline_core::store::Store;
+    use streamline_core::store::{InterfaceSchema, Store};
     use streamline_db::Writer;
+    use streamline_plugin_host::{InstalledPackage, Modules, Package};
+    use streamline_test_module::BACKGROUND_WASM;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
     use tauri::webview::InvokeRequest;
@@ -381,6 +399,94 @@ mod tests {
         assert_eq!(refused["kind"], "instanceIdTaken");
         rig.wait_for("deck-b", "the deck", |state| !state.is_empty());
         assert!(rig.state("deck-a").is_empty());
+    }
+
+    #[test]
+    fn a_module_has_the_settings_that_the_webview_saves() {
+        const BACKGROUND: &str = "test:background@1";
+        const MODULE_ID: &str = "com.alice.background";
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let store = Arc::new(Store::new(1));
+        let commands = InterfaceSchema::new().command("act");
+        let interface = (BACKGROUND.parse().unwrap(), commands);
+        let modules = Arc::new(Modules::new(Arc::clone(&store), [interface]));
+        let lifecycle =
+            module_switches::tests::lifecycle_of(&store, dir.path(), Arc::clone(&modules));
+        lifecycle.installed([background_package(dir.path(), MODULE_ID, BACKGROUND)]);
+        let app = mock_builder()
+            .manage(open_layouts(&dir, &runtime))
+            .manage(open_defaults(&dir))
+            .manage(None::<Arc<Decks>>)
+            .manage(lifecycle)
+            .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
+            .build(mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview builds");
+        let settings = || {
+            let payload = json!({"what": "settings", "text": ""});
+            let answer = modules.send("window-1", "window-1", BACKGROUND, "act", &payload);
+            let settings = runtime.block_on(answer).ok()?;
+            serde_json::from_str::<Value>(settings.as_str().unwrap()).ok()
+        };
+
+        let mut layout = deck_layout(true);
+        layout["instances"][0]["id"] = json!("window-1");
+        layout["instances"][0]["moduleId"] = json!(MODULE_ID);
+        layout["instances"][0]["settingsJson"] = json!(r#"{"fade":2}"#);
+        invoke(&window, "layout_save", json!({"layout": layout}));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while settings().is_none() {
+            assert!(Instant::now() < deadline, "the module doesn't run");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(settings(), Some(json!({"fade": 2, "wait": 1})));
+
+        let changes = json!({"moduleId": MODULE_ID, "changesJson": r#"{"fade":3,"wait":3}"#});
+        invoke(&window, "window_defaults_merge", changes);
+        assert_eq!(settings(), Some(json!({"fade": 2, "wait": 3})));
+
+        let patch = json!({"settingsJson": r#"{"wait":4}"#});
+        let change = json!({"instanceId": "window-1", "patch": patch});
+        invoke(&window, "layout_update_instance", change);
+        assert_eq!(settings(), Some(json!({"fade": 3, "wait": 4})));
+    }
+
+    fn background_package(folder: &Path, module_id: &str, interface: &str) -> InstalledPackage {
+        let setting = |key| {
+            format!(
+                "[[settings]]\nkey = \"{key}\"\nlabel = \"{key}\"\ntype = \"number\"\n\
+                 default = 1\nminimum = 0\nmaximum = 10\nstep = 1\n"
+            )
+        };
+        let manifest = format!(
+            "id = \"{module_id}\"\nname = \"Background\"\nversion = \"1.0.0\"\nauthor = \"Alice\"\n\
+             hostApi = \"^1.1.0\"\nkind = \"window\"\nimplements = [\"{interface}\"]\n\
+             ui = {{ defaultSize = {{ width = 400, height = 300 }} }}\n{}{}",
+            setting("fade"),
+            setting("wait")
+        );
+        let path = folder.join("background.slplugin");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in [
+            ("manifest.toml", manifest.as_bytes()),
+            ("logic.wasm", BACKGROUND_WASM),
+            ("ui/index.js", b"the window"),
+        ] {
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(content).unwrap();
+        }
+        zip.finish().unwrap();
+        let package = Package::read(&path).unwrap();
+        InstalledPackage {
+            id: package.manifest().id.clone(),
+            sha256: package.sha256().to_owned(),
+            path,
+        }
     }
 
     #[test]

@@ -385,7 +385,6 @@ fn what_a_module_says_when_it_doesnt_load_is_short_and_on_one_line() {
     }
 }
 
-/// Rust prints the message of a panic first, and there is nothing to print to.
 #[test]
 fn a_panic_ends_the_instance_and_nothing_else() {
     let host = Host::new(NO_LIMITS);
@@ -393,7 +392,7 @@ fn a_panic_ends_the_instance_and_nothing_else() {
 
     let problem = trap_text(run(&instance, "panic", vec![]));
 
-    assert!(problem.contains("wasi:cli/"), "{problem}");
+    assert!(problem.contains("unreachable"), "{problem}");
     assert!(!instance.is_available());
     assert_others_go_on(&host, &other);
 }

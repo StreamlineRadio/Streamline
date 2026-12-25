@@ -1,0 +1,19 @@
+[package]
+name = "streamline-test-background"
+description = "The logic of a test module that uses what the host gives a module for itself. Empty unless it is built for WASM."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+serde_json = "1"
+streamline-sdk = { path = "../../../sdk/rust" }
+
+[lints]
+workspace = true

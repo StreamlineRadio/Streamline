@@ -22,10 +22,12 @@ use streamline_db::plugins::{self, Plugin};
 use streamline_db::{Connection, Writer};
 use streamline_plugin_api::{HOST_API_VERSION, InterfaceId, Kind, ModuleId};
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use wasmtime::component::Linker;
 
+use crate::module_settings::{ModuleSettings, SettingValues};
 use crate::names::{self, Name};
 use crate::offers::{LoadedPlugin, Obstacle, Offers};
 use crate::package_reader::{PackageReader, ReadPackage};
@@ -66,6 +68,8 @@ type HostFunctions = dyn Fn(&mut Linker<InstanceState>) -> wasmtime::Result<()> 
 pub struct ModuleWindow {
     pub id: String,
     pub module_id: String,
+    /// What the user chose for this window alone, as a JSON object.
+    pub settings_json: String,
 }
 
 /// A package that the user installed.
@@ -200,6 +204,8 @@ pub struct ModuleLifecycle {
     host_api: Version,
     /// Held while a switch goes to the database, so the last one there is also the last one here.
     switching: Mutex<()>,
+    /// Held while the defaults are read, so the last ones there are also the last ones here.
+    reading_defaults: Mutex<()>,
     /// Locked before anything of [`Modules`] and the store.
     state: Mutex<State>,
 }
@@ -216,6 +222,8 @@ struct State {
     /// Of every plugin that was ever read here, by module id.
     names: HashMap<String, Name>,
     windows: Vec<ModuleWindow>,
+    /// What the user chose for all windows of a module, by module id, as a JSON object.
+    defaults: HashMap<String, String>,
     /// What keeps a plugin that is loaded from running, by module id.
     obstacles: HashMap<String, Obstacle>,
     /// The interfaces of the plugins that can run.
@@ -243,12 +251,14 @@ struct Loaded {
     is_headless: bool,
     /// All its windows show the same instance.
     is_singleton: bool,
+    settings: ModuleSettings,
 }
 
 struct Instance {
     module_id: String,
     status: InstanceStatus,
     task: Task,
+    settings: watch::Sender<SettingValues>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -305,6 +315,14 @@ impl State {
             })
             .unwrap_or(id)
             .to_owned()
+    }
+
+    fn settings(&self, loaded: &Loaded, instance_id: &str) -> SettingValues {
+        let of_window = self
+            .window(instance_id)
+            .map(|window| window.settings_json.as_str());
+        let of_module = self.defaults.get(&loaded.module_id).map(String::as_str);
+        loaded.settings.values(of_window, of_module)
     }
 
     /// Whether the module may have this instance now. While others are being loaded, what it waits
@@ -368,6 +386,7 @@ impl ModuleLifecycle {
             start_limit: limits.start,
             host_api: HOST_API_VERSION,
             switching: Mutex::new(()),
+            reading_defaults: Mutex::new(()),
             state: Mutex::new(State {
                 switches: switches::load(conn)?,
                 names: names::load(conn)?,
@@ -412,13 +431,28 @@ impl ModuleLifecycle {
         self.update(&mut state);
     }
 
-    /// Goes by the module windows of the active layout. A window that comes gets an instance, and
-    /// that of a window that left stops. `windows` runs under the lock, so whatever changed the
-    /// layout last is what counts.
+    /// Goes by the module windows of the active layout. A window that comes gets an instance, that
+    /// of a window that left stops, and one hears when the settings of its window changed. `windows`
+    /// runs under the lock, so whatever changed the layout last is what counts.
     pub fn follow(self: &Arc<Self>, windows: impl FnOnce() -> Vec<ModuleWindow>) {
         let mut state = self.lock();
         state.windows = windows();
         self.update(&mut state);
+    }
+
+    /// Goes by what the user chose for all windows of a module: a JSON object by the id of each
+    /// module that has any. A setting that windows share, and that of a module without a window, is
+    /// only in here. `read` gives them, one at a time, and nothing changes when it can't.
+    pub fn follow_defaults(
+        self: &Arc<Self>,
+        read: impl FnOnce() -> Option<HashMap<String, String>>,
+    ) {
+        let _reading = lock(&self.reading_defaults);
+        if let Some(defaults) = read() {
+            let mut state = self.lock();
+            state.defaults = defaults;
+            self.update(&mut state);
+        }
     }
 
     /// Turns a module on or off. One that is off doesn't run, and its windows are away. An
@@ -673,15 +707,23 @@ impl ModuleLifecycle {
             stays
         });
         for (instance_id, loaded) in wanted {
-            if state.instances.contains_key(&instance_id) {
+            let settings = state.settings(&loaded, &instance_id);
+            if let Some(instance) = state.instances.get(&instance_id) {
+                instance.settings.send_if_modified(|known| {
+                    let is_changed = *known != settings;
+                    *known = settings;
+                    is_changed
+                });
                 continue;
             }
+            let (settings, own_settings) = watch::channel(settings);
             let run = state.next_run();
             let module_id = loaded.module_id.clone();
             let instance = self.parts.tasks.spawn(Arc::clone(self).run_instance(
                 instance_id.clone(),
                 run,
                 loaded,
+                own_settings,
             ));
             let handle = instance.abort_handle();
             state.instances.insert(
@@ -690,6 +732,7 @@ impl ModuleLifecycle {
                     module_id,
                     status: InstanceStatus::Starting,
                     task: Task { run, handle },
+                    settings,
                 },
             );
         }
@@ -760,6 +803,7 @@ impl ModuleLifecycle {
                 .collect(),
             is_headless: manifest.kind == Kind::Headless,
             is_singleton: manifest.singleton,
+            settings: ModuleSettings::new(&manifest),
         };
         Ok((loaded, ui_files))
     }
@@ -774,8 +818,16 @@ impl ModuleLifecycle {
     }
 
     /// Starts an instance and stays with it until it ends.
-    async fn run_instance(self: Arc<Self>, instance_id: String, run: u32, loaded: Arc<Loaded>) {
-        let starting = loaded.module.prepare(self.runtime(), &instance_id);
+    async fn run_instance(
+        self: Arc<Self>,
+        instance_id: String,
+        run: u32,
+        loaded: Arc<Loaded>,
+        settings: watch::Receiver<SettingValues>,
+    ) {
+        let starting = loaded
+            .module
+            .prepare(self.runtime(), &instance_id, settings);
         let started = timeout(self.start_limit, starting).await;
         drop(loaded);
         let reason = match started {
@@ -1117,6 +1169,7 @@ mod tests {
             let windows = windows.iter().map(|(id, module_id)| ModuleWindow {
                 id: (*id).to_owned(),
                 module_id: (*module_id).to_owned(),
+                settings_json: "{}".to_owned(),
             });
             self.lifecycle.follow(|| windows.collect());
         }

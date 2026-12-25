@@ -490,6 +490,7 @@ fn a_plugin_waits_for_an_earlier_one_of_its_maker_that_may_clash_with_it() {
     let window = |id: &str, module_id: &str| ModuleWindow {
         id: id.to_owned(),
         module_id: module_id.to_owned(),
+        settings_json: "{}".to_owned(),
     };
 
     let hung = rig.lifecycle.reader.hang();

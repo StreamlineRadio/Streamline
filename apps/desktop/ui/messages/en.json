@@ -79,6 +79,8 @@
 	"module_interface_clash": "This module can't run next to {module}: they have different versions of {interface}.",
 	"module_app_too_old": "This module needs {interface}. This version of Streamline doesn't have it, a newer one may.",
 	"module_load_again": "Load again",
+	"module_messages": "Messages from modules",
+	"module_messages_from": "Message from {module}",
 	"module_off_deck_title": "Turn off the Deck",
 	"module_off_deck_message": "A deck is playing. If you turn the Deck off, it stops at once.",
 	"module_off_encoders_title": "Turn off the Encoders",

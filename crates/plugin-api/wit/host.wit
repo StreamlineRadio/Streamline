@@ -109,7 +109,101 @@ interface subscriber {
 	receive: func(messages: list<message>);
 }
 
+/// Writes to the log of the app, next to what a module prints.
+interface log {
+	enum level {
+		error,
+		warn,
+		info,
+		/// Only builds for development keep these.
+		debug,
+	}
+
+	/// Writes one line, with the id of the module and the instance. Of a text over 1,000
+	/// characters the rest is left out.
+	///
+	/// An instance has 100 lines at once, and one more every second after that. The log says how
+	/// many were left out.
+	write: func(level: level, text: string);
+}
+
+/// What the host knows of the instance itself.
+interface instance {
+	/// That of its window. An instance that is there for all windows of its module, or that has no
+	/// window, has the id of the module.
+	id: func() -> string;
+}
+
+/// What the user chose for the settings in the manifest.
+interface settings {
+	record setting {
+		key: string,
+		/// A JSON text: `true` or `false`, a number, or a text.
+		value: string,
+	}
+
+	/// All settings with their value now, in the order of the manifest. Until the user chooses, that
+	/// is the default. In a window it is the value of the window, unless all windows share the setting.
+	%list: func() -> list<setting>;
+}
+
+/// What a module can export to hear that the user changed its settings.
+interface settings-listener {
+	/// One or more have another value now. `settings.list` gives them.
+	changed: func();
+}
+
+/// Timers of the instance. They stop when it does. What the time is, a module asks the standard
+/// library of its language.
+interface timers {
+	/// Calls `ring` of `timer-listener` with this id, once or again and again. Takes the place of the
+	/// timer that has the id already. Less than 10 milliseconds counts as 10.
+	///
+	/// Fails when the instance has 16 other timers.
+	set: func(id: u32, milliseconds: u32, repeats: bool) -> result;
+	/// Nothing happens when there is no such timer.
+	cancel: func(id: u32);
+}
+
+/// What a module exports when it sets timers.
+interface timer-listener {
+	/// A timer that comes due while the instance is busy rings after that, and only once however
+	/// often it came due.
+	ring: func(id: u32);
+}
+
+/// Messages to the user of a module without a window. They show in the main window, with the name of
+/// the module.
+interface messages {
+	enum kind {
+		info,
+		success,
+		warning,
+		error,
+	}
+
+	enum show-error {
+		/// The module has a window, and shows its messages in there: `showToast` of its page.
+		has-window,
+		/// It showed 10 at once, and has one more every second after that.
+		busy,
+		/// The instance hasn't started yet, or it is being stopped.
+		not-running,
+	}
+
+	/// Shows a text, in the language of the user. The same one as in an open message is that message
+	/// again. Of a text over 1,000 characters the rest is left out.
+	show: func(kind: kind, text: string) -> result<_, show-error>;
+}
+
+/// What every module gets, and what it exports to get the state that it subscribes to. The listeners
+/// are not in here, because a module only exports those that it needs.
 world module {
 	import state;
+	import log;
+	import instance;
+	import settings;
+	import timers;
+	import messages;
 	export subscriber;
 }

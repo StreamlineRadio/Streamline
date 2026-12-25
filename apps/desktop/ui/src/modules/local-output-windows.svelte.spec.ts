@@ -42,7 +42,7 @@ const sequenced = (message: Record<string, unknown>) =>
 	({ epoch: 1, seq: ++seq, ...message }) as StoreMessage;
 
 function hostSends(messages: StoreMessage[]) {
-	channels.at(-2)?.onmessage(messages);
+	channels.at(-1)?.onmessage({ messages, live: [] });
 }
 
 async function connectedStore(

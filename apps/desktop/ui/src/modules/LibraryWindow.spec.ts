@@ -37,10 +37,7 @@ const { commands, subscriptions } = vi.hoisted(() => ({
 		libraryDeleteFromDevice: vi.fn(),
 		deckLoad: vi.fn()
 	},
-	subscriptions: [] as {
-		onMessage: { onmessage: (payload: unknown) => void };
-		onLive: { onmessage: (payload: unknown) => void };
-	}[]
+	subscriptions: [] as { onmessage: (update: unknown) => void }[]
 }));
 
 vi.mock('../lib/bindings', () => ({ commands }));
@@ -86,12 +83,13 @@ async function connectedStore(
 ) {
 	const store = new HostStore();
 	await store.connect();
-	const { onMessage, onLive } = subscriptions.at(-1)!;
+	const onUpdate = subscriptions.at(-1)!;
 	seq = 0;
 	const send = (...messages: Record<string, unknown>[]) =>
-		onMessage.onmessage(
-			messages.map((message) => ({ epoch: 1, seq: ++seq, ...message }) as StoreMessage)
-		);
+		onUpdate.onmessage({
+			messages: messages.map((message) => ({ epoch: 1, seq: ++seq, ...message }) as StoreMessage),
+			live: []
+		});
 	send({
 		kind: 'snapshot',
 		entries: [
@@ -113,7 +111,7 @@ async function connectedStore(
 			changes
 		}),
 		send,
-		live: (values: LiveValue[]) => onLive.onmessage(values)
+		live: (values: LiveValue[]) => onUpdate.onmessage({ messages: [], live: values })
 	};
 }
 
@@ -156,8 +154,8 @@ describe('LibraryWindow', () => {
 		}
 		commands.libraryAdd.mockResolvedValue({ skipped: [] });
 		commands.libraryCheckAdd.mockResolvedValue({ folders: [], hasSubfolders: false, clashes: [] });
-		commands.storeSubscribe.mockImplementation(async (onMessage, onLive) => {
-			subscriptions.push({ onMessage, onLive });
+		commands.storeSubscribe.mockImplementation(async (onUpdate) => {
+			subscriptions.push(onUpdate);
 		});
 		commands.libraryPage.mockImplementation(
 			async (_folderId: string, _text: string, offset: number) => ({

@@ -1,6 +1,6 @@
 import { tick } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LiveValue, StoreMessage } from '../lib/bindings';
+import type { LiveValue, StoreMessage, StoreUpdate } from '../lib/bindings';
 import { HostStore } from '../lib/store.svelte';
 import { encodersHost } from './encoders-host';
 
@@ -29,16 +29,15 @@ describe('the master level of the encoders host', () => {
 	const connect = async () => {
 		const store = new HostStore();
 		await store.connect();
-		const [onMessage, onLive] = storeSubscribe.mock.calls.at(-1) as [
-			{ onmessage: (messages: StoreMessage[]) => void },
-			{ onmessage: (values: LiveValue[]) => void }
+		const [onUpdate] = storeSubscribe.mock.calls.at(-1) as [
+			{ onmessage: (update: StoreUpdate) => void }
 		];
 		hostSends = async (messages) => {
-			onMessage.onmessage(messages);
+			onUpdate.onmessage({ messages, live: [] });
 			await tick();
 		};
 		hostSendsLive = async (values) => {
-			onLive.onmessage(values);
+			onUpdate.onmessage({ messages: [], live: values });
 			await tick();
 		};
 		return encodersHost(store);

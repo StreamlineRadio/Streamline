@@ -312,14 +312,14 @@ export const commands = {
 	 * `audio.host` reopens the output on that host once it is stored.
 	 */
 	settingsSet: (key: SettingKey, value: SettingValue, options?: InvokeOptions) => __TAURI_INVOKE<null>("settings_set", { key, value }, options),
-	/** Tells the store the webview applied the last batch it got on `stream`. */
-	storeAck: (stream: StoreStream, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_ack", { stream }, options),
+	/** Tells the store the webview applied the last update it got. */
+	storeAck: (options?: InvokeOptions) => __TAURI_INVOKE<void>("store_ack", undefined, options),
 	/**
-	 * Sends a snapshot and then every patch, removal and event over `on_message`, and the latest
-	 * live values over `on_live`. Each channel sends a batch and waits for `store_ack` on its stream
-	 * before it sends the next. Call it again after a gap or a new epoch to resync.
+	 * Sends a snapshot and then every patch, removal and event over `on_update`, with the latest
+	 * live values. It waits for `store_ack` after each update before it sends the next. Call it
+	 * again after a gap or a new epoch to resync.
 	 */
-	storeSubscribe: (onMessage: Channel<StoreMessage[]>, onLive: Channel<LiveValue[]>, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_subscribe", { onMessage, onLive }, options),
+	storeSubscribe: (onUpdate: Channel<StoreUpdate>, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_subscribe", { onUpdate }, options),
 	/** Opens an http or https link in the default browser. */
 	openUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_url", { url }, options),
 	/** Opens a page of the Help menu in the default browser. */
@@ -1151,8 +1151,14 @@ export type StoreEntry = {
 
 export type StoreMessage = { kind: "snapshot"; epoch: number; seq: number; entries: StoreEntry[] } | { kind: "patch"; epoch: number; seq: number; instance: string; interface: string; changes: { [key in string]: unknown } } | { kind: "removed"; epoch: number; seq: number; instance: string; interface: string } | { kind: "event"; epoch: number; seq: number; instance: string; interface: string; event: string; payload: unknown };
 
-/**  The channel a batch was sent on. */
-export type StoreStream = "messages" | "live";
+/**
+ *  What a subscriber gets next. The live values are never older than the messages, so they are
+ *  applied last.
+ */
+export type StoreUpdate = {
+	messages: StoreMessage[],
+	live: LiveValue[],
+};
 
 /**  An MP3 stream to an Icecast server. */
 export type StreamConfig = StreamConfig_Serialize | StreamConfig_Deserialize;

@@ -1,6 +1,6 @@
 import { Channel } from '@tauri-apps/api/core';
 import { untrack } from 'svelte';
-import { commands, type LiveValue, type StoreMessage } from './bindings';
+import { commands, type StoreMessage, type StoreUpdate } from './bindings';
 import { StoreMirror, type StoreState } from './store-mirror';
 
 type EventListener = (payload: unknown) => void;
@@ -48,18 +48,14 @@ export class HostStore {
 
 	/** Subscribes, and again after a gap or a new epoch, which replaces the subscription. */
 	async connect() {
-		const onMessage = new Channel<StoreMessage[]>();
-		const onLive = new Channel<LiveValue[]>();
-		onMessage.onmessage = (messages) => {
+		const onUpdate = new Channel<StoreUpdate>();
+		onUpdate.onmessage = ({ messages, live }) => {
 			const inSync = messages.every((message) => this.#apply(message));
-			const next = inSync ? commands.storeAck('messages') : this.connect();
+			if (inSync) this.#mirror.applyLive(live);
+			const next = inSync ? commands.storeAck() : this.connect();
 			next.catch((err) => console.warn('the store stopped answering', err));
 		};
-		onLive.onmessage = (values) => {
-			this.#mirror.applyLive(values);
-			commands.storeAck('live').catch((err) => console.warn('the store stopped answering', err));
-		};
-		await commands.storeSubscribe(onMessage, onLive);
+		await commands.storeSubscribe(onUpdate);
 	}
 
 	#apply(message: StoreMessage): boolean {

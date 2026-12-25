@@ -286,6 +286,7 @@
 	{@const encoder = asked}
 	<PasswordModal
 		encoderName={encoder.name}
+		server={encoder}
 		onStart={(entered) => startWithPassword(encoder, entered)}
 		onCancel={() => cancelStart(encoder)}
 	/>

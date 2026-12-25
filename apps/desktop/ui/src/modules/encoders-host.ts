@@ -26,12 +26,13 @@ export function encodersHost(store: HostStore): EncodersHost {
 		list: () => commands.encoderList(),
 		save: (encoder) => commands.encoderSave(encoder),
 		remove: (encoderId) => commands.encoderDelete(encoderId),
-		start: (config, entered) => commands.encoderStart(config, entered ?? null),
+		start: (encoderId, entered) => commands.encoderStart(encoderId, entered ?? null),
 		stop: (encoderId) => commands.encoderStop(encoderId),
-		storePassword: (passwordRef, password) => commands.secretStore(passwordRef, password),
+		storePassword: (encoderId, server, password) =>
+			commands.secretStore(encoderId, server, password),
 		chooseFallback: (fallback) => commands.secretChooseFallback(fallback),
-		keepPasswordInMemory: (passwordRef, password) =>
-			commands.secretKeepInMemory(passwordRef, password),
+		keepPasswordInMemory: (encoderId, server, password) =>
+			commands.secretKeepInMemory(encoderId, server, password),
 		status: (encoderId) => store.state(encoderId, STATUS_INTERFACE) as StoredStatus | undefined,
 		masterLevel: () => levels(store.state(MASTER_METER, METERS_INTERFACE)?.rms)
 	};

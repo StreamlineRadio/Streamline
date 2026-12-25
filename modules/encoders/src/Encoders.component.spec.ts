@@ -11,6 +11,8 @@ import { fakeHost, fieldInput, liveStatus, places, savedEncoder } from './fake-h
 import type { EncoderFailure, EncoderStatus, SavedEncoder } from './types';
 
 const noToast: ShowToast = () => () => {};
+/** The server of `savedEncoder`. */
+const SERVER = { host: 'radio.example', port: 8000, tls: false };
 
 async function renderWith(...saved: ReturnType<typeof savedEncoder>[]) {
 	const fake = fakeHost(saved);
@@ -195,7 +197,7 @@ describe('Encoders', () => {
 		expect(getByText("Can't reach the server.")).toBeInTheDocument();
 	});
 
-	it('starts an encoder with its config, TLS included, and stops a running one', async () => {
+	it('starts an encoder by its id, and stops a running one', async () => {
 		const { findByTitle, host, statuses, getByTitle } = await renderWith(
 			savedEncoder({ tls: true })
 		);
@@ -205,7 +207,7 @@ describe('Encoders', () => {
 		flushSync();
 		await fireEvent.click(getByTitle('Stop'));
 
-		expect(host.start).toHaveBeenCalledWith(savedEncoder({ tls: true }), undefined);
+		expect(host.start).toHaveBeenCalledWith('main', undefined);
 		expect(host.stop).toHaveBeenCalledWith('main');
 	});
 
@@ -323,16 +325,11 @@ describe('Encoders', () => {
 		});
 		await fireEvent.click(getByText('Save'));
 
-		await waitFor(() =>
-			expect(host.start).toHaveBeenCalledExactlyOnceWith(
-				savedEncoder({ username: 'source', mount: '/changed' }),
-				undefined
-			)
-		);
+		await waitFor(() => expect(host.start).toHaveBeenCalledExactlyOnceWith('main', undefined));
 		expect(host.save).toHaveBeenCalledExactlyOnceWith(
 			savedEncoder({ username: 'source', mount: '/changed' })
 		);
-		expect(host.storePassword).toHaveBeenCalledWith('encoder:main', 'hackme');
+		expect(host.storePassword).toHaveBeenCalledWith('main', SERVER, 'hackme');
 		expect(host.save.mock.invocationCallOrder[0]).toBeLessThan(
 			host.storePassword.mock.invocationCallOrder[0]
 		);
@@ -356,13 +353,8 @@ describe('Encoders', () => {
 		});
 		await fireEvent.click(getByText('Save'));
 
-		await waitFor(() =>
-			expect(host.start).toHaveBeenCalledExactlyOnceWith(
-				savedEncoder({ username: 'source' }),
-				undefined
-			)
-		);
-		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+		await waitFor(() => expect(host.start).toHaveBeenCalledExactlyOnceWith('main', undefined));
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('main', SERVER, 'hackme');
 		expect(host.save.mock.invocationCallOrder[0]).toBeLessThan(
 			host.keepPasswordInMemory.mock.invocationCallOrder[0]
 		);
@@ -387,7 +379,7 @@ describe('Encoders', () => {
 		await fireEvent.click(getAllByText('Cancel')[1]);
 
 		await waitFor(() => expect(host.start).toHaveBeenCalledOnce());
-		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('encoder:main', 'hackme');
+		expect(host.keepPasswordInMemory).toHaveBeenCalledExactlyOnceWith('main', SERVER, 'hackme');
 		expect(host.keepPasswordInMemory.mock.invocationCallOrder[0]).toBeLessThan(
 			host.start.mock.invocationCallOrder[0]
 		);
@@ -403,12 +395,7 @@ describe('Encoders', () => {
 
 		await fireEvent.click(getByText('Save'));
 
-		await waitFor(() =>
-			expect(host.start).toHaveBeenCalledExactlyOnceWith(
-				savedEncoder({ username: 'source' }),
-				undefined
-			)
-		);
+		await waitFor(() => expect(host.start).toHaveBeenCalledExactlyOnceWith('main', undefined));
 	});
 
 	it.each(['stopped', 'failed'] as const)(
@@ -740,8 +727,9 @@ describe('the password an encoder needs at its start', () => {
 		await pressIn(dialog, 'Start');
 
 		await waitFor(() => expect(queryByRole('dialog')).not.toBeInTheDocument());
-		expect(host.start).toHaveBeenLastCalledWith(savedEncoder(), {
+		expect(host.start).toHaveBeenLastCalledWith('main', {
 			password: 'hackme',
+			server: SERVER,
 			remember: false
 		});
 		expect(host.storePassword).not.toHaveBeenCalled();
@@ -757,8 +745,9 @@ describe('the password an encoder needs at its start', () => {
 		await fireEvent.submit(fieldInput(dialog, 'Password').form as HTMLFormElement);
 
 		await waitFor(() => expect(queryByRole('dialog')).not.toBeInTheDocument());
-		expect(host.start).toHaveBeenLastCalledWith(savedEncoder(), {
+		expect(host.start).toHaveBeenLastCalledWith('main', {
 			password: 'hackme',
+			server: SERVER,
 			remember: false
 		});
 	});
@@ -774,8 +763,9 @@ describe('the password an encoder needs at its start', () => {
 		await pressIn(dialog, 'Start');
 
 		await waitFor(() => expect(queryByRole('dialog')).not.toBeInTheDocument());
-		expect(host.start).toHaveBeenLastCalledWith(savedEncoder(), {
+		expect(host.start).toHaveBeenLastCalledWith('main', {
 			password: 'hackme',
+			server: SERVER,
 			remember: true
 		});
 		await fireEvent.click(start);
@@ -788,6 +778,27 @@ describe('the password an encoder needs at its start', () => {
 		expect(dialog).toHaveTextContent(
 			"Streamline needs the source password to start this encoder. What you enter isn't stored."
 		);
+	});
+
+	it('names the server that gets the password', async () => {
+		const { dialog } = await renderAsking(
+			savedEncoder({ host: 'secure.example', port: 8443, tls: true })
+		);
+
+		expect(within(dialog).getByText('https://secure.example:8443')).toBeInTheDocument();
+	});
+
+	it('asks again when the host knows another server than the one the user was shown', async () => {
+		const { host, dialog, findByText } = await renderAsking();
+		host.start.mockRejectedValueOnce(NO_PASSWORD);
+		host.list.mockResolvedValueOnce([savedEncoder({ port: 8001 })]);
+
+		await enter(dialog, 'hackme');
+		await pressIn(dialog, 'Start');
+
+		expect(await findByText('The server changed. Enter its password.')).toBeInTheDocument();
+		expect(within(dialog).getByText('http://radio.example:8001')).toBeInTheDocument();
+		expect(fieldInput(dialog, 'Password')).toHaveValue('');
 	});
 
 	it('does not start without one, says so in place and puts the focus in the field', async () => {
@@ -1294,7 +1305,43 @@ describe('two Encoders windows on one state', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Start' }));
 
 		await waitFor(() =>
-			expect(host.start).toHaveBeenLastCalledWith(edited, { password: 'hackme', remember: false })
+			expect(host.start).toHaveBeenLastCalledWith('main', {
+				password: 'hackme',
+				server: SERVER,
+				remember: false
+			})
+		);
+	});
+
+	it('does not send what the user typed to a server that another window put in its place', async () => {
+		const { windows, host, state, saved } = await renderWindows(savedEncoder());
+		withoutStoredPassword(host);
+		const [first] = windows;
+		await fireEvent.click(await first.ui.findByTitle('Start'));
+		const dialog = await first.ui.findByRole('dialog');
+		await fireEvent.input(fieldInput(dialog, 'Password'), { target: { value: 'hackme' } });
+		const before = places(dialog);
+
+		saved[0] = savedEncoder({ host: 'other.example' });
+		await state.reload();
+		expect(await within(dialog).findByText('http://other.example:8000')).toBeInTheDocument();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Start' }));
+
+		expect(within(dialog).getByText('The server changed. Enter its password.')).toBeInTheDocument();
+		expect(fieldInput(dialog, 'Password')).toHaveValue('');
+		expect(fieldInput(dialog, 'Password')).toHaveFocus();
+		expect(places(dialog)).toEqual(before);
+		expect(host.start).toHaveBeenCalledOnce();
+
+		await fireEvent.input(fieldInput(dialog, 'Password'), { target: { value: 'hackme-other' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Start' }));
+
+		await waitFor(() =>
+			expect(host.start).toHaveBeenLastCalledWith('main', {
+				password: 'hackme-other',
+				server: { ...SERVER, host: 'other.example' },
+				remember: false
+			})
 		);
 	});
 

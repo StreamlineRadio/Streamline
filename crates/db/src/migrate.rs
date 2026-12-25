@@ -24,7 +24,7 @@ pub fn migrate(conn: &mut Connection) -> Result<Option<PathBuf>, Error> {
 }
 
 /// Like [`migrate`], but stops at `version`.
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn migrate_up_to(conn: &mut Connection, version: i32) -> Result<Option<PathBuf>, Error> {
     run(
         conn,

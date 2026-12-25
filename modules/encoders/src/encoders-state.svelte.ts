@@ -43,15 +43,17 @@ export class EncodersState {
 	/**
 	 * `entered` is what the user entered for it: it goes to the host, and nothing keeps it here.
 	 * Resolves to whether the user has to enter one first, so the window that asked for the start can
-	 * ask for it.
+	 * ask for it. The list is read again by then, because the question names the server that gets the
+	 * password.
 	 */
 	async start(encoder: SavedEncoder, entered?: EnteredPassword): Promise<boolean> {
 		this.startErrors.delete(encoder.encoderId);
 		try {
-			const started = await this.host.start($state.snapshot(encoder), entered);
+			const started = await this.host.start(encoder.encoderId, entered);
 			if (started) this.awaitingPassword.delete(encoder.encoderId);
 		} catch (err) {
 			if (isEncoderError(err) && err.kind === 'noPassword') {
+				await this.reload();
 				this.awaitingPassword.add(encoder.encoderId);
 				return true;
 			}

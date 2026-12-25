@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { after, before, describe, it } from 'node:test';
+import { after, before, beforeEach, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { dialogsArePlaced } from './dialogs.ts';
 import { waitUntil } from './wait.ts';
@@ -57,6 +57,15 @@ const PLACES = `
 		const { x, y, width, height } = element.getBoundingClientRect();
 		return [x - first.x, y - first.y, width, height].map(Math.round).join(' ');
 	});`;
+
+/** How much wider than its room the placeholder of the field under the label `arguments[0]` is. */
+const PLACEHOLDER_CUT_OFF = `
+	const input = ${CONTROL};
+	const style = getComputedStyle(input);
+	const canvasCtx = document.createElement('canvas').getContext('2d');
+	canvasCtx.font = style.font;
+	const room = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+	return Math.max(0, canvasCtx.measureText(input.placeholder).width - room);`;
 
 const SHOWN = `return [...${DIALOG}.querySelectorAll('[data-slot="error"]')]
 	.map((slot) => slot.textContent.trim())
@@ -154,10 +163,12 @@ for (const [language, locale] of [
 				value
 			);
 
-		async function saveShows(...errors: string[]) {
+		const saveShows = (...errors: string[]) => pressAndShow('save', ...errors);
+
+		async function pressAndShow(button: string, ...errors: string[]) {
 			await app.ui.executeScript(
 				`[...${DIALOG}.querySelectorAll('button')].find((button) => button.textContent.trim() === arguments[0]).click(); return null;`,
-				text('save')
+				text(button)
 			);
 			const expected = errors.toSorted().join('\n');
 			let shown: string[] = [];
@@ -215,6 +226,75 @@ for (const [language, locale] of [
 				return null;`
 			);
 			assert.deepEqual(await app.ui.executeScript(PLACES), places);
+		});
+
+		describe('of an encoder that is saved', () => {
+			const encoder = {
+				name: 'Main',
+				encoderId: 'main',
+				bitrateKbps: 128,
+				sampleRate: 48_000,
+				channels: 2,
+				host: '127.0.0.1',
+				port: 1,
+				tls: false,
+				mount: '/e2e',
+				username: null,
+				publicListing: false,
+				streamName: null,
+				description: null,
+				genre: null,
+				url: null
+			};
+
+			const save = (changes: Partial<typeof encoder> = {}) =>
+				app.inspect.call('rpc', {
+					command: 'encoder_save',
+					args: { encoder: { ...encoder, ...changes } }
+				});
+
+			const openWith = async (label: string) => {
+				const button = `document.querySelector('li[data-encoder-id] button[title=' + JSON.stringify(arguments[0]) + ']')`;
+				await waitUntil(
+					`the button ${label}`,
+					() => app.ui.executeScript<boolean>(`return ${button} !== null;`, label),
+					30000
+				);
+				await app.ui.executeScript(`${button}.click(); return null;`, label);
+				await waitUntil('the dialog', () =>
+					app.ui.executeScript<boolean>(`return ${DIALOG} !== null;`)
+				);
+				await dialogsArePlaced(app.ui);
+				places = await app.ui.executeScript<string[]>(PLACES);
+			};
+
+			const placeholder = () =>
+				app.ui.executeScript<string>(`return ${CONTROL}.placeholder;`, text('field_password'));
+
+			beforeEach(async () => {
+				await save();
+				await app.ui.reload();
+			});
+
+			it('shows in full that another server needs the password again', async () => {
+				await openWith(text('edit'));
+				await fill('host', 'other.example');
+
+				assert.equal(await placeholder(), text('field_password_other_server'));
+				assert.equal(await app.ui.executeScript(PLACEHOLDER_CUT_OFF, text('field_password')), 0);
+				await saveShows(text('error_password_other_server'));
+				await allReadableAndNothingMoved();
+			});
+
+			it('shows in full that the server changed while it asked for the password', async () => {
+				await openWith(text('start'));
+				await save({ host: `${'long-name.'.repeat(5)}example` });
+				await fill('password', 'hackme');
+
+				await pressAndShow('start', text('error_server_changed'));
+
+				await allReadableAndNothingMoved();
+			});
 		});
 	});
 }

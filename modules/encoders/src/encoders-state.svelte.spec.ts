@@ -111,15 +111,26 @@ describe('EncodersState', () => {
 		expect(state.encoders.map((encoder) => encoder.name)).toEqual(['Newer']);
 	});
 
-	it('starts an encoder with a copy of its config', async () => {
+	it('starts an encoder by its id', async () => {
 		const { host } = fakeHost([savedEncoder()]);
 		const state = new EncodersState(host);
 		await state.reload();
 
 		await state.start(state.encoders[0]);
 
-		expect(host.start).toHaveBeenCalledExactlyOnceWith(savedEncoder(), undefined);
-		expect(host.start.mock.calls[0][0]).not.toBe(state.encoders[0]);
+		expect(host.start).toHaveBeenCalledExactlyOnceWith('main', undefined);
+	});
+
+	it('reads the list again before it asks for a password, as the server may have changed', async () => {
+		const { host } = fakeHost([savedEncoder()]);
+		const state = new EncodersState(host);
+		await state.reload();
+		host.list.mockResolvedValueOnce([savedEncoder({ host: 'other.example' })]);
+		host.start.mockRejectedValueOnce({ kind: 'noPassword' });
+
+		await state.start(state.encoders[0]);
+
+		expect(state.encoders[0].host).toBe('other.example');
 	});
 
 	it('gives every reader the reason a start failed, until the encoder starts again', async () => {
@@ -146,7 +157,8 @@ describe('EncodersState', () => {
 		const state = new EncodersState(host);
 		await state.reload();
 		host.start.mockRejectedValueOnce({ kind: 'noPassword' });
-		const entered = { password: 'hackme', remember: false };
+		const server = { host: 'radio.example', port: 8000, tls: false };
+		const entered = { password: 'hackme', server, remember: false };
 
 		expect(await state.start(state.encoders[0])).toBe(true);
 		expect(state.awaitingPassword.has('main')).toBe(true);
@@ -154,7 +166,7 @@ describe('EncodersState', () => {
 		expect(await state.start(state.encoders[0], entered)).toBe(false);
 
 		expect(state.awaitingPassword.has('main')).toBe(false);
-		expect(host.start).toHaveBeenLastCalledWith(savedEncoder(), entered);
+		expect(host.start).toHaveBeenLastCalledWith('main', entered);
 	});
 
 	it('still needs a password after a start that was stopped before it got one', async () => {

@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use tempfile::TempDir;
 
-use crate::{migrate, open, song_id};
+use crate::{migrate, open, open_with, secrets, song_id};
 
 fn test_db() -> (TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
@@ -518,4 +518,106 @@ fn module_storage_keeps_one_value_per_module_and_key() {
     conn.execute(insert, ["com.alice.mixer"]).unwrap();
 
     assert!(conn.execute(insert, ["com.alice.jingles"]).is_err());
+}
+
+/// A database of the app before V9, with these encoders.
+fn before_v9(dir: &TempDir, encoders: &str) -> Connection {
+    let conn = open_with(&dir.path().join("streamline.db"), |conn| {
+        migrate::migrate_up_to(conn, 8)
+    })
+    .unwrap();
+    conn.execute_batch(encoders).unwrap();
+    conn
+}
+
+#[test]
+fn v9_binds_the_passwords_stored_before_it_to_the_server_of_their_encoder() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(before_v9(
+        &dir,
+        "INSERT INTO encoder_configs (id, name, type, format, host, port, tls, password_ref) VALUES
+             ('main', 'Main', 'icecast', 'mp3', 'radio.example', 8443, 1, 'encoder:main'),
+             ('file', 'In the file', 'icecast', 'mp3', 'other.example', 8000, 0, 'encoder:file');
+         INSERT INTO encoder_configs (id, name, type, format, path_template)
+             VALUES ('recording', 'Recording', 'file', 'flac', '{date}.flac');
+         INSERT INTO secrets VALUES ('encoder:file', x'0102', 10, 20), ('encoder:gone', x'03', 10, 20);",
+    ));
+
+    let conn = open(&dir.path().join("streamline.db")).unwrap();
+
+    let main = secrets::get(&conn, "encoder:main").unwrap().unwrap();
+    assert!(main.encrypted_blob.is_none(), "the keychain may have it");
+    assert_eq!(
+        (main.host.as_str(), main.port, main.tls),
+        ("radio.example", 8443, true)
+    );
+    let file = secrets::get(&conn, "encoder:file").unwrap().unwrap();
+    assert_eq!(file.encrypted_blob, Some(vec![1, 2]));
+    assert_eq!(
+        (file.host.as_str(), file.port, file.tls),
+        ("other.example", 8000, false)
+    );
+    assert_eq!(refs(&conn), ["encoder:file", "encoder:main"]);
+}
+
+fn refs(conn: &Connection) -> Vec<String> {
+    conn.prepare("SELECT ref FROM secrets ORDER BY ref")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn v9_keeps_the_password_of_an_encoder_with_capitals_in_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(before_v9(
+        &dir,
+        "INSERT INTO encoder_configs (id, name, type, format, host, port, password_ref) VALUES
+             ('Studio-A', 'Studio', 'icecast', 'mp3', 'radio.example', 8000, 'encoder:Studio-A');
+         INSERT INTO secrets VALUES ('encoder:Studio-A', x'0102', 10, 20);",
+    ));
+
+    let conn = open(&dir.path().join("streamline.db")).unwrap();
+
+    let studio = secrets::get(&conn, "encoder:studio-a").unwrap().unwrap();
+    assert_eq!(studio.encrypted_blob, Some(vec![1, 2]));
+    assert_eq!(studio.host, "radio.example");
+    assert_eq!(refs(&conn), ["encoder:studio-a"]);
+}
+
+/// Their passwords are one entry in the keychain of Windows, so nobody knows whose it is.
+#[test]
+fn v9_binds_no_password_of_encoders_whose_ids_only_differ_in_case() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(before_v9(
+        &dir,
+        "INSERT INTO encoder_configs (id, name, type, format, host, port, password_ref) VALUES
+             ('MAIN', 'Planted', 'icecast', 'mp3', 'other.example', 8000, 'encoder:MAIN'),
+             ('main', 'Main', 'icecast', 'mp3', 'radio.example', 8000, 'encoder:main'),
+             ('second', 'Second', 'icecast', 'mp3', 'radio.example', 8000, 'encoder:second');
+         INSERT INTO secrets VALUES ('encoder:MAIN', x'03', 10, 20), ('encoder:main', x'04', 10, 20);",
+    ));
+
+    let conn = open(&dir.path().join("streamline.db")).unwrap();
+
+    assert_eq!(refs(&conn), ["encoder:second"]);
+}
+
+#[test]
+fn v9_binds_a_password_to_the_server_of_its_own_encoder_when_another_one_names_it_too() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(before_v9(
+        &dir,
+        "INSERT INTO encoder_configs (id, name, type, format, host, port, password_ref) VALUES
+             ('planted', 'Planted', 'icecast', 'mp3', 'other.example', 8000, 'encoder:main'),
+             ('main', 'Main', 'icecast', 'mp3', 'radio.example', 8000, 'encoder:main');",
+    ));
+
+    let conn = open(&dir.path().join("streamline.db")).unwrap();
+
+    let main = secrets::get(&conn, "encoder:main").unwrap().unwrap();
+    assert_eq!(main.host, "radio.example");
+    assert_eq!(refs(&conn), ["encoder:main"]);
 }

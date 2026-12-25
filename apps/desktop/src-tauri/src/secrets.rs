@@ -1,36 +1,43 @@
 //! Stream passwords go into the host through these commands and never come back out: no command
-//! returns one. The stream task resolves them itself.
+//! returns one. The stream task resolves them itself. The webview names the encoder a password is
+//! for and the server it belongs to. It can only do that together with the password itself, so it
+//! can't give a stored password another server.
 
 use std::sync::Arc;
 
 use secrecy::SecretString;
-use streamline_broadcast::encoders::Encoders;
-use streamline_core::secrets::{SecretError, SecretFallback, SecretStorage, Secrets};
+use streamline_broadcast::encoders::{Encoders, password_ref};
+use streamline_core::secrets::{SecretError, SecretFallback, SecretStorage, Secrets, StreamServer};
 use streamline_core::settings::{SettingKey, Settings};
 use streamline_core::toasts::{Toast, Toasts};
 use tauri::State;
 
-/// Stores a stream password under `secret_ref`, the key the encoder config refers to. On
-/// `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`,
-/// then store again. On `keychainLocked` the password is in memory only, like after
-/// `secret_keep_in_memory`, and the same toast says so. The keychain's own older copy stays, so
-/// a locked keychain isn't asked to unlock again. A restart of an encoder that runs on a password
-/// the user entered at its start uses the stored one from then on.
+use crate::encoder_configs::EncoderConfigs;
+
+/// Stores the password of a saved encoder, which goes to `server` and to no other one. On
+/// `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
+/// store again. On `keychainLocked` the password is in memory only, like after
+/// `secret_keep_in_memory`, and the same toast says so. The keychain's own older copy stays,
+/// unused, so a locked keychain isn't asked to unlock again. A restart of an encoder that runs on a
+/// password the user entered at its start uses the stored one from then on.
 #[tauri::command]
 pub async fn secret_store(
     secrets: State<'_, Arc<Secrets>>,
+    configs: State<'_, Arc<EncoderConfigs>>,
     encoders: State<'_, Arc<Encoders>>,
     toasts: State<'_, Arc<Toasts>>,
-    secret_ref: String,
+    encoder_id: String,
+    server: StreamServer,
     password: String,
 ) -> Result<SecretStorage, SecretError> {
     let secrets = Arc::clone(&secrets);
+    let configs = Arc::clone(&configs);
     let encoders = Arc::clone(&encoders);
     let password = SecretString::from(password);
     let storage = blocking(move || {
         secrets
-            .store(&secret_ref, password)
-            .inspect(|_| encoders.forget_entered_password(&secret_ref))
+            .store(&ref_of_saved(&configs, &encoder_id)?, &server, password)
+            .inspect(|_| encoders.forget_entered_password(&encoder_id))
     })
     .await?;
     if storage == SecretStorage::KeychainLocked {
@@ -64,18 +71,21 @@ pub async fn secret_choose_fallback(
 #[tauri::command]
 pub async fn secret_keep_in_memory(
     secrets: State<'_, Arc<Secrets>>,
+    configs: State<'_, Arc<EncoderConfigs>>,
     encoders: State<'_, Arc<Encoders>>,
     toasts: State<'_, Arc<Toasts>>,
-    secret_ref: String,
+    encoder_id: String,
+    server: StreamServer,
     password: String,
 ) -> Result<(), SecretError> {
     let secrets = Arc::clone(&secrets);
+    let configs = Arc::clone(&configs);
     let encoders = Arc::clone(&encoders);
     let password = SecretString::from(password);
     blocking(move || {
         secrets
-            .keep_in_memory_only(&secret_ref, password)
-            .inspect(|()| encoders.forget_entered_password(&secret_ref))
+            .keep_in_memory_only(&ref_of_saved(&configs, &encoder_id)?, &server, password)
+            .inspect(|()| encoders.forget_entered_password(&encoder_id))
     })
     .await?;
     toasts.raise(Toast::warning("secret_not_stored"));
@@ -85,10 +95,22 @@ pub async fn secret_keep_in_memory(
 #[tauri::command]
 pub async fn secret_delete(
     secrets: State<'_, Arc<Secrets>>,
-    secret_ref: String,
+    encoder_id: String,
 ) -> Result<(), SecretError> {
     let secrets = Arc::clone(&secrets);
-    blocking(move || secrets.delete(&secret_ref)).await
+    blocking(move || secrets.delete(&password_ref(&encoder_id))).await
+}
+
+/// The ref for the password of an encoder that is saved. Without one, deleting the encoder would
+/// never remove the password.
+fn ref_of_saved(configs: &EncoderConfigs, encoder_id: &str) -> Result<String, SecretError> {
+    if let Err(err) = configs.get(encoder_id) {
+        tracing::warn!(?err, "a password came in for an encoder that isn't there");
+        return Err(SecretError::Invalid(
+            "no encoder is saved under this id".to_owned(),
+        ));
+    }
+    Ok(password_ref(encoder_id))
 }
 
 /// The keychain may wait on its unlock prompt, and storing waits for the DB writer.
@@ -104,10 +126,10 @@ mod tests {
 
     use secrecy::SecretString;
     use streamline_broadcast::encoders::Encoders;
-    use streamline_broadcast::test_host::open_toasts;
+    use streamline_broadcast::test_host::{config, open_toasts};
     use streamline_core::health::Health;
     use streamline_core::onair::OnAir;
-    use streamline_core::secrets::{Keychain, KeychainError, Secrets};
+    use streamline_core::secrets::{Keychain, KeychainError, Secrets, StreamServer};
     use streamline_core::settings::Settings;
     use streamline_core::store::Store;
     use streamline_core::toasts::Toasts;
@@ -118,7 +140,16 @@ mod tests {
     use tauri::{WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
 
+    use super::EncoderConfigs;
     use crate::ipc::WEBVIEW_ORIGIN;
+
+    fn server() -> StreamServer {
+        StreamServer {
+            host: "radio.example".to_owned(),
+            port: 8000,
+            tls: false,
+        }
+    }
 
     struct NoKeychain;
 
@@ -162,6 +193,10 @@ mod tests {
     ) -> (Arc<Secrets>, WebviewWindow<MockRuntime>, Arc<Store>) {
         let db_path = dir.path().join("streamline.db");
         let db_writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
+        let configs = EncoderConfigs::new(
+            Arc::clone(&db_writer),
+            streamline_db::open(&db_path).unwrap(),
+        );
         let store = Arc::new(Store::new(1));
         let settings = Arc::new(
             Settings::open(
@@ -186,6 +221,7 @@ mod tests {
         );
         let app = mock_builder()
             .manage(Arc::clone(&secrets))
+            .manage(Arc::new(configs))
             .manage(Arc::new(encoders))
             .manage(settings)
             .manage(toasts)
@@ -195,6 +231,15 @@ mod tests {
         let window = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .expect("mock webview builds");
+        let mut encoder = serde_json::to_value(config(8000, "/live")).unwrap();
+        encoder["encoderId"] = "1".into();
+        encoder["name"] = "Main".into();
+        let saved = invoke(
+            &window,
+            "encoder_save",
+            serde_json::json!({ "encoder": encoder }),
+        );
+        assert_eq!(saved, serde_json::Value::Null);
         (secrets, window, store)
     }
 
@@ -226,7 +271,7 @@ mod tests {
     fn the_webview_stores_a_password_but_never_gets_it_back() {
         let dir = tempfile::tempdir().unwrap();
         let (secrets, window, _store) = main_window(&dir);
-        let store = serde_json::json!({"secretRef": "encoder:1", "password": "hackme"});
+        let store = serde_json::json!({"encoderId": "1", "server": server(), "password": "hackme"});
 
         let no_keychain = invoke(&window, "secret_store", store.clone());
         let chosen = invoke(
@@ -239,14 +284,14 @@ mod tests {
         assert_eq!(no_keychain, serde_json::json!({"kind": "noKeychain"}));
         assert_eq!(chosen, serde_json::Value::Null);
         assert_eq!(stored, serde_json::json!("memory"));
-        assert!(secrets.resolve("encoder:1").is_some());
+        assert!(secrets.resolve("encoder:1", &server()).is_some());
         let deleted = invoke(
             &window,
             "secret_delete",
-            serde_json::json!({"secretRef": "encoder:1"}),
+            serde_json::json!({"encoderId": "1"}),
         );
         assert_eq!(deleted, serde_json::Value::Null);
-        assert!(secrets.resolve("encoder:1").is_none());
+        assert!(secrets.resolve("encoder:1", &server()).is_none());
     }
 
     #[test]
@@ -282,11 +327,11 @@ mod tests {
         let kept = invoke(
             &window,
             "secret_keep_in_memory",
-            serde_json::json!({"secretRef": "encoder:1", "password": "hackme"}),
+            serde_json::json!({"encoderId": "1", "server": server(), "password": "hackme"}),
         );
 
         assert_eq!(kept, serde_json::Value::Null);
-        assert!(secrets.resolve("encoder:1").is_some());
+        assert!(secrets.resolve("encoder:1", &server()).is_some());
         let open = open_toasts(&store);
         assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
         assert_eq!(open[0]["kind"], "warning");
@@ -302,11 +347,11 @@ mod tests {
         let stored = invoke(
             &window,
             "secret_store",
-            serde_json::json!({"secretRef": "encoder:1", "password": "hackme"}),
+            serde_json::json!({"encoderId": "1", "server": server(), "password": "hackme"}),
         );
 
         assert_eq!(stored, serde_json::json!("keychainLocked"));
-        assert!(secrets.resolve("encoder:1").is_some());
+        assert!(secrets.resolve("encoder:1", &server()).is_some());
         let open = open_toasts(&store);
         assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
         assert_eq!(open[0]["kind"], "warning");
@@ -327,7 +372,7 @@ mod tests {
         let stored = invoke(
             &window,
             "secret_store",
-            serde_json::json!({"secretRef": "encoder:1", "password": "hackme"}),
+            serde_json::json!({"encoderId": "1", "server": server(), "password": "hackme"}),
         );
 
         assert_eq!(stored, serde_json::json!("memory"));
@@ -342,11 +387,11 @@ mod tests {
         let refused = invoke(
             &window,
             "secret_keep_in_memory",
-            serde_json::json!({"secretRef": "../hackme", "password": "hackme"}),
+            serde_json::json!({"encoderId": "../hackme", "server": server(), "password": "hackme"}),
         );
 
         assert_eq!(refused["kind"], "invalid");
-        assert!(secrets.resolve("hackme").is_none());
+        assert!(secrets.resolve("encoder:../hackme", &server()).is_none());
         assert_eq!(open_toasts(&store).as_array().unwrap().len(), 0);
         assert!(!refused.to_string().contains("hackme"));
     }
@@ -370,12 +415,12 @@ mod tests {
         let refused = invoke(
             &window,
             "secret_store",
-            serde_json::json!({"secretRef": "hackme", "password": "h".repeat(2000)}),
+            serde_json::json!({"encoderId": "1", "server": server(), "password": "h".repeat(2000)}),
         );
         let bad_ref = invoke(
             &window,
             "secret_store",
-            serde_json::json!({"secretRef": "../hackme", "password": "hackme"}),
+            serde_json::json!({"encoderId": "../hackme", "server": server(), "password": "hackme"}),
         );
 
         assert_eq!(refused["kind"], "invalid");

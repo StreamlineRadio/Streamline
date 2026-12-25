@@ -17,7 +17,6 @@ const SILENCE_DB = -60;
 /** The tone is at about -9 dBFS: anything above this is the sound. */
 const SOUND_DB = -30;
 const MOUNT = uniqueMount('level');
-const IDENTITY = { encoderId: 'main', secretRef: 'encoder:main' };
 
 await describeWithIcecast('the level meter of the encoders window in the real app', (icecast) => {
 	describe('with the sound of the deck', () => {
@@ -109,7 +108,7 @@ await describeWithIcecast('the level meter of the encoders window in the real ap
 					args: {
 						encoder: {
 							name: 'Main',
-							encoderId: IDENTITY.encoderId,
+							encoderId: 'main',
 							bitrateKbps: 128,
 							sampleRate: 48_000,
 							channels: 2,
@@ -118,7 +117,6 @@ await describeWithIcecast('the level meter of the encoders window in the real ap
 							tls: false,
 							mount: MOUNT,
 							username: null,
-							passwordRef: IDENTITY.secretRef,
 							publicListing: false,
 							streamName: null,
 							description: null,
@@ -127,7 +125,7 @@ await describeWithIcecast('the level meter of the encoders window in the real ap
 						}
 					}
 				});
-				await storePassword(app.inspect, icecast.sourcePassword, IDENTITY);
+				await storePassword(app.inspect, icecast, icecast.sourcePassword);
 				song = path.join(app.dataDir, 'tone.wav');
 				await writeFile(song, toneWav(SONG_SECONDS));
 				// The deck only loads a file that was dropped on the app.

@@ -11,11 +11,9 @@ import {
 	startStream,
 	startStreaming,
 	stopStreaming,
-	storePassword,
 	uniqueMount,
 	watchStall,
 	watchStream,
-	type StreamIdentity,
 	type StreamingRun
 } from './stream.ts';
 import { waitUntil } from './wait.ts';
@@ -28,7 +26,7 @@ const REFUSAL = 'the server refused the user name or password';
 /** The byte ring of an encoder holds 30 s of audio, so the first byte drops after that. */
 const DROPOUTS_TIMEOUT_MS = 90_000;
 
-const REFUSED_STREAM: StreamIdentity = { encoderId: 'refused', secretRef: 'encoder:refused' };
+const REFUSED_ENCODER = 'refused';
 
 /** Stalls from inside the app, with an encoder that streams to a real Icecast. */
 await describeWithIcecast('the app with a live encoder', (icecast) => {
@@ -109,8 +107,13 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 
 		let logs: string;
 		try {
-			await storePassword(app.inspect, refusedPassword, REFUSED_STREAM);
-			await startStream(app.inspect, icecast, uniqueMount('refused'), REFUSED_STREAM);
+			await startStream(
+				app.inspect,
+				icecast,
+				uniqueMount('refused'),
+				refusedPassword,
+				REFUSED_ENCODER
+			);
 			logs = await waitUntil(
 				'the app to log the refusal',
 				async () => {
@@ -120,7 +123,7 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 				REFUSED_TIMEOUT_MS
 			);
 		} finally {
-			await deletePassword(app.inspect, REFUSED_STREAM);
+			await deletePassword(app.inspect, REFUSED_ENCODER);
 		}
 
 		assert.match(logs, /encoder started/, 'the log has no line of the stream');

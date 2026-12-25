@@ -1,6 +1,7 @@
 //! The encoders the app runs. Each reads a tap on the engine's out, encodes MP3 on its own
 //! thread and streams it to an Icecast server. A start carries the whole config: the app starts no
-//! encoder by itself. The status of each encoder is in the store, under
+//! encoder by itself. The password isn't in it, and only goes to the server it was saved or entered
+//! for. The status of each encoder is in the store, under
 //! [`STATUS_INTERFACE`] with the encoder id as the instance.
 
 use std::collections::HashMap;
@@ -18,7 +19,7 @@ use streamline_audio::{BLOCK_FRAMES, CHANNELS};
 use streamline_core::health::{EncoderCounters, Health};
 use streamline_core::logging;
 use streamline_core::onair::OnAir;
-use streamline_core::secrets::{Secrets, validate_password, validate_ref};
+use streamline_core::secrets::{Secrets, StreamServer, validate_password};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::encoder_configs::EncoderConfig;
@@ -64,13 +65,28 @@ pub struct StreamConfig {
     pub mount: String,
     /// `source` when there is none.
     pub username: Option<String>,
-    /// The ref `secret_store` stored the password under. The stream reads the password itself.
-    pub password_ref: String,
     pub public_listing: bool,
     pub stream_name: Option<String>,
     pub description: Option<String>,
     pub genre: Option<String>,
     pub url: Option<String>,
+}
+
+impl StreamConfig {
+    /// The only server the password of this encoder may go to.
+    fn server(&self) -> StreamServer {
+        StreamServer {
+            host: self.host.clone(),
+            port: self.port,
+            tls: self.tls,
+        }
+    }
+}
+
+/// The ref the password of an encoder is stored under. It is always made here: the webview names an
+/// encoder, and never a password. It is in lower case, as [`Secrets`] needs it.
+pub fn password_ref(encoder_id: &str) -> String {
+    format!("encoder:{}", encoder_id.to_ascii_lowercase())
 }
 
 #[derive(Debug, PartialEq, Serialize, Type)]
@@ -88,8 +104,9 @@ pub enum EncoderError {
     NoEngine,
     /// The app is quitting.
     Quitting,
-    /// The stream has no password: none is stored, the keychain doesn't give it, or the entered one
-    /// is empty or too long. Ask the user for one, and start with it.
+    /// The stream has no password for its server: none is stored, the stored one belongs to another
+    /// server, the keychain doesn't give it, or the entered one is empty, too long or for another
+    /// server. Ask the user for one, and start with it.
     NoPassword,
     /// `max` encoders already run, and the config starts another.
     TooMany {
@@ -122,8 +139,6 @@ pub enum FieldError {
 pub enum EncoderFieldError {
     /// 1 to 64 letters, digits, `:`, `.`, `_` or `-`: it names the encoder in the log and in health.
     InvalidEncoderId,
-    /// See `secrets::validate_ref`.
-    InvalidPasswordRef,
     MissingName,
 }
 
@@ -276,6 +291,8 @@ fn status_schema() -> InterfaceSchema {
 pub struct EnteredPassword {
     #[specta(type = String)]
     password: SecretString,
+    /// The server the user was asked the password of. The encoder can have another one by now.
+    server: StreamServer,
     /// Whether the next starts of this encoder use it too, until the app quits.
     remember: bool,
 }
@@ -299,8 +316,8 @@ pub struct Encoders {
 struct CurrentRun {
     run: u64,
     status: EncoderStatusView,
-    password_ref: String,
-    /// For a restart, which goes on with it and doesn't wait on the keychain.
+    server: StreamServer,
+    /// For a restart on the same server, which goes on with it and doesn't wait on the keychain.
     entered_password: Option<SecretString>,
 }
 
@@ -372,9 +389,15 @@ impl Encoders {
         entered: Option<EnteredPassword>,
     ) -> Result<oneshot::Receiver<bool>, EncoderError> {
         check(&config)?;
-        if let Some(EnteredPassword { password, .. }) = &entered {
+        if let Some(EnteredPassword {
+            password, server, ..
+        }) = &entered
+        {
             validate_password(password).map_err(|_| EncoderError::NoPassword)?;
             logging::register_secret(password);
+            if !server.is_same_as(&config.server()) {
+                return Err(EncoderError::NoPassword);
+            }
         }
         let format = PcmFormat {
             sample_rate: config.sample_rate,
@@ -418,9 +441,10 @@ impl Encoders {
             return Err(EncoderError::Quitting);
         }
         let encoder_id = config.encoder_id.clone();
+        let server = config.server();
         let entered_password = match &entered {
             Some(entered) => Some(entered.password.clone()),
-            None => self.entered_password(&encoder_id),
+            None => self.entered_password(&encoder_id, &server),
         };
         if let Some(replaced) = self.take(&mut running, &encoder_id) {
             self.retire(&encoder_id, replaced);
@@ -457,9 +481,11 @@ impl Encoders {
         if let Some(EnteredPassword {
             password,
             remember: true,
+            ..
         }) = entered
         {
-            self.secrets.remember(&config.password_ref, password);
+            self.secrets
+                .remember(&password_ref(&encoder_id), &server, password);
         }
         let status = EncoderStatusView::starting(bitrate_kbps);
         self.forget(&encoder_id);
@@ -467,7 +493,7 @@ impl Encoders {
         let current = CurrentRun {
             run,
             status,
-            password_ref: config.password_ref.clone(),
+            server,
             entered_password: entered_password.clone(),
         };
         lock(&self.runs).insert(encoder_id.clone(), current);
@@ -535,22 +561,22 @@ impl Encoders {
         false
     }
 
-    /// The password the user entered for the run of `encoder_id`, unless that failed: the server may
-    /// have refused it.
-    fn entered_password(&self, encoder_id: &str) -> Option<SecretString> {
+    /// The password the user entered for the run of `encoder_id`, if that is on `server`. Not when
+    /// the run failed: the server may have refused it.
+    fn entered_password(&self, encoder_id: &str, server: &StreamServer) -> Option<SecretString> {
         lock(&self.runs)
             .get(encoder_id)
-            .filter(|current| current.status.state != EncoderRunState::Failed)
+            .filter(|current| {
+                current.status.state != EncoderRunState::Failed && current.server.is_same_as(server)
+            })
             .and_then(|current| current.entered_password.clone())
     }
 
-    /// Another password was saved under `password_ref`, so a restart no longer goes on with the one
-    /// the user entered at the start.
-    pub fn forget_entered_password(&self, password_ref: &str) {
-        for current in lock(&self.runs).values_mut() {
-            if current.password_ref == password_ref {
-                current.entered_password = None;
-            }
+    /// Another password was saved for the encoder, so a restart no longer goes on with the one the
+    /// user entered at the start.
+    pub fn forget_entered_password(&self, encoder_id: &str) {
+        if let Some(current) = lock(&self.runs).get_mut(encoder_id) {
+            current.entered_password = None;
         }
     }
 
@@ -640,7 +666,7 @@ impl Encoders {
         let encoder_id = config.encoder_id.clone();
         let password = match entered_password {
             Some(password) => Some(password),
-            None => self.stored_password(&config.password_ref).await,
+            None => self.stored_password(&config).await,
         };
         let encoders = Arc::clone(&self);
         let Some(password) = password else {
@@ -668,10 +694,11 @@ impl Encoders {
     }
 
     /// The keychain may wait on its unlock prompt.
-    async fn stored_password(&self, password_ref: &str) -> Option<SecretString> {
+    async fn stored_password(&self, config: &StreamConfig) -> Option<SecretString> {
         let secrets = Arc::clone(&self.secrets);
-        let password_ref = password_ref.to_owned();
-        tokio::task::spawn_blocking(move || secrets.resolve(&password_ref))
+        let password_ref = password_ref(&config.encoder_id);
+        let server = config.server();
+        tokio::task::spawn_blocking(move || secrets.resolve(&password_ref, &server))
             .await
             .ok()
             .flatten()
@@ -700,7 +727,7 @@ impl Encoders {
                 view.last_error = status.last_error.as_ref().map(EncoderFailure::from);
                 view.has_been_live = has_been_live;
                 if view.last_error == Some(EncoderFailure::Auth) {
-                    self.secrets.forget_refused(&config.password_ref);
+                    self.secrets.forget_refused(&password_ref(encoder_id));
                 }
             });
         })
@@ -843,7 +870,7 @@ pub fn encoder_config(config: &StreamConfig, name: String) -> EncoderConfig {
         tls: config.tls,
         mount: Some(config.mount.clone()),
         username: config.username.clone(),
-        password_ref: Some(config.password_ref.clone()),
+        password_ref: Some(password_ref(&config.encoder_id)),
         public_listing: config.public_listing,
         stream_name: config.stream_name.clone(),
         description: config.description.clone(),
@@ -874,12 +901,6 @@ pub fn invalid_fields(config: &StreamConfig) -> Vec<InvalidField> {
             field: field_name(error.field()),
             error: FieldError::Config(error),
         }));
-    }
-    if validate_ref(&config.password_ref).is_err() {
-        fields.push(encoder_field(
-            "passwordRef",
-            EncoderFieldError::InvalidPasswordRef,
-        ));
     }
     fields
 }
@@ -921,8 +942,8 @@ mod tests {
 
     use super::*;
     use crate::test_host::{
-        HACKME_HEADER, PASSWORD_REF, SOURCE_TIMEOUT, config, fake_icecast, host, host_with,
-        host_with_keychain, open_toasts, snapshot, status,
+        HACKME_HEADER, SOURCE_TIMEOUT, config, entered, fake_icecast, host, host_with,
+        host_with_keychain, open_toasts, server, snapshot, status,
     };
 
     /// A keychain that shows its unlock prompt until the test drops the sender.
@@ -1055,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn the_encoder_id_and_the_password_ref_are_checked() {
+    fn the_encoder_id_is_checked() {
         let host = host();
 
         let refused: Vec<_> = ["", &"e".repeat(65), "main\nfake log line"]
@@ -1063,15 +1084,13 @@ mod tests {
             .map(|encoder_id| {
                 host.start(StreamConfig {
                     encoder_id: encoder_id.to_owned(),
-                    password_ref: "encoder main".to_owned(),
                     ..config(1, "/live")
                 })
             })
             .collect();
 
         let expected = json!({"kind": "invalid", "fields": [
-            {"field": "encoderId", "error": {"kind": "invalidEncoderId"}},
-            {"field": "passwordRef", "error": {"kind": "invalidPasswordRef"}}
+            {"field": "encoderId", "error": {"kind": "invalidEncoderId"}}
         ]});
         for refused in refused {
             assert_eq!(
@@ -1091,7 +1110,6 @@ mod tests {
     #[test]
     fn no_more_than_the_max_encoders_run_but_a_running_one_can_restart() {
         let host = host();
-        host.store_password("hackme");
         let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = silent_server.local_addr().unwrap().port();
         let config_of = |encoder_id: String| StreamConfig {
@@ -1099,7 +1117,12 @@ mod tests {
             ..config(port, "/live")
         };
         for i in 0..MAX_ENCODERS {
-            host.start(config_of(format!("e{i}"))).unwrap();
+            let encoder_id = format!("e{i}");
+            let password = SecretString::from("hackme");
+            host.secrets
+                .store(&password_ref(&encoder_id), &server(port), password)
+                .unwrap();
+            host.start(config_of(encoder_id)).unwrap();
         }
 
         let one_more = host.start(config_of("one-more".to_owned()));
@@ -1141,8 +1164,8 @@ mod tests {
     #[test]
     fn the_encoder_streams_the_engine_out_as_mp3() {
         let host = host();
-        host.store_password("hackme");
         let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
 
         host.start(config(port, "/live")).unwrap();
         let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
@@ -1170,8 +1193,8 @@ mod tests {
     #[test]
     fn stopping_hangs_up_and_frees_the_id() {
         let host = host();
-        host.store_password("hackme");
         let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
         host.start(config(port, "/live")).unwrap();
         let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
         source.read(4);
@@ -1189,12 +1212,13 @@ mod tests {
     #[test]
     fn starting_an_id_again_replaces_its_stream() {
         let host = host();
-        host.store_password("hackme");
         let (first_port, first_sources) = fake_icecast("HTTP/1.1 100 Continue");
         let (second_port, second_sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(first_port, "hackme");
         host.start(config(first_port, "/live")).unwrap();
         let mut first = first_sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
         first.read(4);
+        host.store_password(second_port, "hackme");
 
         host.start(config(second_port, "/live")).unwrap();
         let mut second = second_sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
@@ -1207,10 +1231,11 @@ mod tests {
     #[test]
     fn a_stop_that_ends_after_a_new_start_of_its_id_leaves_the_new_tap() {
         let host = host();
-        host.store_password("hackme");
         let (first_port, _first_sources) = fake_icecast("HTTP/1.1 100 Continue");
         let (second_port, _second_sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(first_port, "hackme");
         host.start(config(first_port, "/live")).unwrap();
+        host.store_password(second_port, "hackme");
 
         // `stop` takes the encoder out under the lock, and retires it after letting go.
         let stopped = host.encoders.lock().encoders.remove("main").unwrap();
@@ -1225,8 +1250,8 @@ mod tests {
     #[test]
     fn a_run_that_was_stopped_cannot_put_its_id_back_on_air() {
         let host = host();
-        host.store_password("hackme");
         let (port, _sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
         host.start(config(port, "/live")).unwrap();
         wait_until("on air", || host.on_air.is_on_air());
 
@@ -1239,8 +1264,8 @@ mod tests {
     #[test]
     fn a_status_report_does_not_wait_on_a_start_or_a_stop_in_progress() {
         let host = host();
-        host.store_password("hackme");
         let (port, _sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
         host.start(config(port, "/live")).unwrap();
         wait_until("on air", || host.on_air.is_on_air());
 
@@ -1283,8 +1308,8 @@ mod tests {
     #[test]
     fn an_encoder_that_fails_stops_with_its_stream() {
         let host = host();
-        host.store_password("hackme");
         let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
 
         {
             let _entered = host.runtime.enter();
@@ -1329,8 +1354,8 @@ mod tests {
     #[test]
     fn a_refused_password_stops_the_encoder() {
         let host = host();
-        host.store_password("wrong");
         let (port, _sources) = fake_icecast("HTTP/1.1 401 Unauthorized");
+        host.store_password(port, "wrong");
 
         host.start(config(port, "/live")).unwrap();
 
@@ -1364,7 +1389,7 @@ mod tests {
 
         assert_eq!(answer, Ok(json!(true)));
         assert!(source.head.contains(HACKME_HEADER), "{}", source.head);
-        assert!(host.secrets.resolve(PASSWORD_REF).is_none());
+        assert!(!host.has_password(port));
         assert!(!format!("{:?}", snapshot(&host.store)).contains("hackme"));
 
         host.encoders.stop("main");
@@ -1378,8 +1403,8 @@ mod tests {
     #[test]
     fn an_entered_password_goes_before_a_stored_one() {
         let host = host();
-        host.store_password("hackme-stored");
         let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme-stored");
 
         host.begin(config(port, "/live"), Some("hackme")).unwrap();
 
@@ -1407,6 +1432,7 @@ mod tests {
         let host = host_with_keychain(true, Box::new(PromptingKeychain(Mutex::new(prompt))));
         // Dropped before the host, which waits for a stream that hangs on the prompt.
         let _unlock = unlock;
+        host.record_password_in_keychain(host.port);
         host.head_of_a_start(Some("hackme"));
 
         assert!(host.head_of_a_start(None).contains(HACKME_HEADER));
@@ -1415,7 +1441,7 @@ mod tests {
     #[test]
     fn a_restart_goes_on_with_the_entered_password_when_an_older_one_is_stored() {
         let host = host();
-        host.store_password("hackme-old");
+        host.store_password(host.port, "hackme-old");
         host.head_of_a_start(Some("hackme"));
 
         assert!(host.head_of_a_start(None).contains(HACKME_HEADER));
@@ -1424,21 +1450,95 @@ mod tests {
     #[test]
     fn a_remembered_password_is_used_again_after_a_stop_for_its_own_encoder_only() {
         let host = host();
-        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
-        host.start_and_remember(config(port, "/live"), "hackme");
-        sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        host.start_and_remember(config(host.port, "/live"), "hackme");
+        host.next_head();
         host.encoders.stop("main");
 
         assert!(host.head_of_a_start(None).contains(HACKME_HEADER));
         let second = StreamConfig {
             encoder_id: "second".to_owned(),
-            password_ref: "encoder:second".to_owned(),
-            ..config(port, "/second")
+            ..config(host.port, "/second")
         };
         assert_eq!(
             host.start_and_wait(second, None),
             Err(json!({"kind": "noPassword"}))
         );
+    }
+
+    #[test]
+    fn ids_that_only_differ_in_case_have_one_password_ref() {
+        assert_eq!(password_ref("Main-A1"), "encoder:main-a1");
+        assert_eq!(password_ref("Main-A1"), password_ref("mAIN-a1"));
+    }
+
+    /// The configs of the encoder `main` on a server that isn't the one on `port`.
+    fn on_other_servers(port: u16) -> [StreamConfig; 3] {
+        let (other_port, _) = fake_icecast("HTTP/1.1 100 Continue");
+        [
+            config(other_port, "/live"),
+            StreamConfig {
+                host: "localhost".to_owned(),
+                ..config(port, "/live")
+            },
+            StreamConfig {
+                tls: true,
+                ..config(port, "/live")
+            },
+        ]
+    }
+
+    #[test]
+    fn a_stored_password_is_not_used_on_another_server() {
+        let host = host();
+        host.store_password(host.port, "hackme");
+
+        for other in on_other_servers(host.port) {
+            assert_eq!(
+                host.start_and_wait(other.clone(), None),
+                Err(json!({"kind": "noPassword"})),
+                "{other:?}"
+            );
+        }
+
+        assert!(host.head_of_a_start(None).contains(HACKME_HEADER));
+    }
+
+    #[test]
+    fn a_restart_on_another_server_does_not_go_on_with_the_entered_password() {
+        for remember in [false, true] {
+            let host = host();
+            for other in on_other_servers(host.port) {
+                let entered = entered(host.port, "hackme", remember);
+                assert_eq!(
+                    host.answer(config(host.port, "/live"), Some(entered)),
+                    Ok(json!(true))
+                );
+                host.next_head();
+
+                assert_eq!(
+                    host.start_and_wait(other.clone(), None),
+                    Err(json!({"kind": "noPassword"})),
+                    "remember: {remember}, {other:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_that_was_entered_for_another_server_starts_nothing_and_is_not_remembered() {
+        let host = host();
+
+        for other in on_other_servers(host.port) {
+            let entered = entered(host.port, "hackme", true);
+            assert_eq!(
+                host.answer(other.clone(), Some(entered)),
+                Err(json!({"kind": "noPassword"})),
+                "{other:?}"
+            );
+            assert_eq!(status(&host.store, "main"), Value::Null);
+        }
+
+        assert!(!host.has_password(host.port));
     }
 
     #[test]
@@ -1471,12 +1571,10 @@ mod tests {
     #[test]
     fn a_remembered_password_that_worked_is_forgotten_once_the_server_refuses_it() {
         let host = host();
-        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        let (port, heads) =
+            fake_icecast_that_hangs_up("HTTP/1.1 100 Continue", "HTTP/1.1 401 Unauthorized");
         host.start_and_remember(config(port, "/live"), "hackme");
-        sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
-        host.encoders.stop("main");
-        let (port, _sources) = fake_icecast("HTTP/1.1 401 Unauthorized");
-        host.begin(config(port, "/live"), None).unwrap();
+        heads.recv_timeout(SOURCE_TIMEOUT).unwrap();
         wait_until("the refusal", || {
             status(&host.store, "main")["state"] == "failed"
         });
@@ -1495,7 +1593,7 @@ mod tests {
             status(&host.store, "main")["state"] == "failed"
         });
 
-        assert!(host.head_of_a_start(None).contains(HACKME_HEADER));
+        assert!(host.has_password(port));
     }
 
     #[test]
@@ -1528,6 +1626,7 @@ mod tests {
     fn a_stop_while_the_keychain_waits_on_the_user_asks_for_no_password() {
         let (unlock, prompt) = mpsc::channel();
         let host = host_with_keychain(true, Box::new(PromptingKeychain(Mutex::new(prompt))));
+        host.record_password_in_keychain(1);
         let encoders = Arc::clone(&host.encoders);
         let store = Arc::clone(&host.store);
         let stop = thread::spawn(move || {
@@ -1549,8 +1648,8 @@ mod tests {
     #[test]
     fn a_stream_whose_mount_is_taken_when_it_starts_has_not_been_live() {
         let host = host();
-        host.store_password("hackme");
         let (port, _sources) = fake_icecast("HTTP/1.1 409 Conflict");
+        host.store_password(port, "hackme");
 
         host.start(config(port, "/live")).unwrap();
 
@@ -1564,9 +1663,9 @@ mod tests {
     #[test]
     fn a_stream_that_was_live_says_so_when_it_finds_its_mount_taken_again() {
         let host = host();
-        host.store_password("hackme");
         let (port, _heads) =
             fake_icecast_that_hangs_up("HTTP/1.1 100 Continue", "HTTP/1.1 409 Conflict");
+        host.store_password(port, "hackme");
 
         host.start(config(port, "/live")).unwrap();
 
@@ -1580,8 +1679,8 @@ mod tests {
     #[test]
     fn a_live_stream_shows_its_state_and_what_the_encoder_made() {
         let host = host();
-        host.store_password("hackme");
         let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
 
         host.start(config(port, "/live")).unwrap();
         let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
@@ -1604,9 +1703,9 @@ mod tests {
     #[test]
     fn the_counts_are_live_values_and_a_report_without_a_change_in_state_makes_no_patch() {
         let host = host();
-        host.store_password("hackme");
         let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = silent_server.local_addr().unwrap().port();
+        host.store_password(port, "hackme");
         host.start(config(port, "/live")).unwrap();
         let subscription = host.store.subscribe(256);
         let wait = |wait_for: Duration| {
@@ -1656,9 +1755,9 @@ mod tests {
     #[test]
     fn a_new_run_starts_with_a_fresh_status_without_the_counts_of_the_last_one() {
         let host = host();
-        host.store_password("hackme");
         let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = silent_server.local_addr().unwrap().port();
+        host.store_password(port, "hackme");
         host.start(config(port, "/live")).unwrap();
         host.encoders.report("main", 0, |view| view.bytes = 4096);
         host.encoders.stop("main");
@@ -1695,8 +1794,8 @@ mod tests {
     #[test]
     fn a_refused_password_shows_the_auth_error_and_stays_failed() {
         let host = host();
-        host.store_password("wrong");
         let (port, _sources) = fake_icecast("HTTP/1.1 401 Unauthorized");
+        host.store_password(port, "wrong");
 
         host.start(config(port, "/live")).unwrap();
         wait_until("the encoder to stop", || !host.encoders.is_running("main"));
@@ -1723,8 +1822,8 @@ mod tests {
     #[test]
     fn a_stop_shows_stopped_and_forgetting_the_encoder_removes_its_status() {
         let host = host();
-        host.store_password("hackme");
         let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
         host.start(config(port, "/live")).unwrap();
         sources.recv_timeout(SOURCE_TIMEOUT).unwrap().read(4);
 
@@ -1739,9 +1838,9 @@ mod tests {
     #[test]
     fn a_start_shows_connecting_until_the_server_answers() {
         let host = host();
-        host.store_password("hackme");
         let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = silent_server.local_addr().unwrap().port();
+        host.store_password(port, "hackme");
 
         host.start(config(port, "/live")).unwrap();
 
@@ -1753,9 +1852,9 @@ mod tests {
     #[test]
     fn a_run_that_was_replaced_cannot_change_the_status_of_its_id() {
         let host = host();
-        host.store_password("hackme");
         let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = silent_server.local_addr().unwrap().port();
+        host.store_password(port, "hackme");
         host.start(config(port, "/live")).unwrap();
         host.start(config(port, "/live")).unwrap();
 
@@ -1768,8 +1867,8 @@ mod tests {
     #[test]
     fn after_quit_every_encoder_is_stopped_and_none_starts() {
         let host = host();
-        host.store_password("hackme");
         let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
         host.start(config(port, "/live")).unwrap();
         let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
         source.read(4);
@@ -1816,7 +1915,7 @@ mod tests {
             return;
         };
         let host = host();
-        host.store_password(&icecast.source_password);
+        host.store_password(icecast.port, &icecast.source_password);
         let mount = format!("/app-wiring-{}", std::process::id());
 
         host.start(config(icecast.port, &mount)).unwrap();

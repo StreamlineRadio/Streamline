@@ -28,6 +28,9 @@ const INSTANCE: &str = "com.example.hello";
 /// Nothing in a test takes this long, unless it hangs.
 const WAIT: Duration = Duration::from_secs(20);
 
+/// Between two things that a test does again and again, so the module has room to run.
+const PAUSE: Duration = Duration::from_micros(100);
+
 /// The hello-module in an app that has decks.
 struct Rig {
     store: Arc<Store>,
@@ -311,6 +314,7 @@ fn it_says_so_when_it_doesnt_know_the_decks_yet() {
                 }
             }
             assert!(Instant::now() < deadline, "it never knows the decks");
+            thread::sleep(PAUSE);
         }
         rig.turn(false);
         rig.turn(true);
@@ -335,6 +339,7 @@ fn turning_it_off_while_it_counts_is_no_crash() {
         while let Some(store) = store.upgrade() {
             let payload = json!({"loadId": 1});
             store.emit("deck-a", DECK, "ended", payload).unwrap();
+            thread::sleep(PAUSE);
         }
     });
     for _ in 0..4 {

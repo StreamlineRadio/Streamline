@@ -1,6 +1,10 @@
 // This stays 1.0.0 for every 1.x of the host API. The WIT files of plugins name it, and a parser
 // only finds the exact version, so with another one here they would no longer build. A plugin that
 // needs something newer says so with `hostApi` in its manifest.
+//
+// Within 1.x a type in here stays as it is: no new case in a variant such as `message`, and no new
+// field in a record. A plugin that was built for the old type would no longer work. Something new gets
+// a function or an interface of its own.
 package streamline:host@1.0.0;
 
 /// What every interface between modules uses.

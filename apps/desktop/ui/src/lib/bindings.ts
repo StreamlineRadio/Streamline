@@ -995,9 +995,9 @@ export type ModuleState_Deserialize = {
 	status: ModuleStatus,
 	/**  Only of one that is stopped. */
 	stopReason?: StopReason | null,
-	/**  The interface that `interfaceClash` or `interfaceMissing` is about. */
+	/**  The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about. */
 	interface?: string | null,
-	/**  The module that was first, for `interfaceClash`. */
+	/**  The module that runs, for `interfaceClash`. */
 	otherModule?: string | null,
 	/**
 	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
@@ -1016,9 +1016,9 @@ export type ModuleState_Serialize = {
 	status: ModuleStatus,
 	/**  Only of one that is stopped. */
 	stopReason: StopReason | null,
-	/**  The interface that `interfaceClash` or `interfaceMissing` is about. */
+	/**  The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about. */
 	interface: string | null,
-	/**  The module that was first, for `interfaceClash`. */
+	/**  The module that runs, for `interfaceClash`. */
 	otherModule: string | null,
 	/**
 	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
@@ -1241,10 +1241,12 @@ export type StopReason = "crashed" |
  *  its maker having been able to try it.
  */
 "untested" | "notInstalled" | 
-/**  A module that was installed before it has another idea of an interface that both have. */
+/**  A module that runs has another idea of an interface that both have. */
 "interfaceClash" | 
 /**  No module that can run has an interface that it requires. */
-"interfaceMissing";
+"interfaceMissing" | 
+/**  It requires an interface of the app that this version doesn't have. */
+"appTooOld";
 
 export type StoreEntry = {
 	instance: string,

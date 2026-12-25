@@ -222,6 +222,12 @@ impl Rig {
         seen
     }
 
+    /// Waits until the wall saw this. What it sees of the start of the playlists before that
+    /// depends on which of them was first.
+    fn until_seen(&self, message: &str) {
+        while !self.seen(1).iter().any(|seen| seen.starts_with(message)) {}
+    }
+
     /// Has a playlist show or send this text.
     fn raw(&self, id: &str, command: &str, payload: Value) -> Result<Value, CommandError> {
         self.send(id, id, RAW, command, payload)
@@ -253,7 +259,7 @@ fn a_plugin_reads_and_controls_one_of_another_maker() {
     rig.until(ALICES_PLAYLIST, "running");
     rig.until(BOBS_WALL, "running");
     rig.publish(ALICES_PLAYLIST, "isLocked", "true").unwrap();
-    rig.seen(1);
+    rig.until_seen(&format!("patch {ALICES_PLAYLIST} isLocked=true"));
 
     // From the logic of the wall.
     assert_eq!(rig.ask_for(ALICES_PLAYLIST, "Intro"), Ok(json!(1)));
@@ -296,11 +302,7 @@ fn a_plugin_works_with_every_plugin_that_has_what_it_requires() {
 
     for id in both {
         assert_eq!(rig.ask_for(id, "Intro"), Ok(json!(1)), "{id}");
-    }
-
-    let seen = rig.seen(5).join("\n");
-    for id in both {
-        assert!(seen.contains(&format!("event {id} songAdded")), "{seen}");
+        rig.until_seen(&format!("event {id} songAdded"));
     }
 }
 
@@ -356,7 +358,7 @@ fn what_doesnt_fit_the_description_reaches_nobody() {
     rig.until(ALICES_PLAYLIST, "running");
     rig.until(BOBS_WALL, "running");
     rig.publish(ALICES_PLAYLIST, "isLocked", "false").unwrap();
-    rig.seen(1);
+    rig.until_seen(&format!("patch {ALICES_PLAYLIST} isLocked=false"));
 
     for (field, value) in [
         ("songs", "5"),
@@ -505,6 +507,36 @@ fn a_plugin_waits_for_an_earlier_one_of_its_maker_that_may_clash_with_it() {
     rig.until(ALICES_SETLIST, "running");
 }
 
+/// Two of them only run together because the third one has all that they have.
+#[test]
+fn an_update_of_the_plugin_that_joins_two_others_leaves_them_running() {
+    const ALICES_MEDLEY: &str = "com.alice.medley";
+    let rig = Rig::new();
+    let with = |fields: &str| changed("is-locked: bool,", &format!("is-locked: bool, {fields}"));
+    rig.lifecycle.installed([
+        rig.playlist(ALICES_SETLIST, &with("owner: string,")),
+        rig.playlist(ALICES_PLAYLIST, &with("label: string,")),
+        rig.playlist(ALICES_MEDLEY, &with("owner: string, label: string,")),
+    ]);
+    for id in [ALICES_SETLIST, ALICES_PLAYLIST, ALICES_MEDLEY] {
+        rig.until(id, "running");
+    }
+    let run = rig.run(ALICES_PLAYLIST);
+
+    let hung = rig.lifecycle.reader.hang();
+    let larger = with("owner: string, label: string, year: u32,");
+    rig.lifecycle
+        .installed([rig.playlist(ALICES_MEDLEY, &larger)]);
+    assert_eq!(rig.run(ALICES_PLAYLIST), run);
+    for (id, field) in [(ALICES_SETLIST, "owner"), (ALICES_PLAYLIST, "label")] {
+        rig.publish(id, field, "\"Alice\"").unwrap();
+    }
+    drop(hung);
+
+    rig.until(ALICES_MEDLEY, "running");
+    assert_eq!(rig.run(ALICES_PLAYLIST), run);
+}
+
 /// What it says doesn't change for a moment with each other plugin that is loaded.
 #[test]
 fn a_plugin_that_is_stopped_stays_so_while_another_one_is_loaded() {
@@ -540,6 +572,14 @@ fn a_plugin_that_cannot_run_keeps_no_other_from_running() {
     rig.until(ALICES_PLAYLIST, "running");
     rig.publish(ALICES_PLAYLIST, "isLocked", "\"by Alice\"")
         .unwrap();
+
+    // While another one is loaded the running one still counts, and not the one before it.
+    let hung = rig.lifecycle.reader.hang();
+    rig.lifecycle.installed([rig.wall()]);
+    rig.publish(ALICES_PLAYLIST, "isLocked", "\"by Bob\"")
+        .unwrap();
+    drop(hung);
+    rig.until(BOBS_WALL, "running");
 }
 
 /// The second one is the newcomer, also when it replaces an older package.
@@ -606,7 +646,7 @@ fn logic_that_differs_from_its_description_doesnt_load() {
 }
 
 #[test]
-fn a_plugin_doesnt_wait_for_an_interface_that_only_a_newer_app_has() {
+fn a_plugin_that_needs_an_interface_of_a_newer_app_says_so() {
     let rig = Rig::new();
     let contract = format!(
         "implements = [\"{WALL}\"]\n\
@@ -618,7 +658,11 @@ fn a_plugin_doesnt_wait_for_an_interface_that_only_a_newer_app_has() {
     rig.lifecycle
         .installed([rig.playlist(ALICES_PLAYLIST, PLAYLIST_WIT), wall]);
 
-    rig.until(BOBS_WALL, "running");
+    rig.until(BOBS_WALL, "appTooOld");
+    assert_eq!(
+        rig.about(BOBS_WALL),
+        [json!("streamline:future@1"), Value::Null]
+    );
 }
 
 /// Another maker can't bring the interface of Alice, so without her there is none.

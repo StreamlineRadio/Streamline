@@ -99,7 +99,7 @@ The name of a type doesn't count, and neither does the order of commands, fields
 This rule has two uses:
 
 - An update of your plugin that breaks it is refused. The user can still go back to an older version.
-- When two of your plugins bring the same interface, one of the two descriptions has to be the other one with more in it. Both plugins run then. Otherwise the one that was installed first runs, and the window of the other one says why it doesn't. An update counts as installed last. A plugin that can't run itself, because it misses an interface, is in nobody's way.
+- When two of your plugins bring the same interface, one of the two descriptions has to be the other one with more in it. Both plugins run then. Otherwise the one that was installed first runs, and the window of the other one says why it doesn't. An update counts as installed last. A plugin that can't run itself, because it misses an interface, changes nothing for the others. There is one exception: when a plugin that was installed before both needs an interface that only the later one has, the later one runs.
 
 A plugin can bring version 1 and version 2 at the same time.
 

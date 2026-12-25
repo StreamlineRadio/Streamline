@@ -699,6 +699,7 @@ describe('the messages in the deck window', () => {
 			};
 			return {
 				title: place('[data-testid="deck-title"]'),
+				artist: place('[data-testid="deck-artist"]'),
 				loadingLine: place('[data-testid="deck-loading-next"]'),
 				position: place('[data-testid="deck-position"]'),
 				duration: place('[data-testid="deck-duration"]'),
@@ -779,6 +780,7 @@ describe('the messages in the deck window', () => {
 	};
 
 	const LOADING_LINE = '[data-testid="deck-loading-next"]';
+	const ARTIST_LINE = '[data-testid="deck-artist"]';
 	const isWindows = process.platform === 'win32' && 'a file that hangs is a named pipe here';
 
 	/** A dropped file whose load hangs: a named pipe that nothing writes to. */
@@ -811,6 +813,14 @@ describe('the messages in the deck window', () => {
 			selector
 		);
 
+	/** Whether the element shows all of its text. */
+	const isWhole = (selector: string) =>
+		app.ui.executeScript<boolean>(
+			`const { scrollWidth, clientWidth, scrollHeight, clientHeight } = document.querySelector(arguments[0]);
+			return clientHeight > 0 && scrollWidth <= clientWidth && scrollHeight <= clientHeight;`,
+			selector
+		);
+
 	/** Whether the spinner turns in the line, within the height the line has. */
 	const spinsWithin = (selector: string) =>
 		app.ui.executeScript<boolean>(
@@ -830,6 +840,14 @@ describe('the messages in the deck window', () => {
 			const { x, y, width, height } = element.getBoundingClientRect();
 			return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));`,
 			selector
+		);
+
+	/** Whether all that the deck has fits in it, so nothing scrolls. */
+	const fitsInTheDeck = () =>
+		app.ui.executeScript<boolean>(
+			`const elements = [...document.querySelectorAll('[data-deck-window] *')];
+			return elements.every((element) =>
+				getComputedStyle(element).overflowY !== 'auto' || element.scrollHeight <= element.clientHeight);`
 		);
 
 	const dismissTheMessage = async () => {
@@ -884,6 +902,7 @@ describe('the messages in the deck window', () => {
 			}
 			assert.ok(await isInSight(slider), 'the slider');
 			assert.ok((await place(slider)).width >= 48, 'the slider is wide enough to drag');
+			assert.ok(await fitsInTheDeck(), 'nothing scrolls');
 
 			await play();
 			assert.deepEqual(await deckPlaces(), before, 'while it plays');
@@ -896,6 +915,14 @@ describe('the messages in the deck window', () => {
 				(await textOf('[data-testid="deck-title"]')).includes('Drop a song here')
 			);
 			assert.deepEqual(await deckPlaces(), before, 'after Eject');
+			// The pointer is still on Eject, which is off now.
+			await waitUntil('the colours of a button that is off', () =>
+				app.ui.executeScript<boolean>(
+					`const [eject, stop] = ['Eject', 'Stop'].map((title) =>
+						getComputedStyle(document.querySelector('button[title="' + title + '"]')));
+					return ['color', 'backgroundColor', 'borderColor'].every((name) => eject[name] === stop[name]);`
+				)
+			);
 		});
 	}
 
@@ -937,19 +964,18 @@ describe('the messages in the deck window', () => {
 				const hung = await hangingFile();
 
 				await loadFile(hung, false);
-				await waitUntil(
-					'the line',
-					async () => (await textOf(LOADING_LINE)) === 'Loading next: hung.wav'
-				);
-				// At 200x150 the deck has no room left for the line, which folds to nothing.
-				assert.equal(await isInSight(LOADING_LINE), height > 150, 'where the line is');
-				assert.equal(await spinsWithin(LOADING_LINE), height > 150, 'where the spinner is');
+				// The smallest deck has no room for one more line, so it says it in place of the artist.
+				const line = width > 200 ? LOADING_LINE : ARTIST_LINE;
+				await waitUntil('the line', async () => (await textOf(line)) === 'Loading next: hung.wav');
+				assert.ok(await isInSight(line), 'the line is in sight');
+				assert.ok(await isWhole(line), 'the line is not cut off');
+				assert.ok(await spinsWithin(line), 'the spinner turns within the line');
 				assert.equal(await currentTitle(), 'steady');
 				assert.deepEqual(await deckPlaces(), before, 'while the next file loads');
 
 				await endTheHang(hung);
 				await waitForToast(/hung\.wav/);
-				assert.equal(await textOf(LOADING_LINE), '');
+				assert.equal(await textOf(line), '');
 				assert.deepEqual(await deckPlaces(), before, 'after the load failed');
 				await dismissTheMessage();
 			}
@@ -980,6 +1006,70 @@ describe('the messages in the deck window', () => {
 			await dismissTheMessage();
 		}
 	);
+
+	it(
+		'cancels a first load that hangs with Eject, and moves nothing',
+		{ skip: isWindows },
+		async () => {
+			await showDeck(200, 150);
+			await clickButton('Eject');
+			await waitUntil('the empty deck', async () => (await currentTitle()) === null);
+			const before = await deckPlaces();
+			const hung = await hangingFile();
+			await loadFile(hung, false);
+			const title = '[data-testid="deck-title"]';
+			await waitUntil('the title', async () => (await textOf(title)) === 'Loading hung.wav');
+			assert.ok(await isInSight(title), 'the title is in sight');
+			assert.deepEqual(await deckPlaces(), before, 'while the file loads');
+
+			await clickButton('Eject');
+
+			await waitUntil('the empty deck', async () => (await deckState()).loadingFile === null);
+			await waitUntil('the title', async () => (await textOf(title)) === 'Drop a song here');
+			assert.deepEqual(await deckPlaces(), before, 'after the load was cancelled');
+			const isOn = await app.ui.executeScript<boolean>(
+				`return document.querySelector('button[title="Eject"]').matches(':enabled');`
+			);
+			assert.equal(isOn, false, 'Eject has nothing left to do');
+			await endTheHang(hung);
+			assert.equal(await toastText(), '');
+		}
+	);
+
+	it('lets every long message be read to its end at 200x150', async () => {
+		await showDeck(200, 150);
+		const long = path.join(app.dataDir, `${'another-very-long-name-'.repeat(5)}.mp3`);
+		await writeFile(long, '');
+		const readsToTheEnd = async () => {
+			await app.ui.click(`${TOAST} button[aria-label="Show the whole message"]`);
+			await waitUntil('the last word in sight', () =>
+				app.ui.executeScript<boolean>(
+					`const toast = document.querySelector(arguments[0]);
+					const button = toast.querySelector('button[aria-expanded="true"]');
+					if (button === null) return false;
+					const text = document.getElementById(button.getAttribute('aria-controls'));
+					text.scrollTop = text.scrollHeight;
+					const range = document.createRange();
+					range.selectNodeContents(text);
+					const lastLine = [...range.getClientRects()].at(-1);
+					const deck = document.querySelector('[data-deck-window]').getBoundingClientRect();
+					// The box of the letters reaches a little past their line.
+					return lastLine.bottom <= Math.min(text.getBoundingClientRect().bottom, deck.bottom) + 1;`,
+					TOAST
+				)
+			);
+		};
+		await app.inspect.call('drop_files', { paths: [long] });
+		await loadFile(long, false);
+		await waitForToast(/another-very-long-name/);
+		await readsToTheEnd();
+		await dismissTheMessage();
+
+		await refuseADrop();
+		await readsToTheEnd();
+		await dismissTheMessage();
+		await pause();
+	});
 
 	it('keeps Play and the slider usable at 240x224 while a long message shows', async () => {
 		await showDeck(240, 224);

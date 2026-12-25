@@ -30,6 +30,7 @@ mod server_question;
 mod settings;
 mod state;
 mod system;
+mod system_message;
 mod ui_messages;
 
 use std::collections::hash_map::DefaultHasher;

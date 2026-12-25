@@ -446,7 +446,7 @@ describe('the modules in the app', () => {
 			);
 
 			const newerApp =
-				"This module needs a newer version of Streamline: this one doesn't have streamline:deck@2.";
+				"This module needs streamline:deck@2. This version of Streamline doesn't have it, a newer one may.";
 			await waitUntil('the other text', async () => (await placeholder())?.[0] === newerApp);
 			assert.deepEqual(await places(), before);
 		}

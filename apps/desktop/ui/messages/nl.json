@@ -77,7 +77,7 @@
 	"module_not_installed": "Deze module is niet geïnstalleerd.",
 	"module_interface_missing": "Deze module heeft een module nodig die {interface} aanbiedt. Er is er nu geen die kan draaien. Zodra er een is, start deze module vanzelf.",
 	"module_interface_clash": "Deze module kan niet naast {module} draaien: ze hebben verschillende versies van {interface}.",
-	"module_app_too_old": "Deze module heeft een nieuwere versie van Streamline nodig: deze versie heeft {interface} niet.",
+	"module_app_too_old": "Deze module heeft {interface} nodig. Deze versie van Streamline heeft dat niet, een nieuwere misschien wel.",
 	"module_load_again": "Opnieuw laden",
 	"module_off_deck_title": "Deck uitzetten",
 	"module_off_deck_message": "Er speelt een deck. Als je het Deck uitzet, stopt het meteen.",

@@ -244,7 +244,7 @@ describe('ModuleWindow', () => {
 		],
 		[
 			{ stopReason: 'appTooOld', interface: 'streamline:deck@2' },
-			"This module needs a newer version of Streamline: this one doesn't have streamline:deck@2."
+			"This module needs streamline:deck@2. This version of Streamline doesn't have it, a newer one may."
 		]
 	])('keeps a placeholder without "Load again" when that is no use: %o', async (state, message) => {
 		const { becomes } = await renderWindow({ status: 'stopped', ...state });

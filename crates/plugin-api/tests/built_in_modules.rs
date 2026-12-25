@@ -1,7 +1,7 @@
 //! The format has to fit the modules there are. These manifests are written for this test: the
 //! packages of the built-in modules bring their own once they load as plugins.
 
-use streamline_plugin_api::{Access, Capability, Manifest};
+use streamline_plugin_api::{Access, Manifest};
 
 const DECK: &str = include_str!("built_in_modules/streamline.deck.toml");
 const LIBRARY: &str = include_str!("built_in_modules/streamline.library.toml");
@@ -67,7 +67,7 @@ fn the_library_shares_all_its_settings_but_the_compact_view() {
 }
 
 #[test]
-fn the_encoders_read_what_plays_and_control_the_encoders() {
+fn the_encoders_read_what_plays() {
     let encoders = read(ENCODERS);
 
     let [now_playing] = &encoders.requires[..] else {
@@ -78,6 +78,5 @@ fn the_encoders_read_what_plays_and_control_the_encoders() {
         "streamline:now-playing-source@1"
     );
     assert_eq!(now_playing.access, Access::Read);
-    assert!(encoders.capabilities.contains(&Capability::EncoderControl));
     assert!(encoders.settings.is_empty());
 }

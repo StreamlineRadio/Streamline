@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer};
 use url::Url;
 
 use crate::text::check_line;
-use crate::{Access, Capability, HOST_API_VERSION, InterfaceId, ModuleId, Text};
+use crate::{Access, HOST_API_VERSION, InterfaceId, ModuleId, Text};
 
 /// The most a manifest may hold. Who reads one from a package has to stop there too.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -58,8 +58,6 @@ pub struct Manifest {
     /// The interfaces of other modules it uses.
     #[serde(default)]
     pub requires: Vec<Requirement>,
-    #[serde(default)]
-    pub capabilities: Vec<Capability>,
     /// The settings that the app shows for it, in this order.
     #[serde(default)]
     pub settings: Vec<Setting>,
@@ -184,7 +182,6 @@ impl Manifest {
                 .iter()
                 .map(|requirement| &requirement.interface),
         )?;
-        check_unique("capabilities", &self.capabilities)?;
         check_unique("settings", self.settings.iter().map(|setting| &setting.key))?;
         match (self.kind, &self.ui) {
             (Kind::Window, Some(ui)) => ui.check(),
@@ -458,7 +455,6 @@ kind = "headless"
         );
         assert_eq!(manifest.implements, []);
         assert_eq!(manifest.requires, []);
-        assert_eq!(manifest.capabilities, []);
         assert_eq!(manifest.settings, []);
     }
 
@@ -488,7 +484,6 @@ requires = [
     { interface = "streamline:deck@1", access = "control" },
     { interface = "streamline:now-playing-source@1", access = "read" },
 ]
-capabilities = ["library.read", "storage"]
 
 [ui]
 defaultSize = { width = 480, height = 320 }
@@ -535,10 +530,6 @@ default = false
                     access: Access::Read
                 }
             ]
-        );
-        assert_eq!(
-            manifest.capabilities,
-            [Capability::LibraryRead, Capability::Storage]
         );
         let ui = manifest.ui.unwrap();
         assert_eq!(ui.minimum_size.height, 200);
@@ -610,7 +601,6 @@ default = false
         for text in [
             format!("{WINDOW}\n[[ports]]\nname = \"out\"\n"),
             format!("{WINDOW}resizable = true"),
-            with(WINDOW, r#"capabilities = ["hotkeys"]"#),
             format!(
                 "{WINDOW}{}",
                 setting("speed").replace("\"switch\"", "\"number\"")
@@ -738,11 +728,12 @@ default = false
         );
     }
 
+    /// There are no permissions per module, and a package from before that may still list them.
     #[test]
-    fn a_capability_that_does_not_exist_is_refused() {
+    fn a_list_of_permissions_is_an_unknown_field() {
         assert_refused(
-            &with(WINDOW, r#"capabilities = ["storage", "hotkeys"]"#),
-            &["line 8", "`hotkeys`", "`library.read`", "`notify`"],
+            &with(WINDOW, r#"capabilities = ["storage"]"#),
+            &["line 8", "unknown field `capabilities`"],
         );
     }
 
@@ -764,10 +755,6 @@ default = false
                 ]"#,
             ),
             &["`requires`", "acme:mixer@1", "twice"],
-        );
-        assert_refused(
-            &with(WINDOW, r#"capabilities = ["storage", "storage"]"#),
-            &["`capabilities`", "storage", "twice"],
         );
         assert_refused(
             &format!("{WINDOW}{}{}", setting("askFirst"), setting("askFirst")),
@@ -1104,9 +1091,10 @@ default = false
 
     #[test]
     fn the_longest_ordinary_message_fits_whole() {
-        let message = refusal(&with(WINDOW, r#"capabilities = ["hotkeys"]"#));
+        let message = refusal(&with(WINDOW, "resizable = true"));
 
-        assert!(message.contains("`notify`"), "{message}");
+        assert!(message.contains("`settings`"), "{message}");
+        assert!(message.ends_with("of Streamline"), "{message}");
     }
 
     /// Deterministic, so a failure comes back.

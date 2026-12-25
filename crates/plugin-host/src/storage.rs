@@ -2,8 +2,7 @@
 //! every other module.
 //!
 //! Every call takes the id of the module it is for. The host passes the id of the instance that
-//! made the call and never one the module gave, and the check that the module has the `storage`
-//! capability goes in front of these calls.
+//! made the call and never one the module gave.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 

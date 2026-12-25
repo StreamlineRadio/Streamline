@@ -9,6 +9,7 @@ import { isRecord } from './dev-inspect.ts';
 import { dialogsArePlaced } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { silentWav, taggedSilentWav } from './silent-wav.ts';
+import { toastsAreInPlace } from './toasts.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
@@ -2581,6 +2582,7 @@ describe('the library in the app', () => {
 						assert.deepEqual(await songsOf(await folderId('Week', 'tuesday')), ['Bravo']);
 						assert.deepEqual(await songsOf(await folderId('Tuesday')), ['Dub']);
 						assert.deepEqual(await places(), placesBefore);
+						await toastsAreInPlace(app.ui);
 						await app.ui.click(`${TOASTS} button[aria-label="Dismiss"]`);
 						await waitUntil('no message', async () => (await texts(TOASTS)).length === 0);
 					});
@@ -2604,6 +2606,7 @@ describe('the library in the app', () => {
 						);
 						assert.deepEqual(await wholeTree(), merged);
 						assert.deepEqual(await places(), placesBefore);
+						await toastsAreInPlace(app.ui);
 						await app.ui.click(`${TOASTS} button[aria-label="Dismiss"]`);
 						await waitUntil('no message', async () => (await texts(TOASTS)).length === 0);
 

@@ -6,6 +6,7 @@ import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { silentWav } from './silent-wav.ts';
+import { toastsAreInPlace } from './toasts.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -167,16 +168,6 @@ describe('two deck windows in the app', () => {
 			inWindow(deckId, '[data-module-toasts] [role="alert"]')
 		);
 
-	/** Whether the message has slid in all the way. Before that its X can be outside the window. */
-	const toastIsInPlace = (deckId: string) =>
-		app.ui.executeScript<boolean>(
-			`const toast = document.querySelector(arguments[0]);
-			const layer = toast.closest('[data-module-toasts]');
-			return toast.getAnimations().length === 0 &&
-				toast.getBoundingClientRect().x === layer.getBoundingClientRect().x;`,
-			inWindow(deckId, '[data-module-toasts] [data-toast-id]')
-		);
-
 	before(
 		async () => {
 			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
@@ -240,10 +231,10 @@ describe('two deck windows in the app', () => {
 		const before = { a: await controlPlaces('deck-1'), b: await controlPlaces('deck-2') };
 
 		await dropOn('deck-2', empty);
-		await waitUntil(
-			'the message in deck B',
-			async () => /empty\.mp3/.test(await toastText('deck-2')) && (await toastIsInPlace('deck-2'))
+		await waitUntil('the message in deck B', async () =>
+			/empty\.mp3/.test(await toastText('deck-2'))
 		);
+		await toastsAreInPlace(app.ui);
 
 		assert.equal(await toastText('deck-1'), '');
 		assert.deepEqual(

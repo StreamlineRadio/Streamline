@@ -628,6 +628,7 @@ mod tests {
     use lofty::tag::{Accessor, Tag, TagExt, TagType};
     use serde_json::json;
     use streamline_core::pool::{Lane, QueueFull};
+    use streamline_core::store::StoreMessage;
     use streamline_db::folder_entries::{SortDirection, SortField};
     use streamline_db::folders::ALL_MEDIA;
     use streamline_db::song_id;
@@ -637,7 +638,7 @@ mod tests {
         delete_failure, is_network_path,
     };
     use crate::SearchQuery;
-    use crate::testing::TestLibrary;
+    use crate::testing::{TestLibrary, block_on};
 
     fn fixture(name: &str) -> Vec<u8> {
         fs::read(
@@ -675,6 +676,26 @@ mod tests {
         }
         test.import_music();
         test
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_a_change_of_the_lists_with_its_item() {
+        let test = with_files(&["a.mp3", "b.mp3"]);
+        fs::remove_file(test.path("a.mp3")).unwrap();
+        let subscription = test.subscribe();
+
+        check(&test, &["a.mp3", "b.mp3"]);
+
+        let messages = block_on(subscription.messages());
+        let changed: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                StoreMessage::Event { event, payload, .. } => Some((event.as_str(), payload)),
+                _ => None,
+            })
+            .collect();
+        let payload = json!({"revision": revision(&test), "folderIds": [ALL_MEDIA]});
+        assert_eq!(changed, [("listsChanged", &payload)]);
     }
 
     #[test]

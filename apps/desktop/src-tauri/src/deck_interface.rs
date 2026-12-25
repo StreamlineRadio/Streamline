@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use streamline_plugin_api::interfaces;
-use streamline_plugin_host::{AppAnswer, CommandError, Modules};
+use streamline_plugin_host::{AppAnswer, AppCommand, CommandError, Modules};
 use tokio::sync::Semaphore;
 
 use crate::deck::{
@@ -43,20 +43,18 @@ enum DeckCommand {
 /// `unavailable`.
 pub fn provide(modules: &Modules, decks: Arc<Decks>) {
     let lookups = Arc::new(Semaphore::new(MAX_LOOKUPS));
-    modules.do_commands_of(interfaces::DECK, move |deck_id, command, arguments| {
-        start(&decks, &lookups, deck_id, command, arguments)
-            .unwrap_or_else(|refusal| Box::pin(async { Err(refusal) }))
+    modules.do_commands_of(interfaces::DECK, move |command| {
+        start(&decks, &lookups, command).unwrap_or_else(|refusal| Box::pin(async { Err(refusal) }))
     });
 }
 
 fn start(
     decks: &Decks,
     lookups: &Arc<Semaphore>,
-    deck_id: &str,
-    command: &str,
-    arguments: Value,
+    command: AppCommand<'_>,
 ) -> Result<AppAnswer, CommandError> {
-    let command = read(command, arguments)?;
+    let deck_id = command.instance;
+    let command = read(command.name, command.arguments)?;
     let deck = decks.deck(deck_id).map_err(refusal)?;
     match command {
         DeckCommand::Load { song } => return load(&deck, lookups, song, false),

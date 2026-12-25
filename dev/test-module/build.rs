@@ -7,8 +7,9 @@ use std::process::Command;
 const TARGET: &str = "wasm32-wasip2";
 
 /// The folder of each test module, with the variable that says where its component is.
-const MODULES: [(&str, &str); 5] = [
+const MODULES: [(&str, &str); 6] = [
     ("guest", "TEST_MODULE_WASM"),
+    ("librarian", "TEST_LIBRARIAN_WASM"),
     ("peer", "TEST_PEER_WASM"),
     ("playlist", "TEST_PLAYLIST_WASM"),
     ("remote", "TEST_REMOTE_WASM"),

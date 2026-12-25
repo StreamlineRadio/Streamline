@@ -19,9 +19,9 @@ use specta::Type;
 use streamline_core::settings::{SettingKey, SettingValue, Settings};
 use streamline_db::songs::Song;
 use streamline_library::{
-    DeleteFailure, DeleteMode, FolderChoice, FolderClash, FolderLine, GoBackProblem, ImportError,
-    ImportRequest, Item, Library, LocateError, MissingSongs, OnNameClash, PAGE_SIZE, PickedPath,
-    SearchQuery, SortDirection, SortField, Spot, Transfer,
+    DeleteFailure, DeleteMode, DeleteReport, FolderChoice, FolderClash, FolderLine, GoBackProblem,
+    ImportError, ImportRequest, Item, Library, LocateError, MissingSongs, OnNameClash, PAGE_SIZE,
+    PickedPath, SearchQuery, SortDirection, SortField, Spot, Transfer,
 };
 use tauri::State;
 
@@ -33,7 +33,7 @@ use crate::system::{PickedPaths, is_network_path};
 
 /// Search text is cut to this many characters: more than fits in a search box, and about what
 /// [`Library::page`] looks at.
-const MAX_SEARCH_CHARS: usize = 2_000;
+pub const MAX_SEARCH_CHARS: usize = 2_000;
 
 /// A folder name is cut to this many characters, which is what the name box takes.
 pub const MAX_FOLDER_NAME_CHARS: usize = 255;
@@ -857,18 +857,8 @@ pub async fn library_delete_from_device(
             LibraryDeleteItems::Songs { song_ids } => library.items(&song_ids),
         }
         .map_err(db_error)?;
-        let song_ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
-        let in_decks = decks
-            .map(|decks| items_in_decks(&decks, &songs))
-            .unwrap_or_default();
-        let mode = if permanently {
-            DeleteMode::Permanent
-        } else {
-            DeleteMode::Trash
-        };
-        let report = library
-            .delete_from_device(&song_ids, mode, &in_decks)
-            .map_err(db_error)?;
+        let report =
+            delete_files(&library, decks.as_deref(), &songs, permanently).map_err(db_error)?;
         let failed = report
             .failed
             .into_iter()
@@ -889,6 +879,25 @@ pub async fn library_delete_from_device(
         })
     })
     .await
+}
+
+/// Deletes the files of these items, except those in a deck, as [`library_delete_from_device`] says.
+pub fn delete_files(
+    library: &Library,
+    decks: Option<&Decks>,
+    songs: &[Song],
+    permanently: bool,
+) -> Result<DeleteReport, streamline_db::Error> {
+    let song_ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
+    let in_decks = decks
+        .map(|decks| items_in_decks(decks, songs))
+        .unwrap_or_default();
+    let mode = if permanently {
+        DeleteMode::Permanent
+    } else {
+        DeleteMode::Trash
+    };
+    library.delete_from_device(&song_ids, mode, &in_decks)
 }
 
 /// The items that are in a deck or on their way into one: by id, or because a deck may have their
@@ -1064,7 +1073,7 @@ impl From<DeleteFailure> for DeleteProblem {
 }
 
 /// The title of the song, or its file name when its tags have none.
-fn title_of(song: &Song) -> String {
+pub fn title_of(song: &Song) -> String {
     song.title
         .clone()
         .unwrap_or_else(|| file_name(Path::new(&song.path)))
@@ -1086,7 +1095,7 @@ impl From<Item> for LibraryItem {
     }
 }
 
-fn cut(text: &str, max_chars: usize) -> String {
+pub fn cut(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
@@ -1116,7 +1125,7 @@ fn refuse_not_handed_over(
 /// The paths that can be added, in the one spelling the library keeps so a file can't be in there
 /// twice, and each path that can't be, with why. A path inside a folder that is added too is left
 /// out, so the order they were dropped in makes no difference.
-fn checked_paths(paths: Vec<PathBuf>) -> (Vec<String>, Vec<RefusedPath>) {
+pub fn checked_paths(paths: Vec<PathBuf>) -> (Vec<String>, Vec<RefusedPath>) {
     let mut addable = Vec::new();
     let mut skipped = Vec::new();
     for path in paths {
@@ -1141,7 +1150,7 @@ fn has_subfolder(folder: &str) -> bool {
 }
 
 /// The one spelling of a path that the library keeps, so a file can't be in there twice.
-fn spelling(path: &Path) -> String {
+pub fn spelling(path: &Path) -> String {
     path.components()
         .collect::<PathBuf>()
         .to_string_lossy()

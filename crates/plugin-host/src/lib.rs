@@ -40,7 +40,7 @@ mod ui_reader;
 mod unpack_cache;
 
 pub use bundled::{Bundled, BundledError};
-pub use commands::{AppAnswer, AppCommands, CommandError};
+pub use commands::{AppAnswer, AppCommand, AppCommands, CommandError};
 pub use description::{BrokenInterface, Description, check_update};
 pub use discovery::{
     Candidate, Discovery, Installed, Offer, PackageFile, Refusal, Relation, discover,

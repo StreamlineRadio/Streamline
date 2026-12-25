@@ -1,0 +1,1284 @@
+//! The commands of `streamline:library@1`, for the modules that read and change the library. The app
+//! does them itself, for its one instance: the library that the Library windows show too. A change
+//! goes through the same code as one in those windows, so they show it at once.
+//!
+//! A module can be as busy as it likes without holding up the user or another module. Modules read
+//! on a connection of their own, in turns. Each has its own queue for reads and one for changes, so
+//! only its own commands wait for a slow disk, and when a queue is full only that module hears
+//! `busy`.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use streamline_db::songs::{self, Song};
+use streamline_db::{Connection, folders};
+use streamline_library::{
+    ImportError, ImportRequest, Item, LIBRARY_INSTANCE, Library, PAGE_SIZE, PickedPath,
+    SearchQuery, read_page,
+};
+use streamline_plugin_api::interfaces;
+use streamline_plugin_host::{AppAnswer, AppCommand, CommandError, Modules};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::decks::Decks;
+use crate::library::{
+    DeleteProblem, MAX_SEARCH_CHARS, checked_paths, cut, delete_files, spelling, title_of,
+};
+
+/// The most commands of a module that wait in each of its queues.
+const MAX_WAITING: usize = 16;
+
+/// The most adds of a module that run or wait.
+const MAX_ADDS: usize = 8;
+
+/// The most songs to look up or to delete the files of with one command, and the most paths to add.
+const MAX_SONGS: usize = PAGE_SIZE as usize;
+
+/// The most songs to take out of the library with one command.
+const MAX_REMOVED_SONGS: usize = 1_000;
+
+/// The text of a tag is cut to this many characters, so a page with long ones still fits in what a
+/// module can get.
+const MAX_TAG_CHARS: usize = 1_000;
+
+/// The longest pause after a change. See [`do_changes`].
+const MAX_PAUSE: Duration = Duration::from_millis(250);
+
+/// The commands with their arguments. `crates/plugin-api/wit/interfaces/library.wit` says what they
+/// do.
+#[derive(Debug, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum LibraryCommand {
+    ReadList {
+        query: ListQuery,
+    },
+    FindSongs {
+        songs: Vec<SongRef>,
+    },
+    AddFiles {
+        request: AddRequest,
+    },
+    StopAdding {
+        import_id: u64,
+    },
+    RemoveSongs {
+        songs: Vec<String>,
+    },
+    DeleteFiles {
+        songs: Vec<String>,
+        permanently: bool,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListQuery {
+    folder_id: String,
+    text: Option<String>,
+    offset: u32,
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum SongRef {
+    Id(String),
+    Path(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddRequest {
+    paths: Vec<PathBuf>,
+    folder_id: String,
+}
+
+#[derive(Serialize)]
+struct SongValue {
+    id: String,
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+    duration: Option<f64>,
+    path: String,
+    missing: bool,
+}
+
+impl From<Song> for SongValue {
+    fn from(song: Song) -> Self {
+        let tag = |text: String| cut(&text, MAX_TAG_CHARS);
+        Self {
+            title: tag(title_of(&song)),
+            id: song.id,
+            artist: song.artist.map(tag),
+            album: song.album.map(tag),
+            duration: song.duration_sec,
+            path: song.path,
+            missing: song.missing,
+        }
+    }
+}
+
+type Read = Box<dyn FnOnce(&Connection) + Send>;
+type Change = Box<dyn FnOnce() + Send>;
+
+/// Where the commands of modules come in.
+struct Desk {
+    library: Arc<Library>,
+    decks: Option<Arc<Decks>>,
+    /// Who waits for it the longest gets it first, so every module gets its turn.
+    reader: Arc<tokio::sync::Mutex<Connection>>,
+    /// By the id of the module.
+    queues: Mutex<HashMap<String, Queues>>,
+}
+
+/// Those of one module. They are done one at a time, in the order in which they came.
+#[derive(Clone)]
+struct Queues {
+    reads: mpsc::Sender<Read>,
+    changes: mpsc::Sender<Change>,
+    /// The adds of the module that ran or waited the last time that it added something.
+    adds: Arc<Mutex<Vec<i64>>>,
+}
+
+/// Lets modules read and change the library. `reader` is a connection for them alone. A song in one
+/// of the decks keeps its file.
+pub fn provide(
+    modules: &Modules,
+    library: Arc<Library>,
+    decks: Option<Arc<Decks>>,
+    reader: Connection,
+) {
+    let desk = Desk {
+        library,
+        decks,
+        reader: Arc::new(tokio::sync::Mutex::new(reader)),
+        queues: Mutex::default(),
+    };
+    open(modules, desk);
+}
+
+fn open(modules: &Modules, desk: Desk) {
+    modules.do_commands_of(interfaces::LIBRARY, move |command| {
+        desk.start(command)
+            .unwrap_or_else(|refusal| Box::pin(async { Err(refusal) }))
+    });
+}
+
+impl Desk {
+    fn start(&self, command: AppCommand<'_>) -> Result<AppAnswer, CommandError> {
+        if command.instance != LIBRARY_INSTANCE {
+            return Err(CommandError::Unavailable);
+        }
+        let queues = self.queues_of(command.sender);
+        let module_id = command.sender.to_owned();
+        let library = Arc::clone(&self.library);
+        match read(command.name, command.arguments)? {
+            LibraryCommand::ReadList { query } => queues.read(move |conn| read_list(conn, query)),
+            LibraryCommand::FindSongs { songs } => {
+                at_most(MAX_SONGS, &songs, "songs")?;
+                queues.read(move |conn| find_songs(conn, songs))
+            }
+            LibraryCommand::AddFiles { request } => {
+                at_most(MAX_SONGS, &request.paths, "paths")?;
+                let adds = Arc::clone(&queues.adds);
+                queues.change(move || add_files(&library, &adds, request))
+            }
+            LibraryCommand::StopAdding { import_id } => {
+                let Ok(import_id) = i64::try_from(import_id) else {
+                    return Ok(Box::pin(async { Ok(Value::Null) }));
+                };
+                queues.change(move || {
+                    library.stop_import(import_id).map_err(refusal)?;
+                    Ok(Value::Null)
+                })
+            }
+            LibraryCommand::RemoveSongs { songs } => {
+                at_most(MAX_REMOVED_SONGS, &songs, "songs")?;
+                queues.change(move || {
+                    library.remove_from_library(&songs).map_err(refusal)?;
+                    Ok(Value::Null)
+                })
+            }
+            LibraryCommand::DeleteFiles { songs, permanently } => {
+                at_most(MAX_SONGS, &songs, "songs")?;
+                let decks = self.decks.clone();
+                queues.change(move || {
+                    let outcome = delete(&library, decks.as_deref(), &songs, permanently)?;
+                    let deleted = outcome.deleted.len();
+                    tracing::info!(module = %module_id, deleted, "a module deleted files");
+                    Ok(json!(outcome))
+                })
+            }
+        }
+    }
+
+    fn queues_of(&self, module_id: &str) -> Queues {
+        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        let queues = queues.entry(module_id.to_owned()).or_insert_with(|| {
+            let (reads, waiting_reads) = mpsc::channel(MAX_WAITING);
+            let (changes, waiting_changes) = mpsc::channel(MAX_WAITING);
+            tauri::async_runtime::spawn(do_reads(waiting_reads, Arc::clone(&self.reader)));
+            tauri::async_runtime::spawn(do_changes(waiting_changes));
+            Queues {
+                reads,
+                changes,
+                adds: Arc::default(),
+            }
+        });
+        queues.clone()
+    }
+}
+
+impl Queues {
+    fn read(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<Value, CommandError> + Send + 'static,
+    ) -> Result<AppAnswer, CommandError> {
+        let (sender, answer) = oneshot::channel();
+        let read = move |conn: &Connection| {
+            let _ = sender.send(read(conn));
+        };
+        self.reads
+            .try_send(Box::new(read))
+            .map_err(|_| CommandError::Busy)?;
+        Ok(answer_of(answer))
+    }
+
+    fn change(
+        &self,
+        change: impl FnOnce() -> Result<Value, CommandError> + Send + 'static,
+    ) -> Result<AppAnswer, CommandError> {
+        let (sender, answer) = oneshot::channel();
+        let change = move || {
+            let _ = sender.send(change());
+        };
+        self.changes
+            .try_send(Box::new(change))
+            .map_err(|_| CommandError::Busy)?;
+        Ok(answer_of(answer))
+    }
+}
+
+/// The command runs also when nobody waits for this. There is no answer when it panicked.
+fn answer_of(answer: oneshot::Receiver<Result<Value, CommandError>>) -> AppAnswer {
+    Box::pin(async { answer.await.unwrap_or_else(|_| Err(failed("internal"))) })
+}
+
+async fn do_reads(mut reads: mpsc::Receiver<Read>, reader: Arc<tokio::sync::Mutex<Connection>>) {
+    while let Some(read) = reads.recv().await {
+        let conn = Arc::clone(&reader).lock_owned().await;
+        run(move || read(&conn)).await;
+    }
+}
+
+/// There is one writer, so a change of the user waits for the one that runs. After each change of a
+/// module comes a pause of the same length, in which the others get their turn.
+async fn do_changes(mut changes: mpsc::Receiver<Change>) {
+    while let Some(change) = changes.recv().await {
+        let started = Instant::now();
+        run(change).await;
+        tokio::time::sleep(started.elapsed().min(MAX_PAUSE)).await;
+    }
+}
+
+/// Off the async threads, because it reads the disk or waits for the writer.
+async fn run(work: impl FnOnce() + Send + 'static) {
+    if let Err(err) = tauri::async_runtime::spawn_blocking(work).await {
+        tracing::error!(?err, "the library work for a module panicked");
+    }
+}
+
+fn read(command: &str, arguments: Value) -> Result<LibraryCommand, CommandError> {
+    serde_json::from_value(json!({command: arguments})).map_err(|err| CommandError::WrongPayload {
+        problem: err.to_string(),
+    })
+}
+
+fn at_most<T>(most: usize, given: &[T], what: &str) -> Result<(), CommandError> {
+    if given.len() <= most {
+        return Ok(());
+    }
+    let count = given.len();
+    Err(failed(&format!("{count} {what} is more than {most}")))
+}
+
+fn read_list(conn: &Connection, query: ListQuery) -> Result<Value, CommandError> {
+    folders::get(conn, &query.folder_id)
+        .map_err(refusal)?
+        .ok_or_else(|| failed("folderGone"))?;
+    let page = read_page(
+        conn,
+        &SearchQuery {
+            folder_id: query.folder_id,
+            text: cut(&query.text.unwrap_or_default(), MAX_SEARCH_CHARS),
+            offset: query.offset,
+            limit: query.limit.unwrap_or(PAGE_SIZE),
+        },
+    )
+    .map_err(refusal)?;
+    let entry = |item: Item| json!({"id": item.entry_id, "song": SongValue::from(item.song)});
+    let entries: Vec<Value> = page.items.into_iter().map(entry).collect();
+    Ok(json!({"entries": entries, "total": page.total}))
+}
+
+fn find_songs(conn: &Connection, songs: Vec<SongRef>) -> Result<Value, CommandError> {
+    let found = songs.into_iter().map(|song| {
+        let song = match song {
+            SongRef::Id(song_id) => songs::get_many(conn, &[song_id])?.pop(),
+            SongRef::Path(path) => songs::library_at(conn, &spelling(Path::new(&path)))?,
+        };
+        Ok(song.map(SongValue::from))
+    });
+    let found: Vec<_> = found.collect::<Result<_, _>>().map_err(refusal)?;
+    Ok(json!(found))
+}
+
+/// Nobody handed the paths over, so they are checked like the ones of a drop and have to be whole.
+fn add_files(
+    library: &Library,
+    adds: &Mutex<Vec<i64>>,
+    request: AddRequest,
+) -> Result<Value, CommandError> {
+    let mut adds = adds.lock().unwrap_or_else(PoisonError::into_inner);
+    adds.retain(|import_id| library.has_import(*import_id));
+    if adds.len() >= MAX_ADDS {
+        return Err(CommandError::Busy);
+    }
+    let (whole, relative): (Vec<_>, Vec<_>) =
+        request.paths.into_iter().partition(|path| is_whole(path));
+    let mut refused: Vec<Value> = relative
+        .iter()
+        .map(|path| json!({"path": path, "reason": "relative"}))
+        .collect();
+    let (paths, skipped) = checked_paths(whole);
+    refused.extend(skipped.iter().map(|path| json!(path)));
+    if paths.is_empty() {
+        return Ok(json!({"importId": null, "refused": refused}));
+    }
+    let added = library.import(ImportRequest {
+        target_folder_id: request.folder_id,
+        before_entry_id: None,
+        keep_subfolders: false,
+        as_folders: false,
+        folder_line: None,
+        paths: paths
+            .into_iter()
+            .map(|path| PickedPath { path, choice: None })
+            .collect(),
+    });
+    let import_id = match added {
+        Ok(import_id) => Some(import_id),
+        // It was there a moment ago.
+        Err(ImportError::Unreadable { path, .. }) => {
+            refused.push(json!({"path": path, "reason": "unreadable"}));
+            None
+        }
+        Err(ImportError::QueueFull(_)) => return Err(CommandError::Busy),
+        Err(ImportError::Db(err)) => return Err(refusal(err)),
+    };
+    adds.extend(import_id);
+    Ok(json!({"importId": import_id, "refused": refused}))
+}
+
+/// Whether it says where the file is without anything else, and without `..`, which would give one
+/// file two paths.
+fn is_whole(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|component| component == Component::ParentDir)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteOutcome {
+    deleted: Vec<String>,
+    failed: Vec<Value>,
+    removal_failed: bool,
+}
+
+fn delete(
+    library: &Library,
+    decks: Option<&Decks>,
+    song_ids: &[String],
+    permanently: bool,
+) -> Result<DeleteOutcome, CommandError> {
+    let songs = library.items(song_ids).map_err(refusal)?;
+    let report = delete_files(library, decks, &songs, permanently).map_err(refusal)?;
+    let unknown = song_ids
+        .iter()
+        .filter(|song_id| !songs.iter().any(|song| song.id == **song_id))
+        .map(|song_id| json!({"song": song_id, "reason": "unknownSong"}));
+    let kept = report
+        .failed
+        .into_iter()
+        .map(|(song_id, failure)| json!({"song": song_id, "reason": DeleteProblem::from(failure)}));
+    Ok(DeleteOutcome {
+        failed: unknown.chain(kept).collect(),
+        deleted: report.deleted,
+        removal_failed: report.removal_failed,
+    })
+}
+
+fn failed(reason: &str) -> CommandError {
+    CommandError::Failed {
+        reason: reason.to_owned(),
+    }
+}
+
+fn refusal(err: streamline_db::Error) -> CommandError {
+    use streamline_db::Error;
+    match err {
+        Error::WriterFull => CommandError::Busy,
+        Error::FolderNotFound => failed("folderGone"),
+        err => {
+            tracing::error!(%err, "the library couldn't do a command of a module");
+            failed("internal")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::iter;
+    use std::sync::mpsc as std_mpsc;
+
+    use serde_json::Map;
+    use streamline_core::pool::BackgroundPool;
+    use streamline_core::store::StoreMessage;
+    use streamline_db::folders::ALL_MEDIA;
+    use streamline_db::{Error, Writer, folder_entries, song_id};
+    use streamline_library::{LIBRARY_INTERFACE, ReadGate, SortDirection, SortField};
+    use streamline_plugin_api::{InterfaceSchema, Manifest};
+    use streamline_plugin_host::{Limits, ModuleRuntime};
+    use streamline_test_module::LIBRARIAN_WASM;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::decks::tests::Rig;
+
+    const LIBRARIAN: &str = "test:librarian@1";
+    const WAIT: Duration = Duration::from_secs(20);
+    /// The instances of two plugins of different makers.
+    const PLUGIN: &str = "librarian-1";
+    const OTHER_PLUGIN: &str = "other-1";
+
+    /// The library with the decks, in a folder of its own, and two plugins that require it.
+    struct Shop {
+        runtime: tokio::runtime::Runtime,
+        modules: Arc<Modules>,
+        module_runtime: ModuleRuntime,
+        library: Arc<Library>,
+        writer: Arc<Writer>,
+        /// That of the plugins.
+        reader: Arc<tokio::sync::Mutex<Connection>>,
+        /// A song that loads stays on its way into its deck.
+        decks: Rig,
+        music: PathBuf,
+        pool: BackgroundPool,
+        _dir: TempDir,
+    }
+
+    impl Shop {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let music = dir.path().join("music");
+            fs::create_dir(&music).unwrap();
+            let database = dir.path().join("streamline.db");
+            let connection = || streamline_db::open(&database).unwrap();
+            let writer = Arc::new(Writer::spawn(connection()));
+            let decks = Rig::that_keeps_loading(&database, Arc::clone(&writer));
+            decks.save(&[("deck-a", "A")]).unwrap();
+            let pool = BackgroundPool::new();
+            let library = Library::new(
+                connection(),
+                Arc::clone(&writer),
+                Arc::clone(&decks.store),
+                pool.clone(),
+                Arc::new(ReadGate::new()),
+            );
+            let library = Arc::new(library.unwrap());
+
+            let librarian = interfaces::library()
+                .commands()
+                .chain(["titles", "follow", "shown", "events"])
+                .fold(InterfaceSchema::new(), InterfaceSchema::command);
+            let all = interfaces::all()
+                .into_iter()
+                .chain([(LIBRARIAN.parse().unwrap(), librarian)]);
+            let modules = Arc::new(Modules::new(Arc::clone(&decks.store), all));
+            let reader = Arc::new(tokio::sync::Mutex::new(connection()));
+            let desk = Desk {
+                library: Arc::clone(&library),
+                decks: Some(Arc::clone(&decks.decks)),
+                reader: Arc::clone(&reader),
+                queues: Mutex::default(),
+            };
+            open(&modules, desk);
+            let shop = Self {
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap(),
+                modules,
+                module_runtime: ModuleRuntime::start(Limits::default()),
+                library,
+                writer,
+                reader,
+                decks,
+                music,
+                pool,
+                _dir: dir,
+            };
+            shop.start_plugin("com.example.librarian", PLUGIN);
+            shop.start_plugin("org.other.librarian", OTHER_PLUGIN);
+            shop
+        }
+
+        fn start_plugin(&self, module_id: &str, instance_id: &str) {
+            let manifest = Manifest::parse(&format!(
+                r#"
+                id = "{module_id}"
+                name = "Librarian"
+                version = "1.0.0"
+                author = "Example"
+                hostApi = "^1.0.0"
+                kind = "window"
+                implements = ["{LIBRARIAN}"]
+                [[requires]]
+                interface = "{LIBRARY_INTERFACE}"
+                access = "control"
+                [ui]
+                defaultSize = {{ width = 300, height = 200 }}
+                "#
+            ))
+            .unwrap();
+            self.runtime.block_on(async {
+                let runtime = &self.module_runtime;
+                let module = self
+                    .modules
+                    .load(runtime, &manifest, &[], LIBRARIAN_WASM, |_| Ok(()));
+                let module = module.await.unwrap();
+                let started = self.modules.start(runtime, instance_id, &module);
+                started.await.unwrap();
+            });
+        }
+
+        /// Has the logic of the plugin do something.
+        fn logic(&self, command: &str, payload: Value) -> Result<Value, CommandError> {
+            let sent = self
+                .modules
+                .send(PLUGIN, PLUGIN, LIBRARIAN, command, &payload);
+            self.within_time(sent)
+        }
+
+        /// Sends a command to the library from the window of a plugin.
+        fn send(
+            &self,
+            plugin: &str,
+            command: &str,
+            payload: &Value,
+        ) -> impl Future<Output = Result<Value, CommandError>> + Send + use<> {
+            self.modules.send(
+                plugin,
+                LIBRARY_INSTANCE,
+                LIBRARY_INTERFACE,
+                command,
+                payload,
+            )
+        }
+
+        fn window(&self, command: &str, payload: Value) -> Result<Value, CommandError> {
+            self.within_time(self.send(PLUGIN, command, &payload))
+        }
+
+        fn within_time<T>(&self, answer: impl Future<Output = T>) -> T {
+            self.runtime
+                .block_on(async { tokio::time::timeout(WAIT, answer).await })
+                .expect("it hangs")
+        }
+
+        /// What the logic of the plugin sees of the library.
+        fn shown(&self) -> Map<String, Value> {
+            let shown = self.logic("shown", Value::Null).unwrap();
+            serde_json::from_str(shown.as_str().unwrap()).unwrap()
+        }
+
+        fn wait_until_shown(
+            &self,
+            what: &str,
+            condition: impl Fn(&Map<String, Value>) -> bool,
+        ) -> Map<String, Value> {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let shown = self.shown();
+                if condition(&shown) {
+                    return shown;
+                }
+                assert!(Instant::now() < deadline, "no {what}: {shown:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// The state in the store, as a Library window has it.
+        fn state(&self) -> Map<String, Value> {
+            let subscription = self.decks.store.subscribe(1);
+            let first = self.within_time(subscription.messages()).remove(0);
+            let StoreMessage::Snapshot { entries, .. } = first else {
+                panic!("no snapshot, but {first:?}");
+            };
+            let mut entries = entries.into_iter();
+            let library = entries.find(|entry| entry.instance == LIBRARY_INSTANCE);
+            library.unwrap().state
+        }
+
+        fn write(&self, write: impl FnOnce(&Connection) -> Result<(), Error> + Send + 'static) {
+            let written = self.writer.write(write).unwrap();
+            self.within_time(written).unwrap().unwrap();
+        }
+
+        /// Puts songs in All media with these titles, whose files aren't there. Returns their ids.
+        fn seed(&self, titles: impl IntoIterator<Item = String>) -> Vec<String> {
+            let songs: Vec<Song> = titles
+                .into_iter()
+                .enumerate()
+                .map(|(number, title)| {
+                    let path = self.music.join(format!("seeded-{number}.mp3"));
+                    song(&spelling(&path), &title)
+                })
+                .collect();
+            let song_ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
+            let added = song_ids.clone();
+            self.write(move |conn| {
+                songs
+                    .iter()
+                    .try_for_each(|song| songs::upsert(conn, song))?;
+                folder_entries::insert(conn, ALL_MEDIA, 0, &added).map(drop)
+            });
+            song_ids
+        }
+
+        /// A copy of a fixture in the music folder.
+        fn copy(&self, fixture: &str, name: &str) -> String {
+            let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/audio");
+            let path = self.music.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::copy(fixtures.join(fixture), &path).unwrap();
+            spelling(&path)
+        }
+
+        /// Has the plugin add these paths to All media, and waits until they are there.
+        fn add(&self, paths: &[&str]) {
+            let request = json!({"paths": paths, "folderId": ALL_MEDIA});
+            let added = self
+                .window("addFiles", json!({"request": request}))
+                .unwrap();
+            assert_eq!(added["refused"], json!([]));
+            let deadline = Instant::now() + WAIT;
+            while self.state()["imports"] != json!([]) {
+                assert!(Instant::now() < deadline, "the add goes on");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// The id of the song at the path, as the plugin finds it.
+        fn song_at(&self, path: &str) -> Option<String> {
+            let songs = json!({"songs": [{"path": path}]});
+            let found = self.window("findSongs", songs).unwrap();
+            found[0]["id"].as_str().map(str::to_owned)
+        }
+
+        /// The titles in a list as a Library window shows them.
+        fn titles_in(&self, folder_id: &str) -> Vec<String> {
+            let query = SearchQuery {
+                folder_id: folder_id.to_owned(),
+                text: String::new(),
+                offset: 0,
+                limit: PAGE_SIZE,
+            };
+            let page = self.library.page(&query).unwrap();
+            page.items.iter().map(|item| title_of(&item.song)).collect()
+        }
+
+        /// Holds the writer inside a write until the returned sender is dropped.
+        fn stall_writer(&self) -> std_mpsc::Sender<()> {
+            let (started, wait_for_start) = std_mpsc::channel();
+            let (release, wait_for_release) = std_mpsc::channel::<()>();
+            let write = move |_: &Connection| {
+                started.send(()).unwrap();
+                let _ = wait_for_release.recv();
+                Ok(())
+            };
+            drop(self.writer.write(write).unwrap());
+            wait_for_start.recv().unwrap();
+            release
+        }
+    }
+
+    fn song(path: &str, title: &str) -> Song {
+        Song {
+            id: song_id(path, 1, 1),
+            path: path.to_owned(),
+            file_size: 1,
+            file_mtime: 1,
+            title: Some(title.to_owned()),
+            artist: None,
+            album: None,
+            duration_sec: None,
+            sample_rate: None,
+            channels: None,
+            bitrate_kbps: None,
+            codec: None,
+            added_at: 1,
+            last_played_at: None,
+            play_count: 0,
+            missing: false,
+            peaks_key: None,
+            analyzed_at: None,
+        }
+    }
+
+    fn query(folder_id: &str, text: &str, offset: usize) -> Value {
+        json!({"query": {"folderId": folder_id, "text": text, "offset": offset}})
+    }
+
+    fn titles(page: &Value) -> Vec<&str> {
+        page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["song"]["title"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_app_knows_every_command_of_the_interface() {
+        for command in interfaces::library().commands() {
+            let CommandError::WrongPayload { problem } =
+                read(command, json!({"other": 1})).unwrap_err()
+            else {
+                panic!("{command} takes everything");
+            };
+            assert!(problem.contains("unknown field `other`"), "{problem}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_reads_a_list_page_after_page_in_the_order_of_the_list() {
+        let shop = Shop::new();
+        let all: Vec<String> = (0..450).map(|number| format!("Song {number}")).collect();
+        let song_ids = shop.seed(all.clone());
+        let pop = shop.library.create_folder(None, "Pop").unwrap();
+        let twice = [&song_ids[7], &song_ids[3], &song_ids[7]].map(String::clone);
+        shop.library.add_entries(&pop, 0, &twice).unwrap();
+
+        assert_eq!(
+            shop.logic("titles", json!({"folderId": ALL_MEDIA})),
+            Ok(json!(all))
+        );
+        let last = shop.window("readList", query(ALL_MEDIA, "", 400)).unwrap();
+        assert_eq!(titles(&last).len(), 50);
+        assert_eq!(last["total"], 450);
+        let past = shop.window("readList", query(ALL_MEDIA, "", 450)).unwrap();
+        assert_eq!(past, json!({"entries": [], "total": 450}));
+
+        let folder = shop.logic("readList", query(&pop, "", 0)).unwrap();
+        assert_eq!(titles(&folder), ["Song 7", "Song 3", "Song 7"]);
+        let entry_ids = [0, 1, 2].map(|place| folder["entries"][place]["id"].as_u64().unwrap());
+        assert_ne!(entry_ids[0], entry_ids[2]);
+        // The larger number is no way around the size of a page.
+        for (limit, length) in [(json!(null), 200), (json!(3), 3), (json!(5_000), 200)] {
+            let page = json!({"folderId": ALL_MEDIA, "offset": 1, "limit": limit});
+            let page = shop.window("readList", json!({"query": page})).unwrap();
+            assert_eq!(titles(&page).len(), length);
+            assert_eq!(titles(&page)[0], "Song 1");
+        }
+    }
+
+    #[test]
+    fn a_plugin_searches_one_list_or_the_whole_library() {
+        let shop = Shop::new();
+        let song_ids = shop.seed(["Blue Moon", "Moon River", "Blue Bayou"].map(str::to_owned));
+        let pop = shop.library.create_folder(None, "Pop").unwrap();
+        shop.library.add_entries(&pop, 0, &song_ids[1..]).unwrap();
+        let found = |folder_id: &str, text: &str| {
+            let page = shop.logic("readList", query(folder_id, text, 0)).unwrap();
+            let titles: Vec<String> = titles(&page).into_iter().map(str::to_owned).collect();
+            assert_eq!(page["total"], titles.len());
+            titles
+        };
+
+        assert_eq!(found(ALL_MEDIA, "moon"), ["Blue Moon", "Moon River"]);
+        assert_eq!(found(ALL_MEDIA, "moon blue"), ["Blue Moon"]);
+        assert_eq!(found(&pop, "moon"), ["Moon River"]);
+        assert_eq!(found(&pop, "nothing").len(), 0);
+        // What is past the longest text doesn't count.
+        let long = format!("moon {}{}", " ".repeat(MAX_SEARCH_CHARS), "nothing");
+        assert_eq!(found(&pop, &long), ["Moon River"]);
+        for gone in ["no-such-folder", ""] {
+            assert_eq!(
+                shop.logic("readList", query(gone, "", 0)),
+                Err(failed("folderGone"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_plugin_finds_songs_by_their_id_or_their_path() {
+        let shop = Shop::new();
+        let path = shop.copy("mp3-cbr.mp3", "a.mp3");
+        shop.add(&[&path]);
+        let song_id = shop.song_at(&path).unwrap();
+        let removed = shop.seed(["Removed".to_owned()]);
+        shop.library.remove_from_library(&removed).unwrap();
+        let odd_path = path.replace("music", "music/.");
+        let songs = json!({"songs": [
+            {"path": odd_path},
+            {"id": removed[0]},
+            {"id": song_id},
+            {"id": "a".repeat(10_000)},
+            {"path": shop.music},
+            {"path": ""},
+        ]});
+
+        let found = shop.logic("findSongs", songs.clone()).unwrap();
+
+        let song = &found[0];
+        assert_eq!(song["id"], song_id);
+        assert_eq!(song["path"], path);
+        assert_eq!(song["missing"], false);
+        let duration = song["duration"].as_f64().unwrap();
+        assert!((1.0..60.0).contains(&duration), "{duration}");
+        assert!(song["title"].is_string(), "{song}");
+        assert_eq!(found, json!([song, null, song, null, null, null]));
+        // The window of a plugin gets the same as its logic.
+        assert_eq!(shop.window("findSongs", songs), Ok(found));
+    }
+
+    #[test]
+    fn a_plugin_adds_files_and_folders_and_hears_when_they_are_there() {
+        let shop = Shop::new();
+        shop.logic("follow", Value::Null).unwrap();
+        let pop = shop.library.create_folder(None, "Pop").unwrap();
+        let one = shop.copy("flac.flac", "one.flac");
+        shop.copy("mp3-cbr.mp3", "album/disc 1/two.mp3");
+        let album = spelling(&shop.music.join("album"));
+        let nowhere = spelling(&shop.music.join("nowhere.mp3"));
+        let around = shop.music.join("album/../one.flac");
+        let paths = json!([one, "one.flac", nowhere, around, album, ""]);
+
+        let request = json!({"paths": paths, "folderId": pop});
+        let added = shop.logic("addFiles", json!({"request": request})).unwrap();
+
+        assert!(added["importId"].is_u64(), "{added}");
+        assert_eq!(
+            added["refused"],
+            json!([
+                {"path": "one.flac", "reason": "relative"},
+                {"path": around, "reason": "relative"},
+                {"path": "", "reason": "relative"},
+                {"path": nowhere, "reason": "notFound"},
+            ])
+        );
+        shop.wait_until_shown("songs", |library| {
+            library.get("imports") == Some(&json!([])) && library["revision"].as_u64() > Some(1)
+        });
+        assert!(shop.song_at(&one).is_some());
+        assert_eq!(shop.titles_in(&pop).len(), 2);
+        assert_eq!(shop.titles_in(ALL_MEDIA).len(), 2);
+        let events = shop.logic("events", Value::Null).unwrap().to_string();
+        assert!(events.contains("listsChanged"), "{events}");
+        assert!(events.contains(&pop), "{events}");
+    }
+
+    #[test]
+    fn an_add_without_a_path_or_a_list_that_can_be_used_adds_nothing() {
+        let shop = Shop::new();
+        let one = shop.copy("flac.flac", "one.flac");
+        let add = |paths: Value, folder_id: &str| {
+            let request = json!({"paths": paths, "folderId": folder_id});
+            shop.window("addFiles", json!({"request": request}))
+        };
+
+        assert_eq!(
+            add(json!([]), ALL_MEDIA),
+            Ok(json!({"importId": null, "refused": []}))
+        );
+        assert_eq!(
+            add(json!(["one.flac"]), ALL_MEDIA),
+            Ok(json!({
+                "importId": null,
+                "refused": [{"path": "one.flac", "reason": "relative"}],
+            }))
+        );
+        assert_eq!(add(json!([one]), "gone"), Err(failed("folderGone")));
+        assert_eq!(shop.state()["imports"], json!([]));
+        assert_eq!(shop.titles_in(ALL_MEDIA).len(), 0);
+    }
+
+    #[test]
+    fn a_plugin_can_have_8_adds_waiting_and_stops_them() {
+        let shop = Shop::new();
+        let one = shop.copy("flac.flac", "one.flac");
+        let request = json!({"request": {"paths": [one], "folderId": ALL_MEDIA}});
+        let add = |plugin| shop.within_time(shop.send(plugin, "addFiles", &request));
+        // Until the end of the test, so that no add gets done.
+        let (release, held) = std_mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        for number in 0..64 {
+            let held = Arc::clone(&held);
+            let place = shop
+                .pool
+                .reserve(streamline_core::pool::Lane::Bulk)
+                .unwrap();
+            drop(place.submit(&format!("held {number}"), move |_| {
+                let _ = held.lock().unwrap().recv();
+            }));
+        }
+
+        let added: Vec<Value> = (0..MAX_ADDS).map(|_| add(PLUGIN).unwrap()).collect();
+
+        assert_eq!(add(PLUGIN), Err(CommandError::Busy));
+        assert!(add(OTHER_PLUGIN).unwrap()["importId"].is_u64());
+        let first = &added[0]["importId"];
+        let stop = json!({"importId": first});
+        assert_eq!(shop.logic("stopAdding", stop.clone()), Ok(Value::Null));
+        // It is gone already, and this one never was there.
+        assert_eq!(shop.window("stopAdding", stop), Ok(Value::Null));
+        let unknown = json!({"importId": u64::MAX});
+        assert_eq!(shop.window("stopAdding", unknown), Ok(Value::Null));
+        let state = shop.state();
+        let ids: Vec<&Value> = state["imports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|import| &import["id"])
+            .collect();
+        assert_eq!(ids.len(), MAX_ADDS, "{ids:?}");
+        assert!(!ids.contains(&first), "{ids:?}");
+        assert!(add(PLUGIN).is_ok());
+        drop(release);
+    }
+
+    #[test]
+    fn songs_that_a_plugin_removes_are_gone_from_every_list_once_it_gets_the_answer() {
+        let shop = Shop::new();
+        let song_ids = shop.seed(["b", "a", "c"].map(str::to_owned));
+        let pop = shop.library.create_folder(None, "Pop").unwrap();
+        shop.library.add_entries(&pop, 0, &song_ids).unwrap();
+        shop.library
+            .sort(&pop, SortField::Title, SortDirection::Ascending)
+            .unwrap();
+        let before = shop.state();
+        assert_eq!(before["undoSortFolderId"], json!(pop));
+
+        let songs = json!({"songs": [song_ids[0], "unknown", song_ids[0]]});
+        assert_eq!(shop.logic("removeSongs", songs), Ok(Value::Null));
+
+        // What tells a Library window to read its list again, and that its Undo is over.
+        let after = shop.state();
+        assert!(after["revision"].as_u64() > before["revision"].as_u64());
+        assert_eq!(after["undoSortFolderId"], Value::Null);
+        assert_eq!(shop.titles_in(&pop), ["a", "c"]);
+        assert_eq!(shop.titles_in(ALL_MEDIA), ["a", "c"]);
+        let same = json!({"songs": ["unknown"]});
+        assert_eq!(shop.window("removeSongs", same), Ok(Value::Null));
+        assert_eq!(shop.state()["revision"], after["revision"]);
+    }
+
+    #[test]
+    fn a_plugin_deletes_files_but_not_that_of_a_song_in_a_deck() {
+        let shop = Shop::new();
+        let [deleted, in_deck, gone, other] = ["deleted", "in-deck", "gone", "other"].map(|name| {
+            let path = shop.copy("vorbis.ogg", &format!("{name}.ogg"));
+            shop.add(&[&path]);
+            path
+        });
+        let id_of = |path: &str| shop.song_at(path).unwrap();
+        let deck = shop.decks.decks.deck("deck-a").unwrap();
+        let load = deck.ask(false).unwrap();
+        load.load_song(&id_of(&in_deck)).unwrap();
+        fs::remove_file(&gone).unwrap();
+        let (deleted_id, in_deck_id, gone_id) = (id_of(&deleted), id_of(&in_deck), id_of(&gone));
+
+        let songs = json!([deleted_id, "unknown", in_deck_id, gone_id]);
+        let delete = json!({"songs": songs, "permanently": true});
+        let outcome = shop.logic("deleteFiles", delete).unwrap();
+
+        assert_eq!(
+            outcome,
+            json!({
+                "deleted": [deleted_id],
+                "failed": [
+                    {"song": "unknown", "reason": "unknownSong"},
+                    {"song": in_deck_id, "reason": "inDeck"},
+                    {"song": gone_id, "reason": "gone"},
+                ],
+                "removalFailed": false,
+            })
+        );
+        assert!(!Path::new(&deleted).exists());
+        assert!(Path::new(&in_deck).exists() && Path::new(&other).exists());
+        assert_eq!(shop.song_at(&deleted), None);
+        assert_eq!(shop.titles_in(ALL_MEDIA).len(), 3);
+        // Without a choice nothing is deleted.
+        let wrong = shop.window("deleteFiles", json!({"songs": [id_of(&other)]}));
+        assert!(matches!(wrong, Err(CommandError::WrongPayload { .. })));
+        assert!(Path::new(&other).exists());
+    }
+
+    #[test]
+    fn a_command_that_is_too_large_or_for_no_library_does_nothing() {
+        let shop = Shop::new();
+        let kept = shop.seed(["Kept".to_owned()]).remove(0);
+        let many = |count: usize| vec![kept.clone(); count];
+        let too_many = |command: &str, payload: Value, problem: &str| {
+            assert_eq!(shop.logic(command, payload), Err(failed(problem)));
+        };
+
+        let ids: Vec<_> = many(201).iter().map(|id| json!({"id": id})).collect();
+        let problem = "201 songs is more than 200";
+        too_many("findSongs", json!({"songs": ids}), problem);
+        let delete = json!({"songs": many(201), "permanently": true});
+        too_many("deleteFiles", delete, problem);
+        let request = json!({"paths": many(201), "folderId": ALL_MEDIA});
+        let problem = "201 paths is more than 200";
+        too_many("addFiles", json!({"request": request}), problem);
+        let problem = "1001 songs is more than 1000";
+        too_many("removeSongs", json!({"songs": many(1_001)}), problem);
+        assert_eq!(shop.titles_in(ALL_MEDIA), ["Kept"]);
+
+        for (command, payload) in [
+            ("readList", json!({})),
+            (
+                "readList",
+                json!({"query": {"folderId": ALL_MEDIA, "offset": -1}}),
+            ),
+            ("findSongs", json!({"songs": [kept]})),
+            ("findSongs", json!({"songs": [{"title": "Kept"}]})),
+            ("removeSongs", json!({"songs": kept})),
+        ] {
+            let answer = shop.window(command, payload);
+            assert!(
+                matches!(answer, Err(CommandError::WrongPayload { .. })),
+                "{answer:?}"
+            );
+        }
+        for nowhere in ["main-library", "deck-a", ""] {
+            let payload = json!({"songs": [kept]});
+            let sent =
+                shop.modules
+                    .send(PLUGIN, nowhere, LIBRARY_INTERFACE, "removeSongs", &payload);
+            assert_eq!(shop.within_time(sent), Err(CommandError::Unavailable));
+        }
+        assert_eq!(shop.titles_in(ALL_MEDIA), ["Kept"]);
+    }
+
+    /// A tag can hold any text, and a module can get 1 MiB in one call.
+    #[test]
+    fn a_page_with_long_texts_can_be_read_in_smaller_parts() {
+        let shop = Shop::new();
+        shop.seed(iter::repeat_n("\u{1F3B5}".repeat(MAX_TAG_CHARS + 1), 200));
+        shop.write(|conn| {
+            conn.execute("UPDATE songs SET artist = title, album = title", [])?;
+            Ok(())
+        });
+        let page = |limit: u32| {
+            let query = json!({"folderId": ALL_MEDIA, "offset": 0, "limit": limit});
+            shop.logic("readList", json!({"query": query}))
+        };
+
+        assert_eq!(page(200), Err(CommandError::TooLarge));
+        let smaller = page(50).unwrap();
+        assert_eq!(titles(&smaller).len(), 50);
+        let song = &smaller["entries"][0]["song"];
+        for tag in ["title", "artist", "album"] {
+            let length = song[tag].as_str().unwrap().chars().count();
+            assert_eq!(length, MAX_TAG_CHARS, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_that_floods_with_reads_holds_up_nobody_but_itself() {
+        let shop = Shop::new();
+        shop.seed(["Song".to_owned()]);
+        let payload = query(ALL_MEDIA, "", 0);
+        let done: Arc<Mutex<Vec<&str>>> = Arc::default();
+        let read = |plugin: &'static str| {
+            let (answer, done) = (shop.send(plugin, "readList", &payload), Arc::clone(&done));
+            shop.runtime.spawn(async move {
+                let answer = answer.await;
+                if answer.is_ok() {
+                    done.lock().unwrap().push(plugin);
+                }
+                answer
+            })
+        };
+        let slow_read = shop.runtime.block_on(shop.reader.lock());
+
+        // One of them can be on its way already, so at least one doesn't fit. It is the only one
+        // that gets an answer now.
+        let mut flood: Vec<_> = (0..MAX_WAITING + 2).map(|_| read(PLUGIN)).collect();
+        let refused = shop.within_time(async {
+            loop {
+                if let Some(place) = flood.iter().position(|read| read.is_finished()) {
+                    return flood.remove(place).await;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        assert_eq!(refused.unwrap(), Err(CommandError::Busy));
+        // Neither the user nor its own changes wait for the reads.
+        assert_eq!(shop.titles_in(ALL_MEDIA), ["Song"]);
+        let same = json!({"songs": ["unknown"]});
+        assert_eq!(shop.window("removeSongs", same), Ok(Value::Null));
+        let of_the_other = read(OTHER_PLUGIN);
+        // Both plugins have a task with the connection, and one more each while it waits in line. The
+        // other two are of the test and the desk.
+        let deadline = Instant::now() + WAIT;
+        while Arc::strong_count(&shop.reader) < 6 {
+            assert!(Instant::now() < deadline, "they aren't in line");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(done.lock().unwrap().is_empty());
+        drop(slow_read);
+
+        assert!(shop.within_time(of_the_other).unwrap().is_ok());
+        let place = done
+            .lock()
+            .unwrap()
+            .iter()
+            .position(|it| *it == OTHER_PLUGIN);
+        assert!(place.unwrap() <= 1, "{place:?}");
+        for read in flood {
+            let _ = shop.within_time(read).unwrap();
+        }
+        assert!(shop.window("readList", payload.clone()).is_ok());
+    }
+
+    #[test]
+    fn a_plugin_that_floods_with_changes_gets_busy_and_the_rest_is_done_in_order() {
+        let shop = Shop::new();
+        let song_ids = shop.seed((0..40).map(|number| number.to_string()));
+        let revisions = |shop: &Shop| shop.state()["revision"].as_u64().unwrap();
+        let before = revisions(&shop);
+        let writer = shop.stall_writer();
+        let remove = |plugin, song_id: &String| {
+            shop.send(plugin, "removeSongs", &json!({"songs": [song_id]}))
+        };
+
+        let done: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let flood: Vec<_> = (0..30)
+            .map(|number| {
+                let (answer, done) = (remove(PLUGIN, &song_ids[number]), Arc::clone(&done));
+                shop.runtime.spawn(async move {
+                    let answer = answer.await;
+                    if answer.is_ok() {
+                        done.lock().unwrap().push(number);
+                    }
+                    answer
+                })
+            })
+            .collect();
+        let of_the_other = remove(OTHER_PLUGIN, &song_ids[35]);
+        // A read doesn't wait for them.
+        let page = shop.window("readList", query(ALL_MEDIA, "", 0)).unwrap();
+        assert_eq!(page["total"], 40);
+        drop(writer);
+
+        assert_eq!(shop.within_time(of_the_other), Ok(Value::Null));
+        for answer in flood {
+            let answer = shop.within_time(answer).unwrap();
+            assert!(
+                matches!(answer, Ok(Value::Null) | Err(CommandError::Busy)),
+                "{answer:?}"
+            );
+        }
+        let done = done.lock().unwrap().clone();
+        assert!(done.is_sorted(), "{done:?}");
+        // The first can leave the queue at any moment of the flood, which makes room for one more.
+        let count = done.len();
+        assert!((MAX_WAITING..=MAX_WAITING + 1).contains(&count), "{count}");
+        assert_eq!(shop.titles_in(ALL_MEDIA).len(), 40 - count - 1);
+        assert_eq!(revisions(&shop), before + count as u64 + 1);
+        assert_eq!(
+            shop.within_time(remove(PLUGIN, &song_ids[39])),
+            Ok(Value::Null)
+        );
+    }
+
+    #[test]
+    fn a_change_is_busy_while_the_database_has_no_room() {
+        let shop = Shop::new();
+        let song_ids = shop.seed(["Kept".to_owned()]);
+        let stalled = shop.stall_writer();
+        while shop.writer.write(|_| Ok(())).is_ok() {}
+
+        let songs = json!({"songs": song_ids});
+        assert_eq!(
+            shop.window("removeSongs", songs.clone()),
+            Err(CommandError::Busy)
+        );
+        drop(stalled);
+
+        assert_eq!(shop.titles_in(ALL_MEDIA), ["Kept"]);
+        let deadline = Instant::now() + WAIT;
+        while shop.window("removeSongs", songs.clone()) != Ok(Value::Null) {
+            assert!(Instant::now() < deadline, "it stays busy");
+        }
+        assert_eq!(shop.titles_in(ALL_MEDIA).len(), 0);
+    }
+
+    #[test]
+    fn after_a_change_comes_a_pause_of_the_same_length() {
+        let (changes, waiting) = mpsc::channel::<Change>(2);
+        let (sender, times) = std_mpsc::channel();
+        let took = Duration::from_millis(40);
+        for _ in 0..2 {
+            let sender = sender.clone();
+            let change = move || {
+                let started = Instant::now();
+                std::thread::sleep(took);
+                sender.send((started, Instant::now())).unwrap();
+            };
+            changes.try_send(Box::new(change)).unwrap();
+        }
+        drop(changes);
+
+        tauri::async_runtime::block_on(do_changes(waiting));
+
+        let (_, first_ended) = times.recv().unwrap();
+        let (second_started, _) = times.recv().unwrap();
+        assert!(second_started - first_ended >= took);
+    }
+
+    #[test]
+    fn work_that_panics_answers_and_the_next_goes_on() {
+        let (changes, waiting) = mpsc::channel(2);
+        let queues = Queues {
+            reads: mpsc::channel(1).0,
+            changes,
+            adds: Arc::default(),
+        };
+        tauri::async_runtime::spawn(do_changes(waiting));
+
+        let broken = queues.change(|| panic!("on purpose")).unwrap();
+        let next = queues.change(|| Ok(json!(1))).unwrap();
+
+        assert_eq!(
+            tauri::async_runtime::block_on(broken),
+            Err(failed("internal"))
+        );
+        assert_eq!(tauri::async_runtime::block_on(next), Ok(json!(1)));
+    }
+}

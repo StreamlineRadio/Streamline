@@ -8,10 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use streamline_core::pool::BackgroundPool;
-use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_core::store::Store;
 use streamline_db::folder_entries::Sorted;
 use streamline_db::folders::{ALL_MEDIA, Folder};
 use streamline_db::{Connection, Error, Writer};
+use streamline_plugin_api::interfaces;
 use tokio::sync::oneshot;
 
 mod analyzer;
@@ -24,7 +25,7 @@ mod import;
 use folder_undo::FolderUndo;
 
 pub use analyzer::{AnalyzeError, Analyzer};
-pub use entries::{Spot, Transfer};
+pub use entries::{Spot, Transfer, read_page};
 pub use files::{DeleteFailure, DeleteMode, DeleteReport, LocateError, Located};
 pub use folder_undo::MissingSongs;
 pub use folders::{FolderLine, NameClash, OnNameClash};
@@ -35,7 +36,7 @@ pub use streamline_db::pending_imports::{FolderChoice, PickedPath};
 pub use streamline_db::song_search::{Item, PAGE_SIZE, SearchPage, SearchQuery};
 pub use streamline_media::ReadGate;
 
-/// The library in the store: `folders`, the tree without All media, as a list of
+/// The library in the store, which plugins read too (`docs/plugins/interfaces.md`): `folders`, the tree without All media, as a list of
 /// `{ id, name, children }`, each level in the order the user gave it; `revision`, which goes up
 /// on every change of a folder or a list; `undoSortFolderId`, the list whose sort can be undone,
 /// if any; `undoFolders`, the last change of folders when that is what can be undone, `sort` or
@@ -46,11 +47,16 @@ pub use streamline_media::ReadGate;
 /// again at the next start). `total` is null until the files are counted, `alreadyThere` counts
 /// the files that were in their list already, and `unreadable` lists the folders under the picked
 /// paths that couldn't be read, once the files are counted. The items of the lists are never in
-/// the store: read them per page with [`Library::page`].
-pub const LIBRARY_INTERFACE: &str = "streamline:library@1";
+/// the store: read them per page with [`Library::page`]. The event `listsChanged` says which
+/// lists changed, as `{ revision, folderIds }`. It comes after the revision that it is about.
+/// `folderIds` is null when more than [`MAX_NAMED_LISTS`] changed at once.
+pub use streamline_plugin_api::interfaces::LIBRARY as LIBRARY_INTERFACE;
 
-/// The one instance of [`LIBRARY_INTERFACE`].
-pub const LIBRARY_INSTANCE: &str = "library";
+pub use streamline_plugin_api::interfaces::LIBRARY_INSTANCE;
+
+/// The most lists that `listsChanged` names. A song can be in every folder, so removing one can
+/// change thousands.
+const MAX_NAMED_LISTS: usize = 200;
 
 /// The folders, their lists, and adding files.
 ///
@@ -135,7 +141,22 @@ impl Shared {
                 .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
                 .expect("the library fields match the library interface");
         }
+        self.say_which_changed(changes, lists);
         Ok(value)
+    }
+
+    /// Call it after the fields of the change are published, with the changes still held.
+    fn say_which_changed(&self, changes: &Changes, mut lists: Vec<String>) {
+        lists.sort_unstable();
+        lists.dedup();
+        if lists.is_empty() {
+            return;
+        }
+        let folder_ids = (lists.len() <= MAX_NAMED_LISTS).then_some(lists);
+        let payload = json!({"revision": changes.revision, "folderIds": folder_ids});
+        self.store
+            .emit(LIBRARY_INSTANCE, LIBRARY_INTERFACE, "listsChanged", payload)
+            .expect("the library interface has the event");
     }
 }
 
@@ -331,15 +352,6 @@ fn tree_json(folders: &[Folder]) -> Value {
     nodes(&children, None)
 }
 
-fn schema() -> InterfaceSchema {
-    InterfaceSchema::new()
-        .field("folders", FieldType::Json)
-        .field("revision", FieldType::Number)
-        .field("undoSortFolderId", FieldType::String)
-        .field("undoFolders", FieldType::String)
-        .field("imports", FieldType::Json)
-}
-
 impl Library {
     /// `reader` is a connection of its own to the database the writer writes to. Publishes the
     /// folder tree. Adds that a quit cut off wait for [`Library::continue_imports`].
@@ -350,7 +362,7 @@ impl Library {
         pool: BackgroundPool,
         read_gate: Arc<ReadGate>,
     ) -> Result<Self, Error> {
-        store.register_interface(LIBRARY_INTERFACE, schema());
+        store.register_interface(LIBRARY_INTERFACE, interfaces::library());
         let tree = streamline_db::folders::list(&reader)?;
         let mut fields = Map::new();
         fields.insert("folders".to_owned(), tree_json(&tree));
@@ -819,9 +831,11 @@ mod testing {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use streamline_core::store::{StoreMessage, Subscription};
+    use streamline_db::folders::ALL_MEDIA;
 
-    use crate::testing::{TestLibrary, state_seen_by};
-    use crate::{LIBRARY_INSTANCE, LIBRARY_INTERFACE};
+    use crate::testing::{TestLibrary, block_on, state_seen_by};
+    use crate::{LIBRARY_INSTANCE, LIBRARY_INTERFACE, MAX_NAMED_LISTS, OnNameClash};
 
     #[test]
     fn a_new_library_publishes_its_tree_at_revision_0() {
@@ -878,6 +892,87 @@ mod tests {
         assert_eq!(revision(), 2);
         test.library.delete_folder(&pop).unwrap();
         assert_eq!(revision(), 3);
+    }
+
+    /// The payloads of `listsChanged`, each with the revision that the state had before it.
+    fn list_changes(subscription: &Subscription) -> Vec<(Value, Value)> {
+        let mut revision = Value::Null;
+        let mut changes = Vec::new();
+        for message in block_on(subscription.messages()) {
+            match message {
+                StoreMessage::Patch { changes, .. } => {
+                    revision = changes.get("revision").cloned().unwrap_or(revision);
+                }
+                StoreMessage::Event { event, payload, .. } if event == "listsChanged" => {
+                    changes.push((revision.clone(), payload));
+                }
+                _ => {}
+            }
+        }
+        changes
+    }
+
+    #[test]
+    fn an_event_names_the_lists_that_changed_after_their_revision_is_in_the_state() {
+        let test = TestLibrary::new();
+        let songs = test.add_to_library(&["/m/a.mp3", "/m/b.mp3"]);
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        let subscription = test.subscribe();
+
+        // A folder that comes, goes or gets another name changes no list.
+        test.library
+            .rename_folder(&rock, "Metal", OnNameClash::Refuse)
+            .unwrap();
+        test.library.add_entries(&pop, 0, &songs).unwrap();
+        test.library.remove_from_library(&songs[..1]).unwrap();
+        test.library.remove_from_library(&songs[..1]).unwrap();
+
+        let mut both = [pop.clone(), ALL_MEDIA.to_owned()];
+        both.sort();
+        assert_eq!(
+            list_changes(&subscription),
+            [
+                (json!(4), json!({"revision": 4, "folderIds": [pop]})),
+                (json!(5), json!({"revision": 5, "folderIds": both})),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_add_names_the_lists_that_its_songs_go_to() {
+        let test = TestLibrary::new();
+        test.create("a.mp3", b"not really audio");
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        let subscription = test.subscribe();
+
+        test.import(test.request(&pop, &["a.mp3"]));
+
+        let changes = list_changes(&subscription);
+        let mut both = [pop, ALL_MEDIA.to_owned()];
+        both.sort();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].1["folderIds"], json!(both));
+        assert_eq!(changes[0].0, changes[0].1["revision"]);
+    }
+
+    #[test]
+    fn an_event_names_no_lists_when_there_are_too_many() {
+        let test = TestLibrary::new();
+        let songs = test.add_to_library(&["/m/a.mp3"]);
+        for number in 0..MAX_NAMED_LISTS {
+            let folder = test.library.create_folder(None, &number.to_string());
+            test.library
+                .add_entries(&folder.unwrap(), 0, &songs)
+                .unwrap();
+        }
+        let subscription = test.subscribe();
+
+        test.library.remove_from_library(&songs).unwrap();
+
+        let changes = list_changes(&subscription);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].1["folderIds"], Value::Null);
     }
 
     #[test]

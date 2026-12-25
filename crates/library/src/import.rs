@@ -344,6 +344,11 @@ impl Library {
         Ok(())
     }
 
+    /// Whether the add runs or waits, also for its disk or the next start.
+    pub fn has_import(&self, import_id: i64) -> bool {
+        self.shared.imports().progress(import_id).is_some()
+    }
+
     /// Puts the adds in the queue as waiting, and starts the job that runs them on `place`
     /// unless it runs already.
     fn enqueue(&self, import_ids: impl IntoIterator<Item = i64>, place: QueuePlace<'_>) {
@@ -1220,6 +1225,8 @@ impl<'a> Batches<'a> {
                     progress.already_there += already_there;
                 }
                 publish(self.shared, &imports, fields);
+                drop(imports);
+                self.shared.say_which_changed(&changes, lists);
             }
             Some((_, Written::Gone)) => self.gone = true,
             Some((_, Written::Behind)) | None => self.all_written = false,

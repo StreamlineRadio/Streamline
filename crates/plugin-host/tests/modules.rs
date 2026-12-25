@@ -949,10 +949,13 @@ impl Host {
         let sent: Arc<Mutex<Vec<_>>> = Arc::default();
         self.modules.do_commands_of(RELAY, {
             let sent = Arc::clone(&sent);
-            move |instance_id, command, arguments| {
-                let answer = answer(instance_id, &arguments);
-                let command = (instance_id.to_owned(), command.to_owned(), arguments);
-                sent.lock().unwrap().push(command);
+            move |command| {
+                assert_eq!(command.sender, "com.alice.notes");
+                let answer = answer(command.instance, &command.arguments);
+                let (instance, name) = (command.instance.to_owned(), command.name.to_owned());
+                sent.lock()
+                    .unwrap()
+                    .push((instance, name, command.arguments));
                 Box::pin(async move { answer })
             }
         });
@@ -1037,6 +1040,7 @@ fn a_refusal_of_the_app_reaches_the_ui_and_the_logic() {
             reason: "playing".to_owned(),
         }),
         "odd" => Ok(json!(1)),
+        "long" => Ok("a".repeat(MAX_PAYLOAD_BYTES).into()),
         _ => Err(CommandError::Unavailable),
     });
     let payload = json!({"route": [], "text": ""});
@@ -1050,6 +1054,10 @@ fn a_refusal_of_the_app_reaches_the_ui_and_the_logic() {
         Err(CommandError::Unavailable)
     );
     assert_eq!(host.pass("a", &["odd"], ""), Err(CommandError::Unsupported));
+    assert_eq!(host.pass("a", &["long"], ""), Err(CommandError::TooLarge));
+    let long = json!({"route": [], "text": "a".repeat(MAX_PAYLOAD_BYTES)});
+    let too_long = host.modules.send("a", "full", RELAY, "pass", &long);
+    assert_eq!(within_time(too_long), Err(CommandError::TooLarge));
     assert_eq!(
         host.pass("a", &["grow", "full"], ""),
         Err(CommandError::TooLarge)

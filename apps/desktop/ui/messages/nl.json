@@ -70,6 +70,7 @@
 	"module_encoders": "Encoders",
 	"module_loading": "De module wordt geladen…",
 	"module_load_failed": "Deze module kan niet worden geladen.",
+	"module_untested": "Deze module is nooit getest met deze versie van Streamline en kan niet worden geladen.",
 	"module_crashed": "Deze module is gecrasht en gestopt.",
 	"module_hung": "Deze module reageerde niet meer en is daarom gestopt.",
 	"module_changed": "Het bestand van deze module is niet het bestand dat is geïnstalleerd. Daarom is de module niet gestart.",
@@ -82,12 +83,32 @@
 	"module_off_confirm": "Uitzetten",
 	"module_off_cancel": "Annuleren",
 	"window_title": "{name}: {title}",
+	"test_settings_switch": "Een schakelaar",
+	"test_settings_number": "Een getal",
+	"test_settings_unit": "seconden",
+	"test_settings_choice": "Een keuze",
+	"test_settings_choice_first": "De eerste",
+	"test_settings_choice_second": "De tweede",
+	"test_settings_text": "Een tekst",
+	"test_settings_text_default": "Hallo",
 	"window_settings": "Instellingen",
 	"window_settings_own_value": "Dit venster heeft een eigen waarde",
 	"window_settings_reset": "Terug naar de standaard: {setting}",
 	"window_settings_make_default": "Maak dit de standaard",
 	"window_settings_use_for_all": "Gebruik voor alle vensters",
 	"window_settings_save_failed": "De instelling kon niet worden opgeslagen. Probeer het opnieuw.",
+	"window_settings_number_grouped": "Typ het getal zonder duizendtalteken: 1000, niet 1.000.",
+	"window_settings_number_invalid": "Vul een getal van {minimum} tot en met {maximum} in, in stappen van {step}.",
+	"window_settings_text_too_long": [
+		{
+			"declarations": ["input maximum", "local maximumPlural = maximum: plural"],
+			"selectors": ["maximumPlural"],
+			"match": {
+				"maximumPlural=one": "Gebruik hoogstens {maximum} teken.",
+				"maximumPlural=*": "Gebruik hoogstens {maximum} tekens."
+			}
+		}
+	],
 	"window_toast_hide": "Verberg",
 	"window_problems_show": [
 		{

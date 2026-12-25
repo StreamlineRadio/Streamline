@@ -6,6 +6,8 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
 	plugins: [tailwindcss(), svelte(), svelteTesting()],
 	clearScreen: false,
+	// `TAURI_ENV_DEBUG` tells a debug build of the app from a release build.
+	envPrefix: ['VITE_', 'TAURI_ENV_'],
 	server: {
 		port: 1420,
 		strictPort: true

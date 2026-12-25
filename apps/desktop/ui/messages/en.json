@@ -70,6 +70,7 @@
 	"module_encoders": "Encoders",
 	"module_loading": "Loading the module…",
 	"module_load_failed": "This module can't be loaded.",
+	"module_untested": "This module was never tested with this version of Streamline, and it can't be loaded.",
 	"module_crashed": "This module crashed and has stopped.",
 	"module_hung": "This module stopped responding, so it was stopped.",
 	"module_changed": "The file of this module isn't the one that was installed, so the module wasn't started.",
@@ -82,12 +83,32 @@
 	"module_off_confirm": "Turn off",
 	"module_off_cancel": "Cancel",
 	"window_title": "{name}: {title}",
+	"test_settings_switch": "A switch",
+	"test_settings_number": "A number",
+	"test_settings_unit": "seconds",
+	"test_settings_choice": "A choice",
+	"test_settings_choice_first": "The first",
+	"test_settings_choice_second": "The second",
+	"test_settings_text": "A text",
+	"test_settings_text_default": "Hello",
 	"window_settings": "Settings",
 	"window_settings_own_value": "This window has its own value",
 	"window_settings_reset": "Reset to default: {setting}",
 	"window_settings_make_default": "Make this the default",
 	"window_settings_use_for_all": "Use for all windows",
 	"window_settings_save_failed": "Couldn't save the setting. Try again.",
+	"window_settings_number_grouped": "Type the number without a thousands sign: 1000, not 1,000.",
+	"window_settings_number_invalid": "Enter a number from {minimum} to {maximum}, in steps of {step}.",
+	"window_settings_text_too_long": [
+		{
+			"declarations": ["input maximum", "local maximumPlural = maximum: plural"],
+			"selectors": ["maximumPlural"],
+			"match": {
+				"maximumPlural=one": "Use at most {maximum} character.",
+				"maximumPlural=*": "Use at most {maximum} characters."
+			}
+		}
+	],
 	"window_toast_hide": "Hide",
 	"window_problems_show": [
 		{

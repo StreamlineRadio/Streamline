@@ -18,8 +18,8 @@ use semver::Version;
 
 pub use interface::{Access, InterfaceId, InvalidInterfaceId};
 pub use manifest::{
-    Kind, MAX_MANIFEST_BYTES, Manifest, ManifestError, Requirement, Setting, SettingType, Size,
-    WindowUi,
+    Choice, Kind, MAX_MANIFEST_BYTES, Manifest, ManifestError, Requirement, Setting, SettingKind,
+    Size, WindowUi,
 };
 pub use module_id::{InvalidModuleId, ModuleId, is_windows_device};
 pub use schema::{Field, FieldType, InterfaceSchema};

@@ -1000,6 +1000,8 @@ export type ModuleState_Deserialize = {
 	 *  opened for an earlier run is not for this one.
 	 */
 	run?: number | null,
+	/**  Only of a module that is not installed: its name by language, when it was ever read here. */
+	name?: { [key in string]: string } | null,
 };
 
 /**  How a module does in its window. */
@@ -1015,6 +1017,8 @@ export type ModuleState_Serialize = {
 	 *  opened for an earlier run is not for this one.
 	 */
 	run: number | null,
+	/**  Only of a module that is not installed: its name by language, when it was ever read here. */
+	name: { [key in string]: string } | null,
 };
 
 export type ModuleStatus = 
@@ -1220,7 +1224,12 @@ export type StopReason = "crashed" |
 /**  The package is not the one that was installed. */
 "changed" | 
 /**  The package is gone or damaged, or this version of the app can't run it. */
-"failed" | "notInstalled";
+"failed" | 
+/**
+ *  This version of the app can't run it, and its `hostApi` goes on to this host API without
+ *  its maker having been able to try it.
+ */
+"untested" | "notInstalled";
 
 export type StoreEntry = {
 	instance: string,

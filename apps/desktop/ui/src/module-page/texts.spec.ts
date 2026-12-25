@@ -113,6 +113,16 @@ describe('the texts of a module', () => {
 		expect([text('play'), text('about')]).toEqual(['Play', 'Over']);
 	});
 
+	// Some tools for translators write a text that has no translation yet like this.
+	it('are missing when they are empty', async () => {
+		files.en = file({ play: 'Play', stop: '' });
+		files.nl = file({ play: '', stop: '', about: '' });
+
+		const { text } = await textsIn('nl');
+
+		expect([text('play'), text('stop'), text('about')]).toEqual(['Play', 'stop', 'about']);
+	});
+
 	it('are in the other language when the English ones are broken or missing', async () => {
 		files.en = 'broken';
 		const { text } = await textsIn('nl');

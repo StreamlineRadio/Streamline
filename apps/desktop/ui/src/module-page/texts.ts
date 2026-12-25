@@ -44,7 +44,10 @@ export async function loadTexts(
 	};
 }
 
-/** The texts in a file, by their key. Anything else in it is left out, so that is as good as missing. */
+/**
+ * The texts in a file, by their key. Anything else in it is left out, so that is as good as missing.
+ * So is an empty text: some tools for translators write that for one that has no translation yet.
+ */
 async function readFile(url: string): Promise<Map<string, string>> {
 	const response = await fetch(url);
 	if (!response.ok) throw new Error(`it doesn't load (${response.status})`);
@@ -54,5 +57,5 @@ async function readFile(url: string): Promise<Map<string, string>> {
 	if (typeof messages !== 'object' || messages === null || Array.isArray(messages)) {
 		throw new Error('it has no object with a text for each key');
 	}
-	return new Map(Object.entries(messages).filter(([, text]) => typeof text === 'string'));
+	return new Map(Object.entries(messages).filter(([, text]) => typeof text === 'string' && text));
 }

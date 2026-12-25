@@ -86,7 +86,7 @@ line.textContent = hostApi.text('added', { count: 3, folder: 'Intro' });
 
 `text(key, values)` gives the text in the language of Streamline. A `{name}` in it becomes the value with that name. A `{name}` without a value stays as it is.
 
-You need `en.json`. The other languages are optional. The name of a file is the language as it is in [the manifest](./manifest.md), such as `nl` or `pt-BR`. Streamline itself is in English and Dutch now, so it only uses `en.json` and `nl.json`. When you have no file for exactly the language of Streamline, your module is in English. So `nl-BE.json` is not used for `nl`. A text that is missing in a language is in English too, and when `en.json` doesn't have it either you get the key.
+You need `en.json`. The other languages are optional. The name of a file is the language as it is in [the manifest](./manifest.md), such as `nl` or `pt-BR`. Streamline itself is in English and Dutch now, so it only uses `en.json` and `nl.json`. When you have no file for exactly the language of Streamline, your module is in English. So `nl-BE.json` is not used for `nl`. A text that is missing in a language is in English too, and when `en.json` doesn't have it either you get the key. An empty text (`"play": ""`) counts as missing.
 
 A file that is broken, or larger than 1 MiB, counts as missing. Your module still loads, and the console says what is wrong with the file. What isn't a text in a file is skipped.
 

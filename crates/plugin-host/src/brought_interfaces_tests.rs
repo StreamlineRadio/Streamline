@@ -18,7 +18,7 @@ use tokio::time::timeout;
 use crate::test_package::{package, stored_file};
 use crate::{
     Bundled, CommandError, InstalledPackage, LifecycleParts, MODULE_INTERFACE, ModuleLifecycle,
-    ModuleUis, Modules, Package, UnpackCache,
+    ModuleUis, ModuleWindow, Modules, Package, UnpackCache,
 };
 
 const PLAYLIST: &str = "com.alice:playlist@1";
@@ -88,13 +88,25 @@ impl Rig {
         descriptions: &[&str],
         logic: &[u8],
     ) -> InstalledPackage {
+        self.package_of("headless", id, contract, descriptions, logic)
+    }
+
+    fn package_of(
+        &self,
+        kind: &str,
+        id: &str,
+        contract: &str,
+        descriptions: &[&str],
+        logic: &[u8],
+    ) -> InstalledPackage {
         let manifest = format!(
             "id = \"{id}\"\nname = \"Test\"\nversion = \"1.0.0\"\nauthor = \"Test\"\n\
-             hostApi = \"^1.0.0\"\nkind = \"headless\"\n{contract}"
+             hostApi = \"^1.0.0\"\nkind = \"{kind}\"\n{contract}"
         );
         let mut files = vec![
             stored_file("manifest.toml", manifest),
             stored_file("logic.wasm", logic),
+            stored_file("ui/index.js", ""),
         ];
         files.extend(
             descriptions
@@ -451,6 +463,83 @@ fn of_two_plugins_with_another_idea_of_an_interface_the_first_one_runs() {
     rig.lifecycle.set_enabled(ALICES_SETLIST, true).unwrap();
     rig.until(ALICES_PLAYLIST, "interfaceClash");
     rig.until(ALICES_SETLIST, "running");
+}
+
+/// Without that it would run until the first one is there, and lose what it did.
+#[test]
+fn a_plugin_waits_for_an_earlier_one_of_its_maker_that_may_clash_with_it() {
+    let rig = Rig::new();
+    let other = changed("is-locked: bool", "is-locked: string");
+    let window = "[ui]\ndefaultSize = { width = 480, height = 320 }";
+    let contract = format!("implements = [\"{PLAYLIST}\", \"{RAW}\"]\n{window}");
+    let playlist = rig.package_of(
+        "window",
+        ALICES_PLAYLIST,
+        &contract,
+        &[&other, RAW_WIT],
+        PLAYLIST_WASM,
+    );
+    rig.lifecycle
+        .installed([rig.playlist(ALICES_SETLIST, PLAYLIST_WIT)]);
+    rig.lifecycle.set_enabled(ALICES_SETLIST, false).unwrap();
+    rig.lifecycle.installed([playlist, rig.wall()]);
+    // So the playlist is loaded, and has no window yet.
+    rig.until(BOBS_WALL, "running");
+    let window = |id: &str, module_id: &str| ModuleWindow {
+        id: id.to_owned(),
+        module_id: module_id.to_owned(),
+    };
+
+    let hung = rig.lifecycle.reader.hang();
+    rig.lifecycle.set_enabled(ALICES_SETLIST, true).unwrap();
+    rig.lifecycle
+        .follow(|| vec![window("playlist-1", ALICES_PLAYLIST)]);
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        assert_eq!(rig.state("playlist-1").unwrap()["status"], "starting");
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(hung);
+    rig.until("playlist-1", "interfaceClash");
+    rig.until(ALICES_SETLIST, "running");
+}
+
+/// What it says doesn't change for a moment with each other plugin that is loaded.
+#[test]
+fn a_plugin_that_is_stopped_stays_so_while_another_one_is_loaded() {
+    let rig = Rig::new();
+    rig.lifecycle.installed([rig.wall()]);
+    rig.until(BOBS_WALL, "interfaceMissing");
+
+    let hung = rig.lifecycle.reader.hang();
+    rig.lifecycle
+        .installed([rig.playlist(ALICES_PLAYLIST, PLAYLIST_WIT)]);
+
+    rig.until(BOBS_WALL, "interfaceMissing");
+    assert_eq!(rig.about(BOBS_WALL), [json!(PLAYLIST), Value::Null]);
+    drop(hung);
+    rig.until(BOBS_WALL, "running");
+}
+
+#[test]
+fn a_plugin_that_cannot_run_keeps_no_other_from_running() {
+    let rig = Rig::new();
+    let other = changed("is-locked: bool", "is-locked: string");
+    let contract = format!(
+        "implements = [\"{PLAYLIST}\", \"{RAW}\"]\n\
+         requires = [{{ interface = \"com.bob:nowhere@1\", access = \"read\" }}]"
+    );
+    let descriptions = [PLAYLIST_WIT, RAW_WIT];
+    let setlist = rig.package(ALICES_SETLIST, &contract, &descriptions, PLAYLIST_WASM);
+
+    rig.lifecycle
+        .installed([setlist, rig.playlist(ALICES_PLAYLIST, &other)]);
+
+    rig.until(ALICES_SETLIST, "interfaceMissing");
+    rig.until(ALICES_PLAYLIST, "running");
+    rig.publish(ALICES_PLAYLIST, "isLocked", "\"by Alice\"")
+        .unwrap();
 }
 
 /// The second one is the newcomer, also when it replaces an older package.

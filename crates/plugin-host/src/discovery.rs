@@ -232,10 +232,9 @@ fn judge(
                 let relation = relation(&manifest, installed);
                 // Going back to an older version is the choice of the user.
                 if !matches!(relation, Relation::Older { .. }) {
-                    check_update(
-                        &installed_descriptions(&manifest.id, installed),
-                        &descriptions,
-                    )?;
+                    check_brought(&descriptions, || {
+                        installed_descriptions(&manifest.id, installed)
+                    })?;
                 }
                 Ok(Offer {
                     manifest,
@@ -247,6 +246,17 @@ fn judge(
         candidates.push(Candidate { path, outcome });
     }
     Some(candidates)
+}
+
+/// `installed` reads a whole package, which can be 200 MB, so only when there is something to compare.
+fn check_brought(
+    new: &[Arc<Description>],
+    installed: impl FnOnce() -> Vec<Arc<Description>>,
+) -> Result<(), BrokenInterface> {
+    if new.is_empty() {
+        return Ok(());
+    }
+    check_update(&installed(), new)
 }
 
 /// The interfaces that the installed version of a module brings. None when its package is gone or is
@@ -683,6 +693,30 @@ kind = "headless"
         ])
     }
 
+    /// The files of others are still there when the parser of one gives up.
+    #[test]
+    fn a_description_that_stops_the_parser_leaves_the_other_packages_alone() {
+        let folders = Folders::new();
+        let manifest = headless_manifest("com.alice.songs", "1.0.0");
+        let bad = package(&[
+            file("manifest.toml", &manifest),
+            file("logic.wasm", "the logic"),
+            file(
+                "interfaces/songs.wit",
+                "package streamline:host@1.0.0; interface types { type a = u8; }",
+            ),
+        ]);
+        folders.drop_in("a-good.slplugin", headless("com.alice.logger", "1.0.0"));
+        folders.drop_in("b-bad.slplugin", bad);
+        folders.drop_in("c-good.slplugin", headless("com.bob.logger", "1.0.0"));
+
+        let found = folders.discover(Vec::new());
+
+        offer(&found.candidates[0]);
+        refusal(&found.candidates[1]);
+        offer(&found.candidates[2]);
+    }
+
     /// Puts it with the installed plugins, as version 1.1.0.
     fn install_songs(folders: &Folders, package: &[u8]) -> Plugin {
         fs::write(folders.plugins.join("com.alice.songs.slplugin"), package).unwrap();
@@ -730,6 +764,11 @@ kind = "headless"
             let found = folders.discover(vec![row.clone()]);
             offer(&found.candidates[0]);
         }
+    }
+
+    #[test]
+    fn an_update_that_brings_no_interface_leaves_the_installed_package_unread() {
+        check_brought(&[], || panic!("it was read")).unwrap();
     }
 
     #[test]

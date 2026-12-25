@@ -193,7 +193,7 @@ pub struct ModuleLifecycle {
     parts: LifecycleParts,
     /// Starts with the first plugin, so an app without any has no threads for them.
     runtime: OnceLock<ModuleRuntime>,
-    reader: PackageReader,
+    pub(crate) reader: PackageReader,
     start_limit: Duration,
     host_api: Version,
     /// Held while a switch goes to the database, so the last one there is also the last one here.
@@ -568,28 +568,39 @@ impl ModuleLifecycle {
 
     /// Finds out which plugins can run together, and which interfaces that gives the modules.
     fn update_offers(&self, state: &mut State) {
-        let plugins: Vec<LoadedPlugin<'_>> = state
-            .order
-            .iter()
-            .filter_map(|module_id| match state.loads.get(module_id)? {
-                Load::Ready(loaded) => Some(LoadedPlugin {
-                    module_id,
+        let mut plugins = Vec::new();
+        // Only plugins of one maker can bring the same interface.
+        let mut busy_makers = HashSet::new();
+        for package in state.order.iter().filter_map(|it| state.package(it)) {
+            match state.loads.get(package.id.as_str()) {
+                Some(Load::Ready(loaded)) => plugins.push(LoadedPlugin {
+                    module_id: package.id.as_str(),
                     brings: &loaded.brings,
                     requires: &loaded.requires,
+                    waits_for_earlier: !loaded.brings.is_empty()
+                        && busy_makers.contains(package.id.maker()),
                 }),
-                _ => None,
-            })
-            .collect();
-        let is_busy = |load| matches!(load, &Load::Busy(_));
+                Some(Load::Busy(_)) => {
+                    busy_makers.insert(package.id.maker());
+                }
+                Some(Load::Failed(_)) | None => {}
+            }
+        }
         let offers = Offers::settle(
             &plugins,
             // One with the name of the app that it doesn't have isn't waited for: no plugin can
             // bring that, and the module runs without it.
             |interface| interface.is_of_the_app() || self.parts.modules.app_has(interface),
-            !state.loads.values().any(is_busy),
+            busy_makers.is_empty(),
         );
-        for (module_id, obstacle) in &offers.obstacles {
-            if state.obstacles.get(module_id) != Some(obstacle) {
+        let mut obstacles = offers.obstacles;
+        for (module_id, obstacle) in &mut obstacles {
+            let before = state.obstacles.get(module_id);
+            // It stays stopped while it is undecided, so what its window says stays too.
+            if let (Some(before), Obstacle::Undecided) = (before, &*obstacle) {
+                *obstacle = before.clone();
+            }
+            if before != Some(obstacle) {
                 match obstacle {
                     Obstacle::Clash {
                         interface,
@@ -608,11 +619,12 @@ impl ModuleLifecycle {
         self.parts
             .modules
             .set_described(offers.interfaces.into_values());
-        state.obstacles = offers.obstacles;
+        state.obstacles = obstacles;
     }
 
     fn unload(&self, state: &mut State, module_id: &str) {
         state.loads.remove(module_id);
+        state.obstacles.remove(module_id);
         if let Ok(module_id) = module_id.parse() {
             self.parts.uis.revoke(&module_id);
         }

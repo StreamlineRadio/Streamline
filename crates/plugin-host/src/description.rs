@@ -9,20 +9,26 @@
 //! and how deep they are in each other while they are read.
 
 use std::fmt::Display;
+use std::mem;
 use std::sync::Arc;
 
 use serde_json::Value;
 use streamline_plugin_api::{
     FieldType, HOST_WIT, InterfaceId, InterfaceSchema, InvalidInterfaceId, ModuleId,
 };
-use wit_parser::{Interface, PackageName, Resolve, UnresolvedPackageGroup};
+use wit_parser::{Interface, PackageName, Resolve, UnresolvedPackage, UnresolvedPackageGroup};
 
 use crate::commands::gives_call_error;
 use crate::one_line::one_line;
 use crate::payload::{Names, PayloadError, Shape, Signature, TypeReader};
 
-/// The most that one file may hold.
-pub(crate) const MAX_DESCRIPTION_BYTES: usize = 64 * 1024;
+/// The most that one file may hold. The time that the parser needs for the parameters of a function
+/// grows with the square of this: with 64 KiB it is 17 seconds in a debug build.
+pub(crate) const MAX_DESCRIPTION_BYTES: usize = 16 * 1024;
+
+/// The most interfaces in one file, together with those that it uses from others. The three that
+/// count, and a few for their types.
+const MAX_INTERFACES: usize = 16;
 
 /// An interface that came with a plugin.
 #[derive(Debug)]
@@ -43,23 +49,46 @@ impl Description {
         module: &ModuleId,
         types: &mut TypeReader,
     ) -> Result<Self, String> {
+        Self::read_with(HOST_WIT, file, text, module, types)
+    }
+
+    fn read_with(
+        host_wit: &str,
+        file: &str,
+        text: &str,
+        module: &ModuleId,
+        types: &mut TypeReader,
+    ) -> Result<Self, String> {
         let refused = |problem: &dyn Display| one_line(format_args!("{file}: {problem}"));
         let mut wit = Resolve::default();
-        wit.push_source("host.wit", HOST_WIT)
+        let host = wit
+            .push_source("host.wit", host_wit)
             .expect("the WIT of the host is right");
-        let group = UnresolvedPackageGroup::parse(file, text).map_err(|(source, err)| {
+        let mut group = UnresolvedPackageGroup::parse(file, text).map_err(|(source, err)| {
             let place = source.render_location(err.kind().span());
             one_line(format_args!("{place}: {err}"))
         })?;
         if !group.nested.is_empty() {
             return Err(refused(&"it has a package inside its package"));
         }
+        // The parser goes through a world by calling itself for each interface that it needs, and
+        // copies all of it for each world that includes it.
+        if group.main.worlds.len() > 0 {
+            return Err(refused(&"it has a world, and only interfaces belong in it"));
+        }
+        if group.main.interfaces.len() > MAX_INTERFACES {
+            return Err(refused(&format_args!(
+                "it can have and use {MAX_INTERFACES} interfaces at most"
+            )));
+        }
+        // The parser panics at the name of a package that it already has.
+        let interface = interface_of(&group.main.name, module).map_err(|err| refused(&err))?;
+        take_this_host(&mut group.main, &wit.packages[host].name).map_err(|err| refused(&err))?;
         let package = wit.push_group(group).map_err(|err| {
             let place = wit.source_map.render_location(err.kind().span());
             one_line(format_args!("{place}: {err}"))
         })?;
         let package = &wit.packages[package];
-        let interface = interface_of(&package.name, module).map_err(|err| refused(&err))?;
         let part = |name| Some(&wit.interfaces[*package.interfaces.get(name)?]);
         let mut description = Description {
             interface,
@@ -253,6 +282,33 @@ fn check_kept<T: PartialEq>(kind: &str, old: &Names<T>, new: &Names<T>) -> Resul
     Ok(())
 }
 
+/// The parser only finds a package by its exact version, and a description names the one of its
+/// maker. Within a major version the host API only grows, so this one is right for it too.
+fn take_this_host(package: &mut UnresolvedPackage, host: &PackageName) -> Result<(), String> {
+    let count = package.foreign_deps.len();
+    package.foreign_deps = mem::take(&mut package.foreign_deps)
+        .into_iter()
+        .map(|(mut name, items)| {
+            let is_host = name.namespace == host.namespace && name.name == host.name;
+            if is_host
+                && let (Some(theirs), Some(ours)) = (&name.version, &host.version)
+                && theirs.major == ours.major
+                && theirs <= ours
+            {
+                name.version = Some(ours.clone());
+            }
+            (name, items)
+        })
+        .collect();
+    if package.foreign_deps.len() < count {
+        return Err(format!(
+            "it uses two versions of {}:{}",
+            host.namespace, host.name
+        ));
+    }
+    Ok(())
+}
+
 /// The interface that the package of a WIT file is, when the module may bring it. All that a package
 /// can show today is its id, so that is what the name of the interface has to begin with.
 fn interface_of(package: &PackageName, module: &ModuleId) -> Result<InterfaceId, String> {
@@ -285,6 +341,7 @@ fn interface_of(package: &PackageName, module: &ModuleId) -> Result<InterfaceId,
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use serde_json::json;
@@ -319,12 +376,41 @@ pub(crate) mod tests {
     }
 
     fn read_of(module: &str, text: &str) -> Result<Description, String> {
+        read_with(HOST_WIT, module, text)
+    }
+
+    /// On the smallest stack that a package is ever read on. The whole app stops when that is full.
+    fn read_with(host_wit: &str, module: &str, text: &str) -> Result<Description, String> {
         let module = module.parse().unwrap();
-        let started = Instant::now();
-        let description =
-            Description::read("interfaces/it.wit", text, &module, &mut TypeReader::new());
-        assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
-        description
+        thread::scope(|scope| {
+            let read = || {
+                let started = Instant::now();
+                let types = &mut TypeReader::new();
+                let description =
+                    Description::read_with(host_wit, "interfaces/it.wit", text, &module, types);
+                assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
+                description
+            };
+            thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn_scoped(scope, read)
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    }
+
+    /// As many of these as fit in a file, with `end` after the last one.
+    fn full(start: &str, item: impl Fn(usize) -> String, end: impl Fn(usize) -> String) -> String {
+        let mut text = format!("package com-alice:it@1.0.0; {start}");
+        for index in 0.. {
+            let next = item(index);
+            if text.len() + next.len() + end(index).len() > MAX_DESCRIPTION_BYTES {
+                return text + &end(index);
+            }
+            text += &next;
+        }
+        unreachable!()
     }
 
     #[track_caller]
@@ -405,6 +491,8 @@ pub(crate) mod tests {
         for package in [
             "streamline:deck@1.0.0",
             "streamline:it@1.0.0",
+            // The package that is there already.
+            "streamline:host@1.0.0",
             "com-bob:it@1.0.0",
             "com:it@1.0.0",
             "com-alice-jingles:it@1.0.0",
@@ -428,6 +516,7 @@ pub(crate) mod tests {
         for (module, package) in [
             ("streamline.soundboard", "streamline:it@1.0.0"),
             ("streamline.official.x", "streamline-official:it@1.0.0"),
+            ("streamline.soundboard", "streamline:host@1.0.0"),
         ] {
             let refusal = read_of(module, &of(package)).unwrap_err();
             assert!(refusal.contains("only the app"), "{refusal}");
@@ -607,10 +696,7 @@ pub(crate) mod tests {
             let depth = (MAX_DESCRIPTION_BYTES - 200) / open.len();
             state(&format!("record fields {{ a: {}", open.repeat(depth)))
         };
-        let chain: String = (1..=3_500)
-            .map(|level| format!("type t{level}=t{};", level - 1))
-            .collect();
-        let backwards: String = (1..=3_500)
+        let backwards: String = (1..900)
             .rev()
             .map(|level| format!("type t{level}=t{};", level - 1))
             .collect();
@@ -620,9 +706,13 @@ pub(crate) mod tests {
             unclosed("list<"),
             unclosed("tuple<"),
             unclosed("result<"),
-            state(&format!("type t0=u8;{chain} record fields {{ a: t3500 }}")),
+            full(
+                "interface state { type t0=u8;",
+                |level| format!("type t{}=t{level};", level + 1),
+                |last| format!("record fields {{ a: t{last} }} }}"),
+            ),
             state(&format!(
-                "type t0=u8;{backwards} record fields {{ a: t3500 }}"
+                "type t0=u8;{backwards} record fields {{ a: t899 }}"
             )),
         ];
 
@@ -630,6 +720,116 @@ pub(crate) mod tests {
             assert!(text.len() <= MAX_DESCRIPTION_BYTES, "{}", text.len());
             read(&text).unwrap_err();
         }
+    }
+
+    /// The parser calls itself for every interface that the exports of a world need, and it copies
+    /// what a world has to every world that includes it.
+    #[test]
+    fn a_world_is_refused() {
+        let chain = |index| {
+            let next = index + 1;
+            format!("interface i{next} {{ use i{index}.{{t{index}}}; type t{next} = u8; }}")
+        };
+        let imports: String = (0..500)
+            .map(|index| format!("import a{index}: func();"))
+            .collect();
+        for text in [
+            full("interface i0 { type t0 = u8; }", chain, |last| {
+                format!("world w {{ export i{last}; }}")
+            }),
+            full(
+                &format!("world v {{ {imports} }}"),
+                |index| format!("world w{index} {{ include v; }}"),
+                |_| String::new(),
+            ),
+            state("record fields { a: bool }") + " world w { }",
+            "package com-alice:it@1.0.0; interface state { record fields { a: bool } } \
+             world w { include a:b/c; }"
+                .to_owned(),
+        ] {
+            assert_refused(&text, "it has a world");
+        }
+    }
+
+    #[test]
+    fn a_file_has_a_few_interfaces_at_most() {
+        let with_helpers = |count: usize| {
+            let helpers = (0..count).map(|index| format!("interface i{index} {{ }}"));
+            state("record fields { a: bool }") + &helpers.collect::<String>()
+        };
+        let chain = |index| {
+            let next = index + 1;
+            format!("interface i{next} {{ use i{index}.{{t{index}}}; type t{next} = u8; }}")
+        };
+        let nothing = |_| String::new();
+
+        read(&with_helpers(15)).unwrap();
+        for text in [
+            with_helpers(16),
+            full("interface i0 { type t0 = u8; }", chain, nothing),
+            full("", |index| format!("interface i{index} {{ }}"), nothing),
+            // Those of others count too.
+            full(
+                "interface i {",
+                |index| format!("use a:b/c{index}.{{t as t{index}}};"),
+                |_| "}".to_owned(),
+            ),
+        ] {
+            assert_refused(&text, "16 interfaces at most");
+        }
+    }
+
+    /// The parser compares every parameter with all that were there before it.
+    #[test]
+    fn a_function_with_as_many_parameters_as_fit_is_read_in_time() {
+        let text = full(
+            "interface commands { it: func(",
+            |index| format!("a{index}: u8, "),
+            |_| "); }".to_owned(),
+        );
+
+        assert_refused(&text, "call-error");
+    }
+
+    /// The version in a description is the one that its maker had.
+    #[test]
+    fn a_description_for_an_older_host_api_of_the_same_major_version_is_fine() {
+        let newer_host = HOST_WIT.replace("streamline:host@1.0.0", "streamline:host@1.2.0");
+        assert_ne!(newer_host, HOST_WIT);
+        let read_for = |version: &str| {
+            let text = PLAYLIST.replace("types@1.0.0", &format!("types@{version}"));
+            read_with(&newer_host, "com.alice.jingles", &text)
+        };
+
+        for version in ["1.0.0", "1.1.0", "1.1.9", "1.2.0"] {
+            let description = read_for(version).unwrap();
+            description
+                .check_growth_from(&read(PLAYLIST).unwrap())
+                .unwrap();
+        }
+        for version in ["1.2.1", "1.3.0", "2.0.0", "0.9.0"] {
+            let refused = read_for(version).unwrap_err();
+            assert!(
+                refused.contains(&format!("streamline:host@{version}")),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_description_uses_one_version_of_the_host_api() {
+        let newer_host = HOST_WIT.replace("streamline:host@1.0.0", "streamline:host@1.2.0");
+        let text = PLAYLIST.replace(
+            "interface state {",
+            "interface more { use streamline:host/types@1.1.0.{call-error}; } interface state {",
+        );
+
+        let refused = read_with(&newer_host, "com.alice.jingles", &text).unwrap_err();
+
+        assert!(
+            refused.contains("two versions of streamline:host"),
+            "{refused}"
+        );
     }
 
     /// A few lines that stand for 30 million types.
@@ -659,44 +859,37 @@ pub(crate) mod tests {
     /// As much as fits in a file, in each way that a list can be long.
     #[test]
     fn a_large_description_is_read_or_refused_in_time() {
-        let many = |item: &dyn Fn(usize) -> String| -> String { (0..3_000).map(item).collect() };
-        let fields = many(&|index| format!("x{index}: u8, "));
-        let cases = many(&|index| format!("c{index}, "));
-        let types = many(&|index| format!("type a{index} = u8;"));
+        let end = |_| " } }".to_owned();
+        let repeated = |start: &str, item: &str| full(start, |_| item.to_owned(), end);
         let texts = [
-            state(&format!("record fields {{ {fields} }}")),
-            state(&format!("variant events {{ {cases} }}")),
-            state(&format!("{types} record fields {{ a: a2999 }}")),
-            state(&format!(
-                "record many {{ {fields} }} record fields {{ a: many, b: many, c: many }}"
-            )),
-            state(&format!(
-                "record fields {{ a: tuple<{}> }}",
-                "u8,".repeat(20_000)
-            )),
-            state(&format!("record fields {{ {}", "a".repeat(60_000))),
-            state(&format!(
-                "record fields {{ a: bool }} {}",
-                "/*".repeat(30_000)
-            )),
-            state(&format!(
-                "record fields {{ a: bool }} {}",
-                "/// a\n".repeat(10_000)
-            )),
-            format!("package {}", "a:".repeat(30_000)),
-            format!("package com-alice:it@1.0.0; {}", "world w { ".repeat(6_000)),
+            full(
+                "interface state { record fields {",
+                |index| format!("x{index}: u8, "),
+                end,
+            ),
+            full(
+                "interface state { variant events {",
+                |index| format!("c{index}, "),
+                end,
+            ),
+            full(
+                "interface state { type a0 = u8;",
+                |index| format!("type a{} = u8;", index + 1),
+                |last| format!("record fields {{ a: a{last} }} }}"),
+            ),
+            repeated("interface state { record fields { ", "/// a\n"),
+            repeated("interface state { record fields { a: tuple<", "u8,"),
+            repeated("interface state { record fields { ", "a"),
+            repeated("interface state { record fields { ", "/*"),
+            repeated("", "a:"),
+            repeated("", "interface i { "),
         ];
 
-        let accepted = texts.map(|text| {
-            assert!(text.len() <= MAX_DESCRIPTION_BYTES, "{}", text.len());
-            read(&text).is_ok()
-        });
+        let accepted = texts.map(|text| read(&text).is_ok());
 
         assert_eq!(
             accepted,
-            [
-                true, true, true, false, false, false, false, true, false, false
-            ]
+            [true, true, true, false, false, false, false, false, false]
         );
     }
 

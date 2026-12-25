@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -69,6 +70,8 @@ pub enum PackageError {
     Manifest(#[from] ManifestError),
     #[error("an interface that the package brings is refused: {0}")]
     Interface(String),
+    #[error("the app stumbled over the package, which is a mistake in the app too")]
+    Panicked,
     #[error("the package can't be unpacked: {0}")]
     Unpack(io::Error),
 }
@@ -114,6 +117,10 @@ impl Package {
     }
 
     pub(crate) fn from_bytes(bytes: Vec<u8>) -> Result<Package, PackageError> {
+        without_panic(|| Package::parse(bytes))
+    }
+
+    fn parse(bytes: Vec<u8>) -> Result<Package, PackageError> {
         let entries = read_entries(&bytes)?;
         let file = |name| {
             let found = entries.iter().find(|entry| entry.name == name);
@@ -278,6 +285,12 @@ fn read_manifest(package: &[u8], entry: &Entry) -> Result<Manifest, PackageError
     let text = str::from_utf8(&text)
         .map_err(|err| ManifestError::Invalid(format!("it is not UTF-8 text: {err}")))?;
     Ok(Manifest::parse(text)?)
+}
+
+/// The parsers of others get whatever is in a package. A mistake in one of them costs only this
+/// package, and not the scan or the start of all the others.
+fn without_panic<T>(read: impl FnOnce() -> Result<T, PackageError>) -> Result<T, PackageError> {
+    panic::catch_unwind(AssertUnwindSafe(read)).unwrap_or(Err(PackageError::Panicked))
 }
 
 fn read_descriptions(
@@ -472,6 +485,14 @@ mod tests {
     const SONGS: &str =
         "package com-alice:songs@1.0.0; interface state { record fields { all: list<string> } }";
 
+    #[test]
+    fn a_panic_while_a_package_is_read_refuses_only_that_package() {
+        let refused = without_panic(|| -> Result<(), _> { panic!("a mistake in a parser") });
+
+        assert!(matches!(refused, Err(PackageError::Panicked)));
+        assert_eq!(without_panic(|| Ok(5)).unwrap(), 5);
+    }
+
     /// The headless module of `com.alice` with these in `implements` and in `interfaces/`.
     fn package_with(implements: &str, files: &[(&str, &str)]) -> Vec<TestEntry> {
         let manifest = format!("{HEADLESS_MANIFEST}implements = [{implements}]\n");
@@ -543,8 +564,8 @@ mod tests {
             ),
             (
                 songs,
-                &[("a.wit", &format!("//{}\n{SONGS}", "a".repeat(64 << 10)))],
-                "65536 is the most it may be",
+                &[("a.wit", &format!("//{}\n{SONGS}", "a".repeat(16 << 10)))],
+                "16384 is the most it may be",
             ),
         ] {
             let problem = refusal_with(implements, files);

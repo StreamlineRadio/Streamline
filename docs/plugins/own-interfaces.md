@@ -67,6 +67,10 @@ interface state {
 - `client` is for the logic of others. It has the same functions, with the id of the instance as the first parameter. The host doesn't read it, but nobody can call you from logic without it.
 - Other interfaces, such as `types`, are only there for the types in them.
 
+The file only has interfaces. Keep the `world` that you build your logic with in another file, outside of `interfaces/`: a description with a world is refused.
+
+`streamline:host/types@1.0.0` is the host API that you built for. A later app with the same major version reads your description too. An app that is older than the version you name doesn't. Use one version of it in a file.
+
 You can leave out what you don't have, but not everything. In JSON, names are in camelCase: `played-by` is `playedBy`. Any field may be `null`, which is also what it is before you show it.
 
 ## Using one of another maker
@@ -95,7 +99,7 @@ The name of a type doesn't count, and neither does the order of commands, fields
 This rule has two uses:
 
 - An update of your plugin that breaks it is refused. The user can still go back to an older version.
-- When two of your plugins bring the same interface, one of the two descriptions has to be the other one with more in it. Both plugins run then. Otherwise the one that was installed first runs, and the window of the other one says why it doesn't. An update counts as installed last.
+- When two of your plugins bring the same interface, one of the two descriptions has to be the other one with more in it. Both plugins run then. Otherwise the one that was installed first runs, and the window of the other one says why it doesn't. An update counts as installed last. A plugin that can't run itself, because it misses an interface, is in nobody's way.
 
 A plugin can bring version 1 and version 2 at the same time.
 
@@ -108,7 +112,8 @@ The host checks the arguments and the result of every command, every value that 
 | What                                                             | At most   |
 | ---------------------------------------------------------------- | --------- |
 | Descriptions in a package                                        | 16        |
-| One description                                                  | 64 KiB    |
+| One description                                                  | 16 KiB    |
+| Interfaces in one file, with those that it uses from others      | 16        |
 | Types in each other                                              | 32 deep   |
 | Types, fields, parameters and cases in all descriptions together | 10,000    |
 | A name                                                           | 100 bytes |

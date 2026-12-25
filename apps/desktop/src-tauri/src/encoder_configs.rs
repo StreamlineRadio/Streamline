@@ -39,7 +39,8 @@ pub async fn encoder_list(
 ///
 /// This is also where a yes of the user is used: when `secret_use_for_server` held a yes to use the
 /// stored password of this encoder for the server it is saved with, the password moves to that
-/// server now. Any save that goes through uses that yes up. A save that is refused keeps it.
+/// server now. Any save that goes through uses that yes up. A save that is refused or fails keeps
+/// it. A save that turns TLS on keeps the stored password to TLS: turning it off again asks.
 #[tauri::command]
 pub async fn encoder_save(
     configs: State<'_, Arc<EncoderConfigs>>,
@@ -52,9 +53,7 @@ pub async fn encoder_save(
         let secret_ref = password_ref(&encoder.config.encoder_id);
         let server = encoder.config.server();
         configs.save(encoder)?;
-        secrets
-            .move_approved(&secret_ref, &server)
-            .map_err(failed)?;
+        secrets.move_at_save(&secret_ref, &server).map_err(failed)?;
         Ok(())
     })
     .await

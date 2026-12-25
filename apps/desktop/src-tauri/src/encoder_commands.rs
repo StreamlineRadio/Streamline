@@ -739,6 +739,34 @@ mod tests {
     }
 
     #[test]
+    fn a_save_that_could_not_move_the_password_keeps_the_yes_for_the_next_one() {
+        let host = host();
+        let webview = Webview::answering(&host, true);
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        let (other_port, _other_server) = fake_icecast("HTTP/1.1 100 Continue");
+        webview
+            .invoke("secret_use_for_server", use_for(other_port))
+            .unwrap();
+        let rename = |from: &str, to: &str| {
+            let db = streamline_db::open(&host.db_path).unwrap();
+            db.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), [])
+                .unwrap();
+        };
+        let mut encoder = serde_json::to_value(config(other_port, "/live")).unwrap();
+        encoder["name"] = json!("Main");
+        rename("secrets", "secrets_out_of_reach");
+
+        let failed = invoke(&host, "encoder_save", json!({ "encoder": encoder }));
+
+        rename("secrets_out_of_reach", "secrets");
+        assert_eq!(failed.unwrap_err()["kind"], "failed");
+        assert_eq!(stored_port(&webview), json!(host.port));
+        save_encoder(&host, json!({ "port": other_port }));
+        assert_eq!(stored_port(&webview), json!(other_port));
+    }
+
+    #[test]
     fn a_new_question_takes_the_place_of_the_yes_of_the_one_before() {
         let host = host();
         let webview = Webview::asking(&host, FakeQuestion::waiting());
@@ -1050,6 +1078,25 @@ mod tests {
         assert!(asked[0].from().tls && !asked[0].to().tls);
         assert_eq!(start(&host), Ok(json!(true)));
         assert!(host.next_head().contains(HACKME_HEADER));
+    }
+
+    #[test]
+    fn turning_tls_off_asks_also_when_the_password_was_stored_before_tls_was_on() {
+        let host = host();
+        let webview = Webview::answering(&host, false);
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        save_encoder(&host, json!({ "tls": true }));
+
+        save_encoder(&host, json!({ "tls": false }));
+        let answer = webview.invoke("secret_use_for_server", use_for(host.port));
+
+        assert_eq!(answer, Ok(json!(false)));
+        let asked = webview.dialog.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].from().tls && !asked[0].to().tls);
+        assert_eq!(start(&host), no_password());
+        assert!(host.no_source_within(Duration::from_millis(200)));
     }
 
     #[test]

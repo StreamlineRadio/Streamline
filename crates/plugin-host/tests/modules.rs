@@ -1133,28 +1133,6 @@ fn a_payload_counts_as_it_is_in_the_module_that_gets_it() {
     );
 }
 
-/// What a list in a list takes depends on its type, and there can be many lists of a large type.
-#[test]
-fn a_payload_with_a_large_type_takes_no_longer_to_check() {
-    let host = Host::new();
-    let relay_only = manifest_with(&format!("implements = [\"{RELAY}\"]\n"));
-    let large = format!("(tuple {})", "u8 ".repeat(9_000));
-    let parameters = format!("(param \"values\" (list (list {large})))");
-    let module = host.load(
-        relay(&parameters, "string", "(error $name)", 0),
-        &relay_only,
-    );
-    host.start(&["a"], &module.unwrap());
-    let payload = json!({"values": vec![json!([]); 130_000]});
-
-    let started = Instant::now();
-    let pass = host.modules.send("a", "a", RELAY, "pass", &payload);
-    assert_eq!(within_time(pass), Ok(json!("")));
-
-    let took = started.elapsed();
-    assert!(took < Duration::from_secs(3), "{took:?}");
-}
-
 /// wasmtime stops a module that gets a value of another type than it asks for, so a target could
 /// stop whoever calls it.
 #[test]

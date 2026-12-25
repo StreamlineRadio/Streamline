@@ -257,6 +257,15 @@ export class Session {
 		});
 	}
 
+	/** A PNG of the element, as the page paints it. */
+	async screenshot(selector: string): Promise<Buffer> {
+		const png = await send<string>(
+			'GET',
+			`${this.#url}/element/${await this.#find(selector)}/screenshot`
+		);
+		return Buffer.from(png, 'base64');
+	}
+
 	executeScript<T>(script: string, ...args: unknown[]): Promise<T> {
 		return send('POST', `${this.#url}/execute/sync`, { script, args });
 	}

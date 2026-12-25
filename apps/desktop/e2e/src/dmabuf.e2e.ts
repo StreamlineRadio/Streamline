@@ -11,7 +11,8 @@ const SHELL_TIMEOUT_MS = 30_000;
 const STORE_TIMEOUT_MS = 10_000;
 const BAR = '[role="menubar"]';
 const SETTINGS_TITLE = '[data-testid="menu-settings"]';
-const DMABUF_ITEM = '[data-testid="menu-settings-dmabuf-renderer"]';
+const GRAPHICS_ITEM = '[data-testid="menu-settings-graphics"]';
+const DMABUF_ITEM = '[data-testid="menu-settings-graphics-dmabuf-renderer"]';
 const NULL_AUDIO = { STREAMLINE_AUDIO_BACKEND: 'null' };
 
 /** The `WEBKIT_DISABLE_DMABUF_RENDERER` entry of every web process of the app: none, or its value. */
@@ -63,6 +64,7 @@ describe('the DMABUF renderer of the web view', { skip: process.platform !== 'li
 			await waitForMenuBar(first);
 			assert.deepEqual(await variableOfWebProcesses(first), ['1']);
 			await first.ui.click(SETTINGS_TITLE);
+			await first.ui.click(GRAPHICS_ITEM);
 			await first.ui.click(DMABUF_ITEM);
 			await first.inspect.call('wait_for', {
 				instance: 'host',
@@ -85,6 +87,7 @@ describe('the DMABUF renderer of the web view', { skip: process.platform !== 'li
 			assert.deepEqual(await variableOfWebProcesses(second), [undefined]);
 			await waitForMenuBar(second);
 			await second.ui.click(SETTINGS_TITLE);
+			await second.ui.click(GRAPHICS_ITEM);
 			assert.equal(
 				await second.ui.executeScript<string>(
 					`return document.querySelector(arguments[0]).getAttribute('aria-checked');`,

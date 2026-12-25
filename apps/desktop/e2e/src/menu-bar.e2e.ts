@@ -12,6 +12,7 @@ const LINUX_ONLY = { skip: process.platform !== 'linux' };
 const KEYS = {
 	left: '\uE012',
 	right: '\uE014',
+	up: '\uE013',
 	down: '\uE015',
 	end: '\uE010',
 	enter: '\uE007',
@@ -26,7 +27,8 @@ const TITLE = {
 	help: '[data-testid="menu-help"]'
 };
 const SNAP_ITEM = '[data-testid="menu-view-snap-windows"]';
-const DMABUF_ITEM = '[data-testid="menu-settings-dmabuf-renderer"]';
+const GRAPHICS_ITEM = '[data-testid="menu-settings-graphics"]';
+const DMABUF_ITEM = '[data-testid="menu-settings-graphics-dmabuf-renderer"]';
 const AUDIO_HOST_ITEM = '[data-testid="menu-settings-audio-host"]';
 const LOGO = '[data-testid="background-logo"]';
 
@@ -63,15 +65,25 @@ describe('the menu bar of the real app', () => {
 	const noMenuIsOpen = () =>
 		run<boolean>(`return document.querySelector(arguments[0]) === null;`, MENU);
 
+	const submenuIsOpen = () =>
+		run<boolean>(`return document.querySelector('[data-level="sub"]') !== null;`);
+
+	const centre = (selector: string) =>
+		run<{ x: number; y: number }>(
+			`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
+			return { x: x + width / 2, y: y + height / 2 };`,
+			selector
+		);
+
 	const hasFocus = (selector: string) =>
 		run<boolean>(
 			`return document.activeElement === document.querySelector(arguments[0]);`,
 			selector
 		);
 
-	/** On Linux the DMABUF renderer item comes first in Settings, and Audio host after it. */
+	/** On Linux Graphics comes first in Settings, and Audio host after it. */
 	const moveToAudioHost = async () => {
-		await waitUntil('the DMABUF renderer item to have the focus', () => hasFocus(DMABUF_ITEM));
+		await waitUntil('Graphics to have the focus', () => hasFocus(GRAPHICS_ITEM));
 		await app.ui.typeInFocused(KEYS.down);
 		await waitUntil('Audio host to have the focus', () => hasFocus(AUDIO_HOST_ITEM));
 	};
@@ -222,16 +234,6 @@ describe('the menu bar of the real app', () => {
 			await waitUntil('the menus to close', noMenuIsOpen);
 		};
 
-		const submenuIsOpen = () =>
-			run<boolean>(`return document.querySelector('[data-level="sub"]') !== null;`);
-
-		const centre = (selector: string) =>
-			run<{ x: number; y: number }>(
-				`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
-				return { x: x + width / 2, y: y + height / 2 };`,
-				selector
-			);
-
 		it('opens with Right beside its entry, with the hosts as a radio group and the stored one marked', async () => {
 			await openSettings();
 
@@ -341,20 +343,30 @@ describe('the menu bar of the real app', () => {
 		});
 	});
 
-	describe('the DMABUF renderer item of Settings', LINUX_ONLY, () => {
+	describe('the Graphics submenu of Settings', LINUX_ONLY, () => {
+		const GRAPHICS = GRAPHICS_ITEM;
 		const AUDIO_HOST = AUDIO_HOST_ITEM;
 		const DMABUF = DMABUF_ITEM;
-		const HINT = '[data-testid="menu-settings-dmabuf-renderer-hint"]';
+		const HINT = '[data-testid="menu-settings-graphics-dmabuf-renderer-hint"]';
+		const ALSA = '[data-testid="menu-settings-audio-host-alsa"]';
 
 		const openSettings = async () => {
 			await app.ui.click(TITLE.settings);
 			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
+			await waitUntil('Graphics to have the focus', () => hasFocus(GRAPHICS));
+		};
+
+		const openGraphics = async () => {
+			await openSettings();
+			await app.ui.typeInFocused(KEYS.right);
+			await waitUntil('the Graphics submenu', () => menuIsOpen('Graphics'));
 			await waitUntil('the item to have the focus', () => hasFocus(DMABUF));
 		};
 
 		const closeEverything = async () => {
 			await app.ui.typeInFocused(KEYS.escape);
-			await waitUntil('the menu to close', noMenuIsOpen);
+			await app.ui.typeInFocused(KEYS.escape);
+			await waitUntil('the menus to close', noMenuIsOpen);
 		};
 
 		const dmabufSetting = (equals: boolean) =>
@@ -366,8 +378,16 @@ describe('the menu bar of the real app', () => {
 				timeoutMs: STORE_TIMEOUT_MS
 			});
 
-		it('is a check item above Audio host, off, with a note under it that it needs a restart', async () => {
+		it('opens beside its entry above Audio host, with a check item that is off and a note under it that it needs a restart', async () => {
 			await openSettings();
+			assert.equal(
+				await run<boolean>(`return document.querySelector(arguments[0]) === null;`, DMABUF),
+				true,
+				'the item is in the Settings menu itself'
+			);
+
+			await app.ui.typeInFocused(KEYS.right);
+			await waitUntil('the Graphics submenu', () => menuIsOpen('Graphics'));
 
 			const facts = await run<{ role: string; checked: string; hint: string }>(
 				`const item = document.querySelector(arguments[0]);
@@ -384,13 +404,24 @@ describe('the menu bar of the real app', () => {
 				checked: 'false',
 				hint: 'Uses more memory and can show blank windows on some graphics drivers. Takes effect after you restart Streamline.'
 			});
-			const [audioHost, dmabuf, hint] = await places(AUDIO_HOST, DMABUF, HINT);
+			const [graphics, audioHost, submenu, dmabuf, hint] = await places(
+				GRAPHICS,
+				AUDIO_HOST,
+				'[data-level="sub"]',
+				DMABUF,
+				HINT
+			);
+			assert.ok(audioHost[1] >= graphics[1] + graphics[3], 'Audio host is under Graphics');
+			assert.ok(
+				submenu[0] >= graphics[0] + graphics[2] - 2,
+				'the submenu is on the right of its entry'
+			);
+			assert.ok(Math.abs(dmabuf[1] - graphics[1]) <= 8, 'the item is level with its entry');
 			assert.ok(hint[1] >= dmabuf[1] + dmabuf[3], 'the note is under the item');
-			assert.ok(audioHost[1] > hint[1] + hint[3], 'Audio host is under the note');
 			await closeEverything();
 		});
 
-		it('is followed by Audio host for the arrow keys, since the note under it is text only', async () => {
+		it('is followed by Audio host for the arrow keys', async () => {
 			await openSettings();
 
 			await app.ui.typeInFocused(KEYS.down);
@@ -402,6 +433,8 @@ describe('the menu bar of the real app', () => {
 			const parts = [BAR, TITLE.settings, TITLE.view, TITLE.help, 'main'];
 			const placesBefore = await places(...parts);
 			await openSettings();
+			await app.ui.click(GRAPHICS);
+			await waitUntil('the Graphics submenu', () => menuIsOpen('Graphics'));
 
 			await app.ui.click(DMABUF);
 
@@ -409,6 +442,8 @@ describe('the menu bar of the real app', () => {
 			await waitUntil('the menu to close', noMenuIsOpen);
 			assert.deepEqual(await places(...parts), placesBefore);
 			await openSettings();
+			await app.ui.click(GRAPHICS);
+			await waitUntil('the Graphics submenu', () => menuIsOpen('Graphics'));
 			assert.equal(
 				await run<string>(
 					`return document.querySelector(arguments[0]).getAttribute('aria-checked');`,
@@ -419,6 +454,57 @@ describe('the menu bar of the real app', () => {
 			await app.ui.click(DMABUF);
 			await dmabufSetting(false);
 			await waitUntil('the menu to close', noMenuIsOpen);
+		});
+
+		it('opens one submenu and then the other as the pointer moves down from Graphics to Audio host and back, and each stays open on the way into it', async () => {
+			await openSettings();
+			assert.equal(await submenuIsOpen(), false);
+
+			await app.ui.movePointer(await centre(GRAPHICS));
+			await waitUntil('the Graphics submenu', () => menuIsOpen('Graphics'));
+			await app.ui.movePointer(await centre(DMABUF));
+			assert.equal(await menuIsOpen('Graphics'), true, 'Graphics closed on the way to its item');
+
+			await app.ui.movePointer(await centre(AUDIO_HOST));
+			await waitUntil('the Audio host submenu', () => menuIsOpen('Audio host'));
+			assert.equal(await menuIsOpen('Graphics'), false, 'Graphics is still open');
+			await app.ui.movePointer(await centre(ALSA));
+			assert.equal(await menuIsOpen('Audio host'), true, 'Audio host closed on the way to ALSA');
+
+			await app.ui.movePointer(await centre(GRAPHICS));
+			await waitUntil('the Graphics submenu', () => menuIsOpen('Graphics'));
+			assert.equal(await menuIsOpen('Audio host'), false, 'Audio host is still open');
+			await closeEverything();
+		});
+
+		it('keeps the keys working when the pointer goes to the other entry while the focus is in a submenu', async () => {
+			await openGraphics();
+
+			await app.ui.movePointer(await centre(AUDIO_HOST));
+			await waitUntil('the Audio host submenu', () => menuIsOpen('Audio host'));
+			await waitUntil('Audio host to have the focus', () => hasFocus(AUDIO_HOST));
+
+			await app.ui.typeInFocused(KEYS.up);
+			await waitUntil('Graphics to have the focus', () => hasFocus(GRAPHICS));
+			await closeEverything();
+		});
+
+		it('leaves everything around it in place while one submenu opens and the other closes', async () => {
+			const parts = [BAR, TITLE.view, TITLE.help, 'main', 'main + *'];
+			const placesBefore = await places(...parts);
+
+			await openGraphics();
+			const placesWithGraphics = await places(...parts);
+			await app.ui.typeInFocused(KEYS.escape);
+			await app.ui.typeInFocused(KEYS.down);
+			await app.ui.typeInFocused(KEYS.right);
+			await waitUntil('the Audio host submenu', () => menuIsOpen('Audio host'));
+			const placesWithAudioHost = await places(...parts);
+			await closeEverything();
+
+			assert.deepEqual(placesWithGraphics, placesBefore);
+			assert.deepEqual(placesWithAudioHost, placesBefore);
+			assert.deepEqual(await places(...parts), placesBefore);
 		});
 	});
 
@@ -679,7 +765,7 @@ describe('the menu bar of the real app', () => {
 		});
 	});
 
-	describe('the submenu in a small window', LINUX_ONLY, () => {
+	describe('a submenu in a small window', LINUX_ONLY, () => {
 		before(async () => {
 			await showWindows();
 			await app.ui.resizeWindow(SMALL_WINDOW.width, SMALL_WINDOW.height);
@@ -693,23 +779,25 @@ describe('the menu bar of the real app', () => {
 			await app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height);
 		});
 
-		it('stays inside the window, with its entries within reach', async () => {
-			await app.ui.click(TITLE.settings);
-			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
-			await moveToAudioHost();
-			await app.ui.typeInFocused(KEYS.right);
-			await waitUntil('the submenu', () => menuIsOpen('Audio host'));
+		for (const name of ['Graphics', 'Audio host']) {
+			it(`of ${name} stays inside the window, with its entries within reach`, async () => {
+				await app.ui.click(TITLE.settings);
+				await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
+				if (name === 'Audio host') await moveToAudioHost();
+				else await waitUntil('Graphics to have the focus', () => hasFocus(GRAPHICS_ITEM));
+				await app.ui.typeInFocused(KEYS.right);
+				await waitUntil('the submenu', () => menuIsOpen(name));
 
-			const fit = await run<{
-				left: number;
-				right: number;
-				top: number;
-				bottom: number;
-				width: number;
-				height: number;
-				firstIsOnTop: boolean;
-			}>(
-				`const submenu = document.querySelector('[data-level="sub"]');
+				const fit = await run<{
+					left: number;
+					right: number;
+					top: number;
+					bottom: number;
+					width: number;
+					height: number;
+					firstIsOnTop: boolean;
+				}>(
+					`const submenu = document.querySelector('[data-level="sub"]');
 				const { left, right, top, bottom } = submenu.getBoundingClientRect();
 				const first = submenu.querySelector('button').getBoundingClientRect();
 				const topmost = document.elementFromPoint(first.x + first.width / 2, first.y + first.height / 2);
@@ -719,20 +807,21 @@ describe('the menu bar of the real app', () => {
 					height: window.innerHeight,
 					firstIsOnTop: topmost !== null && submenu.contains(topmost)
 				};`
-			);
-			await app.ui.typeInFocused(KEYS.escape);
-			await app.ui.typeInFocused(KEYS.escape);
+				);
+				await app.ui.typeInFocused(KEYS.escape);
+				await app.ui.typeInFocused(KEYS.escape);
 
-			assert.ok(
-				fit.left >= 0 && fit.right <= fit.width,
-				`the submenu spans ${fit.left} to ${fit.right} of ${fit.width}`
-			);
-			assert.ok(
-				fit.top >= 0 && fit.bottom <= fit.height,
-				`the submenu spans ${fit.top} to ${fit.bottom} of ${fit.height}`
-			);
-			assert.equal(fit.firstIsOnTop, true);
-		});
+				assert.ok(
+					fit.left >= 0 && fit.right <= fit.width,
+					`the submenu spans ${fit.left} to ${fit.right} of ${fit.width}`
+				);
+				assert.ok(
+					fit.top >= 0 && fit.bottom <= fit.height,
+					`the submenu spans ${fit.top} to ${fit.bottom} of ${fit.height}`
+				);
+				assert.equal(fit.firstIsOnTop, true);
+			});
+		}
 	});
 
 	describe('the logo in the background', () => {

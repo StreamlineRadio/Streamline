@@ -76,6 +76,10 @@
 		}
 	} as const;
 	const style = $derived(styles[type]);
+	// A button is taller than a line of text. Its negative margin takes the difference off, so a message
+	// of one line is as high as its text and not as high as its buttons, which left more space under
+	// the text than above it. The button stays in the middle of that one line.
+	const buttonMargin = $derived(compact ? '-mt-[1.5px] -mb-[3.5px]' : '-mb-1');
 	const selectable = $derived((type === 'error' || type === 'warning') && 'select-text');
 
 	// `cycle` re-keys the countdown ring so its CSS animation restarts from full. The ring takes no
@@ -142,9 +146,11 @@
 <div
 	class={[
 		'relative flex items-start overflow-hidden shadow-xl',
+		// The letters sit below the middle of their line, so the padding above them is smaller than the
+		// padding below, and the letters get the same space on both sides.
 		compact
-			? 'gap-2 border-b py-1 pr-1 pl-2 text-xs leading-tight'
-			: 'gap-3 rounded-lg border py-3 pr-3 pl-4 text-sm',
+			? 'gap-2 border-b pt-[3px] pr-1 pb-[5px] pl-2 text-xs leading-tight'
+			: 'gap-3 rounded-lg border pt-2.5 pr-3 pb-3.5 pl-4 text-sm',
 		style.surface
 	]}
 	role="alert"
@@ -208,7 +214,7 @@
 			aria-label={m.toast_whole_message()}
 			aria-expanded={opened}
 			aria-controls={messageId}
-			class="flex h-5 w-5 shrink-0 items-center justify-center {style.close}"
+			class="flex h-5 w-5 shrink-0 items-center justify-center {buttonMargin} {style.close}"
 		>
 			<span class={['flex', { 'rotate-180': opened }]}>
 				<FontAwesomeIcon icon={faChevronDown} />
@@ -222,6 +228,7 @@
 		class={[
 			'relative flex shrink-0 items-center justify-center',
 			compact ? 'h-5 w-5' : 'h-6 w-6',
+			buttonMargin,
 			style.close
 		]}
 	>

@@ -879,15 +879,17 @@ describe('App', () => {
 		});
 	});
 
-	describe('the DMABUF renderer item', () => {
+	describe('the DMABUF renderer item in the Graphics submenu', () => {
 		const settingsSnapshot = (state: Record<string, unknown>) => ({
 			kind: 'snapshot',
 			epoch: 1,
 			seq: 1,
 			entries: [{ instance: 'host', interface: 'streamline:settings@1', state }]
 		});
-		const openSettingsMenu = () =>
-			fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+		const openGraphicsMenu = async () => {
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Graphics' }));
+		};
 		const dmabufItem = () =>
 			screen.getByRole('menuitemcheckbox', { name: 'Share graphics memory with the GPU (DMABUF)' });
 
@@ -904,7 +906,7 @@ describe('App', () => {
 		it('is off until the host says otherwise', async () => {
 			render(App);
 
-			await openSettingsMenu();
+			await openGraphicsMenu();
 
 			expect(dmabufItem()).not.toBeChecked();
 		});
@@ -913,7 +915,7 @@ describe('App', () => {
 			render(App);
 			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
 			subscriptions[0][0].onmessage([settingsSnapshot({ 'ui.dmabufRenderer': true })]);
-			await openSettingsMenu();
+			await openGraphicsMenu();
 			await vi.waitFor(() => expect(dmabufItem()).toBeChecked());
 
 			await fireEvent.click(dmabufItem());

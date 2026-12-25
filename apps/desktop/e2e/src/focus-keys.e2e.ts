@@ -79,8 +79,10 @@ describe('the keys the app captures', () => {
 								id: 'settings-1',
 								moduleId: 'com.example.settings',
 								title: '',
-								x: 620,
-								y: 40,
+								// Not at the top right, where the messages of the app show: without a sound
+								// device, as in CI, one says so there and takes the clicks on what is under it.
+								x: 20,
+								y: 480,
 								width: 320,
 								height: 240,
 								zIndex: 1,

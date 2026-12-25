@@ -3,6 +3,7 @@
 
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -108,16 +109,29 @@ impl Host {
         let follow_at_start = Arc::clone(&self.follow_at_start);
         let host_functions = move |linker: &mut Linker<InstanceState>| {
             let mut functions = linker.instance(PEER_GATE)?;
-            functions.func_wrap("follow-at-start", move |_, ()| {
-                Ok((follow_at_start.lock().unwrap().clone(),))
-            })?;
-            functions.func_wrap_async("wait", move |_, ()| {
+            let pass_gate = move || {
                 at_gate.add_permits(1);
                 let gate = Arc::clone(&gate);
-                Box::new(async move {
+                async move {
                     gate.acquire().await?.forget();
-                    Ok(())
+                    wasmtime::Result::Ok(())
+                }
+            };
+            let pass_at_start = pass_gate.clone();
+            functions.func_wrap_async("follow-at-start", move |_, ()| {
+                let follow = follow_at_start.lock().unwrap().clone();
+                // A module that follows from its start waits at the gate before it does.
+                let passed = follow.is_some().then(&pass_at_start);
+                Box::new(async move {
+                    if let Some(passed) = passed {
+                        passed.await?;
+                    }
+                    Ok((follow,))
                 })
+            })?;
+            functions.func_wrap_async("wait", move |_, ()| {
+                let passed = pass_gate();
+                Box::new(passed)
             })
         };
         let manifest = Manifest::parse(manifest).unwrap();
@@ -405,18 +419,22 @@ fn a_live_value_never_comes_before_an_older_snapshot() {
 fn a_module_can_publish_as_soon_as_it_receives() {
     let host = Host::new();
     let module = host.peer(&[]);
+    host.start(&["other"], &module);
     *host.follow_at_start.lock().unwrap() = Some(NOTES.to_owned());
 
-    within_time(async {
-        let mut start = pin!(host.modules.start(&host.runtime, "early", &module));
-        tokio::select! {
-            biased;
-            _ = &mut start => panic!("it can't be ready at once"),
-            () = std::future::ready(()) => {}
-        }
-        thread::sleep(Duration::from_millis(300));
-        start.await.unwrap();
-    });
+    let mut start = pin!(host.modules.start(&host.runtime, "early", &module));
+    // The module waits at the gate, so it can't be done at once.
+    let waiting = &mut Context::from_waker(Waker::noop());
+    assert!(start.as_mut().poll(waiting).is_pending());
+    host.until_at_gate(1);
+    host.gate.add_permits(1);
+    // All modules run on one thread, in turn. So once another one has answered, the new one had
+    // its turn to do what it does before whoever starts it goes on. It may give the thread up
+    // halfway, so ask a few times.
+    for _ in 0..3 {
+        host.tell("other", "count", Value::Null).unwrap();
+    }
+    within_time(start).unwrap();
 
     assert_eq!(
         host.received("early", 3),

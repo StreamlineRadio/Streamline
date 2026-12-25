@@ -313,6 +313,62 @@ describe('WindowManager', () => {
 		});
 	});
 
+	describe('a window that is away', () => {
+		const setting: WindowSetting = { key: 'compact', label: 'Compact', value: false };
+
+		it('comes back in its place and its order, and the others stay as they are', async () => {
+			activeLayout(
+				instance('a', { x: 40, zIndex: 1 }),
+				instance('b', { x: 500, moduleId: 'com.alice.jingles', zIndex: 2 })
+			);
+			const { rerender } = render(WindowManager);
+			const staying = await windowTitled('Window a');
+			const styles = [staying, await windowTitled('Window b')].map((element) =>
+				element.getAttribute('style')
+			);
+
+			await rerender({ isShown: ({ moduleId }: ModuleInstance) => moduleId === 'streamline.deck' });
+			expect(screen.getAllByRole('region')).toEqual([staying]);
+			expect(staying.getAttribute('style')).toBe(styles[0]);
+			await rerender({ isShown: () => true });
+
+			expect(await windowTitled('Window a')).toBe(staying);
+			expect(staying.getAttribute('style')).toBe(styles[0]);
+			expect((await windowTitled('Window b')).getAttribute('style')).toBe(styles[1]);
+			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+
+		it('is not snapped to, only the grid is', async () => {
+			activeLayout(instance('a', { x: 100, y: 50 }), instance('b', { x: 463, y: 300 }));
+			const { rerender } = render(WindowManager);
+			const gestures = await gesturesOf('Window a');
+			gestures.onMove(57, 0, false);
+			await tick();
+			expect(await windowTitled('Window a')).toHaveStyle({ left: '163px' });
+
+			await rerender({ isShown: ({ id }: ModuleInstance) => id === 'a' });
+			gestures.onMove(0, 0, false);
+			await tick();
+
+			expect(await windowTitled('Window a')).toHaveStyle({ left: '160px' });
+		});
+
+		it('has closed its settings when it is back', async () => {
+			activeLayout(instance('a'));
+			const { rerender } = render(WindowManager, { windowSettings: () => [setting] });
+			await press(await screen.findByRole('button', { name: 'Settings' }));
+			expect(await screen.findByRole('dialog')).toBeInTheDocument();
+
+			await rerender({ isShown: () => false });
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			await rerender({ isShown: () => true });
+
+			const back = await windowTitled('Window a');
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			expect(back).not.toHaveAttribute('data-in-focus');
+		});
+	});
+
 	describe('the toasts of a module', () => {
 		/** A button per window whose module shows a warning in its window, and keeps how to close it. */
 		const closers = new Map<string, () => void>();

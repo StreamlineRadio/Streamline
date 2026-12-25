@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-module-load-again"
+description = "Enables the module_load_again command without any pre-configured scope."
+commands.allow = ["module_load_again"]
+
+[[permission]]
+identifier = "deny-module-load-again"
+description = "Denies the module_load_again command without any pre-configured scope."
+commands.deny = ["module_load_again"]

@@ -33,7 +33,9 @@
 			onClose={() => answer(current, current.cancelChoice)}
 			width="24rem"
 		>
-			<p class="text-primary-100">{translate(current.messageKey)}</p>
+			<p class={current.isWarning ? 'text-danger-300' : 'text-primary-100'}>
+				{translate(current.messageKey)}
+			</p>
 			{#snippet actions()}
 				{#each current.buttons as button (button.choice)}
 					<button

@@ -6,11 +6,14 @@ import { savedBoolean, SettingsSaves } from './window-settings';
 
 export class WindowModel {
 	windows = $state<ModuleInstance[]>([]);
+	/** The windows on screen. Those of a module that is off or hidden are away, and keep their place. */
+	shown = $derived(this.windows.filter((moduleWindow) => this.#isShown(moduleWindow)));
 	viewport = $state<Size>({ width: 0, height: 0 });
 	guides = $state<Guide[]>([]);
 	// Snapping shows the window somewhere else than the pointer took it. Following the pointer from
 	// the snapped position instead would never let the window go again.
 	#pointer?: { instanceId: string; rect: Rect };
+	#isShown: (moduleWindow: ModuleInstance) => boolean;
 	#settingsSaves = new SvelteMap<string, SettingsSaves>();
 	#singletonSaves?: SettingsSaves;
 	#defaultsSaves = new SvelteMap<string, SettingsSaves>();
@@ -30,6 +33,10 @@ export class WindowModel {
 			undefined
 		)?.id
 	);
+
+	constructor(isShown: (moduleWindow: ModuleInstance) => boolean = () => true) {
+		this.#isShown = isShown;
+	}
 
 	// The windows wait for the defaults, so none shows a standard value that then changes.
 	async load() {
@@ -188,7 +195,7 @@ export class WindowModel {
 	// A window the user can't take hold of any more is moved back inside. The others stay where they are.
 	bringIntoView() {
 		if (!this.#measured) return;
-		for (const moduleWindow of this.windows) {
+		for (const moduleWindow of this.shown) {
 			if (isReachable(moduleWindow, this.viewport)) continue;
 			Object.assign(moduleWindow, moveInside(this.rectOf(moduleWindow), this.viewport));
 			this.saveGeometry(moduleWindow.id);
@@ -258,7 +265,7 @@ export class WindowModel {
 	}
 
 	#otherRects(instanceId: string) {
-		return this.windows
+		return this.shown
 			.filter((candidate) => candidate.id !== instanceId)
 			.map((candidate) => this.rectOf(candidate));
 	}

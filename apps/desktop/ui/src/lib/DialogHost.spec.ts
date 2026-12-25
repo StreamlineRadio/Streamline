@@ -19,6 +19,7 @@ const quitDialog = (overrides: Partial<OpenDialog> = {}): OpenDialog => ({
 		{ choice: 'cancel', labelKey: 'quit_on_air_cancel' }
 	],
 	cancelChoice: 'cancel',
+	isWarning: false,
 	...overrides
 });
 
@@ -49,6 +50,14 @@ describe('DialogHost', () => {
 		render(DialogHost, { dialogs: [quitDialog()] });
 
 		expect(screen.getByText('You are on air. Quit anyway?')).toHaveClass('text-primary-100');
+	});
+
+	it('has the message of a warning in red', () => {
+		render(DialogHost, { dialogs: [quitDialog({ isWarning: true })] });
+
+		const message = screen.getByText('You are on air. Quit anyway?');
+		expect(message).toHaveClass('text-danger-300');
+		expect(message).not.toHaveClass('text-primary-100');
 	});
 
 	it('tells the host it shows the dialog, once, and again for the next one', async () => {

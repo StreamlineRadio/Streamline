@@ -1,0 +1,323 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { startApp, type RunningApp } from './app.ts';
+import { isRecord } from './dev-inspect.ts';
+import { windowShowsDialog } from './dialogs.ts';
+import { packModule } from './module-package.ts';
+import { silentWav } from './silent-wav.ts';
+import { waitUntil } from './wait.ts';
+
+const SHELL_TIMEOUT_MS = 30_000;
+const SONG_SECONDS = 60;
+const DECK = 'streamline.deck';
+const ENCODERS = 'streamline.encoders';
+const LIBRARY = 'streamline.library';
+const JINGLES = 'com.example.jingles';
+const CRASHED = 'This module crashed and has stopped.';
+
+type Place = { x: number; y: number; width: number; height: number; zIndex: string };
+
+const moduleWindow = (id: string, moduleId: string, x: number, y: number, zIndex: number) => ({
+	id,
+	moduleId,
+	title: '',
+	x,
+	y,
+	width: 420,
+	height: 240,
+	zIndex,
+	minimized: false,
+	settingsJson: '{}'
+});
+
+/** Modules that the user turns off, hides, and loads again after a crash. */
+describe('the modules in the app', () => {
+	let dataDir: string;
+	let app: RunningApp;
+
+	const run = <T>(script: string, ...args: unknown[]) => app.ui.executeScript<T>(script, ...args);
+	const rpc = <T>(command: string, args: object) => app.inspect.call<T>('rpc', { command, args });
+	const setEnabled = (moduleId: string, enabled: boolean) =>
+		rpc<boolean>('module_set_enabled', { moduleId, enabled });
+	const setHidden = (moduleId: string, hidden: boolean) =>
+		rpc('module_set_hidden', { moduleId, hidden });
+
+	/** Where each window is, by its id, and its place in the order of the windows. */
+	const places = () =>
+		run<Record<string, Place>>(
+			`return Object.fromEntries([...document.querySelectorAll('[data-window-id]')].map((section) => {
+				const { x, y, width, height } = section.getBoundingClientRect();
+				return [section.dataset.windowId, { x, y, width, height, zIndex: section.style.zIndex }];
+			}));`
+		);
+
+	const windowsAre = (what: string, ...ids: string[]) =>
+		waitUntil(what, async () => {
+			const shown = Object.keys(await places()).sort();
+			return JSON.stringify(shown) === JSON.stringify(ids.sort());
+		});
+
+	/** Takes the windows of a module away with `leave` and gets them back with `back`: nothing moves. */
+	const leavesAndComesBack = async (
+		windowId: string,
+		leave: () => Promise<unknown>,
+		back: () => Promise<unknown>
+	) => {
+		const before = await places();
+		const { [windowId]: gone, ...others } = before;
+		assert.ok(gone, `${windowId} is on screen`);
+
+		await leave();
+		await windowsAre(`${windowId} to go`, ...Object.keys(others));
+		assert.deepEqual(await places(), others);
+
+		await back();
+		await windowsAre(`${windowId} to come back`, ...Object.keys(before));
+		assert.deepEqual(await places(), before);
+	};
+
+	const deckIsPlaying = async () => {
+		const entries = await app.inspect.call<unknown[]>('store_dump');
+		return entries.some(
+			(entry) =>
+				isRecord(entry) &&
+				entry.interface === 'streamline:deck@1' &&
+				isRecord(entry.state) &&
+				entry.state.isPlaying === true
+		);
+	};
+
+	/** Asks to turn the module off, and presses `label` in the question that must come. */
+	const turnOffAndPress = async (moduleId: string, message: string, label: string) => {
+		const answered = setEnabled(moduleId, false);
+		await waitUntil('the question', () => windowShowsDialog(app.ui));
+		const question = await run<{ message: string; isRed: boolean }>(
+			`const message = document.querySelector('[role="dialog"] p');
+			return { message: message.textContent.trim(), isRed: message.classList.contains('text-danger-300') };`
+		);
+		assert.deepEqual(question, { message, isRed: true });
+		await run(
+			`[...document.querySelectorAll('[role="dialog"] button')]
+				.find((button) => button.textContent.trim() === arguments[0])
+				.click();
+			return null;`,
+			label
+		);
+		return answered;
+	};
+
+	/** What the page shows of the jingles, in a window of the app or in its own. */
+	const jingles = (scope: string) =>
+		run<{ frame: Place | null; text: string; button: boolean }>(
+			`const root = document.querySelector(arguments[0]);
+			const frame = root.querySelector('iframe:not(.invisible)');
+			const rect = frame?.getBoundingClientRect();
+			return {
+				frame: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+				text: root.querySelector('[role="status"]').textContent.trim(),
+				button: [...root.querySelectorAll('button')].some(({ textContent }) => textContent.trim() === 'Load again')
+			};`,
+			scope
+		);
+	const inApp = '[data-window-id="jingles-1"]';
+	const jinglesRun = (scope: string) =>
+		waitUntil('the jingles', async () => {
+			const shown = await jingles(scope);
+			return shown.frame && !shown.button && shown;
+		});
+	const jinglesStopped = (scope: string) =>
+		waitUntil('the jingles to say that they stopped', async () => {
+			const { frame, text, button } = await jingles(scope);
+			return !frame && button && text === CRASHED;
+		});
+	const loadAgain = (scope: string) =>
+		run(
+			`[...document.querySelector(arguments[0]).querySelectorAll('button')]
+				.find(({ textContent }) => textContent.trim() === 'Load again')
+				.click();
+			return null;`,
+			scope
+		);
+
+	const popOut = async () => {
+		const before = await app.ui.windows();
+		await app.inspect.call('pop_out_module', { instanceId: 'jingles-1', moduleId: JINGLES });
+		return waitUntil('its window', async () =>
+			(await app.ui.windows()).find((handle) => !before.includes(handle))
+		);
+	};
+
+	const start = async () => {
+		app = await startApp({
+			dataDir,
+			environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en' }
+		});
+		await waitUntil(
+			'the menu bar',
+			async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
+			SHELL_TIMEOUT_MS
+		);
+	};
+
+	before(
+		async () => {
+			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
+			await writeFile(path.join(dataDir, 'song.wav'), silentWav(SONG_SECONDS));
+			const packageFile = path.join(dataDir, 'jingles.slplugin');
+			const script = `document.querySelector('#module').textContent = 'jingles';`;
+			await writeFile(packageFile, packModule(JINGLES, { 'index.js': script }));
+			await start();
+			await app.inspect.call('load_module', { path: packageFile });
+			await rpc('layout_save', {
+				layout: {
+					id: 'e2e',
+					name: 'E2E',
+					isActive: true,
+					createdAt: 0,
+					updatedAt: 0,
+					instances: [
+						moduleWindow('deck-1', DECK, 16, 16, 1),
+						moduleWindow('encoders-1', ENCODERS, 300, 100, 2),
+						moduleWindow('library-1', LIBRARY, 450, 270, 3),
+						moduleWindow('jingles-1', JINGLES, 16, 270, 4)
+					]
+				}
+			});
+			await app.ui.reload();
+			await windowsAre('every window', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
+			await jinglesRun(inApp);
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+		await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	it('takes the windows of a module that is turned off or hidden away, and nothing moves', async () => {
+		for (const [windowId, moduleId] of [
+			['encoders-1', ENCODERS],
+			['library-1', LIBRARY],
+			['jingles-1', JINGLES],
+			['deck-1', DECK]
+		]) {
+			await leavesAndComesBack(
+				windowId,
+				async () => assert.equal(await setEnabled(moduleId, false), true),
+				() => setEnabled(moduleId, true)
+			);
+			await leavesAndComesBack(
+				windowId,
+				() => setHidden(moduleId, true),
+				() => setHidden(moduleId, false)
+			);
+		}
+		await jinglesRun(inApp);
+	});
+
+	it('asks in red before it turns off the Encoders while they are on air', async () => {
+		const message = 'You are on air. If you turn the Encoders off, the stream stops.';
+		const before = await places();
+		await app.inspect.call('set_on_air', { encoderId: 'main', onAir: true });
+
+		assert.equal(await turnOffAndPress(ENCODERS, message, 'Cancel'), false);
+		assert.deepEqual(await places(), before);
+
+		assert.equal(await turnOffAndPress(ENCODERS, message, 'Turn off'), true);
+		await windowsAre('the Encoders to go', 'deck-1', 'library-1', 'jingles-1');
+		await app.inspect.call('set_on_air', { encoderId: 'main', onAir: false });
+		await setEnabled(ENCODERS, true);
+		await windowsAre('the Encoders', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
+	});
+
+	it('asks in red before it turns off a Deck that plays, and hides it without a question', async () => {
+		const message = 'A deck is playing. If you turn the Deck off, it stops at once.';
+		const [x, y] = await run<[number, number]>(
+			`const { x, y, width, height } = document
+				.querySelector('[data-window-id="deck-1"] [data-testid="deck-duration"]')
+				.getBoundingClientRect();
+			return [x + width / 2, y + height / 2];`
+		);
+		await app.inspect.call('drop_files', {
+			paths: [path.join(dataDir, 'song.wav')],
+			at: { x, y, shift: false }
+		});
+		const play = '[data-window-id="deck-1"] button[title="Play"]:enabled';
+		await waitUntil('the Play button', () =>
+			run<boolean>('return document.querySelector(arguments[0]) !== null', play)
+		);
+		await app.ui.click(play);
+		await waitUntil('the deck to play', deckIsPlaying);
+
+		await setHidden(DECK, true);
+		await windowsAre('the Deck to go', 'encoders-1', 'library-1', 'jingles-1');
+		assert.equal(await deckIsPlaying(), true);
+		await setHidden(DECK, false);
+		await windowsAre('the Deck', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
+
+		assert.equal(await turnOffAndPress(DECK, message, 'Cancel'), false);
+		assert.equal(await deckIsPlaying(), true);
+
+		assert.equal(await turnOffAndPress(DECK, message, 'Turn off'), true);
+		assert.equal(await deckIsPlaying(), false);
+		await windowsAre('the Deck to go', 'encoders-1', 'library-1', 'jingles-1');
+	});
+
+	it('says that a module crashed, and loads it again when the user asks', async () => {
+		const before = { windows: await places(), jingles: await jinglesRun(inApp) };
+
+		await app.inspect.call('crash_module', { windowId: 'jingles-1' });
+		await jinglesStopped(inApp);
+		assert.deepEqual(await places(), before.windows);
+		await setEnabled(JINGLES, false);
+		await setEnabled(JINGLES, true);
+		await windowsAre('the jingles', 'encoders-1', 'library-1', 'jingles-1');
+		await jinglesStopped(inApp);
+
+		await loadAgain(inApp);
+
+		assert.deepEqual(await jinglesRun(inApp), before.jingles);
+		assert.deepEqual(await places(), before.windows);
+	});
+
+	it('says so in a window of its own too, which closes when the module is turned off', async () => {
+		const [mainWindow] = await app.ui.windows();
+		await app.ui.switchToWindow(await popOut());
+		await jinglesRun('main');
+
+		await app.inspect.call('crash_module', { windowId: 'jingles-1' });
+		await jinglesStopped('main');
+		await loadAgain('main');
+		await jinglesRun('main');
+
+		await app.ui.switchToWindow(mainWindow);
+		await setEnabled(JINGLES, false);
+		await waitUntil('its window to close', async () => (await app.ui.windows()).length === 1);
+		await setEnabled(JINGLES, true);
+		await jinglesRun(inApp);
+	});
+
+	it(
+		'starts with the windows that were on screen when it closed',
+		{ timeout: 90_000 },
+		async () => {
+			await setHidden(LIBRARY, true);
+			await app.stop();
+
+			await start();
+
+			await windowsAre('the windows', 'encoders-1', 'jingles-1');
+			await setHidden(LIBRARY, false);
+			await setEnabled(DECK, true);
+			await windowsAre('every window', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
+			assert.equal(await deckIsPlaying(), false);
+			await waitUntil('the message of the module that is gone', async () =>
+				(await jingles(inApp)).text.includes("isn't installed")
+			);
+		}
+	);
+});

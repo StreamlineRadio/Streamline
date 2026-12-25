@@ -579,6 +579,10 @@ impl ModuleLifecycle {
                     requires: &loaded.requires,
                     waits_for_earlier: !loaded.brings.is_empty()
                         && busy_makers.contains(package.id.maker()),
+                    has_instance: state.instances.values().any(|instance| {
+                        instance.module_id == package.id.as_str()
+                            && !matches!(instance.status, InstanceStatus::Stopped(_))
+                    }),
                 }),
                 Some(Load::Busy(_)) => {
                     busy_makers.insert(package.id.maker());

@@ -222,6 +222,12 @@ impl Rig {
         seen
     }
 
+    /// Waits until the wall saw this. What it sees of the start of the playlists before that
+    /// depends on which of them was first.
+    fn until_seen(&self, message: &str) {
+        while !self.seen(1).iter().any(|seen| seen.starts_with(message)) {}
+    }
+
     /// Has a playlist show or send this text.
     fn raw(&self, id: &str, command: &str, payload: Value) -> Result<Value, CommandError> {
         self.send(id, id, RAW, command, payload)
@@ -253,7 +259,7 @@ fn a_plugin_reads_and_controls_one_of_another_maker() {
     rig.until(ALICES_PLAYLIST, "running");
     rig.until(BOBS_WALL, "running");
     rig.publish(ALICES_PLAYLIST, "isLocked", "true").unwrap();
-    rig.seen(1);
+    rig.until_seen(&format!("patch {ALICES_PLAYLIST} isLocked=true"));
 
     // From the logic of the wall.
     assert_eq!(rig.ask_for(ALICES_PLAYLIST, "Intro"), Ok(json!(1)));
@@ -296,11 +302,7 @@ fn a_plugin_works_with_every_plugin_that_has_what_it_requires() {
 
     for id in both {
         assert_eq!(rig.ask_for(id, "Intro"), Ok(json!(1)), "{id}");
-    }
-
-    let seen = rig.seen(5).join("\n");
-    for id in both {
-        assert!(seen.contains(&format!("event {id} songAdded")), "{seen}");
+        rig.until_seen(&format!("event {id} songAdded"));
     }
 }
 
@@ -356,7 +358,7 @@ fn what_doesnt_fit_the_description_reaches_nobody() {
     rig.until(ALICES_PLAYLIST, "running");
     rig.until(BOBS_WALL, "running");
     rig.publish(ALICES_PLAYLIST, "isLocked", "false").unwrap();
-    rig.seen(1);
+    rig.until_seen(&format!("patch {ALICES_PLAYLIST} isLocked=false"));
 
     for (field, value) in [
         ("songs", "5"),
@@ -540,6 +542,14 @@ fn a_plugin_that_cannot_run_keeps_no_other_from_running() {
     rig.until(ALICES_PLAYLIST, "running");
     rig.publish(ALICES_PLAYLIST, "isLocked", "\"by Alice\"")
         .unwrap();
+
+    // While another one is loaded the running one still counts, and not the one before it.
+    let hung = rig.lifecycle.reader.hang();
+    rig.lifecycle.installed([rig.wall()]);
+    rig.publish(ALICES_PLAYLIST, "isLocked", "\"by Bob\"")
+        .unwrap();
+    drop(hung);
+    rig.until(BOBS_WALL, "running");
 }
 
 /// The second one is the newcomer, also when it replaces an older package.

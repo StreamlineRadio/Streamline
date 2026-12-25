@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use streamline_core::store::{
-    LiveValue, PublishError, QUEUE_CAPACITY, StoreEntry, StoreMessage, Update,
+    LiveValue, PublishError, QUEUE_CAPACITY, StoreEntry, StoreMessage, StoreUpdate,
 };
 use wasmtime::component::Linker;
 
@@ -169,11 +169,10 @@ impl From<PublishError> for StateError {
     }
 }
 
-pub(crate) fn messages(update: Update) -> Vec<Message> {
-    match update {
-        Update::Messages(messages) => messages.into_iter().map(Message::from).collect(),
-        Update::Live(values) => values.into_iter().map(Message::from).collect(),
-    }
+pub(crate) fn messages(update: StoreUpdate) -> Vec<Message> {
+    let messages = update.messages.into_iter().map(Message::from);
+    let live = update.live.into_iter().map(Message::from);
+    messages.chain(live).collect()
 }
 
 impl From<LiveValue> for Message {

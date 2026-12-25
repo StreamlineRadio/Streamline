@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use streamline_core::store::{LIVE_INTERVAL, Update};
+use streamline_core::store::{LIVE_INTERVAL, StoreUpdate};
 use streamline_plugin_api::ModuleId;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
@@ -477,7 +477,7 @@ async fn run(
                 None => return,
             },
             update = guest.next_update(next_live) => {
-                if let Update::Live(_) = update {
+                if !update.live.is_empty() {
                     next_live = Instant::now() + LIVE_INTERVAL;
                 }
                 Work::Receive(module_state::messages(update))
@@ -551,7 +551,7 @@ impl Guest {
     }
 
     /// What comes next of what the module follows. It never comes when it follows nothing.
-    async fn next_update(&self, live_from: Instant) -> Update {
+    async fn next_update(&self, live_from: Instant) -> StoreUpdate {
         match &self.store.data().subscription {
             Some(subscription) => subscription.next(live_from).await,
             None => future::pending().await,

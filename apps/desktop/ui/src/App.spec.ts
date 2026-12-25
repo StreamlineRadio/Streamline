@@ -109,8 +109,8 @@ describe('App', () => {
 		storeAck.mockResolvedValue(undefined);
 		settingsSet.mockReset().mockResolvedValue(null);
 		subscriptions.length = 0;
-		storeSubscribe.mockImplementation(async (onMessage, onLive) => {
-			subscriptions.push([onMessage, onLive]);
+		storeSubscribe.mockImplementation(async (onUpdate) => {
+			subscriptions.push([{ onmessage: (messages) => onUpdate.onmessage({ messages, live: [] }) }]);
 		});
 	});
 

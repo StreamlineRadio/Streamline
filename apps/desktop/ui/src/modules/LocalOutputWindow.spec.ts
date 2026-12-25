@@ -47,7 +47,7 @@ const sequenced = (message: Record<string, unknown>) =>
 type Entry = { instance: string; interface: string; state: Record<string, unknown> };
 
 function hostSends(messages: StoreMessage[]) {
-	channels.at(-2)?.onmessage(messages);
+	channels.at(-1)?.onmessage({ messages, live: [] });
 }
 
 async function connectedStore(

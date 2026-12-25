@@ -1,6 +1,6 @@
 //! Meters v1. The fan-out thread keeps the last 300 ms of the block levels of the output node
 //! and of every metered node, and publishes the per-channel peak and true RMS of that window as
-//! live fields of the store, which reach the webview over the latest-value Channel.
+//! live fields of the store, which reach the webview at most 30 times a second.
 
 use std::collections::HashMap;
 use std::sync::Arc;

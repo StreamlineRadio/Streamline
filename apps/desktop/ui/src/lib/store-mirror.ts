@@ -49,8 +49,9 @@ export class StoreMirror {
 	}
 
 	/**
-	 * Sets the latest value of each live field. Live values carry no seq, so one for an entry the
-	 * mirror doesn't have (not announced yet, or removed since) is dropped.
+	 * Sets the latest value of each live field. Live values carry no seq: the host sends them after
+	 * all older messages, the one that announces their entry included. One for an entry the mirror
+	 * doesn't have is therefore of an entry that is gone, and is dropped.
 	 */
 	applyLive(values: LiveValue[]) {
 		for (const { instance, interface: storeInterface, field, value } of values) {

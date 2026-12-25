@@ -28,7 +28,7 @@
 		"*.{json,css,html,md,yaml,yml}": "prettier --write"
 	},
 	"peerDependencies": {
-		"svelte": "^5.60.2"
+		"svelte": "^5.63.0"
 	},
 	"dependencies": {
 		"@fortawesome/free-solid-svg-icons": "^7.3.1",
@@ -37,18 +37,18 @@
 		"interactjs": "^1.10.29"
 	},
 	"devDependencies": {
-		"@inlang/paraglide-js": "3.5.0",
+		"@inlang/paraglide-js": "3.5.1",
 		"@inlang/plugin-message-format": "^4.6.4",
-		"@sveltejs/vite-plugin-svelte": "^7.3.3",
+		"@sveltejs/vite-plugin-svelte": "^7.4.0",
 		"@testing-library/dom": "^10.4.2",
 		"@testing-library/jest-dom": "^8.0.0",
 		"@testing-library/svelte": "^5.4.2",
 		"@tsconfig/svelte": "^5.0.9",
-		"jsdom": "^31.0.1",
-		"svelte": "^5.60.2",
-		"svelte-check": "^4.7.9",
+		"jsdom": "^31.3.0",
+		"svelte": "^5.63.0",
+		"svelte-check": "^4.8.2",
 		"typescript": "^6.0.3",
-		"vite": "^8.4.2",
+		"vite": "^8.4.5",
 		"vitest": "^5.1.2"
 	}
 }

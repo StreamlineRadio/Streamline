@@ -2,7 +2,7 @@
 
 A plugin can offer something that the app doesn't know, such as a playlist or a light show, and other plugins can use it. You describe the interface in your package. The host then checks everything that goes through it, so the maker of another plugin can rely on your description.
 
-`dev/test-module/playlist` is a plugin that brings an interface, and `dev/test-module/wall` is one of another maker that uses it.
+`dev/test-module/playlist` is a plugin that brings an interface, and `dev/test-module/wall` is one of another maker that uses it. The [Rust SDK](./rust-sdk.md#commands-and-state-of-your-own) makes a trait of the description.
 
 ## The name
 

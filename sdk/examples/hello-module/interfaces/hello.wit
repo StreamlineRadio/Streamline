@@ -1,0 +1,22 @@
+package com-example:hello@1.0.0;
+
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+
+	/// Says hello, and how many songs the decks played so far. Fails with `noName` without a name.
+	greet: func(name: string) -> result<string, call-error>;
+	/// Pauses every deck that plays, and gives how many that were.
+	pause-all: func() -> result<u32, call-error>;
+}
+
+interface state {
+	record fields {
+		/// How many songs played to their end since the plugin started.
+		songs-played: u32,
+	}
+
+	variant events {
+		/// Someone was greeted, with this name.
+		greeted(string),
+	}
+}

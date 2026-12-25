@@ -1,0 +1,271 @@
+//! What modules show each other and send each other, `streamline:host/state`.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+
+use crate::CallError;
+use crate::bindings::streamline::host::state as host;
+pub use host::{Entry, Event, Field, Message, Source, StateError, list};
+
+/// Follows the state and the events of all instances with these interfaces, in place of what the
+/// module followed before. It starts with a snapshot, and all of it comes in
+/// [`Module::receive`](crate::Module::receive).
+///
+/// The manifest has to have every interface in `requires`, or in `implements` to follow what the
+/// instance shows itself.
+pub fn subscribe(interfaces: &[&str]) -> Result<(), StateError> {
+    let interfaces: Vec<_> = interfaces.iter().map(ToString::to_string).collect();
+    host::subscribe(&interfaces)
+}
+
+/// Shows fields of the state of this instance, under an interface that the manifest `implements`.
+/// `fields` is a struct or a map, and those that it doesn't have stay as they are.
+///
+/// The names are in camelCase, so a struct needs `#[serde(rename_all = "camelCase")]`. When it can't
+/// be written as fields at all, this fails with [`StateError::WrongType`] with the interface.
+pub fn publish(interface: &str, fields: &impl Serialize) -> Result<(), StateError> {
+    let Ok(Value::Object(fields)) = serde_json::to_value(fields) else {
+        return Err(StateError::WrongType(interface.to_owned()));
+    };
+    let changes: Vec<_> = fields
+        .into_iter()
+        .map(|(name, value)| Field {
+            name,
+            value: value.to_string(),
+        })
+        .collect();
+    host::publish(interface, &changes)
+}
+
+/// Sends an event to the modules that follow this instance now. An event without a payload has `&()`.
+pub fn emit(interface: &str, event: &str, payload: &impl Serialize) -> Result<(), StateError> {
+    let payload =
+        serde_json::to_string(payload).map_err(|_| StateError::WrongType(event.to_owned()))?;
+    host::emit(interface, event, &payload)
+}
+
+/// So a command can use `?` on what it shows and sends. The reason is for a person to read.
+impl From<StateError> for CallError {
+    fn from(error: StateError) -> Self {
+        CallError::Failed(error.to_string())
+    }
+}
+
+impl Event {
+    /// The payload as a type of your own.
+    pub fn read<T: DeserializeOwned>(&self) -> serde_json::Result<T> {
+        serde_json::from_str(&self.payload)
+    }
+
+    /// As an enum with the events of this interface of the app, each with its payload.
+    pub(crate) fn read_as<T: DeserializeOwned>(&self, interface: &str) -> Option<T> {
+        if self.source.interface != interface {
+            return None;
+        }
+        let payload: Value = self.read().ok()?;
+        serde_json::from_value(json!({"name": self.name, "payload": payload})).ok()
+    }
+}
+
+/// The state of all instances with one interface, kept up to date with the messages that a module
+/// gets.
+///
+/// `T` is [`deck::State`](crate::deck::State) or another one of the SDK, or a struct of your own for
+/// an interface of a plugin. A field that is `null` or that the instance doesn't show is not there
+/// for `T`, so make every field an `Option` or put `#[serde(default)]` on the struct. Fields that `T`
+/// doesn't have are left out.
+pub struct Followed<T> {
+    interface: &'static str,
+    fields: BTreeMap<String, Map<String, Value>>,
+    states: BTreeMap<String, T>,
+}
+
+impl<T: DeserializeOwned> Followed<T> {
+    pub fn new(interface: &'static str) -> Self {
+        Followed {
+            interface,
+            fields: BTreeMap::new(),
+            states: BTreeMap::new(),
+        }
+    }
+
+    /// Give it every message. Those about other interfaces and the events change nothing.
+    ///
+    /// It fails when an instance shows something that `T` can't have. That instance is left out until
+    /// it shows something else, and the others are up to date.
+    pub fn apply(&mut self, message: &Message) -> serde_json::Result<()> {
+        match message {
+            Message::Snapshot(entries) => {
+                self.fields.clear();
+                self.states.clear();
+                entries
+                    .iter()
+                    .map(|entry| self.update(entry))
+                    .fold(Ok(()), Result::and)
+            }
+            Message::Patch(entry) | Message::Live(entry) => self.update(entry),
+            Message::Removed(source) => {
+                if source.interface == self.interface {
+                    self.fields.remove(&source.instance);
+                    self.states.remove(&source.instance);
+                }
+                Ok(())
+            }
+            Message::Event(_) => Ok(()),
+        }
+    }
+
+    fn update(&mut self, Entry { source, fields }: &Entry) -> serde_json::Result<()> {
+        if source.interface != self.interface {
+            return Ok(());
+        }
+        let instance = &source.instance;
+        let shown = self.fields.entry(instance.clone()).or_default();
+        for Field { name, value } in fields {
+            match serde_json::from_str(value)? {
+                Value::Null => shown.remove(name),
+                value => shown.insert(name.clone(), value),
+            };
+        }
+        self.states.remove(instance);
+        self.states
+            .insert(instance.clone(), T::deserialize(&*shown)?);
+        Ok(())
+    }
+
+    /// `None` when there is no such instance.
+    pub fn get(&self, instance: &str) -> Option<&T> {
+        self.states.get(instance)
+    }
+
+    /// The instances by their ids.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &T)> {
+        self.states
+            .iter()
+            .map(|(instance, state)| (instance.as_str(), state))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    use super::*;
+
+    const NOTES: &str = "com.example:notes@1";
+
+    #[derive(Debug, Default, PartialEq, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct Notes {
+        title: Option<String>,
+        is_pinned: bool,
+    }
+
+    fn notes(title: Option<&str>, is_pinned: bool) -> Notes {
+        Notes {
+            title: title.map(str::to_owned),
+            is_pinned,
+        }
+    }
+
+    fn source(instance: &str, interface: &str) -> Source {
+        Source {
+            instance: instance.to_owned(),
+            interface: interface.to_owned(),
+        }
+    }
+
+    fn entry(instance: &str, interface: &str, fields: &[(&str, &str)]) -> Entry {
+        let field = |(name, value): &(&str, &str)| Field {
+            name: (*name).to_owned(),
+            value: (*value).to_owned(),
+        };
+        Entry {
+            source: source(instance, interface),
+            fields: fields.iter().map(field).collect(),
+        }
+    }
+
+    fn shown(followed: &Followed<Notes>) -> Vec<(&str, &Notes)> {
+        followed.iter().collect()
+    }
+
+    #[test]
+    fn it_has_the_latest_state_of_every_instance_of_its_interface() {
+        let mut followed = Followed::<Notes>::new(NOTES);
+
+        let snapshot = Message::Snapshot(vec![
+            entry("a", NOTES, &[("title", r#""Intro""#)]),
+            entry("a", "com.example:other@1", &[("title", "1")]),
+            entry("b", NOTES, &[]),
+        ]);
+        followed.apply(&snapshot).unwrap();
+        let (intro, empty) = (notes(Some("Intro"), false), notes(None, false));
+        assert_eq!(shown(&followed), [("a", &intro), ("b", &empty)]);
+
+        let patch = entry("a", NOTES, &[("isPinned", "true")]);
+        followed.apply(&Message::Patch(patch)).unwrap();
+        let live = entry("b", NOTES, &[("title", r#""Live""#)]);
+        followed.apply(&Message::Live(live)).unwrap();
+        assert_eq!(followed.get("a"), Some(&notes(Some("Intro"), true)));
+        assert_eq!(followed.get("b"), Some(&notes(Some("Live"), false)));
+
+        let other = Message::Removed(source("a", "com.example:other@1"));
+        followed.apply(&other).unwrap();
+        assert!(followed.get("a").is_some());
+        followed
+            .apply(&Message::Removed(source("a", NOTES)))
+            .unwrap();
+        assert_eq!(followed.get("a"), None);
+
+        let snapshot = Message::Snapshot(vec![entry("c", NOTES, &[])]);
+        followed.apply(&snapshot).unwrap();
+        assert_eq!(shown(&followed), [("c", &empty)]);
+    }
+
+    #[test]
+    fn a_field_can_become_null_and_unknown_ones_are_left_out() {
+        let mut followed = Followed::<Notes>::new(NOTES);
+        let fields = [
+            ("title", r#""Intro""#),
+            ("isPinned", "true"),
+            ("color", r#"{"red":1}"#),
+        ];
+        let snapshot = Message::Snapshot(vec![entry("a", NOTES, &fields)]);
+        followed.apply(&snapshot).unwrap();
+        assert_eq!(followed.get("a"), Some(&notes(Some("Intro"), true)));
+
+        let patch = entry("a", NOTES, &[("title", "null"), ("isPinned", "null")]);
+        followed.apply(&Message::Patch(patch)).unwrap();
+        assert_eq!(followed.get("a"), Some(&notes(None, false)));
+    }
+
+    #[test]
+    fn an_instance_that_shows_something_else_is_left_out_until_it_fits() {
+        let mut followed = Followed::<Notes>::new(NOTES);
+        let snapshot = Message::Snapshot(vec![
+            entry("a", NOTES, &[("title", "1")]),
+            entry("b", NOTES, &[("title", r#""Intro""#)]),
+        ]);
+
+        assert!(followed.apply(&snapshot).is_err());
+        assert_eq!(shown(&followed), [("b", &notes(Some("Intro"), false))]);
+
+        let patch = entry("a", NOTES, &[("title", r#""Outro""#)]);
+        followed.apply(&Message::Patch(patch)).unwrap();
+        assert_eq!(followed.get("a"), Some(&notes(Some("Outro"), false)));
+    }
+
+    #[test]
+    fn a_command_fails_with_what_the_state_said() {
+        let error = CallError::from(StateError::UnknownField("titel".to_owned()));
+
+        assert_eq!(
+            error,
+            CallError::Failed(r#"StateError::UnknownField("titel")"#.to_owned())
+        );
+    }
+}

@@ -1,42 +1,35 @@
 #![cfg(target_family = "wasm")]
 
-use std::cell::RefCell;
-
 use com_alice::playlist::client;
 use com_alice::playlist::types::Song;
 use exports::com_bob::wall::commands;
-use exports::streamline::host::subscriber;
-use streamline::host::state::{self, Entry, Message, Source};
-use streamline::host::types::CallError;
+use streamline_sdk::state::{self, Entry, Message, Source};
+use streamline_sdk::{CallError, Module};
 
-wit_bindgen::generate!({
-    path: [
-        "../../../crates/plugin-api/wit",
-        "../playlist/wit/playlist.wit",
-        "wit/wall.wit",
-        "wit/module.wit",
-    ],
+streamline_sdk::generate!({
+    path: ["../playlist/wit/playlist.wit", "wit/wall.wit", "wit/module.wit"],
     world: "test:wall/wall",
     generate_all,
 });
 
-struct Module;
-
-thread_local! {
-    static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+#[derive(Default)]
+struct Wall {
+    seen: Vec<String>,
 }
 
-/// It follows the playlists from its start, whether there are any or not.
-#[used]
-#[unsafe(link_section = ".init_array")]
-static AT_START: extern "C" fn() = {
-    extern "C" fn at_start() {
-        state::subscribe(&["com.alice:playlist@1".to_owned()]).unwrap();
+impl Module for Wall {
+    /// It follows the playlists from its start, whether there are any or not.
+    fn start() -> Self {
+        state::subscribe(&["com.alice:playlist@1"]).unwrap();
+        Wall::default()
     }
-    at_start
-};
 
-impl commands::Guest for Module {
+    fn receive(&mut self, message: Message) {
+        self.seen.push(in_words(&message));
+    }
+}
+
+impl commands::Guest for Wall {
     fn ask_for(playlist: String, title: String) -> Result<u32, CallError> {
         let song = Song {
             title,
@@ -47,15 +40,7 @@ impl commands::Guest for Module {
     }
 
     fn seen() -> Result<Vec<String>, CallError> {
-        Ok(SEEN.take())
-    }
-}
-
-impl subscriber::Guest for Module {
-    fn receive(messages: Vec<Message>) {
-        for message in &messages {
-            SEEN.with_borrow_mut(|seen| seen.push(in_words(message)));
-        }
+        Ok(Wall::with(|wall| std::mem::take(&mut wall.seen)))
     }
 }
 
@@ -86,4 +71,5 @@ fn entry(entry: &Entry) -> String {
     entry.source.instance.clone() + &fields.collect::<String>()
 }
 
-export!(Module);
+streamline_sdk::module!(Wall);
+export!(Wall);

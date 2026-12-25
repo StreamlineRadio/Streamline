@@ -58,6 +58,7 @@ windows-core = "0.62"
 [dev-dependencies]
 streamline-broadcast = { path = "../../../crates/broadcast", features = ["test-hooks"] }
 streamline-media = { path = "../../../crates/media", features = ["test-hooks"] }
+streamline-sdk = { path = "../../../sdk/rust" }
 streamline-test-module = { path = "../../../dev/test-module" }
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"

@@ -1,3 +1,4 @@
+import { isTextField } from './key-capture';
 import { webView2 } from './webview2-file-drag';
 
 /**
@@ -8,20 +9,29 @@ const holdsFilesForHost = ({ types }: DataTransfer) =>
 	types.includes('text/uri-list') && !types.includes('text/plain');
 
 /**
+ * Whether a drop on `target` adds text to it. A webview opens a link that is dropped on a field that
+ * takes none.
+ */
+const takesText = (target: EventTarget | undefined) =>
+	target instanceof Element && isTextField(target) && !target.matches(':disabled, [readonly]');
+
+/**
  * Refuses every drag that nothing took, such as a link, an image of a page or text from another
  * program. Without this the webview loads a link that is dropped on the window, and the app is gone.
- * Text of the app itself can still be moved into a text field. On Windows it goes after
- * `passFileDragsToHost`, which takes the files. Returns the function that stops it.
+ * Text fields take the text of other programs, a link too, and what the app itself drags. On Windows
+ * it goes after `passFileDragsToHost`, which takes the files. Returns the function that stops it.
  */
 export function refuseOtherDrags(): () => void {
 	const hostHearsOfFiles = !webView2();
 	const stopping = new AbortController();
 	let isOwnDrag = false;
 	const refuse = (event: DragEvent) => {
-		const { dataTransfer, target } = event;
+		const { dataTransfer } = event;
 		if (event.defaultPrevented || !dataTransfer) return;
-		if (hostHearsOfFiles && holdsFilesForHost(dataTransfer)) return;
-		if (isOwnDrag && target instanceof Element && target.closest('input, textarea')) return;
+		if (!isOwnDrag && hostHearsOfFiles && holdsFilesForHost(dataTransfer)) return;
+		// Not `event.target`: for a field in a shadow tree that is the element around the tree.
+		const [target] = event.composedPath();
+		if (takesText(target) && (isOwnDrag || dataTransfer.types.includes('text/plain'))) return;
 		event.preventDefault();
 		dataTransfer.dropEffect = 'none';
 	};

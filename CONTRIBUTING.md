@@ -12,7 +12,7 @@ The setup, project structure and checks below are for the Tauri workspace. It la
 
 You need:
 
-- [rustup](https://rustup.rs/). `rust-toolchain.toml` pins the Rust version (1.100.0, with rustfmt and clippy), and rustup installs it the first time you run `cargo` in the repo
+- [rustup](https://rustup.rs/). `rust-toolchain.toml` pins the Rust version (1.100.0, with rustfmt, clippy and the WASM target for modules), and rustup installs it the first time you run `cargo` in the repo
 - The Tauri v2 system dependencies for your OS, see [Tauri's prerequisites](https://tauri.app/start/prerequisites/). On Linux you also need the ALSA and PipeWire headers: `libasound2-dev libpipewire-0.3-dev libspa-0.2-dev` on Debian/Ubuntu, `alsa-lib-devel pipewire-devel` on Fedora
 - On Linux, `clang` (the package of that name on Debian/Ubuntu and Fedora). The PipeWire bindings are generated with bindgen, which loads libclang and needs clang's own headers (`stdbool.h`, `stddef.h`). On Debian/Ubuntu those are in `libclang-common-NN-dev`, which `clang` pulls in. The `libclang1-NN` library that other packages pull in doesn't have them, so a machine can have libclang and still fail with `'stdbool.h' file not found`. If you can't install `clang`, set `BINDGEN_EXTRA_CLANG_ARGS=-I<gcc include dir>` as a fallback, for example `-I/usr/lib/gcc/x86_64-linux-gnu/15/include` on Ubuntu 26.04
 - On Windows: the Microsoft C++ Build Tools with the "Desktop development with C++" workload, and Rust's default MSVC toolchain (`x86_64-pc-windows-msvc`). The WebView2 runtime ships with Windows 10 (1803 and later) and Windows 11. On machines without it, Tauri's Windows installer downloads the WebView2 bootstrapper and runs it
@@ -45,7 +45,7 @@ From Inc 1, the repo looks like this:
 | `crates/`          | The Rust crates: `core`, `db`, `audio`, `media`, `library`, `encode`, `stream`, `plugin-api`, `plugin-host`, `plugin-index` and `dev-inspect` (debug builds only) |
 | `modules/`         | The built-in modules, one package per module. From Inc 2 they use the same plugin API as third-party plugins                                                      |
 | `sdk/`             | The plugin SDKs for Rust and JS, the `streamline-plugin` CLI, CI templates and examples                                                                           |
-| `dev/`, `scripts/` | The Docker Compose file for the test servers, and the script that runs them                                                                                       |
+| `dev/`, `scripts/` | The Docker Compose file for the test servers, the script that runs them, and a module for the tests of the plugin host                                            |
 | `fixtures/`        | Test audio and a test plugin index                                                                                                                                |
 | `docs/adr/`        | Architecture decision records                                                                                                                                     |
 | `spikes/`          | Throwaway experiments that answer open questions. The results go into ADRs                                                                                        |

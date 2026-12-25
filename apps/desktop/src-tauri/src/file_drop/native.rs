@@ -1,16 +1,30 @@
-//! What the system says about file drags on Linux and macOS. On macOS it comes from Tauri's own
-//! drag-drop events, on Linux from GTK, see `webkitgtk`. On Windows the page passes them on, see
-//! `webview2`.
+//! What the system says about file drags on Linux and macOS: GTK in `webkitgtk`, and AppKit in
+//! `appkit`. On Windows the page passes them on, see `webview2`.
 
 use std::sync::Arc;
 
-use tauri::DragDropEvent;
-#[cfg(any(target_os = "macos", test))]
-use tauri::{Manager, Runtime, Window, WindowEvent};
+use tauri::{DragDropEvent, Manager, Runtime, WebviewWindow};
 
 use super::{DroppedFiles, files_and_folders};
-#[cfg(any(target_os = "macos", test))]
 use crate::lifecycle::MAIN_WINDOW;
+
+/// Takes the files that another program drags over `window` and drops on it. In a window other than
+/// the main one they are only kept from its page.
+pub fn take_file_drags<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
+    let dropped_files = taker(window);
+    window.with_webview(move |platform_webview| {
+        #[cfg(target_os = "linux")]
+        super::webkitgtk::connect(&platform_webview.inner(), dropped_files);
+        #[cfg(target_os = "macos")]
+        super::appkit::cover(platform_webview.inner(), dropped_files);
+    })
+}
+
+/// What hears of the files over `window`: only those on the main window are handed over, see
+/// `file_drop`.
+fn taker<R: Runtime>(window: &WebviewWindow<R>) -> Option<Arc<DroppedFiles>> {
+    (window.label() == MAIN_WINDOW).then(|| Arc::clone(&window.state::<Arc<DroppedFiles>>()))
+}
 
 impl DroppedFiles {
     /// What the system says about a drag over the main window. It calls the position physical, but
@@ -38,17 +52,6 @@ impl DroppedFiles {
             drag.at = Some((x, y));
             self.publish(&drag);
         }
-    }
-}
-
-/// Tauri runs this on the main thread, before the webview can call back with one of the paths.
-#[cfg(any(target_os = "macos", test))]
-pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
-    if window.label() != MAIN_WINDOW {
-        return;
-    }
-    if let WindowEvent::DragDrop(event) = event {
-        window.state::<Arc<DroppedFiles>>().heard(event);
     }
 }
 
@@ -104,8 +107,9 @@ mod tests {
     }
 
     fn drag(app: &App<MockRuntime>, label: &str, event: DragDropEvent) {
-        let window = app.get_webview_window(label).unwrap().as_ref().window();
-        on_window_event(&window, &WindowEvent::DragDrop(event));
+        if let Some(dropped_files) = taker(&app.get_webview_window(label).unwrap()) {
+            dropped_files.heard(&event);
+        }
     }
 
     fn enter(paths: &[&str]) -> DragDropEvent {

@@ -49,7 +49,25 @@ webkit2gtk = { version = "3", features = ["v2_40"] }
 webkit2gtk-sys = { version = "3", features = ["v2_42"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSDragging",
+    "NSEvent",
+    "NSPasteboard",
+    "NSResponder",
+    "NSView",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSDictionary",
+    "NSGeometry",
+    "NSString",
+    "NSURL",
+    "objc2-core-foundation",
+] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"

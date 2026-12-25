@@ -7,6 +7,8 @@
 //! and drags on the main window count: the position is in that window, and the event reaches every
 //! subscriber of the store, so a pop-out would hit-test it in the wrong window.
 
+#[cfg(target_os = "macos")]
+mod appkit;
 #[cfg(not(target_os = "windows"))]
 mod native;
 #[cfg(target_os = "linux")]
@@ -22,10 +24,8 @@ use serde::Deserialize;
 use serde_json::{Map, json};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 
-#[cfg(target_os = "macos")]
-pub use native::on_window_event;
-#[cfg(target_os = "linux")]
-pub use webkitgtk::take_file_drags;
+#[cfg(not(target_os = "windows"))]
+pub use native::take_file_drags;
 #[cfg(target_os = "windows")]
 pub use webview2::listen;
 

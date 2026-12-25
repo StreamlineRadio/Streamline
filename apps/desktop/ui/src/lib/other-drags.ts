@@ -1,5 +1,4 @@
 import { isTextField } from './key-capture';
-import { webView2 } from './webview2-file-drag';
 
 /**
  * Whether WebKitGTK shows files or folders of the file manager, which the host takes. It leaves out
@@ -19,16 +18,17 @@ const takesText = (target: EventTarget | undefined) =>
  * Refuses every drag that nothing took, such as a link, an image of a page or text from another
  * program. Without this the webview loads a link that is dropped on the window, and the app is gone.
  * Text fields take the text of other programs, a link too, and what the app itself drags. On Windows
- * it goes after `passFileDragsToHost`, which takes the files. Returns the function that stops it.
+ * it goes after `passFileDragsToHost`, which takes the files. On macOS the host takes them before
+ * the page hears of them. Returns the function that stops it.
  */
 export function refuseOtherDrags(): () => void {
-	const hostHearsOfFiles = !webView2();
+	const inWebKitGtk = /linux/i.test(navigator.userAgent);
 	const stopping = new AbortController();
 	let isOwnDrag = false;
 	const refuse = (event: DragEvent) => {
 		const { dataTransfer } = event;
 		if (event.defaultPrevented || !dataTransfer) return;
-		if (!isOwnDrag && hostHearsOfFiles && holdsFilesForHost(dataTransfer)) return;
+		if (!isOwnDrag && inWebKitGtk && holdsFilesForHost(dataTransfer)) return;
 		// Not `event.target`: for a field in a shadow tree that is the element around the tree.
 		const [target] = event.composedPath();
 		if (takesText(target) && (isOwnDrag || dataTransfer.types.includes('text/plain'))) return;

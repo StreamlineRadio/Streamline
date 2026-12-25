@@ -183,7 +183,6 @@ pub(crate) mod tests {
     use streamline_broadcast::test_host::{self, Host, config, host};
     use streamline_core::dialogs;
     use streamline_core::layouts::LIBRARY_MODULE_ID;
-    use streamline_core::pool::BackgroundPool;
     use streamline_core::store::Store;
     use streamline_db::Writer;
     use streamline_plugin_host::{
@@ -209,7 +208,6 @@ pub(crate) mod tests {
             uis: Arc::new(ModuleUis::default()),
             built_ins: crate::plugin_discovery::bundled(),
             cache: Arc::new(UnpackCache::new(folder.join("unpacked"))),
-            pool: BackgroundPool::new(),
             tasks: tauri::async_runtime::handle().inner().clone(),
             db_writer: Arc::new(Writer::spawn(streamline_db::open(&database).unwrap())),
             host_functions: Arc::new(|_| Ok(())),

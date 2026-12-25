@@ -10,7 +10,7 @@ const MODULE_ID = 'com.alice.jingles';
 const FAILURE = "This module can't be loaded.";
 
 function renderFrame({ resizable = false } = {}) {
-	const { container } = render(ModuleFrame, { moduleId: MODULE_ID, resizable });
+	const { container } = render(ModuleFrame, { moduleId: MODULE_ID, run: 1, resizable });
 	return { container, frame: screen.getByTitle<HTMLIFrameElement>(MODULE_ID) };
 }
 

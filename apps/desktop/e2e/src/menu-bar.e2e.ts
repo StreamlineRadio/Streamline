@@ -12,6 +12,7 @@ const LINUX_ONLY = { skip: process.platform !== 'linux' };
 const KEYS = {
 	left: '\uE012',
 	right: '\uE014',
+	up: '\uE013',
 	down: '\uE015',
 	end: '\uE010',
 	enter: '\uE007',
@@ -473,6 +474,18 @@ describe('the menu bar of the real app', () => {
 			await app.ui.movePointer(await centre(GRAPHICS));
 			await waitUntil('the Graphics submenu', () => menuIsOpen('Graphics'));
 			assert.equal(await menuIsOpen('Audio host'), false, 'Audio host is still open');
+			await closeEverything();
+		});
+
+		it('keeps the keys working when the pointer goes to the other entry while the focus is in a submenu', async () => {
+			await openGraphics();
+
+			await app.ui.movePointer(await centre(AUDIO_HOST));
+			await waitUntil('the Audio host submenu', () => menuIsOpen('Audio host'));
+			await waitUntil('Audio host to have the focus', () => hasFocus(AUDIO_HOST));
+
+			await app.ui.typeInFocused(KEYS.up);
+			await waitUntil('Graphics to have the focus', () => hasFocus(GRAPHICS));
 			await closeEverything();
 		});
 

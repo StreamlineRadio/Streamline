@@ -47,7 +47,7 @@ describe('main', () => {
 			const running = {
 				instance: 'jingles-1',
 				interface: 'streamline:module@1',
-				state: { status: 'running', available: true }
+				state: { status: 'running', available: true, run: 1 }
 			};
 			const snapshot = { kind: 'snapshot', epoch: 1, seq: 0, entries: [running] };
 			onUpdate.onmessage({ messages: [snapshot], live: [] });

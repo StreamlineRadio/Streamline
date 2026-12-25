@@ -50,5 +50,5 @@
 		</div>
 	</div>
 {:else}
-	<ModuleFrame {moduleId} {resizable} isRunning={moduleState?.status === 'running'} />
+	<ModuleFrame {moduleId} {resizable} run={moduleState?.run ?? null} />
 {/if}

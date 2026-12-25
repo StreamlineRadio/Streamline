@@ -9,7 +9,7 @@
 //! Nothing here waits for a module. A stop takes the instance away, whatever it is doing.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -17,21 +17,21 @@ use semver::Version;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use specta::Type;
-use streamline_core::pool::{BackgroundPool, Lane};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_db::plugins::{self, Plugin};
 use streamline_db::{Connection, Writer};
-use streamline_plugin_api::{HOST_API_VERSION, Kind, Manifest, ManifestError, ModuleId};
+use streamline_plugin_api::{HOST_API_VERSION, Kind, ModuleId};
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use wasmtime::component::Linker;
 
-use crate::discovery::Installed;
+use crate::package_reader::{PackageReader, ReadPackage};
 use crate::runtime::Ended;
 use crate::switches::{self, Switch};
 use crate::{
     Bundled, CallError, Crash, InstanceState, Limits, LoadError, Module, ModuleRuntime, ModuleUis,
-    Modules, Package, PackageError, UiFiles, UnpackCache,
+    Modules, UiFiles, UnpackCache,
 };
 
 /// Has a [`ModuleState`] for every module window, and for every headless module under its id.
@@ -41,9 +41,20 @@ pub const MODULES_INTERFACE: &str = "streamline:modules@1";
 pub const MODULES_INSTANCE: &str = "host";
 const MODULES_FIELD: &str = "modules";
 
-/// How long the start of a module may take. One that computes is stopped long before (see
-/// [`Limits`]), so this is for one that waits in the host.
-const START_LIMIT: Duration = Duration::from_secs(10);
+/// How long a module may take before its window says that it stopped, and has the button.
+#[derive(Clone, Copy)]
+struct TimeLimits {
+    /// To read its package. The largest one there can be takes a few seconds.
+    read: Duration,
+    /// To start. A module that computes is stopped long before (see [`Limits`]), so this is for one
+    /// that waits in the host.
+    start: Duration,
+}
+
+const TIME_LIMITS: TimeLimits = TimeLimits {
+    read: Duration::from_secs(30),
+    start: Duration::from_secs(10),
+};
 
 /// What a module gets from the host, on top of what every module gets.
 type HostFunctions = dyn Fn(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + Sync;
@@ -64,13 +75,25 @@ pub struct InstalledPackage {
     pub sha256: String,
 }
 
-impl From<Installed> for InstalledPackage {
-    fn from(installed: Installed) -> Self {
-        InstalledPackage {
-            id: installed.id,
-            path: installed.package,
-            sha256: installed.sha256,
-        }
+impl InstalledPackage {
+    /// What the database says is installed. It doesn't look for the packages, which are in
+    /// `folder`: that would wait for a disk, and a module that is gone says so when it is loaded.
+    pub fn list(conn: &Connection, folder: &Path) -> Result<Vec<Self>, streamline_db::Error> {
+        let rows = plugins::list(conn)?.into_iter();
+        Ok(rows.filter_map(|row| Self::new(row, folder)).collect())
+    }
+
+    fn new(row: Plugin, folder: &Path) -> Option<Self> {
+        let id = row
+            .module_id
+            .parse()
+            .inspect_err(|err| tracing::warn!(%err, "the database has a plugin without a valid id"))
+            .ok()?;
+        Some(InstalledPackage {
+            id,
+            path: folder.join(row.package_file),
+            sha256: row.sha256,
+        })
     }
 }
 
@@ -84,6 +107,9 @@ pub struct ModuleState {
     pub status: ModuleStatus,
     /// Only of one that is stopped.
     pub stop_reason: Option<StopReason>,
+    /// Only of a plugin that runs, and another number each time that it starts. A web UI that was
+    /// opened for an earlier run is not for this one.
+    pub run: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
@@ -142,7 +168,6 @@ pub struct LifecycleParts {
     pub uis: Arc<ModuleUis>,
     pub built_ins: Bundled,
     pub cache: Arc<UnpackCache>,
-    pub pool: BackgroundPool,
     pub tasks: Handle,
     pub db_writer: Arc<Writer>,
     pub host_functions: Arc<HostFunctions>,
@@ -152,6 +177,7 @@ pub struct ModuleLifecycle {
     parts: LifecycleParts,
     /// Starts with the first plugin, so an app without any has no threads for them.
     runtime: OnceLock<ModuleRuntime>,
+    reader: PackageReader,
     start_limit: Duration,
     host_api: Version,
     /// Held while a switch goes to the database, so the last one there is also the last one here.
@@ -172,7 +198,7 @@ struct State {
     instances: HashMap<String, Instance>,
     published: HashMap<String, ModuleState>,
     published_switches: Value,
-    next_run: u64,
+    next_run: u32,
     is_quitting: bool,
 }
 
@@ -207,7 +233,7 @@ enum InstanceStatus {
 /// What loads a module or runs an instance. Dropping it ends it, and with the number a task that
 /// was just done finds out that nobody waits for it any more.
 struct Task {
-    run: u64,
+    run: u32,
     handle: AbortHandle,
 }
 
@@ -215,13 +241,6 @@ impl Drop for Task {
     fn drop(&mut self) {
         self.handle.abort();
     }
-}
-
-/// What reading a package gives.
-struct ReadPackage {
-    manifest: Manifest,
-    logic: Vec<u8>,
-    ui_files: UiFiles,
 }
 
 impl Loaded {
@@ -261,13 +280,13 @@ impl State {
     }
 
     /// The instance, unless this run of it is over.
-    fn current(&mut self, instance_id: &str, run: u64) -> Option<&mut Instance> {
+    fn current(&mut self, instance_id: &str, run: u32) -> Option<&mut Instance> {
         self.instances
             .get_mut(instance_id)
             .filter(|instance| instance.task.run == run)
     }
 
-    fn next_run(&mut self) -> u64 {
+    fn next_run(&mut self) -> u32 {
         self.next_run += 1;
         self.next_run
     }
@@ -280,13 +299,13 @@ impl ModuleLifecycle {
         parts: LifecycleParts,
         conn: &Connection,
     ) -> Result<Arc<Self>, streamline_db::Error> {
-        Self::with_start_limit(parts, conn, START_LIMIT)
+        Self::with_limits(parts, conn, TIME_LIMITS)
     }
 
-    fn with_start_limit(
+    fn with_limits(
         parts: LifecycleParts,
         conn: &Connection,
-        start_limit: Duration,
+        limits: TimeLimits,
     ) -> Result<Arc<Self>, streamline_db::Error> {
         parts.store.register_interface(
             MODULE_INTERFACE,
@@ -294,16 +313,18 @@ impl ModuleLifecycle {
                 .field("moduleId", FieldType::String)
                 .field("available", FieldType::Bool)
                 .field("status", FieldType::String)
-                .field("stopReason", FieldType::String),
+                .field("stopReason", FieldType::String)
+                .field("run", FieldType::Number),
         );
         parts.store.register_interface(
             MODULES_INTERFACE,
             InterfaceSchema::new().field(MODULES_FIELD, FieldType::Json),
         );
         let lifecycle = Arc::new(ModuleLifecycle {
+            reader: PackageReader::new(Arc::clone(&parts.cache), limits.read),
             parts,
             runtime: OnceLock::new(),
-            start_limit,
+            start_limit: limits.start,
             host_api: HOST_API_VERSION,
             switching: Mutex::new(()),
             state: Mutex::new(State {
@@ -556,7 +577,7 @@ impl ModuleLifecycle {
         }
     }
 
-    async fn load(self: Arc<Self>, package: InstalledPackage, run: u64) {
+    async fn load(self: Arc<Self>, package: InstalledPackage, run: u32) {
         let module_id = package.id.to_string();
         let loaded = self.read_and_compile(package).await;
         let mut state = self.lock();
@@ -583,21 +604,11 @@ impl ModuleLifecycle {
         package: InstalledPackage,
     ) -> Result<(Loaded, UiFiles), StopReason> {
         let module_id = package.id.clone();
-        let cache = Arc::clone(&self.parts.cache);
-        let job_key = format!("load {module_id}");
-        let reading = self
-            .parts
-            .pool
-            .submit(Lane::Bulk, &job_key, move |_| read(&cache, &package))
-            .map_err(|err| failed(&module_id, &err))?;
         let ReadPackage {
             manifest,
             logic,
             ui_files,
-        } = reading.join().await.map_err(|err| {
-            tracing::warn!(module = %module_id, ?err, "the package of a module was not read");
-            StopReason::Failed
-        })??;
+        } = self.reader.read(package).await?;
         let host_functions = Arc::clone(&self.parts.host_functions);
         let module = self
             .parts
@@ -624,7 +635,7 @@ impl ModuleLifecycle {
     }
 
     /// Starts an instance and stays with it until it ends.
-    async fn run_instance(self: Arc<Self>, instance_id: String, run: u64, loaded: Arc<Loaded>) {
+    async fn run_instance(self: Arc<Self>, instance_id: String, run: u32, loaded: Arc<Loaded>) {
         let starting = loaded.module.prepare(self.runtime(), &instance_id);
         let started = timeout(self.start_limit, starting).await;
         drop(loaded);
@@ -654,7 +665,7 @@ impl ModuleLifecycle {
     fn started(
         &self,
         instance_id: &str,
-        run: u64,
+        run: u32,
         starting: crate::modules::Starting,
     ) -> Option<Ended> {
         let mut state = self.lock();
@@ -674,19 +685,18 @@ impl ModuleLifecycle {
             .loads
             .iter()
             .filter_map(|(module_id, load)| match load {
-                Load::Ready(loaded) if loaded.is_headless => {
-                    let status = self.status(state, module_id, module_id);
-                    Some((module_id.clone(), ModuleState::new(module_id, status)))
-                }
+                Load::Ready(loaded) if loaded.is_headless => Some((
+                    module_id.clone(),
+                    self.module_state(state, module_id, module_id),
+                )),
                 _ => None,
             })
             .collect();
         for window in &state.windows {
             let instance_id = state.instance_id(&window.id);
-            let status = self.status(state, &window.module_id, &instance_id);
             shown.insert(
                 window.id.clone(),
-                ModuleState::new(&window.module_id, status),
+                self.module_state(state, &window.module_id, &instance_id),
             );
         }
         for gone in state.published.keys().filter(|id| !shown.contains_key(*id)) {
@@ -701,6 +711,19 @@ impl ModuleLifecycle {
             }
         }
         state.published = shown;
+    }
+
+    fn module_state(&self, state: &State, module_id: &str, instance_id: &str) -> ModuleState {
+        let (status, stop_reason) = self.status(state, module_id, instance_id);
+        let available = status == ModuleStatus::Running;
+        let instance = state.instances.get(instance_id).filter(|_| available);
+        ModuleState {
+            module_id: module_id.to_owned(),
+            available,
+            status,
+            stop_reason,
+            run: instance.map(|instance| instance.task.run),
+        }
     }
 
     fn status(
@@ -765,17 +788,6 @@ impl ModuleLifecycle {
     }
 }
 
-impl ModuleState {
-    fn new(module_id: &str, (status, stop_reason): (ModuleStatus, Option<StopReason>)) -> Self {
-        ModuleState {
-            module_id: module_id.to_owned(),
-            available: status == ModuleStatus::Running,
-            status,
-            stop_reason,
-        }
-    }
-}
-
 fn fields(module_state: &ModuleState) -> Map<String, Value> {
     match json!(module_state) {
         Value::Object(fields) => fields,
@@ -783,31 +795,7 @@ fn fields(module_state: &ModuleState) -> Map<String, Value> {
     }
 }
 
-/// Reads the package that the user installed, and no other. What runs comes from the bytes that
-/// were compared, whatever happens to the file after that.
-fn read(cache: &UnpackCache, installed: &InstalledPackage) -> Result<ReadPackage, StopReason> {
-    let failed = |err: PackageError| failed(&installed.id, &err);
-    let package = Package::read(&installed.path).map_err(|err| match err {
-        PackageError::Manifest(ManifestError::NeverTested { .. }) => {
-            failed(err);
-            StopReason::Untested
-        }
-        err => failed(err),
-    })?;
-    if package.sha256() != installed.sha256 || package.manifest().id != installed.id {
-        tracing::warn!(module = %installed.id, sha256 = package.sha256(), "the package of a module is not the one that was installed");
-        return Err(StopReason::Changed);
-    }
-    let logic = package.logic().map_err(failed)?;
-    let folder = cache.unpack(&package).map_err(failed)?;
-    Ok(ReadPackage {
-        manifest: package.manifest().clone(),
-        logic,
-        ui_files: package.ui_files(&folder),
-    })
-}
-
-fn failed(module_id: &ModuleId, err: &dyn std::error::Error) -> StopReason {
+pub(crate) fn failed(module_id: &ModuleId, err: &dyn std::error::Error) -> StopReason {
     tracing::warn!(module = %module_id, %err, "a module can't be loaded");
     StopReason::Failed
 }
@@ -835,8 +823,8 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
-    use crate::CommandError;
     use crate::test_package::{package, stored_file};
+    use crate::{CommandError, Package};
 
     const NOTES: &str = "test:notes@1";
     const RELAY: &str = "test:relay@1";
@@ -874,11 +862,11 @@ mod tests {
 
     impl Rig {
         fn new() -> Self {
-            Self::in_folder(tempfile::tempdir().unwrap(), START_LIMIT, false)
+            Self::in_folder(tempfile::tempdir().unwrap(), TIME_LIMITS, false)
         }
 
         /// With `waits_at_start`, a module comes to the gate before it has started.
-        fn in_folder(folder: TempDir, start_limit: Duration, waits_at_start: bool) -> Self {
+        fn in_folder(folder: TempDir, limits: TimeLimits, waits_at_start: bool) -> Self {
             let commands = ["trap", "wait", "count"]
                 .into_iter()
                 .fold(InterfaceSchema::new(), InterfaceSchema::command);
@@ -902,13 +890,12 @@ mod tests {
                 uis: Arc::clone(&uis),
                 built_ins: Bundled::parse(r#"modules = ["streamline.deck"]"#).unwrap(),
                 cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
-                pool: BackgroundPool::new(),
                 tasks: tasks.handle().clone(),
                 db_writer: Arc::new(writer),
                 host_functions: peer_gate(&gate, &at_gate, waits_at_start),
             };
             let conn = streamline_db::open(&database).unwrap();
-            let lifecycle = ModuleLifecycle::with_start_limit(parts, &conn, start_limit).unwrap();
+            let lifecycle = ModuleLifecycle::with_limits(parts, &conn, limits).unwrap();
             Rig {
                 folder,
                 store,
@@ -985,6 +972,12 @@ mod tests {
                 entry["stopReason"].as_str().map(str::to_owned),
             );
             assert_eq!(entry["available"], json!(shown.0 == "running"), "{entry:?}");
+            let is_plugin = entry["moduleId"] != json!(DECK);
+            assert_eq!(
+                entry["run"].is_number(),
+                shown.0 == "running" && is_plugin,
+                "{entry:?}"
+            );
             Some(shown)
         }
 
@@ -1199,7 +1192,11 @@ defaultSize = { width = 480, height = 320 }
     #[test]
     fn a_start_that_waits_for_ever_ends() {
         let folder = tempfile::tempdir().unwrap();
-        let rig = Rig::in_folder(folder, Duration::from_millis(300), true);
+        let limits = TimeLimits {
+            start: Duration::from_millis(300),
+            ..TIME_LIMITS
+        };
+        let rig = Rig::in_folder(folder, limits, true);
         rig.lifecycle.installed([rig.jingles()]);
         rig.follow(&[("a", JINGLES)]);
         rig.until_at_gate();
@@ -1248,6 +1245,57 @@ defaultSize = { width = 480, height = 320 }
 
         rig.until("a", RUNNING);
         rig.until("b", RUNNING);
+    }
+
+    #[test]
+    fn a_package_that_the_disk_doesnt_give_can_be_tried_again() {
+        let limits = TimeLimits {
+            read: Duration::from_millis(500),
+            ..TIME_LIMITS
+        };
+        let rig = Rig::in_folder(tempfile::tempdir().unwrap(), limits, false);
+        let hung = rig.lifecycle.reader.hang();
+        rig.lifecycle.installed([rig.jingles()]);
+        rig.follow(&[("a", JINGLES)]);
+        rig.assert_is("a", STARTING);
+
+        rig.until("a", stopped("failed"));
+
+        rig.assert_that_it_stays("a", stopped("failed"));
+        drop(hung);
+        let deadline = Instant::now() + WAIT;
+        while rig.state("a") != Some(("running".to_owned(), None)) {
+            assert!(Instant::now() < deadline, "it doesn't load any more");
+            // A busy computer can take longer than this limit, and that is no part of the test.
+            rig.lifecycle.load_again("a");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_installed_packages_are_in_the_database() {
+        let folder = tempfile::tempdir().unwrap();
+        let conn = streamline_db::open(&folder.path().join("streamline.db")).unwrap();
+        for module_id in [JINGLES, "not an id"] {
+            let row = Plugin {
+                module_id: module_id.to_owned(),
+                version: "1.0.0".to_owned(),
+                sha256: "ab".repeat(32),
+                package_file: "jingles.slplugin".to_owned(),
+                source: plugins::PluginSource::File,
+                installed_at: 0,
+            };
+            plugins::save(&conn, &row).unwrap();
+        }
+
+        let installed = InstalledPackage::list(&conn, Path::new("/plugins")).unwrap();
+
+        let jingles = InstalledPackage {
+            id: JINGLES.parse().unwrap(),
+            path: "/plugins/jingles.slplugin".into(),
+            sha256: "ab".repeat(32),
+        };
+        assert_eq!(installed, [jingles]);
     }
 
     #[test]
@@ -1415,12 +1463,15 @@ defaultSize = { width = 480, height = 320 }
         let rig = Rig::new();
         rig.run_jingles(&["a"]);
         rig.tell("a", "count").unwrap();
+        let run = |rig: &Rig| rig.entry("a", MODULE_INTERFACE).unwrap()["run"].clone();
+        let first_run = run(&rig);
 
         let update = window_manifest("").replace("1.0.0\"\nauthor", "1.1.0\"\nauthor");
         rig.lifecycle.installed([rig.package(&update, PEER_WASM)]);
 
         rig.until("a", RUNNING);
         assert_eq!(rig.tell("a", "count"), Ok(json!(1)));
+        assert_ne!(run(&rig), first_run, "its window opens the page again");
     }
 
     #[test]
@@ -1462,6 +1513,7 @@ defaultSize = { width = 480, height = 320 }
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     fn a_crash_that_nothing_is_known_of_stops_the_instance() {
         let rig = Rig::new();
         rig.run_jingles(&["a"]);

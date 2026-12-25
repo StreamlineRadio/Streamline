@@ -97,6 +97,16 @@ export const commands = {
 	 */
 	layoutSave: (layout: Layout, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
 	/**
+	 * Adds an empty window of a module to the active layout, in front of the others, and returns it.
+	 * The module or the deck of it runs by then, or says in its window why not.
+	 */
+	layoutAddInstance: (moduleId: string, place: WindowPlace, options?: InvokeOptions) => __TAURI_INVOKE<ModuleInstance>("layout_add_instance", { moduleId, place }, options),
+	/**
+	 * Takes a window out of the active layout. What it ran stops: a deck that plays with a ramp, and
+	 * with the last Local Output window the sound on this computer.
+	 */
+	layoutRemoveInstance: (instanceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_remove_instance", { instanceId }, options),
+	/**
 	 * Changes one module window of the active layout, such as its position, size or settings. The
 	 * database follows once nothing has changed for half a second.
 	 */
@@ -1029,13 +1039,39 @@ export type ModuleStatus =
 /**  The user turned the module off. */
 "off";
 
-/**  What the user can switch of a module. */
-export type ModuleSwitch = {
+/**  What the user can switch of a module, and what a new window of it takes. */
+export type ModuleSwitch = ModuleSwitch_Serialize | ModuleSwitch_Deserialize;
+
+/**  What the user can switch of a module, and what a new window of it takes. */
+export type ModuleSwitch_Deserialize = {
 	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
 	builtIn: boolean,
 	enabled: boolean,
 	/**  Its windows are away while it runs on. */
 	hidden: boolean,
+	/**  By language. A built-in module has none: the app has its name. */
+	name?: { [key in string]: string } | null,
+	/**
+	 *  Of a new window. A headless module has none, and neither has a plugin that is off or didn't
+	 *  load, so there is no window of it to add.
+	 */
+	windowSize?: WindowSize | null,
+};
+
+/**  What the user can switch of a module, and what a new window of it takes. */
+export type ModuleSwitch_Serialize = {
+	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
+	builtIn: boolean,
+	enabled: boolean,
+	/**  Its windows are away while it runs on. */
+	hidden: boolean,
+	/**  By language. A built-in module has none: the app has its name. */
+	name: { [key in string]: string } | null,
+	/**
+	 *  Of a new window. A headless module has none, and neither has a plugin that is off or didn't
+	 *  load, so there is no window of it to add.
+	 */
+	windowSize: WindowSize | null,
 };
 
 /**  A dialog as the webview gets it, in the `open` list of the dialogs interface. */
@@ -1196,6 +1232,11 @@ export type SettingKey =
  */
 "ui.snapWindows" | 
 /**
+ *  Whether closing a module window asks first. "Don't ask again" turns it off, and the View menu
+ *  turns it back on. A window that stops something when it closes asks whatever this is.
+ */
+"ui.askBeforeClosingWindow" | 
+/**
  *  Whether WebKitGTK may use its DMABUF renderer on Linux. Off by default: it costs 35 to 40
  *  MiB per window and blanks the window on some graphics drivers. Read before the app starts,
  *  so a change applies at the next start.
@@ -1320,6 +1361,20 @@ export type ToastKind = "success" | "info" | "warning" | "error";
 export type WindowDefaultsError = 
 /**  The changes are not a JSON object. */
 { kind: "invalid"; message: string } | { kind: "db"; message: string };
+
+/**  Where a new module window goes, and how big it is. */
+export type WindowPlace = {
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+};
+
+/**  The size of a new window. */
+export type WindowSize = {
+	width: number,
+	height: number,
+};
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

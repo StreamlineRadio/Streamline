@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-layout-remove-instance"
+description = "Enables the layout_remove_instance command without any pre-configured scope."
+commands.allow = ["layout_remove_instance"]
+
+[[permission]]
+identifier = "deny-layout-remove-instance"
+description = "Denies the layout_remove_instance command without any pre-configured scope."
+commands.deny = ["layout_remove_instance"]

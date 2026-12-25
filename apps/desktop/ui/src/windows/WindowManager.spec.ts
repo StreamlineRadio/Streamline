@@ -4,7 +4,7 @@ import { createRawSnippet, tick } from 'svelte';
 import { toStore } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
-import { RESIZE_MARGIN } from './geometry';
+import { RESIZE_MARGIN, type Rect } from './geometry';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { interactDialog, WindowGestures } from './interact-window';
 import WindowManager from './WindowManager.svelte';
@@ -12,6 +12,8 @@ import type { WindowSaves, WindowSetting } from './window-settings';
 
 const {
 	layoutActive,
+	layoutAddInstance,
+	layoutRemoveInstance,
 	layoutUpdateInstance,
 	settingsSet,
 	windowDefaults,
@@ -20,6 +22,8 @@ const {
 	dragsBySlot
 } = vi.hoisted(() => ({
 	layoutActive: vi.fn(),
+	layoutAddInstance: vi.fn(),
+	layoutRemoveInstance: vi.fn(),
 	layoutUpdateInstance: vi.fn(),
 	settingsSet: vi.fn(),
 	windowDefaults: vi.fn(),
@@ -29,7 +33,15 @@ const {
 }));
 
 vi.mock('../lib/bindings', () => ({
-	commands: { layoutActive, layoutUpdateInstance, settingsSet, windowDefaults, windowDefaultsMerge }
+	commands: {
+		layoutActive,
+		layoutAddInstance,
+		layoutRemoveInstance,
+		layoutUpdateInstance,
+		settingsSet,
+		windowDefaults,
+		windowDefaultsMerge
+	}
 }));
 
 vi.mock('./interact-window', () => ({
@@ -118,6 +130,9 @@ async function gesturesOf(title: string) {
 describe('WindowManager', () => {
 	beforeEach(() => {
 		layoutActive.mockReset();
+		layoutAddInstance.mockReset();
+		layoutRemoveInstance.mockReset();
+		layoutRemoveInstance.mockResolvedValue(null);
 		layoutUpdateInstance.mockReset();
 		layoutUpdateInstance.mockResolvedValue(undefined);
 		settingsSet.mockReset();
@@ -310,6 +325,293 @@ describe('WindowManager', () => {
 				'library.askBeforeRemovingFromFolder',
 				false
 			);
+		});
+	});
+
+	describe('adding a window', () => {
+		const modules = [
+			{ id: 'streamline.deck', name: 'Deck', size: { width: 480, height: 208 } },
+			{ id: 'com.alice.jingles', name: 'Jingles', size: { width: 200, height: 160 } }
+		];
+
+		beforeEach(() => {
+			layoutAddInstance.mockImplementation(async (moduleId: string, place: Rect) =>
+				instance('new', { moduleId, title: 'New', zIndex: 2, ...place })
+			);
+		});
+
+		/** Where the logo shows and no window is. */
+		async function rightClickOnBackground() {
+			const workspace = await screen.findByRole('group', { name: 'Module windows' });
+			await fireEvent.contextMenu(workspace, { clientX: 700, clientY: 400 });
+			return workspace;
+		}
+		const items = () =>
+			within(screen.getByRole('menu', { name: 'Modules' }))
+				.getAllByRole('menuitem')
+				.map((item) => item.textContent?.trim());
+
+		it('lists the modules on a right click on the empty background', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager, { modules });
+
+			await rightClickOnBackground();
+
+			expect(items()).toEqual(['Deck', 'Jingles']);
+		});
+
+		it('leaves a right click in a window to the window', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager, { modules });
+
+			await fireEvent.contextMenu(await windowTitled('Window a'));
+
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		});
+
+		it('says so when there is no module to add', async () => {
+			activeLayout();
+			render(WindowManager);
+
+			await rightClickOnBackground();
+
+			expect(items()).toEqual(['There are no modules to add']);
+			expect(screen.getByRole('menuitem')).toBeDisabled();
+		});
+
+		it('puts the new window in the first free spot, with the focus in it, and moves no other', async () => {
+			activeLayout(instance('a', { x: 16, y: 16, width: 480, height: 208 }));
+			render(WindowManager, { modules });
+			const before = (await windowTitled('Window a')).getAttribute('style');
+			await rightClickOnBackground();
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Jingles' }));
+
+			const added = await windowTitled('New');
+			expect(added).toHaveStyle({ left: '512px', top: '16px', width: '200px', height: '160px' });
+			expect(added).toHaveStyle({ zIndex: 2 });
+			await waitFor(() => expect(added).toContainElement(document.activeElement as HTMLElement));
+			expect(added).toHaveAttribute('data-in-focus');
+			expect((await windowTitled('Window a')).getAttribute('style')).toBe(before);
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		});
+
+		it('warns in the console when Rust cannot add it', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			layoutAddInstance.mockRejectedValue(new Error('no IPC'));
+			activeLayout(instance('a'));
+			const { component } = render(WindowManager, { modules });
+			await windowTitled('Window a');
+
+			await component.addWindow(modules[0]);
+
+			expect(warn).toHaveBeenCalledOnce();
+			expect(screen.getAllByRole('region')).toHaveLength(1);
+		});
+	});
+
+	describe('closing a window', () => {
+		const deckNote = (applies: boolean) => ({ text: 'The deck stops.', applies, stops: true });
+		const addable = [{ id: 'streamline.deck', name: 'Deck', size: { width: 480, height: 208 } }];
+		const closeButton = (moduleWindow: HTMLElement) =>
+			within(moduleWindow).getByRole('button', { name: 'Close window' });
+		const question = () => screen.findByRole('dialog', { name: 'Close this window?' });
+		const answer = async (name: string) =>
+			press(within(await question()).getByRole('button', { name }));
+		const dontAskAgain = (dialog: HTMLElement) =>
+			within(dialog).queryByRole('checkbox', { name: "Don't ask again" });
+
+		async function askToClose(title: string) {
+			await press(closeButton(await windowTitled(title)));
+			return question();
+		}
+
+		it('has its button clear of the margin at the right edge where a resize starts', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager);
+
+			const holder = closeButton(await windowTitled('Window a')).parentElement;
+
+			expect(holder?.nextElementSibling).toBeNull();
+			const [, spacingSteps] = /(?:^|\s)pr-(\d+)(?:\s|$)/.exec(holder?.className ?? '') ?? [];
+			const windowBorder = 1;
+			const tailwindSpacingStep = 4;
+			expect(windowBorder + Number(spacingSteps) * tailwindSpacingStep).toBeGreaterThanOrEqual(
+				RESIZE_MARGIN
+			);
+		});
+
+		it('asks first, in a dialog of the window, with the focus on Cancel', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager, { modules: addable });
+
+			const dialog = await askToClose('Window a');
+
+			expect(dialog).toHaveTextContent('Deck: Window a');
+			expect(dialog).toHaveTextContent('You can add a new one from the Modules menu.');
+			await waitFor(() =>
+				expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus()
+			);
+			expect(layoutRemoveInstance).not.toHaveBeenCalled();
+		});
+
+		it('does not promise a new one of a module that is not in the menu', async () => {
+			activeLayout(instance('a', { moduleId: 'com.alice.gone' }));
+			render(WindowManager, { modules: addable });
+
+			const dialog = await askToClose('Window a');
+
+			expect(dialog).toHaveTextContent("you can't add a new one now");
+			expect(dialog).not.toHaveTextContent('Modules menu');
+		});
+
+		it('takes the window away and leaves the others in their place', async () => {
+			activeLayout(instance('a'), instance('b', { x: 500, zIndex: 2 }));
+			render(WindowManager);
+			const other = await windowTitled('Window b');
+			const { left, top, width, height } = other.style;
+
+			await askToClose('Window a');
+			await answer('Close window');
+
+			await waitFor(() => expect(screen.getAllByRole('region')).toEqual([other]));
+			expect(layoutRemoveInstance).toHaveBeenCalledExactlyOnceWith('a');
+			expect(other.style).toMatchObject({ left, top, width, height });
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			expect(settingsSet).not.toHaveBeenCalled();
+		});
+
+		it('puts the focus on the workspace and not in another window', async () => {
+			activeLayout(instance('a'), instance('b', { x: 500, zIndex: 2 }));
+			render(WindowManager);
+
+			await askToClose('Window a');
+			await answer('Close window');
+
+			const workspace = await screen.findByRole('group', { name: 'Module windows' });
+			await waitFor(() => expect(workspace).toHaveFocus());
+			expect(await windowTitled('Window b')).not.toHaveAttribute('data-in-focus');
+			workspace.blur();
+			expect(workspace).not.toHaveAttribute('tabindex');
+		});
+
+		it.each(['Cancel', 'Escape'])(
+			'keeps the window with %s, and gives the focus back',
+			async (way) => {
+				activeLayout(instance('a'));
+				render(WindowManager);
+				const dialog = await askToClose('Window a');
+				await fireEvent.click(dontAskAgain(dialog)!);
+
+				if (way === 'Cancel') await answer('Cancel');
+				else await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+
+				await waitFor(() => expect(dialog).not.toBeInTheDocument());
+				expect(closeButton(await windowTitled('Window a'))).toHaveFocus();
+				expect(layoutRemoveInstance).not.toHaveBeenCalled();
+				expect(settingsSet).not.toHaveBeenCalled();
+			}
+		);
+
+		it('turns the question off with "Don\'t ask again"', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager);
+
+			await fireEvent.click(dontAskAgain(await askToClose('Window a'))!);
+			await answer('Close window');
+
+			expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.askBeforeClosingWindow', false);
+			expect(layoutRemoveInstance).toHaveBeenCalledExactlyOnceWith('a');
+		});
+
+		it('asks nothing while the question is off', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager, { askBeforeClosing: false, closingNote: () => deckNote(false) });
+
+			await press(closeButton(await windowTitled('Window a')));
+
+			await waitFor(() => expect(screen.queryByRole('region')).not.toBeInTheDocument());
+			expect(layoutRemoveInstance).toHaveBeenCalledExactlyOnceWith('a');
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		});
+
+		it('always asks for a window that stops something, in red and without the checkbox', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager, { askBeforeClosing: false, closingNote: () => deckNote(true) });
+
+			const dialog = await askToClose('Window a');
+
+			expect(within(dialog).getByRole('alert')).toHaveTextContent('The deck stops.');
+			expect(within(dialog).getByRole('alert')).toHaveClass('text-danger-300');
+			expect(dontAskAgain(dialog)?.closest('label')).toHaveClass('invisible');
+		});
+
+		it('says it when the window starts something while the question is open, and moves nothing', async () => {
+			activeLayout(instance('a'));
+			const props = { askBeforeClosing: true, closingNote: () => deckNote(false) };
+			const { rerender } = render(WindowManager, props);
+			const dialog = await askToClose('Window a');
+			const checkbox = dontAskAgain(dialog)!;
+			await fireEvent.click(checkbox);
+			checkbox.focus();
+			expect(within(dialog).getByRole('alert').textContent).toBe('');
+			const rows = dialog.querySelectorAll('p, label').length;
+
+			await rerender({ closingNote: () => deckNote(true) });
+
+			expect(within(dialog).getByRole('alert')).toHaveTextContent('The deck stops.');
+			expect(dialog.querySelectorAll('p, label')).toHaveLength(rows);
+			expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+
+			await answer('Close window');
+
+			expect(settingsSet).not.toHaveBeenCalled();
+			expect(layoutRemoveInstance).toHaveBeenCalledExactlyOnceWith('a');
+		});
+
+		it('says what goes on without the window, with the checkbox', async () => {
+			activeLayout(instance('a'));
+			const note = { text: 'The stream goes on.', applies: true, stops: false };
+			render(WindowManager, { closingNote: () => note });
+
+			const dialog = await askToClose('Window a');
+
+			expect(within(dialog).getByText('The stream goes on.')).not.toHaveClass('text-danger-300');
+			expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+			expect(dontAskAgain(dialog)?.closest('label')).not.toHaveClass('invisible');
+		});
+
+		it('tells whether it is the last window of its module', async () => {
+			activeLayout(
+				instance('a'),
+				instance('b', { x: 500, zIndex: 2 }),
+				instance('c', { x: 700, zIndex: 3, moduleId: 'streamline.library' })
+			);
+			const closingNote = vi.fn(() => undefined);
+			render(WindowManager, { closingNote });
+			const isLastSaid = (id: string) =>
+				(closingNote.mock.calls as unknown as [ModuleInstance, boolean][])
+					.filter(([moduleWindow]) => moduleWindow.id === id)
+					.at(-1)?.[1];
+
+			await askToClose('Window a');
+			expect(isLastSaid('a')).toBe(false);
+			await answer('Close window');
+			await askToClose('Window b');
+
+			expect(isLastSaid('b')).toBe(true);
+		});
+
+		it('forgets the question when the window goes away and comes back', async () => {
+			activeLayout(instance('a'));
+			const { rerender } = render(WindowManager, { isShown: () => true });
+			const dialog = await askToClose('Window a');
+
+			await rerender({ isShown: () => false });
+			await rerender({ isShown: () => true });
+
+			expect(dialog).not.toBeInTheDocument();
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		});
 	});
 
@@ -1044,20 +1346,6 @@ describe('WindowManager', () => {
 
 				expect(gear.closest('[data-drag-handle]')).toBeNull();
 				expect(screen.getByText('Library: Window a').closest('[data-drag-handle]')).not.toBeNull();
-			});
-
-			it('keeps the gear clear of the margin at the right edge where a resize starts', async () => {
-				activeLayout(instance('a', { moduleId: 'streamline.library' }));
-				render(WindowManager, { windowSettings: settingsOfLibraries });
-
-				const holder = (await gearOf('Window a')).parentElement;
-
-				const [, spacingSteps] = /(?:^|\s)pr-(\d+)(?:\s|$)/.exec(holder?.className ?? '') ?? [];
-				const windowBorder = 1;
-				const tailwindSpacingStep = 4;
-				expect(windowBorder + Number(spacingSteps) * tailwindSpacingStep).toBeGreaterThanOrEqual(
-					RESIZE_MARGIN
-				);
 			});
 
 			it('lets a click on the gear neither move nor save the window', async () => {

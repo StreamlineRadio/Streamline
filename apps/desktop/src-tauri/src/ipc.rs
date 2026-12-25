@@ -63,6 +63,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::layouts::layout_load,
             crate::layouts::layout_active::<R>,
             crate::layouts::layout_save::<R>,
+            crate::layouts::layout_add_instance::<R>,
+            crate::layouts::layout_remove_instance::<R>,
             crate::layouts::layout_update_instance::<R>,
             crate::layouts::layout_export,
             crate::layouts::layout_import,

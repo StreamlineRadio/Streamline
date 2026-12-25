@@ -78,6 +78,41 @@ pub struct LayoutSummary {
     pub updated_at: i64,
 }
 
+/// Where a new module window goes, and how big it is.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowPlace {
+    #[specta(type = Number)]
+    pub x: f64,
+    #[specta(type = Number)]
+    pub y: f64,
+    #[specta(type = Number)]
+    pub width: f64,
+    #[specta(type = Number)]
+    pub height: f64,
+}
+
+/// The size of a new window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The size of a new window of a built-in module, which shows the module whole while it is empty.
+/// `None` for a module that is not built in: its manifest says it.
+pub fn built_in_window_size(module_id: &str) -> Option<WindowSize> {
+    let (width, height) = match module_id {
+        DECK_MODULE_ID => (480, 208),
+        LIBRARY_MODULE_ID => (472, 608),
+        LOCAL_OUTPUT_MODULE_ID => (480, 168),
+        ENCODERS_MODULE_ID => (480, 200),
+        _ => return None,
+    };
+    Some(WindowSize { width, height })
+}
+
 /// The fields of a module window to change. A field left out stays as it is.
 #[derive(Debug, Default, Clone, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -145,43 +180,57 @@ impl Layout {
 
     /// A Deck, the Library, the Local Output and the Encoders, laid out for a workspace of
     /// 1000 by 640 pixels and up: the Deck above the Local Output and the Encoders on the left,
-    /// the Library as tall as them on the right. Each is tall enough to show its module whole
-    /// while it is empty. The windows are made with no title, so they show the name of their
-    /// module in the language of the app; saving gives the Deck its letter. Active, and made now.
-    /// The caller saves it.
+    /// the Library as tall as them on the right. The windows are made with no title, so they show
+    /// the name of their module in the language of the app; saving gives the Deck its letter.
+    /// Active, and made now. The caller saves it.
     fn first_run(layout_name: &str) -> Layout {
+        let mut layout = Layout::empty(layout_name);
+        for (module_id, x, y) in [
+            (DECK_MODULE_ID, 16.0, 16.0),
+            (LIBRARY_MODULE_ID, 512.0, 16.0),
+            (LOCAL_OUTPUT_MODULE_ID, 16.0, 240.0),
+            (ENCODERS_MODULE_ID, 16.0, 424.0),
+        ] {
+            let size = built_in_window_size(module_id).expect("the module is built in");
+            let place = WindowPlace {
+                x,
+                y,
+                width: size.width.into(),
+                height: size.height.into(),
+            };
+            layout.put_on_top(module_id, place);
+        }
+        layout
+    }
+
+    /// Active, and made now.
+    fn empty(layout_name: &str) -> Layout {
         let now = now_millis();
-        let places = [
-            (DECK_MODULE_ID, 16.0, 16.0, 480.0, 208.0),
-            (LIBRARY_MODULE_ID, 512.0, 16.0, 472.0, 608.0),
-            (LOCAL_OUTPUT_MODULE_ID, 16.0, 240.0, 480.0, 168.0),
-            (ENCODERS_MODULE_ID, 16.0, 424.0, 480.0, 200.0),
-        ];
         Layout {
             id: new_id(),
             name: layout_name.to_owned(),
             is_active: true,
             created_at: now,
             updated_at: now,
-            instances: places
-                .into_iter()
-                .zip(1..)
-                .map(
-                    |((module_id, x, y, width, height), z_index)| ModuleInstance {
-                        id: new_id(),
-                        module_id: module_id.to_owned(),
-                        title: String::new(),
-                        x,
-                        y,
-                        width,
-                        height,
-                        z_index,
-                        minimized: false,
-                        settings_json: "{}".to_owned(),
-                    },
-                )
-                .collect(),
+            instances: Vec::new(),
         }
+    }
+
+    /// Adds a window with no title in front of the others.
+    fn put_on_top(&mut self, module_id: &str, place: WindowPlace) {
+        let front = self.instances.iter().map(|instance| instance.z_index).max();
+        self.instances.push(ModuleInstance {
+            id: new_id(),
+            module_id: module_id.to_owned(),
+            title: String::new(),
+            x: place.x,
+            y: place.y,
+            width: place.width,
+            height: place.height,
+            z_index: front.unwrap_or(0).saturating_add(1),
+            minimized: false,
+            settings_json: "{}".to_owned(),
+        });
     }
 
     /// Gives every Deck window without a title the first letter that no other Deck window of the
@@ -204,6 +253,12 @@ impl Layout {
         {
             deck.title = free_letters.next().expect("the letters never run out");
         }
+    }
+
+    fn instance_mut(&mut self, instance_id: &str) -> Option<&mut ModuleInstance> {
+        self.instances
+            .iter_mut()
+            .find(|instance| instance.id == instance_id)
     }
 
     fn row(&self) -> streamline_db::layouts::Layout {
@@ -452,19 +507,53 @@ impl Layouts {
     /// Changes one module window of the active layout and schedules a save. Does nothing
     /// without an active layout, or when it has no such window.
     pub fn update_instance(&self, instance_id: &str, patch: InstancePatch) {
+        self.change(&mut lock(&self.inner.state), |layout| {
+            patch.apply(layout.instance_mut(instance_id)?);
+            Some(())
+        });
+    }
+
+    /// Adds an empty window of a module to the active layout, in front of the others, and schedules
+    /// a save. A Deck gets its letter. Without an active layout, which is how a profile starts whose
+    /// layouts are all gone, it makes one named `layout_name`.
+    pub fn add_instance(
+        &self,
+        module_id: &str,
+        place: WindowPlace,
+        layout_name: &str,
+    ) -> ModuleInstance {
         let mut state = lock(&self.inner.state);
-        let state = &mut *state;
-        let Some(layout) = state.active.as_mut() else {
-            return;
-        };
-        let Some(instance) = layout
-            .instances
-            .iter_mut()
-            .find(|instance| instance.id == instance_id)
-        else {
-            return;
-        };
-        patch.apply(instance);
+        state
+            .active
+            .get_or_insert_with(|| Layout::empty(layout_name));
+        self.change(&mut state, |layout| {
+            layout.put_on_top(module_id, place);
+            layout.letter_decks();
+            layout.instances.last().cloned()
+        })
+        .expect("the layout has the new window")
+    }
+
+    /// Takes a window out of the active layout, with its settings, and schedules a save. Does
+    /// nothing when there is no such window.
+    pub fn remove_instance(&self, instance_id: &str) {
+        self.change(&mut lock(&self.inner.state), |layout| {
+            let count = layout.instances.len();
+            layout
+                .instances
+                .retain(|instance| instance.id != instance_id);
+            (layout.instances.len() < count).then_some(())
+        });
+    }
+
+    /// Schedules a save of the active layout, unless `change` gives `None`: nothing changed then.
+    fn change<T>(
+        &self,
+        state: &mut State,
+        change: impl FnOnce(&mut Layout) -> Option<T>,
+    ) -> Option<T> {
+        let layout = state.active.as_mut()?;
+        let changed = change(layout)?;
         layout.updated_at = now_millis();
         state.revision += 1;
         state.cancel_timer();
@@ -476,6 +565,7 @@ impl Layouts {
                 tracing::warn!(%err, "cannot save the layout");
             }
         }));
+        Some(changed)
     }
 
     /// The layout as pretty-printed JSON, including its module windows.
@@ -862,6 +952,13 @@ mod tests {
         assert_eq!(fixture.stored_titles("main"), titles(&loaded.instances));
         titles(&loaded.instances)
     }
+
+    const PLACE: WindowPlace = WindowPlace {
+        x: 16.0,
+        y: 240.0,
+        width: 480.0,
+        height: 208.0,
+    };
 
     fn move_to(x: f64) -> InstancePatch {
         InstancePatch {
@@ -1562,6 +1659,91 @@ mod tests {
             layouts.active().unwrap().instances,
             layout("main", true).instances
         );
+    }
+
+    #[test]
+    fn a_new_window_is_empty_and_in_front_of_the_others_and_a_deck_gets_the_first_free_letter() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        let mut saved = deck_layout("main", true, &["A", "C"]);
+        saved.instances[0].z_index = 7;
+        layouts.save(saved).unwrap();
+
+        let deck = layouts.add_instance(DECK_MODULE_ID, PLACE, "Default");
+        let library = layouts.add_instance(LIBRARY_MODULE_ID, PLACE, "Default");
+
+        let empty = ModuleInstance {
+            x: 16.0,
+            y: 240.0,
+            width: 480.0,
+            height: 208.0,
+            z_index: 8,
+            ..instance(&deck.id, DECK_MODULE_ID, "B")
+        };
+        assert_eq!(deck, empty);
+        assert_eq!((library.title.as_str(), library.z_index), ("", 9));
+        let active = layouts.active().unwrap();
+        assert_eq!(titles(&active.instances), ["A", "C", "B", ""]);
+        assert_eq!(active.instances[2..], [deck, library]);
+    }
+
+    #[test]
+    fn a_window_that_comes_or_goes_is_saved_and_the_others_stay_as_they_are() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_millis(1));
+        layouts
+            .save(deck_layout("main", true, &["A", "B"]))
+            .unwrap();
+        let stays = fixture.stored_instance("main", "main-1").unwrap();
+
+        let added = layouts.add_instance(LIBRARY_MODULE_ID, PLACE, "Default");
+        layouts.remove_instance("main-0");
+
+        wait_until(|| fixture.stored("main").unwrap().0 == [stays.clone(), added.clone()]);
+    }
+
+    #[test]
+    fn a_letter_is_free_again_once_its_deck_is_gone() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts
+            .save(deck_layout("main", true, &["A", "B"]))
+            .unwrap();
+
+        layouts.remove_instance("main-0");
+
+        let deck = layouts.add_instance(DECK_MODULE_ID, PLACE, "Default");
+        assert_eq!(deck.title, "A");
+    }
+
+    #[test]
+    fn a_window_without_an_active_layout_gets_one_that_is_there_after_a_restart() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+
+        let deck = layouts.add_instance(DECK_MODULE_ID, PLACE, "Default");
+        layouts.flush();
+
+        let restarted = fixture.open(SAVE_DEBOUNCE).active().unwrap();
+        assert_eq!(
+            (restarted.name.as_str(), restarted.is_active),
+            ("Default", true)
+        );
+        assert_eq!(restarted.instances, [deck]);
+    }
+
+    #[test]
+    fn removing_an_unknown_window_changes_nothing() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.remove_instance("main-0");
+        assert_eq!(layouts.active(), None);
+        layouts.save(layout("main", true)).unwrap();
+        let before = layouts.active();
+
+        layouts.remove_instance("inst-99");
+
+        assert_eq!(layouts.active(), before);
     }
 
     #[test]

@@ -1,18 +1,36 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
+import type { Rect } from './geometry';
 import { WindowModel } from './window-model.svelte';
 
-const { layoutActive, layoutUpdateInstance, settingsSet, windowDefaults, windowDefaultsMerge } =
-	vi.hoisted(() => ({
-		layoutActive: vi.fn(),
-		layoutUpdateInstance: vi.fn(),
-		settingsSet: vi.fn(),
-		windowDefaults: vi.fn(),
-		windowDefaultsMerge: vi.fn()
-	}));
+const {
+	layoutActive,
+	layoutAddInstance,
+	layoutRemoveInstance,
+	layoutUpdateInstance,
+	settingsSet,
+	windowDefaults,
+	windowDefaultsMerge
+} = vi.hoisted(() => ({
+	layoutActive: vi.fn(),
+	layoutAddInstance: vi.fn(),
+	layoutRemoveInstance: vi.fn(),
+	layoutUpdateInstance: vi.fn(),
+	settingsSet: vi.fn(),
+	windowDefaults: vi.fn(),
+	windowDefaultsMerge: vi.fn()
+}));
 
 vi.mock('../lib/bindings', () => ({
-	commands: { layoutActive, layoutUpdateInstance, settingsSet, windowDefaults, windowDefaultsMerge }
+	commands: {
+		layoutActive,
+		layoutAddInstance,
+		layoutRemoveInstance,
+		layoutUpdateInstance,
+		settingsSet,
+		windowDefaults,
+		windowDefaultsMerge
+	}
 }));
 
 function instance(id: string, overrides: Partial<ModuleInstance> = {}): ModuleInstance {
@@ -72,6 +90,9 @@ describe('WindowModel', () => {
 
 	beforeEach(() => {
 		layoutActive.mockReset();
+		layoutAddInstance.mockReset();
+		layoutRemoveInstance.mockReset();
+		layoutRemoveInstance.mockResolvedValue(null);
 		layoutUpdateInstance.mockReset();
 		layoutUpdateInstance.mockResolvedValue(undefined);
 		settingsSet.mockReset();
@@ -1457,6 +1478,139 @@ describe('WindowModel', () => {
 
 			expect(windowOf(model, 'a')).toMatchObject({ x: 900, y: 50 });
 			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('add', () => {
+		const SIZE = { width: 480, height: 208 };
+
+		/** Rust answers with the window as asked, in front of what it has. */
+		function rustAdds(...ids: string[]) {
+			for (const id of ids) {
+				layoutAddInstance.mockImplementationOnce(async (moduleId: string, place: Rect) =>
+					instance(id, { moduleId, title: '', zIndex: 9, ...place })
+				);
+			}
+		}
+
+		it('puts the window in the first free spot, on top, and leaves the others alone', async () => {
+			const model = await modelWith(
+				instance('a', { x: 16, y: 16, width: 480, height: 208, zIndex: 1 }),
+				instance('b', { x: 16, y: 240, width: 480, height: 168, zIndex: 2 })
+			);
+			model.viewport = { width: 1024, height: 640 };
+			const before = model.windows.map((moduleWindow) => ({ ...moduleWindow }));
+			rustAdds('new');
+
+			expect(await model.add('streamline.deck', SIZE)).toBe('new');
+
+			const place = { x: 512, y: 16, ...SIZE };
+			expect(layoutAddInstance).toHaveBeenCalledExactlyOnceWith('streamline.deck', place);
+			expect(windowOf(model, 'new')).toMatchObject({ ...place, zIndex: 3 });
+			expect(model.windows.slice(0, 2)).toEqual(before);
+			expect(model.frontId).toBe('new');
+		});
+
+		it('saves its place in the order when that is not the one Rust gave it', async () => {
+			const model = await modelWith(instance('a'));
+			rustAdds('new');
+
+			await model.add('streamline.deck', SIZE);
+
+			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('new', { zIndex: 2 });
+		});
+
+		it('gives each of two that are added at once a spot of its own', async () => {
+			const model = await modelWith();
+			model.viewport = { width: 1000, height: 640 };
+			rustAdds('first', 'second');
+
+			await Promise.all([
+				model.add('streamline.deck', SIZE),
+				model.add('streamline.deck', { width: 472, height: 208 })
+			]);
+
+			expect(windowOf(model, 'first')).toMatchObject({ x: 16, y: 16, zIndex: 1 });
+			expect(windowOf(model, 'second')).toMatchObject({ x: 512, y: 16, zIndex: 2 });
+		});
+
+		it('takes no account of a window that is away', async () => {
+			layoutActive.mockResolvedValue(
+				layoutOf(instance('hidden', { x: 16, y: 16, moduleId: 'library' }))
+			);
+			const model = new WindowModel(({ moduleId }) => moduleId !== 'library');
+			await model.load();
+			model.viewport = { width: 1000, height: 640 };
+			rustAdds('new');
+
+			await model.add('streamline.deck', SIZE);
+
+			expect(windowOf(model, 'new')).toMatchObject({ x: 16, y: 16 });
+		});
+
+		it('waits for the windows that still load', async () => {
+			let answer: (layout: Layout) => void = () => {};
+			layoutActive.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+			const model = new WindowModel();
+			rustAdds('new');
+
+			const loading = model.load();
+			const adding = model.add('streamline.deck', SIZE);
+			await Promise.resolve();
+			expect(layoutAddInstance).not.toHaveBeenCalled();
+			answer(layoutOf(instance('a')));
+			await Promise.all([loading, adding]);
+
+			expect(model.windows.map(({ id }) => id)).toEqual(['a', 'new']);
+		});
+
+		it('still adds the next window after one that Rust refused', async () => {
+			const model = await modelWith();
+			layoutAddInstance.mockRejectedValueOnce(new Error('no IPC'));
+			rustAdds('new');
+
+			const refused = model.add('streamline.deck', SIZE);
+			const added = model.add('streamline.deck', SIZE);
+
+			await expect(refused).rejects.toThrow('no IPC');
+			expect(await added).toBe('new');
+			expect(model.windows.map(({ id }) => id)).toEqual(['new']);
+		});
+	});
+
+	describe('remove', () => {
+		it('takes the window away at once and leaves the others where they are', async () => {
+			const model = await modelWith(
+				instance('a', { zIndex: 1 }),
+				instance('b', { zIndex: 2, x: 400 }),
+				instance('c', { zIndex: 3, x: 700 })
+			);
+			const { x, y, width, height } = windowOf(model, 'c');
+
+			model.remove('b');
+
+			expect(layoutRemoveInstance).toHaveBeenCalledExactlyOnceWith('b');
+			expect(zIndexes(model)).toEqual({ a: 1, c: 2 });
+			expect(windowOf(model, 'c')).toMatchObject({ x, y, width, height });
+		});
+
+		it('warns in the console when Rust does not answer', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			layoutRemoveInstance.mockRejectedValue(new Error('no IPC'));
+			const model = await modelWith(instance('a'));
+
+			model.remove('a');
+
+			await vi.waitFor(() => expect(warn).toHaveBeenCalledOnce());
+			expect(model.windows).toEqual([]);
+		});
+
+		it('does nothing for a window that is not there', async () => {
+			const model = await modelWith(instance('a'));
+
+			model.remove('gone');
+
+			expect(layoutRemoveInstance).not.toHaveBeenCalled();
 		});
 	});
 

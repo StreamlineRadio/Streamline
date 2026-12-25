@@ -71,6 +71,10 @@ pub enum SettingKey {
     /// are dragged or resized.
     #[serde(rename = "ui.snapWindows")]
     UiSnapWindows,
+    /// Whether closing a module window asks first. "Don't ask again" turns it off, and the View menu
+    /// turns it back on. A window that stops something when it closes asks whatever this is.
+    #[serde(rename = "ui.askBeforeClosingWindow")]
+    UiAskBeforeClosingWindow,
     /// Whether WebKitGTK may use its DMABUF renderer on Linux. Off by default: it costs 35 to 40
     /// MiB per window and blanks the window on some graphics drivers. Read before the app starts,
     /// so a change applies at the next start.
@@ -165,7 +169,7 @@ impl From<streamline_db::Error> for SettingsError {
 }
 
 impl SettingKey {
-    const ALL: [SettingKey; 11] = [
+    const ALL: [SettingKey; 12] = [
         SettingKey::AudioClock,
         SettingKey::AudioBufferFrames,
         SettingKey::AudioHost,
@@ -174,6 +178,7 @@ impl SettingKey {
         SettingKey::SecretsFileFallback,
         SettingKey::UpdatesAutoCheck,
         SettingKey::UiSnapWindows,
+        SettingKey::UiAskBeforeClosingWindow,
         SettingKey::UiDmabufRenderer,
         SettingKey::LibraryAskBeforeRemovingFromFolder,
         SettingKey::LibraryCheckAllMediaAtStart,
@@ -190,6 +195,7 @@ impl SettingKey {
             SettingKey::SecretsFileFallback => "secrets.fileFallback",
             SettingKey::UpdatesAutoCheck => "updates.autoCheck",
             SettingKey::UiSnapWindows => "ui.snapWindows",
+            SettingKey::UiAskBeforeClosingWindow => "ui.askBeforeClosingWindow",
             SettingKey::UiDmabufRenderer => "ui.dmabufRenderer",
             SettingKey::LibraryAskBeforeRemovingFromFolder => "library.askBeforeRemovingFromFolder",
             SettingKey::LibraryCheckAllMediaAtStart => "library.checkAllMediaAtStart",
@@ -205,6 +211,7 @@ impl SettingKey {
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows
+            | SettingKey::UiAskBeforeClosingWindow
             | SettingKey::UiDmabufRenderer
             | SettingKey::LibraryAskBeforeRemovingFromFolder
             | SettingKey::LibraryCheckAllMediaAtStart => FieldType::Bool,
@@ -223,6 +230,7 @@ impl SettingKey {
             SettingKey::AudioOutputDevice | SettingKey::SecretsFileFallback => None,
             SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows
+            | SettingKey::UiAskBeforeClosingWindow
             | SettingKey::LibraryAskBeforeRemovingFromFolder => Some(SettingValue::Bool(true)),
             SettingKey::UiDmabufRenderer | SettingKey::LibraryCheckAllMediaAtStart => {
                 Some(SettingValue::Bool(false))
@@ -276,6 +284,7 @@ impl SettingKey {
                 SettingKey::SecretsFileFallback
                 | SettingKey::UpdatesAutoCheck
                 | SettingKey::UiSnapWindows
+                | SettingKey::UiAskBeforeClosingWindow
                 | SettingKey::UiDmabufRenderer
                 | SettingKey::LibraryAskBeforeRemovingFromFolder
                 | SettingKey::LibraryCheckAllMediaAtStart,
@@ -285,6 +294,7 @@ impl SettingKey {
                 SettingKey::SecretsFileFallback
                 | SettingKey::UpdatesAutoCheck
                 | SettingKey::UiSnapWindows
+                | SettingKey::UiAskBeforeClosingWindow
                 | SettingKey::UiDmabufRenderer
                 | SettingKey::LibraryAskBeforeRemovingFromFolder
                 | SettingKey::LibraryCheckAllMediaAtStart,
@@ -304,6 +314,7 @@ impl SettingKey {
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows
+            | SettingKey::UiAskBeforeClosingWindow
             | SettingKey::UiDmabufRenderer
             | SettingKey::LibraryAskBeforeRemovingFromFolder
             | SettingKey::LibraryCheckAllMediaAtStart => SettingValue::Bool(stored.parse().ok()?),
@@ -610,6 +621,7 @@ mod tests {
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
                 "ui.snapWindows": true,
+                "ui.askBeforeClosingWindow": true,
                 "ui.dmabufRenderer": false,
                 "library.askBeforeRemovingFromFolder": true,
                 "library.checkAllMediaAtStart": false
@@ -988,6 +1000,7 @@ mod tests {
                 "secrets.fileFallback": null,
                 "updates.autoCheck": true,
                 "ui.snapWindows": true,
+                "ui.askBeforeClosingWindow": true,
                 "ui.dmabufRenderer": false,
                 "library.askBeforeRemovingFromFolder": true,
                 "library.checkAllMediaAtStart": false

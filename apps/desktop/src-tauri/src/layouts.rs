@@ -4,13 +4,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use streamline_core::layouts::{InstancePatch, Layout, LayoutError, LayoutSummary, Layouts};
+use streamline_core::layouts::{
+    InstancePatch, Layout, LayoutError, LayoutSummary, Layouts, ModuleInstance, WindowPlace,
+};
 use streamline_core::window_defaults::{WindowDefaults, WindowDefaultsError};
-use streamline_plugin_host::ModuleLifecycle;
 use tauri::{AppHandle, Manager, Runtime, State, Webview};
 
-use crate::decks::Decks;
-use crate::module_switches;
+use crate::first_run;
+use crate::module_switches::ModuleSwitches;
 
 #[tauri::command]
 pub async fn layout_list(layouts: State<'_, Layouts>) -> Result<Vec<LayoutSummary>, LayoutError> {
@@ -42,23 +43,57 @@ pub async fn layout_active<R: Runtime>(webview: Webview<R>) -> Option<Layout> {
 pub async fn layout_save<R: Runtime>(
     app: AppHandle<R>,
     layouts: State<'_, Layouts>,
-    decks: State<'_, Option<Arc<Decks>>>,
-    modules: State<'_, Arc<ModuleLifecycle>>,
+    switches: State<'_, Arc<ModuleSwitches>>,
     layout: Layout,
 ) -> Result<(), LayoutError> {
     let layouts = layouts.inner().clone();
-    let decks = decks.inner().clone();
-    let modules = Arc::clone(&modules);
+    let switches = Arc::clone(&switches);
     blocking(move || {
         let saved = layouts.save(layout);
-        module_switches::follow_layout(&modules, &layouts);
-        module_switches::close_pop_outs(&app, &modules);
-        if let Some(decks) = decks {
-            decks.follow();
-        }
+        switches.follow_layout(&app);
         saved
     })
     .await
+}
+
+/// Adds an empty window of a module to the active layout, in front of the others, and returns it.
+/// The module or the deck of it runs by then, or says in its window why not.
+#[tauri::command]
+pub async fn layout_add_instance<R: Runtime>(
+    app: AppHandle<R>,
+    layouts: State<'_, Layouts>,
+    switches: State<'_, Arc<ModuleSwitches>>,
+    module_id: String,
+    place: WindowPlace,
+) -> Result<ModuleInstance, ()> {
+    let layouts = layouts.inner().clone();
+    let switches = Arc::clone(&switches);
+    Ok(blocking(move || {
+        let layout_name = first_run::layout_name(&sys_locale::get_locales().collect::<Vec<_>>());
+        let added = layouts.add_instance(&module_id, place, &layout_name);
+        switches.follow_layout(&app);
+        added
+    })
+    .await)
+}
+
+/// Takes a window out of the active layout. What it ran stops: a deck that plays with a ramp, and
+/// with the last Local Output window the sound on this computer.
+#[tauri::command]
+pub async fn layout_remove_instance<R: Runtime>(
+    app: AppHandle<R>,
+    layouts: State<'_, Layouts>,
+    switches: State<'_, Arc<ModuleSwitches>>,
+    instance_id: String,
+) -> Result<(), ()> {
+    let layouts = layouts.inner().clone();
+    let switches = Arc::clone(&switches);
+    blocking(move || {
+        layouts.remove_instance(&instance_id);
+        switches.follow_layout(&app);
+    })
+    .await;
+    Ok(())
 }
 
 /// Changes one module window of the active layout, such as its position, size or settings. The
@@ -123,6 +158,8 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use streamline_broadcast::test_host::host;
+    use streamline_core::dialogs::Dialogs;
     use streamline_core::layouts::SAVE_DEBOUNCE;
     use streamline_core::store::Store;
     use streamline_db::Writer;
@@ -133,7 +170,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::decks::Decks;
     use crate::ipc::WEBVIEW_ORIGIN;
+    use crate::module_switches;
 
     struct Fixture {
         dir: TempDir,
@@ -172,11 +211,14 @@ mod tests {
     ) -> WebviewWindow<MockRuntime> {
         let folder = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::new(1));
+        let modules = module_switches::tests::lifecycle(&store, folder.path());
+        let dialogs = Arc::new(Dialogs::new(store));
+        let switches =
+            module_switches::tests::switches(&host(), &modules, &dialogs, layouts, decks);
         let app = mock_builder()
             .manage(layouts.clone())
             .manage(defaults.clone())
-            .manage(decks)
-            .manage(module_switches::tests::lifecycle(&store, folder.path()))
+            .manage(switches)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
@@ -277,6 +319,34 @@ mod tests {
         drop((layouts, window));
         let restarted = open_layouts(&dir, &runtime);
         assert_eq!(restarted.active().unwrap().instances[0].x, 99.5);
+    }
+
+    #[test]
+    fn the_webview_adds_a_window_and_removes_it() {
+        let Fixture { window, .. } = fixture();
+        let place = json!({"x": 16.0, "y": 240.0, "width": 480.0, "height": 208.0});
+        let add = json!({"moduleId": "streamline.deck", "place": place});
+
+        let first = invoke(&window, "layout_add_instance", add.clone());
+        let second = invoke(&window, "layout_add_instance", add);
+        let removed = invoke(
+            &window,
+            "layout_remove_instance",
+            json!({"instanceId": first["id"]}),
+        );
+
+        assert_eq!(
+            (&first["title"], &second["title"]),
+            (&json!("A"), &json!("B"))
+        );
+        assert_eq!(
+            (&first["y"], &first["width"]),
+            (&json!(240.0), &json!(480.0))
+        );
+        assert_eq!(removed, Value::Null);
+        let active = invoke(&window, "layout_active", json!({}));
+        assert_eq!(active["instances"], json!([second]));
+        assert_ne!(active["name"], "");
     }
 
     #[test]

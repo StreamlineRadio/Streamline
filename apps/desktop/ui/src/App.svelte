@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { DECK_INTERFACE } from '@streamline/module-deck';
 	import { Encoders, EncodersState } from '@streamline/module-encoders';
 	import { COMPACT_VIEW } from '@streamline/module-library';
 	import { onDestroy, onMount } from 'svelte';
@@ -7,7 +8,8 @@
 		commands,
 		type AudioHost,
 		type ModuleInstance,
-		type ModuleSwitch,
+		type ModuleState,
+		type ModuleSwitch_Serialize,
 		type OpenDialog,
 		type OpenToast
 	} from './lib/bindings';
@@ -17,6 +19,7 @@
 	import { HostStore } from './lib/store.svelte';
 	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
 	import ToastHost from './lib/ToastHost.svelte';
+	import { addableModules } from './modules/addable-modules';
 	import DeckWindow, { DECK_MODULE_ID } from './modules/DeckWindow.svelte';
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
 	import { LocalOutputWindows } from './modules/local-output-windows.svelte';
@@ -26,7 +29,9 @@
 		TEST_SETTINGS_MODULE_ID,
 		testSettings
 	} from './modules/TestSettingsWindow.svelte';
+	import { windowTitle } from './modules/window-title';
 	import { m } from './paraglide/messages.js';
+	import type { ClosingNote } from './windows/CloseWindow.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 	import type { WindowSetting } from './windows/window-settings';
 
@@ -53,6 +58,9 @@
 	const snapWindows = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.snapWindows'] !== false
 	);
+	const askBeforeClosing = $derived(
+		store.state('host', 'streamline:settings@1')?.['ui.askBeforeClosingWindow'] !== false
+	);
 	const dmabufRenderer = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.dmabufRenderer'] === true
 	);
@@ -64,14 +72,42 @@
 	);
 
 	const moduleSwitches = $derived(
-		store.state('host', 'streamline:modules@1')?.modules as Record<string, ModuleSwitch> | undefined
+		store.state('host', 'streamline:modules@1')?.modules as
+			Record<string, ModuleSwitch_Serialize> | undefined
 	);
+	const modules = $derived(addableModules(moduleSwitches ?? {}));
 
 	/** No window shows before the host said what is off, or some would come and go at the start. */
 	function isShown({ moduleId }: ModuleInstance) {
 		if (!moduleSwitches) return false;
 		const moduleSwitch = moduleSwitches[moduleId];
 		return !moduleSwitch || (moduleSwitch.enabled && !moduleSwitch.hidden);
+	}
+
+	/** A plugin that isn't installed any more still says its name in its window. */
+	function titleOf(moduleWindow: ModuleInstance) {
+		const { id, moduleId } = moduleWindow;
+		const missing = store.state(id, 'streamline:module@1') as ModuleState | undefined;
+		return windowTitle(moduleWindow, moduleSwitches?.[moduleId]?.name ?? missing?.name);
+	}
+
+	function closingNote({ id, moduleId }: ModuleInstance, isLast: boolean): ClosingNote | undefined {
+		switch (moduleId) {
+			case DECK_MODULE_ID:
+				return {
+					text: m.window_close_deck_playing(),
+					applies: store.state(id, DECK_INTERFACE)?.isPlaying === true,
+					stops: true
+				};
+			case LOCAL_OUTPUT_MODULE_ID:
+				return { text: m.window_close_last_output(), applies: isLast, stops: true };
+			case ENCODERS_MODULE_ID:
+				return {
+					text: m.window_close_on_air(),
+					applies: isLast && store.state('host', 'streamline:on-air@1')?.active === true,
+					stops: false
+				};
+		}
 	}
 
 	/**
@@ -116,9 +152,12 @@
 	<HostMenuBar
 		{audioHost}
 		{snapWindows}
+		{askBeforeClosing}
 		{dmabufRenderer}
 		{version}
+		{modules}
 		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
+		onaddmodule={(module) => windowManager?.addWindow(module)}
 	/>
 	<main class="[container-type:size] relative isolate flex-1">
 		<img
@@ -129,7 +168,16 @@
 			data-testid="background-logo"
 			class="pointer-events-none absolute top-1/2 left-1/2 -z-10 size-[50cqmin] -translate-x-1/2 -translate-y-1/2 opacity-10 brightness-0 invert"
 		/>
-		<WindowManager bind:this={windowManager} {isShown} {snapWindows} {windowSettings}>
+		<WindowManager
+			bind:this={windowManager}
+			{titleOf}
+			{closingNote}
+			{isShown}
+			{modules}
+			{snapWindows}
+			{askBeforeClosing}
+			{windowSettings}
+		>
 			{#snippet content(moduleWindow, inFocus, showToast, saves)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders {encodersState} {showToast} />

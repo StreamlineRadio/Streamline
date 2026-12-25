@@ -1,4 +1,6 @@
-//! Turning modules on and off, and hiding them. The lifecycle of the modules does it for the plugins.
+//! What runs goes by two things: the windows of the active layout, and the switches of the modules.
+//!
+//! Turning modules on and off, and hiding them: the lifecycle of the modules does it for the plugins.
 //! The built-in modules have no package yet, so what turning one off takes is here:
 //!
 //! | Module | Off |
@@ -7,8 +9,10 @@
 //! | Encoders | every stream stops, and none starts |
 //! | Local Output | this computer plays nothing, the streams go on |
 //! | Library | only its windows go, the library itself is part of the app |
+//!
+//! This computer also plays nothing while the layout has no Local Output window.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use streamline_broadcast::audio::AudioEngine;
 use streamline_broadcast::encoders::Encoders;
@@ -36,6 +40,9 @@ pub struct ModuleSwitches {
     audio_engine: Option<Arc<AudioEngine>>,
     on_air: Arc<OnAir>,
     dialogs: Arc<Dialogs>,
+    layouts: Layouts,
+    /// Held while the Local Output goes on or off, so what came last counts.
+    output: StdMutex<()>,
     /// Held for a whole change, the question too. So there is one question at a time, and the
     /// change that came last is the last one done.
     changing: Mutex<()>,
@@ -50,6 +57,7 @@ impl ModuleSwitches {
         audio_engine: Option<Arc<AudioEngine>>,
         on_air: Arc<OnAir>,
         dialogs: Arc<Dialogs>,
+        layouts: Layouts,
     ) -> Self {
         let switches = ModuleSwitches {
             lifecycle,
@@ -58,6 +66,8 @@ impl ModuleSwitches {
             audio_engine,
             on_air,
             dialogs,
+            layouts,
+            output: StdMutex::new(()),
             changing: Mutex::new(()),
         };
         for module_id in [DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID] {
@@ -121,13 +131,35 @@ impl ModuleSwitches {
                 }
             }
             ENCODERS_MODULE_ID => self.encoders.set_enabled(enabled),
-            LOCAL_OUTPUT_MODULE_ID => {
-                if let Some(audio_engine) = &self.audio_engine {
-                    audio_engine.set_output_enabled(enabled);
-                }
-            }
+            LOCAL_OUTPUT_MODULE_ID => self.update_output(),
             _ => {}
         }
+    }
+
+    /// Has everything that has windows in the active layout go by the ones there are now. It blocks
+    /// like [`Decks::follow`].
+    pub fn follow_layout<R: Runtime>(&self, app: &AppHandle<R>) {
+        follow_layout(&self.lifecycle, &self.layouts);
+        close_pop_outs(app, &self.lifecycle);
+        if let Some(decks) = &self.decks {
+            decks.follow();
+        }
+        self.update_output();
+    }
+
+    /// This computer plays while the Local Output is on and has a window.
+    fn update_output(&self) {
+        let Some(audio_engine) = &self.audio_engine else {
+            return;
+        };
+        let _output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        let layout = self.layouts.active();
+        let has_window = layout.is_some_and(|layout| {
+            let mut windows = layout.instances.iter();
+            windows.any(|window| window.module_id == LOCAL_OUTPUT_MODULE_ID)
+        });
+        audio_engine
+            .set_output_enabled(has_window && self.lifecycle.is_enabled(LOCAL_OUTPUT_MODULE_ID));
     }
 }
 
@@ -218,6 +250,24 @@ pub(crate) mod tests {
         modules
     }
 
+    pub(crate) fn switches(
+        host: &Host,
+        modules: &Arc<ModuleLifecycle>,
+        dialogs: &Arc<Dialogs>,
+        layouts: &Layouts,
+        decks: Option<Arc<Decks>>,
+    ) -> Arc<ModuleSwitches> {
+        Arc::new(ModuleSwitches::new(
+            Arc::clone(modules),
+            decks,
+            Arc::clone(&host.encoders),
+            host.audio_engine.as_deref().cloned(),
+            Arc::clone(&host.on_air),
+            Arc::clone(dialogs),
+            layouts.clone(),
+        ))
+    }
+
     struct Fixture {
         folder: tempfile::TempDir,
         host: Host,
@@ -239,17 +289,17 @@ pub(crate) mod tests {
             decks.save(&[("deck-a", "A")]).unwrap();
             follow_layout(&modules, &decks.layouts);
             let dialogs = Arc::new(Dialogs::new(Arc::clone(&host.store)));
-            let switches = ModuleSwitches::new(
-                Arc::clone(&modules),
+            let switches = switches(
+                &host,
+                &modules,
+                &dialogs,
+                &decks.layouts,
                 Some(Arc::clone(&decks.decks)),
-                Arc::clone(&host.encoders),
-                host.audio_engine.as_deref().cloned(),
-                Arc::clone(&host.on_air),
-                Arc::clone(&dialogs),
             );
             let app = mock_builder()
                 .manage(modules)
-                .manage(Arc::new(switches))
+                .manage(switches)
+                .manage(decks.layouts.clone())
                 .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
                 .build(mock_context(tauri::test::noop_assets()))
                 .expect("mock app builds");
@@ -285,6 +335,26 @@ pub(crate) mod tests {
                 answer.join().unwrap();
                 reply
             })
+        }
+
+        fn plays_here(&self) -> bool {
+            let audio_engine = self.host.audio_engine.as_ref().unwrap();
+            audio_engine.is_output_enabled()
+        }
+
+        fn add_window(&self, module_id: &str) -> String {
+            let place = json!({"x": 0.0, "y": 0.0, "width": 480.0, "height": 168.0});
+            let args = json!({"moduleId": module_id, "place": place});
+            let added = invoke(&self.window, "layout_add_instance", args);
+            added["id"].as_str().expect("the new window").to_owned()
+        }
+
+        fn remove_window(&self, window_id: &str) {
+            let args = json!({"instanceId": window_id});
+            assert_eq!(
+                invoke(&self.window, "layout_remove_instance", args),
+                Value::Null
+            );
         }
 
         fn deck_state(&self) -> Value {
@@ -413,6 +483,46 @@ pub(crate) mod tests {
         assert_eq!(start(), Ok(json!(false)));
         assert_eq!(fixture.set_enabled(ENCODERS_MODULE_ID, true), json!(true));
         assert_eq!(start(), Ok(json!(true)));
+    }
+
+    #[test]
+    fn this_computer_plays_while_there_is_a_local_output_window_and_the_module_is_on() {
+        let fixture = Fixture::new();
+        assert!(!fixture.plays_here());
+
+        let first = fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
+        let second = fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
+        assert!(fixture.plays_here());
+        fixture.remove_window(&first);
+        assert!(fixture.plays_here());
+        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, false);
+        assert!(!fixture.plays_here());
+        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
+        assert!(fixture.plays_here());
+
+        fixture.remove_window(&second);
+
+        assert!(!fixture.plays_here());
+        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, false);
+        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
+        assert!(!fixture.plays_here());
+    }
+
+    #[test]
+    fn a_deck_comes_and_goes_with_its_window_and_the_others_play_on() {
+        let fixture = Fixture::new();
+        fixture.decks.play_long_song("deck-a", "on");
+
+        let added = fixture.add_window(DECK_MODULE_ID);
+        assert!(fixture.decks.decks.deck(&added).is_ok());
+        fixture.remove_window(&added);
+
+        assert!(fixture.decks.decks.deck(&added).is_err());
+        assert!(fixture.decks.decks.is_playing());
+
+        fixture.remove_window("deck-a");
+        assert!(!fixture.has_deck());
+        assert_eq!(fixture.deck_state(), Value::Null);
     }
 
     #[test]

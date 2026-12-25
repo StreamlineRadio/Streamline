@@ -19,9 +19,12 @@ vi.mock('./bindings', () => ({
 const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => ({
 	audioHost: 'auto' as const,
 	snapWindows: true,
+	askBeforeClosing: true,
 	dmabufRenderer: false,
 	version: '1.2.3',
+	modules: [],
 	onbringwindowsintoview: vi.fn(),
+	onaddmodule: vi.fn(),
 	...overrides
 });
 
@@ -189,6 +192,57 @@ describe('HostMenuBar', () => {
 		});
 	});
 
+	describe('the Modules menu', () => {
+		const size = { width: 480, height: 208 };
+		const modules = [
+			{ id: 'streamline.deck', name: 'Deck', size },
+			{ id: 'com.alice.jingles', name: 'Jingles', size }
+		];
+
+		it('lists the modules in the order it gets them', async () => {
+			render(HostMenuBar, props({ modules }));
+
+			await openMenu('Modules');
+
+			expect(itemTexts()).toEqual(['Deck', 'Jingles']);
+			await waitFor(() => expect(item('Deck')).toHaveFocus());
+		});
+
+		it('adds the module the user chooses, and closes', async () => {
+			const onaddmodule = vi.fn();
+			render(HostMenuBar, props({ modules, onaddmodule }));
+			await openMenu('Modules');
+
+			await fireEvent.click(item('Jingles'));
+
+			expect(onaddmodule).toHaveBeenCalledExactlyOnceWith(modules[1]);
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		});
+
+		it('says so when there is no module to add', async () => {
+			render(HostMenuBar, props());
+
+			await openMenu('Modules');
+
+			expect(item('There are no modules to add')).toHaveAttribute('aria-disabled', 'true');
+		});
+	});
+
+	describe('the question before closing a window', () => {
+		const askItem = () =>
+			screen.getByRole('menuitemcheckbox', { name: 'Ask before closing a window' });
+
+		it.each([true, false])('shows whether it is on, and turns it around: %s', async (isOn) => {
+			render(HostMenuBar, props({ askBeforeClosing: isOn }));
+			await openMenu('View');
+			expect(askItem()).toHaveAttribute('aria-checked', String(isOn));
+
+			await fireEvent.click(askItem());
+
+			expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.askBeforeClosingWindow', !isOn);
+		});
+	});
+
 	describe('the Settings menu', () => {
 		const audioHostItem = () => screen.getByRole('menuitem', { name: 'Audio host' });
 		const radio = (name: string) => screen.getByRole('menuitemradio', { name });
@@ -206,13 +260,14 @@ describe('HostMenuBar', () => {
 			return screen.findByRole('menu', { name: 'Audio host' });
 		};
 
-		it('is the first title of the bar, before View and Help', async () => {
+		it('is the first title of the bar, before View, Modules and Help', async () => {
 			render(HostMenuBar, props());
 			await hostsAreKnown();
 
 			expect(screen.getAllByRole('menuitem').map((entry) => entry.textContent?.trim())).toEqual([
 				'Settings',
 				'View',
+				'Modules',
 				'Help'
 			]);
 		});
@@ -706,7 +761,7 @@ describe('HostMenuBar', () => {
 		});
 
 		describe('Bring windows into view', () => {
-			it('comes after Snap windows, set apart from it', async () => {
+			it('comes last, set apart from the switches', async () => {
 				render(HostMenuBar, props());
 
 				await openMenu('View');
@@ -714,6 +769,7 @@ describe('HostMenuBar', () => {
 				const entries = screen.getByRole('menu').querySelectorAll('button');
 				expect([...entries].map((entry) => entry.textContent?.trim())).toEqual([
 					'Snap windows',
+					'Ask before closing a window',
 					'Bring windows into view'
 				]);
 				expect(within(screen.getByRole('menu')).getByRole('separator')).toBeInTheDocument();

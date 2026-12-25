@@ -1,5 +1,6 @@
 import { SvelteMap } from 'svelte/reactivity';
 import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings';
+import { freeSpot } from './free-spot';
 import { isReachable, MINIMUM_WINDOW_SIZE, moveInside, type Rect, type Size } from './geometry';
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
 import {
@@ -20,6 +21,8 @@ export class WindowModel {
 	// the snapped position instead would never let the window go again.
 	#pointer?: { instanceId: string; rect: Rect };
 	#isShown: (moduleWindow: ModuleInstance) => boolean;
+	/** What the next window to add waits for: the layout that loads, and the window before it. */
+	#arriving: Promise<unknown> = Promise.resolve();
 	#settingsSaves = new SvelteMap<string, SettingsSaves>();
 	#singletonSaves?: SettingsSaves;
 	#defaultsSaves = new SvelteMap<string, SettingsSaves>();
@@ -44,8 +47,42 @@ export class WindowModel {
 		this.#isShown = isShown;
 	}
 
+	load() {
+		return this.#inTurn(() => this.#load());
+	}
+
+	/**
+	 * Adds a window of a module in the first free spot, on top, and returns its id. One at a time,
+	 * because each one takes a spot that the next can't have.
+	 */
+	add(moduleId: string, size: Size) {
+		return this.#inTurn(async () => {
+			const taken = this.shown.map((candidate) => this.rectOf(candidate));
+			const place = { ...freeSpot(size, taken, this.viewport), ...size };
+			const added = await commands.layoutAddInstance(moduleId, place);
+			this.windows.push(added);
+			this.#putOnTop(this.#find(added.id)!);
+			return added.id;
+		});
+	}
+
+	remove(instanceId: string) {
+		if (!this.#find(instanceId)) return;
+		this.windows = this.windows.filter((candidate) => candidate.id !== instanceId);
+		this.#renumber(this.#stackingOrder());
+		commands
+			.layoutRemoveInstance(instanceId)
+			.catch((err) => console.warn('cannot remove the window', err));
+	}
+
+	#inTurn<Answer>(work: () => Promise<Answer>) {
+		const turn = this.#arriving.then(work);
+		this.#arriving = turn.catch(() => {});
+		return turn;
+	}
+
 	// The windows wait for the defaults, so none shows a standard value that then changes.
-	async load() {
+	async #load() {
 		const [layout, defaults] = await Promise.all([
 			commands.layoutActive(),
 			commands.windowDefaults().catch((err) => {
@@ -216,8 +253,11 @@ export class WindowModel {
 
 	bringToFront(instanceId: string) {
 		const moduleWindow = this.#find(instanceId);
-		if (!moduleWindow || this.frontId === instanceId) return;
-		const others = this.#stackingOrder().filter((candidate) => candidate.id !== instanceId);
+		if (moduleWindow && this.frontId !== instanceId) this.#putOnTop(moduleWindow);
+	}
+
+	#putOnTop(moduleWindow: ModuleInstance) {
+		const others = this.#stackingOrder().filter((candidate) => candidate.id !== moduleWindow.id);
 		this.#renumber([...others, moduleWindow]);
 	}
 

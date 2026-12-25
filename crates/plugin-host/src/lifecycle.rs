@@ -17,10 +17,11 @@ use semver::Version;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use specta::Type;
+use streamline_core::layouts::{WindowSize, built_in_window_size};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_db::plugins::{self, Plugin};
 use streamline_db::{Connection, Writer};
-use streamline_plugin_api::{HOST_API_VERSION, Kind, ModuleId};
+use streamline_plugin_api::{HOST_API_VERSION, ModuleId};
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
@@ -143,7 +144,7 @@ pub enum StopReason {
     NotInstalled,
 }
 
-/// What the user can switch of a module.
+/// What the user can switch of a module, and what a new window of it takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ModuleSwitch {
@@ -152,6 +153,11 @@ pub struct ModuleSwitch {
     pub enabled: bool,
     /// Its windows are away while it runs on.
     pub hidden: bool,
+    /// By language. A built-in module has none: the app has its name.
+    pub name: Option<Name>,
+    /// Of a new window. A headless module has none, and neither has a plugin that is off or didn't
+    /// load, so there is no window of it to add.
+    pub window_size: Option<WindowSize>,
 }
 
 /// Why a module couldn't be turned on or off, hidden or shown. Nothing changed then.
@@ -217,7 +223,8 @@ enum Load {
 struct Loaded {
     module_id: String,
     module: Module,
-    is_headless: bool,
+    /// Of a new window. A headless module has none.
+    window_size: Option<WindowSize>,
     /// All its windows show the same instance.
     is_singleton: bool,
 }
@@ -249,10 +256,14 @@ impl Drop for Task {
 }
 
 impl Loaded {
+    fn is_headless(&self) -> bool {
+        self.window_size.is_none()
+    }
+
     /// The instance that a window shows. A singleton has one for all its windows, and a headless
     /// module has one without a window.
     fn instance_id<'a>(&'a self, window: &'a ModuleWindow) -> &'a str {
-        if self.is_headless || self.is_singleton {
+        if self.is_headless() || self.is_singleton {
             &self.module_id
         } else {
             &window.id
@@ -542,7 +553,7 @@ impl ModuleLifecycle {
         let mut wanted: HashMap<String, Arc<Loaded>> = HashMap::new();
         for (module_id, load) in &state.loads {
             if let Load::Ready(loaded) = load
-                && loaded.is_headless
+                && loaded.is_headless()
             {
                 wanted.insert(module_id.clone(), Arc::clone(loaded));
             }
@@ -602,7 +613,7 @@ impl ModuleLifecycle {
         }
         let load = match loaded {
             Ok((loaded, ui_files)) => {
-                if !loaded.is_headless {
+                if !loaded.is_headless() {
                     let module_id = loaded.module_id.parse().expect("it is of a manifest");
                     self.parts.uis.allow(module_id, ui_files);
                 }
@@ -644,7 +655,10 @@ impl ModuleLifecycle {
         let loaded = Loaded {
             module_id: module_id.to_string(),
             module,
-            is_headless: manifest.kind == Kind::Headless,
+            window_size: manifest.ui.map(|ui| WindowSize {
+                width: ui.default_size.width,
+                height: ui.default_size.height,
+            }),
             is_singleton: manifest.singleton,
         };
         Ok((loaded, ui_files))
@@ -710,7 +724,7 @@ impl ModuleLifecycle {
             .loads
             .iter()
             .filter_map(|(module_id, load)| match load {
-                Load::Ready(loaded) if loaded.is_headless => Some((
+                Load::Ready(loaded) if loaded.is_headless() => Some((
                     module_id.clone(),
                     self.module_state(state, module_id, module_id),
                 )),
@@ -791,10 +805,16 @@ impl ModuleLifecycle {
             .chain(built_ins)
             .map(|module_id| {
                 let Switch { enabled, hidden } = state.switch(&module_id);
+                let built_in = self.is_built_in(&module_id);
                 let switch = ModuleSwitch {
-                    built_in: self.is_built_in(&module_id),
+                    built_in,
                     enabled,
                     hidden,
+                    name: state.names.get(&module_id).filter(|_| !built_in).cloned(),
+                    window_size: match state.loads.get(&module_id) {
+                        Some(Load::Ready(loaded)) => loaded.window_size,
+                        _ => built_in_window_size(&module_id),
+                    },
                 };
                 (module_id, json!(switch))
             })
@@ -1060,6 +1080,14 @@ mod tests {
 
         fn switches(&self) -> Value {
             self.entry(MODULES_INSTANCE, MODULES_INTERFACE).unwrap()[MODULES_FIELD].clone()
+        }
+
+        fn until_loaded(&self, module_id: &str) {
+            let deadline = Instant::now() + WAIT;
+            while self.switches()[module_id]["windowSize"].is_null() {
+                assert!(Instant::now() < deadline, "{module_id} isn't loaded");
+                thread::sleep(Duration::from_millis(5));
+            }
         }
 
         fn may_load_the_ui(&self) -> bool {
@@ -1473,10 +1501,21 @@ defaultSize = { width = 480, height = 320 }
         rig.lifecycle.installed([impostor, rig.jingles()]);
         rig.follow(&[("deck", DECK)]);
         rig.until("deck", RUNNING);
-        let switch = |built_in, enabled, hidden| json!({"builtIn": built_in, "enabled": enabled, "hidden": hidden});
+        let deck = |enabled, hidden| {
+            let size = json!({"width": 480, "height": 208});
+            json!({"builtIn": true, "enabled": enabled, "hidden": hidden, "name": null, "windowSize": size})
+        };
+        let jingles = |enabled, hidden| {
+            let (name, size) = (
+                json!({"en": "Jingles"}),
+                json!({"width": 480, "height": 320}),
+            );
+            json!({"builtIn": false, "enabled": enabled, "hidden": hidden, "name": name, "windowSize": size})
+        };
+        rig.until_loaded(JINGLES);
         assert_eq!(
             rig.switches(),
-            json!({DECK: switch(true, true, false), JINGLES: switch(false, true, false)})
+            json!({DECK: deck(true, false), JINGLES: jingles(true, false)})
         );
 
         rig.lifecycle.set_enabled(DECK, false).unwrap();
@@ -1486,12 +1525,32 @@ defaultSize = { width = 480, height = 320 }
         assert!(!rig.lifecycle.is_enabled(DECK));
         assert_eq!(
             rig.switches(),
-            json!({DECK: switch(true, false, false), JINGLES: switch(false, true, true)})
+            json!({DECK: deck(false, false), JINGLES: jingles(true, true)})
         );
         assert_eq!(
             rig.lifecycle.set_enabled("com.alice.gone", false),
             Err(SwitchError::UnknownModule)
         );
+    }
+
+    #[test]
+    fn a_plugin_has_a_size_for_a_new_window_while_its_package_is_loaded() {
+        const LOGGER: &str = "com.alice.logger";
+        let rig = Rig::new();
+        let logger = rig.package(&manifest(LOGGER, "headless", ""), PEER_WASM);
+        let gone = InstalledPackage {
+            id: "com.alice.gone".parse().unwrap(),
+            ..logger.clone()
+        };
+        rig.lifecycle.installed([rig.jingles(), logger, gone]);
+        rig.until_loaded(JINGLES);
+        rig.until(LOGGER, RUNNING);
+
+        assert_eq!(rig.switches()[LOGGER]["windowSize"], Value::Null);
+        assert_eq!(rig.switches()["com.alice.gone"]["windowSize"], Value::Null);
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        assert_eq!(rig.switches()[JINGLES]["windowSize"], Value::Null);
+        assert_eq!(rig.switches()[JINGLES]["name"], json!({"en": "Jingles"}));
     }
 
     #[test]

@@ -1100,6 +1100,37 @@ mod tests {
     }
 
     #[test]
+    fn an_encoder_is_not_saved_with_tls_when_its_password_can_not_be_kept_to_tls() {
+        let host = host();
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        let is_saved_with_tls = || {
+            let listed = invoke(&host, "encoder_list", json!({})).unwrap();
+            listed[0]["tls"].clone()
+        };
+        let rename = |from: &str, to: &str| {
+            let db = streamline_db::open(&host.db_path).unwrap();
+            db.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), [])
+                .unwrap();
+        };
+        let mut with_tls = serde_json::to_value(config(host.port, "/live")).unwrap();
+        with_tls["name"] = json!("Main");
+        with_tls["tls"] = json!(true);
+        rename("secrets", "secrets_out_of_reach");
+
+        let failed = invoke(&host, "encoder_save", json!({ "encoder": with_tls }));
+
+        rename("secrets_out_of_reach", "secrets");
+        assert_eq!(failed.unwrap_err()["kind"], "failed");
+        assert_eq!(is_saved_with_tls(), json!(false));
+        save_encoder(&host, json!({ "tls": true }));
+        assert_eq!(is_saved_with_tls(), json!(true));
+        save_encoder(&host, json!({ "tls": false }));
+        assert_eq!(start(&host), no_password());
+        assert!(host.no_source_within(Duration::from_millis(200)));
+    }
+
+    #[test]
     fn a_script_that_is_told_no_does_not_get_the_password_to_another_server_in_any_other_way() {
         let host = host();
         let webview = Webview::answering(&host, false);

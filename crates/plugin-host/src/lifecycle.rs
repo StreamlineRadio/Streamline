@@ -106,6 +106,9 @@ pub struct ModuleState {
     pub status: ModuleStatus,
     /// Only of one that is stopped.
     pub stop_reason: Option<StopReason>,
+    /// Only of a plugin that runs, and another number each time that it starts. A web UI that was
+    /// opened for an earlier run is not for this one.
+    pub run: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
@@ -190,7 +193,7 @@ struct State {
     instances: HashMap<String, Instance>,
     published: HashMap<String, ModuleState>,
     published_switches: Value,
-    next_run: u64,
+    next_run: u32,
     is_quitting: bool,
 }
 
@@ -225,7 +228,7 @@ enum InstanceStatus {
 /// What loads a module or runs an instance. Dropping it ends it, and with the number a task that
 /// was just done finds out that nobody waits for it any more.
 struct Task {
-    run: u64,
+    run: u32,
     handle: AbortHandle,
 }
 
@@ -272,13 +275,13 @@ impl State {
     }
 
     /// The instance, unless this run of it is over.
-    fn current(&mut self, instance_id: &str, run: u64) -> Option<&mut Instance> {
+    fn current(&mut self, instance_id: &str, run: u32) -> Option<&mut Instance> {
         self.instances
             .get_mut(instance_id)
             .filter(|instance| instance.task.run == run)
     }
 
-    fn next_run(&mut self) -> u64 {
+    fn next_run(&mut self) -> u32 {
         self.next_run += 1;
         self.next_run
     }
@@ -305,7 +308,8 @@ impl ModuleLifecycle {
                 .field("moduleId", FieldType::String)
                 .field("available", FieldType::Bool)
                 .field("status", FieldType::String)
-                .field("stopReason", FieldType::String),
+                .field("stopReason", FieldType::String)
+                .field("run", FieldType::Number),
         );
         parts.store.register_interface(
             MODULES_INTERFACE,
@@ -567,7 +571,7 @@ impl ModuleLifecycle {
         }
     }
 
-    async fn load(self: Arc<Self>, package: InstalledPackage, run: u64) {
+    async fn load(self: Arc<Self>, package: InstalledPackage, run: u32) {
         let module_id = package.id.to_string();
         let loaded = self.read_and_compile(package).await;
         let mut state = self.lock();
@@ -618,7 +622,7 @@ impl ModuleLifecycle {
     }
 
     /// Starts an instance and stays with it until it ends.
-    async fn run_instance(self: Arc<Self>, instance_id: String, run: u64, loaded: Arc<Loaded>) {
+    async fn run_instance(self: Arc<Self>, instance_id: String, run: u32, loaded: Arc<Loaded>) {
         let starting = loaded.module.prepare(self.runtime(), &instance_id);
         let started = timeout(self.start_limit, starting).await;
         drop(loaded);
@@ -648,7 +652,7 @@ impl ModuleLifecycle {
     fn started(
         &self,
         instance_id: &str,
-        run: u64,
+        run: u32,
         starting: crate::modules::Starting,
     ) -> Option<Ended> {
         let mut state = self.lock();
@@ -668,19 +672,18 @@ impl ModuleLifecycle {
             .loads
             .iter()
             .filter_map(|(module_id, load)| match load {
-                Load::Ready(loaded) if loaded.is_headless => {
-                    let status = self.status(state, module_id, module_id);
-                    Some((module_id.clone(), ModuleState::new(module_id, status)))
-                }
+                Load::Ready(loaded) if loaded.is_headless => Some((
+                    module_id.clone(),
+                    self.module_state(state, module_id, module_id),
+                )),
                 _ => None,
             })
             .collect();
         for window in &state.windows {
             let instance_id = state.instance_id(&window.id);
-            let status = self.status(state, &window.module_id, &instance_id);
             shown.insert(
                 window.id.clone(),
-                ModuleState::new(&window.module_id, status),
+                self.module_state(state, &window.module_id, &instance_id),
             );
         }
         for gone in state.published.keys().filter(|id| !shown.contains_key(*id)) {
@@ -695,6 +698,19 @@ impl ModuleLifecycle {
             }
         }
         state.published = shown;
+    }
+
+    fn module_state(&self, state: &State, module_id: &str, instance_id: &str) -> ModuleState {
+        let (status, stop_reason) = self.status(state, module_id, instance_id);
+        let available = status == ModuleStatus::Running;
+        let instance = state.instances.get(instance_id).filter(|_| available);
+        ModuleState {
+            module_id: module_id.to_owned(),
+            available,
+            status,
+            stop_reason,
+            run: instance.map(|instance| instance.task.run),
+        }
     }
 
     fn status(
@@ -756,17 +772,6 @@ impl ModuleLifecycle {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
-    }
-}
-
-impl ModuleState {
-    fn new(module_id: &str, (status, stop_reason): (ModuleStatus, Option<StopReason>)) -> Self {
-        ModuleState {
-            module_id: module_id.to_owned(),
-            available: status == ModuleStatus::Running,
-            status,
-            stop_reason,
-        }
     }
 }
 
@@ -954,6 +959,12 @@ mod tests {
                 entry["stopReason"].as_str().map(str::to_owned),
             );
             assert_eq!(entry["available"], json!(shown.0 == "running"), "{entry:?}");
+            let is_plugin = entry["moduleId"] != json!(DECK);
+            assert_eq!(
+                entry["run"].is_number(),
+                shown.0 == "running" && is_plugin,
+                "{entry:?}"
+            );
             Some(shown)
         }
 
@@ -1421,12 +1432,15 @@ defaultSize = { width = 480, height = 320 }
         let rig = Rig::new();
         rig.run_jingles(&["a"]);
         rig.tell("a", "count").unwrap();
+        let run = |rig: &Rig| rig.entry("a", MODULE_INTERFACE).unwrap()["run"].clone();
+        let first_run = run(&rig);
 
         let update = window_manifest("").replace("1.0.0\"\nauthor", "1.1.0\"\nauthor");
         rig.lifecycle.installed([rig.package(&update, PEER_WASM)]);
 
         rig.until("a", RUNNING);
         assert_eq!(rig.tell("a", "count"), Ok(json!(1)));
+        assert_ne!(run(&rig), first_run, "its window opens the page again");
     }
 
     #[test]

@@ -155,3 +155,5 @@ export function createKeyMoves(library: KeyMovesContext) {
 
 	return { pressToMoveByOne, dropWaitingKeyMoves, dropAllWaitingKeyMoves };
 }
+
+export type KeyMoves = ReturnType<typeof createKeyMoves>;

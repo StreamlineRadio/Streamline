@@ -222,3 +222,5 @@ export function createFolderActions(library: FolderActionsContext) {
 		moveFolder
 	};
 }
+
+export type FolderActions = ReturnType<typeof createFolderActions>;

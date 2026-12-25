@@ -11,48 +11,32 @@
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import {
 		ContextMenu,
-		elementUnderToasts,
 		IconButton,
 		SongRow,
 		type MenuItem,
 		type ShowToast
 	} from '@streamline/components';
-	import { edgeSpeed, isNoMove, keepTopRow, lineAt, rowHeightOf } from './drop-spot';
+	import { keepTopRow, rowHeightOf } from './drop-spot';
 	import { formatDuration } from './duration';
-	import {
-		depthAt,
-		isInside as isFolderInside,
-		isSameSpot,
-		lineAtRow,
-		listFolders,
-		rowZone,
-		type FolderLine,
-		type FolderNode
-	} from './folder-tree';
+	import { listFolders, type FolderNode } from './folder-tree';
+	import { createDrags } from './drags.svelte';
 	import { createFolderActions } from './folder-actions.svelte';
 	import FolderNameDialog from './FolderNameDialog.svelte';
 	import FolderTree from './FolderTree.svelte';
 	import { ImportTracker, type FinishedImport } from './import-tracker';
-	import { ItemPages, PAGE_SIZE } from './item-pages.svelte';
+	import { ItemPages } from './item-pages.svelte';
 	import { createKeyMoves } from './key-moves';
 	import type { FolderChange } from './library-state';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
 	import Question from './Question.svelte';
 	import { createQuestions } from './questions.svelte';
-	import { dragRows, type RowDragHandlers } from './reorder-drag';
+	import { dragRows } from './reorder-drag';
 	import { Selection } from './selection.svelte';
-	import {
-		addSongDropTarget,
-		songDropTargetAt,
-		type Landing,
-		type SongDropTarget
-	} from './song-drop-targets';
 	import {
 		ALL_MEDIA,
 		type CopyWhat,
 		type DragOver,
-		type Dropped,
 		type ImportProgress,
 		type LibraryHost,
 		type LibraryItem,
@@ -151,24 +135,6 @@
 		{ what: 'fileLocation', label: () => m.library_copy_file_location() }
 	];
 
-	/**
-	 * Where what is dragged now would land: at a line of a list, at the bottom of a list (the list
-	 * gets an outline), at the bottom of a folder in the tree (the folder lights up), or on the
-	 * empty part of the tree column, "New folder" included. There, folders become top-level folders
-	 * (the tree gets an outline) and loose files go to All media (which lights up). On the edge of a
-	 * folder in the tree, folders become folders at that line of the tree, and loose files go to All
-	 * media as well.
-	 */
-	type Target =
-		| { kind: 'line'; folderId: string; line: number; beforeEntryId: number | null }
-		| { kind: 'outline'; folderId: string }
-		| { kind: 'folder'; folderId: string }
-		| { kind: 'topLevel'; folderId: typeof ALL_MEDIA }
-		| { kind: 'between'; folderId: typeof ALL_MEDIA; line: FolderLine };
-
-	/** Where the folder dragged in the tree would go: into a folder, or to a line between two. */
-	type FolderDrop = { kind: 'into'; parentId: string | null } | { kind: 'line'; line: FolderLine };
-
 	const pages = new ItemPages((text, offset) => host.page(shownFolderId, text, offset));
 	const tracker = new ImportTracker(showFinished, showUnreadable);
 	const selection = new Selection();
@@ -204,18 +170,8 @@
 	let menuOpener: Element | null = null;
 	/** The menu was open when the pointer went down on its button, which closed it. */
 	let menuWasOpenAtPress = false;
-	/** The songs that are dragged from this window, as selected when the drag started, from which list, and where the pointer is. */
-	let dragging = $state.raw<{ at: Position; entryIds: number[]; fromFolderId: string }>();
-	/** Songs dragged from another Library window over this one. */
-	let draggedIn = $state<{ at: Position; fromFolderId: string }>();
-	/** The other Library window the songs dragged from this one are over. */
-	let hoveredWindow: SongDropTarget | undefined;
-	/** The folder that is dragged in the tree, and where the pointer is. */
-	let folderDragging = $state<{ folderId: string; at: Position }>();
 	/** The menu of a folder in the tree, of All media there, or of the empty part for `null`. */
 	let folderMenu = $state<{ at: Position; folderId: string | null }>();
-	/** The click that ends a drag is not a click on a row. */
-	let ignoreClick = false;
 	/** The song the user last clicked or moved the focus to, which the arrow keys go on from when no song has the focus. */
 	let lastSongId: number | null = null;
 	/**
@@ -368,6 +324,62 @@
 		revealRow
 	});
 
+	const drags = createDrags({
+		get host() {
+			return host;
+		},
+		get dragOver() {
+			return dragOver;
+		},
+		get root() {
+			return root;
+		},
+		get listElement() {
+			return listElement;
+		},
+		get scrollTop() {
+			return scrollTop;
+		},
+		set scrollTop(position) {
+			scrollTop = position;
+		},
+		get rowHeight() {
+			return rowHeight;
+		},
+		get total() {
+			return total;
+		},
+		get hasSearchText() {
+			return hasSearchText;
+		},
+		get openFolderId() {
+			return openFolderId;
+		},
+		get shownFolderId() {
+			return shownFolderId;
+		},
+		get folders() {
+			return folders;
+		},
+		get listed() {
+			return listed;
+		},
+		expanded,
+		get lastSongId() {
+			return lastSongId;
+		},
+		set lastSongId(entryId) {
+			lastSongId = entryId;
+		},
+		pages,
+		selection,
+		questions,
+		folderActions,
+		keyMoves,
+		transfer,
+		moveSelected
+	});
+
 	const menuItems = $derived.by<MenuItem[]>(() => {
 		const sortFields = [
 			...SORT_FIELDS,
@@ -445,41 +457,6 @@
 
 	const folderMenuItems = $derived(folderActions.menuItems(folderMenu?.folderId));
 
-	/** Where the files from the file manager or the songs of a list are dragged now, if they are. */
-	const pointer = $derived(dragging?.at ?? draggedIn?.at ?? dragOver);
-	/** The list the dragged songs are from. `undefined` for files from the file manager. */
-	const songsFrom = $derived(dragging?.fromFolderId ?? draggedIn?.fromFolderId);
-	const target = $derived.by<Target | null>(() => {
-		void scrollTop;
-		return pointer ? targetAt(pointer, songsFrom) : null;
-	});
-	/** Where the folder dragged in the tree would go: into a folder, or to the top level for `null`. */
-	const folderTarget = $derived(
-		folderDragging ? folderTargetAt(folderDragging.at, folderDragging.folderId) : undefined
-	);
-	/** Over the empty part of the tree or an edge of a folder, loose files would go to All media. */
-	const isOverTreeGap = $derived(target?.kind === 'topLevel' || target?.kind === 'between');
-	const highlightedFolderId = $derived.by(() => {
-		if (folderTarget) return folderTarget.kind === 'into' ? folderTarget.parentId : null;
-		if (isOverTreeGap) return dragOver?.dragged?.files ? ALL_MEDIA : null;
-		return target?.kind === 'folder' ? target.folderId : null;
-	});
-	const isTopLevelTarget = $derived(
-		folderTarget
-			? folderTarget.kind === 'into' && folderTarget.parentId === null
-			: target?.kind === 'topLevel' && dragOver?.dragged?.folders === true
-	);
-	/** The line between two folders that what is dragged would land at, if it would. */
-	const folderLine = $derived.by(() => {
-		if (folderTarget) return folderTarget.kind === 'line' ? folderTarget.line : null;
-		return target?.kind === 'between' && dragOver?.dragged?.folders === true ? target.line : null;
-	});
-	const scrollSpeed = $derived.by(() => {
-		if (!pointer || !listElement || target === null) return 0;
-		const rect = listElement.getBoundingClientRect();
-		return isInside(pointer, rect) ? edgeSpeed(pointer.y, rect.top, rect.bottom) : 0;
-	});
-
 	$effect(() => {
 		const lastRow =
 			pages.total === undefined
@@ -532,7 +509,6 @@
 	$effect(() => () => keyMoves.dropAllWaitingKeyMoves());
 
 	$effect(() => host.onImports((current) => tracker.update(current)));
-	$effect(() => host.onDrop(handleDrop));
 
 	// A problem that lasts shows once, as a toast that stays, and the toast goes when its cause does.
 	// The window takes care of the icon that holds it when the user folds it. Two adds that run into
@@ -557,27 +533,6 @@
 		closeProblems.clear();
 	});
 
-	const asDropTarget: SongDropTarget = {
-		holds: (element) => root?.contains(element) ?? false,
-		hover(at, fromFolderId) {
-			draggedIn = at ? { at, fromFolderId } : undefined;
-			return at ? landingOf(targetAt(at, fromFolderId)) : null;
-		}
-	};
-	$effect(() => addSongDropTarget(asDropTarget));
-
-	$effect(() => {
-		const element = listElement;
-		if (scrollSpeed === 0 || !element) return;
-		// The scroll event waits for the next frame, which can come several ticks late. The line
-		// and the rows follow the list right away.
-		const timer = setInterval(() => {
-			element.scrollTop += scrollSpeed;
-			scrollTop = element.scrollTop;
-		}, 16);
-		return () => clearInterval(timer);
-	});
-
 	function observeHeight(element: HTMLElement) {
 		listHeight = element.clientHeight;
 		const observer = new ResizeObserver(() => (listHeight = element.clientHeight));
@@ -599,113 +554,9 @@
 		host.saveOpenFolder(folderId);
 	}
 
-	const isInside = (position: Position, rect: DOMRect) =>
-		position.x >= rect.left &&
-		position.x < rect.right &&
-		position.y >= rect.top &&
-		position.y < rect.bottom;
-
-	/**
-	 * What dropping at `position` does, or `null` when nothing lands there or it is not over this
-	 * window. `songsFrom` is the list of dragged songs, and `undefined` for files from the file manager.
-	 * Songs are in All media already, so they never land there from a folder.
-	 */
-	function targetAt(position: Position, songsFrom: string | undefined): Target | null {
-		const under = elementUnderToasts(position.x, position.y);
-		if (!root || !listElement || !under || !root.contains(under)) return null;
-		const treeRow = under.closest<HTMLElement>('[data-folder-tree] [data-folder-id]');
-		if (treeRow) {
-			const folderId = treeRow.dataset.folderId ?? ALL_MEDIA;
-			const isRefused =
-				songsFrom !== undefined && (folderId === ALL_MEDIA || folderId === songsFrom);
-			if (isRefused) return null;
-			const line = songsFrom === undefined ? lineUnder(treeRow, position) : undefined;
-			return line ? { kind: 'between', folderId: ALL_MEDIA, line } : { kind: 'folder', folderId };
-		}
-		if (songsFrom === undefined && under.closest('[data-folder-column]')) {
-			return { kind: 'topLevel', folderId: ALL_MEDIA };
-		}
-		if (songsFrom !== undefined && songsFrom !== ALL_MEDIA && openFolderId === ALL_MEDIA) {
-			return null;
-		}
-		const rect = listElement.getBoundingClientRect();
-		const isOverList = isInside(position, rect);
-		if (songsFrom !== undefined && !isOverList) return null;
-		if (hasSearchText || !isOverList) return { kind: 'outline', folderId: openFolderId };
-		const line = lineAt(position.y, rect.top, listElement.scrollTop, total, rowHeight);
-		const itemBelow = line < total ? pages.itemAt(line) : undefined;
-		if (line < total && !itemBelow) return { kind: 'outline', folderId: openFolderId };
-		return {
-			kind: 'line',
-			folderId: openFolderId,
-			line,
-			beforeEntryId: itemBelow?.entryId ?? null
-		};
-	}
-
-	/** The line between rows that the pointer is at on the row of the tree, or `undefined` in the middle of it. */
-	function lineUnder(treeRow: HTMLElement, { x, y }: Position) {
-		const { folderId } = treeRow.dataset;
-		if (!folderId || folderId === ALL_MEDIA) return undefined;
-		const { left, top, height } = treeRow.getBoundingClientRect();
-		const zone = rowZone(y, top, height);
-		if (zone === 'inside') return undefined;
-		return lineAtRow(folders ?? [], folderId, zone, expanded, depthAt(x - left));
-	}
-
-	function landingOf(spot: Target | null): Landing | null {
-		if (!spot) return null;
-		return { folderId: spot.folderId, line: spot.kind === 'line' ? spot.line : null };
-	}
-
-	/**
-	 * Where the folder would go if it were let go at `position`, or nothing when it can't go there:
-	 * onto a line between two folders, into the folder under the pointer, or to the top level from
-	 * the empty part of the tree, where it goes below the last folder. A folder that is where it
-	 * would land stays out of it.
-	 */
-	function folderTargetAt(position: Position, folderId: string): FolderDrop | undefined {
-		const column = root?.querySelector('[data-folder-column]');
-		const under = elementUnderToasts(position.x, position.y);
-		if (!column || !under || !column.contains(under)) return undefined;
-		const treeRow = under.closest<HTMLElement>('[data-folder-id]');
-		const parentId = treeRow?.dataset.folderId ?? null;
-		const folder = listed.find((candidate) => candidate.id === folderId);
-		if (parentId === ALL_MEDIA) return undefined;
-		const line = treeRow ? lineUnder(treeRow, position) : undefined;
-		if (line) {
-			const isInsideItself =
-				line.parentId !== null && isFolderInside(folders ?? [], line.parentId, folderId);
-			return isInsideItself || isSameSpot(folders ?? [], line, folderId)
-				? undefined
-				: { kind: 'line', line };
-		}
-		if (parentId !== null && isFolderInside(folders ?? [], parentId, folderId)) return undefined;
-		const isLastAtTopLevel =
-			listed.filter((candidate) => candidate.parentId === null).at(-1)?.id === folderId;
-		if (parentId === null ? isLastAtTopLevel : folder?.parentId === parentId) return undefined;
-		return { kind: 'into', parentId };
-	}
-
 	/** Shows each message as a toast of its own, which closes by itself or with its X. */
 	function say(toasts: Said[]) {
 		for (const toast of toasts) showToast(toast);
-	}
-
-	function handleDrop({ paths, x, y }: Dropped) {
-		const spot = targetAt({ x, y }, undefined);
-		if (!spot || paths.length === 0) return;
-		const asFolders =
-			spot.kind === 'topLevel' ||
-			spot.kind === 'between' ||
-			(spot.kind === 'folder' && spot.folderId !== ALL_MEDIA);
-		void questions.add(
-			paths,
-			spot.kind === 'between' ? (spot.line.parentId ?? ALL_MEDIA) : spot.folderId,
-			spot.kind === 'line' ? spot.beforeEntryId : null,
-			asFolders,
-			spot.kind === 'between' ? spot.line : undefined
-		);
 	}
 
 	async function pickAndAdd(pick: () => Promise<string[]>) {
@@ -833,7 +684,7 @@
 	}
 
 	function clickRow(event: MouseEvent, index: number, item: LibraryItem) {
-		if (ignoreClick) return;
+		if (drags.ignoreClick) return;
 		void select(index, item, {
 			range: event.shiftKey,
 			additive: event.ctrlKey || event.metaKey
@@ -905,7 +756,7 @@
 
 	function handleListKeydown(event: KeyboardEvent) {
 		const step = arrowStep(event);
-		if (step === 0 || dragging) return;
+		if (step === 0 || drags.dragging) return;
 		const focusedRow = (event.target as Element).closest('li');
 		const focusedItem = pages.itemAt(Number(focusedRow?.dataset.index));
 		if (focusedItem) startMove(event, focusedItem.entryId, step);
@@ -949,7 +800,7 @@
 		if (!inFocus || isInFieldOrMenu || isMenuOrDialogOpen) return;
 		const hasCommandKey = event.ctrlKey || event.metaKey;
 		const letter = event.key.toLowerCase();
-		if (dragging || folderDragging) {
+		if (drags.dragging || drags.folderDragging) {
 			if (KEYS_PAUSED_BY_DRAG.includes(event.key) || (hasCommandKey && letter === 'a')) {
 				event.preventDefault();
 			}
@@ -1177,104 +1028,6 @@
 	function noteInput() {
 		inputCount++;
 	}
-
-	/** The click that follows the end of a drag is not meant for a row. */
-	function endDrag() {
-		dragging = undefined;
-		folderDragging = undefined;
-		hoveredWindow?.hover(null, '');
-		hoveredWindow = undefined;
-		ignoreClick = true;
-		setTimeout(() => (ignoreClick = false), 0);
-	}
-
-	/** Whether the rows, which are all in the pages that are there, would stay where they are. */
-	function staysInPlace(entryIds: number[], line: number) {
-		if (entryIds.length > PAGE_SIZE) return false;
-		const indexes = entryIds
-			.map((entryId) => pages.indexOf(entryId))
-			.filter((index) => index !== undefined);
-		if (indexes.length !== entryIds.length) return false;
-		return isNoMove(
-			indexes.sort((a, b) => a - b),
-			line
-		);
-	}
-
-	/**
-	 * Drops the songs where they land. In their own list they move to the line, also with Ctrl. In
-	 * another list they move, or with Ctrl they are added.
-	 */
-	function dropSongs(fromFolderId: string, entryIds: number[], landing: Landing, add: boolean) {
-		if (landing.folderId !== fromFolderId) {
-			void transfer(fromFolderId, entryIds, landing.folderId, landing.line, add);
-		} else if (landing.line !== null && !staysInPlace(entryIds, landing.line)) {
-			keyMoves.dropWaitingKeyMoves(fromFolderId);
-			void moveSelected(fromFolderId, entryIds, landing.line);
-		}
-	}
-
-	const rowDrag: RowDragHandlers = {
-		begin(origin) {
-			if (hasSearchText || !listElement) return false;
-			const index = Math.floor(
-				(origin.y - listElement.getBoundingClientRect().top + listElement.scrollTop) / rowHeight
-			);
-			const item = pages.itemAt(index);
-			if (!item) return false;
-			lastSongId = item.entryId;
-			if (!selection.has(item.entryId)) selection.only(item.entryId);
-			dragging = { at: origin, entryIds: selection.ids, fromFolderId: shownFolderId };
-			return true;
-		},
-		move(at) {
-			if (!dragging) return;
-			const { fromFolderId } = dragging;
-			dragging = { ...dragging, at };
-			const other = songDropTargetAt(at, asDropTarget);
-			if (other !== hoveredWindow) hoveredWindow?.hover(null, fromFolderId);
-			hoveredWindow = other;
-			other?.hover(at, fromFolderId);
-		},
-		drop(at, { add }) {
-			if (!dragging) return;
-			const { fromFolderId, entryIds } = dragging;
-			const landing = hoveredWindow
-				? hoveredWindow.hover(at, fromFolderId)
-				: landingOf(targetAt(at, fromFolderId));
-			endDrag();
-			if (landing) dropSongs(fromFolderId, entryIds, landing, add);
-		},
-		cancel: endDrag
-	};
-
-	const folderDrag: RowDragHandlers = {
-		begin(origin) {
-			const row = document
-				.elementFromPoint(origin.x, origin.y)
-				?.closest<HTMLElement>('[data-folder-id]');
-			const folderId = row?.dataset.folderId;
-			if (!folderId || folderId === ALL_MEDIA) return false;
-			folderDragging = { folderId, at: origin };
-			return true;
-		},
-		move(at) {
-			if (folderDragging) folderDragging = { ...folderDragging, at };
-		},
-		drop(at) {
-			const folderId = folderDragging?.folderId;
-			const spot = folderId ? folderTargetAt(at, folderId) : undefined;
-			endDrag();
-			if (!folderId || !spot) return;
-			if (spot.kind === 'into') {
-				void folderActions.moveFolder(folderId, spot.parentId);
-				return;
-			}
-			const { parentId, beforeId } = spot.line;
-			void folderActions.moveFolder(folderId, parentId, { beforeFolderId: beforeId });
-		},
-		cancel: endDrag
-	};
 </script>
 
 <svelte:window
@@ -1337,13 +1090,13 @@
 			bind:this={folderTree}
 			folders={folders ?? []}
 			{openFolderId}
-			highlightId={highlightedFolderId}
-			line={folderLine}
-			outlined={isTopLevelTarget}
+			highlightId={drags.highlightedFolderId}
+			line={drags.folderLine}
+			outlined={drags.isTopLevelTarget}
 			{expanded}
-			{folderDrag}
+			folderDrag={drags.folderDrag}
 			onopen={(folderId) => {
-				if (!ignoreClick) openFolderAt(folderId);
+				if (!drags.ignoreClick) openFolderAt(folderId);
 			}}
 			onmenu={openFolderMenu}
 			onnewfolder={() => {
@@ -1356,12 +1109,14 @@
 			data-library-list
 			class={[
 				'relative min-h-0 min-w-0 flex-1 overflow-y-auto rounded',
-				target?.kind === 'outline' && target.folderId !== songsFrom && 'ring-2 ring-secondary-500',
-				(dragging || folderDragging) && 'cursor-grabbing select-none'
+				drags.target?.kind === 'outline' &&
+					drags.target.folderId !== drags.songsFrom &&
+					'ring-2 ring-secondary-500',
+				(drags.dragging || drags.folderDragging) && 'cursor-grabbing select-none'
 			]}
 			onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
 			{@attach observeHeight}
-			{@attach dragRows(rowDrag)}
+			{@attach dragRows(drags.rowDrag)}
 			{@attach (element) => on(element, 'keydown', handleListKeydown)}
 			{@attach (element) => on(element, 'contextmenu', handleListContextmenu)}
 		>
@@ -1378,7 +1133,7 @@
 					>
 						{#if item}
 							{@const dimmed =
-								item.missing || (dragging !== undefined && selection.has(item.entryId))}
+								item.missing || (drags.dragging !== undefined && selection.has(item.entryId))}
 							<SongRow
 								title={item.missing ? missingTitle(item) : item.path}
 								selected={selection.has(item.entryId)}
@@ -1435,11 +1190,11 @@
 						{/if}
 					</li>
 				{/each}
-				{#if target?.kind === 'line'}
+				{#if drags.target?.kind === 'line'}
 					<div
 						data-drop-line
 						class="pointer-events-none absolute inset-x-0 z-10 h-0.5 -translate-y-1/2 bg-secondary-500"
-						style:top="{target.line * rowHeight}px"
+						style:top="{drags.target.line * rowHeight}px"
 					></div>
 				{/if}
 			</ul>

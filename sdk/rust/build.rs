@@ -9,8 +9,8 @@ const GENERATE: &str = r#"
 ///
 /// It takes the options of [`wit_bindgen::generate!`](https://docs.rs/wit-bindgen/0.64), with
 /// `path` as the first one. That is a list of WIT files, from the folder of your `Cargo.toml`. Those
-/// of `streamline:host` are there already, and [`CallError`](crate::CallError) is the same type in
-/// what this makes as in the rest of the SDK.
+/// of `streamline:host@1.0.0` are there already, and [`CallError`](crate::CallError) is the same type
+/// in what this makes as in the rest of the SDK.
 ///
 /// The world says what your module does with the interfaces. It exports the `commands` that it has
 /// itself, and imports the `client` of a module that it calls:

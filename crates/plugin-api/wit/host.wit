@@ -1,3 +1,6 @@
+// This stays 1.0.0 for every 1.x of the host API. The WIT files of plugins name it, and a parser
+// only finds the exact version, so with another one here they would no longer build. A plugin that
+// needs something newer says so with `hostApi` in its manifest.
 package streamline:host@1.0.0;
 
 /// What every interface between modules uses.

@@ -5,8 +5,18 @@ interface commands {
 
 	/// Says hello, and how many songs the decks played so far. Fails with `noName` without a name.
 	greet: func(name: string) -> result<string, call-error>;
-	/// Pauses every deck that plays, and gives how many that were.
+	/// Pauses every deck that plays, and gives how many that were. When one can't, it still pauses
+	/// the others and then fails like that one. Fails with `notReady` just after the start, when it
+	/// doesn't know the decks yet.
 	pause-all: func() -> result<u32, call-error>;
+}
+
+/// The same commands, for the logic of other plugins. `instance` is the one to ask.
+interface client {
+	use streamline:host/types@1.0.0.{call-error};
+
+	greet: func(instance: string, name: string) -> result<string, call-error>;
+	pause-all: func(instance: string) -> result<u32, call-error>;
 }
 
 interface state {

@@ -2,7 +2,7 @@
 //! does. It has nothing but the SDK, so this is also the test that the SDK and the host go together.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ struct Rig {
     /// The commands that the decks got, such as `deck-a pause`.
     deck_commands: Arc<Mutex<Vec<String>>>,
     tasks: tokio::runtime::Runtime,
-    _folder: TempDir,
+    folder: TempDir,
 }
 
 impl Drop for Rig {
@@ -47,18 +47,27 @@ impl Drop for Rig {
 
 impl Rig {
     fn new() -> Self {
+        let rig = Self::without_the_module();
+        rig.lifecycle.installed([package(&rig.folder)]);
+        rig.wait_until_it_runs();
+        rig
+    }
+
+    fn without_the_module() -> Self {
         let folder = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::new(1));
         let modules = Arc::new(Modules::new(Arc::clone(&store), interfaces::all()));
         let deck_commands = Arc::<Mutex<Vec<String>>>::default();
         let got = Arc::clone(&deck_commands);
         modules.do_commands_of(DECK, move |command| {
-            let answer = if command.instance == "deck-closed" {
-                Err(CommandError::Unavailable)
-            } else {
-                let command = format!("{} {}", command.instance, command.name);
-                got.lock().unwrap().push(command);
-                Ok(Value::Null)
+            let answer = match command.instance {
+                "deck-busy" => Err(CommandError::Busy),
+                "deck-closed" => Err(CommandError::Unavailable),
+                deck_id => {
+                    let command = format!("{deck_id} {}", command.name);
+                    got.lock().unwrap().push(command);
+                    Ok(Value::Null)
+                }
             };
             Box::pin(async { answer })
         });
@@ -81,20 +90,25 @@ impl Rig {
         };
         let lifecycle =
             ModuleLifecycle::new(parts, &streamline_db::open(&database).unwrap()).unwrap();
-        let rig = Rig {
+        Rig {
             store,
             modules,
             lifecycle,
             deck_commands,
             tasks,
-            _folder: folder,
-        };
-        rig.lifecycle.installed([package(&rig._folder)]);
-        rig.wait_until("it shows its state", |rig| {
+            folder,
+        }
+    }
+
+    fn wait_until_it_runs(&self) {
+        self.wait_until("it shows its state", |rig| {
             rig.shown(INSTANCE, HELLO)
                 .is_some_and(|hello| !hello.is_empty())
         });
-        rig
+    }
+
+    fn turn(&self, on: bool) {
+        self.lifecycle.set_enabled(INSTANCE, on).unwrap();
     }
 
     fn deck_shows(&self, deck_id: &str, fields: Value) {
@@ -152,6 +166,20 @@ impl Rig {
         self.wait_until(&format!("{songs} songs played"), |rig| {
             rig.shown(INSTANCE, HELLO).unwrap()["songsPlayed"] == songs
         });
+    }
+}
+
+/// What the host logs.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -243,6 +271,83 @@ fn it_pauses_the_decks_that_play() {
         *rig.deck_commands.lock().unwrap(),
         ["deck-a pause", "deck-c pause"]
     );
+}
+
+#[test]
+fn a_deck_that_cant_pause_keeps_no_other_from_it() {
+    let rig = Rig::new();
+    for deck_id in ["deck-a", "deck-busy", "deck-c"] {
+        rig.deck_shows(deck_id, json!({"isPlaying": true}));
+    }
+    rig.deck_sends("deck-a", "ended", json!({"loadId": 1}));
+    rig.wait_until_played(1);
+
+    assert_eq!(rig.tell("pauseAll", Value::Null), Err(CommandError::Busy));
+    assert_eq!(
+        *rig.deck_commands.lock().unwrap(),
+        ["deck-a pause", "deck-c pause"]
+    );
+}
+
+#[test]
+fn it_says_so_when_it_doesnt_know_the_decks_yet() {
+    let rig = Rig::without_the_module();
+    rig.deck_shows("deck-a", json!({"isPlaying": true}));
+    rig.lifecycle.installed([package(&rig.folder)]);
+
+    // Its first command may come before what the decks show, or after it.
+    for _ in 0..5 {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match rig.tell("pauseAll", Value::Null) {
+                Ok(paused) => {
+                    assert_eq!(paused, 1);
+                    break;
+                }
+                Err(CommandError::Unavailable) => {}
+                Err(error) => {
+                    let reason = "notReady".to_owned();
+                    assert_eq!(error, CommandError::Failed { reason });
+                }
+            }
+            assert!(Instant::now() < deadline, "it never knows the decks");
+        }
+        rig.turn(false);
+        rig.turn(true);
+    }
+}
+
+#[test]
+fn turning_it_off_while_it_counts_is_no_crash() {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone());
+    // For all tests in this file, because the module runs on other threads. None of them crashes.
+    tracing::subscriber::set_global_default(subscriber.finish()).unwrap();
+    let rig = Rig::new();
+
+    // The songs keep ending until the test does.
+    let store = Arc::downgrade(&rig.store);
+    thread::spawn(move || {
+        while let Some(store) = store.upgrade() {
+            let payload = json!({"loadId": 1});
+            store.emit("deck-a", DECK, "ended", payload).unwrap();
+        }
+    });
+    for _ in 0..4 {
+        rig.wait_until("it counts", |rig| {
+            let hello = rig.shown(INSTANCE, HELLO).unwrap_or_default();
+            hello.get("songsPlayed").and_then(Value::as_u64) > Some(0)
+        });
+        rig.turn(false);
+        rig.turn(true);
+    }
+
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(!log.contains("crashed"), "{log:.3000}");
 }
 
 #[test]

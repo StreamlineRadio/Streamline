@@ -64,7 +64,15 @@ An instance does one thing at a time. While a command waits for the answer of an
 
 ## Reading others
 
-`Followed` keeps the state of every instance with an interface. Give it each message, and read it when you need it with `get(id)` or `iter()`. `deck::State`, `library::State` and `now_playing_source::State` have the fields of the app. For an interface of another plugin, write a struct with `#[derive(Default, Deserialize)]` and `#[serde(rename_all = "camelCase", default)]`.
+`Followed` keeps the state of every instance with an interface. Give it each message, and `all()` gives a map with the state of each instance by its id:
+
+```rust
+let playing = self.decks.all()?.values().filter(|deck| deck.is_playing).count();
+```
+
+A command can come before the first snapshot, just after the start. Your plugin doesn't know then which decks there are. So `all()` fails with `NotReady` until the snapshot is there, and with `?` the sender of the command gets the reason `notReady` and can try again. In `receive` it is there once `apply` had the first message.
+
+`deck::State`, `library::State` and `now_playing_source::State` have the fields of the app. For an interface of another plugin, write a struct with `#[derive(Default, Deserialize)]` and `#[serde(rename_all = "camelCase", default)]`.
 
 `apply` fails when an instance shows something that the struct can't have. That instance is left out until it fits again, and the others go on. While you write a struct of your own, look at that error first when an instance seems to be missing.
 
@@ -141,11 +149,15 @@ Always have a branch for a reason that you don't know, because more can come.
 
 `subscribe`, `publish` and `emit` give a `StateError`, which says what in your manifest or your WIT file doesn't fit. It turns into a `CallError` with `?`.
 
+When the user turns your plugin off while it works, `publish` and `emit` fail with `NotRunning`, or with `UnknownInterface` for an interface of your own. Ignore those two, as `show` in the hello-module does. With an `expect` on them the log says that your plugin crashed.
+
 A panic ends the instance. The app then says that it crashed, and has a button to load it again. The log of the app has the functions that led there when you build without `strip`, but not the text of the panic.
 
 ## Later versions
 
 A plugin that you built keeps working with every later Streamline of the same major host API. It doesn't see new fields, and `Event::read` gives `None` for a new event.
+
+In a WIT file, always write `streamline:host/types@1.0.0`. The package keeps that version in every 1.x of the host API, so your files, and those of other makers, also build with a later SDK. Say in `hostApi` of the manifest which version your plugin needs.
 
 When you update the SDK, your code can need a small change: a record that you fill in for a command, such as `ListQuery`, can have a new optional field then.
 

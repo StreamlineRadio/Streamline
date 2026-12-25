@@ -54,6 +54,18 @@ impl From<StateError> for CallError {
     }
 }
 
+/// The first snapshot didn't come yet, so the module doesn't know which instances there are. A command
+/// can come that early, just after the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotReady;
+
+/// So a command can use `?` on what the module follows. The reason is `notReady`.
+impl From<NotReady> for CallError {
+    fn from(_: NotReady) -> Self {
+        CallError::Failed("notReady".to_owned())
+    }
+}
+
 impl Event {
     /// The payload as a type of your own.
     pub fn read<T: DeserializeOwned>(&self) -> serde_json::Result<T> {
@@ -80,15 +92,17 @@ impl Event {
 pub struct Followed<T> {
     interface: &'static str,
     fields: BTreeMap<String, Map<String, Value>>,
-    states: BTreeMap<String, T>,
+    /// Not there before the first snapshot.
+    states: Option<BTreeMap<String, T>>,
 }
 
 impl<T: DeserializeOwned> Followed<T> {
+    /// Make it where you [`subscribe`] to the interface.
     pub fn new(interface: &'static str) -> Self {
         Followed {
             interface,
             fields: BTreeMap::new(),
-            states: BTreeMap::new(),
+            states: None,
         }
     }
 
@@ -100,7 +114,7 @@ impl<T: DeserializeOwned> Followed<T> {
         match message {
             Message::Snapshot(entries) => {
                 self.fields.clear();
-                self.states.clear();
+                self.states = Some(BTreeMap::new());
                 entries
                     .iter()
                     .map(|entry| self.update(entry))
@@ -110,7 +124,9 @@ impl<T: DeserializeOwned> Followed<T> {
             Message::Removed(source) => {
                 if source.interface == self.interface {
                     self.fields.remove(&source.instance);
-                    self.states.remove(&source.instance);
+                    self.states
+                        .as_mut()
+                        .and_then(|it| it.remove(&source.instance));
                 }
                 Ok(())
             }
@@ -119,6 +135,9 @@ impl<T: DeserializeOwned> Followed<T> {
     }
 
     fn update(&mut self, Entry { source, fields }: &Entry) -> serde_json::Result<()> {
+        let Some(states) = &mut self.states else {
+            return Ok(());
+        };
         if source.interface != self.interface {
             return Ok(());
         }
@@ -130,22 +149,15 @@ impl<T: DeserializeOwned> Followed<T> {
                 value => shown.insert(name.clone(), value),
             };
         }
-        self.states.remove(instance);
-        self.states
-            .insert(instance.clone(), T::deserialize(&*shown)?);
+        states.remove(instance);
+        states.insert(instance.clone(), T::deserialize(&*shown)?);
         Ok(())
     }
 
-    /// `None` when there is no such instance.
-    pub fn get(&self, instance: &str) -> Option<&T> {
-        self.states.get(instance)
-    }
-
-    /// The instances by their ids.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &T)> {
-        self.states
-            .iter()
-            .map(|(instance, state)| (instance.as_str(), state))
+    /// The states by the ids of the instances. In a command, use `?` on it: the sender then hears
+    /// `notReady` until the first snapshot is there.
+    pub fn all(&self) -> Result<&BTreeMap<String, T>, NotReady> {
+        self.states.as_ref().ok_or(NotReady)
     }
 }
 
@@ -190,7 +202,31 @@ mod tests {
     }
 
     fn shown(followed: &Followed<Notes>) -> Vec<(&str, &Notes)> {
-        followed.iter().collect()
+        let all = followed.all().unwrap().iter();
+        all.map(|(instance, notes)| (&**instance, notes)).collect()
+    }
+
+    #[test]
+    fn it_knows_nothing_before_the_first_snapshot() {
+        let mut followed = Followed::<Notes>::new(NOTES);
+        assert_eq!(followed.all(), Err(NotReady));
+
+        let early = Message::Patch(entry("a", NOTES, &[("isPinned", "true")]));
+        followed.apply(&early).unwrap();
+        assert_eq!(followed.all(), Err(NotReady));
+
+        followed.apply(&Message::Snapshot(Vec::new())).unwrap();
+        assert_eq!(followed.all(), Ok(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_command_that_comes_too_early_fails_with_a_reason() {
+        let answer = || -> Result<usize, CallError> {
+            let followed = Followed::<Notes>::new(NOTES);
+            Ok(followed.all()?.len())
+        };
+
+        assert_eq!(answer(), Err(CallError::Failed("notReady".to_owned())));
     }
 
     #[test]
@@ -210,16 +246,16 @@ mod tests {
         followed.apply(&Message::Patch(patch)).unwrap();
         let live = entry("b", NOTES, &[("title", r#""Live""#)]);
         followed.apply(&Message::Live(live)).unwrap();
-        assert_eq!(followed.get("a"), Some(&notes(Some("Intro"), true)));
-        assert_eq!(followed.get("b"), Some(&notes(Some("Live"), false)));
+        let (pinned, live) = (notes(Some("Intro"), true), notes(Some("Live"), false));
+        assert_eq!(shown(&followed), [("a", &pinned), ("b", &live)]);
 
         let other = Message::Removed(source("a", "com.example:other@1"));
         followed.apply(&other).unwrap();
-        assert!(followed.get("a").is_some());
+        assert_eq!(shown(&followed), [("a", &pinned), ("b", &live)]);
         followed
             .apply(&Message::Removed(source("a", NOTES)))
             .unwrap();
-        assert_eq!(followed.get("a"), None);
+        assert_eq!(shown(&followed), [("b", &live)]);
 
         let snapshot = Message::Snapshot(vec![entry("c", NOTES, &[])]);
         followed.apply(&snapshot).unwrap();
@@ -236,11 +272,11 @@ mod tests {
         ];
         let snapshot = Message::Snapshot(vec![entry("a", NOTES, &fields)]);
         followed.apply(&snapshot).unwrap();
-        assert_eq!(followed.get("a"), Some(&notes(Some("Intro"), true)));
+        assert_eq!(shown(&followed), [("a", &notes(Some("Intro"), true))]);
 
         let patch = entry("a", NOTES, &[("title", "null"), ("isPinned", "null")]);
         followed.apply(&Message::Patch(patch)).unwrap();
-        assert_eq!(followed.get("a"), Some(&notes(None, false)));
+        assert_eq!(shown(&followed), [("a", &notes(None, false))]);
     }
 
     #[test]
@@ -256,7 +292,8 @@ mod tests {
 
         let patch = entry("a", NOTES, &[("title", r#""Outro""#)]);
         followed.apply(&Message::Patch(patch)).unwrap();
-        assert_eq!(followed.get("a"), Some(&notes(Some("Outro"), false)));
+        let (outro, intro) = (notes(Some("Outro"), false), notes(Some("Intro"), false));
+        assert_eq!(shown(&followed), [("a", &outro), ("b", &intro)]);
     }
 
     #[test]

@@ -26,7 +26,8 @@ pub use schema::{Field, FieldType, InterfaceSchema};
 pub use text::Text;
 
 /// The version of the host API. A manifest says with `hostApi` which versions its module works
-/// with. Within a major version the host API only grows.
+/// with. Within a major version the host API only grows, and its WIT package keeps the version that
+/// the major version began with.
 pub const HOST_API_VERSION: Version = Version::new(1, 0, 0);
 
 /// The WIT package that every interface between modules uses.
@@ -36,9 +37,11 @@ pub const HOST_WIT: &str = include_str!("../wit/host.wit");
 mod tests {
     use super::*;
 
+    /// The WIT files of plugins name this version, and the parser only takes the exact one. With
+    /// another version in it, they no longer build with the SDK that has it.
     #[test]
-    fn the_wit_package_has_the_version_of_the_host_api() {
-        let package = format!("package streamline:host@{HOST_API_VERSION};");
+    fn the_wit_package_has_the_same_version_for_the_whole_major_version_of_the_host_api() {
+        let package = format!("package streamline:host@{}.0.0;", HOST_API_VERSION.major);
 
         assert!(HOST_WIT.contains(&package));
     }

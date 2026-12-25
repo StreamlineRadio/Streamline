@@ -38,7 +38,7 @@ impl Module for Hello {
             decks: Followed::new(deck::INTERFACE),
             songs_played: 0,
         };
-        hello.show().expect("the state fits the WIT file");
+        hello.show();
         hello
     }
 
@@ -49,15 +49,19 @@ impl Module for Hello {
             && let Some(deck::Event::Ended { .. }) = deck::Event::read(event)
         {
             self.songs_played += 1;
-            self.show().expect("the state fits the WIT file");
+            self.show();
         }
     }
 }
 
 impl Hello {
-    fn show(&self) -> Result<(), StateError> {
+    fn show(&self) {
         let songs_played = self.songs_played;
-        state::publish(HELLO, &Shown { songs_played })
+        match state::publish(HELLO, &Shown { songs_played }) {
+            // The user can turn the plugin off at any moment, and then its interface is gone too.
+            Ok(()) | Err(StateError::NotRunning | StateError::UnknownInterface(_)) => {}
+            Err(error) => panic!("the state doesn't fit the WIT file: {error}"),
+        }
     }
 
     fn greet(&self, name: &str) -> Result<String, CallError> {
@@ -73,15 +77,20 @@ impl Hello {
 
     fn pause_all(&self) -> Result<u32, CallError> {
         let mut paused = 0;
-        for (deck_id, _) in self.decks.iter().filter(|(_, deck)| deck.is_playing) {
+        let mut failed = None;
+        // Just after the start it doesn't know the decks yet, and `?` says so to who asks.
+        for (deck_id, deck) in self.decks.all()? {
+            if !deck.is_playing {
+                continue;
+            }
             match deck::pause(deck_id) {
                 Ok(()) => paused += 1,
                 // Its window was closed just now.
                 Err(CallError::Unavailable) => {}
-                Err(error) => return Err(error),
+                Err(error) => failed = Some(error),
             }
         }
-        Ok(paused)
+        failed.map_or(Ok(paused), Err)
     }
 }
 

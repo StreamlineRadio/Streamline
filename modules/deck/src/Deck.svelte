@@ -172,10 +172,14 @@
 		return () => clearTimeout(timer);
 	});
 
-	// A control that turns off loses the focus, and the window of the deck with it.
+	// A control that turns off loses the focus, and the window of the deck with it. Not through
+	// `:focus`, which matches nothing while another app is in front.
 	$effect(() => {
 		void [song, duration, isPlaying, isFading];
-		if (root?.querySelector(':disabled:focus')) root.focus({ preventScroll: true });
+		const focused = document.activeElement;
+		if (focused?.matches(':disabled') && root?.contains(focused)) {
+			root.focus({ preventScroll: true });
+		}
 	});
 
 	$effect(() => {

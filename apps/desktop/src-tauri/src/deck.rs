@@ -725,6 +725,9 @@ impl DeckControl {
         let inner = self.lock();
         let Some(deck) = &inner.deck else { return };
         if let Some(song) = &inner.song {
+            // The playhead publishes where the deck is, so the deck must not go past the end.
+            let end = song.duration_sec.map(Duration::from_secs_f64);
+            let position = end.map_or(position, |end| position.min(end));
             deck.seek_song(song.load_id, position, SeekMode::Exact);
         } else if !inner.loads.is_empty() {
             deck.seek(position, SeekMode::Exact);
@@ -889,7 +892,7 @@ impl DeckControl {
                 let Some(song) = &inner.song else { return };
                 if position.is_zero() || !is_rewinding(inner) {
                     let position_sec = position.as_secs_f64();
-                    // A seek past the end lands where it asked for.
+                    // A seek of a song on its way can go past the end, which isn't known by then.
                     let end_sec = song.duration_sec.unwrap_or(position_sec);
                     self.publish_position(inner, position_sec.min(end_sec));
                 }
@@ -2330,13 +2333,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_seek_past_the_end_shows_the_end_of_the_song() {
+    fn a_seek_past_the_end_goes_to_the_end_of_the_song_and_ends_it() {
         let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.stop_the_pump();
+
+        rig.deck.seek(Duration::from_secs(1_000_000));
+
+        let position = Duration::from_secs(30);
+        assert_eq!(rig.next_deck_event(), DeckEvent::Seeked { position });
+        rig.tick_until("the end", || rig.state()["currentSong"].is_null());
+        assert_eq!(rig.wait_for_event("ended")["loadId"], 1);
+    }
+
+    #[test]
+    fn a_seek_past_the_end_of_a_song_on_its_way_shows_its_end() {
+        let rig = Rig::new();
+        rig.stop_the_pump();
         rig.drop_file(&long_song(rig.directory.path(), "long"), false)
             .unwrap();
-        rig.wait_until_loaded("long");
+
         rig.deck.seek(Duration::from_secs(1_000_000));
-        rig.wait_for("the end", |state| state["position"] == 30.0);
+
+        rig.tick_until("the end", || rig.position() == 30.0);
     }
 
     #[test]
@@ -2374,6 +2393,8 @@ pub(crate) mod tests {
     fn a_deck_is_a_source_of_what_is_playing() {
         let rig = Rig::new();
         let source = |rig: &Rig| {
+            // The deck publishes this one right after its own state, with the lock held.
+            let _published = rig.deck.lock();
             rig.entries()
                 .into_iter()
                 .find(|entry| entry.interface == NOW_PLAYING_SOURCE)

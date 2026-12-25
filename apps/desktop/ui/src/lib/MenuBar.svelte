@@ -217,7 +217,12 @@
 	}
 
 	function hoverSubmenuParent(event: PointerEvent, entry: MenuEntry) {
-		if (!POINTERS_WITHOUT_HOVER.includes(event.pointerType)) openSubmenuOf(entry, false);
+		if (POINTERS_WITHOUT_HOVER.includes(event.pointerType) || entry.disabled) return;
+		// Without this the focus would go with the other submenu, and the menu would get no more keys.
+		if (openSubmenuId !== entry.id && openSubmenuElement()?.contains(document.activeElement)) {
+			submenuParentOf(entry.id)?.focus();
+		}
+		openSubmenu(entry.id, false);
 	}
 
 	/** Leaving the entry of a submenu for the submenu doesn't close it. Only another entry of the menu does. */

@@ -93,6 +93,14 @@ describe('an encoder whose server changes', () => {
 
 	const stop = () => invoke('encoder_stop', { encoderId: 'main' });
 
+	/** Stores the password for the encoder on its own server, without TLS. */
+	const storePassword = () =>
+		invoke('secret_keep_in_memory', {
+			encoderId: 'main',
+			server: { host: '127.0.0.1', port: own.port, tls: false },
+			password: PASSWORD
+		});
+
 	const press = async (label: string) => {
 		await waitUntil(`the ${label} button`, () =>
 			run<boolean>(
@@ -172,11 +180,7 @@ describe('an encoder whose server changes', () => {
 				}
 			});
 			await invoke('encoder_save', { encoder: encoder() });
-			await invoke('secret_keep_in_memory', {
-				encoderId: 'main',
-				server: { host: '127.0.0.1', port: own.port, tls: false },
-				password: PASSWORD
-			});
+			await storePassword();
 			await app.ui.reload();
 			await waitUntil(
 				'the encoder',
@@ -232,14 +236,19 @@ describe('an encoder whose server changes', () => {
 		assert.equal((unknown as { kind: string }).kind, 'invalid');
 	});
 
-	it('keeps its password when TLS goes on, which only protects it more', async () => {
+	it('keeps its password when TLS goes on, and does not send it in the clear once TLS is off again', async () => {
 		await invoke('encoder_save', { encoder: encoder({ tls: true }) });
 
 		assert.equal(await start(), true);
 
 		await stop();
+		const ownHeads = own.heads.length;
 		await invoke('encoder_save', { encoder: encoder() });
+		assert.deepEqual(await start(), NO_PASSWORD);
+		await new Promise((resolve) => setTimeout(resolve, NOTHING_SENT_MS));
+		assert.equal(own.heads.length, ownHeads);
 		assert.deepEqual(other.heads, []);
+		await storePassword();
 	});
 
 	/** Where the parts of the dialog sit, measured from the first, so that a scroll is no move. */

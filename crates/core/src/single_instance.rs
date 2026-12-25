@@ -12,8 +12,9 @@
 //! with the same kind of proof. The roles are in the proofs, so one can't be echoed for the other.
 //!
 //! The app confirms the command line at once, and says so on the same connection when its window has
-//! come to the front. When it doesn't say so in time, its main thread hangs. An app from before it
-//! said this just closes the connection.
+//! come to the front. When it doesn't say so in time, its main thread hangs. An app that quits says
+//! that instead, and the launch waits for the folder. An app from before it said this just closes
+//! the connection.
 //!
 //! `tauri-plugin-single-instance` can't do this. It starts inside `tauri::Builder::build`, after
 //! this app has opened its databases. It is one instance per identifier on Windows and macOS, so a
@@ -93,6 +94,7 @@ const SMALL_MESSAGE_BYTES: usize = 1024;
 const MAX_REQUEST_BYTES: usize = 16 << 20;
 const CONFIRMATION: &str = "ok";
 const WINDOW_SHOWN: &str = "shown";
+const APP_CLOSES: &str = "closing";
 
 /// More launches than this waiting for the window means it hangs, so the oldest go: they gave up
 /// long ago.
@@ -191,8 +193,8 @@ fn claim_within(
 
 /// A launch that finds the folder locked tries the first app's port. That fails while the first
 /// one is still starting or already closing, and then it tries again until the lock is free or
-/// `give_up_after` is over. Once the arguments were sent it never sends them again: they may have
-/// arrived. `answer_timeout` is how long the first app gets for each of its answers.
+/// `give_up_after` is over. Once the arguments were sent it never sends them again, as they may have
+/// arrived, unless the app says that it closes. `answer_timeout` is how long the first app gets for each of its answers.
 fn try_claim(
     root: &Path,
     handover: &Handover,
@@ -272,7 +274,8 @@ enum Delivery {
     NotAnswering {
         may_have_the_arguments: bool,
     },
-    /// Nothing to talk to yet or any more, or not the app: no arguments were sent.
+    /// Nothing to talk to yet or any more, or not the app. No arguments were sent, or they went to an
+    /// app that closes and does nothing with them.
     NotListening,
 }
 
@@ -338,11 +341,12 @@ fn hand_over(root: &Path, handover: &Handover, answer_timeout: Duration) -> Deli
     }
     match read_line(
         &mut replies,
-        WINDOW_SHOWN.len() + 1,
+        SMALL_MESSAGE_BYTES,
         Instant::now() + answer_timeout,
     ) {
         Err(err) if is_timeout(&err) => Delivery::WindowHangs,
-        // A connection that is closed without a word is from an older app, or from one that quits.
+        Ok(reply) if reply == format!("{APP_CLOSES}\n").as_bytes() => Delivery::NotListening,
+        // A connection that is closed without a word is from an older app.
         _ => Delivery::Confirmed,
     }
 }
@@ -455,9 +459,18 @@ impl WaitingForTheWindow {
     /// Tells all of them that the window is at the front. The main thread calls this itself, right
     /// after it did it, so a main thread that hangs says nothing.
     pub fn window_is_shown(&self) {
+        self.tell(WINDOW_SHOWN);
+    }
+
+    /// The main thread of an app that quits may never get to `window_is_shown`, and it doesn't hang.
+    fn app_closes(&self) {
+        self.tell(APP_CLOSES);
+    }
+
+    fn tell(&self, reply: &str) {
         let waiting = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
         for launch in waiting {
-            let _ = (&launch).write_all(format!("{WINDOW_SHOWN}\n").as_bytes());
+            let _ = (&launch).write_all(format!("{reply}\n").as_bytes());
         }
     }
 }
@@ -505,6 +518,7 @@ impl Instance {
                         waiting.add(stream);
                         show_window(waiting.clone());
                     });
+                    waiting.app_closes();
                 }
             })?;
         *self
@@ -519,7 +533,7 @@ impl Instance {
     }
 
     /// Stops taking arguments. The data folder stays locked, and a launch waits for the process to
-    /// end.
+    /// end, also one that was waiting for the window.
     pub fn stop_listening(&self) {
         let answering = self
             .answering
@@ -875,6 +889,37 @@ mod tests {
 
         assert!(matches!(waiting.join().unwrap().unwrap(), Claim::First(_)));
         assert!(received.lock().unwrap().is_empty());
+    }
+
+    /// The main thread is on its way out and never shows the window, but it doesn't hang.
+    #[test]
+    fn a_launch_that_waits_for_the_window_of_an_app_that_quits_waits_for_the_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        let (queue, main_thread) = std::sync::mpsc::channel();
+        instance
+            .listen(
+                |_| {},
+                move |waiting| {
+                    let _ = queue.send(waiting);
+                },
+            )
+            .unwrap();
+        let launch = thread::spawn({
+            let root = folder.path().to_owned();
+            move || claim_within(&root, &handover(&["streamline", "late.wav"]), LONG)
+        });
+        let _never_shown = main_thread.recv_timeout(LONG).unwrap();
+
+        instance.stop_listening();
+
+        thread::sleep(ANSWER_TIMEOUT * 2);
+        assert!(
+            !launch.is_finished(),
+            "the closing app still has the folder"
+        );
+        drop(instance);
+        assert!(matches!(launch.join().unwrap().unwrap(), Claim::First(_)));
     }
 
     #[test]

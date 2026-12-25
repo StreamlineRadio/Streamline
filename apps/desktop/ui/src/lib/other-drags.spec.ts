@@ -141,6 +141,26 @@ describe('refuseOtherDrags', () => {
 		expect(drag('dragover', field, song).isRefused).toBe(true);
 	});
 
+	it('leaves files to the host after a drag of the app whose source left the page', () => {
+		const source = document.body.appendChild(document.createElement('p'));
+		drag('dragstart', source, TEXT);
+		source.remove();
+		// It never gets to the window: the source is not in the page any more.
+		drag('dragend', source, TEXT);
+
+		for (const type of ['dragenter', 'dragover', 'drop']) {
+			expect(drag(type, list, FILES_IN_WEBKITGTK).event.defaultPrevented, type).toBe(false);
+		}
+	});
+
+	it('leaves files to the host after a drag that the page stopped before it began', () => {
+		list.addEventListener('dragstart', (event) => event.preventDefault());
+
+		drag('dragstart', list, TEXT);
+
+		expect(drag('dragover', list, FILES_IN_WEBKITGTK).event.defaultPrevented).toBe(false);
+	});
+
 	it('refuses a link of the app itself outside a text field', () => {
 		drag('dragstart', list, LINK);
 

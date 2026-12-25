@@ -142,7 +142,7 @@ fn strings_for(preferred: &[String], change: &PasswordMove) -> Strings {
             ("new", &describe(preferred, change.to())),
         ],
     );
-    if change.from().tls && !change.to().tls {
+    if !change.to().tls {
         message.push_str("\n\n");
         message.push_str(&text("password_server_unprotected"));
     }
@@ -171,12 +171,13 @@ fn describe(preferred: &[String], server: &StreamServer) -> String {
 }
 
 /// The host name as plain text: what a name is made of, and the code of every other character,
-/// also a backslash, so a name can't write a code of its own.
+/// also a backslash, so a name can't write a code of its own. It is in lower case, as a capital I
+/// looks like a small L.
 fn safe_host(host: &str) -> String {
     host.chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | ':') {
-                character.to_string()
+                character.to_ascii_lowercase().to_string()
             } else {
                 format!("\\u{{{:x}}}", u32::from(character))
             }
@@ -352,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn turning_tls_off_says_the_password_goes_over_the_network_unprotected() {
+    fn a_new_server_without_tls_says_the_password_goes_over_the_network_unprotected() {
         let unprotected = |from_tls, to_tls| {
             english(&change(
                 server("radio.example", 8000, from_tls),
@@ -363,9 +364,29 @@ mod tests {
         };
 
         assert!(unprotected(true, false));
-        assert!(!unprotected(false, false));
+        assert!(unprotected(false, false));
         assert!(!unprotected(true, true));
         assert!(!unprotected(false, true));
+    }
+
+    /// A capital I looks like a small L in many fonts.
+    #[test]
+    fn a_host_name_is_in_lower_case() {
+        let strings = english(&change(
+            server("Mylive.Example", 8000, true),
+            server("myIive.example", 8000, true),
+        ));
+
+        assert!(
+            strings.message.contains("mylive.example:8000"),
+            "{}",
+            strings.message
+        );
+        assert!(
+            strings.message.contains("myiive.example:8000"),
+            "{}",
+            strings.message
+        );
     }
 
     #[test]

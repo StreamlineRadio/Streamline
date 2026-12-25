@@ -2429,6 +2429,18 @@ mod tests {
 
     /// Writes the files as the next batch of the add.
     fn write_batch(test: &TestLibrary, import_id: i64, paths: &[&String], last: bool) {
+        write_batch_and_change(test, import_id, paths, last, || {});
+    }
+
+    /// Writes the files as the next batch of the add. `change` runs once that batch is in the
+    /// writer queue, so it commits after the batch, but is counted before it.
+    fn write_batch_and_change(
+        test: &TestLibrary,
+        import_id: i64,
+        paths: &[&String],
+        last: bool,
+        change: impl FnOnce(),
+    ) {
         let import = pending_imports::get(&test.reader, import_id)
             .unwrap()
             .unwrap();
@@ -2455,6 +2467,7 @@ mod tests {
             import.done_through.clone(),
         );
         batches.add(files, last).unwrap();
+        change();
         batches.wait_for_commits();
         assert!(batches.all_written && !batches.gone);
     }
@@ -2750,36 +2763,17 @@ mod tests {
         assert_eq!(pending(&test), []);
     }
 
-    /// Adds as `request` says while the writer is stalled, so the batch of the add waits behind
-    /// it, and `change` queues right behind that batch. Both commit together, and `change` is
-    /// counted before the add counts its batch. Returns once the add is done.
-    fn change_right_after_a_batch(
-        test: &TestLibrary,
-        request: ImportRequest,
-        change: impl FnOnce() + Send,
-    ) {
-        let subscription = test.subscribe();
-        let busy = test.read_gate.deck_busy();
-        test.library.import(request).unwrap();
-        let release = test.stall_writer();
-        drop(busy);
-        thread::sleep(Duration::from_millis(100));
-        thread::scope(|scope| {
-            let change = scope.spawn(change);
-            thread::sleep(Duration::from_millis(100));
-            drop(release);
-            change.join().unwrap();
-        });
-        test.wait_until_imports_done(&subscription);
-    }
-
     #[test]
     fn a_sort_that_commits_after_a_batch_keeps_its_undo_when_the_batch_is_counted_later() {
         let test = TestLibrary::new();
         test.add_to_library(&["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
-        test.create("d.mp3", b"audio");
+        let d = test.create("d.mp3", b"audio");
+        let import_id = save_pending(
+            &test,
+            pending_import(ALL_MEDIA, vec![picked(d.clone(), None)]),
+        );
 
-        change_right_after_a_batch(&test, test.request(ALL_MEDIA, &[""]), || {
+        write_batch_and_change(&test, import_id, &[&d], true, || {
             test.library.shuffle(ALL_MEDIA).unwrap();
         });
 
@@ -2793,13 +2787,16 @@ mod tests {
         let test = TestLibrary::new();
         test.library.create_folder(None, "Beta").unwrap();
         test.library.create_folder(None, "Alpha").unwrap();
-        test.create("Rock/a.mp3", b"audio");
-        let request = ImportRequest {
-            keep_subfolders: true,
-            ..test.request(ALL_MEDIA, &["Rock"])
-        };
+        let a = test.create("Rock/a.mp3", b"audio");
+        let import_id = save_pending(
+            &test,
+            PendingImport {
+                keep_subfolders: true,
+                ..pending_import(ALL_MEDIA, vec![picked(test.path("Rock"), None)])
+            },
+        );
 
-        change_right_after_a_batch(&test, request, || {
+        write_batch_and_change(&test, import_id, &[&a], true, || {
             test.library.sort_folders(None).unwrap();
         });
 

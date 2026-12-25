@@ -113,12 +113,12 @@ pub async fn secret_server(
 /// has stored and from `server`, and no command answers it. Resolves to the answer. Nothing moves
 /// now: after a yes the host holds it, for this encoder and exactly these two servers, and the
 /// password goes to `server` when `encoder_save` saves the encoder with `server`. That is once. The
-/// yes lapses when the encoder is saved with another server or after it, when the password is
-/// stored, kept in memory or deleted, when `secret_cancel_use_for_server` is called, and when the
-/// app quits. A new question for the encoder takes the place of the yes of the one before, also
-/// when it is answered with a no. It also resolves to yes, without asking and without holding
-/// anything, when `server` already gets the password: the server it is stored for, or that one
-/// with TLS turned on.
+/// yes lapses after 10 minutes, when the encoder is saved with another server or after it, when the
+/// password is stored, kept in memory or deleted, when `secret_cancel_use_for_server` is called, and
+/// when the app quits. A new question for the encoder takes the place of the yes of the one before,
+/// also when it is answered with a no. It also resolves to yes, without asking and without holding
+/// anything, when `server` already gets the password: the server it is stored for, or that one with
+/// TLS turned on.
 ///
 /// Rejects with `invalid` when the encoder has no stored password, when another question is open,
 /// when `server` can't be shown whole, or when the stored password was changed or removed while the

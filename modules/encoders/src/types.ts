@@ -117,10 +117,10 @@ export interface EncodersHost {
 	/**
 	 * Asks the user, in a message of the system that no script can answer, whether the stored
 	 * password may go to this server instead of the one it is for. Resolves to whether they said
-	 * yes. Nothing moves then: the host holds the yes, once, for this encoder and this server, and
-	 * the password goes to the server when the encoder is saved with it. Resolves to yes at once,
-	 * with nothing held, when this server already gets the password. Rejects when the host can't
-	 * ask, or when the stored password changed while the question was open.
+	 * yes. Nothing moves then: the host holds the yes for 10 minutes, once, for this encoder and this
+	 * server, and the password goes to the server when the encoder is saved with it. Resolves to yes
+	 * at once, with nothing held, when this server already gets the password. Rejects when the host
+	 * can't ask, or when the stored password changed while the question was open.
 	 */
 	usePasswordForServer(encoderId: string, server: StreamServer): Promise<boolean>;
 	/**

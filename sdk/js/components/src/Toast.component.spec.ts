@@ -400,7 +400,7 @@ describe('Toast', () => {
 			expect(screen.getByRole('button', { name: 'Dismiss' })).toHaveClass(margin);
 		});
 
-		it('leaves the height of a message with a button to its text and that button', () => {
+		it('gives a message with a button the same padding as one without, and only takes height off the close button', () => {
 			render(Toast, {
 				message: 'One line',
 				type: 'info',
@@ -409,6 +409,8 @@ describe('Toast', () => {
 				onAction: vi.fn()
 			});
 
+			expect(screen.getByRole('alert')).toHaveClass('pt-2.5', 'pb-3.5');
+			expect(screen.getByRole('button', { name: 'Dismiss' })).toHaveClass('-mb-1');
 			expect(screen.getByRole('button', { name: 'Undo' })).not.toHaveClass('-mb-1');
 		});
 	});

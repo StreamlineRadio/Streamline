@@ -1,6 +1,6 @@
 import { flushSync } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LiveValue, StoreMessage } from './bindings';
+import type { LiveValue, StoreMessage, StoreUpdate } from './bindings';
 import { HostStore } from './store.svelte';
 
 const { storeSubscribe, storeAck } = vi.hoisted(() => ({
@@ -67,19 +67,18 @@ function watch<Reading>(read: () => Reading): Reading[] {
 async function connectedStore(entries: Entry[]) {
 	const store = new HostStore();
 	await store.connect();
-	const [onMessage, onLive] = storeSubscribe.mock.calls.at(-1) as [
-		{ onmessage: (messages: StoreMessage[]) => void },
-		{ onmessage: (values: LiveValue[]) => void }
+	const [onUpdate] = storeSubscribe.mock.calls.at(-1) as [
+		{ onmessage: (update: StoreUpdate) => void }
 	];
-	onMessage.onmessage([snapshot(1, entries)]);
+	onUpdate.onmessage({ messages: [snapshot(1, entries)], live: [] });
 	return {
 		store,
 		send: (...messages: StoreMessage[]) => {
-			onMessage.onmessage(messages);
+			onUpdate.onmessage({ messages, live: [] });
 			flushSync();
 		},
 		sendLive: (...values: LiveValue[]) => {
-			onLive.onmessage(values);
+			onUpdate.onmessage({ messages: [], live: values });
 			flushSync();
 		}
 	};
@@ -219,10 +218,13 @@ describe('HostStore readers', () => {
 		send(patch(5, 'deck-a', { volume: 0.5 }));
 		expect(readings).toEqual([1]);
 
-		const [onMessage] = storeSubscribe.mock.calls.at(-1) as [
-			{ onmessage: (messages: StoreMessage[]) => void }
+		const [onUpdate] = storeSubscribe.mock.calls.at(-1) as [
+			{ onmessage: (update: StoreUpdate) => void }
 		];
-		onMessage.onmessage([snapshot(9, [{ ...deckA, state: { volume: 0.5 } }], 2)]);
+		onUpdate.onmessage({
+			messages: [snapshot(9, [{ ...deckA, state: { volume: 0.5 } }], 2)],
+			live: []
+		});
 		flushSync();
 
 		expect(readings).toEqual([1, 0.5]);

@@ -222,6 +222,16 @@ impl Store {
         let entry = inner.entries.entry(key).or_default();
         entry.extend(live.iter().cloned());
         entry.extend(sequenced.clone());
+        // Before the live values: a subscriber drops those of an entry it doesn't know yet.
+        if created || !sequenced.is_empty() {
+            inner.fan_out(self.epoch, instance, interface, |seq| StoreMessage::Patch {
+                epoch: self.epoch,
+                seq,
+                instance: instance.to_owned(),
+                interface: interface.to_owned(),
+                changes: sequenced,
+            });
+        }
         if !live.is_empty() {
             for queue in inner.subscribers_of(instance, interface) {
                 let mut pending = queue.lock();
@@ -232,15 +242,6 @@ impl Store {
                     );
                 }
             }
-        }
-        if created || !sequenced.is_empty() {
-            inner.fan_out(self.epoch, instance, interface, |seq| StoreMessage::Patch {
-                epoch: self.epoch,
-                seq,
-                instance: instance.to_owned(),
-                interface: interface.to_owned(),
-                changes: sequenced,
-            });
         }
         Ok(())
     }
@@ -472,11 +473,12 @@ impl SubscriberState {
     }
 }
 
-/// What a subscriber gets next.
-#[derive(Debug)]
-pub enum Update {
-    Messages(Vec<StoreMessage>),
-    Live(Vec<LiveValue>),
+/// What a subscriber gets next. The live values are never older than the messages, so they are
+/// applied last.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct StoreUpdate {
+    pub messages: Vec<StoreMessage>,
+    pub live: Vec<LiveValue>,
 }
 
 /// Dropping it unsubscribes.
@@ -512,8 +514,9 @@ impl Subscription {
     /// leave `LIVE_INTERVAL` between live values.
     ///
     /// Live values come after all messages that were sent before them, so a snapshot or a removal
-    /// that is older never undoes them. Nothing is lost when this is dropped while it waits.
-    pub async fn next(&self, mut live_from: Instant) -> Update {
+    /// that is older never undoes them. They come along with the messages that wait, so a steady
+    /// stream of messages never holds them up. Nothing is lost when this is dropped while it waits.
+    pub async fn next(&self, mut live_from: Instant) -> StoreUpdate {
         loop {
             let is_live_time = Instant::now() >= live_from;
             if let Some(update) = self.waiting_update(is_live_time) {
@@ -529,15 +532,17 @@ impl Subscription {
         }
     }
 
-    fn waiting_update(&self, is_live_time: bool) -> Option<Update> {
+    fn waiting_update(&self, is_live_time: bool) -> Option<StoreUpdate> {
         let mut pending = self.queue.lock();
-        if !pending.messages.is_empty() {
-            Some(Update::Messages(pending.take_messages()))
-        } else if is_live_time && !pending.live.is_empty() {
-            Some(Update::Live(pending.take_live()))
-        } else {
-            None
-        }
+        let update = StoreUpdate {
+            messages: pending.take_messages(),
+            live: if is_live_time {
+                pending.take_live()
+            } else {
+                Vec::new()
+            },
+        };
+        (!update.messages.is_empty() || !update.live.is_empty()).then_some(update)
     }
 
     /// To have the store do something with the subscription without keeping it.
@@ -925,20 +930,80 @@ mod tests {
         let next = || block_on(subscription.next(Instant::now()));
 
         publish(json!({"position": 1}));
-        assert!(matches!(&next(), Update::Messages(messages) if messages.len() == 2));
-        assert!(matches!(&next(), Update::Live(live) if live[0].value == json!(1)));
+        let update = next();
+        assert_eq!(update.messages.len(), 2);
+        assert_eq!(update.live[0].value, json!(1));
 
         // The snapshot that takes the place of these has the position too.
         publish(json!({"position": 2}));
         for volume in 0..3 {
             publish(json!({"volume": volume}));
         }
+        let update = next();
         assert!(matches!(
-            &next(),
-            Update::Messages(messages) if matches!(messages[..], [StoreMessage::Snapshot { .. }])
+            update.messages[..],
+            [StoreMessage::Snapshot { .. }]
         ));
+        assert_eq!(update.live, []);
         publish(json!({"position": 3}));
-        assert!(matches!(&next(), Update::Live(live) if live[0].value == json!(3)));
+        let update = next();
+        assert_eq!(update.messages, []);
+        assert_eq!(update.live[0].value, json!(3));
+    }
+
+    /// `sees` runs while the store publishes, so it finds what a subscriber on another thread can.
+    #[test]
+    fn a_new_entry_is_announced_before_its_first_live_value() {
+        let store = deck_store();
+        let queue = Arc::new(std::sync::OnceLock::<Weak<SubscriberQueue>>::new());
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let take = |queue: &Arc<SubscriberQueue>| {
+            let subscription = Subscription {
+                queue: Arc::clone(queue),
+            };
+            subscription.waiting_update(true)
+        };
+        let subscription = store.subscribe_to(QUEUE_CAPACITY, {
+            let (queue, taken) = (Arc::clone(&queue), Arc::clone(&taken));
+            move |_, _| {
+                if let Some(queue) = queue.get().and_then(Weak::upgrade) {
+                    taken.lock().unwrap().extend(take(&queue));
+                }
+                true
+            }
+        });
+        drain(&subscription);
+        queue.set(Arc::downgrade(&subscription.queue)).unwrap();
+
+        store
+            .publish("deck-a", DECK, changes(json!({"position": 1})))
+            .unwrap();
+
+        let mut taken = std::mem::take(&mut *taken.lock().unwrap());
+        taken.extend(take(&subscription.queue));
+        let counts: Vec<_> = taken
+            .iter()
+            .map(|update| (update.messages.len(), update.live.len()))
+            .collect();
+        assert_eq!(counts, [(1, 0), (0, 1)], "{taken:?}");
+    }
+
+    #[test]
+    fn live_values_keep_coming_while_messages_do() {
+        let store = deck_store();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        for step in 0..5 {
+            store
+                .publish(
+                    "deck-a",
+                    DECK,
+                    changes(json!({"volume": step, "position": step})),
+                )
+                .unwrap();
+            let update = block_on(subscription.next(Instant::now()));
+            assert!(!update.messages.is_empty());
+            assert_eq!(update.live[0].value, json!(step));
+        }
     }
 
     #[test]
@@ -953,14 +1018,10 @@ mod tests {
                 .unwrap();
         }
 
-        assert!(matches!(
-            block_on(subscription.next(live_from)),
-            Update::Messages(_)
-        ));
-        assert!(matches!(
-            block_on(subscription.next(live_from)),
-            Update::Live(_)
-        ));
+        let update = block_on(subscription.next(live_from));
+        assert_eq!((update.messages.len(), update.live.len()), (2, 0));
+        let update = block_on(subscription.next(live_from));
+        assert_eq!((update.messages.len(), update.live.len()), (0, 1));
         assert!(Instant::now() >= live_from);
     }
 

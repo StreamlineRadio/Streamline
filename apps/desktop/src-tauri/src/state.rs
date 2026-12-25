@@ -1,18 +1,18 @@
-//! The store reaches each webview over two channels: the sequenced stream (snapshot, patches,
-//! events) and the latest live values, at most 30 times a second.
+//! The store reaches each webview over one channel: the sequenced stream (snapshot, patches,
+//! events), and with it the latest live values, at most 30 times a second. On one channel the two
+//! stay in order, so an old value never takes the place of a newer one.
 //!
-//! Each channel sends one batch, then waits for the webview to acknowledge it with `store_ack`.
-//! A webview that is slow, or stuck behind a stalled main thread, falls behind in the store's
-//! bounded queue and gets a fresh snapshot, instead of a backlog piling up in the event loop.
+//! It sends one update, then waits for the webview to acknowledge it with `store_ack`. A webview
+//! that is slow, or stuck behind a stalled main thread, falls behind in the store's bounded queue
+//! and gets a fresh snapshot, instead of a backlog piling up in the event loop.
 //!
 //! The main window gets all of the store. The window of a module gets what its instance may read.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
-use serde::Deserialize;
-use specta::Type;
-use streamline_core::store::{LiveValue, QUEUE_CAPACITY, Store, StoreMessage, Subscription};
+use streamline_core::store::{LIVE_INTERVAL, QUEUE_CAPACITY, Store, StoreUpdate, Subscription};
 use streamline_plugin_host::Modules;
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::Channel;
@@ -26,36 +26,21 @@ use crate::module_commands::popped_out_instance;
 pub struct StoreSubscriptions(Mutex<HashMap<String, WebviewSubscription>>);
 
 struct WebviewSubscription {
-    messages_acknowledged: Arc<Notify>,
-    live_acknowledged: Arc<Notify>,
-    tasks: [JoinHandle<()>; 2],
+    acknowledged: Arc<Notify>,
+    task: JoinHandle<()>,
 }
 
 impl Drop for WebviewSubscription {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
+        self.task.abort();
     }
 }
 
-/// The channel a batch was sent on.
-#[derive(Debug, Clone, Copy, Deserialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub enum StoreStream {
-    Messages,
-    Live,
-}
-
-/// Sends a snapshot and then every patch, removal and event over `on_message`, and the latest
-/// live values over `on_live`. Each channel sends a batch and waits for `store_ack` on its stream
-/// before it sends the next. Call it again after a gap or a new epoch to resync.
+/// Sends a snapshot and then every patch, removal and event over `on_update`, with the latest
+/// live values. It waits for `store_ack` after each update before it sends the next. Call it
+/// again after a gap or a new epoch to resync.
 #[tauri::command]
-pub async fn store_subscribe<R: Runtime>(
-    webview: Webview<R>,
-    on_message: Channel<Vec<StoreMessage>>,
-    on_live: Channel<Vec<LiveValue>>,
-) {
+pub async fn store_subscribe<R: Runtime>(webview: Webview<R>, on_update: Channel<StoreUpdate>) {
     subscribe(
         readable_state(
             webview.label(),
@@ -64,26 +49,22 @@ pub async fn store_subscribe<R: Runtime>(
         ),
         &webview.state::<StoreSubscriptions>(),
         webview.label(),
-        on_message,
-        on_live,
+        on_update,
     );
 }
 
-/// Tells the store the webview applied the last batch it got on `stream`.
+/// Tells the store the webview applied the last update it got.
 #[tauri::command]
-pub async fn store_ack<R: Runtime>(webview: Webview<R>, stream: StoreStream) {
+pub async fn store_ack<R: Runtime>(webview: Webview<R>) {
     webview
         .state::<StoreSubscriptions>()
-        .acknowledge(webview.label(), stream);
+        .acknowledge(webview.label());
 }
 
 impl StoreSubscriptions {
-    fn acknowledge(&self, webview_label: &str, stream: StoreStream) {
+    fn acknowledge(&self, webview_label: &str) {
         if let Some(subscription) = self.lock().get(webview_label) {
-            match stream {
-                StoreStream::Messages => subscription.messages_acknowledged.notify_one(),
-                StoreStream::Live => subscription.live_acknowledged.notify_one(),
-            }
+            subscription.acknowledged.notify_one();
         }
     }
 
@@ -92,7 +73,7 @@ impl StoreSubscriptions {
     }
 }
 
-/// A closed window can't resync, so its tasks stop with it.
+/// A closed window can't resync, so its task stops with it.
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     if matches!(event, WindowEvent::Destroyed) {
         window
@@ -113,25 +94,21 @@ fn subscribe(
     subscription: Subscription,
     subscriptions: &StoreSubscriptions,
     webview_label: &str,
-    on_message: Channel<Vec<StoreMessage>>,
-    on_live: Channel<Vec<LiveValue>>,
+    on_update: Channel<StoreUpdate>,
 ) {
-    let subscription = Arc::new(subscription);
-    let messages_acknowledged = Arc::new(Notify::new());
-    let live_acknowledged = Arc::new(Notify::new());
-    let message_task = tauri::async_runtime::spawn({
-        let subscription = Arc::clone(&subscription);
-        let acknowledged = Arc::clone(&messages_acknowledged);
+    let acknowledged = Arc::new(Notify::new());
+    let task = tauri::async_runtime::spawn({
+        let acknowledged = Arc::clone(&acknowledged);
         async move {
-            while on_message.send(subscription.messages().await).is_ok() {
-                acknowledged.notified().await;
-            }
-        }
-    });
-    let live_task = tauri::async_runtime::spawn({
-        let acknowledged = Arc::clone(&live_acknowledged);
-        async move {
-            while on_live.send(subscription.live_values().await).is_ok() {
+            let mut next_live = Instant::now();
+            loop {
+                let update = subscription.next(next_live).await;
+                if !update.live.is_empty() {
+                    next_live = Instant::now() + LIVE_INTERVAL;
+                }
+                if on_update.send(update).is_err() {
+                    return;
+                }
                 acknowledged.notified().await;
             }
         }
@@ -139,11 +116,7 @@ fn subscribe(
 
     subscriptions.lock().insert(
         webview_label.to_owned(),
-        WebviewSubscription {
-            messages_acknowledged,
-            live_acknowledged,
-            tasks: [message_task, live_task],
-        },
+        WebviewSubscription { acknowledged, task },
     );
 }
 
@@ -153,7 +126,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::sync::mpsc;
     use std::time::Duration;
-    use streamline_core::store::{FieldType, InterfaceSchema};
+    use streamline_core::store::{FieldType, InterfaceSchema, StoreMessage};
     use tauri::ipc::InvokeResponseBody;
     use tauri::test::{mock_builder, mock_context, noop_assets};
 
@@ -176,7 +149,7 @@ mod tests {
         store.subscribe(QUEUE_CAPACITY)
     }
 
-    fn collecting_channel<T: tauri::ipc::IpcResponse>() -> (Channel<T>, mpsc::Receiver<Value>) {
+    fn collecting_channel() -> (Channel<StoreUpdate>, mpsc::Receiver<Value>) {
         let (sender, received) = mpsc::channel();
         let channel = Channel::new(move |body| {
             let InvokeResponseBody::Json(json) = body else {
@@ -217,108 +190,151 @@ mod tests {
         assert_eq!(instances("main"), ["deck-a", "deck-b"]);
     }
 
+    /// A store with one deck, and a webview that has its snapshot and still has to acknowledge it.
+    struct Bridge {
+        store: Store,
+        subscriptions: StoreSubscriptions,
+        updates: mpsc::Receiver<Value>,
+    }
+
+    impl Bridge {
+        fn new() -> Self {
+            let store = deck_store();
+            store.publish("deck-a", DECK, change(json!({}))).unwrap();
+            let subscriptions = StoreSubscriptions::default();
+            let (on_update, updates) = collecting_channel();
+            subscribe(everything(&store), &subscriptions, "main", on_update);
+            let bridge = Self {
+                store,
+                subscriptions,
+                updates,
+            };
+            assert_eq!(
+                bridge.next_update(),
+                json!({"messages": snapshot(1, json!({})), "live": []})
+            );
+            bridge
+        }
+
+        fn publish(&self, changes: Value) {
+            self.store.publish("deck-a", DECK, change(changes)).unwrap();
+        }
+
+        /// More changes than the queue takes, so that a snapshot takes their place.
+        fn overflow(&self) {
+            for step in 0..=QUEUE_CAPACITY {
+                self.publish(json!({"isPlaying": step % 2 == 0}));
+            }
+        }
+
+        fn acknowledge(&self) {
+            self.subscriptions.acknowledge("main");
+        }
+
+        fn next_update(&self) -> Value {
+            self.updates.recv_timeout(WAIT).unwrap()
+        }
+    }
+
+    fn live_position(position: f64) -> Value {
+        json!([{"instance": "deck-a", "interface": DECK, "field": "position", "value": position}])
+    }
+
+    fn snapshot(seq: usize, state: Value) -> Value {
+        json!([{
+            "kind": "snapshot", "epoch": 3, "seq": seq,
+            "entries": [{"instance": "deck-a", "interface": DECK, "state": state}]
+        }])
+    }
+
     #[test]
     fn webview_gets_the_snapshot_patches_and_live_values() {
-        let store = deck_store();
-        let subscriptions = StoreSubscriptions::default();
-        let (on_message, messages) = collecting_channel::<Vec<StoreMessage>>();
-        let (on_live, live) = collecting_channel::<Vec<LiveValue>>();
+        let bridge = Bridge::new();
 
-        subscribe(
-            everything(&store),
-            &subscriptions,
-            "main",
-            on_message,
-            on_live,
-        );
-        assert_eq!(
-            messages.recv_timeout(WAIT).unwrap(),
-            json!([{"kind": "snapshot", "epoch": 3, "seq": 0, "entries": []}])
-        );
-        subscriptions.acknowledge("main", StoreStream::Messages);
-        store
-            .publish("deck-a", DECK, change(json!({"isPlaying": true})))
-            .unwrap();
-        store
-            .publish("deck-a", DECK, change(json!({"position": 12.5})))
-            .unwrap();
+        bridge.publish(json!({"isPlaying": true, "position": 12.5}));
+        bridge.acknowledge();
 
         assert_eq!(
-            messages.recv_timeout(WAIT).unwrap(),
-            json!([{
-                "kind": "patch", "epoch": 3, "seq": 1, "instance": "deck-a",
-                "interface": DECK, "changes": {"isPlaying": true}
-            }])
+            bridge.next_update(),
+            json!({
+                "messages": [{
+                    "kind": "patch", "epoch": 3, "seq": 2, "instance": "deck-a",
+                    "interface": DECK, "changes": {"isPlaying": true}
+                }],
+                "live": live_position(12.5)
+            })
         );
+    }
+
+    #[test]
+    fn a_live_value_reaches_the_webview_after_the_older_snapshot_that_waits() {
+        let bridge = Bridge::new();
+        bridge.publish(json!({"position": 5.0}));
+        bridge.overflow();
+        bridge.publish(json!({"position": 6.0}));
+
+        bridge.acknowledge();
+
         assert_eq!(
-            live.recv_timeout(WAIT).unwrap(),
-            json!([{"instance": "deck-a", "interface": DECK, "field": "position", "value": 12.5}])
+            bridge.next_update(),
+            json!({
+                "messages": snapshot(QUEUE_CAPACITY + 2, json!({"isPlaying": true, "position": 5.0})),
+                "live": live_position(6.0)
+            })
+        );
+    }
+
+    #[test]
+    fn a_snapshot_reaches_the_webview_after_the_older_live_value() {
+        let bridge = Bridge::new();
+        bridge.publish(json!({"position": 5.0}));
+        bridge.acknowledge();
+        assert_eq!(bridge.next_update()["live"], live_position(5.0));
+
+        bridge.publish(json!({"position": 6.0}));
+        bridge.overflow();
+        bridge.acknowledge();
+
+        assert_eq!(
+            bridge.next_update(),
+            json!({
+                "messages": snapshot(QUEUE_CAPACITY + 2, json!({"isPlaying": true, "position": 6.0})),
+                "live": []
+            })
         );
     }
 
     #[test]
     fn subscribing_again_replaces_the_old_subscription() {
-        let store = deck_store();
-        let subscriptions = StoreSubscriptions::default();
-        let (first_on_message, first_messages) = collecting_channel::<Vec<StoreMessage>>();
-        let (first_on_live, _) = collecting_channel::<Vec<LiveValue>>();
-        subscribe(
-            everything(&store),
-            &subscriptions,
-            "main",
-            first_on_message,
-            first_on_live,
-        );
-        first_messages.recv_timeout(WAIT).unwrap();
+        let bridge = Bridge::new();
 
-        let (second_on_message, second_messages) = collecting_channel::<Vec<StoreMessage>>();
-        let (second_on_live, _) = collecting_channel::<Vec<LiveValue>>();
+        let (on_update, second_updates) = collecting_channel();
         subscribe(
-            everything(&store),
-            &subscriptions,
+            everything(&bridge.store),
+            &bridge.subscriptions,
             "main",
-            second_on_message,
-            second_on_live,
+            on_update,
         );
-        second_messages.recv_timeout(WAIT).unwrap();
-        subscriptions.acknowledge("main", StoreStream::Messages);
-        store
-            .publish("deck-a", DECK, change(json!({"isPlaying": true})))
-            .unwrap();
+        second_updates.recv_timeout(WAIT).unwrap();
+        bridge.acknowledge();
+        bridge.publish(json!({"isPlaying": true}));
 
-        assert_eq!(second_messages.recv_timeout(WAIT).unwrap()[0]["seq"], 1);
-        assert!(first_messages.recv_timeout(QUIET).is_err());
+        let update = second_updates.recv_timeout(WAIT).unwrap();
+        assert_eq!(update["messages"][0]["seq"], 2);
+        assert!(bridge.updates.recv_timeout(QUIET).is_err());
     }
 
     #[test]
     fn a_webview_that_never_acks_gets_a_snapshot_instead_of_a_backlog() {
-        let store = deck_store();
-        let subscriptions = StoreSubscriptions::default();
-        let (on_message, messages) = collecting_channel::<Vec<StoreMessage>>();
-        let (on_live, _) = collecting_channel::<Vec<LiveValue>>();
-        subscribe(
-            everything(&store),
-            &subscriptions,
-            "main",
-            on_message,
-            on_live,
-        );
-        messages.recv_timeout(WAIT).unwrap();
+        let bridge = Bridge::new();
 
-        for step in 0..=QUEUE_CAPACITY {
-            store
-                .publish("deck-a", DECK, change(json!({"isPlaying": step % 2 == 0})))
-                .unwrap();
-        }
-        assert!(messages.recv_timeout(QUIET).is_err());
+        bridge.overflow();
+        assert!(bridge.updates.recv_timeout(QUIET).is_err());
 
-        subscriptions.acknowledge("main", StoreStream::Messages);
+        bridge.acknowledge();
         assert_eq!(
-            messages.recv_timeout(WAIT).unwrap(),
-            json!([{
-                "kind": "snapshot", "epoch": 3, "seq": QUEUE_CAPACITY + 1,
-                "entries": [{"instance": "deck-a", "interface": DECK, "state": {"isPlaying": true}}]
-            }])
+            bridge.next_update()["messages"],
+            snapshot(QUEUE_CAPACITY + 2, json!({"isPlaying": true}))
         );
     }
 
@@ -334,54 +350,55 @@ mod tests {
         let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .expect("mock window builds");
-        let (on_message, messages) = collecting_channel::<Vec<StoreMessage>>();
-        let (on_live, _) = collecting_channel::<Vec<LiveValue>>();
+        let (on_update, updates) = collecting_channel();
         subscribe(
             everything(&store),
             &app.state::<StoreSubscriptions>(),
             "main",
-            on_message,
-            on_live,
+            on_update,
         );
-        messages.recv_timeout(WAIT).unwrap();
+        updates.recv_timeout(WAIT).unwrap();
 
         on_window_event(&window.as_ref().window(), &WindowEvent::Destroyed);
 
         assert_eq!(
-            messages.recv_timeout(WAIT),
+            updates.recv_timeout(WAIT),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
     }
 
     #[test]
-    fn live_values_wait_for_the_ack_and_then_send_the_latest() {
-        let store = deck_store();
-        let subscriptions = StoreSubscriptions::default();
-        let (on_message, _) = collecting_channel::<Vec<StoreMessage>>();
-        let (on_live, live) = collecting_channel::<Vec<LiveValue>>();
-        subscribe(
-            everything(&store),
-            &subscriptions,
-            "main",
-            on_message,
-            on_live,
-        );
-        store
-            .publish("deck-a", DECK, change(json!({"position": 1.0})))
-            .unwrap();
-        live.recv_timeout(WAIT).unwrap();
+    fn a_slow_webview_gets_only_the_latest_live_value() {
+        let bridge = Bridge::new();
+        bridge.publish(json!({"position": 1.0}));
+        bridge.acknowledge();
+        bridge.next_update();
 
         for position in [2.0, 3.0] {
-            store
-                .publish("deck-a", DECK, change(json!({"position": position})))
-                .unwrap();
+            bridge.publish(json!({"position": position}));
         }
-        assert!(live.recv_timeout(QUIET).is_err());
+        assert!(bridge.updates.recv_timeout(QUIET).is_err());
 
-        subscriptions.acknowledge("main", StoreStream::Live);
+        bridge.acknowledge();
         assert_eq!(
-            live.recv_timeout(WAIT).unwrap(),
-            json!([{"instance": "deck-a", "interface": DECK, "field": "position", "value": 3.0}])
+            bridge.next_update(),
+            json!({"messages": [], "live": live_position(3.0)})
         );
+    }
+
+    #[test]
+    fn a_webview_that_acks_at_once_gets_live_values_at_most_30_times_a_second() {
+        let bridge = Bridge::new();
+        let started = Instant::now();
+        bridge.acknowledge();
+
+        let mut live_updates = 0;
+        while live_updates < 5 {
+            bridge.publish(json!({"isPlaying": true, "position": 1.0}));
+            live_updates += usize::from(bridge.next_update()["live"] != json!([]));
+            bridge.acknowledge();
+        }
+
+        assert!(started.elapsed() >= LIVE_INTERVAL * 4);
     }
 }

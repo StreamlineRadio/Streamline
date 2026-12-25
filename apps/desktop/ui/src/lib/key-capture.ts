@@ -47,10 +47,16 @@ export function isSelectAllKey(event: KeyboardEvent): boolean {
 	);
 }
 
+/**
+ * The element the key was pressed on. Not `event.target`: for one in the shadow tree of a web
+ * component that is the element around the tree.
+ */
+const pressedOn = (event: KeyboardEvent) => event.composedPath()[0];
+
 /** Enter on a focused checkbox, switch or radio button clicks it, as Space does in a browser. */
 function clickOnEnter(event: KeyboardEvent) {
-	const { key, target } = event;
-	if (key !== 'Enter' || hasModifier(event) || event.defaultPrevented) return;
+	const target = pressedOn(event);
+	if (event.key !== 'Enter' || hasModifier(event) || event.defaultPrevented) return;
 	if (!(target instanceof HTMLInputElement) || !SPACE_ONLY_INPUT_TYPES.has(target.type)) return;
 	// Also while the key is held, or Enter would submit the form around the control.
 	event.preventDefault();
@@ -65,7 +71,7 @@ function clickOnEnter(event: KeyboardEvent) {
  */
 export function captureAppKeys(): () => void {
 	const capture = (event: KeyboardEvent) => {
-		if ((isCapturedKey(event) || isSelectAllKey(event)) && !isTextField(event.target)) {
+		if ((isCapturedKey(event) || isSelectAllKey(event)) && !isTextField(pressedOn(event))) {
 			event.preventDefault();
 		}
 	};

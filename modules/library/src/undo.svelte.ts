@@ -28,7 +28,7 @@ interface UndoContext {
 	readonly undoSongs: SongChange | null;
 	selection: Selection;
 	numbers: Intl.NumberFormat;
-	keyMoves: Pick<KeyMoves, 'dropWaitingKeyMoves' | 'dropAllWaitingKeyMoves' | 'settled'>;
+	keyMoves: Pick<KeyMoves, 'finishRunningPress' | 'isPressRunning'>;
 	say(toasts: Said[]): void;
 }
 
@@ -48,16 +48,15 @@ export function createUndo(library: UndoContext) {
 		return library.undoFolders === 'sort' ? m.library_undo_folders_title() : m.library_undo_title();
 	});
 
+	/** A press of Alt+Up or Down that still moves songs ends first, as that is the last change. Its answer may come before the state that says so. */
 	async function undoLast() {
-		if (library.undoSongs !== null) await undoSongs();
+		const hasMovedSongs = await keyMoves.finishRunningPress();
+		if (hasMovedSongs || library.undoSongs !== null) await undoSongs();
 		else if (library.undoFolders !== null) await undoFolders(library.undoFolders);
-		else await undoSort();
+		else if (canUndoSort) await undoSort();
 	}
 
-	/** A press of Alt+Up or Down that still moves songs ends first, so its songs go back too. */
 	async function undoSongs() {
-		keyMoves.dropAllWaitingKeyMoves();
-		await keyMoves.settled();
 		try {
 			const { missing, leftFolderId } = await library.host.undoSongs();
 			if (leftFolderId === library.shownFolderId) selection.clear();
@@ -89,7 +88,6 @@ export function createUndo(library: UndoContext) {
 	}
 
 	async function undoSort() {
-		keyMoves.dropWaitingKeyMoves(library.shownFolderId);
 		await library.host.undoSort(library.shownFolderId).catch((err) => {
 			say([changeErrorToast(err, m.library_undo_failed())]);
 		});
@@ -102,6 +100,8 @@ export function createUndo(library: UndoContext) {
 		get title() {
 			return title;
 		},
+		/** For Ctrl+Z: also while a press of Alt+Up or Down moves songs, before the button shows for it. */
+		canUndoWithKeys: () => canUndo || keyMoves.isPressRunning(),
 		undoLast
 	};
 }

@@ -489,16 +489,15 @@ describe('Library', () => {
 					expect(move).toHaveBeenCalledOnce();
 				});
 
-				it('keeps the presses that wait when the user undoes a sort of the folders', async () => {
-					const { move, finishMove } = await pressTwiceThen(
+				it('drops the presses that wait when a sort of the folders is undone', async () => {
+					const { move } = await pressTwiceThen(
 						async () => {
 							await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
 						},
 						{ undoableFolders: 'sort' }
 					);
-					await finishMove(2);
 
-					expect(move).toHaveBeenCalledTimes(2);
+					expect(move).toHaveBeenCalledOnce();
 				});
 
 				it('keeps the presses that wait in a folder when another folder is sorted', async () => {

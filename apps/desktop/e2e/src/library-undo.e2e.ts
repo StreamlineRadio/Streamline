@@ -11,6 +11,7 @@ import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
+const STALL_MS = 3_000;
 const MANY_SONGS = 5_000;
 /** The longest that the page may do nothing else while thousands of songs go back. */
 const FREEZE_MS = 1_000;
@@ -371,6 +372,30 @@ describe('Undo of a change to the songs of a list, in the app', () => {
 				for (let press = 0; press < 3; press++) await app.ui.press(KEYS.alt, KEYS.down);
 				await waitForTitles(show, ['Birch', 'Cedar', 'Dogwood', 'Ash']);
 			}, PUT_BACK);
+		});
+
+		it('undoes the press of Alt+Down that still runs, and not the change before it', async () => {
+			const folders = () => texts(`${LIBRARY} [data-folder-row]`);
+			await rpc('library_move_folder', {
+				folderId: pop,
+				parentId: null,
+				line: { beforeFolderId: show },
+				onClash: 'refuse'
+			});
+			await waitForUndo('Put the folder back where it was');
+			assert.deepEqual(await folders(), ['Pop', 'Show']);
+			const before = await itemsOf(show);
+			await select('Ash');
+
+			await app.inspect.call('stall_db_writer', { ms: STALL_MS });
+			await app.ui.press(KEYS.alt, KEYS.down);
+			await app.ui.press(KEYS.ctrl, 'z');
+			assert.deepEqual(await texts(UNDO), ['Undo']);
+
+			await waitForNoUndo();
+			assert.deepEqual(await itemsOf(show), before);
+			assert.deepEqual(await folders(), ['Pop', 'Show']);
+			assert.deepEqual(await texts(TOASTS), []);
 		});
 
 		it('undoes "Move to folder"', async () => {

@@ -44,6 +44,8 @@ export function createKeyMoves(library: KeyMovesContext) {
 	let waitingKeyMoves: KeyMove[] = [];
 	/** Ends when the moves that run and wait are done. */
 	let running = Promise.resolve();
+	/** The presses that run now, or ran last, moved songs. */
+	let hasMovedSongs = false;
 	/** The row that the last press belongs to. */
 	let keyRow: KeyRow | undefined;
 
@@ -130,13 +132,22 @@ export function createKeyMoves(library: KeyMovesContext) {
 		waitingKeyMoves = waitingKeyMoves.filter((waiting) => waiting.folderId !== folderId);
 	}
 
-	/** For when the Library closes, and for the undo of the moves. */
+	/** For when the Library closes. */
 	function dropAllWaitingKeyMoves() {
 		waitingKeyMoves = [];
 	}
 
+	/** For an undo: drops the presses that wait and lets the one that runs end. Whether one ran and moved songs, which makes that the last change. */
+	async function finishRunningPress(): Promise<boolean> {
+		if (!isMovingWithKeys) return false;
+		dropAllWaitingKeyMoves();
+		await running;
+		return hasMovedSongs;
+	}
+
 	async function runKeyMoves() {
 		isMovingWithKeys = true;
+		hasMovedSongs = false;
 		try {
 			for (let next = waitingKeyMoves.shift(); next; next = waitingKeyMoves.shift()) {
 				if (!(await moveByOne(next))) return;
@@ -179,6 +190,7 @@ export function createKeyMoves(library: KeyMovesContext) {
 			const line = step === -1 ? span.first - 1 : span.last + 2;
 			try {
 				await library.host.moveByKeys(folderId, entryIds, line, keyRowId);
+				hasMovedSongs = true;
 			} catch (err) {
 				say([changeErrorToast(err, m.library_move_failed())]);
 				return false;
@@ -197,7 +209,8 @@ export function createKeyMoves(library: KeyMovesContext) {
 		pressToMoveByOne,
 		dropWaitingKeyMoves,
 		dropAllWaitingKeyMoves,
-		settled: () => running
+		finishRunningPress,
+		isPressRunning: () => isMovingWithKeys
 	};
 }
 

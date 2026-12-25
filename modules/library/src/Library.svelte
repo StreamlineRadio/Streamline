@@ -828,7 +828,7 @@
 			event.preventDefault();
 			void selectAll();
 		} else if (hasCommandKey && letter === 'z' && !event.shiftKey && !event.altKey) {
-			if (!undo.canUndo) return;
+			if (!undo.canUndoWithKeys()) return;
 			event.preventDefault();
 			void undo.undoLast();
 		} else if (event.key === 'Escape') {

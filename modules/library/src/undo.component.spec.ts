@@ -9,7 +9,8 @@ import {
 	renderLibrary,
 	renderWithSlowMoves,
 	row,
-	toastWith
+	toastWith,
+	type RenderOptions
 } from './library-harness';
 import type { SongChange } from './library-state';
 import type { LibraryHost } from './types';
@@ -88,28 +89,99 @@ describe('"Undo" of the last change to the songs of a list', () => {
 		expect(screen.queryAllByRole('button', { pressed: true })).toHaveLength(count);
 	});
 
-	it('waits for the press of Alt+Up or Down that runs, and drops the ones that wait', async () => {
-		const undoSongs = vi.fn<LibraryHost['undoSongs']>(async () => ({
-			missing: 0,
-			leftFolderId: null
-		}));
-		const { move, finishMove } = renderWithSlowMoves({ undoableSongs: 'order', undoSongs });
-		const press = async () => {
-			await fireEvent.keyDown(await row(/Song 2/), { key: 'ArrowDown', altKey: true });
+	describe('while a press of Alt+Up or Down still moves songs', () => {
+		const press = async (title: RegExp, key: 'ArrowUp' | 'ArrowDown') => {
+			await fireEvent.keyDown(await row(title), { key, altKey: true });
 			await pause();
 		};
-		await fireEvent.click(await row(/Song 2/));
-		await fireEvent.click(await row(/Song 6/), { ctrlKey: true });
-		await press();
-		await press();
 
-		await fireEvent.click(undoButton());
-		await finishMove(1);
-		expect(undoSongs).not.toHaveBeenCalled();
-		await finishMove(2);
+		it('waits for that press, and drops the ones that wait', async () => {
+			const { host, move, finishMove } = renderWithSlowMoves({ undoableSongs: 'order' });
+			await fireEvent.click(await row(/Song 2/));
+			await fireEvent.click(await row(/Song 6/), { ctrlKey: true });
+			await press(/Song 2/, 'ArrowDown');
+			await press(/Song 2/, 'ArrowDown');
 
-		// The two songs of the first press, and not the second press.
-		expect(move).toHaveBeenCalledTimes(2);
-		expect(undoSongs).toHaveBeenCalledOnce();
+			await fireEvent.click(undoButton());
+			await finishMove(1);
+			expect(host.undoSongs).not.toHaveBeenCalled();
+			await finishMove(2);
+
+			// The two songs of the first press, and not the second press.
+			expect(move).toHaveBeenCalledTimes(2);
+			expect(host.undoSongs).toHaveBeenCalledOnce();
+		});
+
+		it.each<[string, RenderOptions]>([
+			['a sort of the folders', { undoableFolders: 'sort' }],
+			['a moved folder', { undoableFolders: 'move' }],
+			['a sort of the list', { canUndoSort: true }]
+		])('undoes that press and not %s before it', async (_name, options) => {
+			const { host, finishMove } = renderWithSlowMoves(options);
+			await fireEvent.click(await row(/Song 2/));
+			await press(/Song 2/, 'ArrowDown');
+
+			await fireEvent.click(undoButton());
+			await pause();
+			await finishMove(1);
+
+			expect(host.undoSongs).toHaveBeenCalledOnce();
+			expect(host.undoFolders).not.toHaveBeenCalled();
+			expect(host.undoSort).not.toHaveBeenCalled();
+		});
+
+		it('undoes that press with Ctrl+Z when there was nothing to undo before it', async () => {
+			const { host, finishMove } = renderWithSlowMoves();
+			await fireEvent.click(await row(/Song 2/));
+			await press(/Song 2/, 'ArrowDown');
+
+			const allowed = await pressUndoKeys(await row(/Song 2/));
+			await finishMove(1);
+
+			expect(allowed).toBe(false);
+			expect(host.undoSongs).toHaveBeenCalledOnce();
+		});
+
+		it('undoes the change before it when that press fails', async () => {
+			const { host, failMove } = renderWithSlowMoves({ undoableFolders: 'move' });
+			await fireEvent.click(await row(/Song 2/));
+			await press(/Song 2/, 'ArrowDown');
+
+			await fireEvent.click(undoButton());
+			await failMove(1);
+
+			expect(host.undoFolders).toHaveBeenCalledOnce();
+			expect(host.undoSongs).not.toHaveBeenCalled();
+		});
+
+		it('undoes the change before it when that press moves nothing', async () => {
+			let answer!: (entryIds: number[]) => void;
+			const entryIds = () => new Promise<number[]>((resolve) => (answer = resolve));
+			const { host } = renderWithSlowMoves({ undoableFolders: 'move', entryIds });
+			await fireEvent.click(await row(/Song 0/));
+			await press(/Song 0/, 'ArrowUp');
+
+			await fireEvent.click(undoButton());
+			await pause();
+			expect(host.undoFolders).not.toHaveBeenCalled();
+			answer([1, 2, 3]);
+			await pause();
+
+			expect(host.undoFolders).toHaveBeenCalledOnce();
+			expect(host.undoSongs).not.toHaveBeenCalled();
+		});
+
+		it('undoes the change after it once it is done', async () => {
+			const { host, finishMove } = renderWithSlowMoves({ undoableFolders: 'move' });
+			await fireEvent.click(await row(/Song 2/));
+			await press(/Song 2/, 'ArrowDown');
+			await finishMove(1);
+
+			await fireEvent.click(undoButton());
+			await pause();
+
+			expect(host.undoFolders).toHaveBeenCalledOnce();
+			expect(host.undoSongs).not.toHaveBeenCalled();
+		});
 	});
 });

@@ -111,6 +111,7 @@ pub fn add_master_bus(builder: &mut GraphBuilder, master: &MasterHandle) -> Mast
 mod tests {
     use super::*;
     use crate::BLOCK_FRAMES;
+    use crate::collector::uncollected;
     use crate::graph::{Graph, swap_channel};
     use crate::test_nodes::{CEILING_WITH_ROUNDING, Constant, Gain, Sine, filled, peak};
 
@@ -158,7 +159,7 @@ mod tests {
         let handle = MasterHandle::default();
         let mut current = Box::new(sine_graph(&handle, gain, 0));
         let mut next = replaced_at.map(|block| sine_graph(&handle, gain, block));
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
         let mut samples = Vec::new();
         for block in 0..TEST_BLOCKS {
             if replaced_at == Some(block) {

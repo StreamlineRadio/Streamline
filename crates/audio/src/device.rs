@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use assert_no_alloc::assert_no_alloc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, DeviceDescription, DeviceDirection, DeviceId, ErrorKind, FromSample, HostId,
@@ -22,6 +21,7 @@ use streamline_core::settings::AudioHost;
 use crate::backend::Backend;
 use crate::clock::ClockState;
 use crate::output_latency::LatencyFilter;
+use crate::realtime::build_output_stream;
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
@@ -291,6 +291,16 @@ pub struct FoundOutput {
     host_fallback: Option<HostFallback>,
 }
 
+#[cfg(all(test, debug_assertions))]
+impl From<cpal::Device> for FoundOutput {
+    fn from(device: cpal::Device) -> Self {
+        Self {
+            device,
+            host_fallback: None,
+        }
+    }
+}
+
 /// The device with this id, from `list_output_devices`, or the default device of the chosen host
 /// for `None`. The null backend has no devices: it fails with `NullBackend` before it asks the
 /// host for one.
@@ -531,15 +541,18 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
         callback.clock.clone(),
         callback.xruns.clone(),
     );
-    device.build_output_stream(
+    let error_xruns = xruns.clone();
+    build_output_stream(
+        device,
         stream_config,
-        move |output: &mut [T], info| assert_no_alloc(|| callback.run(output, info)),
-        move |err| report_stream_error(&live, &clock, &xruns, &err),
-        Some(OPEN_TIMEOUT),
+        OPEN_TIMEOUT,
+        &xruns,
+        move |output: &mut [T], info| callback.run(output, info),
+        move |err| report_stream_error(&live, &clock, &error_xruns, err),
     )
 }
 
-fn build_output_stream(
+fn open_stream(
     device: &cpal::Device,
     range: &SupportedStreamConfigRange,
     buffer_size: BufferSize,
@@ -640,7 +653,7 @@ impl DeviceOutput {
         .ok_or(DeviceError::NoSupportedConfig)?;
         let ((open_stream, writer), buffer_size) =
             build_with_fallback(buffer_attempts(*range.buffer_size()), |buffer_size| {
-                build_output_stream(&device, &range, buffer_size, &self.clock, &self.xruns)
+                open_stream(&device, &range, buffer_size, &self.clock, &self.xruns)
             })
             .map_err(DeviceError::Open)?;
 

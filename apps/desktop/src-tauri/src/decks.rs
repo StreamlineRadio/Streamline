@@ -469,6 +469,12 @@ pub(crate) mod tests {
             });
         }
 
+        /// A counter of the engine, by its name in `AudioEngine::stats`.
+        #[cfg(debug_assertions)]
+        pub(crate) fn engine_count(&self, name: &str) -> u64 {
+            self.engine.stats()[name].as_u64().unwrap()
+        }
+
         /// The events the store sent within `window`, each with the instance it came from.
         fn events_within(&self, window: Duration) -> Vec<(String, String, Value)> {
             let mut events = Vec::new();

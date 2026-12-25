@@ -584,8 +584,7 @@ impl AudioEngine {
         self.output_volume.silence(!enabled);
     }
 
-    /// Lets the Local Output follow the clock and the volume, and frees the graphs that were
-    /// replaced, with the audio of the players that left. Skips the look while a device opens,
+    /// Lets the Local Output follow the clock and the volume. Skips the look while a device opens,
     /// since that holds the lock for up to seconds.
     fn check_output(&self, now: Instant) -> OutputLook {
         let Some(mut parts) = self.try_lock() else {
@@ -594,7 +593,6 @@ impl AudioEngine {
         let Some(parts) = parts.as_mut() else {
             return OutputLook::Stopped;
         };
-        parts.engine.collect();
         parts.leave_gone_device(&self.clock, now);
         parts.local_output.check(&self.clock, now);
         parts.local_output.show_volume(self.output_volume.get());
@@ -752,6 +750,8 @@ impl AudioEngine {
             "fanOutDroppedLevels": stats.fan_out_dropped_levels,
             "renderNanos": stats.render_nanos,
             "realtimePriority": stats.realtime_priority,
+            "realtimeViolations": stats.realtime_violations,
+            "fullCollectorQueues": stats.full_collector_queues,
             "outputDevice": output_device,
         })
     }
@@ -2382,33 +2382,29 @@ mod tests {
     }
 
     #[test]
-    fn a_look_at_the_output_frees_the_graph_that_was_replaced() {
+    fn a_graph_that_was_replaced_is_freed_also_while_a_device_opens() {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
         let freed = Arc::new(AtomicBool::new(false));
         let mut builder = GraphBuilder::new();
         let node = builder.add(DropFlag(Arc::clone(&freed)));
         let old_graph = builder.compile(node).unwrap();
-        let wait_for_the_graph = || {
-            let sent_at = rendered_blocks(&audio_engine);
-            wait_until("the next graph", || {
-                rendered_blocks(&audio_engine) > sent_at + 2
-            });
-        };
         audio_engine
             .lock()
             .as_mut()
             .unwrap()
             .engine
             .send_graph(old_graph);
-        wait_for_the_graph();
+        let sent_at = rendered_blocks(&audio_engine);
+        wait_until("the graph to play", || {
+            rendered_blocks(&audio_engine) > sent_at + 2
+        });
+        assert!(!freed.load(Ordering::Relaxed));
 
         audio_engine.set_players(Vec::new());
-        wait_for_the_graph();
-        assert!(!freed.load(Ordering::Relaxed));
-        audio_engine.check_output(Instant::now());
+        let _opening = audio_engine.hold_output();
 
-        assert!(freed.load(Ordering::Relaxed));
+        wait_until("the old graph to go", || freed.load(Ordering::Relaxed));
     }
 
     fn silent_player() -> Arc<PlayerHandle> {

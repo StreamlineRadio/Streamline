@@ -74,8 +74,8 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
         Arc::clone(&store),
         BackgroundPool::new(),
         Arc::new(ReadGate::new()),
-    )
-    .unwrap();
+    );
+    library.publish().unwrap();
     let page_limit = Duration::from_millis(20);
 
     for (place, offset) in [("top", 0), ("middle", SIZE / 2), ("end", SIZE - PAGE_SIZE)] {

@@ -443,6 +443,11 @@ impl Drop for Instance {
 pub(crate) struct Ended(watch::Receiver<Option<Crash>>);
 
 impl Ended {
+    /// Whether it is still to come.
+    pub(crate) fn is_ahead(&self) -> bool {
+        self.0.has_changed().is_ok()
+    }
+
     /// Waits for it, and gives the crash that it was. `None` when the instance was dropped, the
     /// runtime shut down, or the host panicked.
     pub(crate) async fn wait(mut self) -> Option<Crash> {

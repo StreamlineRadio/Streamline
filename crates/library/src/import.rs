@@ -28,6 +28,7 @@ use streamline_media::read_metadata;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use crate::files::until_written;
 use crate::folders::{FolderLine, free_name, trimmed_name};
 use crate::{
     Changed, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, ReadGate, Shared, UndoChange, millis,
@@ -342,6 +343,27 @@ impl Library {
             .retain(|progress| progress.import_id != import_id);
         publish(&self.shared, &imports, Map::new());
         Ok(())
+    }
+
+    /// Forgets the add when it waits, also for its disk or the next start, so it never begins. One
+    /// that runs goes on. Waits while the writer queue is full, about 3 seconds. If it stays full
+    /// the add comes back at the next start.
+    pub fn drop_waiting_import(&self, import_id: i64) -> Result<(), Error> {
+        {
+            let mut imports = self.shared.imports();
+            if imports
+                .progress(import_id)
+                .is_none_or(|progress| progress.state == State::Adding)
+            {
+                return Ok(());
+            }
+            // Before the write, so the job that runs the adds doesn't get to it in the meantime.
+            imports
+                .queue
+                .retain(|progress| progress.import_id != import_id);
+            publish(&self.shared, &imports, Map::new());
+        }
+        until_written(|| self.stop_import(import_id))
     }
 
     /// Whether the add runs or waits, also for its disk or the next start.
@@ -2860,6 +2882,62 @@ mod tests {
 
         assert_eq!(test.paths_of(ALL_MEDIA), Vec::<String>::new());
         assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn dropping_adds_leaves_the_one_that_runs_and_forgets_those_that_wait() {
+        let test = TestLibrary::new();
+        let running = test.create("a/running.mp3", b"audio");
+        test.create("b/waiting.mp3", b"audio");
+        let kept = test.create("c/kept.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        let [first, second, third] = ["a", "b", "c"].map(|folder| {
+            let request = test.request(ALL_MEDIA, &[folder]);
+            test.library.import(request).unwrap()
+        });
+        test.wait_for_imports(&subscription, |imports| {
+            imports.len() == 3 && in_state(imports, "adding")
+        });
+
+        for import_id in [first, second, second] {
+            test.library.drop_waiting_import(import_id).unwrap();
+        }
+
+        assert_eq!(pending(&test).len(), 2);
+        assert!(test.library.has_import(first) && test.library.has_import(third));
+        assert!(!test.library.has_import(second));
+        drop(busy);
+        test.wait_until_imports_done(&subscription);
+        assert_eq!(test.paths_of(ALL_MEDIA), [running, kept]);
+    }
+
+    #[test]
+    fn an_add_that_is_dropped_while_the_writer_queue_is_full_doesnt_come_back() {
+        let test = TestLibrary::new();
+        test.create("a.mp3", b"audio");
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        let import_ids = [0, 1].map(|_| {
+            let request = test.request(ALL_MEDIA, &["a.mp3"]);
+            test.library.import(request).unwrap()
+        });
+        test.wait_for_imports(&subscription, |imports| {
+            imports.len() == 2 && in_state(imports, "adding")
+        });
+        let full = test.fill_writer_queue();
+
+        thread::scope(|scope| {
+            let dropped = scope.spawn(|| test.library.drop_waiting_import(import_ids[1]));
+            test.wait_for_imports(&subscription, |imports| imports.len() == 1);
+            assert!(!dropped.is_finished());
+            full.release();
+            dropped.join().unwrap().unwrap();
+        });
+
+        assert_eq!(pending(&test).len(), 1);
+        drop(busy);
+        test.pool.shutdown();
     }
 
     #[test]

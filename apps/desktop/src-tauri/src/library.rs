@@ -1175,7 +1175,7 @@ fn refused_with(
 /// Why the path can't be added, if it can't. A network path is refused before the disk is
 /// asked: opening one would send the user's Windows credentials to its server. Only a file or a
 /// folder is opened: opening a pipe waits for a writer, and would hold up a thread for good.
-fn problem_with(path: &Path) -> Option<PathProblem> {
+pub fn problem_with(path: &Path) -> Option<PathProblem> {
     if is_network_path(path) {
         return Some(PathProblem::NetworkPath);
     }
@@ -1371,16 +1371,14 @@ mod tests {
             let db_path = dir.path().join("streamline.db");
             let pool = BackgroundPool::new();
             let writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
-            let library = Arc::new(
-                Library::new(
-                    streamline_db::open(&db_path).unwrap(),
-                    Arc::clone(&writer),
-                    Arc::new(Store::new(1)),
-                    pool.clone(),
-                    Arc::new(ReadGate::new()),
-                )
-                .unwrap(),
-            );
+            let library = Arc::new(Library::new(
+                streamline_db::open(&db_path).unwrap(),
+                Arc::clone(&writer),
+                Arc::new(Store::new(1)),
+                pool.clone(),
+                Arc::new(ReadGate::new()),
+            ));
+            library.publish().unwrap();
             let dropped = Arc::new(DroppedFiles::new(Arc::new(Store::new(1))));
             let picked = Arc::new(PickedPaths::default());
             let clipboard = Arc::new(RecordedClipboard::default());

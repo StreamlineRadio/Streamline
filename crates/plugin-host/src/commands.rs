@@ -22,7 +22,7 @@ use wasmtime::component::{Component, Linker, Val};
 
 use crate::Description;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
-use crate::modules::{Contract, Modules};
+use crate::modules::{Contract, Modules, Running, Sender};
 use crate::payload::{self, PayloadError, Signature, TypeReader, camel_case};
 use crate::runtime::CallError;
 
@@ -142,8 +142,7 @@ pub(crate) type Commands = HashMap<(String, String), Arc<Command>>;
 /// A command for an instance that the app has itself, so one that isn't a module that runs. Nothing
 /// is known here of which there are.
 pub struct AppCommand<'a> {
-    /// The id of the module that sends it.
-    pub sender: &'a str,
+    pub sender: Sender,
     pub instance: &'a str,
     pub name: &'a str,
     /// An object with the arguments by their names.
@@ -188,9 +187,9 @@ impl Modules {
         let sender = self
             .running()
             .get(sender_id)
-            .map(|sender| Arc::clone(&sender.contract))
+            .map(|running| (Arc::clone(&running.contract), running.sender()))
             .ok_or(CommandError::Unavailable);
-        let sent = sender.and_then(|contract| {
+        let sent = sender.and_then(|(contract, sender)| {
             match self.target(sender_id, &contract, target_id, interface, command)? {
                 Target::Module(target) => {
                     let arguments = target.command.signature.read(payload)?;
@@ -204,7 +203,7 @@ impl Modules {
                         given => given.clone(),
                     };
                     Ok(Sent::App(commands(AppCommand {
-                        sender: &contract.module_id,
+                        sender,
                         instance: target_id,
                         name: command,
                         arguments,
@@ -244,8 +243,14 @@ impl Modules {
             Target::Module(target) => target,
             Target::App(commands) => {
                 between_modules(signature.check_arguments(all_arguments))?;
+                let sender = self
+                    .running()
+                    .get(&sender.id)
+                    .filter(|running| running.instance.key == sender)
+                    .map(Running::sender)
+                    .ok_or(CommandError::Unavailable)?;
                 let command = AppCommand {
-                    sender: &contract.module_id,
+                    sender,
                     instance: target_id,
                     name: command,
                     arguments: signature.arguments_for_the_app(all_arguments),

@@ -14,7 +14,7 @@ use streamline_core::store::{
 use streamline_plugin_api::Manifest;
 use streamline_plugin_host::{
     CommandError, InstanceState, Limits, Linker, LoadError, MAX_PAYLOAD_BYTES, MAX_STATE_BYTES,
-    Module, ModuleRuntime, Modules,
+    Module, ModuleRuntime, Modules, Sender,
 };
 use streamline_test_module::{PEER_GATE, PEER_WASM};
 use tokio::sync::Semaphore;
@@ -950,7 +950,7 @@ impl Host {
         self.modules.do_commands_of(RELAY, {
             let sent = Arc::clone(&sent);
             move |command| {
-                assert_eq!(command.sender, "com.alice.notes");
+                assert_eq!(command.sender.module_id(), "com.alice.notes");
                 let answer = answer(command.instance, &command.arguments);
                 let (instance, name) = (command.instance.to_owned(), command.name.to_owned());
                 sent.lock()
@@ -992,6 +992,68 @@ fn an_instance_of_the_app_gets_the_commands_of_uis_and_logic_by_the_names_of_the
             ("app".to_owned(), "newest".to_owned(), json!({}))
         ]
     );
+}
+
+type End = fn(&Host);
+
+#[test]
+fn the_app_knows_when_the_instance_that_sent_a_command_ended() {
+    let ends: [(&str, End); 4] = [
+        ("stopped", |host| host.modules.stop("a")),
+        ("started again", |host| host.start(&["a"], &host.peer(&[]))),
+        ("crashed", |host| {
+            let trap = host.modules.send("a", "a", NOTES, "trap", &Value::Null);
+            assert_eq!(within_time(trap), Err(CommandError::Unavailable));
+        }),
+        ("shut down", |host| host.runtime.shutdown()),
+    ];
+    for (how, end) in ends {
+        let host = Host::new();
+        host.start(&["a", "b"], &host.peer(&[]));
+        let senders: Arc<Mutex<Vec<Sender>>> = Arc::default();
+        host.modules.do_commands_of(RELAY, {
+            let senders = Arc::clone(&senders);
+            move |command| {
+                senders.lock().unwrap().push(command.sender);
+                Box::pin(async { Ok(json!("")) })
+            }
+        });
+        let payload = json!({"route": [], "text": ""});
+        within_time(host.modules.send("a", "app", RELAY, "pass", &payload)).unwrap();
+        host.pass("a", &["app"], "").unwrap();
+        host.pass("b", &["app"], "").unwrap();
+        let [from_ui, from_logic, other] = &senders.lock().unwrap()[..] else {
+            panic!("not three commands");
+        };
+        assert!(from_ui.runs() && from_logic.runs() && other.runs());
+
+        end(&host);
+
+        within_time(from_ui.clone().ended());
+        assert!(!from_ui.runs() && !from_logic.runs(), "{how}");
+        assert_eq!(other.runs(), how != "shut down", "{how}");
+    }
+}
+
+#[test]
+fn an_instance_that_is_stopped_doesnt_run_from_that_moment() {
+    let host = Host::new();
+    host.start(&["a"], &host.peer(&[]));
+    let runs = Arc::new(Mutex::new(None));
+    host.modules.do_commands_of(RELAY, {
+        let runs = Arc::clone(&runs);
+        move |command| {
+            *runs.lock().unwrap() = Some(command.sender);
+            Box::pin(async { Ok(json!("")) })
+        }
+    });
+    let payload = json!({"route": [], "text": ""});
+    drop(host.modules.send("a", "app", RELAY, "pass", &payload));
+    let sender = runs.lock().unwrap().take().unwrap();
+
+    host.modules.stop("a");
+
+    assert!(!sender.runs());
 }
 
 #[test]

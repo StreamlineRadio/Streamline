@@ -34,8 +34,8 @@ const LOCATE_BATCH: usize = 200;
 /// The pool key of the job that runs the checks.
 const RUNNER_KEY: &str = "library-checks";
 
-/// How often saving what a delete did is tried again while the writer queue is full.
-const REMOVE_ATTEMPTS: usize = 10;
+/// How often a change that may not get lost is tried while the writer queue is full.
+const WRITE_ATTEMPTS: usize = 10;
 
 /// The checks that wait.
 #[derive(Default)]
@@ -507,18 +507,23 @@ impl Library {
     /// Takes the items out of the library. Waits while the writer queue is full, so a file that
     /// is gone doesn't keep its item.
     fn remove_deleted(&self, song_ids: &[String]) -> Result<(), Error> {
-        let mut pause = FIRST_RETRY;
-        for _ in 1..REMOVE_ATTEMPTS {
-            match self.remove_from_library(song_ids) {
-                Err(Error::WriterFull) => {
-                    thread::sleep(pause);
-                    pause = (pause * 2).min(LAST_RETRY);
-                }
-                result => return result,
-            }
-        }
-        self.remove_from_library(song_ids)
+        until_written(|| self.remove_from_library(song_ids))
     }
+}
+
+/// Tries a change again while the writer queue is full, for about 3 seconds.
+pub(crate) fn until_written(change: impl Fn() -> Result<(), Error>) -> Result<(), Error> {
+    let mut pause = FIRST_RETRY;
+    for _ in 1..WRITE_ATTEMPTS {
+        match change() {
+            Err(Error::WriterFull) => {
+                thread::sleep(pause);
+                pause = (pause * 2).min(LAST_RETRY);
+            }
+            result => return result,
+        }
+    }
+    change()
 }
 
 fn as_str(path: &Path) -> &str {

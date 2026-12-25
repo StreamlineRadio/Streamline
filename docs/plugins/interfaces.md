@@ -49,7 +49,8 @@ A command can fail with one of the errors of `call-error`. `failed` comes with o
 - `playing`: `load` and `loadIfIdle` don't replace a song that plays.
 - `unknownSong`: the library doesn't have this song.
 - `internal`: the app couldn't look up the song. The log of the app has the cause.
-- Any other text says which argument is out of range. It is for a person to read.
+
+More reasons can come, so ignore one that you don't know: the command failed, and that is all you can tell. An argument that is out of range has no fixed reason yet. The text says which one it is, and is for a person to read.
 
 `busy` means that modules have too many loads waiting at this moment.
 
@@ -131,7 +132,9 @@ A command can fail with one of the errors of `call-error`. `failed` comes with o
 
 - `folderGone`: there is no list with this id.
 - `internal`: something went wrong in the app. The log of the app has the cause.
-- Any other text says that you gave too many songs or paths. It is for a person to read.
+- `tooMany`: you gave more songs or paths than the command takes. Nothing is done then.
+
+More reasons can come, so ignore one that you don't know: the command failed, and that is all you can tell.
 
 ### Limits
 
@@ -140,6 +143,7 @@ A command can fail with one of the errors of `call-error`. `failed` comes with o
 - A change is also `busy` when the database has too much to write. Nothing is changed then, so you can send it again.
 - After a change the app waits for as long as that change took, up to 250 ms, before it does your next one. So give all songs in one command instead of one command per song.
 - Changes are done in the order in which you send them. So are reads, but a read doesn't wait for your changes. Wait for the answer of a change before you read what it did.
+- Changes and adds that wait are dropped when your plugin stops, is turned off or crashes, and when the app quits. The one that runs is finished. An add that the quit cuts off goes on at the next start.
 - A title, artist or album is cut to 1000 characters. A page can still be over the 1 MiB that fits in an answer. It is `too-large` then, so ask for it with a smaller `limit`.
 - A search looks at the first 20 words, and at 100 characters of each.
 

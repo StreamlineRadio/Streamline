@@ -100,7 +100,11 @@ interface types {
 ///
 /// A module can have 16 reads and 16 changes waiting. Any more are `busy`, and so is a change while
 /// the database has no room. The changes of a module are done in the order in which it sends them.
-/// The reads too, but they don't wait for its changes.
+/// The reads too, but they don't wait for its changes. Changes and adds that wait are dropped when
+/// the module stops or the app quits.
+///
+/// More songs or paths than a command takes fail with `tooMany`, and then nothing is done. More
+/// reasons can come.
 interface commands {
 	use streamline:host/types@1.0.0.{call-error};
 	use types.{song, page, list-query, song-ref, add-request, add-outcome, delete-outcome};

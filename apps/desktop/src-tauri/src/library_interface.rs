@@ -6,10 +6,14 @@
 //! on a connection of their own, in turns. Each has its own queue for reads and one for changes, so
 //! only its own commands wait for a slow disk, and when a queue is full only that module hears
 //! `busy`.
+//!
+//! What a module waits for doesn't outlive it. When its instance ends, or the app quits, the changes
+//! and adds of it that wait are dropped, and the one that runs is finished.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -21,12 +25,13 @@ use streamline_library::{
     SearchQuery, read_page,
 };
 use streamline_plugin_api::interfaces;
-use streamline_plugin_host::{AppAnswer, AppCommand, CommandError, Modules};
+use streamline_plugin_host::{AppAnswer, AppCommand, CommandError, Modules, Sender};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::decks::Decks;
 use crate::library::{
-    DeleteProblem, MAX_SEARCH_CHARS, checked_paths, cut, delete_files, spelling, title_of,
+    DeleteProblem, MAX_SEARCH_CHARS, PathProblem, checked_paths, cut, delete_files, problem_with,
+    spelling, title_of,
 };
 
 /// The most commands of a module that wait in each of its queues.
@@ -131,13 +136,43 @@ type Read = Box<dyn FnOnce(&Connection) + Send>;
 type Change = Box<dyn FnOnce() + Send>;
 
 /// Where the commands of modules come in.
-struct Desk {
+pub struct Desk {
     library: Arc<Library>,
     decks: Option<Arc<Decks>>,
     /// Who waits for it the longest gets it first, so every module gets its turn.
     reader: Arc<tokio::sync::Mutex<Connection>>,
     /// By the id of the module.
     queues: Mutex<HashMap<String, Queues>>,
+    changing: Arc<Changing>,
+}
+
+/// Whether modules may change the library.
+#[derive(Default)]
+struct Changing {
+    is_over: AtomicBool,
+    /// Read by each change that runs.
+    running: RwLock<()>,
+}
+
+impl Changing {
+    /// Does a change for an instance, or answers `unavailable` when it is too late for that.
+    fn run(
+        &self,
+        sender: &Sender,
+        change: impl FnOnce() -> Result<Value, CommandError>,
+    ) -> Result<Value, CommandError> {
+        let _running = self.running.read().unwrap_or_else(PoisonError::into_inner);
+        if self.is_over.load(Ordering::Acquire) || !sender.runs() {
+            return Err(CommandError::Unavailable);
+        }
+        change()
+    }
+
+    /// Lets no change begin any more, and waits for those that run.
+    fn end(&self) {
+        self.is_over.store(true, Ordering::Release);
+        drop(self.running.write().unwrap_or_else(PoisonError::into_inner));
+    }
 }
 
 /// Those of one module. They are done one at a time, in the order in which they came.
@@ -146,72 +181,99 @@ struct Queues {
     reads: mpsc::Sender<Read>,
     changes: mpsc::Sender<Change>,
     /// The adds of the module that ran or waited the last time that it added something.
-    adds: Arc<Mutex<Vec<i64>>>,
+    adds: Arc<Mutex<Vec<Add>>>,
+    changing: Arc<Changing>,
 }
 
-/// Lets modules read and change the library. `reader` is a connection for them alone. A song in one
+struct Add {
+    import_id: i64,
+    /// Drops the add when the instance that asked for it ends.
+    until_end: tauri::async_runtime::JoinHandle<()>,
+}
+
+/// Lets modules read and change the library, and then puts it in the store: a module sends its first
+/// command once it sees the library there. `reader` is a connection for modules alone. A song in one
 /// of the decks keeps its file.
 pub fn provide(
     modules: &Modules,
     library: Arc<Library>,
     decks: Option<Arc<Decks>>,
     reader: Connection,
-) {
-    let desk = Desk {
-        library,
+) -> Result<Arc<Desk>, streamline_db::Error> {
+    let desk = Arc::new(Desk {
+        library: Arc::clone(&library),
         decks,
         reader: Arc::new(tokio::sync::Mutex::new(reader)),
         queues: Mutex::default(),
-    };
-    open(modules, desk);
-}
-
-fn open(modules: &Modules, desk: Desk) {
-    modules.do_commands_of(interfaces::LIBRARY, move |command| {
-        desk.start(command)
-            .unwrap_or_else(|refusal| Box::pin(async { Err(refusal) }))
+        changing: Arc::default(),
     });
+    modules.do_commands_of(interfaces::LIBRARY, {
+        let desk = Arc::clone(&desk);
+        move |command| {
+            desk.start(command)
+                .unwrap_or_else(|refusal| Box::pin(async { Err(refusal) }))
+        }
+    });
+    library.publish()?;
+    Ok(desk)
 }
 
 impl Desk {
+    /// For when the app quits: finishes the changes that run, and drops the changes and adds that
+    /// wait. No change of a module begins after this.
+    pub fn close(&self) {
+        self.changing.end();
+        let queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        for queues in queues.values() {
+            let adds = queues.adds.lock().unwrap_or_else(PoisonError::into_inner);
+            for add in adds.iter() {
+                drop_add(&self.library, add.import_id);
+            }
+        }
+    }
+
     fn start(&self, command: AppCommand<'_>) -> Result<AppAnswer, CommandError> {
         if command.instance != LIBRARY_INSTANCE {
             return Err(CommandError::Unavailable);
         }
-        let queues = self.queues_of(command.sender);
-        let module_id = command.sender.to_owned();
+        let sender = command.sender;
+        let queues = self.queues_of(sender.module_id());
         let library = Arc::clone(&self.library);
         match read(command.name, command.arguments)? {
             LibraryCommand::ReadList { query } => queues.read(move |conn| read_list(conn, query)),
             LibraryCommand::FindSongs { songs } => {
-                at_most(MAX_SONGS, &songs, "songs")?;
+                at_most(MAX_SONGS, &songs)?;
                 queues.read(move |conn| find_songs(conn, songs))
             }
             LibraryCommand::AddFiles { request } => {
-                at_most(MAX_SONGS, &request.paths, "paths")?;
+                at_most(MAX_SONGS, &request.paths)?;
                 let adds = Arc::clone(&queues.adds);
-                queues.change(move || add_files(&library, &adds, request))
+                let added_by = sender.clone();
+                queues.change(sender, move || {
+                    add_files(&library, &adds, added_by, request)
+                })
             }
             LibraryCommand::StopAdding { import_id } => {
                 let Ok(import_id) = i64::try_from(import_id) else {
                     return Ok(Box::pin(async { Ok(Value::Null) }));
                 };
-                queues.change(move || {
+                queues.change(sender, move || {
                     library.stop_import(import_id).map_err(refusal)?;
                     Ok(Value::Null)
                 })
             }
             LibraryCommand::RemoveSongs { songs } => {
-                at_most(MAX_REMOVED_SONGS, &songs, "songs")?;
-                queues.change(move || {
+                at_most(MAX_REMOVED_SONGS, &songs)?;
+                queues.change(sender, move || {
                     library.remove_from_library(&songs).map_err(refusal)?;
                     Ok(Value::Null)
                 })
             }
             LibraryCommand::DeleteFiles { songs, permanently } => {
-                at_most(MAX_SONGS, &songs, "songs")?;
+                at_most(MAX_SONGS, &songs)?;
                 let decks = self.decks.clone();
-                queues.change(move || {
+                let module_id = sender.module_id().to_owned();
+                queues.change(sender, move || {
                     let outcome = delete(&library, decks.as_deref(), &songs, permanently)?;
                     let deleted = outcome.deleted.len();
                     tracing::info!(module = %module_id, deleted, "a module deleted files");
@@ -232,6 +294,7 @@ impl Desk {
                 reads,
                 changes,
                 adds: Arc::default(),
+                changing: Arc::clone(&self.changing),
             }
         });
         queues.clone()
@@ -255,11 +318,13 @@ impl Queues {
 
     fn change(
         &self,
+        sender: Sender,
         change: impl FnOnce() -> Result<Value, CommandError> + Send + 'static,
     ) -> Result<AppAnswer, CommandError> {
-        let (sender, answer) = oneshot::channel();
+        let (answered, answer) = oneshot::channel();
+        let changing = Arc::clone(&self.changing);
         let change = move || {
-            let _ = sender.send(change());
+            let _ = answered.send(changing.run(&sender, change));
         };
         self.changes
             .try_send(Box::new(change))
@@ -303,12 +368,12 @@ fn read(command: &str, arguments: Value) -> Result<LibraryCommand, CommandError>
     })
 }
 
-fn at_most<T>(most: usize, given: &[T], what: &str) -> Result<(), CommandError> {
+fn at_most<T>(most: usize, given: &[T]) -> Result<(), CommandError> {
     if given.len() <= most {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(failed("tooMany"))
     }
-    let count = given.len();
-    Err(failed(&format!("{count} {what} is more than {most}")))
 }
 
 fn read_list(conn: &Connection, query: ListQuery) -> Result<Value, CommandError> {
@@ -344,12 +409,19 @@ fn find_songs(conn: &Connection, songs: Vec<SongRef>) -> Result<Value, CommandEr
 
 /// Nobody handed the paths over, so they are checked like the ones of a drop and have to be whole.
 fn add_files(
-    library: &Library,
-    adds: &Mutex<Vec<i64>>,
+    library: &Arc<Library>,
+    adds: &Mutex<Vec<Add>>,
+    sender: Sender,
     request: AddRequest,
 ) -> Result<Value, CommandError> {
     let mut adds = adds.lock().unwrap_or_else(PoisonError::into_inner);
-    adds.retain(|import_id| library.has_import(*import_id));
+    adds.retain(|add| {
+        let is_there = library.has_import(add.import_id);
+        if !is_there {
+            add.until_end.abort();
+        }
+        is_there
+    });
     if adds.len() >= MAX_ADDS {
         return Err(CommandError::Busy);
     }
@@ -361,32 +433,61 @@ fn add_files(
         .collect();
     let (paths, skipped) = checked_paths(whole);
     refused.extend(skipped.iter().map(|path| json!(path)));
-    if paths.is_empty() {
-        return Ok(json!({"importId": null, "refused": refused}));
+    let import_id = import(library, &request.folder_id, paths, &mut refused)?;
+    if let Some(import_id) = import_id {
+        let library = Arc::clone(library);
+        let until_end = tauri::async_runtime::spawn(async move {
+            sender.ended().await;
+            run(move || drop_add(&library, import_id)).await;
+        });
+        adds.push(Add {
+            import_id,
+            until_end,
+        });
     }
-    let added = library.import(ImportRequest {
-        target_folder_id: request.folder_id,
-        before_entry_id: None,
-        keep_subfolders: false,
-        as_folders: false,
-        folder_line: None,
-        paths: paths
-            .into_iter()
-            .map(|path| PickedPath { path, choice: None })
-            .collect(),
-    });
-    let import_id = match added {
-        Ok(import_id) => Some(import_id),
-        // It was there a moment ago.
-        Err(ImportError::Unreadable { path, .. }) => {
-            refused.push(json!({"path": path, "reason": "unreadable"}));
-            None
-        }
-        Err(ImportError::QueueFull(_)) => return Err(CommandError::Busy),
-        Err(ImportError::Db(err)) => return Err(refusal(err)),
-    };
-    adds.extend(import_id);
     Ok(json!({"importId": import_id, "refused": refused}))
+}
+
+fn drop_add(library: &Library, import_id: i64) {
+    if let Err(err) = library.drop_waiting_import(import_id) {
+        tracing::warn!(%err, "an add of a module that ended comes back at the next start");
+    }
+}
+
+/// Adds paths that were fine a moment ago. One that isn't any more is refused, and the others go in.
+fn import(
+    library: &Library,
+    folder_id: &str,
+    mut paths: Vec<String>,
+    refused: &mut Vec<Value>,
+) -> Result<Option<i64>, CommandError> {
+    while !paths.is_empty() {
+        let added = library.import(ImportRequest {
+            target_folder_id: folder_id.to_owned(),
+            before_entry_id: None,
+            keep_subfolders: false,
+            as_folders: false,
+            folder_line: None,
+            paths: paths
+                .iter()
+                .map(|path| PickedPath {
+                    path: path.clone(),
+                    choice: None,
+                })
+                .collect(),
+        });
+        match added {
+            Ok(import_id) => return Ok(Some(import_id)),
+            Err(ImportError::Unreadable { path, .. }) => {
+                let reason = problem_with(Path::new(&path)).unwrap_or(PathProblem::Unreadable);
+                paths.retain(|other| *other != path);
+                refused.push(json!({"path": path, "reason": reason}));
+            }
+            Err(ImportError::QueueFull(_)) => return Err(CommandError::Busy),
+            Err(ImportError::Db(err)) => return Err(refusal(err)),
+        }
+    }
+    Ok(None)
 }
 
 /// Whether it says where the file is without anything else, and without `..`, which would give one
@@ -457,7 +558,7 @@ mod tests {
     use streamline_core::pool::BackgroundPool;
     use streamline_core::store::StoreMessage;
     use streamline_db::folders::ALL_MEDIA;
-    use streamline_db::{Error, Writer, folder_entries, song_id};
+    use streamline_db::{Error, Writer, folder_entries, pending_imports, song_id};
     use streamline_library::{LIBRARY_INTERFACE, ReadGate, SortDirection, SortField};
     use streamline_plugin_api::{InterfaceSchema, Manifest};
     use streamline_plugin_host::{Limits, ModuleRuntime};
@@ -480,17 +581,24 @@ mod tests {
         module_runtime: ModuleRuntime,
         library: Arc<Library>,
         writer: Arc<Writer>,
-        /// That of the plugins.
-        reader: Arc<tokio::sync::Mutex<Connection>>,
+        read_gate: Arc<ReadGate>,
+        desk: Option<Arc<Desk>>,
         /// A song that loads stays on its way into its deck.
         decks: Rig,
         music: PathBuf,
         pool: BackgroundPool,
-        _dir: TempDir,
+        dir: TempDir,
     }
 
     impl Shop {
         fn new() -> Self {
+            let mut shop = Self::before_the_library();
+            shop.provide();
+            shop
+        }
+
+        /// The plugins run already, as they can when the app starts.
+        fn before_the_library() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let music = dir.path().join("music");
             fs::create_dir(&music).unwrap();
@@ -500,14 +608,14 @@ mod tests {
             let decks = Rig::that_keeps_loading(&database, Arc::clone(&writer));
             decks.save(&[("deck-a", "A")]).unwrap();
             let pool = BackgroundPool::new();
-            let library = Library::new(
+            let read_gate = Arc::new(ReadGate::new());
+            let library = Arc::new(Library::new(
                 connection(),
                 Arc::clone(&writer),
                 Arc::clone(&decks.store),
                 pool.clone(),
-                Arc::new(ReadGate::new()),
-            );
-            let library = Arc::new(library.unwrap());
+                Arc::clone(&read_gate),
+            ));
 
             let librarian = interfaces::library()
                 .commands()
@@ -517,14 +625,6 @@ mod tests {
                 .into_iter()
                 .chain([(LIBRARIAN.parse().unwrap(), librarian)]);
             let modules = Arc::new(Modules::new(Arc::clone(&decks.store), all));
-            let reader = Arc::new(tokio::sync::Mutex::new(connection()));
-            let desk = Desk {
-                library: Arc::clone(&library),
-                decks: Some(Arc::clone(&decks.decks)),
-                reader: Arc::clone(&reader),
-                queues: Mutex::default(),
-            };
-            open(&modules, desk);
             let shop = Self {
                 runtime: tokio::runtime::Builder::new_current_thread()
                     .enable_time()
@@ -534,15 +634,41 @@ mod tests {
                 module_runtime: ModuleRuntime::start(Limits::default()),
                 library,
                 writer,
-                reader,
+                read_gate,
+                desk: None,
                 decks,
                 music,
                 pool,
-                _dir: dir,
+                dir,
             };
             shop.start_plugin("com.example.librarian", PLUGIN);
             shop.start_plugin("org.other.librarian", OTHER_PLUGIN);
             shop
+        }
+
+        fn provide(&mut self) {
+            let desk = provide(
+                &self.modules,
+                Arc::clone(&self.library),
+                Some(Arc::clone(&self.decks.decks)),
+                self.connect(),
+            );
+            self.desk = Some(desk.unwrap());
+        }
+
+        fn desk(&self) -> &Arc<Desk> {
+            self.desk.as_ref().unwrap()
+        }
+
+        fn connect(&self) -> Connection {
+            streamline_db::open(&self.dir.path().join("streamline.db")).unwrap()
+        }
+
+        fn shows_the_library(&self) -> bool {
+            let subscription = self.decks.store.subscribe(1);
+            let first = self.within_time(subscription.messages()).remove(0);
+            matches!(first, StoreMessage::Snapshot { entries, .. }
+                if entries.iter().any(|entry| entry.instance == LIBRARY_INSTANCE))
         }
 
         fn start_plugin(&self, module_id: &str, instance_id: &str) {
@@ -684,9 +810,17 @@ mod tests {
                 .window("addFiles", json!({"request": request}))
                 .unwrap();
             assert_eq!(added["refused"], json!([]));
+            self.wait_until_added();
+        }
+
+        fn wait_until_added(&self) {
+            self.wait_for_imports(<[Value]>::is_empty);
+        }
+
+        fn wait_for_imports(&self, condition: impl Fn(&[Value]) -> bool) {
             let deadline = Instant::now() + WAIT;
-            while self.state()["imports"] != json!([]) {
-                assert!(Instant::now() < deadline, "the add goes on");
+            while !condition(self.state()["imports"].as_array().unwrap()) {
+                assert!(Instant::now() < deadline, "{:?}", self.state()["imports"]);
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -700,6 +834,15 @@ mod tests {
 
         /// The titles in a list as a Library window shows them.
         fn titles_in(&self, folder_id: &str) -> Vec<String> {
+            self.songs_in(folder_id).iter().map(title_of).collect()
+        }
+
+        fn paths_in(&self, folder_id: &str) -> Vec<String> {
+            let songs = self.songs_in(folder_id).into_iter();
+            songs.map(|song| song.path).collect()
+        }
+
+        fn songs_in(&self, folder_id: &str) -> Vec<Song> {
             let query = SearchQuery {
                 folder_id: folder_id.to_owned(),
                 text: String::new(),
@@ -707,7 +850,7 @@ mod tests {
                 limit: PAGE_SIZE,
             };
             let page = self.library.page(&query).unwrap();
-            page.items.iter().map(|item| title_of(&item.song)).collect()
+            page.items.into_iter().map(|item| item.song).collect()
         }
 
         /// Holds the writer inside a write until the returned sender is dropped.
@@ -771,6 +914,20 @@ mod tests {
             };
             assert!(problem.contains("unknown field `other`"), "{problem}");
         }
+    }
+
+    /// A plugin waits for the state before it sends its first command.
+    #[test]
+    fn the_library_is_in_the_state_only_once_it_takes_commands() {
+        let mut shop = Shop::before_the_library();
+        let read = |shop: &Shop| shop.logic("readList", query(ALL_MEDIA, "", 0));
+        assert_eq!(read(&shop), Err(CommandError::Unavailable));
+        assert!(!shop.shows_the_library());
+
+        shop.provide();
+
+        assert!(shop.shows_the_library());
+        assert_eq!(read(&shop), Ok(json!({"entries": [], "total": 0})));
     }
 
     #[test]
@@ -1042,20 +1199,17 @@ mod tests {
         let shop = Shop::new();
         let kept = shop.seed(["Kept".to_owned()]).remove(0);
         let many = |count: usize| vec![kept.clone(); count];
-        let too_many = |command: &str, payload: Value, problem: &str| {
-            assert_eq!(shop.logic(command, payload), Err(failed(problem)));
+        let too_many = |command: &str, payload: Value| {
+            assert_eq!(shop.logic(command, payload), Err(failed("tooMany")));
         };
 
         let ids: Vec<_> = many(201).iter().map(|id| json!({"id": id})).collect();
-        let problem = "201 songs is more than 200";
-        too_many("findSongs", json!({"songs": ids}), problem);
+        too_many("findSongs", json!({"songs": ids}));
         let delete = json!({"songs": many(201), "permanently": true});
-        too_many("deleteFiles", delete, problem);
+        too_many("deleteFiles", delete);
         let request = json!({"paths": many(201), "folderId": ALL_MEDIA});
-        let problem = "201 paths is more than 200";
-        too_many("addFiles", json!({"request": request}), problem);
-        let problem = "1001 songs is more than 1000";
-        too_many("removeSongs", json!({"songs": many(1_001)}), problem);
+        too_many("addFiles", json!({"request": request}));
+        too_many("removeSongs", json!({"songs": many(1_001)}));
         assert_eq!(shop.titles_in(ALL_MEDIA), ["Kept"]);
 
         for (command, payload) in [
@@ -1082,6 +1236,168 @@ mod tests {
             assert_eq!(shop.within_time(sent), Err(CommandError::Unavailable));
         }
         assert_eq!(shop.titles_in(ALL_MEDIA), ["Kept"]);
+    }
+
+    /// A delete that runs, with its file gone and the song still in the library because the writer
+    /// is held, one that waits behind it, and the change of the other plugin.
+    struct Deletes {
+        files: [String; 3],
+        writer: std_mpsc::Sender<()>,
+        answers: [Box<dyn Future<Output = Result<Value, CommandError>> + Unpin>; 3],
+    }
+
+    impl Deletes {
+        fn start(shop: &Shop) -> Self {
+            let files = ["running", "waiting", "other"]
+                .map(|name| shop.copy("flac.flac", &format!("{name}.flac")));
+            shop.add(&files.each_ref().map(String::as_str));
+            let song_ids = files.each_ref().map(|path| shop.song_at(path).unwrap());
+            let writer = shop.stall_writer();
+            let delete = |plugin, song_id: &String| {
+                let payload = json!({"songs": [song_id], "permanently": true});
+                Box::new(Box::pin(shop.send(plugin, "deleteFiles", &payload))) as Box<_>
+            };
+            let answers = [
+                delete(PLUGIN, &song_ids[0]),
+                delete(PLUGIN, &song_ids[1]),
+                delete(OTHER_PLUGIN, &song_ids[2]),
+            ];
+            let deadline = Instant::now() + WAIT;
+            while [&files[0], &files[2]]
+                .map(Path::new)
+                .iter()
+                .any(|file| file.exists())
+            {
+                assert!(Instant::now() < deadline, "the deletes don't start");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Self {
+                files,
+                writer,
+                answers,
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_that_waits_is_dropped_when_its_plugin_stops() {
+        let shop = Shop::new();
+        let Deletes {
+            files,
+            writer,
+            answers: [running, waiting, of_the_other],
+        } = Deletes::start(&shop);
+
+        shop.modules.stop(PLUGIN);
+        drop(writer);
+
+        assert_eq!(shop.within_time(running).unwrap()["failed"], json!([]));
+        let other = shop.within_time(of_the_other).unwrap();
+        assert_eq!(other["failed"], json!([]));
+        assert_eq!(shop.within_time(waiting), Err(CommandError::Unavailable));
+        assert!(Path::new(&files[1]).exists());
+        assert_eq!(shop.paths_in(ALL_MEDIA), [files[1].clone()]);
+
+        // It comes back under the same id, and that doesn't bring the old one back.
+        shop.start_plugin("com.example.librarian", PLUGIN);
+        let same = json!({"songs": ["unknown"]});
+        assert_eq!(shop.window("removeSongs", same), Ok(Value::Null));
+        assert!(Path::new(&files[1]).exists());
+    }
+
+    #[test]
+    fn when_the_app_quits_the_change_that_runs_is_saved_and_none_begins() {
+        let shop = Shop::new();
+        let Deletes {
+            files,
+            writer,
+            answers: [running, waiting, _of_the_other],
+        } = Deletes::start(&shop);
+
+        let desk = Arc::clone(shop.desk());
+        let closing = std::thread::spawn(move || desk.close());
+        let deadline = Instant::now() + WAIT;
+        while !shop.desk().changing.is_over.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "it doesn't close");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!closing.is_finished());
+        drop(writer);
+        closing.join().unwrap();
+
+        // At once, without a wait for the answers.
+        assert_eq!(shop.paths_in(ALL_MEDIA), [files[1].clone()]);
+        assert!(Path::new(&files[1]).exists());
+        assert!(shop.within_time(running).is_ok());
+        assert_eq!(shop.within_time(waiting), Err(CommandError::Unavailable));
+        let late = json!({"songs": ["unknown"]});
+        assert_eq!(
+            shop.window("removeSongs", late),
+            Err(CommandError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn adds_that_wait_are_dropped_when_their_plugin_stops_or_the_app_quits() {
+        type End = fn(&Shop);
+        let ends: [(End, &[usize]); 2] = [
+            (|shop| shop.modules.stop(PLUGIN), &[0, 2]),
+            (|shop| shop.desk().close(), &[0]),
+        ];
+        for (end, left) in ends {
+            let shop = Shop::new();
+            let files = ["running", "waiting", "other"]
+                .map(|name| shop.copy("flac.flac", &format!("{name}.flac")));
+            let busy = shop.read_gate.deck_busy();
+            let add = |plugin, path: &String| {
+                let request = json!({"paths": [path], "folderId": ALL_MEDIA});
+                let sent = shop.send(plugin, "addFiles", &json!({"request": request}));
+                shop.within_time(sent).unwrap()["importId"].clone()
+            };
+            let import_ids = [
+                add(PLUGIN, &files[0]),
+                add(PLUGIN, &files[1]),
+                add(OTHER_PLUGIN, &files[2]),
+            ];
+            shop.wait_for_imports(|imports| imports[0]["state"] == "adding");
+
+            end(&shop);
+
+            let left_ids: Vec<&Value> = left.iter().map(|index| &import_ids[*index]).collect();
+            shop.wait_for_imports(|imports| {
+                imports
+                    .iter()
+                    .map(|import| &import["id"])
+                    .eq(left_ids.iter().copied())
+            });
+            drop(busy);
+            shop.wait_until_added();
+            let left: Vec<String> = left.iter().map(|index| files[*index].clone()).collect();
+            assert_eq!(shop.paths_in(ALL_MEDIA), left);
+            // Nor does it come back at the next start.
+            assert!(pending_imports::list(&shop.connect()).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_gone_just_after_the_check_leaves_the_others_in() {
+        let shop = Shop::new();
+        let there = ["one", "two"].map(|name| shop.copy("flac.flac", &format!("{name}.flac")));
+        let gone = ["a", "z"].map(|name| spelling(&shop.music.join(format!("{name}.flac"))));
+        let paths = [&gone[0], &there[0], &gone[1], &there[1]].map(String::clone);
+        let mut refused = Vec::new();
+
+        let import_id = import(&shop.library, ALL_MEDIA, paths.to_vec(), &mut refused).unwrap();
+
+        assert!(import_id.is_some());
+        let of = |path| json!({"path": path, "reason": "notFound"});
+        assert_eq!(refused, gone.each_ref().map(of));
+        shop.wait_until_added();
+        assert!(there.iter().all(|path| shop.song_at(path).is_some()));
+
+        let nothing = import(&shop.library, ALL_MEDIA, gone.to_vec(), &mut Vec::new());
+        assert_eq!(nothing, Ok(None));
+        assert_eq!(shop.state()["imports"], json!([]));
     }
 
     /// A tag can hold any text, and a module can get 1 MiB in one call.
@@ -1124,7 +1440,7 @@ mod tests {
                 answer
             })
         };
-        let slow_read = shop.runtime.block_on(shop.reader.lock());
+        let slow_read = shop.runtime.block_on(shop.desk().reader.lock());
 
         // One of them can be on its way already, so at least one doesn't fit. It is the only one
         // that gets an answer now.
@@ -1144,9 +1460,9 @@ mod tests {
         assert_eq!(shop.window("removeSongs", same), Ok(Value::Null));
         let of_the_other = read(OTHER_PLUGIN);
         // Both plugins have a task with the connection, and one more each while it waits in line. The
-        // other two are of the test and the desk.
+        // other one is of the desk.
         let deadline = Instant::now() + WAIT;
-        while Arc::strong_count(&shop.reader) < 6 {
+        while Arc::strong_count(&shop.desk().reader) < 5 {
             assert!(Instant::now() < deadline, "they aren't in line");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1264,16 +1580,30 @@ mod tests {
 
     #[test]
     fn work_that_panics_answers_and_the_next_goes_on() {
+        let shop = Shop::new();
+        let senders: Arc<Mutex<Vec<Sender>>> = Arc::default();
+        shop.modules.do_commands_of(LIBRARY_INTERFACE, {
+            let senders = Arc::clone(&senders);
+            move |command| {
+                senders.lock().unwrap().push(command.sender);
+                Box::pin(async { Ok(Value::Null) })
+            }
+        });
+        shop.window("findSongs", Value::Null).unwrap();
+        let sender = senders.lock().unwrap().remove(0);
         let (changes, waiting) = mpsc::channel(2);
         let queues = Queues {
             reads: mpsc::channel(1).0,
             changes,
             adds: Arc::default(),
+            changing: Arc::default(),
         };
         tauri::async_runtime::spawn(do_changes(waiting));
 
-        let broken = queues.change(|| panic!("on purpose")).unwrap();
-        let next = queues.change(|| Ok(json!(1))).unwrap();
+        let broken = queues
+            .change(sender.clone(), || panic!("on purpose"))
+            .unwrap();
+        let next = queues.change(sender, || Ok(json!(1))).unwrap();
 
         assert_eq!(
             tauri::async_runtime::block_on(broken),

@@ -353,27 +353,18 @@ fn tree_json(folders: &[Folder]) -> Value {
 }
 
 impl Library {
-    /// `reader` is a connection of its own to the database the writer writes to. Publishes the
-    /// folder tree. Adds that a quit cut off wait for [`Library::continue_imports`].
+    /// `reader` is a connection of its own to the database the writer writes to. Nothing is in the
+    /// store until [`Library::publish`]. Adds that a quit cut off wait for
+    /// [`Library::continue_imports`].
     pub fn new(
         reader: Connection,
         writer: Arc<Writer>,
         store: Arc<Store>,
         pool: BackgroundPool,
         read_gate: Arc<ReadGate>,
-    ) -> Result<Self, Error> {
+    ) -> Self {
         store.register_interface(LIBRARY_INTERFACE, interfaces::library());
-        let tree = streamline_db::folders::list(&reader)?;
-        let mut fields = Map::new();
-        fields.insert("folders".to_owned(), tree_json(&tree));
-        fields.insert("revision".to_owned(), 0.into());
-        fields.insert("undoSortFolderId".to_owned(), Value::Null);
-        fields.insert("undoFolders".to_owned(), Value::Null);
-        fields.insert("imports".to_owned(), json!([]));
-        store
-            .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
-            .expect("the library fields match the library interface");
-        Ok(Self {
+        Self {
             shared: Arc::new(Shared {
                 reader: Mutex::new(reader),
                 writer,
@@ -385,7 +376,24 @@ impl Library {
                 commits: Arc::default(),
             }),
             pool,
-        })
+        }
+    }
+
+    /// Puts the library in the store, as it is at the start. Call it once, before any change and
+    /// when others can send it commands: they wait for this.
+    pub fn publish(&self) -> Result<(), Error> {
+        let tree = streamline_db::folders::list(&self.reader())?;
+        let mut fields = Map::new();
+        fields.insert("folders".to_owned(), tree_json(&tree));
+        fields.insert("revision".to_owned(), 0.into());
+        fields.insert("undoSortFolderId".to_owned(), Value::Null);
+        fields.insert("undoFolders".to_owned(), Value::Null);
+        fields.insert("imports".to_owned(), json!([]));
+        self.shared
+            .store
+            .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
+            .expect("the library fields match the library interface");
+        Ok(())
     }
 
     /// Runs one write on the writer and waits until it is committed. Then counts the change in
@@ -509,8 +517,8 @@ mod testing {
             Arc::clone(&store),
             pool.clone(),
             Arc::clone(&read_gate),
-        )
-        .unwrap();
+        );
+        library.publish().unwrap();
         Started {
             library,
             pool,

@@ -3,7 +3,7 @@
 - Status: accepted. The Windows and macOS findings are from source and docs, not measured (see Not measured)
 - Date: 2026-12-24
 - Issue: #298 (UIH-01)
-- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #302 (dragging songs), #361 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
+- Feeds: #299 (`mount()`) and #300 (hostApi), which are built, #301 (theme), #302 (dragging songs), #361 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
 
 ## Context
 
@@ -100,7 +100,7 @@ With this, 20 requests for a file of 16 MB get 12 answers, and the app goes from
 
 ### The script of the host runs first
 
-It keeps Space and the F-keys from the module like the app does (`captureAppKeys`), and refuses files and links that are dragged over it. It tells the window around it whether the module loaded, and when the user presses in it. Then it imports the module. The call of `mount()` (#299) and the port for hostApi (#300) go there.
+It keeps Space and the F-keys from the module like the app does (`captureAppKeys`), and refuses files and links that are dragged over it. It tells the window around it whether the module loaded, and when the user presses in it. Then it imports the module and calls its `mount(element, hostApi)`.
 
 `document.open()`, `write()` and `writeln()` throw an error in a module, because a new document takes the listeners of the host off the window.
 
@@ -109,6 +109,22 @@ This keeps the page in order for a module that means well, and it is not a wall.
 - Space and the F-keys while it has the focus. On Windows, F5 can then reload the page of the app. The audio goes on.
 - The contents of files that the user drops on it, as with `<input type="file">`, and not their paths.
 - Links that are dropped on it, so the webview may open them in the place of the app. The next part is what holds then.
+
+### hostApi goes over a port
+
+The page makes a `MessageChannel` and sends one end to the window around it, before it imports the module (`module-page/host-api.ts`). The window answers there (`modules/module-connection.ts`). The port only keeps the messages apart from the others in the page. It is no secret for the module, because `hostApi` runs in its page.
+
+So what holds against a hostile module is on the other side:
+
+- The page never says who it is. The window that has the frame gives the host its own window id, and the host looks up the instance and what its manifest requires. In a pop-out the host also checks that it is the window of that pop-out.
+- What comes over the port is text with a limit on its length, and it is checked before anything uses it.
+- Everything has a limit: the commands, covers and subscriptions that are not answered yet, and the messages that are open. The limits belong to the run of the module in that window. A module that opens its page again, or sends a new port, doesn't get new ones.
+- Commands to one instance go out one at a time. Two commands that a webview sends at once can arrive in either order.
+- When the module stops, the window closes the port. Commands that still wait there are never sent.
+
+The state doesn't go through the store of the page of the app. Every subscription has a channel of its own from the host, with only what the module may read. Each update waits for the module to have taken the one before it. A module that is slow gets a snapshot instead of a backlog, and holds up nobody else.
+
+`streamline-media://` keeps refusing the origin `null`. The window reads the cover and sends the bytes over the port. So a module can get covers and no other files, at most one at a time.
 
 ### The windows of the app stay on the app
 
@@ -129,10 +145,9 @@ This needs WebKitGTK 2.42 or newer.
 ## Consequences
 
 - A module has no `localStorage`, no IndexedDB and no cookies. It keeps its data through hostApi, where the host can limit it and remove it.
-- The app hears no keys, clicks or focus from inside a frame. The script of the host has to pass on what the app needs. For the hotkeys (#328, #331) that takes a `MessagePort` that the module can't get at, and a check of `isTrusted`. Without those a module could press a hotkey by itself. The messages that are there now only change how the window of that module looks, so it gains nothing by sending them.
-- The theme (#301) has to be sent to the page. The CSS variables of the app don't reach it.
+- The app hears no keys, clicks or focus from inside a frame. The script of the host has to pass on what the app needs. For the hotkeys (#328, #331) that takes a `MessagePort` that the module can't get at, and a check of `isTrusted`. Without those a module could press a hotkey by itself. The port of hostApi can't be the one for that, because a module can send a port of its own in its place. The messages that are there now only change how the window of that module looks, so it gains nothing by sending them.
+- The theme (#301) has to be sent to the page. The CSS variables of the app don't reach it. The first message over the port (`connected`) has what a page must know before `mount`, so the theme can go in there.
 - The meters stay on one canvas per window that the host owns (ADR 0004). A module says where its meters are (#361).
-- `streamline-media://` refuses the origin `null`, so a module can't show cover art yet. #300 has to settle that.
 - Dragging a song in or out of a frame (#302) is not measured.
 - `<input type="file">` works. The module gets the contents of what the user picks, and not the path.
 - Taking a module out of `ModuleUis` stops new requests only. A frame that is open goes on with what it has, so the app closes it: `ModuleWindow.svelte` only has a frame while the instance of its window runs, and the host closes the pop-out windows of a module that is turned off or hidden.

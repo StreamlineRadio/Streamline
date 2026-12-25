@@ -1,43 +1,69 @@
 <script lang="ts">
+	import type { ShowToast } from '@streamline/components';
 	import { convertFileSrc } from '@tauri-apps/api/core';
+	import { untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
+	import type { HostStore } from '../lib/store.svelte';
 	import { isPageMessage } from '../module-page/page-message';
 	import { m } from '../paraglide/messages.js';
+	import { ModuleConnection } from './module-connection';
 
 	/**
 	 * Each run of the module gets a frame of its own. Without a run there is no page to open, which
-	 * looks the same as a page that loads. `resizable` is for a window that the user resizes by its edges, in the page of the app.
+	 * looks the same as a page that loads. `resizable` is for a window that the user resizes by its
+	 * edges, in the page of the app.
 	 */
 	let {
+		windowId,
 		moduleId,
 		run,
+		instanceId,
+		store,
+		showToast,
 		resizable = false
-	}: { moduleId: string; run: number | null; resizable?: boolean } = $props();
+	}: {
+		windowId: string;
+		moduleId: string;
+		run: number | null;
+		/** Only there with a run. */
+		instanceId: string | null;
+		store: HostStore;
+		showToast: ShowToast;
+		resizable?: boolean;
+	} = $props();
 
 	const pageUrl = $derived(`${convertFileSrc(moduleId, 'streamline-module')}/`);
 	let frame = $state<HTMLIFrameElement>();
 	let progress = $state<'loading' | 'loaded' | 'failed'>('loading');
 	let hasOwnPage = $state(true);
 	let pageOpened = false;
+	let connection: ModuleConnection | undefined;
 	let pointerIsDown = $state(false);
 
 	// Before the page is updated, so what is known of the frame of one run never counts for the next.
 	$effect.pre(() => {
-		void run;
 		progress = 'loading';
 		hasOwnPage = true;
 		pageOpened = false;
+		const ownId = instanceId;
+		if (run === null || ownId === null) return;
+		connection = untrack(
+			() => new ModuleConnection({ windowId, instanceId: ownId, store, showToast })
+		);
+		return () => connection?.close();
 	});
 
-	function onMessage({ source, data }: MessageEvent<unknown>) {
+	function onMessage({ source, data, ports }: MessageEvent<unknown>) {
 		if (!frame || source !== frame.contentWindow || !isPageMessage(data)) return;
 		if (data.moduleId !== moduleId) {
 			// The module took its frame to the page of another one, which would pass for it here.
 			hasOwnPage = false;
 			progress = 'failed';
+			connection?.close();
 		} else if (data.event === 'opened') {
 			pageOpened = true;
 			progress = 'loading';
+			if (ports[0]) connection?.open(ports[0]);
 		} else if (data.event === 'used') {
 			// The page of the app hears nothing of a press or the focus in a frame.
 			if (document.activeElement === frame) {

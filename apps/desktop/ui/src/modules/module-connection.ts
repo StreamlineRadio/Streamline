@@ -1,0 +1,285 @@
+import type { ShowToast } from '@streamline/components';
+import { Channel, convertFileSrc } from '@tauri-apps/api/core';
+import { commands, type CommandError, type Json, type StoreUpdate } from '../lib/bindings';
+import type { HostStore } from '../lib/store.svelte';
+import { follows, type StorePosition } from '../lib/store-mirror';
+import { readRequest, type HostMessage, type PageRequest } from '../module-page/port-messages';
+
+export interface ModuleHost {
+	/** The host knows by this who asks. The page never says it, so it can't pass for another one. */
+	windowId: string;
+	instanceId: string;
+	store: HostStore;
+	showToast: ShowToast;
+}
+
+/** Commands without an answer. The logic of a module has the same limit. */
+const MOST_COMMANDS = 16;
+const MOST_COVERS = 200;
+const MOST_SUBSCRIPTIONS = 16;
+const MOST_TOASTS = 20;
+const LONGEST_TOAST = 1000;
+
+type RequestOf<Kind extends PageRequest['kind']> = Extract<PageRequest, { kind: Kind }>;
+
+/** Sends to the page that asked, which can be gone by then. */
+type Tell = (message: HostMessage) => void;
+
+/**
+ * The host's end of `hostApi`, for one run of a module in one window. A module can open its page
+ * again and send whatever it wants, so what it has here is limited, whichever page asked for it.
+ */
+export class ModuleConnection {
+	readonly #host: ModuleHost;
+	readonly #stopFollowing: () => void;
+	#port: MessagePort | undefined;
+	/** By the id of the request. */
+	readonly #subscriptions = new Map<number, StateSubscription>();
+	/** Also those that the host still has to hear the end of. */
+	#subscriptionCount = 0;
+	/** By the id of the request, oldest first. Also those that closed by themselves. */
+	readonly #toasts = new Map<number, { lasting: boolean; close: () => void }>();
+	readonly #commands = new RequestQueue<RequestOf<'rpc'>>(
+		MOST_COMMANDS,
+		({ instanceId }) => instanceId,
+		(request) => this.#sendCommand(request)
+	);
+	readonly #covers = new RequestQueue<RequestOf<'coverArt'>>(MOST_COVERS, () => '', sendCover);
+
+	constructor(host: ModuleHost) {
+		this.#host = host;
+		this.#stopFollowing = host.store.onConnect(() => {
+			for (const subscription of this.#subscriptions.values()) subscription.start();
+		});
+	}
+
+	/** Answers the page that just opened. What the one before it had here ends. */
+	open(port: MessagePort) {
+		this.#end();
+		this.#port = port;
+		const tell: Tell = (message) => port.postMessage(message);
+		port.onmessage = ({ data }) => {
+			const request = readRequest(data);
+			if (request) this.#take(request, tell);
+		};
+		tell({ kind: 'connected', instanceId: this.#host.instanceId });
+	}
+
+	close() {
+		this.#stopFollowing();
+		this.#end();
+	}
+
+	#end() {
+		this.#port?.close();
+		this.#commands.clear();
+		this.#covers.clear();
+		for (const id of [...this.#subscriptions.keys()]) this.#unsubscribe(id);
+		for (const id of [...this.#toasts.keys()]) this.#closeToast(id);
+	}
+
+	#take(request: PageRequest, tell: Tell) {
+		switch (request.kind) {
+			case 'rpc':
+				return this.#commands.add(request, tell);
+			case 'coverArt':
+				return this.#covers.add(request, tell);
+			case 'subscribe':
+				return this.#subscribe(request, tell);
+			case 'acknowledge':
+				return this.#subscriptions.get(request.id)?.acknowledge();
+			case 'unsubscribe':
+				return this.#unsubscribe(request.id);
+			case 'showToast':
+				return this.#showToast(request);
+			case 'closeToast':
+				return this.#closeToast(request.id);
+		}
+	}
+
+	#sendCommand({ instanceId, interface: interfaceName, command, payload }: RequestOf<'rpc'>) {
+		const { windowId } = this.#host;
+		return commands.moduleRpc(windowId, instanceId, interfaceName, command, payload as Json);
+	}
+
+	#subscribe({ id, interfaces }: RequestOf<'subscribe'>, tell: Tell) {
+		if (this.#subscriptions.has(id)) return;
+		if (this.#subscriptionCount >= MOST_SUBSCRIPTIONS) {
+			return tell({ kind: 'refused', id, error: { kind: 'busy' } });
+		}
+		this.#subscriptionCount++;
+		const subscription = new StateSubscription(
+			this.#host.windowId,
+			interfaces,
+			(update) => tell({ kind: 'updated', id, update }),
+			(error) => {
+				tell({ kind: 'refused', id, error });
+				this.#unsubscribe(id);
+			}
+		);
+		this.#subscriptions.set(id, subscription);
+		subscription.start();
+	}
+
+	async #unsubscribe(id: number) {
+		const subscription = this.#subscriptions.get(id);
+		if (!subscription) return;
+		this.#subscriptions.delete(id);
+		await subscription.stop();
+		this.#subscriptionCount--;
+	}
+
+	#showToast({ id, toast }: RequestOf<'showToast'>) {
+		this.#closeToast(id);
+		if (this.#toasts.size >= MOST_TOASTS) {
+			const open = [...this.#toasts];
+			const [oldestId] = open.find(([, { lasting }]) => !lasting) ?? open[0];
+			this.#closeToast(oldestId);
+		}
+		const { kind, text, lasting = false } = toast;
+		const close = this.#host.showToast({ kind, text: text.slice(0, LONGEST_TOAST), lasting });
+		this.#toasts.set(id, { lasting, close });
+	}
+
+	#closeToast(id: number) {
+		this.#toasts.get(id)?.close();
+		this.#toasts.delete(id);
+	}
+}
+
+/**
+ * Answers requests one at a time per target, in the order in which they came. Two commands that the
+ * webview sends at once can arrive in either order.
+ */
+class RequestQueue<Request extends PageRequest> {
+	readonly #most: number;
+	readonly #targetOf: (request: Request) => string;
+	readonly #answerTo: (request: Request) => Promise<unknown>;
+	#waiting: { request: Request; tell: Tell; isSent: boolean }[] = [];
+
+	constructor(
+		most: number,
+		targetOf: (request: Request) => string,
+		answerTo: (request: Request) => Promise<unknown>
+	) {
+		this.#most = most;
+		this.#targetOf = targetOf;
+		this.#answerTo = answerTo;
+	}
+
+	add(request: Request, tell: Tell) {
+		if (this.#waiting.length >= this.#most) {
+			return tell({ kind: 'refused', id: request.id, error: { kind: 'busy' } });
+		}
+		this.#waiting.push({ request, tell, isSent: false });
+		void this.#sendNext(this.#targetOf(request));
+	}
+
+	/** Forgets the requests that are not sent yet. */
+	clear() {
+		this.#waiting = this.#waiting.filter(({ isSent }) => isSent);
+	}
+
+	async #sendNext(target: string) {
+		const next = this.#waiting.find(({ request }) => this.#targetOf(request) === target);
+		if (!next || next.isSent) return;
+		next.isSent = true;
+		const { request, tell } = next;
+		try {
+			tell({ kind: 'answered', id: request.id, value: await this.#answerTo(request) });
+		} catch (err) {
+			tell({ kind: 'refused', id: request.id, error: asCommandError(err) });
+		}
+		this.#waiting = this.#waiting.filter((waiting) => waiting !== next);
+		void this.#sendNext(target);
+	}
+}
+
+/** The numbers of the subscriptions of all modules in this page. */
+let lastSubscription = 0;
+
+/** State that a module follows, over a channel from the host. Each start begins with a snapshot. */
+class StateSubscription {
+	readonly #number = ++lastSubscription;
+	readonly #windowId: string;
+	readonly #interfaces: string[];
+	readonly #onUpdate: (update: StoreUpdate) => void;
+	readonly #onRefused: (error: CommandError) => void;
+	/** That of the last start. What still comes over an older one is not for the page. */
+	#channel: Channel<StoreUpdate> | undefined;
+	#position: StorePosition | undefined;
+	#isUnacknowledged = false;
+	/** One call at a time, so the host has the last start or stop last. */
+	#lastCall: Promise<unknown> = Promise.resolve();
+
+	constructor(
+		windowId: string,
+		interfaces: string[],
+		onUpdate: (update: StoreUpdate) => void,
+		onRefused: (error: CommandError) => void
+	) {
+		this.#windowId = windowId;
+		this.#interfaces = interfaces;
+		this.#onUpdate = onUpdate;
+		this.#onRefused = onRefused;
+	}
+
+	/** Also starts over, after a gap or when the host ended it. */
+	start() {
+		const channel = new Channel<StoreUpdate>();
+		channel.onmessage = (update) => {
+			if (channel !== this.#channel) return;
+			for (const message of update.messages) {
+				if (!follows(message, this.#position)) return this.start();
+				this.#position = { epoch: message.epoch, seq: message.seq };
+			}
+			this.#isUnacknowledged = true;
+			this.#onUpdate(update);
+		};
+		this.#channel = channel;
+		this.#position = undefined;
+		this.#isUnacknowledged = false;
+		this.#lastCall = this.#lastCall.then(async () => {
+			if (channel !== this.#channel) return;
+			try {
+				await commands.moduleSubscribe(this.#windowId, this.#number, this.#interfaces, channel);
+			} catch (err) {
+				if (channel === this.#channel) this.#onRefused(asCommandError(err));
+			}
+		});
+	}
+
+	/** Asks the host for the next update, at most once for each. */
+	acknowledge() {
+		if (!this.#isUnacknowledged) return;
+		this.#isUnacknowledged = false;
+		commands
+			.moduleAck(this.#number)
+			.catch((err) => console.warn('the state of a module stopped', err));
+	}
+
+	/** Resolves once the host has heard it. */
+	stop(): Promise<unknown> {
+		this.#channel = undefined;
+		this.#lastCall = this.#lastCall
+			.then(() => commands.moduleUnsubscribe(this.#number))
+			.catch((err) => console.warn('the state of a module does not stop', err));
+		return this.#lastCall;
+	}
+}
+
+/** The page of a module can't read this address itself. It has no origin (ADR 0005). */
+async function sendCover({ songId, size }: RequestOf<'coverArt'>): Promise<ArrayBuffer | null> {
+	const media = convertFileSrc('', 'streamline-media');
+	const response = await fetch(`${media}art/${encodeURIComponent(songId)}?size=${size}`);
+	if (response.status === 404) return null;
+	if (!response.ok) throw new Error(`the cover can't be read (${response.status})`);
+	return response.arrayBuffer();
+}
+
+/** Tauri itself refuses what it can't read with a text. Only a cover gives an `Error`. */
+function asCommandError(err: unknown): CommandError {
+	if (err instanceof Error) return { kind: 'failed', reason: err.message };
+	if (typeof err === 'string') return { kind: 'wrongPayload', problem: err };
+	return err as CommandError;
+}

@@ -5,6 +5,9 @@
 	"windows": ["module-*"],
 	"permissions": [
 		"allow-module-rpc",
+		"allow-module-subscribe",
+		"allow-module-ack",
+		"allow-module-unsubscribe",
 		"allow-module-load-again",
 		"allow-store-ack",
 		"allow-store-subscribe"

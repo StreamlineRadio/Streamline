@@ -18,6 +18,9 @@ const LIBRARY = 'streamline.library';
 const JINGLES = 'com.example.jingles';
 const DECK_INTERFACE = 'streamline:deck@1';
 const PLAYLIST_INTERFACE = 'com.example:playlist@1';
+/** The `index.js` of the jingles, and that of a module that shows nothing. */
+const JINGLES_SCRIPT = `export const mount = (element) => (element.textContent = 'jingles');`;
+const EMPTY_SCRIPT = 'export const mount = () => {};';
 const CRASHED = 'This module crashed and has stopped.';
 
 type Place = { x: number; y: number; width: number; height: number; zIndex: string };
@@ -191,8 +194,10 @@ describe('the modules in the app', () => {
 			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
 			await writeFile(path.join(dataDir, 'song.wav'), silentWav(SONG_SECONDS));
 			packageFile = path.join(dataDir, 'jingles.slplugin');
-			const script = `document.querySelector('#module').textContent = 'jingles';`;
-			await writeFile(packageFile, packModule(JINGLES, { 'index.js': script }, [DECK_INTERFACE]));
+			await writeFile(
+				packageFile,
+				packModule(JINGLES, { 'index.js': JINGLES_SCRIPT }, { controls: [DECK_INTERFACE] })
+			);
 			await start();
 			await installJingles();
 			await rpc('layout_save', {
@@ -259,9 +264,9 @@ describe('the modules in the app', () => {
 	});
 
 	it('lets a module that may control the Deck do so, until the Deck is turned off', async () => {
-		const send = (senderId: string, method: string, payload: object = {}) =>
+		const send = (windowId: string, method: string, payload: object = {}) =>
 			rpc('module_rpc', {
-				senderId,
+				windowId,
 				instanceId: 'deck-1',
 				interface: DECK_INTERFACE,
 				method,
@@ -409,11 +414,10 @@ describe('the modules in the app', () => {
 				[PLAYLIST_INTERFACE]: `package com-example:playlist@1.0.0;
 					interface state { record fields { songs: ${songs} } }`
 			});
-			const script = `document.querySelector('#module').textContent = 'jingles';`;
 
 			await load(
 				'needs-a-playlist.slplugin',
-				packModule(JINGLES, { 'index.js': script }, [PLAYLIST_INTERFACE])
+				packModule(JINGLES, { 'index.js': JINGLES_SCRIPT }, { controls: [PLAYLIST_INTERFACE] })
 			);
 
 			assert.deepEqual(await waitUntil('the placeholder', placeholder), [
@@ -423,7 +427,11 @@ describe('the modules in the app', () => {
 
 			await load(
 				'playlist.slplugin',
-				packModule('com.example.playlist', { 'index.js': '' }, [], playlist('list<string>'))
+				packModule(
+					'com.example.playlist',
+					{ 'index.js': EMPTY_SCRIPT },
+					{ brings: playlist('list<string>') }
+				)
 			);
 
 			await jinglesRun(inApp);
@@ -432,7 +440,7 @@ describe('the modules in the app', () => {
 
 			await load(
 				'another-playlist.slplugin',
-				packModule(JINGLES, { 'index.js': script }, [], playlist('u32'))
+				packModule(JINGLES, { 'index.js': JINGLES_SCRIPT }, { brings: playlist('u32') })
 			);
 
 			assert.deepEqual(await waitUntil('the placeholder', placeholder), [
@@ -442,7 +450,7 @@ describe('the modules in the app', () => {
 
 			await load(
 				'needs-a-newer-app.slplugin',
-				packModule(JINGLES, { 'index.js': script }, ['streamline:deck@2'])
+				packModule(JINGLES, { 'index.js': JINGLES_SCRIPT }, { controls: ['streamline:deck@2'] })
 			);
 
 			const newerApp =

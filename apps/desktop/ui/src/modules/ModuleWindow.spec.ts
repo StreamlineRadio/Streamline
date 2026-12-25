@@ -26,14 +26,15 @@ async function renderWindow(first: Partial<ModuleState> = {}) {
 	};
 	const becomes = async (state: Partial<ModuleState>) => {
 		const entry = { instance: 'jingles-1', interface: 'streamline:module@1' };
-		const run = state.status === 'running' ? 1 : null;
+		const isRunning = state.status === 'running';
 		const full = {
 			moduleId: MODULE_ID,
 			available: false,
 			stopReason: null,
 			interface: null,
 			otherModule: null,
-			run,
+			run: isRunning ? 1 : null,
+			instanceId: isRunning ? 'jingles-1' : null,
 			name: null,
 			...state
 		};
@@ -48,6 +49,7 @@ async function renderWindow(first: Partial<ModuleState> = {}) {
 		windowId: 'jingles-1',
 		moduleId: MODULE_ID,
 		store,
+		showToast: () => () => {},
 		resizable: true
 	});
 	return { container, becomes };

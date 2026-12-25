@@ -1,0 +1,434 @@
+import { clearMocks, mockConvertFileSrc } from '@tauri-apps/api/mocks';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { StoreMessage, StoreUpdate } from '../lib/bindings';
+import type { HostStore } from '../lib/store.svelte';
+import type { HostMessage, PageRequest } from '../module-page/port-messages';
+import { ModuleConnection } from './module-connection';
+
+const { commands, FakeChannel } = vi.hoisted(() => ({
+	commands: {
+		moduleRpc: vi.fn(),
+		moduleSubscribe: vi.fn(),
+		moduleAck: vi.fn(),
+		moduleUnsubscribe: vi.fn()
+	},
+	FakeChannel: class {
+		onmessage: (payload: unknown) => void = () => {};
+	}
+}));
+
+vi.mock('../lib/bindings', () => ({ commands }));
+vi.mock('@tauri-apps/api/core', async (original) => ({
+	...(await original<object>()),
+	Channel: FakeChannel
+}));
+
+const DECK = 'streamline:deck@1';
+
+/** The page of a module at its end of the port, and what the window around it does for it. */
+class Page {
+	port!: MessagePort;
+	received: HostMessage[] = [];
+	readonly showToast = vi.fn();
+	readonly connection: ModuleConnection;
+	readonly #connected = new Set<() => void>();
+
+	constructor() {
+		const store = {
+			onConnect: (listener: () => void) => {
+				this.#connected.add(listener);
+				return () => this.#connected.delete(listener);
+			}
+		} as unknown as HostStore;
+		const { showToast } = this;
+		const host = { windowId: 'window-1', instanceId: 'com.alice.jingles', store, showToast };
+		this.connection = new ModuleConnection(host);
+		this.open();
+	}
+
+	/** A new document, with a port and ids of its own. */
+	open() {
+		const { port1, port2 } = new MessageChannel();
+		const received: HostMessage[] = [];
+		port1.onmessage = ({ data }) => received.push(data);
+		this.port = port1;
+		this.received = received;
+		this.connection.open(port2);
+	}
+
+	/** The webview lost touch with the store and subscribed again. */
+	storeConnectsAgain() {
+		this.#connected.forEach((listener) => listener());
+	}
+
+	async sends(...requests: PageRequest[]) {
+		for (const request of requests) this.port.postMessage(JSON.stringify(request));
+		await settled();
+	}
+
+	about(id: number) {
+		return this.received.filter((message) => 'id' in message && message.id === id);
+	}
+}
+
+/** Long enough for everything that was sent over the port to arrive. */
+const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+const rpc = (id: number, instanceId: string, command: string, payload = {}): PageRequest => ({
+	id,
+	kind: 'rpc',
+	instanceId,
+	interface: DECK,
+	command,
+	payload
+});
+
+describe('ModuleConnection', () => {
+	let page: Page;
+
+	beforeEach(async () => {
+		mockConvertFileSrc('linux');
+		for (const command of Object.values(commands)) command.mockReset().mockResolvedValue(null);
+		page = new Page();
+		await settled();
+	});
+
+	afterEach(() => {
+		page.connection.close();
+		clearMocks();
+		vi.unstubAllGlobals();
+	});
+
+	it('tells the page which instance it is', () => {
+		expect(page.received).toEqual([{ kind: 'connected', instanceId: 'com.alice.jingles' }]);
+	});
+
+	describe('commands', () => {
+		/** The commands that the host got and did not answer yet. */
+		let inHost: {
+			sent: string;
+			answer: (value: unknown) => void;
+			refuse: (err: unknown) => void;
+		}[];
+
+		beforeEach(() => {
+			inHost = [];
+			commands.moduleRpc.mockImplementation(
+				(windowId, target, _interface, command) =>
+					new Promise((answer, refuse) => {
+						inHost.push({ sent: `${windowId}: ${target} ${command}`, answer, refuse });
+					})
+			);
+		});
+
+		const sent = () => inHost.map((command) => command.sent);
+
+		it('go out for the window that the page is in, and the answer comes back', async () => {
+			const claims = { ...rpc(1, 'deck-a', 'seek', { seconds: 3 }), windowId: 'window-2' };
+			await page.sends(claims);
+
+			expect(commands.moduleRpc).toHaveBeenCalledExactlyOnceWith(
+				'window-1',
+				'deck-a',
+				DECK,
+				'seek',
+				{ seconds: 3 }
+			);
+			inHost[0].answer({ at: 3 });
+			await settled();
+			expect(page.about(1)).toEqual([{ kind: 'answered', id: 1, value: { at: 3 } }]);
+		});
+
+		it('go to one instance one at a time, in order, and do not wait for another instance', async () => {
+			await page.sends(
+				rpc(1, 'deck-a', 'load'),
+				rpc(2, 'deck-a', 'play'),
+				rpc(3, 'deck-b', 'stop'),
+				rpc(4, 'deck-a', 'seek')
+			);
+			expect(sent()).toEqual(['window-1: deck-a load', 'window-1: deck-b stop']);
+
+			inHost[0].refuse({ kind: 'failed', reason: 'playing' });
+			await settled();
+			expect(sent().slice(2)).toEqual(['window-1: deck-a play']);
+			inHost[2].answer(null);
+			await settled();
+			expect(sent().slice(3)).toEqual(['window-1: deck-a seek']);
+
+			expect(page.about(1)).toEqual([
+				{ kind: 'refused', id: 1, error: { kind: 'failed', reason: 'playing' } }
+			]);
+			expect(page.about(2)).toEqual([{ kind: 'answered', id: 2, value: null }]);
+		});
+
+		it('say what is wrong with one that Tauri can not read', async () => {
+			await page.sends(rpc(1, 'deck-a', 'load'));
+			inHost[0].refuse('recursion limit exceeded');
+			await settled();
+
+			const error = { kind: 'wrongPayload', problem: 'recursion limit exceeded' };
+			expect(page.about(1)).toEqual([{ kind: 'refused', id: 1, error }]);
+		});
+
+		it('are 16 at most, also when the module opens its page again', async () => {
+			const many = (from: number) =>
+				Array.from({ length: 17 }, (_, i) => rpc(from + i, `deck-${from + i}`, 'play'));
+			await page.sends(...many(1));
+			expect(inHost).toHaveLength(16);
+			expect(page.about(17)).toEqual([{ kind: 'refused', id: 17, error: { kind: 'busy' } }]);
+
+			page.open();
+			await page.sends(...many(1));
+			expect(inHost).toHaveLength(16);
+			expect(page.about(1)).toEqual([{ kind: 'refused', id: 1, error: { kind: 'busy' } }]);
+
+			inHost[0].answer('for the page before');
+			await settled();
+			expect(page.about(1)).toHaveLength(1);
+			await page.sends(rpc(20, 'deck-a', 'play'));
+			expect(inHost).toHaveLength(17);
+		});
+
+		it('that wait are not sent once the module is gone', async () => {
+			await page.sends(rpc(1, 'deck-a', 'load'), rpc(2, 'deck-a', 'play'));
+
+			page.connection.close();
+			inHost[0].answer(null);
+			await page.sends(rpc(3, 'deck-a', 'stop'));
+
+			expect(sent()).toEqual(['window-1: deck-a load']);
+		});
+	});
+
+	describe('state', () => {
+		const subscribe = (id: number): PageRequest => ({ id, kind: 'subscribe', interfaces: [DECK] });
+		const snapshot = (seq: number): StoreMessage => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq,
+			entries: []
+		});
+		const patch = (seq: number): StoreMessage => ({
+			kind: 'patch',
+			epoch: 1,
+			seq,
+			instance: 'deck-a',
+			interface: DECK,
+			changes: { isPlaying: true }
+		});
+
+		/** What the host sends over the channel of a subscription, by the order in which they came. */
+		function hostSends(subscription: number, ...messages: StoreMessage[]) {
+			const channel = commands.moduleSubscribe.mock.calls[subscription][3];
+			const update: StoreUpdate = { messages, live: [] };
+			channel.onmessage(update);
+			return update;
+		}
+		const numberOf = (subscription: number) =>
+			commands.moduleSubscribe.mock.calls[subscription][1] as number;
+
+		it('comes to the page, which asks for each next update once', async () => {
+			await page.sends(subscribe(1));
+			expect(commands.moduleSubscribe).toHaveBeenCalledExactlyOnceWith(
+				'window-1',
+				expect.any(Number),
+				[DECK],
+				expect.any(FakeChannel)
+			);
+
+			const first = hostSends(0, snapshot(4));
+			await page.sends({ id: 1, kind: 'acknowledge' }, { id: 1, kind: 'acknowledge' });
+			expect(commands.moduleAck).toHaveBeenCalledExactlyOnceWith(numberOf(0));
+			const second = hostSends(0, patch(5), patch(6));
+			await settled();
+
+			expect(page.about(1)).toEqual([
+				{ kind: 'updated', id: 1, update: first },
+				{ kind: 'updated', id: 1, update: second }
+			]);
+		});
+
+		it('starts over after a gap, and the page sees a snapshot instead', async () => {
+			await page.sends(subscribe(1));
+			hostSends(0, snapshot(4));
+
+			hostSends(0, patch(6));
+			await settled();
+			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(2);
+			expect(numberOf(1)).toBe(numberOf(0));
+			hostSends(0, patch(5));
+			const update = hostSends(1, snapshot(9));
+			await settled();
+
+			expect(page.about(1).slice(1)).toEqual([{ kind: 'updated', id: 1, update }]);
+		});
+
+		it('starts over when the page of the app subscribed again', async () => {
+			await page.sends(subscribe(1), subscribe(2), { id: 2, kind: 'unsubscribe' });
+
+			page.storeConnectsAgain();
+			await settled();
+
+			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(3);
+			expect(numberOf(2)).toBe(numberOf(0));
+		});
+
+		it('ends when the page says so, and when the module is gone', async () => {
+			await page.sends(subscribe(1), subscribe(2));
+			expect(numberOf(1)).not.toBe(numberOf(0));
+
+			await page.sends({ id: 1, kind: 'unsubscribe' });
+			expect(commands.moduleUnsubscribe).toHaveBeenCalledExactlyOnceWith(numberOf(0));
+			hostSends(0, snapshot(1));
+			await settled();
+			expect(page.about(1)).toEqual([]);
+
+			page.connection.close();
+			await settled();
+			expect(commands.moduleUnsubscribe).toHaveBeenLastCalledWith(numberOf(1));
+		});
+
+		it('says why the host refuses it', async () => {
+			commands.moduleSubscribe.mockRejectedValue({ kind: 'denied' });
+			await page.sends(subscribe(1));
+
+			expect(page.about(1)).toEqual([{ kind: 'refused', id: 1, error: { kind: 'denied' } }]);
+		});
+
+		it('has 16 subscriptions at most, with those that the host is not done with', async () => {
+			let hostIsDone = () => {};
+			commands.moduleUnsubscribe.mockReturnValue(
+				new Promise<void>((resolve) => (hostIsDone = resolve))
+			);
+			const ids = Array.from({ length: 16 }, (_, i) => i + 1);
+			await page.sends(...ids.map(subscribe));
+			const busy = (id: number) => [{ kind: 'refused', id, error: { kind: 'busy' } }];
+
+			await page.sends(subscribe(17), { id: 1, kind: 'unsubscribe' }, subscribe(18));
+			expect(page.about(17)).toEqual(busy(17));
+			expect(page.about(18)).toEqual(busy(18));
+			page.open();
+			await page.sends(subscribe(1));
+			expect(page.about(1)).toEqual(busy(1));
+
+			hostIsDone();
+			await settled();
+			await page.sends(subscribe(2));
+			expect(page.about(2)).toEqual([]);
+			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(17);
+		});
+	});
+
+	describe('messages', () => {
+		/** The texts of the messages that were closed. */
+		let closed: string[];
+
+		beforeEach(() => {
+			closed = [];
+			page.showToast.mockImplementation(
+				({ text }) =>
+					() =>
+						closed.push(text)
+			);
+		});
+
+		const showToast = (id: number, text: string, lasting?: boolean): PageRequest => ({
+			id,
+			kind: 'showToast',
+			toast: { kind: 'info', text, lasting }
+		});
+
+		it('show in the window, no longer than 1000 characters, until the page closes them', async () => {
+			await page.sends(showToast(1, 'x'.repeat(1001)));
+			expect(page.showToast).toHaveBeenCalledExactlyOnceWith({
+				kind: 'info',
+				text: 'x'.repeat(1000),
+				lasting: false
+			});
+
+			await page.sends({ id: 1, kind: 'closeToast' }, { id: 1, kind: 'closeToast' });
+			expect(closed).toHaveLength(1);
+		});
+
+		it('are 20 at most: the oldest goes, and one that lasts goes last', async () => {
+			await page.sends(showToast(0, 'lasts', true));
+			for (let id = 1; id <= 21; id++) await page.sends(showToast(id, `${id}`));
+			expect(closed).toEqual(['1', '2']);
+
+			for (let id = 30; id < 50; id++) await page.sends(showToast(id, `lasts ${id}`, true));
+			expect(closed.slice(2)).toEqual([
+				...Array.from({ length: 19 }, (_, i) => `${i + 3}`),
+				'lasts'
+			]);
+		});
+
+		it('go with the page that showed them', async () => {
+			await page.sends(showToast(1, 'a'), showToast(2, 'b', true));
+
+			page.open();
+
+			expect(closed).toEqual(['a', 'b']);
+		});
+	});
+
+	describe('covers', () => {
+		const coverArt = (id: number, songId: string): PageRequest => ({
+			id,
+			kind: 'coverArt',
+			songId,
+			size: 64
+		});
+
+		it('come from the host as bytes, one at a time', async () => {
+			const bytes = new Uint8Array([1, 2, 3]);
+			const answers: ((response: Response) => void)[] = [];
+			const fetched = vi.fn(() => new Promise<Response>((resolve) => answers.push(resolve)));
+			vi.stubGlobal('fetch', fetched);
+			await page.sends(coverArt(1, 'a/../b?c'), coverArt(2, 'none'), coverArt(3, 'broken'));
+
+			expect(fetched.mock.calls).toEqual([
+				['streamline-media://localhost/art/a%2F..%2Fb%3Fc?size=64']
+			]);
+			for (const [i, response] of [
+				new Response(bytes),
+				new Response(null, { status: 404 }),
+				new Response(null, { status: 400 })
+			].entries()) {
+				answers[i](response);
+				await settled();
+			}
+
+			expect(page.received.slice(1)).toEqual([
+				{ kind: 'answered', id: 1, value: expect.anything() },
+				{ kind: 'answered', id: 2, value: null },
+				{
+					kind: 'refused',
+					id: 3,
+					error: { kind: 'failed', reason: "the cover can't be read (400)" }
+				}
+			]);
+			const [, { value }] = page.received as { value: ArrayBuffer }[];
+			expect([...new Uint8Array(value)]).toEqual([1, 2, 3]);
+		});
+
+		it('are 200 at most that wait', async () => {
+			vi.stubGlobal('fetch', () => new Promise(() => {}));
+
+			await page.sends(...Array.from({ length: 201 }, (_, i) => coverArt(i, 'song')));
+
+			expect(page.received.slice(1)).toEqual([
+				{ kind: 'refused', id: 200, error: { kind: 'busy' } }
+			]);
+		});
+	});
+
+	it('ignores what is not a request', async () => {
+		for (const nonsense of ['{', '{"id":1}', 7, null, { ...rpc(1, 'deck-a', 'play') }]) {
+			page.port.postMessage(nonsense);
+		}
+		await settled();
+
+		expect(commands.moduleRpc).not.toHaveBeenCalled();
+		expect(page.received).toHaveLength(1);
+	});
+});

@@ -576,68 +576,60 @@ fn the_ui_of_an_instance_reads_what_its_module_may_read() {
     let host = Host::new();
     host.start(&["writer"], &host.peer(&[]));
     host.start(&["reader"], &host.peer(&[READ_NOTES]));
+    let follow = |instance_id: &str, interfaces: &[&str]| {
+        let interfaces = interfaces.iter().map(ToString::to_string).collect();
+        let (subscription, _) = host.modules.subscribe(instance_id, interfaces)?;
+        Ok(sources_in_snapshot(&subscription))
+    };
 
-    let sources = |instance_id: &str| notes_in_snapshot(&host.modules.subscribe(instance_id));
-    assert_eq!(sources("writer"), ["writer"]);
-    assert_eq!(sources("reader"), ["reader", "writer"]);
-    assert_eq!(sources("nobody"), [] as [String; 0]);
+    let of_both = [("reader", NOTES), ("writer", NOTES)].map(source);
+    assert_eq!(follow("reader", &[NOTES]), Ok(of_both.into()));
+    assert_eq!(
+        follow("writer", &[NOTES]),
+        Ok(vec![source(("writer", NOTES))])
+    );
+    assert_eq!(follow("reader", &[]), Ok(vec![]));
+    assert_eq!(follow("reader", &[BOARD]), Err(CommandError::Denied));
+    assert_eq!(
+        follow("reader", &[NOTES, SETTINGS]),
+        Err(CommandError::UnknownInterface)
+    );
+    assert_eq!(follow("nobody", &[NOTES]), Err(CommandError::Unavailable));
 }
 
-/// The instances with notes in the snapshot that comes next.
-fn notes_in_snapshot(subscription: &Subscription) -> Vec<String> {
+type Source = (String, String);
+
+fn source((instance, interface): (&str, &str)) -> Source {
+    (instance.to_owned(), interface.to_owned())
+}
+
+/// The instances, with the interface of each, in the snapshot that comes next.
+fn sources_in_snapshot(subscription: &Subscription) -> Vec<Source> {
     let messages = within_time(subscription.messages());
     let [StoreMessage::Snapshot { entries, .. }] = &messages[..] else {
         panic!("{messages:?} is not a snapshot");
     };
     entries
         .iter()
-        .filter(|entry| entry.interface == NOTES)
-        .map(|entry| entry.instance.clone())
+        .map(|entry| source((&entry.instance, &entry.interface)))
         .collect()
 }
 
-/// The window stays open, and what its module may read can be something else afterwards.
 #[test]
-fn a_ui_reads_no_more_than_the_module_that_runs_now() {
+fn what_a_ui_follows_ends_with_its_instance() {
     let host = Host::new();
-    let may_read = host.peer(&[READ_NOTES]);
-    let may_not = host.peer(&[]);
-    host.start(&["writer"], &may_not);
-    let ui = host.modules.subscribe("reader");
-    let other_ui = host.modules.subscribe("writer");
-    assert_eq!(notes_in_snapshot(&ui), [] as [String; 0]);
-    assert_eq!(notes_in_snapshot(&other_ui), ["writer"]);
-    let publish = |number: usize| {
-        let changes = Map::from_iter([
-            ("number".to_owned(), json!(number)),
-            ("level".to_owned(), json!(number)),
-        ]);
-        host.store.publish("writer", NOTES, changes).unwrap();
+    host.start(&["a", "b"], &host.peer(&[]));
+    let ended = |instance_id| {
+        let (_, instance) = host.modules.subscribe(instance_id, vec![]).unwrap();
+        instance.ended()
     };
+    let (of_a, of_b) = (ended("a"), ended("b"));
 
-    host.start(&["reader"], &may_read);
-    assert_eq!(notes_in_snapshot(&ui), ["reader", "writer"]);
-    publish(1);
-    assert_eq!(within_time(ui.messages()).len(), 1);
-    publish(2);
-    host.start(&["reader"], &may_not);
-    publish(3);
-    assert_eq!(notes_in_snapshot(&ui), ["reader"]);
+    host.modules.stop("a");
 
-    host.start(&["reader"], &may_read);
-    publish(4);
-    assert_eq!(within_time(ui.messages()).len(), 2);
-    publish(5);
-    host.modules.stop("reader");
-    publish(6);
-    assert_eq!(notes_in_snapshot(&ui), [] as [String; 0]);
-    let next = ui.next(Instant::now());
-    let none = within_time(async { tokio::time::timeout(LIVE_INTERVAL * 3, next).await });
-    assert!(none.is_err(), "{none:?}");
-    // The UI of another module saw all of it.
-    let seen = within_time(other_ui.messages());
-    let of_writer = |message: &&StoreMessage| matches!(message, StoreMessage::Patch { instance, .. } if instance == "writer");
-    assert_eq!(seen.iter().filter(of_writer).count(), 6);
+    within_time(of_a);
+    let still_runs = within_time(async { tokio::time::timeout(LIVE_INTERVAL, of_b).await });
+    assert!(still_runs.is_err());
 }
 
 // Commands

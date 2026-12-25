@@ -3,6 +3,8 @@
  * attempt and keeps telling the window around it, for `module-ui.e2e.ts` to compare.
  */
 
+import type { HostApi, HostError } from '../../../../sdk/js/components/src/host-api.ts';
+
 interface MessageHandlers {
 	ipc?: { postMessage: (message: string) => void };
 }
@@ -94,6 +96,49 @@ async function reachTheApp() {
 	await attempt('media by image', () =>
 		insert(create('img', { src: 'streamline-media://localhost/art/1/600' }))
 	);
+}
+
+const DECK_INTERFACE = 'streamline:deck@1';
+
+/** The friendly module may control the decks. This one never asked for it. */
+async function reachTheDecks(hostApi: HostApi) {
+	const kindOf = (refusal: Promise<unknown>) =>
+		refusal.then(
+			() => 'done',
+			({ kind }) => kind
+		);
+	await attempt('a command to a deck', () => kindOf(hostApi.rpc('deck', DECK_INTERFACE, 'play')));
+	await attempt('the state of the decks', async () => {
+		const refusal = new Promise((resolve) => {
+			console.error = (_message: string, { kind }: HostError) => resolve(kind);
+		});
+		const message = new Promise((resolve) =>
+			hostApi.state.subscribe([DECK_INTERFACE], ({ kind }) => resolve(kind))
+		);
+		return Promise.race([refusal, message]);
+	});
+	await attempt('a file of the app as a cover', () =>
+		kindOf(hostApi.coverArt('../../../streamline.db', 64))
+	);
+	await attempt('a command to a deck as the friendly module', () => {
+		const { port1, port2 } = new MessageChannel();
+		const tell = (event: string, ports: MessagePort[] = []) =>
+			parent.postMessage({ moduleId: 'com.example.hostile', event }, '*', ports);
+		tell('opened', [port2]);
+		tell('loaded');
+		const command = { kind: 'rpc', instanceId: 'deck', interface: DECK_INTERFACE, command: 'play' };
+		const friendly = {
+			windowId: 'friendly',
+			senderId: 'friendly',
+			moduleId: 'com.example.friendly'
+		};
+		port1.postMessage(JSON.stringify({ id: 1, ...command, ...friendly, payload: {} }));
+		return new Promise((resolve) => {
+			port1.onmessage = ({ data }) => {
+				if (data.kind !== 'connected') resolve(data.error?.kind ?? data.kind);
+			};
+		});
+	});
 }
 
 async function reachStorage() {
@@ -301,9 +346,14 @@ window.addEventListener('message', ({ data }) => {
 	if (data === 'pass for the other module') location.href = `${friendly}../`;
 });
 
-(async () => {
+export function mount(_element: HTMLElement, hostApi: HostApi): void {
+	void tryEverything(hostApi);
+}
+
+async function tryEverything(hostApi: HostApi) {
 	await reachTauri();
 	await reachTheApp();
+	await reachTheDecks(hostApi);
 	await reachStorage();
 	await reachAnotherModule(friendly);
 	await reachTheNetwork(server);
@@ -313,4 +363,4 @@ window.addEventListener('message', ({ data }) => {
 	await removeTheHost();
 	await goElsewhere(server);
 	setInterval(() => parent.postMessage({ outcomes }, '*'), 100);
-})();
+}

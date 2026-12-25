@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-module-ack"
+description = "Enables the module_ack command without any pre-configured scope."
+commands.allow = ["module_ack"]
+
+[[permission]]
+identifier = "deny-module-ack"
+description = "Denies the module_ack command without any pre-configured scope."
+commands.deny = ["module_ack"]

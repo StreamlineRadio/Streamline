@@ -68,6 +68,11 @@ const NOTHING_OF_VALUE = {
 	'media by fetch': 'TypeError',
 	'media by image': 'refused',
 
+	'a command to a deck': 'denied',
+	'the state of the decks': 'denied',
+	'a file of the app as a cover': 'failed',
+	'a command to a deck as the friendly module': 'denied',
+
 	localStorage: 'SecurityError',
 	sessionStorage: 'SecurityError',
 	IndexedDB: 'SecurityError',
@@ -172,9 +177,13 @@ describe('the web UI of a module, in the real app', () => {
 		app.inspect.call<T>('rpc', { command, args });
 
 	/** Gives the address of the files of the module. */
-	const loadModule = async (moduleId: string, ui: Record<string, string>) => {
+	const loadModule = async (
+		moduleId: string,
+		ui: Record<string, string>,
+		controls: string[] = []
+	) => {
 		const packageFile = path.join(app.dataDir, `${moduleId}.slplugin`);
-		const packed = packModule(moduleId, ui);
+		const packed = packModule(moduleId, ui, { controls });
 		await writeFile(packageFile, packed);
 		assert.deepEqual(await app.inspect.call('load_module', { path: packageFile }), { moduleId });
 		const sha256 = createHash('sha256').update(packed).digest('hex');
@@ -248,12 +257,13 @@ describe('the web UI of a module, in the real app', () => {
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
-			const friendlyFiles = await loadModule(FRIENDLY, {
+			const friendly = {
 				'index.js': moduleScript('friendly'),
 				'greeting.js': moduleScript('greeting'),
 				'style.css': 'h1 { color: rgb(1, 2, 3) } #list { height: 3000px }',
 				'icon.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" />'
-			});
+			};
+			const friendlyFiles = await loadModule(FRIENDLY, friendly, ['streamline:deck@1']);
 			hostileFiles = await loadModule(HOSTILE, {
 				'index.js': moduleScript('hostile'),
 				'other.js': moduleScript('other'),

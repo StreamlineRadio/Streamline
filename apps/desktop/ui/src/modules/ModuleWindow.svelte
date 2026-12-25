@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { ShowToast } from '@streamline/components';
 	import { commands, type ModuleState, type StopReason } from '../lib/bindings';
 	import type { HostStore } from '../lib/store.svelte';
 	import { m } from '../paraglide/messages.js';
@@ -14,8 +15,15 @@
 		windowId,
 		moduleId,
 		store,
+		showToast,
 		resizable = false
-	}: { windowId: string; moduleId: string; store: HostStore; resizable?: boolean } = $props();
+	}: {
+		windowId: string;
+		moduleId: string;
+		store: HostStore;
+		showToast: ShowToast;
+		resizable?: boolean;
+	} = $props();
 
 	const messageId = $props.id();
 	const moduleState = $derived(
@@ -100,5 +108,13 @@
 		</div>
 	</div>
 {:else}
-	<ModuleFrame {moduleId} {resizable} run={moduleState?.run ?? null} />
+	<ModuleFrame
+		{windowId}
+		{moduleId}
+		{store}
+		{showToast}
+		{resizable}
+		run={moduleState?.run ?? null}
+		instanceId={moduleState?.instanceId ?? null}
+	/>
 {/if}

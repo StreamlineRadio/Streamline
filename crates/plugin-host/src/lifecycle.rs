@@ -119,6 +119,9 @@ pub struct ModuleState {
     /// Only of a plugin that runs, and another number each time that it starts. A web UI that was
     /// opened for an earlier run is not for this one.
     pub run: Option<u32>,
+    /// Only of a plugin that runs: the instance behind the window. The windows of a singleton have
+    /// the same one.
+    pub instance_id: Option<String>,
     /// Only of a module that is not installed: its name by language, when it was ever read here.
     pub name: Option<Name>,
 }
@@ -355,6 +358,7 @@ impl ModuleLifecycle {
                 .field("interface", FieldType::String)
                 .field("otherModule", FieldType::String)
                 .field("run", FieldType::Number)
+                .field("instanceId", FieldType::String)
                 .field("name", FieldType::Json),
         );
         parts.store.register_interface(
@@ -448,6 +452,11 @@ impl ModuleLifecycle {
             let switch = state.switch(&window.module_id);
             self.is_missing(&state, &window.module_id) || switch.enabled && !switch.hidden
         })
+    }
+
+    /// The id of the instance that a window shows, also when it doesn't run.
+    pub fn instance_in(&self, window_id: &str) -> String {
+        self.lock().instance_id(window_id)
     }
 
     /// Starts what is stopped in this window, or the headless module with this id. When its package
@@ -880,6 +889,7 @@ impl ModuleLifecycle {
             interface,
             other_module,
             run: instance.map(|instance| instance.task.run),
+            instance_id: instance.map(|_| instance_id.to_owned()),
             name: state.names.get(module_id).filter(|_| is_missing).cloned(),
         }
     }
@@ -1157,11 +1167,9 @@ mod tests {
             );
             assert_eq!(entry["available"], json!(shown.0 == "running"), "{entry:?}");
             let is_plugin = entry["moduleId"] != json!(DECK);
-            assert_eq!(
-                entry["run"].is_number(),
-                shown.0 == "running" && is_plugin,
-                "{entry:?}"
-            );
+            let has_ui = shown.0 == "running" && is_plugin;
+            assert_eq!(entry["run"].is_number(), has_ui, "{entry:?}");
+            assert_eq!(entry["instanceId"].is_string(), has_ui, "{entry:?}");
             Some(shown)
         }
 
@@ -1292,6 +1300,11 @@ defaultSize = { width = 480, height = 320 }
         rig.until("a", RUNNING);
         rig.until("b", RUNNING);
         assert!(rig.may_load_the_ui());
+        assert_eq!(rig.lifecycle.instance_in("a"), "a");
+        assert_eq!(
+            rig.entry("a", MODULE_INTERFACE).unwrap()["instanceId"],
+            json!("a")
+        );
         rig.tell("a", "count").unwrap();
         assert_eq!(rig.tell("a", "count"), Ok(json!(2)));
         assert_eq!(rig.tell("b", "count"), Ok(json!(1)), "each has its own");
@@ -1685,6 +1698,11 @@ defaultSize = { width = 480, height = 320 }
         rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
         rig.until("a", RUNNING);
         rig.until("b", RUNNING);
+        for window_id in ["a", "b"] {
+            assert_eq!(rig.lifecycle.instance_in(window_id), JINGLES);
+            let shown = rig.entry(window_id, MODULE_INTERFACE).unwrap();
+            assert_eq!(shown["instanceId"], json!(JINGLES));
+        }
         rig.follow(&[("b", JINGLES)]);
         assert_eq!(rig.tell(JINGLES, "count"), Ok(json!(1)));
         rig.follow(&[("a", JINGLES), ("b", JINGLES)]);

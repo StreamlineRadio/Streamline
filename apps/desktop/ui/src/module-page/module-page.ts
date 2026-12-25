@@ -1,5 +1,7 @@
+import type { Mount } from '@streamline/components';
 import { captureAppKeys } from '../lib/key-capture';
 import { refuseOtherDrags } from '../lib/other-drags';
+import { connectHostApi } from './host-api';
 import type { PageMessage } from './page-message';
 
 export interface ModulePage {
@@ -9,11 +11,11 @@ export interface ModulePage {
 	entry?: string;
 	/** The window around the frame that the page is in. */
 	host: Window;
-	importModule: (url: string) => Promise<unknown>;
+	importModule: (url: string) => Promise<{ mount?: Mount }>;
 }
 
 /**
- * Loads a module in its page. What the host wants to have in place comes first: a listener that is
+ * Loads a module in its page and mounts it in `#module`. What the host wants to have in place comes first: a listener that is
  * there before the module has run comes before those of the module. This keeps the page in order for
  * a module that means well. It runs in the page of the module, so a hostile one can get around it,
  * and what has to hold against that one is in the host (ADR 0005).
@@ -26,17 +28,21 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	if (!moduleId || !entry) return;
 
 	// Without an origin to name: the page can't know that of the app, and this is no secret.
-	const tell = (event: PageMessage['event']) =>
-		host.postMessage({ moduleId, event } satisfies PageMessage, '*');
+	const tell = (event: PageMessage['event'], ports: MessagePort[] = []) =>
+		host.postMessage({ moduleId, event } satisfies PageMessage, '*', ports);
 	keepTheDocument();
 	captureAppKeys();
 	refuseFileDrags();
 	refuseOtherDrags();
 	window.addEventListener('focus', () => tell('used'));
 	window.addEventListener('pointerdown', () => tell('used'), { capture: true });
-	tell('opened');
+	const { port1: port, port2: portOfHost } = new MessageChannel();
+	const hostApi = connectHostApi(port);
+	tell('opened', [portOfHost]);
 	try {
-		await importModule(new URL(entry, document.baseURI).href);
+		const { mount } = await importModule(new URL(entry, document.baseURI).href);
+		if (!mount) throw new Error(`${entry} doesn't export mount(element, hostApi)`);
+		await mount(document.querySelector<HTMLElement>('#module')!, await hostApi);
 		tell('loaded');
 	} catch (err) {
 		console.error('the module does not load', err);

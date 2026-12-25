@@ -4,6 +4,7 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ModuleState, StopReason, StoreUpdate } from '../lib/bindings';
 import { HostStore } from '../lib/store.svelte';
+import type { PageMessage } from '../module-page/page-message';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import ModuleWindow from './ModuleWindow.svelte';
 
@@ -25,7 +26,8 @@ async function renderWindow(first: Partial<ModuleState> = {}) {
 	};
 	const becomes = async (state: Partial<ModuleState>) => {
 		const entry = { instance: 'jingles-1', interface: 'streamline:module@1' };
-		const full = { moduleId: MODULE_ID, available: false, stopReason: null, ...state };
+		const run = state.status === 'running' ? 1 : null;
+		const full = { moduleId: MODULE_ID, available: false, stopReason: null, run, ...state };
 		onmessage({
 			messages: [{ kind: 'snapshot', epoch: 1, seq: 0, entries: [{ ...entry, state: full }] }],
 			live: []
@@ -86,6 +88,58 @@ describe('ModuleWindow', () => {
 		expect(loadAgain()).not.toBeInTheDocument();
 		await becomes({ status: 'running', available: true });
 		expect(frame()).toBeInTheDocument();
+	});
+
+	/** What the page of the module in the frame says to the window around it. */
+	const says = async (event: PageMessage['event'], moduleId = MODULE_ID) => {
+		const source = (frame() as HTMLIFrameElement).contentWindow;
+		window.dispatchEvent(new MessageEvent('message', { source, data: { moduleId, event } }));
+		await tick();
+	};
+
+	/** With and without the state in between, which the app skips when both come in one update. */
+	describe.each([true, false])('that runs again, after a start it saw: %s', (sawTheStart) => {
+		const runsAgain = async (becomes: Awaited<ReturnType<typeof renderWindow>>['becomes']) => {
+			if (sawTheStart) await becomes({ status: 'starting' });
+			await becomes({ status: 'running', available: true, run: 2 });
+		};
+
+		it('opens the page again, and says that it is loading', async () => {
+			const { becomes } = await renderWindow({ status: 'running', available: true });
+			const first = frame();
+			await says('opened');
+			await says('loaded');
+			expect(first).not.toHaveClass('invisible');
+
+			await runsAgain(becomes);
+
+			expect(frame()).toBeInTheDocument();
+			expect(frame()).not.toBe(first);
+			expect(frame()).toHaveClass('invisible');
+			expect(screen.getByText('Loading the module…')).toBeInTheDocument();
+		});
+
+		it('says so when the new page does not open', async () => {
+			const { becomes } = await renderWindow({ status: 'running', available: true });
+			await says('opened');
+			await says('loaded');
+
+			await runsAgain(becomes);
+			await fireEvent.load(frame() as HTMLElement);
+
+			expect(screen.getByRole('status')).toHaveTextContent("This module can't be loaded.");
+		});
+
+		it('gets a frame again after it had taken the page of another module', async () => {
+			const { becomes } = await renderWindow({ status: 'running', available: true });
+			await says('opened', 'com.bob.other');
+			expect(frame()).not.toBeInTheDocument();
+
+			await runsAgain(becomes);
+
+			expect(frame()).toBeInTheDocument();
+			expect(screen.getByText('Loading the module…')).toBeInTheDocument();
+		});
 	});
 
 	it.each<[StopReason, string]>([

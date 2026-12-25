@@ -21,6 +21,7 @@ mod module_state;
 mod modules;
 mod one_line;
 mod package;
+mod package_reader;
 mod payload;
 mod runtime;
 mod storage;

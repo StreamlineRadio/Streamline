@@ -77,7 +77,7 @@ The sandbox is `allow-scripts allow-forms`, never with `allow-same-origin`. It i
 
 The id is not in the host name, so the `frame-src` of the app is one exact address on Windows. A module id can also be longer than a part of a host name may be.
 
-- Only a module in `ModuleUis` has a UI. The list is empty when the app starts. The lifecycle (#261) puts a module in it and takes it out again.
+- Only a module in `ModuleUis` has a UI. The list is empty when the app starts. The lifecycle (`ModuleLifecycle`) puts a module in it once its package is loaded, and takes it out when the module is turned off or gets another package.
 - The files come from the unpacked package in the plugin cache. The path in the URL is decoded once and looked up in the list of names from the package. It never becomes a path on the disk by itself, so `..`, an encoded slash and another case are names that the list doesn't have.
 - A file has to be a regular file with the size and the CRC from the package. A link to something else is an error.
 - The hash is in the URL and nothing is cached, so a frame can't mix two versions.
@@ -135,7 +135,7 @@ This needs WebKitGTK 2.42 or newer.
 - `streamline-media://` refuses the origin `null`, so a module can't show cover art yet. #300 has to settle that.
 - Dragging a song in or out of a frame (#302) is not measured.
 - `<input type="file">` works. The module gets the contents of what the user picks, and not the path.
-- Taking a module out of `ModuleUis` stops new requests only. A frame that is open goes on with what it has, so the lifecycle (#261) has to close it.
+- Taking a module out of `ModuleUis` stops new requests only. A frame that is open goes on with what it has, so the app closes it: `ModuleWindow.svelte` only has a frame while the instance of its window runs, and the host closes the pop-out windows of a module that is turned off or hidden.
 
 ## Known limit: a module can flood the app
 

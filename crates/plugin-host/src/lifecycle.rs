@@ -1,0 +1,1437 @@
+//! Which modules run. It loads the installed plugins, starts an instance for every window in the
+//! layout, and stops what the user turns off. Whatever goes wrong with an instance or a package
+//! ends in the store: the window then says so, and has the button that calls
+//! [`ModuleLifecycle::load_again`]. Nothing that crashed or hung starts again without it.
+//!
+//! The built-in modules have no package yet: the shell has their windows and the app their logic.
+//! They have the same switches as the others, and the app does what turning one off takes.
+//!
+//! Nothing here waits for a module. A stop takes the instance away, whatever it is doing.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use specta::Type;
+use streamline_core::pool::{BackgroundPool, Lane};
+use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_db::{Connection, Writer};
+use streamline_plugin_api::{Kind, Manifest, ModuleId};
+use tokio::runtime::Handle;
+use tokio::task::AbortHandle;
+use tokio::time::timeout;
+use wasmtime::component::Linker;
+
+use crate::discovery::Installed;
+use crate::runtime::Ended;
+use crate::switches::{self, Switch};
+use crate::{
+    Bundled, CallError, Crash, InstanceState, Limits, LoadError, Module, ModuleRuntime, ModuleUis,
+    Modules, Package, PackageError, UiFiles, UnpackCache,
+};
+
+/// Has a [`ModuleState`] for every module window, and for every headless module under its id.
+pub const MODULE_INTERFACE: &str = "streamline:module@1";
+/// Has the [`ModuleSwitch`] of every module there is, by module id, in one field.
+pub const MODULES_INTERFACE: &str = "streamline:modules@1";
+pub const MODULES_INSTANCE: &str = "host";
+const MODULES_FIELD: &str = "modules";
+
+/// How long the start of a module may take. One that computes is stopped long before (see
+/// [`Limits`]), so this is for one that waits in the host.
+const START_LIMIT: Duration = Duration::from_secs(10);
+
+/// What a module gets from the host, on top of what every module gets.
+type HostFunctions = dyn Fn(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + Sync;
+
+/// A window of the active layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleWindow {
+    pub id: String,
+    pub module_id: String,
+}
+
+/// A package that the user installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledPackage {
+    pub id: ModuleId,
+    pub path: PathBuf,
+    /// Of the package at the install, in lowercase hex digits.
+    pub sha256: String,
+}
+
+impl From<Installed> for InstalledPackage {
+    fn from(installed: Installed) -> Self {
+        InstalledPackage {
+            id: installed.id,
+            path: installed.package,
+            sha256: installed.sha256,
+        }
+    }
+}
+
+/// How a module does in its window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleState {
+    pub module_id: String,
+    /// Whether it runs. Whoever works with the instance goes by this.
+    pub available: bool,
+    pub status: ModuleStatus,
+    /// Only of one that is stopped.
+    pub stop_reason: Option<StopReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ModuleStatus {
+    /// It is being loaded, or its start runs.
+    Starting,
+    Running,
+    /// It stays that way until the user loads it again.
+    Stopped,
+    /// The user turned the module off.
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum StopReason {
+    Crashed,
+    /// It took too long or computed too much, or its start never ended.
+    Hung,
+    /// The package is not the one that was installed.
+    Changed,
+    /// The package is gone or damaged, or this version of the app can't run it.
+    Failed,
+    NotInstalled,
+}
+
+/// What the user can switch of a module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleSwitch {
+    /// It comes with the app: it can be turned off or hidden, and not uninstalled.
+    pub built_in: bool,
+    pub enabled: bool,
+    /// Its windows are away while it runs on.
+    pub hidden: bool,
+}
+
+/// Why a module couldn't be turned on or off, hidden or shown. Nothing changed then.
+#[derive(Debug, PartialEq, Eq, thiserror::Error, Serialize, Type)]
+#[serde(tag = "kind", content = "message", rename_all = "camelCase")]
+pub enum SwitchError {
+    #[error("there is no such module")]
+    UnknownModule,
+    #[error("the database failed: {0}")]
+    Db(String),
+}
+
+/// What the lifecycle works with.
+pub struct LifecycleParts {
+    pub store: Arc<Store>,
+    pub modules: Arc<Modules>,
+    pub uis: Arc<ModuleUis>,
+    pub built_ins: Bundled,
+    pub cache: Arc<UnpackCache>,
+    pub pool: BackgroundPool,
+    pub tasks: Handle,
+    pub db_writer: Arc<Writer>,
+    pub host_functions: Arc<HostFunctions>,
+}
+
+pub struct ModuleLifecycle {
+    parts: LifecycleParts,
+    /// Starts with the first plugin, so an app without any has no threads for them.
+    runtime: OnceLock<ModuleRuntime>,
+    start_limit: Duration,
+    /// Held while a switch goes to the database, so the last one there is also the last one here.
+    switching: Mutex<()>,
+    /// Locked before anything of [`Modules`] and the store.
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    switches: HashMap<String, Switch>,
+    /// The plugins by module id. `None` until the app knows which there are.
+    installed: Option<HashMap<String, InstalledPackage>>,
+    /// The plugins that are on, by module id.
+    loads: HashMap<String, Load>,
+    windows: Vec<ModuleWindow>,
+    /// By instance id: see [`Loaded::instance_id`].
+    instances: HashMap<String, Instance>,
+    published: HashMap<String, ModuleState>,
+    published_switches: Value,
+    next_run: u64,
+    is_quitting: bool,
+}
+
+enum Load {
+    Busy(Task),
+    Ready(Arc<Loaded>),
+    Failed(StopReason),
+}
+
+/// A plugin to start instances of.
+struct Loaded {
+    module_id: String,
+    module: Module,
+    is_headless: bool,
+    /// All its windows show the same instance.
+    is_singleton: bool,
+}
+
+struct Instance {
+    module_id: String,
+    status: InstanceStatus,
+    task: Task,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstanceStatus {
+    Starting,
+    Running,
+    Stopped(StopReason),
+}
+
+/// What loads a module or runs an instance. Dropping it ends it, and with the number a task that
+/// was just done finds out that nobody waits for it any more.
+struct Task {
+    run: u64,
+    handle: AbortHandle,
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// What reading a package gives.
+struct ReadPackage {
+    manifest: Manifest,
+    logic: Vec<u8>,
+    ui_files: UiFiles,
+}
+
+impl Loaded {
+    /// The instance that a window shows. A singleton has one for all its windows, and a headless
+    /// module has one without a window.
+    fn instance_id<'a>(&'a self, window: &'a ModuleWindow) -> &'a str {
+        if self.is_headless || self.is_singleton {
+            &self.module_id
+        } else {
+            &window.id
+        }
+    }
+}
+
+impl State {
+    fn switch(&self, module_id: &str) -> Switch {
+        self.switches.get(module_id).copied().unwrap_or_default()
+    }
+
+    fn package(&self, module_id: &str) -> Option<&InstalledPackage> {
+        self.installed.as_ref()?.get(module_id)
+    }
+
+    fn window(&self, window_id: &str) -> Option<&ModuleWindow> {
+        self.windows.iter().find(|window| window.id == window_id)
+    }
+
+    /// The id of the instance behind a window, or behind the id of a module without one.
+    fn instance_id(&self, id: &str) -> String {
+        self.window(id)
+            .and_then(|window| match self.loads.get(&window.module_id)? {
+                Load::Ready(loaded) => Some(loaded.instance_id(window)),
+                _ => None,
+            })
+            .unwrap_or(id)
+            .to_owned()
+    }
+
+    /// The instance, unless this run of it is over.
+    fn current(&mut self, instance_id: &str, run: u64) -> Option<&mut Instance> {
+        self.instances
+            .get_mut(instance_id)
+            .filter(|instance| instance.task.run == run)
+    }
+
+    fn next_run(&mut self) -> u64 {
+        self.next_run += 1;
+        self.next_run
+    }
+}
+
+impl ModuleLifecycle {
+    /// `conn` is only read here. Nothing runs until the app says which windows and plugins there
+    /// are, with [`follow`](Self::follow) and [`installed`](Self::installed).
+    pub fn new(
+        parts: LifecycleParts,
+        conn: &Connection,
+    ) -> Result<Arc<Self>, streamline_db::Error> {
+        Self::with_start_limit(parts, conn, START_LIMIT)
+    }
+
+    fn with_start_limit(
+        parts: LifecycleParts,
+        conn: &Connection,
+        start_limit: Duration,
+    ) -> Result<Arc<Self>, streamline_db::Error> {
+        parts.store.register_interface(
+            MODULE_INTERFACE,
+            InterfaceSchema::new()
+                .field("moduleId", FieldType::String)
+                .field("available", FieldType::Bool)
+                .field("status", FieldType::String)
+                .field("stopReason", FieldType::String),
+        );
+        parts.store.register_interface(
+            MODULES_INTERFACE,
+            InterfaceSchema::new().field(MODULES_FIELD, FieldType::Json),
+        );
+        let lifecycle = Arc::new(ModuleLifecycle {
+            parts,
+            runtime: OnceLock::new(),
+            start_limit,
+            switching: Mutex::new(()),
+            state: Mutex::new(State {
+                switches: switches::load(conn)?,
+                ..State::default()
+            }),
+        });
+        lifecycle.update(&mut lifecycle.lock());
+        Ok(lifecycle)
+    }
+
+    /// The plugins that are installed. Those that are new or have another package are loaded, and
+    /// the others run on. A package can't take the place of a built-in module.
+    pub fn installed(self: &Arc<Self>, packages: impl IntoIterator<Item = InstalledPackage>) {
+        let mut state = self.lock();
+        let mut installed = state.installed.take().unwrap_or_default();
+        for package in packages {
+            let module_id = package.id.to_string();
+            if self.is_built_in(&module_id) {
+                tracing::warn!(
+                    module = module_id,
+                    "a plugin has the id of a built-in module"
+                );
+                continue;
+            }
+            if installed.get(&module_id) == Some(&package) {
+                continue;
+            }
+            self.unload(&mut state, &module_id);
+            state.instances.retain(|instance_id, instance| {
+                let is_of_another = instance.module_id != module_id;
+                if !is_of_another {
+                    self.parts.modules.stop(instance_id);
+                }
+                is_of_another
+            });
+            installed.insert(module_id, package);
+        }
+        state.installed = Some(installed);
+        self.update(&mut state);
+    }
+
+    /// Goes by the module windows of the active layout. A window that comes gets an instance, and
+    /// that of a window that left stops. `windows` runs under the lock, so whatever changed the
+    /// layout last is what counts.
+    pub fn follow(self: &Arc<Self>, windows: impl FnOnce() -> Vec<ModuleWindow>) {
+        let mut state = self.lock();
+        state.windows = windows();
+        self.update(&mut state);
+    }
+
+    /// Turns a module on or off. One that is off doesn't run, and its windows are away. An
+    /// instance that crashed is still stopped when the module is on again. Waits for the database.
+    pub fn set_enabled(
+        self: &Arc<Self>,
+        module_id: &str,
+        enabled: bool,
+    ) -> Result<(), SwitchError> {
+        self.switch(module_id, |switch| switch.enabled = enabled)
+    }
+
+    /// Hides the windows of a module, which runs on, or shows them. Waits for the database.
+    pub fn set_hidden(self: &Arc<Self>, module_id: &str, hidden: bool) -> Result<(), SwitchError> {
+        self.switch(module_id, |switch| switch.hidden = hidden)
+    }
+
+    pub fn is_enabled(&self, module_id: &str) -> bool {
+        self.lock().switch(module_id).enabled
+    }
+
+    /// Whether the user sees this window: it is in the layout, and its module is on and not hidden.
+    pub fn is_shown(&self, window_id: &str) -> bool {
+        let state = self.lock();
+        state.window(window_id).is_some_and(|window| {
+            let switch = state.switch(&window.module_id);
+            switch.enabled && !switch.hidden
+        })
+    }
+
+    /// Starts what is stopped in this window, or the headless module with this id. When its package
+    /// didn't load, that is read again, and all windows of the module get another try. The others
+    /// stay as they are.
+    pub fn load_again(self: &Arc<Self>, id: &str) {
+        let mut state = self.lock();
+        let module_id = state
+            .window(id)
+            .map_or_else(|| id.to_owned(), |window| window.module_id.clone());
+        if let Some(Load::Failed(_)) = state.loads.get(&module_id) {
+            state.loads.remove(&module_id);
+        }
+        let instance_id = state.instance_id(id);
+        if let Some(Instance {
+            status: InstanceStatus::Stopped(_),
+            ..
+        }) = state.instances.get(&instance_id)
+        {
+            state.instances.remove(&instance_id);
+        }
+        self.update(&mut state);
+    }
+
+    /// Has the instance in a window end as if it crashed.
+    #[cfg(debug_assertions)]
+    pub fn crash(&self, id: &str) {
+        let instance_id = self.lock().instance_id(id);
+        self.parts.modules.crash(&instance_id);
+    }
+
+    /// Ends all modules, whatever they are doing, and starts none any more.
+    pub fn shutdown(&self) {
+        {
+            let mut state = self.lock();
+            state.is_quitting = true;
+            state.loads.clear();
+            state.instances.clear();
+        }
+        if let Some(runtime) = self.runtime.get() {
+            runtime.shutdown();
+        }
+    }
+
+    fn switch(
+        self: &Arc<Self>,
+        module_id: &str,
+        change: impl FnOnce(&mut Switch),
+    ) -> Result<(), SwitchError> {
+        let _switching = lock(&self.switching);
+        let mut switch = {
+            let state = self.lock();
+            if !self.is_built_in(module_id) && state.package(module_id).is_none() {
+                return Err(SwitchError::UnknownModule);
+            }
+            state.switch(module_id)
+        };
+        change(&mut switch);
+        switches::save(&self.parts.db_writer, module_id, switch)
+            .map_err(|err| SwitchError::Db(err.to_string()))?;
+        let mut state = self.lock();
+        state.switches.insert(module_id.to_owned(), switch);
+        self.update(&mut state);
+        Ok(())
+    }
+
+    fn is_built_in(&self, module_id: &str) -> bool {
+        module_id
+            .parse()
+            .is_ok_and(|module_id| self.parts.built_ins.contains(&module_id))
+    }
+
+    /// Goes from what runs to what should run, and says so in the store.
+    fn update(self: &Arc<Self>, state: &mut State) {
+        if state.is_quitting {
+            return;
+        }
+        self.update_loads(state);
+        self.update_instances(state);
+        self.publish(state);
+        self.publish_switches(state);
+    }
+
+    fn update_loads(self: &Arc<Self>, state: &mut State) {
+        let turned_off: Vec<String> = state
+            .loads
+            .keys()
+            .filter(|module_id| !state.switch(module_id).enabled)
+            .cloned()
+            .collect();
+        for module_id in turned_off {
+            self.unload(state, &module_id);
+        }
+        let to_load: Vec<InstalledPackage> = state
+            .installed
+            .iter()
+            .flat_map(HashMap::values)
+            .filter(|package| {
+                let module_id = package.id.as_str();
+                state.switch(module_id).enabled && !state.loads.contains_key(module_id)
+            })
+            .cloned()
+            .collect();
+        for package in to_load {
+            let run = state.next_run();
+            let module_id = package.id.to_string();
+            let load = self.parts.tasks.spawn(Arc::clone(self).load(package, run));
+            let handle = load.abort_handle();
+            state
+                .loads
+                .insert(module_id, Load::Busy(Task { run, handle }));
+        }
+    }
+
+    fn unload(&self, state: &mut State, module_id: &str) {
+        state.loads.remove(module_id);
+        if let Ok(module_id) = module_id.parse() {
+            self.parts.uis.revoke(&module_id);
+        }
+    }
+
+    fn update_instances(self: &Arc<Self>, state: &mut State) {
+        let mut wanted: HashMap<String, Arc<Loaded>> = HashMap::new();
+        for (module_id, load) in &state.loads {
+            if let Load::Ready(loaded) = load
+                && loaded.is_headless
+            {
+                wanted.insert(module_id.clone(), Arc::clone(loaded));
+            }
+        }
+        for window in &state.windows {
+            if let Some(Load::Ready(loaded)) = state.loads.get(&window.module_id) {
+                wanted.insert(loaded.instance_id(window).to_owned(), Arc::clone(loaded));
+            }
+        }
+        let window_ids: HashSet<&str> = state
+            .windows
+            .iter()
+            .map(|window| window.id.as_str())
+            .collect();
+        state.instances.retain(|instance_id, instance| {
+            let has_place =
+                window_ids.contains(instance_id.as_str()) || *instance_id == instance.module_id;
+            let stays = match instance.status {
+                InstanceStatus::Stopped(_) => has_place,
+                _ => wanted.contains_key(instance_id),
+            };
+            if !stays {
+                self.parts.modules.stop(instance_id);
+            }
+            stays
+        });
+        for (instance_id, loaded) in wanted {
+            if state.instances.contains_key(&instance_id) {
+                continue;
+            }
+            let run = state.next_run();
+            let module_id = loaded.module_id.clone();
+            let instance = self.parts.tasks.spawn(Arc::clone(self).run_instance(
+                instance_id.clone(),
+                run,
+                loaded,
+            ));
+            let handle = instance.abort_handle();
+            state.instances.insert(
+                instance_id,
+                Instance {
+                    module_id,
+                    status: InstanceStatus::Starting,
+                    task: Task { run, handle },
+                },
+            );
+        }
+    }
+
+    async fn load(self: Arc<Self>, package: InstalledPackage, run: u64) {
+        let module_id = package.id.to_string();
+        let loaded = self.read_and_compile(package).await;
+        let mut state = self.lock();
+        match state.loads.get(&module_id) {
+            Some(Load::Busy(task)) if task.run == run => {}
+            _ => return,
+        }
+        let load = match loaded {
+            Ok((loaded, ui_files)) => {
+                if !loaded.is_headless {
+                    let module_id = loaded.module_id.parse().expect("it is of a manifest");
+                    self.parts.uis.allow(module_id, ui_files);
+                }
+                Load::Ready(Arc::new(loaded))
+            }
+            Err(reason) => Load::Failed(reason),
+        };
+        state.loads.insert(module_id, load);
+        self.update(&mut state);
+    }
+
+    async fn read_and_compile(
+        &self,
+        package: InstalledPackage,
+    ) -> Result<(Loaded, UiFiles), StopReason> {
+        let module_id = package.id.clone();
+        let cache = Arc::clone(&self.parts.cache);
+        let job_key = format!("load {module_id}");
+        let reading = self
+            .parts
+            .pool
+            .submit(Lane::Bulk, &job_key, move |_| read(&cache, &package))
+            .map_err(|err| failed(&module_id, &err))?;
+        let ReadPackage {
+            manifest,
+            logic,
+            ui_files,
+        } = reading.join().await.map_err(|err| {
+            tracing::warn!(module = %module_id, ?err, "the package of a module was not read");
+            StopReason::Failed
+        })??;
+        let host_functions = Arc::clone(&self.parts.host_functions);
+        let module = self
+            .parts
+            .modules
+            .load(self.runtime(), &manifest, logic, move |linker| {
+                host_functions(linker)
+            })
+            .await
+            .map_err(|err: LoadError| failed(&module_id, &err))?;
+        let loaded = Loaded {
+            module_id: module_id.to_string(),
+            module,
+            is_headless: manifest.kind == Kind::Headless,
+            is_singleton: manifest.singleton,
+        };
+        Ok((loaded, ui_files))
+    }
+
+    /// Starts an instance and stays with it until it ends.
+    async fn run_instance(self: Arc<Self>, instance_id: String, run: u64, loaded: Arc<Loaded>) {
+        let starting = loaded.module.prepare(self.runtime(), &instance_id);
+        let started = timeout(self.start_limit, starting).await;
+        drop(loaded);
+        let reason = match started {
+            Ok(Ok(starting)) => {
+                let Some(ended) = self.started(&instance_id, run, starting) else {
+                    return;
+                };
+                ended.wait().await.as_ref().map_or(StopReason::Crashed, why)
+            }
+            Ok(Err(CallError::Crashed(crash))) => why(&crash),
+            Ok(Err(_)) => StopReason::Crashed,
+            Err(_) => {
+                tracing::warn!(instance_id, "the start of a module doesn't end");
+                StopReason::Hung
+            }
+        };
+        let mut state = self.lock();
+        if let Some(instance) = state.current(&instance_id, run) {
+            instance.status = InstanceStatus::Stopped(reason);
+            self.parts.modules.stop(&instance_id);
+            self.publish(&mut state);
+        }
+    }
+
+    /// `None` when nobody waits for the instance any more. It is gone then.
+    fn started(
+        &self,
+        instance_id: &str,
+        run: u64,
+        starting: crate::modules::Starting,
+    ) -> Option<Ended> {
+        let mut state = self.lock();
+        state.current(instance_id, run)?.status = InstanceStatus::Running;
+        let ended = self.parts.modules.run(starting);
+        self.publish(&mut state);
+        Some(ended)
+    }
+
+    fn runtime(&self) -> &ModuleRuntime {
+        self.runtime
+            .get_or_init(|| ModuleRuntime::start(Limits::default()))
+    }
+
+    fn publish(&self, state: &mut State) {
+        let mut shown: HashMap<String, ModuleState> = state
+            .loads
+            .iter()
+            .filter_map(|(module_id, load)| match load {
+                Load::Ready(loaded) if loaded.is_headless => {
+                    let status = self.status(state, module_id, module_id);
+                    Some((module_id.clone(), ModuleState::new(module_id, status)))
+                }
+                _ => None,
+            })
+            .collect();
+        for window in &state.windows {
+            let instance_id = state.instance_id(&window.id);
+            let status = self.status(state, &window.module_id, &instance_id);
+            shown.insert(
+                window.id.clone(),
+                ModuleState::new(&window.module_id, status),
+            );
+        }
+        for gone in state.published.keys().filter(|id| !shown.contains_key(*id)) {
+            self.parts.store.remove(gone, MODULE_INTERFACE);
+        }
+        for (id, module_state) in &shown {
+            if state.published.get(id) != Some(module_state) {
+                self.parts
+                    .store
+                    .publish(id, MODULE_INTERFACE, fields(module_state))
+                    .expect("the interface has the fields of ModuleState");
+            }
+        }
+        state.published = shown;
+    }
+
+    fn status(
+        &self,
+        state: &State,
+        module_id: &str,
+        instance_id: &str,
+    ) -> (ModuleStatus, Option<StopReason>) {
+        let stopped = |reason| (ModuleStatus::Stopped, Some(reason));
+        if !state.switch(module_id).enabled {
+            return (ModuleStatus::Off, None);
+        }
+        if self.is_built_in(module_id) {
+            return (ModuleStatus::Running, None);
+        }
+        if state.installed.is_some() && state.package(module_id).is_none() {
+            return stopped(StopReason::NotInstalled);
+        }
+        if let Some(Load::Failed(reason)) = state.loads.get(module_id) {
+            return stopped(*reason);
+        }
+        match state
+            .instances
+            .get(instance_id)
+            .map(|instance| instance.status)
+        {
+            Some(InstanceStatus::Stopped(reason)) => stopped(reason),
+            Some(InstanceStatus::Running) => (ModuleStatus::Running, None),
+            Some(InstanceStatus::Starting) | None => (ModuleStatus::Starting, None),
+        }
+    }
+
+    fn publish_switches(&self, state: &mut State) {
+        let plugins = state.installed.iter().flat_map(HashMap::keys);
+        let built_ins = self.parts.built_ins.ids().iter().map(ToString::to_string);
+        let by_module: Map<String, Value> = plugins
+            .cloned()
+            .chain(built_ins)
+            .map(|module_id| {
+                let Switch { enabled, hidden } = state.switch(&module_id);
+                let switch = ModuleSwitch {
+                    built_in: self.is_built_in(&module_id),
+                    enabled,
+                    hidden,
+                };
+                (module_id, json!(switch))
+            })
+            .collect();
+        let by_module = Value::Object(by_module);
+        if state.published_switches != by_module {
+            let changes = Map::from_iter([(MODULES_FIELD.to_owned(), by_module.clone())]);
+            self.parts
+                .store
+                .publish(MODULES_INSTANCE, MODULES_INTERFACE, changes)
+                .expect("the interface has the field");
+            state.published_switches = by_module;
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+}
+
+impl ModuleState {
+    fn new(module_id: &str, (status, stop_reason): (ModuleStatus, Option<StopReason>)) -> Self {
+        ModuleState {
+            module_id: module_id.to_owned(),
+            available: status == ModuleStatus::Running,
+            status,
+            stop_reason,
+        }
+    }
+}
+
+fn fields(module_state: &ModuleState) -> Map<String, Value> {
+    match json!(module_state) {
+        Value::Object(fields) => fields,
+        other => unreachable!("a struct is an object, not {other}"),
+    }
+}
+
+/// Reads the package that the user installed, and no other. What runs comes from the bytes that
+/// were compared, whatever happens to the file after that.
+fn read(cache: &UnpackCache, installed: &InstalledPackage) -> Result<ReadPackage, StopReason> {
+    let failed = |err: PackageError| failed(&installed.id, &err);
+    let package = Package::read(&installed.path).map_err(failed)?;
+    if package.sha256() != installed.sha256 || package.manifest().id != installed.id {
+        tracing::warn!(module = %installed.id, sha256 = package.sha256(), "the package of a module is not the one that was installed");
+        return Err(StopReason::Changed);
+    }
+    let logic = package.logic().map_err(failed)?;
+    let folder = cache.unpack(&package).map_err(failed)?;
+    Ok(ReadPackage {
+        manifest: package.manifest().clone(),
+        logic,
+        ui_files: package.ui_files(&folder),
+    })
+}
+
+fn failed(module_id: &ModuleId, err: &dyn std::error::Error) -> StopReason {
+    tracing::warn!(module = %module_id, %err, "a module can't be loaded");
+    StopReason::Failed
+}
+
+fn why(crash: &Crash) -> StopReason {
+    match crash {
+        Crash::OutOfTime | Crash::OutOfFuel => StopReason::Hung,
+        Crash::Trapped(_) => StopReason::Crashed,
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::thread;
+    use std::time::Instant;
+
+    use streamline_core::store::{QUEUE_CAPACITY, StoreMessage};
+    use streamline_test_module::{PEER_GATE, PEER_WASM};
+    use tempfile::TempDir;
+    use tokio::sync::Semaphore;
+
+    use super::*;
+    use crate::CommandError;
+    use crate::test_package::{package, stored_file};
+
+    const NOTES: &str = "test:notes@1";
+    const RELAY: &str = "test:relay@1";
+    const JINGLES: &str = "com.alice.jingles";
+    const DECK: &str = "streamline.deck";
+    /// Nothing in a test takes this long, unless it hangs.
+    const WAIT: Duration = Duration::from_secs(20);
+    /// Less than anything here waits for a module, and enough for a busy computer.
+    const SOON: Duration = Duration::from_secs(5);
+    const TRAPS_AT_START: &str = "(component
+        (core module $module (func $start unreachable) (start $start))
+        (core instance (instantiate $module)))";
+    const SPINS_AT_START: &str = "(component
+        (core module $module (func $start (loop br 0)) (start $start))
+        (core instance (instantiate $module)))";
+
+    struct Rig {
+        folder: TempDir,
+        store: Arc<Store>,
+        modules: Arc<Modules>,
+        uis: Arc<ModuleUis>,
+        lifecycle: Arc<ModuleLifecycle>,
+        /// Every permit lets one call through the gate.
+        gate: Arc<Semaphore>,
+        /// Has a permit for every call that came to the gate.
+        at_gate: Arc<Semaphore>,
+        tasks: tokio::runtime::Runtime,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.lifecycle.shutdown();
+        }
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Self::in_folder(tempfile::tempdir().unwrap(), START_LIMIT, false)
+        }
+
+        /// With `waits_at_start`, a module comes to the gate before it has started.
+        fn in_folder(folder: TempDir, start_limit: Duration, waits_at_start: bool) -> Self {
+            let commands = ["trap", "wait", "count"]
+                .into_iter()
+                .fold(InterfaceSchema::new(), InterfaceSchema::command);
+            let interfaces = [(NOTES, commands), (RELAY, InterfaceSchema::new())]
+                .map(|(interface, schema)| (interface.parse().unwrap(), schema));
+            let store = Arc::new(Store::new(1));
+            let modules = Arc::new(Modules::new(Arc::clone(&store), interfaces));
+            let uis = Arc::new(ModuleUis::default());
+            let tasks = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_time()
+                .build()
+                .unwrap();
+            let gate = Arc::new(Semaphore::new(0));
+            let at_gate = Arc::new(Semaphore::new(0));
+            let database = folder.path().join("streamline.db");
+            let writer = Writer::spawn(streamline_db::open(&database).unwrap());
+            let parts = LifecycleParts {
+                store: Arc::clone(&store),
+                modules: Arc::clone(&modules),
+                uis: Arc::clone(&uis),
+                built_ins: Bundled::parse(r#"modules = ["streamline.deck"]"#).unwrap(),
+                cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
+                pool: BackgroundPool::new(),
+                tasks: tasks.handle().clone(),
+                db_writer: Arc::new(writer),
+                host_functions: peer_gate(&gate, &at_gate, waits_at_start),
+            };
+            let conn = streamline_db::open(&database).unwrap();
+            let lifecycle = ModuleLifecycle::with_start_limit(parts, &conn, start_limit).unwrap();
+            Rig {
+                folder,
+                store,
+                modules,
+                uis,
+                lifecycle,
+                gate,
+                at_gate,
+                tasks,
+            }
+        }
+
+        /// The package of a module that has this logic.
+        fn package(&self, manifest: &str, logic: &[u8]) -> InstalledPackage {
+            let bytes = package(&[
+                stored_file("manifest.toml", manifest),
+                stored_file("logic.wasm", logic),
+                stored_file("ui/index.js", "the window"),
+            ]);
+            let read = Package::from_bytes(bytes.clone()).unwrap();
+            let id = read.manifest().id.clone();
+            let path = self.folder.path().join(format!("{id}.slplugin"));
+            fs::write(&path, bytes).unwrap();
+            InstalledPackage {
+                id,
+                path,
+                sha256: read.sha256().to_owned(),
+            }
+        }
+
+        fn jingles(&self) -> InstalledPackage {
+            self.package(&window_manifest(""), PEER_WASM)
+        }
+
+        fn follow(&self, windows: &[(&str, &str)]) {
+            let windows = windows.iter().map(|(id, module_id)| ModuleWindow {
+                id: (*id).to_owned(),
+                module_id: (*module_id).to_owned(),
+            });
+            self.lifecycle.follow(|| windows.collect());
+        }
+
+        /// Jingles in these windows, once they run.
+        fn run_jingles(&self, window_ids: &[&str]) {
+            self.lifecycle.installed([self.jingles()]);
+            self.follow(
+                &window_ids
+                    .iter()
+                    .map(|id| (*id, JINGLES))
+                    .collect::<Vec<_>>(),
+            );
+            for window_id in window_ids {
+                self.until(window_id, RUNNING);
+            }
+        }
+
+        fn entry(&self, instance: &str, interface: &str) -> Option<Map<String, Value>> {
+            let everything = self
+                .tasks
+                .block_on(self.store.subscribe(QUEUE_CAPACITY).messages());
+            let [StoreMessage::Snapshot { entries, .. }] = &everything[..] else {
+                panic!("{everything:?} is not a snapshot");
+            };
+            entries
+                .iter()
+                .find(|entry| entry.instance == instance && entry.interface == interface)
+                .map(|entry| entry.state.clone())
+        }
+
+        fn state(&self, id: &str) -> Option<Shown> {
+            let entry = self.entry(id, MODULE_INTERFACE)?;
+            let shown = (
+                entry["status"].as_str().unwrap().to_owned(),
+                entry["stopReason"].as_str().map(str::to_owned),
+            );
+            assert_eq!(entry["available"], json!(shown.0 == "running"), "{entry:?}");
+            Some(shown)
+        }
+
+        fn until(&self, id: &str, (status, reason): (&str, Option<&str>)) {
+            let expected = Some((status.to_owned(), reason.map(str::to_owned)));
+            let deadline = Instant::now() + WAIT;
+            while self.state(id) != expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "{id} is {:?} and not {expected:?}",
+                    self.state(id)
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn assert_that_it_stays(&self, id: &str, expected: (&str, Option<&str>)) {
+            thread::sleep(Duration::from_millis(200));
+            self.assert_is(id, expected);
+        }
+
+        fn assert_is(&self, id: &str, expected: (&str, Option<&str>)) {
+            let shown = self.state(id).expect("it has a state");
+            assert_eq!((&*shown.0, shown.1.as_deref()), expected);
+        }
+
+        fn tell(&self, instance_id: &str, command: &str) -> Result<Value, CommandError> {
+            let answer = self
+                .modules
+                .send(instance_id, instance_id, NOTES, command, &Value::Null);
+            self.tasks
+                .block_on(async { timeout(WAIT, answer).await })
+                .expect("it hangs")
+        }
+
+        fn switches(&self) -> Value {
+            self.entry(MODULES_INSTANCE, MODULES_INTERFACE).unwrap()[MODULES_FIELD].clone()
+        }
+
+        fn may_load_the_ui(&self) -> bool {
+            self.uis.has(&JINGLES.parse().unwrap())
+        }
+
+        fn until_at_gate(&self) {
+            self.tasks
+                .block_on(async { timeout(WAIT, self.at_gate.acquire()).await })
+                .expect("nothing comes to the gate")
+                .unwrap()
+                .forget();
+        }
+    }
+
+    type Shown = (String, Option<String>);
+
+    const RUNNING: (&str, Option<&str>) = ("running", None);
+    const STARTING: (&str, Option<&str>) = ("starting", None);
+    const OFF: (&str, Option<&str>) = ("off", None);
+
+    const fn stopped(reason: &str) -> (&str, Option<&str>) {
+        ("stopped", Some(reason))
+    }
+
+    /// Of a module that offers the others nothing.
+    const PLAIN_MANIFEST: &str = r#"
+id = "com.alice.jingles"
+name = "Jingles"
+version = "1.0.0"
+author = "Alice"
+hostApi = "^1.0.0"
+kind = "window"
+
+[ui]
+defaultSize = { width = 480, height = 320 }
+"#;
+
+    fn window_manifest(more: &str) -> String {
+        manifest(JINGLES, "window", more) + "[ui]\ndefaultSize = { width = 480, height = 320 }\n"
+    }
+
+    fn manifest(id: &str, kind: &str, more: &str) -> String {
+        format!(
+            "id = \"{id}\"\nname = \"Jingles\"\nversion = \"1.0.0\"\nauthor = \"Alice\"\n\
+             hostApi = \"^1.0.0\"\nkind = \"{kind}\"\n\
+             implements = [\"{NOTES}\", \"{RELAY}\"]\n{more}\n\
+             [[requires]]\ninterface = \"{RELAY}\"\naccess = \"control\"\n"
+        )
+    }
+
+    fn peer_gate(
+        gate: &Arc<Semaphore>,
+        at_gate: &Arc<Semaphore>,
+        waits_at_start: bool,
+    ) -> Arc<HostFunctions> {
+        let (gate, at_gate) = (Arc::clone(gate), Arc::clone(at_gate));
+        Arc::new(move |linker| {
+            let (gate, at_gate) = (Arc::clone(&gate), Arc::clone(&at_gate));
+            let pass_gate = move || {
+                at_gate.add_permits(1);
+                let gate = Arc::clone(&gate);
+                async move {
+                    gate.acquire().await?.forget();
+                    wasmtime::Result::Ok(())
+                }
+            };
+            let pass_at_start = pass_gate.clone();
+            let mut functions = linker.instance(PEER_GATE)?;
+            functions.func_wrap_async("follow-at-start", move |_, ()| {
+                let passed = waits_at_start.then(&pass_at_start);
+                Box::new(async move {
+                    if let Some(passed) = passed {
+                        passed.await?;
+                    }
+                    Ok((None::<String>,))
+                })
+            })?;
+            functions.func_wrap_async("wait", move |_, ()| Box::new(pass_gate()))
+        })
+    }
+
+    #[test]
+    fn a_window_has_an_instance_from_when_it_comes_until_it_leaves() {
+        let rig = Rig::new();
+        rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
+        rig.assert_is("a", STARTING);
+
+        rig.lifecycle.installed([rig.jingles()]);
+
+        rig.until("a", RUNNING);
+        rig.until("b", RUNNING);
+        assert!(rig.may_load_the_ui());
+        rig.tell("a", "count").unwrap();
+        assert_eq!(rig.tell("a", "count"), Ok(json!(2)));
+        assert_eq!(rig.tell("b", "count"), Ok(json!(1)), "each has its own");
+
+        rig.follow(&[("b", JINGLES), ("c", JINGLES)]);
+
+        rig.until("c", RUNNING);
+        assert_eq!(rig.state("a"), None);
+        assert_eq!(rig.tell("a", "count"), Err(CommandError::Unavailable));
+        assert_eq!(rig.tell("b", "count"), Ok(json!(2)), "it ran on");
+    }
+
+    #[test]
+    fn a_module_that_is_not_there_is_not_available() {
+        let rig = Rig::new();
+        rig.follow(&[("a", "com.alice.gone"), ("b", "no module at all")]);
+
+        rig.lifecycle.installed([]);
+
+        rig.until("a", stopped("notInstalled"));
+        rig.until("b", stopped("notInstalled"));
+        rig.lifecycle.load_again("a");
+        rig.until("a", stopped("notInstalled"));
+    }
+
+    #[test]
+    fn a_crash_stops_one_instance_until_it_is_loaded_again() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a", "b"]);
+
+        rig.tell("a", "trap").unwrap_err();
+
+        rig.until("a", stopped("crashed"));
+        assert_eq!(rig.entry("a", NOTES), None, "others see nothing of it");
+        assert_eq!(rig.tell("b", "count"), Ok(json!(1)));
+        rig.follow(&[("b", JINGLES), ("a", JINGLES)]);
+        rig.assert_that_it_stays("a", stopped("crashed"));
+
+        rig.lifecycle.load_again("a");
+
+        rig.until("a", RUNNING);
+        assert_eq!(rig.tell("a", "count"), Ok(json!(1)));
+        assert_eq!(rig.tell("b", "count"), Ok(json!(2)), "it ran on");
+        assert!(rig.entry("a", NOTES).is_some());
+    }
+
+    #[test]
+    fn a_crashed_instance_is_still_stopped_when_its_module_is_on_again() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a", "b"]);
+        rig.tell("a", "trap").unwrap_err();
+        rig.until("a", stopped("crashed"));
+
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        rig.until("a", OFF);
+        rig.until("b", OFF);
+        rig.lifecycle.set_enabled(JINGLES, true).unwrap();
+
+        rig.until("b", RUNNING);
+        rig.assert_that_it_stays("a", stopped("crashed"));
+        rig.lifecycle.load_again("a");
+        rig.until("a", RUNNING);
+    }
+
+    #[test]
+    fn a_module_that_crashes_or_computes_for_ever_at_its_start_is_not_tried_again() {
+        for (logic, reason) in [(TRAPS_AT_START, "crashed"), (SPINS_AT_START, "hung")] {
+            let rig = Rig::new();
+            let logic = wat::parse_str(logic).unwrap();
+            rig.lifecycle
+                .installed([rig.package(PLAIN_MANIFEST, &logic)]);
+            rig.follow(&[("a", JINGLES)]);
+
+            rig.until("a", stopped(reason));
+
+            rig.assert_that_it_stays("a", stopped(reason));
+            rig.lifecycle.load_again("a");
+            rig.until("a", stopped(reason));
+        }
+    }
+
+    #[test]
+    fn a_start_that_waits_for_ever_ends() {
+        let folder = tempfile::tempdir().unwrap();
+        let rig = Rig::in_folder(folder, Duration::from_millis(300), true);
+        rig.lifecycle.installed([rig.jingles()]);
+        rig.follow(&[("a", JINGLES)]);
+        rig.until_at_gate();
+        rig.until("a", stopped("hung"));
+
+        rig.lifecycle.load_again("a");
+        rig.until_at_gate();
+        rig.gate.add_permits(1);
+
+        rig.until("a", RUNNING);
+    }
+
+    #[test]
+    fn only_the_package_that_was_installed_is_loaded() {
+        let rig = Rig::new();
+        let installed = rig.jingles();
+        let original = fs::read(&installed.path).unwrap();
+        rig.package(&window_manifest(""), b"other logic in the same file");
+        rig.lifecycle.installed([installed.clone()]);
+        rig.follow(&[("a", JINGLES)]);
+
+        rig.until("a", stopped("changed"));
+
+        assert!(!rig.may_load_the_ui());
+        assert_eq!(rig.tell("a", "count"), Err(CommandError::Unavailable));
+        rig.lifecycle.load_again("a");
+        rig.until("a", stopped("changed"));
+        fs::write(&installed.path, original).unwrap();
+        rig.lifecycle.load_again("a");
+        rig.until("a", RUNNING);
+    }
+
+    #[test]
+    fn a_package_that_cant_be_loaded_can_be_tried_again() {
+        let rig = Rig::new();
+        let installed = rig.jingles();
+        let original = fs::read(&installed.path).unwrap();
+        fs::remove_file(&installed.path).unwrap();
+        rig.lifecycle.installed([installed.clone()]);
+        rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
+        rig.until("a", stopped("failed"));
+        rig.until("b", stopped("failed"));
+
+        fs::write(&installed.path, original).unwrap();
+        rig.lifecycle.load_again("a");
+
+        rig.until("a", RUNNING);
+        rig.until("b", RUNNING);
+    }
+
+    #[test]
+    fn logic_that_is_no_module_fails() {
+        let rig = Rig::new();
+        rig.lifecycle
+            .installed([rig.package(PLAIN_MANIFEST, b"no wasm")]);
+        rig.follow(&[("a", JINGLES)]);
+
+        rig.until("a", stopped("failed"));
+
+        assert!(!rig.may_load_the_ui());
+    }
+
+    #[test]
+    fn a_module_that_is_off_doesnt_run_and_its_ui_is_refused() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        assert!(rig.lifecycle.is_shown("a"));
+
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+
+        rig.assert_is("a", OFF);
+        assert!(!rig.lifecycle.is_shown("a"));
+        assert!(!rig.may_load_the_ui());
+        assert_eq!(rig.tell("a", "count"), Err(CommandError::Unavailable));
+        assert_eq!(rig.entry("a", NOTES), None);
+
+        rig.lifecycle.set_enabled(JINGLES, true).unwrap();
+
+        rig.until("a", RUNNING);
+        assert!(rig.lifecycle.is_shown("a"));
+        assert!(rig.may_load_the_ui());
+    }
+
+    #[test]
+    fn a_hidden_module_runs_on() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        rig.tell("a", "count").unwrap();
+
+        rig.lifecycle.set_hidden(JINGLES, true).unwrap();
+
+        assert!(!rig.lifecycle.is_shown("a"));
+        rig.assert_is("a", RUNNING);
+        assert_eq!(rig.tell("a", "count"), Ok(json!(2)));
+        rig.lifecycle.set_hidden(JINGLES, false).unwrap();
+        assert!(rig.lifecycle.is_shown("a"));
+        assert_eq!(rig.tell("a", "count"), Ok(json!(3)));
+    }
+
+    #[test]
+    fn a_built_in_module_has_the_same_switches_and_keeps_its_place() {
+        let rig = Rig::new();
+        let impostor = rig.package(&manifest(DECK, "headless", ""), PEER_WASM);
+        rig.lifecycle.installed([impostor, rig.jingles()]);
+        rig.follow(&[("deck", DECK)]);
+        rig.until("deck", RUNNING);
+        let switch = |built_in, enabled, hidden| json!({"builtIn": built_in, "enabled": enabled, "hidden": hidden});
+        assert_eq!(
+            rig.switches(),
+            json!({DECK: switch(true, true, false), JINGLES: switch(false, true, false)})
+        );
+
+        rig.lifecycle.set_enabled(DECK, false).unwrap();
+        rig.lifecycle.set_hidden(JINGLES, true).unwrap();
+
+        rig.assert_is("deck", OFF);
+        assert!(!rig.lifecycle.is_enabled(DECK));
+        assert_eq!(
+            rig.switches(),
+            json!({DECK: switch(true, false, false), JINGLES: switch(false, true, true)})
+        );
+        assert_eq!(
+            rig.lifecycle.set_enabled("com.alice.gone", false),
+            Err(SwitchError::UnknownModule)
+        );
+    }
+
+    #[test]
+    fn the_switches_outlast_the_app() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        rig.lifecycle.set_hidden(DECK, true).unwrap();
+        let database = rig.folder.path().join("streamline.db");
+
+        let conn = streamline_db::open(&database).unwrap();
+
+        let off = Switch {
+            enabled: false,
+            hidden: false,
+        };
+        let hidden = Switch {
+            enabled: true,
+            hidden: true,
+        };
+        assert_eq!(
+            switches::load(&conn).unwrap(),
+            HashMap::from([(JINGLES.to_owned(), off), (DECK.to_owned(), hidden)])
+        );
+        assert!(!rig.lifecycle.is_enabled(JINGLES));
+    }
+
+    #[test]
+    fn a_headless_module_runs_without_a_window_for_as_long_as_it_is_on() {
+        const LOGGER: &str = "com.alice.logger";
+        let rig = Rig::new();
+        let logger = rig.package(&manifest(LOGGER, "headless", ""), PEER_WASM);
+
+        rig.lifecycle.installed([logger]);
+
+        rig.until(LOGGER, RUNNING);
+        rig.tell(LOGGER, "trap").unwrap_err();
+        rig.until(LOGGER, stopped("crashed"));
+        rig.lifecycle.load_again(LOGGER);
+        rig.until(LOGGER, RUNNING);
+        rig.lifecycle.set_enabled(LOGGER, false).unwrap();
+        assert_eq!(rig.state(LOGGER), None);
+        assert_eq!(rig.tell(LOGGER, "count"), Err(CommandError::Unavailable));
+    }
+
+    #[test]
+    fn the_windows_of_a_singleton_show_one_instance() {
+        let rig = Rig::new();
+        let singleton = window_manifest("singleton = true");
+        rig.lifecycle
+            .installed([rig.package(&singleton, PEER_WASM)]);
+        rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
+        rig.until("a", RUNNING);
+        rig.until("b", RUNNING);
+        rig.follow(&[("b", JINGLES)]);
+        assert_eq!(rig.tell(JINGLES, "count"), Ok(json!(1)));
+        rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
+
+        rig.tell(JINGLES, "trap").unwrap_err();
+
+        rig.until("a", stopped("crashed"));
+        rig.until("b", stopped("crashed"));
+        rig.lifecycle.load_again("b");
+        rig.until("a", RUNNING);
+        rig.until("b", RUNNING);
+    }
+
+    #[test]
+    fn another_package_of_a_module_takes_the_place_of_the_one_that_ran() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        rig.tell("a", "count").unwrap();
+
+        let update = window_manifest("").replace("1.0.0\"\nauthor", "1.1.0\"\nauthor");
+        rig.lifecycle.installed([rig.package(&update, PEER_WASM)]);
+
+        rig.until("a", RUNNING);
+        assert_eq!(rig.tell("a", "count"), Ok(json!(1)));
+    }
+
+    #[test]
+    fn nothing_waits_for_a_module_that_waits_itself() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        let stuck = rig.modules.send("a", "a", NOTES, "wait", &Value::Null);
+        rig.until_at_gate();
+
+        let before = Instant::now();
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        assert!(before.elapsed() < SOON, "{:?}", before.elapsed());
+
+        let answer = rig.tasks.block_on(async { timeout(WAIT, stuck).await });
+        assert_eq!(answer.unwrap(), Err(CommandError::Unavailable));
+        rig.assert_is("a", OFF);
+    }
+
+    #[test]
+    fn the_app_quits_while_a_module_computes_or_starts() {
+        let rig = Rig::new();
+        let logic = wat::parse_str(SPINS_AT_START).unwrap();
+        rig.lifecycle
+            .installed([rig.package(PLAIN_MANIFEST, &logic)]);
+        rig.follow(&[("a", JINGLES)]);
+        let deadline = Instant::now() + WAIT;
+        while !rig.may_load_the_ui() {
+            assert!(Instant::now() < deadline, "it isn't loaded");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let before = Instant::now();
+        rig.lifecycle.shutdown();
+        assert!(before.elapsed() < SOON, "{:?}", before.elapsed());
+
+        rig.follow(&[("b", JINGLES)]);
+        rig.assert_is("a", STARTING);
+        assert_eq!(rig.state("b"), None, "nothing starts any more");
+    }
+
+    #[test]
+    fn a_crash_that_nothing_is_known_of_stops_the_instance() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+
+        rig.lifecycle.crash("a");
+
+        rig.until("a", stopped("crashed"));
+        rig.assert_that_it_stays("a", stopped("crashed"));
+    }
+}

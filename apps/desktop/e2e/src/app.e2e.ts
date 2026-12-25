@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { appEnvironment, startApp, type RunningApp } from './app.ts';
+import { appEnvironment, appPath, startApp, twoFreePorts, type RunningApp } from './app.ts';
 import { waitUntil } from './wait.ts';
 
 interface StoreEntry {
@@ -81,6 +86,72 @@ describe('the real app', () => {
 
 		assert.equal(await app.ui.title(), 'typed by the driver');
 	});
+});
+
+// Only WebKit says in the output of tauri-driver that a port was taken.
+describe('a taken port', { skip: process.platform !== 'linux' }, () => {
+	it(
+		'of the native driver does not keep the app from starting',
+		{ timeout: 120_000 },
+		async (testContext) => {
+			// The native driver of another suite: it has a status too, so tauri-driver looks ready.
+			const requests: string[] = [];
+			const otherDriver = createServer((request, response) => {
+				requests.push(`${request.method} ${request.url}`);
+				if (request.url === '/status') response.end('{"value":{"ready":true}}');
+				else request.socket.destroy();
+			});
+			await new Promise<void>((resolve) => otherDriver.listen(0, '127.0.0.1', resolve));
+			testContext.after(() => otherDriver.close());
+			const takenPort = (otherDriver.address() as AddressInfo).port;
+			let picks = 0;
+
+			const app = await startApp({
+				pickPorts: async () => {
+					const [port, freePort] = await twoFreePorts();
+					return [port, picks++ === 0 ? takenPort : freePort];
+				}
+			});
+			testContext.after(() => app.stop());
+
+			assert.equal(picks, 2);
+			assert.ok(!requests.includes('POST /session'), requests.join(', '));
+		}
+	);
+
+	it(
+		"of the app's inspector does not keep the app from starting",
+		{ timeout: 120_000 },
+		async (testContext) => {
+			const folder = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
+			testContext.after(() => rm(folder, { recursive: true, force: true }));
+			// The first time, something else listens on the inspector's port before the app does.
+			const application = path.join(folder, 'app.sh');
+			await writeFile(
+				application,
+				`#!/bin/sh
+if mkdir '${folder}/taken' 2>/dev/null; then
+	'${process.execPath}' -e "require('node:net').createServer().listen(\${WEBKIT_INSPECTOR_SERVER##*:}, '127.0.0.1', () => require('node:fs').writeFileSync('${folder}/listening', ''))" &
+	while [ ! -e '${folder}/listening' ]; do sleep 0.05; done
+fi
+exec '${appPath}' "$@"
+`,
+				{ mode: 0o755 }
+			);
+			let picks = 0;
+
+			const app = await startApp({
+				application,
+				pickPorts: () => {
+					picks++;
+					return twoFreePorts();
+				}
+			});
+			testContext.after(() => app.stop());
+
+			assert.equal(picks, 2);
+		}
+	);
 });
 
 describe('the environment of the app', () => {

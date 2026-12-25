@@ -11,7 +11,7 @@ import { Session } from './webdriver.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '../../../..');
 const targetDir = process.env.CARGO_TARGET_DIR ?? path.join(repoRoot, 'target');
-const appPath = path.join(
+export const appPath = path.join(
 	targetDir,
 	'debug',
 	`streamline${process.platform === 'win32' ? '.exe' : ''}`
@@ -29,6 +29,10 @@ export interface StartOptions {
 	 * removes, unless it is called with `keepData`.
 	 */
 	dataDir?: string;
+	/** Picks the ports of `tauri-driver` and of its native driver. A test passes one that hands out a taken port. */
+	pickPorts?: () => Promise<number[]>;
+	/** The program the driver starts in place of the app. A test passes one that takes a port of the app. */
+	application?: string;
 }
 
 export interface RunningApp {
@@ -50,7 +54,7 @@ const listenOnFreePort = (): Promise<Server> =>
 	});
 
 /** Two free ports. Both are held until both are known, so they are never the same one. */
-const twoFreePorts = async (): Promise<number[]> => {
+export const twoFreePorts = async (): Promise<number[]> => {
 	const servers = [await listenOnFreePort(), await listenOnFreePort()];
 	const ports = servers.map((server) => (server.address() as AddressInfo).port);
 	await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
@@ -75,13 +79,33 @@ export const appEnvironment = (
 interface Driver {
 	url: string;
 	output: () => string;
+	/** Rejects when `tauri-driver` exits, or when its output says that a port was taken. */
+	failed: Promise<never>;
 	stop: () => Promise<void>;
 }
 
-const DRIVER_START_ATTEMPTS = 3;
-const DRIVER_SETTLE_MS = 300;
+const START_ATTEMPTS = 3;
+const SETTLE_MS = 300;
+/**
+ * What WebKit says, on Linux, when two runs got the same port:
+ * - WebKitWebDriver did not get its port. It exits, and `tauri-driver` runs on, forwarding to
+ *   whoever has the port.
+ * - The app did not get the port of its inspector, which WebKitWebDriver picks and lets go of
+ *   before the app listens on it. The app's session then goes to whoever has the port.
+ * - The driver of another app got into this one, which takes the session away from its own driver.
+ */
+const PORT_TAKEN_LINES = [
+	'Unable to listen for HTTP server',
+	'Failed to start remote inspector server',
+	'WebKitWebContext already has an active automation session'
+];
 
-class DriverExitedError extends Error {}
+class TakenPortError extends Error {}
+
+const startError = (err: unknown, driverOutput: string): Error => {
+	const message = `${err instanceof Error ? err.message : err}\ntauri-driver said:\n${driverOutput}`;
+	return new (err instanceof TakenPortError ? TakenPortError : Error)(message, { cause: err });
+};
 
 const liveDrivers = new Set<ChildProcess>();
 
@@ -110,8 +134,11 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
  * it. Every stop kills the whole group, also when the driver itself has exited: tauri-driver exits
  * without a word when its port is taken, and leaves the native driver running.
  */
-const spawnDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
-	const [port, nativePort] = await twoFreePorts();
+const spawnDriver = async (
+	environment: NodeJS.ProcessEnv,
+	pickPorts: () => Promise<number[]>
+): Promise<Driver> => {
+	const [port, nativePort] = await pickPorts();
 	const driverProcess = spawn(
 		'tauri-driver',
 		['--port', String(port), '--native-port', String(nativePort)],
@@ -141,10 +168,13 @@ const spawnDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
 			)
 		);
 		driverProcess.once('exit', (code, signal) =>
-			reject(
-				new DriverExitedError(`tauri-driver exited with ${code ?? signal} before it was ready`)
-			)
+			reject(new TakenPortError(`tauri-driver exited with ${code ?? signal} before it was ready`))
 		);
+		driverProcess.stderr.on('data', () => {
+			if (PORT_TAKEN_LINES.some((line) => output.includes(line))) {
+				reject(new TakenPortError('a port was taken'));
+			}
+		});
 	});
 	const stop = async () => {
 		killGroup(driverProcess);
@@ -152,32 +182,68 @@ const spawnDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
 		liveDrivers.delete(driverProcess);
 	};
 	const url = `http://127.0.0.1:${port}`;
-	// Another run's driver may have taken the port since twoFreePorts found it free. Then ours exits
+	// Another run may have taken a port since twoFreePorts found it free. Then ours exits, or says so,
 	// within a few milliseconds, but the status of the other one is already answering. So ours has to
-	// outlive the first answer by DRIVER_SETTLE_MS.
+	// outlive the first answer by SETTLE_MS.
 	const ready = waitUntil('tauri-driver', async () => {
+		// A stopped driver ends the polls, which would keep the test file running.
+		if (!liveDrivers.has(driverProcess)) return true;
 		const response = await fetch(`${url}/status`, { signal: AbortSignal.timeout(2000) });
 		return response.ok && !hasExited;
 	});
 	try {
 		await Promise.race([ready, failed]);
-		await Promise.race([sleep(DRIVER_SETTLE_MS), failed]);
+		await Promise.race([sleep(SETTLE_MS), failed]);
 	} catch (err) {
 		await stop();
-		const message = `${err instanceof Error ? err.message : err}\ntauri-driver said:\n${output}`;
-		throw new (err instanceof DriverExitedError ? DriverExitedError : Error)(message, {
-			cause: err
-		});
+		throw startError(err, output);
 	}
-	return { url, output: () => output, stop };
+	return { url, output: () => output, failed, stop };
 };
 
-const startDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
+interface Started {
+	driver: Driver;
+	ui: Session;
+	inspect: DevInspect;
+}
+
+interface StartParts {
+	environment: NodeJS.ProcessEnv;
+	pickPorts: () => Promise<number[]>;
+	application: string;
+	dataDir: string;
+}
+
+const startOnce = async ({
+	environment,
+	pickPorts,
+	application,
+	dataDir
+}: StartParts): Promise<Started> => {
+	await rm(path.join(dataDir, DISCOVERY_FILE), { force: true });
+	const driver = await spawnDriver(environment, pickPorts);
+	let inspect: DevInspect | undefined;
+	try {
+		const ui = await Promise.race([Session.create(driver.url, application), driver.failed]);
+		inspect = await DevInspect.connect(dataDir);
+		// The driver of another app with the same inspector port gets into this one within this time.
+		await Promise.race([sleep(SETTLE_MS), driver.failed]);
+		return { driver, ui, inspect };
+	} catch (err) {
+		inspect?.close();
+		// The session is not closed first: with a taken port it can be the one of another app.
+		await driver.stop();
+		throw startError(err, driver.output());
+	}
+};
+
+/** When a port was taken, all of it starts again, on other ports. */
+const startOnFreePorts = async (parts: StartParts): Promise<Started> => {
 	for (let attempt = 1; ; attempt++) {
 		try {
-			return await spawnDriver(environment);
+			return await startOnce(parts);
 		} catch (err) {
-			if (!(err instanceof DriverExitedError) || attempt === DRIVER_START_ATTEMPTS) throw err;
+			if (!(err instanceof TakenPortError) || attempt === START_ATTEMPTS) throw err;
 		}
 	}
 };
@@ -189,7 +255,9 @@ const startDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
  */
 export const startApp = async ({
 	environment,
-	dataDir: givenDataDir
+	dataDir: givenDataDir,
+	pickPorts = twoFreePorts,
+	application = appPath
 }: StartOptions = {}): Promise<RunningApp> => {
 	if (!existsSync(appPath)) {
 		throw new Error(
@@ -197,28 +265,27 @@ export const startApp = async ({
 		);
 	}
 	const dataDir = givenDataDir ?? (await mkdtemp(path.join(tmpdir(), 'streamline-e2e-')));
-	let driver: Driver | undefined;
-	let ui: Session | undefined;
-	let inspect: DevInspect | undefined;
+	let started: Started | undefined;
 	const stop = async ({ keepData = false }: { keepData?: boolean } = {}) => {
-		inspect?.close();
-		await ui?.close().catch(() => {});
-		await driver?.stop();
+		started?.inspect.close();
+		await started?.ui.close().catch(() => {});
+		await started?.driver.stop();
 		if (givenDataDir === undefined && !keepData) {
 			await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
 		}
 	};
 	try {
-		await rm(path.join(dataDir, DISCOVERY_FILE), { force: true });
-		driver = await startDriver(appEnvironment(dataDir, environment));
-		ui = await Session.create(driver.url, appPath);
-		inspect = await DevInspect.connect(dataDir);
+		started = await startOnFreePorts({
+			environment: appEnvironment(dataDir, environment),
+			pickPorts,
+			application,
+			dataDir
+		});
 	} catch (err) {
-		const driverOutput = driver ? `\ntauri-driver said:\n${driver.output()}` : '';
 		await stop();
-		throw new Error(`the app did not start: ${err}${driverOutput}`, { cause: err });
+		throw new Error(`the app did not start: ${err}`, { cause: err });
 	}
-	return { ui, inspect, dataDir, stop };
+	return { ui: started.ui, inspect: started.inspect, dataDir, stop };
 };
 
 export interface SecondLaunch {

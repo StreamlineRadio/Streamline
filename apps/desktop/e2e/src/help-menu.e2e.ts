@@ -54,6 +54,7 @@ describe('the Help menu of the real app', () => {
 	before(
 		async () => {
 			delete process.env.WEBKIT_DISABLE_DMABUF_RENDERER;
+			delete process.env.JSC_watchdog;
 			openerDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-opener-'));
 			openedFile = path.join(openerDir, 'opened.txt');
 			failFile = path.join(openerDir, 'fail');
@@ -154,12 +155,14 @@ describe('the Help menu of the real app', () => {
 				const written = await readFile(environmentFile, 'utf8').catch(() => '');
 				return written.includes('PATH=') && written.split('\n');
 			});
+			const own = [
+				'WEBKIT_DISABLE_DMABUF_RENDERER',
+				'STREAMLINE_DMABUF_OFF',
+				'JSC_watchdog',
+				'STREAMLINE_SCRIPT_LIMIT'
+			];
 			assert.ok(
-				!environment.some(
-					(line) =>
-						line.startsWith('WEBKIT_DISABLE_DMABUF_RENDERER') ||
-						line.startsWith('STREAMLINE_DMABUF_OFF')
-				),
+				!environment.some((line) => own.includes(line.split('=')[0])),
 				environment.join('\n')
 			);
 		}

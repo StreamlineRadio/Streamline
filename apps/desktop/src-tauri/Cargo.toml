@@ -20,6 +20,7 @@ streamline-core = { path = "../../../crates/core" }
 streamline-library = { path = "../../../crates/library" }
 streamline-media = { path = "../../../crates/media" }
 streamline-plugin-host = { path = "../../../crates/plugin-host" }
+memory-stats = { version = "1", features = ["always_use_statm"] }
 os_info = "3"
 rfd = { version = "0.18", default-features = false, features = ["common-controls-v6", "gtk3"] }
 same-file = "1"

@@ -73,6 +73,8 @@
 	"module_untested": "This module was never tested with this version of Streamline, and it can't be loaded.",
 	"module_crashed": "This module crashed and has stopped.",
 	"module_hung": "This module stopped responding, so it was stopped.",
+	"module_flooded": "This module asked for more than Streamline can handle, so it was stopped.",
+	"module_suspected": "One of your modules made Streamline hang or used too much memory. It isn't clear which one, so this one was stopped too.",
 	"module_changed": "The file of this module isn't the one that was installed, so the module wasn't started.",
 	"module_not_installed": "This module isn't installed.",
 	"module_load_again": "Load again",

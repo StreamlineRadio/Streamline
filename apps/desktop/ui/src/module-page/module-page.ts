@@ -1,6 +1,6 @@
 import { captureAppKeys } from '../lib/key-capture';
 import { refuseOtherDrags } from '../lib/other-drags';
-import type { PageMessage } from './page-message';
+import { ARE_YOU_THERE, type PageMessage } from './page-message';
 
 export interface ModulePage {
 	/** What the page is for. The page of an error is for no module. */
@@ -32,6 +32,15 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	captureAppKeys();
 	refuseFileDrags();
 	refuseOtherDrags();
+	window.addEventListener(
+		'message',
+		(event) => {
+			if (event.source !== host || event.data !== ARE_YOU_THERE) return;
+			event.stopImmediatePropagation();
+			tell('here');
+		},
+		{ capture: true }
+	);
 	window.addEventListener('focus', () => tell('used'));
 	window.addEventListener('pointerdown', () => tell('used'), { capture: true });
 	tell('opened');

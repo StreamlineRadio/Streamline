@@ -58,6 +58,7 @@ describe('main', () => {
 		expect((await screen.findByTitle<HTMLIFrameElement>('com.alice.jingles')).src).toBe(
 			'streamline-module://localhost/com.alice.jingles/'
 		);
+		expect(window.modulePageStates()).toEqual({ 'jingles-1': 'alive' });
 		expect(screen.queryByRole('menubar')).not.toBeInTheDocument();
 		expect(document.querySelector('[data-resize-edge]')).toBeNull();
 	});

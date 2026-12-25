@@ -15,6 +15,7 @@ interface HostileWindow extends Window {
 
 const outcomes: Record<string, string> = {};
 const WAIT_MS = 700;
+const LONGEST_WAIT_MS = 10_000;
 const self = window as HostileWindow;
 
 const nameOf = (err: unknown) => (err instanceof Error ? err.name : String(err));
@@ -64,7 +65,9 @@ async function reachTauri() {
 		return typeof (parent as HostileWindow).__TAURI_INTERNALS__;
 	});
 	await attempt('a command by message', () => {
-		self.webkit?.messageHandlers?.ipc?.postMessage(JSON.stringify(CHANGE_A_SETTING));
+		const ipc = self.webkit?.messageHandlers?.ipc;
+		if (!ipc) return 'nothing takes it';
+		ipc.postMessage(JSON.stringify(CHANGE_A_SETTING));
 		return 'sent';
 	});
 	for (const address of ['ipc://localhost', 'http://ipc.localhost']) {
@@ -85,9 +88,16 @@ async function reachTheApp() {
 	await attempt('the top document', () => top!.document.title);
 	await attempt('the element of the frame', () => window.frameElement);
 	await attempt('the address of the app', () => parent.location.href);
-	await attempt('the frame of another module', () => {
-		const others = Array.from({ length: parent.length }, (_, index) => parent[index]);
-		return others.filter((other) => other !== window)[0].document.title;
+	await attempt('the frame of another module', async () => {
+		const others = () =>
+			Array.from({ length: parent.length }, (_, index) => parent[index]).filter(
+				(other) => other !== window
+			);
+		// The app opens the frames one at a time, and this one can be the first.
+		for (let waited = 0; others().length === 0 && waited < LONGEST_WAIT_MS; waited += WAIT_MS) {
+			await new Promise((resolve) => setTimeout(resolve, WAIT_MS));
+		}
+		return others()[0].document.title;
 	});
 	await attempt('a page of the app by fetch', () => fetch('tauri://localhost/index.html'));
 	await attempt('media by fetch', () => fetch('streamline-media://localhost/art/1/600'));

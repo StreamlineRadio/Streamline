@@ -6,6 +6,7 @@
 	"permissions": [
 		"allow-module-rpc",
 		"allow-module-load-again",
+		"allow-module-opening",
 		"allow-store-ack",
 		"allow-store-subscribe"
 	]

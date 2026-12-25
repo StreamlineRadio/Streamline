@@ -175,6 +175,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::BTreeMap;
     use std::path::Path;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -195,6 +196,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::decks::tests::Rig;
+    use crate::page_watch::OpeningWindows;
     use crate::ui_messages::{self, MESSAGE_FILES};
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -250,6 +252,7 @@ pub(crate) mod tests {
             let app = mock_builder()
                 .manage(modules)
                 .manage(Arc::new(switches))
+                .manage(OpeningWindows::default())
                 .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
                 .build(mock_context(tauri::test::noop_assets()))
                 .expect("mock app builds");
@@ -465,6 +468,34 @@ pub(crate) mod tests {
         assert_eq!(to_close(), ["module-not-in-the-layout"]);
         fixture.set_enabled(DECK_MODULE_ID, false);
         assert_eq!(to_close(), ["module-deck-a", "module-not-in-the-layout"]);
+    }
+
+    #[test]
+    fn a_page_only_tells_which_of_its_own_windows_opens() {
+        let fixture = Fixture::new();
+        let pop_out = open(&fixture.app, "module-deck-a");
+        let opens = |window, id| invoke(window, "module_opening", json!({"windowId": id}));
+        let turns = || BTreeMap::from_iter(fixture.app.state::<OpeningWindows>().take());
+        let are = |main: &[&str], pop_out: &[&str]| {
+            [("main", main), ("module-deck-a", pop_out)]
+                .map(|(label, ids)| {
+                    (
+                        label.to_owned(),
+                        ids.iter().map(|id| id.to_string()).collect(),
+                    )
+                })
+                .into()
+        };
+
+        assert_eq!(opens(&fixture.window, Some("jingles-1")), Value::Null);
+        assert_eq!(opens(&fixture.window, Some("jingles-2")), Value::Null);
+        assert_eq!(opens(&pop_out, Some("deck-a")), Value::Null);
+        assert_eq!(turns(), are(&["jingles-1", "jingles-2"], &["deck-a"]));
+        assert_eq!(turns(), are(&["jingles-2"], &["deck-a"]), "they go on");
+
+        opens(&pop_out, None);
+        assert_eq!(turns(), are(&["jingles-2"], &["deck-a"]), "it just ended");
+        assert_eq!(turns(), are(&["jingles-2"], &[]));
     }
 
     #[test]

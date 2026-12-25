@@ -60,6 +60,7 @@
 		"allow-module-set-enabled",
 		"allow-module-set-hidden",
 		"allow-module-load-again",
+		"allow-module-opening",
 		"allow-open-url",
 		"allow-open-help-link",
 		"allow-reveal-path",

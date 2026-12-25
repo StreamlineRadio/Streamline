@@ -25,6 +25,8 @@
 	const stoppedMessages: Record<Exclude<StopReason, 'notInstalled'>, () => string> = {
 		crashed: m.module_crashed,
 		hung: m.module_hung,
+		flooded: m.module_flooded,
+		suspected: m.module_suspected,
 		changed: m.module_changed,
 		failed: m.module_load_failed,
 		untested: m.module_untested
@@ -59,14 +61,20 @@
 		</div>
 	</div>
 {:else if moduleState?.status === 'stopped'}
-	<div class="absolute inset-0 flex overflow-auto p-4">
-		<div class="m-auto flex flex-col items-center gap-3 text-center text-sm">
-			<p role="status" class="text-primary-300">
+	<div class="absolute inset-0 flex px-4 py-3">
+		<div class="m-auto flex max-h-full flex-col items-center gap-3 text-center text-sm">
+			<!-- In the tab order so that the arrows can scroll it when the window is small. -->
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<p
+				role="status"
+				tabindex="0"
+				class="min-h-0 overflow-y-auto text-primary-300 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none focus-visible:ring-inset [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded [&::-webkit-scrollbar-thumb]:bg-primary-600"
+			>
 				{stoppedMessages[moduleState.stopReason ?? 'failed']()}
 			</p>
 			<button
 				type="button"
-				class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
+				class="shrink-0 rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
 				onclick={loadAgain}
 			>
 				{m.module_load_again()}
@@ -74,5 +82,5 @@
 		</div>
 	</div>
 {:else}
-	<ModuleFrame {moduleId} {resizable} run={moduleState?.run ?? null} />
+	<ModuleFrame {windowId} {moduleId} {resizable} run={moduleState?.run ?? null} />
 {/if}

@@ -272,6 +272,11 @@ export const commands = {
 	 */
 	moduleLoadAgain: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_load_again", { windowId }, options),
 	/**
+	 * The page tells which of its windows opens the page of its module, before it does, and `None` when
+	 * the last one has loaded. A page that hangs in between can't tell it any more (page_watch.rs).
+	 */
+	moduleOpening: (windowId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_opening", { windowId }, options),
+	/**
 	 * Stores the password of a saved encoder, which goes to `server` and to no other one. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
 	 * store again. On `keychainLocked` the password is in memory only, like after
@@ -1215,8 +1220,12 @@ export type SettingsError =
 { kind: "invalid"; message: string } | { kind: "readOnly"; message: string } | { kind: "db"; message: string };
 
 export type StopReason = "crashed" | 
-/**  It took too long or computed too much, or its start never ended. */
+/**  It took too long or computed too much, its start never ended, or its page did not answer. */
 "hung" | 
+/**  Its page asked for more than the app can take. */
+"flooded" | 
+/**  One of the pages in a window did one of the above, and nothing tells which. */
+"suspected" | 
 /**  The package is not the one that was installed. */
 "changed" | 
 /**  The package is gone or damaged, or this version of the app can't run it. */

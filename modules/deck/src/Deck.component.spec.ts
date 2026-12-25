@@ -47,6 +47,7 @@ const remaining = () => screen.getByTestId('deck-remaining');
 describe('Deck', () => {
 	afterEach(() => {
 		vi.useRealTimers();
+		vi.restoreAllMocks();
 	});
 
 	it('asks for a song while it is empty, and has nothing to play, stop, eject, fade or seek', () => {
@@ -143,8 +144,28 @@ describe('Deck', () => {
 		expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
 	});
 
+	it('cancels the first load with Eject, and has nothing to stop', async () => {
+		const { oneject } = renderDeck({ ...empty, loadingFile: 'slow.mp3' });
+		const eject = screen.getByRole('button', { name: 'Eject' });
+		expect(eject).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Stop' })).toBeDisabled();
+
+		await fireEvent.click(eject);
+
+		expect(oneject).toHaveBeenCalledOnce();
+	});
+
 	describe('a control that turns off while it has the focus', () => {
 		const playing = { ...loaded, isPlaying: true };
+
+		it('leaves the focus in the deck: Eject of a load it cancels', async () => {
+			const { container, rerender } = renderDeck({ ...empty, loadingFile: 'slow.mp3' });
+			screen.getByRole('button', { name: 'Eject' }).focus();
+
+			await rerender({ deck: empty });
+
+			expect(container.firstElementChild).toHaveFocus();
+		});
 
 		it.each(['Play', 'Stop', 'Eject'])(
 			'leaves the focus in the deck: %s of a deck that is emptied',
@@ -1189,6 +1210,21 @@ describe('Deck', () => {
 			}
 
 			expect(nextLine()).toHaveTextContent('Loading next: next.mp3');
+		});
+
+		it('says it in place of the artist in a deck too narrow for one more line', async () => {
+			vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(126);
+			const { rerender } = renderLoading({ ...playing, loadingFile: 'next.mp3' });
+			const artist = screen.getByTestId('deck-artist');
+			expect(artist).toHaveTextContent('The Artist');
+
+			await pass(500);
+			expect(artist.textContent?.trim()).toBe('Loading next: next.mp3');
+			expect(artist).toContainElement(screen.getByTestId('deck-spinner'));
+			expect(nextLine().textContent).toBe('\u00a0');
+
+			await rerender({ deck: playing });
+			expect(artist.textContent?.trim()).toBe('The Artist');
 		});
 
 		it('keeps its line while nothing loads, so the deck keeps its height when it comes and goes', () => {

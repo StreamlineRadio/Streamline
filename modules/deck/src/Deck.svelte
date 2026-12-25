@@ -60,6 +60,8 @@
 	 * also once its seeks have landed, so a deck that plays on for longer has landed them.
 	 */
 	const SEEK_DURING_LOAD_TAKES = 0.5;
+	/** How long the deck shows where a seek was asked to go, once no seek or load runs any more. */
+	const SEEK_SHOWN_AFTER_READY_MS = 500;
 	const FADE_TICK_MS = 50;
 	/** How long after the end of a fade the deck may keep playing before it is shown playing on. */
 	const FADE_GRACE_MS = 1000;
@@ -83,6 +85,7 @@
 	let lastThereAt = 0;
 	/** The `loadId` of the song the seek was asked in: a load that takes its place drops the seek. */
 	let seekLoadId: number | null = null;
+	let root = $state<HTMLElement>();
 	let volumeTrackHeight = $state(0);
 	/** When the fade-out that was asked for ends, as `Date.now()`. `null` while none runs. */
 	let fadeEndsAt = $state<number | null>(null);
@@ -97,6 +100,7 @@
 	const loadingFile = $derived(deck?.loadingFile ?? null);
 	const position = $derived(dragPosition ?? askedPosition ?? deck?.position ?? 0);
 	const duration = $derived(deck?.duration ?? 0);
+	const isReady = $derived(deck?.isReady === true);
 	const isPlaying = $derived(deck?.isPlaying === true);
 	const isFading = $derived(fadeEndsAt !== null);
 	/** While the song fades out, the time left is the time left of the fade. */
@@ -160,6 +164,18 @@
 		if (deck.isReady || (isLoading && secondsAway >= SEEK_DURING_LOAD_TAKES)) {
 			askedPosition = null;
 		}
+	});
+
+	$effect(() => {
+		if (askedPosition === null || !isReady) return;
+		const timer = setTimeout(() => (askedPosition = null), SEEK_SHOWN_AFTER_READY_MS);
+		return () => clearTimeout(timer);
+	});
+
+	// A control that turns off loses the focus, and the window of the deck with it.
+	$effect(() => {
+		void [song, duration, isPlaying, isFading];
+		if (root?.querySelector(':disabled:focus')) root.focus({ preventScroll: true });
 	});
 
 	$effect(() => {
@@ -251,7 +267,9 @@
 	</div>
 {:else}
 	<div
-		class="relative flex h-full min-h-0 w-full min-w-0 overflow-hidden bg-primary-950 text-primary-100 select-none"
+		bind:this={root}
+		tabindex="-1"
+		class="relative flex h-full min-h-0 w-full min-w-0 overflow-hidden bg-primary-950 text-primary-100 select-none focus:outline-none"
 	>
 		<div
 			class={[

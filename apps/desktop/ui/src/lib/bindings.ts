@@ -995,6 +995,10 @@ export type ModuleState_Deserialize = {
 	status: ModuleStatus,
 	/**  Only of one that is stopped. */
 	stopReason?: StopReason | null,
+	/**  The interface that `interfaceClash` or `interfaceMissing` is about. */
+	interface?: string | null,
+	/**  The module that was first, for `interfaceClash`. */
+	otherModule?: string | null,
 	/**
 	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
 	 *  opened for an earlier run is not for this one.
@@ -1010,6 +1014,10 @@ export type ModuleState_Serialize = {
 	status: ModuleStatus,
 	/**  Only of one that is stopped. */
 	stopReason: StopReason | null,
+	/**  The interface that `interfaceClash` or `interfaceMissing` is about. */
+	interface: string | null,
+	/**  The module that was first, for `interfaceClash`. */
+	otherModule: string | null,
 	/**
 	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
 	 *  opened for an earlier run is not for this one.
@@ -1020,7 +1028,10 @@ export type ModuleState_Serialize = {
 export type ModuleStatus = 
 /**  It is being loaded, or its start runs. */
 "starting" | "running" | 
-/**  It stays that way until the user loads it again. */
+/**
+ *  It stays that way until the user loads it again, or until nothing is in the way any more for
+ *  one that waits for others.
+ */
 "stopped" | 
 /**  The user turned the module off. */
 "off";
@@ -1220,7 +1231,11 @@ export type StopReason = "crashed" |
 /**  The package is not the one that was installed. */
 "changed" | 
 /**  The package is gone or damaged, or this version of the app can't run it. */
-"failed" | "notInstalled";
+"failed" | "notInstalled" | 
+/**  A module that was installed before it has another idea of an interface that both have. */
+"interfaceClash" | 
+/**  No module that is on has an interface that it requires. */
+"interfaceMissing";
 
 export type StoreEntry = {
 	instance: string,

@@ -1,0 +1,48 @@
+package com-alice:playlist@1.0.0;
+
+interface types {
+	record song {
+		title: string,
+		played-by: option<string>,
+		seconds: f64,
+	}
+}
+
+/// A list of songs that others can add to.
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+	use types.{song};
+
+	/// Adds a song at the end, and says how many there are then.
+	add-song: func(song: song) -> result<u32, call-error>;
+	/// Takes all songs away.
+	clear: func() -> result<_, call-error>;
+}
+
+/// The same functions, with the instance to call as their first parameter.
+interface client {
+	use streamline:host/types@1.0.0.{call-error};
+	use types.{song};
+
+	add-song: func(instance: string, song: song) -> result<u32, call-error>;
+	clear: func(instance: string) -> result<_, call-error>;
+}
+
+/// What it shows, and what it sends.
+interface state {
+	use types.{song};
+
+	record fields {
+		songs: list<song>,
+		is-locked: bool,
+	}
+
+	record live-fields {
+		position: f64,
+	}
+
+	variant events {
+		song-added(song),
+		cleared,
+	}
+}

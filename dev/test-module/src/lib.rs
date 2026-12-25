@@ -1,5 +1,5 @@
-//! The logic of three modules, for tests that need a real one. Their sources are in `guest/`,
-//! `peer/` and `remote/`, and the build script compiles those, so no binary is committed.
+//! The logic of five modules, for tests that need a real one. Their sources are in the folders next to
+//! this one, and the build script compiles those, so no binary is committed.
 
 /// A WASM component that exports [`COMMANDS`] and imports [`GATE`].
 pub const WASM: &[u8] = include_bytes!(env!("TEST_MODULE_WASM"));
@@ -21,3 +21,20 @@ pub const PEER_GATE: &str = "test:peer/gate@1.0.0";
 /// A WASM component that reads and controls decks. It implements `test:remote@1`, calls
 /// `streamline:deck@1`, and imports only the host API. `remote/wit` says what its commands do.
 pub const REMOTE_WASM: &[u8] = include_bytes!(env!("TEST_REMOTE_WASM"));
+
+/// A WASM component that brings an interface of its own, `com.alice:playlist@1`, which
+/// [`PLAYLIST_WIT`] describes. It also has [`RAW_WIT`], and imports only the host API.
+pub const PLAYLIST_WASM: &[u8] = include_bytes!(env!("TEST_PLAYLIST_WASM"));
+
+/// What a package with that component has in `interfaces/`.
+pub const PLAYLIST_WIT: &str = include_str!("../playlist/wit/playlist.wit");
+
+/// The same for `com.alice:raw@1`, with which the tests have it show and send anything.
+pub const RAW_WIT: &str = include_str!("../playlist/wit/raw.wit");
+
+/// A WASM component of another maker that reads and controls every `com.alice:playlist@1`. It brings
+/// `com.bob:wall@1`, which [`WALL_WIT`] describes, and imports only the host API.
+pub const WALL_WASM: &[u8] = include_bytes!(env!("TEST_WALL_WASM"));
+
+/// What a package with that component has in `interfaces/`.
+pub const WALL_WIT: &str = include_str!("../wall/wit/wall.wit");

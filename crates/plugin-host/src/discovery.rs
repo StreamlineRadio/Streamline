@@ -14,7 +14,7 @@ use semver::Version;
 use streamline_db::plugins::{Plugin, PluginSource};
 use streamline_plugin_api::{Manifest, ModuleId};
 
-use crate::{Bundled, Package, PackageError};
+use crate::{BrokenInterface, Bundled, Description, Package, PackageError, check_update};
 
 /// What the file of a package ends in.
 const EXTENSION: &str = "slplugin";
@@ -78,6 +78,8 @@ pub enum Refusal {
         /// the module share the list.
         files: Arc<[PathBuf]>,
     },
+    #[error("{0}")]
+    BrokenInterface(#[from] BrokenInterface),
 }
 
 /// A plugin that is installed.
@@ -135,7 +137,13 @@ pub fn discover(
 /// What reading one file of the drop-in folder as a package gave.
 struct Read {
     path: PathBuf,
-    package: Result<(Manifest, String), PackageError>,
+    package: Result<ReadPackage, PackageError>,
+}
+
+struct ReadPackage {
+    manifest: Manifest,
+    sha256: String,
+    descriptions: Vec<Arc<Description>>,
 }
 
 fn read_drop_in(
@@ -164,8 +172,11 @@ fn read_drop_in(
         if is_cancelled() {
             return None;
         }
-        let package = Package::read(&path)
-            .map(|package| (package.manifest().clone(), package.sha256().to_owned()));
+        let package = Package::read(&path).map(|package| ReadPackage {
+            manifest: package.manifest().clone(),
+            sha256: package.sha256().to_owned(),
+            descriptions: package.descriptions().to_vec(),
+        });
         read.push(Read { path, package });
     }
     Some((read, None))
@@ -187,9 +198,9 @@ fn judge(
         if is_cancelled() {
             return None;
         }
-        if let Ok((manifest, _)) = package {
+        if let Ok(package) = package {
             files_of_module
-                .entry(manifest.id.clone())
+                .entry(package.manifest.id.clone())
                 .or_default()
                 .push(path.clone());
         }
@@ -204,9 +215,12 @@ fn judge(
         if is_cancelled() {
             return None;
         }
-        let outcome = package
-            .map_err(Refusal::from)
-            .and_then(|(manifest, sha256)| {
+        let outcome = package.map_err(Refusal::from).and_then(
+            |ReadPackage {
+                 manifest,
+                 sha256,
+                 descriptions,
+             }| {
                 if manifest.id.is_reserved() {
                     return Err(Refusal::ReservedId);
                 }
@@ -216,15 +230,36 @@ fn judge(
                     });
                 }
                 let relation = relation(&manifest, installed);
+                // Going back to an older version is the choice of the user.
+                if !matches!(relation, Relation::Older { .. }) {
+                    check_update(
+                        &installed_descriptions(&manifest.id, installed),
+                        &descriptions,
+                    )?;
+                }
                 Ok(Offer {
                     manifest,
                     sha256,
                     relation,
                 })
-            });
+            },
+        );
         candidates.push(Candidate { path, outcome });
     }
     Some(candidates)
+}
+
+/// The interfaces that the installed version of a module brings. None when its package is gone or is
+/// another one by now: that version doesn't run any more, so nothing uses them.
+fn installed_descriptions(module_id: &ModuleId, installed: &[Installed]) -> Vec<Arc<Description>> {
+    installed
+        .iter()
+        .find(|plugin| plugin.id == *module_id && plugin.file == PackageFile::Present)
+        .and_then(|plugin| {
+            let package = Package::read(&plugin.package).ok()?;
+            (package.sha256() == plugin.sha256).then(|| package.descriptions().to_vec())
+        })
+        .unwrap_or_default()
 }
 
 fn relation(manifest: &Manifest, installed: &[Installed]) -> Relation {
@@ -630,6 +665,89 @@ kind = "headless"
         let found = folders.discover(vec![installed_row("com.alice.mixer", "1.0.0")]);
 
         assert_eq!(offer(&found.candidates[0]).relation, Relation::New);
+    }
+
+    /// A version of `com.alice.songs` that brings `com.alice:songs@1` with these fields.
+    fn songs(version: &str, fields: &str) -> Vec<u8> {
+        let manifest = headless_manifest("com.alice.songs", version);
+        let description = format!(
+            "package com-alice:songs@1.0.0; interface state {{ record fields {{ {fields} }} }}"
+        );
+        package(&[
+            file(
+                "manifest.toml",
+                format!("{manifest}implements = [\"com.alice:songs@1\"]"),
+            ),
+            file("logic.wasm", "the logic"),
+            file("interfaces/songs.wit", description),
+        ])
+    }
+
+    /// Puts it with the installed plugins, as version 1.1.0.
+    fn install_songs(folders: &Folders, package: &[u8]) -> Plugin {
+        fs::write(folders.plugins.join("com.alice.songs.slplugin"), package).unwrap();
+        Plugin {
+            sha256: Package::from_bytes(package.to_vec())
+                .unwrap()
+                .sha256()
+                .to_owned(),
+            ..installed_row("com.alice.songs", "1.1.0")
+        }
+    }
+
+    #[test]
+    fn an_update_that_takes_something_from_an_interface_is_refused() {
+        let folders = Folders::new();
+        let row = install_songs(&folders, &songs("1.1.0", "all: list<string>, count: u32"));
+
+        for version in ["1.1.0", "1.2.0", "2.0.0"] {
+            folders.drop_in("songs.slplugin", songs(version, "all: list<string>"));
+            let found = folders.discover(vec![row.clone()]);
+            let refusal = refusal(&found.candidates[0]);
+            assert!(matches!(refusal, Refusal::BrokenInterface(_)), "{refusal}");
+            assert_eq!(
+                refusal.to_string(),
+                "it changes the interface com.alice:songs@1: the field `count` is gone. Within a \
+                 major version an interface can only get more, so this change needs a new one"
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_that_leaves_an_interface_as_it_was_or_adds_to_it_is_an_offer() {
+        let folders = Folders::new();
+        let row = install_songs(&folders, &songs("1.1.0", "all: list<string>"));
+
+        for update in [
+            songs("1.2.0", "all: list<string>"),
+            songs("1.2.0", "all: list<string>, count: u32"),
+            // It doesn't bring the interface any more.
+            headless("com.alice.songs", "1.2.0"),
+            // An older version, which the user wants back.
+            songs("1.0.0", "count: u32"),
+        ] {
+            folders.drop_in("songs.slplugin", update);
+            let found = folders.discover(vec![row.clone()]);
+            offer(&found.candidates[0]);
+        }
+    }
+
+    #[test]
+    fn an_installed_package_that_cannot_run_any_more_does_not_stop_an_update() {
+        let folders = Folders::new();
+        let row = install_songs(&folders, &songs("1.1.0", "all: list<string>"));
+        folders.drop_in("songs.slplugin", songs("1.2.0", "count: u32"));
+
+        folders.plugins_file("com.alice.songs.slplugin", "something else");
+        offer(&folders.discover(vec![row.clone()]).candidates[0]);
+        fs::write(
+            folders.plugins.join("com.alice.songs.slplugin"),
+            songs("1.1.0", "all: string"),
+        )
+        .unwrap();
+        offer(&folders.discover(vec![row.clone()]).candidates[0]);
+        fs::remove_file(folders.plugins.join("com.alice.songs.slplugin")).unwrap();
+        offer(&folders.discover(vec![row]).candidates[0]);
     }
 
     #[test]

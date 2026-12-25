@@ -6,6 +6,7 @@ use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use flate2::CrcReader;
 use sha2::{Digest, Sha256};
@@ -15,17 +16,26 @@ use zip::result::ZipError;
 use zip::unstable::read::ZipIterable;
 use zip::{CompressionMethod, ZipReadOptions};
 
+use crate::Description;
+use crate::description::MAX_DESCRIPTION_BYTES;
+use crate::payload::TypeReader;
 use crate::ui_files::{Content, UiFiles};
 
 const MANIFEST: &str = "manifest.toml";
 const LOGIC: &str = "logic.wasm";
 const UI: &str = "ui/";
+/// Has the descriptions of the interfaces that the plugin brings, in files with this extension.
+const INTERFACES: &str = "interfaces/";
+const DESCRIPTION_EXTENSION: &str = ".wit";
 
 /// The most a package may be, and the most that may come out of it.
 pub(crate) const MAX_PACKAGE_BYTES: u64 = 200 * 1024 * 1024;
 
 /// Files and folders, with the folders around them.
 pub(crate) const MAX_ENTRIES: usize = 5_000;
+
+/// The most interfaces that a package may bring.
+const MAX_DESCRIPTIONS: usize = 16;
 
 /// Of the whole path of a file in the package.
 const MAX_NAME_LENGTH: usize = 255;
@@ -57,6 +67,8 @@ pub enum PackageError {
     Missing(&'static str),
     #[error("{MANIFEST} is refused: {0}")]
     Manifest(#[from] ManifestError),
+    #[error("an interface that the package brings is refused: {0}")]
+    Interface(String),
     #[error("the package can't be unpacked: {0}")]
     Unpack(io::Error),
 }
@@ -67,6 +79,7 @@ pub struct Package {
     bytes: Vec<u8>,
     sha256: String,
     manifest: Manifest,
+    descriptions: Vec<Arc<Description>>,
     entries: Vec<Entry>,
 }
 
@@ -114,6 +127,7 @@ impl Package {
         if manifest.kind == Kind::Window && !has_ui {
             return Err(PackageError::Missing(UI));
         }
+        let descriptions = read_descriptions(&bytes, &entries, &manifest)?;
         let sha256 = Sha256::digest(&bytes)
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -122,12 +136,18 @@ impl Package {
             bytes,
             sha256,
             manifest,
+            descriptions,
             entries,
         })
     }
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// The interfaces of its maker that it brings. Its manifest `implements` all of them.
+    pub fn descriptions(&self) -> &[Arc<Description>] {
+        &self.descriptions
     }
 
     /// The SHA-256 of the file, in lowercase hex digits.
@@ -258,6 +278,49 @@ fn read_manifest(package: &[u8], entry: &Entry) -> Result<Manifest, PackageError
     let text = str::from_utf8(&text)
         .map_err(|err| ManifestError::Invalid(format!("it is not UTF-8 text: {err}")))?;
     Ok(Manifest::parse(text)?)
+}
+
+fn read_descriptions(
+    package: &[u8],
+    entries: &[Entry],
+    manifest: &Manifest,
+) -> Result<Vec<Arc<Description>>, PackageError> {
+    let files = entries.iter().filter(|entry| {
+        entry.name.starts_with(INTERFACES) && entry.name.ends_with(DESCRIPTION_EXTENSION)
+    });
+    let mut descriptions: Vec<Arc<Description>> = Vec::new();
+    let mut types = TypeReader::new();
+    for file in files {
+        let refused = |problem: &str| PackageError::Interface(format!("{}: {problem}", file.name));
+        if descriptions.len() == MAX_DESCRIPTIONS {
+            return Err(refused(&format!(
+                "a package can bring {MAX_DESCRIPTIONS} interfaces at most"
+            )));
+        }
+        if file.zipped.size() > MAX_DESCRIPTION_BYTES as u64 {
+            return Err(refused(&format!(
+                "it is {} bytes, and {MAX_DESCRIPTION_BYTES} is the most it may be",
+                file.zipped.size()
+            )));
+        }
+        let mut text = Vec::new();
+        file.copy_content(package, &mut text)?;
+        let text = str::from_utf8(&text)
+            .map_err(|err| refused(&format!("it is not UTF-8 text: {err}")))?;
+        let description = Description::read(&file.name, text, &manifest.id, &mut types)
+            .map_err(PackageError::Interface)?;
+        let interface = description.interface();
+        if !manifest.implements.contains(interface) {
+            return Err(refused(&format!(
+                "it describes {interface}, which is not in `implements` of the manifest"
+            )));
+        }
+        if descriptions.iter().any(|it| it.interface() == interface) {
+            return Err(refused(&format!("another file describes {interface} too")));
+        }
+        descriptions.push(Arc::new(description));
+    }
+    Ok(descriptions)
 }
 
 impl Entry {
@@ -404,6 +467,132 @@ mod tests {
         if let Err(err) = Package::from_bytes(package(entries)) {
             panic!("{err}");
         }
+    }
+
+    const SONGS: &str =
+        "package com-alice:songs@1.0.0; interface state { record fields { all: list<string> } }";
+
+    /// The headless module of `com.alice` with these in `implements` and in `interfaces/`.
+    fn package_with(implements: &str, files: &[(&str, &str)]) -> Vec<TestEntry> {
+        let manifest = format!("{HEADLESS_MANIFEST}implements = [{implements}]\n");
+        let descriptions = files
+            .iter()
+            .map(|(name, text)| file(format!("interfaces/{name}"), text));
+        [
+            file("manifest.toml", manifest),
+            file("logic.wasm", "the logic"),
+        ]
+        .into_iter()
+        .chain(descriptions)
+        .collect()
+    }
+
+    #[test]
+    fn a_package_brings_the_interfaces_that_are_described_in_it() {
+        let files = [
+            ("songs.wit", SONGS),
+            ("more/songs-2.wit", &SONGS.replace("@1.0.0", "@2.3.0")),
+            ("readme.txt", "not a description"),
+        ];
+        let entries = package_with(r#""com.alice:songs@1", "com.alice:songs@2""#, &files);
+
+        let package = Package::from_bytes(package(&entries)).unwrap();
+
+        let interfaces: Vec<_> = package
+            .descriptions()
+            .iter()
+            .map(|description| description.interface().to_string())
+            .collect();
+        assert_eq!(interfaces, ["com.alice:songs@1", "com.alice:songs@2"]);
+    }
+
+    #[test]
+    fn a_description_that_is_not_right_refuses_the_package() {
+        let refusal_with = |implements: &str, files: &[(&str, &str)]| match refusal(&package_with(
+            implements, files,
+        )) {
+            PackageError::Interface(problem) => problem,
+            other => panic!("{other}"),
+        };
+        let songs = r#""com.alice:songs@1""#;
+
+        for (implements, files, expected) in [
+            (songs, &[("a.wit", "nothing")][..], "interfaces/a.wit:1:1: "),
+            (
+                "",
+                &[("a.wit", SONGS)],
+                "interfaces/a.wit: it describes com.alice:songs@1, which is not in `implements`",
+            ),
+            (
+                r#""com.bob:songs@1""#,
+                &[("a.wit", &SONGS.replace("alice", "bob"))],
+                "is not its maker",
+            ),
+            (
+                r#""streamline:deck@1""#,
+                &[(
+                    "a.wit",
+                    &SONGS.replace("com-alice:songs", "streamline:deck"),
+                )],
+                "is not its maker",
+            ),
+            (
+                songs,
+                &[("a.wit", SONGS), ("b.wit", SONGS)],
+                "interfaces/b.wit: another file describes com.alice:songs@1 too",
+            ),
+            (
+                songs,
+                &[("a.wit", &format!("//{}\n{SONGS}", "a".repeat(64 << 10)))],
+                "65536 is the most it may be",
+            ),
+        ] {
+            let problem = refusal_with(implements, files);
+            assert!(problem.contains(expected), "{problem}");
+        }
+        let not_text = package_with(songs, &[])
+            .into_iter()
+            .chain([file("interfaces/a.wit", [0xff, 0xfe])]);
+        assert!(matches!(
+            refusal(&not_text.collect::<Vec<_>>()),
+            PackageError::Interface(_)
+        ));
+    }
+
+    #[test]
+    fn a_package_brings_a_limited_number_of_interfaces_and_types() {
+        let refusal_of = |count: usize, fields: usize| {
+            let fields: String = (0..fields).map(|index| format!("x{index}: u8, ")).collect();
+            let described: Vec<(String, String)> = (1..=count)
+                .map(|major| {
+                    let text = format!(
+                        "package com-alice:songs@{major}.0.0; \
+                         interface state {{ record fields {{ {fields} }} }}"
+                    );
+                    (format!("{major}.wit"), text)
+                })
+                .collect();
+            let files: Vec<_> = described
+                .iter()
+                .map(|(name, text)| (name.as_str(), text.as_str()))
+                .collect();
+            let implements: Vec<_> = (1..=count)
+                .map(|major| format!("\"com.alice:songs@{major}\""))
+                .collect();
+            Package::from_bytes(package(&package_with(&implements.join(","), &files)))
+                .err()
+                .map(|err| err.to_string())
+        };
+
+        assert_eq!(refusal_of(16, 10), None);
+        assert!(
+            refusal_of(17, 10)
+                .unwrap()
+                .contains("16 interfaces at most")
+        );
+        // Each of them alone is fine.
+        assert_eq!(refusal_of(1, 1_000), None);
+        assert!(refusal_of(6, 1_000).unwrap().contains("10000 parts"));
     }
 
     #[test]

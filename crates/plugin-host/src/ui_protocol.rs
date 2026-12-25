@@ -152,11 +152,11 @@ impl ModuleUis {
 
     /// Counts a request, whatever it asks for, or refuses it.
     fn count(&self, request: &Request<Vec<u8>>) -> Result<(), StatusCode> {
-        // Only a frame that opens a page sends this. A script that adds it needs a permission that
-        // no answer here gives.
-        let is_page = request
-            .headers()
-            .contains_key(header::UPGRADE_INSECURE_REQUESTS);
+        // A frame that opens a page sends the first and not the second, in WebKitGTK and in WebView2.
+        // A script can add the first by itself, but then it can't leave out the second.
+        let headers = request.headers();
+        let is_page = headers.contains_key(header::UPGRADE_INSECURE_REQUESTS)
+            && !headers.contains_key(header::ORIGIN);
         match asked_by(request.uri()).filter(|_| !is_page) {
             Some(module_id) => match self.lock().get_mut(&module_id) {
                 Some(ui) => ui.requests.count(),
@@ -725,6 +725,26 @@ mod tests {
             assert!(is_refused, "{path}");
             assert_eq!(test.uis.take_flooding(), floods(MODULE), "{path}");
         }
+    }
+
+    /// The webview lets a script send the header that comes with a page.
+    #[test]
+    fn a_script_that_asks_for_a_file_like_a_page_counts_for_its_module() {
+        let test = Test::new(&window_module());
+        let get = || {
+            let request = Request::get("streamline-module://localhost/com.alice.jingles/missing")
+                .header("upgrade-insecure-requests", "1")
+                .header("origin", "null");
+            let request = request.body(Vec::new()).unwrap();
+            test.respond(Some(Vec::new()), &request).status()
+        };
+
+        let answered = (0..2 * REQUESTS)
+            .take_while(|_| get() != StatusCode::TOO_MANY_REQUESTS)
+            .count();
+
+        assert!(answered >= REQUESTS as usize, "{answered}");
+        assert_eq!(test.uis.take_flooding(), floods(MODULE));
     }
 
     /// What it had asked is still in the queue, and no other module has anything to do with that.

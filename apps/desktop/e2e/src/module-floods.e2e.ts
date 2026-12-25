@@ -21,6 +21,8 @@ const STOPPED_WITHIN_MS = 15_000;
 /** When it takes WebKit to cut the script off, or the app to end the web process. */
 const ENDED_WITHIN_MS = 25_000;
 const BACK_WITHIN_MS = 3000;
+/** For 5 seconds after its page opened, a module is the first that the app suspects. */
+const OPENED_LATELY_MS = 8000;
 const SONG_SECONDS = 300;
 const DECK = 'streamline.deck';
 const FLOODING = 'com.example.flooding';
@@ -55,10 +57,14 @@ const openApp = async (environment: Record<string, string> = {}, { outlivesPage 
 	const app = await startApp({
 		environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en', ...environment }
 	});
+	/** The window whose page the test works in, when that works without WebDriver. */
+	let pageLabel = 'main';
+	const workIn = (label: string) => (pageLabel = label);
 	const run = <T>(script: string, ...args: unknown[]) =>
 		outlivesPage
 			? app.inspect.call<T>('eval', {
-					script: `(function () { ${script} }).apply(null, ${JSON.stringify(args)})`
+					script: `(function () { ${script} }).apply(null, ${JSON.stringify(args)})`,
+					label: pageLabel
 				})
 			: app.ui.executeScript<T>(script, ...args);
 
@@ -100,6 +106,11 @@ const openApp = async (environment: Record<string, string> = {}, { outlivesPage 
 				return [section.dataset.windowId, { x, y, width, height }];
 			}));`
 		);
+
+	let lastOpenedAt = 0;
+	/** Waits until no module opened lately, so that each can be the one that hangs. */
+	const openedLongAgo = () =>
+		sleep(Math.max(0, lastOpenedAt + OPENED_LATELY_MS - performance.now()));
 
 	/** Waits until the module in this part of the page is loaded and does its work. */
 	const isAlive = (scope: string) =>
@@ -162,6 +173,7 @@ const openApp = async (environment: Record<string, string> = {}, { outlivesPage 
 			scope
 		);
 		await isAlive(scope);
+		lastOpenedAt = performance.now();
 	};
 
 	const flood = (scope: string, kind: string) =>
@@ -174,7 +186,8 @@ const openApp = async (environment: Record<string, string> = {}, { outlivesPage 
 
 	/** Sets a mark that is gone once the page is another one. */
 	const markThePage = () => run(`window.isTheSame = true; return null;`);
-	const isTheSamePage = () => run<boolean>(`return window.isTheSame === true;`);
+	/** Null when the page lost the question. */
+	const isTheSamePage = () => run<boolean | null>(`return window.isTheSame === true;`);
 
 	const install = async (moduleId: string, script: string) => {
 		const packageFile = path.join(app.dataDir, `${moduleId}.slplugin`);
@@ -211,6 +224,7 @@ const openApp = async (environment: Record<string, string> = {}, { outlivesPage 
 		await app.ui.reload();
 		await isAlive(scopeOf('flooding-1'));
 		await isAlive(scopeOf('calm-1'));
+		lastOpenedAt = performance.now();
 	};
 
 	const playTheDeck = async () => {
@@ -257,6 +271,8 @@ const openApp = async (environment: Record<string, string> = {}, { outlivesPage 
 		flood,
 		markThePage,
 		isTheSamePage,
+		workIn,
+		openedLongAgo,
 		install,
 		assertThatTheDeckPlaysOn
 	};
@@ -345,6 +361,7 @@ describe(
 			await rig.markThePage();
 			const script = `const end = performance.now() + 25_000; while (performance.now() < end);`;
 
+			await rig.openedLongAgo();
 			await rig.install(LOOPING, script);
 			await rig.stops('looping-1', 'hung');
 			await rig.loopEnds();
@@ -361,6 +378,7 @@ describe(
 			const places = await rig.places();
 			await rig.markThePage();
 
+			await rig.openedLongAgo();
 			await rig.flood(FLOODING_WINDOW, 'a loop');
 			await rig.stops('flooding-1', 'suspected');
 			await rig.stops('calm-1', 'suspected');
@@ -380,6 +398,7 @@ describe(
 		});
 
 		it('stops the module that hangs also when it makes it look like another one', async () => {
+			await rig.openedLongAgo();
 			await rig.flood(FLOODING_WINDOW, 'a loop after it asked for the page of another module');
 			await rig.stops('flooding-1', 'suspected');
 			await rig.stops('calm-1', 'suspected');
@@ -466,11 +485,11 @@ describe(
 	}
 );
 
-/** Waits until the web process ended and the page of the app is there again. */
+/** Waits until the web process ended and the page of the window is there again. */
 const comesBack = async (rig: Awaited<ReturnType<typeof openApp>>, scope: string) => {
 	await waitUntil(
-		'the page of the app',
-		async () => !(await rig.isTheSamePage()) && (await rig.places())['deck-1'] !== undefined,
+		'the page to come back',
+		async () => (await rig.isTheSamePage()) === false,
 		ENDED_WITHIN_MS
 	);
 	return rig.messageIn(scope);
@@ -495,6 +514,7 @@ describe(
 			const places = await rig.places();
 			await rig.markThePage();
 
+			await rig.openedLongAgo();
 			await rig.flood(FLOODING_WINDOW, 'a loop after every cut');
 			await rig.stops('flooding-1', 'suspected');
 
@@ -503,6 +523,28 @@ describe(
 			await rig.assertThatTheDeckPlaysOn();
 			await rig.loadAgain(FLOODING_WINDOW);
 			await rig.loadAgain(CALM_WINDOW);
+		});
+
+		// WebKit goes on to lose every script of the app then, though nothing computes any more. In
+		// the main window the clock of the status bar ends that.
+		it('is stopped the same way after one loop in a window where nothing else happens', async () => {
+			await rig.markThePage();
+			await rig.app.inspect.call('pop_out_module', {
+				instanceId: 'flooding-1',
+				moduleId: FLOODING
+			});
+			rig.workIn('module-flooding-1');
+			await rig.isAlive('main');
+			await rig.markThePage();
+
+			await rig.flood('main', 'a loop, and nothing after it');
+			await rig.stops('flooding-1', 'hung');
+
+			assert.equal(await comesBack(rig, 'main'), HUNG);
+			rig.workIn('main');
+			assert.equal(await rig.isTheSamePage(), true);
+			await rig.isAlive(CALM_WINDOW);
+			await rig.assertThatTheDeckPlaysOn();
 		});
 	}
 );
@@ -530,6 +572,7 @@ describe(
 			const places = await rig.places();
 			await rig.markThePage();
 
+			await rig.openedLongAgo();
 			await rig.flood(FLOODING_WINDOW, 'a loop');
 			await rig.stops('flooding-1', 'suspected');
 

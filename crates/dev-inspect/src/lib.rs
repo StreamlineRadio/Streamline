@@ -14,7 +14,7 @@
 //! | `rpc` | `{command, args}` | what the app command answers, run on the main thread like the main webview's calls. An error after `RPC_TIMEOUT` |
 //! | `wait_for` | `{instance, interface, field, equals, timeoutMs}` | `{waitedMs}` |
 //! | `load_fixtures` | `{names}` | `{folder, files}`: copies in `FIXTURES_FOLDER` |
-//! | `eval` | `{script}` | what the script gives in the main webview, as JSON, or null when it gives nothing or throws. An error after `EVAL_TIMEOUT` |
+//! | `eval` | `{script, label?}` | what the script gives in the webview with this label (the main one when left out), as JSON, or null when it gives nothing or throws. An error after `EVAL_TIMEOUT` |
 //! | `stall_main_thread` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the main thread together |
 //! | `stall_db_writer` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the DB writer together |
 //! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
@@ -299,6 +299,7 @@ struct WaitFor {
 #[derive(Deserialize)]
 struct Eval {
     script: String,
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -512,11 +513,12 @@ impl<R: Runtime> Bridge<R> {
             "wait_for" => wait_for(&self.app.state::<Arc<Store>>(), parse(params)?),
             "load_fixtures" => self.load_fixtures(&parse::<LoadFixtures>(params)?.names),
             "eval" => {
-                let Eval { script } = parse(params)?;
+                let Eval { script, label } = parse(params)?;
+                let label = label.as_deref().unwrap_or(MAIN_WEBVIEW);
                 let window = self
                     .app
-                    .get_webview_window(MAIN_WEBVIEW)
-                    .ok_or("no main window")?;
+                    .get_webview_window(label)
+                    .ok_or_else(|| format!("no {label} window"))?;
                 let (answer, answered) = mpsc::channel();
                 window
                     .eval_with_callback(&script, move |value| {
@@ -1209,13 +1211,15 @@ mod tests {
     }
 
     #[test]
-    fn eval_needs_the_main_window() {
+    fn eval_needs_the_main_window_or_the_one_it_names() {
         let running = start_bridge(deck_store());
         let mut client = Client::connect(running.data_dir.path());
 
         let response = client.call("eval", json!({"script": "1 + 1"}));
-
         assert_eq!(response["error"], "no main window");
+
+        let response = client.call("eval", json!({"script": "1 + 1", "label": "module-a"}));
+        assert_eq!(response["error"], "no module-a window");
     }
 
     #[test]

@@ -475,25 +475,27 @@ pub(crate) mod tests {
         let fixture = Fixture::new();
         let pop_out = open(&fixture.app, "module-deck-a");
         let opens = |window, id| invoke(window, "module_opening", json!({"windowId": id}));
-        let opening = || {
-            let opening = fixture.app.state::<OpeningWindows>().by_label();
-            BTreeMap::from_iter(opening)
+        let turns = || BTreeMap::from_iter(fixture.app.state::<OpeningWindows>().take());
+        let are = |main: &[&str], pop_out: &[&str]| {
+            [("main", main), ("module-deck-a", pop_out)]
+                .map(|(label, ids)| {
+                    (
+                        label.to_owned(),
+                        ids.iter().map(|id| id.to_string()).collect(),
+                    )
+                })
+                .into()
         };
 
         assert_eq!(opens(&fixture.window, Some("jingles-1")), Value::Null);
+        assert_eq!(opens(&fixture.window, Some("jingles-2")), Value::Null);
         assert_eq!(opens(&pop_out, Some("deck-a")), Value::Null);
-        assert_eq!(
-            opening(),
-            [("main", "jingles-1"), ("module-deck-a", "deck-a")]
-                .map(|(label, id)| (label.to_owned(), id.to_owned()))
-                .into()
-        );
+        assert_eq!(turns(), are(&["jingles-1", "jingles-2"], &["deck-a"]));
+        assert_eq!(turns(), are(&["jingles-2"], &["deck-a"]), "they go on");
 
         opens(&pop_out, None);
-        assert_eq!(
-            opening(),
-            BTreeMap::from([("main".to_owned(), "jingles-1".to_owned())])
-        );
+        assert_eq!(turns(), are(&["jingles-2"], &["deck-a"]), "it just ended");
+        assert_eq!(turns(), are(&["jingles-2"], &[]));
     }
 
     #[test]

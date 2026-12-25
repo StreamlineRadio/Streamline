@@ -20,6 +20,12 @@ const loop = () => {
 
 const floods: Record<string, () => void> = {
 	'a loop': loop,
+	/** Nothing wakes the page after WebKit cuts the loop off. */
+	'a loop, and nothing after it': async () => {
+		clearInterval(beats);
+		await null;
+		loop();
+	},
 	/** WebKit cuts a script off after 5 seconds, and the timer goes on. */
 	'a loop after every cut': () => {
 		const end = performance.now() + LONGEST_SERIES_MS;
@@ -55,4 +61,4 @@ const floods: Record<string, () => void> = {
 
 window.addEventListener('message', ({ data }) => floods[data as string]?.());
 document.querySelector('#module')!.textContent = 'ready to flood';
-setInterval(() => parent.postMessage({ beat: performance.now() }, '*'), 50);
+const beats = setInterval(() => parent.postMessage({ beat: performance.now() }, '*'), 50);

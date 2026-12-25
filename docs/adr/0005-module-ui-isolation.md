@@ -156,6 +156,7 @@ When the web process ends, the app has its memory back in about a second.
 | --------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | A page is 4 answers behind, and the web processes computed 3 s in that time | Stops the module                                                |
 | It is 8 answers behind, and they computed 7 s                               | Ends the web process and opens the page again                   |
+| A page lost every question for 3 s                                          | The same, and stops the module if that is not done yet          |
 | A module is past its limit on requests                                      | Stops the module                                                |
 | The app grew by 1 GB, or a web process is larger than 2 GB                  | Stops the module, ends the web process and opens the page again |
 
@@ -170,14 +171,17 @@ Three more things belong to this on Linux:
 - `JSC_watchdog=5000`. The app starts itself with this variable, like it does for the DMABUF renderer. WebKit then cuts off a script that computes for 5 seconds without a pause. So the page of the app stays, and only the module goes. It holds for the scripts of the app too, and none of them come near it.
 - The `ipc` handler is gone. wry adds it to every window, but Tauri has a protocol of its own for commands and only uses the handler when that fails. Without it a module has no message to flood the app with.
 - After WebKit cuts a script off, it can throw away everything that the host had the page run during the loop: 151 of 151 calls in one test. The update of the store that was among them is never acknowledged, so the host would send no more. The question of the watch gets lost with it, and that comes back without a result. The watch then tells the page to subscribe again. A lost question is no answer. A module can start its next loop right after every cut, from a timer. Its page is only back when it answers without the frame of the module that was stopped, and until then the watch keeps counting towards the end of the web process.
+- The cut can also leave the page in a state where it loses everything that the host has it run, for as long as nothing of the page itself runs. I measured that when the loop was in a promise or at the top level of a module. A timer or an animation ends it. In the main window the clock of the status bar does, and a pop-out has nothing like that: its page stayed dead while it computed nothing. After 3 seconds with nothing but lost questions the watch ends the web process as well. A page that is slow or held doesn't lose a question, it leaves it open.
 
 #### Which module it was
 
 WebKit doesn't tell which frame hangs, because all of them run on the thread of the page. Most modules that hang do it from the start. So the page of the app opens the pages of modules one at a time. Before each one it tells the host which window has its turn (`module_opening`), and it says so again when the module has loaded. When a page hangs in between, it was that module, and only that one stops.
 
-The host can't tell this from the requests it gets. A module can take its own frame to the page of another module, stop that, and then hang. The other module would get the blame. That is also why all modules share the limit on pages, and past that one any module in the page can be it. Everything else counts for the module whose id is in the path. The path is decoded first, because WebKit does the same before it looks at the policy.
+A module can say itself that it has loaded, and hang right after that. So every module whose turn ended in the last 5 seconds counts as well. The seconds in which the page doesn't answer are not counted, because it can't end a turn then. A flood of requests or memory takes longer to notice, so there the turns say nothing, and all modules that can be it stop.
 
-When no module is opening, any module in that page can be the one. Then all of them stop, and their windows say that it isn't clear which one it was. A module in a pop-out has a web process of its own, so it is always clear there.
+The host can't tell this from the requests it gets. A module can take its own frame to the page of another module, stop that, and then hang. The other module would get the blame. That is also why all modules share the limit on pages, and past that one any module in the page can be it. Everything else counts for the module whose id is in the path. The path is decoded first, because WebKit does the same before it looks at the policy. A frame that opens a page sends `Upgrade-Insecure-Requests` and no `Origin`. A script can add the first, but its request then has an `Origin` too. I measured that in WebKitGTK, and the source of Chromium does the same.
+
+When no module opened lately, any module in that page can be the one. Then all of them stop, and their windows say that it isn't clear which one it was. A module in a pop-out has a web process of its own, so it is always clear there.
 
 A web process per module would solve this. WebKitGTK has a feature for it (`SiteIsolation`, status "unstable"). With `SiteIsolationSharedProcess` the page of the app did keep answering, but the frame stayed blank. The other way is an extension of the web process, a small native library next to the app that sets a time limit per frame. That is not built.
 
@@ -216,6 +220,7 @@ On Windows and macOS this is from the docs and the source. The watch never blame
 - On macOS an endless loop in a module holds the page of the app until the user quits. The audio goes on. WKWebView only has a private call to end its web process (`_killWebContentProcess`).
 - On macOS a module can still flood the `ipc` handler. The app stops it when it has grown by 1 GB. The queue only goes when the page takes it or the app quits.
 - When one module of several in a page hangs after it loaded, the others stop too.
+- A module can see how many frames there are. One that waits until another module opens, and hangs right then, stays out of the blame that time.
 
 ## Not measured
 

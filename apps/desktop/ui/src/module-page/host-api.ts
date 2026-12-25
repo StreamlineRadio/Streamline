@@ -1,4 +1,10 @@
-import type { HostApi, HostError, StateMessage, StateSource } from '@streamline/components';
+import type {
+	HostApi,
+	HostError,
+	HostErrorKind,
+	StateMessage,
+	StateSource
+} from '@streamline/components';
 import type { CommandError, StoreUpdate } from '../lib/bindings';
 import { writeRequest, type HostMessage, type PageQuestion } from './port-messages';
 
@@ -94,12 +100,14 @@ export function connectHostApi(port: MessagePort): Promise<HostApi> {
 }
 
 function hostError(error: CommandError): HostError {
-	const { kind } = error;
 	const name = 'HostError';
-	if (kind === 'failed') {
-		return Object.assign(new Error(error.reason), { name, kind, reason: error.reason });
+	if (error.kind === 'failed') {
+		const { kind, reason } = error;
+		return Object.assign(new Error(reason), { name, kind, reason });
 	}
-	const message = kind === 'wrongPayload' ? error.problem : kind;
+	const message = error.kind === 'wrongPayload' ? error.problem : error.kind;
+	// `HostError` takes any text. This keeps the kinds of the host and those in the types the same.
+	const kind = error.kind satisfies HostErrorKind;
 	return Object.assign(new Error(message), { name, kind });
 }
 

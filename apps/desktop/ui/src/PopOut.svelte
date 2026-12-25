@@ -31,8 +31,9 @@
 		onfit={(fits) => windowToasts.setFit(windowId, fits)}
 	/>
 	{#if foldedToasts > 0}
-		<!-- Over the module: the title bar of this window is the one of the system. -->
-		<div class="absolute top-1 right-1 z-40 rounded bg-primary-900">
+		<!-- Over the module: the title bar of this window is the one of the system. At the bottom, clear
+		of the buttons on the messages. -->
+		<div class="absolute right-1 bottom-1 z-40 rounded bg-primary-900">
 			<IconButton
 				icon={faCircleExclamation}
 				title={m.window_problems_show({ count: foldedToasts })}

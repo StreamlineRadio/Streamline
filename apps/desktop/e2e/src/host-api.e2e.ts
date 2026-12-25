@@ -40,6 +40,16 @@ interface Shown {
 	answers: Record<string, Answer>;
 }
 
+interface Rect {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+const overlap = (a: Rect, b: Rect) =>
+	a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+
 type Answer = { value: unknown } | { error: { name: string; kind?: string; reason?: string } };
 
 describe('what a module does with hostApi, in the real app', () => {
@@ -221,7 +231,7 @@ describe('what a module does with hostApi, in the real app', () => {
 				(await toastsIn(windowId)).some((text) => text.startsWith(toast.text))
 			);
 
-			await ask(windowId, 'closeToast');
+			await ask(windowId, 'closeToasts');
 			await waitUntil('no message', async () => (await toastsIn(windowId)).length === 0);
 		});
 	};
@@ -232,7 +242,7 @@ describe('what a module does with hostApi, in the real app', () => {
 		await ask('remote-1', 'showToast', { kind: 'info', text: 'Only here.', lasting: true });
 		await waitUntil('the message', async () => (await toastsIn('remote-1')).length === 1);
 		assert.deepEqual(await toastsIn('remote-2'), []);
-		await ask('remote-1', 'closeToast');
+		await ask('remote-1', 'closeToasts');
 	});
 
 	describe('popped out', () => {
@@ -254,5 +264,75 @@ describe('what a module does with hostApi, in the real app', () => {
 		after(() => app.ui.switchToWindow(mainWindow));
 
 		testsIn('remote-2');
+
+		/** What the user can press on the messages, and where the module itself is. */
+		const controls = () =>
+			run<{ icon: Rect | null; close: Rect | null; onMessages: Rect[]; frame: Rect }>(
+				`const rectOf = (element) => element?.getBoundingClientRect().toJSON() ?? null;
+				const message = '[data-toast-id]:not([inert])';
+				return {
+					icon: rectOf(document.querySelector('button[title^="Show"][title*="problem"]')),
+					close: rectOf(document.querySelector(message + ' [data-toast-dismiss]')),
+					onMessages: [...document.querySelectorAll(message + ' button')].map(rectOf),
+					frame: rectOf(document.querySelector('iframe'))
+				};`
+			);
+		const shownMessage = (text: string) =>
+			waitUntil(`"${text}" in its place`, () =>
+				run<boolean>(
+					`const messages = [...document.querySelectorAll('[data-toast-id]:not([inert])')];
+					return messages.length === 1 && messages[0].textContent.trim().startsWith(arguments[0]) &&
+						messages[0].getAnimations().length === 0;`,
+					text
+				)
+			);
+		const press = ({ x, y, width, height }: Rect) =>
+			app.ui.clickAt({ x: x + width / 2, y: y + height / 2 });
+
+		for (const [width, height] of [
+			[480, 360],
+			[200, 150]
+		]) {
+			it(`keeps the icon of a hidden problem off the messages, at ${width}x${height}`, async () => {
+				await app.ui.resizeWindow(width, height);
+				await waitUntil('its size', () =>
+					run<boolean>(
+						'return innerWidth === arguments[0] && innerHeight === arguments[1];',
+						width,
+						height
+					)
+				);
+				const problem = 'The jingles are gone.';
+				const long = 'A message that is too long for two lines. '.repeat(4);
+				await ask('remote-2', 'showToast', { kind: 'error', text: problem, lasting: true });
+				await shownMessage(problem);
+				const before = await controls();
+				await press(before.close!);
+				await waitUntil('the icon', async () => (await controls()).icon);
+				await ask('remote-2', 'showToast', { kind: 'warning', text: long });
+				await shownMessage(long.trim());
+
+				const assertThatNothingIsUnderTheIcon = async () => {
+					const { icon, onMessages, frame } = await controls();
+					assert.equal(onMessages.length, 2, 'the arrow for the whole message, and the X');
+					for (const button of onMessages) {
+						assert.ok(!overlap(icon!, button), JSON.stringify({ icon, button }));
+					}
+					assert.deepEqual(frame, before.frame, 'nothing moved');
+				};
+				await assertThatNothingIsUnderTheIcon();
+				const [arrow] = (await controls()).onMessages;
+				await press(arrow);
+				await assertThatNothingIsUnderTheIcon();
+				await press((await controls()).close!);
+				await waitUntil('no message', async () => (await toastsIn('remote-2')).length === 0);
+
+				await press((await controls()).icon!);
+				await shownMessage(problem);
+				assert.equal((await controls()).icon, null);
+				await ask('remote-2', 'closeToasts');
+				await waitUntil('no message', async () => (await toastsIn('remote-2')).length === 0);
+			});
+		}
 	});
 });

@@ -29,16 +29,16 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 	});
 	hostApi.state.subscribe(['streamline:settings@1'], () => {});
 
-	let closeToast = () => {};
+	const closeToasts: (() => void)[] = [];
 	const actions: Record<string, (...args: never[]) => unknown> = {
 		rpc: (...args: Parameters<HostApi['rpc']>) => hostApi.rpc(...args),
 		seekInOrder: (deck: string, places: number[]) =>
 			Promise.all(places.map((seconds) => hostApi.rpc(deck, DECK_INTERFACE, 'seek', { seconds }))),
 		showCover: (songId: string) => showCover(hostApi, songId),
 		showToast: (toast: Parameters<HostApi['showToast']>[0]) => {
-			closeToast = hostApi.showToast(toast);
+			closeToasts.push(hostApi.showToast(toast));
 		},
-		closeToast: () => closeToast()
+		closeToasts: () => closeToasts.splice(0).forEach((close) => close())
 	};
 	const answers: Record<string, unknown> = {};
 	window.addEventListener('message', async ({ data }) => {

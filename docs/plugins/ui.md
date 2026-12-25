@@ -49,6 +49,8 @@ When a command is refused, the promise rejects with a `HostError`. Its `kind` sa
 | `circular`         | The other module waits for yours                                                |
 | `failed`           | The other module refused. `reason` is what it said                              |
 
+A later version of the host API can have more kinds, also within the same major version. Treat a `kind` that you don't know as `failed`. Every error has a `message`, but only `failed` itself has a `reason`.
+
 ## State
 
 ```js
@@ -75,6 +77,8 @@ const stop = hostApi.state.subscribe(['streamline:deck@1'], (message) => {
 
 All of them but `snapshot` have the `instance` and the `interface` that they are about.
 
+A later version of the host API can have more kinds, also within the same major version. Ignore a message with a `kind` that you don't know. So end with a check for the last kind that you use, like the example does, and not with an `else` for everything that is left.
+
 The next messages wait until your listener returns. A listener that takes long only slows down its own subscription. When it throws, the error goes to the console and the rest goes on. A subscription that is refused, for example because the manifest doesn't require the interface, says so in the console.
 
 ## Messages
@@ -86,7 +90,7 @@ const close = hostApi.showToast({ kind: 'warning', text: 'There are no more jing
 The message shows in the top third of the window that you call it from. `kind` is `info`, `success`, `warning` or `error`. The text shows as it is, never as HTML, so give it in the language of the user. `showToast` returns the function that closes the message again.
 
 - `info` and `success` close after 8 seconds, `warning` and `error` after 15.
-- With `lasting: true` a message stays until you close it. Use that for a problem, and close it once the problem is over. The user can hide it, and then it stays as an icon in the window.
+- With `lasting: true` a message stays until you close it. Use that for a problem, and close it once the problem is over. The user can hide it. It is then an icon in the title bar of the window, or at the bottom right of a window that popped out.
 - The same text twice is one message, which starts its time again.
 - Messages that don't fit wait behind a "+N".
 

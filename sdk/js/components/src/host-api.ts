@@ -45,6 +45,10 @@ export interface StateSource {
 	interface: string;
 }
 
+/**
+ * A later 1.x version of the host API can have more kinds. Ignore one that you don't know: check for
+ * the kinds that you use, and not for "anything else".
+ */
 export type StateMessage =
 	/** All there is. It takes the place of everything that came before. Events may be lost. */
 	| { kind: 'snapshot'; entries: (StateSource & { state: Record<string, unknown> })[] }
@@ -58,18 +62,25 @@ export type StateMessage =
 
 /** Why Streamline or another module refused something. */
 export interface HostError extends Error {
-	kind:
-		| 'unknownInterface'
-		| 'unknownVersion'
-		| 'unknownCommand'
-		| 'wrongPayload'
-		| 'tooLarge'
-		| 'denied'
-		| 'unavailable'
-		| 'unsupported'
-		| 'busy'
-		| 'circular'
-		| 'failed';
+	/**
+	 * A later 1.x version of the host API can have more kinds, so this is any text. Treat one that you
+	 * don't know as `failed`.
+	 */
+	kind: HostErrorKind | (string & {});
 	/** Only of `failed`: what the other module said. */
 	reason?: string;
 }
+
+/** The kinds of this version. */
+export type HostErrorKind =
+	| 'unknownInterface'
+	| 'unknownVersion'
+	| 'unknownCommand'
+	| 'wrongPayload'
+	| 'tooLarge'
+	| 'denied'
+	| 'unavailable'
+	| 'unsupported'
+	| 'busy'
+	| 'circular'
+	| 'failed';

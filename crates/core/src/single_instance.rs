@@ -11,11 +11,20 @@
 //! HMAC of the nonce) and a nonce of its own, and only then the launch sends its command line
 //! with the same kind of proof. The roles are in the proofs, so one can't be echoed for the other.
 //!
+//! The app confirms the command line at once, and says so on the same connection when its window has
+//! come to the front. When it doesn't say so in time, its main thread hangs. An app that quits says
+//! that instead, and the launch waits for the folder. An app from before it said this just closes
+//! the connection.
+//!
 //! `tauri-plugin-single-instance` can't do this. It starts inside `tauri::Builder::build`, after
 //! this app has opened its databases. It is one instance per identifier on Windows and macOS, so a
 //! debug run with its own `STREAMLINE_DATA_DIR` would be turned away. And on Linux it lets a
 //! second app start when there is no D-Bus session bus.
 
+mod ending;
+mod owner;
+
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
@@ -33,6 +42,9 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+pub use ending::{EndError, Ended, NotAnswering};
+pub use owner::{OWNER_FILE, on_stop_request};
+
 /// Locked by the running app, in the data folder.
 pub const LOCK_FILE: &str = "instance.lock";
 
@@ -45,15 +57,16 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(50);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How long the first launch tries to remove the endpoint file an app that is gone left. A virus
-/// scanner on Windows can hold a file for a moment.
-const STALE_ENDPOINT_RETRY_FOR: Duration = if cfg!(test) {
+/// How long the first launch tries again when it can't have a file in the data folder: a virus
+/// scanner on Windows can hold one for a moment.
+const HELD_FOR_AT_MOST: Duration = if cfg!(test) {
     Duration::from_millis(300)
 } else {
     Duration::from_secs(2)
 };
 
-/// How long a launch waits for the confirmation of the first one.
+/// How long a launch waits for each answer of the first one: that it is the app, that it has the
+/// arguments, and that its window came to the front.
 const ANSWER_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_millis(600)
 } else {
@@ -80,6 +93,12 @@ const REQUEST_WITHIN: Duration = if cfg!(test) {
 const SMALL_MESSAGE_BYTES: usize = 1024;
 const MAX_REQUEST_BYTES: usize = 16 << 20;
 const CONFIRMATION: &str = "ok";
+const WINDOW_SHOWN: &str = "shown";
+const APP_CLOSES: &str = "closing";
+
+/// More launches than this waiting for the window means it hangs, so the oldest go: they gave up
+/// long ago.
+const MAX_WAITING_FOR_THE_WINDOW: usize = 16;
 
 /// What a proof says about who gives it.
 const SERVER: &str = "streamline app";
@@ -108,6 +127,8 @@ pub enum Claim {
     First(Instance),
     /// Another one does, and has the arguments.
     HandedOver,
+    /// Another one does, and has the arguments, but its window did not come to the front in time.
+    WindowHangs(NotAnswering),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -122,7 +143,7 @@ pub enum ClaimError {
         "Streamline already runs on this data folder but did not take the arguments in time. It \
          may be starting, closing or stuck"
     )]
-    NotAnswering,
+    NotAnswering(NotAnswering),
 }
 
 /// What a launch sends first.
@@ -162,14 +183,23 @@ pub fn claim(root: &Path, handover: &Handover) -> Result<Claim, ClaimError> {
     claim_within(root, handover, GIVE_UP_AFTER)
 }
 
-/// A launch that finds the folder locked tries the first app's port. That fails while the first
-/// one is still starting or already closing, and then it tries again until the lock is free or
-/// `give_up_after` is over. Once the arguments were sent it never sends them again: they may have
-/// arrived.
 fn claim_within(
     root: &Path,
     handover: &Handover,
     give_up_after: Duration,
+) -> Result<Claim, ClaimError> {
+    try_claim(root, handover, give_up_after, ANSWER_TIMEOUT)
+}
+
+/// A launch that finds the folder locked tries the first app's port. That fails while the first
+/// one is still starting or already closing, and then it tries again until the lock is free or
+/// `give_up_after` is over. Once the arguments were sent it never sends them again, as they may have
+/// arrived, unless the app says that it closes. `answer_timeout` is how long the first app gets for each of its answers.
+fn try_claim(
+    root: &Path,
+    handover: &Handover,
+    give_up_after: Duration,
+    answer_timeout: Duration,
 ) -> Result<Claim, ClaimError> {
     fs::create_dir_all(root).map_err(ClaimError::Lock)?;
     let lock = OpenOptions::new()
@@ -187,48 +217,69 @@ fn claim_within(
                     root: root.to_owned(),
                     answering: Mutex::new(None),
                     stale_endpoint: remove_stale_endpoint(root).err(),
+                    owner_file: owner::hold(root),
                     _lock: lock,
                 }));
             }
-            Err(TryLockError::WouldBlock) => match hand_over(root, handover) {
+            Err(TryLockError::WouldBlock) => match hand_over(root, handover, answer_timeout) {
                 Delivery::Confirmed => return Ok(Claim::HandedOver),
-                Delivery::NotAnswering => return Err(ClaimError::NotAnswering),
+                Delivery::WindowHangs => {
+                    return Ok(Claim::WindowHangs(NotAnswering::new(root, true)));
+                }
+                Delivery::NotAnswering {
+                    may_have_the_arguments,
+                } => return Err(not_answering(root, may_have_the_arguments)),
                 Delivery::NotListening => {}
             },
             Err(TryLockError::Error(err)) => return Err(ClaimError::Lock(err)),
         }
         if started.elapsed() >= give_up_after {
-            return Err(ClaimError::NotAnswering);
+            return Err(not_answering(root, false));
         }
         thread::sleep(POLL);
     }
+}
+
+fn not_answering(root: &Path, may_have_the_arguments: bool) -> ClaimError {
+    ClaimError::NotAnswering(NotAnswering::new(root, may_have_the_arguments))
 }
 
 /// A launch that reads what a gone app left only finds a port that nothing, or another program,
 /// has, and the proofs keep its arguments from that program. So a file that stays is no reason to
 /// stop: `Instance::listen` logs it, and replaces the file.
 fn remove_stale_endpoint(root: &Path) -> io::Result<()> {
+    until_let_go(|| match fs::remove_file(root.join(ENDPOINT_FILE)) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        outcome => outcome,
+    })
+}
+
+fn until_let_go<T>(attempt: impl Fn() -> io::Result<T>) -> io::Result<T> {
     let started = Instant::now();
     loop {
-        match fs::remove_file(root.join(ENDPOINT_FILE)) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) if started.elapsed() >= STALE_ENDPOINT_RETRY_FOR => return Err(err),
-            Err(_) => thread::sleep(POLL),
-            Ok(()) => return Ok(()),
+        match attempt() {
+            Err(_) if started.elapsed() < HELD_FOR_AT_MOST => thread::sleep(POLL),
+            outcome => return outcome,
         }
     }
 }
 
 enum Delivery {
     Confirmed,
+    /// The first app has the arguments, but its main thread did nothing with the request to show the
+    /// window.
+    WindowHangs,
     /// The first app took the connection and went quiet. It is not tried again: the arguments
-    /// may be there.
-    NotAnswering,
-    /// Nothing to talk to yet or any more, or not the app: no arguments were sent.
+    /// may be there, when it had proved it knows the token.
+    NotAnswering {
+        may_have_the_arguments: bool,
+    },
+    /// Nothing to talk to yet or any more, or not the app. No arguments were sent, or they went to an
+    /// app that closes and does nothing with them.
     NotListening,
 }
 
-fn hand_over(root: &Path, handover: &Handover) -> Delivery {
+fn hand_over(root: &Path, handover: &Handover, answer_timeout: Duration) -> Delivery {
     let Some(endpoint) = fs::read(root.join(ENDPOINT_FILE))
         .ok()
         .and_then(|contents| serde_json::from_slice::<Endpoint>(&contents).ok())
@@ -239,8 +290,8 @@ fn hand_over(root: &Path, handover: &Handover) -> Delivery {
     let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
         return Delivery::NotListening;
     };
-    if stream.set_read_timeout(Some(ANSWER_TIMEOUT)).is_err()
-        || stream.set_write_timeout(Some(ANSWER_TIMEOUT)).is_err()
+    if stream.set_read_timeout(Some(answer_timeout)).is_err()
+        || stream.set_write_timeout(Some(answer_timeout)).is_err()
     {
         return Delivery::NotListening;
     }
@@ -254,11 +305,15 @@ fn hand_over(root: &Path, handover: &Handover) -> Delivery {
     let answer = read_message(
         &stream,
         SMALL_MESSAGE_BYTES,
-        Instant::now() + ANSWER_TIMEOUT,
+        Instant::now() + answer_timeout,
     );
     let (shown, app_challenge) = match answer {
         Ok(Answer::Proof { proof, challenge }) => (proof, challenge),
-        Err(err) if is_timeout(&err) => return Delivery::NotAnswering,
+        Err(err) if is_timeout(&err) => {
+            return Delivery::NotAnswering {
+                may_have_the_arguments: false,
+            };
+        }
         Ok(Answer::Closing) | Err(_) => return Delivery::NotListening,
     };
     if !same(&shown, &proof(&endpoint.token, SERVER, &challenge)) {
@@ -268,19 +323,31 @@ fn hand_over(root: &Path, handover: &Handover) -> Delivery {
         proof: proof(&endpoint.token, CLIENT, &app_challenge),
         handover: handover.clone(),
     };
+    let not_confirmed = Delivery::NotAnswering {
+        may_have_the_arguments: true,
+    };
     if write_message(&stream, &request).is_err() {
-        return Delivery::NotAnswering;
+        return not_confirmed;
     }
+    let mut replies = BufReader::new(&stream);
     let confirmed = read_line(
-        &stream,
+        &mut replies,
         CONFIRMATION.len() + 1,
-        Instant::now() + ANSWER_TIMEOUT,
+        Instant::now() + answer_timeout,
     )
     .is_ok_and(|reply| reply == format!("{CONFIRMATION}\n").as_bytes());
-    if confirmed {
-        Delivery::Confirmed
-    } else {
-        Delivery::NotAnswering
+    if !confirmed {
+        return not_confirmed;
+    }
+    match read_line(
+        &mut replies,
+        SMALL_MESSAGE_BYTES,
+        Instant::now() + answer_timeout,
+    ) {
+        Err(err) if is_timeout(&err) => Delivery::WindowHangs,
+        Ok(reply) if reply == format!("{APP_CLOSES}\n").as_bytes() => Delivery::NotListening,
+        // A connection that is closed without a word is from an older app.
+        _ => Delivery::Confirmed,
     }
 }
 
@@ -325,15 +392,21 @@ fn read_message<T: DeserializeOwned>(
     deadline: Instant,
 ) -> io::Result<T> {
     Ok(serde_json::from_slice(&read_line(
-        stream, limit, deadline,
+        &mut BufReader::new(stream),
+        limit,
+        deadline,
     )?)?)
 }
 
 /// One line, newline included. An error when it is longer than `limit` bytes, or not all there at
-/// `deadline`: a client that sends a byte at a time can't keep the app busy for good. Each side
-/// waits for the other's line before it sends its next, so nothing read ahead is lost.
-fn read_line(stream: &TcpStream, limit: usize, deadline: Instant) -> io::Result<Vec<u8>> {
-    let mut reader = BufReader::new(stream);
+/// `deadline`: a client that sends a byte at a time can't keep the app busy for good. Until the
+/// confirmation, each side waits for the other's line before it sends its next, so nothing that
+/// `read_message` read ahead is lost.
+fn read_line(
+    reader: &mut BufReader<&TcpStream>,
+    limit: usize,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
     let mut line = Vec::new();
     loop {
         let buffered = reader.fill_buf()?;
@@ -365,7 +438,41 @@ pub struct Instance {
     answering: Mutex<Option<Answering>>,
     /// Why the endpoint file of an app that is gone could not be removed.
     stale_endpoint: Option<io::Error>,
+    /// Lets a later launch find this process, see `owner`.
+    owner_file: io::Result<File>,
     _lock: File,
+}
+
+/// The launches that wait to hear that the window came to the front.
+#[derive(Clone, Default)]
+pub struct WaitingForTheWindow(Arc<Mutex<VecDeque<TcpStream>>>);
+
+impl WaitingForTheWindow {
+    fn add(&self, launch: TcpStream) {
+        let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting.len() == MAX_WAITING_FOR_THE_WINDOW {
+            waiting.pop_front();
+        }
+        waiting.push_back(launch);
+    }
+
+    /// Tells all of them that the window is at the front. The main thread calls this itself, right
+    /// after it did it, so a main thread that hangs says nothing.
+    pub fn window_is_shown(&self) {
+        self.tell(WINDOW_SHOWN);
+    }
+
+    /// The main thread of an app that quits may never get to `window_is_shown`, and it doesn't hang.
+    fn app_closes(&self) {
+        self.tell(APP_CLOSES);
+    }
+
+    fn tell(&self, reply: &str) {
+        let waiting = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        for launch in waiting {
+            let _ = (&launch).write_all(format!("{reply}\n").as_bytes());
+        }
+    }
 }
 
 struct Answering {
@@ -376,10 +483,19 @@ struct Answering {
 
 impl Instance {
     /// Starts taking what second launches hand over, calling `on_handover` on a thread of its own
-    /// for each. The confirmation goes back to the second launch after it returns.
-    pub fn listen(&self, on_handover: impl Fn(Handover) + Send + 'static) -> io::Result<()> {
+    /// for each. The confirmation goes back to the second launch after it returns. Then comes
+    /// `show_window`, which asks the main thread to bring the window to the front and to say so. It
+    /// doesn't wait for that.
+    pub fn listen(
+        &self,
+        on_handover: impl Fn(Handover) + Send + 'static,
+        show_window: impl Fn(WaitingForTheWindow) + Send + 'static,
+    ) -> io::Result<()> {
         if let Some(err) = &self.stale_endpoint {
             tracing::warn!(%err, "cannot remove the endpoint file of an app that is gone");
+        }
+        if let Err(err) = &self.owner_file {
+            tracing::warn!(%err, "a later launch cannot end this app when it hangs");
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
@@ -390,7 +506,20 @@ impl Instance {
             .name("single-instance".into())
             .spawn({
                 let stopped = Arc::clone(&stopped);
-                move || accept(&listener, &token, &stopped, &on_handover)
+                move || {
+                    let waiting = WaitingForTheWindow::default();
+                    accept(&listener, &stopped, &|stream, deadline| {
+                        let Some(handover) = read_handover(&stream, &token, &stopped, deadline)
+                        else {
+                            return;
+                        };
+                        on_handover(handover);
+                        let _ = (&stream).write_all(format!("{CONFIRMATION}\n").as_bytes());
+                        waiting.add(stream);
+                        show_window(waiting.clone());
+                    });
+                    waiting.app_closes();
+                }
             })?;
         *self
             .answering
@@ -404,7 +533,7 @@ impl Instance {
     }
 
     /// Stops taking arguments. The data folder stays locked, and a launch waits for the process to
-    /// end.
+    /// end, also one that was waiting for the window.
     pub fn stop_listening(&self) {
         let answering = self
             .answering
@@ -447,38 +576,22 @@ fn write_endpoint(root: &Path, port: u16, token: &str) -> io::Result<()> {
     fs::rename(temporary, root.join(ENDPOINT_FILE))
 }
 
-fn accept(
-    listener: &TcpListener,
-    token: &str,
-    stopped: &AtomicBool,
-    on_handover: &dyn Fn(Handover),
-) {
+fn accept(listener: &TcpListener, stopped: &AtomicBool, serve: &dyn Fn(TcpStream, Instant)) {
     for connection in listener.incoming() {
         if let Ok(stream) = connection {
-            serve(
-                &stream,
-                token,
-                stopped,
-                on_handover,
-                Instant::now() + REQUEST_WITHIN,
-            );
+            serve(stream, Instant::now() + REQUEST_WITHIN);
         }
         if stopped.load(Ordering::Acquire) {
             break;
         }
     }
-    answer_the_queue_that_is_left(listener, token, stopped, on_handover);
+    answer_the_queue_that_is_left(listener, serve);
 }
 
 /// Launches that connected before the app stopped hear that it closes, so they wait for the
 /// folder. Without it they would wait for an answer that never comes. All of it takes
 /// `REQUEST_WITHIN` at most, so the shutdown doesn't wait for launches that stall.
-fn answer_the_queue_that_is_left(
-    listener: &TcpListener,
-    token: &str,
-    stopped: &AtomicBool,
-    on_handover: &dyn Fn(Handover),
-) {
+fn answer_the_queue_that_is_left(listener: &TcpListener, serve: &dyn Fn(TcpStream, Instant)) {
     let deadline = Instant::now() + REQUEST_WITHIN;
     if listener.set_nonblocking(true).is_err() {
         return;
@@ -488,7 +601,7 @@ fn answer_the_queue_that_is_left(
             return;
         };
         if stream.set_nonblocking(false).is_ok() {
-            serve(&stream, token, stopped, on_handover, deadline);
+            serve(stream, deadline);
         }
     }
 }
@@ -496,41 +609,27 @@ fn answer_the_queue_that_is_left(
 /// One connection at a time, each with a time limit, so a client that stalls holds the next ones
 /// up for a moment only. A launch that does not prove it knows the token, or sends more than the
 /// limit, or is not what a launch sends, gets no confirmation, and its arguments go nowhere.
-fn serve(
+fn read_handover(
     stream: &TcpStream,
     token: &str,
     stopped: &AtomicBool,
-    on_handover: &dyn Fn(Handover),
     deadline: Instant,
-) {
-    if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err()
-        || stream.set_write_timeout(Some(READ_TIMEOUT)).is_err()
-    {
-        return;
-    }
-    let Ok(opening) = read_message::<Opening>(stream, SMALL_MESSAGE_BYTES, deadline) else {
-        return;
-    };
+) -> Option<Handover> {
+    stream.set_read_timeout(Some(READ_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(READ_TIMEOUT)).ok()?;
+    let opening: Opening = read_message(stream, SMALL_MESSAGE_BYTES, deadline).ok()?;
     if stopped.load(Ordering::Acquire) {
         let _ = write_message(stream, &Answer::Closing);
-        return;
+        return None;
     }
     let challenge = nonce();
     let answer = Answer::Proof {
         proof: proof(token, SERVER, &opening.challenge),
         challenge: challenge.clone(),
     };
-    if write_message(stream, &answer).is_err() {
-        return;
-    }
-    let Ok(request) = read_message::<Request>(stream, MAX_REQUEST_BYTES, deadline) else {
-        return;
-    };
-    if !same(&request.proof, &proof(token, CLIENT, &challenge)) {
-        return;
-    }
-    on_handover(request.handover);
-    let _ = (&*stream).write_all(format!("{CONFIRMATION}\n").as_bytes());
+    write_message(stream, &answer).ok()?;
+    let request: Request = read_message(stream, MAX_REQUEST_BYTES, deadline).ok()?;
+    same(&request.proof, &proof(token, CLIENT, &challenge)).then_some(request.handover)
 }
 
 #[cfg(test)]
@@ -560,10 +659,14 @@ mod tests {
         (received, record)
     }
 
+    fn shows_at_once(waiting: WaitingForTheWindow) {
+        waiting.window_is_shown();
+    }
+
     fn first_instance(root: &Path) -> Instance {
         match claim_within(root, &handover(&["streamline"]), SHORT).unwrap() {
             Claim::First(instance) => instance,
-            Claim::HandedOver => panic!("the folder already had an app"),
+            _ => panic!("the folder already had an app"),
         }
     }
 
@@ -590,13 +693,105 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
         let (received, record) = recorder();
-        instance.listen(record).unwrap();
+        instance.listen(record, shows_at_once).unwrap();
         let second_launch = handover(&["streamline", "set.slplugin", "streamline://add-repo?x=1"]);
 
         let claim = claim_within(folder.path(), &second_launch, LONG).unwrap();
 
         assert!(matches!(claim, Claim::HandedOver));
         assert_eq!(*received.lock().unwrap(), vec![second_launch]);
+    }
+
+    #[test]
+    fn a_launch_hears_that_the_window_hangs_and_the_app_has_its_arguments_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        let (received, record) = recorder();
+        instance.listen(record, |_| {}).unwrap();
+        let second_launch = handover(&["streamline", "a.wav"]);
+        let started = Instant::now();
+
+        let claim = claim_within(folder.path(), &second_launch, LONG).unwrap();
+
+        assert!(matches!(claim, Claim::WindowHangs(_)));
+        assert!(started.elapsed() >= ANSWER_TIMEOUT, "it got too little");
+        assert!(started.elapsed() < LONG / 2, "{:?}", started.elapsed());
+        assert_eq!(*received.lock().unwrap(), vec![second_launch]);
+    }
+
+    #[test]
+    fn a_window_that_is_slow_but_comes_in_time_does_not_hang() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        instance
+            .listen(
+                |_| {},
+                |waiting| {
+                    thread::spawn(move || {
+                        thread::sleep(ANSWER_TIMEOUT / 4);
+                        waiting.window_is_shown();
+                    });
+                },
+            )
+            .unwrap();
+
+        let claim = claim_within(folder.path(), &handover(&["streamline"]), LONG).unwrap();
+
+        assert!(matches!(claim, Claim::HandedOver));
+    }
+
+    #[test]
+    fn a_window_that_hangs_holds_up_neither_the_next_launch_nor_the_shutdown() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        let (received, record) = recorder();
+        instance.listen(record, |_| {}).unwrap();
+        let (port, token) = endpoint_of(folder.path());
+        let started = Instant::now();
+
+        let waiting = [
+            deliver(port, &token, "a.wav"),
+            deliver(port, &token, "b.wav"),
+        ];
+        instance.stop_listening();
+
+        assert!(
+            started.elapsed() < ANSWER_TIMEOUT / 2,
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(received.lock().unwrap().len(), waiting.len());
+    }
+
+    #[test]
+    fn a_window_that_hangs_keeps_a_limited_number_of_launches_waiting() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        instance.listen(|_| {}, |_| {}).unwrap();
+        let (port, token) = endpoint_of(folder.path());
+
+        let mut launches: VecDeque<_> = (0..=MAX_WAITING_FOR_THE_WINDOW)
+            .map(|_| deliver(port, &token, "a.wav"))
+            .collect();
+
+        assert_eq!(rest_of(&launches.pop_front().unwrap()), "", "the oldest");
+        let next = launches.pop_front().unwrap();
+        next.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut byte = [0];
+        assert!(is_timeout(&(&next).read(&mut byte).unwrap_err()));
+    }
+
+    /// It closes the connection after the confirmation.
+    #[test]
+    fn an_app_that_never_says_whether_its_window_came_does_not_hang() {
+        let folder = tempfile::tempdir().unwrap();
+        let _instance = first_instance(folder.path());
+        let _app = Impostor::start(folder.path(), "t", Behaviour::ConfirmsAndCloses);
+
+        let claim = claim_within(folder.path(), &handover(&["streamline"]), LONG).unwrap();
+
+        assert!(matches!(claim, Claim::HandedOver));
     }
 
     #[test]
@@ -622,7 +817,7 @@ mod tests {
         assert!(!waiting.is_finished(), "it should wait, not start");
 
         let (received, record) = recorder();
-        instance.listen(record).unwrap();
+        instance.listen(record, shows_at_once).unwrap();
 
         assert!(matches!(
             waiting.join().unwrap().unwrap(),
@@ -648,7 +843,9 @@ mod tests {
                     let name = format!("launch-{launch}");
                     match claim_within(&root, &handover(&[&name]), LONG).unwrap() {
                         Claim::First(instance) => {
-                            instance.listen(move |handover| record(handover)).unwrap();
+                            instance
+                                .listen(move |handover| record(handover), shows_at_once)
+                                .unwrap();
                             all_claimed.wait();
                             true
                         }
@@ -656,6 +853,7 @@ mod tests {
                             all_claimed.wait();
                             false
                         }
+                        Claim::WindowHangs(_) => panic!("the window came at once"),
                     }
                 })
             })
@@ -675,7 +873,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
         let (received, record) = recorder();
-        instance.listen(record).unwrap();
+        instance.listen(record, shows_at_once).unwrap();
         instance.stop_listening();
         let waiting = thread::spawn({
             let root = folder.path().to_owned();
@@ -693,6 +891,37 @@ mod tests {
         assert!(received.lock().unwrap().is_empty());
     }
 
+    /// The main thread is on its way out and never shows the window, but it doesn't hang.
+    #[test]
+    fn a_launch_that_waits_for_the_window_of_an_app_that_quits_waits_for_the_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        let (queue, main_thread) = std::sync::mpsc::channel();
+        instance
+            .listen(
+                |_| {},
+                move |waiting| {
+                    let _ = queue.send(waiting);
+                },
+            )
+            .unwrap();
+        let launch = thread::spawn({
+            let root = folder.path().to_owned();
+            move || claim_within(&root, &handover(&["streamline", "late.wav"]), LONG)
+        });
+        let _never_shown = main_thread.recv_timeout(LONG).unwrap();
+
+        instance.stop_listening();
+
+        thread::sleep(ANSWER_TIMEOUT * 2);
+        assert!(
+            !launch.is_finished(),
+            "the closing app still has the folder"
+        );
+        drop(instance);
+        assert!(matches!(launch.join().unwrap().unwrap(), Claim::First(_)));
+    }
+
     #[test]
     fn a_launch_never_starts_next_to_an_app_that_does_not_answer() {
         let folder = tempfile::tempdir().unwrap();
@@ -700,7 +929,7 @@ mod tests {
 
         let claim = claim_within(folder.path(), &handover(&["streamline"]), SHORT);
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
     }
 
     #[test]
@@ -711,7 +940,7 @@ mod tests {
 
         let claim = claim_within(folder.path(), &handover(&["streamline", "a.wav"]), LONG);
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
         let connections = app.finish();
         assert_eq!(connections.len(), 1);
         assert_eq!(connections[0].lines().count(), 2, "{}", connections[0]);
@@ -728,7 +957,7 @@ mod tests {
 
         let claim = claim_within(folder.path(), &handover(&["streamline", "evil.wav"]), SHORT);
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
         assert_nothing_but_a_nonce(&program.finish());
     }
 
@@ -745,7 +974,7 @@ mod tests {
             Duration::from_secs(10),
         );
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "{:?}",
@@ -762,7 +991,7 @@ mod tests {
 
         let claim = claim_within(folder.path(), &handover(&["streamline", "evil.wav"]), SHORT);
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
         assert_nothing_but_a_nonce(&program.finish());
     }
 
@@ -778,7 +1007,7 @@ mod tests {
 
         let claim = claim_within(folder.path(), &handover(&["streamline", "evil.wav"]), SHORT);
 
-        assert!(matches!(claim, Err(ClaimError::NotAnswering)));
+        assert!(matches!(claim, Err(ClaimError::NotAnswering(_))));
         assert_nothing_but_a_nonce(&program.finish());
     }
 
@@ -844,7 +1073,7 @@ mod tests {
     fn a_dropped_app_leaves_the_folder_free_and_no_endpoint_behind() {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
-        instance.listen(|_| {}).unwrap();
+        instance.listen(|_| {}, shows_at_once).unwrap();
         assert!(folder.path().join(ENDPOINT_FILE).exists());
 
         drop(instance);
@@ -857,7 +1086,7 @@ mod tests {
     fn the_app_proves_it_knows_the_token_without_sending_it() {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
-        instance.listen(|_| {}).unwrap();
+        instance.listen(|_| {}, shows_at_once).unwrap();
         let (port, token) = endpoint_of(folder.path());
 
         let stream = open_connection(port, "a-nonce");
@@ -879,7 +1108,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
         let (received, record) = recorder();
-        instance.listen(record).unwrap();
+        instance.listen(record, shows_at_once).unwrap();
         let (port, token) = endpoint_of(folder.path());
 
         for variant in 0..5 {
@@ -916,7 +1145,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
         let (received, record) = recorder();
-        instance.listen(record).unwrap();
+        instance.listen(record, shows_at_once).unwrap();
         let (port, token) = endpoint_of(folder.path());
         let stream = open_connection(port, "a-nonce");
         let Some(Answer::Proof { challenge, .. }) = read_answer(&stream) else {
@@ -940,7 +1169,7 @@ mod tests {
     fn an_opening_that_is_too_large_gets_no_answer() {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
-        instance.listen(|_| {}).unwrap();
+        instance.listen(|_| {}, shows_at_once).unwrap();
         let (port, _) = endpoint_of(folder.path());
 
         let stream = open_connection(port, &"a".repeat(SMALL_MESSAGE_BYTES));
@@ -955,10 +1184,13 @@ mod tests {
         let (entered_sender, entered) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         instance
-            .listen(move |_| {
-                let _ = entered_sender.send(());
-                let _ = released.recv_timeout(LONG);
-            })
+            .listen(
+                move |_| {
+                    let _ = entered_sender.send(());
+                    let _ = released.recv_timeout(LONG);
+                },
+                shows_at_once,
+            )
             .unwrap();
         let (port, token) = endpoint_of(folder.path());
         let delivering = open_connection(port, "first");
@@ -986,7 +1218,7 @@ mod tests {
         release.send(()).unwrap();
 
         assert!(matches!(read_answer(&queued), Some(Answer::Closing)));
-        assert_eq!(rest_of(&delivering), "ok\n");
+        assert_eq!(rest_of(&delivering), "ok\nshown\n");
         stopping.join().unwrap();
     }
 
@@ -995,7 +1227,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
         let (received, record) = recorder();
-        instance.listen(record).unwrap();
+        instance.listen(record, shows_at_once).unwrap();
         let (port, _) = endpoint_of(folder.path());
         let _stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
 
@@ -1010,7 +1242,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
         let (received, record) = recorder();
-        instance.listen(record).unwrap();
+        instance.listen(record, shows_at_once).unwrap();
         let (port, _) = endpoint_of(folder.path());
         let dripping = thread::spawn(move || {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -1037,7 +1269,7 @@ mod tests {
 
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
-        instance.listen(|_| {}).unwrap();
+        instance.listen(|_| {}, shows_at_once).unwrap();
 
         let mode = fs::metadata(folder.path().join(ENDPOINT_FILE))
             .unwrap()
@@ -1055,7 +1287,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
         let (received, record) = recorder();
-        instance.listen(record).unwrap();
+        instance.listen(record, shows_at_once).unwrap();
         let second_launch = Handover {
             arguments: vec![
                 "streamline".into(),
@@ -1078,7 +1310,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let instance = first_instance(folder.path());
         let (received, record) = recorder();
-        instance.listen(record).unwrap();
+        instance.listen(record, shows_at_once).unwrap();
         let second_launch = Handover {
             arguments: vec![
                 "streamline".into(),
@@ -1123,6 +1355,26 @@ mod tests {
         stream
     }
 
+    /// Hands `argument` over as a launch would, and waits for the confirmation only.
+    fn deliver(port: u16, token: &str, argument: &str) -> TcpStream {
+        let stream = open_connection(port, "a-nonce");
+        let Some(Answer::Proof { challenge, .. }) = read_answer(&stream) else {
+            panic!("the app did not answer with a proof");
+        };
+        write_message(
+            &stream,
+            &Request {
+                proof: proof(token, CLIENT, &challenge),
+                handover: handover(&["streamline", argument]),
+            },
+        )
+        .unwrap();
+        let mut confirmation = [0; 3];
+        (&stream).read_exact(&mut confirmation).unwrap();
+        assert_eq!(&confirmation, b"ok\n");
+        stream
+    }
+
     fn read_answer(stream: &TcpStream) -> Option<Answer> {
         read_message(stream, 1 << 20, Instant::now() + Duration::from_secs(5)).ok()
     }
@@ -1153,6 +1405,8 @@ mod tests {
         SaysItIsClosing,
         /// Proves it knows the token, takes the request and never confirms it.
         ProvesTheTokenThenStaysSilent,
+        /// Takes the request, confirms it and closes the connection, as older apps do.
+        ConfirmsAndCloses,
     }
 
     /// A program that has the port a stale endpoint file names, or an app that stops answering.
@@ -1220,10 +1474,12 @@ mod tests {
                 challenge: "c".to_owned(),
             }),
             Behaviour::SaysItIsClosing => Some(Answer::Closing),
-            Behaviour::ProvesTheTokenThenStaysSilent => Some(Answer::Proof {
-                proof: proof(token, SERVER, &challenge),
-                challenge: "c".to_owned(),
-            }),
+            Behaviour::ProvesTheTokenThenStaysSilent | Behaviour::ConfirmsAndCloses => {
+                Some(Answer::Proof {
+                    proof: proof(token, SERVER, &challenge),
+                    challenge: "c".to_owned(),
+                })
+            }
         };
         if let Some(answer) = answer {
             let _ = write_message(stream, &answer);
@@ -1233,7 +1489,13 @@ mod tests {
             let mut line = String::new();
             match reader.read_line(&mut line) {
                 Ok(0) => break,
-                Ok(_) => seen.push(line),
+                Ok(_) => {
+                    seen.push(line);
+                    if matches!(behaviour, Behaviour::ConfirmsAndCloses) {
+                        let _ = (&*stream).write_all(b"ok\n");
+                        break;
+                    }
+                }
                 Err(_) => {}
             }
         }

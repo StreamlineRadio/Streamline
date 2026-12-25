@@ -30,7 +30,7 @@ streamline-plugin-api = { path = "../plugin-api" }
 subtle = "2"
 thiserror = "2"
 thread-priority = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -38,6 +38,16 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["event", "fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_RestartManager",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 streamline-db = { path = "../db", features = ["test-hooks"] }

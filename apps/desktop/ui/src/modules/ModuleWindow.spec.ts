@@ -148,7 +148,11 @@ describe('ModuleWindow', () => {
 			'changed',
 			"The file of this module isn't the one that was installed, so the module wasn't started."
 		],
-		['failed', "This module can't be loaded."]
+		['failed', "This module can't be loaded."],
+		[
+			'untested',
+			"This module was never tested with this version of Streamline, and it can't be loaded."
+		]
 	])('says why a module stopped: %s', async (stopReason, message) => {
 		await renderWindow({ status: 'stopped', stopReason });
 

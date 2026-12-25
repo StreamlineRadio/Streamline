@@ -1,6 +1,6 @@
 //! Meters v1. The fan-out thread keeps the last 300 ms of the block levels of the output node
 //! and of every metered node, and publishes the per-channel peak and true RMS of that window as
-//! live fields of the store, which reach the webview over the latest-value Channel.
+//! live fields of the store, which reach the webview at most 30 times a second.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -154,8 +154,10 @@ pub fn meter_publisher(store: Arc<Store>) -> impl FnMut(&[LevelEntry]) + Send + 
 mod tests {
     use super::*;
     use crate::{Block, SILENCE};
-    use std::time::Duration;
-    use streamline_core::store::{LiveValue, QUEUE_CAPACITY, StoreMessage, Subscription};
+    use std::time::{Duration, Instant};
+    use streamline_core::store::{
+        LIVE_INTERVAL, LiveValue, QUEUE_CAPACITY, StoreMessage, Subscription,
+    };
 
     const EPSILON: f64 = 1e-6;
 
@@ -295,7 +297,16 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                tokio::time::timeout(Duration::from_millis(300), subscription.live_values())
+                let live_from = Instant::now() + LIVE_INTERVAL;
+                let next = async {
+                    loop {
+                        let live = subscription.next(live_from).await.live;
+                        if !live.is_empty() {
+                            return live;
+                        }
+                    }
+                };
+                tokio::time::timeout(Duration::from_millis(300), next)
                     .await
                     .ok()
             })

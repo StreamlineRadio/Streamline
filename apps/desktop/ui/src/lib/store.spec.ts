@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LiveValue, StoreMessage } from './bindings';
+import type { LiveValue, StoreMessage, StoreUpdate } from './bindings';
 import { HostStore } from './store.svelte';
 
 const { storeSubscribe, storeAck, channels } = vi.hoisted(() => ({
@@ -48,12 +48,26 @@ const event = (seq: number, instance: string, name: string, payload: unknown): S
 	payload
 });
 
-const lastSubscription = () => {
-	const [onMessage, onLive] = storeSubscribe.mock.calls.at(-1) as [
-		{ onmessage: (messages: StoreMessage[]) => void },
-		{ onmessage: (values: LiveValue[]) => void }
+const deckSnapshot = (seq: number, position: number): StoreMessage => ({
+	kind: 'snapshot',
+	epoch: 1,
+	seq,
+	entries: [{ instance: 'deck', interface: DECK, state: { position } }]
+});
+
+const livePosition = (position: number): LiveValue => ({
+	instance: 'deck',
+	interface: DECK,
+	field: 'position',
+	value: position
+});
+
+/** What the host sends over the channel of the last subscription. */
+const hostSends = (messages: StoreMessage[], live: LiveValue[] = []) => {
+	const [onUpdate] = storeSubscribe.mock.calls.at(-1) as [
+		{ onmessage: (update: StoreUpdate) => void }
 	];
-	return { onMessage, onLive };
+	onUpdate.onmessage({ messages, live });
 };
 
 describe('HostStore', () => {
@@ -75,12 +89,11 @@ describe('HostStore', () => {
 	it('holds the state of the snapshot and the patches that follow, and acknowledges each batch', async () => {
 		const store = new HostStore();
 		await store.connect();
-		const { onMessage } = lastSubscription();
 
-		onMessage.onmessage([snapshot(1), patch(2, [{ id: 0 }])]);
+		hostSends([snapshot(1), patch(2, [{ id: 0 }])]);
 
 		expect(store.state('host', DIALOGS)).toEqual({ open: [{ id: 0 }] });
-		expect(storeAck).toHaveBeenCalledExactlyOnceWith('messages');
+		expect(storeAck).toHaveBeenCalledOnce();
 	});
 
 	it('lists the state of every instance of an interface', async () => {
@@ -89,7 +102,7 @@ describe('HostStore', () => {
 		const instancesOf = () => store.instances(DIALOGS);
 		expect(instancesOf()).toEqual([]);
 
-		lastSubscription().onMessage.onmessage([snapshot(1, [{ id: 0 }])]);
+		hostSends([snapshot(1, [{ id: 0 }])]);
 
 		expect(instancesOf()).toEqual([{ open: [{ id: 0 }] }]);
 	});
@@ -97,10 +110,10 @@ describe('HostStore', () => {
 	it('subscribes again instead of acknowledging when a batch leaves a gap', async () => {
 		const store = new HostStore();
 		await store.connect();
-		lastSubscription().onMessage.onmessage([snapshot(1)]);
+		hostSends([snapshot(1)]);
 		storeAck.mockClear();
 
-		lastSubscription().onMessage.onmessage([patch(5, [{ id: 0 }])]);
+		hostSends([patch(5, [{ id: 0 }])]);
 
 		expect(storeSubscribe).toHaveBeenCalledTimes(2);
 		expect(storeAck).not.toHaveBeenCalled();
@@ -110,15 +123,45 @@ describe('HostStore', () => {
 	it('holds the live values on top of the state and acknowledges each batch', async () => {
 		const store = new HostStore();
 		await store.connect();
-		lastSubscription().onMessage.onmessage([snapshot(1, [{ id: 0 }])]);
+		hostSends([snapshot(1, [{ id: 0 }])]);
 		storeAck.mockClear();
 
-		lastSubscription().onLive.onmessage([
-			{ instance: 'host', interface: DIALOGS, field: 'position', value: 12 }
-		]);
+		hostSends([], [{ instance: 'host', interface: DIALOGS, field: 'position', value: 12 }]);
 
 		expect(store.state('host', DIALOGS)).toEqual({ open: [{ id: 0 }], position: 12 });
-		expect(storeAck).toHaveBeenCalledExactlyOnceWith('live');
+		expect(storeAck).toHaveBeenCalledOnce();
+	});
+
+	it('shows the live value that comes with an older snapshot', async () => {
+		const store = new HostStore();
+		await store.connect();
+
+		hostSends([deckSnapshot(1, 5)], [livePosition(6)]);
+
+		expect(store.state('deck', DECK)).toEqual({ position: 6 });
+	});
+
+	it('shows the snapshot that comes after an older live value', async () => {
+		const store = new HostStore();
+		await store.connect();
+		hostSends([deckSnapshot(1, 4)], [livePosition(5)]);
+
+		hostSends([deckSnapshot(2, 6)]);
+
+		expect(store.state('deck', DECK)).toEqual({ position: 6 });
+	});
+
+	it('keeps the live value of an entry that comes with its announcement', async () => {
+		const store = new HostStore();
+		await store.connect();
+		hostSends([snapshot(1)]);
+
+		hostSends(
+			[{ kind: 'patch', epoch: 1, seq: 2, instance: 'deck', interface: DECK, changes: {} }],
+			[livePosition(6)]
+		);
+
+		expect(store.state('deck', DECK)).toEqual({ position: 6 });
 	});
 
 	it('hands the events of an instance to its listeners until they stop listening', async () => {
@@ -126,7 +169,7 @@ describe('HostStore', () => {
 		await store.connect();
 		const heard = vi.fn();
 		const stopListening = store.onEvent('deck', DECK, 'loadFailed', heard);
-		lastSubscription().onMessage.onmessage([
+		hostSends([
 			snapshot(1),
 			event(2, 'deck', 'loadFailed', { reason: 'empty' }),
 			event(3, 'other', 'loadFailed', { reason: 'corrupt' }),
@@ -134,7 +177,7 @@ describe('HostStore', () => {
 		]);
 
 		stopListening();
-		lastSubscription().onMessage.onmessage([event(5, 'deck', 'loadFailed', { reason: 'missing' })]);
+		hostSends([event(5, 'deck', 'loadFailed', { reason: 'missing' })]);
 
 		expect(heard).toHaveBeenCalledExactlyOnceWith({ reason: 'empty' });
 	});
@@ -149,15 +192,11 @@ describe('HostStore', () => {
 		});
 		store.onEvent('deck', DECK, 'ended', heard);
 
-		lastSubscription().onMessage.onmessage([
-			snapshot(1),
-			event(2, 'deck', 'ended', null),
-			patch(3, [{ id: 0 }])
-		]);
+		hostSends([snapshot(1), event(2, 'deck', 'ended', null), patch(3, [{ id: 0 }])]);
 
 		expect(heard).toHaveBeenCalledOnce();
 		expect(store.state('host', DIALOGS)).toEqual({ open: [{ id: 0 }] });
-		expect(storeAck).toHaveBeenCalledExactlyOnceWith('messages');
+		expect(storeAck).toHaveBeenCalledOnce();
 		expect(warn).toHaveBeenCalledOnce();
 		warn.mockRestore();
 	});
@@ -167,7 +206,7 @@ describe('HostStore', () => {
 		await store.connect();
 		const heard = vi.fn();
 		const stopListening = store.onState('host', DIALOGS, heard);
-		lastSubscription().onMessage.onmessage([
+		hostSends([
 			snapshot(1, [{ id: 0 }]),
 			patch(2, [{ id: 1 }]),
 			{
@@ -182,7 +221,7 @@ describe('HostStore', () => {
 		]);
 
 		stopListening();
-		lastSubscription().onMessage.onmessage([patch(5, [{ id: 2 }])]);
+		hostSends([patch(5, [{ id: 2 }])]);
 
 		expect(heard.mock.calls).toEqual([
 			[undefined],
@@ -195,7 +234,7 @@ describe('HostStore', () => {
 	it('hands the state the entry has now to a new listener at once', async () => {
 		const store = new HostStore();
 		await store.connect();
-		lastSubscription().onMessage.onmessage([snapshot(1, [{ id: 0 }])]);
+		hostSends([snapshot(1, [{ id: 0 }])]);
 		const heard = vi.fn();
 
 		store.onState('host', DIALOGS, heard);
@@ -215,10 +254,10 @@ describe('HostStore', () => {
 		});
 		store.onState('host', DIALOGS, heard);
 
-		lastSubscription().onMessage.onmessage([snapshot(1), patch(2, [{ id: 0 }])]);
+		hostSends([snapshot(1), patch(2, [{ id: 0 }])]);
 
 		expect(heard).toHaveBeenCalledTimes(3);
-		expect(storeAck).toHaveBeenCalledExactlyOnceWith('messages');
+		expect(storeAck).toHaveBeenCalledOnce();
 		expect(warn).toHaveBeenCalled();
 		warn.mockRestore();
 	});
@@ -228,9 +267,9 @@ describe('HostStore', () => {
 		await store.connect();
 		const heard = vi.fn();
 		store.onEvent('deck', DECK, 'ended', heard);
-		lastSubscription().onMessage.onmessage([snapshot(1)]);
+		hostSends([snapshot(1)]);
 
-		lastSubscription().onMessage.onmessage([event(5, 'deck', 'ended', null)]);
+		hostSends([event(5, 'deck', 'ended', null)]);
 
 		expect(heard).not.toHaveBeenCalled();
 	});

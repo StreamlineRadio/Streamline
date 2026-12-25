@@ -6,7 +6,6 @@ homepage = "https://github.com/StreamlineRadio/Streamline"
 hostApi = "^1.0.0"
 kind = "window"
 singleton = true
-capabilities = ["encoder.control", "secrets.ref", "dialogs", "notify"]
 
 [[requires]]
 interface = "streamline:now-playing-source@1"

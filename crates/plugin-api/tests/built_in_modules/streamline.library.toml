@@ -7,7 +7,6 @@ hostApi = "^1.0.0"
 kind = "window"
 singleton = true
 implements = ["streamline:library@1"]
-capabilities = ["library.read", "library.write", "fs.user-picked", "dialogs", "notify"]
 
 [ui]
 defaultSize = { width = 472, height = 608 }

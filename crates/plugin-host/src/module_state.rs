@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use streamline_core::store::{
-    LiveValue, PublishError, QUEUE_CAPACITY, StoreEntry, StoreMessage, Update,
+    LiveValue, PublishError, QUEUE_CAPACITY, StoreEntry, StoreMessage, StoreUpdate,
 };
 use wasmtime::component::Linker;
 
@@ -25,8 +25,8 @@ const MAX_BATCH_BYTES: usize = 2 << 20;
 const STATE: &str = "streamline:host/state@1.0.0";
 pub(crate) const SUBSCRIBER: &str = "streamline:host/subscriber@1.0.0";
 
-/// Gives a module the functions for state. They need no capability: what an instance reads and
-/// shows depends on the interfaces in its manifest.
+/// Gives a module the functions for state. What an instance reads and shows depends on the
+/// interfaces in its manifest.
 pub(crate) fn link(
     linker: &mut Linker<InstanceState>,
     modules: &Arc<Modules>,
@@ -169,11 +169,10 @@ impl From<PublishError> for StateError {
     }
 }
 
-pub(crate) fn messages(update: Update) -> Vec<Message> {
-    match update {
-        Update::Messages(messages) => messages.into_iter().map(Message::from).collect(),
-        Update::Live(values) => values.into_iter().map(Message::from).collect(),
-    }
+pub(crate) fn messages(update: StoreUpdate) -> Vec<Message> {
+    let messages = update.messages.into_iter().map(Message::from);
+    let live = update.live.into_iter().map(Message::from);
+    messages.chain(live).collect()
 }
 
 impl From<LiveValue> for Message {

@@ -214,9 +214,9 @@ The commit messages on your branch don't need this format. They're dropped when 
 
 ## Writing plugins
 
-From Inc 2, every module in Streamline is a plugin, built-ins included. They all use the same plugin API. A third-party plugin can do what a built-in module does, limited to the capabilities it declares.
+From Inc 2, every module in Streamline is a plugin, built-ins included. They all use the same plugin API. A third-party plugin can do what a built-in module does: there are no permissions per plugin, so installing one is at your own risk.
 
-- A plugin is a `.slplugin` package. It holds a `manifest.toml` that declares its capabilities, the module logic compiled to WASM, a web UI bundle if the module has a window, and from Inc 4 an optional `signature.minisig`.
+- A plugin is a `.slplugin` package. It holds a `manifest.toml`, the module logic compiled to WASM, a web UI bundle if the module has a window, and from Inc 4 an optional `signature.minisig`.
 - The SDKs and the `streamline-plugin` CLI arrive in Inc 2, with the built-in modules in `modules/` as working examples.
 - Inc 4 adds a template repo, plugin signing, index repos to publish plugins in, and the SDK docs on the wiki.
 - [Licensing](#licensing) explains what this means for plugin authors.

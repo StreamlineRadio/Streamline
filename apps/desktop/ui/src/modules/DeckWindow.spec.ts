@@ -65,7 +65,12 @@ async function connectedStore(
 }
 
 function hostSends(messages: StoreMessage[]) {
-	channels.at(-2)?.onmessage(messages);
+	channels.at(-1)?.onmessage({ messages, live: [] });
+}
+
+function hostSendsPosition(position: number) {
+	const live = [{ instance: 'deck-a', interface: DECK, field: 'position', value: position }];
+	channels.at(-1)?.onmessage({ messages: [], live });
 }
 
 function dropPayload(payload: unknown) {
@@ -229,9 +234,7 @@ describe('DeckWindow', () => {
 	it('moves the position as the host plays the song', async () => {
 		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
 
-		channels
-			.at(-1)
-			?.onmessage([{ instance: 'deck-a', interface: DECK, field: 'position', value: 1.2 }]);
+		hostSendsPosition(1.2);
 		await tick();
 
 		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:01.2');
@@ -361,9 +364,7 @@ describe('DeckWindow', () => {
 			await tick();
 
 			hostSends([patch({ isPlaying: true, volume: 0.5 }), loadFailed('empty', 'broken.mp3')]);
-			channels
-				.at(-1)
-				?.onmessage([{ instance: 'deck-a', interface: DECK, field: 'position', value: 1.2 }]);
+			hostSendsPosition(1.2);
 			await tick();
 
 			expect(closed()).toEqual([0, 0]);

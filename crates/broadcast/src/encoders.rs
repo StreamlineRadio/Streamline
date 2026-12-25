@@ -1762,9 +1762,10 @@ mod tests {
         let live = host
             .runtime
             .block_on(async {
-                tokio::time::timeout(SOURCE_TIMEOUT, subscription.live_values()).await
+                tokio::time::timeout(SOURCE_TIMEOUT, subscription.next(Instant::now())).await
             })
-            .unwrap();
+            .unwrap()
+            .live;
         let fields: Vec<_> = live.iter().map(|value| value.field.as_str()).collect();
         assert!(fields.contains(&"bytes"), "{fields:?}");
         assert!(fields.contains(&"secondsEncoded"), "{fields:?}");

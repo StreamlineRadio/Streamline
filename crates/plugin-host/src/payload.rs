@@ -677,6 +677,7 @@ fn expected(kind: &Kind) -> &'static str {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use cpu_time::ThreadTime;
     use serde_json::json;
     use wasmtime::Engine;
     use wasmtime::component::Component;
@@ -845,6 +846,29 @@ mod tests {
 
         let took = started.elapsed();
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// What a list in a list takes depends on its type, and there can be many lists of a large
+    /// type. The time is that of this thread, so other work on the computer doesn't count.
+    #[test]
+    fn a_payload_with_a_large_type_takes_no_longer_to_check() {
+        let payload = json!({"it": vec![json!([]); 130_000]});
+        let time_to_check = |parts: usize| {
+            let signature = signature(&format!("(list (list (tuple {})))", "u8 ".repeat(parts)));
+            let started = ThreadTime::now();
+
+            let arguments = signature.read(&payload).unwrap();
+            signature.check_arguments(&arguments).unwrap();
+
+            started.elapsed()
+        };
+
+        let small = time_to_check(1);
+        let large = time_to_check(9_000);
+
+        // Some systems count this time in steps of 16 ms.
+        let most = 10 * small + Duration::from_millis(100);
+        assert!(large < most, "{large:?}, and {small:?} with a small type");
     }
 
     /// The names of a type are in every value, and the number of parts counts for every value.

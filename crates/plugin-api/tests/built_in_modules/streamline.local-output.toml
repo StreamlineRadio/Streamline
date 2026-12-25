@@ -7,7 +7,6 @@ hostApi = "^1.0.0"
 kind = "window"
 singleton = true
 implements = ["streamline:local-output@1"]
-capabilities = ["audio.devices", "notify"]
 
 [ui]
 defaultSize = { width = 480, height = 168 }

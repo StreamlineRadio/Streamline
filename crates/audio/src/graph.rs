@@ -5,8 +5,8 @@ use std::mem;
 use std::sync::Arc;
 
 use crossbeam_utils::atomic::AtomicCell;
-use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::collector::RetireQueue;
 use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
 use crate::tap::{TapHandle, TapWriter};
 use crate::{Block, SILENCE};
@@ -235,67 +235,50 @@ impl Graph {
     }
 }
 
-/// The graphs the render thread swapped out, on their way back to the sender. A send collects
-/// first and the slot holds one graph, so the render thread retires at most two between sends: the
-/// one that waited in the slot when the send collected, and the one the send put in.
-const RETIRED_GRAPHS: usize = 2;
-
 /// The graph the render thread takes at its next block. Every graph is complete, so a newer one
 /// replaces one it hasn't taken yet.
 type NextGraph = Arc<AtomicCell<Option<Box<Graph>>>>;
 
-/// The control side of the swap: sends compiled graphs and drops the ones swapped out.
-pub struct GraphSender {
+/// The control side of the swap: sends compiled graphs.
+pub(crate) struct GraphSender {
     next: NextGraph,
-    retired: Consumer<Box<Graph>>,
 }
 
 /// The render thread's side of the swap.
-pub struct GraphReceiver {
+pub(crate) struct GraphReceiver {
     next: NextGraph,
-    retired: Producer<Box<Graph>>,
+    retired: RetireQueue,
 }
 
-pub fn swap_channel() -> (GraphSender, GraphReceiver) {
+/// The graphs that are swapped out go into `retired`.
+pub(crate) fn swap_channel(retired: RetireQueue) -> (GraphSender, GraphReceiver) {
     let next = NextGraph::default();
-    let (retired_producer, retired_consumer) = RingBuffer::new(RETIRED_GRAPHS);
     (
         GraphSender {
             next: Arc::clone(&next),
-            retired: retired_consumer,
         },
-        GraphReceiver {
-            next,
-            retired: retired_producer,
-        },
+        GraphReceiver { next, retired },
     )
 }
 
 impl GraphSender {
     /// Hands a graph to the render thread for its next block, in place of one it hasn't taken
     /// yet, which is dropped here. A stalled render thread never makes a send wait or fail.
-    pub fn send(&mut self, graph: Graph) {
-        self.collect();
+    pub(crate) fn send(&mut self, graph: Graph) {
         self.next.store(Some(Box::new(graph)));
-    }
-
-    /// Drops the graphs the render thread has swapped out.
-    pub fn collect(&mut self) {
-        while self.retired.pop().is_ok() {}
     }
 }
 
 impl GraphReceiver {
     /// Swaps in the graph sent last, if there is one it hasn't taken. Never frees memory: the old
-    /// graph goes back to the sender, and the new one waits while the way back is full.
-    pub fn swap_in(&mut self, current: &mut Box<Graph>) {
-        if self.retired.is_full() {
+    /// graph goes to the drop collector, and the new one waits while the collector has no room.
+    pub(crate) fn swap_in(&mut self, current: &mut Box<Graph>) {
+        if !self.retired.has_room() {
             return;
         }
-        if let Some(mut next) = self.next.take() {
-            mem::swap(current, &mut next);
-            // Can't fail: this is the only producer and the ring isn't full.
-            let _ = self.retired.push(next);
+        if let Some(next) = self.next.take() {
+            let previous = mem::replace(current, next);
+            self.retired.retire(previous);
         }
     }
 }
@@ -303,8 +286,10 @@ impl GraphReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collector::{retire_queue, uncollected};
     use crate::tap::{TapHandle, tap_ring};
     use crate::test_nodes::{Constant, Gain, constant_graph, drop_flag_graph, filled};
+    use crate::xruns::XrunCounters;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -662,10 +647,11 @@ mod tests {
     }
 
     #[test]
-    fn a_sent_graph_is_swapped_in_and_the_old_one_dropped_by_the_sender() {
+    fn a_sent_graph_is_swapped_in_and_the_old_one_is_retired() {
         let old_dropped = Arc::new(AtomicBool::new(false));
         let mut current = Box::new(drop_flag_graph(old_dropped.clone()));
-        let (mut sender, mut receiver) = swap_channel();
+        let (queue, mut retired) = retire_queue(&XrunCounters::default());
+        let (mut sender, mut receiver) = swap_channel(queue);
 
         receiver.swap_in(&mut current);
         current.render();
@@ -677,7 +663,7 @@ mod tests {
         assert_eq!(*current.output(), filled(0.5));
         assert!(!old_dropped.load(Ordering::SeqCst));
 
-        sender.collect();
+        drop(retired.pop().unwrap());
         assert!(old_dropped.load(Ordering::SeqCst));
     }
 
@@ -685,7 +671,7 @@ mod tests {
     fn a_graph_the_render_thread_has_not_taken_is_replaced_and_dropped_by_the_next_send() {
         let skipped_dropped = Arc::new(AtomicBool::new(false));
         let mut current = Box::new(constant_graph(0.0));
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
 
         sender.send(drop_flag_graph(skipped_dropped.clone()));
         sender.send(constant_graph(0.5));
@@ -697,37 +683,24 @@ mod tests {
     }
 
     #[test]
-    fn a_swap_between_collect_and_store_leaves_no_graph_waiting() {
-        let mut current = Box::new(constant_graph(0.0));
-        let (mut sender, mut receiver) = swap_channel();
-        sender.send(constant_graph(1.0));
-
-        // The render thread swaps in the graph that waited, between the next send's collect and
-        // its store.
-        sender.collect();
-        receiver.swap_in(&mut current);
-        sender.next.store(Some(Box::new(constant_graph(2.0))));
-        receiver.swap_in(&mut current);
-        current.render();
-
-        assert_eq!(current.output()[0][0], 2.0);
-    }
-
-    #[test]
-    fn a_full_way_back_leaves_the_next_graph_in_the_slot_until_the_sender_collects() {
-        let mut current = Box::new(constant_graph(0.0));
-        let (mut sender, mut receiver) = swap_channel();
-        for value in [1.0, 2.0] {
-            sender.next.store(Some(Box::new(constant_graph(value))));
-            receiver.swap_in(&mut current);
+    fn while_the_collector_has_no_room_the_old_graph_plays_on_and_the_newest_one_waits() {
+        let xruns = XrunCounters::default();
+        let (mut queue, mut retired) = retire_queue(&xruns);
+        while queue.has_room() {
+            queue.retire(Box::new(()));
         }
-        sender.next.store(Some(Box::new(constant_graph(3.0))));
+        let (mut sender, mut receiver) = swap_channel(queue);
+        let mut current = Box::new(constant_graph(1.0));
 
-        receiver.swap_in(&mut current);
-        current.render();
-        assert_eq!(current.output()[0][0], 2.0);
+        for value in [2.0, 3.0] {
+            sender.send(constant_graph(value));
+            receiver.swap_in(&mut current);
+            current.render();
+            assert_eq!(current.output()[0][0], 1.0);
+        }
+        assert_eq!(xruns.full_collector_queues(), 3);
 
-        sender.collect();
+        drop(retired.pop().unwrap());
         receiver.swap_in(&mut current);
         current.render();
         assert_eq!(current.output()[0][0], 3.0);

@@ -1,6 +1,6 @@
-//! Xrun counters: blocks the render thread was late for, device callbacks that ran dry, and the
-//! backend errors the device reports. Counts only go up and are never reset: whoever reads them
-//! takes the difference between two reads.
+//! What the real-time threads count: blocks the render thread was late for, device callbacks that
+//! ran dry, the backend errors the device reports, and what breaks the real-time rules. Counts only
+//! go up and are never reset: whoever reads them takes the difference between two reads.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +10,8 @@ struct Counts {
     late_blocks: AtomicU64,
     device_underruns: AtomicU64,
     device_backend_errors: AtomicU64,
+    realtime_violations: AtomicU64,
+    full_collector_queues: AtomicU64,
 }
 
 /// A handle on the counters. Clones share the counts. The record methods are safe to call from a
@@ -39,6 +41,20 @@ impl XrunCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// From real-time code, in debug builds: how often it allocated or freed memory.
+    pub(crate) fn record_realtime_violations(&self, violations: u64) {
+        self.counts
+            .realtime_violations
+            .fetch_add(violations, Ordering::Relaxed);
+    }
+
+    /// From a real-time thread, every time it finds the drop collector's queue full.
+    pub(crate) fn record_full_collector_queue(&self) {
+        self.counts
+            .full_collector_queues
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn late_blocks(&self) -> u64 {
         self.counts.late_blocks.load(Ordering::Relaxed)
     }
@@ -49,6 +65,14 @@ impl XrunCounters {
 
     pub fn device_backend_errors(&self) -> u64 {
         self.counts.device_backend_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn realtime_violations(&self) -> u64 {
+        self.counts.realtime_violations.load(Ordering::Relaxed)
+    }
+
+    pub fn full_collector_queues(&self) -> u64 {
+        self.counts.full_collector_queues.load(Ordering::Relaxed)
     }
 }
 
@@ -64,6 +88,8 @@ mod tests {
         assert_eq!(xruns.late_blocks(), 0);
         assert_eq!(xruns.device_underruns(), 0);
         assert_eq!(xruns.device_backend_errors(), 0);
+        assert_eq!(xruns.realtime_violations(), 0);
+        assert_eq!(xruns.full_collector_queues(), 0);
     }
 
     #[test]

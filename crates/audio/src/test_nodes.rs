@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::thread;
 
 use crate::graph::{Graph, GraphBuilder, Node};
 use crate::limiter::CEILING;
@@ -78,6 +80,20 @@ impl Drop for DropFlag {
     }
 }
 
+/// Silent node that says on which thread it is dropped.
+pub struct FreedOn(pub Sender<String>);
+
+impl Node for FreedOn {
+    fn process(&mut self, _input: &Block, _output: &mut Block) {}
+}
+
+impl Drop for FreedOn {
+    fn drop(&mut self) {
+        let thread_name = thread::current().name().unwrap_or_default().to_owned();
+        let _ = self.0.send(thread_name);
+    }
+}
+
 /// One float rounding step above the limiter's ceiling.
 pub const CEILING_WITH_ROUNDING: f32 = CEILING * (1.0 + f32::EPSILON);
 
@@ -102,5 +118,11 @@ pub fn constant_graph(value: f32) -> Graph {
 pub fn drop_flag_graph(dropped: Arc<AtomicBool>) -> Graph {
     let mut builder = GraphBuilder::new();
     let output_node = builder.add(DropFlag(dropped));
+    builder.compile(output_node).unwrap()
+}
+
+pub fn freed_on_graph(freed_on: Sender<String>) -> Graph {
+    let mut builder = GraphBuilder::new();
+    let output_node = builder.add(FreedOn(freed_on));
     builder.compile(output_node).unwrap()
 }

@@ -427,7 +427,7 @@ mod tests {
     #[ignore = "measures the scheduler too: run alone with --ignored --test-threads=1"]
     fn the_timer_is_never_early_and_jitters_less_than_half_a_millisecond() {
         // The render thread runs the timer at RT priority, so this test does too when it can.
-        let _priority = crate::priority::promote_to_realtime("jitter-test");
+        let _priority = crate::realtime::promote_to_realtime("jitter-test");
         let mut clock = TimerClock::new();
         let mut blocks = u64::from(clock.wait());
         let start = Instant::now();

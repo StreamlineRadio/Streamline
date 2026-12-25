@@ -12,6 +12,7 @@ use streamline_core::settings::AudioHost;
 
 use crate::backend::Backend;
 use crate::clock::ClockState;
+use crate::collector::RetireQueue;
 use crate::device::{
     DeviceError, DeviceOutput, DeviceWriter, FoundOutput, HostFallback, find_output,
 };
@@ -19,8 +20,7 @@ use crate::parameter::{Parameter, ParameterHandle, parameter};
 use crate::xruns::XrunCounters;
 use crate::{Block, SILENCE};
 
-/// Writers waiting for the render thread. The way back holds one more: a swap between `ready`'s
-/// collect and `send`'s push retires a writer that collect didn't see.
+/// Writers waiting for the render thread.
 const PENDING_WRITERS: usize = 2;
 
 #[derive(Debug, thiserror::Error)]
@@ -79,19 +79,18 @@ impl SinkCounters {
 
 /// The render thread's side. `push` never locks, allocates or waits.
 pub(crate) struct SinkFeed {
-    writers: Consumer<Option<SinkWriter>>,
-    retired: Producer<SinkWriter>,
-    current: Option<SinkWriter>,
+    writers: Consumer<Option<Box<SinkWriter>>>,
+    retired: RetireQueue,
+    current: Option<Box<SinkWriter>>,
     counters: Arc<SinkCounters>,
     volume: Parameter,
     /// The block at the sink's volume, kept here so `push` never allocates.
     scaled: Block,
 }
 
-/// The control side of the swap: sends writers and drops the ones swapped out.
+/// The control side of the swap: sends writers.
 pub(crate) struct SinkControl {
-    writers: Producer<Option<SinkWriter>>,
-    retired: Consumer<SinkWriter>,
+    writers: Producer<Option<Box<SinkWriter>>>,
     counters: Arc<SinkCounters>,
     volume: OutputVolume,
 }
@@ -157,21 +156,20 @@ impl OutputVolume {
     }
 }
 
-pub(crate) fn sink_link() -> (SinkControl, SinkFeed) {
+/// The writers that are swapped out go into `retired`.
+pub(crate) fn sink_link(retired: RetireQueue) -> (SinkControl, SinkFeed) {
     let (writers_producer, writers_consumer) = RingBuffer::new(PENDING_WRITERS);
-    let (retired_producer, retired_consumer) = RingBuffer::new(PENDING_WRITERS + 1);
     let counters = Arc::new(SinkCounters::default());
     let (volume_handle, volume) = parameter(1.0);
     (
         SinkControl {
             writers: writers_producer,
-            retired: retired_consumer,
             counters: Arc::clone(&counters),
             volume: OutputVolume::new(volume_handle),
         },
         SinkFeed {
             writers: writers_consumer,
-            retired: retired_producer,
+            retired,
             current: None,
             counters,
             volume,
@@ -208,17 +206,16 @@ impl SinkFeed {
         }
     }
 
-    /// Takes the next pending writer, if any. Never frees memory: the old writer goes back to
-    /// the control side, and a pending one waits while the way back is full.
+    /// Takes the next pending writer, if any. Never frees memory: the old writer goes to the drop
+    /// collector, and a pending one waits while the collector has no room.
     fn adopt_pending(&mut self) {
-        if self.retired.is_full() {
+        if !self.retired.has_room() {
             return;
         }
         if let Ok(next) = self.writers.pop()
             && let Some(previous) = mem::replace(&mut self.current, next)
         {
-            // Can't fail: this is the only producer and the ring isn't full.
-            let _ = self.retired.push(previous);
+            self.retired.retire(previous);
         }
     }
 }
@@ -227,7 +224,7 @@ impl SinkFeed {
 /// it. The ring starts empty.
 #[cfg(test)]
 pub(crate) fn feed_with_ring(clock: &Arc<ClockState>) -> (SinkControl, SinkFeed, Consumer<f32>) {
-    let (mut control, mut feed) = sink_link();
+    let (mut control, mut feed) = sink_link(crate::collector::uncollected());
     let (writer, ring) = crate::device::device_ring(0);
     control.send(Some(SinkWriter::for_first_device(writer, clock)));
     feed.adopt_pending();
@@ -239,11 +236,9 @@ impl SinkControl {
         Arc::clone(&self.counters)
     }
 
-    /// Drops the writers the render thread has swapped out, and checks that it will take another
-    /// one: it is running, and has not left so many pending that the queue is full. `send`
-    /// needs an `Ok`.
-    fn ready(&mut self) -> Result<(), SinkError> {
-        while self.retired.pop().is_ok() {}
+    /// Checks that the render thread will take another writer: it is running, and has not left so
+    /// many pending that the queue is full. `send` needs an `Ok`.
+    fn ready(&self) -> Result<(), SinkError> {
         if self.writers.is_abandoned() {
             Err(SinkError::EngineStopped)
         } else if self.writers.is_full() {
@@ -256,7 +251,7 @@ impl SinkControl {
     /// Queues a writer for the render thread, or `None` to stop feeding.
     fn send(&mut self, writer: Option<SinkWriter>) {
         // Can't fail after `ready`: this is the only producer.
-        let _ = self.writers.push(writer);
+        let _ = self.writers.push(writer.map(Box::new));
     }
 }
 
@@ -367,12 +362,15 @@ mod tests {
     use crate::backend::Backend;
     use crate::block_ring::{BlockReader, block_ring};
     use crate::clock::{ClockSource, EngineClock};
+    use crate::collector::{retire_queue, uncollected};
     use crate::device::device_ring;
     use crate::engine::{Clock, Engine};
     use crate::graph::{Graph, GraphBuilder, Node};
     use crate::levels::level_ring;
     use crate::master::{MasterHandle, add_master_bus};
     use crate::player::PlayerHandle;
+    #[cfg(debug_assertions)]
+    use crate::realtime::checked;
     use crate::test_decks::{new_deck, ramp_frame, ramp_song};
     use crate::test_nodes::filled;
     use crate::{BLOCK_FRAMES, CHANNELS, SAMPLE_RATE};
@@ -412,7 +410,7 @@ mod tests {
     #[test]
     fn a_block_reaches_the_ring_of_the_device_that_is_the_clock() {
         let state = state_on_device();
-        let (mut control, mut feed) = sink_link();
+        let (mut control, mut feed) = sink_link(uncollected());
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
 
@@ -424,7 +422,7 @@ mod tests {
     #[test]
     fn blocks_keep_their_order() {
         let state = state_on_device();
-        let (mut control, mut feed) = sink_link();
+        let (mut control, mut feed) = sink_link(uncollected());
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
 
@@ -439,7 +437,7 @@ mod tests {
     #[test]
     fn nothing_is_played_while_the_clock_is_the_timer() {
         let state = ClockState::new();
-        let (mut control, mut feed) = sink_link();
+        let (mut control, mut feed) = sink_link(uncollected());
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
 
@@ -451,7 +449,7 @@ mod tests {
 
     #[test]
     fn nothing_is_played_before_a_device_is_open() {
-        let (control, mut feed) = sink_link();
+        let (control, mut feed) = sink_link(uncollected());
 
         feed.push(&filled(0.25));
 
@@ -461,7 +459,7 @@ mod tests {
     #[test]
     fn a_ring_with_no_room_drops_the_block_and_counts_it() {
         let state = state_on_device();
-        let (mut control, mut feed) = sink_link();
+        let (mut control, mut feed) = sink_link(uncollected());
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
         let capacity_blocks = ring.buffer().capacity() / (BLOCK_FRAMES * CHANNELS);
@@ -485,7 +483,7 @@ mod tests {
     #[test]
     fn the_volume_ramps_over_10_ms_and_then_scales_every_block_the_device_gets() {
         let state = state_on_device();
-        let (mut control, mut feed) = sink_link();
+        let (mut control, mut feed) = sink_link(uncollected());
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
 
@@ -512,7 +510,7 @@ mod tests {
     #[test]
     fn a_volume_outside_0_to_1_is_clamped() {
         let state = state_on_device();
-        let (mut control, mut feed) = sink_link();
+        let (mut control, mut feed) = sink_link(uncollected());
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
 
@@ -532,7 +530,7 @@ mod tests {
     #[test]
     fn a_silenced_device_plays_nothing_and_keeps_the_volume_for_later() {
         let state = state_on_device();
-        let (mut control, mut feed) = sink_link();
+        let (mut control, mut feed) = sink_link(uncollected());
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
         let mut last_sample = || {
@@ -554,7 +552,7 @@ mod tests {
     #[test]
     fn the_queue_is_what_the_ring_held_after_the_last_block() {
         let state = state_on_device();
-        let (mut control, mut feed) = sink_link();
+        let (mut control, mut feed) = sink_link(uncollected());
         let (writer, mut ring) = writer_for(&state, PRIMED_FRAMES);
         control.send(Some(writer));
 
@@ -569,7 +567,7 @@ mod tests {
     #[test]
     fn the_queue_reads_zero_again_once_the_timer_takes_over() {
         let (state, mut clock) = clock_on_device();
-        let (mut control, mut feed) = sink_link();
+        let (mut control, mut feed) = sink_link(uncollected());
         let (writer, _ring) = writer_for(&state, 0);
         control.send(Some(writer));
         feed.push(&filled(0.5));
@@ -584,9 +582,10 @@ mod tests {
     }
 
     #[test]
-    fn a_new_writer_takes_over_and_the_old_one_is_freed_on_the_control_side() {
+    fn a_new_writer_takes_over_and_the_old_one_is_retired() {
         let state = state_on_device();
-        let (mut control, mut feed) = sink_link();
+        let (queue, mut retired) = retire_queue(&XrunCounters::default());
+        let (mut control, mut feed) = sink_link(queue);
         let (first, mut first_ring) = writer_for(&state, 0);
         let (second, mut second_ring) = writer_for(&state, 0);
         control.send(Some(first));
@@ -598,18 +597,15 @@ mod tests {
         assert_eq!(take_all(&mut first_ring), frames_of(1.0));
         assert_eq!(take_all(&mut second_ring), frames_of(2.0));
         assert!(!first_ring.is_abandoned(), "the render thread freed it");
-        assert!(control.ready().is_ok());
-        assert!(
-            first_ring.is_abandoned(),
-            "the control side did not free it"
-        );
+        drop(retired.pop().unwrap());
+        assert!(first_ring.is_abandoned());
     }
 
     #[test]
     fn a_block_owed_to_the_old_device_never_reaches_the_ring_of_the_new_one() {
         let state = ClockState::manual();
         let mut clock = EngineClock::new(Arc::clone(&state));
-        let (mut control, mut feed) = sink_link();
+        let (mut control, mut feed) = sink_link(uncollected());
         let (first, _first_ring) = writer_for(&state, 0);
         control.send(Some(first));
         state.attach();
@@ -633,7 +629,8 @@ mod tests {
     #[test]
     fn closing_stops_the_feed() {
         let state = state_on_device();
-        let (mut control, mut feed) = sink_link();
+        let (queue, mut retired) = retire_queue(&XrunCounters::default());
+        let (mut control, mut feed) = sink_link(queue);
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
         feed.push(&filled(1.0));
@@ -642,31 +639,27 @@ mod tests {
         feed.push(&filled(2.0));
 
         assert_eq!(take_all(&mut ring), frames_of(1.0));
-        assert!(control.ready().is_ok());
+        drop(retired.pop().unwrap());
         assert!(ring.is_abandoned());
     }
 
     #[test]
-    fn a_pending_writer_waits_while_the_way_back_is_full() {
+    fn a_pending_writer_waits_while_the_collector_has_no_room() {
         let state = state_on_device();
-        let (mut control, mut feed) = sink_link();
-        let mut rings = Vec::new();
-        // Retire writers until the way back is full: nobody collects them.
-        for _ in 0..=PENDING_WRITERS + 1 {
-            let (writer, ring) = writer_for(&state, 0);
-            rings.push(ring);
-            control.send(Some(writer));
-            feed.push(&filled(0.5));
+        let (mut queue, mut retired) = retire_queue(&XrunCounters::default());
+        while queue.has_room() {
+            queue.retire(Box::new(()));
         }
+        let (mut control, mut feed) = sink_link(queue);
         let (last, mut last_ring) = writer_for(&state, 0);
         control.send(Some(last));
 
         feed.push(&filled(0.5));
         assert!(
             take_all(&mut last_ring).is_empty(),
-            "swapped in on a full way back"
+            "swapped in without room for the old one"
         );
-        assert!(control.ready().is_ok());
+        drop(retired.pop().unwrap());
         feed.push(&filled(0.5));
 
         assert_eq!(take_all(&mut last_ring), frames_of(0.5));
@@ -675,25 +668,18 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn feeding_and_swapping_writers_do_not_allocate() {
-        use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
-
+        let xruns = XrunCounters::default();
         let state = state_on_device();
-        let (mut control, mut feed) = sink_link();
+        let (mut control, mut feed) = sink_link(uncollected());
         let (first, _first_ring) = writer_for(&state, 0);
         let (second, _second_ring) = writer_for(&state, 0);
-        let block = filled(0.5);
-        control.send(Some(first));
 
-        reset_violation_count();
-        assert_no_alloc(|| {
-            feed.push(&block);
-            control.send(Some(second));
-            feed.push(&block);
-            control.send(None);
-            feed.push(&block);
-        });
+        for writer in [Some(first), Some(second), None] {
+            control.send(writer);
+            checked(&xruns, || feed.push(&filled(0.5)));
+        }
 
-        assert_eq!(violation_count(), 0);
+        assert_eq!(xruns.realtime_violations(), 0);
     }
 
     /// Counts frames: frame `n` of the output is `n + 1` on both channels, so a gap or a repeat
@@ -1022,7 +1008,7 @@ mod tests {
     #[test]
     fn a_queue_the_engine_has_not_emptied_is_not_a_stopped_engine() {
         let state = ClockState::new();
-        let (mut control, feed) = sink_link();
+        let (mut control, feed) = sink_link(uncollected());
         for _ in 0..PENDING_WRITERS {
             control.send(Some(writer_for(&state, 0).0));
         }

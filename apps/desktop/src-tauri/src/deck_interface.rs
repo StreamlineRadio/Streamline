@@ -370,6 +370,63 @@ mod tests {
         assert_eq!(studio.logic("events", Value::Null), Ok(json!([])));
     }
 
+    /// Every command ends up on the render thread. A new one has to be done here too.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn no_command_of_a_plugin_makes_a_real_time_thread_allocate_or_free() {
+        let studio = Studio::new();
+        let song = studio.rig.long_library_song("Long");
+        let wait_for_blocks = || {
+            let enough = studio.rig.engine_count("blocks") + 20;
+            let deadline = Instant::now() + WAIT;
+            while studio.rig.engine_count("blocks") < enough {
+                assert!(Instant::now() < deadline, "the engine stalled");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let deck_command = |command: &str| {
+            let arguments = match command {
+                "load" | "loadIfIdle" => json!({"song": song}),
+                "play" | "pause" | "stop" | "eject" => Value::Null,
+                "seek" => json!({"seconds": 5}),
+                "setVolume" => json!({"volume": 0.5}),
+                "fadeOut" => json!({"durationMs": 20}),
+                new => panic!("give {new} its arguments, and a deck that it does something to"),
+            };
+            studio.window("deck-a", command, arguments).unwrap();
+        };
+        studio.rig.play_long_song("deck-b", "plays on");
+
+        for command in interfaces::deck().commands() {
+            deck_command("eject");
+            studio
+                .rig
+                .wait_for("deck-a", "eject", |deck| deck["currentSong"].is_null());
+            if !command.starts_with("load") {
+                deck_command("load");
+                studio
+                    .rig
+                    .wait_for("deck-a", "song", |deck| deck["isReady"] == true);
+                deck_command("play");
+                studio.rig.wait_for("deck-a", "play", |deck| {
+                    deck["position"].as_f64() > Some(0.05)
+                });
+            }
+            deck_command(command);
+            wait_for_blocks();
+            assert_eq!(
+                studio.rig.engine_count("realtimeViolations"),
+                0,
+                "{command}"
+            );
+        }
+
+        assert_eq!(studio.rig.state("deck-b")["isPlaying"], true);
+        studio.rig.decks.set_enabled(false);
+        wait_for_blocks();
+        assert_eq!(studio.rig.engine_count("realtimeViolations"), 0);
+    }
+
     /// The window of a plugin gets the state from the store itself, and not through its logic.
     #[test]
     fn the_window_of_a_plugin_sees_the_state_the_live_values_and_the_events_of_a_deck() {

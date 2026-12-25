@@ -1,26 +1,35 @@
-//! Every real-time path runs inside `assert_no_alloc` here, on the test thread, so the
-//! allocation count can be read back.
+//! Every real-time path runs inside `assert_no_alloc` here: on the test thread, so the allocation
+//! count can be read back, or on its own thread, whose count the engine's stats have.
 
+use std::mem;
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
+use streamline_media::{Deck, DeckEvent, SeekMode};
 
-use crate::BLOCK_FRAMES;
+use crate::backend::Backend;
 use crate::block_ring::block_ring;
-use crate::clock::{ClockState, EngineClock, TimerClock};
+use crate::clock::{ClockSource, ClockState, EngineClock, TimerClock};
+use crate::collector::uncollected;
 use crate::engine::{Clock, Engine};
 use crate::fan_out::FanOut;
-use crate::graph::{Graph, GraphBuilder, swap_channel};
+use crate::graph::{Graph, GraphBuilder, Node, swap_channel};
 use crate::levels::level_ring;
 use crate::master::{MasterHandle, add_master_bus};
 use crate::parameter::parameter;
 use crate::player::PlayerHandle;
-use crate::tap::tap_ring;
+use crate::realtime::build_output_stream;
+use crate::sink::OutputSink;
+use crate::tap::{TapHandle, tap_ring};
 use crate::test_decks::{new_deck, ramp_song, render_until_event, render_until_loaded};
-use crate::test_nodes::{Constant, Gain, RampedGain, Sine, constant_graph};
+use crate::test_device::{DEVICE_THREAD, silent_device};
+use crate::test_nodes::{Constant, FreedOn, Gain, RampedGain, Sine, constant_graph};
+use crate::xruns::XrunCounters;
+use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
 fn allocations_in(work: impl FnOnce()) -> u32 {
     reset_violation_count();
@@ -112,7 +121,7 @@ fn handing_the_limiter_to_a_new_graph_does_not_allocate() {
         builder.compile(bus.output).unwrap()
     };
     let mut current = Box::new(hot_graph());
-    let (mut sender, mut receiver) = swap_channel();
+    let (mut sender, mut receiver) = swap_channel(uncollected());
     sender.send(hot_graph());
 
     assert_eq!(
@@ -218,7 +227,7 @@ fn handing_the_deck_to_a_new_graph_does_not_allocate() {
     render_until_loaded(&deck, &mut current);
     let mut builder = GraphBuilder::new();
     let node = builder.add(player.node());
-    let (mut sender, mut receiver) = swap_channel();
+    let (mut sender, mut receiver) = swap_channel(uncollected());
     sender.send(builder.compile(node).unwrap());
     player.play();
 
@@ -266,7 +275,7 @@ fn closing_a_player_and_swapping_it_out_does_not_allocate_or_free_while_another_
     assert!(leaving.is_closed());
     // The old graph is then the last to hold its audio, so a swap that dropped it would free that.
     drop((leaving, leaving_deck));
-    let (mut sender, mut receiver) = swap_channel();
+    let (mut sender, mut receiver) = swap_channel(uncollected());
     sender.send(graph_of(&[&staying]));
     let while_swapping = allocations_in(|| {
         receiver.swap_in(&mut current);
@@ -311,7 +320,7 @@ fn stopping_rewinding_and_unloading_a_song_does_not_allocate() {
 #[test]
 fn swapping_in_a_graph_does_not_allocate() {
     let mut current = Box::new(constant_graph(0.5));
-    let (mut sender, mut receiver) = swap_channel();
+    let (mut sender, mut receiver) = swap_channel(uncollected());
     sender.send(constant_graph(0.25));
 
     assert_eq!(allocations_in(|| receiver.swap_in(&mut current)), 0);
@@ -371,8 +380,7 @@ fn a_stalled_control_side_never_stalls_rendering() {
     // The thread asks for RT priority before its first block, which can take a while.
     wait_for_blocks(&engine, 1);
 
-    // The control side sends faster than the render thread takes graphs, then stops: nothing
-    // collects the last ones swapped out.
+    // The control side sends faster than the render thread takes graphs, then stops.
     for _ in 0..10 {
         engine.send_graph(constant_graph(0.25));
     }
@@ -441,12 +449,11 @@ fn a_tap_nobody_reads_never_stalls_rendering() {
     wait_for_blocks(&engine, overflowed_at + 10);
 }
 
-/// Reports the render thread's own allocation count: `violation_count` is per thread.
-struct CountingClock(Arc<AtomicU32>);
+/// Every other block is late.
+struct LateClock;
 
-impl Clock for CountingClock {
+impl Clock for LateClock {
     fn wait(&mut self) -> u32 {
-        self.0.store(violation_count(), Ordering::Relaxed);
         thread::sleep(Duration::from_millis(1));
         2
     }
@@ -454,26 +461,18 @@ impl Clock for CountingClock {
 
 #[test]
 fn the_render_loop_does_not_allocate() {
-    let allocations = Arc::new(AtomicU32::new(0));
     let (writer, _reader) = block_ring(2);
     let (fan_out, _fan_out_reader) = level_ring(2);
-    let mut engine = Engine::start(
-        constant_graph(0.5),
-        CountingClock(allocations.clone()),
-        writer,
-        fan_out,
-    )
-    .unwrap();
+    let mut engine = Engine::start(constant_graph(0.5), LateClock, writer, fan_out).unwrap();
 
     engine.send_graph(constant_graph(0.25));
     wait_for_blocks(&engine, 40);
 
-    assert_eq!(allocations.load(Ordering::Relaxed), 0);
+    assert_eq!(engine.stats().realtime_violations, 0);
 }
 
 #[test]
 fn the_render_loop_does_not_allocate_with_a_tap_through_a_swap_and_late_blocks() {
-    let allocations = Arc::new(AtomicU32::new(0));
     let (tap, reader) = tap_ring(2);
     let (writer, _reader) = block_ring(2);
     let (fan_out, _fan_out_reader) = level_ring(2);
@@ -483,17 +482,232 @@ fn the_render_loop_does_not_allocate_with_a_tap_through_a_swap_and_late_blocks()
         builder.tap(output_node, &tap);
         builder.compile(output_node).unwrap()
     };
-    let mut engine = Engine::start(
-        tapped_graph(0.5),
-        CountingClock(allocations.clone()),
-        writer,
-        fan_out,
-    )
-    .unwrap();
+    let mut engine = Engine::start(tapped_graph(0.5), LateClock, writer, fan_out).unwrap();
 
     engine.send_graph(tapped_graph(0.25));
     wait_for_blocks(&engine, 40);
 
-    assert_eq!(allocations.load(Ordering::Relaxed), 0);
+    assert_eq!(engine.stats().realtime_violations, 0);
     assert!(reader.dropped_blocks() > 0);
+}
+
+/// A silent node that does something once, in its first block.
+struct Once<F>(Option<F>);
+
+impl<F: FnOnce() + Send> Node for Once<F> {
+    fn process(&mut self, _input: &Block, _output: &mut Block) {
+        if let Some(work) = self.0.take() {
+            work();
+        }
+    }
+}
+
+#[test]
+fn an_allocation_and_a_free_on_the_render_thread_are_counted() {
+    let violations_of = |work: Box<dyn FnOnce() + Send>| {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Once(Some(work)));
+        let graph = builder.compile(output_node).unwrap();
+        let (levels, _meters_side) = level_ring(1);
+        let engine = Engine::start_without_output_ring(graph, FreeRunning, levels).unwrap();
+        wait_for_blocks(&engine, 3);
+        engine.stats().realtime_violations
+    };
+    let song = vec![0.5_f32; BLOCK_FRAMES];
+
+    // Calling a boxed closure frees its box, unless it captured nothing.
+    assert_eq!(violations_of(Box::new(|| ())), 0);
+    assert_eq!(violations_of(Box::new(|| mem::forget(Box::new(1)))), 1);
+    assert_eq!(violations_of(Box::new(move || drop(song))), 2);
+}
+
+#[test]
+fn an_allocation_and_a_free_in_the_callbacks_of_a_device_are_counted() {
+    let xruns = XrunCounters::default();
+    let stream_config = cpal::StreamConfig {
+        channels: CHANNELS as cpal::ChannelCount,
+        sample_rate: SAMPLE_RATE,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let (errors, reported) = mpsc::channel();
+    let mut boxed = Some(Box::new(1));
+    let mut boxed_for_error = Some(Box::new(1));
+
+    let stream = build_output_stream::<f32>(
+        &silent_device("counted"),
+        stream_config,
+        Duration::from_secs(1),
+        &xruns,
+        move |_, _| drop(boxed.take()),
+        move |_| {
+            if let Some(boxed) = boxed_for_error.take() {
+                mem::forget(Box::new(1));
+                drop(boxed);
+                assert_no_alloc::permit_alloc(|| errors.send(()).unwrap());
+            }
+        },
+    )
+    .unwrap();
+    reported.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(stream);
+
+    // The free in the data callback, and both in the error callback.
+    assert_eq!(xruns.realtime_violations(), 3);
+}
+
+/// An engine that plays decks on a silent device, and says on which thread each of its graphs is
+/// freed.
+struct Studio {
+    engine: Engine,
+    sink: OutputSink,
+    clock: Arc<ClockState>,
+    master: MasterHandle,
+    decks: Vec<(u32, Deck, PlayerHandle)>,
+    added_decks: u32,
+    freed: Sender<String>,
+}
+
+impl Studio {
+    fn new(freed: Sender<String>) -> Self {
+        let clock = ClockState::new();
+        let (levels, _meters_side) = level_ring(1);
+        let mut engine = Engine::start_without_output_ring(
+            constant_graph(0.0),
+            Backend::Device.clock(Arc::clone(&clock)),
+            levels,
+        )
+        .unwrap();
+        let sink = engine
+            .output_sink(Backend::Device, Arc::clone(&clock))
+            .unwrap();
+        Self {
+            engine,
+            sink,
+            clock,
+            master: MasterHandle::default(),
+            decks: Vec::new(),
+            added_decks: 0,
+            freed,
+        }
+    }
+
+    fn send_graph(&mut self, tap: Option<&TapHandle>) {
+        let mut builder = GraphBuilder::new();
+        builder.add(FreedOn(self.freed.clone()));
+        let bus = add_master_bus(&mut builder, &self.master);
+        for (stable_id, _, player) in &self.decks {
+            let node = builder.add_metered(*stable_id, player.node());
+            builder.connect(node, bus.input);
+        }
+        if let Some(tap) = tap {
+            builder.tap(bus.output, tap);
+        }
+        self.engine.send_graph(builder.compile(bus.output).unwrap());
+        self.wait_for_the_next_blocks();
+    }
+
+    fn wait_for_the_next_blocks(&self) {
+        wait_for_blocks(&self.engine, self.engine.stats().blocks + 3);
+    }
+
+    fn wait_for_the_device(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.clock.source() != ClockSource::Device
+            || self.clock.frames_consumed() < 4 * BLOCK_FRAMES as u64
+        {
+            assert!(Instant::now() < deadline, "the engine never followed it");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn add_playing_deck(&mut self, song: &Path) {
+        let (deck, output) = new_deck();
+        let player = PlayerHandle::new(output);
+        self.added_decks += 1;
+        self.decks.push((self.added_decks, deck, player));
+        self.send_graph(None);
+        self.load_and_play(self.decks.len() - 1, song);
+    }
+
+    fn load_and_play(&self, deck_index: usize, song: &Path) {
+        let (_, deck, player) = &self.decks[deck_index];
+        deck.load(song);
+        loop {
+            match deck.events().recv_timeout(Duration::from_secs(5)).unwrap() {
+                DeckEvent::Loaded { .. } => break,
+                DeckEvent::Seeked { .. } => {}
+                event => panic!("{event:?}"),
+            }
+        }
+        player.play();
+    }
+
+    /// Removes the oldest deck while it plays. Its graph is then the last one to hold its audio.
+    fn remove_playing_deck(&mut self) {
+        let (_, deck, player) = self.decks.remove(0);
+        assert!(player.is_playing());
+        player.close();
+        self.wait_for_the_next_blocks();
+        assert!(player.is_closed());
+        drop((deck, player));
+        self.send_graph(None);
+    }
+}
+
+#[test]
+fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playback() {
+    let directory = tempfile::tempdir().unwrap();
+    let song = ramp_song(directory.path(), 20 * SAMPLE_RATE);
+    let (freed, freed_on) = mpsc::channel();
+    let mut studio = Studio::new(freed);
+    let stats = studio.engine.stats_handle();
+    for _ in 0..3 {
+        studio.add_playing_deck(&song);
+    }
+
+    for name in ["first", "second", "third", "fourth", "fifth", "sixth"] {
+        studio.sink.open_found(silent_device(name).into()).unwrap();
+        studio.wait_for_the_device();
+        studio.remove_playing_deck();
+        studio.add_playing_deck(&song);
+
+        // An encoder that starts, falls behind and stops.
+        let (tap, encoder) = tap_ring(1);
+        studio.send_graph(Some(&tap));
+        assert!(encoder.dropped_blocks() > 0);
+        drop((tap, encoder));
+        studio.send_graph(None);
+
+        let (_, deck, player) = &studio.decks[1];
+        player.set_volume(0.5);
+        deck.seek(Duration::from_secs(1), SeekMode::Exact);
+        player.fade_out(Duration::from_millis(5));
+        studio.wait_for_the_next_blocks();
+        player.play();
+        studio.wait_for_the_next_blocks();
+        player.stop();
+        deck.unload();
+        studio.wait_for_the_next_blocks();
+        studio.load_and_play(1, &song);
+    }
+    studio.sink.close();
+    studio
+        .sink
+        .open_found(silent_device("last").into())
+        .unwrap();
+    studio.wait_for_the_device();
+    drop(studio.engine);
+    drop(studio.sink);
+
+    let stats = stats.snapshot();
+    assert_eq!(stats.realtime_violations, 0);
+    assert_eq!(stats.full_collector_queues, 0);
+    assert!(stats.device_backend_errors > 0, "no error callback ran");
+    drop(studio.freed);
+    let threads: Vec<String> = freed_on.iter().collect();
+    assert!(threads.len() > 20, "{threads:?}");
+    for thread in &threads {
+        assert_ne!(thread, "streamline-render");
+        assert_ne!(thread, DEVICE_THREAD);
+    }
 }

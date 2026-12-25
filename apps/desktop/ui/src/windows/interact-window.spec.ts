@@ -131,10 +131,23 @@ describe('interactWindow', () => {
 		expect(resizeOptions().margin).toBe(8);
 	});
 
-	it('does not resize while the window is dimmed, under its dialog', () => {
+	/** The part of the window that keeps a press from being a resize. */
+	function ignoredPart(content: string) {
 		attach();
+		const pressedIn = document.createElement('div');
+		pressedIn.innerHTML = content;
+		return pressedIn.querySelector('p')!.closest(resizeOptions().ignoreFrom);
+	}
 
-		expect(resizeOptions().ignoreFrom).toBe('[data-dimmed]');
+	it.each([
+		['while the window is dimmed, under its dialog', '<div data-dimmed><p></p></div>'],
+		['from a menu, which can stick out of the window', '<ul role="menu"><li><p></p></li></ul>']
+	])('does not resize %s', (_when, content) => {
+		expect(ignoredPart(content)).not.toBeNull();
+	});
+
+	it('resizes from any other part of the window', () => {
+		expect(ignoredPart('<div><p></p></div>')).toBeNull();
 	});
 
 	it('restricts a resized window to what it can reach, and to a minimum size', () => {

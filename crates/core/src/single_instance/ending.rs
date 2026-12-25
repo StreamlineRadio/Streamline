@@ -450,6 +450,22 @@ mod tests {
         assert!(app.has_ended_within(LONG), "it is still there");
     }
 
+    /// `timeout` signals the app and then its process group, and nobody pressed on.
+    #[test]
+    fn a_second_request_right_after_the_first_does_not_cut_the_app_off() {
+        let folder = folder();
+        let mut app = App::start(folder.path(), HANGS);
+        let owner = Owner::of(folder.path()).unwrap().unwrap();
+        owner.ask_to_stop().unwrap();
+        wait_for(&folder.path().join(ASKED));
+
+        owner.ask_to_stop().unwrap();
+
+        assert!(!app.has_ended_within(UNDISTURBED_FOR * 2), "it was cut off");
+        owner.ask_to_stop().unwrap();
+        assert!(app.has_ended_within(LONG), "it is still there");
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_app_that_hangs_in_its_exit_ends_after_its_time() {

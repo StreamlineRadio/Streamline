@@ -11,6 +11,9 @@ let host: MessagePort;
 let requests: PageRequest[];
 let hostApi: HostApi;
 
+/** Those of a module without Dutch. */
+const loadTexts = vi.fn(async () => ({ text: (key: string) => `the ${key}`, language: 'en' }));
+
 const tell = (message: HostMessage) => host.postMessage(message);
 
 /** The requests so far, once there are this many. */
@@ -28,18 +31,44 @@ describe('hostApi in the page of a module', () => {
 		host = port1;
 		requests = [];
 		host.onmessage = ({ data }) => requests.push(JSON.parse(data));
-		const connected = connectHostApi(port2);
-		tell({ kind: 'connected', instanceId: 'jingles-1' });
+		const connected = connectHostApi(port2, loadTexts);
+		const theme = { '--color-primary-900': '#243741', '--color-primary-100': '#e1ebef' };
+		tell({ kind: 'connected', instanceId: 'jingles-1', language: 'nl', theme });
 		hostApi = await connected;
 	});
 
 	afterEach(() => {
 		host.close();
+		document.documentElement.removeAttribute('style');
+		document.documentElement.removeAttribute('lang');
+		vi.clearAllMocks();
 		vi.restoreAllMocks();
 	});
 
 	it('knows its instance', () => {
 		expect(hostApi.instanceId).toBe('jingles-1');
+	});
+
+	it('has the language of the app, and the texts of the module for it', () => {
+		expect(loadTexts).toHaveBeenCalledExactlyOnceWith('nl');
+		expect(hostApi.language).toBe('nl');
+		expect(hostApi.text('play')).toBe('the play');
+		expect(document.documentElement.lang).toBe('en');
+	});
+
+	it('comes with the theme on the page, which follows that of the app', async () => {
+		const { style } = document.documentElement;
+		expect(style.getPropertyValue('--color-primary-900')).toBe('#243741');
+		expect(style.getPropertyValue('--color-primary-100')).toBe('#e1ebef');
+
+		tell({
+			kind: 'themed',
+			theme: { '--color-primary-900': 'white', '--color-primary-100': 'black' }
+		});
+		await settled();
+
+		expect(style.getPropertyValue('--color-primary-900')).toBe('white');
+		expect(style.getPropertyValue('--color-primary-100')).toBe('black');
 	});
 
 	it('sends commands, and gives each its own answer', async () => {

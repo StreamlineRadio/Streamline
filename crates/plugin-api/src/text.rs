@@ -166,7 +166,7 @@ fn is_invisible(character: char) -> bool {
 }
 
 /// A language of two or three letters, with a region or a script after it if it needs one.
-fn is_language(tag: &str) -> bool {
+pub fn is_language(tag: &str) -> bool {
     let mut parts = tag.split('-');
     let language = parts.next().unwrap_or_default();
     (2..=3).contains(&language.len())

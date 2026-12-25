@@ -14,7 +14,7 @@ export default defineConfig({
 	},
 	test: {
 		environment: 'jsdom',
-		css: { include: [/app\.css\?raw/] },
+		css: { include: [/\.css\?raw/] },
 		include: ['src/**/*.spec.ts'],
 		setupFiles: ['./vitest.setup.ts']
 	}

@@ -5466,6 +5466,7 @@ dependencies = [
 name = "streamline-plugin-host"
 version = "0.0.1"
 dependencies = [
+ "cpu-time",
  "flate2",
  "http",
  "percent-encoding",

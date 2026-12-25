@@ -133,9 +133,9 @@ mod tests {
     use crate::{BLOCK_FRAMES, Block, CHANNELS, SILENCE};
     use rtrb::Consumer;
     use std::path::Path;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use streamline_core::store::{
-        FieldType, InterfaceSchema, LiveValue, QUEUE_CAPACITY, Subscription,
+        FieldType, InterfaceSchema, LIVE_INTERVAL, LiveValue, QUEUE_CAPACITY, Subscription,
     };
     use streamline_media::{Deck, DeckEvent, SeekMode};
 
@@ -449,7 +449,16 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                tokio::time::timeout(Duration::from_millis(300), subscription.live_values())
+                let live_from = Instant::now() + LIVE_INTERVAL;
+                let next = async {
+                    loop {
+                        let live = subscription.next(live_from).await.live;
+                        if !live.is_empty() {
+                            return live;
+                        }
+                    }
+                };
+                tokio::time::timeout(Duration::from_millis(300), next)
                     .await
                     .ok()
             })

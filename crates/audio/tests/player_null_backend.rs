@@ -15,7 +15,9 @@ use streamline_audio::graph::GraphBuilder;
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::playhead::{DECK_INTERFACE, Playhead, playhead_publisher};
-use streamline_core::store::{FieldType, InterfaceSchema, QUEUE_CAPACITY, Store, Subscription};
+use streamline_core::store::{
+    FieldType, InterfaceSchema, LIVE_INTERVAL, QUEUE_CAPACITY, Store, Subscription,
+};
 use streamline_media::{Deck, DeckEvent, ReadGate, SeekMode};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -93,7 +95,16 @@ impl Rig {
             .build()
             .unwrap()
             .block_on(async {
-                tokio::time::timeout(Duration::from_millis(300), self.positions.live_values())
+                let live_from = Instant::now() + LIVE_INTERVAL;
+                let next = async {
+                    loop {
+                        let live = self.positions.next(live_from).await.live;
+                        if !live.is_empty() {
+                            return live;
+                        }
+                    }
+                };
+                tokio::time::timeout(Duration::from_millis(300), next)
                     .await
                     .ok()
             })?;

@@ -17,9 +17,11 @@ use serde_json::Value;
 use specta::Type;
 use specta_typescript::Number;
 use streamline_db::{Connection, Writer};
+use streamline_plugin_api::without_hidden_characters;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 pub use streamline_db::module_instances::ModuleInstance;
@@ -31,6 +33,9 @@ pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// layout, or the profile already had a layout. It is not a `SettingKey`: nothing reads or
 /// changes it but [`Layouts::create_first_run_layout`].
 const FIRST_RUN_KEY: &str = "layouts.firstRun";
+
+/// The field for the name of a window has the same limit.
+const MAX_TITLE_LENGTH: usize = 100;
 
 /// The module whose windows are decks, which get a letter as their title.
 pub const DECK_MODULE_ID: &str = "streamline.deck";
@@ -530,14 +535,12 @@ impl Layouts {
         .expect("the layout has the new window")
     }
 
-    /// Gives a window of the active layout another title, without the spaces around it, and
+    /// Gives a window of the active layout another title, as [`clean_title`] leaves it, and
     /// schedules a save. An empty one takes the title off, and a Deck then gets a letter again.
     /// Returns the title the window has now, or `None` when there is no such window.
     pub fn rename_instance(&self, instance_id: &str, title: &str) -> Option<String> {
         self.change(&mut lock(&self.inner.state), |layout| {
-            title
-                .trim()
-                .clone_into(&mut layout.instance_mut(instance_id)?.title);
+            layout.instance_mut(instance_id)?.title = clean_title(title);
             layout.letter_decks();
             Some(layout.instance_mut(instance_id)?.title.clone())
         })
@@ -703,6 +706,21 @@ fn read(conn: &mut Connection, id: &str) -> Result<Option<Layout>, LayoutError> 
 
 fn new_id() -> String {
     Uuid::new_v4().to_string()
+}
+
+/// What the user sees of a title, without the spaces around it, up to the last whole character that
+/// fits. One such as an emoji of a family is several to the computer.
+fn clean_title(title: &str) -> String {
+    let mut length = 0;
+    let cut: String = without_hidden_characters(title)
+        .trim()
+        .graphemes(true)
+        .take_while(|character| {
+            length += character.chars().count();
+            length <= MAX_TITLE_LENGTH
+        })
+        .collect();
+    cut.trim_end().to_owned()
 }
 
 /// The title of the `number`th Deck window of a layout that has no titles: A to Z, then AA, AB and
@@ -1713,6 +1731,71 @@ mod tests {
         assert_eq!(layouts.rename_instance("library", "").as_deref(), Some(""));
         assert_eq!(layouts.rename_instance("gone", "A"), None);
         assert_eq!(titles(&layouts.active().unwrap().instances), ["B", "A", ""]);
+    }
+
+    #[test]
+    fn a_name_of_which_nothing_shows_is_an_empty_one() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts
+            .save(deck_layout("main", true, &["Studio", "A"]))
+            .unwrap();
+
+        for name in [
+            "\u{200b}",
+            "\u{2060}",
+            " \u{200b} \u{202e}\u{202c} ",
+            "\u{200d}",
+        ] {
+            let renamed = layouts.rename_instance("main-0", name);
+            assert_eq!(renamed.as_deref(), Some("B"), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_keeps_what_shows_and_loses_what_hides_or_turns_the_text() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(deck_layout("main", true, &["A"])).unwrap();
+
+        for (name, kept) in [
+            ("\u{202e}oidutS\u{202c}", "oidutS"),
+            ("\u{2066}Studio\u{2069} 1", "Studio 1"),
+            ("Stu\u{200b}dio\u{7}\n", "Studio"),
+            ("\u{2060} Studio \u{2060}", "Studio"),
+            (
+                "👩\u{200d}👩\u{200d}👧 Family",
+                "👩\u{200d}👩\u{200d}👧 Family",
+            ),
+            ("استوديو البث", "استوديو البث"),
+            ("می\u{200c}خواهم", "می\u{200c}خواهم"),
+            ("אולפן ג'ינגלים", "אולפן ג'ינגלים"),
+        ] {
+            let renamed = layouts.rename_instance("main-0", name);
+            assert_eq!(renamed.as_deref(), Some(kept), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_too_long_ends_after_the_last_whole_character_that_fits() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(deck_layout("main", true, &["A"])).unwrap();
+        // Five characters to the computer, and one to the user.
+        let family = "👩\u{200d}👩\u{200d}👧";
+
+        for (name, kept) in [
+            ("é".repeat(150), "é".repeat(100)),
+            (
+                format!("{}{family}", "a".repeat(95)),
+                format!("{}{family}", "a".repeat(95)),
+            ),
+            (format!("{}{family}", "a".repeat(96)), "a".repeat(96)),
+            (format!("{} b", "a".repeat(99)), "a".repeat(99)),
+        ] {
+            let renamed = layouts.rename_instance("main-0", &name);
+            assert_eq!(renamed, Some(kept), "{name:?}");
+        }
     }
 
     #[test]
